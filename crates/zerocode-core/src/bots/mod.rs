@@ -9,6 +9,7 @@
 pub mod memory;
 pub mod model;
 pub mod relay;
+pub mod room;
 pub mod routine;
 pub mod zo_isolation;
 
@@ -41,6 +42,7 @@ pub use relay::{
     parallel_discussion_max_turns, parallel_opening_input, parse_delegation_plan,
     parse_mentioned_bot_ids, rebuttal_input, select_rebuttal_speakers, strip_solo_marker,
 };
+pub use room::{MemberOutcome, MemberState, RoomMode, RoomPreferences, RoomResult};
 pub use routine::{
     FATIGUE_FAILURE_LIMIT, MAX_ACTIVE_ROUTINES, MAX_ROUTINES_TOTAL, MIN_INTERVAL_MS, RoutineRecord,
     RoutineScheduler, RoutineSpec, RoutineTickAction,

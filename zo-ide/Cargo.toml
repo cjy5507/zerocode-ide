@@ -15,7 +15,7 @@ members = ["crates/*"]
 resolver = "2"
 
 [workspace.package]
-version = "1.1.213"
+version = "1.1.214"
 edition = "2021"
 license = "MIT"
 publish = false
@@ -68,10 +68,25 @@ missing_errors_doc = "allow"
 # in the target, and the workers already build this way
 # (`CARGO_PROFILE_DEV_DEBUG=line-tables-only`). The root `Cargo.toml` says the
 # same (t-80605). Release builds are their own profiles and unchanged.
+#
+# Workspace crates and their test targets build at opt-level 0; only the
+# dependencies keep opt-level 1. The whole-profile `opt-level = 1` from
+# forge-code optimised every workspace crate and all 73 test executables on
+# each CI run, though Swatinem/rust-cache restores only dependencies (CI run
+# #636: 65 of the macOS leg's 81 minutes compiling `cargo test`). Measured on
+# this Mac on 2026-12-15 (t-189059), dependencies built and the 13 workspace
+# crates removed as the cache leaves them: compiling and linking the test
+# targets took 827 s (3,409 CPU-s) before and 183 s (589 CPU-s) after, the
+# runtime unit-test target alone 789 s and 172 s; `just test` on the built
+# tree then took 651 s and 699 s, 10,403 passed and 0 failed both times.
+# Dependencies at opt-level 2 measured the same (160 s, 696 s) and rebuilt all
+# 308 of them once; at 1, 124 stayed fresh.
 [profile.dev]
-opt-level = 1
 incremental = false
 debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 1
 
 [profile.test]
 incremental = false

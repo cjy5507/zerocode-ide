@@ -11,12 +11,21 @@ thread_local! {
 #[derive(Clone, Copy)]
 pub(crate) struct RequestPolicy {
     policy: InputPolicy,
-    shared_generation: Option<u64>,
+    generation: Option<u64>,
 }
 
 impl RequestPolicy {
-    fn revoked(self) -> bool {
-        self.shared_generation
+    /// A queued action belongs to the grant and stop generation at receipt.
+    /// Nested policy reads can only narrow it, also on background workers.
+    pub(crate) fn action(policy: InputPolicy, generation: u64) -> Self {
+        Self {
+            policy,
+            generation: Some(generation),
+        }
+    }
+
+    pub(crate) fn revoked(self) -> bool {
+        self.generation
             .is_some_and(|generation| generation != super::guard::stop_generation())
     }
 }
@@ -47,17 +56,21 @@ pub(crate) fn capture() -> RequestPolicy {
     ACTIVE.with(|active| {
         active.get().unwrap_or(RequestPolicy {
             policy: InputPolicy::Background,
-            shared_generation: None,
+            generation: None,
         })
     })
 }
 
+pub(crate) fn revoked() -> super::ComputerUseError {
+    super::ComputerUseError::new(
+        zerocode_core::computer_use_protocol::error_code::STOPPED,
+        "the original request was stopped or its input permission changed. Start a new request under the current policy",
+    )
+}
+
 pub(crate) fn ensure_current() -> Result<(), super::ComputerUseError> {
     if capture().revoked() {
-        Err(super::ComputerUseError::new(
-            zerocode_core::computer_use_protocol::error_code::STOPPED,
-            "this request's shared input permission was revoked; start a new request under the person's current policy",
-        ))
+        Err(revoked())
     } else {
         Ok(())
     }
@@ -75,7 +88,7 @@ pub(crate) fn enter_with(read: impl FnOnce() -> InputPolicy) -> Scope {
     let policy = read();
     enter_captured(RequestPolicy {
         policy,
-        shared_generation: (policy == InputPolicy::SharedDesktop).then_some(generation),
+        generation: (policy == InputPolicy::SharedDesktop).then_some(generation),
     })
 }
 
@@ -85,11 +98,10 @@ pub(crate) fn enter_captured(mut requested: RequestPolicy) -> Scope {
         let previous = active.get();
         if let Some(parent) = previous {
             requested.policy = requested.policy.within(parent.policy);
-            requested.shared_generation =
-                match (requested.shared_generation, parent.shared_generation) {
-                    (Some(child), Some(parent)) => Some(child.min(parent)),
-                    (child, parent) => child.or(parent),
-                };
+            requested.generation = match (requested.generation, parent.generation) {
+                (Some(child), Some(parent)) => Some(child.min(parent)),
+                (child, parent) => child.or(parent),
+            };
         }
         active.set(Some(requested));
         previous
@@ -103,6 +115,22 @@ pub(crate) fn enter_captured(mut requested: RequestPolicy) -> Scope {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stop_then_resume_revokes_queued_background_and_shared_actions() {
+        let _hand = one_hand();
+        super::super::guard::lift();
+        for policy in [InputPolicy::Background, InputPolicy::SharedDesktop] {
+            let (generation, reason) = super::super::guard::arrival();
+            assert!(reason.is_none());
+            let queued = RequestPolicy::action(policy, generation);
+            super::super::guard::stop_with("test stop", || true);
+            super::super::guard::lift();
+            let _old = enter_captured(queued);
+            let _new = enter(InputPolicy::SharedDesktop);
+            assert!(ensure_current().is_err());
+        }
+    }
 
     #[test]
     fn a_nested_request_cannot_relax_a_background_run() {

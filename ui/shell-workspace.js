@@ -207,6 +207,26 @@ el("settings-quick-add").addEventListener("click", () => openQuickCommandEditor(
 const worktreeList = el("worktrees");
 const wtNewScrim = el("wt-new-scrim");
 const wtSpec = el("wt-spec");
+let botWorktreeDraft = null;
+
+function setBotWorktreeDraft(draftId) {
+  botWorktreeDraft = draftId ? { id: draftId, project: worktreeFormProject } : null;
+  el("wt-bot-origin").hidden = !botWorktreeDraft;
+  el("wt-bot-return").checked = Boolean(botWorktreeDraft);
+  syncBotLaunchChoice();
+}
+
+function syncBotLaunchChoice() {
+  const start = el("wt-bot-start");
+  start.checked = false;
+  start.disabled = !botWorktreeDraft || !worktreeFormAgent || el("wt-more").checked;
+}
+
+function resetEditedBotDraft() {
+  if (!botWorktreeDraft) return;
+  el("wt-bot-return").checked = false;
+  syncBotLaunchChoice();
+}
 const wtRemoveScrim = el("wt-remove-scrim");
 const wtEditScrim = el("wt-edit-scrim");
 const wtEditName = el("wt-edit-name");
@@ -12052,6 +12072,7 @@ function setWorktreeForm(on) {
     void readWorktreePlan();
   } else {
     hideModal(wtNewScrim);
+    setBotWorktreeDraft(null);
     if (worktreeDirectoryPicking) closePathBrowser([]);
     worktreeDirectoryPicking = false;
     // An answer from a dialog that no longer exists cannot seed the next one.
@@ -12073,6 +12094,7 @@ function setWorktreeForm(on) {
  * advanced fold survive, because they are the answers somebody gives once for
  * a run of workspaces. */
 function clearWorktreeFormName() {
+  setBotWorktreeDraft(null);
   if (worktreeSeedTimer !== null) clearTimeout(worktreeSeedTimer);
   worktreeSeedTimer = null;
   wtSpec.value = "";
@@ -12799,6 +12821,7 @@ function paintWorktreeAgentPicker() {
     picker.appendChild(option);
   }
   paintWorktreeAgentMark();
+  if (botWorktreeDraft) syncBotLaunchChoice();
 }
 
 /* Generic agent icon update helper for combo pickers (`continue-agent`, `wt-agent`, etc.).
@@ -13192,6 +13215,7 @@ function paintWorktreeName() {
 
 async function nameWorktreeFromSpec() {
   const work = wtSpec.value.trim();
+  const draft = botWorktreeDraft;
   if (!work || namingWorktree) return;
   namingWorktree = true;
   paintWorktreeName();
@@ -13199,9 +13223,11 @@ async function nameWorktreeFromSpec() {
   note.textContent = "";
   try {
     const slug = await invoke("generate_branch_name", { prompt: work, prefix: null });
+    if (wtNewScrim.hidden || draft !== botWorktreeDraft || wtSpec.value.trim() !== work) return;
     // A new line rather than a replacement: what they pasted is the task, and
     // the task is what the lane opens on. Only the NAME was missing.
     wtSpec.value = `${slug}\n${wtSpec.value}`;
+    resetEditedBotDraft();
     // The caret goes to the end of the name it just wrote, so an edit to the
     // slug is one keystroke away rather than a hunt.
     wtSpec.focus();
@@ -13229,6 +13255,7 @@ function fitWorktreeSpec() {
 
 el("wt-name").addEventListener("click", () => void nameWorktreeFromSpec());
 wtSpec.addEventListener("input", () => {
+  resetEditedBotDraft();
   fitWorktreeSpec();
   paintWorktreeName();
   scheduleWorktreeSeed();
@@ -13249,6 +13276,7 @@ el("wt-gl-preset").addEventListener("change", (event) => {
 el("wt-gl-search").addEventListener("input", scheduleWorktreeGitlab);
 el("wt-project").addEventListener("change", (event) => {
   worktreeFormProject = event.target.value || null;
+  if (botWorktreeDraft?.project !== worktreeFormProject) setBotWorktreeDraft(null);
   // Another repository's plan and first commit are other questions.
   forgetWorktreePlan();
   worktreeFirstCommit = true;
@@ -13285,6 +13313,7 @@ el("wt-project").addEventListener("change", (event) => {
  * the settings pane the gear beside this label opens. */
 el("wt-agent").addEventListener("change", (event) => {
   worktreeFormAgent = event.target.value || null;
+  syncBotLaunchChoice();
   paintWorktreeAgentMark();
   if (worktreeJiraDraft) paintWorktreeJira();
 });
@@ -13360,6 +13389,11 @@ async function createWorktreeFromSpec() {
   const directory = worktreeFormDirectory;
   const submission = worktreeFormSubmission();
   if (!submission) return;
+  const draft = worktreeFormTab === "smart" && botWorktreeDraft?.project === worktreeFormProject
+    ? botWorktreeDraft : null;
+  const submittedText = wtSpec.value;
+  const requestedAgent = draft && el("wt-bot-start").checked ? worktreeFormAgent : null;
+  const returnRequested = draft && el("wt-bot-return").checked;
   const create = el("wt-create");
   create.disabled = true;
   try {
@@ -13386,8 +13420,15 @@ async function createWorktreeFromSpec() {
       submission.agentPrompt = submission.linear.includeContext ? worktreeLinearAgentPrompt() : "";
     }
     const again = el("wt-more").checked;
+    const sameDraft = draft && botWorktreeDraft === draft && wtSpec.value === submittedText
+      && draft.project === worktreeFormProject && worktreeFormTab === "smart";
+    if (draft && !sameDraft) return;
+    if (sameDraft && !again && requestedAgent && requestedAgent === worktreeFormAgent && el("wt-bot-start").checked) {
+      submission.botPrompt = submittedText;
+    }
     const job = {
       ...submission,
+      ...(sameDraft && returnRequested && el("wt-bot-return").checked ? { botDraftId: draft.id } : {}),
       directory,
       // 「다음에도 이 위치 사용」: the place becomes the setting once a workspace
       // stands there — a place the create refused is not one to start from
@@ -13465,6 +13506,7 @@ async function runWorktreeCreation(id) {
     const chosenBase = start?.start_point ?? pending.job.base;
     worktree = await invoke("create_worktree", {
       spec: pending.job.spec,
+      ...(pending.job.botDraftId ? { botDraftId: pending.job.botDraftId } : {}),
       ...(pending.job.directory ? { directory: pending.job.directory } : {}),
       project: pending.job.project,
       runSetup: pending.job.runSetup,
@@ -13555,12 +13597,18 @@ async function runWorktreeCreation(id) {
   const seatedBelow = pending.job.agent != null || zoAvailable;
   const moved = await activateWorktree(worktree.path, { firstTerminal: !seatedBelow });
   if (pending.job.agent) {
+    if (pending.job.botPrompt && (!moved || activeWorktreePath !== worktree.path)) {
+      toast(t("bots.workNotStarted", "작업 트리를 열지 못해 명세를 보내지 않았습니다. IDE에서 작업 트리를 확인하세요."));
+      mountSetupTerminal(worktree);
+      reportWorktreeCreationWarnings(worktree);
+      return;
+    }
     // The agent the dialog chose, in this workspace's first tab — the same
     // door `openTermTab` opens the default agent through.
     try {
       const term = await launchAgentTab({
         agent: pending.job.agent,
-        prompt: pending.job.agentPrompt ?? "",
+        prompt: pending.job.botPrompt ?? pending.job.agentPrompt ?? "",
         rows: 24,
         cols: 96,
       });
@@ -14334,6 +14382,11 @@ wtNewScrim.addEventListener("mousedown", (event) => {
   if (event.target === wtNewScrim) setWorktreeForm(false);
 });
 el("wt-create").addEventListener("click", createWorktreeFromSpec);
+el("wt-more").addEventListener("change", syncBotLaunchChoice);
+
+listen("bots:link-failed", () => {
+  toast(t("bots.returnLinkFailed", "작업 트리는 만들었지만 원래 봇 방에 연결하지 못했습니다."));
+});
 
 listen("bots:handoff-task", async (event) => {
   const payload = event.payload ?? {};
@@ -14374,11 +14427,15 @@ listen("bots:handoff-task", async (event) => {
     setWorktreeForm(true);
   }
   wtSpec.value = incoming;
+  setBotWorktreeDraft(payload.draft_id);
   fitWorktreeSpec();
   paintWorktreeName();
   wtSpec.focus();
   if (title) wtSpec.setSelectionRange(0, title.length);
-  toast(t("bots.handoffReceived", "봇 토론 결과를 작업 트리 만들기에 채웠습니다."));
+  // Each accepted handoff fills the form again: the same sentence stands once, the newest.
+  const received = t("bots.handoffReceived", "봇 토론 결과를 작업 트리 만들기에 채웠습니다.");
+  standingToast(received)?.remove();
+  toast(received);
 });
 
 /* ---- removing one (F7: never without showing what goes) ---- */

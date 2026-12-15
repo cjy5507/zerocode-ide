@@ -29,10 +29,16 @@ struct PerceptionBlobLattice: Equatable {
     let xs: [Int]
     let ys: [Int]
 
-    init(roi: ReflexRoi, step: Int) {
+    init(roi: ReflexRoi, step: Int, maxRows: Int? = nil) {
         let (x, y, width, height) = (Int(roi.x), Int(roi.y), Int(roi.width), Int(roi.height))
         xs = stride(from: 0, to: width, by: step).map { x + min($0 + step / 2, width - 1) }
-        ys = stride(from: 0, to: height, by: step).map { y + min($0 + step / 2, height - 1) }
+        // A frame may be a pixel taller than its width's scale predicts.
+        // Spread the approved rows across that whole height in this case.
+        if let maxRows, maxRows > 0, (height + step - 1) / step > maxRows {
+            ys = (0..<maxRows).map { y + ($0 * height + height / 2) / maxRows }
+        } else {
+            ys = stride(from: 0, to: height, by: step).map { y + min($0 + step / 2, height - 1) }
+        }
     }
 
     var samples: Int { xs.count * ys.count }
@@ -42,18 +48,21 @@ enum PerceptionBlobsReader {
     /// Classifies every lattice sample and gathers the class's touching samples into blobs. `marks`
     /// is the caller's scratch, grown as needed and reused.
     static func read(klass: Int, minSamples: Int, lattice: PerceptionBlobLattice, plane: PerceptionPlane,
-                     palette: PerceptionPalette, marks: inout [Int32]) -> PerceptionBlobScan {
+                     palette: PerceptionPalette, marks: inout [UInt8]) -> PerceptionBlobScan {
         let columns = lattice.xs.count, rows = lattice.ys.count
-        if marks.count < columns * rows { marks = [Int32](repeating: 0, count: columns * rows) }
+        if marks.count < columns * rows { marks = [UInt8](repeating: 0, count: columns * rows) }
+        // A blob detector needs only its own class and the foreign count.
+        // No need to decode every pixel into a numeric class index.
+        let target = PerceptionPalette.classMask(klass)
         var foreign = 0
         let (blobs, specks) = marks.withUnsafeMutableBufferPointer { marks in
             palette.withMasks { masks in
                 for row in 0..<rows {
                     let y = lattice.ys[row], line = row * columns
                     for column in 0..<columns {
-                        let sample = PerceptionPalette.classify(plane.pixel(lattice.xs[column], y), masks)
-                        marks[line + column] = sample == klass ? 1 : 0
-                        if sample == PerceptionPalette.foreign { foreign += 1 }
+                        let mask = PerceptionPalette.matching(plane.pixel(lattice.xs[column], y), masks)
+                        marks[line + column] = mask == target ? 1 : 0
+                        if mask == 0 { foreign += 1 }
                     }
                 }
             }
@@ -65,10 +74,10 @@ enum PerceptionBlobsReader {
 
 /// Touching marked samples of a lattice, gathered into groups.
 enum PerceptionComponents {
-    /// Gathers the samples marked 1 that touch (4-neighbours on the lattice) into groups, marking
-    /// each gathered sample 2. Groups of at least `minSamples` are blobs — largest first, then top to
+    /// Collect and clear touching marks (4-neighbours on the lattice).
+    /// Groups of at least `minSamples` are blobs — largest first, then top to
     /// bottom, then left to right; smaller ones are counted as specks.
-    static func gather(_ marks: UnsafeMutableBufferPointer<Int32>, lattice: PerceptionBlobLattice,
+    static func gather(_ marks: UnsafeMutableBufferPointer<UInt8>, lattice: PerceptionBlobLattice,
                        minSamples: Int) -> (blobs: [PerceptionBlob], specks: Int) {
         let columns = lattice.xs.count, count = columns * lattice.ys.count
         var blobs: [PerceptionBlob] = []
@@ -77,7 +86,7 @@ enum PerceptionComponents {
         var members: [Int] = []
         func visit(_ at: Int) {
             if marks[at] == 1 {
-                marks[at] = 2
+                marks[at] = 0
                 stack.append(at)
             }
         }

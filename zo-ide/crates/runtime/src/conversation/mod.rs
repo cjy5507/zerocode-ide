@@ -107,7 +107,7 @@ use verify_treadmill::{batch_had_successful_mutation, is_verify_class_tool};
 pub(crate) use verified_state::receipt_in;
 // Refusal/quota-fallback items the sync + streaming turn loops still reference.
 use fallback::{
-    demotion_warn, is_refusal_stop_reason, quota_fallback_swap_warn,
+    demotion_warn, is_refusal_stop_reason, no_answer_handover_warn, quota_fallback_swap_warn,
     quota_wait_hold_warn,
     refusal_surfaced_message, surfaced_refusal_notice, QuotaEscape, RefusalDecision,
     REFUSAL_CONTEXT_CLEANED_WARN,
@@ -239,16 +239,35 @@ const EMPTY_STREAM_MALFORMED_TOOL_CALL_RETRY_REMINDER: &str = "[zo:empty-respons
 const EMPTY_STREAM_CONTINUATION_REMINDER_PREFIX: &str = "[zo:empty-response-continuation]";
 const EMPTY_STREAM_CONTINUATION_REMINDER: &str = "[zo:empty-response-continuation] <system-reminder>The previous turn ended because the upstream model returned no assistant text or tool call after retries. The session state is intact: the latest user request, assistant tool calls, and tool results remain valid context. Provide the missing final answer or the next necessary tool call; do not repeat the fallback notice.</system-reminder>";
 const EMPTY_STREAM_EXHAUSTED_FALLBACK_TEXT: &str = "The model returned no assistant content after retries. The session and any tool work from this turn were preserved for the next turn.";
-/// Requests a turn sends before it stops on empty answers: the first and its
-/// retries, then as many again behind the continuation reminder.
-const EMPTY_STREAM_ATTEMPTS: usize = 2 * (MAX_EMPTY_STREAM_RETRIES + 1);
+/// Requests the empty-answer ladder still sends after the one about to go
+/// out, if every answer comes back as the last one did: what is left of this
+/// round of retries, then the ask behind the continuation reminder and its
+/// own retries. A malformed answer has one retry in the first round (see
+/// `handle_empty_assistant_turn`).
+fn empty_stream_asks_left(
+    empty_retries: usize,
+    recovery_attempted: bool,
+    stop_reason: Option<&str>,
+) -> usize {
+    if recovery_attempted {
+        return MAX_EMPTY_STREAM_RETRIES.saturating_sub(empty_retries);
+    }
+    let retries = if stop_reason.is_some_and(is_malformed_tool_call_stop_reason) {
+        1
+    } else {
+        MAX_EMPTY_STREAM_RETRIES
+    };
+    retries.saturating_sub(empty_retries) + 1 + MAX_EMPTY_STREAM_RETRIES
+}
 
 /// The screen row for an empty answer asked again. The person waited 95 s on
 /// six empty answers with nothing on the screen (t-165465); the row names the
 /// wait the way a provider retry's row does. A row, not a reminder: the model
-/// is told what it was told before, and nothing more.
+/// is told what it was told before, and nothing more. `attempt` is the request
+/// about to go out and `of` the last one the ladder sends if nothing changes.
 fn empty_stream_retry_notice(
     attempt: usize,
+    of: usize,
     model: Option<&str>,
     stop_reason: Option<&str>,
 ) -> String {
@@ -257,15 +276,15 @@ fn empty_stream_retry_notice(
         .filter(|r| !r.is_empty())
         .map_or_else(String::new, |reason| format!(" ({reason})"));
     format!(
-        "empty answer; retrying (attempt {attempt} of {EMPTY_STREAM_ATTEMPTS}) — {model_name} sent no text and no tool call{suffix}"
+        "empty answer; retrying (attempt {attempt} of {of}) — {model_name} sent no text and no tool call{suffix}"
     )
 }
 
 /// The screen row when the last attempt came back empty too: what the person
 /// can do next, which the closing assistant text cannot say without putting
 /// the person's next step in the model's own history.
-fn empty_stream_exhausted_notice() -> String {
-    format!("no answer after {EMPTY_STREAM_ATTEMPTS} attempts. Send the message again, or switch models with /model.")
+fn empty_stream_exhausted_notice(attempts: usize) -> String {
+    format!("no answer after {attempts} attempts. Send the message again, or switch models with /model.")
 }
 
 /// How many times a single turn may be auto-continued after the provider cut
@@ -1485,6 +1504,10 @@ pub struct ConversationRuntime<C, T> {
     /// sub-agents included — leaves the client's own effort on every request.
     step_effort: Option<step_effort::StepEffortState>,
     empty_retry_effort_cap: Option<::api::EffortLevel>,
+    /// Empty answers in a row to the request the turn is on: what the screen
+    /// row counts its attempts from. An answer with content, and a new turn,
+    /// start it over.
+    empty_answers: usize,
     /// Per-turn routing band used to choose proportional deep-gate VERIFY
     /// depth. `None` is deliberately full verification for hosts that do not
     /// install routing metadata.
@@ -1512,6 +1535,15 @@ struct PreparedSyncTool<'a> {
 enum EmptyAssistantAction {
     Retry,
     ContinueOnce,
+    /// The ladder is spent and the turn goes on at the other provider's
+    /// model (`decide_no_answer_handover`): `from` gave no answer in
+    /// `attempts` requests, and the next turn starts on `home`.
+    HandOver {
+        from: String,
+        to: String,
+        home: String,
+        attempts: usize,
+    },
     Exhausted,
 }
 
@@ -2184,6 +2216,7 @@ where
             reserved_edit_gate: false,
             step_effort: None,
             empty_retry_effort_cap: None,
+            empty_answers: 0,
             verify_band: None,
             verify_intent: RouteTaskIntent::Other,
         }
@@ -3226,6 +3259,19 @@ where
                             &mut empty_recovery_attempted,
                         ) {
                             EmptyAssistantAction::Retry | EmptyAssistantAction::ContinueOnce => {
+                                continue;
+                            }
+                            EmptyAssistantAction::HandOver { from, to, home, attempts } => {
+                                eprintln!(
+                                    "[zo] {}",
+                                    no_answer_handover_warn(
+                                        &from,
+                                        &to,
+                                        &home,
+                                        attempts,
+                                        stop_reason.as_deref()
+                                    )
+                                );
                                 continue;
                             }
                             EmptyAssistantAction::Exhausted => {}

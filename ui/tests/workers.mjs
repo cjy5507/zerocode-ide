@@ -61,6 +61,10 @@ async function testWorkerFocus(browser, origin, ok, faults) {
     ok("an untouched team still focuses the new teammate", first === 9461, String(first));
     await check("the team can still name a different pane before a personal pick", 9460, 9461);
     await page.click('.pane-slot[data-term="9461"]');
+    // Windows' Control+] begins with a keydown of Control alone; no modifier alone is a key of the pane's.
+    for (const key of ["Control", "Shift", "Alt"]) await page.keyboard.press(key);
+    const bare = await page.evaluate(() => window.__TEAM__.keys.splice(0));
+    ok("a modifier pressed alone sends the pane no key", bare.length === 0, JSON.stringify(bare));
     const mod = await page.evaluate(() => usesCommandModifier ? "Meta" : "Control");
     await page.keyboard.press(`${mod}+]`);
     await check("the person's next-pane command still moves the caret", 9460, 9461);

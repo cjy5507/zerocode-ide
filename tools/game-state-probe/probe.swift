@@ -291,7 +291,7 @@ struct Measure {
             let frameFacts = facts(frame, capture: capture)
             var budget = ReflexPerceptionBudget(samples: limits.max_tick_samples, deadlineHostNs: .max, now: hostNanoseconds)
             let start = hostNanoseconds()
-            let observations = frame.read { session.observe(frame: frameFacts, pixels: $0, budget: &budget) }
+            let observations = frame.read { session.observe(frame: frameFacts, pixels: $0, hand: nil, budget: &budget) }
             let spent = hostNanoseconds() - start
             if capture == 1 { cold = spent } else if capture > UInt64(warm + 1) {
                 nanoseconds.append(spent)
@@ -332,7 +332,7 @@ struct Measure {
                                                                                       options: .regularExpression) != nil {
             let source = CGImageSourceCreateWithURL(pictures.appendingPathComponent("\(scene.id).png") as CFURL, nil)!
             let frame = try Frame(CGImageSourceCreateImageAtIndex(source, 0, nil)!)
-            let session = try PerceptionSession(detectors: [("board", fixture.roi, fixture.spec)], limits: limits)
+            let session = try PerceptionSession(detectors: [("board", fixture.roi, fixture.spec, .first)], limits: limits)
             rows.append(series("cells", session, frame, limits: limits, extra: ["scene": scene.id]))
         }
         // The largest detector the table allows, and a tick of them up to the tick's sample limit:
@@ -355,9 +355,9 @@ struct Measure {
             ReflexRoi(x: Int64(at % 2 * (1280 - side)), y: Int64(at / 2 % 2 * (800 - side)), width: Int64(side),
                       height: Int64(side), space: .pixel)
         }
-        rows.append(series("blobs-detector", try PerceptionSession(detectors: [("blobs", rois[0], blobs)], limits: limits),
+        rows.append(series("blobs-detector", try PerceptionSession(detectors: [("blobs", rois[0], blobs, .first)], limits: limits),
                            frame, limits: limits))
-        rows.append(series("blobs-tick", try PerceptionSession(detectors: rois.enumerated().map { ("b\($0.offset)", $0.element, blobs) },
+        rows.append(series("blobs-tick", try PerceptionSession(detectors: rois.enumerated().map { ("b\($0.offset)", $0.element, blobs, .first) },
                                                                limits: limits), frame, limits: limits, extra: ["detectors": detectors]))
         // Template and motion: kernels no plan runs yet, timed over fixed ROIs and patches.
         rows.append(contentsOf: try kernels(frame))

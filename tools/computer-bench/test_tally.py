@@ -213,6 +213,21 @@ class TallyTest(unittest.TestCase):
             self.assertEqual((row["steps"], row["success"], row["wall_ms"]), (1, None, 0))
             self.assertEqual(tally.measure(os.path.join(root, "nowhere"))["steps"], 0)
 
+    def test_evidence_readers_can_require_every_row_to_be_an_unambiguous_object(self):
+        with tempfile.TemporaryDirectory() as root:
+            for read in (tally.read_json, tally.read_lines):
+                with self.assertRaises(FileNotFoundError):
+                    read(root, "absent", strict=True)
+                for text in ('[]', 'null', '{"n": 1, "n": 2}', '{"n": NaN}', '{"n": 1e999}', '{"n":'):
+                    with self.subTest(reader=read.__name__, text=text):
+                        write(root, "rows", text + "\n")
+                        with self.assertRaises(ValueError):
+                            read(root, "rows", strict=True)
+            write(root, "rows", '{}\n[1]\n{"n":1}\n')
+            self.assertEqual(tally.read_lines(root, "rows"), [{}, {"n": 1}])
+            with self.assertRaises(ValueError):
+                tally.read_lines(root, "rows", strict=True)
+
     def test_stage_table_reads_walk_json_and_scales_to_the_human_floor(self):
         # A walk leaves walk-NNN.json beside steps.jsonl: per step the phases
         # the run closure timed (act/settle/verify) and the walk's own

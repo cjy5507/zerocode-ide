@@ -626,9 +626,8 @@ enum PublishedActivity {
 enum HistoryTail {
     ToolCell,
     Answer,
-    /// A compact turn's end sits directly under its answer.
-    Summary,
-    /// The prompt mark or the full view's band already separates the question.
+    /// The person's words on their band, whose last row is blank: the cell
+    /// that follows leaves off the gap row it opens with (the marks look).
     UserBand,
     Other,
 }
@@ -2881,15 +2880,15 @@ impl Ui {
 
     /// Whether the work in the viewport stands on the row right under the
     /// transcript's last, with no gap row above it — where the cell it
-    /// becomes is committed: any cell under the person's band
-    /// ([`Self::push_history`]), and a tool cell under a
+    /// becomes is committed: any cell under the person's band, whose last row
+    /// is blank already ([`Self::push_history`]), and a tool cell under a
     /// tool cell ([`Self::commit_group`]). With the gap it would stand a
     /// row lower than it lands, and jump when it is said.
     fn work_opens_dense(&self, tail_owns_slot: bool) -> bool {
         match self.history_tail {
             HistoryTail::UserBand => true,
             HistoryTail::ToolCell | HistoryTail::Answer => !tail_owns_slot && self.tool_cell.is_some(),
-            HistoryTail::Other | HistoryTail::Summary => false,
+            HistoryTail::Other => false,
         }
     }
 
@@ -2920,13 +2919,9 @@ impl Ui {
             self.painter.set_popup_height(height);
         } else {
             let mut work = work_rows;
-            // A compact summary can use one of the idle composer's two
-            // margins. Keep the other, and never take a pending input row.
-            let share_gap = work == 0 && self.history_tail == HistoryTail::Summary
-                && rows.get(1) == Some(&Line::empty());
-            if (share_gap || (work > 0 && dense)) && rows.first() == Some(&Line::empty()) {
+            if work > 0 && dense && rows.first() == Some(&Line::empty()) {
                 rows = &rows[1..];
-                work = work.saturating_sub(1);
+                work -= 1;
                 cursor = cursor.map(|(col, row)| (col, row.saturating_sub(1)));
             }
             let height = u16::try_from(rows.len()).unwrap_or(u16::MAX);
@@ -3015,7 +3010,7 @@ impl Ui {
         };
         if lines.is_empty() { return; }
         if compact {
-            if matches!(self.history_tail, HistoryTail::Other | HistoryTail::Summary) {
+            if self.history_tail == HistoryTail::Other {
                 self.history(&[Line::empty()]);
             }
         } else if (self.history_tail == HistoryTail::ToolCell
@@ -3182,14 +3177,18 @@ impl Ui {
         self.record_transcript(ReplayItem::User(text.to_string()));
         let compact = self.compact_turns();
         let cell = if compact {
-            // Separate turns, not the prompt from its own work.
+            // A band one row high, under a plain gap row between turns.
             if !first { self.history(&[Line::empty()]); }
             cells::user_words(text, width, cells::user_message_style())
         } else {
             cells::user_cell(text, width)
         };
         self.history(&cell);
-        if compact || super::palette::terminal_palette().is_some() {
+        // Only the full view's band closes on a blank row of its own. Under
+        // the one-row band the next cell keeps the gap row it opens with:
+        // flush under the words, the answer read as part of the question
+        // ("간격이 너무 붙어있는데", v1.1.213).
+        if !compact && super::palette::terminal_palette().is_some() {
             self.history_tail = HistoryTail::UserBand;
         }
     }
@@ -5527,17 +5526,7 @@ impl Ui {
             &riding_actions(row.actions),
             (!self.compact_turns()).then_some(row.checks.as_slice()),
         );
-        self.finish_cell(separator, row.tally.calls);
-    }
-
-    fn finish_cell(&mut self, separator: Line, calls: usize) {
-        if calls > 0 && self.history_tail == HistoryTail::Answer && self.compact_turns() {
-            self.history(&[separator]);
-            self.history_tail = HistoryTail::Summary;
-        } else {
-            // Keep a distinct edge below code, tool diagnostics and standalone answers.
-            self.history(&[Line::empty(), separator]);
-        }
+        self.history(&[Line::empty(), separator]);
     }
 
     /// How this turn ended, now. What it leaves running is what the running
@@ -6721,12 +6710,8 @@ impl Ui {
         // 이므로 답변 행이 그 앞을 지나가면 순서가 뒤집힌다. 아직 도는 셀은
         // 그대로 둔다(codex 도 활성 칸은 하나지만 도는 exec 을 버리지 않는다).
         self.flush_tool_cell();
-        let stream = if self.compact_turns() && self.turn_tally.calls > 0 {
-            MarkdownStream::tool_summary(self.width())
-        } else {
-            MarkdownStream::answer(self.width())
-        };
-        self.segment = Segment::Text(id, stream);
+        self.segment =
+            Segment::Text(id, MarkdownStream::answer(self.width()));
         self.segment_drawn = 0;
     }
 
@@ -8068,6 +8053,9 @@ impl App {
             }
         }
         if open {
+            // Under the gap every cell carries: flush under the answer it
+            // read as the answer's last line.
+            self.ui.history(&[Line::empty()]);
             self.ui.history(&shortcuts::conversation_actions(self.ui.width()));
         }
     }
@@ -9428,7 +9416,10 @@ impl App {
             let ended = ui.turn_ended(started.elapsed().as_secs(), end_kind);
             let separator = ui.end_line(ended, &riding_actions(actions_ride));
             ui.refresh_status_line();
-            ui.finish_cell(separator, ui.turn_tally.calls);
+            // A cell of its own, so it carries the gap every cell carries:
+            // drawn flush under the answer's last line it read as part of
+            // the answer ("이거 붙는거") rather than as the turn's edge.
+            ui.history(&[Line::empty(), separator]);
             ui.had_work_activity = false;
             if let Some(cut) = self.session.as_ref().and_then(PlainSession::replay_cut) {
                 let row = EndRow {
@@ -12807,7 +12798,7 @@ mod tests {
 }
 
     #[test]
-    fn compact_post_tool_prose_keeps_code_spacing_and_full_view_keeps_every_gap() {
+    fn an_answer_after_tools_keeps_every_block_gap_in_both_views() {
         let answer = "**Result**\n\nDetails.\n\n- first\n- second\n\n```\nline one\n\nline two\n```\n";
         for view in [super::super::style::ConversationView::Turns, super::super::style::ConversationView::Full] {
             let mut ui = test_ui();
@@ -12823,10 +12814,31 @@ mod tests {
             ui.close_segment();
             let rows = history(&ui);
             let at = |word: &str| rows.iter().position(|row| row.contains(word)).unwrap_or_else(|| panic!("{word}: {rows:?}"));
-            let gap = usize::from(!ui.compact_turns());
-            assert_eq!(at("Details.") - at("Result"), 1 + gap, "{view:?}: {rows:?}");
-            assert_eq!(at("first") - at("Details."), 1 + gap, "{view:?}: {rows:?}");
+            assert_eq!(at("Details.") - at("Result"), 2, "{view:?}: {rows:?}");
+            assert_eq!(at("first") - at("Details."), 2, "{view:?}: {rows:?}");
             assert_eq!(at("line two") - at("line one"), 2, "{view:?}: {rows:?}");
+        }
+    }
+
+    /// The question is not the first line of its answer: one blank row stands
+    /// between the person's words and what the turn says or does first
+    /// ("간격이 너무 붙어있는데", v1.1.213).
+    #[test]
+    fn a_blank_row_stands_between_the_question_and_what_follows_it() {
+        for tool_first in [false, true] {
+            let mut ui = test_ui();
+            ui.view = super::super::style::ConversationView::Turns;
+            let ids = BlockIdGen::default();
+            ui.user_cell("where is the parser wired");
+            if tool_first {
+                read_then_run(&mut ui, &ids);
+            } else {
+                says(&mut ui, &ids, "It is wired in main.");
+            }
+            let rows = work_screen(&ui, ui.width());
+            let said = rows.iter().position(|row| row.contains("where is the parser wired")).expect("the question");
+            assert!(rows[said + 1].trim().is_empty(), "tool first {tool_first}: {rows:#?}");
+            assert!(!rows[said + 2].trim().is_empty(), "tool first {tool_first}: {rows:#?}");
         }
     }
 
@@ -13634,7 +13646,7 @@ mod tests {
         ui.flush_transcript_reasoning();
         ui.retire_tool_cell();
         ui.status = None;
-        ui.finish_cell(Line::from_text("✓ Done in 3s"), ui.turn_tally.calls);
+        ui.history(&[Line::empty(), Line::from_text("✓ Done in 3s")]);
         frames.push(frame(&mut ui, &mut screen));
         frames
     }
@@ -19229,16 +19241,13 @@ mod tests {
             assert_eq!(geometry(&painted(&mut ui, &mut screen)), base, "answer fragment {text:?}");
         }
         ui.status = None;
-        let before = painted(&mut ui, &mut screen);
-        let sentence = |frame: &[String]| frame.iter().position(|row| row.contains("All checked.")).expect("answer");
-        let end = ui.turn_summary(5, super::TurnEndKind::Completed, &[]);
-        ui.finish_cell(end, ui.turn_tally.calls);
-        for _ in 0..2 {
-            let after = painted(&mut ui, &mut screen);
-            assert_eq!(sentence(&after), sentence(&before), "the end row should use a spare gap before scrolling");
-            assert!(after[sentence(&after) + 1].contains("Worked for"));
-            assert_eq!(geometry(&after), (base.0, base.1 - 1));
-        }
+        ui.history(&[Line::empty(), ui.turn_summary(5, super::TurnEndKind::Completed, &[])]);
+        let after = painted(&mut ui, &mut screen);
+        assert_eq!(geometry(&after), base, "turn ended");
+        // The end row is a cell of its own: a blank row stands between it and
+        // the answer after tools too ("이거 붙는거", "간격이 너무 붙어있는데").
+        let sentence = after.iter().position(|row| row.contains("All checked.")).expect("answer");
+        assert!(after[sentence + 1].trim().is_empty() && after[sentence + 2].contains("Worked for"), "{after:#?}");
     }
 
     #[test]
@@ -19286,9 +19295,12 @@ mod tests {
             );
             let sentence = rows_of(&frames, "1. Case");
             let (first, row) = *sentence.first().unwrap_or_else(|| panic!("{pane}: the answer is drawn: {:#?}", frames[last]));
-            // Rows include scrollback. Stable absolute positions alone would
-            // miss an avoidable scroll on the last line of a plain terminal.
-            assert_eq!(frames[first].len(), frames[last].len(), "{pane}: {:#?}", frames[last]);
+            // Rows include scrollback: stable absolute positions alone would
+            // miss a scroll. With its gap rows the turn outgrows the 24-row
+            // pane, which has to scroll; a pane that holds the turn never does.
+            if rows > 24 {
+                assert_eq!(frames[last].len(), usize::from(rows), "{pane}: a pane that holds the turn scrolled: {:#?}", frames[last]);
+            }
             let moved: Vec<(usize, usize)> = sentence.iter().copied().filter(|(_, at)| *at != row).collect();
             assert!(
                 moved.is_empty() && sentence.len() == last - first + 1,

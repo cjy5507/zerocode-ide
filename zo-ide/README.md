@@ -179,8 +179,9 @@ zo가 값싼 모델에 맡기는 일 가운데 둘은 세션이 쓰는 공급자
 - 구현이 아닌 도우미(탐색 · 분석 · 조사 · 검토 · 검증)의 모델은 라우터가 점수로 고르며, 다른 공급자의 모델일 수 있다. 검토 · 검증 역할에는 `smart.allowCrossProviderDiversity`(기본 `true`)가 다른 공급자 모델에 가산점을 더한다 — 끄면 그 가산점만 없어지고, 다른 공급자 모델이 후보에서 빠지지는 않는다. 자동으로 고르는 도우미를 한 공급자 안에 두려면 `smart.providerAllowlist`에 그 공급자만 적는다(예: `["anthropic"]`; `openai` · `google`). 이 목록은 자동 고르기만 거르고, 사람이 제 문서에 지정한 모델은 목록 밖이어도 쓰인다(저장소가 지정한 모델은 목록 안에서만 쓰인다 — 아래). 구현 도우미는 부모의 공급자에 묶인다. 기본 정책(Architect)이 검증 다리와 계획 단계를 고르는 연결된 최상위 모델 풀도 이 목록으로 거르고, 목록이 거기서 아무것도 남기지 않으면 세션의 공급자 것을 쓴다.
 - 주 모델의 쿼터가 차면 그 턴을 다른 공급자의 모델로 이어 간다: `smart.quotaFallback`(기본 `true`).
 - 거절이 두 번 이어지면 카탈로그가 정한 다른 공급자의 모델로 넘긴다: `smart.classifierFallback`(기본 `ask` — 키보드 앞의 사람에게 먼저 묻고, 아무도 답할 수 없으면 넘기지 않는다. `off`는 넘기지 않고, `auto`는 묻지 않고 넘긴다).
+- 주 모델의 답이 번번이 깨진 것으로 끝나(`MALFORMED_RESPONSE` 등) 다시 묻기를 다 쓰면 그 턴만 쿼터 넘김의 모델로 이어 간다: `smart.quotaFallback`이 켜져 있고 `smart.classifierFallback`이 `auto`일 때만이다. `ask` · `off`에서는 넘기지 않고 「다시 보내거나 /model로 바꾸라」는 안내로 끝난다. 다음 턴은 고른 모델에서 다시 시작한다.
 - 계획을 먼저 하는 모드(기본 아님)에서 주 모델이 최상위 등급이 아니면 계획 단계를 연결된 최상위 모델에 맡긴다.
-- `"smart": {"enabled": false}`는 위 다섯을 함께 끈다.
+- `"smart": {"enabled": false}`는 위 여섯을 함께 끈다.
 - 저장소가 커밋한 설정(`<작업 폴더>/.zo/settings.json`)은 아래 키에서 사람의 값보다 넓히지 못한다(좁히기만 한다). 적은 키와 값 밖의 설정은 이 규칙 밖이다.
   - `smart.enabled` · `smart.autoClassifier` · `smart.classifierFallback` · `smart.orchestration` · `smart.verifyCrossProvider` · `smart.quotaFallback` · `smart.allowCrossProviderDiversity`: 사람이 끄거나 낮춘 값을 저장소가 다시 켜거나 올리지 못한다. 판정 설정값은 `off` → `deterministic` · `assisted` → `probed` 차례로 더 묻고, 거절 넘김은 `off` → `ask` → `auto` 차례로 더 쉽게 다른 모델로 넘어가며, 호스트 오케스트레이션은 `model` · `off`(호스트가 도우미를 띄우지 않음) → `auto` 차례다. 키의 값을 읽는 규칙(대소문자 · 모르는 값 · 안 적은 값)은 그 키를 읽는 쪽과 같다.
   - `smart.providerAllowlist`: 사람의 목록 안에서만 줄인다.

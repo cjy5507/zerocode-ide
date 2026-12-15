@@ -1025,7 +1025,8 @@ pub struct RouteLabelRow {
     pub label: String,
     pub attempt: String,
     /// [`ROUTE_STOOD`], or the door the wire left through
-    /// (`SwitchTrigger::as_str`): `quota`, `refusal`, `starvation`, `person`.
+    /// (`SwitchTrigger::as_str`): `quota`, `refusal`, `starvation`,
+    /// `no-answer`, `person`.
     /// What became of the route — kept beside the mark, no longer the mark:
     /// it said yes ten times in ten (t-6324 §3).
     pub followed: String,
@@ -1076,8 +1077,8 @@ const UNANSWERED: &str = "unanswered";
 
 /// Whether a model switch says the route the judgment took part in did not
 /// stand: the model it routed to could not serve ([`SwitchTrigger::forced`]
-/// — a quota wall, a refusal, an overload shed), or the person named another
-/// one themselves. A deep gate's leg borrowing a client for one sub-turn and
+/// — a quota wall, a refusal, an overload shed, an answer that never came),
+/// or the person named another one themselves. A deep gate's leg borrowing a client for one sub-turn and
 /// the step governor moving a rung are the turn's own design, not a route
 /// unseated, and leave the label alone.
 #[must_use]

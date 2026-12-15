@@ -835,6 +835,129 @@ fn an_overflowed_run_is_not_verified() {
     assert_eq!(sink.seqs(), [1, 2]);
 }
 
+#[test]
+fn a_revoked_collector_retries_only_its_own_durable_receipts_on_the_same_session() {
+    use crate::computer_use::{self, guard, input_policy, test_helper};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let _hand = crate::tests::computer_desktop_wait::ONE_HAND
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    guard::lift();
+    let _request = input_policy::enter(input_policy::InputPolicy::SharedDesktop);
+    let run = Rc::new(RefCell::new(FakeRun {
+        issued: 3,
+        acknowledged: 0,
+        state: "stopped",
+        reason: Some("request"),
+        lose: 0,
+        calls: Calls::new(),
+    }));
+    let mut lose_ack = true;
+    let helper = Rc::clone(&run);
+    let _helper = test_helper::stand(move |method, params| {
+        assert_eq!(params["run"], "rx-owned");
+        assert!(matches!(method, "reflexReceipts" | "reflexAck"));
+        if method == "reflexAck" && std::mem::take(&mut lose_ack) {
+            return Err(ComputerUseError::new("transport", "lost acknowledgement"));
+        }
+        helper.borrow_mut().call(method, params.clone())
+    });
+    let epoch = computer_use::session_epoch();
+    let owns = |id: &str| id == "rx-owned";
+    let mut call = collector_call(epoch, owns);
+    let mut watch = Watch::new("rx-owned", None);
+    let mut sink = HalfwaySink {
+        fail: 1,
+        ..HalfwaySink::default()
+    };
+    let pass = |watch: &mut Watch, call: Call<'_>, sink: &mut HalfwaySink| {
+        watch.pass(call, sink, || JevMode::Off, &never_asked(), &mut |_| {})
+    };
+    assert!(!pass(&mut watch, &mut call, &mut sink));
+    assert_eq!(run.borrow().acknowledged, 0, "no ack for a partial write");
+    guard::stop_with("test stop", || true);
+    guard::lift();
+    assert!(input_policy::ensure_current().is_err());
+    let read = json!({ "run": "rx-owned", "after": 0 });
+    assert!(computer_use::call("reflexReceipts", read.clone()).is_err());
+    let mut stale = collector_call(epoch.wrapping_sub(1), owns);
+    assert_eq!(
+        stale("reflexReceipts", read.clone())
+            .expect_err("the helper changed")
+            .code,
+        error_code::ACCESSIBILITY_ERROR
+    );
+    for method in ["resume", "reflexStart", "listWindows"] {
+        assert!(call(method, read.clone()).is_err());
+    }
+    for method in ["reflexReceipts", "reflexAck", "reflexStop"] {
+        assert!(
+            call(
+                method,
+                json!({ "run": "rx-unrelated", "after": 0, "through": 1 })
+            )
+            .is_err()
+        );
+    }
+    assert!(!pass(&mut watch, &mut call, &mut sink), "ack failed");
+    assert_eq!(sink.seqs(), [1, 2, 3]);
+    assert_eq!(run.borrow().acknowledged, 0);
+    assert!(pass(&mut watch, &mut call, &mut sink), "retry the ack");
+    assert_eq!(sink.seqs(), [1, 2, 3], "never write a durable batch twice");
+    assert_eq!(run.borrow().acknowledged, 3);
+    assert_eq!(watch.report().verified, Some(true));
+    assert!(input_policy::ensure_current().is_err());
+}
+
+#[test]
+fn a_revoked_watch_reports_failed_cleanup_instead_of_polling_forever() {
+    use crate::computer_use::{guard, input_policy};
+
+    let _hand = crate::tests::computer_desktop_wait::ONE_HAND
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    guard::lift();
+    let _request = input_policy::enter(input_policy::InputPolicy::SharedDesktop);
+    guard::stop_with("test stop", || true);
+    guard::lift();
+    for failure in ["read", "write", "ack", "wrong_run", "still_running"] {
+        let mut watch = Watch::new("rx-closed", None);
+        let mut sink = HalfwaySink {
+            fail: if failure == "write" { usize::MAX } else { 0 },
+            ..HalfwaySink::default()
+        };
+        let mut call = |method: &str, params: Value| {
+            assert_eq!(params["run"], "rx-closed");
+            match method {
+                "reflexReceipts" if failure != "read" => Ok(json!({
+                    "runId": if failure == "wrong_run" { "rx-other" } else { "rx-closed" },
+                    "state": if failure == "still_running" { "running" } else { "stopped" },
+                    "receiptsIssued": 1, "receipts": [{ "seq": 1 }],
+                })),
+                "reflexAck" if failure != "ack" => Ok(json!({})),
+                _ => Err(input_policy::revoked()),
+            }
+        };
+        let mut pass = || {
+            watch.pass(
+                &mut call,
+                &mut sink,
+                || JevMode::Auto,
+                &never_asked(),
+                &mut |_| {},
+            )
+        };
+        assert!(pass() || pass(), "{failure} must terminate");
+        assert!(watch.report().ended);
+        assert_eq!(watch.report().verified, Some(false), "{failure}");
+        if failure == "wrong_run" {
+            assert!(sink.disk.is_empty());
+        }
+    }
+}
+
 // ---- the reflex decision on a real socket ----------------------------------------
 
 /// A settings file under a temporary home: Jev switched on, consent for
@@ -1285,6 +1408,7 @@ impl Replayed {
             .collect();
         let mut read = reading;
         if let Some(fields) = read.as_object_mut() {
+            fields.insert("runId".into(), params["run"].clone());
             fields.insert("state".into(), json!("running"));
             fields.insert("receiptsIssued".into(), json!(self.issued));
             fields.insert("receipts".into(), json!(fresh));

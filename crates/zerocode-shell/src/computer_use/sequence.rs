@@ -33,12 +33,11 @@ pub struct SequenceGate {
 
 #[derive(Debug, Default)]
 pub struct SequenceLease {
-    _shared: Option<OwnedRwLockReadGuard<()>>,
-    _exclusive: Vec<OwnedRwLockWriteGuard<()>>,
-    /// A batch's apps, each held until the batch's last step in it
+    _shared: Vec<OwnedRwLockReadGuard<()>>,
+    /// A sequence's apps, each held until its last step or group in it
     /// ([`SequenceLease::release`], B4 2026-11-09): taken all at once, in one
     /// order, as before — so two batches cannot hold each other up — and let go
-    /// one by one as the batch is done with each.
+    /// one by one as the sequence is done with each.
     by_app: HashMap<String, OwnedRwLockWriteGuard<()>>,
     /// How long the request waited for its turn, and in which place it waited
     /// longest — what its answer says when the wait was one a person would
@@ -64,9 +63,7 @@ fn reads_then_presses(command: &ComputerCommand) -> bool {
 }
 
 impl SequenceLease {
-    /// Let go of `target` — a batch done with it: another agent's act there
-    /// takes its turn now rather than when the whole batch ends. Only a batch's
-    /// apps are let go early; `false` when the lease does not hold it so.
+    /// Release a batch or parallel request's last use of an app.
     pub fn release(&mut self, target: &str) -> bool {
         self.by_app.remove(target).is_some()
     }
@@ -92,6 +89,26 @@ impl SequenceGate {
         self.enter_within(command, names, TURN_WAIT).await
     }
 
+    /// Cancelling a queued request must drop partially acquired turns,
+    /// even when the person has already resumed by the time this task wakes.
+    pub async fn enter_request(
+        &self,
+        command: &ComputerCommand,
+        names: &BTreeSet<String>,
+        wait: Duration,
+        generation: Option<u64>,
+    ) -> Result<Option<SequenceLease>, ComputerUseError> {
+        let turn = self.enter_within(command, names, wait);
+        let Some(generation) = generation else {
+            return turn.await;
+        };
+        tokio::select! {
+            biased;
+            () = super::guard::stopped_after(generation) => Err(super::input_policy::revoked()),
+            result = turn => result,
+        }
+    }
+
     pub async fn enter_within(
         &self,
         command: &ComputerCommand,
@@ -109,68 +126,66 @@ impl SequenceGate {
             }
             lease.waited += took;
         };
-        if is_sequence(command.method) {
-            // Taken in one order, so two sequences cannot hold each other up.
-            for target in names {
-                let since = std::time::Instant::now();
+        if names.is_empty() && !is_sequence(command.method) {
+            return Ok(None);
+        }
+        // Take app and desktop reservations in one consistent order for
+        // both single actions and sequences. Dropping this future releases
+        // any reservations already acquired.
+        for target in names {
+            let since = std::time::Instant::now();
+            if is_sequence(command.method) || target == DESKTOP || reads_then_presses(command) {
                 let held = tokio::time::timeout_at(deadline, self.gate(target).write_owned())
                     .await
                     .map_err(|_| busy(target))?;
-                note(&mut lease, target, since);
-                if command.method == ComputerMethod::Batch {
-                    lease.by_app.insert(target.clone(), held);
-                } else {
-                    lease._exclusive.push(held);
-                }
+                lease.by_app.insert(target.clone(), held);
+            } else {
+                let held = tokio::time::timeout_at(deadline, self.gate(target).read_owned())
+                    .await
+                    .map_err(|_| busy(target))?;
+                lease._shared.push(held);
             }
-            return Ok(Some(lease));
-        }
-        let Some(target) = names.iter().next() else {
-            return Ok(None);
-        };
-        let since = std::time::Instant::now();
-        if reads_then_presses(command) {
-            let alone = tokio::time::timeout_at(deadline, self.gate(target).write_owned())
-                .await
-                .map_err(|_| busy(target))?;
             note(&mut lease, target, since);
-            lease._exclusive.push(alone);
-        } else {
-            let shared = tokio::time::timeout_at(deadline, self.gate(target).read_owned())
-                .await
-                .map_err(|_| busy(target))?;
-            note(&mut lease, target, since);
-            lease._shared = Some(shared);
         }
         Ok(Some(lease))
     }
 }
 
-/// An answer that waited for its turn says so: how long, and behind which
-/// place, under `queue` — only a JSON answer that succeeded, and only a wait a
-/// person would notice ([`QUEUE_NOTE_FROM`]).
-#[must_use]
-pub fn noting_the_wait(
-    answer: zerocode_hookd::TeamAnswer,
-    waited: Duration,
-    behind: Option<&str>,
-) -> zerocode_hookd::TeamAnswer {
-    if waited < QUEUE_NOTE_FROM || answer.exit_code != 0 {
-        return answer;
-    }
-    let Ok(mut said) = serde_json::from_str::<Value>(answer.stdout.trim_end()) else {
-        return answer;
-    };
-    if said.get("ok") != Some(&Value::Bool(true)) || !said.is_object() {
-        return answer;
-    }
-    said["queue"] = json!({
-        "waitedMs": u64::try_from(waited.as_millis()).unwrap_or(u64::MAX),
-        "behind": behind,
-    });
-    zerocode_hookd::TeamAnswer {
-        stdout: format!("{said}\n"),
-        ..answer
+/// Resolving apps may itself take a provider round trip. Report it apart
+/// from contention, including in JSON refusals, without changing delivery
+/// or retry information.
+#[derive(Debug, Default)]
+pub struct Delay {
+    pub resolving: Duration,
+    pub waited: Duration,
+    pub behind: Option<String>,
+}
+
+impl Delay {
+    #[must_use]
+    pub fn note(&self, mut answer: zerocode_hookd::TeamAnswer) -> zerocode_hookd::TeamAnswer {
+        if self.waited.max(self.resolving) < QUEUE_NOTE_FROM {
+            return answer;
+        }
+        let ok = answer.exit_code == 0;
+        let stream = if ok {
+            &mut answer.stdout
+        } else {
+            &mut answer.stderr
+        };
+        let Ok(mut said) = serde_json::from_str::<Value>(stream.trim_end()) else {
+            return answer;
+        };
+        if said.get("ok") != Some(&Value::Bool(ok)) {
+            return answer;
+        }
+        said["queue"] = json!({
+            "waitedMs": u64::try_from(self.waited.as_millis()).unwrap_or(u64::MAX),
+            "resolveMs": u64::try_from(self.resolving.as_millis()).unwrap_or(u64::MAX),
+            "behind": self.behind,
+        });
+        *stream = format!("{said}\n");
+        answer
     }
 }
 
@@ -183,8 +198,13 @@ const fn is_sequence(method: ComputerMethod) -> bool {
 
 /// Whether a request waits for a sequence at all. Looks and the stop never do.
 #[must_use]
-pub const fn takes_a_turn(method: ComputerMethod) -> bool {
-    is_sequence(method) || method.acts()
+pub fn takes_a_turn(command: &ComputerCommand) -> bool {
+    is_sequence(command.method) || command.method.acts() || command.params["restoreWindow"] == true
+}
+
+/// A request that can change the desktop, even when a look restores a window.
+pub(crate) fn can_change(command: &ComputerCommand) -> bool {
+    takes_a_turn(command) && !zerocode_core::computer_use::parallel_only_looks(command)
 }
 
 fn busy(target: &str) -> ComputerUseError {
@@ -209,42 +229,125 @@ pub struct Places {
     /// it until its last step there, so steps that rely on each other in one
     /// app are never cut apart. Empty for any other request.
     pub last_steps: HashMap<usize, Vec<String>>,
+    /// Groups in request order, including read-only groups.
+    pub groups: Vec<Group>,
+    pub owners: Owners,
+}
+
+/// Process identities resolved before queuing, shared across a request's
+/// worker threads. The app name remains intact for authorization and logs.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Owners(Arc<HashMap<String, Value>>);
+
+impl Owners {
+    pub(super) fn pin(&self, params: &mut Value) {
+        if self.0.is_empty() {
+            return;
+        }
+        if let Some(owner) = self.0.get(&asked_by(params)) {
+            params["requestOwner"] = owner.clone();
+        }
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    fn record(&mut self, params: &Value, lane: &str, started: u64) -> Option<()> {
+        let pid = lane
+            .strip_prefix("pid:")?
+            .parse::<i32>()
+            .ok()
+            .filter(|pid| *pid > 0)?;
+        if !(1..(1_u64 << f64::MANTISSA_DIGITS)).contains(&started) {
+            return None;
+        }
+        let owner = json!({"pid":pid,"started":started});
+        let pins = Arc::make_mut(&mut self.0);
+        // An alias, an explicit pid and clicks derived from a mark must
+        // agree. A changed process during lookup invalidates this request.
+        let keys = [asked_by(params), format!("app:{lane}")];
+        if keys
+            .iter()
+            .any(|key| pins.get(key).is_some_and(|held| held != &owner))
+        {
+            return None;
+        }
+        for key in keys {
+            pins.insert(key, owner.clone());
+        }
+        Some(())
+    }
+}
+
+/// Earlier groups touching the same resource must finish first. Release
+/// the app only after the final group that acts in it or checks the result.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Group {
+    pub steps: Vec<Vec<String>>,
+    pub after: Vec<usize>,
+    pub release: Vec<String>,
+}
+
+/// A single request's turns. Never hold this mutex across provider work.
+pub struct Parallel {
+    pub groups: Vec<Group>,
+    pub lease: Mutex<Option<SequenceLease>>,
+}
+
+impl Parallel {
+    pub fn finished(&self, group: &Group) {
+        if !group.release.is_empty()
+            && let Some(lease) = self
+                .lease
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_mut()
+        {
+            for name in &group.release {
+                lease.release(name);
+            }
+        }
+    }
 }
 
 /// The places a request acts in. It asks the helper what each app is called —
 /// once for each way an app is written in the request — and may read a saved
 /// recipe, so it runs off the async loop.
 #[must_use]
-pub fn places_of(command: &ComputerCommand, root: &Path) -> Places {
-    places_by(command, &the_helpers_name, &|recipe| {
-        apps_a_recipe_names(recipe, root)
-    })
+pub fn places_of(command: &ComputerCommand, root: &Path) -> Option<Places> {
+    let opens = command.method.opens_something() || command.method == ComputerMethod::RecipeRun;
+    let owners = RefCell::new(Owners::default());
+    let mut places = resolved_by(
+        command,
+        &|params| the_helpers_name(params, opens, &owners),
+        &|recipe| apps_a_recipe_names(recipe, root),
+    )?;
+    places.owners = owners.into_inner();
+    Some(places)
 }
 
 /// One answer for each way a place is written within one request. Asking the
 /// helper is a round trip, and a batch names the same app step after step: a
 /// batch of twenty presses in one app asked forty times (2026-11-15).
 struct AskedOnce<'a> {
-    ask: &'a dyn Fn(&Value) -> String,
+    ask: &'a dyn Fn(&Value) -> Option<String>,
     said: RefCell<HashMap<String, String>>,
 }
 
 impl<'a> AskedOnce<'a> {
-    fn new(ask: &'a dyn Fn(&Value) -> String) -> Self {
+    fn new(ask: &'a dyn Fn(&Value) -> Option<String>) -> Self {
         Self {
             ask,
             said: RefCell::new(HashMap::new()),
         }
     }
 
-    fn name(&self, params: &Value) -> String {
+    fn name(&self, params: &Value) -> Option<String> {
         let spelled = asked_by(params);
         if let Some(known) = self.said.borrow().get(&spelled) {
-            return known.clone();
+            return Some(known.clone());
         }
-        let name = (self.ask)(params);
+        let name = (self.ask)(params)?;
         self.said.borrow_mut().insert(spelled, name.clone());
-        name
+        Some(name)
     }
 }
 
@@ -259,54 +362,120 @@ fn asked_by(params: &Value) -> String {
     }
 }
 
-fn places_by(
+fn resolved_by(
     command: &ComputerCommand,
-    name: &dyn Fn(&Value) -> String,
+    name: &dyn Fn(&Value) -> Option<String>,
     recipe_apps: &dyn Fn(&ComputerCommand) -> Vec<String>,
-) -> Places {
+) -> Option<Places> {
     let asked = AskedOnce::new(name);
     let mut places = Places::default();
     let steps = match command.method {
         ComputerMethod::Batch => batch_steps(command),
-        ComputerMethod::Parallel => parallel_steps(command).into_iter().flatten().collect(),
+        ComputerMethod::Parallel => return parallel_places(command, &asked),
         ComputerMethod::RecipeRun => {
             // A recipe may use the pointer between its apps, so it holds the desk too.
-            places.names.insert(asked.name(&command.params));
+            places.names.insert(asked.name(&command.params)?);
             places.names.insert(DESKTOP.to_owned());
             for app in recipe_apps(command) {
-                places.names.insert(asked.name(&json!({ "app": app })));
+                places.names.insert(asked.name(&json!({ "app": app }))?);
             }
-            return places;
+            return Some(places);
         }
         _ => {
-            places.names.insert(asked.name(&command.params));
-            return places;
+            places.names.insert(asked.name(&command.params)?);
+            if uses_desktop(command) {
+                places.names.insert(DESKTOP.to_owned());
+            }
+            return Some(places);
         }
     };
     let mut last: HashMap<String, usize> = HashMap::new();
     for (at, step) in steps.iter().enumerate() {
-        if let Ok(step) = parse_command(step)
-            && step.method.acts()
-        {
-            let place = asked.name(&step.params);
-            last.insert(place.clone(), at + 1);
-            places.names.insert(place);
-        }
+        visit_resources(step, &asked, |name, acts| {
+            // A check following an act still depends on the same app.
+            if acts {
+                places.names.insert(name.clone());
+            }
+            if places.names.contains(&name) {
+                last.insert(name, at + 1);
+            }
+        })?;
     }
-    // Only a batch lets a place go early: a parallel's groups run at once, so
-    // each holds its apps to the request's end.
-    if command.method == ComputerMethod::Batch {
-        for (place, step) in last {
-            places.last_steps.entry(step).or_default().push(place);
-        }
+    for (place, step) in last {
+        places.last_steps.entry(step).or_default().push(place);
     }
-    places
+    Some(places)
 }
 
-/// The app a request names, by its own word or by the marked look it presses in.
+fn uses_desktop(command: &ComputerCommand) -> bool {
+    command.method.takes_the_desk()
+        || command.params["foreground"] == true
+        || command.params["restoreWindow"] == true
+}
+
+/// An app step can also require the shared pointer. A check uses its
+/// app without reserving a new one just for reading.
+fn visit_resources(
+    words: &[String],
+    asked: &AskedOnce<'_>,
+    mut visit: impl FnMut(String, bool),
+) -> Option<()> {
+    let step = parse_command(words).ok()?;
+    let acts = step.method.acts();
+    if step.method == ComputerMethod::WaitFor {
+        // An earlier click may be what opens the app. A passive wait can
+        // discover it later, but no write is ever granted an unknown owner.
+        if let Some(name) = asked.name(&step.params) {
+            visit(name, false);
+        }
+    } else if acts || step.method.looks_at_an_app() {
+        visit(asked.name(&step.params)?, acts);
+    }
+    if uses_desktop(&step) {
+        visit(DESKTOP.to_owned(), true);
+    }
+    Some(())
+}
+
+fn parallel_places(command: &ComputerCommand, asked: &AskedOnce<'_>) -> Option<Places> {
+    let mut places = Places::default();
+    let mut last = HashMap::<String, usize>::new();
+    for (at, steps) in parallel_steps(command).into_iter().enumerate() {
+        let mut after = BTreeSet::new();
+        let mut uses = BTreeSet::new();
+        // Reads take no external turn. They still keep their order relative
+        // to other groups for this app inside the same request.
+        for step in &steps {
+            visit_resources(step, asked, |name, acts| {
+                if acts {
+                    places.names.insert(name.clone());
+                }
+                uses.insert(name);
+            })?;
+        }
+        for name in uses {
+            if let Some(before) = last.insert(name, at) {
+                after.insert(before);
+            }
+        }
+        places.groups.push(Group {
+            steps,
+            after: after.into_iter().collect(),
+            release: Vec::new(),
+        });
+    }
+    for (place, group) in last {
+        if places.names.contains(&place) {
+            places.groups[group].release.push(place);
+        }
+    }
+    Some(places)
+}
+
 fn named_app(params: &Value) -> Option<String> {
     params
         .get("app")
+        .or_else(|| params.get("borrowApp"))
         .and_then(Value::as_str)
         .map(str::to_owned)
         .or_else(|| {
@@ -317,9 +486,7 @@ fn named_app(params: &Value) -> Option<String> {
         })
 }
 
-/// The lane of an app written by its process number (`pid:N`): the helper
-/// names that lane by the number itself (`RequestLane`, `parsePid`), so the
-/// window needs no round trip to learn it. `None` for any other spelling.
+/// Normalize a process-number spelling before comparing it to the helper's reply.
 #[cfg(any(target_os = "macos", test))]
 fn pid_lane(app: &str) -> Option<String> {
     use zerocode_core::computer_use_protocol::identity::AppQuery;
@@ -329,39 +496,81 @@ fn pid_lane(app: &str) -> Option<String> {
     }
 }
 
-/// The name as it was written, for when the helper cannot say.
+/// A PID or a window's actual owner identifies a lane. The spelling an
+/// unavailable helper echoed is not proof that two aliases are independent.
+#[cfg(any(target_os = "macos", test))]
+fn resolved_name(
+    params: &Value,
+    opens: bool,
+    owners: &RefCell<Owners>,
+    request: impl FnOnce(Value) -> Option<Value>,
+) -> Option<String> {
+    let app = named_app(params);
+    let expected = app.as_deref().and_then(pid_lane);
+    let ask = if let Some(app) = app {
+        json!({ "app": app })
+    } else if let Some(window) = params.get("windowId") {
+        json!({ "windowId": window })
+    } else {
+        return Some(DESKTOP.to_owned());
+    };
+    let answer = request(ask)?;
+    let key = answer["key"].as_str()?;
+    // Launches and recipes may name an app before it exists. An unresolved
+    // launch shares the desktop lane until that request ends.
+    if opens && key.starts_with("app:") {
+        return Some(DESKTOP.to_owned());
+    }
+    let lane = pid_lane(key)?;
+    if expected.as_ref().is_some_and(|pid| *pid != lane) {
+        return None;
+    }
+    owners
+        .borrow_mut()
+        .record(params, &lane, answer["processStart"].as_u64()?)?;
+    Some(lane)
+}
+
+#[cfg(all(target_os = "macos", not(test)))]
+fn the_helpers_name(params: &Value, opens: bool, owners: &RefCell<Owners>) -> Option<String> {
+    use super::session::{ProviderSession as _, SessionFailure};
+    resolved_name(params, opens, owners, |asked| {
+        let session = super::standing_session().ok()?;
+        match session.request("appKey", asked) {
+            Ok(answer) => Some(answer),
+            Err(SessionFailure::Provider(_)) => None,
+            Err(SessionFailure::Transport(error)) => {
+                let _ = super::discard(&session, error);
+                None
+            }
+        }
+    })
+}
+
+#[cfg(all(not(target_os = "macos"), not(test)))]
+fn the_helpers_name(_: &Value, _: bool, _: &RefCell<Owners>) -> Option<String> {
+    // These providers use shared desktop input even for app commands.
+    super::input_policy::ensure_current().ok()?;
+    Some(DESKTOP.to_owned())
+}
+
+#[cfg(test)]
+fn the_helpers_name(params: &Value, _: bool, _: &RefCell<Owners>) -> Option<String> {
+    Some(written_name(params))
+}
+
+#[cfg(test)]
 fn written_name(params: &Value) -> String {
     named_app(params).map_or_else(|| DESKTOP.to_owned(), |app| app.trim().to_lowercase())
 }
 
-/// The one name an app goes by however it was spelled (its name, its bundle's or
-/// `pid:`): the lane the helper runs it in. A window names its owner.
-#[cfg(all(target_os = "macos", not(test)))]
-fn the_helpers_name(params: &Value) -> String {
-    use super::session::ProviderSession as _;
-    if let Some(lane) = named_app(params).as_deref().and_then(pid_lane) {
-        return lane;
-    }
-    let asked = named_app(params)
-        .map(|app| json!({ "app": app }))
-        .or_else(|| {
-            params
-                .get("windowId")
-                .map(|window| json!({ "windowId": window }))
-        });
-    let Some(asked) = asked else {
-        return DESKTOP.to_owned();
-    };
-    super::standing_session()
-        .ok()
-        .and_then(|session| session.request("appKey", asked).ok())
-        .and_then(|said| said.get("key")?.as_str().map(str::to_owned))
-        .unwrap_or_else(|| written_name(params))
-}
-
-#[cfg(not(all(target_os = "macos", not(test))))]
-fn the_helpers_name(params: &Value) -> String {
-    written_name(params)
+#[cfg(test)]
+fn places_by(
+    command: &ComputerCommand,
+    name: &dyn Fn(&Value) -> String,
+    recipe_apps: &dyn Fn(&ComputerCommand) -> Vec<String>,
+) -> Places {
+    resolved_by(command, &|params| Some(name(params)), recipe_apps).expect("known test apps")
 }
 
 /// Every app a saved recipe's desktop steps name, its placeholders filled.
@@ -414,7 +623,7 @@ mod tests {
         gate: &SequenceGate,
         command: &ComputerCommand,
     ) -> Result<Option<SequenceLease>, ComputerUseError> {
-        let names = if takes_a_turn(command.method) {
+        let names = if takes_a_turn(command) {
             names(command)
         } else {
             BTreeSet::new()
@@ -507,6 +716,37 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_batch_keeps_its_app_through_a_final_check_and_reserves_no_passive_app() {
+        let request = batch(&[
+            &["click", "--app", "A", "--x", "1", "--y", "2"],
+            &[
+                "wait-for",
+                "--app",
+                "A",
+                "--text",
+                "Done",
+                "--timeout-ms",
+                "500",
+            ],
+            &[
+                "wait-for",
+                "--app",
+                "B",
+                "--text",
+                "Done",
+                "--timeout-ms",
+                "500",
+            ],
+        ]);
+        let places = places_by(&request, &written_name, &|_| Vec::new());
+        assert_eq!(places.names, BTreeSet::from(["a".to_owned()]));
+        assert_eq!(
+            places.last_steps,
+            HashMap::from([(2, vec!["a".to_owned()])])
+        );
+    }
+
     /// Let go of an app the batch is done with, and another agent's act there
     /// takes its turn while the batch still holds the app it works in now.
     #[tokio::test]
@@ -543,22 +783,92 @@ mod tests {
         assert!(!lease.release("notes"), "let go once");
         drop(lease);
         assert!(turn(&gate, &in_mail).await.is_ok());
-        // A parallel request keeps every app to its end.
-        let parallel = command(
+    }
+
+    #[tokio::test]
+    async fn a_parallel_holds_an_app_until_the_last_check_but_not_a_slower_neighbour() {
+        let gate = SequenceGate::default();
+        let request = command(
             ComputerMethod::Parallel,
-            json!({"groups": [[["click", "--app", "Notes", "--x", "1", "--y", "1"]]]}),
+            json!({"commands": [
+                [["click", "--app", "A", "--x", "1", "--y", "2"]],
+                [["get-app-state", "--app", "A"]],
+                [["click", "--app", "B", "--x", "3", "--y", "4"]],
+            ]}),
         );
-        if let Ok(Some(mut held)) = turn(&gate, &parallel).await {
-            assert!(
-                !held.release("notes"),
-                "a parallel request lets nothing go early"
-            );
-        }
+        let places = places_by(&request, &written_name, &|_| Vec::new());
+        let parallel = Parallel {
+            groups: places.groups,
+            lease: Mutex::new(
+                turn(&gate, &request)
+                    .await
+                    .expect("the request holds both apps"),
+            ),
+        };
+        let can_enter = |app| gate.gate(app).try_read_owned().is_ok();
+        parallel.finished(&parallel.groups[0]);
+        assert!(!can_enter("a"));
+        parallel.finished(&parallel.groups[1]);
+        assert!(can_enter("a"));
+        assert!(!can_enter("b"));
+        parallel.finished(&parallel.groups[2]);
+        assert!(can_enter("b"));
+    }
+
+    #[test]
+    fn explicit_foreground_in_different_apps_takes_the_one_desktop_in_order() {
+        let request = command(
+            ComputerMethod::Parallel,
+            json!({"commands": [
+                [["click", "--app", "A", "--x", "1", "--y", "2", "--foreground"]],
+                [["click", "--app", "B", "--x", "3", "--y", "4", "--foreground"]],
+                [["click", "--app", "C", "--x", "3", "--y", "4"]],
+            ]}),
+        );
+        let places = places_by(&request, &written_name, &|_| Vec::new());
+        assert!(places.names.contains(DESKTOP));
+        assert_eq!(places.groups[1].after, [0]);
+        assert!(places.groups[2].after.is_empty());
+    }
+
+    #[test]
+    fn independent_groups_pass_a_busy_lane_and_the_join_waits_for_both() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dependencies = [vec![], vec![0], vec![], vec![1, 2], vec![3], vec![3]];
+        let items: Vec<_> = dependencies.iter().enumerate().collect();
+        let done = dependencies.each_ref().map(|_| AtomicBool::new(false));
+        let (send, receive) = std::sync::mpsc::channel();
+        let receive = Mutex::new(receive);
+        let answers = crate::agent_tools_runtime::at_most_at_once(
+            &items,
+            2,
+            |(_, parents)| parents.as_slice(),
+            || (),
+            |&(at, parents)| {
+                assert!(
+                    parents
+                        .iter()
+                        .all(|&index| done[index].load(Ordering::Acquire))
+                );
+                if at == 0 {
+                    receive
+                        .lock()
+                        .expect("the gate")
+                        .recv_timeout(Duration::from_secs(5))
+                        .expect("the other lane must run before the second group on this lane");
+                } else if at == 2 {
+                    send.send(()).expect("the first group");
+                }
+                done[at].store(true, Ordering::Release);
+                at
+            },
+            |reason| panic!("{reason}"),
+        );
+        assert_eq!(answers, [0, 1, 2, 3, 4, 5]);
     }
 
     /// An answer that stood behind another agent's work says how long and
-    /// behind what; a quick turn, a refusal or a plain-text answer is left as it
-    /// was.
+    /// behind what. Plain text and fast requests are unchanged.
     #[test]
     fn an_answer_that_waited_for_its_turn_says_how_long_and_behind_what() {
         let answer = |stdout: &str, exit_code| zerocode_hookd::TeamAnswer {
@@ -567,15 +877,29 @@ mod tests {
             exit_code,
         };
         let waited = Duration::from_millis(1_250);
-        let noted = noting_the_wait(
-            answer("{\"ok\":true,\"result\":{}}\n", 0),
+        let delay = |waited| Delay {
+            resolving: Duration::ZERO,
             waited,
-            Some("pid:42"),
-        );
+            behind: Some("pid:42".into()),
+        };
+        let noted = delay(waited).note(answer("{\"ok\":true,\"result\":{}}\n", 0));
         let said: Value = serde_json::from_str(noted.stdout.trim()).unwrap();
         assert_eq!(said["queue"]["waitedMs"], 1_250);
         assert_eq!(said["queue"]["behind"], "pid:42");
         assert!(noted.stdout.ends_with('\n'));
+
+        let refusal = crate::agent_tools_runtime::computer_cli_error(true, "test", "test");
+        let failed = Delay {
+            resolving: waited,
+            ..Delay::default()
+        }
+        .note(refusal);
+        let report: Value = serde_json::from_str(failed.stderr.trim()).expect("refusal");
+        assert_eq!(report["queue"]["resolveMs"], 1_250);
+        assert_eq!(report["queue"]["waitedMs"], 0);
+        assert_eq!(report["error"]["delivery"], "not_delivered");
+        assert!(failed.stdout.is_empty());
+        assert_eq!(failed.exit_code, 1);
 
         let quick = Duration::from_millis(3);
         for (stdout, code, took) in [
@@ -583,10 +907,7 @@ mod tests {
             ("{\"ok\":false,\"error\":{}}\n", 1, waited),
             ("Done.\n", 0, waited),
         ] {
-            assert_eq!(
-                noting_the_wait(answer(stdout, code), took, Some("pid:42")).stdout,
-                stdout
-            );
+            assert_eq!(delay(took).note(answer(stdout, code)).stdout, stdout);
         }
     }
 
@@ -762,9 +1083,173 @@ mod tests {
         assert_eq!(places.names.into_iter().collect::<Vec<_>>(), ["pid:41"]);
     }
 
-    /// A parallel's groups run at once, so none of its apps is let go early.
     #[test]
-    fn a_parallel_names_its_apps_and_lets_none_go_before_its_end() {
+    fn aliases_in_a_read_only_request_are_ordered_without_reserving_the_app() {
+        let request = command(
+            ComputerMethod::Parallel,
+            json!({ "commands": [
+                [["get-app-state", "--app", "A"]], [["list-windows", "--app", "alias"]]
+            ]}),
+        );
+        let places = resolved_by(&request, &|_| Some("pid:1".into()), &|_| Vec::new())
+            .expect("both names were resolved");
+        assert!(places.names.is_empty());
+        assert_eq!(places.groups[1].after, [0]);
+        assert!(resolved_by(&request, &|_| None, &|_| Vec::new()).is_none());
+    }
+
+    #[test]
+    fn a_failed_lookup_never_treats_a_spelling_as_an_independent_app() {
+        let app = json!({ "app": "Fixture" });
+        let owners = RefCell::new(Owners::default());
+        for reply in [
+            None,
+            Some(json!({})),
+            Some(json!({"key":"app:fixture"})),
+            Some(json!({"key":"desktop"})),
+            Some(json!({"key":"pid:17"})),
+        ] {
+            assert_eq!(resolved_name(&app, false, &owners, |_| reply), None);
+        }
+        let resolve = |params: &Value, start: u64| {
+            resolved_name(params, false, &owners, |_| {
+                Some(json!({"key":"pid:17","processStart":start}))
+            })
+        };
+        assert_eq!(resolve(&app, 1).as_deref(), Some("pid:17"));
+        assert_eq!(
+            resolve(&json!({"app":"pid:17"}), 1).as_deref(),
+            Some("pid:17")
+        );
+        assert!(resolve(&json!({"app":"pid:18"}), 1).is_none());
+        assert!(
+            resolve(&json!({"app":"alias"}), 2).is_none(),
+            "the PID was reused"
+        );
+        let mut input = json!({"borrowApp":"Fixture"});
+        owners.borrow().pin(&mut input);
+        assert_eq!(input["requestOwner"], json!({"pid":17, "started":1}));
+        assert_eq!(
+            resolved_name(&app, true, &owners, |_| Some(json!({"key":"app:fixture"}))).as_deref(),
+            Some(DESKTOP)
+        );
+    }
+
+    #[test]
+    fn an_app_can_appear_during_a_passive_wait_but_a_missing_writer_fails_preflight() {
+        let launch = ["click", "--app", "A", "--x", "1", "--y", "2"];
+        let wait = [
+            "wait-for",
+            "--app",
+            "B",
+            "--text",
+            "Ready",
+            "--timeout-ms",
+            "100",
+        ];
+        let resolve = |params: &Value| (params["app"] == "A").then(|| "pid:1".to_string());
+        let check = |request: ComputerCommand| resolved_by(&request, &resolve, &|_| Vec::new());
+        let places = check(batch(&[&launch, &wait])).expect("B need not exist yet");
+        assert_eq!(places.names, BTreeSet::from(["pid:1".to_owned()]));
+        assert!(
+            check(batch(&[
+                &launch,
+                &wait,
+                &["type-text", "--app", "B", "--text", "input"]
+            ]))
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn stop_frees_a_partially_reserved_sequence_even_after_resume() {
+        use super::super::guard;
+        let _hand = crate::tests::computer_desktop_wait::ONE_HAND
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard::lift();
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("test runtime")
+            .block_on(async {
+                let gate = SequenceGate::default();
+                let locked = gate.gate("b").write_owned().await;
+                let request = command(ComputerMethod::Parallel, json!({}));
+                let names = BTreeSet::from(["a".to_owned(), "b".to_owned()]);
+                let generation = guard::stop_generation();
+                let turn = gate.enter_request(&request, &names, TURN_WAIT, Some(generation));
+                tokio::pin!(turn);
+                tokio::select! {
+                    biased;
+                    result = &mut turn => panic!("must wait on b: {result:?}"),
+                    () = tokio::task::yield_now() => {}
+                }
+                assert!(
+                    gate.gate("a").try_read_owned().is_err(),
+                    "already holding a"
+                );
+                guard::stop_with("test stop", || true);
+                guard::lift();
+                let error = tokio::time::timeout(Duration::from_secs(2), turn)
+                    .await
+                    .expect("a stop wakes the request")
+                    .expect_err("the old request is refused");
+                assert_eq!(
+                    error.code,
+                    zerocode_core::computer_use_protocol::error_code::STOPPED
+                );
+                assert!(
+                    gate.gate("a").try_read_owned().is_ok(),
+                    "partial reservation released"
+                );
+                drop(locked);
+                let old = gate
+                    .enter_request(&request, &names, TURN_WAIT, Some(generation))
+                    .await;
+                assert!(old.is_err(), "a free gate cannot revive an older request");
+            });
+    }
+
+    #[tokio::test]
+    async fn a_single_activation_or_window_restore_cannot_cut_into_desktop_input() {
+        let gate = SequenceGate::default();
+        let walking = batch(&[
+            &["mouse-click", "--x", "5", "--y", "7"],
+            &["key", "--key", "tab"],
+        ]);
+        let held = turn(&gate, &walking).await.expect("holds the desktop");
+        for action in [
+            command(ComputerMethod::Activate, json!({"app":"B"})),
+            command(
+                ComputerMethod::GetAppState,
+                json!({"app":"B","restoreWindow":true}),
+            ),
+            command(ComputerMethod::Click, json!({"app":"B","foreground":true})),
+        ] {
+            assert!(can_change(&action));
+            assert!(names(&action).contains(DESKTOP));
+            assert_eq!(
+                turn(&gate, &action)
+                    .await
+                    .expect_err("desktop is busy")
+                    .code,
+                zerocode_core::computer_use_protocol::error_code::SEQUENCE_BUSY
+            );
+        }
+        drop(held);
+        assert!(
+            turn(
+                &gate,
+                &command(ComputerMethod::Activate, json!({"app":"B"}))
+            )
+            .await
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn a_parallel_releases_each_app_at_the_end_of_its_own_group() {
         let groups = json!([
             [["click", "--app", "Notes", "--x", "1", "--y", "1"]],
             [["click", "--app", "Mail", "--x", "1", "--y", "1"]],
@@ -776,6 +1261,46 @@ mod tests {
             ["mail", "notes"]
         );
         assert!(places.last_steps.is_empty(), "{:?}", places.last_steps);
+        assert_eq!(places.groups[0].release, ["notes"]);
+        assert_eq!(places.groups[1].release, ["mail"]);
+        assert!(places.groups.iter().all(|group| group.after.is_empty()));
+    }
+
+    #[test]
+    fn aliases_join_the_same_lane_through_the_last_look() {
+        let a = json!(["click", "--app", "A", "--x", "1", "--y", "2"]);
+        let b = json!(["click", "--app", "B", "--x", "3", "--y", "4"]);
+        let groups = json!([
+            [a, a],
+            [b],
+            [b, a],
+            [["get-app-state", "--app", "alias"]],
+            [b],
+        ]);
+        let request = command(ComputerMethod::Parallel, json!({ "commands": groups }));
+        let asks = std::cell::Cell::new(0);
+        let places = places_by(
+            &request,
+            &|params| {
+                asks.set(asks.get() + 1);
+                if params["app"] == "B" {
+                    "pid:2"
+                } else {
+                    "pid:1"
+                }
+                .to_owned()
+            },
+            &|_| Vec::new(),
+        );
+        assert_eq!(asks.get(), 3);
+        assert_eq!(places.groups[2].after, [0, 1]);
+        for group in &places.groups[..3] {
+            assert!(group.release.is_empty());
+        }
+        assert_eq!(places.groups[3].after, [2]);
+        assert_eq!(places.groups[4].after, [2]);
+        assert_eq!(places.groups[3].release, ["pid:1"]);
+        assert_eq!(places.groups[4].release, ["pid:2"]);
     }
 
     /// A look takes no turn: a parallel of looks alone holds no place, so it

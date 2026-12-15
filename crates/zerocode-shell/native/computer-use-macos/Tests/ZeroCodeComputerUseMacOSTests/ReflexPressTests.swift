@@ -10,16 +10,21 @@ final class KeyRouting: ReflexInputBoundary, @unchecked Sendable {
     private let lock = NSLock()
     private let routes: [ReflexKeyRoute]
     private var asks = 0
+    var onRecheck: (() -> Void)?
+    var covered = false
 
     init(_ routes: ReflexKeyRoute...) { self.routes = routes }
 
-    func refusal(_ input: ReflexLeaseInput, at point: SmoothPointerPath.Point) -> String? { nil }
+    func refusal(_ input: ReflexLeaseInput, at point: SmoothPointerPath.Point) -> String? {
+        covered && input == .key_press ? "foreign window" : nil
+    }
 
-    func keyRoute() -> ReflexKeyRoute {
+    func keyRoute(maxWaitNs: UInt64) -> ReflexKeyRoute {
         lock.lock()
         defer { lock.unlock() }
         let route = routes[min(asks, routes.count - 1)]
         asks += 1
+        if asks == 2 { onRecheck?() }
         return route
     }
 
@@ -74,6 +79,38 @@ final class ReflexPressTests: XCTestCase {
     /// — the modifier down, the key down and up under it, the modifier up — on
     /// one admission, once a capture newer than the one that decided it still
     /// shows its target; the receipt names the key and what it held.
+    func test_matching_pixels_over_the_app_cannot_trigger_a_key() throws {
+        let rig = try LeafRig()
+        rig.decide()
+        rig.showBall()
+        let boundary = KeyRouting(.process(42))
+        boundary.covered = true
+        let receipt = try rig.runner(boundary: boundary).run(keyLeaf(ctrlOne), index: 0)
+        XCTAssertEqual(receipt.outcome, .scope)
+        XCTAssertEqual(receipt.reason, "foreign window")
+        XCTAssertTrue(rig.poster.events.isEmpty)
+    }
+
+    func test_a_slow_key_destination_check_cannot_press_on_expired_or_replaced_evidence() throws {
+        for expired in [false, true] {
+            let rig = try LeafRig()
+            rig.decide()
+            rig.showBall()
+            let routing = KeyRouting(.process(42))
+            routing.onRecheck = {
+                if expired {
+                    rig.clock.set(rig.clock.nowNs() + rig.limits.max_frame_age_ns + 1)
+                } else {
+                    rig.capture(15, track: 9)
+                }
+            }
+            let receipt = try rig.runner(boundary: routing).run(keyLeaf(ctrlOne), index: 0)
+            XCTAssertEqual(receipt.outcome, expired ? .lease : .moved)
+            XCTAssertTrue(rig.poster.events.isEmpty)
+            XCTAssertTrue(rig.hand.snapshot.held.isEmpty)
+        }
+    }
+
     func test_a_key_leaf_posts_its_chord_to_the_run_apps_process_alone() throws {
         let rig = try LeafRig()
         rig.decide()
@@ -217,6 +254,68 @@ final class ReflexPressTests: XCTestCase {
         }
         XCTAssertEqual(try rig.runner().run(LeafRig.click, index: 0).outcome, .evidence)
         XCTAssertTrue(rig.poster.presses.isEmpty)
+    }
+
+    func testPlanningDiscardsAPictureAfterAMoveResizeOrReplacement() throws {
+        let bounds = CGRect(x: -10, y: 5, width: 90, height: 40)
+        let planned = ReflexActingScope.Window(id: 7, started: 20, bounds: bounds)
+        try planned.requireCapture(id: 7, bounds: bounds.offsetBy(dx: 0.3, dy: -0.2))
+        XCTAssertThrowsError(try planned.requireCapture(id: 8, bounds: bounds))
+        XCTAssertThrowsError(try planned.requireCapture(id: 7, bounds: nil))
+        XCTAssertThrowsError(try planned.requireCapture(id: 7, bounds: bounds.offsetBy(dx: 1, dy: 0)))
+        XCTAssertThrowsError(try planned.requireCapture(id: 7, bounds: bounds.insetBy(dx: 1, dy: 0)))
+    }
+
+    func test_a_planned_window_requires_its_original_process_and_keyboard_focus() throws {
+        let pin = JSONValue.object([
+            "id": .number(7), "pid": .number(17), "started": .number(20),
+            "x": .number(-10), "y": .number(5), "width": .number(90), "height": .number(40),
+        ])
+        let window = try ReflexActingScope.Window.read(pin, for: 17, started: { _ in 20 })
+        XCTAssertThrowsError(try ReflexActingScope.Window.read(.null, for: 17, started: { _ in 20 }))
+        XCTAssertThrowsError(try ReflexActingScope.Window.read(pin, for: 18, started: { _ in 20 }))
+        XCTAssertThrowsError(try ReflexActingScope.Window.read(pin, for: 17, started: { _ in 21 }))
+        let scope = ReflexActingScope(surface: .macos_desktop, target: "fixture", pid: 17, window: window)
+        func boundary(_ birth: UInt64, _ focus: CGWindowID) -> DesktopRunBoundary {
+            DesktopRunBoundary(scope: scope, owner: { _ in 17 }, isOwn: { _ in false },
+                               started: { _ in birth }, focused: { _, _ in focus })
+        }
+        let wait = try ReflexFixtures.limits().max_frame_age_ns
+        XCTAssertEqual(boundary(20, 7).keyRoute(maxWaitNs: wait), .process(17))
+        guard case .refused = boundary(20, 8).keyRoute(maxWaitNs: wait) else { return XCTFail("another window") }
+        guard case .refused = boundary(21, 7).keyRoute(maxWaitNs: wait) else { return XCTFail("a reused pid") }
+        XCTAssertNotNil(boundary(21, 7).refusal(.pointer_move, at: .init(x: 12, y: 15)))
+    }
+
+    func test_a_known_empty_screen_preserves_the_first_usable_edge() throws {
+        let plan = try ReflexFixtures.plan { object in
+            object["macros"] = [["id": "tap", "repeat": 1, "actions": [["id": "click1", "kind": "click", "target": "ball"]]]]
+        }
+        let rig = try LiveRig(plan: plan)
+        defer { rig.session.stop(reason: StopReason.request) }
+        try rig.session.start()
+        rig.frame(.absent)
+        rig.frame(.unknown)
+        XCTAssertEqual(rig.session.status.fires, 0)
+        XCTAssertTrue(rig.poster.presses.isEmpty)
+        rig.sleeper.onSleep = { _, _ in rig.frame(.ball(track: 5, box: LiveRig.box)) }
+        rig.frame(.ball(track: 5, box: LiveRig.box))
+        XCTAssertEqual(rig.receipts(1).first?.outcome, .done)
+        rig.frame(.ball(track: 5, box: LiveRig.box))
+        XCTAssertEqual(rig.downs, 1)
+        XCTAssertEqual(rig.session.status.fires, 1)
+    }
+
+    func test_only_a_new_observation_or_revocation_wakes_the_hand() throws {
+        let rig = try LiveRig(plan: ReflexFixtures.clickPlan())
+        defer { rig.session.stop(reason: StopReason.request) }
+        try rig.session.start()
+        let before = rig.sleeper.wakeCount
+        // frame also pokes the source a second time for the same capture.
+        rig.frame(.absent)
+        XCTAssertEqual(rig.sleeper.wakeCount - before, 1, "one new observation")
+        rig.frame(.absent, status: .interrupted)
+        XCTAssertEqual(rig.sleeper.wakeCount - before, 2, "a revoked frame wakes a waiting hand")
     }
 
     func test_an_unaimable_sliver_does_not_spend_the_edge_before_the_target_is_exposed() throws {
@@ -479,17 +578,18 @@ final class ReflexPressTests: XCTestCase {
 
     /// A key goes to the process the run began with, and only while that very
     /// process runs: gone, or its pid taken by another process, it goes nowhere.
-    func test_a_key_goes_only_to_the_process_the_run_began_with() {
+    func test_a_key_goes_only_to_the_process_the_run_began_with() throws {
+        let wait = try ReflexFixtures.limits().max_frame_age_ns
         let started = Box<UInt64>()
         started.value = 111
         let boundary = DesktopRunBoundary(scope: ReflexActingScope(surface: .macos_desktop, target: "dev.zerocode.bench.rts", pid: 4_242),
                                           owner: { _ in 4_242 }, isOwn: { _ in false }, started: { _ in started.value })
-        XCTAssertEqual(boundary.keyRoute(), .process(4_242))
+        XCTAssertEqual(boundary.keyRoute(maxWaitNs: wait), .process(4_242))
         started.value = 222
-        guard case let .refused(reason) = boundary.keyRoute() else { return XCTFail("a pid another process took") }
+        guard case let .refused(reason) = boundary.keyRoute(maxWaitNs: wait) else { return XCTFail("a pid another process took") }
         XCTAssertTrue(reason.contains("dev.zerocode.bench.rts"), reason)
         started.value = nil
-        XCTAssertNotEqual(boundary.keyRoute(), .process(4_242), "a process that no longer runs")
+        XCTAssertNotEqual(boundary.keyRoute(maxWaitNs: wait), .process(4_242), "a process that no longer runs")
         XCTAssertEqual(ProcessStart.of(getpid()), ProcessStart.of(getpid()), "this process's start stands")
         XCTAssertNil(ProcessStart.of(0))
     }

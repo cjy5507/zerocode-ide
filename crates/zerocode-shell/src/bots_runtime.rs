@@ -21,8 +21,8 @@ use zerocode_core::bots::{
     ChannelUsageRollup, DelegationPlan, DiscussionPhase, DiscussionRole, MAX_PEER_REPLIES,
     MAX_PEER_REPLY_CHARS, MAX_QUEUED_HUMAN_MESSAGES_PER_BOT, QueuedHumanMessage,
     QueuedMessageStatus, RelayDecision, RelayDenyReason, RelayGuardState, ResourceKey,
-    ResourceLockTable, RoutineRecord, RoutineScheduler, RoutineTickAction, TurnFailure, TurnHand,
-    discussion_turns,
+    ResourceLockTable, RoomMode, RoutineRecord, RoutineScheduler, RoutineTickAction, TurnFailure,
+    TurnHand, discussion_turns,
 };
 
 use crate::bots_store::{
@@ -428,6 +428,7 @@ pub(crate) struct ActiveBotTurn {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub(crate) struct BotActiveTurnSnapshot {
     pub(crate) bot_id: String,
+    pub(crate) started_at_ms: i64,
     pub(crate) channel_id: String,
     pub(crate) mood: BotMood,
     pub(crate) stopping: bool,
@@ -534,7 +535,7 @@ impl TurnCancel {
     }
 
     /// Whether this call is the one that set it.
-    fn cancel(&self) -> bool {
+    pub(crate) fn cancel(&self) -> bool {
         !self.0.swap(true, Ordering::AcqRel)
     }
 }
@@ -790,6 +791,7 @@ impl TurnAdmissionError {
 /// Shared host runtime state for ZeroCode Bots.
 pub(crate) struct BotsRuntime {
     state: Mutex<BotsRuntimeState>,
+    pub(crate) ide_drafts: crate::bots_bridge::DraftOffers,
     warm_pool: Mutex<WarmWirePoolState<Arc<crate::wire_runtime::WireSession>>>,
     warm_reaper_running: AtomicBool,
     /// Antigravity uses `ProfileIsolation::NativeSlotSwap`, so concurrent turns with
@@ -801,6 +803,7 @@ impl Default for BotsRuntime {
     fn default() -> Self {
         Self {
             state: Mutex::new(BotsRuntimeState::default()),
+            ide_drafts: crate::bots_bridge::DraftOffers::default(),
             warm_pool: Mutex::new(WarmWirePoolState::default()),
             warm_reaper_running: AtomicBool::new(false),
             antigravity_slot_lock: Mutex::new(()),
@@ -848,9 +851,7 @@ impl BotsRuntime {
     }
 
     pub(crate) fn warm_pool_cap() -> usize {
-        crate::low_memory::boot_conversation_budget()
-            .unwrap_or(4)
-            .clamp(1, 4)
+        worker_process_budget()
     }
 
     pub(crate) fn acquire_warm_session(
@@ -996,11 +997,13 @@ impl BotsRuntime {
         if current != generation || state.running_relays.get(channel_id) != Some(&generation) {
             return None;
         }
-        let cancel = TurnCancel::default();
-        state
-            .active_discussions
-            .insert(channel_id.to_string(), cancel.clone());
-        Some(cancel)
+        Some(
+            state
+                .active_discussions
+                .entry(channel_id.to_string())
+                .or_default()
+                .clone(),
+        )
     }
 
     pub(crate) fn finish_discussion(&self, channel_id: &str) {
@@ -1090,14 +1093,20 @@ impl BotsRuntime {
             return;
         }
         let mut state = self.lock_state();
-        if !state.active_turns.contains_key(bot_id) {
+        let Some(started_at_ms) = state
+            .active_turns
+            .get(bot_id)
+            .filter(|turn| turn.channel_id == channel_id)
+            .map(|turn| turn.started_at_ms)
+        else {
             return;
-        }
+        };
         let key = (channel_id.to_string(), bot_id.to_string());
         let entry = state
             .live_snapshots
             .entry(key)
             .or_insert_with(|| BotActiveTurnSnapshot {
+                started_at_ms,
                 bot_id: bot_id.to_string(),
                 channel_id: channel_id.to_string(),
                 mood,
@@ -1158,6 +1167,7 @@ impl BotsRuntime {
                 // Antigravity stays busy until finish_turn, but none of its output survives Stop.
                 if turn.antigravity {
                     streams.push(BotActiveTurnSnapshot {
+                        started_at_ms: turn.started_at_ms,
                         bot_id: key.1,
                         channel_id: key.0,
                         mood: BotMood::Working,
@@ -1172,6 +1182,7 @@ impl BotsRuntime {
             streams.push(match state.live_snapshots.get(&key) {
                 Some(stream) => stream.clone(),
                 None => BotActiveTurnSnapshot {
+                    started_at_ms: turn.started_at_ms,
                     bot_id: key.1,
                     channel_id: key.0,
                     mood: state
@@ -1233,6 +1244,8 @@ impl BotsRuntime {
         generation: u64,
         now_ms: i64,
         members: usize,
+        mode: RoomMode,
+        chair_spoke: bool,
     ) -> bool {
         let mut state = self.lock_state();
         if !state.active_discussions.contains_key(channel_id) {
@@ -1249,6 +1262,8 @@ impl BotsRuntime {
             DEFAULT_CHAIN_BUDGET_MS,
             DEFAULT_CHAIN_BUDGET_MS,
             members,
+            mode,
+            chair_spoke,
         )
     }
 
@@ -1432,6 +1447,34 @@ impl BotsRuntime {
         begin_system_turn_locked(&mut state, channel_id, bot, now_ms)
             .map_err(TurnAdmissionError::into_message)?;
         Ok(reserve_human_relay(&mut state, channel_id, &bot.id))
+    }
+
+    /// A direct group request reserves the room, not the chair's provider slot.
+    /// Stop can reach it even before the first member starts.
+    pub(crate) fn begin_group_turn(
+        &self,
+        hand: TurnHand,
+        channel_id: &str,
+        chair_id: &str,
+    ) -> Result<HumanRelayAdmission, String> {
+        if hand != TurnHand::Person {
+            return Err(BotsError::HumanHandRequired.to_string());
+        }
+        let mut state = self.lock_state();
+        if state.active_discussions.contains_key(channel_id)
+            || state.running_relays.contains_key(channel_id)
+            || state
+                .active_turns
+                .values()
+                .any(|turn| turn.channel_id == channel_id)
+        {
+            return Err("channel_busy".into());
+        }
+        let admission = reserve_human_relay(&mut state, channel_id, chair_id);
+        state
+            .active_discussions
+            .insert(channel_id.to_string(), TurnCancel::default());
+        Ok(admission)
     }
 
     pub(crate) fn start_relay_after_turn(
@@ -2915,7 +2958,13 @@ pub(crate) fn format_channel_history(
     if messages.is_empty() {
         return String::new();
     }
-    let active_senders: HashSet<&str> = messages.iter().map(|msg| msg.sender_id.as_str()).collect();
+    let visible = messages.iter().filter(|m| {
+        !matches!(
+            m.kind,
+            ChannelMessageKind::RoomResult | ChannelMessageKind::IdeWork
+        )
+    });
+    let active_senders: HashSet<&str> = visible.clone().map(|msg| msg.sender_id.as_str()).collect();
     let participants: String = bots
         .iter()
         .filter(|b| active_senders.contains(b.id.as_str()))
@@ -2929,7 +2978,7 @@ pub(crate) fn format_channel_history(
     };
 
     let mut lines: Vec<String> = Vec::with_capacity(messages.len());
-    for msg in messages {
+    for msg in visible {
         let speaker = if msg.kind == ChannelMessageKind::Human || msg.sender_id == "person" {
             "User".to_string()
         } else if let Some(bot) = bots.iter().find(|b| b.id == msg.sender_id) {
@@ -2946,6 +2995,14 @@ pub(crate) fn format_channel_history(
             }
             ChannelMessageKind::DiscussionSkip => "(had nothing new to add)".to_string(),
             ChannelMessageKind::TurnFailed => match TurnFailure::from_word(&msg.text) {
+                TurnFailure::InvalidPlan => {
+                    "(the assignment plan was invalid and no tasks ran)".into()
+                }
+                TurnFailure::AttachmentAccess => {
+                    "(the bot cannot access the attached material)".into()
+                }
+                TurnFailure::MemberBusy => "(the bot was unavailable for this turn)".into(),
+                TurnFailure::ImageUnsupported => "(the connection could not read the image)".into(),
                 TurnFailure::Account => "(its turn did not run: the account it is bound to \
                      was not confirmed as the one in use)"
                     .to_string(),
@@ -3250,6 +3307,66 @@ mod tests {
                     .is_some_and(|relay| relay.generation == *open && relay.delegation_cap > 0)
             })
         }
+    }
+
+    #[test]
+    fn a_group_can_start_while_its_chair_is_elsewhere_and_stop_before_the_first_slot() {
+        let rt = BotsRuntime::default();
+        let chair = make_bot("chair", BotProvider::Codex, "first");
+        rt.begin_human_turn(TurnHand::Person, "elsewhere", &chair, 0)
+            .unwrap();
+        assert!(
+            rt.begin_group_turn(TurnHand::Bot, "here", &chair.id)
+                .is_err()
+        );
+        let start = rt
+            .begin_group_turn(TurnHand::Person, "here", &chair.id)
+            .unwrap();
+        assert!(
+            rt.begin_group_turn(TurnHand::Person, "here", &chair.id)
+                .is_err()
+        );
+        let cancel = rt
+            .begin_discussion_if_generation("here", start.generation)
+            .unwrap();
+        assert!(!cancel.is_cancelled());
+        rt.cancel_turn(TurnHand::Person, "here", &chair.id).unwrap();
+        assert!(cancel.is_cancelled());
+        assert!(!rt.turn_cancel("elsewhere", &chair.id).is_cancelled());
+        assert!(
+            rt.begin_discussion_if_generation("here", start.generation)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn the_registry_room_can_collect_one_answer_per_bot_without_spending_rebuttal_turns() {
+        let rt = BotsRuntime::default();
+        let count = zerocode_core::bots::MAX_BOTS;
+        let generation = rt
+            .begin_group_turn(TurnHand::Person, "group", "chair")
+            .unwrap()
+            .generation;
+        assert!(rt.start_parallel_discussion_guard(
+            "group",
+            generation,
+            0,
+            count,
+            RoomMode::Everyone,
+            false
+        ));
+        for n in 0..count {
+            let bot = format!("member-{n}");
+            assert!(
+                rt.reserve_parallel_discussion_turn("group", generation, &bot, 0)
+                    .is_some()
+            );
+            rt.finish_reserved_peer_reply("group", &bot);
+        }
+        assert!(
+            rt.reserve_parallel_discussion_turn("group", generation, "extra", 0)
+                .is_none()
+        );
     }
 
     fn make_bot(id: &str, provider: BotProvider, account: &str) -> BotSpec {
@@ -8223,7 +8340,14 @@ mod tests {
         let disc_cancel = rt
             .begin_discussion_if_generation("ch-par", admission.generation)
             .expect("discussion begins on active generation");
-        assert!(rt.start_parallel_discussion_guard("ch-par", admission.generation, 1_100, 3));
+        assert!(rt.start_parallel_discussion_guard(
+            "ch-par",
+            admission.generation,
+            1_100,
+            3,
+            RoomMode::Discuss,
+            true
+        ));
 
         // Concurrent human turn in the same room must be refused with channel_busy while discussion runs.
         assert_eq!(
@@ -8268,10 +8392,10 @@ mod tests {
         let long_instruction = format!("{} {tail}", "x".repeat(2_500));
         let open = parallel_opening_input(Some("Topic"), &long_instruction, "Bot B", false);
         assert!(open.ends_with(&long_instruction) && open.contains(tail));
-        let reb = rebuttal_input(
+        let (reb, _) = rebuttal_input(
             Some("Topic"),
             &long_instruction,
-            &[("Bot A".to_string(), "Initial view".to_string())],
+            [(1, "Bot A", "Initial view")],
         );
         assert!(reb.ends_with(&long_instruction) && reb.contains(tail));
 
@@ -8349,7 +8473,14 @@ mod tests {
         let _disc_cancel = rt
             .begin_discussion_if_generation("ch-skip", admission.generation)
             .expect("discussion begins");
-        assert!(rt.start_parallel_discussion_guard("ch-skip", admission.generation, 1_100, 3));
+        assert!(rt.start_parallel_discussion_guard(
+            "ch-skip",
+            admission.generation,
+            1_100,
+            3,
+            RoomMode::Discuss,
+            true
+        ));
 
         // bot-b is busy on another room's turn, so its discussion slot request hits TransientBusy.
         assert!(

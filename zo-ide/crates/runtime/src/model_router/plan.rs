@@ -110,6 +110,9 @@ pub enum SwitchTrigger {
     Refusal,
     /// A provider overload shed this tier: the turn moved one rung down.
     Starvation,
+    /// The model's every answer came back malformed: the turn moved to the
+    /// cross-provider fallback client, for that turn.
+    NoAnswer,
     /// The deep gate's VERIFY leg ran on a ranked verifier client.
     VerifyLeg,
     /// The Architect contract's implementer ran the EXEC leg.
@@ -124,11 +127,12 @@ pub enum SwitchTrigger {
 
 impl SwitchTrigger {
     /// Every trigger, the one place the set is enumerated.
-    pub const ALL: [SwitchTrigger; 8] = [
+    pub const ALL: [SwitchTrigger; 9] = [
         Self::Person,
         Self::Quota,
         Self::Refusal,
         Self::Starvation,
+        Self::NoAnswer,
         Self::VerifyLeg,
         Self::ExecLeg,
         Self::Step,
@@ -143,6 +147,7 @@ impl SwitchTrigger {
             Self::Quota => "quota",
             Self::Refusal => "refusal",
             Self::Starvation => "starvation",
+            Self::NoAnswer => "no-answer",
             Self::VerifyLeg => "verify-leg",
             Self::ExecLeg => "exec-leg",
             Self::Step => "step",
@@ -158,13 +163,13 @@ impl SwitchTrigger {
             .find(|trigger| trigger.as_str() == label.trim())
     }
 
-    /// Whether the model it left could not have served: a wall, a refusal
-    /// or a shed tier. The scorer then drops that model from the candidate
-    /// set instead of holding it up as the stay bar — the special case the
-    /// review describes as a forcibly shrunk set (§4.3).
+    /// Whether the model it left could not have served: a wall, a refusal,
+    /// a shed tier or an answer that never came. The scorer then drops that
+    /// model from the candidate set instead of holding it up as the stay bar
+    /// — the special case the review describes as a forcibly shrunk set (§4.3).
     #[must_use]
     pub fn forced(self) -> bool {
-        matches!(self, Self::Quota | Self::Refusal | Self::Starvation)
+        matches!(self, Self::Quota | Self::Refusal | Self::Starvation | Self::NoAnswer)
     }
 }
 
@@ -1478,18 +1483,26 @@ mod tests {
         assert_eq!(choose_plan(&[], &context), None);
     }
 
-    /// The five doors have one vocabulary: every trigger round-trips its
-    /// label, and the three the model could not have served through are the
-    /// forced ones — the predicate the shadow uses to shrink the candidate set.
+    /// The doors have one vocabulary: every trigger round-trips its label,
+    /// and the four the model could not have served through are the forced
+    /// ones — the predicate the shadow uses to shrink the candidate set.
     #[test]
-    fn switch_triggers_round_trip_and_three_are_forced() {
+    fn switch_triggers_round_trip_and_four_are_forced() {
         for trigger in SwitchTrigger::ALL {
             assert_eq!(SwitchTrigger::from_label(trigger.as_str()), Some(trigger));
             assert_eq!(SwitchTrigger::from_label(&format!(" {} ", trigger.as_str())), Some(trigger));
         }
         assert_eq!(SwitchTrigger::from_label("model"), None);
         let forced: Vec<SwitchTrigger> = SwitchTrigger::ALL.into_iter().filter(|t| t.forced()).collect();
-        assert_eq!(forced, vec![SwitchTrigger::Quota, SwitchTrigger::Refusal, SwitchTrigger::Starvation]);
+        assert_eq!(
+            forced,
+            vec![
+                SwitchTrigger::Quota,
+                SwitchTrigger::Refusal,
+                SwitchTrigger::Starvation,
+                SwitchTrigger::NoAnswer
+            ]
+        );
         assert!(!SwitchTrigger::Person.forced());
     }
 }

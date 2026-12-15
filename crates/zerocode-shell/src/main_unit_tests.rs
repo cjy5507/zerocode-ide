@@ -310,7 +310,7 @@ fn team_request(
     )
 }
 
-fn test_git(repo: &Path, args: &[&str]) -> String {
+pub(crate) fn test_git(repo: &Path, args: &[&str]) -> String {
     Host::for_workspace(repo)
         .vcs()
         .text(repo, args)
@@ -319,7 +319,7 @@ fn test_git(repo: &Path, args: &[&str]) -> String {
         .to_string()
 }
 
-fn base_refresh_fixture() -> (tempfile::TempDir, String, String) {
+pub(crate) fn base_refresh_fixture() -> (tempfile::TempDir, String, String) {
     let temp = tempfile::tempdir().expect("a base-refresh repository");
     let repo = temp.path();
     test_git(repo, &["init", "-b", "main"]);
@@ -24190,6 +24190,7 @@ pub(crate) mod computer_desktop_wait {
         let answers = crate::agent_tools_runtime::at_most_at_once(
             &groups,
             AT_ONCE,
+            |_| &[],
             || entered.fetch_add(1, Ordering::SeqCst),
             |group| {
                 let now = at_work.fetch_add(1, Ordering::SeqCst) + 1;
@@ -24219,6 +24220,7 @@ pub(crate) mod computer_desktop_wait {
         let answers = crate::agent_tools_runtime::at_most_at_once(
             &["a", "b", "c"],
             64,
+            |_| &[],
             || entered.fetch_add(1, Ordering::SeqCst),
             |group| group.to_uppercase(),
             |why| why,
@@ -24234,6 +24236,7 @@ pub(crate) mod computer_desktop_wait {
         let answers = crate::agent_tools_runtime::at_most_at_once(
             &[1, 2, 3, 4],
             2,
+            |_| &[],
             || (),
             |group| {
                 assert_ne!(*group, 2, "the second group broke");
@@ -25177,6 +25180,13 @@ pub(crate) mod computer_desktop_wait {
         assert!(sent[1].get("confirmGuard").is_none());
     }
 
+    fn ocr_window(id: u32) -> serde_json::Value {
+        serde_json::json!({
+            "id": id, "pid": 4243, "started": 1_800_000_000_123_456_u64,
+            "x": -10.25, "y": 40.5, "width": 1280, "height": 960,
+        })
+    }
+
     /// t-37883: a click by the words a mirrored phone shows reads the app's
     /// window once, presses the chosen line's centre (nudged) as a click at a
     /// point, and declares a payment its words name — handed back unpressed
@@ -25186,7 +25196,7 @@ pub(crate) mod computer_desktop_wait {
         use crate::agent_tools_runtime::click_by_words;
         use crate::computer_use::confirm::{self, Asking};
         use zerocode_core::computer_use_protocol::error_code;
-        let background = zerocode_core::computer_use::parse_command(
+        let parse_error = zerocode_core::computer_use::parse_command(
             &[
                 "click",
                 "--app",
@@ -25198,7 +25208,18 @@ pub(crate) mod computer_desktop_wait {
             ]
             .map(str::to_owned),
         )
-        .unwrap();
+        .unwrap_err();
+        assert!(
+            parse_error.contains("--background") && parse_error.contains("--ocr"),
+            "{parse_error}"
+        );
+        let background = ComputerCommand {
+            method: zerocode_core::computer_use::ComputerMethod::Click,
+            params: serde_json::json!({
+                "app": "Fixture", "ocr": true, "text": "Continue", "background": true,
+            }),
+            json: true,
+        };
         let refusal = click_by_words(&background, Asking::HandBack, &mut |_, _| {
             panic!("background OCR must not escape into a desktop coordinate click")
         })
@@ -25213,7 +25234,7 @@ pub(crate) mod computer_desktop_wait {
                 .map(|word| (*word).to_string())
                 .collect::<Vec<_>>()
         };
-        let screen = serde_json::json!({ "source": "ocr", "lines": [
+        let screen = serde_json::json!({ "source": "ocr", "window": ocr_window(71), "lines": [
             { "text": "No", "x": 1060.0, "y": 300.0, "width": 20.0, "height": 17.0 },
             { "text": "Have you visited a farm?", "x": 760.0, "y": 380.0, "width": 300.0, "height": 17.0 },
             { "text": "No", "x": 1060.0, "y": 420.0, "width": 20.0, "height": 17.0 },
@@ -25224,6 +25245,13 @@ pub(crate) mod computer_desktop_wait {
             "--app",
             "iPhone Mirroring",
             "--ocr",
+            "--foreground",
+            "--window-index",
+            "0",
+            "--session",
+            "named",
+            "--worktree",
+            "fixture",
             "--text",
             "No",
             "--after-text",
@@ -25260,12 +25288,28 @@ pub(crate) mod computer_desktop_wait {
             (Some(1070.0), Some(430.5)),
             "the No after the farm question, two points lower"
         );
+        assert_eq!(asked[0].1["windowIndex"], 0);
+        assert_eq!(asked[0].1["pinOCRWindow"], true);
+        let press = &asked[1].1;
+        assert_eq!(press["windowId"], 71);
+        assert_eq!(press["ocrWindow"], screen["window"]);
+        assert_eq!(press["borrowApp"], asked[0].1["app"]);
+        assert_eq!(press["mayBorrowDesktop"], true);
+        for key in ["session", "worktree"] {
+            assert_eq!(asked[0].1[key], command.params[key]);
+            assert_eq!(press[key], command.params[key]);
+        }
+        assert!(press.get("windowIndex").is_none());
+        assert!(press.get("confirmGuard").is_some());
+        assert!(press.get("confirmed").is_none());
+        assert!(press.get("ocrLine").is_none());
         assert_eq!(answer["pressed"]["words"], "No");
         let pay = zerocode_core::computer_use::parse_command(&words(&[
             "click",
             "--app",
             "iPhone Mirroring",
             "--ocr",
+            "--foreground",
             "--text",
             "Pay",
         ]))
@@ -25285,6 +25329,215 @@ pub(crate) mod computer_desktop_wait {
             presses, 0,
             "a payment the words name never reaches the helper unasked"
         );
+    }
+
+    #[test]
+    fn ocr_approvals_keep_the_original_line_separate_from_the_ax_label() {
+        use crate::agent_tools_runtime::click_by_words_with_asker;
+        use crate::computer_use::confirm::{self, Asking, Decision};
+        use serde_json::json;
+        use zerocode_core::computer_use::{ConfirmKind, parse_command};
+        use zerocode_core::computer_use_protocol::error_code;
+
+        let _hand = ONE_HAND
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        confirm::set_policy(confirm::Policy::default());
+        // The words can declare a payment themselves, the caller can declare
+        // it, or the helper can find a different guarded AX label at the point.
+        for (label, declared, ax) in [
+            ("Pay 30 USD", false, None),
+            ("Continue", true, None),
+            ("Continue", false, Some("Pay now")),
+        ] {
+            let mut argv = words(&[
+                "click",
+                "--app",
+                "pid:4243",
+                "--ocr",
+                "--foreground",
+                "--window-index",
+                "0",
+                "--text",
+                label,
+                "--after-text",
+                "Review",
+                "--dx",
+                "5",
+                "--dy",
+                "2",
+            ]);
+            if declared {
+                argv.extend(words(&["--confirming", "payment"]));
+            }
+            let command = parse_command(&argv).unwrap();
+            let screen = json!({"source":"ocr", "window":ocr_window(71), "lines":[
+                {"text":label, "x":100, "y":100, "width":80, "height":20},
+                {"text":"Review this total", "x":100, "y":150, "width":80, "height":20},
+                {"text":label, "x":100.25, "y":200.5, "width":80, "height":20},
+                {"text":"Review", "x":100, "y":250, "width":80, "height":20}
+            ]});
+            let mut asked = Vec::new();
+            let mut sent = Vec::new();
+            let mut reads = 0;
+            click_by_words_with_asker(
+                &command,
+                Asking::Person,
+                &mut |method, params| {
+                    if method == "readText" {
+                        reads += 1;
+                        assert_eq!(params["pinOCRWindow"], true);
+                        return Ok(screen.clone());
+                    }
+                    assert_eq!(method, "mouseClick");
+                    sent.push(params);
+                    if let Some(target) = ax.filter(|_| sent.len() == 1) {
+                        return Err(crate::computer_use::ComputerUseError::new(
+                            error_code::CONFIRMATION_REQUIRED,
+                            format!("payment: {target}"),
+                        ));
+                    }
+                    Ok(json!({}))
+                },
+                &mut |kind, text, _| {
+                    asked.push((kind, text.to_owned()));
+                    Decision::Allowed
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                asked,
+                [(ConfirmKind::Payment, ax.unwrap_or(label).to_owned())]
+            );
+            assert_eq!(
+                reads, 1,
+                "the provider verifies the line after it has the desktop"
+            );
+            assert_eq!(sent.len(), if ax.is_some() { 2 } else { 1 });
+            let press = sent.last().unwrap();
+            assert_eq!(press["confirmed"], true);
+            assert_eq!(press["confirmedTarget"].as_str(), ax);
+            assert_eq!(press["label"], label);
+            assert_eq!(press["windowId"], 71);
+            assert_eq!(press["ocrWindow"], screen["window"]);
+            assert!(press.get("windowIndex").is_none());
+            assert_eq!(
+                press["ocrLine"],
+                json!({
+                    "x":100.25, "y":200.5, "width":80.0, "height":20.0, "dx":5.0, "dy":2.0,
+                    "anchor":{"text":"Review this total", "x":100.0, "y":150.0, "width":80.0, "height":20.0}
+                })
+            );
+            assert_eq!(
+                (press["x"].as_f64(), press["y"].as_f64()),
+                (Some(145.25), Some(212.5))
+            );
+        }
+    }
+
+    #[test]
+    fn a_disabled_declaration_cannot_skip_a_guarded_ocr_payment() {
+        use crate::agent_tools_runtime::click_by_words;
+        use crate::computer_use::confirm::{self, Asking};
+        use zerocode_core::computer_use_protocol::error_code;
+        let _hand = ONE_HAND
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let command = zerocode_core::computer_use::parse_command(&words(&[
+            "click",
+            "--app",
+            "Fixture",
+            "--ocr",
+            "--foreground",
+            "--text",
+            "Pay",
+            "--confirming",
+            "delete",
+        ]))
+        .unwrap();
+        let previous = confirm::policy();
+        confirm::set_policy(confirm::Policy {
+            delete: false,
+            ..confirm::Policy::default()
+        });
+        let mut methods = Vec::new();
+        let result = click_by_words(&command, Asking::HandBack, &mut |method, _| {
+            methods.push(method.to_owned());
+            Ok(
+                serde_json::json!({"source":"ocr", "window":ocr_window(71), "lines":[
+                    {"text":"Pay", "x":100, "y":100, "width":80, "height":20}
+                ]}),
+            )
+        });
+        confirm::set_policy(previous);
+        assert_eq!(result.unwrap_err().code, error_code::CONFIRMATION_REQUIRED);
+        assert_eq!(methods, ["readText"]);
+    }
+
+    #[test]
+    fn ocr_requires_the_requested_window_and_a_point_inside_it_before_posting() {
+        use crate::agent_tools_runtime::click_by_words;
+        use crate::computer_use::confirm::Asking;
+        use zerocode_core::computer_use_protocol::{NOT_DELIVERED, error_code};
+        let command = zerocode_core::computer_use::parse_command(&words(&[
+            "click",
+            "--app",
+            "pid:4243",
+            "--window-id",
+            "71",
+            "--ocr",
+            "--foreground",
+            "--text",
+            "Continue",
+            "--dx",
+            "12",
+        ]))
+        .unwrap();
+        let reading = |window: serde_json::Value| {
+            serde_json::json!({"source":"ocr", "window":window, "lines":[
+                {"text":"Continue", "x":90, "y":90, "width":20, "height":20}
+            ]})
+        };
+        let mut invalid = vec![
+            serde_json::Value::Null,
+            serde_json::json!({"id":71}),
+            ocr_window(72),
+        ];
+        for (field, bad) in [
+            ("id", serde_json::json!(0)),
+            ("pid", serde_json::json!(4244)),
+            ("started", serde_json::json!(0)),
+            ("started", serde_json::json!(1_u64 << f64::MANTISSA_DIGITS)),
+            ("x", serde_json::Value::Null),
+            ("height", serde_json::json!(-1)),
+            ("width", serde_json::json!(120)),
+        ] {
+            let mut window = ocr_window(71);
+            window[field] = bad;
+            invalid.push(window);
+        }
+        for window in invalid {
+            let error = click_by_words(&command, Asking::HandBack, &mut |method, params| {
+                assert_eq!(
+                    method, "readText",
+                    "an unproved window must never receive input"
+                );
+                assert_eq!(params["windowId"], 71);
+                Ok(reading(window.clone()))
+            })
+            .unwrap_err();
+            assert_eq!(error.code, error_code::WINDOW_STALE);
+            assert_eq!(error.delivery.as_deref(), Some(NOT_DELIVERED));
+        }
+        for (key, flag) in [("background", true), ("foreground", false)] {
+            let mut denied = command.clone();
+            denied.params[key] = flag.into();
+            let refused = click_by_words(&denied, Asking::HandBack, &mut |_, _| {
+                panic!("an OCR click cannot silently borrow the desktop")
+            })
+            .unwrap_err();
+            assert_eq!(refused.code, "requires_foreground");
+        }
     }
 
     /// The answer a window with no tree gives to keys: posted, read back by
@@ -25502,7 +25755,13 @@ pub(crate) mod computer_desktop_wait {
                 .push((method.to_string(), params.clone()));
             Ok(match method {
                 "typeText" => keys_nobody_read_back(),
-                "readText" if params["ocr"] == true => read_as(screen),
+                "readText" if params["ocr"] == true => {
+                    let mut answer = read_as(screen);
+                    if params["pinOCRWindow"] == true {
+                        answer["window"] = ocr_window(71);
+                    }
+                    answer
+                }
                 "readText" => a_window_with_elements(elements),
                 "click" | "mouseClick" => serde_json::json!({ "action": { "path": "window" } }),
                 _ => serde_json::json!({ "stopped": false }),
@@ -27493,9 +27752,12 @@ pub(crate) mod computer_desktop_wait {
                         },
                     })
                 }
-                "readText" => serde_json::json!({ "source": "ocr", "lines": [
-                    { "text": "검색", "x": 200.0, "y": 110.0, "width": 40.0, "height": 20.0 },
-                ] }),
+                "readText" => {
+                    serde_json::json!({
+                        "source": "ocr", "window": ocr_window(33265),
+                        "lines": [{ "text": "검색", "x": 200.0, "y": 110.0, "width": 40.0, "height": 20.0 }],
+                    })
+                }
                 _ => serde_json::json!({ "stopped": false }),
             })
         });
@@ -27575,6 +27837,11 @@ pub(crate) mod computer_desktop_wait {
             1,
             "one press: {:?}",
             pressed.borrow()
+        );
+        assert_eq!(pressed.borrow()[0]["params"]["windowId"], 33265);
+        assert_eq!(
+            pressed.borrow()[0]["params"]["ocrWindow"],
+            ocr_window(33265)
         );
         count.set(9);
         let treed = envelope(&answer_computer_command(&words(&point)));
@@ -35728,9 +35995,9 @@ mod desktop_wait_for_tests {
     }
 
     #[test]
-    fn backend_title_scope_is_rejected_before_any_helper_call() {
+    fn invalid_title_scopes_are_rejected_before_any_helper_call() {
         for scope in [
-            json!({"app":"Fixture"}),
+            json!({"app":"","background":true}),
             json!({"windowId":41}),
             json!({"windowIndex":0}),
             json!({"background":true}),
@@ -35747,6 +36014,45 @@ mod desktop_wait_for_tests {
                 .unwrap_err();
                 assert_eq!(error.code, error_code::INVALID_ARGUMENT);
             }
+        }
+    }
+
+    #[test]
+    fn scoped_title_waits_read_only_the_requested_app_and_reject_unproved_absence() {
+        let request = json!({"app":"pid:41","window":"Document","background":true});
+        for absent in [false, true] {
+            let mut params = request.clone();
+            params["absent"] = json!(absent);
+            let result = probe(&params, &mut |method, ask| {
+                assert_eq!(method, "listWindows");
+                assert_eq!(ask, json!({"app":"pid:41"}));
+                let mut rows = vec![json!({"id":1,"app":{"pid":41},"title":"Other"})];
+                if !absent {
+                    rows.push(json!({"id":2,"app":{"pid":41},"title":"My document"}));
+                }
+                Ok(json!({"app":{"name":"Fixture","pid":41},"windows":rows}))
+            })
+            .expect("a scoped title");
+            assert_eq!(result["satisfied"], true);
+            assert_eq!(result["app"]["pid"], 41);
+            assert_eq!(
+                result["matches"].as_array().unwrap().len(),
+                usize::from(!absent)
+            );
+        }
+        let mut missing = request;
+        missing["absent"] = true.into();
+        for invalid in [
+            json!({"app":{"pid":41}}),
+            json!({"app":{"pid":42},"windows":[]}),
+            json!({"app":{"pid":41},"windows":[{"id":1,"app":{"pid":42},"title":"Other"}]}),
+        ] {
+            let error = probe(&missing, &mut |method, _| {
+                assert_eq!(method, "listWindows");
+                Ok(invalid.clone())
+            })
+            .expect_err("no absence without proof");
+            assert_eq!(error.code, "window_scope_unverified");
         }
     }
 
@@ -38568,12 +38874,15 @@ mod bot_turns {
         crate::cmd::bots::compile_prompt_for_turn(
             config_root,
             channel_id,
-            bots,
             bot_id,
-            input_text,
-            force_reanchor,
-            exclude_seq,
-            false,
+            &crate::cmd::bots::TurnPromptSpec {
+                bots,
+                input_text,
+                force_reanchor,
+                exclude_seq,
+                is_discussion: false,
+                sources: Default::default(),
+            },
         )
     }
 
@@ -38699,7 +39008,6 @@ mod bot_turns {
 
     #[test]
     fn bots_room_peers_stop_at_the_byte_budget_without_splitting_utf8() {
-
         let root = tempfile::tempdir().expect("temp config");
         let mut bots = vec![bot("bot-lead", BotProvider::Codex, None, None)];
         ensure_bot_docs(root.path(), &bots[0], None).expect("write role and memory");
@@ -39657,12 +39965,196 @@ mod bot_turns {
     }
 
     #[test]
+    fn room_replies_survive_a_failed_chair_and_preserve_common_input_and_literal_answers() {
+        use crate::bots_runtime::BotsRuntime;
+        use crate::bots_store::create_room;
+        use crate::cmd::bots::{
+            ExpectedRoom, ParallelWaveContext, ParallelWaveHost, TurnError, TurnResult,
+            TurnSources, acquire_discussion_slot_with_wait, room_discussion_for,
+            run_parallel_discussion_wave_turn_with, run_room_members,
+        };
+        use std::sync::Mutex;
+        use zerocode_core::bots::{
+            DiscussionPhase, MAX_ROOM_MEMBERS, MemberState, RoomMode, RoomResult, TurnHand,
+            relay::room_reply_input,
+        };
+
+        let root = tempfile::tempdir().unwrap();
+        let mut registry = BotRegistry::default();
+        let ids: Vec<_> = (0..MAX_ROOM_MEMBERS)
+            .map(|i| format!("member-{i}"))
+            .collect();
+        for id in &ids {
+            registry
+                .add_bot(bot(id, BotProvider::Codex, Some(id), None))
+                .unwrap();
+        }
+        let room = create_room(root.path(), TurnHand::Person, "Review", "", &ids, &ids, 0).unwrap();
+        let mut turn = room_discussion_for(root.path(), &registry, &room.id, "Any blockers?", None);
+        let mut expected = ExpectedRoom {
+            mode: Some(RoomMode::Review),
+            members: ids.clone(),
+        };
+        assert_eq!(
+            turn.check_audience(&expected).unwrap_err(),
+            "room_recipients_changed"
+        );
+        expected.mode = Some(RoomMode::Auto);
+        turn.check_audience(&expected).unwrap();
+        expected.members.reverse();
+        assert!(turn.check_audience(&expected).is_err());
+        assert!(turn.request_replies(&expected.members).is_err());
+        let direct = ExpectedRoom {
+            mode: None,
+            members: vec![ids[0].clone()],
+        };
+        assert!(turn.check_audience(&direct).is_err());
+        let tagged = format!("@{} review", ids[0]);
+        let single = room_discussion_for(root.path(), &registry, &room.id, &tagged, None);
+        single.check_audience(&direct).unwrap();
+        assert!(single.check_audience(&expected).is_err());
+        turn.request_replies(&ids).unwrap();
+        let run = turn.discussion.unwrap();
+        let chair = &run.members[0];
+        let runtime = BotsRuntime::default();
+        let admission = runtime
+            .begin_group_turn(TurnHand::Person, &room.id, chair)
+            .unwrap();
+        let cancel = runtime
+            .begin_discussion_if_generation(&room.id, admission.generation)
+            .unwrap();
+        assert!(runtime.start_parallel_discussion_guard(
+            &room.id,
+            admission.generation,
+            0,
+            run.members.len(),
+            run.mode,
+            false,
+        ));
+        let host = ParallelWaveHost {
+            config_root: root.path(),
+            local_data_root: root.path(),
+            runtime: &runtime,
+            emit_delta: &|_, _| {},
+            finish_turn: &|id, mood| {
+                runtime.finish_turn(id, mood);
+            },
+        };
+        let shared = TurnSources {
+            attachments: Some("shared attachment"),
+            room_note: Some("shared decision"),
+            history: Some(&[]),
+            ..Default::default()
+        };
+        let outcomes = Mutex::new(RoomResult::new(run.mode, &run.members));
+        let ctx = ParallelWaveContext {
+            registry: &registry,
+            channel_id: &room.id,
+            relay_generation: admission.generation,
+            trigger_seq: 1,
+            phase: DiscussionPhase::Replies,
+            sources: shared,
+            outcomes: &outcomes,
+            reply_targets: &[],
+            last_msg: &Mutex::new(None),
+            disc_cancel: &cancel,
+            spoken_sink: None,
+        };
+        run_room_members(&run.members, &cancel, |id| {
+            run_parallel_discussion_wave_turn_with(
+                &host,
+                &ctx,
+                id,
+                |bot, prompt, _| {
+                    assert_eq!(prompt.exclude_seq, Some(ctx.trigger_seq));
+                    assert_eq!(prompt.sources.attachments, shared.attachments);
+                    assert_eq!(prompt.sources.room_note, shared.room_note);
+                    assert_eq!(
+                        prompt.history(root.path(), &room.id, None).unwrap(),
+                        (String::new(), ctx.trigger_seq)
+                    );
+                    assert!(prompt.input_text.ends_with(turn.person.text));
+                    if &bot.id == chair {
+                        return Err(TurnError::account("private diagnostic".into()));
+                    }
+                    Ok(TurnResult {
+                        text: "없음".into(),
+                        ..Default::default()
+                    })
+                },
+                |_| room_reply_input(turn.person.text),
+                acquire_discussion_slot_with_wait,
+            );
+        });
+        assert!(!cancel.is_cancelled());
+        let result = outcomes.into_inner().unwrap();
+        assert!(result.active().is_empty());
+        assert_eq!(result.answered(), run.members.len() - 1);
+        let page = read_channel_page(root.path(), &room.id, None, run.members.len() + 1).unwrap();
+        assert_eq!(page.messages.len(), run.members.len());
+        for (member, id) in result.members.iter().zip(ids) {
+            assert_eq!(member.bot_id, id);
+            let msg = page
+                .messages
+                .iter()
+                .find(|m| Some(m.seq) == member.seq)
+                .unwrap();
+            assert_eq!(msg.sender_id, id);
+            assert_eq!(msg.reply_to_seq, Some(1));
+            if &id == chair {
+                assert_eq!(member.state, MemberState::Failed);
+                assert_eq!(msg.kind, ChannelMessageKind::TurnFailed);
+                assert!(!msg.text.contains("private diagnostic"));
+            } else {
+                assert_eq!(member.state, MemberState::Answered);
+                assert_eq!(msg.kind, ChannelMessageKind::Bot);
+                assert_eq!(msg.text, "없음");
+            }
+        }
+    }
+
+    #[test]
+    fn room_files_only_cross_workspaces_when_picked_by_the_person() {
+        use crate::cmd::bots::{TurnSources, resolve_composer_attachments_inner};
+        use zerocode_core::bots::ComposerAttachmentInput;
+        let root = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("scope.txt"), "material").unwrap();
+        let file = ComposerAttachmentInput {
+            path: "scope.txt".into(),
+            line_start: None,
+            line_end: None,
+        };
+        for picked in [false, true] {
+            let mut scoped = Vec::new();
+            let (text, _, _) = resolve_composer_attachments_inner(
+                root.path(),
+                "ch-main",
+                std::slice::from_ref(&file),
+                Some(root.path()),
+                |_, _| picked,
+                &mut scoped,
+                |_, _| unreachable!(),
+            )
+            .unwrap();
+            let sources = TurnSources {
+                attachments: Some(&text),
+                workspace_only: &scoped,
+                ..Default::default()
+            };
+            assert!(sources.allowed_in(root.path()));
+            assert_eq!(sources.allowed_in(other.path()), picked);
+        }
+    }
+
+    #[test]
     fn routing_call_count_and_discussion_prompt_regression() {
         use crate::bots_runtime::discussion_hops;
         use crate::bots_store::{
             append_channel_message, create_room, ensure_bot_docs, save_registry,
         };
         use crate::cmd::bots::{compile_prompt_for_turn, room_discussion_for};
+        use zerocode_core::bots::RoomMode;
         use zerocode_core::bots::{
             BotRegistry, ChannelMessage, DiscussionRole, TurnHand, discussion_input,
         };
@@ -39687,17 +40179,15 @@ mod bot_turns {
         )
         .expect("create room");
 
-        // 1. Untagged message in a >=2 member room (discuss = None / Some(false)) -> 3-way chair triage.
+        // 1. Untagged message in a >=2 member room (discuss = None / Some(false)) -> the chair picks the route.
         let triage = room_discussion_for(root, &registry, &room.id, "하이", None);
         let triage_run = triage.discussion.expect("chair triage opens");
-        assert!(!triage_run.force_discuss);
+        assert_eq!(triage_run.mode, RoomMode::Auto);
         assert!(triage.person.mentions.is_empty());
         let triage_false = room_discussion_for(root, &registry, &room.id, "하이", Some(false));
-        assert!(
-            !triage_false
-                .discussion
-                .expect("chair triage opens")
-                .force_discuss
+        assert_eq!(
+            triage_false.discussion.expect("chair triage opens").mode,
+            RoomMode::Auto
         );
         let compact = crate::cmd::bots::compact_member_roster(root, &registry, &triage_run.members);
         assert!(compact.len() <= zerocode_core::bots::MAX_COMPACT_ROSTER_BYTES);
@@ -39711,12 +40201,25 @@ mod bot_turns {
         assert!(triage.person.peer_hops_after_reply("bot-1", 1).is_empty());
 
         // 2. Tagged send ("@bot-2 question") -> 0 peer hops even when discuss = Some(true).
-        let tagged = room_discussion_for(root, &registry, &room.id, "@bot-2 question", Some(true));
+        let mut tagged =
+            room_discussion_for(root, &registry, &room.id, "@bot-2 question", Some(true));
+        assert!(tagged.request_replies(&triage_run.members).is_err());
         assert!(tagged.discussion.is_none());
         assert_eq!(tagged.person.mentions, ["bot-2"]);
         assert!(tagged.person.peer_hops_after_reply("bot-2", 2).is_empty());
 
-        // 3. Explicit discussion (discuss = Some(true)) -> force_discuss = true, exclude_seq, no CHAT_TONE, no roster/DELEGATE.
+        // Only the exact roster shown to the person can receive a request for individual replies.
+        let mut all = room_discussion_for(root, &registry, &room.id, "hello", None);
+        let mut changed = triage_run.members.clone();
+        changed.reverse();
+        assert!(all.request_replies(&changed).is_err());
+        changed.push("bot-unrelated".to_string());
+        assert!(all.request_replies(&changed).is_err());
+        assert!(all.request_replies(&[]).is_err());
+        all.request_replies(&triage_run.members).expect("same room");
+        assert_eq!(all.discussion.unwrap().mode, RoomMode::Everyone);
+
+        // An explicit discussion retains its own protocol, even for a casual greeting.
         let discussed = room_discussion_for(
             root,
             &registry,
@@ -39725,7 +40228,7 @@ mod bot_turns {
             Some(true),
         );
         let run = discussed.discussion.expect("discussion opens");
-        assert!(run.force_discuss);
+        assert_eq!(run.mode, RoomMode::Discuss);
         assert_eq!(run.members, ["bot-1", "bot-2"]);
 
         let chair_input = discussion_input(
@@ -39788,12 +40291,15 @@ mod bot_turns {
         let (prompt, _, _) = compile_prompt_for_turn(
             root,
             &room.id,
-            &registry.bots,
             "bot-2",
-            &hop_user,
-            false,
-            Some(hops[0].reply_to_seq),
-            true,
+            &crate::cmd::bots::TurnPromptSpec {
+                bots: &registry.bots,
+                input_text: &hop_user,
+                force_reanchor: false,
+                exclude_seq: Some(hops[0].reply_to_seq),
+                is_discussion: true,
+                sources: Default::default(),
+            },
         )
         .expect("compile discussion hop prompt");
 
@@ -39831,6 +40337,7 @@ mod bot_turns {
             msg(2, ChannelMessageKind::DiscussionConclusion),
             msg(3, ChannelMessageKind::DiscussionSkip),
             msg(4, ChannelMessageKind::DiscussionSkip),
+            msg(5, ChannelMessageKind::IdeWork),
         ];
         assert_eq!(
             last_discussion_conclusion(&trailing_skips).map(|m| m.seq),
@@ -43669,7 +44176,7 @@ mod bots_providers {
 
     #[test]
     fn composer_attachments_reject_secrets_and_unpicked_outside_paths_and_mask_tokens() {
-        use crate::cmd::bots::resolve_composer_attachments_with_images;
+        use crate::tests::resolve_composer_attachments_with_images;
         use zerocode_core::bots::ComposerAttachmentInput;
 
         let cfg = tempfile::tempdir().expect("cfg");
@@ -43919,7 +44426,7 @@ mod bots_providers {
             &MemberSlotWaitError::SlotTimedOut
         ));
         assert!(!discussion_slot_wait_aborts_round(
-            &MemberSlotWaitError::Busy("resource lock table full".to_string())
+            &MemberSlotWaitError::Busy
         ));
         assert!(discussion_slot_wait_aborts_round(
             &MemberSlotWaitError::Cancelled
@@ -44039,13 +44546,13 @@ mod bots_providers {
     fn parallel_discussion_wave_turn_handles_slot_timeout_runs_conclusion_and_stays_within_max_turns()
      {
         use std::sync::Mutex;
-        use std::sync::atomic::{AtomicBool, AtomicUsize};
+        use std::sync::atomic::AtomicUsize;
 
         use crate::bots_runtime::BotsRuntime;
         use crate::bots_store::{append_channel_message, create_room, read_channel_page};
         use crate::cmd::bots::{
-            BotDeltaEvent, ConcurrencyGate, MemberSlotWaitError, ParallelWaveContext,
-            ParallelWaveHost, TurnResult, run_parallel_discussion_wave_turn_with,
+            BotDeltaEvent, MemberSlotWaitError, ParallelWaveContext, ParallelWaveHost, TurnResult,
+            run_parallel_discussion_wave_turn_with,
         };
         use zerocode_core::bots::{
             BotAppearance, BotMood, BotProvider, BotRegistry, BotRuntimeBinding, BotSpec,
@@ -44143,9 +44650,10 @@ mod bots_providers {
             admission.generation,
             1_100,
             members.len(),
+            zerocode_core::bots::RoomMode::Discuss,
+            true,
         ));
 
-        let gate = ConcurrencyGate::new(2);
         let events: Mutex<Vec<BotDeltaEvent>> = Mutex::new(Vec::new());
         let emit_delta = |delta: BotDeltaEvent, _force: bool| {
             events
@@ -44165,11 +44673,8 @@ mod bots_providers {
         };
 
         let executed_turns = AtomicUsize::new(1); // Chair opening turn already executed.
-        let active_w1 = Mutex::new(vec!["bot-b".to_string(), "bot-c".to_string()]);
-        let completed_w1 = AtomicUsize::new(1);
         let wave1_spoken = Mutex::new(vec![(chair.id.clone(), chair_msg.text.clone())]);
         let last_msg = Mutex::new(Some(chair_msg));
-        let any_cancelled = AtomicBool::new(false);
 
         let wave1_ctx = ParallelWaveContext {
             registry: &registry,
@@ -44177,13 +44682,13 @@ mod bots_providers {
             relay_generation: admission.generation,
             trigger_seq: human_msg.seq,
             phase: DiscussionPhase::Opening,
-            total: members.len(),
-            persist_pass_skip: true,
-            gate: &gate,
-            active: &active_w1,
-            completed: &completed_w1,
+            sources: Default::default(),
+            outcomes: &Mutex::new(zerocode_core::bots::RoomResult::new(
+                zerocode_core::bots::RoomMode::Discuss,
+                &members,
+            )),
+            reply_targets: &[],
             last_msg: &last_msg,
-            any_cancelled: &any_cancelled,
             disc_cancel: &disc_cancel,
             spoken_sink: Some(&wave1_spoken),
         };
@@ -44207,14 +44712,14 @@ mod bots_providers {
                     } else {
                         runtime
                             .begin_discussion_member_turn(ch, bot, 1_200)
-                            .map_err(|err| MemberSlotWaitError::Busy(err.into_message()))
+                            .map_err(|_| MemberSlotWaitError::Busy)
                     }
                 },
             );
         }
 
         assert!(
-            !any_cancelled.load(std::sync::atomic::Ordering::Acquire),
+            !disc_cancel.is_cancelled(),
             "SlotTimedOut must not mark the discussion cancelled after Wave 1"
         );
         let w1_ordered = wave1_spoken
@@ -44224,21 +44729,19 @@ mod bots_providers {
             select_rebuttal_speakers(&members, &registry.bots, &w1_ordered, MAX_REBUTTAL_SPEAKERS);
         assert_eq!(selected, vec!["bot-c".to_string()]);
 
-        let active_w2 = Mutex::new(selected.clone());
-        let completed_w2 = AtomicUsize::new(0);
         let wave2_ctx = ParallelWaveContext {
             registry: &registry,
             channel_id: &info.id,
             relay_generation: admission.generation,
             trigger_seq: human_msg.seq,
             phase: DiscussionPhase::Rebuttal,
-            total: selected.len(),
-            persist_pass_skip: false,
-            gate: &gate,
-            active: &active_w2,
-            completed: &completed_w2,
+            sources: Default::default(),
+            outcomes: &Mutex::new(zerocode_core::bots::RoomResult::new(
+                zerocode_core::bots::RoomMode::Discuss,
+                &selected,
+            )),
+            reply_targets: &[],
             last_msg: &last_msg,
-            any_cancelled: &any_cancelled,
             disc_cancel: &disc_cancel,
             spoken_sink: None,
         };
@@ -44250,48 +44753,68 @@ mod bots_providers {
                 |_bot, _spec, _deadline_ms| {
                     executed_turns.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                     Ok(TurnResult {
-                        text: "Wave 2 rebuttal from Reviewer".to_string(),
-                        metrics: BotTurnMetrics::default(),
+                        text: "PASS".into(),
+                        metrics: BotTurnMetrics {
+                            output_tokens: Some(1),
+                            ..BotTurnMetrics::default()
+                        },
                     })
                 },
-                |_| rebuttal_input(Some("Design"), &human_msg.text, &w1_ordered),
+                |_| {
+                    rebuttal_input(
+                        Some("Design"),
+                        &human_msg.text,
+                        [(101, chair.name.as_str(), "Initial chair framing")],
+                    )
+                    .0
+                },
                 |runtime, ch, bot, _cancel| {
                     runtime
                         .begin_discussion_member_turn(ch, bot, 1_300)
-                        .map_err(|err| MemberSlotWaitError::Busy(err.into_message()))
+                        .map_err(|_| MemberSlotWaitError::Busy)
                 },
             );
         }
 
         assert!(
-            !any_cancelled.load(std::sync::atomic::Ordering::Acquire),
-            "SlotTimedOut must not mark the discussion cancelled after Wave 2"
-        );
-        assert!(
             !disc_cancel.is_cancelled(),
             "SlotTimedOut must not cancel the room discussion token"
         );
 
-        // Wave 3: Chair Conclusion still reserves and persists after bot-b's SlotTimedOut.
-        assert!(
-            rt.reserve_parallel_discussion_turn(&info.id, admission.generation, &chair.id, 1_400)
-                .is_some(),
-            "Chair Conclusion must still run after 1 member SlotTimedOut"
-        );
-        executed_turns.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-        rt.finish_reserved_peer_reply(&info.id, &chair.id);
-        let conclusion_msg = ChannelMessage {
-            seq: 200,
-            channel_id: info.id.clone(),
-            sender_id: chair.id.clone(),
-            kind: ChannelMessageKind::DiscussionConclusion,
-            text: "CONCLUSION: Ship the unified discussion path.".to_string(),
-            reply_to_seq: Some(human_msg.seq),
-            created_at_ms: 1_450,
-            metrics: None,
-            attachments: None,
+        // A timed-out slot does not prevent the real conclusion path from saving its reply.
+        let conclusion = ParallelWaveContext {
+            phase: DiscussionPhase::Synthesizing,
+            outcomes: &Mutex::new(zerocode_core::bots::RoomResult::new(
+                zerocode_core::bots::RoomMode::Discuss,
+                std::slice::from_ref(&chair.id),
+            )),
+            ..wave2_ctx
         };
-        append_channel_message(config_dir.path(), &conclusion_msg).expect("conclusion saved");
+        run_parallel_discussion_wave_turn_with(
+            &host,
+            &conclusion,
+            &chair.id,
+            |_, _, _| {
+                executed_turns.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                Ok(TurnResult {
+                    text: "CONCLUSION: Ship the unified discussion path.".into(),
+                    ..Default::default()
+                })
+            },
+            |_| human_msg.text.clone(),
+            crate::cmd::bots::acquire_discussion_slot_with_wait,
+        );
+        assert_eq!(conclusion.outcomes.lock().unwrap().answered(), 1);
+        let result = wave2_ctx.outcomes.lock().unwrap();
+        assert_eq!(result.answered(), 0);
+        assert_eq!(
+            result.members[0].state,
+            zerocode_core::bots::MemberState::Passed
+        );
+        let usage =
+            crate::bots_usage::compute_channel_usage_rollup(config_dir.path(), &rt, &info.id)
+                .unwrap();
+        assert_eq!(usage.total_output_tokens, 1, "a pass still incurred usage");
 
         let total_executed = executed_turns.load(std::sync::atomic::Ordering::Acquire);
         assert_eq!(total_executed, 4);
@@ -44306,7 +44829,7 @@ mod bots_providers {
             page.messages.iter().any(|m| {
                 m.sender_id == "bot-b"
                     && m.kind == ChannelMessageKind::TurnFailed
-                    && m.text.contains("busy on another turn")
+                    && m.text == zerocode_core::bots::TurnFailure::MemberBusy.word()
             }),
             "bot-b SlotTimedOut must emit a skip TurnFailed row"
         );
@@ -45634,8 +46157,8 @@ mod scm_git_blame_tests {
     #[test]
     fn resolve_composer_attachments_with_images_recognizes_staged_channel_images() {
         use crate::bots_attachments::stage_image_bytes;
-        use crate::cmd::bots::resolve_composer_attachments_with_images;
         use crate::computer_use::screenshot_png::RgbaImage;
+        use crate::tests::resolve_composer_attachments_with_images;
         use zerocode_core::bots::ComposerAttachmentInput;
 
         let cfg = tempfile::tempdir().expect("config");
@@ -45673,11 +46196,9 @@ mod scm_git_blame_tests {
     fn retry_rehydrates_attachments_from_human_ancestor_masks_secrets_and_allows_edits_outside_range()
      {
         use crate::bots_attachments::{channel_attachments_dir, stage_image_bytes};
-        use crate::cmd::bots::{
-            rehydrate_retry_attachments, resolve_composer_attachments_with_images,
-            resolve_retry_prompt,
-        };
+        use crate::cmd::bots::{rehydrate_retry_attachments, resolve_retry_prompt};
         use crate::computer_use::screenshot_png::RgbaImage;
+        use crate::tests::resolve_composer_attachments_with_images;
         use zerocode_core::bots::{ChannelMessage, ChannelMessageKind, ComposerAttachmentInput};
 
         let cfg = tempfile::tempdir().expect("cfg");
@@ -45877,9 +46398,9 @@ mod scm_git_blame_tests {
     #[test]
     fn edited_question_checks_the_original_range_even_beside_a_new_selection() {
         use crate::cmd::bots::{
-            ATTACHMENT_RETRY_RESELECT_ERROR, RetryAttachmentGuard,
-            resolve_composer_attachments_with_images, resolve_send_attachments,
+            ATTACHMENT_RETRY_RESELECT_ERROR, RetryAttachmentGuard, resolve_send_attachments,
         };
+        use crate::tests::resolve_composer_attachments_with_images;
         use zerocode_core::bots::ComposerAttachmentInput;
 
         let cfg = tempfile::tempdir().unwrap();
@@ -45924,11 +46445,9 @@ mod scm_git_blame_tests {
         use crate::bots_attachments::{
             MAX_COMPOSER_ATTACHMENTS, channel_attachments_dir, stage_image_bytes,
         };
-        use crate::cmd::bots::{
-            ATTACHMENT_RETRY_RESELECT_ERROR, rehydrate_retry_attachments,
-            resolve_composer_attachments_with_images,
-        };
+        use crate::cmd::bots::{ATTACHMENT_RETRY_RESELECT_ERROR, rehydrate_retry_attachments};
         use crate::computer_use::screenshot_png::RgbaImage;
+        use crate::tests::resolve_composer_attachments_with_images;
         use zerocode_core::bots::{
             BotMessageAttachmentMeta, ChannelMessage, ChannelMessageKind, ComposerAttachmentInput,
         };
@@ -46156,11 +46675,9 @@ mod scm_git_blame_tests {
         use std::collections::HashSet;
 
         use crate::bots_attachments::{channel_attachments_dir, stage_image_bytes};
-        use crate::cmd::bots::{
-            ATTACHMENT_RETRY_RESELECT_ERROR, rehydrate_retry_attachments,
-            resolve_composer_attachments_with_images,
-        };
+        use crate::cmd::bots::{ATTACHMENT_RETRY_RESELECT_ERROR, rehydrate_retry_attachments};
         use crate::computer_use::screenshot_png::RgbaImage;
+        use crate::tests::resolve_composer_attachments_with_images;
         use zerocode_core::bots::{ChannelMessage, ChannelMessageKind, ComposerAttachmentInput};
 
         let solid_png = |width: u32, height: u32, fill: u8| -> Vec<u8> {
@@ -46586,4 +47103,29 @@ mod multi_repo_tests {
         assert_eq!(report.visited_dirs, 0);
         assert_eq!(report.dirty_repos, 0);
     }
+}
+
+fn resolve_composer_attachments_with_images(
+    config_root: &Path,
+    channel_id: &str,
+    inputs: &[zerocode_core::bots::ComposerAttachmentInput],
+    workspace_root: Option<&Path>,
+    is_picked: impl Fn(&Path) -> bool,
+) -> Result<
+    (
+        String,
+        Vec<zerocode_core::bots::BotMessageAttachmentMeta>,
+        Vec<PathBuf>,
+    ),
+    String,
+> {
+    crate::cmd::bots::resolve_composer_attachments_inner(
+        config_root,
+        channel_id,
+        inputs,
+        workspace_root,
+        |_, path| is_picked(path),
+        &mut Vec::new(),
+        |canonical, _raw_bytes| Ok(canonical.to_path_buf()),
+    )
 }

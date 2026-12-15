@@ -19,7 +19,6 @@ import json
 import math
 import os
 import re
-import math
 import statistics
 import sys
 import time
@@ -33,6 +32,7 @@ STATE = "state.json"
 BENCH_RUN = "bench-run.json"
 # A reflex run's verdict and numbers, as fixture_reflex.py judged them.
 REFLEX_RUN = "reflex-run.json"
+RTS_SCENARIO = "rts-fixture"
 # The walk report the one evidence writer leaves beside steps.jsonl (walk-NNN.json):
 # per step the phases the run closure timed, per walk resolve/report.
 WALK_PREFIX = "walk-"
@@ -91,32 +91,55 @@ def read_steps(folder):
     return read_lines(folder, STEPS)
 
 
-def read_lines(folder, name):
-    """A folder's JSON-lines file, one object a line; a broken line is skipped
-    and a missing file is empty."""
+def evidence_object(text):
+    """The bench writers emit one JSON object, with unique keys and finite numbers."""
+    def unique(pairs):
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError("duplicate key")
+        return obj
+
+    def finite(number):
+        value = float(number)
+        if not math.isfinite(value):
+            raise ValueError("nonfinite number")
+        return value
+
+    obj = json.loads(text, object_pairs_hook=unique, parse_constant=finite, parse_float=finite)
+    if not isinstance(obj, dict):
+        raise ValueError("expected a JSON object")
+    return obj
+
+
+def read_lines(folder, name, *, strict=False):
+    """Step logs tolerate missing files and skip bad lines. Evidence must opt
+    into strict reading so a lost line cannot turn a failed run into a pass."""
     rows = []
     try:
         with open(os.path.join(folder, name), encoding="utf-8") as handle:
             for line in handle:
-                line = line.strip()
-                if not line:
-                    continue
                 try:
-                    row = json.loads(line)
-                except json.JSONDecodeError:
+                    row = evidence_object(line) if strict else json.loads(line)
+                except (ValueError, RecursionError):
+                    if strict:
+                        raise
                     continue
                 if isinstance(row, dict):
                     rows.append(row)
-    except OSError:
+    except (OSError, UnicodeError):
+        if strict:
+            raise
         return []
     return rows
 
 
-def read_json(folder, name):
+def read_json(folder, name, *, strict=False):
     try:
         with open(os.path.join(folder, name), encoding="utf-8") as handle:
-            return json.load(handle)
-    except (OSError, json.JSONDecodeError):
+            return evidence_object(handle.read()) if strict else json.load(handle)
+    except (OSError, ValueError, RecursionError):
+        if strict:
+            raise
         return None
 
 
@@ -288,6 +311,17 @@ def reflex_row(folder, judged):
     """A reflex run's row: the oracle's verdict and success (None when a
     person, a deaf monitor or the runner stopped it: not judged), and its
     numbers — every count from the fixture's own record."""
+    if judged.get("scenario") == RTS_SCENARIO and "completed" in judged:
+        # The RTS desk writes a flat score. Keep stopped attempts in its
+        # denominator. A legacy peak-only result has no completion evidence.
+        pilot = judged.get("autopilot") or {}
+        passed = judged.get("passed") is True and judged["completed"] is True and judged.get("errors") == []
+        return {**judged, "folder": folder, "lane": "reflex", "success": passed,
+                "verdict": "pass" if passed else "fail", "failed_checks": judged.get("errors"),
+                "hits": judged.get("actions"), "apm_steady": judged.get("active_apm"),
+                "oracle_goal": judged.get("goal_oracle"), "wrong_inputs": judged.get("wrong"),
+                "plans": pilot.get("plans"), "sources": pilot.get("sources"), "applied": pilot.get("applied"),
+                "roads_add_up": pilot.get("roads_add_up")}
     measured = judged.get("measure") or {}
     verdict = judged.get("verdict") or {}
     reaction = measured.get("appear_to_press_ms") or {}
@@ -324,6 +358,9 @@ def reflex_row(folder, judged):
         "floors": judged.get("floors") or {},
         # The autopilot's own columns (t-10223 R9): None for a person's plan.
         "goal_to_first_press_ms": measured.get("goal_to_first_press_ms"),
+        "goal_to_first_hit_ms": measured.get("goal_to_first_hit_ms"),
+        "scene_to_first_hit_ms": measured.get("scene_to_first_hit_ms") or {},
+        "between_actions": measured.get("between_actions"),
         "replan_gap_ms": measured.get("replan_gap_ms") or {},
         "applied": piloted.get("applied"),
         "not_carried_out": piloted.get("invalid"),
@@ -340,7 +377,7 @@ def reflex_row(folder, judged):
 
 
 REFLEX_MEDIANS = ("apm", "apm_steady", "oracle", "oracle_goal", "decisions", "preparation_s", "wall_s",
-                  "goal_to_first_press_ms", "plans")
+                  "goal_to_first_press_ms", "goal_to_first_hit_ms", "plans")
 # The autopilot's decisions carried out, in the order a column prints them.
 REFLEX_DECISIONS = ("continue", "pause", "replan")
 
@@ -362,7 +399,8 @@ def summarize_reflex(rows, values=None):
         entry = {"scenario": group[0].get("scenario"), "config": group[0].get("config"), "runs": len(group),
                  "judged": len(judged), "passed": sum(1 for row in judged if row["success"]),
                  "wrong_inputs": sum(int(row.get("wrong_inputs") or 0) for row in judged),
-                 "apm_floor": 60_000 / values["human_step_ms"]}
+                 "apm_floor": (values["rts_floor"]["apm"] if group[0].get("scenario") == RTS_SCENARIO
+                               else 60_000 / values["human_step_ms"])}
         for name in REFLEX_MEDIANS:
             seen = [row[name] for row in judged if isinstance(row.get(name), (int, float))]
             entry["median_" + name] = statistics.median(seen) if seen else None
@@ -376,12 +414,13 @@ def summarize_reflex(rows, values=None):
                 roads[road] = roads.get(road, 0) + int((count or {}).get("n") or 0)
         entry["roads"] = roads
         for name, column in (("replan_gap", "replan_gap_ms"), ("l1_rtt", "l1_rtt_ms"),
+                             ("scene_to_first_hit", "scene_to_first_hit_ms"),
                              ("appear_to_receive", "appear_to_receive_ms"), ("press_to_receive", "press_to_receive_ms")):
             for share in ("p50", "p95"):
                 seen = [row[column][share] for row in judged
                         if isinstance((row.get(column) or {}).get(share), (int, float))]
                 entry[f"median_{name}_{share}"] = statistics.median(seen) if seen else None
-        for name in ("appear_to_receive", "press_to_receive"):
+        for name in ("appear_to_receive", "press_to_receive", "scene_to_first_hit"):
             entry[name + "_n"] = sum(int((row.get(name + "_ms") or {}).get("n") or 0) for row in judged)
         piloted = [row for row in judged if row.get("applied") is not None]
         entry["applied"] = {word: sum(int(row["applied"].get(word) or 0) for row in piloted)
@@ -400,8 +439,9 @@ def render_reflex(summary):
     lines = ["| scenario | config | runs | pass | APM (goal) | APM (steady) | wrong | oracle | decisions | "
              "appear→press p50/p95/p99 ms | roads | goal→press ms | plans | applied c/p/r | re-plan gap ms | "
              "L1 RTT p50/p95 ms | tokens in/out | $ | appear→receive p50/p95 ms (run medians) [n] | "
-             "press→receive p50/p95 ms (run medians) [n] |",
-             "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
+             "press→receive p50/p95 ms (run medians) [n] | goal→first hit ms | "
+             "scene→first hit on first try p50/p95 ms (run medians) [n] |"]
+    lines.append("|" + "---|" * (lines[0].count("|") - 1))
     for entry in summary.values():
         roads = ", ".join(f"{road} {count}" for road, count in entry["roads"].items()) or "-"
         reaction = "/".join(fmt_n(entry["reaction_" + name]) for name in ("p50", "p95", "p99"))
@@ -421,7 +461,9 @@ def render_reflex(summary):
             f"{reaction} | {roads} | {fmt_n(entry['median_goal_to_first_press_ms'])} | "
             f"{fmt_n(entry['median_plans'])} | {applied} | {fmt_n(entry['median_replan_gap_p50'])} | {rtt} | "
             f"{tokens} | {usd} | {received} [{entry['appear_to_receive_n']}] | "
-            f"{delivery} [{entry['press_to_receive_n']}] |")
+            f"{delivery} [{entry['press_to_receive_n']}] | {fmt_n(entry['median_goal_to_first_hit_ms'])} | "
+            f"{fmt_n(entry['median_scene_to_first_hit_p50'])}/{fmt_n(entry['median_scene_to_first_hit_p95'])} "
+            f"[{entry['scene_to_first_hit_n']}] |")
     return "\n".join(lines)
 
 

@@ -26,16 +26,25 @@ pub fn normalized(tool: &str, argv: &[String]) -> Result<Vec<String>, String> {
 
 /// Payload positions, not selectors or the text a check searches for.
 pub fn value_positions(tool: &str, argv: &[String]) -> Vec<usize> {
-    let needle = tool == "computer"
-        && argv
-            .first()
-            .and_then(|word| verb_method(word))
-            .is_some_and(|method| {
-                matches!(
-                    method,
-                    ComputerMethod::Click | ComputerMethod::Find | ComputerMethod::WaitFor
-                )
-            });
+    let method = (tool == "computer")
+        .then(|| argv.first().and_then(|word| verb_method(word)))
+        .flatten();
+    if matches!(
+        method,
+        Some(ComputerMethod::Batch | ComputerMethod::Parallel)
+    ) {
+        // The parent may be refused before its children are parsed. Mask
+        // entire payloads, including malformed or --commands=... forms.
+        // Each child that ran already has its own independently masked line.
+        return (1..argv.len())
+            .filter(|&at| !matches!(argv[at].as_str(), "--commands" | "--background" | "--json"))
+            .collect();
+    }
+    let recipe = method == Some(ComputerMethod::RecipeRun);
+    let needle = matches!(
+        method,
+        Some(ComputerMethod::Click | ComputerMethod::Find | ComputerMethod::WaitFor)
+    );
     let browser_text = tool == "browser"
         && argv
             .first()
@@ -43,6 +52,9 @@ pub fn value_positions(tool: &str, argv: &[String]) -> Vec<usize> {
     (0..argv.len())
         .filter(|&index| {
             browser_text && index + 1 == argv.len()
+                || recipe
+                    && ((index > 0 && argv[index - 1] == "--params")
+                        || argv[index].starts_with("--params="))
                 || !needle && index > 0 && matches!(argv[index - 1].as_str(), "--text" | "--value")
                 || index > 0 && argv[index - 1] == crate::computer_sheet::SHEET_CELLS_FLAG
         })

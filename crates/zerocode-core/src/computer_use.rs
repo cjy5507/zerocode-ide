@@ -564,6 +564,10 @@ pub const MARK_HIT_DEPTH: usize = 32;
 /// pressed (2026-11-16). A kept look holds no picture: its marks' places and
 /// words, some tens of KiB.
 pub const MARK_LOOKS_KEPT: usize = 256;
+
+/// A group in flight occupies a worker and a connection to the helper.
+/// Larger requests share these slots and the original request deadline.
+pub const PARALLEL_AT_ONCE: usize = 64;
 /// The presses the element path tries, in order: the macOS helper's actions
 /// (`performClickAction`, a source contract holds it) and the Windows
 /// provider's UIA patterns (which read this table). An element of any role
@@ -877,9 +881,8 @@ pub fn guard_table() -> Map<String, Value> {
 /// Its count shares the existing recipe sequence budget. This bounds one
 /// plan and its result envelope without imposing an input rate.
 pub const COMPUTER_BATCH_MAX_STEPS: usize = RECIPE_STEPS;
-/// What a batch's steps may ask to wait, together — waits, holds, and the
-/// budgets of `wait-for` and `sound-wait`: half the bridge's deadline, the
-/// other half for the steps' own work and the answer's trip back.
+/// A batch can spend half the bridge's deadline waiting, including control
+/// waits for `set-value`. The rest covers the work and the reply.
 pub const COMPUTER_BATCH_MAX_WAIT_MS: u64 = COMPUTER_USE_DEADLINE_SECONDS * 1_000 / 2;
 /// The batch stops starting steps this long before the bridge's deadline, so
 /// its answer — which steps ran — still reaches the caller.
@@ -1014,21 +1017,14 @@ pub const WATCH_UNTIL: &[&str] = &["change", "quiet"];
 /// the helper keeps each one until the window has it on disk and says so, and
 /// a queue the window left full ends the run instead of the receipts.
 pub const REFLEX_COLLECT_MS: u64 = 1_000;
-/// How often, between two collects, an autopilot carries out what came back
-/// since the last one — a reflex decision's answer, a plan a model finished
-/// writing — without reading anything from the helper (t-22110). Before it,
-/// an answer waited for the next collect, up to a whole one: the hand kept
-/// pressing on a premise the teacher had already refused. A twentieth of a
-/// collect: the bench's own poll of the run's status (`reflex_safety.poll_ms`,
-/// 50 ms), short against the collect and long against the wire's jitter.
+/// Longest sleep between checks of the helper session. A decision or
+/// background plan wakes the collector as soon as its answer is queued.
 pub const REFLEX_SETTLE_MS: u64 = REFLEX_COLLECT_MS / 20;
 /// The oldest a reading may be when the reflex decision about it is carried
 /// out (t-10223 §2.2): the time since the window read the run's status plus
-/// the age its capture already had then (`lastCaptureAgeNs`). An answer is
-/// read one collect after it was asked at the soonest, so two collects is as
-/// old as a reading gets and still be the scene the hand acts in; past it the
-/// answer is the teacher's word on a scene gone by. Whether the scene itself
-/// moved (`staleForCurrent`) is the row's other word, apart from this one.
+/// the age its capture already had then (`lastCaptureAgeNs`). Delivery
+/// can wake the collector immediately. The capture and scene checks
+/// still apply independently of how quickly an answer came back.
 pub const REFLEX_APPLY_MAX_AGE_MS: u64 = 2 * REFLEX_COLLECT_MS;
 /// How many collects running every detector must have read nothing — each
 /// unknown, or no target — before a pause the reflex decision carried out
@@ -1056,9 +1052,8 @@ pub const REFLEX_ESCALATE_AFTER: u32 = crate::jev::promote::FALLBACKS_THAT_END_I
 /// from its refusals rather than from a second copy of its grammar.
 pub const REFLEX_PLAN_RETRIES: u32 = 2;
 /// The wall one plan request waits for its answer: a quarter of the longest
-/// run the table allows. While a new plan is written the hand stands still,
-/// and a plan that takes longer than a quarter of the run it is for has cost
-/// the run more than it can win back.
+/// run the table allows. A healthy run can keep acting during a re-plan.
+/// A paused run stays still until a replacement is admitted.
 pub const REFLEX_PLAN_DEADLINE_MS: u64 =
     crate::computer_use_protocol::reflex::LIMITS.max_run_ns / 4 / 1_000_000;
 /// The most a plan's answer may spend, in tokens. A plan at every bound of
@@ -1181,10 +1176,15 @@ pub const fn handoff_ms(asked: Option<u64>) -> u64 {
 /// still answering is never cut off by a clock meant for a machine.
 #[must_use]
 pub fn computer_deadline_ms(argv: &[String]) -> u64 {
+    parsed_deadline_ms(parse_command(argv).ok().as_ref())
+}
+
+/// The same deadline for a caller that already parsed the request. Invalid
+/// words still get the ordinary time to return their refusal.
+#[must_use]
+pub fn parsed_deadline_ms(parsed: Option<&ComputerCommand>) -> u64 {
     let base = COMPUTER_USE_DEADLINE_SECONDS * 1_000;
-    let Ok(command) = parse_command(argv) else {
-        return base;
-    };
+    let Some(command) = parsed else { return base };
     match command.method {
         ComputerMethod::Handoff => {
             handoff_ms(command.params.get("timeoutMs").and_then(Value::as_u64))
@@ -1195,10 +1195,12 @@ pub fn computer_deadline_ms(argv: &[String]) -> u64 {
                     0
                 }
         }
-        ComputerMethod::Batch => batch_deadline_ms(&batch_steps(&command)),
-        ComputerMethod::Parallel => parallel_steps(&command)
-            .iter()
-            .map(|group| batch_deadline_ms(group))
+        ComputerMethod::Batch => group_deadline_ms(&command.params[BATCH_COMMANDS_FLAG]),
+        ComputerMethod::Parallel => command.params[BATCH_COMMANDS_FLAG]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(group_deadline_ms)
             .max()
             .unwrap_or(base),
         // A repeat holds until the person stops it, its bound, or the
@@ -1222,8 +1224,7 @@ pub fn batch_steps(command: &ComputerCommand) -> Vec<Vec<String>> {
     command
         .params
         .get(BATCH_COMMANDS_FLAG)
-        .cloned()
-        .and_then(|steps| serde_json::from_value(steps).ok())
+        .and_then(|steps| Vec::deserialize(steps).ok())
         .unwrap_or_default()
 }
 
@@ -1231,12 +1232,13 @@ pub fn batch_steps(command: &ComputerCommand) -> Vec<Vec<String>> {
 const PARALLEL_LOOK_EXAMPLE: &str =
     r#"'[[["get-app-state","--app","<one app>"]],[["get-app-state","--app","<another>"]]]'"#;
 
-/// A `parallel`'s groups: a JSON array of batches, each checked as a batch is,
-/// and each run at once with the others. A group may instead be one look at
-/// one app, so several apps are read in one call. As many groups as there are
-/// apps to work in: two groups that name one app take turns there, and the
-/// measured sixty-four at once pressed nothing wrong (2026-11-15).
+/// Checked batches and single-app looks. Groups using the same app run in
+/// request order, independent groups can run together.
 pub fn parallel_groups(raw: &str) -> Result<Vec<Vec<Vec<String>>>, String> {
+    checked_parallel(raw, false)
+}
+
+fn checked_parallel(raw: &str, background: bool) -> Result<Vec<Vec<Vec<String>>>, String> {
     let groups: Vec<Value> = serde_json::from_str(raw).map_err(|_| {
         format!(
             "--{BATCH_COMMANDS_FLAG} is a JSON array of batches, each an array of command lines"
@@ -1246,14 +1248,16 @@ pub fn parallel_groups(raw: &str) -> Result<Vec<Vec<Vec<String>>>, String> {
         return Err("a parallel holds one batch or more (this one has none)".into());
     }
     groups
-        .iter()
+        .into_iter()
         .enumerate()
         .map(|(at, group)| {
             let batch = at + 1;
-            if let Some(look) = parallel_look(group) {
+            let steps = serde_json::from_value::<Vec<Vec<String>>>(group)
+                .map_err(|_| format!("batch {batch}: {}", batch_usage()))?;
+            if let Some(look) = parallel_look(&steps, background) {
                 return look.map_err(|why| format!("batch {batch}: {why}"));
             }
-            let steps = batch_commands(&group.to_string())
+            let steps = normalise_steps(steps, background)
                 .map_err(|why| format!("batch {batch}: {why}"))?;
             match steps
                 .iter()
@@ -1274,8 +1278,10 @@ pub fn parallel_groups(raw: &str) -> Result<Vec<Vec<Vec<String>>>, String> {
 /// (a batch). A look goes alone in its group and names its app: its answer is
 /// that app's whole reading, and nothing a later step in the group could make
 /// stale stands beside it.
-fn parallel_look(group: &Value) -> Option<Result<Vec<Vec<String>>, String>> {
-    let steps: Vec<Vec<String>> = serde_json::from_value(group.clone()).ok()?;
+fn parallel_look(
+    steps: &[Vec<String>],
+    background: bool,
+) -> Option<Result<Vec<Vec<String>>, String>> {
     let looks = |step: &Vec<String>| {
         step.first()
             .and_then(|verb| verb_method(verb))
@@ -1292,7 +1298,12 @@ fn parallel_look(group: &Value) -> Option<Result<Vec<Vec<String>>, String>> {
     let checked = flags_apart(&steps[0])
         .map(|step| walked_step(step, true))
         .and_then(|step| {
-            let command = parse_command(&step)?;
+            let command = checked_step(&step, background)?;
+            if command.params["restoreWindow"] == true {
+                return Err(
+                    "a look in a parallel cannot activate a window with --restore-window".into(),
+                );
+            }
             if command.params.get("app").is_none() {
                 return Err(format!(
                     "a look in a parallel names its app with --app — {PARALLEL_LOOK_EXAMPLE}"
@@ -1331,8 +1342,7 @@ pub fn parallel_steps(command: &ComputerCommand) -> Vec<Vec<Vec<String>>> {
     command
         .params
         .get(BATCH_COMMANDS_FLAG)
-        .cloned()
-        .and_then(|groups| serde_json::from_value(groups).ok())
+        .and_then(|groups| Vec::deserialize(groups).ok())
         .unwrap_or_default()
 }
 
@@ -1340,12 +1350,24 @@ pub fn parallel_steps(command: &ComputerCommand) -> Vec<Vec<Vec<String>>> {
 /// be asked about when it has any.
 #[must_use]
 pub fn batch_deadline_ms(steps: &[Vec<String>]) -> u64 {
+    deadline_for_steps(steps.iter().filter_map(|step| verb_of(step)))
+}
+
+/// Read only verb names. The deadline never needs copies of the steps'
+/// arguments, which can include a full form's values.
+fn group_deadline_ms(group: &Value) -> u64 {
+    deadline_for_steps(
+        group
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|step| verb_method(step.get(0)?.as_str()?)),
+    )
+}
+
+fn deadline_for_steps(mut methods: impl Iterator<Item = ComputerMethod>) -> u64 {
     let base = COMPUTER_USE_DEADLINE_SECONDS * 1_000;
-    let presses = steps.iter().any(|step| {
-        step.first()
-            .and_then(|verb| verb_method(verb))
-            .is_some_and(ComputerMethod::presses)
-    });
+    let presses = methods.any(ComputerMethod::presses);
     if presses {
         base + COMPUTER_CONFIRM_TIMEOUT_MS + COMPUTER_BRIDGE_GRACE_MS
     } else {
@@ -1358,11 +1380,86 @@ pub fn batch_deadline_ms(steps: &[Vec<String>]) -> u64 {
 /// the first step runs, and normalised: every step answers an envelope, and
 /// an app step's picture is not taken.
 pub fn batch_commands(raw: &str) -> Result<Vec<Vec<String>>, String> {
-    let steps: Vec<Vec<String>> = serde_json::from_str(raw).map_err(|_| {
-        format!(
-            "--{BATCH_COMMANDS_FLAG} is a JSON array of command lines, e.g. '[[\"mouse-click\",\"--x\",\"10\",\"--y\",\"20\"],[\"type\",\"--text\",\"hi\"]]'"
-        )
-    })?;
+    checked_batch(raw, false)
+}
+
+/// Check the whole request before any step runs. The policy is applied
+/// again on dispatch, including on each parallel worker thread.
+fn checked_step(step: &[String], background: bool) -> Result<ComputerCommand, String> {
+    let mut command = parse_command(step)?;
+    if background {
+        crate::computer_use_protocol::execution::InputPolicy::Background
+            .prepare(&mut command)
+            .map_err(|_| "--background cannot include a step that needs the desktop".to_owned())?;
+        check_background_target(&command)?;
+    }
+    Ok(command)
+}
+
+/// Refusals known from the parsed arguments alone, whether the step or its
+/// enclosing batch requested background input. App and control state still
+/// have to be checked by the provider at dispatch.
+fn check_background_target(command: &ComputerCommand) -> Result<(), String> {
+    let params = &command.params;
+    match command.method {
+        ComputerMethod::Click if params["ocr"] == true => {
+            Err("--background cannot include a click by --ocr".into())
+        }
+        ComputerMethod::WaitFor if params.get("app").is_none() => Err(
+            "--background requires wait-for --app. A desktop-wide search has no app target.".into(),
+        ),
+        ComputerMethod::PressKey | ComputerMethod::Hotkey
+            if params["key"]
+                .as_str()
+                .is_some_and(background_clipboard_chord) =>
+        {
+            Err("--background cannot use a shared clipboard shortcut".into())
+        }
+        ComputerMethod::PerformSecondaryAction
+            if params["action"].as_str().is_some_and(raises_or_opens_menu) =>
+        {
+            Err("--background cannot raise a window or open a menu".into())
+        }
+        _ => Ok(()),
+    }
+}
+
+/// `BackgroundInput.deskActions` in either spelling the helper accepts.
+fn raises_or_opens_menu(action: &str) -> bool {
+    use crate::computer_use_protocol::render::pretty_action;
+    ["AXRaise", "AXShowMenu"].into_iter().any(|raw| {
+        action.eq_ignore_ascii_case(raw) || action.eq_ignore_ascii_case(&pretty_action(raw))
+    })
+}
+
+/// The macOS helper's `KeyboardInputSafety.usesClipboard` applies to both
+/// window keys and menu shortcuts. Use the same part boundaries as the CLI.
+fn background_clipboard_chord(key: &str) -> bool {
+    use crate::computer_use_protocol::keys::{Modifier, Platform, parse_key_spec};
+    let key = key.split('+').map(str::trim).collect::<Vec<_>>().join("+");
+    let Ok(chord) = parse_key_spec(&key) else {
+        return false;
+    };
+    let shift = chord.modifiers.contains(&Modifier::Shift);
+    chord.pastes_on(Platform::MacOs)
+        || chord.primary_with("c", Platform::MacOs)
+        || chord.primary_with("x", Platform::MacOs)
+        || (chord.key == "insert" && (shift || chord.modifiers.contains(&Modifier::Control)))
+        || (chord.key == "delete" && shift)
+}
+
+fn checked_batch(raw: &str, background: bool) -> Result<Vec<Vec<String>>, String> {
+    let steps = serde_json::from_str(raw).map_err(|_| batch_usage())?;
+    normalise_steps(steps, background)
+}
+
+fn batch_usage() -> String {
+    format!(
+        "--{BATCH_COMMANDS_FLAG} is a JSON array of command lines, e.g. '[[\"mouse-click\",\"--x\",\"10\",\"--y\",\"20\"],[\"type\",\"--text\",\"hi\"]]'"
+    )
+}
+
+fn normalise_steps(steps: Vec<Vec<String>>, background: bool) -> Result<Vec<Vec<String>>, String> {
     let most = COMPUTER_BATCH_MAX_STEPS;
     if steps.is_empty() || steps.len() > most {
         return Err(format!(
@@ -1422,8 +1519,8 @@ pub fn batch_commands(raw: &str) -> Result<Vec<Vec<String>>, String> {
         if method.is_app_act() && !step.iter().any(|word| word == "--no-state") {
             step.push("--no-state".to_owned());
         }
-        let command =
-            parse_command(&step).map_err(|error| format!("step {n} ({verb}): {error}"))?;
+        let command = checked_step(&step, background)
+            .map_err(|error| format!("step {n} ({verb}): {error}"))?;
         if let Some(why) = walked_step_refusal(&step, &command) {
             return Err(format!("step {n} ({verb}): {why}"));
         }
@@ -1637,6 +1734,14 @@ pub const HOLD_WAIT_FOR: Hold = Hold {
     absent_ms: COMPUTER_WAIT_FOR_MAX_MS,
     besides_ms: 0,
 };
+/// The macOS provider's `Actionability.defaultWaitMs` and `longestWaitMs`.
+/// A zero timeout asks for one attempt without waiting for the control.
+const HOLD_SET_VALUE: Hold = Hold {
+    method: ComputerMethod::SetValue,
+    max_ms: 10_000,
+    absent_ms: 2_000,
+    ..HOLD_WAIT_FOR
+};
 pub const HOLD_RUN: Hold = Hold {
     method: ComputerMethod::Run,
     asked_by: Some(HoldFlag {
@@ -1668,6 +1773,7 @@ pub const COMPUTER_HOLDS: &[Hold] = &[
         ..HOLD_WAIT
     },
     HOLD_WAIT_FOR,
+    HOLD_SET_VALUE,
     Hold {
         method: ComputerMethod::SoundWait,
         ..HOLD_WAIT_FOR
@@ -1720,8 +1826,8 @@ pub fn held_ms(command: &ComputerCommand) -> u64 {
 }
 
 /// What one batch step asks to wait: its hold by the verb's table — refused
-/// and named when the flag is missing and would count as the table's whole
-/// budget.
+/// and named when the flag is missing and the default alone exceeds the
+/// whole batch's budget. Short defaults count even with no flag.
 fn declared_wait_ms(command: &ComputerCommand) -> Result<u64, String> {
     let Some(hold) = hold_of(command.method) else {
         return Ok(0);
@@ -1730,7 +1836,7 @@ fn declared_wait_ms(command: &ComputerCommand) -> Result<u64, String> {
     let held = hold.held_ms(asked);
     if let Some(asked_by) = hold.asked_by
         && asked.is_none()
-        && hold.absent_ms > 0
+        && held > COMPUTER_BATCH_MAX_WAIT_MS
     {
         return Err(format!(
             "has no --{} and would count as {held} ms — give it one",
@@ -4261,37 +4367,13 @@ fn app_on_the_desktop_hand(method: ComputerMethod) -> crate::computer_use_protoc
     )
 }
 
-/// Whether `--background` on a batch or a parallel itself is read and changes
-/// nothing. Where the platform acts in a window without the shared desktop
-/// (`background_road`), the walk stays in the background under either input
-/// policy and only a step that says --foreground takes the desktop: the flag
-/// says what already holds, and models write it there from the manual's first
-/// line. Where there is no such road it stays a refusal, as it is on a lone
-/// step: dropped quietly, an agent would go on by the person's pointer
-/// believing it had asked not to.
-fn walk_background_says_nothing_new(
-    method: ComputerMethod,
-    flags: &BTreeMap<String, Option<String>>,
-    background_road: bool,
-) -> bool {
-    background_road
-        && matches!(method, ComputerMethod::Batch | ComputerMethod::Parallel)
-        && flags.get("background") == Some(&None)
-}
-
 /// [`parse_command`] past its verb: the flags it was given, read and checked.
 fn parse_flags(
     method: ComputerMethod,
-    mut flags: BTreeMap<String, Option<String>>,
+    flags: BTreeMap<String, Option<String>>,
 ) -> Result<ComputerCommand, String> {
     let json = flags.contains_key("json");
-    if walk_background_says_nothing_new(
-        method,
-        &flags,
-        crate::computer_use_protocol::execution::HAS_BACKGROUND_ROAD,
-    ) {
-        flags.remove("background");
-    }
+    let background = flags.contains_key("background");
     reject_unknown(method, &flags)?;
     if flags.contains_key("instant")
         && let Some(refusal) = crate::computer_use_protocol::reflex::instant_pointer_refusal(
@@ -4516,20 +4598,30 @@ fn parse_flags(
     if method == ComputerMethod::Batch
         && let Some(raw) = optional_string(&flags, BATCH_COMMANDS_FLAG)?
     {
-        params.insert(BATCH_COMMANDS_FLAG.into(), json!(batch_commands(&raw)?));
+        params.insert(
+            BATCH_COMMANDS_FLAG.into(),
+            json!(checked_batch(&raw, background)?),
+        );
     }
     if method == ComputerMethod::Parallel
         && let Some(raw) = optional_string(&flags, BATCH_COMMANDS_FLAG)?
     {
-        params.insert(BATCH_COMMANDS_FLAG.into(), json!(parallel_groups(&raw)?));
+        params.insert(
+            BATCH_COMMANDS_FLAG.into(),
+            json!(checked_parallel(&raw, background)?),
+        );
     }
 
     validate(method, &flags, &params)?;
-    Ok(ComputerCommand {
+    let command = ComputerCommand {
         method,
         params: Value::Object(params),
         json,
-    })
+    };
+    if background {
+        check_background_target(&command)?;
+    }
+    Ok(command)
 }
 
 /// What every act in one app may also say. How long to wait for its control,
@@ -4921,6 +5013,11 @@ pub(crate) fn allowed(method: ComputerMethod) -> &'static [&'static str] {
         ComputerMethod::SoundRead => &["json", "after"],
         ComputerMethod::SoundWait => &["json", "label", "min-confidence", "timeout-ms", "after"],
         ComputerMethod::Watch => &["json", "until", "timeout-ms", "display"],
+        ComputerMethod::Batch | ComputerMethod::Parallel
+            if crate::computer_use_protocol::execution::HAS_BACKGROUND_ROAD =>
+        {
+            &["json", BATCH_COMMANDS_FLAG, "background"]
+        }
         ComputerMethod::Batch | ComputerMethod::Parallel => &["json", BATCH_COMMANDS_FLAG],
         ComputerMethod::Walk => &[
             "background",
@@ -4997,7 +5094,13 @@ fn validate(
         if flags.contains_key("restore-window") {
             return Err("--background cannot be combined with --restore-window".into());
         }
-        if !params.contains_key("app") && !params.contains_key("mark") {
+        if flags.contains_key("foreground") {
+            return Err("--background cannot be combined with --foreground".into());
+        }
+        if !matches!(method, ComputerMethod::Batch | ComputerMethod::Parallel)
+            && !params.contains_key("app")
+            && !params.contains_key("mark")
+        {
             return Err("--background requires --app or a pinned --mark".into());
         }
     }
@@ -5295,6 +5398,9 @@ fn validate(
                 return Err(
                     "wait-for watches either a window title or an element, not both".into(),
                 );
+            }
+            if has("window") && (has("windowId") || has("windowIndex")) {
+                return Err("wait-for --window matches titles in --app or on the desktop. It cannot select a window by index or ID.".into());
             }
             if !has("window") && !has("app") && !has("ocr") {
                 return Err(
@@ -5914,7 +6020,7 @@ pub fn usage() -> String {
     const KEY_POSITION_HELP: &str = "    sends a key position through the active input source. With Korean input, Latin letter keys produce Hangul.";
     let text = [
         "zerocode-computer — inspect and operate local desktop apps",
-        "  --background: macOS app/window-scoped input; no activation, shared pointer, clipboard or desktop fallback",
+        "  --background: macOS app/window-scoped input. Applies to every batch or parallel step. Conflicts fail before input. No activation, shared pointer, clipboard or desktop fallback.",
         "  zerocode-computer <verb> --help   that verb's lines alone",
         "",
         "  zerocode-computer capabilities [--json]",
@@ -5979,8 +6085,8 @@ pub fn usage() -> String {
         "  zerocode-computer window-focus|window-minimize|window-zoom|window-close --id <window-id> [--json]",
         "  zerocode-computer window-move --id <window-id> --x X --y Y [--json]",
         "  zerocode-computer window-resize --id <window-id> --width W --height H [--json]",
-        "  zerocode-computer parallel --commands '[[<a batch>],[<another batch>]]' [--json]",
-        "      (several apps at once, as many as there are apps: each batch keeps its own order, they run together, and result.groups holds every batch's result;",
+        "  zerocode-computer parallel --commands '[[<a batch>],[<another batch>]]' [--background] [--json]",
+        &format!("      (up to {PARALLEL_AT_ONCE} independent groups at once. Groups sharing an app or the desktop take turns in request order. One deadline covers all groups and result.groups keeps their order."),
         "       a group may be one look instead, so several apps are read in one call: '[[[\"get-app-state\",\"--app\",\"A\"]],[[\"get-app-state\",\"--app\",\"B\"]]]')",
         "  zerocode-computer clipboard-read [--json]",
         "  zerocode-computer clipboard-write --text <text> [--json]",
@@ -5995,7 +6101,7 @@ pub fn usage() -> String {
         "  the meaning layer — find, wait for, read (--ocr reads pixels when the tree is empty):",
         "  zerocode-computer find (--app <app> | --ocr [--display N] [--region x,y,w,h]) (--text <t> | --role <r> [--label <l>]) [--json]",
         "  zerocode-computer wait-for (--text <t> | --role <r> [--label <l>]) (--app <app> | --ocr) [--timeout-ms N] [--absent] [--json]",
-        "  zerocode-computer wait-for --window <title fragment> [--timeout-ms N] [--absent] [--json]",
+        "  zerocode-computer wait-for --window <title fragment> [--app <app>] [--timeout-ms N] [--absent] [--json]",
         "  zerocode-computer read (--app <app> [--window-id N] | --ocr [--display N] [--region x,y,w,h]) [--json]",
         "",
         "  the one hand on the operator — a stop refuses every action until resume, looks still answer:",
@@ -6045,7 +6151,7 @@ pub fn usage() -> String {
         "  macOS only, and only with the live reflex setting on (capabilities and reflex-status say liveReflex",
         "  {supported, enabled}: whether this Mac and its helper can run one, and whether the setting lets it):",
         "  zerocode-computer reflex-start --flow <Flow document> --display N --seconds N [--renew] [--json]",
-        "      (answers {runId, state} at once; the run holds the hand, and every verb that acts waits for it to end;",
+        "      (answers {runId, state} at once. The run holds the shared hand. Other input may wait or be refused. Check status before retrying.",
         "       --renew gives a rule its max_fires back once they are spent, on a new edge — the deadline never moves)",
         "  zerocode-computer reflex-status --run <run id> [--json]",
         "  zerocode-computer reflex-stop --run <run id> [--json]      (the operator's stop ends every run)",
@@ -6074,7 +6180,7 @@ pub fn usage() -> String {
     .join("\n");
     let pace = pace_words(COMPUTER_PACE);
     format!(
-        "{text}\n\n  one judgement, many actions — the hand's steps in order, each stopped, confirmed and logged as if alone (pace: {pace}):\n  zerocode-computer batch --{BATCH_COMMANDS_FLAG} '[[\"mouse-click\",\"--x\",\"10\",\"--y\",\"20\"],[\"type\",\"--text\",\"hi\"]]' [--json]\n      (at most {COMPUTER_BATCH_MAX_STEPS} steps, waiting {COMPUTER_BATCH_MAX_WAIT_MS} ms together; stops at the first refusal; a type or key with no app goes to the app the nearest step before it acted in; after a press on a mark, or a hold-key or a system chord after an app, it is refused; look after it)"
+        "{text}\n\n  one judgement, many actions — the hand's steps in order, each stopped, confirmed and logged as if alone (pace: {pace}):\n  zerocode-computer batch --{BATCH_COMMANDS_FLAG} '[[\"mouse-click\",\"--x\",\"10\",\"--y\",\"20\"],[\"type\",\"--text\",\"hi\"]]' [--json]\n      (on macOS --background keeps every step inside its app and rejects desktop input up front)\n      (at most {COMPUTER_BATCH_MAX_STEPS} steps, waiting {COMPUTER_BATCH_MAX_WAIT_MS} ms together; stops at the first refusal; a type or key with no app goes to the app the nearest step before it acted in; after a press on a mark, or a hold-key or a system chord after an app, it is refused; look after it)"
     )
 }
 
@@ -10899,6 +11005,10 @@ mod tests {
         let needs: &[(ComputerMethod, &[&str])] = &[
             (ComputerMethod::HoldKey, &["--key", "a"]),
             (ComputerMethod::WaitFor, &["--app", "X", "--text", "a"]),
+            (
+                ComputerMethod::SetValue,
+                &["--app", "X", "--element-index", "1", "--value", "a"],
+            ),
             (ComputerMethod::SoundWait, &[]),
             (ComputerMethod::Watch, &[]),
             (ComputerMethod::Run, &["--program", "/bin/echo"]),
@@ -10912,7 +11022,11 @@ mod tests {
                 );
                 continue;
             };
-            assert!(allowed(hold.method).contains(&asked_by.flag), "{hold:?}");
+            assert!(
+                allowed(hold.method).contains(&asked_by.flag)
+                    || (hold.method.is_app_act() && ACT_FLAGS.contains(&asked_by.flag)),
+                "{hold:?}"
+            );
             let mut line = words(&[
                 hold.method.verb_name(),
                 &format!("--{}", asked_by.flag),
@@ -10934,6 +11048,80 @@ mod tests {
             assert_eq!(held_ms(&parsed), hold.besides_ms + 7);
         }
         assert!(hold_of(ComputerMethod::MouseClick).is_none());
+    }
+
+    #[test]
+    fn set_value_reserves_its_control_wait_even_for_a_pinned_mark() {
+        for target in [
+            ["--app=A", "--element-index=1"],
+            ["--mark=1", "--look=fixture"],
+        ] {
+            for (asked, expected) in [
+                (None, HOLD_SET_VALUE.absent_ms),
+                (Some(0), 0),
+                (Some(375), 375),
+                (Some(HOLD_SET_VALUE.max_ms + 1), HOLD_SET_VALUE.max_ms),
+            ] {
+                let mut step = words(&["set-value", target[0], target[1], "--value=x"]);
+                if let Some(ms) = asked {
+                    step.push(format!("--timeout-ms={ms}"));
+                }
+                let command = parse_command(&step).unwrap();
+                assert_eq!(declared_wait_ms(&command), Ok(expected));
+                assert_eq!(walk_step_holds_ms(&step, false), expected);
+                assert_eq!(walk_step_holds_ms(&step, true), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn a_late_parallel_group_never_clips_or_starts_a_set_value_that_will_not_fit() {
+        let write = words(&["set-value", "--app=A", "--element-index=1", "--value=x"]);
+        let remaining = COMPUTER_BATCH_MAX_WAIT_MS - HOLD_SET_VALUE.absent_ms;
+        let batch = |ms: u64| {
+            let wait = [
+                "wait-for",
+                "--app=A",
+                "--text=Done",
+                &format!("--timeout-ms={ms}"),
+            ];
+            batch_commands(&json!([write, wait]).to_string())
+        };
+        assert!(batch(remaining).is_ok());
+        assert!(batch(remaining + 1).unwrap_err().contains("at most"));
+
+        for (asked, room, fits) in [
+            (None, HOLD_SET_VALUE.absent_ms - 1, false),
+            (None, HOLD_SET_VALUE.absent_ms, true),
+            (Some(375), 374, false),
+            (Some(375), 375, true),
+        ] {
+            let mut step = write.clone();
+            if let Some(ms) = asked {
+                step.push(format!("--timeout-ms={ms}"));
+            }
+            let groups = checked_parallel(&json!([[step]]).to_string(), true).unwrap();
+            let mut writes = 0_usize;
+            let walked = walk(
+                &groups[0],
+                &WalkBudget {
+                    deadline_ms: COMPUTER_BATCH_ANSWER_MARGIN_MS + room,
+                    out_of_time: (),
+                    clips_waits: true,
+                },
+                |_, argv| walk_step_holds_ms(argv, true),
+                |_, step| Next::Run(step.clone()),
+                |_, step, argv| {
+                    assert_eq!(step.as_slice(), argv);
+                    writes += 1;
+                    (json!({}), None)
+                },
+                || true,
+                || 0,
+            );
+            assert_eq!(walked.finished(), fits);
+            assert_eq!(writes, usize::from(fits));
+        }
     }
 
     /// The one ladder: a person answering is never cut off by a clock meant
@@ -11709,10 +11897,191 @@ mod tests {
         assert!(other.ends_with("look after it"), "{other}");
     }
 
-    /// Where the platform has a background road, `--background` on the walk
-    /// itself says what already holds: it is read and changes nothing. Where
-    /// it has none the flag is refused, as on a lone step, so an agent that
-    /// asked for the background never goes on by the person's pointer unaware.
+    #[test]
+    fn explicit_background_checks_every_group_before_the_first_action() {
+        let first = json!(["click", "--app", "A", "--element-index", "4"]);
+        for forbidden in [
+            json!([
+                "click",
+                "--app",
+                "B",
+                "--element-index",
+                "8",
+                "--foreground"
+            ]),
+            json!([
+                "click",
+                "--app",
+                "B",
+                "--element-index",
+                "8",
+                "--restore-window"
+            ]),
+            json!(["click", "--app", "B", "--ocr", "--text", "Continue"]),
+            json!(["press-key", "--app=B", "--key=Cmd+V"]),
+            json!(["wait-for", "--window=Done", "--timeout-ms=25"]),
+            json!(["mouse-click", "--x", "23", "--y", "12"]),
+        ] {
+            for (verb, commands) in [
+                ("batch", json!([first, forbidden])),
+                ("parallel", json!([[first], [forbidden]])),
+            ] {
+                let refusal = parse_command(&words(&[
+                    verb,
+                    "--background",
+                    "--commands",
+                    &commands.to_string(),
+                ]))
+                .expect_err("the whole request must refuse a step that needs the desktop");
+                assert!(refusal.contains("--background"), "{commands}: {refusal}");
+            }
+        }
+        let conflicting = words(&[
+            "click",
+            "--app",
+            "A",
+            "--element-index",
+            "4",
+            "--foreground",
+            "--background",
+        ]);
+        assert!(parse_command(&conflicting).is_err());
+    }
+
+    #[test]
+    fn a_parallel_look_never_restores_a_window_even_without_background() {
+        let restore = json!(["get-app-state", "--app=A", "--restore-window"]);
+        for groups in [
+            json!([[restore]]),
+            json!([[["type-text", "--app", "B", "--text", "x"]], [restore]]),
+        ] {
+            let why = parallel_groups(&groups.to_string()).unwrap_err();
+            assert!(why.contains("--restore-window"), "{why}");
+        }
+        assert!(parse_command(&words(&["get-app-state", "--app=A", "--restore-window"])).is_ok());
+    }
+
+    #[test]
+    fn background_preflight_checks_the_typed_step_after_resolving_its_app() {
+        let first = json!(["type-text", "--app=A", "--text", "first"]);
+        for incompatible in [
+            json!(["hotkey", "--app=B", "--key=Cmd+V"]),
+            json!(["press-key", "--app=B", "--key", "CommandOrControl+Shift+V"]),
+            json!(["wait-for", "--window=Done", "--timeout-ms=25"]),
+            json!(["wait-for", "--ocr", "--text=Done", "--timeout-ms=25"]),
+            json!([
+                "perform-secondary-action",
+                "--app=B",
+                "--element-index=1",
+                "--action=AXRaise"
+            ]),
+            json!([
+                "perform-secondary-action",
+                "--app=B",
+                "--element-index=1",
+                "--action=Show Menu"
+            ]),
+        ] {
+            let why = checked_parallel(&json!([[first], [incompatible]]).to_string(), true)
+                .expect_err("preflight must reject the whole parallel");
+            assert!(
+                why.starts_with("batch 2: step 1") && why.contains("--background"),
+                "{why}"
+            );
+        }
+        for key in [
+            "cMd+V",
+            "Meta+Shift+X",
+            "command + c",
+            "Ctrl+Insert",
+            "Shift+Delete",
+        ] {
+            let steps = json!([first, ["key", "--key", key]]);
+            let why = checked_batch(&steps.to_string(), true).unwrap_err();
+            assert!(
+                why.starts_with("step 2 (key)") && why.contains("clipboard"),
+                "{why}"
+            );
+            assert!(checked_parallel(&json!([steps]).to_string(), true).is_err());
+        }
+    }
+
+    #[test]
+    fn direct_background_flags_refuse_the_same_conflicts_as_an_enclosing_batch() {
+        for step in [
+            words(&["press-key", "--app=A", "--key=Cmd+V"]),
+            words(&["press-key", "--app=A", "--key=Command+V"]),
+            words(&["press-key", "--app=A", "--key=Cmd+Option+Shift+V"]),
+            words(&["hotkey", "--app=A", "--key=CmdOrCtrl+C"]),
+            words(&["click", "--app=A", "--ocr", "--text=Continue"]),
+            words(&["wait-for", "--window=Done", "--timeout-ms=20"]),
+        ] {
+            assert!(parse_command(&step).is_ok(), "{step:?}");
+            let mut explicit = step.clone();
+            explicit.push("--background".into());
+            assert!(
+                parse_command(&explicit)
+                    .unwrap_err()
+                    .contains("--background")
+            );
+            let first = ["type-text", "--app=A", "--text=first"];
+            assert!(checked_batch(&json!([first, step]).to_string(), true).is_err());
+            assert!(batch_commands(&json!([first, explicit]).to_string()).is_err());
+        }
+    }
+
+    #[test]
+    fn background_waits_and_text_that_mentions_shortcuts_still_work() {
+        let steps = json!([
+            [
+                "type-text",
+                "--app=A",
+                "--text",
+                "Cmd+V --window --restore-window"
+            ],
+            ["key", "--key=Ctrl+V"],
+            ["hotkey", "--app=B", "--key=Cmd+A"],
+            ["press-key", "--app=B", "--key=V"],
+            ["paste-text", "--app=B", "--text=Cmd+X"],
+            ["wait", "--ms=5"],
+            ["sound-wait", "--timeout-ms=5"],
+            ["watch", "--until=quiet", "--timeout-ms=5"],
+            ["wait-for", "--app=B", "--window=Done", "--timeout-ms=25"],
+            [
+                "wait-for",
+                "--app=B",
+                "--window-id=7",
+                "--label=Cmd+V",
+                "--timeout-ms=5"
+            ],
+            [
+                "wait-for",
+                "--app=B",
+                "--ocr",
+                "--text=Ready",
+                "--absent",
+                "--timeout-ms=5"
+            ],
+        ]);
+        let batch = checked_batch(&steps.to_string(), true).unwrap();
+        assert_eq!(batch[1][0], "press-key");
+        assert_eq!(
+            checked_parallel(&json!([steps]).to_string(), true).unwrap(),
+            [batch]
+        );
+        assert!(
+            parse_command(&words(&[
+                "wait-for",
+                "--app=A",
+                "--window-id=7",
+                "--text=Ready",
+                "--background",
+            ]))
+            .is_ok()
+        );
+    }
+
+    /// An explicit background scope survives parsing only where the provider supports it.
     #[test]
     fn background_on_a_batch_or_a_parallel_is_read_only_where_there_is_a_background_road() {
         use crate::computer_use_protocol::execution::HAS_BACKGROUND_ROAD;
@@ -11725,36 +12094,12 @@ mod tests {
             let parsed = parse_command(&walk);
             if HAS_BACKGROUND_ROAD {
                 let parsed = parsed.expect("a walk that says background");
-                assert_eq!(parsed.params.get("background"), None, "{walk:?}");
+                assert_eq!(parsed.params["background"], true, "{walk:?}");
             } else {
                 let refused = parsed.expect_err("no background road here");
                 assert!(refused.contains("--background"), "{walk:?}: {refused}");
             }
         }
-    }
-
-    #[test]
-    fn the_walks_background_is_dropped_only_as_a_bare_flag_on_a_walk_with_a_background_road() {
-        let bare = BTreeMap::from([("background".to_string(), None)]);
-        let valued = BTreeMap::from([("background".to_string(), Some("false".to_string()))]);
-        for walk in [ComputerMethod::Batch, ComputerMethod::Parallel] {
-            assert!(walk_background_says_nothing_new(walk, &bare, true));
-            assert!(
-                !walk_background_says_nothing_new(walk, &bare, false),
-                "with no background road the flag is not dropped quietly"
-            );
-            assert!(!walk_background_says_nothing_new(walk, &valued, true));
-            assert!(!walk_background_says_nothing_new(
-                walk,
-                &BTreeMap::new(),
-                true
-            ));
-        }
-        assert!(!walk_background_says_nothing_new(
-            ComputerMethod::Click,
-            &bare,
-            true
-        ));
     }
 
     /// A value on the walk's `--background` is no bare flag: it is refused as
@@ -11780,6 +12125,10 @@ mod tests {
             "{said}"
         );
         assert!(said.contains("a group may be one look"), "{said}");
+        assert!(
+            said.contains(&format!("up to {PARALLEL_AT_ONCE}")),
+            "{said}"
+        );
         assert!(!said.contains("zerocode-computer click"), "{said}");
         assert!(
             said.contains("the whole manual: zerocode-computer --help"),

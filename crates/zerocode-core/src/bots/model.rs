@@ -408,6 +408,10 @@ pub enum ChannelMessageKind {
     Human,
     Bot,
     PeerRelay,
+    Agreement,
+    Objection,
+    Clarification,
+    Addition,
     ApprovalRequest,
     ApprovalResolution,
     SystemHandoff,
@@ -430,6 +434,10 @@ pub enum ChannelMessageKind {
     /// The chair's closing turn of a delegation, written as the four labelled
     /// lines `relay::RESULT_LABELS` asks for.
     DelegationResult,
+    /// The saved per-member result of a room request, excluded from model history.
+    RoomResult,
+    /// Opaque reference to the checkout created from a room card. Never sent to a model.
+    IdeWork,
 }
 
 /// Why a bot's turn did not run, as a routine's record, the room and the
@@ -440,6 +448,11 @@ pub enum ChannelMessageKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TurnFailure {
+    /// This connection cannot receive an attached image.
+    ImageUnsupported,
+    AttachmentAccess,
+    InvalidPlan,
+    MemberBusy,
     /// The account the bot is bound to was not confirmed as the one its CLI
     /// would run as.
     Account,
@@ -452,6 +465,10 @@ impl TurnFailure {
     #[must_use]
     pub const fn word(self) -> &'static str {
         match self {
+            Self::ImageUnsupported => "image_unsupported",
+            Self::AttachmentAccess => "attachment_access",
+            Self::InvalidPlan => "invalid_plan",
+            Self::MemberBusy => "member_busy",
             Self::Account => "account",
             Self::Run => "run",
         }
@@ -462,11 +479,16 @@ impl TurnFailure {
     /// itself.
     #[must_use]
     pub fn from_word(word: &str) -> Self {
-        if word == Self::Account.word() {
-            Self::Account
-        } else {
-            Self::Run
-        }
+        [
+            Self::ImageUnsupported,
+            Self::AttachmentAccess,
+            Self::InvalidPlan,
+            Self::MemberBusy,
+            Self::Account,
+        ]
+        .into_iter()
+        .find(|reason| reason.word() == word)
+        .unwrap_or(Self::Run)
     }
 }
 
@@ -572,6 +594,9 @@ impl BotActivityKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BotTurnErrorKind {
+    ImageUnsupported,
+    AttachmentAccess,
+    InvalidPlan,
     AuthRequired,
     RateLimited,
     CliMissing,
@@ -647,6 +672,10 @@ impl BotTurnErrorKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DiscussionPhase {
+    Conversation,
+    Review,
+    /// Everyone is answering once, without a formal discussion.
+    Replies,
     Opening,
     Rebuttal,
     Synthesizing,
@@ -744,10 +773,15 @@ impl ChannelMessage {
             message: &'a ChannelMessage,
             #[serde(skip_serializing_if = "Option::is_none")]
             delegation_plan: Option<super::relay::DelegationPlanView<'a>>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            room_result: Option<super::RoomResult>,
         }
 
         WindowMessage {
             message: self,
+            room_result: (self.kind == ChannelMessageKind::RoomResult)
+                .then(|| serde_json::from_str(&self.text).ok())
+                .flatten(),
             delegation_plan: if self.kind == ChannelMessageKind::DelegationPlan {
                 super::relay::delegation_plan_view(&self.text, None)
             } else {
@@ -866,7 +900,14 @@ mod tests {
     /// run that failed, never as itself (review 1.1.200, round 3, item 5).
     #[test]
     fn a_turn_failure_reads_back_from_its_word_and_from_nothing_else() {
-        for failure in [TurnFailure::Account, TurnFailure::Run] {
+        for failure in [
+            TurnFailure::Account,
+            TurnFailure::Run,
+            TurnFailure::MemberBusy,
+            TurnFailure::AttachmentAccess,
+            TurnFailure::ImageUnsupported,
+            TurnFailure::InvalidPlan,
+        ] {
             assert_eq!(
                 serde_json::to_string(&failure).expect("serialize"),
                 format!("\"{}\"", failure.word())

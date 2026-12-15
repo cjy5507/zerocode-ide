@@ -216,7 +216,12 @@ pub fn call(method: &str, params: Value) -> Result<Value, ComputerUseError> {
         return answer;
     }
     let params = input_policy::current().prepare_provider(method, params)?;
-    let (params, card_held_the_borrow) = keep_off_the_desk(params, confirm::asking())?;
+    let (mut params, card_held_the_borrow) = keep_off_the_desk(params, confirm::asking())?;
+    REQUEST_SCOPE.with(|slot| {
+        if let Some(scope) = slot.borrow().as_ref() {
+            scope.owners.pin(&mut params);
+        }
+    });
     if let Some(params) = params.as_object() {
         zerocode_core::computer_use_protocol::execution::validate(method, params)?;
     }
@@ -455,6 +460,7 @@ pub(super) fn shutdown_session(token: StandingSessionToken) {
 
 #[derive(Clone)]
 pub(crate) struct CapturedRequestScope {
+    owners: sequence::Owners,
     deadline_at: std::time::Instant,
     caller_alive: Arc<dyn Fn() -> bool + Send + Sync>,
 }
@@ -484,6 +490,26 @@ impl CapturedRequestScope {
 
 pub(crate) const ENDED_BEFORE_INPUT_REASON: &str =
     "request deadline elapsed or caller disconnected before sending input; nothing was sent";
+
+/// Shared host clock for macOS input deadlines, native receipts and fixture
+/// events. Wall-clock corrections cannot extend a pending write.
+#[cfg(target_os = "macos")]
+pub(crate) fn host_uptime_ns() -> Result<u64, ComputerUseError> {
+    let mut now = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: clock_gettime writes one timespec into this live local.
+    if unsafe { libc::clock_gettime(libc::CLOCK_UPTIME_RAW, &raw mut now) } != 0 {
+        return Err(ended_before_input());
+    }
+    let seconds = u64::try_from(now.tv_sec).map_err(|_| ended_before_input())?;
+    let nanos = u64::try_from(now.tv_nsec).map_err(|_| ended_before_input())?;
+    seconds
+        .checked_mul(1_000_000_000)
+        .and_then(|n| n.checked_add(nanos))
+        .ok_or_else(ended_before_input)
+}
 
 #[must_use]
 pub(crate) fn ended_before_input() -> ComputerUseError {
@@ -594,11 +620,21 @@ pub(crate) fn enter_request_scope(
         .checked_add(std::time::Duration::from_millis(deadline_ms))
         .unwrap_or(received_at);
     let next = CapturedRequestScope {
+        owners: sequence::Owners::default(),
         deadline_at,
         caller_alive: Arc::new(caller_alive),
     };
     let prev = REQUEST_SCOPE.with(|slot| slot.borrow_mut().replace(next));
     RequestScopeGuard(prev)
+}
+
+/// The same reservations follow the request into every parallel group.
+pub(crate) fn bind_request_owners(owners: sequence::Owners) {
+    REQUEST_SCOPE.with(|slot| {
+        if let Some(scope) = slot.borrow_mut().as_mut() {
+            scope.owners = owners;
+        }
+    });
 }
 
 #[must_use]

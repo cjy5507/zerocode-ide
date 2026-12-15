@@ -62,7 +62,9 @@ zo decision-shadow check [--json]
                      turn continues on the category's route; auto: switch and
                      say so. Over the setting smart.classifierFallback; a
                      question nobody answers or nobody can be asked is not a
-                     yes — the turn stays on the chosen model
+                     yes — the turn stays on the chosen model. Under auto, a
+                     turn whose model sent only malformed answers also goes
+                     on at the quota fallback's model (smart.quotaFallback)
   --launch-contract  exact launch (version 1): validate --model/--effort
                      against the published catalog before the session opens
                      and either launch exactly as asked or exit 4 with a named

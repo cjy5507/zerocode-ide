@@ -4,6 +4,205 @@
 //! stand replaces that run, under the same door every plan passes.
 
 use super::*;
+use crate::computer_use::reflex;
+
+/// Install this after the first run starts. The re-plan reads the window
+/// twice. Only the lookup after its fresh capture is the final view check.
+fn during_handoff(fake: &mut Fake, mut action: impl FnMut(&mut Helper, &str, &Value) + 'static) {
+    let mut captured = false;
+    fake.helper.during = Some(Box::new(move |helper, method, params| {
+        if method == "screenshotDesktop" {
+            captured = true;
+        } else if captured {
+            action(helper, method, params);
+        }
+    }));
+}
+
+#[test]
+fn stop_during_the_final_view_or_handshake_prevents_a_replacement() {
+    for stage in ["listWindows", "reflexStop", "handshake"] {
+        let mut fake = Fake::new((JevMode::Auto, true), vec![good(), good()]);
+        fake.helper.combined = stage != "handshake";
+        fake.teacher.says(REPLAN);
+        let (mut pilot, _) = fake.start(asked(None)).expect("started");
+        let first = fake.helper.runs[0].clone();
+        let mut delivered = false;
+        during_handoff(&mut fake, move |helper, method, _| {
+            if method == stage && !delivered {
+                delivered = true;
+                let answer = reflex::stop(&json!({ "run": first }), &mut |name, params| {
+                    helper.call(name, params)
+                })
+                .expect("the previous run is reachable");
+                assert_eq!(answer["state"], "stopped");
+            }
+        });
+        fake.until_settled(&mut pilot);
+        assert_eq!(pilot.ended().expect(stage)["reason"], STOPPED);
+        assert_eq!(fake.helper.runs.len(), 1, "{stage}");
+        assert_eq!(fake.helper.held[&fake.helper.runs[0]].state, "stopped");
+        fake.until_done(&mut pilot);
+    }
+}
+
+#[test]
+fn a_stop_that_beats_helper_registration_reaches_the_pending_id_and_drains_both_runs() {
+    let mut fake = Fake::new((JevMode::Auto, true), vec![good(), good()]);
+    fake.teacher.says(REPLAN);
+    let (mut pilot, _) = fake.start(asked(None)).expect("started");
+    let first = fake.helper.runs[0].clone();
+    during_handoff(&mut fake, move |helper, method, params| {
+        match method {
+            "reflexStop" => {
+                // The last press before each run stops has yet to be collected.
+                helper.press(params["run"].as_str().expect("run"), 1, 0);
+            }
+            "reflexStart" => {
+                let pending = params["runId"].as_str().expect("new id");
+                assert_eq!(helper.held[&first].state, "stopped");
+                assert!(!helper.held.contains_key(pending));
+                let mut missed = false;
+                reflex::stop(&json!({ "run": first }), &mut |name, args| {
+                    let answer = helper.call(name, args)?;
+                    if answer["runId"] == pending {
+                        assert_eq!(answer["state"], "missing");
+                        missed = true;
+                    }
+                    Ok(answer)
+                })
+                .expect("stop the autopilot by its first id");
+                assert!(
+                    missed,
+                    "Stop targeted the pending id before the start replied"
+                );
+            }
+            _ => {}
+        }
+    });
+    fake.until_settled(&mut pilot);
+    assert_eq!(pilot.ended().expect("cancelled")["reason"], STOPPED);
+    assert!(pilot.rendered()["current"].is_null());
+    assert_eq!(
+        fake.helper.runs.len(),
+        2,
+        "the helper accepted the late start"
+    );
+    let second = &fake.helper.runs[1];
+    assert_eq!(
+        fake.helper.held[second].state, "stopped",
+        "no further tick needed"
+    );
+    assert_eq!(report(second), report(&fake.helper.runs[0]));
+    fake.until_done(&mut pilot);
+    for id in &fake.helper.runs {
+        assert_eq!(fake.helper.held[id].acked, 1);
+        assert_eq!(
+            reflex::watch_report(id).expect("collector")["verified"],
+            true
+        );
+    }
+}
+
+#[test]
+fn expiry_inside_the_final_view_or_handshake_leaves_no_replacement_running() {
+    for stage in ["listWindows", "reflexStop", "handshake", "reflexStart"] {
+        let mut fake = Fake::new((JevMode::Auto, true), vec![good(), good()]);
+        fake.helper.combined = stage != "handshake";
+        fake.teacher.says(REPLAN);
+        let (mut pilot, _) = fake.start(asked(None)).expect("started");
+        let deadline = pilot.deadline_ms;
+        fake.now = deadline - LEAST_PLAN_WALL_MS;
+        during_handoff(&mut fake, move |helper, method, _| {
+            if method == stage {
+                helper.clock.store(deadline, Ordering::SeqCst);
+            }
+        });
+        fake.until_settled(&mut pilot);
+        assert_eq!(pilot.ended().expect(stage)["reason"], NO_TIME);
+        assert_eq!(
+            fake.helper.runs.len(),
+            if stage == "reflexStart" { 2 } else { 1 },
+            "{stage}"
+        );
+        assert!(fake.helper.held.values().all(|run| run.state == "stopped"));
+        fake.until_done(&mut pilot);
+    }
+}
+
+#[test]
+fn only_the_first_start_gets_all_the_requested_seconds() {
+    let mut fake = Fake::new((JevMode::Auto, true), vec![good(), good()]);
+    fake.helper.combined = false;
+    fake.helper.during = Some(Box::new(|helper, method, _| {
+        if method == "handshake" {
+            helper.clock.fetch_add(5_000, Ordering::SeqCst);
+        }
+    }));
+    let request = asked(None);
+    let first_ns = request.seconds * 1_000_000_000;
+    let (mut pilot, first) = fake.start(request).expect("started");
+    assert_eq!(first["runNs"], first_ns);
+    assert_eq!(pilot.deadline_ms, fake.now + first_ns / 1_000_000);
+
+    let deadline = pilot.deadline_ms;
+    fake.now = deadline - 5_100;
+    fake.teacher.says(REPLAN);
+    during_handoff(&mut fake, |helper, method, _| {
+        if matches!(method, "listWindows" | "reflexStop" | "handshake") {
+            helper.clock.fetch_add(400, Ordering::SeqCst);
+        }
+    });
+    fake.until_settled(&mut pilot);
+    assert_eq!(pilot.deadline_ms, deadline);
+    assert_eq!(deadline - fake.now, 3_900);
+    let second = &fake.helper.runs[1];
+    assert_eq!(fake.helper.held[second].policy["run_ns"], 3_000_000_000_u64);
+    assert_eq!(
+        fake.helper.stops(),
+        std::slice::from_ref(&fake.helper.runs[0])
+    );
+}
+
+#[test]
+fn stop_then_resume_finishes_outstanding_receipts_without_a_new_decision_or_run() {
+    use crate::computer_use::{guard, input_policy};
+
+    let _hand = crate::tests::computer_desktop_wait::ONE_HAND
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    guard::lift();
+    let request = input_policy::RequestPolicy::action(
+        input_policy::InputPolicy::SharedDesktop,
+        guard::stop_generation(),
+    );
+    let _request = input_policy::enter_captured(request);
+    let mut fake = Fake::new((JevMode::Auto, true), vec![good(), good()]);
+    let (mut pilot, _) = fake.start(asked(None)).expect("started");
+    let run = fake.helper.runs[0].clone();
+    let held = fake.teacher.holds(REPLAN);
+    fake.tick(&mut pilot);
+    fake.helper.press(&run, 2, 1);
+    let before = fake.helper.calls.len();
+    guard::stop_with("test stop", || true);
+    guard::lift();
+    assert!(request.revoked());
+    assert!(fake.tick(&mut pilot), "the teacher is still waiting");
+    drop(held);
+    assert_eq!(pilot.ended().expect("ended")["reason"], error_code::STOPPED);
+    assert_eq!(fake.helper.held[&run].acked, 3);
+    let report = reflex::watch_report(&run).expect("final report");
+    assert_eq!(report["through"], 3);
+    assert_eq!(report["verified"], true);
+    assert_eq!(fake.helper.runs.len(), 1);
+    assert_eq!(fake.generator.asked.len(), 1);
+    assert!(fake.helper.calls[before..].iter().all(|(method, args)| {
+        matches!(
+            method.as_str(),
+            "reflexStop" | "reflexReceipts" | "reflexAck"
+        ) && args["run"] == run
+    }));
+}
 
 /// A model the test holds: its first request — the autopilot's first plan —
 /// answers at once; its second, the re-plan, tells the test and the
@@ -113,9 +312,7 @@ fn held_replan(case: &'static str) {
             Box::new(move || Box::new(delayed) as Box<dyn Generator>),
         );
         let (mut pilot, answer) = fake
-            .with(Some(&mut generator), |world| {
-                Autopilot::start(asked(None), open(), None, world)
-            })
+            .start_with(asked(None), Some(&mut generator))
             .expect("started");
         let run = answer["runId"].as_str().expect("a run").to_string();
         for _ in 0..400 {
@@ -358,9 +555,7 @@ fn a_stale_reading_holds_the_pending_plan_until_a_fresh_one() {
             Box::new(move || Box::new(delayed) as Box<dyn Generator>),
         );
         let (mut pilot, answer) = fake
-            .with(Some(&mut generator), |world| {
-                Autopilot::start(asked(None), open(), None, world)
-            })
+            .start_with(asked(None), Some(&mut generator))
             .expect("started");
         let run = answer["runId"].as_str().expect("a run").to_string();
         for _ in 0..400 {
@@ -530,9 +725,7 @@ fn measure_the_collector_while_a_replan_is_written() {
         Box::new(move || Box::new(thinking) as Box<dyn Generator>),
     );
     let (mut pilot, _) = fake
-        .with(Some(&mut generator), |world| {
-            Autopilot::start(asked(None), open(), None, world)
-        })
+        .start_with(asked(None), Some(&mut generator))
         .expect("started");
     let began = Instant::now();
     let mut collects: Vec<(Instant, Instant, bool)> = Vec::new();

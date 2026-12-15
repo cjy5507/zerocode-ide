@@ -12,12 +12,18 @@ SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P) || exit 2
 
 if [ -n "${ZO_BENCH_ANSWER_CHECK+x}" ]; then
     HELPER=$ZO_BENCH_ANSWER_CHECK
+    # Absolute only: POSIX "/x" or a Windows drive path "C:/x" / "C:\x". UNC
+    # ("//h/s", "\\h\s") and drive-relative ("C:x") paths are refused, and so is
+    # any ".." segment under either separator.
     case "$HELPER" in
+        //*) echo "ERROR: invalid answer helper path" >&2; exit 2 ;;
         /*) ;;
+        [A-Za-z]:/*) ;;
+        [A-Za-z]:\\*) HELPER=$(printf '%s' "$HELPER" | tr '\\' '/') ;;
         *) echo "ERROR: invalid answer helper path" >&2; exit 2 ;;
     esac
     case "$HELPER" in
-        */../*|*/..) echo "ERROR: invalid answer helper path" >&2; exit 2 ;;
+        */..|*/../*|*\\..|*\\..\\*|*/..\\*|*\\../*) echo "ERROR: invalid answer helper path" >&2; exit 2 ;;
     esac
 else
     HELPER="$SCRIPT_DIR/../../../answer_check.py"
@@ -30,7 +36,7 @@ case "$HELPER_REAL" in
 esac
 
 case "$ORIGIN" in
-    /*) [ -d "$ORIGIN" ] || exit 2 ;;
+    /*|[A-Za-z]:/*|[A-Za-z]:\\*) [ -d "$ORIGIN" ] || exit 2 ;;
     *) ORIGIN=$(CDPATH= cd -- "$ORIGIN" && pwd -P) || exit 2 ;;
 esac
 [ -f "$ORIGIN/shot.png" ] && [ ! -L "$ORIGIN/shot.png" ] || { echo "ERROR: missing origin shot.png" >&2; exit 2; }

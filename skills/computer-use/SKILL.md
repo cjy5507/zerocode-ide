@@ -55,9 +55,12 @@ naming it (`app_unresponsive`, after about a second).
   (`click --ocr`).
 - **Dense windows and menus:** `--skeleton`, `--root`, `--surface` (`observation.md`).
 - **Several apps in one call.** `zerocode-computer parallel --commands
-  '[[<batch for one app>],[<batch for another>]]' --json`: each batch keeps its
-  own order, they run together, and `result.groups` holds each batch's answer —
-  as many batches as there are apps. Read several apps the same way, one look
+  '[[<batch for one app>],[<batch for another>]]' --json` runs independent
+  groups concurrently within one deadline. Groups that use the same app or
+  shared input take turns in request order. `result.groups` keeps that order.
+  On macOS, add `--background` to scope every step of a batch or parallel
+  request to background input. A conflict refuses the request before any
+  step runs. Read several apps the same way, one look
   to a group: `parallel --commands
   '[[["get-app-state","--app","A"]],[["get-app-state","--app","B"]]]' --json`.
   A look is no batch step: look first, then send the acts. `zerocode-computer
@@ -106,7 +109,8 @@ command every other agent runs.
 | Several hand steps, none needing a look between | `zerocode-computer batch --commands '[…]'` | `batch` with `steps: […]` |
 | A procedure that worked before | `zerocode-computer recipe-run --name <n>` | `recipe_run` |
 | Only the goal: the next press depends on what the screen shows | `zerocode-computer walk --goal "<one sentence>" (--app <a> \| --pane <browser-N> \| --platform ios\|android --device <id>) [--until "<text on screen when it worked>"] [--steps N]` | `walk` |
-| A game or live screen that must be answered faster than a turn | `zerocode-computer reflex-start --flow <file> --display N --seconds N` | none — the CLI only |
+| Independent apps | `zerocode-computer parallel --commands '<groups>'` | CLI only |
+| Live control on macOS with live reflex enabled and the shared desktop authorized | `zerocode-computer reflex-start --flow <file> --display N --seconds N` or `reflex-auto --goal <goal> --app <app> --display N --seconds N` | CLI only |
 | Cells of a spreadsheet to fill or read | `zerocode-computer sheet-write --path <file.xlsx\|file.csv> --cells '{…}'` (or `--app Numbers\|Excel --document <name>`) | none — the CLI only |
 
 A `walk` runs the window's own loop — look at the screen's numbered controls,
@@ -600,10 +604,11 @@ zerocode-computer verdict --pass | verdict --fail --reason "…"        # the QA
 
 ### Concurrent requests
 
-A batch owns each app it walks until its last step there; a recipe or a
-parallel request owns its apps until it ends. An act in such an app waits, told
-`sequence_busy` only after 30 s, and an answer that waited says so under
-`queue` (`waitedMs`, `behind`); other apps' acts and every look go on. So a
-batch that is done with an app early gives it back early — put an app's steps
-together rather than going back to it. Acts on the shared pointer take turns.
+A batch releases each app after its final step there. A parallel request
+releases it after the last group that uses it, including any final check.
+A recipe holds its apps until it ends. Other apps can proceed. A request
+waiting for an app can expire, be cancelled, or return `sequence_busy`.
+A noticeable wait appears in JSON under `queue`. The CLI's `parallel --help`
+gives the current concurrency limit. A live run holds the shared hand.
+Check its status before retrying a refused action.
 Stop and status always answer.

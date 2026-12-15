@@ -39,10 +39,11 @@ use super::{
     TokenUsage, ToolBatchRepetitionHardStops, ToolCallId, ToolCallStatus, ToolExecutionResult, ToolExecutor,
     TurnContinuity, TurnSummary,
     DEFAULT_STREAMING_CHANNEL_CAPACITY,
-    EMPTY_STREAM_ATTEMPTS, EMPTY_STREAM_CONTINUATION_REMINDER,
+    EMPTY_STREAM_CONTINUATION_REMINDER,
     EMPTY_STREAM_CONTINUATION_REMINDER_PREFIX, EMPTY_STREAM_EXHAUSTED_FALLBACK_TEXT,
     EMPTY_STREAM_MALFORMED_TOOL_CALL_RETRY_REMINDER, EMPTY_STREAM_RETRY_REMINDER,
-    empty_stream_exhausted_notice, empty_stream_retry_notice,
+    empty_stream_asks_left, empty_stream_exhausted_notice, empty_stream_retry_notice,
+    no_answer_handover_warn,
     EMPTY_STREAM_RETRY_REMINDER_PREFIX, EMPTY_STREAM_TRUNCATION_RETRY_REMINDER,
     MAX_EMPTY_STREAM_RETRIES, MAX_PARALLEL_SAFE_TOOL_DISPATCHES,
     REFUSAL_CONTEXT_CLEANED_WARN, STEERING_ECHO_PREFIX,
@@ -729,6 +730,7 @@ where
 
     fn clear_empty_stream_transient_state(&mut self) {
         self.empty_retry_effort_cap = None;
+        self.empty_answers = 0;
         self.replace_transient_system_reminder_by_prefix(EMPTY_STREAM_RETRY_REMINDER_PREFIX, None);
         self.replace_transient_system_reminder_by_prefix(
             EMPTY_STREAM_CONTINUATION_REMINDER_PREFIX,
@@ -766,7 +768,19 @@ where
         if let Some(usage) = usage {
             self.usage_tracker.record(usage);
         }
-        if *empty_retries < MAX_EMPTY_STREAM_RETRIES {
+        self.empty_answers += 1;
+        // A malformed answer's retry goes out at Low at once, so a second one
+        // would be the first one's request again. On one machine's records
+        // (2026-12-12..15) that request lost 7 times in 7, while the ask
+        // behind the continuation reminder won 3 of those 7 and the one after
+        // it the other 4: the request that just lost is not sent again.
+        let same_request_again = !*empty_recovery_attempted
+            && stop_reason.is_some_and(is_malformed_tool_call_stop_reason)
+            && self
+                .transient_reminders
+                .iter()
+                .any(|standing| standing == EMPTY_STREAM_MALFORMED_TOOL_CALL_RETRY_REMINDER);
+        if *empty_retries < MAX_EMPTY_STREAM_RETRIES && !same_request_again {
             *empty_retries += 1;
             let reminder = if stop_reason.is_some_and(is_truncation_stop_reason) {
                 EMPTY_STREAM_TRUNCATION_RETRY_REMINDER
@@ -800,6 +814,17 @@ where
         );
         self.replace_transient_system_reminder_by_prefix(EMPTY_STREAM_RETRY_REMINDER_PREFIX, None);
         if *empty_recovery_attempted {
+            if let Some((from, to)) = self.decide_no_answer_handover(stop_reason) {
+                let attempts = self.empty_answers;
+                let home = self.context_model.clone().unwrap_or_else(|| from.clone());
+                // The other model reads the transcript as it stands, with
+                // no reminder standing for its request, at its own effort,
+                // and with a ladder of its own.
+                self.clear_empty_stream_transient_state();
+                *empty_retries = 0;
+                *empty_recovery_attempted = false;
+                return EmptyAssistantAction::HandOver { from, to, home, attempts };
+            }
             self.empty_retry_effort_cap = None;
             EmptyAssistantAction::Exhausted
         } else {
@@ -2688,20 +2713,23 @@ where
                             &mut empty_recovery_attempted,
                         ) {
                             EmptyAssistantAction::Retry | EmptyAssistantAction::ContinueOnce => {
-                                // The attempt about to go out, counting on
-                                // through the cycle behind the continuation
-                                // reminder.
-                                let attempt = usize::from(empty_recovery_attempted)
-                                    * (MAX_EMPTY_STREAM_RETRIES + 1)
-                                    + empty_retries
-                                    + 1;
+                                // The request about to go out, and the last
+                                // one the ladder sends if nothing changes.
+                                let attempt = self.empty_answers + 1;
+                                let of = attempt
+                                    + empty_stream_asks_left(
+                                        empty_retries,
+                                        empty_recovery_attempted,
+                                        stop_reason.as_deref(),
+                                    );
                                 let notice = empty_stream_retry_notice(
                                     attempt,
+                                    of,
                                     self.wire_model().map(|(model, _)| model),
                                     stop_reason.as_deref(),
                                 );
                                 eprintln!(
-                                    "[zo:empty-answer] model={} attempt={attempt}/{EMPTY_STREAM_ATTEMPTS} stop_reason={} effort_cap={:?}",
+                                    "[zo:empty-answer] model={} attempt={attempt}/{of} stop_reason={} effort_cap={:?}",
                                     self.wire_model().map_or("unknown", |(m, _)| m),
                                     stop_reason.as_deref().unwrap_or("eof"),
                                     self.empty_retry_effort_cap
@@ -2711,6 +2739,26 @@ where
                                         id: id_gen.next(),
                                         level: SystemLevel::Warn,
                                         text: notice,
+                                    })
+                                    .await;
+                                continue 'outer;
+                            }
+                            EmptyAssistantAction::HandOver { from, to, home, attempts } => {
+                                eprintln!(
+                                    "[zo:empty-answer] model={from} handover={to} attempts={attempts} stop_reason={}",
+                                    stop_reason.as_deref().unwrap_or("eof")
+                                );
+                                let _ = render_tx
+                                    .send(RenderBlock::System {
+                                        id: id_gen.next(),
+                                        level: SystemLevel::Warn,
+                                        text: no_answer_handover_warn(
+                                            &from,
+                                            &to,
+                                            &home,
+                                            attempts,
+                                            stop_reason.as_deref(),
+                                        ),
                                     })
                                     .await;
                                 continue 'outer;
@@ -2752,7 +2800,7 @@ where
                             .send(RenderBlock::System {
                                 id: id_gen.next(),
                                 level: SystemLevel::Warn,
-                                text: empty_stream_exhausted_notice(),
+                                text: empty_stream_exhausted_notice(self.empty_answers),
                             })
                             .await;
                         self.record_assistant_iteration(iterations, &assistant_message, 0);

@@ -28,9 +28,9 @@ zerocode-computer batch --commands '[["mouse-click","--x","640","--y","412","--f
   step may name one after any other step. On Windows numbers follow the walk: after
   an action or a `wait-for` that looks through an app's elements, name places by
   coordinates, or batch from a fresh `get-app-state`.
-- `parallel` runs several batches at once, one per app; see `SKILL.md`. Batches
-  at once have no one focus, so `type`, `key` and `hold-key` that name no app are
-  refused there: use `type-text --app A` and `press-key --app A`.
+- `parallel` runs independent groups concurrently. Keep dependent steps in
+  one batch to stop on the first refusal. Name the app for each key with
+  `type-text --app A` or `press-key --app A`. See `SKILL.md` for scope and ordering.
 - It runs faster than anyone can reach the hotkey. Batch only what you have
   seen work; never secrets (typed text rides the command line — use
   `paste-text --text-stdin` alone). On a Windows cmd host the JSON's quotes do

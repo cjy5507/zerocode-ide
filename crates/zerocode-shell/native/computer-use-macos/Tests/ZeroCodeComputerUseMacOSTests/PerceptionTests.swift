@@ -160,6 +160,27 @@ final class PerceptionTests: XCTestCase {
         }, limits: limits ?? contractLimits())
     }
 
+    func testOnePixelOfRoundingDoesNotAddAnUnbudgetedRow() throws {
+        let spec = blobSpec()
+        let reader = try session([spec])
+        let width = Int(spec.reference_width), height = Int(spec.reference_height)
+        let cost = try PerceptionSpecs.validate(spec, roi: wholeRoi(width, height), limits: contractLimits())
+        // Keep one session through changes of scale and back again.
+        for (index, scale) in [1, 2, 1].enumerated() {
+            var image = Canvas(width: width * scale, height: height * scale + 1, ground: Self.black)
+            let capture = UInt64(index * 2 + 1)
+            let empty = look(reader, image, capture: capture, budget: budget(samples: cost, deadlineHostNs: .max, now: { 0 }))
+            XCTAssertEqual(empty.first?.samples, cost)
+            XCTAssertEqual(empty.first?.value, 0)
+            image.fill(width * scale - 16, height * scale - 15, 16, 16, Self.red)
+            let next = look(reader, image, capture: capture + 1, budget: budget(samples: cost, deadlineHostNs: .max, now: { 0 }))
+            XCTAssertEqual(next.first?.samples, cost)
+            let target = try XCTUnwrap(next.first?.target)
+            XCTAssertGreaterThanOrEqual(target.point_y, Int64(height * scale - 15))
+            XCTAssertGreaterThanOrEqual(target.point_x, Int64(width * scale - 16))
+        }
+    }
+
     /// The board painted cell by cell in reading order; a nil colour leaves the cell as ground.
     private func board(_ cells: [[UInt8]?], scale: Int = 1) -> Canvas {
         var canvas = Canvas(width: 64 * scale, height: 64 * scale, ground: Self.black)
@@ -178,6 +199,28 @@ final class PerceptionTests: XCTestCase {
         let frame = frameFacts(capture: capture, width: canvas.width, height: canvas.height, stream: stream,
                                status: status, colorSpace: colorSpace, orientation: orientation)
         return canvas.withPixels { session.observe(frame: frame, pixels: $0, hand: hand, budget: &budget) }
+    }
+
+    func testBlobMasksMatchFullClassificationAndNeverReuseAPreviousFrame() throws {
+        let spec = blobSpec()
+        let palette = try XCTUnwrap(PerceptionPalette(spec))
+        let width = Int(spec.reference_width), height = Int(spec.reference_height)
+        let lattice = PerceptionBlobLattice(roi: wholeRoi(width, height), step: 1)
+        var marks: [UInt8] = []
+        for colour in [Self.red, Self.green, Self.grey, Self.black] {
+            let canvas = Canvas(width: width, height: height, ground: colour)
+            canvas.withPixels { pixels in
+                let plane = PerceptionPlane(pixels)
+                let expected = palette.withMasks { PerceptionPalette.classify(plane.pixel(0, 0), $0) }
+                for index in 1...spec.classes.count {
+                    let scan = PerceptionBlobsReader.read(klass: index, minSamples: 1, lattice: lattice, plane: plane,
+                                                         palette: palette, marks: &marks)
+                    XCTAssertEqual(scan.foreign, expected == PerceptionPalette.foreign ? lattice.samples : 0)
+                    XCTAssertEqual(scan.blobs.count, expected == index ? 1 : 0)
+                    XCTAssertEqual(scan.blobs.first?.samples, expected == index ? lattice.samples : nil)
+                }
+            }
+        }
     }
 
     func testUnknownOccludedOrAmbiguousFeaturesAreNotActionable() throws {
@@ -389,6 +432,31 @@ final class PerceptionTests: XCTestCase {
             layout: .blobs(PerceptionBlobs(class: 1, step: 1, min_samples: 1, gate: 1, max_blobs: 1)),
             confirm: 1, anchors: [])
         XCTAssertThrowsError(try session([greedy]))
+    }
+
+    /// The shared sample-sum plans (`reflex-contract/samples_*_limit.json`) through the kernel, at the
+    /// reference's size and twice it: a tick pays for every detector up to its limit, reading exactly
+    /// the samples the validators sum, and one sample more leaves the last detector unread.
+    func testAPlanAtTheTicksSampleLimitReadsEveryDetector() throws {
+        let limits = try contractLimits()
+        let contract = fixtureRoot.deletingLastPathComponent().appendingPathComponent("reflex-contract")
+        for (name, samples) in [("samples_under_limit", limits.max_tick_samples - 1),
+                                ("samples_at_limit", limits.max_tick_samples), ("samples_over_limit", nil)] {
+            let raw = try Data(contentsOf: contract.appendingPathComponent("\(name).json"))
+            let envelope = try XCTUnwrap(JSONSerialization.jsonObject(with: raw) as? [String: Any], name)
+            let plan = try JSONDecoder().decode(ReflexPlan.self,
+                                                from: JSONSerialization.data(withJSONObject: XCTUnwrap(envelope["plan"])))
+            for scale in [1, 2] {
+                let reader = try PerceptionSession(detectors: plan.detectors.map {
+                    ($0.id, $0.roi, try XCTUnwrap($0.color), $0.pick)
+                }, limits: limits)
+                let canvas = Canvas(width: 800 * scale, height: 500 * scale, ground: Self.black)
+                let seen = look(reader, canvas, capture: 1,
+                                budget: budget(samples: limits.max_tick_samples, deadlineHostNs: .max, now: { 0 }))
+                XCTAssertEqual(seen.map { $0.unknown == .budget }, [false, samples == nil], "\(name) at \(scale)")
+                if let samples { XCTAssertEqual(seen.reduce(0) { $0 + $1.samples }, samples, "\(name) at \(scale)") }
+            }
+        }
     }
 
     /// A tick with time left when a detector began reading and none when it finished: what that

@@ -101,7 +101,8 @@ public enum DesktopPointerPicture {
 public enum DesktopFrontOwner {
     public static func pid(
         at point: CGPoint, infos: [[String: Any]], displays: [CGRect],
-        cursorLevel: Int = Int(CGWindowLevelForKey(.cursorWindow)), overlayHit: (CGPoint) -> pid_t?
+        cursorLevel: Int = Int(CGWindowLevelForKey(.cursorWindow)),
+        window: ReflexActingScope.Window? = nil, overlayHit: (CGPoint) -> pid_t?
     ) -> pid_t? {
         for info in infos {
             guard let layer = info[kCGWindowLayer as String] as? Int, layer >= 0,
@@ -117,8 +118,14 @@ public enum DesktopFrontOwner {
             }
             if DesktopOverlay.isOverlay(layer: layer, bounds: bounds, displays: displays) {
                 // Its background is transparent but its icons receive input.
-                if let actual = overlayHit(point) { return actual }
+                if let actual = overlayHit(point) { return window == nil ? actual : nil }
                 continue
+            }
+            // A different window in the same process may cover the target.
+            // Never continue through it to the window behind.
+            if let window {
+                guard info[kCGWindowNumber as String] as? CGWindowID == window.id,
+                      window.matches(bounds) else { return nil }
             }
             return ownerPid
         }

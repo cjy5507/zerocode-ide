@@ -371,6 +371,9 @@ pub enum WireModelSource {
     /// The main model's quota window is exhausted; the turn continues on the
     /// cross-provider fallback.
     QuotaFallback,
+    /// The model's every answer came back malformed; this turn continues on
+    /// the cross-provider fallback.
+    NoAnswerFallback,
     /// The provider shed the heavier tier; the turn continues on a lighter tier
     /// of the same provider.
     OverloadDemotion,
@@ -385,11 +388,12 @@ pub enum WireModelSource {
 impl WireModelSource {
     /// Every source, in resolution order — the one table [`Self::as_tag`] and
     /// [`Self::from_tag`] both walk.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Session,
         Self::RefusalFallback,
         Self::RefusalCooldown,
         Self::QuotaFallback,
+        Self::NoAnswerFallback,
         Self::OverloadDemotion,
         Self::Escalation,
         Self::DeepVerify,
@@ -404,6 +408,7 @@ impl WireModelSource {
             Self::RefusalFallback => "refusal_fallback",
             Self::RefusalCooldown => "refusal_cooldown",
             Self::QuotaFallback => "quota_fallback",
+            Self::NoAnswerFallback => "no_answer_fallback",
             Self::OverloadDemotion => "overload_demotion",
             Self::Escalation => "escalation",
             Self::DeepVerify => "deep_verify",

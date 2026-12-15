@@ -368,6 +368,32 @@ pub(super) enum CrossFallback {
     /// The model's safety classifier declined and the catalog's refusal
     /// fallback for it is on another provider (see [`RefusalDecision::CrossProvider`]).
     Refusal,
+    /// The model's every answer came back malformed and the empty-answer
+    /// ladder is spent (see [`ConversationRuntime::decide_no_answer_handover`]).
+    /// For the turn: no cooldown is recorded, so the next turn starts on the
+    /// model again.
+    NoAnswer,
+}
+
+/// The row for a turn handed to the other provider's model because its own
+/// gave no answer: which model, after how many requests and on what stop, and
+/// that the switch ends with the turn — `home` is the session's model, which
+/// an overload demotion can have moved the wire off. One text for the screen
+/// row and the headless stderr line.
+pub(super) fn no_answer_handover_warn(
+    from: &str,
+    to: &str,
+    home: &str,
+    attempts: usize,
+    stop_reason: Option<&str>,
+) -> String {
+    let stop = stop_reason
+        .filter(|reason| !reason.is_empty())
+        .map_or_else(String::new, |reason| format!(" ({reason})"));
+    format!(
+        "{from} sent no answer in {attempts} attempts{stop}; this turn continues on {to}. \
+         The next turn starts on {home} again."
+    )
 }
 
 /// How the turn loop should escape a hard `RateLimit` on the main model.
@@ -666,7 +692,7 @@ where
     /// client was cleared mid-session.
     fn active_cross_fallback_client(&self) -> Option<&(Arc<dyn AsyncApiClient>, String)> {
         match self.active_cross_fallback? {
-            CrossFallback::Quota => self.quota_fallback_client.as_ref(),
+            CrossFallback::Quota | CrossFallback::NoAnswer => self.quota_fallback_client.as_ref(),
             CrossFallback::Refusal => self.refusal_fallback_client.as_ref(),
         }
     }
@@ -736,6 +762,7 @@ where
         }
         let source = match self.active_cross_fallback? {
             CrossFallback::Quota => WireModelSource::QuotaFallback,
+            CrossFallback::NoAnswer => WireModelSource::NoAnswerFallback,
             CrossFallback::Refusal if self.refusal_dry_until.is_some() => {
                 WireModelSource::RefusalCooldown
             }
@@ -949,6 +976,48 @@ where
         } else {
             RefusalDecision::Surface
         }
+    }
+
+    /// The last step of the empty-answer ladder: the model was asked every
+    /// way the ladder has and the provider called each answer malformed. The
+    /// row that ended such a turn told the person to switch models; where a
+    /// switch needs no question, this does it for the turn and returns the
+    /// model left and the one the turn goes on at.
+    ///
+    /// On one machine's records (2026-12-12..15) 33 of 33 malformed turns were
+    /// answered inside the ladder, so this stands behind all of its asks, and
+    /// only for a stop the provider itself calls malformed: a decline (a
+    /// safety stop) is the refusal ladder's to route, and a stream that ended
+    /// with no reason may be the connection's.
+    ///
+    /// It goes where a quota wall goes — the other provider's client the host
+    /// installs under `smart.quotaFallback` — and only where a turn may leave
+    /// its model without a question ([`Self::refusal_switch_gate`]): a launch
+    /// that pinned its model says `off`, and under `ask` nobody has said yes
+    /// to this, so the turn ends on its closing row as before. Once a turn,
+    /// with no cooldown: the next turn starts on the model again.
+    pub(super) fn decide_no_answer_handover(
+        &mut self,
+        stop_reason: Option<&str>,
+    ) -> Option<(String, String)> {
+        if !stop_reason.is_some_and(super::is_malformed_tool_call_stop_reason) {
+            return None;
+        }
+        if self.deep_leg_owns_the_wire() || self.cross_fallback_active() {
+            return None;
+        }
+        if !matches!(self.refusal_switch_gate(), SwitchGate::Go) {
+            return None;
+        }
+        let to = self.quota_fallback_client.as_ref().map(|(_, to)| to.clone())?;
+        let from = self.wire_model().map(|(model, _)| model.to_string())?;
+        self.active_cross_fallback = Some(CrossFallback::NoAnswer);
+        // As at a quota swap: an override from the model's own world must not
+        // ride the other provider's client.
+        self.refusal_fallback_model = None;
+        self.escalation_model_override = None;
+        self.note_model_switch(SwitchTrigger::NoAnswer, &from, &to);
+        Some((from, to))
     }
 
     /// Whether a rung may leave the model the person chose (t-6747): never

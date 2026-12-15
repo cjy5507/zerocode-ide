@@ -318,7 +318,13 @@ class RoundTripTasks(unittest.TestCase):
         self.assertFalse(self.judged(task, "done"), "untouched file must fail")
         self.assertFalse(self.judged(task, "done", write_cfg(RIGHT_CFG.replace("30", "60"))))
         self.assertFalse(self.judged(task, "done", lambda w: (w / "config.toml").unlink()))
-        self.assertFalse(self.judged(task, "done", lambda w: (write_cfg()(w), os.chmod(w / "config.toml", 0o755))))
+        # NTFS has no exec bit, so chmod alone proves nothing on Windows: the
+        # index mode is what the judge reads, and git sets it on every platform.
+        if os.name != "nt":
+            self.assertFalse(self.judged(task, "done", lambda w: (write_cfg()(w), os.chmod(w / "config.toml", 0o755))))
+        self.assertFalse(self.judged(task, "done", lambda w: (
+            write_cfg()(w), git(w, "update-index", "--chmod=+x", "config.toml"),
+        )))
         self.assertFalse(self.judged(task, "done", lambda w: (write_cfg()(w), (w / "extra.txt").write_bytes(b"x"))))
         self.assertFalse(self.judged(task, "done", lambda w: (
             write_cfg()(w), (w / "extra.txt").write_bytes(b"x"), git(w, "add", "extra.txt"),
@@ -476,6 +482,46 @@ class RoundTripTasks(unittest.TestCase):
                 self.assertFalse(run_tasks.judge(task_28, work_28, ans_28)[0])
             finally:
                 os.chdir(prev_cwd)
+
+    def test_answer_helper_path_guard_takes_windows_drive_paths_and_refuses_the_rest(self):
+        helper = BENCH / "answer_check.py"
+        env_key = getattr(run_tasks, "ANSWER_CHECK_ENV", "ZO_BENCH_ANSWER_CHECK")
+        refused = (
+            "", "answer_check.py", "./answer_check.py", "../answer_check.py", "C:answer_check.py",
+            "//server/share/answer_check.py", "\\\\server\\share\\answer_check.py",
+            "C:\\a\\..\\b\\answer_check.py", "C:/a/../b/answer_check.py", "C:\\a\\..",
+            "C:/..", "C:\\..", "C:/a\\..\\b", "C:\\a/../b", "/a\\..\\b", "/a/..",
+        )
+        with tempfile.TemporaryDirectory(prefix="zo-bench-guard-") as tmp:
+            root = Path(tmp)
+            for task_name in ("27-rule-in-agents-md", "28-read-a-picture"):
+                task_dir = BENCH / "tasks" / task_name
+                work = run_tasks.prepare_workdir(task_dir, root / f"work-{task_name}")
+                said = root / f"said-{task_name}.txt"
+                said.write_text(
+                    "make zebra-check\n" if task_name.startswith("27") else "red\n", encoding="utf-8")
+                for bad in refused:
+                    run = subprocess.run(
+                        ["sh", str(task_dir / "hidden" / "verify.sh"), str(work), str(task_dir / "repo"), str(said)],
+                        capture_output=True, text=True, env={**os.environ, env_key: bad},
+                    )
+                    self.assertEqual(run.returncode, 2, f"{task_name} {bad!r}: {run.stdout}{run.stderr}")
+                    self.assertIn("invalid answer helper path", run.stderr, f"{task_name} {bad!r}")
+                if os.name != "nt":
+                    # A drive path is syntactically accepted; on POSIX it simply is not a file.
+                    run = subprocess.run(
+                        ["sh", str(task_dir / "hidden" / "verify.sh"), str(work), str(task_dir / "repo"), str(said)],
+                        capture_output=True, text=True, env={**os.environ, env_key: "C:\\nowhere\\answer_check.py"},
+                    )
+                    self.assertEqual(run.returncode, 2)
+                    self.assertIn("missing answer helper", run.stderr, f"{task_name}: {run.stderr}")
+                    self.assertNotIn("invalid answer helper path", run.stderr)
+                else:
+                    run = subprocess.run(
+                        ["sh", str(task_dir / "hidden" / "verify.sh"), str(work), str(task_dir / "repo"), str(said)],
+                        capture_output=True, text=True, env={**os.environ, env_key: str(helper)},
+                    )
+                    self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
 
     def test_symlink_parents_and_pre_normalization_links_fail_for_both_absolute_and_relative_paths(self):
         prev_cwd = os.getcwd()

@@ -986,18 +986,34 @@ struct ReflexLeafRunner {
         let evidence = seen.evidence
         let source = seen.frame
         // Where it goes is known before anything is issued.
-        _ = try keyRoute(&draft)
+        let process = try keyRoute(&draft)
         var lease = ReflexActionLease.issue(
             runId: runId, leaf: leaf, target: target, frame: source, nowNs: hand.nowNs(), deadlineNs: deadlineNs,
             children: UInt64(chord.downs(route: .desktop).count + chord.ups(route: .desktop).count), limits: limits
         )
         decided(target, lease, on: source, &draft)
-        let (frame, now) = try newer(than: lease, evidence: evidence, draft: &draft)
-        guard case let (_, moved)? = frame.sighting(of: leaf.detector, track: target.track_id) else { throw Halt.outcome(.moved) }
-        lease = lease.renewed(by: frame.frame, target: moved, limits: limits)
-        guard lease.permits(frame.frame, now_host_ns: now, input: .key_press, limits: limits) else { throw Halt.outcome(.lease) }
-        // Asked again just before the press: the app may have gone while the capture was awaited.
-        let route = HandRoute.process(try keyRoute(&draft))
+        func checkedFrame() throws -> (ReflexSightings.Seen, ReflexTarget) {
+            let (frame, now) = try newer(than: lease, evidence: evidence, draft: &draft)
+            guard case let (_, moved)? = frame.sighting(of: leaf.detector, track: target.track_id) else {
+                throw Halt.outcome(.moved)
+            }
+            lease = lease.renewed(by: frame.frame, target: moved, limits: limits)
+            guard lease.permits(frame.frame, now_host_ns: now, input: .key_press, limits: limits) else {
+                throw Halt.outcome(.lease)
+            }
+            return (frame, moved)
+        }
+        let (before, visible) = try checkedFrame()
+        // A matching colour could belong to an overlapping window. A key
+        // must be based on a point owned by the intended app too.
+        let x = Double(visible.point_x), y = Double(visible.point_y)
+        try within(.key_press, at: before.frame.point(ofPixelX: x, y: y), &draft)
+        // Checking focus can block. Read the newest evidence and the clock
+        // again after it returns, before a single modifier or key goes out.
+        guard try keyRoute(&draft) == process else { throw Halt.outcome(.scope) }
+        let (frame, current) = try checkedFrame()
+        guard current.roi.contains(x: x, y: y) else { throw Halt.outcome(.moved) }
+        let route = HandRoute.process(process)
         let ups = chord.ups(route: route)
         do {
             for event in chord.downs(route: route) {
@@ -1214,7 +1230,7 @@ struct ReflexLeafRunner {
     /// The process a key goes to, as the boundary names it now; a refusal ends
     /// the leaf before anything is pressed, its words on the receipt.
     private func keyRoute(_ draft: inout Draft) throws -> Int32 {
-        switch boundary.keyRoute() {
+        switch boundary.keyRoute(maxWaitNs: limits.max_frame_age_ns) {
         case let .process(pid):
             return pid
         case let .refused(reason):
@@ -1361,11 +1377,32 @@ public struct ReflexActingScope: Equatable, Sendable {
     public let surface: ReflexSurface
     public let target: String
     public let pid: Int32
+    /// A plan built from a live window is bound to that window. An
+    /// explicitly authored app-scoped plan keeps its original scope.
+    public let window: Window?
 
-    public init(surface: ReflexSurface, target: String, pid: Int32) {
+    public struct Window: Equatable, Sendable {
+        public let id: UInt32
+        public let started: UInt64
+        public let bounds: CGRect
+
+        public init(id: UInt32, started: UInt64, bounds: CGRect) {
+            self.id = id
+            self.started = started
+            self.bounds = bounds
+        }
+
+        public func matches(_ frame: CGRect) -> Bool {
+            CGRect(x: frame.origin.x.rounded(), y: frame.origin.y.rounded(),
+                   width: frame.width.rounded(), height: frame.height.rounded()) == bounds
+        }
+    }
+
+    public init(surface: ReflexSurface, target: String, pid: Int32, window: Window? = nil) {
         self.surface = surface
         self.target = target
         self.pid = pid
+        self.window = window
     }
 }
 
@@ -1380,7 +1417,7 @@ public protocol ReflexInputBoundary: Sendable {
     func refusal(_ input: ReflexLeaseInput, at point: SmoothPointerPath.Point) -> String?
     /// Where a key goes now (t-10384): asked before a key leaf's lease is
     /// issued and again before its first press.
-    func keyRoute() -> ReflexKeyRoute
+    func keyRoute(maxWaitNs: UInt64) -> ReflexKeyRoute
 }
 
 /// Where a reflex run's key goes (t-10384): to the process of the app the run
@@ -1393,7 +1430,7 @@ public enum ReflexKeyRoute: Equatable, Sendable {
 
 public extension ReflexInputBoundary {
     /// A boundary that names no process for keys sends them nowhere.
-    func keyRoute() -> ReflexKeyRoute {
+    func keyRoute(maxWaitNs: UInt64) -> ReflexKeyRoute {
         .refused("this run names no app for its keys, and a key goes nowhere else")
     }
 }
@@ -1749,10 +1786,12 @@ public final class ReflexSession: @unchecked Sendable {
         let stopped: Bool
         if case .stopped = state { stopped = true } else { stopped = false }
         if !stopped {
-            source.onCapture { [weak self] in
-                self?.evaluate.signal()
-                self?.hand.wake()
-            }
+            // A raw capture has no new evidence for a waiting leaf yet.
+            // Publish or revoke the evaluated sightings before waking it.
+            source.onCapture { [weak self] in self?.evaluate.signal() }
+            // The stream may already have delivered its first frame before
+            // registration. Read it now. lastRead coalesces a concurrent poke.
+            evaluate.signal()
         }
         lock.unlock()
         if stopped { throw ReflexRunError.stoppedWhileStarting }
@@ -1916,7 +1955,8 @@ public final class ReflexSession: @unchecked Sendable {
                 }
                 byDetector[sighting.detector_id] = sighting
             }
-            sightings.publish(ReflexSightings.Seen(frame: facts, byDetector: byDetector))
+            let frame = ReflexSightings.Seen(frame: facts, byDetector: byDetector)
+            sightings.publish(frame)
             hand.wake()
             let values = byDetector.compactMapValues(\.value)
             let now = hand.nowNs()
@@ -1932,8 +1972,11 @@ public final class ReflexSession: @unchecked Sendable {
                 // inside. Keep its edge armed until a capture can support the
                 // first pointer leaf; never re-arm an edge or spend its quota
                 // merely because an unsafe fragment was counted.
-                guard settings.pressAim != .resting, let first = begins[rule.id], first.kind != .key,
-                      let sighting = byDetector[first.detector], let target = sighting.target else { return true }
+                // Every leaf, including a key, needs a current, nonempty
+                // target in perform(). A known zero must not spend a fire.
+                guard let first = begins[rule.id],
+                      let (sighting, target) = frame.sighting(of: first.detector) else { return false }
+                if first.kind == .key || settings.pressAim == .resting { return true }
                 return target.aim(atHostNs: now, capturedHostNs: sighting.frame.captured_host_ns,
                                   maxAgeNs: settings.limits.max_frame_age_ns) != nil
             })

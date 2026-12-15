@@ -13,8 +13,8 @@ body {
   height: 100%;
   background: var(--surface-abyss);
   color: var(--ink-chalk);
-  font-family: "Geist", -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", "Noto Sans KR", sans-serif;
-  font-size: 13px;
+  font-family: var(--font-ui);
+  font-size: var(--text-sm);
   line-height: 1.45;
   word-break: keep-all;
 }
@@ -32,9 +32,8 @@ body {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
-  min-height: 48px;
-  padding: 8px 16px;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-4);
   background: var(--surface-deck);
   border-bottom: 1px solid var(--edge-rule);
   flex-wrap: wrap;
@@ -46,6 +45,14 @@ body {
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
+}
+
+.bots-topbar-actions {
+  margin-inline-start: auto;
+}
+
+.bots-topbar-left:has(#oauth-sync-pill[hidden]) {
+  display: contents;
 }
 
 /* The window's one top-level heading, for a screen reader: the title bar already names the window to the eye. */
@@ -548,8 +555,8 @@ body {
 }
 
 .bots-item[aria-current="true"] {
-  background: var(--row-selected);
-  border-color: var(--edge-mark);
+  background: var(--bot-wash);
+  border-color: var(--bot-rule);
 }
 
 .bots-item-meta {
@@ -593,14 +600,15 @@ body {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: var(--space-1);
   width: 100%;
-  padding: 6px 8px;
-  border-radius: 6px;
-  border: 1px solid transparent;
+  min-block-size: var(--control-height-md);
+  padding: var(--space-1) var(--space-2);
+  border-radius: var(--radius-edge);
+  border: var(--rule-width) solid transparent;
   background: transparent;
   color: var(--ink-chalk);
-  font-size: 12px;
-  font-family: "Geist Mono", ui-monospace, monospace;
+  font: var(--type-label-13-mono);
   text-align: left;
   cursor: pointer;
   transition:
@@ -612,7 +620,20 @@ body {
   background: var(--row-hover);
 }
 
-.bots-channel-name {
+.bots-channel-copy {
+  display: grid;
+  gap: var(--rule-width);
+  min-width: 0;
+  flex: 1;
+}
+
+.bots-channel-summary {
+  font: var(--type-label-12);
+  color: var(--ink-mist);
+}
+
+.bots-channel-name,
+.bots-channel-summary {
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -639,8 +660,28 @@ body {
 }
 
 .bots-channel-btn[aria-current="true"] {
-  background: var(--row-selected);
-  border-color: var(--edge-mark);
+  background: var(--signal-you-ground);
+  color: var(--signal-you-ink);
+  font-weight: 600;
+}
+
+.bots-room-faces {
+  display: inline-flex;
+  max-width: 50%;
+  overflow: hidden;
+}
+
+.bots-room-faces .bot-avatar {
+  width: var(--space-5);
+  height: var(--space-5);
+}
+
+.bots-room-faces .bot-avatar + .bot-avatar {
+  margin-inline-start: calc(-1 * var(--space-2));
+}
+
+.bots-room-faces .bot-avatar[data-mood] .bot-eye {
+  animation: none;
 }
 
 .bots-channels-box .bots-error-text {
@@ -651,18 +692,23 @@ body {
 .bots-mention-bar {
   display: flex;
   flex-wrap: wrap;
-  gap: 6px;
+  gap: var(--space-1);
   margin-bottom: 6px;
 }
 
 .bots-mention-chip {
-  padding: 2px 8px;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  padding: var(--space-1) var(--space-2);
   border-radius: 999px;
   border: 1px solid var(--edge-rule);
   background: var(--surface-raised);
-  color: var(--ink-mist);
-  font-size: 11px;
-  font-family: var(--font-ui);
+  color: var(--bot-ink);
+  font: var(--type-label-12);
+  /* The line macOS draws these at, set: `normal` follows each platform's fallback face, and Windows' made the
+   * composer a pixel taller. */
+  line-height: 14px;
   cursor: pointer;
   transition:
     border-color var(--motion-fast) var(--ease-standard),
@@ -670,8 +716,8 @@ body {
 }
 
 .bots-mention-chip:hover {
-  color: var(--ink-chalk);
-  border-color: var(--edge-mark);
+  background: var(--bot-wash);
+  border-color: var(--bot-rule);
 }
 
 .bots-composer-field {
@@ -822,12 +868,14 @@ body {
 .bots-stage-header {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 10px 16px;
-  background: var(--surface-deck);
-  border-bottom: 1px solid var(--edge-rule);
+  min-width: 0;
+  gap: var(--space-4);
   flex-wrap: wrap;
+}
+
+.bots-stage-header .bot-avatar.is-lg {
+  width: var(--control-height-md);
+  height: var(--control-height-md);
 }
 
 .bots-stage-active {
@@ -853,6 +901,14 @@ body {
 .bots-stage-sub {
   font-size: 12px;
   color: var(--ink-mist);
+}
+
+/* The model and effort keep one line, as a list row's sub line does (its title holds the whole). Wrapped where
+ * Windows' faces run wider, the header grew a line and put Stop past a 320x580 window's edge. */
+#active-bot-summary {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .bots-stage-controls {
@@ -893,6 +949,9 @@ body {
   background: var(--signal-you-ground);
   color: var(--signal-you-ink);
   flex-wrap: wrap;
+  /* A focused decision scrolls its card in (bots.js, focusin) to a whole pixel; a card whose top falls between two
+   * would lose that fraction of its edge. */
+  scroll-margin-block: var(--space-1);
 }
 
 .bots-approval-actions {
@@ -1009,13 +1068,39 @@ body {
   overflow-y: auto;
   overflow-x: hidden;
   overflow-anchor: none;
-  padding: 8px 16px;
+  padding: var(--space-2) var(--space-5);
   contain: strict;
+}
+
+.bots-jump-latest {
+  position: absolute;
+  inset-block-end: var(--space-3);
+  inset-inline-start: 50%;
+  transform: translateX(-50%);
+  background: var(--surface-raised);
+  border-color: var(--edge-mark);
+  border-radius: var(--radius-pill);
+  box-shadow: var(--shadow-overlay-bar);
+}
+
+.bots-jump-latest svg,
+#btn-reply-all svg {
+  flex: none;
+  width: var(--icon-size);
+  height: var(--icon-size);
 }
 
 .bots-transcript-spacer {
   position: relative;
   width: 100%;
+}
+
+/* Keep both sides of a conversation within reading distance on a wide display.
+ * The scroll target still covers the entire pane, including the gutters. */
+.bots-transcript-items,
+.bots-live-banner {
+  max-inline-size: var(--reading-column-wide-4);
+  margin-inline: auto;
 }
 
 .bots-transcript-items {
@@ -1045,18 +1130,26 @@ body {
 
 .bots-msg-me .bots-msg-line {
   justify-content: flex-end;
+  flex-wrap: wrap-reverse;
+  align-items: center;
 }
 
 .bots-msg-avatar {
   flex: none;
-  width: 34px;
+  width: calc(var(--control-height-md) + var(--space-1));
+}
+
+.bots-msg-avatar .bot-avatar {
+  width: 100%;
+  height: auto;
+  aspect-ratio: 1;
 }
 
 .bots-msg-col {
   display: flex;
   flex-direction: column;
   align-items: flex-start;
-  gap: 2px;
+  gap: var(--space-1);
   min-width: 0;
   max-width: min(78%, 720px);
 }
@@ -1069,12 +1162,36 @@ body {
   display: flex;
   align-items: center;
   gap: var(--space-2);
+  flex-wrap: wrap;
+  overflow-wrap: anywhere;
+  color: var(--bot-ink);
+  font: var(--type-label-13);
+}
+
+.bots-reply-ref {
+  border: 0;
+  padding: 0;
+  cursor: pointer;
+  background: transparent;
   color: var(--ink-mist);
   font: var(--type-label-12);
 }
 
-.bots-reply-ref {
-  color: var(--ink-label);
+.bots-reply-ref:hover {
+  color: var(--signal-you-ink);
+  text-decoration: underline;
+}
+
+.bots-reply-ref:focus-visible,
+.bots-msg[tabindex="-1"]:focus {
+  outline: var(--rule-width) solid var(--signal-you);
+  outline-offset: var(--rule-width);
+}
+
+.bots-reaction {
+  padding-inline: var(--space-2);
+  border-radius: var(--radius-sm);
+  background: var(--bot-wash);
   font: var(--type-label-12);
 }
 
@@ -1099,20 +1216,26 @@ body {
 
 .bots-bubble {
   min-width: 0;
-  padding: 7px 12px;
-  border: 1px solid var(--edge-rule);
-  border-radius: 14px;
+  padding: var(--space-2) var(--space-3);
+  border: var(--rule-width) solid var(--edge-rule);
+  border-radius: var(--radius-xl);
   background: var(--surface-raised);
   color: var(--ink-chalk);
-  font: var(--type-copy-13);
+  font: var(--type-label-14);
+  line-height: var(--leading-body);
+}
+
+.bots-bubble-bot:not(.bots-conclusion, .bots-result, .bots-delegation) {
+  background-image: linear-gradient(to right, var(--bot-wash), transparent);
+  border-color: color-mix(in srgb, var(--bot-accent) var(--workbench-tint-weight), var(--edge-rule));
 }
 
 .bots-msg-bot.is-first .bots-bubble {
-  border-top-left-radius: 4px;
+  border-top-left-radius: var(--space-1);
 }
 
 .bots-msg-me.is-first .bots-bubble {
-  border-top-right-radius: 4px;
+  border-top-right-radius: var(--space-1);
 }
 
 .bots-bubble-me {
@@ -1139,8 +1262,18 @@ body {
 /* The day a run of messages belongs to, said once in the middle of the room. */
 .bots-date {
   display: flex;
+  align-items: center;
   justify-content: center;
+  gap: var(--space-2);
   padding: var(--space-3) 0 var(--space-2);
+}
+
+.bots-date::before,
+.bots-date::after {
+  content: "";
+  flex: 1;
+  block-size: var(--rule-width);
+  background: var(--edge-rule);
 }
 
 .bots-date time {
@@ -1794,13 +1927,45 @@ h3.bots-md-h {
 .bots-composer {
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  padding: 10px 16px;
+  gap: var(--space-2);
+  margin: var(--space-2) var(--space-4) var(--space-4);
+  margin-inline: max(var(--space-4), calc((100% - var(--reading-column-wide-4)) / 2));
+  padding: var(--space-3);
   background: var(--surface-deck);
-  border-top: 1px solid var(--edge-rule);
+  border: var(--rule-width) solid var(--edge-mark);
+  border-radius: var(--radius-xl);
+  box-shadow: var(--shadow-node);
   transition:
     border-color var(--motion-fast) var(--ease-standard),
     background-color var(--motion-fast) var(--ease-standard);
+}
+
+.bots-composer:focus-within {
+  border-color: var(--signal-you);
+}
+
+#composer-input {
+  padding: var(--space-1);
+  border-color: transparent;
+  outline: none;
+  background: transparent;
+  font: var(--type-label-14);
+}
+
+#btn-reply-all:not(:disabled) {
+  color: var(--signal-you-ink);
+  border-color: transparent;
+  background: var(--signal-you-ground);
+}
+
+#btn-reply-all:hover:not(:disabled) {
+  border-color: var(--signal-you);
+}
+
+#btn-send[data-mode="send"] {
+  background: var(--signal-you-solid);
+  border-color: transparent;
+  color: var(--ink-on-solid);
 }
 
 .bots-composer.is-dragover {
@@ -2435,9 +2600,13 @@ h3.bots-md-h {
   align-items: center;
   gap: var(--space-2);
   flex-wrap: wrap;
-  padding: var(--space-2) var(--space-4);
+  padding: var(--space-3) var(--space-4);
   background: var(--surface-deck);
   border-bottom: 1px solid var(--edge-rule);
+}
+
+.bots-room-bar.bots-identity {
+  background-image: linear-gradient(to right, var(--bot-wash), transparent);
 }
 
 .bots-room-bar[hidden],
@@ -2446,14 +2615,15 @@ h3.bots-md-h {
 }
 
 .bots-room-topic {
-  flex: 1 1 auto;
+  flex: 0 1 auto;
   display: flex;
+  flex-direction: column;
   flex-wrap: wrap;
   gap: var(--space-1) var(--space-2);
   margin: 0;
   min-width: 0;
   overflow-wrap: break-word;
-  font: var(--type-heading-14);
+  font: var(--type-heading-16);
 }
 
 #room-topic:empty {
@@ -2462,7 +2632,11 @@ h3.bots-md-h {
 
 #room-topic {
   color: var(--ink-mist);
-  font: var(--type-label-14);
+  font: var(--type-label-13);
+}
+
+#btn-room-settings {
+  margin-inline-start: auto;
 }
 
 .bots-disclosure > summary,
@@ -2531,8 +2705,44 @@ h3.bots-md-h {
   color: var(--ink-chalk);
 }
 
-.bots-room-chair {
-  color: var(--signal-ready-ink);
+.bots-room-members .bots-room-chip {
+  min-width: 0;
+  max-width: 100%;
+  padding: var(--space-1) var(--space-2);
+  border-radius: var(--radius-md);
+  background: transparent;
+  color: var(--ink-figure);
+  border-color: transparent;
+  overflow-wrap: anywhere;
+  font: var(--type-label-13);
+}
+
+.bots-room-members {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.bots-room-members span.bots-room-chip {
+  cursor: default;
+}
+
+.bots-room-members .bot-avatar,
+.bots-room-comparison .bot-avatar {
+  width: var(--space-5);
+  height: var(--space-5);
+}
+
+.bots-room-members .bots-room-chip:is(.is-chair, :hover),
+.bots-room-members .bots-room-chip:has(.bots-room-activity) {
+  color: var(--ink-chalk);
+  background: var(--bot-wash);
+  border-color: var(--bot-rule);
+}
+
+.bots-room-chair,
+.bots-room-activity {
+  color: var(--bot-ink);
+  font: var(--type-label-12);
 }
 
 /* What the chair is told of its members, said once in the room's settings, quietly. */
@@ -2544,6 +2754,106 @@ h3.bots-md-h {
 
 .bots-room-share-note[hidden] {
   display: none;
+}
+
+#room-mode-field[hidden],
+#room-notes[hidden] {
+  display: none;
+}
+
+#room-notes,
+#room-mode-field {
+  flex: none;
+}
+
+#room-notes > summary {
+  color: var(--ink-chalk);
+  font: var(--type-heading-14);
+}
+
+#room-memory[aria-invalid="true"] + #room-memory-size {
+  color: var(--signal-halt-ink);
+}
+
+#saved-room-notes {
+  border-inline-start: var(--rule-width) solid var(--signal-you);
+  padding: var(--space-2) var(--space-3);
+  background: var(--surface-well);
+}
+
+.bots-room-result details {
+  margin-block: var(--space-2);
+  border-block: var(--rule-width) solid var(--edge-rule);
+}
+
+.bots-room-result summary {
+  width: fit-content;
+  max-inline-size: 100%;
+  padding-block: var(--space-2);
+  cursor: pointer;
+  font: var(--type-label-13);
+  color: var(--ink-figure);
+  overflow-wrap: anywhere;
+}
+
+.bots-room-result summary:focus-visible {
+  outline: var(--rule-width) solid var(--signal-you);
+}
+
+.bots-room-comparison {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, var(--agent-relations-card-width)), 1fr));
+  gap: var(--space-2);
+  padding-block-end: var(--space-3);
+}
+
+.bots-room-comparison section {
+  min-inline-size: 0;
+  padding: var(--space-3);
+  background: var(--surface-deck);
+  border: var(--rule-width) solid var(--edge-rule);
+  border-block-start-color: var(--bot-rule);
+  border-radius: var(--radius-md);
+  overflow-wrap: anywhere;
+}
+
+.bots-room-comparison header,
+.bots-room-comparison strong {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  color: var(--bot-ink);
+  min-inline-size: 0;
+}
+
+.bots-room-comparison header {
+  justify-content: space-between;
+  flex-wrap: wrap;
+}
+
+.bots-room-comparison .bots-msg-text,
+.bots-room-comparison .bots-reply-ref {
+  margin-block-start: var(--space-2);
+}
+
+.bots-ide-work {
+  margin: 0;
+  padding: var(--space-3);
+  border-inline-start: var(--radius-xs) solid var(--signal-you);
+  background: var(--surface-deck);
+  overflow-wrap: anywhere;
+}
+
+.bots-ide-work > div {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.bots-ide-work .bots-field-hint {
+  margin: var(--space-1) 0 0;
 }
 
 /* The recipient stays by the draft; the full cost breakdown lives in room details. */
@@ -2842,6 +3152,12 @@ h3.bots-md-h {
   display: none;
 }
 
+.bots-elapsed {
+  color: var(--ink-mist);
+  font: var(--type-label-12-mono);
+  font-variant-numeric: tabular-nums;
+}
+
 .bots-room-progress {
   display: inline-flex;
   align-items: center;
@@ -2978,6 +3294,23 @@ h3.bots-md-h {
   overflow-wrap: break-word;
   color: var(--ink-mist);
   font: var(--type-label-12);
+}
+
+/* On a wide transcript the name, time and actions can share a row. Keep the
+ * narrow layout in reading order, with diagnostics after the reply. */
+@container (width > 40rem) {
+  .bots-msg-bot.is-first .bots-msg-col:has(> .bots-msg-meta) {
+    flex-flow: row wrap;
+    align-items: center;
+    column-gap: var(--space-2);
+  }
+  .bots-msg-bot.is-first .bots-msg-col:has(> .bots-msg-meta) > .bots-msg-row {
+    order: 1;
+    flex-basis: 100%;
+  }
+  .bots-msg-bot.is-first :is(.bots-msg-meta, .bots-msg-actions) {
+    margin-top: 0;
+  }
 }
 
 .bots-msg-metrics {
@@ -3567,6 +3900,25 @@ h3.bots-md-h {
 }
 
 @container (max-width: 40rem) {
+  .bots-stage-header {
+    order: 1;
+    flex-basis: 100%;
+  }
+  .bots-stage-header #active-bot-summary {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .bots-room-topic {
+    flex-direction: row;
+    align-items: baseline;
+  }
+  .bots-composer {
+    margin: var(--space-1);
+  }
+  .bots-transcript-viewport {
+    padding-inline: var(--space-2);
+  }
   .bots-topbar,
   .bots-stage-header,
   .bots-room-bar,
@@ -3613,9 +3965,19 @@ h3.bots-md-h {
   .bots-composer-actions {
     margin-inline-start: auto;
   }
+  .bots-composer-actions:has(#btn-stop-turn:not([hidden])) :is(#btn-discuss, #btn-reply-all) {
+    display: none;
+  }
+  .bots-composer-actions .bots-btn {
+    padding-inline: var(--space-2);
+  }
 }
 
 @container (max-width: 26rem) {
+  /* Keep Stop and the decision visible together while a room waits for approval. */
+  .bots-stage:has(.bots-approvals:not([hidden])) .bots-composer:has(#btn-stop-turn:not([hidden])) .bots-cost-line {
+    display: none;
+  }
   .bots-autogen-row,
   .bots-picker-col,
   .bots-grid-2 {
