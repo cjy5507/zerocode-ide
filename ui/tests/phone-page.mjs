@@ -90,6 +90,8 @@ const MANY = [asking(11, "qa"), running(12), ...Array.from({ length: 24 }, (_, a
 // an instruction, and the devices the PC approved stand beside the PC itself.
 const DEVICES = [{ id: "dev-ios", label: "iPhone 15" }, { id: "dev-android", label: "Pixel 8" }];
 const keyed = (pane, key = `key-${pane.id}`) => ({ ...pane, instructKey: key });
+// A PC that names each agent's seat: the key turns over, the seat stands.
+const seated = (pane, seat, key) => ({ ...pane, instructSeat: seat, instructKey: key });
 const resting = (n) => ({
   id: `term-${n}`, agent: "claude", name: `rest-${n}`, task: `t-${n}`, group: "idle", sinceMs: NOW - 3 * MINUTE,
 });
@@ -780,7 +782,7 @@ export async function testPhonePage(browser, ok) {
       // The list read again shows the row on another task: the words go with the old one.
       await phone.reply("/api/panes", 200, instructList(NOW + 6 * MINUTE, [keyed(running(12), "key-term-12-next")]));
       const reset = await orderView(page, "term-12");
-      ok("a row whose key changed drops the words written for its last task and the device chosen for it, and says why",
+      ok("on a PC that names no seat, a row whose key changed drops the words written for its last task and the device chosen for it, and says why",
         reset.open && reset.text === "" && reset.checked.length === 0 && reset.note === await said(page, "instruct.reset"),
         JSON.stringify(reset));
       const all = (await sentTo(page, "/api/cu/instruct")).map((call) => call.body);
@@ -1054,6 +1056,8 @@ export async function testPhonePage(browser, ok) {
         ["\u202e거꾸로", "control"],
         ["/clear", "slash"],
         ["   /compact 지금", "slash"],
+        ["!ls", "slash"],
+        ["  !rm -rf build", "slash"],
         ["가".repeat(334), "long"],
       ]) {
         await input.fill(words);
@@ -1062,7 +1066,7 @@ export async function testPhonePage(browser, ok) {
         const bytes = new TextEncoder().encode(words.trim()).length;
         tried.push({ fault, problem: seen.problem, ok: seen.problem === await said(page, `instruct.${fault}`, { n: bytes }) && seen.blocked === "true" });
       }
-      ok("control characters, a line break, a slash command and more than 1000 bytes are each named and cannot be sent",
+      ok("control characters, a line break, a / or ! command and more than 1000 bytes are each named and cannot be sent",
         tried.every((one) => one.ok) && (await sentTo(page, "/api/cu/instruct")).length === 0, JSON.stringify(tried));
       const exact = `${"가".repeat(333)}a`;
       await input.fill(exact);
@@ -1072,6 +1076,112 @@ export async function testPhonePage(browser, ok) {
       ok("exactly 1000 bytes is one short line the PC may take",
         fits.problem === "" && fits.blocked === "false" && body?.text === exact,
         JSON.stringify({ problem: fits.problem, bytes: new TextEncoder().encode(body?.text ?? "").length }));
+    } finally { await phone.close(); }
+  });
+
+  await scene(ok, "a key turned over on the same seat", async () => {
+    const phone = await heldPhone(browser);
+    const { page, context } = phone;
+    const at = (key, seat13 = "seat-13") => [
+      seated(running(12), "seat-12", key), seated(running(13), seat13, `${key}-13`),
+    ];
+    try {
+      await paired(phone, instructList(NOW, at("key-a")));
+      await openOrder(page, "term-12");
+      await page.locator(`${order("term-12")} input[value="dev-ios"]`).check();
+      await page.locator(`${order("term-12")} .phone-order-text`).click();
+      await page.keyboard.type("사진 앱을 ");
+      const ime = await context.newCDPSession(page);
+      await ime.send("Input.imeSetComposition", { text: "여", selectionStart: 1, selectionEnd: 1 });
+      await ime.send("Input.imeSetComposition", { text: "열", selectionStart: 1, selectionEnd: 1 });
+      await page.evaluate(() => {
+        window.__typing = document.activeElement;
+        window.__part = window.__typing.closest(".phone-order");
+      });
+      // Five minutes on, the PC turns every key over; the seats stand.
+      await phone.tick();
+      await phone.reply("/api/panes", 200, instructList(NOW + 5 * MINUTE, at("key-b")));
+      const kept = await page.evaluate(() => ({
+        same: document.activeElement === window.__typing && window.__typing.isConnected,
+        part: window.__part.isConnected,
+        value: window.__typing.value,
+      }));
+      const draft = await orderView(page, "term-12");
+      ok("a key turned over on the same seat keeps the box, its focus, its words, the syllable being composed and the device",
+        kept.same && kept.part && kept.value === "사진 앱을 열" && JSON.stringify(draft.checked) === '["dev-ios"]'
+          && draft.note === "" && draft.open, JSON.stringify({ kept, draft }));
+      await ime.send("Input.insertText", { text: "열어" });
+      await page.keyboard.type(" 줘");
+      await page.keyboard.press("Enter");
+      // The key turns over again while the instruction is out.
+      await phone.tick();
+      await phone.reply("/api/panes", 200, instructList(NOW + 10 * MINUTE, at("key-c")));
+      const out = await orderView(page, "term-12");
+      await phone.reply("/api/cu/instruct", 200, { accepted: true });
+      const took = await orderView(page, "term-12");
+      const sent = await sentTo(page, "/api/cu/instruct");
+      ok("... the instruction goes once, with the newest key the list gave the row at the press",
+        sent.length === 1 && sent[0].body.instructKey === "key-b" && sent[0].body.text === "사진 앱을 열어 줘"
+          && sent[0].body.target === "dev-ios", JSON.stringify(sent.map((call) => call.body)));
+      ok("... and a key turned over while it is out leaves it sending, then shows the PC's receipt",
+        out.send === await said(page, "instruct.sending") && took.note === await said(page, "instruct.accepted"),
+        JSON.stringify({ out, took }));
+      // Another task or session takes term-13's seat while words wait there unsent.
+      await openOrder(page, "term-13");
+      await page.locator(`${order("term-13")} input[value="pc"]`).check();
+      await page.locator(`${order("term-13")} .phone-order-text`).fill("보내지 않은 지시");
+      await phone.tick();
+      await phone.reply("/api/panes", 200, instructList(NOW + 15 * MINUTE, at("key-d", "seat-13-next")));
+      const replaced = await orderView(page, "term-13");
+      const stays = await orderView(page, "term-12");
+      ok("a seat that changes drops the draft written for the last one, never sent, and the device chosen for it, and says why",
+        replaced.text === "" && replaced.checked.length === 0 && replaced.note === await said(page, "instruct.reset")
+          && (await sentTo(page, "/api/cu/instruct")).length === 1, JSON.stringify(replaced));
+      ok("... while the row whose seat stood keeps its device and its receipt",
+        JSON.stringify(stays.checked) === '["dev-ios"]' && stays.note === await said(page, "instruct.accepted"), JSON.stringify(stays));
+      ok("turning keys over raises no page errors", phone.faults.length === 0, phone.faults.join("\n"));
+    } finally { await phone.close(); }
+  });
+
+  await scene(ok, "pairing that waits for the PC", async () => {
+    const phone = await heldPhone(browser, { token: null });
+    const { page } = phone;
+    const press = async () => {
+      await page.locator("#phone-pair-code").fill("ABCD2345");
+      await page.locator("#phone-pair-submit").click();
+    };
+    const pairView = () => page.evaluate(() => {
+      const wait = document.getElementById("phone-pair-wait");
+      const error = document.getElementById("phone-pair-error");
+      return {
+        wait: wait.hidden ? "" : wait.textContent,
+        error: error.hidden ? "" : error.textContent,
+        busy: document.getElementById("phone-pair-submit").disabled,
+      };
+    });
+    try {
+      await press();
+      const waiting = await pairView();
+      await page.locator("#phone-pair-code").press("Enter");
+      await page.locator("#phone-pair-submit").click({ force: true });
+      ok("a pairing request in flight says the PC may ask for this phone to be allowed within 60 seconds, and a second press sends nothing",
+        waiting.wait === await said(page, "pair.wait") && waiting.busy && (await sentTo(page, "/api/pair")).length === 1,
+        JSON.stringify(waiting));
+      const outcomes = [];
+      for (const [status, error, key] of [
+        [403, "pair-denied", "pair.denied"], [409, "pair-pending", "pair.pending"],
+        [410, "pair-expired", "pair.expired"], [410, "burned", "pair.code_gone"],
+      ]) {
+        if (outcomes.length) await press();
+        await phone.reply("/api/pair", status, { error });
+        const seen = await pairView();
+        outcomes.push({ error, ok: seen.error === await said(page, key) && seen.wait === "" && !seen.busy, seen });
+      }
+      await page.clock.runFor(120000);
+      const asked = (await sentTo(page, "/api/pair")).length;
+      ok("a refusal on the PC, a request already waiting, 60 seconds gone by and a spent code each say so, and nothing goes again by itself",
+        outcomes.every((one) => one.ok) && asked === 4, JSON.stringify({ outcomes, asked }));
+      ok("pairing that waits raises no page errors", phone.faults.length === 0, phone.faults.join("\n"));
     } finally { await phone.close(); }
   });
 

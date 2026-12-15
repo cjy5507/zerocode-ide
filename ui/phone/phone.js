@@ -42,6 +42,15 @@
   const orders = new Map();
   /* The stop for the PC's Computer Use, one request at a time. */
   let stop = { sending: false, note: "", at: 0 };
+  /* One pairing request at a time, and what the PC's refusals of it say. */
+  let pairing = false;
+  const PAIR_REFUSALS = new Map([
+    ["owner", "pair.owner"],
+    ["code", "pair.code_wrong"],
+    ["pair-denied", "pair.denied"],
+    ["pair-expired", "pair.expired"],
+    ["pair-pending", "pair.pending"],
+  ]);
   /* Whether the last list let this phone instruct, and whether a later list
    * of the same pairing took that away. */
   let instructing = false;
@@ -110,10 +119,15 @@
   }
 
   async function pair(code) {
+    if (pairing) return;
+    pairing = true;
     const submit = el("phone-pair-submit");
     submit.disabled = true;
     submit.textContent = t("pair.working");
     say("phone-pair-error", "");
+    // A PC on its own TLS road holds the request until the person there
+    // answers, for 60 seconds at most; nothing goes again meanwhile.
+    say("phone-pair-wait", t("pair.wait"));
     try {
       const { status, value } = await api("POST", "/api/pair", {
         code: String(code).trim().toUpperCase(),
@@ -127,14 +141,13 @@
         return;
       }
       const reason = value?.error;
-      say("phone-pair-error",
-        reason === "owner" ? t("pair.owner")
-          : reason === "code" ? t("pair.code_wrong")
-            : status === 410 || reason === "burned" ? t("pair.code_gone")
-              : t("pair.failed"));
+      say("phone-pair-error", t(PAIR_REFUSALS.get(reason)
+        ?? (status === 410 || reason === "burned" ? "pair.code_gone" : "pair.failed")));
     } catch {
       say("phone-pair-error", t("pair.failed"));
     } finally {
+      pairing = false;
+      say("phone-pair-wait", "");
       submit.disabled = false;
       submit.textContent = t("pair.submit");
     }
@@ -329,7 +342,7 @@
     const active = document.activeElement;
     const order = active?.closest?.(".phone-order");
     if (order) {
-      return orders.get(order.dataset.paneId)?.key === order.dataset.key ? order.closest(".phone-row") : null;
+      return orders.get(order.dataset.paneId)?.seat === order.dataset.seat ? order.closest(".phone-row") : null;
     }
     const card = active?.tagName === "INPUT" ? active.closest(".phone-answer") : null;
     return card && drafts.get(card.dataset.paneId)?.questionId === card.dataset.questionId
@@ -500,6 +513,14 @@
     return typeof pane?.instructKey === "string" ? pane.instructKey : "";
   }
 
+  /* What a draft belongs to: one agent's pairing, task and session
+   * (`instructSeat`), which outlives the key the PC turns over every few
+   * minutes. A PC that names no seat has the key stand for one. */
+  function seatOf(pane) {
+    const key = keyOf(pane);
+    return key && typeof pane.instructSeat === "string" && pane.instructSeat ? pane.instructSeat : key;
+  }
+
   /* The devices the PC lets an agent work on besides itself, as the list names
    * them. The PC is the phone's own first choice (`pc`), never one of these. */
   function cuTargets(answer) {
@@ -519,15 +540,16 @@
   /* What keeps a sentence from going: the PC takes one short line of words. */
   function orderFault(text) {
     if (CONTROL.test(text)) return "control";
-    if (text.startsWith("/")) return "slash";
+    if (/^[/!]/.test(text)) return "slash";
     if (new TextEncoder().encode(text).length > INSTRUCT_BYTES) return "long";
     return "";
   }
 
-  /* Each row a list lets this phone instruct keeps one draft. A row whose key
+  /* Each row a list lets this phone instruct keeps one draft. A row whose seat
    * changed holds another task or session: what was written for the last one
-   * is dropped, never sent to this one. A chosen device the list no longer
-   * names leaves the choice empty — the PC is never chosen in its place. */
+   * is dropped, sent or not, never sent to this one. A key turned over on the
+   * same seat keeps it. A chosen device the list no longer names leaves the
+   * choice empty — the PC is never chosen in its place. */
   function syncOrders(answer) {
     const allowed = answer?.canInstruct === true;
     if (instructing && !allowed) revoked = true;
@@ -540,14 +562,14 @@
     const targets = cuTargets(answer);
     const live = new Set();
     for (const pane of Array.isArray(answer.panes) ? answer.panes : []) {
-      const key = keyOf(pane);
-      if (!key) continue;
+      const seat = seatOf(pane);
+      if (!seat) continue;
       live.add(pane.id);
       const held = orders.get(pane.id);
-      if (!held || held.key !== key) {
+      if (!held || held.seat !== seat) {
         const dropped = !!held && !held.sending && held.text.trim() !== "";
         orders.set(pane.id, {
-          key,
+          seat,
           open: held?.open ?? false,
           target: "",
           text: "",
@@ -567,10 +589,10 @@
     const part = document.createElement("div");
     part.className = "phone-order";
     part.dataset.paneId = pane.id;
-    part.dataset.key = orders.get(pane.id).key;
+    part.dataset.seat = orders.get(pane.id).seat;
     const held = () => {
       const draft = orders.get(pane.id);
-      return draft?.key === part.dataset.key ? draft : null;
+      return draft?.seat === part.dataset.seat ? draft : null;
     };
 
     const toggle = document.createElement("button");
@@ -639,7 +661,7 @@
       // The Enter that closes a syllable still being composed sends nothing.
       if (event.key !== "Enter" || event.isComposing || event.keyCode === 229) return;
       event.preventDefault();
-      void sendOrder(pane.id, part.dataset.key);
+      void sendOrder(pane.id, part.dataset.seat);
     });
 
     const problem = document.createElement("p");
@@ -652,7 +674,7 @@
     const send = document.createElement("button");
     send.type = "button";
     send.className = "phone-button phone-button--primary phone-order-send";
-    send.addEventListener("click", () => void sendOrder(pane.id, part.dataset.key));
+    send.addEventListener("click", () => void sendOrder(pane.id, part.dataset.seat));
     const note = document.createElement("p");
     note.className = "phone-note phone-order-note";
     note.setAttribute("role", "status");
@@ -667,7 +689,7 @@
    * keeps its node, its words and the syllable being composed. */
   function paintOrder(part, targets = cuTargets(lastPanes)) {
     const draft = orders.get(part.dataset.paneId);
-    if (!draft || draft.key !== part.dataset.key) return;
+    if (!draft || draft.seat !== part.dataset.seat) return;
     const form = part.querySelector(".phone-order-form");
     part.querySelector(".phone-order-toggle").setAttribute("aria-expanded", String(draft.open));
     form.hidden = !draft.open;
@@ -716,16 +738,18 @@
     note.dataset.tone = draft.note && draft.note !== "accepted" ? "error" : "";
   }
 
-  /* One press sends one request, to the target chosen on screen, and nothing
-   * is sent again by itself: a failure says so and waits for the person. */
-  async function sendOrder(paneId, key) {
+  /* One press sends one request, to the target chosen on screen, with the key
+   * the last list gave the row, and nothing is sent again by itself: a
+   * failure says so and waits for the person. */
+  async function sendOrder(paneId, seat) {
     const draft = orders.get(paneId);
-    if (!draft || draft.key !== key || draft.sending || !lastPanes) return;
+    if (!draft || draft.seat !== seat || draft.sending || !lastPanes) return;
     const pane = (Array.isArray(lastPanes.panes) ? lastPanes.panes : []).find((one) => one.id === paneId);
+    const key = keyOf(pane);
     const text = draft.text.trim();
     const { target } = draft;
     const listed = target === "pc" || cuTargets(lastPanes).some((one) => one.id === target);
-    if (keyOf(pane) !== key || !listed || !text || orderFault(text)) return;
+    if (!key || seatOf(pane) !== seat || !listed || !text || orderFault(text)) return;
     const asked = session;
     draft.sending = true;
     draft.note = "";
@@ -811,16 +835,16 @@
     if (refused) await refresh();
   }
 
-  /* What the rows on screen are drawn from, less the clock and the words being
-   * typed. */
+  /* What the rows on screen are drawn from, less the clock, the words being
+   * typed and the key a seat carries: a key turned over draws nothing new. */
   function picture(answer) {
     return JSON.stringify([
       answer.canAnswer === true,
       Array.isArray(answer.panes) ? answer.panes : [],
       [...drafts].map(([id, draft]) => [id, draft.questionId, draft.submitting, draft.error]),
       cuTargets(answer),
-      [...orders].map(([id, order]) => [id, order.key, order.open, order.target, order.sending, order.note, order.at]),
-    ]);
+      [...orders].map(([id, order]) => [id, order.seat, order.open, order.target, order.sending, order.note, order.at]),
+    ], (name, value) => (name === "instructKey" ? undefined : value));
   }
 
   /* A row a press changed in place now is what a fresh draw of it would be. */
