@@ -122,21 +122,31 @@ The launcher refuses to start, exiting with code 64 and a one-line reason,
 when `--bind` is not one IPv4 address; when the port is not 443 or
 1024-65535, or is 7835; when the secret file is not an absolute path to a
 plain file that belongs to the service user with mode 600 or 400; when the
-file holds more than one line; when the secret is not 32 to 512 characters
-from `A-Z a-z 0-9 - . _ ~ + / =`, or repeats fewer than 8 different
-characters; or when bore is not exactly 0.6.0.
+file itself or a folder on its path is a link; when the file holds more than
+one line; when the secret is not 32 to 512 characters from
+`A-Z a-z 0-9 - . _ ~ + / =`, or repeats fewer than 8 different characters; or
+when bore is not exactly 0.6.0.
 
 ## Configure the PC
 
 1. Copy the secret to the PC over a channel you trust (for example `scp`
    over SSH), into a file that only the PC's user can read:
    - **macOS and Linux:** for example `~/.config/zeroide/relay-secret`, with
-     `chmod 600`. The PC refuses a link, a file another user owns, and a file
-     with any group or other permission bit.
+     `chmod 600`. The PC refuses a link, a path through a folder that is a
+     link, a file another user owns, and a file with any group or other
+     permission bit. On macOS `/etc`, `/tmp` and `/var` are links, so a file
+     below them is named by its real path under `/private`; `pwd -P` in the
+     file's folder prints that folder's real path.
    - **Windows:** a file inside your own profile folder (for example
      `%USERPROFILE%\.zeroide\relay-secret`) on a local disk. The PC refuses a
      file outside the profile, and a file or folder on the way that is a link
-     or a junction. Do not use a OneDrive or other redirected folder.
+     or a junction. Do not use a OneDrive or other redirected folder. The PC
+     also reads the opened file's owner and access list. The owner must be
+     you, SYSTEM or Administrators, and no account other than those three may
+     be granted any access. A file whose access list the PC cannot read is
+     refused. A file made in the profile usually passes; if it does not,
+     `icacls "%USERPROFILE%\.zeroide\relay-secret" /inheritance:r /grant:r "%USERNAME%:F"`
+     leaves you as the only account granted access.
    - The file holds the one line and nothing else. A final `\n` is fine, and
      on the PC a final `\r\n` is fine too.
 2. Give the PC app two settings, and nothing more:
@@ -213,6 +223,14 @@ and reach no network:
 
 ```sh
 cargo test -p zerocode-shell --locked app_relay
+```
+
+On Windows, the check of the secret file's owner and access list is tested in
+`zerocode-orchestrator`, on a real file whose access list the test changes
+with `icacls`:
+
+```sh
+cargo test -p zerocode-orchestrator --locked handle_privacy
 ```
 
 `upstream_bore_on_loopback_carries_only_ciphertext_and_the_pc_follows_it` runs
