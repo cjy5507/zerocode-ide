@@ -145,7 +145,7 @@ pub(crate) fn door_opens(facts: &DoorFacts) -> Result<(), ComputerUseError> {
 /// The door every start passes before anything reaches a helper: the
 /// door's own questions ([`door_opens`]), a Flow document that reads and
 /// carries its reflex sections, no money line and no `guarded` policy, and
-/// then what every plan passes ([`admit_plan`]). A target the helper cannot
+/// then the shared desktop and run policy checks. A target the helper cannot
 /// resolve, or ZeroCode itself, is the helper's to refuse before its eye or
 /// its hand — the window keeps no copy of that check.
 pub(crate) fn admit(
@@ -176,55 +176,41 @@ pub(crate) fn admit(
             "a Flow that moves money, or a guarded one, never runs as a reflex",
         ));
     }
-    admitted(plan, params, path.parent().map(Path::to_path_buf))
+    require_desktop(&plan)?;
+    let seconds = params.get("seconds").and_then(Value::as_u64).unwrap_or(0);
+    let renew = params.get("renew").and_then(Value::as_bool) == Some(true);
+    Ok(Admitted {
+        plan,
+        policy: run_policy(seconds, renew)?,
+        display: params.get("display").and_then(Value::as_u64).unwrap_or(0),
+        workspace: path.parent().map(Path::to_path_buf),
+    })
 }
 
-/// A plan the window wrote rather than read from a person's Flow — the
-/// autopilot's (§2.3) — through the same door: its own questions asked now,
-/// and what every plan passes. Such a plan has no Flow document and so no
-/// money line or policy to weigh; the contract's reader has read its
-/// sections already.
-pub(crate) fn admit_plan(
-    plan: ValidatedPlan,
-    params: &Value,
-    workspace: Option<PathBuf>,
-    facts: &DoorFacts,
-) -> Result<Admitted, ComputerUseError> {
-    door_opens(facts)?;
-    admitted(plan, params, workspace)
-}
-
-/// What every plan passes, whoever wrote it: a plan for the macOS desktop,
-/// and the run's policy.
-fn admitted(
-    plan: ValidatedPlan,
-    params: &Value,
-    workspace: Option<PathBuf>,
-) -> Result<Admitted, ComputerUseError> {
+fn require_desktop(plan: &ValidatedPlan) -> Result<(), ComputerUseError> {
     if plan.plan().scope.surface != Surface::MacosDesktop {
         return Err(refused(
             error_code::UNSUPPORTED_CAPABILITY,
             "this window runs reflex plans on the macOS desktop only",
         ));
     }
-    let seconds = params.get("seconds").and_then(Value::as_u64).unwrap_or(0);
-    let renew = params.get("renew").and_then(Value::as_bool) == Some(true);
-    let policy = RunPolicy::for_seconds(seconds, renew)
-        .map_err(|_| ComputerUseError::invalid_argument("--seconds is outside the table"))?;
-    Ok(Admitted {
-        plan,
-        policy,
-        display: params.get("display").and_then(Value::as_u64).unwrap_or(0),
-        workspace,
-    })
+    Ok(())
+}
+
+fn run_policy(seconds: u64, renew: bool) -> Result<RunPolicy, ComputerUseError> {
+    RunPolicy::for_seconds(seconds, renew)
+        .map_err(|_| ComputerUseError::invalid_argument("--seconds is outside the table"))
 }
 
 /// Whether a helper's handshake says it reads what a start carries: its
 /// kernel installed, this plan contract and run policy 1. A helper that does
 /// not say so is never sent a start.
 pub(crate) fn helper_reads_it(handshake: &Value) -> bool {
-    let reflex = &handshake["supports"]["desktop"]["reflex"];
-    reflex["kernel"] == json!(true)
+    supports_reflex(&handshake["supports"]["desktop"]["reflex"])
+}
+
+fn supports_reflex(reflex: &Value) -> bool {
+    reflex["kernel"] == true
         && reflex["planVersion"].as_u64() == Some(VERSION.into())
         && reflex["runPolicy"].as_u64() == Some(RUN_POLICY_VERSION.into())
 }
@@ -239,21 +225,19 @@ fn new_run_id() -> String {
     )
 }
 
-/// The start the helper is sent: the plan's canonical wire, the window's
-/// reflex, perception and eye tables, the run's policy, the capability table
-/// and the key table — every number and word the run keeps is the window's.
-fn start_params(admitted: &Admitted, run_id: &str) -> Value {
+/// Prepare the immutable part before the final window check. The time left
+/// for a replacement is known only after that check and the previous stop.
+fn start_params(plan: &ValidatedPlan, display: u64, run_id: &str) -> Value {
     let text = |bytes: Vec<u8>| String::from_utf8(bytes).unwrap_or_default();
     json!({
         "runId": run_id,
-        "plan": text(reflex::wire_bytes(admitted.plan.plan())),
+        "plan": text(reflex::wire_bytes(plan.plan())),
         "limits": text(reflex::limits_wire()),
         "perception": text(game_state::limits_wire(&game_state::LIMITS)),
         "eye": Value::Object(eye_table()),
-        "runPolicy": text(admitted.policy.wire()),
         "capability": text(reflex::capability_wire().to_vec()),
         "keys": text(reflex::keys_wire().to_vec()),
-        "display": admitted.display,
+        "display": display,
     })
 }
 
@@ -276,15 +260,19 @@ pub(crate) fn start(
     let admitted = admit(params, read, facts)?;
     handshake(call)?;
     let id = new_run_id();
-    let answer = launch(&id, start_params(&admitted, &id), call)?;
+    let params = start_params(&admitted.plan, admitted.display, &id);
+    let answer = launch(&id, params, &admitted.policy, call)?;
     Ok((answer, admitted))
 }
 
-/// Keep the handshake separate so a replacement can still be cancelled
-/// and its remaining time measured after the helper replies.
+/// Manual starts and helpers without a combined window response.
 fn handshake(call: Call<'_>) -> Result<(), ComputerUseError> {
     let handshake = call("handshake", json!({}))?;
-    if !helper_reads_it(&handshake) {
+    require_reflex(&handshake["supports"]["desktop"]["reflex"])
+}
+
+fn require_reflex(capability: &Value) -> Result<(), ComputerUseError> {
+    if !supports_reflex(capability) {
         return Err(refused(
             error_code::UNSUPPORTED_CAPABILITY,
             HELPER_DOES_NOT_READ,
@@ -294,7 +282,13 @@ fn handshake(call: Call<'_>) -> Result<(), ComputerUseError> {
 }
 
 /// A collector only ever follows the id the window actually submitted.
-fn launch(id: &str, params: Value, call: Call<'_>) -> Result<Value, ComputerUseError> {
+fn launch(
+    id: &str,
+    mut params: Value,
+    policy: &RunPolicy,
+    call: Call<'_>,
+) -> Result<Value, ComputerUseError> {
+    params["runPolicy"] = Value::String(String::from_utf8(policy.wire()).unwrap_or_default());
     let answer = call("reflexStart", params)?;
     if answer["runId"] != id {
         let _ = call("reflexStop", json!({ "run": id }));

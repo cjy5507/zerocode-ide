@@ -1135,7 +1135,7 @@ final class Provider {
         case "screenshotDesktop":
             return try DesktopScreen.capture(params: params)
         case "displays":
-            return ["displays": DesktopScreen.displays().enumerated().map { DesktopScreen.render($1, index: $0) }]
+            return ["displays": DesktopScreen.renderedDisplays()]
         case "cursorPosition":
             let point = Input.desktopCursorPosition()
             return ["x": point.x, "y": point.y]
@@ -2012,6 +2012,11 @@ final class Provider {
         var answer: [String: Any] = ["app": renderListedApp(app), "windows": windows]
         if params["includeProcessStart"]?.bool == true {
             answer["processStart"] = jsonNullable(ProcessStart.of(app.pid))
+        }
+        // Keep ordinary window listings cheap. A planner needs the screen
+        // and the current kernel both before capture and before dispatch.
+        if params["includeReflexContext"]?.bool == true {
+            answer["reflexContext"] = DesktopScreen.reflexContext()
         }
         return answer
     }
@@ -8346,6 +8351,14 @@ enum DesktopScreen {
             scale: Double(mode.pixelWidth) / Double(mode.width),
             orientation: orientation
         )
+    }
+
+    static func renderedDisplays(_ source: [Display] = displays()) -> [[String: Any]] {
+        source.enumerated().map { render($1, index: $0) }
+    }
+
+    static func reflexContext(_ source: [Display] = displays()) -> [String: Any] {
+        ["displays": renderedDisplays(source), "reflex": ReflexRuntimeHost.handshake()]
     }
 
     static func render(_ display: Display, index: Int) -> [String: Any] {

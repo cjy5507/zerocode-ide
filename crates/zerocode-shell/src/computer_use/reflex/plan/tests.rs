@@ -256,6 +256,15 @@ fn a_plan_is_read_the_contracts_way_for_the_scope_the_person_named() {
     let plan = plan_of(&answer.to_string(), &scope()).expect("the golden reads");
     assert_eq!(plan.plan().plan_hash, plan_hash(plan.plan()));
     assert_eq!(plan.plan().scope, scope());
+    // Evidence is saved as Flow sections. Its independent reader must
+    // accept the same plan and preserve the exact canonical wire.
+    let saved = reflex::read_sections(&plan.plan().written_sections())
+        .expect("read")
+        .expect("sections");
+    assert_eq!(
+        reflex::wire_bytes(saved.plan()),
+        reflex::wire_bytes(plan.plan())
+    );
     // One pair of code fences, its language word and all, is taken off.
     let fenced = format!(
         "```json\n{}\n```",
@@ -471,7 +480,7 @@ fn a_road_whose_plans_the_contract_refused_is_passed_over_for_the_next_login() {
         None,
         1,
         "g",
-        &palette,
+        Some(&palette),
         Some("first-model"),
         &written,
         "answered",
@@ -729,7 +738,7 @@ fn a_plan_leaves_one_row_with_its_cost_and_the_goal_by_its_fingerprint() {
         Some("rx-1"),
         1,
         goal,
-        &palette,
+        Some(&palette),
         Some("a-model"),
         &written,
         "answered",
@@ -872,7 +881,7 @@ fn a_plan_says_which_generator_wrote_it() {
         Some("rx-1"),
         1,
         "press the red dots, never the blue",
-        &palette,
+        Some(&palette),
         None,
         &written,
         "answered",
@@ -898,4 +907,45 @@ fn the_instructions_say_what_the_glide_costs_and_what_a_short_lived_target_wants
             "the instructions say nothing of {words:?}"
         );
     }
+}
+
+#[test]
+fn a_cancelled_prompt_gets_no_retry_and_each_request_shares_its_callers_wall() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    struct Disconnect(Scripted, Arc<AtomicBool>);
+    impl Generator for Disconnect {
+        fn unready(&self) -> Option<String> {
+            None
+        }
+        fn model(&self) -> Option<String> {
+            None
+        }
+        fn ask(&mut self, system: &str, user: &str, left: Duration) -> Result<Said, String> {
+            assert!(left <= Duration::from_secs(2));
+            self.1.store(false, Ordering::SeqCst);
+            self.0.ask(system, user, left)
+        }
+    }
+    let (image, stage) = capture();
+    let palette = palette_of(&image, &stage).expect("a palette");
+    let alive = Arc::new(AtomicBool::new(true));
+    let mut writer = Disconnect(
+        Scripted {
+            answers: vec![Ok("incomplete".into())].into(),
+            asked: Vec::new(),
+        },
+        Arc::clone(&alive),
+    );
+    let _scope = crate::computer_use::enter_request_scope(Instant::now(), 2000, move || {
+        alive.load(Ordering::SeqCst)
+    });
+    let written = write_plan(&mut writer, &ask_of(&stage, &palette, &scope()));
+    assert_eq!(written.requests, 1);
+    assert_eq!(writer.0.asked.len(), 1);
+    assert_eq!(
+        written.plan.err().as_deref(),
+        Some(zerocode_core::computer_use_protocol::error_code::ACTION_TIMEOUT)
+    );
+    assert!(written.bytes_in > 0 && written.bytes_out > 0);
 }

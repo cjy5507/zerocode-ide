@@ -23,6 +23,7 @@ fn during_handoff(fake: &mut Fake, mut action: impl FnMut(&mut Helper, &str, &Va
 fn stop_during_the_final_view_or_handshake_prevents_a_replacement() {
     for stage in ["listWindows", "reflexStop", "handshake"] {
         let mut fake = Fake::new((JevMode::Auto, true), vec![good(), good()]);
+        fake.helper.combined = stage != "handshake";
         fake.teacher.says(REPLAN);
         let (mut pilot, _) = fake.start(asked(None)).expect("started");
         let first = fake.helper.runs[0].clone();
@@ -107,6 +108,7 @@ fn a_stop_that_beats_helper_registration_reaches_the_pending_id_and_drains_both_
 fn expiry_inside_the_final_view_or_handshake_leaves_no_replacement_running() {
     for stage in ["listWindows", "reflexStop", "handshake", "reflexStart"] {
         let mut fake = Fake::new((JevMode::Auto, true), vec![good(), good()]);
+        fake.helper.combined = stage != "handshake";
         fake.teacher.says(REPLAN);
         let (mut pilot, _) = fake.start(asked(None)).expect("started");
         let deadline = pilot.deadline_ms;
@@ -131,6 +133,7 @@ fn expiry_inside_the_final_view_or_handshake_leaves_no_replacement_running() {
 #[test]
 fn only_the_first_start_gets_all_the_requested_seconds() {
     let mut fake = Fake::new((JevMode::Auto, true), vec![good(), good()]);
+    fake.helper.combined = false;
     fake.helper.during = Some(Box::new(|helper, method, _| {
         if method == "handshake" {
             helper.clock.fetch_add(5_000, Ordering::SeqCst);

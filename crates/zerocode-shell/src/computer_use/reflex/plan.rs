@@ -7,9 +7,9 @@
 //! shows — counted here off one capture that never leaves the machine — with
 //! the contract's own example and tables. Its answer is read the contract's
 //! way and no other: a plan in the contract's words ([`ReflexPlan`]), for the
-//! scope the person named, hashed by the contract, written out as the three
-//! sections a Flow document carries and read back by the contract's own
-//! reader before the window's door sees it. A refusal anywhere on that road
+//! scope the person named, hashed and validated by the same contract as a
+//! saved Flow. Only the evidence writer needs the Markdown representation.
+//! A refusal anywhere on that road
 //! goes back to the model in the contract's own sentence
 //! ([`zerocode_core::computer_use::REFLEX_PLAN_RETRIES`] times), so the
 //! grammar is learned from its refusals rather than from a second copy of it.
@@ -497,8 +497,8 @@ impl Refused {
 /// The plan `answer` writes, read the contract's way: one JSON object in the
 /// contract's words (the one pair of code fences a model wraps an answer in
 /// however plainly asked not to taken off), for `scope` and no other, its
-/// hash the contract's — the one field a model cannot write — and its three
-/// sections read back by the contract's own reader.
+/// hash the contract's — the one field a model cannot write. The contract
+/// checks every detector, rule, reference and budget before admitting it.
 ///
 /// # Errors
 ///
@@ -517,9 +517,8 @@ pub(crate) fn plan_of(answer: &str, scope: &Scope) -> Result<ValidatedPlan, Refu
         )));
     }
     plan.plan_hash = plan_hash(&plan);
-    reflex::read_sections(&plan.written_sections())
-        .map_err(Refused::Contract)?
-        .ok_or_else(|| Refused::Contract("the plan wrote no reflex sections".into()))
+    reflex::validate(plan)
+        .map_err(|error| Refused::Contract(format!("reflex validation: {error:?}")))
 }
 
 /// A text without the one pair of code fences around it, and the fence's
@@ -559,6 +558,15 @@ pub(crate) struct Written {
 /// by, and the one it names a second plan written for another scope by.
 pub(crate) const PLAN_REFUSED: &str = "plan_refused";
 pub(crate) const SCOPE_REFUSED: &str = "scope";
+
+/// Never buy another answer on a stopped, disconnected or expired request.
+pub(super) fn check_request() -> Result<(), super::ComputerUseError> {
+    super::super::input_policy::ensure_current()?;
+    if super::super::caller_disconnected() || super::super::request_expired() {
+        return Err(super::super::ended_before_input());
+    }
+    Ok(())
+}
 
 /// One plan asked of `generator`, and asked again with the window's refusal
 /// attached while the retries last — a second plan for another scope ends
@@ -619,12 +627,15 @@ fn write_on_one_road<G: Generator + ?Sized>(generator: &mut G, ask: &Ask<'_>) ->
     let mut scope_refused = false;
     let mut rejected = None;
     for _ in 0..=REFLEX_PLAN_RETRIES {
+        let user = user_text(ask, &written.refusals, rejected.as_deref());
+        if let Err(error) = check_request() {
+            written.plan = Err(error.code);
+            return written;
+        }
+        let limit = Duration::from_millis(REFLEX_PLAN_DEADLINE_MS);
+        let left = super::super::remaining_request_duration().map_or(limit, |left| left.min(limit));
         let began = Instant::now();
-        let said = generator.ask(
-            INSTRUCTIONS,
-            &user_text(ask, &written.refusals, rejected.as_deref()),
-            Duration::from_millis(REFLEX_PLAN_DEADLINE_MS),
-        );
+        let said = generator.ask(INSTRUCTIONS, &user, left);
         written.requests += 1;
         written.rtt_ms = written
             .rtt_ms
@@ -679,7 +690,7 @@ pub(crate) fn ledger_row(
     run: Option<&str>,
     epoch: u64,
     goal: &str,
-    palette: &Palette,
+    palette: Option<&Palette>,
     model: Option<&str>,
     written: &Written,
     outcome: &str,
@@ -695,7 +706,7 @@ pub(crate) fn ledger_row(
         "planHash": written.plan.as_ref().ok().map(|plan| plan.plan().plan_hash.clone()),
         "source": written.source,
         "goalHash": zerocode_core::jev::fingerprint_of(goal),
-        "palette": palette.json(),
+        "palette": palette.map(Palette::json),
         "promptVersion": PROMPT_VERSION,
         "model": model,
         "road": Some(answered.road).filter(|road| !road.is_empty()),

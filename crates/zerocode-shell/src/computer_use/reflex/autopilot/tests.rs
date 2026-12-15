@@ -47,6 +47,7 @@ struct Helper {
     runs: Vec<String>,
     held: BTreeMap<String, Held>,
     kernel: bool,
+    combined: bool,
     /// What every reading says: a known target, or why none is known; how
     /// old its capture is; which plan the helper says it runs, when not the
     /// one it was started with; and a count that moves when the test says
@@ -79,6 +80,7 @@ impl Helper {
             runs: Vec::new(),
             held: BTreeMap::new(),
             kernel: true,
+            combined: true,
             unknown: None,
             age_ns: 3_000_000,
             capture_known: true,
@@ -88,6 +90,12 @@ impl Helper {
             desk: Vec::new(),
             answers_on_read: None,
         }
+    }
+
+    fn screens() -> Value {
+        json!([{
+            "index": 0, "id": 42, "scale": 1, "bounds": { "x": 0, "y": 0, "width": 100, "height": 60 }
+        }])
     }
 
     fn call(&mut self, method: &str, params: Value) -> Result<Value, ComputerUseError> {
@@ -100,13 +108,21 @@ impl Helper {
         }
         let run = params["run"].as_str().unwrap_or_default().to_string();
         let mut answer = match method {
-            "displays" => json!({ "displays": [
-                { "index": 0, "id": 42, "scale": 1, "bounds": { "x": 0, "y": 0, "width": 100, "height": 60 } },
-            ] }),
-            "listWindows" => json!({ "processStart": 100, "windows": [{
-                "id": 7, "x": 10, "y": 10, "width": 80, "height": 40,
-                "app": { "name": "Fixture", "bundleId": "com.example.Fixture", "pid": 9 },
-            }] }),
+            "displays" => json!({ "displays": Self::screens() }),
+            "listWindows" => {
+                assert_eq!(params["includeProcessStart"], true);
+                assert_eq!(params["includeReflexContext"], true);
+                let mut result = json!({ "processStart": 100, "windows": [{
+                    "id": 7, "x": 10, "y": 10, "width": 80, "height": 40,
+                    "app": { "name": "Fixture", "bundleId": "com.example.Fixture", "pid": 9 },
+                }] });
+                if self.combined {
+                    let mut kernel = reading_handshake()["supports"]["desktop"]["reflex"].clone();
+                    kernel["kernel"] = json!(self.kernel);
+                    result["reflexContext"] = json!({"reflex":kernel,"displays":Self::screens()});
+                }
+                result
+            }
             "screenshotDesktop" => {
                 let (mut image, _) = capture();
                 if self.blank {
@@ -621,6 +637,110 @@ fn good() -> Result<String, String> {
 }
 
 #[test]
+fn the_combined_read_checks_the_target_twice_and_keeps_old_helpers_usable() {
+    for combined in [true, false] {
+        let mut fake = Fake::new((JevMode::Auto, true), vec![good()]);
+        fake.helper.combined = combined;
+        let (mut pilot, _) = fake.start(asked(None)).expect("usable helper");
+        let methods = fake
+            .helper
+            .calls
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect::<Vec<_>>();
+        if combined {
+            assert_eq!(
+                methods,
+                [
+                    "listWindows",
+                    "screenshotDesktop",
+                    "listWindows",
+                    "reflexStart"
+                ]
+            );
+        } else {
+            assert_eq!(
+                methods,
+                [
+                    "listWindows",
+                    "displays",
+                    "screenshotDesktop",
+                    "listWindows",
+                    "displays",
+                    "handshake",
+                    "reflexStart"
+                ]
+            );
+        }
+        assert_eq!(fake.generator.asked.len(), 1);
+        fake.stopped = Some("request".into());
+        fake.tick(&mut pilot);
+    }
+}
+
+#[test]
+fn a_changed_or_partial_contract_never_starts_on_a_second_lookup() {
+    for (path, replacement) in [
+        ("/reflexContext", Value::Null),
+        ("/reflexContext/reflex/kernel", json!(false)),
+        ("/reflexContext/reflex/planVersion", Value::Null),
+        ("/reflexContext/reflex/runPolicy", Value::Null),
+    ] {
+        let mut fake = Fake::new((JevMode::Auto, true), vec![good()]);
+        fake.helper.changed = Some((path, replacement));
+        let error = fake.start(asked(None)).err().expect("incompatible helper");
+        assert_eq!(error.code, error_code::UNSUPPORTED_CAPABILITY, "{path}");
+        assert_eq!(fake.generator.asked.len(), 1);
+        assert!(
+            !fake
+                .helper
+                .calls
+                .iter()
+                .any(|(name, _)| name == "handshake")
+        );
+        assert!(fake.helper.runs.is_empty());
+    }
+}
+
+#[test]
+fn an_invalid_wall_or_an_ended_request_does_not_capture_or_ask() {
+    for seconds in [0, u64::MAX] {
+        let mut fake = Fake::new((JevMode::Auto, true), vec![]);
+        let mut request = asked(None);
+        request.seconds = seconds;
+        assert!(fake.start(request).is_err());
+        assert!(fake.helper.calls.is_empty());
+        assert!(fake.generator.asked.is_empty());
+    }
+    for (ms, alive) in [(0, true), (5_000, false)] {
+        let _scope = crate::computer_use::enter_request_scope(Instant::now(), ms, move || alive);
+        let mut fake = Fake::new((JevMode::Auto, true), vec![]);
+        let error = fake.start(asked(None)).err().expect("request ended");
+        assert_eq!(error.code, error_code::ACTION_TIMEOUT);
+        assert!(fake.helper.calls.is_empty());
+        assert!(fake.generator.asked.is_empty());
+    }
+}
+
+#[test]
+fn disconnect_during_capture_never_sends_a_prompt() {
+    let alive = Arc::new(AtomicBool::new(true));
+    let status = Arc::clone(&alive);
+    let _scope = crate::computer_use::enter_request_scope(Instant::now(), 5_000, move || {
+        status.load(Ordering::SeqCst)
+    });
+    let mut fake = Fake::new((JevMode::Auto, true), vec![]);
+    fake.helper.during = Some(Box::new(move |_, method, _| {
+        if method == "screenshotDesktop" {
+            alive.store(false, Ordering::SeqCst);
+        }
+    }));
+    let error = fake.start(asked(None)).err().expect("caller left");
+    assert_eq!(error.code, error_code::ACTION_TIMEOUT);
+    assert!(fake.generator.asked.is_empty() && fake.helper.runs.is_empty());
+}
+
+#[test]
 fn a_plan_never_starts_on_another_window_or_a_moved_capture() {
     for (field, replacement, asked_model) in [
         ("/windowOnly", json!(8), false),
@@ -633,7 +753,7 @@ fn a_plan_never_starts_on_another_window_or_a_moved_capture() {
         ("/processStart", json!(101), true),
         ("/windows/0/x", json!(21), true),
         ("/windows/0/width", json!(79), true),
-        ("/displays/0/id", json!(12), true),
+        ("/reflexContext/displays/0/id", json!(12), true),
     ] {
         let mut fake = Fake::new((JevMode::Auto, true), vec![good()]);
         fake.helper.changed = Some((field, replacement));
@@ -1149,6 +1269,16 @@ fn every_plan_passes_the_door_and_the_handshake() {
     let refused = fake.start(asked(None)).err().expect("refused");
     assert_eq!(refused.code, error_code::UNSUPPORTED_CAPABILITY);
     assert!(fake.helper.runs.is_empty());
+    assert!(fake.generator.asked.is_empty());
+    assert!(
+        fake.helper
+            .calls
+            .iter()
+            .all(|(name, _)| name == "listWindows")
+    );
+    assert_eq!(fake.plans[0]["requests"], 0);
+    assert_eq!(fake.plans[0]["bytesOut"], 0);
+    assert!(fake.plans[0]["palette"].is_null());
     assert_eq!(
         fake.plans.last().map(|row| row["outcome"].clone()),
         Some(json!(error_code::UNSUPPORTED_CAPABILITY))

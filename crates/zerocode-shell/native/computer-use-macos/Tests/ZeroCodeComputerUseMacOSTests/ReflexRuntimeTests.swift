@@ -2360,6 +2360,21 @@ extension ReflexFixtures {
 }
 
 final class ReflexKernelAndPolicyTests: XCTestCase {
+    func testPlanningContextReportsTheSameDisplayOrderAndCurrentCapability() throws {
+        let displays = [
+            DesktopScreen.Display(id: 7, bounds: CGRect(x: 0, y: 0, width: 600, height: 400), scale: 2, main: true),
+            DesktopScreen.Display(id: 9, bounds: CGRect(x: -800, y: 0, width: 800, height: 500), scale: 1, main: false),
+        ]
+        let context = DesktopScreen.reflexContext(displays)
+        let rows = try XCTUnwrap(context["displays"] as? [[String: Any]])
+        XCTAssertEqual(rows.compactMap { $0["index"] as? Int }, displays.indices.map { $0 })
+        XCTAssertEqual(rows.compactMap { $0["id"] as? CGDirectDisplayID }, displays.map { $0.id })
+        XCTAssertEqual(rows as NSArray, DesktopScreen.renderedDisplays(displays) as NSArray)
+        let capability = try XCTUnwrap(context["reflex"] as? [String: Any])
+        XCTAssertEqual(capability as NSDictionary, ReflexRuntimeHost.handshake() as NSDictionary)
+        XCTAssertTrue(JSONSerialization.isValidJSONObject(context))
+    }
+
     // MARK: K — the kernel, installed and read as the window sent it
 
     /// The helper's launch installs the perception kernel in one place: before it,

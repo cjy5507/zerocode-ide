@@ -1,7 +1,7 @@
 //! The reflex autopilot (t-10223 §2.4): a goal and an app in; a palette read
 //! off the app's window, a plan a model writes from it with no picture of the
 //! screen ([`super::plan`]), the door and the start a person's plan passes
-//! ([`super::admit_plan`], [`super::launch`]), and the reflex decision
+//! ([`super::require_desktop`], [`super::launch`]), and the reflex decision
 //! carried out on the run.
 //!
 //! ```text
@@ -54,9 +54,7 @@ use zerocode_core::jev::summary::{AT, LABEL, REQUEST_AT};
 use zerocode_core::jev::{JevMode, REFLEX_DECIDE, Run as Asking};
 
 use super::plan::{self, Generator, Palette, Previous, Stage};
-use super::{
-    Admitted, Asker, Call, Carrier, DoorFacts, FileSink, ReceiptSink, Watch, admit_plan, launch,
-};
+use super::{Asker, Call, Carrier, DoorFacts, FileSink, ReceiptSink, Watch, launch};
 use crate::computer_use::ComputerUseError;
 use crate::computer_use::confirm::Decision;
 use crate::computer_use::cover::{
@@ -739,6 +737,7 @@ struct View {
     target: String,
     stage: Stage,
     origin: (i32, i32),
+    separate_handshake: bool,
 }
 
 impl View {
@@ -754,10 +753,11 @@ impl View {
         call: Call<'_>,
         selected: Option<u64>,
     ) -> Result<Self, ComputerUseError> {
-        let displays = call("displays", json!({}))?;
         let mut windows = call(
             "listWindows",
-            json!({ "app": asked.app, "includeProcessStart": true }),
+            json!({
+                "app": asked.app, "includeProcessStart": true, "includeReflexContext": true
+            }),
         )?;
         if let Some(id) = selected {
             let listed = windows["windows"].as_array_mut().ok_or_else(Self::stale)?;
@@ -766,7 +766,17 @@ impl View {
                 return Err(Self::stale());
             }
         }
-        let (stage, target) = plan::stage_of(&displays, &windows, asked.display)
+        // A helper predating the combined reply needs the separate reads.
+        // A present but incomplete reply is not a reason to change helpers.
+        let legacy;
+        let displays = if let Some(context) = windows.get("reflexContext") {
+            super::require_reflex(&context["reflex"])?;
+            context
+        } else {
+            legacy = call("displays", json!({}))?;
+            &legacy
+        };
+        let (stage, target) = plan::stage_of(displays, &windows, asked.display)
             .map_err(ComputerUseError::invalid_argument)?;
         let window = &windows["windows"][0];
         let pin = |value: &Value| value.as_u64().filter(|id| *id > 0).ok_or_else(Self::stale);
@@ -779,6 +789,7 @@ impl View {
         }
         Ok(Self {
             id: pin(&window["id"])?,
+            separate_handshake: windows.get("reflexContext").is_none(),
             owner: pin(&window["app"]["pid"])?,
             started: pin(&windows["processStart"])?,
             display: pin(&display["id"])?,
@@ -917,6 +928,15 @@ impl Autopilot {
         world: &mut World<'_>,
         clock: impl Fn() -> u64 + Send + 'static,
     ) -> Result<(Self, Value), ComputerUseError> {
+        super::door_opens(&DoorFacts {
+            enabled: enabled_now(&facts, world),
+            ..facts.clone()
+        })?;
+        if asked.seconds == 0 {
+            return Err(no_time());
+        }
+        super::run_policy(asked.seconds, asked.renew)?;
+        plan::check_request()?;
         if let Some(why) = world.generator.unready() {
             return Err(ComputerUseError::new(
                 error_code::UNSUPPORTED_CAPABILITY,
@@ -926,11 +946,21 @@ impl Autopilot {
                 ),
             ));
         }
-        super::door_opens(&DoorFacts {
-            enabled: enabled_now(&facts, world),
-            ..facts.clone()
+        let observed = Observed::read(&asked, world.call, None).inspect_err(|error| {
+            if error.code == error_code::UNSUPPORTED_CAPABILITY {
+                let refused = plan::unwritten(&error.code, world.generator.source());
+                (world.plans)(vec![plan::ledger_row(
+                    world.wall_ms,
+                    None,
+                    1,
+                    &asked.goal,
+                    None,
+                    None,
+                    &refused,
+                    &error.code,
+                )]);
+            }
         })?;
-        let observed = Observed::read(&asked, world.call, None)?;
         let mut autopilot = Self {
             id: new_autopilot_id(),
             scope: Scope {
@@ -967,9 +997,8 @@ impl Autopilot {
     /// start, a new run under the next epoch — and the plan's ledger row,
     /// whatever became of it.
     fn plan_and_start(&mut self, world: &mut World<'_>) -> Result<Value, ComputerUseError> {
-        if self.asked.seconds == 0 {
-            return Err(no_time());
-        }
+        // Capture can take longer than the caller has left.
+        self.permitted(world)?;
         let written = plan::write_plan(
             world.generator,
             &plan::Ask {
@@ -998,21 +1027,29 @@ impl Autopilot {
         request_at: i64,
     ) -> Result<Value, ComputerUseError> {
         self.epoch += 1;
-        let model = world.generator.model();
+        let model = if written
+            .answered
+            .as_ref()
+            .is_some_and(|row| !row.model.is_empty())
+        {
+            None
+        } else {
+            world.generator.model()
+        };
         let row = |pilot: &Self, run: Option<&str>, outcome: &str| {
             plan::ledger_row(
                 request_at,
                 run,
                 pilot.epoch,
                 &pilot.asked.goal,
-                &pilot.observed.palette,
+                Some(&pilot.observed.palette),
                 model.as_deref(),
                 &written,
                 outcome,
             )
         };
         let validated = match &written.plan {
-            Ok(validated) => validated.clone(),
+            Ok(validated) => validated,
             Err(word) => {
                 (world.plans)(vec![row(self, None, word)]);
                 return Err(ComputerUseError::new(
@@ -1095,7 +1132,7 @@ impl Autopilot {
                 "a person stopped the autopilot",
             ));
         }
-        super::super::input_policy::ensure_current()
+        plan::check_request()
     }
 
     fn permitted(&self, world: &mut World<'_>) -> Result<(), ComputerUseError> {
@@ -1132,26 +1169,36 @@ impl Autopilot {
 
     fn start_run(
         &mut self,
-        plan: ValidatedPlan,
+        plan: &ValidatedPlan,
         world: &mut World<'_>,
     ) -> Result<(Run, Value, RunPolicy), ComputerUseError> {
-        let (_, seconds) = self.start_budget(world)?;
-        let mut admitted = self.admitted(plan, seconds)?;
+        self.start_budget(world)?;
+        super::require_desktop(plan)?;
+        if let Some(workspace) = &self.workspace {
+            let _ = std::fs::write(
+                workspace.join(format!("reflex-auto-{}-{}.md", self.id, self.epoch)),
+                plan.plan().written_sections(),
+            );
+        }
+        let id = super::new_run_id();
+        let mut params = super::start_params(plan, self.asked.display, &id);
+        params["reflexWindow"] = self.observed.view.pin();
         if self.observed.view.latest(&self.asked, world.call)? != self.observed.view {
             return Err(View::stale());
         }
-        self.start_budget(world)?;
+        if self.observed.view.separate_handshake {
+            self.check_stop()?;
+            super::handshake(world.call)?;
+        }
+        if self.epoch > 1 {
+            self.start_budget(world)?;
+        }
         if let Some(run) = &mut self.current
             && !run.stopped
         {
             (world.call)("reflexStop", json!({ "run": run.id }))?;
             run.stopped = true;
-            self.start_budget(world)?;
         }
-        super::handshake(world.call)?;
-        let id = super::new_run_id();
-        let mut params = super::start_params(&admitted, &id);
-        params["reflexWindow"] = self.observed.view.pin();
         if self.epoch > 1 {
             // Stop and registration use the same lock. A stop before this
             // point sets the flag checked below. A later stop sees this id.
@@ -1162,16 +1209,12 @@ impl Autopilot {
             pilot.pending = Some(id.clone());
         }
         let (start_ms, seconds) = self.start_budget(world)?;
+        let policy = super::run_policy(seconds, self.asked.renew)?;
         if self.epoch == 1 {
             self.deadline_ms = start_ms.saturating_add(seconds.saturating_mul(1_000));
-        } else {
-            admitted.policy =
-                RunPolicy::for_seconds(seconds, self.asked.renew).map_err(|_| no_time())?;
-            params["runPolicy"] =
-                Value::String(String::from_utf8(admitted.policy.wire()).unwrap_or_default());
         }
         self.check_stop()?;
-        let answer = launch(&id, params, world.call);
+        let answer = launch(&id, params, &policy, world.call);
         // Stop can reach the helper before it has registered the start.
         // Stop this id again on return and drain even a refused start:
         // the helper may have issued receipts before it saw cancellation.
@@ -1186,7 +1229,7 @@ impl Autopilot {
         } else {
             answer
         };
-        let plan = admitted.plan.plan();
+        let plan = plan.plan();
         let stamp = Stamp {
             epoch: self.epoch,
             plan_hash: plan.plan_hash.clone(),
@@ -1195,7 +1238,7 @@ impl Autopilot {
         let make_run =
             |world: &mut World<'_>| Run::new(&id, stamp, plan, (world.keeper)(&id), start_ms);
         match result {
-            Ok(answer) => Ok((make_run(world), answer, admitted.policy)),
+            Ok(answer) => Ok((make_run(world), answer, policy)),
             Err(error) if self.epoch == 1 => Err(error),
             Err(error) => {
                 let _ = (world.call)("reflexStop", json!({ "run": id }));
@@ -1206,26 +1249,6 @@ impl Autopilot {
                 Err(error)
             }
         }
-    }
-
-    /// Keep the plan beside the run's receipts in the sections a Flow carries.
-    fn admitted(&self, plan: ValidatedPlan, seconds: u64) -> Result<Admitted, ComputerUseError> {
-        if let Some(workspace) = &self.workspace {
-            let _ = std::fs::write(
-                workspace.join(format!("reflex-auto-{}-{}.md", self.id, self.epoch)),
-                plan.plan().written_sections(),
-            );
-        }
-        admit_plan(
-            plan,
-            &json!({
-                "seconds": seconds,
-                "renew": self.asked.renew,
-                "display": self.asked.display,
-            }),
-            self.workspace.clone(),
-            &self.facts,
-        )
     }
 
     /// Why the autopilot ended, once it has: `{reason, said}`.
