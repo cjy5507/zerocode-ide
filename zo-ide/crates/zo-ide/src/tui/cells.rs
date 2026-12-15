@@ -353,6 +353,18 @@ fn user_cell_for_palette(
     terminal_palette: Option<palette::TerminalPalette>,
 ) -> Vec<Line> {
     let band = user_message_style_for_palette(terminal_palette);
+    // The full view centers the message on a tinted band. Without a
+    // measured palette only the leading gap separates it from history.
+    let mut out = vec![Line::empty().styled(band)];
+    out.extend(user_words(text, width, band));
+    if terminal_palette.is_some() {
+        out.push(Line::empty().styled(band));
+    }
+    out
+}
+
+/// Compact turns separate the question with its prompt mark, not padding.
+pub(super) fn user_words(text: &str, width: usize, band: Style) -> Vec<Line> {
     // What was said, without the blank lines before and after it: a message
     // handed over with a newline on either side — the window's pointer while
     // a turn works — is its words, not a band a row taller for each.
@@ -370,22 +382,8 @@ fn user_cell_for_palette(
     } else {
         body
     };
-    // The tinted band is one leading blank + body + one trailing blank
-    // (codex history_cell/messages.rs:265-270), so the text sits in the
-    // band's vertical center instead of hugging its top edge, and the band's
-    // own blank rows are the cell's gap (the app drops the one after it). A
-    // terminal that answered no palette query draws no tint, and there the
-    // band's blank rows are only more gap: the message stands under one
-    // untinted gap alone (t-51389).
-    if terminal_palette.is_none() {
-        let mut out = vec![Line::empty()];
-        out.extend(prefixed_prose(&body, width, &Prefix::user(), true));
-        return out;
-    }
-    let mut out = vec![Line::empty()];
-    out.extend(prefixed_prose(&body, width, &Prefix::user(), true));
-    out.push(Line::empty());
-    // The band's blank rows, and a blank line inside the message.
+    let mut out = prefixed_prose(&body, width, &Prefix::user(), true);
+    // A blank line inside the message carries the band's tint too.
     for line in &mut out {
         line.style = band;
     }
@@ -2226,6 +2224,21 @@ mod tests {
             plain(&user_cell_for_palette("안녕!", 40, Some(terminal))),
             vec![String::new(), format!("{}안녕!", glyphs().user), String::new()]
         );
+    }
+
+    /// The turns view's question is a band as high as its words and no
+    /// higher: the blank rows around it are other cells' gap rows, plain
+    /// ("회색 칸은 그대로 유지", 2026-12-15).
+    #[test]
+    fn the_words_alone_are_a_band_with_no_blank_row_of_its_own() {
+        use crate::tui::palette::{ColorLevel, TerminalPalette};
+
+        let terminal = TerminalPalette::new((255, 255, 255), (0, 0, 0), ColorLevel::TrueColor);
+        let band = super::user_message_style_for_palette(Some(terminal));
+        let rows = super::user_words("\nfix the parser\n", 40, band);
+        assert_eq!(rows.len(), 1, "{rows:#?}");
+        assert_eq!(rows[0].plain(), format!("{}fix the parser", glyphs().user));
+        assert!(rows[0].style.bg.is_some(), "the words stand on the band: {rows:#?}");
     }
 
     #[test]

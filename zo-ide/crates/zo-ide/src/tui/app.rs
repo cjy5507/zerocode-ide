@@ -3173,14 +3173,22 @@ impl Ui {
 
     fn user_cell(&mut self, text: &str) {
         let width = self.width();
+        let first = self.transcript_items.is_empty();
         self.record_transcript(ReplayItem::User(text.to_string()));
-        let cell = cells::user_cell(text, width);
-        // A band that closes on its own blank row is the gap before what
-        // follows it. Flush under the words, the answer read as part of the
-        // question ("간격이 너무 붙어있는데", v1.1.213).
-        let banded = cell.last().is_some_and(|row| row.spans.is_empty() && row.style != Style::new());
+        let compact = self.compact_turns();
+        let cell = if compact {
+            // A band one row high, under a plain gap row between turns.
+            if !first { self.history(&[Line::empty()]); }
+            cells::user_words(text, width, cells::user_message_style())
+        } else {
+            cells::user_cell(text, width)
+        };
         self.history(&cell);
-        if banded {
+        // Only the full view's band closes on a blank row of its own. Under
+        // the one-row band the next cell keeps the gap row it opens with:
+        // flush under the words, the answer read as part of the question
+        // ("간격이 너무 붙어있는데", v1.1.213).
+        if !compact && super::palette::terminal_palette().is_some() {
             self.history_tail = HistoryTail::UserBand;
         }
     }
