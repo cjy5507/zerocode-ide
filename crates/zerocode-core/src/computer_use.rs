@@ -6101,7 +6101,7 @@ pub fn usage() -> String {
         "  the meaning layer — find, wait for, read (--ocr reads pixels when the tree is empty):",
         "  zerocode-computer find (--app <app> | --ocr [--display N] [--region x,y,w,h]) (--text <t> | --role <r> [--label <l>]) [--json]",
         "  zerocode-computer wait-for (--text <t> | --role <r> [--label <l>]) (--app <app> | --ocr) [--timeout-ms N] [--absent] [--json]",
-        "  zerocode-computer wait-for [--app <app>] --window <title fragment> [--timeout-ms N] [--absent] [--json]",
+        "  zerocode-computer wait-for --window <title fragment> [--app <app>] [--timeout-ms N] [--absent] [--json]",
         "  zerocode-computer read (--app <app> [--window-id N] | --ocr [--display N] [--region x,y,w,h]) [--json]",
         "",
         "  the one hand on the operator — a stop refuses every action until resume, looks still answer:",
