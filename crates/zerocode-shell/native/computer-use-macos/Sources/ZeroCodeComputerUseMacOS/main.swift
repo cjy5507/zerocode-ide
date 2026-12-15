@@ -140,6 +140,19 @@ struct SetValueDeadline {
 /// place.
 final class RequestContext {
     let receivedUptimeMs = SetValueDeadline.nowMs
+    /// Only requests that can send input or raise a window keep a revision.
+    /// Waiting for an app, the shared keyboard or a retry never renews it.
+    var inputRevision: UInt64?
+
+    func requireInput() throws {
+        inputRevision = try OperatorGuardHost.inputRevision(since: inputRevision)
+    }
+
+    func restoreWindow(_ change: () -> Void) throws {
+        try requireInput()
+        change()
+    }
+
     /// Whether anything reached the app. A refusal after this may have landed.
     var sent = false
     var checkedPress: PressCertainty.Target<AXUIElement>?
@@ -164,7 +177,9 @@ final class RequestContext {
     /// The last moment that can still say nothing was sent: any window the verb
     /// raises on its way here is up by now, and a stop that came meanwhile stands.
     func askThePersonIfFirst() throws {
-        guard asksThePerson, !sent else { return }
+        guard !sent else { return }
+        if inputRevision != nil { try requireInput() }
+        guard asksThePerson else { return }
         try OperatorHandHost.sleep(nanoseconds: 0)
         try DesktopBorrowHost.refuseIfThePersonIsBusy()
     }
@@ -643,6 +658,11 @@ final class Provider {
         "launchApp", "quitApp", "activateApp", "openTarget", "windowAction", "clipboardWrite",
     ]
 
+    static func needsInput(method: String, params: [String: JSONValue]) -> Bool {
+        if method == "appKey" || method == "resume" { return false }
+        return actingMethods.contains(method) || method == "reflexStart" || params["restoreWindow"]?.bool == true
+    }
+
     /// The desktop input methods that must not land on ZeroCode's own window
     /// (§1.6), and where their point is.
     static let pointedMethods: [String: [(String, String)]] = [
@@ -694,19 +714,25 @@ final class Provider {
         if method == "mouseClick" {
             RequestContext.current.ocrWindow = try OCRWindowTarget.requested(params)
         }
-        if let refusal = BackgroundInput.validate(
+        let refusal = BackgroundInput.validate(
             method: method, requested: params["background"]?.bool == true,
             restoresWindow: params["restoreWindow"]?.bool == true,
             hasApp: params["app"]?.string?.isEmpty == false
-        ) {
+        )
+        if let refusal {
             guard refusal == .requiresForeground, RequestContext.current.mayBorrowDesktop, Self.actingMethods.contains(method) else {
                 throw ProviderError.coded(refusal.rawValue, "background input requires an app-scoped action; no foreground fallback was attempted")
             }
-            try ShareControlPanel.refuseInput(method: method, params: params)
-            return try borrowingDesktop(method: method, params: foregroundParams(params))
         }
+        // Direct calls also need a revision, including a look that can bring
+        // an app to the front. Never replace a queued request's revision.
+        let context = RequestContext.current
+        let queued = context.inputRevision
+        defer { context.inputRevision = queued }
+        if queued == nil, Self.needsInput(method: method, params: params) { try context.requireInput() }
         guard Self.actingMethods.contains(method) else { return try dispatch(method: method, params: params) }
         try ShareControlPanel.refuseInput(method: method, params: params)
+        if refusal != nil { return try borrowingDesktop(method: method, params: foregroundParams(params)) }
         // A control that is about to be ready is waited for before any turn is
         // taken: waiting holds up nobody. It is read again once the turn is held.
         try waitUntilActionable(method: method, params: params)
@@ -805,9 +831,9 @@ final class Provider {
                     // A confirmation card can have taken focus. Restore only
                     // this window, then prove the recipient again in dispatch.
                     try OperatorHandHost.sleep(nanoseconds: 0)
-                    recoverWindow(raising, windowId: target.id, windowBounds: target.bounds)
+                    try recoverWindow(raising, windowId: target.id, windowBounds: target.bounds)
                 } else {
-                    recoverWindow(raising)
+                    try recoverWindow(raising)
                 }
                 // A stop that came while the window rose ends this before any press.
                 try OperatorHandHost.sleep(nanoseconds: 0)
@@ -967,6 +993,7 @@ final class Provider {
         if Self.actingMethods.contains(method) {
             try refuseOwnTarget(params)
         }
+        if context.inputRevision != nil { try context.requireInput() }
         switch method {
         case "listenStart":
             guard let config = soundSenseConfig(params) else {
@@ -1348,7 +1375,7 @@ final class Provider {
             if let windowId, DesktopWindows.ownerPid(windowId: windowId) != owner.pid {
                 throw ProviderError.coded("window_not_found", "the requested window cannot be verified for this app")
             }
-            recoverWindow(app)
+            try recoverWindow(app)
         }
         let shape = try LookShape(params)
         let snapshot = try buildSnapshot(
@@ -2428,7 +2455,7 @@ final class Provider {
         }
         // Why: agents expect a click into a target app to make the next
         // keyboard action safe, even when the click uses an AX action path.
-        recoverWindow(snapshot.app, windowId: snapshot.windowId, windowBounds: snapshot.windowBounds)
+        try recoverWindow(snapshot.app, windowId: snapshot.windowId, windowBounds: snapshot.windowBounds)
         if let requested = params["ocrPin"] {
             try validatePixelTarget(requested, snapshot: snapshot)
         }
@@ -4152,7 +4179,7 @@ private func focusedWindow(appElement: AXUIElement, app: AppDescriptor, visibleW
         return window
     }
     if allowRecovery {
-        recoverWindow(app)
+        try recoverWindow(app)
         if let window = lookupUsableWindow(systemWide: systemWide, appElement: appElement, app: app) {
             return window
         }
@@ -4669,7 +4696,7 @@ private func recoverWindow(
     _ app: AppDescriptor,
     windowId: CGWindowID? = nil,
     windowBounds: CGRect? = nil
-) {
+) throws {
     // Use the same fresh focus proof as synthetic delivery. Some apps omit
     // AXWindowNumber; the existing fallback accepts only a unique exact-frame
     // CG window owned by the focused PID, never an overlapping or ambiguous one.
@@ -4689,10 +4716,13 @@ private func recoverWindow(
        copyElement(appElement, kAXFocusedWindowAttribute as String) != nil {
         return
     }
-    _ = app.app.unhide()
-    _ = app.app.activate(options: [.activateAllWindows])
+    // Each lookup and each attempt to restore focus can block in the app.
+    // Recheck before the next change without holding the stop lock across it.
+    let context = RequestContext.current
+    try context.restoreWindow { _ = app.app.unhide() }
+    try context.restoreWindow { _ = app.app.activate(options: [.activateAllWindows]) }
     if !raiseSettled(app.pid, timeout: DesktopBorrowHost.activateTimeout), let bundleId = app.bundleId {
-        openBundle(bundleId)
+        try context.restoreWindow { openBundle(bundleId) }
     }
     let focusedWindow = copyElement(appElement, kAXFocusedWindowAttribute as String)
     var cachedWindows: [AXUIElement]?
@@ -4723,10 +4753,10 @@ private func recoverWindow(
         }
     }
     if let window = targetWindow ?? focusedWindow ?? windows().first {
-        _ = AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
-        _ = AXUIElementPerformAction(window, kAXRaiseAction as CFString)
-        _ = AXUIElementSetAttributeValue(window, kAXMainAttribute as CFString, kCFBooleanTrue)
-        _ = AXUIElementSetAttributeValue(window, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+        try context.restoreWindow { _ = AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString, kCFBooleanFalse) }
+        try context.restoreWindow { _ = AXUIElementPerformAction(window, kAXRaiseAction as CFString) }
+        try context.restoreWindow { _ = AXUIElementSetAttributeValue(window, kAXMainAttribute as CFString, kCFBooleanTrue) }
+        try context.restoreWindow { _ = AXUIElementSetAttributeValue(window, kAXFocusedAttribute as CFString, kCFBooleanTrue) }
     }
     if raiseSettled(app.pid, timeout: DesktopBorrowHost.raiseTimeout) {
         Thread.sleep(forTimeInterval: DesktopBorrowHost.raisedSettleSeconds)
@@ -7969,8 +7999,15 @@ private func runStdio() {
     exit(13)
 }
 
+protocol RequestProvider {
+    func lane(method: String, params: [String: JSONValue]) -> String?
+    func handle(method: String, params: [String: JSONValue]) throws -> Any
+}
+
+extension Provider: RequestProvider {}
+
 func handleRequest(
-    provider: Provider,
+    provider: any RequestProvider,
     lanes: LaneLocks,
     request: Request,
     expectedToken: String?,
@@ -7994,9 +8031,14 @@ func handleRequest(
     // is read beside whatever holds the provider lock.
     let params = request.params ?? [:]
     RequestContext.begin(params)
+    let context = RequestContext.current
+    defer { context.inputRevision = nil }
     do {
         if let answer = try unlockedRoad(request.method, params: params) {
             return ["id": request.id, "ok": true, "result": answer]
+        }
+        if Provider.needsInput(method: request.method, params: params) {
+            try context.requireInput()
         }
     } catch let error as ProviderError {
         return failureAnswer(id: request.id, code: error.code, message: error.message, confirmationToken: error.confirmationToken)
@@ -8017,6 +8059,7 @@ func handleRequest(
     do {
         lane?.lock()
         defer { lane?.unlock() }
+        if context.inputRevision != nil { try context.requireInput() }
         let result = try provider.handle(method: request.method, params: params)
         return ["id": request.id, "ok": true, "result": result]
     } catch let error as ProviderError {
@@ -9267,21 +9310,22 @@ enum OperatorGuardHost {
 
     /// Change the ledger under its lock; a stop that moved wakes the window's
     /// waiting request (t-66753 B).
-    private static func changing<T>(_ change: (inout OperatorLedger) -> T) -> T {
+    private static func changing<T>(_ change: (inout OperatorLedger) throws -> T) rethrows -> T {
         lock.lock()
-        defer { lock.unlock() }
         let before = ledger.stopRevision
-        let result = change(&ledger)
-        if ledger.stopRevision != before { lock.broadcast() }
-        return result
+        defer {
+            if ledger.stopRevision != before { lock.broadcast() }
+            lock.unlock()
+        }
+        return try change(&ledger)
     }
 
     /// The stop, on whatever thread it came in on: the hand lets go of what
     /// it pressed first, then the count refuses, then a reflex run ends. The
     /// person's chord keeps its reason through a later stop that is not
     /// theirs (t-66753 A): the stop is theirs, as the reason a run ends for.
-    static func stop(reason: String) {
-        let release = OperatorHandHost.hand.stop(reason: reason)
+    static func stop(reason: String, hand: OperatorHand = OperatorHandHost.hand) {
+        let release = hand.stop(reason: reason)
         let standing = changing { ledger in
             ledger.stop(reason: reason)
             return ledger.stoppedReason ?? reason
@@ -9346,6 +9390,25 @@ enum OperatorGuardHost {
         changing { $0.admit(now: Date().timeIntervalSince1970) }
     }
 
+    /// Capture the revision before resolving the app. A resume admits new
+    /// requests only, even when both the stop and the resume happened while
+    /// this request was waiting for the same app.
+    static func inputRevision(since expected: UInt64?) throws -> UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        try checkInput(ledger, since: expected)
+        return ledger.stopRevision
+    }
+
+    private static func checkInput(_ ledger: OperatorLedger, since expected: UInt64?) throws {
+        if let reason = ledger.stoppedReason {
+            throw OperatorHandHost.providerError(.stopped(reason), acquiring: true)
+        }
+        if let expected, expected != ledger.stopRevision {
+            throw ProviderError.coded("stopped", "the operator stopped during this request. Start a new request")
+        }
+    }
+
     /// What the ledger would answer an action now, counting nothing: asked of a
     /// copy, so the session count, a stop and the pace stand as they are. A
     /// reflex run reads it before a spent quota comes back — a renewal is not
@@ -9369,8 +9432,12 @@ enum OperatorGuardHost {
     /// spent — or refuse with the reason the skill recovers by. The stop is
     /// read again after every wait, so the hotkey cuts a paced action too.
     static func admit() throws {
+        let revision = RequestContext.current.inputRevision
         while true {
-            let (admission, refusal) = changing { ($0.admit(now: Date().timeIntervalSince1970), tableRefusal) }
+            let (admission, refusal) = try changing { ledger in
+                try checkInput(ledger, since: revision)
+                return (ledger.admit(now: Date().timeIntervalSince1970), tableRefusal)
+            }
             switch admission {
             case .admitted:
                 return
