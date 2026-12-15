@@ -1292,7 +1292,8 @@ fn line_taken(state: &AppState, term: u32) -> bool {
 /// what it said when the pane was judged — at rest — held still from the look
 /// to the registration. The delivery then yields at the write itself to the
 /// person's draft or hand, a parked question and a relaunch, and clears
-/// nothing on the line.
+/// nothing on the line. Its answer is waited for once every hold is let go,
+/// so this blocks: the listener calls it off its async threads.
 fn type_at_rest(
     state: &AppState,
     term: u32,
@@ -1306,6 +1307,7 @@ fn type_at_rest(
     if !at_rest {
         return InstructOutcome::Changed;
     }
+    let readiness = crate::cmd::terminal::PromptReadiness::RestingBesideADraft;
     let runtime = state.shell_runtime();
     let lines = crate::prompt_transaction::PromptLines {
         deliveries: &runtime.deliveries,
@@ -1336,7 +1338,7 @@ fn type_at_rest(
                         text,
                         true,
                         Some(agent),
-                        crate::cmd::terminal::PromptReadiness::RestingBesideADraft,
+                        readiness,
                     ));
                 }
             },
@@ -1345,10 +1347,34 @@ fn type_at_rest(
     // The prompt the hold queued, and the bytes the pump left for the hold.
     state.cadence().wake();
     match handed {
-        Some(Ok(_)) => InstructOutcome::Accepted,
+        // The delivery's own wait — its door's, and the pane's receipt after
+        // it — and no less, as the ledger's paste waits: a shorter one calls
+        // words still on their way unknown.
+        Some(Ok(waiting)) => heard_within(
+            &waiting,
+            readiness.door_deadline(Some(agent)) + crate::agent_tools_runtime::RECEIPT_WAIT,
+        ),
         Some(Err(_)) => InstructOutcome::NotFound,
         None if looked.get() => InstructOutcome::Changed,
         None => InstructOutcome::Busy,
+    }
+}
+
+/// What the prompt door did with a phone's words, heard within `wait`.
+fn heard_within(
+    waiting: &std::sync::mpsc::Receiver<zerocode_pty::DeliveryOutcome>,
+    wait: Duration,
+) -> server::InstructOutcome {
+    use server::InstructOutcome;
+    use zerocode_pty::DeliveryOutcome;
+    match waiting.recv_timeout(wait) {
+        Ok(DeliveryOutcome::Delivered) => InstructOutcome::Accepted,
+        // Settled having written nothing: the agent never said it was ready,
+        // or the line was not the delivery's when the paste came due.
+        Ok(DeliveryOutcome::TimedOut | DeliveryOutcome::Refused(_)) => InstructOutcome::Refused,
+        // The words went in without their Enter, or the delivery has not
+        // answered — it may still write — or never will.
+        Ok(DeliveryOutcome::Unsubmitted(_)) | Err(_) => InstructOutcome::Unknown,
     }
 }
 
@@ -2098,6 +2124,67 @@ mod tests {
         seat.release();
         assert_eq!(seat.port(), None);
         assert!(free(port), "let go once the mapping is gone");
+    }
+
+    /// A phone hears "accepted" only for words the prompt door typed with
+    /// their Enter, however late within the wait it says so; "refused" for
+    /// words it wrote nothing of; and "unknown" for words it wrote without
+    /// their Enter, or when it says nothing in time, or can no longer say.
+    #[test]
+    fn a_phone_hears_accepted_only_for_words_the_door_delivered() {
+        use super::server::InstructOutcome;
+        use std::sync::mpsc::sync_channel;
+        use std::time::Duration;
+        use zerocode_pty::DeliveryOutcome;
+        use zerocode_pty::ready::Refusal;
+
+        let settled = |outcome: DeliveryOutcome| {
+            let (done, waiting) = sync_channel(1);
+            done.send(outcome).expect("sent");
+            super::heard_within(&waiting, Duration::from_millis(10))
+        };
+        assert_eq!(
+            settled(DeliveryOutcome::Delivered),
+            InstructOutcome::Accepted
+        );
+        assert_eq!(settled(DeliveryOutcome::TimedOut), InstructOutcome::Refused);
+        for why in Refusal::ALL {
+            assert_eq!(
+                settled(DeliveryOutcome::Refused(why)),
+                InstructOutcome::Refused,
+                "{why:?}"
+            );
+            assert_eq!(
+                settled(DeliveryOutcome::Unsubmitted(why)),
+                InstructOutcome::Unknown,
+                "{why:?}"
+            );
+        }
+
+        let (done, waiting) = sync_channel(1);
+        let late = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            done.send(DeliveryOutcome::Delivered).is_ok()
+        });
+        assert_eq!(
+            super::heard_within(&waiting, Duration::from_secs(5)),
+            InstructOutcome::Accepted,
+            "a delivery that answers late, within the wait"
+        );
+        assert!(late.join().expect("joined"));
+
+        let (done, waiting) = sync_channel::<DeliveryOutcome>(1);
+        assert_eq!(
+            super::heard_within(&waiting, Duration::from_millis(20)),
+            InstructOutcome::Unknown,
+            "a delivery still under way when the wait ends"
+        );
+        drop(done);
+        assert_eq!(
+            super::heard_within(&waiting, Duration::from_secs(5)),
+            InstructOutcome::Unknown,
+            "a delivery that can no longer answer"
+        );
     }
 
     #[test]

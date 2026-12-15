@@ -201,14 +201,20 @@ pub(crate) struct Instructable {
 /// What became of words handed to a pane's agent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum InstructOutcome {
-    /// Registered with the window's prompt door; the agent has not done
-    /// anything yet.
+    /// The window's prompt door typed them and their Enter at the agent's
+    /// line; the agent has not done anything yet.
     Accepted,
     NotFound,
     /// The pane no longer stands at the seat the phone was shown.
     Changed,
     /// Its line was taken in the meantime.
     Busy,
+    /// The prompt door took them and then wrote nothing: the agent never
+    /// said it was ready, or the line stopped being theirs.
+    Refused,
+    /// They may have reached the agent's line: the door wrote them without
+    /// their Enter, or did not say what it did in time.
+    Unknown,
 }
 
 /// What the listener reads from the window, behind a seam so the router is
@@ -251,7 +257,9 @@ pub(crate) trait Window: Send + Sync {
         Err(Unready::NotFound)
     }
     /// Hand `prompt` to the pane's agent through the window's prompt door,
-    /// if the pane still stands at `seat`. Never a key and never the shell.
+    /// if the pane still stands at `seat`, and say what the door did with
+    /// it. Never a key and never the shell. It blocks for that answer, a
+    /// bounded while: the listener calls it off its async threads.
     fn instruct(&self, _pane_id: &str, _seat: &str, _prompt: String) -> InstructOutcome {
         InstructOutcome::NotFound
     }
@@ -910,9 +918,9 @@ impl Core {
     }
 
     /// Work for an agent, from a phone the person allowed: checked in full
-    /// before anything is handed over, and answered once it is registered
-    /// with the window's prompt door — taken, not done. The text is never
-    /// logged and never echoed.
+    /// before anything is handed over, and answered once the window's prompt
+    /// door says the words reached the agent's line — taken, not done. The
+    /// text is never logged and never echoed.
     fn instruct(&self, device: &str, window: &dyn Window, request: &Request) -> Response {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
@@ -992,9 +1000,14 @@ impl Core {
             } else {
                 None
             };
-        if outcome != Some(InstructOutcome::Accepted)
-            && let Ok(mut requests) = self.requests.lock()
-        {
+        // An id comes back only with words that never reached the agent, for
+        // the same request pressed again. One whose words may have reached it
+        // stays spent: what the door writes late is never typed twice.
+        let reached = matches!(
+            outcome,
+            Some(InstructOutcome::Accepted | InstructOutcome::Unknown)
+        );
+        if !reached && let Ok(mut requests) = self.requests.lock() {
             requests.release(device, &ask.request_id);
         }
         match outcome {
@@ -1003,6 +1016,8 @@ impl Core {
             Some(InstructOutcome::NotFound) => Response::error(404, "not-found"),
             Some(InstructOutcome::Changed) => Response::error(409, "pane-changed"),
             Some(InstructOutcome::Busy) => Response::error(409, "pane-busy"),
+            Some(InstructOutcome::Refused) => Response::error(409, "delivery-refused"),
+            Some(InstructOutcome::Unknown) => Response::error(409, "delivery-unknown"),
         }
     }
 
@@ -2528,9 +2543,12 @@ mod tests {
         targets: Vec<CuTarget>,
         in_use: std::sync::atomic::AtomicBool,
         outcome: Mutex<InstructOutcome>,
-        /// What was handed over: pane, seat, words.
+        /// What may have been typed: pane, seat, words.
         sent: Mutex<Vec<(String, String, String)>>,
         stops: std::sync::atomic::AtomicUsize,
+        /// When set, the next hand-over meets the test twice on it: once
+        /// under way, and once to finish, as a delivery waits for its pane.
+        gate: Mutex<Option<std::sync::Arc<std::sync::Barrier>>>,
     }
 
     impl Window for WorkWindow {
@@ -2569,8 +2587,16 @@ mod tests {
                 .map_or(Err(Unready::NotFound), |(_, seat)| seat.clone())
         }
         fn instruct(&self, pane_id: &str, seat: &str, prompt: String) -> InstructOutcome {
+            let gate = self.gate.lock().unwrap().take();
+            if let Some(gate) = gate {
+                gate.wait();
+                gate.wait();
+            }
             let outcome = *self.outcome.lock().unwrap();
-            if outcome == InstructOutcome::Accepted {
+            if matches!(
+                outcome,
+                InstructOutcome::Accepted | InstructOutcome::Unknown
+            ) {
                 self.sent
                     .lock()
                     .unwrap()
@@ -2621,6 +2647,7 @@ mod tests {
             outcome: Mutex::new(InstructOutcome::Accepted),
             sent: Mutex::new(Vec::new()),
             stops: std::sync::atomic::AtomicUsize::new(0),
+            gate: Mutex::new(None),
         }
     }
 
@@ -3032,6 +3059,7 @@ mod tests {
             (InstructOutcome::Busy, 409, "pane-busy"),
             (InstructOutcome::Changed, 409, "pane-changed"),
             (InstructOutcome::NotFound, 404, "not-found"),
+            (InstructOutcome::Refused, 409, "delivery-refused"),
         ] {
             *win.outcome.lock().unwrap() = outcome;
             assert_eq!(send(), (status, word.to_string()));
@@ -3043,6 +3071,78 @@ mod tests {
             (200, String::new()),
             "the same request, pressed again once the pane was free"
         );
+        assert_eq!(win.sent.lock().unwrap().len(), 1);
+    }
+
+    /// Words the prompt door may have typed keep their request id spent: the
+    /// same request pressed again is a duplicate whatever the door would do
+    /// now, and nothing is typed twice. Words it wrote none of give it back.
+    #[test]
+    fn a_request_whose_words_may_be_typed_stays_spent_and_a_refused_one_comes_back() {
+        let core = core();
+        let win = work_window();
+        let (bearer, _) = work_phone(&core, true);
+        let key = key_of(&panes_for(&core, &win, &bearer), "term-4").unwrap();
+        let send = |request: &str| {
+            refused(instruct(
+                &core,
+                &win,
+                &bearer,
+                &work("term-4", &key, "pc", "Open Maps", request),
+            ))
+        };
+        *win.outcome.lock().unwrap() = InstructOutcome::Refused;
+        assert_eq!(send(REQUEST), (409, "delivery-refused".into()));
+        assert!(win.sent.lock().unwrap().is_empty());
+        *win.outcome.lock().unwrap() = InstructOutcome::Unknown;
+        assert_eq!(
+            send(REQUEST),
+            (409, "delivery-unknown".into()),
+            "the id the refusal gave back"
+        );
+        assert_eq!(win.sent.lock().unwrap().len(), 1);
+        *win.outcome.lock().unwrap() = InstructOutcome::Accepted;
+        assert_eq!(
+            send(REQUEST),
+            (409, "duplicate-request".into()),
+            "words that may stand on the agent's line, pressed again"
+        );
+        assert_eq!(win.sent.lock().unwrap().len(), 1, "typed twice");
+        assert_eq!(send(&fresh()), (200, String::new()), "a new request");
+        assert_eq!(win.sent.lock().unwrap().len(), 2);
+    }
+
+    /// A press is answered only once the prompt door says what it did, and
+    /// its request id is spent the whole while: the same request pressed
+    /// again meanwhile is a duplicate, and the words are typed once.
+    #[test]
+    fn a_press_keeps_its_request_id_while_its_words_are_on_their_way() {
+        use std::sync::{Arc, Barrier};
+
+        let core = Arc::new(core());
+        let win = Arc::new(work_window());
+        let (bearer, _) = work_phone(&core, true);
+        let key = key_of(&panes_for(&core, &win, &bearer), "term-4").unwrap();
+        let body = work("term-4", &key, "pc", "Open Maps", REQUEST);
+        let gate = Arc::new(Barrier::new(2));
+        *win.gate.lock().unwrap() = Some(Arc::clone(&gate));
+        let first = {
+            let (core, win, bearer, body) = (
+                Arc::clone(&core),
+                Arc::clone(&win),
+                bearer.clone(),
+                body.clone(),
+            );
+            std::thread::spawn(move || instruct(&core, &win, &bearer, &body))
+        };
+        gate.wait();
+        assert_eq!(
+            refused(instruct(&core, &win, &bearer, &body)),
+            (409, "duplicate-request".into()),
+            "the same request while the first waits for its delivery"
+        );
+        gate.wait();
+        assert_eq!(first.join().unwrap(), (200, json!({ "accepted": true })));
         assert_eq!(win.sent.lock().unwrap().len(), 1);
     }
 
