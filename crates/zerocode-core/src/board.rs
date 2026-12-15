@@ -151,6 +151,64 @@ impl Bucket {
             _ => Bucket::Idle,
         }
     }
+
+    /// Which column a pane's state word means once the ledger and zo's
+    /// autonomy report have spoken — the part of [`BoardCard::bucket_at`]
+    /// that needs nothing but those three facts.
+    ///
+    /// The board's own rules are left out: the person having seen a finished
+    /// run, and the clock's decay. Both are about the screen this board is
+    /// drawn on, so a reader with no such screen (the phone) asks this
+    /// instead and keeps an old question and an unread ending.
+    pub fn of_pane(state: &str, ledger: &str, autonomy: Option<&BoardCardAutonomy>) -> Self {
+        outranked(state, ledger, autonomy).unwrap_or_else(|| Self::of_word(state))
+    }
+}
+
+/// What the ledger and the autonomy report decide about a card's column, when
+/// they decide anything. `None` leaves the card's own word to whatever rules
+/// the caller applies after.
+///
+/// The ledger's verdict runs first and only ever downward: it moves a card
+/// that says `working` or `waiting` into [`Bucket::Done`] — the column whose
+/// own word for this is "the process ended" — and touches nothing else, so a
+/// verdict can take a claim away and never invent one. Autonomy speaks only
+/// for an un-retired card, and only about turns.
+fn outranked(state: &str, ledger: &str, autonomy: Option<&BoardCardAutonomy>) -> Option<Bucket> {
+    if retired(ledger) {
+        return matches!(Bucket::of_word(state), Bucket::Working | Bucket::Attention)
+            .then_some(Bucket::Done);
+    }
+    let autonomy = autonomy?;
+    // A continuation outlives a turn, not its process or a question.
+    if matches!(state, "working" | "streaming" | "done") && autonomy.running() {
+        return Some(Bucket::Working);
+    }
+    // A pause is not a question. The turn is over and the autonomy badge
+    // says what stopped; a card in Attention here would sit in front of
+    // the agents actually working, wearing the mark of one that is asking.
+    if state == "done" && autonomy.paused() {
+        return Some(Bucket::Idle);
+    }
+    None
+}
+
+/// Has the authority that owns this card's terminal ended its run?
+///
+/// [`crate::orchestration::WorkerState::is_live`] is the ledger's own
+/// answer to "does this terminal still hold a process worth reading",
+/// which is word for word what the board is asking. Asking it there
+/// rather than listing the finished words here keeps ONE table of which
+/// states are over, in the module that owns them — the day the ledger
+/// grows a state, nothing here has to be told.
+///
+/// A card with no ledger row, and one carrying a word this build does not
+/// know, are both un-retired. Silence is not a verdict, and the direction
+/// every branch on this surface leans is toward drawing what is there.
+fn retired(ledger: &str) -> bool {
+    ledger
+        .parse::<crate::orchestration::WorkerState>()
+        .is_ok_and(|state| !state.is_live())
 }
 
 /// The autonomous work zo is pursuing in one pane.
@@ -355,24 +413,6 @@ impl BoardCard {
         Bucket::of_word(&self.state)
     }
 
-    /// Has the authority that owns this card's terminal ended its run?
-    ///
-    /// [`crate::orchestration::WorkerState::is_live`] is the ledger's own
-    /// answer to "does this terminal still hold a process worth reading",
-    /// which is word for word what the board is asking. Asking it there
-    /// rather than listing the finished words here keeps ONE table of which
-    /// states are over, in the module that owns them — the day the ledger
-    /// grows a state, nothing here has to be told.
-    ///
-    /// A card with no ledger row, and one carrying a word this build does not
-    /// know, are both un-retired. Silence is not a verdict, and the direction
-    /// every branch on this surface leans is toward drawing what is there.
-    fn retired(&self) -> bool {
-        self.ledger
-            .parse::<crate::orchestration::WorkerState>()
-            .is_ok_and(|state| !state.is_live())
-    }
-
     /// The column, with the clock's — and the person's — opinion.
     ///
     /// A finished card somebody has SEEN settles into [`Bucket::Idle`]: the
@@ -393,14 +433,13 @@ impl BoardCard {
     /// moment it appeared.
     ///
     /// A card whose worker the LEDGER has retired ([`BoardCard::ledger`])
-    /// stops claiming work in flight. That rule runs first and only ever
-    /// downward: it moves a card that says `working` or `waiting` into
-    /// [`Bucket::Done`] — the column whose own word for this is "the process
-    /// ended" — and touches nothing else, so a verdict can take a claim away
-    /// and never invent one.
+    /// stops claiming work in flight, and autonomy ([`BoardCard::autonomy`])
+    /// speaks for the turns of an un-retired one. Those rules are
+    /// [`Bucket::of_pane`]'s, shared with every reader of a pane, and they run
+    /// first.
     ///
-    /// The two rules below are skipped for it, each for its own reason.
-    /// `unseen` says whether the person has seen this card's own last
+    /// The two rules below are skipped for a retired card, each for its own
+    /// reason. `unseen` says whether the person has seen this card's own last
     /// REPORT; the ledger's verdict is not that report, so settling on that
     /// flag would hide the ending in the same beat it arrived — and a board
     /// that hides an ending is the same lie as one that hides a death. The
@@ -409,42 +448,19 @@ impl BoardCard {
     /// still open, and a retired worker's open pane is exactly the thing a
     /// person is meant to see and close.
     ///
-    /// Autonomy ([`BoardCard::autonomy`]) speaks only for an un-retired card,
-    /// and only about turns: a RUNNING goal or loop keeps a `done` turn in
-    /// [`Bucket::Working`], because the continuation is the work. A PAUSED
-    /// goal or loop is not a question — nobody is being asked anything, and
-    /// the pause is the autonomy badge's fact, not the column's — so it never
-    /// reaches [`Bucket::Attention`]. A turn still in flight keeps its own
-    /// word; a finished turn with a pause behind it settles into
-    /// [`Bucket::Idle`] whether or not it was seen, since what is unfinished
-    /// there is the goal, and the goal is carried on the card.
+    /// A RUNNING goal or loop keeps a `done` turn in [`Bucket::Working`],
+    /// because the continuation is the work. A PAUSED goal or loop is not a
+    /// question — nobody is being asked anything, and the pause is the
+    /// autonomy badge's fact, not the column's — so it never reaches
+    /// [`Bucket::Attention`]. A turn still in flight keeps its own word; a
+    /// finished turn with a pause behind it settles into [`Bucket::Idle`]
+    /// whether or not it was seen, since what is unfinished there is the goal,
+    /// and the goal is carried on the card.
     pub fn bucket_at(&self, now_ms: i64) -> Bucket {
+        if let Some(decided) = outranked(&self.state, &self.ledger, self.autonomy.as_ref()) {
+            return decided;
+        }
         let plain = self.bucket();
-        if matches!(plain, Bucket::Working | Bucket::Attention) && self.retired() {
-            return Bucket::Done;
-        }
-        // A continuation outlives a turn, not its process or a question.
-        if !self.retired()
-            && matches!(self.state.as_str(), "working" | "streaming" | "done")
-            && self
-                .autonomy
-                .as_ref()
-                .is_some_and(BoardCardAutonomy::running)
-        {
-            return Bucket::Working;
-        }
-        // A pause is not a question. The turn is over and the autonomy badge
-        // says what stopped; a card in Attention here would sit in front of
-        // the agents actually working, wearing the mark of one that is asking.
-        if !self.retired()
-            && self.state == "done"
-            && self
-                .autonomy
-                .as_ref()
-                .is_some_and(BoardCardAutonomy::paused)
-        {
-            return Bucket::Idle;
-        }
         if plain == Bucket::Done && !self.unseen {
             return Bucket::Idle;
         }
@@ -919,6 +935,101 @@ mod tests {
                 .autonomy
                 .as_ref()
                 .is_some_and(BoardCardAutonomy::paused)
+        );
+    }
+
+    /// [`Bucket::of_pane`] is [`BoardCard::bucket_at`] without this screen.
+    /// Wherever the person's reading and the clock have nothing to say, the
+    /// two agree on every state, verdict and autonomy report; where they
+    /// would hide a card, the shared rules keep it.
+    #[test]
+    fn a_reader_without_this_screen_gets_the_ledger_and_autonomy_rules_alone() {
+        let now = 100_000_000;
+        let fresh = now - 60_000;
+        let stale = now - STALE_AFTER_MS - 1;
+        let running = BoardCardAutonomy {
+            goal: Some(BoardCardGoal {
+                phase: "running".into(),
+                next_at: None,
+                gates_passed: 0,
+                gates_total: 1,
+                action_turns: 1,
+                stalled_turns: 0,
+                pause_reason: None,
+            }),
+            ..BoardCardAutonomy::default()
+        };
+        let reports = [
+            None,
+            Some(running.clone()),
+            Some(paused_goal()),
+            Some(paused_loop()),
+        ];
+        for state in [
+            "working",
+            "streaming",
+            "needs-attention",
+            "waiting",
+            "blocked",
+            "done",
+            "exited",
+            "idle",
+        ] {
+            for ledger in [
+                "",
+                "active",
+                "orphaned",
+                "hibernating",
+                "release_pending",
+                "release_unknown",
+                "released",
+                "sleeping",
+            ] {
+                for autonomy in &reports {
+                    let unread = BoardCard {
+                        ledger: ledger.into(),
+                        autonomy: autonomy.clone(),
+                        unseen: true,
+                        ..card("term:3", state, fresh)
+                    };
+                    assert_eq!(
+                        Bucket::of_pane(state, ledger, autonomy.as_ref()),
+                        unread.bucket_at(now),
+                        "{state}/{ledger}/{autonomy:?}"
+                    );
+                }
+            }
+        }
+
+        // The screen settles a run the person saw and decays an old question;
+        // the shared rules keep both.
+        assert_eq!(card("term:3", "done", fresh).bucket_at(now), Bucket::Idle);
+        assert_eq!(Bucket::of_pane("done", "", None), Bucket::Done);
+        assert_eq!(
+            card("term:3", "needs-attention", stale).bucket_at(now),
+            Bucket::Idle
+        );
+        assert_eq!(
+            Bucket::of_pane("needs-attention", "", None),
+            Bucket::Attention
+        );
+        // What the ledger and autonomy decide, they decide for every reader.
+        assert_eq!(
+            Bucket::of_pane("needs-attention", "released", None),
+            Bucket::Done
+        );
+        assert_eq!(
+            Bucket::of_pane("done", "released", Some(&running)),
+            Bucket::Done
+        );
+        assert_eq!(Bucket::of_pane("done", "", Some(&running)), Bucket::Working);
+        assert_eq!(
+            Bucket::of_pane("done", "", Some(&paused_goal())),
+            Bucket::Idle
+        );
+        assert_eq!(
+            Bucket::of_pane("waiting", "", Some(&paused_loop())),
+            Bucket::Attention
         );
     }
 

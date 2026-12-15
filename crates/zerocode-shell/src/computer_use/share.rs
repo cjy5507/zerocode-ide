@@ -23,6 +23,7 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use serde::Serialize;
 use serde_json::{Value, json};
+use zerocode_core::agent_emulator::physical::IPHONE_MIRRORING_APP;
 use zerocode_core::computer_use::ComputerMethod;
 #[cfg(test)]
 pub(crate) use zerocode_core::computer_use_protocol::share::SHARE_ASK_AGAIN_MS;
@@ -160,6 +161,10 @@ struct Admitted {
     /// The app in use a free look reads, by the app's own key: each step of
     /// the look is a use of it ([`in_use_as`]).
     looks_in: Option<String>,
+    /// A desktop hand's act that names no app, let in while iPhone Mirroring
+    /// runs: each of its steps may land on the mirrored phone
+    /// ([`may_reach_a_mirrored_phone`]).
+    mirrored: bool,
 }
 
 thread_local! {
@@ -326,6 +331,55 @@ fn whole_screen(method: ComputerMethod, params: &Value) -> bool {
         || (unnamed && matches!(method, ComputerMethod::Observe | ComputerMethod::Watch))
 }
 
+/// Whether the app the share holds under `key` is iPhone Mirroring: by its
+/// bundle identifier, the key the helper's row gives it under every word,
+/// `pid:N` or mark that names it ([`named_app_key`]).
+fn mirrors_a_phone(key: &str) -> bool {
+    key == app_key(IPHONE_MIRRORING_APP)
+}
+
+/// Whether a desktop hand's act that names no app may land on a mirrored
+/// phone: its points and keys go wherever the screen and the focus put them,
+/// which while iPhone Mirroring runs may be the phone. Whether it runs is the
+/// helper's row for the app, read as an act's app is read ([`listed_app`],
+/// [`mirrors_a_phone`]); a list the helper could not give does not prove it
+/// closed. An act that names its app is judged by that app.
+fn may_reach_a_mirrored_phone(method: ComputerMethod, named: Option<&Named>) -> bool {
+    if named.is_some() || !method.is_desktop_hand() {
+        return false;
+    }
+    #[cfg(test)]
+    if !super::test_helper::standing() {
+        return false;
+    }
+    let Ok(listed) = super::call("listApps", json!({ "named": IPHONE_MIRRORING_APP })) else {
+        return true;
+    };
+    listed_app(&listed, IPHONE_MIRRORING_APP).is_some_and(|app| {
+        app.get("isRunning").and_then(Value::as_bool) == Some(true)
+            && app.get("name").and_then(Value::as_str).is_some_and(|name| {
+                mirrors_a_phone(&named_app_key(
+                    app.get("bundleId").and_then(Value::as_str),
+                    name,
+                ))
+            })
+    })
+}
+
+/// An act let into iPhone Mirroring is input on a real phone, which may be one
+/// paired with the window: the phones answer, approve and send work for nobody
+/// until it has been quiet a while (`phone_link`). So is an act that names no
+/// app and may land there (`mirrored`).
+fn mark_mirrored_phone(acts: bool, app: Option<&str>, mirrored: bool) {
+    if !acts || !(mirrored || app.is_some_and(mirrors_a_phone)) {
+        return;
+    }
+    #[cfg(not(test))]
+    crate::phone_link::mark_real_device_input();
+    #[cfg(test)]
+    stand_in::PHONE_INPUTS.with(|inputs| inputs.set(inputs.get() + 1));
+}
+
 /// Admit `method` with `params` under the share: ask the person when it is
 /// the first act in an app, refuse what lies outside the shared window.
 pub(crate) fn admit(method: ComputerMethod, params: &Value) -> Result<Scope, ComputerUseError> {
@@ -431,12 +485,19 @@ pub(crate) fn admit(method: ComputerMethod, params: &Value) -> Result<Scope, Com
                         tell();
                     }
                 }
+                let mirrored = may_reach_a_mirrored_phone(method, named.as_ref());
+                mark_mirrored_phone(
+                    acts,
+                    named.as_ref().map(|named| named.key.as_str()),
+                    mirrored,
+                );
                 return Ok(scope(Some(Admitted {
                     generation,
                     app: named.as_ref().map(|named| named.key.clone()),
                     acts,
                     whole_screen: screen,
                     looks_in,
+                    mirrored,
                 })));
             }
             Gate::Refuse(refused) => return Err(refused),
@@ -486,7 +547,7 @@ pub(crate) fn ensure_current() -> Result<(), ComputerUseError> {
     };
     refresh_required();
     let now = now_ms();
-    with_held(|held| {
+    let current = with_held(|held| {
         if held.share.generation() != admitted.generation {
             return Err(took_control());
         }
@@ -504,7 +565,11 @@ pub(crate) fn ensure_current() -> Result<(), ComputerUseError> {
             held.share.used(app, now);
         }
         holds
-    })
+    });
+    if current.is_ok() {
+        mark_mirrored_phone(admitted.acts, admitted.app.as_deref(), admitted.mirrored);
+    }
+    current
 }
 
 /// Let go of the apps whose use is over (`Share::lapse`): one whose process
@@ -953,6 +1018,8 @@ pub(crate) mod stand_in {
         pub(super) static ENDED: RefCell<Vec<i64>> = const { RefCell::new(Vec::new()) };
         /// Whether a test says the person is being asked something.
         pub(super) static ASKING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// How many times this thread let an act into iPhone Mirroring.
+        pub(super) static PHONE_INPUTS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     }
 
     /// On this thread the person is, or is no longer, being asked something.
@@ -981,6 +1048,7 @@ pub(crate) mod stand_in {
             NOTICES.with(|notices| notices.borrow_mut().clear());
             ENDED.with(|ended| ended.borrow_mut().clear());
             ASKING.with(|asking| asking.set(false));
+            PHONE_INPUTS.with(|inputs| inputs.set(0));
         }
     }
 
@@ -992,6 +1060,12 @@ pub(crate) mod stand_in {
     /// What the band was told so far on this thread.
     pub(crate) fn notices() -> Vec<Value> {
         NOTICES.with(|notices| notices.borrow().clone())
+    }
+
+    /// How many times this thread let an act into iPhone Mirroring, where the
+    /// window marks a real device's input for the phones.
+    pub(crate) fn phone_inputs() -> u32 {
+        PHONE_INPUTS.with(std::cell::Cell::get)
     }
 }
 

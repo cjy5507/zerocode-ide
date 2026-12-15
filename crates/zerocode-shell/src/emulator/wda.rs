@@ -289,7 +289,7 @@ fn allowed_team(handle: &str) -> Option<String> {
 }
 
 /// Whether the person allowed this phone now, an iPhone or an Android phone.
-pub(super) fn allowed_now(handle: &str) -> bool {
+pub(crate) fn allowed_now(handle: &str) -> bool {
     document().is_some_and(|document| seal().allows(&document, handle))
 }
 
@@ -1444,6 +1444,7 @@ pub(crate) async fn install(handle: &str, team: Option<&str>) -> Result<Value, P
     let building = handle.to_string();
     let udid = facts.udid;
     let os = facts.os;
+    super::mark_real_phone_input();
     std::thread::Builder::new()
         .name("phone-build".to_string())
         .spawn(move || {
@@ -1492,6 +1493,7 @@ pub(crate) async fn remove(handle: &str) -> Result<Value, ProviderError> {
     // and the withdrawal would find it standing and start a runner again.
     let withdrawn = withdraw_now();
     let handle_owned = handle.to_string();
+    super::mark_real_phone_input();
     let phone_note = on_a_worker(move || {
         // Consent is withdrawn for every phone, so every runner ends (검수 t-91811 P3-1).
         turned_off();

@@ -69,6 +69,32 @@ pub(crate) mod android_phone_door {
         text, tree,
     };
 }
+
+/// An agent's input is about to reach a real phone — a press, a drag, keys, a
+/// button, an install or a removal — past every check its road makes first:
+/// the person's answer, the phone's lock, the screen's guards. For a while
+/// after it no phone answers, approves or sends work (`phone_link`), as the
+/// phone may be the one paired with the window. Marked at the input itself, a
+/// lone verb, a batch's step and a walk's are marked alike, and a read or a
+/// refused verb is not.
+fn mark_real_phone_input() {
+    crate::phone_link::mark_real_device_input();
+    #[cfg(test)]
+    REAL_PHONE_INPUTS.with(|inputs| inputs.set(inputs.get() + 1));
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many inputs this thread sent a real phone.
+    static REAL_PHONE_INPUTS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// How many inputs this thread sent a real phone.
+#[cfg(all(test, unix))]
+fn real_phone_inputs() -> u32 {
+    REAL_PHONE_INPUTS.with(std::cell::Cell::get)
+}
+
 use session::{Loan, SessionControl, StartVerdict, loans, registry};
 pub(crate) use session::{LoanEnd, LoanSummary};
 

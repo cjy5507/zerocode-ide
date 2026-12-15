@@ -15,12 +15,15 @@
 //! stage 2.
 
 mod book;
+mod instruction;
+mod road;
 mod server;
 mod tailscale;
+mod tls;
 mod view;
 mod web_push;
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
@@ -52,6 +55,27 @@ const ACCEPT_REST: Duration = Duration::from_millis(100);
 /// Minute looks in a row that may fail to read Tailscale before the listener
 /// closes: one is a hiccup, two is a link nobody can vouch for.
 const MISSED_LOOKS_BEFORE_CLOSING: u32 = 2;
+/// How long after an agent's last verb on a real device the phones answer,
+/// approve and send work for nobody: the device may be a paired phone, and
+/// what the agent taps there must not do any of it in the person's name.
+const REAL_DEVICE_QUIET_MS: i64 = 60 * 1000;
+
+/// When an agent's verb last reached a real device, epoch ms; zero for never.
+static REAL_DEVICE_DRIVEN_MS: AtomicI64 = AtomicI64::new(0);
+
+/// A phone is being driven as an input device now — an agent's verb on a
+/// real device the person approved, or a mirrored phone's input: for
+/// [`REAL_DEVICE_QUIET_MS`] after it, no phone answers, approves or sends
+/// work.
+pub(crate) fn mark_real_device_input() {
+    REAL_DEVICE_DRIVEN_MS.store(crate::usage_runtime::epoch_ms_now(), Ordering::SeqCst);
+}
+
+/// Whether a verb at `driven_ms` still keeps the phones from writing at
+/// `now_ms`. A clock that went back keeps them from it too.
+fn driven_lately(driven_ms: i64, now_ms: i64) -> bool {
+    driven_ms > 0 && now_ms.saturating_sub(driven_ms) < REAL_DEVICE_QUIET_MS
+}
 
 /// `count` bytes from the operating system's generator.
 pub(crate) fn random_bytes<const N: usize>() -> Option<[u8; N]> {
@@ -179,6 +203,47 @@ fn turn_off(core: &Core, cli: Option<&dyn Cli>, listening: Option<u16>) -> Resul
     outcome
 }
 
+/// The Tailscale road shut to phones at once, its port still held: every
+/// request refused, new or in hand, its code gone, every grant to send work
+/// taken back, and nothing accepted. Its phones stay in the book.
+fn shut<T: Stop>(core: &Core, seat: &Mutex<Seat<T>>) {
+    core.close();
+    seat.lock().unwrap_or_else(PoisonError::into_inner).pause();
+}
+
+/// Turning the Tailscale road off under its turn: shut again — a turn-on
+/// that held the turn may have opened it — and only then `cli` asked to take
+/// the window's mappings down, the port let go once they are known gone.
+fn turn_road_off<T: Stop>(
+    core: &Core,
+    seat: &Mutex<Seat<T>>,
+    cli: Option<&dyn Cli>,
+) -> Result<(), String> {
+    shut(core, seat);
+    let held = seat.lock().unwrap_or_else(PoisonError::into_inner).port();
+    let outcome = turn_off(core, cli, held);
+    if outcome.is_ok() {
+        seat.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .release();
+    }
+    outcome
+}
+
+/// More than a held port's listen queue holds — std listens with a backlog
+/// of 128 — so a drain that gets this far is meeting new arrivals.
+const QUEUED_AT_MOST: usize = 256;
+
+/// Close, unread, what waits in a held socket's listen queue. The socket
+/// does not block, so this ends at the first accept that finds nothing.
+fn drop_queued(socket: &std::net::TcpListener) {
+    for _ in 0..QUEUED_AT_MOST {
+        if socket.accept().is_err() {
+            return;
+        }
+    }
+}
+
 /// A start with the link off still owns the mapping its book names — an off
 /// whose take-down failed, a press that failed after mapping — and takes it
 /// down without opening anything. `None` when the book names none.
@@ -204,6 +269,7 @@ fn sweep_off(core: &Core, cli: Option<&dyn Cli>, held: Option<u16>) -> Option<Re
 /// most: the CLI runs on a thread of its own, and a close that outlives it
 /// is finished by the next start.
 pub(crate) fn shutdown() {
+    let _ = road::ROADS.shut();
     let Some(link) = link() else {
         return;
     };
@@ -383,6 +449,8 @@ impl Socket {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct LinkStatus {
+    /// Which road serves: `tailscale`, or a TLS road's `lan` or `relay`.
+    mode: &'static str,
     enabled: bool,
     listening: bool,
     tailscale: Tailnet,
@@ -461,6 +529,7 @@ impl Link {
         };
         let now = crate::usage_runtime::epoch_ms_now();
         LinkStatus {
+            mode: "tailscale",
             enabled: book.enabled,
             listening,
             tailscale: look.tailnet,
@@ -547,10 +616,19 @@ impl Link {
     fn bring_up(&'static self, asked: bool) -> Result<(), String> {
         let outcome = {
             let _turn = self.turn();
+            // One road at a time: the TLS road goes off before this one comes up.
+            if road::ROADS.engaged() {
+                return Err(road::BUSY.to_string());
+            }
             let epoch = self.epoch.fetch_add(1, Ordering::SeqCst) + 1;
             let outcome = self.bring_up_at(asked);
             match outcome {
-                Ok(()) => self.watch(epoch),
+                Ok(()) => {
+                    // Only a turn-on opens a road a turn-off closed, never a
+                    // minute's look serving again, and only once it serves.
+                    self.core.reopen();
+                    self.watch(epoch);
+                }
                 Err(_) => self.stop_listener(),
             }
             outcome
@@ -688,25 +766,21 @@ impl Link {
         self.seat().release();
     }
 
-    /// Turn the link off: the Serve mappings this window made, then the
-    /// port. A mapping that could not be taken down stays named in the book
-    /// and its port stays held, and the next start takes it down.
+    /// Turn the link off: shut to phones first — no request, new or in
+    /// hand, answers, approves, sends work or pairs, the code and every grant
+    /// to send work are gone, and nothing is accepted, the port still held —
+    /// then the Serve mappings this window made, and the port. A mapping
+    /// that could not be taken down stays named in the book and its port
+    /// stays held, and the next start takes it down.
     fn bring_down(&self) -> Result<(), String> {
+        // Before the turn: a minute's look may hold it while the CLI answers.
+        shut(&self.core, &self.seat);
         let outcome = {
             let _turn = self.turn();
             self.epoch.fetch_add(1, Ordering::SeqCst);
             let cli = Installed::find();
-            let outcome = turn_off(&self.core, as_cli(cli.as_ref()), self.held_port());
-            if outcome.is_ok() {
-                self.release_port();
-            } else {
-                self.stop_listener();
-            }
-            outcome
+            turn_road_off(&self.core, &self.seat, as_cli(cli.as_ref()))
         };
-        if let Ok(mut pairing) = self.core.pairing.lock() {
-            pairing.clear();
-        }
         let look = self.look();
         self.remember(look);
         outcome
@@ -749,6 +823,12 @@ impl Link {
         let Socket::Bound(bound, port) = socket else {
             return Ok(());
         };
+        // What queued at a held port since a turn-off closed the road was
+        // sent to the road that was off: it is closed unread, not served by
+        // the turn-on that opens it.
+        if self.core.closed() {
+            drop_queued(&bound);
+        }
         let kept = match bound.try_clone() {
             Ok(kept) => kept,
             Err(error) => {
@@ -1013,6 +1093,19 @@ impl Window for AppWindow {
         );
     }
 
+    fn pair_request(&self, id: &str, name: &str, mode: &str, match_code: &str) {
+        use tauri::Emitter as _;
+        let _ = self.app.emit_to(
+            crate::MAIN_WINDOW_LABEL,
+            PAIR_REQUEST_EVENT,
+            serde_json::json!({ "id": id, "name": name, "mode": mode, "matchCode": match_code }),
+        );
+    }
+
+    fn pair_closed(&self, id: &str) {
+        pair_closed(&self.app, id);
+    }
+
     fn answer_question(
         &self,
         pane_id: &str,
@@ -1080,6 +1173,242 @@ impl Window for AppWindow {
             decision,
         )
     }
+
+    fn instructable(&self) -> Vec<server::Instructable> {
+        let state = self.app.state::<AppState>();
+        agent_rows(&self.app)
+            .into_iter()
+            .filter_map(|row| {
+                let heard = heard_of(&state, row.agent.term);
+                let seat = seat_now(&state, &row.agent, row.task.as_deref(), heard).ok()?;
+                let raw = raw_of(&row.agent, row.worktree.as_deref(), row.task.as_deref());
+                let view = view::project(&raw).unwrap_or_else(|| view::resting(&raw));
+                Some(server::Instructable {
+                    view,
+                    seat: seat.now,
+                    identity: seat.identity,
+                })
+            })
+            .collect()
+    }
+
+    fn instruct_seat(&self, pane_id: &str) -> Result<String, instruction::Unready> {
+        let state = self.app.state::<AppState>();
+        let row = agent_row_of(&self.app, pane_id)?;
+        let heard = heard_of(&state, row.agent.term);
+        seat_now(&state, &row.agent, row.task.as_deref(), heard).map(|seat| seat.now)
+    }
+
+    fn instruct(&self, pane_id: &str, seat: &str, prompt: String) -> server::InstructOutcome {
+        use instruction::Unready;
+        use server::InstructOutcome;
+        let state = self.app.state::<AppState>();
+        let Ok(row) = agent_row_of(&self.app, pane_id) else {
+            return InstructOutcome::NotFound;
+        };
+        let heard = heard_of(&state, row.agent.term);
+        match seat_now(&state, &row.agent, row.task.as_deref(), heard) {
+            Ok(standing) if standing.now == seat => {}
+            Err(Unready::Busy | Unready::Composing) => return InstructOutcome::Busy,
+            _ => return InstructOutcome::Changed,
+        }
+        type_at_rest(&state, row.agent.term, row.agent.agent, heard, prompt)
+    }
+
+    fn cu_targets(&self) -> Vec<instruction::CuTarget> {
+        let state = self.app.state::<AppState>();
+        let document = crate::settings_runtime::load_settings_resilient(state.settings()).document;
+        let seal = crate::emulator::real_phone_seal();
+        document
+            .emulator_real_phone_consent
+            .keys()
+            .filter(|handle| {
+                matches!(
+                    instruction::Target::parse(handle),
+                    Some(instruction::Target::Device(_))
+                ) && seal.allows(&document, handle)
+            })
+            .map(|handle| instruction::CuTarget::of(handle.as_str()))
+            .collect()
+    }
+
+    fn real_device_in_use(&self) -> bool {
+        driven_lately(
+            REAL_DEVICE_DRIVEN_MS.load(Ordering::SeqCst),
+            crate::usage_runtime::epoch_ms_now(),
+        )
+    }
+
+    fn stop_computer_use(&self) -> bool {
+        crate::cmd::settings::computer_stop(self.app.clone())
+            .get("stopped")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
+    }
+}
+
+/// What a pane's agent last reported of itself: its state and when it
+/// entered it.
+type Heard = (zerocode_core::hook::HookState, i64);
+
+fn heard_of(state: &AppState, term: u32) -> Option<Heard> {
+    state
+        .pane_states()
+        .get(&term)
+        .map(|pane| (pane.state, pane.state_started_at))
+}
+
+/// The pane a phone names and its agent, or why it holds none.
+fn agent_row_of(app: &AppHandle, pane_id: &str) -> Result<AgentRow, instruction::Unready> {
+    let term = pane_id
+        .strip_prefix("term-")
+        .and_then(|digits| digits.parse::<u32>().ok())
+        .filter(|term| format!("term-{term}") == pane_id)
+        .ok_or(instruction::Unready::NotFound)?;
+    if !app.state::<AppState>().terminals().contains_key(&term) {
+        return Err(instruction::Unready::NotFound);
+    }
+    agent_rows(app)
+        .into_iter()
+        .find(|row| row.agent.term == term)
+        .ok_or(instruction::Unready::NotAgent)
+}
+
+/// Whether `agent`'s pane takes a phone's work now, read off the window's
+/// own records, and the seat that names it.
+fn seat_now(
+    state: &AppState,
+    agent: &crate::window_runtime::PaneAgent,
+    task: Option<&str>,
+    heard: Option<Heard>,
+) -> Result<instruction::Seat, instruction::Unready> {
+    let term = agent.term;
+    let shell_pane = state.shell_panes().contains(&term);
+    let session = state
+        .pane_sessions()
+        .get(&term)
+        .map(|session| session.id.clone());
+    instruction::seat_of(&instruction::Pane {
+        term,
+        agent: agent.agent,
+        state: &agent.state,
+        ledger: &agent.ledger,
+        autonomy: agent.autonomy.as_ref(),
+        asking: agent.approval.is_some() || agent.ask_prompt.is_some() || agent.ask.is_some(),
+        heard_since: heard.map(|(_, since)| since),
+        shell_pane,
+        launch: crate::cmd::terminal::launch_of(state, term),
+        session: session.as_deref(),
+        task,
+        line_taken: line_taken(state, term),
+        draft: crate::human_input::line_of(term).0,
+    })
+}
+
+/// A delivery holds the pane's line or waits behind one, or an account move
+/// holds it.
+fn line_taken(state: &AppState, term: u32) -> bool {
+    let held = crate::prompt_transaction::line_is_taken(
+        &state.deliveries(),
+        &state.shell_runtime().moving_terms,
+        term,
+    );
+    held || state
+        .prompt_queue()
+        .get(&term)
+        .is_some_and(|queued| !queued.is_empty())
+}
+
+/// Type a phone's words at `term`'s agent through the window's one prompt
+/// door, the way the ledger's mail pointer types between turns: only while
+/// no prompt holds the line, and only while the agent's own report still says
+/// what it said when the pane was judged — at rest — held still from the look
+/// to the registration. The delivery then yields at the write itself to the
+/// person's draft or hand, a parked question and a relaunch, and clears
+/// nothing on the line. Its answer is waited for once every hold is let go,
+/// so this blocks: the listener calls it off its async threads.
+fn type_at_rest(
+    state: &AppState,
+    term: u32,
+    agent: &'static str,
+    heard: Option<Heard>,
+    prompt: String,
+) -> server::InstructOutcome {
+    use server::InstructOutcome;
+    use zerocode_core::hook::HookState;
+    let at_rest = heard.is_some_and(|(word, _)| matches!(word, HookState::Done | HookState::Idle));
+    if !at_rest {
+        return InstructOutcome::Changed;
+    }
+    let readiness = crate::cmd::terminal::PromptReadiness::RestingBesideADraft;
+    let runtime = state.shell_runtime();
+    let lines = crate::prompt_transaction::PromptLines {
+        deliveries: &runtime.deliveries,
+        waiters: &runtime.delivery_waiters,
+        queue: &runtime.prompt_queue,
+        moving: &runtime.moving_terms,
+    };
+    let looked = std::cell::Cell::new(false);
+    let mut words = Some(prompt);
+    let mut handed = None;
+    crate::prompt_transaction::with_no_prompt_in_flight(&lines, term, &mut || {
+        crate::prompt_transaction::observed_then_committed(
+            &runtime.pane_states,
+            &runtime.pane_holds,
+            term,
+            &|states| {
+                looked.set(true);
+                states
+                    .get(&term)
+                    .map(|pane| (pane.state, pane.state_started_at))
+                    == heard
+            },
+            &mut || {
+                if let Some(text) = words.take() {
+                    handed = Some(crate::cmd::terminal::type_prompt_at_term(
+                        state,
+                        term,
+                        text,
+                        true,
+                        Some(agent),
+                        readiness,
+                    ));
+                }
+            },
+        );
+    });
+    // The prompt the hold queued, and the bytes the pump left for the hold.
+    state.cadence().wake();
+    match handed {
+        // The delivery's own wait — its door's, and the pane's receipt after
+        // it — and no less, as the ledger's paste waits: a shorter one calls
+        // words still on their way unknown.
+        Some(Ok(waiting)) => heard_within(
+            &waiting,
+            readiness.door_deadline(Some(agent)) + crate::agent_tools_runtime::RECEIPT_WAIT,
+        ),
+        Some(Err(_)) => InstructOutcome::NotFound,
+        None if looked.get() => InstructOutcome::Changed,
+        None => InstructOutcome::Busy,
+    }
+}
+
+/// What the prompt door did with a phone's words, heard within `wait`.
+fn heard_within(
+    waiting: &std::sync::mpsc::Receiver<zerocode_pty::DeliveryOutcome>,
+    wait: Duration,
+) -> server::InstructOutcome {
+    use server::InstructOutcome;
+    use zerocode_pty::DeliveryOutcome;
+    match waiting.recv_timeout(wait) {
+        Ok(DeliveryOutcome::Delivered) => InstructOutcome::Accepted,
+        // Settled having written nothing: the agent never said it was ready,
+        // or the line was not the delivery's when the paste came due.
+        Ok(DeliveryOutcome::TimedOut | DeliveryOutcome::Refused(_)) => InstructOutcome::Refused,
+        // The words went in without their Enter, or the delivery has not
+        // answered — it may still write — or never will.
+        Ok(DeliveryOutcome::Unsubmitted(_)) | Err(_) => InstructOutcome::Unknown,
+    }
 }
 
 fn validate_answer_target(
@@ -1094,7 +1423,7 @@ fn validate_answer_target(
     if agent.approval.is_some() {
         return Err(server::AnswerOutcome::PermissionExcluded);
     }
-    if zerocode_core::board::Bucket::of_word(&agent.state)
+    if zerocode_core::board::Bucket::of_pane(&agent.state, &agent.ledger, agent.autonomy.as_ref())
         != zerocode_core::board::Bucket::Attention
     {
         return Err(server::AnswerOutcome::QuestionChanged);
@@ -1122,10 +1451,20 @@ fn project_agent(
     worktree: Option<&str>,
     task_id: Option<&str>,
 ) -> Option<PaneView> {
-    view::project(&RawPane {
+    view::project(&raw_of(agent, worktree, task_id))
+}
+
+fn raw_of<'a>(
+    agent: &'a crate::window_runtime::PaneAgent,
+    worktree: Option<&'a str>,
+    task_id: Option<&'a str>,
+) -> RawPane<'a> {
+    RawPane {
         term: agent.term,
         agent: agent.agent,
         state: &agent.state,
+        ledger: &agent.ledger,
+        autonomy: agent.autonomy.as_ref(),
         at: agent.at,
         state_started_at: agent.state_started_at,
         worktree,
@@ -1135,11 +1474,24 @@ fn project_agent(
         ask: (agent.ask_from_hook && agent.approval.is_none())
             .then_some(agent.ask_prompt.as_ref())
             .flatten(),
-    })
+    }
 }
 
 /// What the window hears when a phone pairs (`ui/shell-remote.js`).
 const PAIRED_EVENT: &str = "phone-link:paired";
+/// What the main window hears when a phone asks to pair on a TLS road, and
+/// when that ask no longer waits; `phone_link_confirm_pairing` answers it.
+const PAIR_REQUEST_EVENT: &str = "phone-link:pair-request";
+const PAIR_CLOSED_EVENT: &str = "phone-link:pair-closed";
+
+fn pair_closed(app: &AppHandle, id: &str) {
+    use tauri::Emitter as _;
+    let _ = app.emit_to(
+        crate::MAIN_WINDOW_LABEL,
+        PAIR_CLOSED_EVENT,
+        serde_json::json!({ "id": id }),
+    );
+}
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -1148,7 +1500,15 @@ struct Paired {
     at_ms: i64,
 }
 
-fn panes_of(app: &AppHandle) -> Vec<PaneView> {
+/// An agent pane, the checkout it stands in and the task the ledger gave it:
+/// what the phone's rows are drawn from.
+struct AgentRow {
+    agent: crate::window_runtime::PaneAgent,
+    worktree: Option<String>,
+    task: Option<String>,
+}
+
+fn agent_rows(app: &AppHandle) -> Vec<AgentRow> {
     let state = app.state::<AppState>();
     let agents = crate::cmd::board::pane_agents(app.state::<AppState>());
     let ledger = crate::orchestration::board_ledger_snapshot();
@@ -1156,8 +1516,8 @@ fn panes_of(app: &AppHandle) -> Vec<PaneView> {
     // when the folder is inside one. Only its last segment leaves this file.
     let cwds = state.pane_cwds().clone();
     agents
-        .iter()
-        .filter_map(|agent| {
+        .into_iter()
+        .map(|agent| {
             let worktree = crate::pane_runtime::seated_worktree(&state, agent.term).or_else(|| {
                 cwds.get(&agent.term).map(|cwd| {
                     crate::pane_cwd_runtime::checkout_of(cwd).unwrap_or_else(|| cwd.clone())
@@ -1168,8 +1528,19 @@ fn panes_of(app: &AppHandle) -> Vec<PaneView> {
                 .iter()
                 .find(|row| row.term == Some(agent.term))
                 .map(|row| row.task_id.clone());
-            project_agent(agent, worktree.as_deref(), task.as_deref())
+            AgentRow {
+                agent,
+                worktree,
+                task,
+            }
         })
+        .collect()
+}
+
+fn panes_of(app: &AppHandle) -> Vec<PaneView> {
+    agent_rows(app)
+        .iter()
+        .filter_map(|row| project_agent(&row.agent, row.worktree.as_deref(), row.task.as_deref()))
         .collect()
 }
 
@@ -1256,6 +1627,81 @@ fn the_link() -> Result<&'static Link, String> {
     link().ok_or_else(|| "phone link is not ready".to_string())
 }
 
+/// The road the person's commands act on: the TLS road while one serves,
+/// else the Tailscale road.
+enum Active {
+    Tls(road::Serving),
+    Tailscale(&'static Link),
+}
+
+fn active() -> Result<Active, String> {
+    match road::ROADS.serving() {
+        Some(serving) => Ok(Active::Tls(serving)),
+        None => the_link().map(Active::Tailscale),
+    }
+}
+
+impl Active {
+    fn core(&self) -> &Core {
+        match self {
+            Self::Tls(serving) => &serving.core,
+            Self::Tailscale(link) => &link.core,
+        }
+    }
+
+    /// Change the road's book; only the Tailscale road's is written down.
+    fn write_book(&self, change: impl FnOnce(&mut Book)) {
+        write_book_of(self.core(), change);
+    }
+
+    fn status(&self) -> LinkStatus {
+        match self {
+            Self::Tls(serving) => tls_status(serving),
+            Self::Tailscale(link) => link.status(),
+        }
+    }
+}
+
+/// A TLS road's picture, read from its own book alone: no Tailscale CLI and
+/// no watch.
+fn tls_status(serving: &road::Serving) -> LinkStatus {
+    let now = crate::usage_runtime::epoch_ms_now();
+    LinkStatus {
+        mode: serving.mode,
+        enabled: true,
+        listening: true,
+        tailscale: Tailnet::default(),
+        exposure: None,
+        problem: None,
+        url: Some(format!("{}/", serving.origin)),
+        push_ready: false,
+        devices: book_of(&serving.core).views(),
+        phone_ports: tailscale::HTTPS_PORTS,
+        code_expires_ms: serving
+            .core
+            .pairing
+            .lock()
+            .ok()
+            .and_then(|pairing| pairing.standing_until(now)),
+    }
+}
+
+/// The Tailscale road is turned on or serves.
+fn tailscale_on(link: &Link) -> bool {
+    link.book().enabled || link.listening_port().is_some()
+}
+
+/// A TLS start's first step, under the Tailscale road's own turn so the two
+/// roads never come up at once.
+fn tls_begin() -> Result<u64, String> {
+    let link = link();
+    let _turn = link.map(Link::turn);
+    if link.is_some_and(tailscale_on) {
+        return Err(road::BUSY.to_string());
+    }
+    road::ROADS.begin().map_err(str::to_string)
+}
+
 async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
@@ -1268,6 +1714,9 @@ async fn blocking<T: Send + 'static>(
 pub(crate) async fn phone_link_status() -> Result<LinkStatus, String> {
     let _crumb = crate::crumbs::Command::enter("phone_link_status");
     blocking(|| {
+        if let Some(serving) = road::ROADS.serving() {
+            return Ok(tls_status(&serving));
+        }
         let link = the_link()?;
         let look = link.look();
         link.remember(look);
@@ -1292,9 +1741,16 @@ pub(crate) async fn phone_link_enable() -> Result<LinkStatus, String> {
 }
 
 #[tauri::command]
-pub(crate) async fn phone_link_disable() -> Result<LinkStatus, String> {
+pub(crate) async fn phone_link_disable(app: AppHandle) -> Result<LinkStatus, String> {
     let _crumb = crate::crumbs::Command::enter("phone_link_disable");
-    blocking(|| {
+    blocking(move || {
+        // A TLS road, or a start still picking, is all this press turns off.
+        if let road::Off::Stopped(waited) = road::ROADS.turn_off() {
+            if let Some(id) = waited {
+                pair_closed(&app, &id);
+            }
+            return Ok(the_link()?.status());
+        }
         let link = the_link()?;
         if let Err(word) = link.bring_down()
             && let Ok(mut look) = link.last.lock()
@@ -1310,14 +1766,14 @@ pub(crate) async fn phone_link_disable() -> Result<LinkStatus, String> {
 pub(crate) async fn phone_link_new_code() -> Result<PairingCode, String> {
     let _crumb = crate::crumbs::Command::enter("phone_link_new_code");
     blocking(|| {
-        let link = the_link()?;
-        let url = link
+        let active = active()?;
+        let url = active
             .status()
             .url
             .ok_or_else(|| "phone link is not on".to_string())?;
         let now = crate::usage_runtime::epoch_ms_now();
-        let (code, expires_ms) = link
-            .core
+        let (code, expires_ms) = active
+            .core()
             .pairing
             .lock()
             .map_err(|error| error.to_string())?
@@ -1339,11 +1795,11 @@ pub(crate) async fn phone_link_new_code() -> Result<PairingCode, String> {
 pub(crate) async fn phone_link_revoke(id: String) -> Result<LinkStatus, String> {
     let _crumb = crate::crumbs::Command::enter("phone_link_revoke");
     blocking(move || {
-        let link = the_link()?;
-        link.write_book(|book| {
+        let active = active()?;
+        active.write_book(|book| {
             book.revoke(&id);
         });
-        Ok(link.status())
+        Ok(active.status())
     })
     .await
 }
@@ -1352,14 +1808,41 @@ pub(crate) async fn phone_link_revoke(id: String) -> Result<LinkStatus, String> 
 pub(crate) async fn phone_link_set_device_can_answer(
     id: String,
     can_answer: bool,
+    can_approve_bots: Option<bool>,
 ) -> Result<LinkStatus, String> {
     let _crumb = crate::crumbs::Command::enter("phone_link_set_device_can_answer");
     blocking(move || {
-        let link = the_link()?;
-        link.write_book(|book| {
-            book.set_can_answer(&id, can_answer);
-        });
-        Ok(link.status())
+        let active = active()?;
+        active.write_book(|book| book.set_grants(&id, can_answer, can_approve_bots));
+        Ok(active.status())
+    })
+    .await
+}
+
+/// The person's grant to one phone to send work to an agent here, and to
+/// stop Computer Use. Held in memory only, bound to the phone's token, so a
+/// restart or the link turned off asks again; a phone it did not reach is
+/// an error, never a quiet success.
+#[tauri::command]
+pub(crate) async fn phone_link_set_device_can_instruct(
+    id: String,
+    can_instruct: bool,
+) -> Result<LinkStatus, String> {
+    let _crumb = crate::crumbs::Command::enter("phone_link_set_device_can_instruct");
+    blocking(move || {
+        let active = active()?;
+        let set = active
+            .core()
+            .book
+            .lock()
+            .map(|mut book| {
+                book.set_can_instruct(&id, can_instruct) && book.can_instruct(&id) == can_instruct
+            })
+            .unwrap_or(false);
+        if !set {
+            return Err("phone_link_device_not_found: that phone is not paired".to_string());
+        }
+        Ok(active.status())
     })
     .await
 }
@@ -1367,9 +1850,75 @@ pub(crate) async fn phone_link_set_device_can_answer(
 #[tauri::command]
 pub(crate) async fn phone_link_test_push() -> Result<TestPush, String> {
     let _crumb = crate::crumbs::Command::enter("phone_link_test_push");
+    // A TLS road has no push, and its test reaches no other road's phones.
+    if road::ROADS.serving().is_some() {
+        return Ok(TestPush {
+            sent: 0,
+            gone: 0,
+            failed: 0,
+        });
+    }
     let link = the_link()?;
     link.load_vapid(false);
     Ok(link.deliver(&Notice::test()).await)
+}
+
+/// The person turns a TLS road on: `mode` is `lan` or `relay`, `origin` the
+/// `https://` address the phone opens, `bind` the one address of this
+/// machine to listen on. The certificate is picked in the native panel and
+/// held in memory only. A refusal is one of `tls-address`,
+/// `tls-certificate`, `tls-listen`, `tls-cancelled` or `tls-busy`, and
+/// nothing else of it leaves this call.
+#[tauri::command]
+pub(crate) async fn phone_link_enable_tls(
+    app: AppHandle,
+    mode: String,
+    origin: String,
+    bind: String,
+) -> Result<LinkStatus, String> {
+    let _crumb = crate::crumbs::Command::enter("phone_link_enable_tls");
+    let start = blocking(tls_begin).await?;
+    let endpoint = match tls::open(&app, &mode, &origin, &bind).await {
+        Ok(endpoint) => endpoint,
+        Err(code) => {
+            road::ROADS.abandon(start);
+            return Err(road::ui_code(&code).to_string());
+        }
+    };
+    let mode = if mode == tls::RELAY {
+        tls::RELAY
+    } else {
+        tls::LAN
+    };
+    let window: Arc<dyn Window> = Arc::new(AppWindow { app: app.clone() });
+    blocking(move || {
+        let link = link();
+        let _turn = link.map(Link::turn);
+        if link.is_some_and(tailscale_on) {
+            road::ROADS.abandon(start);
+            return Err(road::BUSY.to_string());
+        }
+        road::ROADS
+            .finish(start, mode, endpoint, window)
+            .map_err(str::to_string)
+    })
+    .await?;
+    active().map(|active| active.status())
+}
+
+/// The person's answer at this PC to a phone that asks to pair on the TLS
+/// road. An answer to a card that no longer waits changes nothing.
+#[tauri::command]
+pub(crate) async fn phone_link_confirm_pairing(id: String, allow: bool) -> Result<(), String> {
+    let _crumb = crate::crumbs::Command::enter("phone_link_confirm_pairing");
+    let answered = road::ROADS
+        .serving()
+        .is_some_and(|serving| serving.core.answer_pairing(&id, allow));
+    if answered {
+        Ok(())
+    } else {
+        Err("phone_link_pair_not_found: that pairing no longer waits".to_string())
+    }
 }
 
 /// A QR code as SVG, dark modules in `currentColor` on nothing, so the pane
@@ -1610,6 +2159,435 @@ mod tests {
         assert!(free(port), "let go once the mapping is gone");
     }
 
+    const OWNER: &str = "owner@example.test";
+    const NOW: i64 = 1_000;
+    const BEARER: &str = "Bearer fixture-phone-token";
+    /// The writes a phone makes that an off refuses: an answer, a bot
+    /// approval and work for an agent.
+    const WRITES: [(&str, &str); 3] = [
+        (
+            "/api/panes/answer",
+            r#"{"paneId":"term-3","questionId":"0123456789abcdef","selections":[{"indices":[0],"other":""}]}"#,
+        ),
+        (
+            "/api/bots/approvals/resolve",
+            r#"{"approvalId":"approval-1","decision":"allow_once"}"#,
+        ),
+        ("/api/cu/instruct", "{}"),
+    ];
+
+    /// A request from the tailnet, as Serve hands it over.
+    fn phone(
+        method: &str,
+        path: &str,
+        extra: &[(&str, &str)],
+        body: &str,
+    ) -> super::server::Request {
+        let mut headers = vec![
+            ("host".to_string(), format!("{HOST}:8443")),
+            ("content-type".to_string(), "application/json".to_string()),
+        ];
+        headers.extend(
+            extra
+                .iter()
+                .map(|(name, value)| ((*name).to_string(), (*value).to_string())),
+        );
+        super::server::Request {
+            method: method.into(),
+            path: path.into(),
+            headers,
+            body: body.as_bytes().to_vec(),
+        }
+    }
+
+    /// The Tailscale road's core with its mapping named, one paired phone
+    /// allowed to answer, approve a bot once and send work, and a code
+    /// standing.
+    fn paired_core() -> Core {
+        let core = core(true);
+        *core.hosts.lock().expect("hosts") = super::server::Hosts {
+            dns_name: Some(HOST.into()),
+            listener_port: 5000,
+        };
+        *core.owner.lock().expect("owner") = Some(OWNER.into());
+        {
+            let mut book = core.book.lock().expect("book");
+            book.pair("Fixture phone", "fixture-phone-token", "d-1".into(), NOW);
+            assert!(book.set_can_answer("d-1", true));
+            assert!(book.set_can_approve_bots("d-1", true));
+            assert!(book.set_can_instruct("d-1", true));
+        }
+        core.pairing
+            .lock()
+            .expect("pairing")
+            .issue_exact("ABCD2345", NOW);
+        core
+    }
+
+    /// A seat serving a fresh loopback port on a stand-in accept loop: the
+    /// seat, its port, and whether the loop was told to stop.
+    fn serving_seat() -> (
+        Mutex<super::Seat<Task>>,
+        u16,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        let socket = std::net::TcpListener::bind((tailscale::LOOPBACK, 0)).expect("bind");
+        let port = socket.local_addr().expect("address").port();
+        let stopped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut seat = super::Seat::new(None);
+        seat.serve(port, Task(std::sync::Arc::clone(&stopped)), socket);
+        (Mutex::new(seat), port, stopped)
+    }
+
+    /// The window as the listener reads it, with no panes. It counts the
+    /// answers and bot approvals that reach it; one that `closes` a core
+    /// closes that road when a handler asks about a real device — after the
+    /// request passed the road's door, before it reaches the window.
+    struct Quiet<'a> {
+        reached: std::sync::atomic::AtomicUsize,
+        closes: Option<&'a Core>,
+    }
+
+    impl super::server::Window for Quiet<'_> {
+        fn now_ms(&self) -> i64 {
+            NOW
+        }
+        fn status(&self) -> super::server::StatusView {
+            super::server::StatusView {
+                version: "9.9.9".into(),
+                name: "Fixture".into(),
+            }
+        }
+        fn panes(&self) -> Vec<super::server::PaneView> {
+            Vec::new()
+        }
+        fn answer_question(
+            &self,
+            _pane_id: &str,
+            _question_id: &str,
+            _selections: Vec<zerocode_core::ask::AskSelection>,
+        ) -> super::server::AnswerOutcome {
+            self.reached
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            super::server::AnswerOutcome::Answered
+        }
+        fn resolve_bot_approval(
+            &self,
+            _approval_id: &str,
+            _decision: &str,
+        ) -> Result<crate::bots_runtime::BotApproval, String> {
+            self.reached
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err("approval not found".to_string())
+        }
+        fn real_device_in_use(&self) -> bool {
+            if let Some(core) = self.closes {
+                core.close();
+            }
+            false
+        }
+    }
+
+    fn quiet() -> Quiet<'static> {
+        Quiet {
+            reached: std::sync::atomic::AtomicUsize::new(0),
+            closes: None,
+        }
+    }
+
+    /// A CLI slow to answer: before its first answer, `meanwhile` sees what
+    /// a phone meets while the person waits on it.
+    struct Slow<'a> {
+        fixture: Fixture,
+        meanwhile: &'a dyn Fn(),
+        answered: std::cell::Cell<bool>,
+    }
+
+    impl Slow<'_> {
+        fn first(&self) {
+            if !self.answered.replace(true) {
+                (self.meanwhile)();
+            }
+        }
+    }
+
+    impl Cli for Slow<'_> {
+        fn status(&self) -> Result<Tailnet, String> {
+            self.first();
+            self.fixture.status()
+        }
+        fn serve(&self) -> Result<ServeConfig, String> {
+            self.first();
+            self.fixture.serve()
+        }
+        fn run(&self, args: &[String]) -> Result<String, String> {
+            self.first();
+            self.fixture.run(args)
+        }
+    }
+
+    /// 「끄기」 on the Tailscale road while the CLI is slow to answer: before
+    /// the CLI is asked anything, no phone's request — new, or taken before
+    /// the press — answers, approves, sends work or pairs; the code and the
+    /// grant to send work are gone; nothing is accepted and the port is still
+    /// held. The paired phone and its kept grants stay in the book.
+    #[test]
+    fn turning_off_shuts_every_phone_out_before_the_cli_is_asked() {
+        use std::sync::atomic::Ordering::SeqCst;
+
+        let core = paired_core();
+        let window = quiet();
+        let (seat, port, stopped) = serving_seat();
+        let taken = core.era();
+        let asked = std::cell::Cell::new(false);
+        let meanwhile = || {
+            asked.set(true);
+            for (path, body) in WRITES {
+                let write = phone("POST", path, &[("authorization", BEARER)], body);
+                assert_eq!(
+                    core.handle(&window, &write).status,
+                    503,
+                    "{path}, pressed while the CLI is asked"
+                );
+                assert_eq!(
+                    core.handle_in(taken, &window, &write).status,
+                    503,
+                    "{path}, taken before the press"
+                );
+            }
+            let late = phone(
+                "POST",
+                "/api/pair",
+                &[("tailscale-user-login", OWNER)],
+                r#"{"code":"ABCD2345","name":"Late phone"}"#,
+            );
+            assert_eq!(core.handle(&window, &late).status, 503, "a pairing");
+            assert_eq!(
+                core.pairing.lock().expect("pairing").standing_until(NOW),
+                None,
+                "the code"
+            );
+            let book = core.book.lock().expect("book");
+            assert_eq!(book.instruct_grant("d-1"), None, "the grant to send work");
+            assert_eq!(book.devices.len(), 1, "the paired phone");
+            assert!(
+                book.can_answer("d-1") && book.can_approve_bots("d-1"),
+                "its kept grants"
+            );
+            drop(book);
+            assert!(stopped.load(SeqCst), "the listener still accepts");
+            let held = seat.lock().expect("seat");
+            assert_eq!(held.serving_port(), None);
+            assert_eq!(held.port(), Some(port), "the port is still the window's");
+        };
+        let slow = Slow {
+            fixture: Fixture::named(ours()),
+            meanwhile: &meanwhile,
+            answered: std::cell::Cell::new(false),
+        };
+        assert_eq!(super::turn_road_off(&core, &seat, Some(&slow)), Ok(()));
+        assert!(asked.get(), "the CLI was never asked");
+        assert_eq!(slow.fixture.ran(), [tailscale::serve_off_args(10443)]);
+        assert_eq!(window.reached.load(SeqCst), 0);
+        assert_eq!(pair(&core), (None, None), "gone, then forgotten");
+        assert_eq!(seat.lock().expect("seat").port(), None);
+        assert!(free(port), "let go once the mapping is gone");
+        assert_eq!(super::book_of(&core).devices.len(), 1);
+    }
+
+    /// An off whose mapping could not be taken down keeps the port, and the
+    /// turn-on after it opens the road again: the paired phone's token and
+    /// kept grants work as before, the grant to send work is asked again,
+    /// only the owner's login pairs, and nothing taken before the off comes
+    /// back to life.
+    #[test]
+    fn a_turn_on_after_an_off_takes_the_book_again_and_nothing_from_before() {
+        use std::sync::atomic::Ordering::SeqCst;
+
+        let core = paired_core();
+        let window = quiet();
+        let (seat, port, _) = serving_seat();
+        let taken = core.era();
+        let mut unread = Fixture::named(ours());
+        unread.status = Err("tailscale did not answer in time".into());
+        assert!(super::turn_road_off(&core, &seat, Some(&unread)).is_err());
+        assert_eq!(
+            seat.lock().expect("seat").port(),
+            Some(port),
+            "the port is still the window's"
+        );
+        assert!(!free(port), "no other program can take it");
+        assert_eq!(
+            pair(&core),
+            (Some(10443), Some(5000)),
+            "kept for the next start"
+        );
+
+        core.reopen();
+        for (path, body) in WRITES {
+            let write = phone("POST", path, &[("authorization", BEARER)], body);
+            assert_eq!(
+                core.handle_in(taken, &window, &write).status,
+                503,
+                "{path}, taken before the off"
+            );
+        }
+        assert_eq!(window.reached.load(SeqCst), 0);
+        let status = phone("GET", "/api/status", &[("authorization", BEARER)], "");
+        assert_eq!(
+            core.handle(&window, &status).status,
+            200,
+            "the phone's token"
+        );
+        let (path, body) = WRITES[0];
+        let answer = phone("POST", path, &[("authorization", BEARER)], body);
+        assert_eq!(core.handle(&window, &answer).status, 200, "its kept grant");
+        assert_eq!(window.reached.load(SeqCst), 1);
+        assert_eq!(
+            core.book.lock().expect("book").instruct_grant("d-1"),
+            None,
+            "the grant to send work is asked again"
+        );
+
+        core.pairing
+            .lock()
+            .expect("pairing")
+            .issue_exact("WXYZ6789", NOW);
+        let ask = r#"{"code":"WXYZ6789","name":"Second phone"}"#;
+        let stranger = phone(
+            "POST",
+            "/api/pair",
+            &[("tailscale-user-login", "someone@example.test")],
+            ask,
+        );
+        assert_eq!(core.handle(&window, &stranger).status, 403, "another login");
+        let owner = phone("POST", "/api/pair", &[("tailscale-user-login", OWNER)], ask);
+        assert_eq!(
+            core.handle(&window, &owner).status,
+            200,
+            "the owner's login"
+        );
+        assert_eq!(core.book.lock().expect("book").devices.len(), 2);
+    }
+
+    /// An answer or a bot approval that passed the road's door before the
+    /// road closed reaches nothing; the same on a road left open does.
+    #[test]
+    fn an_answer_or_approval_in_hand_when_the_road_closes_reaches_nothing() {
+        use std::sync::atomic::Ordering::SeqCst;
+
+        let core = paired_core();
+        let closing = Quiet {
+            reached: std::sync::atomic::AtomicUsize::new(0),
+            closes: Some(&core),
+        };
+        for &(path, body) in &WRITES[..2] {
+            let write = phone("POST", path, &[("authorization", BEARER)], body);
+            assert_eq!(core.handle(&closing, &write).status, 503, "{path}");
+            core.reopen();
+        }
+        assert_eq!(closing.reached.load(SeqCst), 0);
+        let open = quiet();
+        let statuses: Vec<u16> = WRITES[..2]
+            .iter()
+            .map(|&(path, body)| {
+                let write = phone("POST", path, &[("authorization", BEARER)], body);
+                core.handle(&open, &write).status
+            })
+            .collect();
+        assert_eq!(statuses, [200, 404]);
+        assert_eq!(open.reached.load(SeqCst), 2);
+    }
+
+    /// What queued at a held port while nothing accepted there is closed
+    /// unread, and nothing of it is left for the turn-on to serve.
+    #[test]
+    fn a_held_port_closes_what_queued_there_unread() {
+        use std::io::Read as _;
+
+        let socket = std::net::TcpListener::bind((tailscale::LOOPBACK, 0)).expect("bind");
+        socket.set_nonblocking(true).expect("non-blocking");
+        let port = socket.local_addr().expect("address").port();
+        let mut queued =
+            std::net::TcpStream::connect((tailscale::LOOPBACK, port)).expect("connect");
+        queued
+            .set_read_timeout(Some(std::time::Duration::from_millis(50)))
+            .expect("read timeout");
+        // The connection reaches the listen queue a moment after its connect
+        // returns; each round drains again until it is seen to end.
+        let ended = (0..100).any(|_| {
+            super::drop_queued(&socket);
+            let mut byte = [0_u8; 1];
+            match queued.read(&mut byte) {
+                Ok(read) => read == 0,
+                Err(error) => error.kind() == std::io::ErrorKind::ConnectionReset,
+            }
+        });
+        assert!(ended, "a connection queued while the road was off was kept");
+        assert!(socket.accept().is_err(), "something is left in the queue");
+    }
+
+    /// A phone hears "accepted" only for words the prompt door typed with
+    /// their Enter, however late within the wait it says so; "refused" for
+    /// words it wrote nothing of; and "unknown" for words it wrote without
+    /// their Enter, or when it says nothing in time, or can no longer say.
+    #[test]
+    fn a_phone_hears_accepted_only_for_words_the_door_delivered() {
+        use super::server::InstructOutcome;
+        use std::sync::mpsc::sync_channel;
+        use std::time::Duration;
+        use zerocode_pty::DeliveryOutcome;
+        use zerocode_pty::ready::Refusal;
+
+        let settled = |outcome: DeliveryOutcome| {
+            let (done, waiting) = sync_channel(1);
+            done.send(outcome).expect("sent");
+            super::heard_within(&waiting, Duration::from_millis(10))
+        };
+        assert_eq!(
+            settled(DeliveryOutcome::Delivered),
+            InstructOutcome::Accepted
+        );
+        assert_eq!(settled(DeliveryOutcome::TimedOut), InstructOutcome::Refused);
+        for why in Refusal::ALL {
+            assert_eq!(
+                settled(DeliveryOutcome::Refused(why)),
+                InstructOutcome::Refused,
+                "{why:?}"
+            );
+            assert_eq!(
+                settled(DeliveryOutcome::Unsubmitted(why)),
+                InstructOutcome::Unknown,
+                "{why:?}"
+            );
+        }
+
+        let (done, waiting) = sync_channel(1);
+        let late = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            done.send(DeliveryOutcome::Delivered).is_ok()
+        });
+        assert_eq!(
+            super::heard_within(&waiting, Duration::from_secs(5)),
+            InstructOutcome::Accepted,
+            "a delivery that answers late, within the wait"
+        );
+        assert!(late.join().expect("joined"));
+
+        let (done, waiting) = sync_channel::<DeliveryOutcome>(1);
+        assert_eq!(
+            super::heard_within(&waiting, Duration::from_millis(20)),
+            InstructOutcome::Unknown,
+            "a delivery still under way when the wait ends"
+        );
+        drop(done);
+        assert_eq!(
+            super::heard_within(&waiting, Duration::from_secs(5)),
+            InstructOutcome::Unknown,
+            "a delivery that can no longer answer"
+        );
+    }
+
     #[test]
     fn a_qr_code_draws_in_the_panes_own_colour() {
         let svg = super::qr_svg("https://host.example.test:8443/pair#ABCD2345").expect("fits");
@@ -1622,6 +2600,18 @@ mod tests {
     fn random_bytes_are_not_all_zero() {
         let bytes = super::random_bytes::<32>().expect("os random");
         assert!(bytes.iter().any(|byte| *byte != 0));
+    }
+
+    /// A paired phone may be the real device an agent drives: for a while
+    /// after its last verb, no phone answers, approves or sends work.
+    #[test]
+    fn a_real_device_driven_a_moment_ago_keeps_the_phones_from_writing() {
+        use super::{REAL_DEVICE_QUIET_MS, driven_lately};
+        assert!(!driven_lately(0, 1_000), "never driven");
+        assert!(driven_lately(1_000, 1_000));
+        assert!(driven_lately(1_000, 1_000 + REAL_DEVICE_QUIET_MS - 1));
+        assert!(!driven_lately(1_000, 1_000 + REAL_DEVICE_QUIET_MS));
+        assert!(driven_lately(5_000, 1_000), "a clock that went back");
     }
 
     /// The real road on the machine that runs it, by hand only: this
@@ -2005,5 +2995,133 @@ mod tests {
             serde_json::from_slice::<serde_json::Value>(&answer_scraped.body).unwrap()["error"],
             "permission-not-allowed"
         );
+    }
+
+    /// The phone reads a pane by the board's lifecycle rules — the ledger's
+    /// verdict and zo's autonomy report — and by none of the board's screen
+    /// rules: an old question still asks, and a finished run stays finished.
+    #[test]
+    fn the_phone_reads_a_pane_by_the_ledger_and_autonomy_but_not_by_the_screen() {
+        use super::server::AnswerOutcome;
+        use super::view;
+        use crate::window_runtime::PaneAgent;
+        use zerocode_core::ask::{AskOption, AskPrompt, AskQuestion, AskSelection};
+        use zerocode_core::board::{BoardCardAutonomy, BoardCardGoal};
+
+        let prompt = AskPrompt {
+            questions: vec![AskQuestion {
+                question: "Which mode?".into(),
+                header: None,
+                multi_select: false,
+                options: vec![
+                    AskOption {
+                        label: "Fast".into(),
+                        description: None,
+                    },
+                    AskOption {
+                        label: "Safe".into(),
+                        description: None,
+                    },
+                ],
+            }],
+        };
+        let goal = |phase: &str| BoardCardAutonomy {
+            goal: Some(BoardCardGoal {
+                phase: phase.into(),
+                next_at: None,
+                gates_passed: 0,
+                gates_total: 1,
+                action_turns: 1,
+                stalled_turns: 0,
+                pause_reason: None,
+            }),
+            ..BoardCardAutonomy::default()
+        };
+        let pane = |state: &str, ledger: &str, autonomy: Option<BoardCardAutonomy>| PaneAgent {
+            term: 21,
+            agent: "claude",
+            state: state.to_string(),
+            ledger: ledger.to_string(),
+            hearing: "heard",
+            hearing_at: 1,
+            // Long before any clock the board would decay by.
+            at: 1,
+            state_started_at: 1,
+            resumable: false,
+            parent: None,
+            you: None,
+            said: None,
+            ask: None,
+            ask_prompt: Some(prompt.clone()),
+            ask_from_hook: true,
+            approval: None,
+            autonomy,
+        };
+        let group = |agent: &PaneAgent| {
+            super::project_agent(agent, Some("/Users/dev/checkout-a"), None).map(|view| view.group)
+        };
+        let pick = vec![AskSelection {
+            indices: vec![0],
+            other: String::new(),
+        }];
+        let answer = |agent: &PaneAgent| {
+            let since = view::waiting_since_ms(agent.state_started_at, agent.at);
+            let question_id = view::question_id(agent.term, agent.agent, &prompt, since);
+            super::validate_answer_target(Some(agent.clone()), agent.term, &question_id, &pick)
+                .map(|_| ())
+        };
+
+        // A question nobody retired is still a question, however old.
+        let asking = pane("needs-attention", "", None);
+        let shown = super::project_agent(&asking, None, None).expect("a question projects");
+        assert_eq!(shown.group, "attention");
+        assert!(shown.question.is_some());
+        assert_eq!(answer(&asking), Ok(()));
+        for word in [
+            "active",
+            "reclaimable",
+            "retained",
+            "orphaned",
+            "hibernating",
+        ] {
+            let live = pane("needs-attention", word, None);
+            assert_eq!(group(&live), Some("attention"), "{word}");
+            assert_eq!(answer(&live), Ok(()), "{word}");
+        }
+
+        // A retired worker's question has nobody left to hear the answer.
+        for word in ["release_pending", "release_unknown", "released", "sleeping"] {
+            let retired = pane("needs-attention", word, None);
+            let shown = super::project_agent(&retired, None, None).expect("an ending is drawn");
+            assert_eq!(shown.group, "done", "{word}");
+            assert_eq!(shown.waiting, None, "{word}");
+            assert!(shown.question.is_none(), "{word}");
+            assert_eq!(
+                answer(&retired),
+                Err(AnswerOutcome::QuestionChanged),
+                "{word}"
+            );
+            assert_eq!(group(&pane("working", word, None)), Some("done"), "{word}");
+            assert_eq!(
+                group(&pane("done", word, Some(goal("running")))),
+                Some("done"),
+                "{word}: a retired run stays where its ending is read"
+            );
+        }
+
+        // A finished run stays on the phone: no one there has seen it yet.
+        assert_eq!(group(&pane("done", "", None)), Some("done"));
+        // A running goal keeps a finished turn at work.
+        assert_eq!(
+            group(&pane("done", "", Some(goal("running")))),
+            Some("working")
+        );
+        // The phone has no idle column, so a paused goal's finished turn stays done.
+        assert_eq!(group(&pane("done", "", Some(goal("paused")))), Some("done"));
+        assert_eq!(group(&pane("idle", "", None)), None);
+        // A pause never silences a question the agent is asking.
+        let paused_asking = pane("needs-attention", "", Some(goal("paused")));
+        assert_eq!(group(&paused_asking), Some("attention"));
+        assert_eq!(answer(&paused_asking), Ok(()));
     }
 }

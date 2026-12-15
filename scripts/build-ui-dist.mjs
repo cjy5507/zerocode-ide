@@ -76,6 +76,7 @@ const FILES = Object.freeze([
   "shell-conversation-view.js",
   "shell-path-browser.js",
   "shell-remote.js",
+  "shell-remote-link.js",
   "shell-sftp.js",
   "shell-scm.js",
   "shell-secret.js",

@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use super::book::{self, Book, Pairing, PushTarget, Redeem};
+use super::instruction::{self, CuTarget, KeyVerdict, Keys, Requests, Reserve, Target, Unready};
 use super::view::QuestionView;
 
 /// A request line and headers bigger than this are not a phone.
@@ -81,6 +82,8 @@ const API: &[(&str, &str)] = &[
     ("POST", "/api/bots/approvals/resolve"),
     ("POST", "/api/push/subscribe"),
     ("POST", "/api/push/unsubscribe"),
+    ("POST", "/api/cu/instruct"),
+    ("POST", "/api/cu/stop"),
 ];
 const PAIR: (&str, &str) = ("POST", "/api/pair");
 
@@ -104,6 +107,11 @@ impl Request {
             .iter()
             .find(|(key, _)| key == name)
             .map(|(_, value)| value.as_str())
+    }
+
+    /// How many times the head names `name`.
+    pub(crate) fn count(&self, name: &str) -> usize {
+        self.headers.iter().filter(|(key, _)| key == name).count()
     }
 }
 
@@ -150,7 +158,8 @@ pub(crate) struct PaneView {
     pub(crate) name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) task: Option<String>,
-    /// `attention`, `working` or `done`.
+    /// `attention`, `working` or `done` — or `idle`, shown only to a phone
+    /// allowed to send work, for an agent at rest that can take it.
     pub(crate) group: &'static str,
     /// `question` or `permission` when `group` is `attention`.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -176,6 +185,36 @@ pub(crate) enum AnswerOutcome {
 pub(crate) struct StatusView {
     pub(crate) version: String,
     pub(crate) name: String,
+}
+
+/// A pane a phone allowed to send work may give it to, and the seat — its
+/// launch, session, task and rest — that the pane's key is made of.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Instructable {
+    pub(crate) view: PaneView,
+    pub(crate) seat: String,
+    /// The pane's agent, launch, session and task, without the turn or any
+    /// time: what the phone's name for the pane is made of.
+    pub(crate) identity: String,
+}
+
+/// What became of words handed to a pane's agent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InstructOutcome {
+    /// The window's prompt door typed them and their Enter at the agent's
+    /// line; the agent has not done anything yet.
+    Accepted,
+    NotFound,
+    /// The pane no longer stands at the seat the phone was shown.
+    Changed,
+    /// Its line was taken in the meantime.
+    Busy,
+    /// The prompt door took them and then wrote nothing: the agent never
+    /// said it was ready, or the line stopped being theirs.
+    Refused,
+    /// They may have reached the agent's line: the door wrote them without
+    /// their Enter, or did not say what it did in time.
+    Unknown,
 }
 
 /// What the listener reads from the window, behind a seam so the router is
@@ -207,6 +246,82 @@ pub(crate) trait Window: Send + Sync {
     ) -> Result<crate::bots_runtime::BotApproval, String> {
         Err("approval not found".to_string())
     }
+    /// The panes a phone allowed to send work may give it to now: agents
+    /// the window launched as their pane's own program, heard at rest, with
+    /// nothing on their line.
+    fn instructable(&self) -> Vec<Instructable> {
+        Vec::new()
+    }
+    /// One pane's seat now, or why it takes no work.
+    fn instruct_seat(&self, _pane_id: &str) -> Result<String, Unready> {
+        Err(Unready::NotFound)
+    }
+    /// Hand `prompt` to the pane's agent through the window's prompt door,
+    /// if the pane still stands at `seat`, and say what the door did with
+    /// it. Never a key and never the shell. It blocks for that answer, a
+    /// bounded while: the listener calls it off its async threads.
+    fn instruct(&self, _pane_id: &str, _seat: &str, _prompt: String) -> InstructOutcome {
+        InstructOutcome::NotFound
+    }
+    /// The real devices the person approved on this PC, read from those
+    /// approvals now and never from a device scan.
+    fn cu_targets(&self) -> Vec<CuTarget> {
+        Vec::new()
+    }
+    /// An agent drove a real device a moment ago. The device may be a paired
+    /// phone, and what the agent taps there must not answer, approve or send
+    /// work in the person's name.
+    fn real_device_in_use(&self) -> bool {
+        false
+    }
+    /// Stop Computer Use on this PC the way the window's stop button does;
+    /// only the person at the PC lifts it.
+    fn stop_computer_use(&self) -> bool {
+        false
+    }
+    /// A TLS road's right code: put the phone's name before the person at
+    /// this PC, to allow or refuse with `phone_link_confirm_pairing`, with
+    /// the six digits the phone shows beside its request for the person to
+    /// compare. The digits are shown and nothing else: they open nothing,
+    /// and nothing keeps them.
+    fn pair_request(&self, _id: &str, _name: &str, _mode: &str, _match_code: &str) {}
+    /// That pairing no longer waits, whatever became of it.
+    fn pair_closed(&self, _id: &str) {}
+}
+
+/// Which road a listener serves, fixed when it is made.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Road {
+    /// Tailscale Serve terminates TLS and names the machine's owner.
+    Tailscale,
+    /// This process terminates TLS for exactly this origin, on a LAN
+    /// address or behind the person's relay; the person at this PC allows
+    /// every pairing.
+    Tls {
+        mode: &'static str,
+        /// `https://host[:port]`.
+        origin: String,
+        /// `host[:port]`, as a Host header carries it.
+        authority: String,
+    },
+}
+
+/// How long a TLS road's pairing waits for the person's answer at this PC.
+pub(crate) const PAIR_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// How many digits a TLS pairing's match code has.
+const MATCH_CODE_DIGITS: usize = 6;
+
+/// A match code as a phone must send it on a TLS road: exactly six ASCII
+/// digits, a leading zero and all.
+fn match_code_ok(code: &str) -> bool {
+    code.len() == MATCH_CODE_DIGITS && code.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+/// The one TLS pairing that waits for the person.
+struct PendingPair {
+    id: String,
+    answer: tokio::sync::oneshot::Sender<bool>,
 }
 
 /// Which Host headers are this machine.
@@ -249,6 +364,19 @@ pub(crate) struct Core {
     pub(crate) owner: Mutex<Option<String>>,
     /// The VAPID public key, base64url, for the phone's `subscribe`.
     pub(crate) vapid_public: Mutex<Option<String>>,
+    /// What this listener's pane keys are made with, drawn when it is made:
+    /// a key from another listener or an earlier start opens nothing here.
+    keys: Keys,
+    /// The request ids of work this listener took.
+    requests: Mutex<Requests>,
+    road: Road,
+    /// The road closed: a request still in hand changes nothing after it.
+    closed: std::sync::atomic::AtomicBool,
+    /// Moves when the road closes and when it opens again, so a connection
+    /// taken in one opening changes nothing in another ([`Self::era`]).
+    turns: std::sync::atomic::AtomicU64,
+    pending: Mutex<Option<PendingPair>>,
+    pair_wait: std::time::Duration,
     /// Held across the copy and the write of one save, so two saves land in
     /// the order their copies were taken and never share the staging file.
     saving: Mutex<()>,
@@ -263,7 +391,157 @@ impl Core {
             hosts: Mutex::new(Hosts::default()),
             owner: Mutex::new(None),
             vapid_public: Mutex::new(None),
+            keys: Keys::new(super::random_bytes::<32>()),
+            requests: Mutex::new(Requests::default()),
+            road: Road::Tailscale,
+            closed: std::sync::atomic::AtomicBool::new(false),
+            turns: std::sync::atomic::AtomicU64::new(0),
+            pending: Mutex::new(None),
+            pair_wait: PAIR_WAIT,
             saving: Mutex::new(()),
+        }
+    }
+
+    /// A TLS road's listener, with a memory book of its own: nothing it
+    /// pairs or grants is written anywhere, and none of it outlives the road.
+    pub(crate) fn tls(
+        mode: &'static str,
+        origin: String,
+        authority: String,
+        pair_wait: std::time::Duration,
+    ) -> Self {
+        Self {
+            road: Road::Tls {
+                mode,
+                origin,
+                authority,
+            },
+            pair_wait,
+            ..Self::new(None, Book::default())
+        }
+    }
+
+    pub(crate) fn is_tls(&self) -> bool {
+        matches!(self.road, Road::Tls { .. })
+    }
+
+    pub(crate) fn closed(&self) -> bool {
+        self.closed.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The opening of the road a connection taken now belongs to.
+    pub(crate) fn era(&self) -> u64 {
+        self.turns.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Whether a connection taken in `era` may change nothing any more: the
+    /// road is closed, or closed and opened again since.
+    fn closed_since(&self, era: u64) -> bool {
+        self.closed() || self.era() != era
+    }
+
+    /// Close the road: a request still in hand changes nothing after this,
+    /// its code goes, and every grant to send work is taken back — on a TLS
+    /// road with its phones and their tokens, which go with its memory book,
+    /// while the Tailscale road's phones stay in its book. A pairing that
+    /// waits is refused. Answers that pairing's id, for the window to close
+    /// its card.
+    pub(crate) fn close(&self) -> Option<String> {
+        {
+            // Under the book's lock, so a pairing that read the road open
+            // there has written its phone already, and none writes one after.
+            let book = self.book.lock();
+            self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+            self.turns.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if let Ok(mut book) = book {
+                if self.is_tls() {
+                    book.devices.clear();
+                } else {
+                    book.forget_instruct_grants();
+                }
+            }
+        }
+        if let Ok(mut pairing) = self.pairing.lock() {
+            pairing.clear();
+        }
+        self.pending
+            .lock()
+            .ok()
+            .and_then(|mut held| held.take())
+            .map(|pending| pending.id)
+    }
+
+    /// Open the Tailscale road again for a turn-on, after a turn-off closed
+    /// it: its phones' tokens open it as before, and nothing taken before it
+    /// closed. A TLS road never opens again; its next start is a new core.
+    pub(crate) fn reopen(&self) {
+        if self.is_tls() || !self.closed() {
+            return;
+        }
+        // The era moves first: a connection that read it while the road was
+        // closed never finds the road open in the era it read.
+        self.turns.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.closed
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// The person's answer at this PC to the pairing `id`. `false` when no
+    /// pairing of that id waits: an old card, another phone's, or too late.
+    pub(crate) fn answer_pairing(&self, id: &str, allow: bool) -> bool {
+        self.take_pending(id)
+            .is_some_and(|pending| pending.answer.send(allow).is_ok())
+    }
+
+    fn take_pending(&self, id: &str) -> Option<PendingPair> {
+        let mut held = self.pending.lock().ok()?;
+        if held.as_ref().is_some_and(|pending| pending.id == id) {
+            held.take()
+        } else {
+            None
+        }
+    }
+
+    /// Whether this request is a TLS road's pairing, which waits for the
+    /// person and so is served by the connection's own task.
+    pub(crate) fn waits_for_the_person(&self, request: &Request) -> bool {
+        self.is_tls() && (request.method.as_str(), request.path.as_str()) == PAIR
+    }
+
+    /// Where a request says it goes, against this road: the tailnet's Host
+    /// rule on the Tailscale road; on a TLS road exactly its authority and
+    /// origin, one of each header that names them or the body, and an
+    /// Origin on every write.
+    fn refuse(&self, request: &Request) -> Option<Response> {
+        let Road::Tls {
+            origin, authority, ..
+        } = &self.road
+        else {
+            let admitted = self
+                .hosts
+                .lock()
+                .map(|hosts| hosts.admits(request.header("host")))
+                .unwrap_or(false);
+            return (!admitted).then(|| Response::error(421, "host"));
+        };
+        if ["host", "origin", "authorization", "content-length"]
+            .iter()
+            .any(|name| request.count(name) > 1)
+        {
+            return Some(Response::error(400, "duplicate-header"));
+        }
+        let host = request
+            .header("host")
+            .is_some_and(|host| host.eq_ignore_ascii_case(authority));
+        if !host {
+            return Some(Response::error(421, "host"));
+        }
+        let reads = matches!(request.method.as_str(), "GET" | "HEAD");
+        match request.header("origin") {
+            Some(said) if !said.eq_ignore_ascii_case(origin) => {
+                Some(Response::error(403, "origin"))
+            }
+            None if !reads => Some(Response::error(403, "origin")),
+            _ => None,
         }
     }
 
@@ -285,28 +563,23 @@ impl Core {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn handle(&self, window: &dyn Window, request: &Request) -> Response {
-        let mut response = self.route(window, request);
-        response.extra.push(("Cache-Control", "no-store".into()));
-        response
-            .extra
-            .push(("X-Content-Type-Options", "nosniff".into()));
-        response
-            .extra
-            .push(("Referrer-Policy", "no-referrer".into()));
-        response.extra.push(("X-Frame-Options", "DENY".into()));
-        response.extra.push(("Content-Security-Policy", CSP.into()));
-        response
+        self.handle_in(self.era(), window, request)
     }
 
-    fn route(&self, window: &dyn Window, request: &Request) -> Response {
-        let admitted = self
-            .hosts
-            .lock()
-            .map(|hosts| hosts.admits(request.header("host")))
-            .unwrap_or(false);
-        if !admitted {
-            return Response::error(421, "host");
+    /// Handle a request on a connection accepted in `era`. Once the road has
+    /// closed since, it changes nothing, even after the road opens again.
+    pub(crate) fn handle_in(&self, era: u64, window: &dyn Window, request: &Request) -> Response {
+        with_headers(self.route(era, window, request))
+    }
+
+    fn route(&self, era: u64, window: &dyn Window, request: &Request) -> Response {
+        if self.closed_since(era) {
+            return Response::error(503, "closed");
+        }
+        if let Some(refused) = self.refuse(request) {
+            return refused;
         }
         let method = request.method.as_str();
         let path = request.path.as_str();
@@ -322,7 +595,12 @@ impl Core {
             if !json_body(request) {
                 return Response::error(415, "json");
             }
-            return self.pair(window, request);
+            // A TLS road's pairing waits for the person, which only the
+            // connection's own task does (`pair_tls`).
+            if self.is_tls() {
+                return Response::error(404, "not found");
+            }
+            return self.pair(era, window, request);
         }
         if !API.iter().any(|(_, known)| *known == path) {
             return Response::error(404, "not found");
@@ -351,24 +629,13 @@ impl Core {
                     }),
                 )
             }
-            "/api/panes" => {
-                let can_answer = self.device_can_answer(&device);
-                let mut panes = window.panes();
-                if !can_answer {
-                    for pane in &mut panes {
-                        pane.question = None;
-                    }
-                }
-                Response::json(
-                    200,
-                    &json!({ "now": window.now_ms(), "canAnswer": can_answer, "panes": panes }),
-                )
-            }
+            "/api/panes" => self.panes(&device, window),
             "/api/panes/answer" if !json_body(request) => Response::error(415, "json"),
-            "/api/panes/answer" => self.answer(&device, window, request),
+            "/api/panes/answer" => self.answer(era, &device, window, request),
             "/api/bots/approvals" => {
                 let can_answer = self.device_can_answer(&device);
-                let approvals = if can_answer {
+                let can_approve_bots = self.device_can_approve_bots(&device);
+                let approvals = if can_approve_bots {
                     window.bot_approvals()
                 } else {
                     Vec::new()
@@ -378,15 +645,26 @@ impl Core {
                     &json!({
                         "now": window.now_ms(),
                         "canAnswer": can_answer,
+                        "canApproveBots": can_approve_bots,
                         "approvals": approvals,
                     }),
                 )
             }
             "/api/bots/approvals/resolve" if !json_body(request) => Response::error(415, "json"),
-            "/api/bots/approvals/resolve" => self.resolve_bot_approval(&device, window, request),
+            "/api/bots/approvals/resolve" => {
+                self.resolve_bot_approval(era, &device, window, request)
+            }
+            "/api/push/subscribe" | "/api/push/unsubscribe" if self.is_tls() => {
+                Response::error(409, "push-unsupported")
+            }
             "/api/push/subscribe" if !json_body(request) => Response::error(415, "json"),
             "/api/push/subscribe" => self.subscribe(&device, request),
             "/api/push/unsubscribe" => self.unsubscribe(&device),
+            "/api/cu/instruct" | "/api/cu/stop" if !json_body(request) => {
+                Response::error(415, "json")
+            }
+            "/api/cu/instruct" => self.instruct(era, &device, window, request),
+            "/api/cu/stop" => self.stop(&device, window, request),
             _ => Response::error(404, "not found"),
         }
     }
@@ -413,7 +691,7 @@ impl Core {
         Some(id)
     }
 
-    fn pair(&self, window: &dyn Window, request: &Request) -> Response {
+    fn pair(&self, era: u64, window: &dyn Window, request: &Request) -> Response {
         #[derive(Deserialize)]
         struct Ask {
             code: String,
@@ -450,6 +728,11 @@ impl Core {
             let Ok(mut book) = self.book.lock() else {
                 return Response::error(500, "book");
             };
+            // Read under the lock `close` takes: a road turned off while this
+            // was in hand pairs no phone.
+            if self.closed_since(era) {
+                return Response::error(503, "closed");
+            }
             book.pair(&ask.name, &token, id.clone(), now);
             book.devices
                 .iter()
@@ -463,6 +746,110 @@ impl Core {
         Response::json(
             200,
             &json!({ "token": token, "deviceId": id, "vapidPublicKey": vapid }),
+        )
+    }
+
+    /// A TLS road's pairing. The person at this PC allows it: a right code
+    /// puts the phone's name before them, one pairing at a time, and a token
+    /// is made only when they allow it there within the wait. No header the
+    /// phone sends stands in for that answer.
+    pub(crate) async fn pair_tls(&self, window: &dyn Window, request: &Request) -> Response {
+        with_headers(self.wait_for_the_person(window, request).await)
+    }
+
+    async fn wait_for_the_person(&self, window: &dyn Window, request: &Request) -> Response {
+        #[derive(Deserialize)]
+        struct Ask {
+            code: String,
+            #[serde(default)]
+            name: String,
+            /// What the phone shows beside its request, for the person to
+            /// match on the card here.
+            #[serde(rename = "matchCode")]
+            match_code: String,
+        }
+        let Road::Tls { mode, .. } = &self.road else {
+            return Response::error(404, "not found");
+        };
+        if self.closed() {
+            return Response::error(503, "closed");
+        }
+        if let Some(refused) = self.refuse(request) {
+            return refused;
+        }
+        if !json_body(request) {
+            return Response::error(415, "json");
+        }
+        // Refused before the code is spent or a card is shown.
+        let Some(ask) = serde_json::from_slice::<Ask>(&request.body)
+            .ok()
+            .filter(|ask| match_code_ok(&ask.match_code))
+        else {
+            return Response::error(400, "body");
+        };
+        let waiting = match self.pending.lock() {
+            Ok(held) => held.is_some(),
+            Err(_) => true,
+        };
+        if waiting {
+            return Response::error(409, "pair-pending");
+        }
+        let now = window.now_ms();
+        let verdict = match self.pairing.lock() {
+            Ok(mut pairing) => pairing.redeem(&ask.code, now),
+            Err(_) => Redeem::NoCode,
+        };
+        match verdict {
+            Redeem::Accepted => {}
+            Redeem::Wrong => return Response::error(403, "code"),
+            Redeem::Burned => return Response::error(403, "burned"),
+            Redeem::Expired => return Response::error(410, "expired"),
+            Redeem::NoCode => return Response::error(410, "no code"),
+        }
+        let id = uuid::Uuid::new_v4().to_string();
+        let name = book::clean_name(&ask.name);
+        let (answer, heard) = tokio::sync::oneshot::channel();
+        {
+            let Ok(mut held) = self.pending.lock() else {
+                return Response::error(500, "pairing");
+            };
+            if held.is_some() {
+                return Response::error(409, "pair-pending");
+            }
+            *held = Some(PendingPair {
+                id: id.clone(),
+                answer,
+            });
+        }
+        window.pair_request(&id, &name, mode, &ask.match_code);
+        let said = tokio::time::timeout(self.pair_wait, heard).await;
+        let _ = self.take_pending(&id);
+        window.pair_closed(&id);
+        match said {
+            Ok(Ok(true)) if !self.closed() => {}
+            Ok(Ok(false)) => return Response::error(403, "pair-denied"),
+            _ => return Response::error(410, "pair-expired"),
+        }
+        let Some(token) = super::random_bytes::<32>().map(|bytes| super::web_push::encode(&bytes))
+        else {
+            return Response::error(500, "random");
+        };
+        let device = uuid::Uuid::new_v4().to_string();
+        let named = {
+            let Ok(mut book) = self.book.lock() else {
+                return Response::error(500, "book");
+            };
+            book.pair(&name, &token, device.clone(), now);
+            book.devices
+                .iter()
+                .find(|row| row.id == device)
+                .map(|row| row.name.clone())
+                .unwrap_or_default()
+        };
+        window.paired(&named, now);
+        Response::json(
+            200,
+            &json!({ "token": token, "deviceId": device, "vapidPublicKey": null }),
         )
     }
 
@@ -526,7 +913,207 @@ impl Core {
             .is_some_and(|book| book.can_answer(device))
     }
 
-    fn answer(&self, device: &str, window: &dyn Window, request: &Request) -> Response {
+    fn device_can_approve_bots(&self, device: &str) -> bool {
+        self.book
+            .lock()
+            .ok()
+            .is_some_and(|book| book.can_approve_bots(device))
+    }
+
+    /// The token hash this phone's grant to send work is bound to, read from
+    /// this listener's own book at every request.
+    fn instruct_grant(&self, device: &str) -> Option<String> {
+        self.book
+            .lock()
+            .ok()
+            .and_then(|book| book.instruct_grant(device))
+    }
+
+    /// The panes, and for a phone allowed to send work the key of each pane
+    /// that can take it and the devices it may name. Another phone gets the
+    /// list it always got.
+    fn panes(&self, device: &str, window: &dyn Window) -> Response {
+        #[derive(Serialize)]
+        struct Row {
+            #[serde(flatten)]
+            pane: PaneView,
+            #[serde(rename = "instructKey", skip_serializing_if = "Option::is_none")]
+            instruct_key: Option<String>,
+            #[serde(rename = "instructSeat", skip_serializing_if = "Option::is_none")]
+            instruct_seat: Option<String>,
+        }
+        let can_answer = self.device_can_answer(device);
+        let grant = self.instruct_grant(device);
+        let mut rows: Vec<Row> = window
+            .panes()
+            .into_iter()
+            .map(|pane| Row {
+                pane,
+                instruct_key: None,
+                instruct_seat: None,
+            })
+            .collect();
+        let mut targets = Vec::new();
+        if let Some(token) = grant.as_deref() {
+            let now = window.now_ms();
+            for found in window.instructable() {
+                let key = self.keys.mint(device, token, &found.seat, now);
+                let seat = self.keys.seat_tag(device, token, &found.identity);
+                match rows.iter_mut().find(|row| row.pane.id == found.view.id) {
+                    Some(row) => {
+                        row.instruct_key = key;
+                        row.instruct_seat = seat;
+                    }
+                    None => rows.push(Row {
+                        pane: found.view,
+                        instruct_key: key,
+                        instruct_seat: seat,
+                    }),
+                }
+            }
+            targets = window.cu_targets();
+        }
+        if !can_answer {
+            for row in &mut rows {
+                row.pane.question = None;
+            }
+        }
+        Response::json(
+            200,
+            &json!({
+                "now": window.now_ms(),
+                "canAnswer": can_answer,
+                "canInstruct": grant.is_some(),
+                "cuTargets": targets,
+                "panes": rows,
+            }),
+        )
+    }
+
+    /// Work for an agent, from a phone the person allowed: checked in full
+    /// before anything is handed over, and answered once the window's prompt
+    /// door says the words reached the agent's line — taken, not done. The
+    /// text is never logged and never echoed.
+    fn instruct(&self, era: u64, device: &str, window: &dyn Window, request: &Request) -> Response {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct InstructRequest {
+            pane: String,
+            instruct_key: String,
+            target: String,
+            text: String,
+            request_id: String,
+        }
+        let Some(token) = self.instruct_grant(device) else {
+            return Response::error(403, "instruct-not-allowed");
+        };
+        let Ok(ask) = serde_json::from_slice::<InstructRequest>(&request.body) else {
+            return Response::error(400, "body");
+        };
+        if !instruction::request_id_ok(&ask.request_id) {
+            return Response::error(400, "request-id");
+        }
+        let now = window.now_ms();
+        let spent = self
+            .requests
+            .lock()
+            .map(|mut requests| requests.seen(device, &ask.request_id, now))
+            .unwrap_or(true);
+        if spent {
+            return Response::error(409, "duplicate-request");
+        }
+        if let Some(word) = instruction::text_refusal(&ask.text) {
+            return Response::error(400, word);
+        }
+        let Some(target) = Target::parse(&ask.target) else {
+            return Response::error(400, "target");
+        };
+        if window.real_device_in_use() {
+            return Response::error(409, "real-device-in-use");
+        }
+        let seat = match window.instruct_seat(&ask.pane) {
+            Ok(seat) => seat,
+            Err(unready) => return Response::error(unready.status(), unready.word()),
+        };
+        match self
+            .keys
+            .check(&ask.instruct_key, device, &token, &seat, now)
+        {
+            KeyVerdict::Valid => {}
+            KeyVerdict::Expired => return Response::error(409, "instruct-key-expired"),
+            KeyVerdict::Changed => return Response::error(409, "pane-changed"),
+            KeyVerdict::Malformed => return Response::error(400, "instruct-key"),
+        }
+        // The device must stand among the person's approvals as they are now;
+        // nothing else is ever put in its place.
+        if let Target::Device(handle) = &target
+            && !window.cu_targets().iter().any(|known| known.id == *handle)
+        {
+            return Response::error(403, "target-not-allowed");
+        }
+        let reserved = self
+            .requests
+            .lock()
+            .map(|mut requests| requests.reserve(device, &ask.request_id, now));
+        match reserved {
+            Ok(Reserve::Taken) => {}
+            Ok(Reserve::Duplicate) => return Response::error(409, "duplicate-request"),
+            Ok(Reserve::Full) => return Response::error(429, "too-many-requests"),
+            Err(_) => return Response::error(500, "requests"),
+        }
+        // Read again last: a grant taken back while the pane was judged sends
+        // nothing.
+        let outcome = if !self.closed_since(era)
+            && self.instruct_grant(device).as_deref() == Some(token.as_str())
+        {
+            Some(window.instruct(
+                &ask.pane,
+                &seat,
+                instruction::prompt_for(&target, &ask.text),
+            ))
+        } else {
+            None
+        };
+        // An id comes back only with words that never reached the agent, for
+        // the same request pressed again. One whose words may have reached it
+        // stays spent: what the door writes late is never typed twice.
+        let reached = matches!(
+            outcome,
+            Some(InstructOutcome::Accepted | InstructOutcome::Unknown)
+        );
+        if !reached && let Ok(mut requests) = self.requests.lock() {
+            requests.release(device, &ask.request_id);
+        }
+        match outcome {
+            None => Response::error(403, "instruct-not-allowed"),
+            Some(InstructOutcome::Accepted) => Response::json(200, &json!({ "accepted": true })),
+            Some(InstructOutcome::NotFound) => Response::error(404, "not-found"),
+            Some(InstructOutcome::Changed) => Response::error(409, "pane-changed"),
+            Some(InstructOutcome::Busy) => Response::error(409, "pane-busy"),
+            Some(InstructOutcome::Refused) => Response::error(409, "delivery-refused"),
+            Some(InstructOutcome::Unknown) => Response::error(409, "delivery-unknown"),
+        }
+    }
+
+    /// Stop Computer Use on this PC: the phone's own button, for a phone
+    /// allowed to send work, and the whole answer is that it stopped.
+    fn stop(&self, device: &str, window: &dyn Window, request: &Request) -> Response {
+        if self.instruct_grant(device).is_none() {
+            return Response::error(403, "instruct-not-allowed");
+        }
+        let object = serde_json::from_slice::<serde_json::Value>(&request.body)
+            .is_ok_and(|body| body.is_object());
+        if !object {
+            return Response::error(400, "body");
+        }
+        if window.stop_computer_use() {
+            Response::json(200, &json!({ "stopped": true }))
+        } else {
+            Response::error(500, "stop-failed")
+        }
+    }
+
+    fn answer(&self, era: u64, device: &str, window: &dyn Window, request: &Request) -> Response {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct AnswerRequest {
@@ -537,6 +1124,9 @@ impl Core {
         if !self.device_can_answer(device) {
             return Response::error(403, "read-only");
         }
+        if window.real_device_in_use() {
+            return Response::error(409, "real-device-in-use");
+        }
         let Ok(req) = serde_json::from_slice::<AnswerRequest>(&request.body) else {
             return Response::error(400, "body");
         };
@@ -545,6 +1135,9 @@ impl Core {
             || req.selections.is_empty()
         {
             return Response::error(400, "body");
+        }
+        if self.closed_since(era) {
+            return Response::error(503, "closed");
         }
         match window.answer_question(&req.pane_id, &req.question_id, req.selections) {
             AnswerOutcome::Answered => Response::json(200, &json!({ "answered": true })),
@@ -559,6 +1152,7 @@ impl Core {
 
     fn resolve_bot_approval(
         &self,
+        era: u64,
         device: &str,
         window: &dyn Window,
         request: &Request,
@@ -572,11 +1166,20 @@ impl Core {
         if !self.device_can_answer(device) {
             return Response::error(403, "read-only");
         }
+        if !self.device_can_approve_bots(device) {
+            return Response::error(403, "bot-approval-not-allowed");
+        }
+        if window.real_device_in_use() {
+            return Response::error(409, "real-device-in-use");
+        }
         let Ok(req) = serde_json::from_slice::<ResolveBotApprovalRequest>(&request.body) else {
             return Response::error(400, "body");
         };
         if req.approval_id.trim().is_empty() || req.decision.trim().is_empty() {
             return Response::error(400, "body");
+        }
+        if self.closed_since(era) {
+            return Response::error(503, "closed");
         }
         match window.resolve_bot_approval(req.approval_id.trim(), req.decision.trim()) {
             Ok(resolved) => Response::json(200, &json!({ "resolved": resolved })),
@@ -590,6 +1193,20 @@ impl Core {
             Err(_) => Response::error(500, "resolve-failed"),
         }
     }
+}
+
+/// The headers every answer carries.
+fn with_headers(mut response: Response) -> Response {
+    response.extra.push(("Cache-Control", "no-store".into()));
+    response
+        .extra
+        .push(("X-Content-Type-Options", "nosniff".into()));
+    response
+        .extra
+        .push(("Referrer-Policy", "no-referrer".into()));
+    response.extra.push(("X-Frame-Options", "DENY".into()));
+    response.extra.push(("Content-Security-Policy", CSP.into()));
+    response
 }
 
 /// A body declared as JSON. A page on another origin can send a plain-text
@@ -645,6 +1262,8 @@ pub(crate) fn reason(status: u16) -> &'static str {
         413 => "Payload Too Large",
         415 => "Unsupported Media Type",
         421 => "Misdirected Request",
+        429 => "Too Many Requests",
+        503 => "Service Unavailable",
         _ => "Error",
     }
 }
@@ -672,12 +1291,17 @@ pub(crate) fn encode_response(response: &Response, head_only: bool) -> Vec<u8> {
 }
 
 /// Serve one connection: one request, one answer, then close.
-pub(crate) async fn serve_connection(
-    mut stream: tokio::net::TcpStream,
+pub(crate) async fn serve_connection<S>(
+    mut stream: S,
     core: std::sync::Arc<Core>,
     window: std::sync::Arc<dyn Window>,
-) {
+) where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    // The opening it was taken in, read before a byte of it: a road turned
+    // off while it is in hand stays off for it, whatever opens after.
+    let era = core.era();
     let read = async {
         let mut buffer = Vec::with_capacity(2048);
         let mut chunk = [0u8; 4096];
@@ -719,12 +1343,15 @@ pub(crate) async fn serve_connection(
     let (response, head_only) = match outcome {
         Ok(Ok(request)) => {
             let head_only = request.method == "HEAD";
-            let core = std::sync::Arc::clone(&core);
-            let window = std::sync::Arc::clone(&window);
-            let response =
-                tokio::task::spawn_blocking(move || core.handle(window.as_ref(), &request))
+            let response = if core.waits_for_the_person(&request) {
+                core.pair_tls(window.as_ref(), &request).await
+            } else {
+                let core = std::sync::Arc::clone(&core);
+                let window = std::sync::Arc::clone(&window);
+                tokio::task::spawn_blocking(move || core.handle_in(era, window.as_ref(), &request))
                     .await
-                    .unwrap_or_else(|_| Response::error(500, "internal"));
+                    .unwrap_or_else(|_| Response::error(500, "internal"))
+            };
             (response, head_only)
         }
         Ok(Err(status)) => (Response::error(status, "request"), false),
@@ -1044,6 +1671,69 @@ mod tests {
         let token = token["token"].as_str().unwrap();
         assert!(token.len() >= 43, "32 random bytes");
         assert!(!serde_json::to_string(&*book).unwrap().contains(token));
+    }
+
+    /// The Tailscale road pairs on the body it always took: a match code a
+    /// phone sends there is no part of it, checked or kept.
+    #[test]
+    fn the_tailscale_road_pairs_on_its_old_body_with_or_without_a_match_code() {
+        let core = core();
+        let window = window();
+        for (body, name) in [
+            (r#"{"code":"ABCD2345","name":"Old phone"}"#, "Old phone"),
+            (
+                r#"{"code":"ABCD2345","name":"New phone","matchCode":"042917"}"#,
+                "New phone",
+            ),
+            (
+                r#"{"code":"ABCD2345","name":"Odd phone","matchCode":"none"}"#,
+                "Odd phone",
+            ),
+        ] {
+            core.pairing
+                .lock()
+                .unwrap()
+                .issue_exact("ABCD2345", window.now);
+            let answer = core.handle(
+                &window,
+                &from_tailnet(
+                    "POST",
+                    "/api/pair",
+                    &[("tailscale-user-login", OWNER)],
+                    body,
+                ),
+            );
+            assert_eq!(answer.status, 200, "{body}");
+            let book = core.book.lock().unwrap();
+            assert_eq!(book.devices.last().map(|row| row.name.as_str()), Some(name));
+            assert!(
+                !serde_json::to_string(&*book)
+                    .unwrap()
+                    .contains(r#""042917""#)
+            );
+        }
+    }
+
+    /// A TLS pairing's match code is six ASCII digits, a leading zero and
+    /// all, and nothing that only looks like them.
+    #[test]
+    fn a_match_code_is_six_ascii_digits() {
+        for good in ["000000", "042917", "999999"] {
+            assert!(match_code_ok(good), "{good}");
+        }
+        for bad in [
+            "",
+            "42917",
+            "0429170",
+            "04a917",
+            " 42917",
+            "42917 ",
+            "-42917",
+            "４２９１７０",
+            "۰۴۲",
+        ] {
+            assert!(!match_code_ok(bad), "{bad}");
+        }
     }
 
     #[test]
@@ -1829,8 +2519,55 @@ mod tests {
         );
         assert_eq!(resolve_ro.status, 403);
 
-        // Enable answer permission: GET lists pending approval; allow_always is 403; allow_once succeeds.
+        // Answering questions is not approving a bot's tool: a phone allowed
+        // to answer still sees no approval and resolves none.
+        let list = || {
+            let answer = core.handle(
+                &win,
+                &from_tailnet(
+                    "GET",
+                    "/api/bots/approvals",
+                    &[("authorization", &bearer)],
+                    "",
+                ),
+            );
+            assert_eq!(answer.status, 200);
+            serde_json::from_slice::<serde_json::Value>(&answer.body).unwrap()
+        };
+        let resolve = |id: &str, decision: &str| {
+            let answer = core.handle(
+                &win,
+                &from_tailnet(
+                    "POST",
+                    "/api/bots/approvals/resolve",
+                    &[("authorization", &bearer)],
+                    &format!(r#"{{"approvalId":"{id}","decision":"{decision}"}}"#),
+                ),
+            );
+            let body = serde_json::from_slice::<serde_json::Value>(&answer.body).unwrap();
+            (answer.status, body)
+        };
         assert!(core.book.lock().unwrap().set_can_answer(&device_id, true));
+        let answer_only = list();
+        assert_eq!(answer_only["canAnswer"], true);
+        assert_eq!(answer_only["canApproveBots"], false);
+        assert_eq!(
+            answer_only["approvals"].as_array().unwrap().len(),
+            0,
+            "answering alone listed what a bot asks to run"
+        );
+        let (status, refused) = resolve("appr-phone-1", "allow_once");
+        assert_eq!(status, 403, "answering alone resolved a bot approval");
+        assert_eq!(refused["error"], "bot-approval-not-allowed");
+
+        // Its own grant: the pending approval is listed and resolved once at
+        // a time; allow_always stays refused and a question card is no tool.
+        assert!(
+            core.book
+                .lock()
+                .unwrap()
+                .set_can_approve_bots(&device_id, true)
+        );
         let list_rw = core.handle(
             &win,
             &from_tailnet(
@@ -1878,5 +2615,894 @@ mod tests {
         assert_eq!(once.status, 200);
         let once_json: serde_json::Value = serde_json::from_slice(&once.body).unwrap();
         assert_eq!(once_json["resolved"]["status"], "allowed");
+
+        let pending = |id: &str| BotApproval {
+            id: id.into(),
+            bot_id: "bot-1".into(),
+            channel_id: "ch-main".into(),
+            trigger_seq: None,
+            tool: "Bash".into(),
+            summary: "Run cargo build".into(),
+            created_at_ms: 1_002,
+            status: "pending".into(),
+            kind: "approval".into(),
+            questions: Vec::new(),
+        };
+        let _rejected = win
+            .runtime
+            .register_approval_waiter(pending("appr-phone-2"));
+        let (status, rejected) = resolve("appr-phone-2", "reject_once");
+        assert_eq!(status, 200);
+        assert_eq!(rejected["resolved"]["status"], "denied");
+
+        // Read-only again takes the grant away, and answers turned back on
+        // do not bring it back: the next approval waits for the window.
+        let _held = win
+            .runtime
+            .register_approval_waiter(pending("appr-phone-3"));
+        assert!(core.book.lock().unwrap().set_can_answer(&device_id, false));
+        let read_only = list();
+        assert_eq!(read_only["canApproveBots"], false);
+        assert_eq!(read_only["approvals"].as_array().unwrap().len(), 0);
+        let (status, refused) = resolve("appr-phone-3", "allow_once");
+        assert_eq!(
+            (status, refused["error"].as_str()),
+            (403, Some("read-only"))
+        );
+        assert!(core.book.lock().unwrap().set_can_answer(&device_id, true));
+        let answering_again = list();
+        assert_eq!(answering_again["canAnswer"], true);
+        assert_eq!(
+            answering_again["canApproveBots"], false,
+            "bot approval came back with answers"
+        );
+        assert_eq!(answering_again["approvals"].as_array().unwrap().len(), 0);
+        let (status, refused) = resolve("appr-phone-3", "allow_once");
+        assert_eq!(
+            (status, refused["error"].as_str()),
+            (403, Some("bot-approval-not-allowed"))
+        );
+        assert!(
+            win.runtime
+                .approvals_snapshot()
+                .iter()
+                .any(|card| card.id == "appr-phone-3" && card.status == "pending"),
+            "a refused phone resolved the approval anyway"
+        );
+    }
+
+    const REQUEST: &str = "123e4567-e89b-42d3-a456-426614174000";
+
+    /// A window with agents a phone may give work to.
+    struct WorkWindow {
+        now: std::sync::atomic::AtomicI64,
+        panes: Vec<PaneView>,
+        /// Each pane a phone may name as it stands now: its view, and its
+        /// seat or why it takes no work. What stands after a seat's `@` is
+        /// the turn it rests after, which is no part of its identity.
+        seats: Mutex<Vec<(PaneView, Result<String, Unready>)>>,
+        targets: Vec<CuTarget>,
+        in_use: std::sync::atomic::AtomicBool,
+        outcome: Mutex<InstructOutcome>,
+        /// What may have been typed: pane, seat, words.
+        sent: Mutex<Vec<(String, String, String)>>,
+        stops: std::sync::atomic::AtomicUsize,
+        /// When set, the next hand-over meets the test twice on it: once
+        /// under way, and once to finish, as a delivery waits for its pane.
+        gate: Mutex<Option<std::sync::Arc<std::sync::Barrier>>>,
+    }
+
+    impl Window for WorkWindow {
+        fn now_ms(&self) -> i64 {
+            self.now.load(std::sync::atomic::Ordering::SeqCst)
+        }
+        fn status(&self) -> StatusView {
+            StatusView {
+                version: "9.9.9".into(),
+                name: "Fixture".into(),
+            }
+        }
+        fn panes(&self) -> Vec<PaneView> {
+            self.panes.clone()
+        }
+        fn instructable(&self) -> Vec<Instructable> {
+            self.seats
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|(view, seat)| {
+                    seat.clone().ok().map(|seat| Instructable {
+                        view: view.clone(),
+                        identity: seat.split('@').next().unwrap_or_default().to_string(),
+                        seat,
+                    })
+                })
+                .collect()
+        }
+        fn instruct_seat(&self, pane_id: &str) -> Result<String, Unready> {
+            self.seats
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|(view, _)| view.id == pane_id)
+                .map_or(Err(Unready::NotFound), |(_, seat)| seat.clone())
+        }
+        fn instruct(&self, pane_id: &str, seat: &str, prompt: String) -> InstructOutcome {
+            let gate = self.gate.lock().unwrap().take();
+            if let Some(gate) = gate {
+                gate.wait();
+                gate.wait();
+            }
+            let outcome = *self.outcome.lock().unwrap();
+            if matches!(
+                outcome,
+                InstructOutcome::Accepted | InstructOutcome::Unknown
+            ) {
+                self.sent
+                    .lock()
+                    .unwrap()
+                    .push((pane_id.to_string(), seat.to_string(), prompt));
+            }
+            outcome
+        }
+        fn cu_targets(&self) -> Vec<CuTarget> {
+            self.targets.clone()
+        }
+        fn real_device_in_use(&self) -> bool {
+            self.in_use.load(std::sync::atomic::Ordering::SeqCst)
+        }
+        fn stop_computer_use(&self) -> bool {
+            self.stops.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            true
+        }
+    }
+
+    fn pane_view(id: &str, group: &'static str) -> PaneView {
+        PaneView {
+            id: id.into(),
+            agent: "claude".into(),
+            name: "checkout-a".into(),
+            task: None,
+            group,
+            waiting: (group == "attention").then_some("question"),
+            since_ms: 900,
+            question: None,
+        }
+    }
+
+    fn work_window() -> WorkWindow {
+        WorkWindow {
+            now: std::sync::atomic::AtomicI64::new(1_000),
+            panes: vec![
+                pane_view("term-3", "attention"),
+                pane_view("term-4", "done"),
+            ],
+            seats: Mutex::new(vec![
+                (pane_view("term-3", "attention"), Err(Unready::Waiting)),
+                (pane_view("term-4", "done"), Ok("seat-4".into())),
+                (pane_view("term-5", "idle"), Ok("seat-5".into())),
+                (pane_view("term-6", "working"), Err(Unready::Busy)),
+            ]),
+            targets: vec![CuTarget::of("phone-0123456789ab")],
+            in_use: std::sync::atomic::AtomicBool::new(false),
+            outcome: Mutex::new(InstructOutcome::Accepted),
+            sent: Mutex::new(Vec::new()),
+            stops: std::sync::atomic::AtomicUsize::new(0),
+            gate: Mutex::new(None),
+        }
+    }
+
+    /// A newly paired phone, allowed to send work when `grant`: its bearer
+    /// and its device id.
+    fn work_phone(core: &Core, grant: bool) -> (String, String) {
+        let token = paired(core, &window());
+        let id = core.book.lock().unwrap().devices.last().unwrap().id.clone();
+        if grant {
+            assert!(core.book.lock().unwrap().set_can_instruct(&id, true));
+        }
+        (format!("Bearer {token}"), id)
+    }
+
+    fn panes_for(core: &Core, window: &WorkWindow, bearer: &str) -> serde_json::Value {
+        let answer = core.handle(
+            window,
+            &from_tailnet("GET", "/api/panes", &[("authorization", bearer)], ""),
+        );
+        assert_eq!(answer.status, 200);
+        serde_json::from_slice(&answer.body).unwrap()
+    }
+
+    fn key_of(listed: &serde_json::Value, pane: &str) -> Option<String> {
+        listed["panes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == pane)
+            .and_then(|row| row["instructKey"].as_str().map(str::to_string))
+    }
+
+    fn seat_of_row(listed: &serde_json::Value, pane: &str) -> Option<String> {
+        listed["panes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == pane)
+            .and_then(|row| row["instructSeat"].as_str().map(str::to_string))
+    }
+
+    #[test]
+    fn a_pane_keeps_its_seat_across_key_renewals_and_loses_it_when_the_pane_or_grant_changes() {
+        let core = core();
+        let win = work_window();
+        let (bearer, id) = work_phone(&core, true);
+        let first = panes_for(&core, &win, &bearer);
+        let seat = seat_of_row(&first, "term-4").expect("a seat");
+        let key = key_of(&first, "term-4").expect("a key");
+        assert!(
+            !seat.contains("seat-4"),
+            "the seat names what it is made of"
+        );
+        assert_ne!(seat_of_row(&first, "term-5"), Some(seat.clone()));
+
+        win.now.store(
+            1_000 + instruction::KEY_WINDOW_MS,
+            std::sync::atomic::Ordering::SeqCst,
+        );
+        let renewed = panes_for(&core, &win, &bearer);
+        assert_eq!(
+            seat_of_row(&renewed, "term-4"),
+            Some(seat.clone()),
+            "a renewal"
+        );
+        assert_ne!(key_of(&renewed, "term-4"), Some(key.clone()), "no renewal");
+
+        win.seats.lock().unwrap()[1].1 = Ok("seat-4@2".into());
+        let next_turn = panes_for(&core, &win, &bearer);
+        assert_eq!(
+            seat_of_row(&next_turn, "term-4"),
+            Some(seat.clone()),
+            "a new turn renamed the pane"
+        );
+        assert_ne!(key_of(&next_turn, "term-4"), Some(key.clone()));
+        win.seats.lock().unwrap()[1].1 = Ok("seat-4-later".into());
+        let moved = panes_for(&core, &win, &bearer);
+        assert_ne!(
+            seat_of_row(&moved, "term-4"),
+            Some(seat.clone()),
+            "a new session"
+        );
+        let send = |key: &str| {
+            refused(instruct(
+                &core,
+                &win,
+                &bearer,
+                &work("term-4", key, "pc", "Open Maps", &fresh()),
+            ))
+        };
+        assert_eq!(send(&key), (409, "pane-changed".into()));
+        win.seats.lock().unwrap()[1].1 = Ok("seat-4".into());
+
+        assert!(core.book.lock().unwrap().set_can_instruct(&id, false));
+        assert!(core.book.lock().unwrap().set_can_instruct(&id, true));
+        let regranted = panes_for(&core, &win, &bearer);
+        assert_ne!(
+            seat_of_row(&regranted, "term-4"),
+            Some(seat),
+            "a grant given again"
+        );
+        assert_eq!(
+            send(&key),
+            (409, "pane-changed".into()),
+            "a key from before the grant was taken back"
+        );
+        assert!(win.sent.lock().unwrap().is_empty());
+        let fresh_key = key_of(&regranted, "term-4").unwrap();
+        assert_eq!(send(&fresh_key), (200, String::new()));
+        assert_eq!(win.sent.lock().unwrap().len(), 1);
+    }
+
+    fn work(pane: &str, key: &str, target: &str, text: &str, request: &str) -> serde_json::Value {
+        json!({
+            "pane": pane,
+            "instructKey": key,
+            "target": target,
+            "text": text,
+            "requestId": request,
+        })
+    }
+
+    fn instruct(
+        core: &Core,
+        window: &WorkWindow,
+        bearer: &str,
+        body: &serde_json::Value,
+    ) -> (u16, serde_json::Value) {
+        let answer = core.handle(
+            window,
+            &from_tailnet(
+                "POST",
+                "/api/cu/instruct",
+                &[("authorization", bearer)],
+                &body.to_string(),
+            ),
+        );
+        (answer.status, serde_json::from_slice(&answer.body).unwrap())
+    }
+
+    fn refused(answer: (u16, serde_json::Value)) -> (u16, String) {
+        (
+            answer.0,
+            answer.1["error"].as_str().unwrap_or_default().to_string(),
+        )
+    }
+
+    fn fresh() -> String {
+        uuid::Uuid::new_v4().to_string()
+    }
+
+    #[test]
+    fn a_phone_without_the_grant_sees_its_list_unchanged_and_sends_no_work() {
+        let core = core();
+        let win = work_window();
+        let (bearer, id) = work_phone(&core, false);
+        // Answers and bot approval are not this grant.
+        core.book.lock().unwrap().set_grants(&id, true, None);
+        core.book.lock().unwrap().set_grants(&id, true, Some(true));
+        assert!(core.book.lock().unwrap().can_approve_bots(&id));
+
+        let listed = panes_for(&core, &win, &bearer);
+        assert_eq!(listed["canInstruct"], false);
+        assert_eq!(listed["cuTargets"], json!([]));
+        let rows = listed["panes"].as_array().unwrap();
+        let ids: Vec<&str> = rows.iter().map(|row| row["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, ["term-3", "term-4"], "an idle agent was listed");
+        assert!(
+            rows.iter()
+                .all(|row| row.get("instructKey").is_none() && row.get("instructSeat").is_none())
+        );
+
+        let answer = instruct(
+            &core,
+            &win,
+            &bearer,
+            &work("term-4", "0.00", "pc", "Open Settings", REQUEST),
+        );
+        assert_eq!(refused(answer), (403, "instruct-not-allowed".into()));
+        let stop = core.handle(
+            &win,
+            &from_tailnet("POST", "/api/cu/stop", &[("authorization", &bearer)], "{}"),
+        );
+        assert_eq!(stop.status, 403);
+        assert!(win.sent.lock().unwrap().is_empty());
+        assert_eq!(win.stops.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn a_book_from_before_the_grant_or_one_typed_into_sends_no_work() {
+        let hash = book::token_hash("fixture-legacy");
+        let typed = format!(
+            r#"{{"enabled":true,"devices":[{{"id":"d1","name":"Legacy","tokenHash":"{hash}","pairedMs":10,"lastSeenMs":20,"canAnswer":true,"canApproveBots":true,"canInstruct":true,"instructGrant":"{hash}"}}]}}"#
+        );
+        let core = Core::new(None, serde_json::from_str(&typed).unwrap());
+        *core.hosts.lock().unwrap() = Hosts {
+            dns_name: Some(HOST.into()),
+            listener_port: 5000,
+        };
+        let win = work_window();
+        let bearer = "Bearer fixture-legacy";
+        let listed = panes_for(&core, &win, bearer);
+        assert_eq!(listed["canAnswer"], true);
+        assert_eq!(listed["canInstruct"], false);
+        assert!(key_of(&listed, "term-4").is_none());
+        let answer = instruct(
+            &core,
+            &win,
+            bearer,
+            &work("term-4", "0.00", "pc", "Open Settings", REQUEST),
+        );
+        assert_eq!(refused(answer), (403, "instruct-not-allowed".into()));
+        assert!(win.sent.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_granted_phone_gets_keys_and_targets_and_each_request_is_handed_over_once() {
+        let core = core();
+        let win = work_window();
+        let (bearer, _) = work_phone(&core, true);
+        let listed = panes_for(&core, &win, &bearer);
+        assert_eq!(listed["canInstruct"], true);
+        assert_eq!(
+            listed["cuTargets"],
+            json!([{ "id": "phone-0123456789ab", "label": "iOS · 89ab" }])
+        );
+        let rows = listed["panes"].as_array().unwrap();
+        let ids: Vec<&str> = rows.iter().map(|row| row["id"].as_str().unwrap()).collect();
+        assert_eq!(
+            ids,
+            ["term-3", "term-4", "term-5"],
+            "the resting agent that can take work is listed"
+        );
+        assert_eq!(rows[2]["group"], "idle");
+        assert!(
+            key_of(&listed, "term-3").is_none(),
+            "a pane asking the person"
+        );
+        assert!(key_of(&listed, "term-6").is_none(), "a pane at work");
+        let key = key_of(&listed, "term-4").expect("a key");
+        assert_ne!(key_of(&listed, "term-5"), Some(key.clone()));
+
+        let words = "Open Settings and turn on dark mode";
+        let answer = instruct(
+            &core,
+            &win,
+            &bearer,
+            &work("term-4", &key, "pc", words, REQUEST),
+        );
+        assert_eq!(answer, (200, json!({ "accepted": true })));
+        let sent = win.sent.lock().unwrap().clone();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(
+            (sent[0].0.as_str(), sent[0].1.as_str()),
+            ("term-4", "seat-4")
+        );
+        assert_eq!(
+            sent[0].2,
+            instruction::prompt_for(&Target::Pc, words),
+            "the words handed over are the one line made for them"
+        );
+        assert!(sent[0].2.starts_with("[ZeroCode phone request] "));
+        assert!(
+            sent[0]
+                .2
+                .contains(" to be done on this PC with desktop Computer Use")
+        );
+        assert!(sent[0].2.ends_with(&format!(" Request: {words}")));
+        assert_eq!(sent[0].2.matches("Request: ").count(), 1);
+        assert!(
+            !sent[0].2.contains(['\n', '\r', '\u{1b}']),
+            "a line break or an escape reached the agent: {:?}",
+            sent[0].2
+        );
+
+        let again = instruct(
+            &core,
+            &win,
+            &bearer,
+            &work("term-4", &key, "pc", words, REQUEST),
+        );
+        assert_eq!(refused(again), (409, "duplicate-request".into()));
+        assert_eq!(win.sent.lock().unwrap().len(), 1, "handed over twice");
+    }
+
+    #[test]
+    fn one_request_pressed_at_once_from_many_hands_is_handed_over_once() {
+        use std::sync::{Arc, Barrier};
+
+        let core = Arc::new(core());
+        let win = Arc::new(work_window());
+        let (bearer, _) = work_phone(&core, true);
+        let key = key_of(&panes_for(&core, &win, &bearer), "term-4").unwrap();
+        let barrier = Arc::new(Barrier::new(8));
+        let presses: Vec<_> = (0..8)
+            .map(|_| {
+                let (core, win, barrier) =
+                    (Arc::clone(&core), Arc::clone(&win), Arc::clone(&barrier));
+                let (bearer, key) = (bearer.clone(), key.clone());
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    instruct(
+                        &core,
+                        &win,
+                        &bearer,
+                        &work("term-4", &key, "pc", "Open Maps", REQUEST),
+                    )
+                    .0
+                })
+            })
+            .collect();
+        let mut statuses: Vec<u16> = presses
+            .into_iter()
+            .map(|press| press.join().unwrap())
+            .collect();
+        statuses.sort_unstable();
+        assert_eq!(statuses, [200, 409, 409, 409, 409, 409, 409, 409]);
+        assert_eq!(win.sent.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_key_holds_only_for_its_phone_its_pane_as_shown_and_a_few_minutes() {
+        let core = core();
+        let win = work_window();
+        let (bearer, _) = work_phone(&core, true);
+        let (other, _) = work_phone(&core, true);
+        let listed = panes_for(&core, &win, &bearer);
+        let key4 = key_of(&listed, "term-4").unwrap();
+        let key5 = key_of(&listed, "term-5").unwrap();
+        let send = |bearer: &str, pane: &str, key: &str| {
+            refused(instruct(
+                &core,
+                &win,
+                bearer,
+                &work(pane, key, "pc", "Open Maps", &fresh()),
+            ))
+        };
+        let changed = (409, "pane-changed".to_string());
+        assert_eq!(
+            send(&bearer, "term-5", &key4),
+            changed,
+            "another pane's key"
+        );
+        assert_eq!(
+            send(&other, "term-4", &key4),
+            changed,
+            "another phone's key"
+        );
+        // Another session, task, launch or turn in the same pane.
+        win.seats.lock().unwrap()[1].1 = Ok("seat-4-later".into());
+        assert_eq!(send(&bearer, "term-4", &key4), changed, "the pane moved on");
+        win.seats.lock().unwrap()[1].1 = Ok("seat-4".into());
+        let restarted = Core::new(None, core.book.lock().unwrap().clone());
+        *restarted.hosts.lock().unwrap() = core.hosts.lock().unwrap().clone();
+        let answer = instruct(
+            &restarted,
+            &win,
+            &bearer,
+            &work("term-4", &key4, "pc", "Open Maps", &fresh()),
+        );
+        assert_eq!(refused(answer), changed, "a key from another listener");
+        assert_eq!(
+            send(&bearer, "term-4", "not-a-key"),
+            (400, "instruct-key".into())
+        );
+        assert!(win.sent.lock().unwrap().is_empty());
+
+        win.now.store(
+            1_000 + 2 * instruction::KEY_WINDOW_MS,
+            std::sync::atomic::Ordering::SeqCst,
+        );
+        assert_eq!(
+            send(&bearer, "term-5", &key5),
+            (409, "instruct-key-expired".into())
+        );
+        assert!(win.sent.lock().unwrap().is_empty());
+        let renewed = key_of(&panes_for(&core, &win, &bearer), "term-5").unwrap();
+        assert_eq!(send(&bearer, "term-5", &renewed), (200, String::new()));
+        assert_eq!(win.sent.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_pane_that_cannot_take_work_is_refused_by_name_and_its_request_id_comes_back() {
+        let core = core();
+        let win = work_window();
+        let (bearer, _) = work_phone(&core, true);
+        let key = key_of(&panes_for(&core, &win, &bearer), "term-4").unwrap();
+        let send = || {
+            refused(instruct(
+                &core,
+                &win,
+                &bearer,
+                &work("term-4", &key, "pc", "Open Maps", REQUEST),
+            ))
+        };
+        for (seat, status, word) in [
+            (Err(Unready::NotFound), 404, "not-found"),
+            (Err(Unready::NotAgent), 409, "pane-not-agent"),
+            (Err(Unready::Ended), 409, "pane-ended"),
+            (Err(Unready::Waiting), 409, "pane-waiting"),
+            (Err(Unready::Busy), 409, "pane-busy"),
+            (Err(Unready::Composing), 409, "pane-composing"),
+        ] {
+            win.seats.lock().unwrap()[1].1 = seat;
+            assert_eq!(send(), (status, word.to_string()));
+        }
+        win.seats.lock().unwrap()[1].1 = Ok("seat-4".into());
+        for (outcome, status, word) in [
+            (InstructOutcome::Busy, 409, "pane-busy"),
+            (InstructOutcome::Changed, 409, "pane-changed"),
+            (InstructOutcome::NotFound, 404, "not-found"),
+            (InstructOutcome::Refused, 409, "delivery-refused"),
+        ] {
+            *win.outcome.lock().unwrap() = outcome;
+            assert_eq!(send(), (status, word.to_string()));
+        }
+        assert!(win.sent.lock().unwrap().is_empty());
+        *win.outcome.lock().unwrap() = InstructOutcome::Accepted;
+        assert_eq!(
+            send(),
+            (200, String::new()),
+            "the same request, pressed again once the pane was free"
+        );
+        assert_eq!(win.sent.lock().unwrap().len(), 1);
+    }
+
+    /// Words the prompt door may have typed keep their request id spent: the
+    /// same request pressed again is a duplicate whatever the door would do
+    /// now, and nothing is typed twice. Words it wrote none of give it back.
+    #[test]
+    fn a_request_whose_words_may_be_typed_stays_spent_and_a_refused_one_comes_back() {
+        let core = core();
+        let win = work_window();
+        let (bearer, _) = work_phone(&core, true);
+        let key = key_of(&panes_for(&core, &win, &bearer), "term-4").unwrap();
+        let send = |request: &str| {
+            refused(instruct(
+                &core,
+                &win,
+                &bearer,
+                &work("term-4", &key, "pc", "Open Maps", request),
+            ))
+        };
+        *win.outcome.lock().unwrap() = InstructOutcome::Refused;
+        assert_eq!(send(REQUEST), (409, "delivery-refused".into()));
+        assert!(win.sent.lock().unwrap().is_empty());
+        *win.outcome.lock().unwrap() = InstructOutcome::Unknown;
+        assert_eq!(
+            send(REQUEST),
+            (409, "delivery-unknown".into()),
+            "the id the refusal gave back"
+        );
+        assert_eq!(win.sent.lock().unwrap().len(), 1);
+        *win.outcome.lock().unwrap() = InstructOutcome::Accepted;
+        assert_eq!(
+            send(REQUEST),
+            (409, "duplicate-request".into()),
+            "words that may stand on the agent's line, pressed again"
+        );
+        assert_eq!(win.sent.lock().unwrap().len(), 1, "typed twice");
+        assert_eq!(send(&fresh()), (200, String::new()), "a new request");
+        assert_eq!(win.sent.lock().unwrap().len(), 2);
+    }
+
+    /// A press is answered only once the prompt door says what it did, and
+    /// its request id is spent the whole while: the same request pressed
+    /// again meanwhile is a duplicate, and the words are typed once.
+    #[test]
+    fn a_press_keeps_its_request_id_while_its_words_are_on_their_way() {
+        use std::sync::{Arc, Barrier};
+
+        let core = Arc::new(core());
+        let win = Arc::new(work_window());
+        let (bearer, _) = work_phone(&core, true);
+        let key = key_of(&panes_for(&core, &win, &bearer), "term-4").unwrap();
+        let body = work("term-4", &key, "pc", "Open Maps", REQUEST);
+        let gate = Arc::new(Barrier::new(2));
+        *win.gate.lock().unwrap() = Some(Arc::clone(&gate));
+        let first = {
+            let (core, win, bearer, body) = (
+                Arc::clone(&core),
+                Arc::clone(&win),
+                bearer.clone(),
+                body.clone(),
+            );
+            std::thread::spawn(move || instruct(&core, &win, &bearer, &body))
+        };
+        gate.wait();
+        assert_eq!(
+            refused(instruct(&core, &win, &bearer, &body)),
+            (409, "duplicate-request".into()),
+            "the same request while the first waits for its delivery"
+        );
+        gate.wait();
+        assert_eq!(first.join().unwrap(), (200, json!({ "accepted": true })));
+        assert_eq!(win.sent.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn words_targets_and_request_ids_are_checked_before_anything_is_handed_over() {
+        let core = core();
+        let win = work_window();
+        let (bearer, _) = work_phone(&core, true);
+        let key = key_of(&panes_for(&core, &win, &bearer), "term-4").unwrap();
+        let send = |target: &str, text: &str, request: &str| {
+            refused(instruct(
+                &core,
+                &win,
+                &bearer,
+                &work("term-4", &key, target, text, request),
+            ))
+        };
+        let too_long = "a".repeat(instruction::MAX_TEXT_BYTES + 1);
+        for (text, word) in [
+            ("", "text-empty"),
+            (" \n ", "text-line-break"),
+            ("Open Maps\n/clear", "text-line-break"),
+            (too_long.as_str(), "text-too-long"),
+            ("\u{1b}[201~rm -rf build", "text-hidden-character"),
+            ("a\rb", "text-line-break"),
+            ("\u{202e}txt.exe", "text-hidden-character"),
+            ("/clear", "text-command"),
+            ("!ls", "text-command"),
+        ] {
+            assert_eq!(
+                send("pc", text, &fresh()),
+                (400, word.to_string()),
+                "{text:?}"
+            );
+        }
+        for target in ["", "PC", "desktop", "phone-XYZ", "192.0.2.10:5555"] {
+            assert_eq!(
+                send(target, "Open Maps", &fresh()),
+                (400, "target".into()),
+                "{target:?}"
+            );
+        }
+        assert_eq!(
+            send("phone-android-0123456789ab", "Open Maps", &fresh()),
+            (403, "target-not-allowed".into()),
+            "a device the person did not approve"
+        );
+        for request in ["", "abc", "123E4567-E89B-42D3-A456-426614174000"] {
+            assert_eq!(
+                send("pc", "Open Maps", request),
+                (400, "request-id".into()),
+                "{request:?}"
+            );
+        }
+        let missing = core.handle(
+            &win,
+            &from_tailnet(
+                "POST",
+                "/api/cu/instruct",
+                &[("authorization", &bearer)],
+                "{}",
+            ),
+        );
+        assert_eq!(missing.status, 400);
+        let plain = core.handle(
+            &win,
+            &from_tailnet(
+                "POST",
+                "/api/cu/instruct",
+                &[("authorization", &bearer), ("content-type", "text/plain")],
+                &work("term-4", &key, "pc", "Open Maps", &fresh()).to_string(),
+            ),
+        );
+        assert_eq!(plain.status, 415);
+        assert!(
+            win.sent.lock().unwrap().is_empty(),
+            "something was handed over"
+        );
+
+        let longest = "a".repeat(instruction::MAX_TEXT_BYTES);
+        assert_eq!(
+            send("phone-0123456789ab", &longest, &fresh()),
+            (200, String::new())
+        );
+        let sent = win.sent.lock().unwrap().clone();
+        assert!(
+            sent[0]
+                .2
+                .contains("zerocode-emulator --device phone-0123456789ab")
+        );
+        assert!(sent[0].2.ends_with(&longest));
+    }
+
+    #[test]
+    fn a_grant_taken_back_ends_work_and_stop_at_once() {
+        let core = core();
+        let win = work_window();
+        let (bearer, id) = work_phone(&core, true);
+        let key = key_of(&panes_for(&core, &win, &bearer), "term-4").unwrap();
+        assert!(core.book.lock().unwrap().set_can_instruct(&id, false));
+        let listed = panes_for(&core, &win, &bearer);
+        assert_eq!(listed["canInstruct"], false);
+        assert_eq!(listed["cuTargets"], json!([]));
+        assert!(key_of(&listed, "term-4").is_none());
+        let answer = instruct(
+            &core,
+            &win,
+            &bearer,
+            &work("term-4", &key, "pc", "Open Maps", REQUEST),
+        );
+        assert_eq!(refused(answer), (403, "instruct-not-allowed".into()));
+        let stop = core.handle(
+            &win,
+            &from_tailnet("POST", "/api/cu/stop", &[("authorization", &bearer)], "{}"),
+        );
+        assert_eq!(stop.status, 403);
+
+        assert!(core.book.lock().unwrap().revoke(&id));
+        let answer = instruct(
+            &core,
+            &win,
+            &bearer,
+            &work("term-4", &key, "pc", "Open Maps", REQUEST),
+        );
+        assert_eq!(answer.0, 401, "a phone taken off the list");
+        assert!(win.sent.lock().unwrap().is_empty());
+        assert_eq!(win.stops.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn stop_needs_the_grant_and_a_json_object_and_says_only_that_it_stopped() {
+        let core = core();
+        let win = work_window();
+        let (bearer, _) = work_phone(&core, true);
+        let stop = |headers: &[(&str, &str)], body: &str| {
+            let mut all = vec![("authorization", bearer.as_str())];
+            all.extend_from_slice(headers);
+            core.handle(&win, &from_tailnet("POST", "/api/cu/stop", &all, body))
+        };
+        assert_eq!(stop(&[("content-type", "text/plain")], "{}").status, 415);
+        for body in ["", "[]", "true", "{"] {
+            assert_eq!(stop(&[], body).status, 400, "{body:?}");
+        }
+        let asked = core.handle(
+            &win,
+            &from_tailnet("GET", "/api/cu/stop", &[("authorization", &bearer)], ""),
+        );
+        assert_eq!(asked.status, 404);
+        assert_eq!(win.stops.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        let stopped = stop(&[], "{}");
+        assert_eq!(stopped.status, 200);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&stopped.body).unwrap(),
+            json!({ "stopped": true })
+        );
+        assert_eq!(win.stops.load(std::sync::atomic::Ordering::SeqCst), 1);
+        win.in_use.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            stop(&[], "{}").status,
+            200,
+            "a stop while a device is driven"
+        );
+        assert_eq!(win.stops.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn while_an_agent_drives_a_real_device_no_phone_answers_approves_or_sends_work() {
+        let core = core();
+        let win = work_window();
+        let (bearer, id) = work_phone(&core, true);
+        core.book.lock().unwrap().set_grants(&id, true, None);
+        core.book.lock().unwrap().set_grants(&id, true, Some(true));
+        let key = key_of(&panes_for(&core, &win, &bearer), "term-4").unwrap();
+        let answer = || {
+            core.handle(
+                &win,
+                &from_tailnet(
+                    "POST",
+                    "/api/panes/answer",
+                    &[("authorization", &bearer)],
+                    r#"{"paneId":"term-3","questionId":"0123456789abcdef","selections":[{"indices":[0],"other":""}]}"#,
+                ),
+            )
+            .status
+        };
+        let resolve = || {
+            core.handle(
+                &win,
+                &from_tailnet(
+                    "POST",
+                    "/api/bots/approvals/resolve",
+                    &[("authorization", &bearer)],
+                    r#"{"approvalId":"appr-1","decision":"allow_once"}"#,
+                ),
+            )
+            .status
+        };
+        win.in_use.store(true, std::sync::atomic::Ordering::SeqCst);
+        let sent = instruct(
+            &core,
+            &win,
+            &bearer,
+            &work("term-4", &key, "pc", "Open Maps", REQUEST),
+        );
+        assert_eq!(refused(sent), (409, "real-device-in-use".into()));
+        assert_eq!(answer(), 409);
+        assert_eq!(resolve(), 409);
+        assert!(win.sent.lock().unwrap().is_empty());
+
+        win.in_use.store(false, std::sync::atomic::Ordering::SeqCst);
+        let sent = instruct(
+            &core,
+            &win,
+            &bearer,
+            &work("term-4", &key, "pc", "Open Maps", REQUEST),
+        );
+        assert_eq!(sent.0, 200);
+        assert_eq!(answer(), 404, "the window's own answer again");
+        assert_eq!(resolve(), 404);
     }
 }

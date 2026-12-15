@@ -355,6 +355,7 @@ pub(super) fn click_on(
                     &snapshot,
                     MoneyAct::Press(x * snapshot.screen.width, y * snapshot.screen.height),
                 )?;
+                crate::emulator::mark_real_phone_input();
                 super::tap_at(&road.sdk, serial, x, y, size).map_err(backend_error)
             })
         })?;
@@ -382,6 +383,7 @@ pub(super) fn tap_on(road: &Road, handle: &str, x: f64, y: f64) -> Result<Value,
             policy(),
         )?;
         refuse_on_money_screen(&snapshot, MoneyAct::Press(f64::from(at_x), f64::from(at_y)))?;
+        crate::emulator::mark_real_phone_input();
         super::tap_at(&road.sdk, serial, x, y, size).map_err(backend_error)?;
         let settled = settle(road, serial, handle, &snapshot, Instant::now(), |_| true);
         Ok(settled_act(&settled))
@@ -407,6 +409,7 @@ pub(super) fn swipe_on(
                 to: (to.0 * width, to.1 * height),
             },
         )?;
+        crate::emulator::mark_real_phone_input();
         super::swipe_normalized(&road.sdk, serial, from, to, ms).map_err(backend_error)?;
         Ok(acted())
     })
@@ -431,6 +434,7 @@ pub(super) fn scroll_on(
                 to: (to.0 * width, to.1 * height),
             },
         )?;
+        crate::emulator::mark_real_phone_input();
         super::scroll_normalized(&road.sdk, serial, from, to).map_err(backend_error)?;
         Ok(acted())
     })
@@ -446,6 +450,7 @@ pub(super) fn text_on(road: &Road, handle: &str, text: &str) -> Result<Value, Pr
     }
     let typed = super::text_road(text).map_err(ProviderError::invalid_argument)?;
     drive(road, handle, |road, serial| {
+        crate::emulator::mark_real_phone_input();
         let ran = super::type_line(&road.sdk, serial, &typed, true).map_err(backend_error)?;
         match ran.status.code() {
             Some(0) => Ok(acted()),
@@ -487,6 +492,7 @@ pub(super) fn button_on(road: &Road, handle: &str, name: &str) -> Result<Value, 
             let (snapshot, _) = snapshot_on(road, serial, handle, true)?;
             refuse_on_money_screen(&snapshot, MoneyAct::Enter)?;
         }
+        crate::emulator::mark_real_phone_input();
         super::android_input_unlocked(&road.sdk, serial, &["keyevent", code])
             .map_err(backend_error)?;
         Ok(acted())
@@ -635,6 +641,7 @@ pub(crate) async fn install(handle: &str) -> Result<Value, ProviderError> {
     let helper = blocking(move |road| {
         let gate = gate(&gated);
         let _one_at_a_time = gate.lock().unwrap_or_else(PoisonError::into_inner);
+        crate::emulator::mark_real_phone_input();
         super::insert_dex_ready(&road.sdk, &serial).map_err(backend_error)
     })
     .await?;
@@ -684,6 +691,7 @@ pub(crate) async fn remove(handle: &str) -> Result<Value, ProviderError> {
     crate::emulator::wda::refuse_unless_allowed(decision)?;
     let note = if row.is_up() {
         let serial = row.serial;
+        crate::emulator::mark_real_phone_input();
         blocking(move |road| Ok(take_helper_off(road, &serial))).await?
     } else {
         "the phone is not reachable now; the text helper stays in its /data/local/tmp until it is connected and removed again"

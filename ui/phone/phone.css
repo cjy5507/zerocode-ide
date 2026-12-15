@@ -36,6 +36,7 @@ body {
   position: sticky;
   top: 0;
   display: flex;
+  flex-wrap: wrap;
   align-items: baseline;
   justify-content: space-between;
   gap: var(--space-2);
@@ -57,6 +58,36 @@ body {
   white-space: nowrap;
   color: var(--ink-mist);
   font: var(--type-label-13);
+}
+
+/* The stop rides the sticky bar, on a line of its own, so it is in reach
+ * wherever the list is scrolled to. */
+.phone-cu {
+  flex-basis: 100%;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2) var(--space-3);
+}
+
+.phone-cu-help {
+  flex: 1 1 12em;
+  min-width: 0;
+  margin: 0;
+  color: var(--ink-mist);
+  font: var(--type-label-12);
+}
+
+.phone-cu-state {
+  flex-basis: 100%;
+}
+
+/* A screen 480px tall or less would give most of itself to a sticky bar of
+ * three lines: there the bar scrolls with the page. */
+@media (max-height: 480px) {
+  .phone-bar {
+    position: static;
+  }
 }
 
 .phone-main {
@@ -148,7 +179,15 @@ body {
   box-shadow: none;
 }
 
-.phone-button:disabled {
+/* The one control that stops work on the PC wears the halt signal, ring and
+ * words, as the window's own destructive buttons do. */
+.phone-button--halt {
+  color: var(--signal-halt-ink);
+  box-shadow: 0 0 0 var(--rule-width) color-mix(in srgb, var(--signal-halt) 45%, var(--edge-rule));
+}
+
+.phone-button:disabled,
+.phone-button[aria-disabled="true"] {
   /* No disabled token exists; the button only waits on a request in flight. */
   opacity: 0.6;
   cursor: default;
@@ -163,6 +202,16 @@ body {
   margin: 0;
   color: var(--signal-halt-ink);
   font: var(--type-label-13);
+}
+
+.phone-note {
+  margin: 0;
+  color: var(--ink-mist);
+  font: var(--type-label-13);
+}
+
+.phone-note[data-tone="error"] {
+  color: var(--signal-halt-ink);
 }
 
 .phone-list {
@@ -222,6 +271,14 @@ body {
 
 .phone-row + .phone-row {
   box-shadow: inset 0 var(--rule-width) 0 var(--edge-rule);
+}
+
+/* A tapped notice's row takes the focus from the script, not from a key, so
+ * the ring answers `:focus`; the list clips what lies outside its rounded
+ * edge, so the ring is drawn inside the row. */
+.phone-row:focus {
+  outline: var(--focus-ring);
+  outline-offset: calc(-1 * var(--focus-ring-offset));
 }
 
 .phone-dot {
@@ -345,7 +402,8 @@ body {
   font: var(--type-label-12);
 }
 
-.phone-answer-other {
+.phone-answer-other,
+.phone-order-text {
   width: 100%;
   min-height: 44px;
   padding: 0 var(--space-3);
@@ -357,13 +415,22 @@ body {
   font: var(--type-label-14);
 }
 
-.phone-answer-other:focus-visible {
+.phone-answer-other:focus-visible,
+.phone-order-text:focus-visible {
   outline: var(--focus-ring);
   outline-offset: 0;
 }
 
-.phone-answer-other:disabled {
+.phone-answer-other:disabled,
+.phone-order-text:read-only {
   opacity: 0.6;
+}
+
+/* Three lines of the label-14 type, padded as a card's line is. */
+.phone-order-text {
+  display: block;
+  padding: var(--space-2) var(--space-3);
+  resize: vertical;
 }
 
 .phone-answer-actions {
@@ -371,8 +438,92 @@ body {
   justify-content: flex-end;
 }
 
-.phone-answer-submit {
+.phone-answer-submit,
+.phone-order-send {
   width: 100%;
+}
+
+/* An instruction to one agent, under its row: the row's own button opens it. */
+.phone-order {
+  display: grid;
+  gap: var(--space-3);
+  margin-top: var(--space-3);
+}
+
+.phone-order-toggle {
+  justify-self: start;
+}
+
+.phone-order-form {
+  display: grid;
+  gap: var(--space-3);
+  padding-top: var(--space-3);
+  border-top: var(--rule-width) solid var(--edge-rule);
+}
+
+.phone-order-to {
+  margin: 0;
+  color: var(--ink-chalk);
+  font: var(--type-heading-14);
+  /* A folder or agent name is one long word; it wraps here rather than
+   * pushing the row wider than the phone. */
+  overflow-wrap: break-word;
+}
+
+.phone-order-targets {
+  display: grid;
+  gap: var(--space-2);
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.phone-order-targets legend {
+  margin-bottom: var(--space-2);
+  padding: 0;
+  color: var(--ink-mist);
+  font: var(--type-label-13);
+}
+
+.phone-order-target {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  min-height: 44px;
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-md);
+  background: var(--surface-well);
+  box-shadow: var(--shadow-border);
+  font: var(--type-label-14);
+  cursor: pointer;
+}
+
+.phone-order-target span {
+  min-width: 0;
+  overflow-wrap: break-word;
+}
+
+/* The chosen place: the radio's dot, and a ring in the words' ink. */
+.phone-order-target:has(input:checked) {
+  box-shadow: 0 0 0 var(--rule-width) var(--ink-chalk);
+}
+
+.phone-order-target input {
+  flex: none;
+  width: var(--space-4);
+  height: var(--space-4);
+  margin: 0;
+  accent-color: var(--ink-chalk);
+}
+
+.phone-order-target input:focus-visible {
+  outline: var(--focus-ring);
+  outline-offset: var(--focus-ring-offset);
+}
+
+.phone-order-target input:disabled {
+  cursor: default;
 }
 
 @media (prefers-reduced-motion: reduce) {

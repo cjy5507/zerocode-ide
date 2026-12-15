@@ -113,12 +113,17 @@ pub(crate) const PERSON_ONLY_COMMANDS: &[&str] = &[
     "remove_remote_server",
     // The phone link opens a tailnet port, mints a pairing code, drops a
     // phone, or sends to it — the person's door, never an agent's press.
+    // So is a phone's grant to send work to an agent and stop Computer Use,
+    // a TLS road and the answer to a phone that asks to pair on it.
     "phone_link_enable",
     "phone_link_disable",
     "phone_link_new_code",
     "phone_link_revoke",
     "phone_link_test_push",
     "phone_link_set_device_can_answer",
+    "phone_link_set_device_can_instruct",
+    "phone_link_enable_tls",
+    "phone_link_confirm_pairing",
     "save_remote_workspace",
     "remove_remote_workspace",
     "set_opencode_cookie",

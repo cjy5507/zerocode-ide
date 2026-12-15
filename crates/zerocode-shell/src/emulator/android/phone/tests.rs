@@ -642,3 +642,134 @@ fn a_phone_the_person_has_not_allowed_is_neither_poked_nor_offered() {
     );
     assert_eq!(allowed.commands(), ["devices -l"]);
 }
+
+/// How many inputs `act` marked for the phones (`phone_link`), and its answer.
+fn inputs_marked_by<T>(act: impl FnOnce() -> T) -> (T, u32) {
+    let before = crate::emulator::real_phone_inputs();
+    let done = act();
+    (done, crate::emulator::real_phone_inputs() - before)
+}
+
+/// An agent's input on a real Android phone keeps the phones from answering
+/// for a while (`phone_link`), marked once just before the command that
+/// presses — a tap, a drag, a scroll, typing, a button — after every guard. A
+/// read, the person's keep-awake poke and a verb refused before anything was
+/// pressed mark nothing.
+#[test]
+fn only_a_command_that_presses_the_phone_marks_its_input() {
+    let bench = Bench::new(true);
+    let handle = Bench::handle();
+    let road = &bench.road;
+    for (what, (done, inputs)) in [
+        (
+            "a tap",
+            inputs_marked_by(|| tap_on(road, &handle, 0.5, 0.25).map(drop)),
+        ),
+        (
+            "a swipe",
+            inputs_marked_by(|| swipe_on(road, &handle, (0.5, 0.8), (0.5, 0.2), None).map(drop)),
+        ),
+        (
+            "a scroll",
+            inputs_marked_by(|| scroll_on(road, &handle, (0.5, 0.8), (0.5, 0.2)).map(drop)),
+        ),
+        (
+            "typing",
+            inputs_marked_by(|| text_on(road, &handle, "hello").map(drop)),
+        ),
+        (
+            "home",
+            inputs_marked_by(|| button_on(road, &handle, "home").map(drop)),
+        ),
+        (
+            "back",
+            inputs_marked_by(|| button_on(road, &handle, "back").map(drop)),
+        ),
+        (
+            "enter",
+            inputs_marked_by(|| button_on(road, &handle, "enter").map(drop)),
+        ),
+    ] {
+        done.expect(what);
+        assert_eq!(inputs, 1, "{what}");
+    }
+    for (what, (done, inputs)) in [
+        (
+            "a tree",
+            inputs_marked_by(|| tree_on(road, &handle).map(drop)),
+        ),
+        (
+            "a look",
+            inputs_marked_by(|| marks_on(road, &handle).map(drop)),
+        ),
+        (
+            "a picture",
+            inputs_marked_by(|| screenshot_on(road, &handle).map(drop)),
+        ),
+        (
+            "the person's keep-awake poke",
+            inputs_marked_by(|| awake_poke_on(road, &handle)),
+        ),
+    ] {
+        done.expect(what);
+        assert_eq!(inputs, 0, "{what}");
+    }
+
+    bench.write("tree.xml", TRANSFER);
+    for (what, (done, inputs)) in [
+        (
+            "the power key",
+            inputs_marked_by(|| button_on(road, &handle, "power").map(drop)),
+        ),
+        (
+            "a line break",
+            inputs_marked_by(|| text_on(road, &handle, "line\nbreak").map(drop)),
+        ),
+        (
+            "a tap on 보내기",
+            inputs_marked_by(|| tap_on(road, &handle, 0.5, 0.875).map(drop)),
+        ),
+        (
+            "a short drag",
+            inputs_marked_by(|| swipe_on(road, &handle, (0.5, 0.5), (0.5, 0.45), None).map(drop)),
+        ),
+        (
+            "a short scroll",
+            inputs_marked_by(|| scroll_on(road, &handle, (0.5, 0.5), (0.5, 0.45)).map(drop)),
+        ),
+        (
+            "enter on a transfer",
+            inputs_marked_by(|| button_on(road, &handle, "enter").map(drop)),
+        ),
+    ] {
+        assert!(done.is_err(), "{what} went");
+        assert_eq!(inputs, 0, "{what}");
+    }
+
+    bench.write(
+        "policy",
+        &OPEN.replace("mIsShowing=false", "mIsShowing=true"),
+    );
+    for (what, (done, inputs)) in [
+        (
+            "a tap",
+            inputs_marked_by(|| tap_on(road, &handle, 0.5, 0.25).map(drop)),
+        ),
+        (
+            "typing",
+            inputs_marked_by(|| text_on(road, &handle, "hello").map(drop)),
+        ),
+        (
+            "home",
+            inputs_marked_by(|| button_on(road, &handle, "home").map(drop)),
+        ),
+    ] {
+        assert_eq!(code_of(done), PHONE_LOCKED, "{what}");
+        assert_eq!(inputs, 0, "{what} on a locked phone");
+    }
+
+    let refused = Bench::new(false);
+    let (tapped, inputs) = inputs_marked_by(|| tap_on(&refused.road, &handle, 0.5, 0.25));
+    assert_eq!(code_of(tapped), PHONE_NOT_ALLOWED);
+    assert_eq!(inputs, 0, "no consent");
+}
