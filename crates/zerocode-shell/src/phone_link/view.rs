@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 use serde::Serialize;
 use sha2::{Digest as _, Sha256};
 use zerocode_core::ask::{AskPrompt, AskSelection};
-use zerocode_core::board::Bucket;
+use zerocode_core::board::{BoardCardAutonomy, Bucket};
 
 use super::server::PaneView;
 
@@ -106,6 +106,9 @@ pub(crate) struct RawPane<'a> {
     pub(crate) term: u32,
     pub(crate) agent: &'a str,
     pub(crate) state: &'a str,
+    /// The ledger's word for the pane's worker, empty when no ledger seated it.
+    pub(crate) ledger: &'a str,
+    pub(crate) autonomy: Option<&'a BoardCardAutonomy>,
     pub(crate) at: i64,
     pub(crate) state_started_at: i64,
     pub(crate) worktree: Option<&'a str>,
@@ -136,7 +139,7 @@ fn task_word(task_id: Option<&str>) -> Option<String> {
 }
 
 pub(crate) fn project(raw: &RawPane<'_>) -> Option<PaneView> {
-    let bucket = Bucket::of_word(raw.state);
+    let bucket = Bucket::of_pane(raw.state, raw.ledger, raw.autonomy);
     let group = match bucket {
         Bucket::Attention => "attention",
         Bucket::Working => "working",
@@ -298,6 +301,8 @@ mod tests {
             term: 7,
             agent: "claude",
             state,
+            ledger: "",
+            autonomy: None,
             at: 50,
             state_started_at: 40,
             worktree: Some("/srv/fixture/secret-client/checkout-a"),

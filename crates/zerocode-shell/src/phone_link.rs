@@ -1094,7 +1094,7 @@ fn validate_answer_target(
     if agent.approval.is_some() {
         return Err(server::AnswerOutcome::PermissionExcluded);
     }
-    if zerocode_core::board::Bucket::of_word(&agent.state)
+    if zerocode_core::board::Bucket::of_pane(&agent.state, &agent.ledger, agent.autonomy.as_ref())
         != zerocode_core::board::Bucket::Attention
     {
         return Err(server::AnswerOutcome::QuestionChanged);
@@ -1126,6 +1126,8 @@ fn project_agent(
         term: agent.term,
         agent: agent.agent,
         state: &agent.state,
+        ledger: &agent.ledger,
+        autonomy: agent.autonomy.as_ref(),
         at: agent.at,
         state_started_at: agent.state_started_at,
         worktree,
@@ -1352,13 +1354,12 @@ pub(crate) async fn phone_link_revoke(id: String) -> Result<LinkStatus, String> 
 pub(crate) async fn phone_link_set_device_can_answer(
     id: String,
     can_answer: bool,
+    can_approve_bots: Option<bool>,
 ) -> Result<LinkStatus, String> {
     let _crumb = crate::crumbs::Command::enter("phone_link_set_device_can_answer");
     blocking(move || {
         let link = the_link()?;
-        link.write_book(|book| {
-            book.set_can_answer(&id, can_answer);
-        });
+        link.write_book(|book| book.set_grants(&id, can_answer, can_approve_bots));
         Ok(link.status())
     })
     .await
@@ -2005,5 +2006,131 @@ mod tests {
             serde_json::from_slice::<serde_json::Value>(&answer_scraped.body).unwrap()["error"],
             "permission-not-allowed"
         );
+    }
+
+    /// The phone reads a pane by the board's lifecycle rules — the ledger's
+    /// verdict and zo's autonomy report — and by none of the board's screen
+    /// rules: an old question still asks, and a finished run stays finished.
+    #[test]
+    fn the_phone_reads_a_pane_by_the_ledger_and_autonomy_but_not_by_the_screen() {
+        use super::server::AnswerOutcome;
+        use super::view;
+        use crate::window_runtime::PaneAgent;
+        use zerocode_core::ask::{AskOption, AskPrompt, AskQuestion, AskSelection};
+        use zerocode_core::board::{BoardCardAutonomy, BoardCardGoal};
+
+        let prompt = AskPrompt {
+            questions: vec![AskQuestion {
+                question: "Which mode?".into(),
+                header: None,
+                multi_select: false,
+                options: vec![
+                    AskOption {
+                        label: "Fast".into(),
+                        description: None,
+                    },
+                    AskOption {
+                        label: "Safe".into(),
+                        description: None,
+                    },
+                ],
+            }],
+        };
+        let goal = |phase: &str| BoardCardAutonomy {
+            goal: Some(BoardCardGoal {
+                phase: phase.into(),
+                next_at: None,
+                gates_passed: 0,
+                gates_total: 1,
+                action_turns: 1,
+                stalled_turns: 0,
+                pause_reason: None,
+            }),
+            ..BoardCardAutonomy::default()
+        };
+        let pane = |state: &str, ledger: &str, autonomy: Option<BoardCardAutonomy>| PaneAgent {
+            term: 21,
+            agent: "claude",
+            state: state.to_string(),
+            ledger: ledger.to_string(),
+            hearing: "heard",
+            hearing_at: 1,
+            // Long before any clock the board would decay by.
+            at: 1,
+            state_started_at: 1,
+            resumable: false,
+            parent: None,
+            you: None,
+            said: None,
+            ask: None,
+            ask_prompt: Some(prompt.clone()),
+            ask_from_hook: true,
+            approval: None,
+            autonomy,
+        };
+        let group = |agent: &PaneAgent| {
+            super::project_agent(agent, Some("/Users/dev/checkout-a"), None).map(|view| view.group)
+        };
+        let pick = vec![AskSelection {
+            indices: vec![0],
+            other: String::new(),
+        }];
+        let answer = |agent: &PaneAgent| {
+            let since = view::waiting_since_ms(agent.state_started_at, agent.at);
+            let question_id = view::question_id(agent.term, agent.agent, &prompt, since);
+            super::validate_answer_target(Some(agent.clone()), agent.term, &question_id, &pick)
+                .map(|_| ())
+        };
+
+        // A question nobody retired is still a question, however old.
+        let asking = pane("needs-attention", "", None);
+        let shown = super::project_agent(&asking, None, None).expect("a question projects");
+        assert_eq!(shown.group, "attention");
+        assert!(shown.question.is_some());
+        assert_eq!(answer(&asking), Ok(()));
+        for word in [
+            "active",
+            "reclaimable",
+            "retained",
+            "orphaned",
+            "hibernating",
+        ] {
+            let live = pane("needs-attention", word, None);
+            assert_eq!(group(&live), Some("attention"), "{word}");
+            assert_eq!(answer(&live), Ok(()), "{word}");
+        }
+
+        // A retired worker's question has nobody left to hear the answer.
+        for word in ["release_pending", "release_unknown", "released", "sleeping"] {
+            let retired = pane("needs-attention", word, None);
+            let shown = super::project_agent(&retired, None, None).expect("an ending is drawn");
+            assert_eq!(shown.group, "done", "{word}");
+            assert_eq!(shown.waiting, None, "{word}");
+            assert!(shown.question.is_none(), "{word}");
+            assert_eq!(
+                answer(&retired),
+                Err(AnswerOutcome::QuestionChanged),
+                "{word}"
+            );
+            assert_eq!(group(&pane("working", word, None)), Some("done"), "{word}");
+            assert_eq!(
+                group(&pane("done", word, Some(goal("running")))),
+                Some("done"),
+                "{word}: a retired run stays where its ending is read"
+            );
+        }
+
+        // A finished run stays on the phone: no one there has seen it yet.
+        assert_eq!(group(&pane("done", "", None)), Some("done"));
+        // A running goal keeps a finished turn at work; a paused one rests.
+        assert_eq!(
+            group(&pane("done", "", Some(goal("running")))),
+            Some("working")
+        );
+        assert_eq!(group(&pane("done", "", Some(goal("paused")))), None);
+        // A pause never silences a question the agent is asking.
+        let paused_asking = pane("needs-attention", "", Some(goal("paused")));
+        assert_eq!(group(&paused_asking), Some("attention"));
+        assert_eq!(answer(&paused_asking), Ok(()));
     }
 }

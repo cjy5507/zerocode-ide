@@ -57,6 +57,11 @@ pub(crate) struct Device {
     pub(crate) push: Option<PushTarget>,
     #[serde(default)]
     pub(crate) can_answer: bool,
+    /// Whether this phone may resolve a bot's tool approval, once at a time.
+    /// Its own grant, never implied by `can_answer`: a book written before
+    /// it existed approves nothing.
+    #[serde(default)]
+    pub(crate) can_approve_bots: bool,
 }
 
 /// A browser's push subscription, as `PushSubscription.toJSON()` gives it.
@@ -78,6 +83,7 @@ pub(crate) struct DeviceView {
     pub(crate) last_seen_ms: i64,
     pub(crate) push: bool,
     pub(crate) can_answer: bool,
+    pub(crate) can_approve_bots: bool,
 }
 
 pub(crate) fn token_hash(token: &str) -> String {
@@ -129,14 +135,20 @@ impl Book {
             last_seen_ms: now_ms,
             push: None,
             can_answer: false,
+            can_approve_bots: false,
         });
         self.devices.last().expect("just pushed")
     }
 
+    /// Bot approval rides on answering: it does not outlive a phone made
+    /// read-only, and answers turned back on do not bring it back.
     pub(crate) fn set_can_answer(&mut self, id: &str, can_answer: bool) -> bool {
         let Some(device) = self.devices.iter_mut().find(|device| device.id == id) else {
             return false;
         };
+        if !(device.can_answer && can_answer) {
+            device.can_approve_bots = false;
+        }
         device.can_answer = can_answer;
         true
     }
@@ -146,6 +158,41 @@ impl Book {
             .iter()
             .find(|device| device.id == id)
             .is_some_and(|device| device.can_answer)
+    }
+
+    /// Grant or take back bot approval. A phone that may not answer is
+    /// refused the grant, and `false` says nothing changed.
+    pub(crate) fn set_can_approve_bots(&mut self, id: &str, allowed: bool) -> bool {
+        let Some(device) = self.devices.iter_mut().find(|device| device.id == id) else {
+            return false;
+        };
+        if allowed && !device.can_answer {
+            return false;
+        }
+        device.can_approve_bots = allowed;
+        true
+    }
+
+    pub(crate) fn can_approve_bots(&self, id: &str) -> bool {
+        self.devices
+            .iter()
+            .find(|device| device.id == id)
+            .is_some_and(|device| device.can_answer && device.can_approve_bots)
+    }
+
+    /// One press on a phone's row. Bot approval changes only when the press
+    /// names it, and it is set before answers: a phone that could not answer
+    /// yet is refused it, so the press that turns answers on never grants it.
+    pub(crate) fn set_grants(
+        &mut self,
+        id: &str,
+        can_answer: bool,
+        can_approve_bots: Option<bool>,
+    ) {
+        if let Some(allowed) = can_approve_bots {
+            self.set_can_approve_bots(id, allowed);
+        }
+        self.set_can_answer(id, can_answer);
     }
 
     pub(crate) fn revoke(&mut self, id: &str) -> bool {
@@ -180,6 +227,7 @@ impl Book {
                 last_seen_ms: device.last_seen_ms,
                 push: device.push.is_some(),
                 can_answer: device.can_answer,
+                can_approve_bots: device.can_answer && device.can_approve_bots,
             })
             .collect()
     }
@@ -557,5 +605,105 @@ mod tests {
         assert_eq!(book.devices.len(), 1);
         assert!(!book.devices[0].can_answer);
         assert!(!book.can_answer("d1"));
+    }
+
+    #[test]
+    fn bot_approval_is_its_own_grant_that_needs_answers_and_never_outlives_them() {
+        let mut book = Book::default();
+        book.pair("Phone", "fixture-token", "d1".into(), 10);
+        assert!(!book.can_approve_bots("d1"));
+        assert!(!book.views()[0].can_approve_bots);
+        assert!(
+            !book.set_can_approve_bots("d1", true),
+            "a read-only phone was granted bot approval"
+        );
+        assert!(!book.can_approve_bots("d1"));
+
+        assert!(book.set_can_answer("d1", true));
+        assert!(
+            !book.can_approve_bots("d1"),
+            "answering implied bot approval"
+        );
+        assert!(book.set_can_approve_bots("d1", true));
+        assert!(book.can_approve_bots("d1"));
+        assert!(book.views()[0].can_approve_bots);
+        assert!(book.set_can_answer("d1", true));
+        assert!(
+            book.can_approve_bots("d1"),
+            "asking for answers again took the grant"
+        );
+
+        assert!(book.set_can_answer("d1", false));
+        assert!(!book.can_approve_bots("d1"));
+        assert!(!book.views()[0].can_approve_bots);
+        assert!(book.set_can_answer("d1", true));
+        assert!(
+            !book.can_approve_bots("d1"),
+            "bot approval came back with answers"
+        );
+
+        assert!(book.set_can_approve_bots("d1", true));
+        assert!(book.set_can_approve_bots("d1", false));
+        assert!(!book.can_approve_bots("d1"));
+        assert!(book.can_answer("d1"), "taking bot approval took answers");
+        assert!(!book.set_can_approve_bots("missing", true));
+        assert!(!book.can_approve_bots("missing"));
+    }
+
+    #[test]
+    fn one_press_never_turns_answers_and_bot_approval_on_together() {
+        let mut book = Book::default();
+        book.pair("Phone", "fixture-token", "d1".into(), 10);
+        // A row drawn before the phone was made read-only still asks for both.
+        book.set_grants("d1", true, Some(true));
+        assert!(book.can_answer("d1"));
+        assert!(
+            !book.can_approve_bots("d1"),
+            "the press that turned answers on granted bot approval"
+        );
+        book.set_grants("d1", true, Some(true));
+        assert!(book.can_approve_bots("d1"));
+        book.set_grants("d1", true, None);
+        assert!(
+            book.can_approve_bots("d1"),
+            "a press about answers took the grant"
+        );
+        book.set_grants("d1", false, Some(true));
+        assert!(!book.can_answer("d1"));
+        assert!(!book.can_approve_bots("d1"));
+        book.set_grants("d1", true, None);
+        assert!(!book.can_approve_bots("d1"));
+        book.set_grants("missing", true, Some(true));
+        assert!(!book.can_approve_bots("missing"));
+    }
+
+    #[test]
+    fn an_answering_phone_from_an_older_book_approves_no_bot() {
+        let legacy = r#"{
+            "enabled": true,
+            "devices": [
+                {
+                    "id": "d1",
+                    "name": "Legacy phone",
+                    "tokenHash": "abc",
+                    "pairedMs": 10,
+                    "lastSeenMs": 20,
+                    "canAnswer": true
+                }
+            ]
+        }"#;
+        let book: Book = serde_json::from_str(legacy).expect("legacy json");
+        assert!(book.can_answer("d1"));
+        assert!(!book.can_approve_bots("d1"));
+        assert!(!book.views()[0].can_approve_bots);
+        // A grant kept without answers, as a hand-edited file could hold it,
+        // approves nothing and does not wake with answers.
+        let mut edited = book.clone();
+        edited.devices[0].can_answer = false;
+        edited.devices[0].can_approve_bots = true;
+        assert!(!edited.can_approve_bots("d1"));
+        assert!(!edited.views()[0].can_approve_bots);
+        assert!(edited.set_can_answer("d1", true));
+        assert!(!edited.can_approve_bots("d1"));
     }
 }

@@ -17,6 +17,7 @@ import { createServer } from "node:http";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, extname, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { runInNewContext } from "node:vm";
 import {
   SETTINGS_QUALITY_SPEC,
   axeViolations,
@@ -1055,9 +1056,18 @@ class StatefulBackend {
       exposure: "absent",
       pushReady: false,
       devices: [
-        { id: "phone-1", name: "Fixture phone", pairedMs: 1, lastSeenMs: 1, push: true, canAnswer: false },
+        {
+          id: "phone-1",
+          name: "Fixture phone",
+          pairedMs: 1,
+          lastSeenMs: 1,
+          push: true,
+          canAnswer: false,
+          canApproveBots: false,
+        },
       ],
     };
+    this.phoneLinkCodeLifetimeMs = 10 * 60 * 1000;
     this.nextRemoteTerm = 900;
     this.keyboardLayout = { category: "us" };
     this.pwshAvailable = true;
@@ -2619,16 +2629,21 @@ class StatefulBackend {
         };
         return clone(this.phoneLink);
       case "phone_link_disable": {
-        const { url: _url, ...rest } = this.phoneLink;
+        const { url: _url, codeExpiresMs: _code, ...rest } = this.phoneLink;
         this.phoneLink = { ...rest, enabled: false, listening: false, exposure: "absent" };
         return clone(this.phoneLink);
       }
-      case "phone_link_new_code": return {
-        code: "ABCD2345",
-        url: "https://host.example.test:10443/pair#ABCD2345",
-        expiresMs: Date.now() + 10 * 60 * 1000,
-        qrSvg: '<?xml version="1.0" standalone="yes"?><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 4 4"><path fill="currentColor" d="M0 0h1v1H0z"/></svg>',
-      };
+      case "phone_link_new_code": {
+        // The native side keeps the one standing code; its status says until when.
+        const expiresMs = Date.now() + this.phoneLinkCodeLifetimeMs;
+        this.phoneLink = { ...this.phoneLink, codeExpiresMs: expiresMs };
+        return {
+          code: "ABCD2345",
+          url: "https://host.example.test:10443/pair#ABCD2345",
+          expiresMs,
+          qrSvg: '<?xml version="1.0" standalone="yes"?><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 4 4"><path fill="currentColor" d="M0 0h1v1H0z"/></svg>',
+        };
+      }
       case "phone_link_revoke":
         this.phoneLink = {
           ...this.phoneLink,
@@ -2636,10 +2651,21 @@ class StatefulBackend {
         };
         return clone(this.phoneLink);
       case "phone_link_set_device_can_answer":
+        // As the book keeps it: bot approval is granted only to a phone that
+        // already answers, is never implied by answers, and does not come
+        // back when answers do.
         this.phoneLink = {
           ...this.phoneLink,
-          devices: this.phoneLink.devices.map((device) =>
-            device.id === args.id ? { ...device, canAnswer: Boolean(args.canAnswer) } : device),
+          devices: this.phoneLink.devices.map((device) => {
+            if (device.id !== args.id) return device;
+            let canApproveBots = device.canApproveBots === true;
+            if ("canApproveBots" in args && (device.canAnswer || !args.canApproveBots)) {
+              canApproveBots = Boolean(args.canApproveBots);
+            }
+            const canAnswer = Boolean(args.canAnswer);
+            if (!(device.canAnswer && canAnswer)) canApproveBots = false;
+            return { ...device, canAnswer, canApproveBots };
+          }),
         };
         return clone(this.phoneLink);
       case "phone_link_test_push": return { sent: 1, gone: 0, failed: 0 };
@@ -11569,6 +11595,17 @@ await test("Remote link turns the phone link on, shows a one-time QR, and revoke
   await backend.waitForCall("A", "phone_link_test_push", testAt);
   await pageA.locator("#remote-link-test-result").waitFor({ state: "visible" });
 
+  const phoneSummary = () => pageA
+    .locator("#remote-link-devices [data-device-id='phone-1'] .integration-site-summary")
+    .innerText();
+  const botToggles = () => pageA.locator("#remote-link-devices .remote-link-can-approve-bots").count();
+  assertEqual(await botToggles(), 0, "a read-only phone was offered bot approvals");
+  assert(
+    !(await phoneSummary()).includes("봇"),
+    "a read-only phone was drawn with a bot approval state",
+    await phoneSummary(),
+  );
+
   const allowAt = backend.calls.length;
   await pageA.locator("#remote-link-devices .remote-link-can-answer").click();
   const allowed = await backend.waitForCall("A", "phone_link_set_device_can_answer", allowAt);
@@ -11576,6 +11613,24 @@ await test("Remote link turns the phone link on, shows a one-time QR, and revoke
   await pageA.waitForFunction(() =>
     document.querySelector("#remote-link-devices [data-device-id='phone-1'] .integration-site-summary")
       ?.textContent.includes("질문 답 허용"));
+  assert(
+    (await phoneSummary()).includes("봇 승인 안 함"),
+    "allowing answers did not say that bot approvals stay off",
+    await phoneSummary(),
+  );
+  assertEqual(await botToggles(), 1, "an answering phone had no bot approval toggle");
+
+  const botsAt = backend.calls.length;
+  await pageA.locator("#remote-link-devices .remote-link-can-approve-bots").click();
+  const botsAllowed = await backend.waitForCall("A", "phone_link_set_device_can_answer", botsAt);
+  assertEqual(
+    botsAllowed.args,
+    { id: "phone-1", canAnswer: true, canApproveBots: true },
+    "allowing bot approvals did not ride the device command with its own flag",
+  );
+  await pageA.waitForFunction(() =>
+    document.querySelector("#remote-link-devices [data-device-id='phone-1'] .integration-site-summary")
+      ?.textContent.includes("봇 1회 승인 허용"));
 
   const disallowAt = backend.calls.length;
   await pageA.locator("#remote-link-devices .remote-link-can-answer").click();
@@ -11584,6 +11639,21 @@ await test("Remote link turns the phone link on, shows a one-time QR, and revoke
   await pageA.waitForFunction(() =>
     document.querySelector("#remote-link-devices [data-device-id='phone-1'] .integration-site-summary")
       ?.textContent.includes("읽기 전용"));
+  assertEqual(await botToggles(), 0, "a read-only phone kept its bot approval toggle");
+  assert(!(await phoneSummary()).includes("봇"), "a read-only phone still showed bot approvals", await phoneSummary());
+
+  // Answers back on: bot approval stays off until it is allowed again.
+  const againAt = backend.calls.length;
+  await pageA.locator("#remote-link-devices .remote-link-can-answer").click();
+  await backend.waitForCall("A", "phone_link_set_device_can_answer", againAt);
+  await pageA.waitForFunction(() =>
+    document.querySelector("#remote-link-devices [data-device-id='phone-1'] .integration-site-summary")
+      ?.textContent.includes("질문 답 허용"));
+  assert(
+    (await phoneSummary()).includes("봇 승인 안 함"),
+    "bot approval came back with answers",
+    await phoneSummary(),
+  );
 
   const revokedAt = backend.calls.length;
   await pageA.locator("#remote-link-devices .remote-link-revoke").click();
@@ -11625,6 +11695,127 @@ await test("Remote link turns the phone link on, shows a one-time QR, and revoke
     document.querySelector("#remote-link-summary")?.dataset.state === "disconnected");
   assert(await pageA.locator("#remote-link-pair").isHidden(), "the QR outlived the link");
   return "tailnet-only status + one-time QR + revoke + pairing notice + off";
+});
+
+await test("Remote link drops a pairing code once it is spent, burned or past its time", async () => {
+  // On from the start, whatever the scenario before left behind.
+  backend.phoneLink = {
+    ...backend.phoneLink,
+    enabled: true,
+    listening: true,
+    exposure: "ours",
+    pushReady: true,
+    url: "https://host.example.test:10443/",
+  };
+  const openedAt = backend.calls.length;
+  await openSettings(pageA, "remote-link");
+  await backend.waitForCall("A", "phone_link_status", openedAt);
+  await pageA.waitForFunction(() =>
+    document.querySelector("#remote-link-summary")?.dataset.state === "connected");
+  const pair = pageA.locator("#remote-link-pair");
+  const drawn = () => ({
+    hidden: document.getElementById("remote-link-pair").hidden,
+    qr: document.querySelectorAll("#remote-link-qr svg").length,
+    code: document.getElementById("remote-link-code").textContent,
+    expires: document.getElementById("remote-link-expires").textContent,
+  });
+  const gone = { hidden: true, qr: 0, code: "", expires: "" };
+  const newCode = async () => {
+    const at = backend.calls.length;
+    await pageA.locator("#remote-link-new-code").click();
+    await backend.waitForCall("A", "phone_link_new_code", at);
+    await pair.waitFor({ state: "visible" });
+    assertEqual(await pageA.locator("#remote-link-qr svg").count(), 1, "the QR was not drawn");
+  };
+  const reread = async () => {
+    const at = backend.calls.length;
+    await pageA.locator("#remote-link-refresh").click();
+    await backend.waitForCall("A", "phone_link_status", at);
+    await pageA.waitForFunction(() => !document.getElementById("remote-link-refresh").disabled);
+  };
+
+  // Spent: a phone paired with it. The code goes as the window hears so,
+  // before any status is read again.
+  await newCode();
+  delete backend.phoneLink.codeExpiresMs;
+  const atPairing = await pageA.evaluate(`(() => {
+    window.__SETTINGS_TEST_EMIT__("phone-link:paired", { name: "QR phone", atMs: Date.now() });
+    return (${drawn})();
+  })()`);
+  assertEqual(atPairing, gone, "the spent code stood after its phone paired");
+  const notice = pageA.locator(".toast", { hasText: "QR phone" });
+  await notice.waitFor({ state: "visible" });
+  await notice.locator(".toast-action").click();
+  await notice.waitFor({ state: "detached" });
+  assertEqual(await pageA.evaluate(drawn), gone, "a later status brought the spent code back");
+
+  // Made again after a status that named no code: the older answer does not
+  // hide the new code, and a status naming it keeps it.
+  await newCode();
+  await reread();
+  assertEqual((await pageA.evaluate(drawn)).hidden, false, "a status naming the code hid it");
+
+  // Burned: wrong guesses spend a code without any pairing. The next status
+  // names no code, and the window drops it.
+  delete backend.phoneLink.codeExpiresMs;
+  await reread();
+  assertEqual(await pageA.evaluate(drawn), gone, "a code the status no longer names still stood");
+
+  // Past its time: the code goes when its own clock runs out, whether or not
+  // anything is read again.
+  backend.phoneLinkCodeLifetimeMs = 1500;
+  try {
+    await newCode();
+    await pair.waitFor({ state: "hidden", timeout: 5000 });
+    assertEqual(await pageA.evaluate(drawn), gone, "an expired code stood");
+  } finally {
+    backend.phoneLinkCodeLifetimeMs = 10 * 60 * 1000;
+  }
+
+  const offAt = backend.calls.length;
+  await pageA.locator("#remote-link-toggle").click();
+  await backend.waitForCall("A", "phone_link_disable", offAt);
+  await pageA.waitForFunction(() =>
+    document.querySelector("#remote-link-summary")?.dataset.state === "disconnected");
+  return "paired event drops it at once + new code not hidden by an older status + burned + expired";
+});
+
+await test("Remote link pairing help on the phone names the window's own settings path", async () => {
+  const catalogs = {};
+  for (const language of ["en", "ja", "zh", "es"]) {
+    runInNewContext(await readFile(resolve(UI, `shell-i18n-${language}.js`), "utf8"), {
+      registerI18nCatalog: (code, words) => { catalogs[code] = words; },
+    });
+  }
+  const phoneScope = {};
+  runInNewContext(await readFile(resolve(UI, "phone/phone-i18n.js"), "utf8"), { self: phoneScope });
+  const phone = phoneScope.PHONE_I18N.CATALOG;
+  // Korean is the markup's own language: the words the window draws.
+  catalogs.ko = await pageA.evaluate(() => {
+    const words = (selector) => document.querySelector(selector)?.textContent.trim();
+    return {
+      "app.settings": words('#foot-settings [data-i18n="app.settings"]'),
+      "settings.ssh.title": words("#ssh-target-list-title"),
+      "settings.remoteLink.phones": words("#remote-link-phones-title"),
+      "settings.remoteLink.newCode": words("#remote-link-new-code"),
+    };
+  });
+  for (const language of ["ko", "en", "ja", "zh", "es"]) {
+    const words = catalogs[language];
+    const path = [
+      words["app.settings"],
+      words["settings.ssh.title"],
+      words["settings.remoteLink.phones"],
+    ].join(" › ");
+    const help = phone[language]["pair.help"];
+    assert(help.includes(path), `the ${language} pairing help names a path the window does not draw`, { path, help });
+    assert(
+      help.includes(words["settings.remoteLink.newCode"]),
+      `the ${language} pairing help names a button the window does not draw`,
+      { button: words["settings.remoteLink.newCode"], help },
+    );
+  }
+  return "ko/en/ja/zh/es: Settings › SSH Hosts › Phones › New code";
 });
 
 await test("macOS Permissions exposes one closed native inventory and a private-LAN-only test", async () => {

@@ -368,7 +368,8 @@ impl Core {
             "/api/panes/answer" => self.answer(&device, window, request),
             "/api/bots/approvals" => {
                 let can_answer = self.device_can_answer(&device);
-                let approvals = if can_answer {
+                let can_approve_bots = self.device_can_approve_bots(&device);
+                let approvals = if can_approve_bots {
                     window.bot_approvals()
                 } else {
                     Vec::new()
@@ -378,6 +379,7 @@ impl Core {
                     &json!({
                         "now": window.now_ms(),
                         "canAnswer": can_answer,
+                        "canApproveBots": can_approve_bots,
                         "approvals": approvals,
                     }),
                 )
@@ -526,6 +528,13 @@ impl Core {
             .is_some_and(|book| book.can_answer(device))
     }
 
+    fn device_can_approve_bots(&self, device: &str) -> bool {
+        self.book
+            .lock()
+            .ok()
+            .is_some_and(|book| book.can_approve_bots(device))
+    }
+
     fn answer(&self, device: &str, window: &dyn Window, request: &Request) -> Response {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
@@ -571,6 +580,9 @@ impl Core {
         }
         if !self.device_can_answer(device) {
             return Response::error(403, "read-only");
+        }
+        if !self.device_can_approve_bots(device) {
+            return Response::error(403, "bot-approval-not-allowed");
         }
         let Ok(req) = serde_json::from_slice::<ResolveBotApprovalRequest>(&request.body) else {
             return Response::error(400, "body");
@@ -1829,8 +1841,55 @@ mod tests {
         );
         assert_eq!(resolve_ro.status, 403);
 
-        // Enable answer permission: GET lists pending approval; allow_always is 403; allow_once succeeds.
+        // Answering questions is not approving a bot's tool: a phone allowed
+        // to answer still sees no approval and resolves none.
+        let list = || {
+            let answer = core.handle(
+                &win,
+                &from_tailnet(
+                    "GET",
+                    "/api/bots/approvals",
+                    &[("authorization", &bearer)],
+                    "",
+                ),
+            );
+            assert_eq!(answer.status, 200);
+            serde_json::from_slice::<serde_json::Value>(&answer.body).unwrap()
+        };
+        let resolve = |id: &str, decision: &str| {
+            let answer = core.handle(
+                &win,
+                &from_tailnet(
+                    "POST",
+                    "/api/bots/approvals/resolve",
+                    &[("authorization", &bearer)],
+                    &format!(r#"{{"approvalId":"{id}","decision":"{decision}"}}"#),
+                ),
+            );
+            let body = serde_json::from_slice::<serde_json::Value>(&answer.body).unwrap();
+            (answer.status, body)
+        };
         assert!(core.book.lock().unwrap().set_can_answer(&device_id, true));
+        let answer_only = list();
+        assert_eq!(answer_only["canAnswer"], true);
+        assert_eq!(answer_only["canApproveBots"], false);
+        assert_eq!(
+            answer_only["approvals"].as_array().unwrap().len(),
+            0,
+            "answering alone listed what a bot asks to run"
+        );
+        let (status, refused) = resolve("appr-phone-1", "allow_once");
+        assert_eq!(status, 403, "answering alone resolved a bot approval");
+        assert_eq!(refused["error"], "bot-approval-not-allowed");
+
+        // Its own grant: the pending approval is listed and resolved once at
+        // a time; allow_always stays refused and a question card is no tool.
+        assert!(
+            core.book
+                .lock()
+                .unwrap()
+                .set_can_approve_bots(&device_id, true)
+        );
         let list_rw = core.handle(
             &win,
             &from_tailnet(
@@ -1878,5 +1937,59 @@ mod tests {
         assert_eq!(once.status, 200);
         let once_json: serde_json::Value = serde_json::from_slice(&once.body).unwrap();
         assert_eq!(once_json["resolved"]["status"], "allowed");
+
+        let pending = |id: &str| BotApproval {
+            id: id.into(),
+            bot_id: "bot-1".into(),
+            channel_id: "ch-main".into(),
+            trigger_seq: None,
+            tool: "Bash".into(),
+            summary: "Run cargo build".into(),
+            created_at_ms: 1_002,
+            status: "pending".into(),
+            kind: "approval".into(),
+            questions: Vec::new(),
+        };
+        let _rejected = win
+            .runtime
+            .register_approval_waiter(pending("appr-phone-2"));
+        let (status, rejected) = resolve("appr-phone-2", "reject_once");
+        assert_eq!(status, 200);
+        assert_eq!(rejected["resolved"]["status"], "denied");
+
+        // Read-only again takes the grant away, and answers turned back on
+        // do not bring it back: the next approval waits for the window.
+        let _held = win
+            .runtime
+            .register_approval_waiter(pending("appr-phone-3"));
+        assert!(core.book.lock().unwrap().set_can_answer(&device_id, false));
+        let read_only = list();
+        assert_eq!(read_only["canApproveBots"], false);
+        assert_eq!(read_only["approvals"].as_array().unwrap().len(), 0);
+        let (status, refused) = resolve("appr-phone-3", "allow_once");
+        assert_eq!(
+            (status, refused["error"].as_str()),
+            (403, Some("read-only"))
+        );
+        assert!(core.book.lock().unwrap().set_can_answer(&device_id, true));
+        let answering_again = list();
+        assert_eq!(answering_again["canAnswer"], true);
+        assert_eq!(
+            answering_again["canApproveBots"], false,
+            "bot approval came back with answers"
+        );
+        assert_eq!(answering_again["approvals"].as_array().unwrap().len(), 0);
+        let (status, refused) = resolve("appr-phone-3", "allow_once");
+        assert_eq!(
+            (status, refused["error"].as_str()),
+            (403, Some("bot-approval-not-allowed"))
+        );
+        assert!(
+            win.runtime
+                .approvals_snapshot()
+                .iter()
+                .any(|card| card.id == "appr-phone-3" && card.status == "pending"),
+            "a refused phone resolved the approval anyway"
+        );
     }
 }
