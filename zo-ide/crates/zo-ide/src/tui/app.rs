@@ -8045,6 +8045,9 @@ impl App {
             }
         }
         if open {
+            // Under the gap every cell carries: flush under the answer it
+            // read as the answer's last line.
+            self.ui.history(&[Line::empty()]);
             self.ui.history(&shortcuts::conversation_actions(self.ui.width()));
         }
     }
