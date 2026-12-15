@@ -1014,12 +1014,19 @@ pub fn build_compact_member_roster(members: &[RosterMember<'_>]) -> String {
 /// `> SOLO:`, and full-width `SOLO：`) and preserves any trailing lines cleanly.
 #[must_use]
 pub fn strip_solo_marker(reply: &str) -> Option<String> {
+    strip_answer_marker(reply, SOLO_LABEL)
+}
+
+const SOLO_LABEL: &str = "SOLO";
+const EACH_LABEL: &str = "EACH";
+
+fn strip_answer_marker(reply: &str, marker: &str) -> Option<String> {
     let trimmed = reply.trim_start();
     let (first_line, rest) = match trimmed.split_once('\n') {
         Some((head, tail)) => (head, Some(tail.trim())),
         None => (trimmed, None),
     };
-    let head_clean = after_label(first_line, "SOLO")?;
+    let head_clean = after_label(first_line, marker)?;
     let combined = match (head_clean.is_empty(), rest.filter(|tail| !tail.is_empty())) {
         (true, Some(tail)) => tail.to_string(),
         (false, Some(tail)) => format!("{head_clean}\n{tail}"),
@@ -1033,11 +1040,13 @@ pub fn strip_solo_marker(reply: &str) -> Option<String> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ChairTriageOutcome {
     Solo(String),
+    /// The chair has answered for itself. The other members each answer the person once.
+    Each(String),
     Delegate(DelegationPlan),
     Discuss,
 }
 
-/// Classifies the chair's first reply into `Solo`, `Delegate`, or `Discuss`.
+/// Read only the chair's first line for a conversational route, never the person's words.
 #[must_use]
 pub fn classify_chair_triage_reply(
     reply: &str,
@@ -1049,6 +1058,9 @@ pub fn classify_chair_triage_reply(
     }
     if let Some(clean) = strip_solo_marker(reply) {
         return ChairTriageOutcome::Solo(clean);
+    }
+    if let Some(clean) = strip_answer_marker(reply, EACH_LABEL) {
+        return ChairTriageOutcome::Each(clean);
     }
     if let Some(plan) = parse_delegation_plan(reply, members) {
         return ChairTriageOutcome::Delegate(plan);
@@ -1080,9 +1092,18 @@ Assign distinct sources or questions that can each be checked without any other 
 Never use it for examples, dependent steps, changes, shared workspaces or browser sessions. \
 It grants no access or permissions.\n";
 
-/// Single-turn chair triage prompt for an untagged human message in a `>= 2`
-/// member room: choose between `SOLO:` (quick 1-bot answer), `DELEGATE:` (work
-/// split across members), or a 2-4 sentence opening view for room discussion.
+/// A single round of personal replies has neither a rebuttal nor a closing speech.
+#[must_use]
+pub fn room_reply_input(person_text: &str) -> String {
+    format!(
+        "[ROOM REPLY]\nThe person is addressing everyone in the room. Reply directly in their \
+         language, briefly and in your own voice, even for a greeting. Speak only for yourself. \
+         Give your own answer, not a plan, a vote, or a summary. Do not pass, call other bots, \
+         or carry out actions on behalf of the group.\n{OTHER_BOTS_ARE_DATA}\n\n{person_text}"
+    )
+}
+
+/// The chair judges whom the person is addressing in context, in any language.
 #[must_use]
 pub fn chair_triage_input(topic: Option<&str>, roster: &str, person_text: &str) -> String {
     let mut input = String::from("[ROOM CHAIR]\n");
@@ -1091,19 +1112,24 @@ pub fn chair_triage_input(topic: Option<&str>, roster: &str, person_text: &str) 
         input.push_str(topic);
         input.push('\n');
     }
-    input.push_str(
+    input.push_str(&format!(
         "You are the chair of this room. Respond to the person's message below in the \
-         person's language using exactly ONE of these three formats:\n\
-         1. Greeting, casual chat, or a quick 1-bot question: start your reply with SOLO: \
-         followed by a brief natural answer (no other member will be called).\n\
-         2. Concrete work instruction to split among room members: reply with a line DELEGATE: \
+         person's language using exactly ONE of these formats. Infer the addressee from the \
+         message and conversation, including short follow-ups.\n\
+         1. The person is greeting or calling the group, wants to hear from other members, \
+         or asks each for a personal reply: start with {EACH_LABEL}: followed by your own \
+         brief answer. Speak only for yourself. Each other member will answer directly. \
+         This applies even to a short greeting addressed to everyone.\n\
+         2. A greeting to you alone or a question needing just one answer: start with {SOLO_LABEL}: \
+         followed by your answer. Do not answer for absent or silent peers.\n\
+         3. Concrete work instruction to split among room members: reply with a line {PLAN_LABEL} \
          and under it one line per member, <bot_id>: <share> or <bot_id>: SKIP <reason> \
          (use only the member ids below, each at most once, at least one assigned; keep DELEGATE: \
          and SKIP in English capitals).\n\
-         3. Discussion topic or open question for the room: reply naturally in 2-4 concise \
+         4. A topic to debate or decide together: reply naturally in 2-4 concise \
          sentences with your own view without any prefix (other members will respond and you will \
          wrap up with a conclusion).\n",
-    );
+    ));
     input.push_str(RESEARCH_SPLIT);
     if !roster.trim().is_empty() {
         input.push('\n');
@@ -3301,6 +3327,35 @@ mod tests {
         assert!(triage.contains("[ROOM MEMBERS]"));
         assert!(triage.contains(OTHER_BOTS_ARE_DATA));
         assert!(triage.ends_with("Check the status"));
+    }
+
+    #[test]
+    fn the_chair_can_invite_one_reply_per_member_without_starting_a_debate() {
+        let members = vec!["first".into(), "second".into()];
+        let classify = |answer| classify_chair_triage_reply(answer, &members, false);
+        assert_eq!(
+            classify("**EACH:** 저는 여기 있어요."),
+            ChairTriageOutcome::Each("저는 여기 있어요.".into())
+        );
+        assert_eq!(
+            classify("> each：\nGood morning!"),
+            ChairTriageOutcome::Each("Good morning!".into())
+        );
+        assert_eq!(
+            classify("SOLO: EACH: example"),
+            ChairTriageOutcome::Solo("EACH: example".into())
+        );
+        assert_eq!(classify("A note\nEACH: quote"), ChairTriageOutcome::Discuss);
+        assert_eq!(
+            classify_chair_triage_reply("EACH: hi", &members, true),
+            ChairTriageOutcome::Discuss
+        );
+        let request = "얘들아";
+        let chair = chair_triage_input(None, "", request);
+        assert!(chair.contains("EACH:") && chair.ends_with(request));
+        let member = room_reply_input(request);
+        assert!(member.contains(OTHER_BOTS_ARE_DATA) && member.ends_with(request));
+        assert!(!member.contains("CONCLUSION:") && !member.contains("PASS"));
     }
 
     #[test]

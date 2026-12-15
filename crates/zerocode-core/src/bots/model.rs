@@ -647,6 +647,8 @@ impl BotTurnErrorKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DiscussionPhase {
+    /// Everyone is answering once, without a formal discussion.
+    Replies,
     Opening,
     Rebuttal,
     Synthesizing,

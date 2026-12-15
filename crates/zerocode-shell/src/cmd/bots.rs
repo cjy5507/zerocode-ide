@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
 use zerocode_core::agent::AgentKind;
 use zerocode_core::bots::model::validate_bot_id;
-use zerocode_core::bots::relay::independent_research_plan;
+use zerocode_core::bots::relay::{independent_research_plan, room_reply_input};
 use zerocode_core::bots::{
     BotActivityKind, BotAppearance, BotCustomEndpoint, BotMessageAttachmentMeta, BotMood,
     BotProvider, BotRegistry, BotRuntimeBinding, BotSpec, BotTurnErrorKind, BotTurnMetrics,
@@ -5254,6 +5254,7 @@ pub(crate) async fn bots_send_message(
     text: String,
     force_reanchor: Option<bool>,
     discuss: Option<bool>,
+    reply_all_to: Option<Vec<String>>,
     attachments: Option<Vec<SendAttachment>>,
 ) -> Result<SendTurnOutcome, String> {
     let verified_hand = turn_hand_of(hand);
@@ -5267,6 +5268,7 @@ pub(crate) async fn bots_send_message(
             text,
             force_reanchor,
             discuss,
+            reply_all_to,
             attachments,
         )
     })
@@ -5284,6 +5286,7 @@ fn send_message_turn(
     text: String,
     force_reanchor: Option<bool>,
     discuss: Option<bool>,
+    reply_all_to: Option<Vec<String>>,
     attachments: Option<Vec<SendAttachment>>,
 ) -> Result<SendTurnOutcome, String> {
     if verified_hand != TurnHand::Person {
@@ -5298,15 +5301,16 @@ fn send_message_turn(
     let bot = registry
         .get(&bot_id)
         .ok_or_else(|| format!("bot `{bot_id}` not found"))?;
-    // Untagged messages in a >=2 member room route through single-turn chair triage
-    // unless `discuss = Some(true)` forces direct 2-wave parallel discussion.
-    let room_turn = room_discussion_for(
+    let mut room_turn = room_discussion_for(
         state.config_root(),
         &registry,
         &channel_id,
         trimmed,
         discuss,
     );
+    if let Some(ids) = reply_all_to {
+        room_turn.request_replies(&ids)?;
+    }
     let bot = resolve_human_turn_bot(&registry, bot, &room_turn);
     let RoomTurn { discussion, person } = room_turn;
     let workspace_root = bot_workspace_root(bot, &state);
@@ -5347,12 +5351,32 @@ fn send_message_turn(
 pub(crate) struct DiscussionRun {
     pub(crate) topic: Option<String>,
     pub(crate) members: Vec<String>,
-    pub(crate) force_discuss: bool,
+    pub(crate) mode: RoomMode,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RoomMode {
+    Auto,
+    Discuss,
+    Everyone,
 }
 
 pub(crate) struct RoomTurn<'a> {
     pub(crate) discussion: Option<DiscussionRun>,
     pub(crate) person: PersonMessage<'a>,
+}
+
+impl RoomTurn<'_> {
+    /// The button names the visible roster. Only the saved room may supply recipients.
+    pub(crate) fn request_replies(&mut self, ids: &[String]) -> Result<(), String> {
+        let run = self
+            .discussion
+            .as_mut()
+            .filter(|run| run.mode == RoomMode::Auto && run.members == ids)
+            .ok_or_else(|| "room_recipients_changed".to_string())?;
+        run.mode = RoomMode::Everyone;
+        Ok(())
+    }
 }
 
 /// Resolves which registered bot receives a human turn: the first `@mention`
@@ -5399,7 +5423,7 @@ pub(crate) fn room_discussion_for<'a>(
     registry: &BotRegistry,
     channel_id: &str,
     text: &'a str,
-    discuss: Option<bool>,
+    force_discuss: Option<bool>,
 ) -> RoomTurn<'a> {
     let (topic, member_ids) = effective_channel_members(config_root, channel_id, registry);
     let members = room_members(registry, &member_ids);
@@ -5408,7 +5432,11 @@ pub(crate) fn room_discussion_for<'a>(
         discussion: person.opens_discussion(&members).then_some(DiscussionRun {
             topic,
             members,
-            force_discuss: discuss == Some(true),
+            mode: if force_discuss == Some(true) {
+                RoomMode::Discuss
+            } else {
+                RoomMode::Auto
+            },
         }),
         person,
     }
@@ -5793,7 +5821,10 @@ pub(crate) fn run_parallel_discussion_wave_turn_with(
                         .finish_reserved_peer_reply(ctx.channel_id, &speaker_bot.id);
                     match turn {
                         Ok(result) => {
-                            let is_pass = is_pass_reply(&result.text);
+                            // Passing is a debate convention. In a direct reply the same
+                            // words can be the person's entire answer.
+                            let is_pass = ctx.phase != DiscussionPhase::Replies
+                                && is_pass_reply(&result.text);
                             if is_pass && !ctx.persist_pass_skip {
                                 finish_guard.final_mood = BotMood::Responded;
                             } else {
@@ -5977,6 +6008,7 @@ fn run_parallel_discussion_after_chair(
     human_msg: ChannelMessage,
     chair_msg: ChannelMessage,
     run: DiscussionRun,
+    opening_phase: DiscussionPhase,
 ) -> Result<SendTurnOutcome, TurnError> {
     let Some(disc_cancel) = state
         .bots()
@@ -6005,16 +6037,16 @@ fn run_parallel_discussion_after_chair(
     let remaining_members = &run.members[1..];
     let active_w1: Mutex<Vec<String>> = Mutex::new(remaining_members.to_vec());
     let completed_w1 = std::sync::atomic::AtomicUsize::new(1);
-    let wave1_spoken: Mutex<Vec<(String, String)>> =
-        Mutex::new(vec![(chair_bot.id.clone(), chair_msg.text.clone())]);
-    let last_msg: Mutex<Option<ChannelMessage>> = Mutex::new(Some(chair_msg));
+    let views = (opening_phase == DiscussionPhase::Opening)
+        .then(|| Mutex::new(vec![(chair_bot.id.clone(), chair_msg.text.clone())]));
+    let last_msg = Mutex::new(None);
     let any_cancelled = std::sync::atomic::AtomicBool::new(false);
 
     emit_discussion_progress(
         app,
         state,
         channel_id,
-        DiscussionPhase::Opening,
+        opening_phase,
         1,
         total_w1,
         remaining_members.to_vec(),
@@ -6025,7 +6057,7 @@ fn run_parallel_discussion_after_chair(
         channel_id,
         relay_generation: relay.generation,
         trigger_seq: human_msg.seq,
-        phase: DiscussionPhase::Opening,
+        phase: opening_phase,
         total: total_w1,
         persist_pass_skip: true,
         gate: &gate,
@@ -6034,7 +6066,7 @@ fn run_parallel_discussion_after_chair(
         last_msg: &last_msg,
         any_cancelled: &any_cancelled,
         disc_cancel: &disc_cancel,
-        spoken_sink: Some(&wave1_spoken),
+        spoken_sink: views.as_ref(),
     };
     let run_topic = run.topic.as_deref();
     std::thread::scope(|scope| {
@@ -6042,7 +6074,11 @@ fn run_parallel_discussion_after_chair(
             let ctx_ref = &wave1_ctx;
             scope.spawn(move || {
                 run_parallel_discussion_wave_turn(app, state, ctx_ref, member_id, |member_bot| {
-                    parallel_opening_input(run_topic, text, &member_bot.name, false)
+                    if opening_phase == DiscussionPhase::Replies {
+                        room_reply_input(text)
+                    } else {
+                        parallel_opening_input(run_topic, text, &member_bot.name, false)
+                    }
                 });
             });
         }
@@ -6060,6 +6096,36 @@ fn run_parallel_discussion_after_chair(
         );
         return Err(TurnError::cancelled());
     }
+
+    // A personal reply is complete after the opening wave. No one has to rebut a greeting.
+    let finish = |human_message, last_msg: Mutex<Option<ChannelMessage>>| {
+        emit_discussion_progress(
+            app,
+            state,
+            channel_id,
+            DiscussionPhase::Done,
+            total_w1,
+            total_w1,
+            Vec::new(),
+        );
+        Ok(SendTurnOutcome {
+            human_message,
+            bot_message: last_msg
+                .into_inner()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .unwrap_or(chair_msg),
+            binding_mode: binding_mode_summary(&chair_bot.binding),
+            reanchored: false,
+            dynamic_memory_sent: false,
+            pending_relay: None,
+            discarded_relay_peers: relay.discarded_relay_peers.clone(),
+            relay_discard_reason: (!relay.discarded_relay_peers.is_empty())
+                .then_some(RelayDiscardReason::NewMessage),
+        })
+    };
+    let Some(wave1_spoken) = views else {
+        return finish(human_msg, last_msg);
+    };
 
     let mut w1_ordered = wave1_spoken
         .into_inner()
@@ -6330,41 +6396,7 @@ fn run_parallel_discussion_after_chair(
         return Err(TurnError::cancelled());
     }
 
-    emit_discussion_progress(
-        app,
-        state,
-        channel_id,
-        DiscussionPhase::Done,
-        total_w1,
-        total_w1,
-        Vec::new(),
-    );
-
-    let bot_message = last_msg
-        .into_inner()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .unwrap_or_else(|| ChannelMessage {
-            seq: next_message_seq(epoch_ms_now()),
-            channel_id: channel_id.to_string(),
-            sender_id: chair_bot.id.clone(),
-            kind: ChannelMessageKind::DiscussionSkip,
-            text: String::new(),
-            reply_to_seq: Some(human_msg.seq),
-            created_at_ms: epoch_ms_now(),
-            metrics: None,
-            attachments: None,
-        });
-    Ok(SendTurnOutcome {
-        human_message: human_msg,
-        bot_message,
-        binding_mode: binding_mode_summary(&chair_bot.binding),
-        reanchored: false,
-        dynamic_memory_sent: false,
-        pending_relay: None,
-        discarded_relay_peers: relay.discarded_relay_peers.clone(),
-        relay_discard_reason: (!relay.discarded_relay_peers.is_empty())
-            .then_some(RelayDiscardReason::NewMessage),
-    })
+    finish(human_msg, last_msg)
 }
 
 fn run_human_message_turn(
@@ -6448,11 +6480,15 @@ fn run_human_message_turn(
     }
 
     let (input_text, is_discussion) = if let Some(ref run) = discussion {
-        let chair_input = if run.force_discuss {
-            parallel_opening_input(run.topic.as_deref(), text, &bot.name, true)
-        } else {
-            let roster = compact_member_roster(state.config_root(), registry, &run.members);
-            chair_triage_input(run.topic.as_deref(), &roster, text)
+        let chair_input = match run.mode {
+            RoomMode::Everyone => room_reply_input(text),
+            RoomMode::Discuss => {
+                parallel_opening_input(run.topic.as_deref(), text, &bot.name, true)
+            }
+            RoomMode::Auto => {
+                let roster = compact_member_roster(state.config_root(), registry, &run.members);
+                chair_triage_input(run.topic.as_deref(), &roster, text)
+            }
         };
         (chair_input, true)
     } else {
@@ -6517,11 +6553,13 @@ fn run_human_message_turn(
     let triage_outcome = discussion.as_ref().and_then(|run| {
         if turn_result.text.trim().is_empty() {
             None
+        } else if run.mode == RoomMode::Everyone {
+            Some(ChairTriageOutcome::Each(turn_result.text.clone()))
         } else {
             Some(classify_chair_triage_reply(
                 &turn_result.text,
                 &run.members,
-                run.force_discuss,
+                run.mode == RoomMode::Discuss,
             ))
         }
     });
@@ -6530,7 +6568,7 @@ fn run_human_message_turn(
         .and_then(|outcome| independent_research_plan(&turn_result.text, outcome));
     let independent_research = research.is_some();
     let (msg_kind, msg_text) = match triage_outcome {
-        Some(ChairTriageOutcome::Solo(ref clean)) => {
+        Some(ChairTriageOutcome::Solo(ref clean) | ChairTriageOutcome::Each(ref clean)) => {
             (reply_kind(clean, ChannelMessageKind::Bot), clean.clone())
         }
         Some(ChairTriageOutcome::Delegate(_)) => (
@@ -6680,9 +6718,15 @@ fn run_human_message_turn(
                     relay_discard_reason,
                 });
             }
-            ChairTriageOutcome::Discuss => {
+            ChairTriageOutcome::Each(_) | ChairTriageOutcome::Discuss => {
+                let phase = if matches!(outcome, ChairTriageOutcome::Each(_)) {
+                    DiscussionPhase::Replies
+                } else {
+                    DiscussionPhase::Opening
+                };
                 return run_parallel_discussion_after_chair(
                     app, state, registry, bot, channel_id, text, relay, human_msg, bot_msg, run,
+                    phase,
                 );
             }
         }

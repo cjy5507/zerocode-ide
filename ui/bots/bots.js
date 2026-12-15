@@ -6,7 +6,7 @@
  */
 (function () {
   const { applyDom } = window.BOTS_I18N;
-  const { SHAPES, PALETTES, renderAvatar } = window.BOT_CHARACTERS;
+  const { SHAPES, PALETTES, renderAvatar, tintByAvatar } = window.BOT_CHARACTERS;
   const MAX_BOT_ID_LEN = 48;
   const MAX_ROLE_BYTES = 16_384;
   const MAX_QUEUED_PER_BOT = 5;
@@ -413,6 +413,7 @@
     btnQueueClear: document.getElementById("btn-queue-clear"),
     approvalsStrip: document.getElementById("approvals-strip"),
     viewport: document.getElementById("transcript-viewport"),
+    btnLatest: document.getElementById("btn-latest"),
     spacer: document.getElementById("transcript-spacer"),
     itemsHost: document.getElementById("transcript-items"),
     empty: document.getElementById("transcript-empty"),
@@ -429,6 +430,7 @@
     composerAttachments: document.getElementById("composer-attachments"),
     composerInput: document.getElementById("composer-input"),
     btnDiscuss: document.getElementById("btn-discuss"),
+    btnReplyAll: document.getElementById("btn-reply-all"),
     btnSend: document.getElementById("btn-send"),
     btnStopTurn: document.getElementById("btn-stop-turn"),
     queueUsage: document.getElementById("queue-usage"),
@@ -982,7 +984,6 @@
       return [...shape, msg.text?.length || 0, msg.attachments?.length || 0, attSig, editingSig, afterSig, lockedSig].join("|");
     }
     const sender = state.registry.bots.find((b) => b.id === msg.sender_id);
-    const mood = facts.first ? state.moods[msg.sender_id] || sender?.appearance?.mood || "idle" : "";
     const standing = delegationView(msg)?.signature ?? "";
     const memorySaved = (msg.kind === "discussion_conclusion" || msg.kind === "delegation_result")
       ? `${isMemorySeqSaved(ch, msg.seq) ? 1 : 0}:${state.savingMemoryKeys.has(memoryKey(ch, msg.seq)) ? 1 : 0}:${state.handedOffIdeKeys.get(memoryKey(ch, msg.seq)) ?? ""}:${state.handingOffIdeKeys.has(memoryKey(ch, msg.seq)) ? 1 : 0}`
@@ -991,7 +992,7 @@
     const errSig = msg.kind === "turn_failed"
       ? `${msg.error_kind ?? ""}:${msg.trigger_seq ?? ""}:${lockedSig}`
       : "";
-    return [...shape, sender?.name || msg.sender_id, sender?.binding?.provider || "default", sender?.binding?.yolo ? 1 : 0, sender?.appearance?.shape || "bloub", sender?.appearance?.palette || "emerald", mood, standing, memorySaved, metricsSig, errSig, afterSig, lockedSig].join("|");
+    return [...shape, sender?.name || msg.sender_id, sender?.binding?.provider || "default", sender?.binding?.yolo ? 1 : 0, sender?.appearance?.shape, sender?.appearance?.palette, standing, memorySaved, metricsSig, errSig, afterSig, lockedSig].join("|");
   }
 
   function renderMessageRow(node, msg) {
@@ -1070,16 +1071,12 @@
     }
 
     if (!mine) {
+      tintByAvatar(node, sender?.appearance);
       const face = document.createElement("div");
       face.className = "bots-msg-avatar";
       if (facts.first) {
-        const avatar = document.createElement("div");
-        renderAvatar(avatar, {
-          shape: sender?.appearance?.shape || "bloub",
-          palette: sender?.appearance?.palette || "emerald",
-          mood: state.moods[msg.sender_id] || sender?.appearance?.mood || "idle",
-        });
-        face.appendChild(avatar);
+        // A new turn belongs to the live bubble, never to this bot's earlier replies.
+        face.appendChild(roomAvatar(sender, msg._live && sender ? botMood(sender) : "responded"));
       }
       line.appendChild(face);
     }
@@ -1095,8 +1092,7 @@
       name.textContent = senderName(msg);
       if (msg._live && msg._livePrimary !== false) name.id = "live-stream-sender";
       who.appendChild(name);
-      const senderBot = state.registry.bots.find((b) => b.id === msg.sender_id);
-      if (senderBot?.binding?.yolo) {
+      if (sender?.binding?.yolo) {
         const yoloBadge = document.createElement("span");
         yoloBadge.className = "bots-yolo-badge";
         yoloBadge.textContent = t("bots.yoloBadge", "YOLO");
@@ -1137,7 +1133,7 @@
       const ref = document.createElement("div");
       ref.className = "bots-reply-ref";
       ref.textContent = t("bots.replyTo", "↩ {{name}}에게", { name: facts.replyTo });
-      col.appendChild(ref);
+      (col.querySelector(".bots-msg-who") ?? col).appendChild(ref);
     }
 
     const msgChannelId = msg.channel_id || state.activeChannelId;
@@ -1279,8 +1275,8 @@
     col.appendChild(row);
     const hasMetrics = !msg._live && !mine && msg.metrics && (msg.metrics.duration_ms != null || msg.metrics.model);
     const canRegen = !msg._live && msg.kind === "bot" && msg.reply_to_seq != null;
-    if (hasMetrics || canRegen) {
-      const meta = document.createElement("div");
+    const meta = hasMetrics || canRegen ? document.createElement("div") : null;
+    if (meta) {
       meta.className = "bots-msg-meta";
       if (hasMetrics) {
         const metrics = document.createElement("span");
@@ -1369,7 +1365,8 @@
         });
         actions.appendChild(editBtn);
       }
-      col.appendChild(actions);
+      if (mine) line.insertBefore(actions, col);
+      else (meta ?? col).appendChild(actions);
     }
   }
 
@@ -1904,6 +1901,9 @@
     spacer: dom.spacer,
     itemsHost: dom.itemsHost,
     getRowKey: messageRowKey,
+    onFollowChange(following) {
+      dom.btnLatest.hidden = following;
+    },
     renderRow: renderMessageRow,
     async onReachTop() {
       const channelId = state.activeChannelId;
@@ -1999,6 +1999,7 @@
       [/routine capacity exceeded/i, () => t("bots.errRoutineLimit", "루틴을 더 만들 수 없습니다. 쓰지 않는 루틴을 지운 뒤 다시 시도하세요.")],
       [/invalid channel name/i, () => t("bots.channelNameInvalid", "방 이름을 확인하세요. 1~40자로 적고, 줄바꿈이나 제어 문자는 쓸 수 없습니다.")],
       [/invalid room topic/i, () => t("bots.errRoomTopic", "방 주제를 확인하세요. 한 줄로 120자 안에 적고, 제어 문자는 쓸 수 없습니다.")],
+      [/room_recipients_changed/, () => t("bots.recipientsChanged", "받는 봇이 달라졌습니다. 방 참여자를 확인하고 다시 보내세요.")],
       [/invalid room members/i, () => t("bots.errRoomMembers", "참여할 봇을 중복 없이 최대 {{max}}개까지 선택하세요.", { max: state.maxRoomMembers })],
       [/^channel_already_exists:/i, () => t("bots.errChannelAlreadyExists", "이미 있는 방입니다")],
       [/^cannot_delete_main_channel$/i, () => t("bots.errCannotDeleteMainChannel", "기본 대화방(#ch-main)은 삭제할 수 없습니다.")],
@@ -2460,6 +2461,7 @@
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = "bots-item";
+      tintByAvatar(btn, bot.appearance);
       btn.dataset.botId = bot.id;
       if (bot.id === state.activeBotId) btn.setAttribute("aria-current", "true");
       btn.addEventListener("click", () => selectBot(bot.id));
@@ -2528,7 +2530,7 @@
 
   function renderMentionChips() {
     if (!dom.mentionChips) return;
-    const mentionSig = state.registry.bots.map((b) => `${b.id}:${b.name}`).join(",");
+    const mentionSig = state.registry.bots.map((b) => `${b.id}:${b.name}:${b.appearance?.palette}`).join(",");
     if (mentionSig === lastMentionSig) return;
     lastMentionSig = mentionSig;
     const frag = document.createDocumentFragment();
@@ -2536,6 +2538,7 @@
       const chip = document.createElement("button");
       chip.type = "button";
       chip.className = "bots-mention-chip";
+      tintByAvatar(chip, bot.appearance);
       chip.dataset.botId = bot.id;
       chip.textContent = `@${recipientName(bot)}`;
       chip.addEventListener("click", () => {
@@ -2689,6 +2692,12 @@
     return state.channelNames.get(channelId) || channelId;
   }
 
+  function channelTopic(channelId) {
+    const label = channelLabel(channelId);
+    const topic = state.rooms.get(channelId)?.topic?.trim();
+    return !topic || topic === label || topic === `#${label}` ? "" : topic;
+  }
+
   function rememberChannel(room) {
     if (!room?.id || deletedChannelIds.has(room.id)) return;
     if (!state.channels.includes(room.id)) state.channels.push(room.id);
@@ -2766,13 +2775,13 @@
     const details = tagged ? tags.map((bot) => `@${recipientName(bot)} · ${botAccountDisplay(bot)}`).join(" / ")
       : members.length < 2 ? ""
         : (caps.discussionMaxTurns !== null && caps.delegationMaxTurns !== null)
-          ? t("bots.costDiscussionHint", "진행자({{chair}})가 받아 인사면 바로 답하고, 주제면 토론(최대 {{turns}}턴)·업무면 분담(최대 {{delegateTurns}}턴)합니다 · 사용 계정: {{accounts}} · 한 봇만 부르려면 @태그", {
+          ? t("bots.costDiscussionHint", "진행자({{chair}})가 혼자 답하거나 모두에게 묻고, 주제면 토론(최대 {{turns}}턴)·업무면 분담(최대 {{delegateTurns}}턴)합니다 · 사용 계정: {{accounts}} · 한 봇만 부르려면 @태그", {
             chair: name,
             turns: caps.discussionMaxTurns,
             delegateTurns: caps.delegationMaxTurns,
             accounts: roomAccountSummary(members),
           })
-          : t("bots.costDiscussionHintNoCaps", "진행자({{chair}})가 받아 인사면 바로 답하고, 주제면 토론·업무면 분담합니다 · 사용 계정: {{accounts}} · 한 봇만 부르려면 @태그", {
+          : t("bots.costDiscussionHintNoCaps", "진행자({{chair}})가 혼자 답하거나 모두에게 묻고, 주제면 토론·업무면 분담합니다 · 사용 계정: {{accounts}} · 한 봇만 부르려면 @태그", {
             chair: name,
             accounts: roomAccountSummary(members),
           });
@@ -2885,8 +2894,10 @@
     const total = Number(progress.total ?? 0);
     let text = "";
     let pct = 0;
-    if (progress.phase === "opening") {
-      text = t("bots.discussionOpening", "토론 중 · {{done}}/{{total}}명 응답", { done, total });
+    if (progress.phase === "opening" || progress.phase === "replies") {
+      text = progress.phase === "replies"
+        ? t("bots.roomReplies", "각자 답변 중 · {{done}}/{{total}}", { done, total })
+        : t("bots.discussionOpening", "토론 중 · {{done}}/{{total}}명 응답", { done, total });
       pct = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 0;
     } else if (progress.phase === "rebuttal") {
       text = t("bots.discussionRebuttal", "서로 의견 조율 중 · {{done}}/{{total}}", { done, total });
@@ -3164,6 +3175,16 @@
     dom.roomForkBadge.hidden = false;
   }
 
+  function roomMemberMood(bot) {
+    return isBotRunningInChannel(bot, state.activeChannelId) ? botMood(bot) : "idle";
+  }
+
+  function roomAvatar(bot, mood) {
+    const avatar = document.createElement("span");
+    renderAvatar(avatar, { ...bot?.appearance, mood });
+    return avatar;
+  }
+
   /* The room's header: its topic in a line, and its bots as chips — the first is the chair, and pressing another
    * makes it the chair. Redrawn only when something it shows changed, so a streaming turn leaves a hovered chip be. */
   let roomBarSig = "";
@@ -3180,37 +3201,44 @@
     const members = roomMembers();
     const label = channelLabel(state.activeChannelId);
     const sig = [state.activeChannelId, label, room?.topic ?? "", document.documentElement.lang,
-      ...members.map((bot) => `${bot.id}:${bot.name}`)].join("|");
+      ...members.map((bot) => [bot.id, recipientName(bot), bot.appearance?.shape, bot.appearance?.palette, roomMemberMood(bot)].join(":"))].join("|");
     if (sig === roomBarSig) return;
     roomBarSig = sig;
-    const topic = room?.topic?.trim() || "";
+    if (members.length) tintByAvatar(dom.roomBar, members[0].appearance);
+    else dom.roomBar.classList.remove("bots-identity");
     dom.roomLabel.textContent = `#${label}`;
-    dom.roomTopic.textContent = topic === label || topic === `#${label}` ? "" : topic;
+    dom.roomTopic.textContent = channelTopic(state.activeChannelId);
     const chips = document.createDocumentFragment();
     members.forEach((bot, index) => {
-      if (members.length < 2) {
-        const member = document.createElement("span");
-        member.className = "bots-room-chip";
-        member.textContent = recipientName(bot);
-        chips.appendChild(member);
-        return;
+      const canPromote = members.length > 1;
+      const chair = canPromote && index === 0;
+      const mood = roomMemberMood(bot);
+      const chip = document.createElement(canPromote ? "button" : "span");
+      chip.className = chair ? "bots-room-chip is-chair" : "bots-room-chip";
+      chip.dataset.mood = mood;
+      tintByAvatar(chip, bot.appearance);
+      if (canPromote) {
+        chip.type = "button";
+        chip.dataset.botId = bot.id;
+        chip.setAttribute("aria-pressed", String(chair));
       }
-      const chip = document.createElement("button");
-      chip.type = "button";
-      chip.className = index === 0 ? "bots-room-chip is-chair" : "bots-room-chip";
-      chip.dataset.botId = bot.id;
-      chip.setAttribute("aria-pressed", String(index === 0));
       const name = document.createElement("span");
       name.textContent = recipientName(bot);
-      chip.appendChild(name);
-      if (index === 0) {
+      chip.append(roomAvatar(bot, mood), name);
+      if (chair) {
         const role = document.createElement("span");
         role.className = "bots-room-chair";
         role.textContent = t("bots.roomChair", "진행자 · 맺는 이");
         chip.appendChild(role);
-      } else {
+      } else if (canPromote) {
         chip.title = t("bots.roomPromote", "눌러서 진행자로 바꾸기");
         chip.addEventListener("click", (ev) => void promoteMember(bot.id, ev));
+      }
+      if (isTurnMood(mood)) {
+        const activity = document.createElement("span");
+        activity.className = "bots-room-activity";
+        activity.textContent = mentionMoodLabel(mood);
+        chip.appendChild(activity);
       }
       chips.appendChild(chip);
     });
@@ -3766,7 +3794,27 @@
       name.className = "bots-channel-name";
       name.textContent = `#${label}`;
       if (state.channelNames.has(ch) && state.channelNames.get(ch) !== ch) name.classList.add("is-named");
-      btn.appendChild(name);
+      const members = roomMembers(ch);
+      const copy = document.createElement("span");
+      copy.className = "bots-channel-copy";
+      copy.appendChild(name);
+      const description = channelTopic(ch) || members.map(recipientName).join(", ");
+      if (description) {
+        const summary = document.createElement("span");
+        summary.className = "bots-channel-summary";
+        summary.setAttribute("aria-hidden", "true");
+        summary.textContent = description;
+        copy.appendChild(summary);
+        btn.title = description;
+      }
+      btn.appendChild(copy);
+      if (members.length) {
+        const faces = document.createElement("span");
+        faces.className = "bots-room-faces";
+        faces.setAttribute("aria-hidden", "true");
+        faces.append(...members.map((bot) => roomAvatar(bot, "idle")));
+        btn.appendChild(faces);
+      }
       const unread = ch === state.activeChannelId ? 0 : state.unread.get(ch)?.size ?? 0;
       if (unread) {
         const badge = document.createElement("span");
@@ -4333,8 +4381,17 @@
     const mode = canQueueFor(bot) ? "queue" : isChannelLocked(state.activeChannelId) || queueAction ? "locked" : "send";
     const discussRoom = members.length >= 2;
     const blocked = composerBlocked();
-    dom.btnDiscuss.hidden = !discussRoom;
-    dom.btnDiscuss.disabled = blocked || !discussRoom || mode !== "send" || tags.length > 0;
+    for (const action of [dom.btnDiscuss, dom.btnReplyAll]) {
+      action.hidden = !discussRoom;
+      action.disabled = blocked || !discussRoom || mode !== "send" || tags.length > 0;
+    }
+    if (discussRoom) {
+      const count = members.length;
+      const label = t("bots.askEveryone", "모두에게 ({{count}})", { count });
+      const node = dom.btnReplyAll.lastElementChild;
+      if (node.textContent !== label) node.textContent = label;
+      dom.btnReplyAll.title = t("bots.askEveryoneHelp", "방에 참여한 봇마다 한 번씩 답합니다 · 최대 {{count}}턴", { count });
+    }
     dom.btnSend.dataset.mode = mode;
     dom.btnSend.type = mode === "queue" ? "button" : "submit";
     dom.btnSend.disabled = blocked || (mode === "queue" ? !text || queueAction : mode === "locked");
@@ -4433,6 +4490,14 @@
     // In a delegation the one Stop ends all of it, whichever bot is at work, and its words say so.
     const delegating = Boolean(stoppablePlan(turn.channelId));
     const discussing = !delegating && isActiveRoomDiscussion(turn.channelId);
+    const replies = state.discussionProgressByChannel.get(turn.channelId)?.phase === "replies"
+      || state.sendingTurns.get(turn.channelId)?.replyAll;
+    if (discussing && replies) {
+      dom.btnStopTurn.textContent = t("bots.stopReplies", "전체 답변 중지");
+      dom.btnStopTurn.title = dom.btnStopTurn.textContent;
+      dom.btnStopTurn.setAttribute("aria-label", dom.btnStopTurn.textContent);
+      return;
+    }
     dom.btnStopTurn.textContent = delegating
       ? t("bots.stopDelegation", "분담 전체 중지")
       : discussing
@@ -6880,6 +6945,10 @@
   }
 
   function wireEvents() {
+    dom.btnLatest.addEventListener("click", () => {
+      dom.viewport.focus({ preventScroll: true });
+      vlist.jumpToEnd();
+    });
     dom.viewport.addEventListener("click", openBotLink);
     dom.viewport.addEventListener("auxclick", openBotLink);
     // The bubble of a turn still being written grows below the rows: a reader at the end is carried along with it.
@@ -7148,7 +7217,7 @@
     });
     async function sendComposerMessage(
       triggerEvent,
-      { discuss = false, overrideText = null, overrideAttachments = [], channelId = null, targetBotId = undefined, preserveActiveBot = false } = {},
+      { discuss = false, replyAll = false, overrideText = null, overrideAttachments = [], channelId = null, targetBotId = undefined, preserveActiveBot = false } = {},
     ) {
       const fromOverride = typeof overrideText === "string";
       if (!fromOverride && composerBlocked()) return;
@@ -7192,7 +7261,8 @@
       state.discardedRelays.delete(targetChannelId);
       state.failedTurnsByChannel.delete(targetChannelId);
       const peers = tags.filter((peer) => peer.id !== bot.id);
-      if (discuss) {
+      const recipients = replyAll ? roomMembers(targetChannelId).map((member) => member.id) : null;
+      if (discuss || replyAll) {
         clearCancelledStreamsForChannel(targetChannelId);
         state.activeDiscussionChannels.add(targetChannelId);
       } else {
@@ -7204,7 +7274,7 @@
       const isActiveTarget = () => state.activeBotId === bot.id && state.activeChannelId === targetChannelId;
       const busyAtStart = new Set(state.registry.bots.filter(isBotBusy));
       const deltaVersion = relayDeltaVersion(targetChannelId);
-      const turn = { botId: bot.id, ended: false, humanSeq: null, failedErrorKind: null };
+      const turn = { botId: bot.id, ended: false, humanSeq: null, failedErrorKind: null, replyAll };
       state.sendingTurns.set(targetChannelId, turn);
       if (state.activeChannelId === targetChannelId && bot.id !== state.activeBotId && !preserveActiveBot && !docDrafts.has(state.activeBotId)) {
         void selectBot(bot.id, { restoreDraft: false });
@@ -7265,7 +7335,6 @@
         renderTranscriptEmpty();
         if (!document.hidden) {
           vlist.setItems(state.messages, { scrollToBottom: true });
-          vlist.followEnd();
         }
       }
       syncSendButtonState();
@@ -7277,6 +7346,7 @@
             bot_id: bot.id,
             text: sendText,
             discuss: Boolean(discuss),
+            ...(recipients ? { reply_all_to: recipients } : {}),
             ...(attachmentsArg.length ? { attachments: attachmentsArg } : {}),
           },
           triggerEvent,
@@ -7348,7 +7418,7 @@
         }
       } finally {
         endBotStream(targetChannelId, bot.id);
-        if (discuss) state.activeDiscussionChannels.delete(targetChannelId);
+        if (discuss || replyAll) state.activeDiscussionChannels.delete(targetChannelId);
         if (state.composerMoodOwners.get(bot.id) === turn) state.composerMoodOwners.delete(bot.id);
         state.sendingTurns.delete(targetChannelId);
         syncSendButtonState();
@@ -7658,10 +7728,11 @@
       await sendComposerMessage(ev, { discuss: false });
     });
 
-    dom.btnDiscuss.addEventListener("click", (ev) => {
-      if (dom.btnDiscuss.hidden || dom.btnDiscuss.disabled) return;
-      void sendComposerMessage(ev, { discuss: true });
-    });
+    for (const [button, request] of [[dom.btnDiscuss, { discuss: true }], [dom.btnReplyAll, { replyAll: true }]]) {
+      button.addEventListener("click", (ev) => {
+        if (!button.hidden && !button.disabled) void sendComposerMessage(ev, request);
+      });
+    }
 
     dom.btnContinueRelay.addEventListener("click", (ev) => void actOnRelay("bots_continue_relay", ev));
     dom.btnStopRelay.addEventListener("click", (ev) => void actOnRelay("bots_stop_relay", ev));

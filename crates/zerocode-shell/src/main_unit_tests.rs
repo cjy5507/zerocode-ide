@@ -39657,12 +39657,118 @@ mod bot_turns {
     }
 
     #[test]
+    fn room_replies_keep_each_answer_even_when_the_words_would_pass_in_a_debate() {
+        use crate::bots_runtime::BotsRuntime;
+        use crate::bots_store::create_room;
+        use crate::cmd::bots::{
+            ConcurrencyGate, MemberSlotWaitError, ParallelWaveContext, ParallelWaveHost,
+            TurnResult, room_discussion_for, run_parallel_discussion_wave_turn_with,
+        };
+        use std::sync::{
+            Mutex,
+            atomic::{AtomicBool, AtomicUsize},
+        };
+        use zerocode_core::bots::{
+            DiscussionPhase, MAX_ROOM_MEMBERS, TurnHand, relay::room_reply_input,
+        };
+
+        let root = tempfile::tempdir().unwrap();
+        let mut registry = BotRegistry::default();
+        let ids: Vec<_> = (0..MAX_ROOM_MEMBERS)
+            .map(|i| format!("member-{i}"))
+            .collect();
+        for id in &ids {
+            registry
+                .add_bot(bot(id, BotProvider::Codex, None, None))
+                .unwrap();
+        }
+        let room = create_room(root.path(), TurnHand::Person, "Review", "", &ids, &ids, 0).unwrap();
+        let mut turn = room_discussion_for(root.path(), &registry, &room.id, "Any blockers?", None);
+        turn.request_replies(&ids).unwrap();
+        let run = turn.discussion.unwrap();
+        let (chair, peers) = run.members.split_first().unwrap();
+        let runtime = BotsRuntime::default();
+        let admission = runtime
+            .begin_human_turn(TurnHand::Person, &room.id, registry.get(chair).unwrap(), 0)
+            .unwrap();
+        runtime.finish_turn(chair, BotMood::Responded);
+        let cancel = runtime
+            .begin_discussion_if_generation(&room.id, admission.generation)
+            .unwrap();
+        assert!(runtime.start_parallel_discussion_guard(
+            &room.id,
+            admission.generation,
+            0,
+            run.members.len()
+        ));
+        let host = ParallelWaveHost {
+            config_root: root.path(),
+            local_data_root: root.path(),
+            runtime: &runtime,
+            emit_delta: &|_, _| {},
+            finish_turn: &|id, mood| {
+                runtime.finish_turn(id, mood);
+            },
+        };
+        let ctx = ParallelWaveContext {
+            registry: &registry,
+            channel_id: &room.id,
+            relay_generation: admission.generation,
+            trigger_seq: 1,
+            phase: DiscussionPhase::Replies,
+            total: run.members.len(),
+            persist_pass_skip: true,
+            gate: &ConcurrencyGate::new(crate::bots_runtime::worker_process_budget()),
+            active: &Mutex::new(peers.to_vec()),
+            completed: &AtomicUsize::new(1),
+            last_msg: &Mutex::new(None),
+            any_cancelled: &AtomicBool::new(false),
+            disc_cancel: &cancel,
+            spoken_sink: None,
+        };
+        for id in peers {
+            run_parallel_discussion_wave_turn_with(
+                &host,
+                &ctx,
+                id,
+                |_, prompt, _| {
+                    assert_eq!(prompt.exclude_seq, Some(ctx.trigger_seq));
+                    assert!(prompt.input_text.ends_with(turn.person.text));
+                    Ok(TurnResult {
+                        text: "없음".into(),
+                        metrics: Default::default(),
+                    })
+                },
+                |_| room_reply_input(turn.person.text),
+                |rt, channel, bot, _| {
+                    rt.begin_discussion_member_turn(channel, bot, 0)
+                        .map_err(|err| MemberSlotWaitError::Busy(err.into_message()))
+                },
+            );
+        }
+        let page = read_channel_page(root.path(), &room.id, None, ctx.total).unwrap();
+        let authors: Vec<_> = page
+            .messages
+            .iter()
+            .map(|msg| msg.sender_id.clone())
+            .collect();
+        assert_eq!(authors, peers);
+        assert!(
+            page.messages
+                .iter()
+                .all(|msg| msg.kind == ChannelMessageKind::Bot
+                    && msg.text == "없음"
+                    && msg.reply_to_seq == Some(ctx.trigger_seq))
+        );
+    }
+
+    #[test]
     fn routing_call_count_and_discussion_prompt_regression() {
         use crate::bots_runtime::discussion_hops;
         use crate::bots_store::{
             append_channel_message, create_room, ensure_bot_docs, save_registry,
         };
-        use crate::cmd::bots::{compile_prompt_for_turn, room_discussion_for};
+        use crate::cmd::bots::{RoomMode, compile_prompt_for_turn, room_discussion_for};
         use zerocode_core::bots::{
             BotRegistry, ChannelMessage, DiscussionRole, TurnHand, discussion_input,
         };
@@ -39687,17 +39793,15 @@ mod bot_turns {
         )
         .expect("create room");
 
-        // 1. Untagged message in a >=2 member room (discuss = None / Some(false)) -> 3-way chair triage.
+        // 1. Untagged message in a >=2 member room (discuss = None / Some(false)) -> the chair picks the route.
         let triage = room_discussion_for(root, &registry, &room.id, "하이", None);
         let triage_run = triage.discussion.expect("chair triage opens");
-        assert!(!triage_run.force_discuss);
+        assert_eq!(triage_run.mode, RoomMode::Auto);
         assert!(triage.person.mentions.is_empty());
         let triage_false = room_discussion_for(root, &registry, &room.id, "하이", Some(false));
-        assert!(
-            !triage_false
-                .discussion
-                .expect("chair triage opens")
-                .force_discuss
+        assert_eq!(
+            triage_false.discussion.expect("chair triage opens").mode,
+            RoomMode::Auto
         );
         let compact = crate::cmd::bots::compact_member_roster(root, &registry, &triage_run.members);
         assert!(compact.len() <= zerocode_core::bots::MAX_COMPACT_ROSTER_BYTES);
@@ -39711,21 +39815,35 @@ mod bot_turns {
         assert!(triage.person.peer_hops_after_reply("bot-1", 1).is_empty());
 
         // 2. Tagged send ("@bot-2 question") -> 0 peer hops even when discuss = Some(true).
-        let tagged = room_discussion_for(root, &registry, &room.id, "@bot-2 question", Some(true));
+        let mut tagged =
+            room_discussion_for(root, &registry, &room.id, "@bot-2 question", Some(true));
+        assert!(tagged.request_replies(&triage_run.members).is_err());
         assert!(tagged.discussion.is_none());
         assert_eq!(tagged.person.mentions, ["bot-2"]);
         assert!(tagged.person.peer_hops_after_reply("bot-2", 2).is_empty());
 
-        // 3. Explicit discussion (discuss = Some(true)) -> force_discuss = true, exclude_seq, no CHAT_TONE, no roster/DELEGATE.
-        let discussed = room_discussion_for(
+        // Only the exact roster shown to the person can receive a request for individual replies.
+        let mut all = room_discussion_for(root, &registry, &room.id, "hello", None);
+        let mut changed = triage_run.members.clone();
+        changed.reverse();
+        assert!(all.request_replies(&changed).is_err());
+        changed.push("bot-unrelated".to_string());
+        assert!(all.request_replies(&changed).is_err());
+        assert!(all.request_replies(&[]).is_err());
+        all.request_replies(&triage_run.members).expect("same room");
+        assert_eq!(all.discussion.unwrap().mode, RoomMode::Everyone);
+
+        // An explicit discussion retains its own protocol, even for a casual greeting.
+        let mut discussed = room_discussion_for(
             root,
             &registry,
             &room.id,
             "Should we split the crate?",
             Some(true),
         );
+        assert!(discussed.request_replies(&triage_run.members).is_err());
         let run = discussed.discussion.expect("discussion opens");
-        assert!(run.force_discuss);
+        assert_eq!(run.mode, RoomMode::Discuss);
         assert_eq!(run.members, ["bot-1", "bot-2"]);
 
         let chair_input = discussion_input(
