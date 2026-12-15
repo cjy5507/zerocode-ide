@@ -127,9 +127,14 @@ function remoteLinkRoad(status) {
 }
 
 /* The road the pane shows: the one the link is on, or the one picked while it
- * is off. A status that names none is Tailscale's. */
+ * is off. A status that names none is Tailscale's. One that names a road this
+ * pane does not know is no road it can draw: nothing is picked or started for
+ * it, and a link on it can still be turned off. */
 function remoteLinkModeOf(status) {
-  const listed = ["lan", "relay", "app"].includes(status?.mode) ? status.mode : "tailscale";
+  const named = status?.mode;
+  const listed = named === undefined || named === null || named === ""
+    ? "tailscale"
+    : ["tailscale", "lan", "relay", "app"].includes(named) ? named : "unknown";
   return status?.enabled ? listed : remoteLinkMode ?? listed;
 }
 
@@ -137,7 +142,25 @@ function remoteLinkModeName(mode) {
   if (mode === "lan") return t("settings.remoteLink.modeLan", "같은 Wi-Fi");
   if (mode === "relay") return t("settings.remoteLink.modeRelay", "암호화 중계");
   if (mode === "app") return t("settings.remoteLink.modeApp", "모바일 앱");
-  return "Tailscale";
+  if (mode === "tailscale" || mode === undefined || mode === null || mode === "") return "Tailscale";
+  return t("settings.remoteLink.modeUnknown", "알 수 없는 연결");
+}
+
+function remoteLinkUnknownRoad(status) {
+  if (status.enabled) {
+    return {
+      state: "unavailable",
+      summary: t("settings.remoteLink.on", "켜짐"),
+      words: t("settings.remoteLink.modeUnknownOn", "이 판이 모르는 연결 방식으로 켜져 있습니다. 끌 수는 있습니다. ZeroCode를 업데이트하세요."),
+      can: true,
+    };
+  }
+  return {
+    state: "disconnected",
+    summary: t("settings.remoteLink.off", "꺼짐"),
+    words: t("settings.remoteLink.modeUnknownOff", "이 PC가 마지막에 쓴 연결 방식을 이 판은 모릅니다. 켜려면 위에서 방식을 고르세요."),
+    can: false,
+  };
 }
 
 /* The app road says what this PC holds open for the installed app — an
@@ -346,9 +369,14 @@ function paintRemoteLink() {
   const tls = mode !== "tailscale";
   // The app road is a TLS road the person writes nothing for.
   const app = mode === "app";
-  const road = status ? (app ? remoteLinkAppRoad(status) : tls ? remoteLinkTlsRoad(status, mode) : remoteLinkRoad(status)) : null;
+  const typed = mode === "lan" || mode === "relay";
+  const unknown = mode === "unknown";
+  const road = !status ? null
+    : unknown ? remoteLinkUnknownRoad(status)
+      : app ? remoteLinkAppRoad(status)
+        : tls ? remoteLinkTlsRoad(status, mode) : remoteLinkRoad(status);
   const on = status?.enabled === true;
-  el("remote-link-mark").textContent = app ? "APP" : tls ? (mode === "lan" ? "LAN" : "TLS") : "TS";
+  el("remote-link-mark").textContent = unknown ? "?" : app ? "APP" : tls ? (mode === "lan" ? "LAN" : "TLS") : "TS";
   say(el("remote-link-road-title"), () => (tls ? remoteLinkModeName(mode) : "Tailscale Serve"));
   // One road at a time: picked while the link is off, held while it is on.
   for (const radio of document.querySelectorAll("input[name='remote-link-mode']")) {
@@ -356,13 +384,13 @@ function paintRemoteLink() {
     radio.disabled = remoteLinkBusy || !status || on;
   }
   el("remote-link-mode-locked").hidden = !on;
-  el("remote-link-tls").hidden = !tls || app || on;
+  el("remote-link-tls").hidden = !typed || on;
   say(el("remote-link-fields-hint"), () => (mode === "relay"
     ? t("settings.remoteLink.relayFields", "HTTPS 주소는 중계가 쓰는 https://이름[:포트], 받을 주소는 127.0.0.1:포트(1024 이상)입니다. 그 이름의 DNS와 이 포트로 넘겨주는 TCP 중계(frpc 등)는 직접 준비해 둡니다.")
     : t("settings.remoteLink.lanFields", "HTTPS 주소는 https://이름:포트 또는 https://사설 IPv4:포트, 받을 주소는 이 PC의 사설 IPv4와 같은 포트(1024 이상)입니다.")));
   el("remote-link-cert-hint").hidden = tls;
   el("remote-link-phones-hint").hidden = tls;
-  el("remote-link-phones-hint-tls").hidden = !tls || app;
+  el("remote-link-phones-hint-tls").hidden = !typed;
   el("remote-link-phones-hint-app").hidden = !app;
   if (remoteLinkBusy && !status) {
     summary.dataset.state = "checking";
@@ -385,12 +413,13 @@ function paintRemoteLink() {
   toggle.classList.toggle("btn--primary", !on);
   // A TLS road turns on with both addresses written; the native side judges them.
   const written = ["remote-link-origin", "remote-link-bind"].every((id) => el(id).value.trim() !== "");
-  toggle.disabled = remoteLinkBusy || !road?.can || (tls && !app && !on && !written);
+  toggle.disabled = remoteLinkBusy || !road?.can || (typed && !on && !written);
   el("remote-link-refresh").disabled = remoteLinkBusy;
   const devices = status?.devices ?? [];
   el("remote-link-devices").replaceChildren(...devices.map(remoteLinkDeviceNode));
   el("remote-link-empty").hidden = devices.length > 0;
-  el("remote-link-new-code").disabled = remoteLinkBusy || !(status?.listening && status?.url);
+  // A road this pane does not know offers no code: it could not say how to use one.
+  el("remote-link-new-code").disabled = remoteLinkBusy || unknown || !(status?.listening && status?.url);
   // The app takes no web notification.
   el("remote-link-test").hidden = app;
   el("remote-link-test").disabled = remoteLinkBusy || !status?.pushReady
@@ -475,6 +504,7 @@ el("remote-link-toggle").addEventListener("click", () => {
     void remoteLinkPress(remoteLinkStatus?.enabled ? "phone_link_disable" : "phone_link_enable", {}, handNow());
     return;
   }
+  if (mode === "unknown") return;
   // The certificate is picked in the native panel this opens, never typed
   // here; the app road's is this PC's own, and it takes no address at all.
   const app = mode === "app";

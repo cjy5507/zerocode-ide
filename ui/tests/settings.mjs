@@ -12508,18 +12508,18 @@ await test("Remote link's app road reads in all five languages, passes axe in bo
     await pageA.evaluate(() => window.__SETTINGS_TEST_EMIT__("phone-link:pair-request", { id: "ask-app-q", name: "App phone", mode: "app", matchCode: "042913" }));
     await pageA.locator("#remote-link-asks [data-ask-id='ask-app-q']").waitFor();
     // A theme is saved through the backend, whose answer brings the saved
-    // language back: each language is set after its theme, then drawn.
-    const speak = async (theme, locale) => {
-      await setQualityTheme(pageA, theme);
+    // language back: each theme is set once, and the languages after it.
+    const speak = async (locale) => {
       await setQualityLocale(pageA, locale);
       await pageA.evaluate(() => paintRemoteLink());
       const text = await pageA.evaluate((list) => list.map((one) => document.querySelector(one).innerText).join("\n"), sections);
       const korean = text.split("\n").filter((line) => /[\uac00-\ud7a3]/.test(line));
-      if (locale !== "ko" && korean.length) findings.push({ locale, theme, korean });
+      if (locale !== "ko" && korean.length) findings.push({ locale, theme: document.documentElement.dataset.theme, korean });
     };
-    for (const locale of SETTINGS_QUALITY_SPEC.locales) {
-      for (const theme of SETTINGS_QUALITY_SPEC.themes) {
-        await speak(theme, locale);
+    for (const theme of SETTINGS_QUALITY_SPEC.themes) {
+      await setQualityTheme(pageA, theme);
+      for (const locale of SETTINGS_QUALITY_SPEC.locales) {
+        await speak(locale);
         for (const scope of sections) {
           const violations = await axeViolations(pageA, AxeBuilder, scope);
           if (violations.length) findings.push({ locale, theme, scope, violations });
@@ -12528,9 +12528,10 @@ await test("Remote link's app road reads in all five languages, passes axe in bo
     }
     const fits = [];
     for (const [theme, width] of [["dark", 320], ["light", 320], ["dark", 768], ["light", 1280]]) {
+      await setQualityTheme(pageA, theme);
       await pageA.setViewportSize({ width, height: 1069 });
       for (const locale of SETTINGS_QUALITY_SPEC.locales) {
-        await speak(theme, locale);
+        await speak(locale);
         await settlePaint(pageA);
         const fit = await pageA.locator(".settings-pane:not([hidden])").evaluate((pane) => {
           const tile = document.getElementById("remote-link-qr").getBoundingClientRect();
@@ -12568,6 +12569,105 @@ await test("Remote link's app road reads in all five languages, passes axe in bo
     await pageA.evaluate(() => { remoteLinkCode = null; paintRemoteLink(); });
   }
   return "ko/en/ja/zh/es × dark/light axe + no Korean left + 320/768/1280 fit with a square QR filling its row up to 2.5 legacy tiles";
+});
+
+await test("Remote link draws a road this version does not know as no road of its own, and lets an app code run out", async () => {
+  const before = backend.phoneLink;
+  const tailnet = { installed: true, running: true, dnsName: "host.example.test", httpsReady: true };
+  const view = () => pageA.evaluate(() => {
+    const shown = (id) => !document.getElementById(id).hidden;
+    return {
+      picked: [...document.querySelectorAll("input[name='remote-link-mode']:checked")].map((radio) => radio.value),
+      mark: document.getElementById("remote-link-mark").textContent,
+      title: document.getElementById("remote-link-road-title").textContent,
+      state: document.getElementById("remote-link-summary").dataset.state,
+      desc: document.getElementById("remote-link-road-desc").textContent,
+      fields: shown("remote-link-tls"),
+      hints: ["remote-link-cert-hint", "remote-link-phones-hint", "remote-link-phones-hint-tls", "remote-link-phones-hint-app"].filter(shown),
+      toggle: `${document.getElementById("remote-link-toggle").textContent.trim()}:${document.getElementById("remote-link-toggle").disabled ? "off" : "on"}`,
+      newCode: !document.getElementById("remote-link-new-code").disabled,
+    };
+  });
+  const settled = () => pageA.waitForFunction(() => !document.getElementById("remote-link-refresh").disabled);
+  const starts = (from) => backend.calls.slice(from).filter((call) => call.command === "phone_link_enable" || call.command === "phone_link_enable_tls");
+  try {
+    await pageA.evaluate(() => { remoteLinkMode = null; });
+    // On over a road a newer build named: none of the four is picked, no code is offered, and it turns off.
+    backend.phoneLink = {
+      mode: "quic", enabled: true, listening: true, url: "https://quic.example.test/", tailscale: tailnet,
+      exposure: "absent", pushReady: false, devices: [],
+    };
+    const openedAt = backend.calls.length;
+    await openSettings(pageA, "remote-link");
+    await backend.waitForCall("A", "phone_link_status", openedAt);
+    await settled();
+    const on = await view();
+    assert(on.picked.length === 0 && on.mark === "?" && on.title === "알 수 없는 연결" && on.state === "unavailable"
+      && on.desc.includes("끌 수는 있습니다") && !on.desc.includes("https://") && !on.fields && on.hints.length === 0
+      && on.toggle === "끄기:on" && !on.newCode, "a road this version does not know was drawn as one it knows", on);
+    const offAt = backend.calls.length;
+    await pageA.locator("#remote-link-toggle").click();
+    const off = await backend.waitForCall("A", "phone_link_disable", offAt);
+    assertEqual(off.hand, "person", "turning an unknown road off did not carry the press's hand");
+    await settled();
+    // Off, with that road last used: nothing is picked and nothing starts until the person picks a road.
+    const left = await view();
+    assert(left.picked.length === 0 && left.toggle === "켜기:off" && left.desc.includes("위에서 방식을 고르세요") && !left.fields
+      && left.hints.length === 0, "a link off after an unknown road offered to start one", left);
+    await pageA.evaluate(() => document.getElementById("remote-link-toggle").click());
+    assertEqual(starts(openedAt).length, 0, "an unknown road started the link, or started Tailscale in its place");
+    // A pair request on that road names it as unknown, never as Tailscale.
+    await pageA.evaluate(() => window.__SETTINGS_TEST_EMIT__("phone-link:pair-request", { id: "ask-quic", name: "Quic phone", mode: "quic", matchCode: "135790" }));
+    await pageA.locator("#remote-link-asks [data-ask-id='ask-quic']").waitFor();
+    const asked = await pageA.locator("#remote-link-asks [data-ask-id='ask-quic'] .integration-site-pick").innerText();
+    assert(asked.includes("알 수 없는 연결로") && !asked.includes("Tailscale"), "a request on an unknown road was named as another road", asked);
+    await pageA.evaluate(() => window.__SETTINGS_TEST_EMIT__("phone-link:pair-closed", { id: "ask-quic" }));
+    // A status that names no road is still Tailscale's.
+    backend.phoneLink = { enabled: false, listening: false, tailscale: tailnet, exposure: "absent", pushReady: false, devices: [] };
+    const readAt = backend.calls.length;
+    await pageA.locator("#remote-link-refresh").click();
+    await backend.waitForCall("A", "phone_link_status", readAt);
+    await settled();
+    const omitted = await view();
+    assert(JSON.stringify(omitted.picked) === '["tailscale"]' && omitted.mark === "TS" && omitted.toggle === "켜기:on",
+      "a status naming no road was not Tailscale's", omitted);
+
+    // The person picks the app road: that road starts, and its code runs out on its own clock.
+    backend.phoneLink = { mode: "quic", enabled: false, listening: false, tailscale: tailnet, exposure: "absent", pushReady: false, devices: [] };
+    await pageA.locator("#remote-link-refresh").click();
+    await settled();
+    await pageA.locator("#remote-link-mode input[value='app']").check();
+    const appAt = backend.calls.length;
+    await pageA.locator("#remote-link-toggle").click();
+    const started = await backend.waitForCall("A", "phone_link_enable_tls", appAt);
+    assertEqual(started.args, { mode: "app", origin: "", bind: "" }, "the road the person picked did not start alone");
+    await pageA.waitForFunction(() => document.getElementById("remote-link-summary").dataset.state === "connected");
+    backend.phoneLinkCodeLifetimeMs = 1500;
+    try {
+      const codeAt = backend.calls.length;
+      await pageA.locator("#remote-link-new-code").click();
+      await backend.waitForCall("A", "phone_link_new_code", codeAt);
+      const pair = pageA.locator("#remote-link-pair");
+      await pair.waitFor({ state: "visible" });
+      await pair.waitFor({ state: "hidden", timeout: 5000 });
+      const ran = await pageA.evaluate(() => ({
+        qr: document.querySelectorAll("#remote-link-qr *").length,
+        held: remoteLinkCode,
+        page: document.documentElement.outerHTML.includes("ABCD2345") || document.documentElement.outerHTML.includes("zeroide:mobile"),
+      }));
+      assert(ran.qr === 0 && ran.held === null && !ran.page, "an app code past its time left its QR, its copy or its words behind", ran);
+    } finally {
+      backend.phoneLinkCodeLifetimeMs = 10 * 60 * 1000;
+    }
+    const appOffAt = backend.calls.length;
+    await pageA.locator("#remote-link-toggle").click();
+    await backend.waitForCall("A", "phone_link_disable", appOffAt);
+    await settled();
+  } finally {
+    backend.phoneLink = before;
+    await pageA.evaluate(() => { remoteLinkMode = null; });
+  }
+  return "unknown road on: nothing picked, no code, turns off with the press's hand + off: nothing starts + its request named unknown + no road named is Tailscale's + the picked app road starts alone + an app code runs out clean";
 });
 
 await test("Remote link drops a pairing code once it is spent, burned or past its time", async () => {
