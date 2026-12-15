@@ -30,9 +30,14 @@ struct Held {
     policy: Value,
 }
 
+/// A test can advance the clock or deliver Stop inside a helper request.
+type DuringCall = Box<dyn FnMut(&mut Helper, &str, &Value)>;
+
 /// A helper as an autopilot meets it — a display, the app's window on it,
 /// one capture of it — and every run it was started on.
 struct Helper {
+    clock: Arc<AtomicU64>,
+    during: Option<DuringCall>,
     recolour: bool,
     blank: bool,
     changed: Option<(&'static str, Value)>,
@@ -64,6 +69,8 @@ struct Helper {
 impl Helper {
     fn new() -> Self {
         Self {
+            clock: Arc::new(AtomicU64::new(0)),
+            during: None,
             calls: Vec::new(),
             recolour: false,
             blank: false,
@@ -87,6 +94,10 @@ impl Helper {
         use base64::Engine as _;
         self.calls.push((method.to_string(), params.clone()));
         self.called_at.push(Instant::now());
+        if let Some(mut during) = self.during.take() {
+            during(self, method, &params);
+            self.during = Some(during);
+        }
         let run = params["run"].as_str().unwrap_or_default().to_string();
         let mut answer = match method {
             "displays" => json!({ "displays": [
@@ -187,9 +198,10 @@ impl Helper {
                 json!({})
             }
             "reflexStop" => {
-                if let Some(held) = self.held.get_mut(&run)
-                    && held.state != "stopped"
-                {
+                let Some(held) = self.held.get_mut(&run) else {
+                    return Ok(json!({ "runId": run, "state": "missing" }));
+                };
+                if held.state != "stopped" {
                     held.state = "stopped";
                     held.reason = Some("request".into());
                 }
@@ -440,6 +452,8 @@ impl Fake {
             ..
         } = self;
         let (mode, applies) = *standing;
+        let clock = Arc::clone(&helper.clock);
+        clock.store(*now, Ordering::SeqCst);
         let mut call = |method: &str, params: Value| helper.call(method, params);
         let mut read_mode = || {
             *mode_reads += 1;
@@ -481,11 +495,26 @@ impl Fake {
             pause: &mut pause,
             person: &mut person,
         };
-        act(&mut world)
+        let result = act(&mut world);
+        *now = clock.load(Ordering::SeqCst);
+        result
     }
 
     fn start(&mut self, asked: Asked) -> Result<(Autopilot, Value), ComputerUseError> {
-        self.with(None, |world| Autopilot::start(asked, open(), None, world))
+        self.start_with(asked, None)
+    }
+
+    fn start_with(
+        &mut self,
+        asked: Asked,
+        generator: Option<&mut dyn Generator>,
+    ) -> Result<(Autopilot, Value), ComputerUseError> {
+        let clock = Arc::clone(&self.helper.clock);
+        self.with(generator, |world| {
+            Autopilot::start_with_clock(asked, open(), None, world, move || {
+                clock.load(Ordering::SeqCst)
+            })
+        })
     }
 
     fn tick(&mut self, autopilot: &mut Autopilot) -> bool {
