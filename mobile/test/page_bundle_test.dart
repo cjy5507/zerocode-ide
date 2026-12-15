@@ -6,8 +6,6 @@ import 'package:zeroide_mobile/src/phone_page.dart';
 
 import '../bin/bundle_web.dart';
 
-const frame = '<!-- frame -->\n<script>/* shim */</script>\n';
-
 const index = '''<!doctype html>
 <html lang="en">
 <head>
@@ -74,11 +72,11 @@ void expectSealed(String page) {
 }
 
 void main() {
-  test('the page is inlined in order, the frame first, sealed by hashes and fetching nothing', () {
-    final page = bundlePage(frame: frame, index: index, files: files, requireBridge: true);
+  test('the page is inlined in order, sealed by hashes and fetching nothing', () {
+    final page = bundlePage(index: index, files: files, requireBridge: true);
     expectSealed(page);
     final scripts = inline(page, 'script', 'script-src').blocks;
-    expect(scripts, ['/* shim */', files['/phone-i18n.js'], files['/phone.js']]);
+    expect(scripts, [files['/phone-i18n.js'], files['/phone.js']]);
     final styles = inline(page, 'style', 'style-src').blocks;
     expect(styles.first, isNot(contains('Geist')), reason: 'a web font file goes');
     expect(styles.first, contains('url("data:font/woff2;base64,AA")'), reason: 'an inline font stays');
@@ -90,7 +88,7 @@ void main() {
 
   test('a page the bundler does not understand stops the build', () {
     void refuses(String index, Map<String, String> files, Pattern message) => expect(
-      () => bundlePage(frame: frame, index: index, files: files),
+      () => bundlePage(index: index, files: files),
       throwsA(isA<BundleError>().having((error) => error.message, 'message', contains(message))),
     );
     refuses(index.replaceFirst('/phone.css', '/other.css'), files, '/other.css');
@@ -100,26 +98,37 @@ void main() {
     refuses(index, {...files, '/phone.css': '@import url("data:text/css,");'}, 'imports');
     refuses(index, {...files, '/phone.js': 'const s = "</script>";'}, 'inline <script>');
     refuses(index.replaceFirst('<meta charset="utf-8" />', ''), files, 'charset');
-    expect(() => bundlePage(frame: '<p></p>', index: index, files: files), throwsA(isA<BundleError>()));
   });
 
   test('a release build refuses a phone.js that cannot talk to the app', () {
     final plain = {...files, '/phone.js': 'fetch("/api/status");'};
-    expect(bundlePage(frame: frame, index: index, files: plain), contains('fetch("/api/status")'));
+    expect(bundlePage(index: index, files: plain), contains('fetch("/api/status")'));
     expect(
-      () => bundlePage(frame: frame, index: index, files: plain, requireBridge: true),
+      () => bundlePage(index: index, files: plain, requireBridge: true),
       throwsA(isA<BundleError>().having((error) => error.message, 'message', contains('ZeroIDEApp'))),
     );
+    final told = {
+      ...files,
+      '/phone.js': '/* The app sets `ZeroIDEApp` and answers with `zeroideReply(id)`. */ fetch("/api/status");',
+    };
+    expect(() => bundlePage(index: index, files: told, requireBridge: true), throwsA(isA<BundleError>()));
+    final shaped = {
+      ...files,
+      '/phone.js':
+          'const channel = self.ZeroIDEApp;\n'
+          'Object.defineProperty(self, "zeroideReply", { value: () => {} });',
+    };
+    expect(bundlePage(index: index, files: shaped, requireBridge: true), contains('self.ZeroIDEApp'));
   });
 
   test("this checkout's ui/phone bundles, with the PC's own files and no font file", () {
-    final page = bundleCheckout(frame: File('assets/phone_page.html').readAsStringSync(), ui: '../ui');
+    final page = bundleCheckout(ui: '../ui');
     expectSealed(page);
     final scripts = inline(page, 'script', 'script-src').blocks;
-    expect(scripts, hasLength(3));
-    expect(scripts.first, contains('crypto.randomUUID'));
-    expect(scripts[1], File('../ui/phone/phone-i18n.js').readAsStringSync());
-    expect(scripts[2], File('../ui/phone/phone.js').readAsStringSync());
+    expect(scripts, [
+      File('../ui/phone/phone-i18n.js').readAsStringSync(),
+      File('../ui/phone/phone.js').readAsStringSync(),
+    ], reason: 'the page runs its own scripts and nothing of the app');
     expect(page, contains('id="phone-groups"'));
   });
 

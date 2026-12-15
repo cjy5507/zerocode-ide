@@ -89,14 +89,15 @@ checkout. One test runs JavaScript through `node` and skips itself when
 To see the page alone:
 
 ```sh
-dart run zeroide_mobile:bundle_web --input=assets/phone_page.html --output=/tmp/phone_page.html
+dart run zeroide_mobile:bundle_web --output=/tmp/phone_page.html
 ```
 
-A release build refuses a `ui/phone/phone.js` that does not use
-`window.ZeroIDEApp`. To check that refusal without a build:
+A release build refuses a `ui/phone/phone.js` whose code does not read the
+`ZeroIDEApp` channel and take replies at `zeroideReply`. A comment that names
+them is not enough. To check that refusal without a build:
 
 ```sh
-FLUTTER_BUILD_MODE=release dart run zeroide_mobile:bundle_web --input=assets/phone_page.html --output=/tmp/phone_page.html
+FLUTTER_BUILD_MODE=release dart run zeroide_mobile:bundle_web --output=/tmp/phone_page.html
 ```
 
 ## Android
