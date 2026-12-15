@@ -12373,6 +12373,7 @@ await test("Remote link turns the mobile app road on and off: no address or cert
     const off = await view();
     assert(off.mark === "APP" && off.title === "모바일 앱" && !off.fields && !off.certHint && !off.phonesHint && !off.phonesHintTls
       && off.phonesHintApp && off.toggle === "켜기:on" && off.state === "disconnected" && off.desc.includes("스스로 만든 인증서")
+      && off.desc.includes("Tailscale 설정은 바꾸지 않습니다")
       && !off.desc.includes("https://") && !off.testPush, "the app road off was not drawn on its own, with nothing to write", off);
     assert(off.pane.includes("철회할 때까지 남고") && off.pane.includes("다시 시작하면 꺼집니다"),
       "the app road did not say its phones stay and its instruction grants end on a restart", off.pane);
@@ -12422,6 +12423,32 @@ await test("Remote link turns the mobile app road on and off: no address or cert
       { appDirect: false, appRelay: false, state: "unavailable",
         desc: "같은 네트워크 주소 없음 · 중계 서버 연결 없음 · 지금은 앱이 이 PC에 닿을 길이 없습니다. 이 PC를 폰과 같은 Wi-Fi에 연결하세요." },
     ], "the app road's availability was not said as this PC sees it");
+    // This PC's Tailscale address, while it holds one open: a road of its own,
+    // said as an address and never as a permission; a status that does not
+    // name it reads as before.
+    const tailnetReads = [];
+    for (const roads of [
+      { appDirect: false, appRelay: false, appTailnet: true },
+      { appDirect: true, appRelay: false, appTailnet: true },
+      { appDirect: true, appRelay: false, appTailnet: false },
+    ]) {
+      backend.phoneLink = { ...backend.phoneLink, ...roads };
+      const at = backend.calls.length;
+      await pageA.locator("#remote-link-refresh").click();
+      await backend.waitForCall("A", "phone_link_status", at);
+      await settled();
+      const seen = await view();
+      tailnetReads.push({ ...roads, state: seen.state, desc: seen.desc });
+    }
+    const tailnetWords = "이 PC의 Tailscale 주소에서 받는 중(이 PC와 같은 Tailscale 사용자의 기기만 등록)";
+    assertEqual(tailnetReads, [
+      { appDirect: false, appRelay: false, appTailnet: true, state: "connected",
+        desc: `같은 네트워크 주소 없음 · 중계 서버 연결 없음 · ${tailnetWords}` },
+      { appDirect: true, appRelay: false, appTailnet: true, state: "connected",
+        desc: `같은 네트워크에서 받는 중 · 중계 서버 연결 없음 · ${tailnetWords}` },
+      { appDirect: true, appRelay: false, appTailnet: false, state: "connected", desc: "같은 네트워크에서 받는 중 · 중계 서버 연결 없음" },
+    ], "the app road's Tailscale address was not said as this PC holds it, or was said where it is not held");
+    delete backend.phoneLink.appTailnet;
     backend.phoneLink = { ...backend.phoneLink, appDirect: true, appRelay: false };
 
     const codeAt = backend.calls.length;
@@ -12536,7 +12563,7 @@ await test("Remote link turns the mobile app road on and off: no address or cert
     backend.phoneLinkAppRoads = { appDirect: true, appRelay: false };
     await pageA.evaluate(() => { remoteLinkMode = null; });
   }
-  return "app road off/on with no address + its own refusal words + direct/relay/none as this PC sees them + large crisp QR without code + six digits allow/deny + off clears QR + LAN as before";
+  return "app road off/on with no address + its own refusal words + direct/relay/none as this PC sees them + its Tailscale address only while held + large crisp QR without code + six digits allow/deny + off clears QR + LAN as before";
 });
 
 await test("Remote link's app road reads in all five languages, passes axe in both themes and keeps its QR square from 320px up", async () => {
@@ -12548,6 +12575,7 @@ await test("Remote link's app road reads in all five languages, passes axe in bo
     url: "zeroide:mobile",
     appDirect: true,
     appRelay: true,
+    appTailnet: true,
     tailscale: { installed: false, running: false, dnsName: "", httpsReady: false },
     exposure: "absent",
     pushReady: false,

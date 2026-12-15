@@ -29,7 +29,7 @@ pub(super) const CANCELLED: &str = "tls-cancelled";
 pub(super) const BUSY: &str = "tls-busy";
 
 /// How long a connection has to finish its TLS handshake.
-const HANDSHAKE_WAIT: Duration = Duration::from_secs(10);
+pub(super) const HANDSHAKE_WAIT: Duration = Duration::from_secs(10);
 
 /// One of [`tls::open`]'s codes, as one of the pane's five words. Nothing of
 /// the path, the key or the error underneath goes further.

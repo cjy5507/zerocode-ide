@@ -164,20 +164,25 @@ function remoteLinkUnknownRoad(status) {
 }
 
 /* The app road says what this PC holds open for the installed app — an
- * address on its private network, a connection to a relay server someone
- * set up — and never that a phone gets through, or that a relay is there to
- * be had. Its address is the native side's sentinel, never shown. */
+ * address on its private network, its own Tailscale address while
+ * Tailscale already runs here, a connection to a relay server someone set
+ * up — and never that a phone gets through, or that a relay is there to be
+ * had. A Tailscale address held open is no permission: only the devices of
+ * this PC's own Tailscale user pair through it. A status that does not
+ * name the Tailscale address reads as before. Its address is the native
+ * side's sentinel, never shown. */
 function remoteLinkAppRoad(status) {
   if (!(status.enabled && status.listening)) {
     return {
       state: "disconnected",
       summary: t("settings.remoteLink.off", "꺼짐"),
-      words: status.enabled ? "" : t("settings.remoteLink.appOffWords", "켜면 이 PC가 스스로 만든 인증서로 같은 네트워크에서 앱을 받고, 설정된 중계 서버가 있으면 그쪽으로도 연결합니다. 주소나 인증서를 고를 필요가 없습니다."),
+      words: status.enabled ? "" : t("settings.remoteLink.appOffWords", "켜면 이 PC가 스스로 만든 인증서로 같은 네트워크에서 앱을 받고, 설정된 중계 서버가 있으면 그쪽으로도 연결합니다. 이 PC에서 Tailscale이 이미 실행 중이면 이 PC의 Tailscale 주소에서도 받으며, Tailscale 설정은 바꾸지 않습니다. 주소나 인증서를 고를 필요가 없습니다."),
       can: true,
     };
   }
   const direct = status.appDirect === true;
   const relay = status.appRelay === true;
+  const tailnet = status.appTailnet === true;
   const facts = [
     direct
       ? t("settings.remoteLink.appDirectOn", "같은 네트워크에서 받는 중")
@@ -186,11 +191,14 @@ function remoteLinkAppRoad(status) {
       ? t("settings.remoteLink.appRelayOn", "중계 서버에 연결됨")
       : t("settings.remoteLink.appRelayOff", "중계 서버 연결 없음"),
   ];
-  if (!direct && !relay) {
+  if (tailnet) {
+    facts.push(t("settings.remoteLink.appTailnetOn", "이 PC의 Tailscale 주소에서 받는 중(이 PC와 같은 Tailscale 사용자의 기기만 등록)"));
+  }
+  if (!direct && !relay && !tailnet) {
     facts.push(t("settings.remoteLink.appNoRoad", "지금은 앱이 이 PC에 닿을 길이 없습니다. 이 PC를 폰과 같은 Wi-Fi에 연결하세요."));
   }
   return {
-    state: direct || relay ? "connected" : "unavailable",
+    state: direct || relay || tailnet ? "connected" : "unavailable",
     summary: t("settings.remoteLink.on", "켜짐"),
     words: facts.join(" · "),
     can: true,

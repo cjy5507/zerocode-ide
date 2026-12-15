@@ -32,7 +32,8 @@ pub(super) const LAN: &str = "lan";
 /// The relay seat: 127.0.0.1, behind a passthrough the person runs.
 pub(super) const RELAY: &str = "relay";
 /// The phone app's road (`app.rs`): this PC's own leaf, on one private LAN
-/// address and through the operator's relay.
+/// address, on this PC's own Tailscale address and through the operator's
+/// relay.
 pub(super) const APP: &str = "app";
 
 /// A chain and one key are a few kilobytes; a file past this is not a bundle.

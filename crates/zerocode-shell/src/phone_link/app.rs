@@ -1,12 +1,16 @@
 //! The phone app's road: the ZeroIDE Mobile app on the person's phone reaches
-//! this PC directly on one private LAN address, through the operator's relay,
-//! or both — every connection plain TCP, then TLS end to end with one leaf
-//! this PC made for itself.
+//! this PC directly on one private LAN address, on this PC's own Tailscale
+//! address while Tailscale already runs here, through the operator's relay,
+//! or any of them — every connection plain TCP, then TLS end to end with one
+//! leaf this PC made for itself.
 //!
 //! The leaf is ECDSA P-256 for `phone.zeroide.invalid`, made once and kept:
 //! its key in the OS credential store, never on disk or in a reply. The QR
 //! carries the leaf itself, the phone trusts that one certificate and nothing
 //! else, and the relay carries ciphertext it can neither read nor forge.
+//! The tailnet seat is a road of its own beside the LAN's (`app_tailnet.rs`):
+//! a pairing through it goes on only for a device Tailscale names as this
+//! PC's owner's.
 //!
 //! Unlike the LAN and relay seats, what a phone pairs here is written down
 //! (`phone-link-app.json`, this user's alone): an ordinary restart brings the
@@ -32,6 +36,7 @@ use serde::Serialize;
 use zerocode_shell_state::credential_store::{VerifiedSecretError, VerifiedSecretStore};
 use zeroize::Zeroizing;
 
+use super::app_tailnet;
 use super::book;
 use super::road::{self, Roads, Serving};
 use super::server::{Core, Window};
@@ -62,6 +67,9 @@ const QR: &str = "qr";
 /// How often the direct seat asks whether this machine's private address
 /// came, went or changed.
 const LAN_RECHECK: Duration = Duration::from_secs(20);
+/// How often the tailnet seat reads Tailscale again: whether this machine's
+/// Tailscale address or its owner came, went or changed.
+const TAILNET_RECHECK: Duration = Duration::from_secs(60);
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 /// A leaf is valid from a day before it was made, for a phone whose clock is
 /// behind.
@@ -87,6 +95,23 @@ pub(super) struct Lan {
 
 type FindLan = Arc<dyn Fn() -> Option<Lan> + Send + Sync>;
 type FindRelay = Arc<dyn Fn() -> Result<Option<Arc<dyn Remote>>, &'static str> + Send + Sync>;
+
+/// Where the tailnet seat binds, the address the QR names for it, and the
+/// Tailscale user who owns this machine, whose devices alone pair through
+/// it. Bind and name are this machine's own Tailscale address on a PC; a
+/// test binds loopback and names a stand-in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Tailnet {
+    bind: Ipv4Addr,
+    named: Ipv4Addr,
+    owner: i64,
+}
+
+/// This machine on the tailnet now, as Tailscale says it; each call one
+/// bounded read of the installed CLI.
+type FindTailnet = Arc<dyn Fn() -> Option<Tailnet> + Send + Sync>;
+/// `tailscale whois --json` for a peer's address, or why it was not read.
+type WhoIs = Arc<dyn Fn(Ipv4Addr) -> Result<serde_json::Value, String> + Send + Sync>;
 
 /// The operator's relay, as this road runs it: its address for the QR,
 /// whether it reaches the relay now, and its run, which carries each phone's
@@ -122,8 +147,8 @@ impl Remote for super::app_relay::Relay {
 }
 
 /// What every start of the road shares: its book on disk, the lock its
-/// writes take, the credential store, and how it finds the LAN, the relay
-/// and the time.
+/// writes take, the credential store, and how it finds the LAN, the
+/// tailnet, the relay and the time.
 pub(super) struct Home {
     path: PathBuf,
     /// Taken by every write of the book — each start's core's and the
@@ -131,6 +156,8 @@ pub(super) struct Home {
     saving: Arc<Mutex<()>>,
     secrets: Arc<dyn Fn() -> VerifiedSecretStore + Send + Sync>,
     lan: FindLan,
+    tailnet: FindTailnet,
+    whois: WhoIs,
     relay: FindRelay,
     /// Time since the Unix epoch.
     clock: Arc<dyn Fn() -> Duration + Send + Sync>,
@@ -196,6 +223,14 @@ impl Home {
                     named: ip,
                 })
             }),
+            tailnet: Arc::new(|| {
+                app_tailnet::own().map(|own| Tailnet {
+                    bind: own.ip,
+                    named: own.ip,
+                    owner: own.owner,
+                })
+            }),
+            whois: Arc::new(app_tailnet::whois),
             relay: Arc::new(|| {
                 super::app_relay::Relay::configured()
                     .map(|relay| relay.map(|relay| Arc::new(relay) as Arc<dyn Remote>))
@@ -492,12 +527,20 @@ impl Seal {
 pub(super) struct Live {
     /// The leaf, base64 DER, as the QR carries it.
     cert: String,
-    /// The direct seat's port, kept across restarts.
+    /// The direct seat's port, kept across restarts; the tailnet seat's too.
     port: Option<u16>,
     /// The direct seat's address as the QR names it, while it is bound.
     direct: Mutex<Option<SocketAddrV4>>,
+    /// The tailnet seat, as the QR names it and with its owner, while it is
+    /// bound.
+    tailnet: Mutex<Option<Tailnet>>,
     relay: Option<Arc<dyn Remote>>,
     lan: FindLan,
+    find_tailnet: FindTailnet,
+    whois: WhoIs,
+    /// Held while Tailscale is asked about a pairing's peer: one question at
+    /// a time, however many connections ask.
+    asking: Arc<tokio::sync::Semaphore>,
 }
 
 impl Live {
@@ -509,16 +552,33 @@ impl Live {
         *self.direct.lock().unwrap_or_else(PoisonError::into_inner) = at;
     }
 
+    /// The tailnet seat's address as the QR names it, while it is bound.
+    pub(super) fn tailnet(&self) -> Option<SocketAddrV4> {
+        let port = self.port?;
+        self.tailnet_seat()
+            .map(|seat| SocketAddrV4::new(seat.named, port))
+    }
+
+    fn tailnet_seat(&self) -> Option<Tailnet> {
+        *self.tailnet.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn set_tailnet(&self, seat: Option<Tailnet>) {
+        *self.tailnet.lock().unwrap_or_else(PoisonError::into_inner) = seat;
+    }
+
     /// The relay reaches the operator's relay server now.
     pub(super) fn relay_online(&self) -> bool {
         self.relay.as_ref().is_some_and(|relay| relay.online())
     }
 
-    /// The QR's text for pairing `code`: the direct seat while it is bound,
-    /// and the relay whenever one is configured, online or not.
+    /// The QR's text for pairing `code`: the direct and tailnet seats while
+    /// they are bound, and the relay whenever one is configured, online or
+    /// not.
     pub(super) fn payload(&self, code: &str) -> Result<String, &'static str> {
         payload(
             self.direct(),
+            self.tailnet(),
             self.relay.as_ref().map(|relay| relay.address()),
             &self.cert,
             code,
@@ -526,13 +586,17 @@ impl Live {
     }
 
     /// The routes an authorized status names, so a paired phone follows the
-    /// direct seat to a new address and learns a relay its QR left out: the
+    /// direct seat to a new address and learns a road its QR left out: the
     /// QR's roads, on the QR's rules. Never the leaf, a code or a token.
     pub(super) fn routes(&self) -> Routes {
         Routes {
             direct: self
                 .direct()
                 .filter(|at| direct_ok(*at))
+                .map(|at| at.to_string()),
+            tailnet: self
+                .tailnet()
+                .filter(|at| tailnet_ok(*at))
                 .map(|at| at.to_string()),
             relay: self
                 .relay
@@ -550,6 +614,8 @@ pub(super) struct Routes {
     #[serde(skip_serializing_if = "Option::is_none")]
     direct: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    tailnet: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     relay: Option<String>,
 }
 
@@ -559,23 +625,30 @@ struct Payload<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     direct: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    tailnet: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     relay: Option<&'a str>,
     cert: &'a str,
     code: &'a str,
 }
 
 /// The app QR's text: compact JSON with the roads a phone may take, this
-/// PC's leaf and the pairing code. A road that is not a private direct seat
-/// or a public relay is left out, and with neither there is no QR.
+/// PC's leaf and the pairing code. A road that is not a private direct seat,
+/// a tailnet seat on this PC's own Tailscale address or a public relay is
+/// left out, and with none of them there is no QR.
 fn payload(
     direct: Option<SocketAddrV4>,
+    tailnet: Option<SocketAddrV4>,
     relay: Option<&str>,
     cert: &str,
     code: &str,
 ) -> Result<String, &'static str> {
     let direct = direct.filter(|at| direct_ok(*at)).map(|at| at.to_string());
+    let tailnet = tailnet
+        .filter(|at| tailnet_ok(*at))
+        .map(|at| at.to_string());
     let relay = relay.filter(|at| relay_ok(at));
-    if direct.is_none() && relay.is_none() {
+    if direct.is_none() && tailnet.is_none() && relay.is_none() {
         return Err(road::LISTEN);
     }
     if code.len() != book::CODE_LEN || !code.bytes().all(|byte| book::CODE_ALPHABET.contains(&byte))
@@ -585,6 +658,7 @@ fn payload(
     let text = serde_json::to_string(&Payload {
         v: 1,
         direct,
+        tailnet,
         relay,
         cert,
         code,
@@ -600,6 +674,12 @@ fn payload(
 /// 1024 or more.
 fn direct_ok(at: SocketAddrV4) -> bool {
     at.ip().is_private() && at.port() >= 1024
+}
+
+/// A tailnet seat a phone may be sent to: an address Tailscale assigns its
+/// nodes, never a LAN, public or metadata one, and a port of 1024 or more.
+fn tailnet_ok(at: SocketAddrV4) -> bool {
+    app_tailnet::assigned(*at.ip()) && at.port() >= 1024
 }
 
 /// A relay a phone may be sent to: `host:port`, the host a lowercase DNS
@@ -674,6 +754,16 @@ fn bind_direct(lan: Lan, port: u16) -> Option<Bound> {
     Some((listener, SocketAddrV4::new(lan.named, port)))
 }
 
+type TailnetBound = (std::net::TcpListener, Tailnet);
+
+/// The tailnet seat on `port` at this machine's own Tailscale address —
+/// that one address, never all of them.
+fn bind_tailnet(seat: Tailnet, port: u16) -> Option<TailnetBound> {
+    let listener = std::net::TcpListener::bind(SocketAddrV4::new(seat.bind, port)).ok()?;
+    listener.set_nonblocking(true).ok()?;
+    Some((listener, seat))
+}
+
 /// The direct seat's port, and the seat bound on it when this machine has a
 /// private address now. A restart keeps the port the phones know, bound or
 /// not; a person's start that finds it taken draws another.
@@ -704,10 +794,13 @@ pub(super) struct Opened {
 /// Open the road for a person's start (`asked`) or a restart. A relay
 /// configured wrong is `tls-address`; a leaf or seal that cannot be read, or
 /// a leaf that cannot be made, is `tls-certificate`; a person's start with no
-/// private address to bind and no relay is `tls-listen`. A restart serves
-/// even with neither — the direct seat binds once a private address comes —
-/// but never a book its seal does not vouch for, nor through a relay the
-/// person did not turn it on with (`tls-cancelled`).
+/// private address to bind, no tailnet seat and no relay is `tls-listen`. A
+/// restart serves even with none — the direct seat binds once a private
+/// address comes, the tailnet seat once Tailscale runs — but never a book
+/// its seal does not vouch for, nor through a relay the person did not turn
+/// it on with (`tls-cancelled`). Tailscale is read only past those checks,
+/// and a Tailscale that cannot be read or bound leaves the other roads as
+/// they are.
 pub(super) fn open(
     home: &Home,
     window: Arc<dyn Window>,
@@ -743,7 +836,9 @@ pub(super) fn open(
     book.https_port = None;
     book.relay = relay_at;
     let (port, first) = seat(home, book.port, asked);
-    if asked && first.is_none() && relay.is_none() {
+    let first_tailnet =
+        port.and_then(|port| (home.tailnet)().and_then(|at| bind_tailnet(at, port)));
+    if asked && first.is_none() && first_tailnet.is_none() && relay.is_none() {
         return Err(road::LISTEN);
     }
     book.port = port;
@@ -752,8 +847,12 @@ pub(super) fn open(
         cert,
         port,
         direct: Mutex::new(first.as_ref().map(|(_, named)| *named)),
+        tailnet: Mutex::new(first_tailnet.as_ref().map(|(_, at)| *at)),
         relay,
         lan: Arc::clone(&home.lan),
+        find_tailnet: Arc::clone(&home.tailnet),
+        whois: Arc::clone(&home.whois),
+        asking: Arc::new(tokio::sync::Semaphore::new(1)),
     });
     let core = Arc::new(Core::app(
         home.path.clone(),
@@ -766,6 +865,7 @@ pub(super) fn open(
     let task = Box::pin(serve(
         Arc::clone(&live),
         first,
+        first_tailnet,
         acceptor,
         Arc::clone(&core),
         window,
@@ -807,12 +907,13 @@ impl Opened {
     }
 }
 
-/// The road's whole work: the direct seat and the relay together, so that
-/// dropping it — the person's off, the window closing — ends both and every
-/// connection either holds.
+/// The road's whole work: the direct seat, the tailnet seat and the relay
+/// together, so that dropping it — the person's off, the window closing —
+/// ends all of them and every connection any holds.
 async fn serve(
     live: Arc<Live>,
     first: Option<Bound>,
+    first_tailnet: Option<TailnetBound>,
     acceptor: tokio_rustls::TlsAcceptor,
     core: Arc<Core>,
     window: Arc<dyn Window>,
@@ -824,12 +925,21 @@ async fn serve(
         Arc::clone(&core),
         Arc::clone(&window),
     );
+    let tailnet = serve_tailnet(
+        &live,
+        first_tailnet,
+        acceptor.clone(),
+        Arc::clone(&core),
+        Arc::clone(&window),
+    );
     match live.relay.clone() {
         Some(relay) => {
             let relayed = relay.run(acceptor, core, window);
-            tokio::join!(direct, relayed);
+            tokio::join!(direct, tailnet, relayed);
         }
-        None => direct.await,
+        None => {
+            tokio::join!(direct, tailnet);
+        }
     }
 }
 
@@ -881,6 +991,141 @@ async fn moved(live: &Live, named: Ipv4Addr) {
     }
 }
 
+/// Serve the tailnet seat on the direct seat's port at this machine's own
+/// Tailscale address, while Tailscale runs here for an owner; bound again
+/// when the address or its owner comes, goes or changes.
+async fn serve_tailnet(
+    live: &Arc<Live>,
+    mut first: Option<TailnetBound>,
+    acceptor: tokio_rustls::TlsAcceptor,
+    core: Arc<Core>,
+    window: Arc<dyn Window>,
+) {
+    let Some(port) = live.port else {
+        return;
+    };
+    loop {
+        let bound = match first.take() {
+            Some(bound) => Some(bound),
+            None => look(live).await.and_then(|at| bind_tailnet(at, port)),
+        };
+        let Some((listener, at)) = bound else {
+            tokio::time::sleep(TAILNET_RECHECK).await;
+            continue;
+        };
+        live.set_tailnet(Some(at));
+        let ended = tokio::select! {
+            () = accept_tailnet(
+                listener,
+                acceptor.clone(),
+                Arc::clone(live),
+                Arc::clone(&core),
+                Arc::clone(&window),
+            ) => true,
+            () = left(live, at) => false,
+        };
+        live.set_tailnet(None);
+        if ended {
+            tokio::time::sleep(TAILNET_RECHECK).await;
+        }
+    }
+}
+
+/// One read of Tailscale, off the async threads. A road dropped while it
+/// reads drops its answer, and binds nothing.
+async fn look(live: &Live) -> Option<Tailnet> {
+    let find = Arc::clone(&live.find_tailnet);
+    tokio::task::spawn_blocking(move || find())
+        .await
+        .ok()
+        .flatten()
+}
+
+/// Ends once Tailscale no longer gives this machine `at`, for its owner.
+async fn left(live: &Live, at: Tailnet) {
+    loop {
+        tokio::time::sleep(TAILNET_RECHECK).await;
+        if look(live).await != Some(at) {
+            return;
+        }
+    }
+}
+
+/// Accept on the tailnet seat. A peer at an address Tailscale does not
+/// assign is dropped before any TLS, and so is one past the connection
+/// limit; the rest finish a handshake in time and reach the phone router,
+/// where a pairing first waits on [`vouch`]. Ending this ends every
+/// connection it holds.
+async fn accept_tailnet(
+    listener: std::net::TcpListener,
+    acceptor: tokio_rustls::TlsAcceptor,
+    live: Arc<Live>,
+    core: Arc<Core>,
+    window: Arc<dyn Window>,
+) {
+    let Ok(listener) = tokio::net::TcpListener::from_std(listener) else {
+        return;
+    };
+    let slots = Arc::new(tokio::sync::Semaphore::new(super::MAX_CONNECTIONS));
+    let mut connections = tokio::task::JoinSet::new();
+    loop {
+        tokio::select! {
+            accepted = listener.accept() => {
+                let Ok((stream, peer)) = accepted else {
+                    tokio::time::sleep(super::ACCEPT_REST).await;
+                    continue;
+                };
+                let Some(peer) = app_tailnet::peer(peer.ip()) else {
+                    continue;
+                };
+                let Ok(permit) = Arc::clone(&slots).try_acquire_owned() else {
+                    continue;
+                };
+                let acceptor = acceptor.clone();
+                let core = Arc::clone(&core);
+                let window = Arc::clone(&window);
+                let check = vouch(Arc::clone(&live), peer);
+                connections.spawn(async move {
+                    let handshake =
+                        tokio::time::timeout(road::HANDSHAKE_WAIT, acceptor.accept(stream));
+                    if let Ok(Ok(stream)) = handshake.await {
+                        super::server::serve_vouched(stream, core, window, check).await;
+                    }
+                    drop(permit);
+                });
+            }
+            Some(_) = connections.join_next(), if !connections.is_empty() => {}
+        }
+    }
+}
+
+/// What a pairing through the tailnet seat waits on before it spends the
+/// code or reaches the person: Tailscale, read again now, still gives this
+/// machine the seat's address for the same owner, and names `peer` — the
+/// connection's own peer, never a header — a device of that owner's own
+/// ([`app_tailnet::vouches`]). One question at a time, held until its CLI
+/// returns; a pairing that finds one asked already is `busy`, and any doubt
+/// is `owner`.
+fn vouch(live: Arc<Live>, peer: Ipv4Addr) -> super::server::Vouch {
+    Box::pin(async move {
+        let Ok(asking) = Arc::clone(&live.asking).try_acquire_owned() else {
+            return Err((429, "busy"));
+        };
+        let Some(at) = live.tailnet_seat() else {
+            return Err((403, "owner"));
+        };
+        let (find, whois) = (Arc::clone(&live.find_tailnet), Arc::clone(&live.whois));
+        let vouched = tokio::task::spawn_blocking(move || {
+            let _asking = asking;
+            find() == Some(at)
+                && whois(peer).is_ok_and(|said| app_tailnet::vouches(&said, peer, at.owner))
+        })
+        .await
+        .unwrap_or(false);
+        if vouched { Ok(()) } else { Err((403, "owner")) }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::net::SocketAddr;
@@ -899,6 +1144,11 @@ mod tests {
     /// the tests' phone — like the phone app's own test bridge — dials on
     /// loopback.
     const STAND_IN: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 2);
+    /// This PC's own Tailscale address as the tests' Tailscale names it; the
+    /// tests' phone dials the tailnet seat on loopback too.
+    const TAILNET_AT: Ipv4Addr = Ipv4Addr::new(100, 101, 102, 103);
+    /// The Tailscale user the tests' PC belongs to.
+    const OWNER: i64 = 42;
     const CODE: &str = "ABCDEFGH";
     const MATCH: &str = "123456";
     const RELAY_AT: &str = "relay.example.com:24080";
@@ -1024,7 +1274,7 @@ mod tests {
     }
 
     /// A home in `dir` with `store` for its credential store, the LAN as the
-    /// stand-in on loopback (or none), and `relay`.
+    /// stand-in on loopback (or none), no Tailscale, and `relay`.
     fn home_in(
         dir: &Path,
         store: &Arc<MemorySecretStore>,
@@ -1042,9 +1292,94 @@ mod tests {
                     named: STAND_IN,
                 })
             }),
+            tailnet: Arc::new(|| None::<Tailnet>),
+            whois: Arc::new(|_: Ipv4Addr| Err::<serde_json::Value, String>("tailscale".into())),
             relay: Arc::new(move || Ok::<_, &'static str>(relay.clone())),
             clock: Arc::new(since_epoch),
             pair_wait: Duration::from_secs(5),
+        }
+    }
+
+    /// What the tests' Tailscale CLI answers, and what it was asked: its
+    /// `status --json` and, for each peer address `whois --json` is asked
+    /// about, a node of `who` at that very address. It reads nothing real.
+    struct FakeTailscale {
+        status: Mutex<serde_json::Value>,
+        who: Mutex<Who>,
+        looks: AtomicU64,
+        asked: Mutex<Vec<Ipv4Addr>>,
+    }
+
+    /// Whose node `whois` names.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Who {
+        Owner,
+        Tagged,
+        Foreign,
+        /// The CLI fails: not running, no match, out of time.
+        Fails,
+        /// A node that does not hold the peer's address.
+        Elsewhere,
+    }
+
+    impl FakeTailscale {
+        fn running() -> Arc<Self> {
+            Arc::new(Self {
+                status: Mutex::new(serde_json::json!({
+                    "BackendState": "Running",
+                    "Self": {
+                        "DNSName": "pc.example.test.",
+                        "UserID": OWNER,
+                        "TailscaleIPs": [TAILNET_AT.to_string(), "fd7a:115c:a1e0::1"]
+                    },
+                    "User": { "42": { "ID": OWNER, "LoginName": "owner@example.test" } }
+                })),
+                who: Mutex::new(Who::Owner),
+                looks: AtomicU64::new(0),
+                asked: Mutex::new(Vec::new()),
+            })
+        }
+
+        fn whois(&self, peer: Ipv4Addr) -> Result<serde_json::Value, String> {
+            self.asked.lock().unwrap().push(peer);
+            let who = *self.who.lock().unwrap();
+            let held = match who {
+                Who::Elsewhere => "100.101.102.105/32".to_string(),
+                _ => format!("{peer}/32"),
+            };
+            let (user, tags) = match who {
+                Who::Owner | Who::Elsewhere => (OWNER, serde_json::json!([])),
+                Who::Tagged => (OWNER, serde_json::json!(["tag:phone"])),
+                Who::Foreign => (7, serde_json::json!([])),
+                Who::Fails => return Err("tailscale: no match for IP".into()),
+            };
+            Ok(serde_json::json!({
+                "Node": { "User": user, "Tags": tags, "Addresses": [held] },
+                "UserProfile": { "ID": user, "LoginName": "someone@example.test" }
+            }))
+        }
+    }
+
+    /// [`home_in`] with no LAN and no relay, and `tailscale` for the CLI:
+    /// its tailnet seat binds loopback and names [`TAILNET_AT`].
+    fn tailnet_home(
+        dir: &Path,
+        store: &Arc<MemorySecretStore>,
+        tailscale: &Arc<FakeTailscale>,
+    ) -> Home {
+        let (looked, asked) = (Arc::clone(tailscale), Arc::clone(tailscale));
+        Home {
+            tailnet: Arc::new(move || {
+                looked.looks.fetch_add(1, Ordering::SeqCst);
+                let status = looked.status.lock().unwrap().clone();
+                app_tailnet::of_status(&status).map(|own| Tailnet {
+                    bind: Ipv4Addr::LOCALHOST,
+                    named: own.ip,
+                    owner: own.owner,
+                })
+            }),
+            whois: Arc::new(move |peer| asked.whois(peer)),
+            ..home_in(dir, store, false, None)
         }
     }
 
@@ -1122,8 +1457,12 @@ mod tests {
             cert,
             port: book.port,
             direct: Mutex::new(None),
+            tailnet: Mutex::new(None),
             relay: None,
             lan: Arc::clone(&home.lan),
+            find_tailnet: Arc::clone(&home.tailnet),
+            whois: Arc::clone(&home.whois),
+            asking: Arc::new(tokio::sync::Semaphore::new(1)),
         });
         Core::app(
             path,
@@ -1362,7 +1701,7 @@ mod tests {
         let cert = STANDARD.encode(leaf.cert.as_ref());
         let direct = SocketAddrV4::new(STAND_IN, 50123);
 
-        let both = payload(Some(direct), Some(RELAY_AT), &cert, CODE).expect("both roads");
+        let both = payload(Some(direct), None, Some(RELAY_AT), &cert, CODE).expect("both roads");
         assert_eq!(
             both,
             format!(
@@ -1386,12 +1725,12 @@ mod tests {
         );
         assert!(super::super::qr_svg(&both).is_some());
 
-        let direct_only = payload(Some(direct), None, &cert, CODE).expect("direct only");
+        let direct_only = payload(Some(direct), None, None, &cert, CODE).expect("direct only");
         assert!(direct_only.starts_with(r#"{"v":1,"direct":"10.0.0.2:50123","cert":""#));
-        let relay_only = payload(None, Some(RELAY_AT), &cert, CODE).expect("relay only");
+        let relay_only = payload(None, None, Some(RELAY_AT), &cert, CODE).expect("relay only");
         assert!(relay_only.starts_with(&format!(r#"{{"v":1,"relay":"{RELAY_AT}","cert":""#)));
         assert!(!relay_only.contains("null"));
-        assert_eq!(payload(None, None, &cert, CODE), Err(road::LISTEN));
+        assert_eq!(payload(None, None, None, &cert, CODE), Err(road::LISTEN));
 
         for refused in [
             SocketAddrV4::new(Ipv4Addr::LOCALHOST, 50123),
@@ -1400,7 +1739,7 @@ mod tests {
             SocketAddrV4::new(STAND_IN, 80),
         ] {
             assert_eq!(
-                payload(Some(refused), None, &cert, CODE),
+                payload(Some(refused), None, None, &cert, CODE),
                 Err(road::LISTEN),
                 "{refused}"
             );
@@ -1430,11 +1769,62 @@ mod tests {
         assert!(relay_ok("relay.example.com:443"));
         assert!(relay_ok("relay.example.com:65535"));
         for code in ["abcdefgh", "ABCDEFG1", "ABCDEFGHJ", "ABCDEFG"] {
-            assert_eq!(payload(Some(direct), None, &cert, code), Err(QR), "{code}");
+            assert_eq!(
+                payload(Some(direct), None, None, &cert, code),
+                Err(QR),
+                "{code}"
+            );
         }
         assert_eq!(
-            payload(Some(direct), None, &"A".repeat(QR_MAX_BYTES), CODE),
+            payload(Some(direct), None, None, &"A".repeat(QR_MAX_BYTES), CODE),
             Err(QR)
+        );
+
+        // The tailnet seat sits between the direct seat and the relay, and
+        // stands alone too; the three still make a QR a phone can scan.
+        let tailnet = SocketAddrV4::new(TAILNET_AT, 50123);
+        let all =
+            payload(Some(direct), Some(tailnet), Some(RELAY_AT), &cert, CODE).expect("three roads");
+        assert_eq!(
+            all,
+            format!(
+                r#"{{"v":1,"direct":"10.0.0.2:50123","tailnet":"100.101.102.103:50123","relay":"{RELAY_AT}","cert":"{cert}","code":"{CODE}"}}"#
+            )
+        );
+        assert!(all.len() <= QR_MAX_BYTES && !all.contains("null"));
+        let code = qrcode::QrCode::with_error_correction_level(&all, qrcode::EcLevel::M)
+            .expect("a QR of three roads at level M");
+        let qrcode::Version::Normal(version) = code.version() else {
+            panic!("a micro QR");
+        };
+        assert!(
+            version <= 25,
+            "a QR of three roads at version {version} is too dense to scan"
+        );
+        assert!(super::super::qr_svg(&all).is_some());
+        let tailnet_only = payload(None, Some(tailnet), None, &cert, CODE).expect("tailnet only");
+        assert!(tailnet_only.starts_with(r#"{"v":1,"tailnet":"100.101.102.103:50123","cert":""#));
+        for refused in [
+            SocketAddrV4::new(STAND_IN, 50123),
+            SocketAddrV4::new(Ipv4Addr::new(192, 168, 1, 20), 50123),
+            SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 5), 50123),
+            SocketAddrV4::new(Ipv4Addr::new(169, 254, 169, 254), 50123),
+            SocketAddrV4::new(Ipv4Addr::LOCALHOST, 50123),
+            SocketAddrV4::new(Ipv4Addr::new(100, 100, 100, 100), 50123),
+            SocketAddrV4::new(Ipv4Addr::new(100, 115, 92, 7), 50123),
+            SocketAddrV4::new(Ipv4Addr::new(100, 128, 0, 1), 50123),
+            SocketAddrV4::new(TAILNET_AT, 1023),
+        ] {
+            assert_eq!(
+                payload(None, Some(refused), None, &cert, CODE),
+                Err(road::LISTEN),
+                "{refused} was named a tailnet seat"
+            );
+        }
+        assert_eq!(
+            payload(Some(tailnet), None, None, &cert, CODE),
+            Err(road::LISTEN),
+            "a Tailscale address was named a LAN seat"
         );
     }
 
@@ -1449,6 +1839,10 @@ mod tests {
             tls::APP,
             IpAddr::from(Ipv4Addr::new(203, 0, 113, 5))
         ));
+        assert!(
+            !tls::peer_allowed(tls::APP, IpAddr::from(TAILNET_AT)),
+            "the direct seat took a tailnet peer"
+        );
         assert!(!tls::peer_allowed(
             tls::APP,
             "2001:db8::1".parse().expect("v6")
@@ -2427,6 +2821,260 @@ mod tests {
         assert_eq!(through.0, 200, "{}", through.1);
         let spent = ask(relayed, &pinned, &pair_head, &right).await;
         assert_eq!(spent.0, 410, "a spent code paired again through the relay");
+        roads.shut();
+    }
+
+    /// A start with Tailscale alone — no LAN, no relay — serves the tailnet
+    /// seat and names it alone. A pairing through it is refused before the
+    /// code is spent or a card shown unless Tailscale, read again now, names
+    /// the connection's own peer a device of this PC's owner's own: never a
+    /// tagged or another user's device, a node elsewhere, a CLI that fails,
+    /// an owner who changed under the seat, or a header that says it is the
+    /// owner. The owner's phone then pairs with the same leaf and code, and
+    /// its token alone carries it after: no more questions to Tailscale. A
+    /// restart brings the seat back on its port; the person's off ends it,
+    /// and a road turned off reads Tailscale no more.
+    #[tokio::test]
+    async fn only_the_owners_own_device_pairs_through_the_tailnet_seat() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Arc::new(MemorySecretStore::default());
+        let pc = Arc::new(Pc::default());
+        let roads = Roads::new();
+        let tailscale = FakeTailscale::running();
+        let home = tailnet_home(dir.path(), &store, &tailscale);
+
+        let serving = up(&roads, &home, &pc, true).expect("a start with Tailscale alone");
+        let qr = scan(&serving);
+        assert!(
+            qr.get("direct").is_none() && qr.get("relay").is_none(),
+            "{qr}"
+        );
+        let named: SocketAddrV4 = qr["tailnet"]
+            .as_str()
+            .expect("the tailnet seat")
+            .parse()
+            .expect("an address");
+        assert_eq!(*named.ip(), TAILNET_AT);
+        let at = SocketAddr::from((Ipv4Addr::LOCALHOST, named.port()));
+        let pinned = pinned_of(&qr);
+        let shown = serde_json::to_value(super::super::tls_status(&serving)).expect("JSON");
+        assert_eq!(
+            [
+                &shown["listening"],
+                &shown["appTailnet"],
+                &shown["appDirect"]
+            ],
+            [
+                &serde_json::json!(true),
+                &serde_json::json!(true),
+                &serde_json::json!(false)
+            ],
+            "{shown}"
+        );
+
+        let claimed = format!(
+            "{}\r\nTailscale-User-Login: owner@example.test",
+            head("POST", "/api/pair", None)
+        );
+        let body = format!(r#"{{"code":"{CODE}","name":"Tailnet phone","matchCode":"{MATCH}"}}"#);
+        for who in [Who::Tagged, Who::Foreign, Who::Fails, Who::Elsewhere] {
+            *tailscale.who.lock().unwrap() = who;
+            let (status, said) = ask(at, &pinned, &claimed, &body).await;
+            assert_eq!(
+                (status, &said["error"]),
+                (403, &serde_json::json!("owner")),
+                "{who:?} was let pair"
+            );
+        }
+        // More wrong guesses than the code takes, from a device that is not
+        // the owner's: refused before the code is spent, so it stays.
+        *tailscale.who.lock().unwrap() = Who::Foreign;
+        let guess = format!(r#"{{"code":"ZZZZZZZZ","name":"Guess","matchCode":"{MATCH}"}}"#);
+        for _ in 0..=book::CODE_ATTEMPTS {
+            let wrong = ask(at, &pinned, &claimed, &guess).await;
+            assert_eq!(
+                wrong.1["error"], "owner",
+                "a guess reached the code: {}",
+                wrong.1
+            );
+        }
+        *tailscale.who.lock().unwrap() = Who::Owner;
+        let before = tailscale.status.lock().unwrap().clone();
+        {
+            let mut status = tailscale.status.lock().unwrap();
+            status["Self"]["UserID"] = serde_json::json!(43);
+            status["User"]["43"] =
+                serde_json::json!({ "ID": 43, "LoginName": "other@example.test" });
+        }
+        let moved = ask(at, &pinned, &claimed, &body).await;
+        assert_eq!(
+            moved.0, 403,
+            "a seat whose owner changed let the old owner's phone pair"
+        );
+        *tailscale.status.lock().unwrap() = before;
+        let live = serving.app.as_ref().expect("an app road");
+        let asking = Arc::clone(&live.asking)
+            .try_acquire_owned()
+            .expect("the one question");
+        let busy = ask(at, &pinned, &claimed, &body).await;
+        assert_eq!(
+            (busy.0, &busy.1["error"]),
+            (429, &serde_json::json!("busy"))
+        );
+        drop(asking);
+        assert!(
+            pc.cards.lock().unwrap().is_empty(),
+            "a refused peer reached the person"
+        );
+        assert!(
+            tailscale
+                .asked
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|peer| *peer == Ipv4Addr::LOCALHOST),
+            "Tailscale was asked of another address than the connection's own peer"
+        );
+
+        let (token, _) = pair(&serving, &pc, at, &pinned).await;
+        let asked = tailscale.asked.lock().unwrap().len();
+        let status_head = head("GET", "/api/status", Some(&token));
+        for _ in 0..2 {
+            let (code, status) = ask(at, &pinned, &status_head, "").await;
+            assert_eq!(code, 200, "{status}");
+            assert_eq!(
+                status["appRoutes"],
+                serde_json::json!({ "tailnet": qr["tailnet"] })
+            );
+        }
+        assert_eq!(
+            tailscale.asked.lock().unwrap().len(),
+            asked,
+            "a paired phone's request asked Tailscale"
+        );
+
+        assert!(matches!(roads.shut(), road::Off::Stopped(None)));
+        free(at).await;
+        let roads = Roads::new();
+        let serving = up(&roads, &home, &pc, false).expect("the restart's start");
+        assert_eq!(
+            scan(&serving)["tailnet"],
+            qr["tailnet"],
+            "a restart moved the tailnet seat"
+        );
+        let again = ask(at, &pinned, &status_head, "").await;
+        assert_eq!(again.0, 200, "the phone had to pair again: {}", again.1);
+
+        let mut disarmed = None;
+        let off = roads.turn_off_with(|| disarmed = Some(home.disarm()));
+        assert!(matches!(off, road::Off::Stopped(None)));
+        assert_eq!(disarmed, Some(Ok(())));
+        closed(at).await;
+        let looks = tailscale.looks.load(Ordering::SeqCst);
+        assert_eq!(
+            up(&roads, &home, &pc, false).err(),
+            Some(road::CANCELLED),
+            "a restart after the off brought the tailnet seat back"
+        );
+        assert_eq!(
+            tailscale.looks.load(Ordering::SeqCst),
+            looks,
+            "a road the person turned off read Tailscale"
+        );
+    }
+
+    /// A Tailscale that is not there, or whose address this PC cannot bind,
+    /// changes nothing of the LAN and the relay: the start serves them as
+    /// before, and the QR and the status name no tailnet seat; with neither
+    /// of them a start is `tls-listen`. A bound seat stands between the
+    /// direct seat and the relay in the QR and the authorized status, and
+    /// only while it is bound.
+    #[tokio::test]
+    async fn the_tailnet_seat_never_stands_in_the_way_of_the_lan_or_the_relay() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Arc::new(MemorySecretStore::default());
+        let pc = Arc::new(Pc::default());
+        let relay: Arc<dyn Remote> = Arc::new(DownRelay(RELAY_AT));
+        let unbound: FindTailnet = Arc::new(|| {
+            Some(Tailnet {
+                bind: Ipv4Addr::new(192, 0, 2, 1),
+                named: TAILNET_AT,
+                owner: OWNER,
+            })
+        });
+        let absent: FindTailnet = Arc::new(|| None::<Tailnet>);
+        for (what, tailnet) in [
+            ("no Tailscale", absent),
+            ("an address not this PC's", Arc::clone(&unbound)),
+        ] {
+            let roads = Roads::new();
+            let home = Home {
+                tailnet,
+                ..home_in(dir.path(), &store, true, Some(Arc::clone(&relay)))
+            };
+            let serving = up(&roads, &home, &pc, true).expect(what);
+            let qr = scan(&serving);
+            assert!(qr.get("tailnet").is_none(), "{what}: {qr}");
+            assert!(
+                qr["direct"].is_string() && qr["relay"] == RELAY_AT,
+                "{what}: {qr}"
+            );
+            let shown = serde_json::to_value(super::super::tls_status(&serving)).expect("JSON");
+            assert_eq!(
+                [&shown["appDirect"], &shown["appTailnet"]],
+                [&serde_json::json!(true), &serde_json::json!(false)],
+                "{what}: {shown}"
+            );
+            roads.shut();
+            free(dialled(&qr)).await;
+        }
+        let home = Home {
+            tailnet: unbound,
+            ..home_in(dir.path(), &store, false, None)
+        };
+        assert_eq!(
+            up(&Roads::new(), &home, &pc, true).err(),
+            Some(road::LISTEN),
+            "a start with no road it could bind"
+        );
+
+        let tailscale = FakeTailscale::running();
+        let fake = tailnet_home(dir.path(), &store, &tailscale);
+        let home = Home {
+            tailnet: fake.tailnet,
+            whois: fake.whois,
+            ..home_in(dir.path(), &store, false, Some(Arc::clone(&relay)))
+        };
+        let roads = Roads::new();
+        let serving = up(&roads, &home, &pc, true).expect("Tailscale and a relay");
+        let qr = scan(&serving);
+        let live = serving.app.as_ref().expect("an app road");
+        let seat = live.tailnet().expect("a bound tailnet seat");
+        let at = SocketAddr::from((Ipv4Addr::LOCALHOST, seat.port()));
+        // A phone with no token is refused on the seat as on the other
+        // roads; that answer also shows the seat's own task runs, so nothing
+        // below races its naming of the seat.
+        let unpaired = ask(at, &pinned_of(&qr), &head("GET", "/api/status", None), "").await;
+        assert_eq!(unpaired.0, 401);
+        let direct = SocketAddrV4::new(STAND_IN, seat.port());
+        live.set_direct(Some(direct));
+        let text = live.payload(CODE).expect("a QR");
+        let order: Vec<usize> = [r#""direct":"#, r#""tailnet":"#, r#""relay":"#]
+            .iter()
+            .map(|key| text.find(key).expect(key))
+            .collect();
+        assert!(order.windows(2).all(|pair| pair[0] < pair[1]), "{text}");
+        assert_eq!(
+            serde_json::to_value(live.routes()).expect("JSON"),
+            serde_json::json!({ "direct": direct.to_string(), "tailnet": seat.to_string(), "relay": RELAY_AT })
+        );
+        live.set_tailnet(None);
+        assert_eq!(
+            serde_json::to_value(live.routes()).expect("JSON"),
+            serde_json::json!({ "direct": direct.to_string(), "relay": RELAY_AT }),
+            "a tailnet seat that is not bound was named"
+        );
+        assert!(!live.payload(CODE).expect("a QR").contains("tailnet"));
         roads.shut();
     }
 

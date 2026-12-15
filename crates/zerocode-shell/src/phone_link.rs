@@ -16,6 +16,7 @@
 
 mod app;
 mod app_relay;
+mod app_tailnet;
 mod book;
 mod instruction;
 mod road;
@@ -485,6 +486,12 @@ pub(crate) struct LinkStatus {
     /// address now.
     #[serde(skip_serializing_if = "Option::is_none")]
     app_direct: Option<bool>,
+    /// The phone app's road only: its tailnet seat is bound on this
+    /// machine's own Tailscale address now. That it is there says nothing of
+    /// who gets through: a pairing through it still waits on Tailscale
+    /// naming the phone this PC's owner's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    app_tailnet: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -566,6 +573,7 @@ impl Link {
                 .and_then(|pairing| pairing.standing_until(now)),
             app_relay: None,
             app_direct: None,
+            app_tailnet: None,
         }
     }
 
@@ -1698,21 +1706,23 @@ impl Active {
 
 /// A TLS road's picture, read from its own book alone: no Tailscale CLI and
 /// no watch. The phone app's road names no address, and listens while its
-/// direct seat is bound or its relay is online.
+/// direct or tailnet seat is bound or its relay is online.
 fn tls_status(serving: &road::Serving) -> LinkStatus {
     let now = crate::usage_runtime::epoch_ms_now();
-    let (url, listening, app_direct, app_relay) = match &serving.app {
+    let (url, listening, app_direct, app_relay, app_tailnet) = match &serving.app {
         Some(live) => {
             let direct = live.direct().is_some();
             let relay = live.relay_online();
+            let tailnet = live.tailnet().is_some();
             (
                 app::URL.to_string(),
-                direct || relay,
+                direct || relay || tailnet,
                 Some(direct),
                 Some(relay),
+                Some(tailnet),
             )
         }
-        None => (format!("{}/", serving.origin), true, None, None),
+        None => (format!("{}/", serving.origin), true, None, None, None),
     };
     LinkStatus {
         mode: serving.mode,
@@ -1733,6 +1743,7 @@ fn tls_status(serving: &road::Serving) -> LinkStatus {
             .and_then(|pairing| pairing.standing_until(now)),
         app_relay,
         app_direct,
+        app_tailnet,
     }
 }
 

@@ -919,14 +919,19 @@ impl Core {
     /// puts the phone's name before them, one pairing at a time, and a token
     /// is made only when they allow it there within the wait. No header the
     /// phone sends stands in for that answer. A wrong code spends the wrong
-    /// guesses of the `route` it came by.
+    /// guesses of the `route` it came by. A seat that asks who the peer is
+    /// (`vouch`) is answered before the code is spent or a card is shown.
     pub(crate) async fn pair_tls(
         &self,
         window: &dyn Window,
         request: &Request,
         route: Route,
+        vouch: Option<Vouch>,
     ) -> Response {
-        with_headers(self.wait_for_the_person(window, request, route).await)
+        with_headers(
+            self.wait_for_the_person(window, request, route, vouch)
+                .await,
+        )
     }
 
     async fn wait_for_the_person(
@@ -934,6 +939,7 @@ impl Core {
         window: &dyn Window,
         request: &Request,
         route: Route,
+        vouch: Option<Vouch>,
     ) -> Response {
         #[derive(Deserialize)]
         struct Ask {
@@ -970,6 +976,14 @@ impl Core {
         };
         if waiting {
             return Response::error(409, "pair-pending");
+        }
+        if let Some(vouch) = vouch
+            && let Err((status, word)) = vouch.await
+        {
+            return Response::error(status, word);
+        }
+        if self.closed() {
+            return Response::error(503, "closed");
         }
         let now = window.now_ms();
         let verdict = match self.pairing.lock() {
@@ -1497,7 +1511,7 @@ pub(crate) async fn serve_connection<S>(
 ) where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
-    serve(stream, core, window, Route::Relay).await;
+    serve(stream, core, window, Route::Relay, None).await;
 }
 
 /// [`serve_connection`] for a connection taken on a listener of this PC's
@@ -1509,7 +1523,27 @@ pub(crate) async fn serve_seat<S>(
 ) where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
-    serve(stream, core, window, Route::Seat).await;
+    serve(stream, core, window, Route::Seat, None).await;
+}
+
+/// What a seat says of a connection's peer before a pairing on it spends
+/// the code or reaches the person: refused, the status and word the pairing
+/// answers with. The phone app's tailnet seat asks Tailscale who the peer
+/// is (`app.rs`).
+pub(crate) type Vouch =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), (u16, &'static str)>> + Send>>;
+
+/// [`serve_seat`] for a seat whose pairings first wait on `vouch`; nothing
+/// else it serves does.
+pub(crate) async fn serve_vouched<S>(
+    stream: S,
+    core: std::sync::Arc<Core>,
+    window: std::sync::Arc<dyn Window>,
+    vouch: Vouch,
+) where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    serve(stream, core, window, Route::Seat, Some(vouch)).await;
 }
 
 async fn serve<S>(
@@ -1517,6 +1551,7 @@ async fn serve<S>(
     core: std::sync::Arc<Core>,
     window: std::sync::Arc<dyn Window>,
     route: Route,
+    vouch: Option<Vouch>,
 ) where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
@@ -1566,7 +1601,7 @@ async fn serve<S>(
         Ok(Ok(request)) => {
             let head_only = request.method == "HEAD";
             let response = if core.waits_for_the_person(&request) {
-                core.pair_tls(window.as_ref(), &request, route).await
+                core.pair_tls(window.as_ref(), &request, route, vouch).await
             } else {
                 let core = std::sync::Arc::clone(&core);
                 let window = std::sync::Arc::clone(&window);
