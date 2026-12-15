@@ -881,7 +881,7 @@ impl Link {
                 let core = Arc::clone(&core);
                 let window = Arc::clone(&window);
                 tauri::async_runtime::spawn(async move {
-                    server::serve_connection(stream, core, window).await;
+                    server::serve_seat(stream, core, window).await;
                     drop(permit);
                 });
             }
@@ -1857,13 +1857,15 @@ pub(crate) async fn phone_link_disable(app: AppHandle) -> Result<LinkStatus, Str
             unsaved?;
             return Ok(the_link()?.status());
         }
-        unsaved?;
+        // The Tailscale road goes down whatever the phone app's book said:
+        // an off that could not be written down still turns off.
         let link = the_link()?;
         if let Err(word) = link.bring_down()
             && let Ok(mut look) = link.last.lock()
         {
             look.problem = Some(word);
         }
+        unsaved?;
         Ok(link.status())
     })
     .await
@@ -2817,7 +2819,7 @@ mod tests {
                 while let Ok((stream, _)) = listener.accept().await {
                     let core = Arc::clone(&core);
                     let window = Arc::clone(&window);
-                    tokio::spawn(super::server::serve_connection(stream, core, window));
+                    tokio::spawn(super::server::serve_seat(stream, core, window));
                 }
             });
         }

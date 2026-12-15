@@ -277,7 +277,7 @@ pub(super) async fn serve_tls(
                 connections.spawn(async move {
                     let handshake = tokio::time::timeout(HANDSHAKE_WAIT, acceptor.accept(stream));
                     if let Ok(Ok(stream)) = handshake.await {
-                        server::serve_connection(stream, core, window).await;
+                        server::serve_seat(stream, core, window).await;
                     }
                     drop(permit);
                 });
