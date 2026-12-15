@@ -34,6 +34,7 @@ struct Held {
 /// one capture of it — and every run it was started on.
 struct Helper {
     recolour: bool,
+    blank: bool,
     changed: Option<(&'static str, Value)>,
     calls: Vec<(String, Value)>,
     /// When each call came, beside [`Self::calls`].
@@ -65,6 +66,7 @@ impl Helper {
         Self {
             calls: Vec::new(),
             recolour: false,
+            blank: false,
             changed: None,
             called_at: Vec::new(),
             runs: Vec::new(),
@@ -96,7 +98,9 @@ impl Helper {
             }] }),
             "screenshotDesktop" => {
                 let (mut image, _) = capture();
-                if self.recolour {
+                if self.blank {
+                    image.pixels.fill(0);
+                } else if self.recolour {
                     for rgba in image.pixels.chunks_exact_mut(4) {
                         rgba.swap(0, 1);
                     }
@@ -605,6 +609,60 @@ fn a_plan_never_starts_on_another_window_or_a_moved_capture() {
 }
 
 #[test]
+fn the_selected_window_can_move_down_the_list_without_losing_its_identity() {
+    let mut fake = Fake::new((JevMode::Auto, true), vec![good()]);
+    fake.helper.changed = Some((
+        "/windows",
+        json!([
+            {"id":9,"x":0,"y":0,"width":95,"height":55,"app":{"name":"Fixture","pid":9}},
+            {"id":7,"x":10,"y":10,"width":80,"height":40,"app":{"name":"Fixture","bundleId":"com.example.Fixture","pid":9}}
+        ]),
+    ));
+    let (mut pilot, _) = fake
+        .start(asked(None))
+        .expect("the original is still there");
+    assert_eq!(pilot.observed.view.id, 7);
+    fake.stopped = Some("request".into());
+    fake.tick(&mut pilot);
+}
+
+#[test]
+fn a_blank_transition_waits_for_one_fresh_window_read_and_honours_a_stop() {
+    for stop in [false, true] {
+        let mut fake = Fake::new((JevMode::Auto, true), vec![good(), good()]);
+        fake.teacher.says(REPLAN);
+        let (mut pilot, _) = fake.start(asked(None)).expect("a first plan");
+        fake.helper.blank = true;
+        fake.until_settled(&mut pilot);
+        assert_eq!(pilot.rendered()["waitingForScreen"], true);
+        assert!(fake.helper.stops().is_empty());
+        assert_eq!(fake.generator.asked.len(), 1);
+        let calls = fake.helper.calls.len();
+        fake.settle(&mut pilot);
+        assert_eq!(
+            fake.helper.calls.len(),
+            calls,
+            "no screen reads on an idle poll"
+        );
+        fake.helper.blank = false;
+        fake.helper.recolour = true;
+        if stop {
+            fake.stopped = Some("request".into());
+        }
+        fake.tick(&mut pilot);
+        assert_eq!(fake.generator.asked.len(), if stop { 1 } else { 2 });
+        assert_eq!(fake.helper.runs.len(), if stop { 1 } else { 2 });
+        assert_eq!(fake.helper.stops().len(), 1);
+        assert_eq!(pilot.rendered()["waitingForScreen"], false);
+        if !stop {
+            let next: Value =
+                serde_json::from_str(&fake.generator.asked[1].1).expect("the request");
+            assert_eq!(next["palette"]["classes"][0]["g"], 255);
+        }
+    }
+}
+
+#[test]
 fn an_idle_settle_does_not_read_settings_or_capture() {
     let mut fake = Fake::new((JevMode::Auto, true), vec![good()]);
     let (mut pilot, _) = fake.start(asked(None)).expect("started");
@@ -628,6 +686,13 @@ fn a_pause_carried_out_stops_the_run_and_says_why() {
     let run = answer["runId"].as_str().expect("a run").to_string();
     assert_eq!(answer["epoch"], json!(1));
     assert_eq!(answer["plan"]["requests"], json!(1));
+    let read_ms = answer["plan"]["readMs"]
+        .as_u64()
+        .expect("local screen preparation");
+    let ready_ms = answer["plan"]["readyMs"]
+        .as_u64()
+        .expect("time to admission");
+    assert!(read_ms <= ready_ms);
     fake.until_settled(&mut autopilot);
     let row = fake.asked_rows()[0].clone();
     assert_eq!(row["chosen"], json!(PAUSE));
@@ -1451,6 +1516,46 @@ fn an_answer_that_came_back_between_collects_is_carried_out_before_the_next_coll
     assert!(
         waited < REFLEX_COLLECT_MS / 2,
         "waited {waited} ms; far less than a collect"
+    );
+}
+
+/// Measure from releasing a held answer to applying its pause. The same
+/// decision and fake helper take both paths. Only the wait changes.
+#[test]
+#[ignore = "offline latency measurement, no desktop input or live generator"]
+fn measure_response_wake_without_a_desktop() {
+    let mut polled = Vec::new();
+    let mut signalled = Vec::new();
+    for _ in 0..REFLEX_COLLECT_MS / REFLEX_SETTLE_MS {
+        for notify in [false, true] {
+            let mut fake = Fake::new((JevMode::Auto, true), vec![good()]);
+            let gate = fake.teacher.holds(PAUSE);
+            let (mut pilot, _) = fake.start(asked(None)).expect("a run");
+            fake.tick(&mut pilot);
+            let start = Instant::now();
+            let until = start + Duration::from_millis(REFLEX_COLLECT_MS);
+            gate.send(()).expect("the decision is released");
+            while fake.helper.stops().is_empty() {
+                if notify {
+                    assert!(wait_for_reply(until), "the decision was never applied");
+                } else {
+                    std::thread::sleep(Duration::from_millis(REFLEX_SETTLE_MS));
+                    assert!(Instant::now() < until, "the decision was never applied");
+                }
+                fake.with(None, |world| pilot.settle(world));
+            }
+            let elapsed = start.elapsed().as_micros();
+            if notify {
+                signalled.push(elapsed);
+            } else {
+                polled.push(elapsed);
+            }
+            assert_eq!(pilot.ended().expect("stopped")["reason"], PAUSED);
+        }
+    }
+    println!(
+        "{}",
+        json!({ "periodicUs": polled, "notifiedUs": signalled })
     );
 }
 

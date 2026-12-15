@@ -986,18 +986,29 @@ struct ReflexLeafRunner {
         let evidence = seen.evidence
         let source = seen.frame
         // Where it goes is known before anything is issued.
-        _ = try keyRoute(&draft)
+        let process = try keyRoute(&draft)
         var lease = ReflexActionLease.issue(
             runId: runId, leaf: leaf, target: target, frame: source, nowNs: hand.nowNs(), deadlineNs: deadlineNs,
             children: UInt64(chord.downs(route: .desktop).count + chord.ups(route: .desktop).count), limits: limits
         )
         decided(target, lease, on: source, &draft)
-        let (frame, now) = try newer(than: lease, evidence: evidence, draft: &draft)
-        guard case let (_, moved)? = frame.sighting(of: leaf.detector, track: target.track_id) else { throw Halt.outcome(.moved) }
-        lease = lease.renewed(by: frame.frame, target: moved, limits: limits)
-        guard lease.permits(frame.frame, now_host_ns: now, input: .key_press, limits: limits) else { throw Halt.outcome(.lease) }
-        // Asked again just before the press: the app may have gone while the capture was awaited.
-        let route = HandRoute.process(try keyRoute(&draft))
+        func checkedFrame() throws -> ReflexSightings.Seen {
+            let (frame, now) = try newer(than: lease, evidence: evidence, draft: &draft)
+            guard case let (_, moved)? = frame.sighting(of: leaf.detector, track: target.track_id) else {
+                throw Halt.outcome(.moved)
+            }
+            lease = lease.renewed(by: frame.frame, target: moved, limits: limits)
+            guard lease.permits(frame.frame, now_host_ns: now, input: .key_press, limits: limits) else {
+                throw Halt.outcome(.lease)
+            }
+            return frame
+        }
+        _ = try checkedFrame()
+        // Checking focus can block. Read the newest evidence and the clock
+        // again after it returns, before a single modifier or key goes out.
+        guard try keyRoute(&draft) == process else { throw Halt.outcome(.scope) }
+        let frame = try checkedFrame()
+        let route = HandRoute.process(process)
         let ups = chord.ups(route: route)
         do {
             for event in chord.downs(route: route) {
@@ -1214,7 +1225,7 @@ struct ReflexLeafRunner {
     /// The process a key goes to, as the boundary names it now; a refusal ends
     /// the leaf before anything is pressed, its words on the receipt.
     private func keyRoute(_ draft: inout Draft) throws -> Int32 {
-        switch boundary.keyRoute() {
+        switch boundary.keyRoute(maxWaitNs: limits.max_frame_age_ns) {
         case let .process(pid):
             return pid
         case let .refused(reason):
@@ -1401,7 +1412,7 @@ public protocol ReflexInputBoundary: Sendable {
     func refusal(_ input: ReflexLeaseInput, at point: SmoothPointerPath.Point) -> String?
     /// Where a key goes now (t-10384): asked before a key leaf's lease is
     /// issued and again before its first press.
-    func keyRoute() -> ReflexKeyRoute
+    func keyRoute(maxWaitNs: UInt64) -> ReflexKeyRoute
 }
 
 /// Where a reflex run's key goes (t-10384): to the process of the app the run
@@ -1414,7 +1425,7 @@ public enum ReflexKeyRoute: Equatable, Sendable {
 
 public extension ReflexInputBoundary {
     /// A boundary that names no process for keys sends them nowhere.
-    func keyRoute() -> ReflexKeyRoute {
+    func keyRoute(maxWaitNs: UInt64) -> ReflexKeyRoute {
         .refused("this run names no app for its keys, and a key goes nowhere else")
     }
 }

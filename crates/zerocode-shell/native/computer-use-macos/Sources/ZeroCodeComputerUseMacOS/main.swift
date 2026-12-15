@@ -669,10 +669,9 @@ final class Provider {
         try waitUntilActionable(method: method, params: params)
         let background = params["background"]?.bool == true
         if !background, RequestContext.current.mayBorrowDesktop {
-            // A point read off a window is valid only where that window
-            // already stands. Never activate an app to uncover an OCR point.
-            let raise = method == "mouseClick" ? nil : params["borrowApp"]?.string
-            return try borrowingDesktop(bringingUp: raise, method: method, params: params)
+            // OCRWindowTarget.requested already rejected an unpinned borrow.
+            // A foreground OCR click can bring back the exact window it read.
+            return try borrowingDesktop(bringingUp: params["borrowApp"]?.string, method: method, params: params)
         }
         do {
             return try act(method: method, params: params, scoped: background)
@@ -756,8 +755,17 @@ final class Provider {
                 giveBack(pointer: pointer, before: before, raised: raised?.pid)
             }
             if let raising {
-                _ = try windowOwner(raising)
-                recoverWindow(raising)
+                let owner = try windowOwner(raising)
+                if let target = RequestContext.current.ocrWindow {
+                    try refuseOwn(raising, named: raising.name)
+                    try target.requireCapture(owner: owner, frame: DesktopWindows.visibleBounds(windowId: target.id, owner: owner))
+                    // A confirmation card can have taken focus. Restore only
+                    // this window, then prove the recipient again in dispatch.
+                    try OperatorHandHost.sleep(nanoseconds: 0)
+                    recoverWindow(raising, windowId: target.id, windowBounds: target.bounds)
+                } else {
+                    recoverWindow(raising)
+                }
                 // A stop that came while the window rose ends this before any press.
                 try OperatorHandHost.sleep(nanoseconds: 0)
                 try refuseACoveredPoint(method: method, params: params, target: raising)
@@ -9689,10 +9697,18 @@ enum DesktopSelf {
     /// nor does the pointer's own picture (`DesktopPointerPicture`), and
     /// taking it for one let a click where the pointer rests through to
     /// ZeroCode's own window (t-12979). The walk is `DesktopFrontOwner`'s.
-    static func focusedWindowId(of pid: pid_t) -> CGWindowID? {
+    static func focusedWindowId(of pid: pid_t, maxWaitNs: UInt64) -> CGWindowID? {
+        let began = DispatchTime.now().uptimeNanoseconds
+        func bound(_ element: AXUIElement) -> Bool {
+            let elapsed = DispatchTime.now().uptimeNanoseconds - began
+            guard elapsed < maxWaitNs else { return false }
+            return AXUIElementSetMessagingTimeout(element, Float(maxWaitNs - elapsed) / 1_000_000_000) == .success
+        }
         let app = AXUIElementCreateApplication(pid)
-        guard let focused = copyElement(app, kAXFocusedWindowAttribute as String) else { return nil }
-        return windowNumber(focused) ?? WindowServerNumber.of(focused)
+        guard bound(app), let focused = copyElement(app, kAXFocusedWindowAttribute as String),
+              bound(focused) else { return nil }
+        let id = windowNumber(focused) ?? WindowServerNumber.of(focused)
+        return DispatchTime.now().uptimeNanoseconds - began < maxWaitNs ? id : nil
     }
 
     static func ownerPid(at point: CGPoint, window: ReflexActingScope.Window? = nil) -> pid_t? {

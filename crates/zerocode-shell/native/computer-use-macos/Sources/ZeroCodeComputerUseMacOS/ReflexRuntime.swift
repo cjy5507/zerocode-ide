@@ -184,14 +184,14 @@ struct DesktopRunBoundary: ReflexInputBoundary {
     let started: @Sendable (pid_t) -> UInt64?
     /// When the scope's process started, read as the run began.
     let scopeStarted: UInt64?
-    let focused: @Sendable (pid_t) -> CGWindowID?
+    let focused: @Sendable (pid_t, UInt64) -> CGWindowID?
 
     init(
         scope: ReflexActingScope,
         owner: (@Sendable (CGPoint) -> pid_t?)? = nil,
         isOwn: @escaping @Sendable (pid_t) -> Bool = { DesktopSelf.isOwn($0) },
         started: @escaping @Sendable (pid_t) -> UInt64? = { ProcessStart.of($0) },
-        focused: @escaping @Sendable (pid_t) -> CGWindowID? = { DesktopSelf.focusedWindowId(of: $0) }
+        focused: @escaping @Sendable (pid_t, UInt64) -> CGWindowID? = { DesktopSelf.focusedWindowId(of: $0, maxWaitNs: $1) }
     ) {
         self.scope = scope
         self.owner = owner ?? { DesktopSelf.ownerPid(at: $0, window: scope.window) }
@@ -204,11 +204,11 @@ struct DesktopRunBoundary: ReflexInputBoundary {
     /// The run's app's process, while it is the process the run began with —
     /// never the desktop's event tap, where a key reaches whatever app a person
     /// has in front.
-    func keyRoute() -> ReflexKeyRoute {
+    func keyRoute(maxWaitNs: UInt64) -> ReflexKeyRoute {
         guard let scopeStarted, started(scope.pid) == scopeStarted else {
             return .refused("\(scope.target), the app this run acts in, no longer runs as pid \(scope.pid); its keys go nowhere else")
         }
-        if let window = scope.window, focused(scope.pid) != window.id {
+        if let window = scope.window, focused(scope.pid, maxWaitNs) != window.id {
             return .refused("the planned window no longer has keyboard focus in its app")
         }
         return .process(scope.pid)

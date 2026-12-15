@@ -10,16 +10,18 @@ final class KeyRouting: ReflexInputBoundary, @unchecked Sendable {
     private let lock = NSLock()
     private let routes: [ReflexKeyRoute]
     private var asks = 0
+    var onRecheck: (() -> Void)?
 
     init(_ routes: ReflexKeyRoute...) { self.routes = routes }
 
     func refusal(_ input: ReflexLeaseInput, at point: SmoothPointerPath.Point) -> String? { nil }
 
-    func keyRoute() -> ReflexKeyRoute {
+    func keyRoute(maxWaitNs: UInt64) -> ReflexKeyRoute {
         lock.lock()
         defer { lock.unlock() }
         let route = routes[min(asks, routes.count - 1)]
         asks += 1
+        if asks == 2 { onRecheck?() }
         return route
     }
 
@@ -74,6 +76,26 @@ final class ReflexPressTests: XCTestCase {
     /// — the modifier down, the key down and up under it, the modifier up — on
     /// one admission, once a capture newer than the one that decided it still
     /// shows its target; the receipt names the key and what it held.
+    func test_a_slow_key_destination_check_cannot_press_on_expired_or_replaced_evidence() throws {
+        for expired in [false, true] {
+            let rig = try LeafRig()
+            rig.decide()
+            rig.showBall()
+            let routing = KeyRouting(.process(42))
+            routing.onRecheck = {
+                if expired {
+                    rig.clock.set(rig.clock.nowNs() + rig.limits.max_frame_age_ns + 1)
+                } else {
+                    rig.capture(15, track: 9)
+                }
+            }
+            let receipt = try rig.runner(boundary: routing).run(keyLeaf(ctrlOne), index: 0)
+            XCTAssertEqual(receipt.outcome, expired ? .lease : .moved)
+            XCTAssertTrue(rig.poster.events.isEmpty)
+            XCTAssertTrue(rig.hand.snapshot.held.isEmpty)
+        }
+    }
+
     func test_a_key_leaf_posts_its_chord_to_the_run_apps_process_alone() throws {
         let rig = try LeafRig()
         rig.decide()
@@ -231,11 +253,12 @@ final class ReflexPressTests: XCTestCase {
         let scope = ReflexActingScope(surface: .macos_desktop, target: "fixture", pid: 17, window: window)
         func boundary(_ birth: UInt64, _ focus: CGWindowID) -> DesktopRunBoundary {
             DesktopRunBoundary(scope: scope, owner: { _ in 17 }, isOwn: { _ in false },
-                               started: { _ in birth }, focused: { _ in focus })
+                               started: { _ in birth }, focused: { _, _ in focus })
         }
-        XCTAssertEqual(boundary(20, 7).keyRoute(), .process(17))
-        guard case .refused = boundary(20, 8).keyRoute() else { return XCTFail("another window") }
-        guard case .refused = boundary(21, 7).keyRoute() else { return XCTFail("a reused pid") }
+        let wait = try ReflexFixtures.limits().max_frame_age_ns
+        XCTAssertEqual(boundary(20, 7).keyRoute(maxWaitNs: wait), .process(17))
+        guard case .refused = boundary(20, 8).keyRoute(maxWaitNs: wait) else { return XCTFail("another window") }
+        guard case .refused = boundary(21, 7).keyRoute(maxWaitNs: wait) else { return XCTFail("a reused pid") }
         XCTAssertNotNil(boundary(21, 7).refusal(.pointer_move, at: .init(x: 12, y: 15)))
     }
 
@@ -530,17 +553,18 @@ final class ReflexPressTests: XCTestCase {
 
     /// A key goes to the process the run began with, and only while that very
     /// process runs: gone, or its pid taken by another process, it goes nowhere.
-    func test_a_key_goes_only_to_the_process_the_run_began_with() {
+    func test_a_key_goes_only_to_the_process_the_run_began_with() throws {
+        let wait = try ReflexFixtures.limits().max_frame_age_ns
         let started = Box<UInt64>()
         started.value = 111
         let boundary = DesktopRunBoundary(scope: ReflexActingScope(surface: .macos_desktop, target: "dev.zerocode.bench.rts", pid: 4_242),
                                           owner: { _ in 4_242 }, isOwn: { _ in false }, started: { _ in started.value })
-        XCTAssertEqual(boundary.keyRoute(), .process(4_242))
+        XCTAssertEqual(boundary.keyRoute(maxWaitNs: wait), .process(4_242))
         started.value = 222
-        guard case let .refused(reason) = boundary.keyRoute() else { return XCTFail("a pid another process took") }
+        guard case let .refused(reason) = boundary.keyRoute(maxWaitNs: wait) else { return XCTFail("a pid another process took") }
         XCTAssertTrue(reason.contains("dev.zerocode.bench.rts"), reason)
         started.value = nil
-        XCTAssertNotEqual(boundary.keyRoute(), .process(4_242), "a process that no longer runs")
+        XCTAssertNotEqual(boundary.keyRoute(maxWaitNs: wait), .process(4_242), "a process that no longer runs")
         XCTAssertEqual(ProcessStart.of(getpid()), ProcessStart.of(getpid()), "this process's start stands")
         XCTAssertNil(ProcessStart.of(0))
     }

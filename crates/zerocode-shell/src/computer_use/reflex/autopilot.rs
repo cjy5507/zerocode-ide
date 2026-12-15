@@ -578,18 +578,37 @@ impl Carrier for Seat<'_> {
     }
 }
 
+enum NextPlan {
+    /// A blank frame during a transition waits for the next ordinary collect.
+    Screen {
+        previous: Box<Previous>,
+        waiting: bool,
+    },
+    Writing(plan::PendingPlan),
+    Ready(Box<plan::Written>),
+}
+
 /// A plan being written while a run stands: its answer, polled; the run it
 /// was asked beside and the scene that run's reading showed, both of which
 /// must still stand for the answer to run; whether the reflex decision asked
 /// for it — the seat must still apply when it comes — and when it was asked.
 struct Replanning {
-    answer: plan::PendingPlan,
-    // A completed answer waits here if only a fresh reading is missing.
-    written: Option<plan::Written>,
+    next: NextPlan,
     run: Option<String>,
     scene: Option<reflex_decide::Scene>,
     judged: bool,
     request_at: i64,
+}
+
+impl Replanning {
+    fn receive(&mut self) -> Result<(), String> {
+        if let NextPlan::Writing(answer) = &self.next
+            && let Some(written) = answer.poll()?
+        {
+            self.next = NextPlan::Ready(Box::new(written));
+        }
+        Ok(())
+    }
 }
 
 /// One autopilot: the goal and the scope it acts in, what it read of the
@@ -679,7 +698,7 @@ impl Observed {
         let began = std::time::Instant::now();
         let view = match prior {
             Some(view) => view.latest(asked, call)?,
-            None => View::read(asked, call)?,
+            None => View::read(asked, call, None)?,
         };
         let palette = view.palette(call)?;
         let read_ms = u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -713,12 +732,23 @@ impl View {
         )
     }
 
-    fn read(asked: &Asked, call: Call<'_>) -> Result<Self, ComputerUseError> {
+    fn read(
+        asked: &Asked,
+        call: Call<'_>,
+        selected: Option<u64>,
+    ) -> Result<Self, ComputerUseError> {
         let displays = call("displays", json!({}))?;
-        let windows = call(
+        let mut windows = call(
             "listWindows",
             json!({ "app": asked.app, "includeProcessStart": true }),
         )?;
+        if let Some(id) = selected {
+            let listed = windows["windows"].as_array_mut().ok_or_else(Self::stale)?;
+            listed.retain(|window| window["id"] == id);
+            if listed.len() != 1 {
+                return Err(Self::stale());
+            }
+        }
         let (stage, target) = plan::stage_of(&displays, &windows, asked.display)
             .map_err(ComputerUseError::invalid_argument)?;
         let window = &windows["windows"][0];
@@ -748,7 +778,7 @@ impl View {
 
     /// Re-read a moved window, never a replacement process, window or display.
     fn latest(&self, asked: &Asked, call: Call<'_>) -> Result<Self, ComputerUseError> {
-        let next = Self::read(asked, call)?;
+        let next = Self::read(asked, call, Some(self.id))?;
         if self.id != next.id
             || self.owner != next.owner
             || self.started != next.started
@@ -793,7 +823,8 @@ impl View {
             })?;
         let visible = self.stage.in_window();
         plan::palette_of(&image, &visible).ok_or_else(|| {
-            ComputerUseError::invalid_argument(
+            ComputerUseError::new(
+                error_code::SCREENSHOT_FAILED,
                 "the visible part of the app window has no distinct colours to follow",
             )
         })
@@ -1024,6 +1055,7 @@ impl Autopilot {
             plan_hash: plan.plan_hash.clone(),
             forced: self.asked.forced.is_some(),
         };
+        let ready_ms = u64::try_from(self.observed.began.elapsed().as_millis()).unwrap_or(u64::MAX);
         self.judge.tally.plans.push(json!({
             "run": id,
             "epoch": self.epoch,
@@ -1033,7 +1065,7 @@ impl Autopilot {
             "requests": written.requests,
             "readMs": self.observed.read_ms,
             "rttMs": written.rtt_ms,
-            "readyMs": u64::try_from(self.observed.began.elapsed().as_millis()).unwrap_or(u64::MAX),
+            "readyMs": ready_ms,
             "refusals": written.refusals.len(),
         }));
         self.written.push(Written {
@@ -1064,7 +1096,9 @@ impl Autopilot {
             "plan": {
                 "requests": written.requests,
                 "refusals": written.refusals,
+                "readMs": self.observed.read_ms,
                 "rttMs": written.rtt_ms,
+                "readyMs": ready_ms,
             },
         }))
     }
@@ -1340,7 +1374,7 @@ impl Autopilot {
                 return;
             }
         }
-        self.queue_plan(world, &previous, true);
+        self.queue_plan(world, previous, true);
     }
 
     /// Ask for a later plan without waiting for it: one at a time — a plan
@@ -1348,50 +1382,15 @@ impl Autopilot {
     /// wall, remembered beside the run and the scene it was asked on.
     /// `judged` says the reflex decision asked for it, so the seat must
     /// still apply when its answer comes.
-    fn queue_plan(&mut self, world: &mut World<'_>, previous: &Previous, judged: bool) {
+    fn queue_plan(&mut self, world: &mut World<'_>, previous: Previous, judged: bool) {
         if self.planning.is_some() {
             return;
         }
-        let left_ms = self.deadline_ms.saturating_sub(world.now_ms);
-        if left_ms < LEAST_PLAN_WALL_MS {
-            let refused = no_time();
-            self.end(world, &refused.code, &refused.message);
-            return;
-        }
-        // Refresh only for a new plan, never on a frame or idle poll. A
-        // failed capture must not replay the colours of the first screen.
-        self.check_controls(world);
-        if self.ended().is_some() {
-            return;
-        }
-        self.observed = match Observed::read(&self.asked, world.call, Some(&self.observed.view)) {
-            Ok(observed) => observed,
-            Err(error) => {
-                self.end(world, &error.code, &error.message);
-                return;
-            }
-        };
-        let left_ms = left_ms.saturating_sub(self.observed.read_ms);
-        if left_ms < LEAST_PLAN_WALL_MS {
-            let refused = no_time();
-            self.end(world, &refused.code, &refused.message);
-            return;
-        }
-        let answer = world.generator.plan_later(
-            &plan::Ask {
-                goal: &self.asked.goal,
-                scope: &self.scope,
-                stage: &self.observed.view.stage,
-                palette: &self.observed.palette,
-                seconds: left_ms / 1_000,
-                renew: self.asked.renew,
-                previous: Some(previous),
-            },
-            Duration::from_millis(left_ms).min(Duration::from_secs(self.asked.seconds)),
-        );
         self.planning = Some(Replanning {
-            answer,
-            written: None,
+            next: NextPlan::Screen {
+                previous: Box::new(previous),
+                waiting: false,
+            },
             run: self.current.as_ref().map(|run| run.id.clone()),
             scene: self
                 .current
@@ -1401,6 +1400,53 @@ impl Autopilot {
             judged,
             request_at: world.wall_ms,
         });
+    }
+
+    /// Refresh once, then give only the remaining wall to the writer. A
+    /// transient blank never replays the initial palette or stops a valid
+    /// run. An identity or permission failure is terminal.
+    fn read_for_plan(&mut self, world: &mut World<'_>) -> Result<(), ComputerUseError> {
+        let Some(planning) = self.planning.as_mut() else {
+            return Ok(());
+        };
+        let NextPlan::Screen { previous, waiting } = &mut planning.next else {
+            return Ok(());
+        };
+        let left = self.deadline_ms.saturating_sub(world.now_ms);
+        if left < LEAST_PLAN_WALL_MS {
+            return Err(no_time());
+        }
+        self.observed = match Observed::read(&self.asked, world.call, Some(&self.observed.view)) {
+            Ok(observed) => observed,
+            Err(error) if error.code == error_code::SCREENSHOT_FAILED => {
+                *waiting = true;
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+        let left = left.saturating_sub(self.observed.read_ms);
+        if left < LEAST_PLAN_WALL_MS {
+            return Err(no_time());
+        }
+        if self.stop.load(Ordering::SeqCst) || !(world.enabled)() {
+            return Err(super::super::input_policy::revoked());
+        }
+        planning.request_at = world.wall_ms;
+        planning.next = NextPlan::Writing(world.generator.plan_later(
+            &plan::Ask {
+                goal: &self.asked.goal,
+                scope: &self.scope,
+                stage: &self.observed.view.stage,
+                palette: &self.observed.palette,
+                seconds: left / 1_000,
+                renew: self.asked.renew,
+                previous: Some(previous),
+            },
+            Duration::from_millis(left).min(Duration::from_secs(self.asked.seconds)),
+        ));
+        planning.receive().map_err(|word| {
+            ComputerUseError::new(word, "the background plan writer ended without an answer")
+        })
     }
 
     /// Withdraw the plan being written, if one is: its answer is never
@@ -1422,25 +1468,22 @@ impl Autopilot {
         let Some(planning) = self.planning.as_mut() else {
             return;
         };
-        if planning.written.is_none() {
-            match planning.answer.poll() {
-                Ok(written) => planning.written = written,
-                Err(word) => {
-                    self.end(
-                        world,
-                        &word,
-                        "the background plan writer ended without an answer",
-                    );
-                    return;
-                }
-            }
-        } else if !collected {
-            // Only another collect can replace a stale observation.
+        if let Err(word) = planning.receive() {
+            self.end(
+                world,
+                &word,
+                "the background plan writer ended without an answer",
+            );
             return;
         }
-        // Check the seat on each collect and immediately on receipt. An
-        // empty intermediate poll has no answer to authorize.
-        if !collected && planning.written.is_none() {
+        // Recheck the standing seat at every collect and immediately upon
+        // a reply. A blank frame is sampled only once per collect.
+        if !collected
+            && matches!(
+                planning.next,
+                NextPlan::Writing(_) | NextPlan::Screen { waiting: true, .. }
+            )
+        {
             return;
         }
         let applicable = !planning.judged
@@ -1495,11 +1538,31 @@ impl Autopilot {
                 return;
             }
         }
-        let Some(written) = planning.written.take() else {
+        if matches!(planning.next, NextPlan::Screen { .. }) {
+            self.check_controls(world);
+            if self.judge.tally.ended.is_some() {
+                return;
+            }
+            if let Err(error) = self.read_for_plan(world) {
+                self.end(world, &error.code, &error.message);
+                return;
+            }
+        }
+        if !self
+            .planning
+            .as_ref()
+            .is_some_and(|plan| matches!(plan.next, NextPlan::Ready(_)))
+        {
+            return;
+        }
+        let Some(Replanning {
+            next: NextPlan::Ready(written),
+            request_at,
+            ..
+        }) = self.planning.take()
+        else {
             return;
         };
-        let request_at = planning.request_at;
-        self.planning = None;
         if let Some(run) = &self.current {
             let to = run.last_ms();
             let before = run.share_between(to.saturating_sub(REFLEX_REPLAN_COMPARE_MS), to);
@@ -1512,7 +1575,7 @@ impl Autopilot {
             }
         }
         let written_at = world.now_ms;
-        if let Err(refusal) = self.start_written(world, written, written_at, request_at) {
+        if let Err(refusal) = self.start_written(world, *written, written_at, request_at) {
             self.end(world, &refusal.code, &refusal.message);
         }
     }
@@ -1566,7 +1629,7 @@ impl Autopilot {
             &mut *world.cover,
         );
         match uncovered {
-            Ok(Uncovered::Clear { .. }) => self.queue_plan(world, &previous, false),
+            Ok(Uncovered::Clear { .. }) => self.queue_plan(world, previous, false),
             Ok(Uncovered::Held { held, over }) => self.end(
                 world,
                 COVERED,
@@ -1727,6 +1790,7 @@ impl Autopilot {
                 "run": run.id, "epoch": run.stamp.epoch, "planHash": run.stamp.plan_hash,
             })),
             "planning": self.planning.is_some(),
+            "waitingForScreen": self.planning.as_ref().is_some_and(|plan| matches!(plan.next, NextPlan::Screen { waiting: true, .. })),
             "cancelledPlans": self.cancelled_plans,
             "planAccountingComplete": self.planning.is_none() && self.cancelled_plans == 0,
             "l1": { "forced": self.asked.forced.map(JevMode::key) },
@@ -1774,6 +1838,15 @@ impl Autopilot {
     }
 }
 
+/// Wait for a decision or plan, at most until the next session check.
+fn wait_for_reply(next_collect: std::time::Instant) -> bool {
+    let Some(left) = next_collect.checked_duration_since(std::time::Instant::now()) else {
+        return false;
+    };
+    std::thread::park_timeout(left.min(Duration::from_millis(REFLEX_SETTLE_MS)));
+    std::time::Instant::now() < next_collect
+}
+
 /// `reflex-auto`, as the window answers it: the first plan run on this
 /// thread — its refusals said at once — and the autopilot then carried on a
 /// thread of its own, every collect, while the helper's session stands.
@@ -1819,11 +1892,7 @@ pub(crate) fn begin(
             // A reply unblocks this thread after sending. A pending unpark
             // token also covers replies that arrived just before the wait.
             // An early wake never advances the regular collection deadline.
-            while let Some(left) = next.checked_duration_since(std::time::Instant::now()) {
-                std::thread::park_timeout(left.min(Duration::from_millis(REFLEX_SETTLE_MS)));
-                if std::time::Instant::now() >= next {
-                    break;
-                }
+            while wait_for_reply(next) {
                 if !super::super::session_stands() {
                     autopilot.lost_the_session();
                     return;
