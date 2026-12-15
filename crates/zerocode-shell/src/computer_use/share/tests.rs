@@ -1623,3 +1623,179 @@ fn a_step_the_share_no_longer_holds_marks_no_phone() {
         "the refused step marked nothing"
     );
 }
+
+/// A helper that lists iPhone Mirroring as `rows` say, whatever word it is
+/// asked by. `asked` counts the round trips.
+fn mirroring_listed_as(
+    rows: Vec<Value>,
+    asked: &Rc<Cell<u32>>,
+) -> crate::computer_use::test_helper::Standing {
+    let asked = Rc::clone(asked);
+    crate::computer_use::test_helper::stand(move |method, _| {
+        assert_eq!(method, "listApps");
+        asked.set(asked.get() + 1);
+        Ok(json!({ "apps": rows.clone(), "named": true }))
+    })
+}
+
+/// A desktop hand's act names no app: its points and keys land wherever the
+/// screen and the focus put them, and while iPhone Mirroring runs that may be
+/// the phone it shows. Each one let in then marks the phones before it goes
+/// and before each of its steps, after one look at the helper's list an act.
+/// A list the helper cannot give does not prove the app closed.
+#[test]
+fn an_unnamed_desktop_act_while_iphone_mirroring_runs_marks_the_phones() {
+    let round_trips = Rc::new(Cell::new(0));
+    let _helper = naming_helper(&round_trips);
+    let (_person, _) = person(Decision::TimedOut);
+    let mut marked = 0;
+    for (method, params) in [
+        (ComputerMethod::MouseClick, json!({ "x": 200, "y": 300 })),
+        (
+            ComputerMethod::MouseDrag,
+            json!({ "fromX": 200, "fromY": 300, "toX": 200, "toY": 100 }),
+        ),
+        (
+            ComputerMethod::MouseScroll,
+            json!({ "x": 200, "y": 300, "dy": -3 }),
+        ),
+        (ComputerMethod::MouseMove, json!({ "x": 200, "y": 300 })),
+        (ComputerMethod::Key, json!({ "key": "return" })),
+        (
+            ComputerMethod::HoldKey,
+            json!({ "key": "space", "ms": 100 }),
+        ),
+        (ComputerMethod::Type, json!({ "text": "x" })),
+    ] {
+        let _act = admit(method, &params).expect("goes at once");
+        marked += 1;
+        assert_eq!(
+            stand_in::phone_inputs(),
+            marked,
+            "{method:?}: before it goes"
+        );
+        ensure_current().expect("its next step");
+        marked += 1;
+        assert_eq!(
+            stand_in::phone_inputs(),
+            marked,
+            "{method:?}: before its next step"
+        );
+    }
+    assert_eq!(
+        round_trips.get(),
+        7,
+        "one look at the list an act, none a step"
+    );
+    assert!(
+        state()["target"].is_null(),
+        "an act that names no app shares none"
+    );
+    let up = Rc::new(Cell::new(false));
+    let _down = helper_while(&up);
+    drop(admit(ComputerMethod::MouseClick, &json!({ "x": 200, "y": 300 })).expect("goes"));
+    assert_eq!(
+        stand_in::phone_inputs(),
+        marked + 1,
+        "an unread list does not prove iPhone Mirroring closed"
+    );
+}
+
+/// While iPhone Mirroring does not run — installed and closed, not there, or
+/// only another app that bears its name — a desktop hand's act that names no
+/// app reaches no mirrored phone and marks none.
+#[test]
+fn an_unnamed_desktop_act_marks_no_phone_while_iphone_mirroring_does_not_run() {
+    let (_person, _) = person(Decision::TimedOut);
+    for rows in [
+        vec![json!({
+            "name": "iPhone Mirroring", "bundleId": "com.apple.ScreenContinuity",
+            "pid": null, "isRunning": false,
+        })],
+        vec![json!({
+            "name": "iPhone Mirroring", "bundleId": "com.example.Lookalike",
+            "pid": 4545, "isRunning": true,
+        })],
+        vec![],
+    ] {
+        let round_trips = Rc::new(Cell::new(0));
+        let _helper = mirroring_listed_as(rows.clone(), &round_trips);
+        for method in [
+            ComputerMethod::MouseClick,
+            ComputerMethod::Key,
+            ComputerMethod::Type,
+        ] {
+            let _act = admit(method, &json!({})).expect("goes at once");
+            ensure_current().expect("its next step");
+        }
+        assert_eq!(round_trips.get(), 3, "{rows:?}: one look an act");
+    }
+    assert_eq!(stand_in::phone_inputs(), 0);
+}
+
+/// With iPhone Mirroring running, a look at the screen, the window's own verbs
+/// and an act in another app mark no phone, and nor does a desktop hand's act
+/// the share refuses — the person took control, or requires sharing — or a
+/// step of one the share no longer holds. Only an act let in looks at the list.
+#[test]
+fn a_look_the_windows_verbs_another_app_and_a_refused_unnamed_act_mark_no_phone() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    let round_trips = Rc::new(Cell::new(0));
+    let _helper = naming_helper(&round_trips);
+    let (_person, _) = person(Decision::Allowed);
+    for (method, params) in [
+        (ComputerMethod::Screenshot, json!({})),
+        (ComputerMethod::Zoom, json!({})),
+        (ComputerMethod::CursorPosition, json!({})),
+        (ComputerMethod::Observe, json!({})),
+        (ComputerMethod::Stop, json!({})),
+        (ComputerMethod::Status, json!({})),
+        (ComputerMethod::Resume, json!({})),
+        (ComputerMethod::Handoff, json!({})),
+        (ComputerMethod::Click, click("Sample")),
+        (
+            ComputerMethod::TypeText,
+            json!({ "app": "Sample", "text": "x" }),
+        ),
+    ] {
+        let _request = admit(method, &params).expect("goes");
+        ensure_current().expect("its next step");
+        assert_eq!(stand_in::phone_inputs(), 0, "{method:?} {params}");
+    }
+    assert_eq!(
+        round_trips.get(),
+        2,
+        "only the acts in another app named it"
+    );
+
+    take_control();
+    assert_eq!(
+        refused(ComputerMethod::MouseClick, &json!({})).as_deref(),
+        Some(error_code::PERSON_TOOK_CONTROL)
+    );
+    give_back();
+    let required = Arc::new(AtomicBool::new(false));
+    let read = Arc::clone(&required);
+    super::install_required(Box::new(move || read.load(Ordering::SeqCst)));
+    let in_flight = admit(ComputerMethod::Type, &json!({ "text": "x" })).expect("goes at once");
+    assert_eq!(stand_in::phone_inputs(), 1);
+    required.store(true, Ordering::SeqCst);
+    assert_eq!(
+        ensure_current().unwrap_err().code,
+        error_code::SHARE_REQUIRED
+    );
+    drop(in_flight);
+    assert_eq!(
+        refused(ComputerMethod::Key, &json!({})).as_deref(),
+        Some(error_code::SHARE_REQUIRED)
+    );
+    assert_eq!(stand_in::phone_inputs(), 1, "nothing refused marked");
+    assert_eq!(
+        round_trips.get(),
+        3,
+        "only the act let in looked at the list"
+    );
+}

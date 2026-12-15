@@ -6109,9 +6109,6 @@ async fn gesture_result(
     use zerocode_core::computer_use_protocol::ProviderError;
 
     let device = command.device.clone().unwrap_or_default();
-    if is_real_phone(&device) {
-        crate::phone_link::real_device_driven(&device);
-    }
     let (x, y) = (command.x.unwrap_or_default(), command.y.unwrap_or_default());
     let from = (
         command.x1.unwrap_or_default(),
@@ -6223,7 +6220,7 @@ async fn answer_emulator_batch(
     command: zerocode_core::computer_use::EmulatorCommand,
 ) -> zerocode_hookd::TeamAnswer {
     use crate::emulator::checks::VISIBLE_KEY;
-    use zerocode_core::agent_emulator::{EMULATOR_BATCH_BUDGET_MS, real_phone::is_real_phone};
+    use zerocode_core::agent_emulator::EMULATOR_BATCH_BUDGET_MS;
     use zerocode_core::computer_use::EmulatorMethod;
 
     let json = command.json;
@@ -6267,21 +6264,12 @@ async fn answer_emulator_batch(
                 seen = None;
                 gesture_result(&step).await
             }
-            _ => {
-                // A step that acts on a real phone is marked as the lone verb
-                // is; a gesture is marked in `gesture_result`.
-                if acts_on_a_real_phone(method)
-                    && let Some(phone) = step.device.as_deref().filter(|id| is_real_phone(id))
-                {
-                    crate::phone_link::real_device_driven(phone);
-                }
-                observation_seen(step, seen.take())
-                    .await
-                    .map(|(result, read)| {
-                        seen = read;
-                        result
-                    })
-            }
+            _ => observation_seen(step, seen.take())
+                .await
+                .map(|(result, read)| {
+                    seen = read;
+                    result
+                }),
         };
         match result {
             Ok(result) => {
@@ -6366,39 +6354,6 @@ fn real_phone_platform_refusal(
     }
 }
 
-/// Whether a verb on a real phone's road reaches the phone as input — a
-/// gesture, a press, a scroll, a list walk, an install or a removal — and so
-/// keeps the phone link from answering for a while
-/// (`phone_link::real_device_driven`), as the phone may be the one paired with
-/// it. A read, and a verb the road refuses, reach nothing.
-fn acts_on_a_real_phone(method: zerocode_core::computer_use::EmulatorMethod) -> bool {
-    use zerocode_core::computer_use::EmulatorMethod;
-    match method {
-        EmulatorMethod::Tap
-        | EmulatorMethod::Swipe
-        | EmulatorMethod::Text
-        | EmulatorMethod::Button
-        | EmulatorMethod::Click
-        | EmulatorMethod::Press
-        | EmulatorMethod::Scroll
-        | EmulatorMethod::ScrollUntil
-        | EmulatorMethod::Collect
-        | EmulatorMethod::PhoneInstall
-        | EmulatorMethod::PhoneRemove => true,
-        EmulatorMethod::Tree
-        | EmulatorMethod::Marks
-        | EmulatorMethod::Find
-        | EmulatorMethod::Foreground
-        | EmulatorMethod::WaitFor
-        | EmulatorMethod::Screenshot
-        | EmulatorMethod::PhoneCheck
-        | EmulatorMethod::Open
-        | EmulatorMethod::Rotate
-        | EmulatorMethod::List
-        | EmulatorMethod::Batch => false,
-    }
-}
-
 /// The verbs on a real phone (t-90894): by its id, whichever road asked, a walk's
 /// step and a lone command alike. Nothing here falls back to iPhone Mirroring: a
 /// refusal stops with its code, and its sentence says what else is open.
@@ -6421,10 +6376,6 @@ async fn answer_real_phone(
             &format!("this verb takes a real phone's id ({REAL_PHONE_PREFIX}…, from list)"),
         );
     };
-    // A verb refused before it reaches the phone leaves the phone link alone.
-    if acts_on_a_real_phone(method) && real_phone_platform_refusal(&command).is_none() {
-        crate::phone_link::real_device_driven(&handle);
-    }
     if is_android_phone(&handle) {
         return answer_android_phone(command, handle, cwd).await;
     }
@@ -11987,72 +11938,6 @@ mod tests {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .as_deref(),
             Some("emulator-5554")
-        );
-    }
-
-    /// Only a verb that reaches a real phone as input keeps the phone link
-    /// from answering: a read, and a verb a real phone's road refuses, do
-    /// not. A batch's look, check and wait are reads, and its press, scroll
-    /// and list walk act as a lone one does.
-    #[test]
-    fn only_a_verb_that_acts_on_a_real_phone_keeps_the_phone_link_quiet() {
-        use zerocode_core::computer_use::EmulatorMethod;
-
-        let verbs = |methods: &[EmulatorMethod], acting: bool| -> Vec<&str> {
-            methods
-                .iter()
-                .filter(|method| super::acts_on_a_real_phone(**method) == acting)
-                .map(|method| method.verb_name())
-                .collect()
-        };
-        assert_eq!(
-            verbs(&EmulatorMethod::ALL, true),
-            [
-                "click",
-                "press",
-                "tap",
-                "swipe",
-                "scroll",
-                "scroll-until",
-                "collect",
-                "text",
-                "button",
-                "phone-install",
-                "phone-remove",
-            ]
-        );
-        assert_eq!(
-            verbs(&EmulatorMethod::ALL, false),
-            [
-                "list",
-                "open",
-                "tree",
-                "marks",
-                "find",
-                "foreground",
-                "wait-for",
-                "rotate",
-                "screenshot",
-                "batch",
-                "phone-check",
-            ]
-        );
-        assert_eq!(
-            verbs(&EmulatorMethod::BATCH_STEPS, true),
-            [
-                "press",
-                "tap",
-                "swipe",
-                "scroll",
-                "scroll-until",
-                "collect",
-                "text",
-                "button",
-            ]
-        );
-        assert_eq!(
-            verbs(&EmulatorMethod::BATCH_STEPS, false),
-            ["marks", "find", "foreground", "wait-for"]
         );
     }
 }

@@ -201,14 +201,20 @@ pub(crate) struct Instructable {
 /// What became of words handed to a pane's agent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum InstructOutcome {
-    /// Registered with the window's prompt door; the agent has not done
-    /// anything yet.
+    /// The window's prompt door typed them and their Enter at the agent's
+    /// line; the agent has not done anything yet.
     Accepted,
     NotFound,
     /// The pane no longer stands at the seat the phone was shown.
     Changed,
     /// Its line was taken in the meantime.
     Busy,
+    /// The prompt door took them and then wrote nothing: the agent never
+    /// said it was ready, or the line stopped being theirs.
+    Refused,
+    /// They may have reached the agent's line: the door wrote them without
+    /// their Enter, or did not say what it did in time.
+    Unknown,
 }
 
 /// What the listener reads from the window, behind a seam so the router is
@@ -251,7 +257,9 @@ pub(crate) trait Window: Send + Sync {
         Err(Unready::NotFound)
     }
     /// Hand `prompt` to the pane's agent through the window's prompt door,
-    /// if the pane still stands at `seat`. Never a key and never the shell.
+    /// if the pane still stands at `seat`, and say what the door did with
+    /// it. Never a key and never the shell. It blocks for that answer, a
+    /// bounded while: the listener calls it off its async threads.
     fn instruct(&self, _pane_id: &str, _seat: &str, _prompt: String) -> InstructOutcome {
         InstructOutcome::NotFound
     }
@@ -272,8 +280,11 @@ pub(crate) trait Window: Send + Sync {
         false
     }
     /// A TLS road's right code: put the phone's name before the person at
-    /// this PC, to allow or refuse with `phone_link_confirm_pairing`.
-    fn pair_request(&self, _id: &str, _name: &str, _mode: &str) {}
+    /// this PC, to allow or refuse with `phone_link_confirm_pairing`, with
+    /// the six digits the phone shows beside its request for the person to
+    /// compare. The digits are shown and nothing else: they open nothing,
+    /// and nothing keeps them.
+    fn pair_request(&self, _id: &str, _name: &str, _mode: &str, _match_code: &str) {}
     /// That pairing no longer waits, whatever became of it.
     fn pair_closed(&self, _id: &str) {}
 }
@@ -297,6 +308,15 @@ pub(crate) enum Road {
 
 /// How long a TLS road's pairing waits for the person's answer at this PC.
 pub(crate) const PAIR_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// How many digits a TLS pairing's match code has.
+const MATCH_CODE_DIGITS: usize = 6;
+
+/// A match code as a phone must send it on a TLS road: exactly six ASCII
+/// digits, a leading zero and all.
+fn match_code_ok(code: &str) -> bool {
+    code.len() == MATCH_CODE_DIGITS && code.bytes().all(|byte| byte.is_ascii_digit())
+}
 
 /// The one TLS pairing that waits for the person.
 struct PendingPair {
@@ -352,6 +372,9 @@ pub(crate) struct Core {
     road: Road,
     /// The road closed: a request still in hand changes nothing after it.
     closed: std::sync::atomic::AtomicBool,
+    /// Moves when the road closes and when it opens again, so a connection
+    /// taken in one opening changes nothing in another ([`Self::era`]).
+    turns: std::sync::atomic::AtomicU64,
     pending: Mutex<Option<PendingPair>>,
     pair_wait: std::time::Duration,
     /// Held across the copy and the write of one save, so two saves land in
@@ -372,6 +395,7 @@ impl Core {
             requests: Mutex::new(Requests::default()),
             road: Road::Tailscale,
             closed: std::sync::atomic::AtomicBool::new(false),
+            turns: std::sync::atomic::AtomicU64::new(0),
             pending: Mutex::new(None),
             pair_wait: PAIR_WAIT,
             saving: Mutex::new(()),
@@ -401,29 +425,64 @@ impl Core {
         matches!(self.road, Road::Tls { .. })
     }
 
-    fn closed(&self) -> bool {
+    pub(crate) fn closed(&self) -> bool {
         self.closed.load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    /// Close a TLS road: a request still in hand changes nothing after this,
-    /// its phones' tokens and grants go with its memory book, and a pairing
-    /// that waits is refused. Answers that pairing's id, for the window to
-    /// close its card.
+    /// The opening of the road a connection taken now belongs to.
+    pub(crate) fn era(&self) -> u64 {
+        self.turns.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Whether a connection taken in `era` may change nothing any more: the
+    /// road is closed, or closed and opened again since.
+    fn closed_since(&self, era: u64) -> bool {
+        self.closed() || self.era() != era
+    }
+
+    /// Close the road: a request still in hand changes nothing after this,
+    /// its code goes, and every grant to send work is taken back — on a TLS
+    /// road with its phones and their tokens, which go with its memory book,
+    /// while the Tailscale road's phones stay in its book. A pairing that
+    /// waits is refused. Answers that pairing's id, for the window to close
+    /// its card.
     pub(crate) fn close(&self) -> Option<String> {
-        self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+        {
+            // Under the book's lock, so a pairing that read the road open
+            // there has written its phone already, and none writes one after.
+            let book = self.book.lock();
+            self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+            self.turns.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if let Ok(mut book) = book {
+                if self.is_tls() {
+                    book.devices.clear();
+                } else {
+                    book.forget_instruct_grants();
+                }
+            }
+        }
         if let Ok(mut pairing) = self.pairing.lock() {
             pairing.clear();
-        }
-        if self.is_tls()
-            && let Ok(mut book) = self.book.lock()
-        {
-            book.devices.clear();
         }
         self.pending
             .lock()
             .ok()
             .and_then(|mut held| held.take())
             .map(|pending| pending.id)
+    }
+
+    /// Open the Tailscale road again for a turn-on, after a turn-off closed
+    /// it: its phones' tokens open it as before, and nothing taken before it
+    /// closed. A TLS road never opens again; its next start is a new core.
+    pub(crate) fn reopen(&self) {
+        if self.is_tls() || !self.closed() {
+            return;
+        }
+        // The era moves first: a connection that read it while the road was
+        // closed never finds the road open in the era it read.
+        self.turns.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.closed
+            .store(false, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// The person's answer at this PC to the pairing `id`. `false` when no
@@ -505,11 +564,17 @@ impl Core {
     }
 
     pub(crate) fn handle(&self, window: &dyn Window, request: &Request) -> Response {
-        with_headers(self.route(window, request))
+        self.handle_in(self.era(), window, request)
     }
 
-    fn route(&self, window: &dyn Window, request: &Request) -> Response {
-        if self.closed() {
+    /// [`Self::handle`] for a connection taken in `era`: once the road has
+    /// closed since, it changes nothing, even after the road opens again.
+    pub(crate) fn handle_in(&self, era: u64, window: &dyn Window, request: &Request) -> Response {
+        with_headers(self.route(era, window, request))
+    }
+
+    fn route(&self, era: u64, window: &dyn Window, request: &Request) -> Response {
+        if self.closed_since(era) {
             return Response::error(503, "closed");
         }
         if let Some(refused) = self.refuse(request) {
@@ -534,7 +599,7 @@ impl Core {
             if self.is_tls() {
                 return Response::error(404, "not found");
             }
-            return self.pair(window, request);
+            return self.pair(era, window, request);
         }
         if !API.iter().any(|(_, known)| *known == path) {
             return Response::error(404, "not found");
@@ -565,7 +630,7 @@ impl Core {
             }
             "/api/panes" => self.panes(&device, window),
             "/api/panes/answer" if !json_body(request) => Response::error(415, "json"),
-            "/api/panes/answer" => self.answer(&device, window, request),
+            "/api/panes/answer" => self.answer(era, &device, window, request),
             "/api/bots/approvals" => {
                 let can_answer = self.device_can_answer(&device);
                 let can_approve_bots = self.device_can_approve_bots(&device);
@@ -585,7 +650,9 @@ impl Core {
                 )
             }
             "/api/bots/approvals/resolve" if !json_body(request) => Response::error(415, "json"),
-            "/api/bots/approvals/resolve" => self.resolve_bot_approval(&device, window, request),
+            "/api/bots/approvals/resolve" => {
+                self.resolve_bot_approval(era, &device, window, request)
+            }
             "/api/push/subscribe" | "/api/push/unsubscribe" if self.is_tls() => {
                 Response::error(409, "push-unsupported")
             }
@@ -595,7 +662,7 @@ impl Core {
             "/api/cu/instruct" | "/api/cu/stop" if !json_body(request) => {
                 Response::error(415, "json")
             }
-            "/api/cu/instruct" => self.instruct(&device, window, request),
+            "/api/cu/instruct" => self.instruct(era, &device, window, request),
             "/api/cu/stop" => self.stop(&device, window, request),
             _ => Response::error(404, "not found"),
         }
@@ -623,7 +690,7 @@ impl Core {
         Some(id)
     }
 
-    fn pair(&self, window: &dyn Window, request: &Request) -> Response {
+    fn pair(&self, era: u64, window: &dyn Window, request: &Request) -> Response {
         #[derive(Deserialize)]
         struct Ask {
             code: String,
@@ -660,6 +727,11 @@ impl Core {
             let Ok(mut book) = self.book.lock() else {
                 return Response::error(500, "book");
             };
+            // Read under the lock `close` takes: a road turned off while this
+            // was in hand pairs no phone.
+            if self.closed_since(era) {
+                return Response::error(503, "closed");
+            }
             book.pair(&ask.name, &token, id.clone(), now);
             book.devices
                 .iter()
@@ -690,6 +762,10 @@ impl Core {
             code: String,
             #[serde(default)]
             name: String,
+            /// What the phone shows beside its request, for the person to
+            /// match on the card here.
+            #[serde(rename = "matchCode")]
+            match_code: String,
         }
         let Road::Tls { mode, .. } = &self.road else {
             return Response::error(404, "not found");
@@ -703,7 +779,11 @@ impl Core {
         if !json_body(request) {
             return Response::error(415, "json");
         }
-        let Ok(ask) = serde_json::from_slice::<Ask>(&request.body) else {
+        // Refused before the code is spent or a card is shown.
+        let Some(ask) = serde_json::from_slice::<Ask>(&request.body)
+            .ok()
+            .filter(|ask| match_code_ok(&ask.match_code))
+        else {
             return Response::error(400, "body");
         };
         let waiting = match self.pending.lock() {
@@ -740,7 +820,7 @@ impl Core {
                 answer,
             });
         }
-        window.pair_request(&id, &name, mode);
+        window.pair_request(&id, &name, mode, &ask.match_code);
         let said = tokio::time::timeout(self.pair_wait, heard).await;
         let _ = self.take_pending(&id);
         window.pair_closed(&id);
@@ -910,10 +990,10 @@ impl Core {
     }
 
     /// Work for an agent, from a phone the person allowed: checked in full
-    /// before anything is handed over, and answered once it is registered
-    /// with the window's prompt door — taken, not done. The text is never
-    /// logged and never echoed.
-    fn instruct(&self, device: &str, window: &dyn Window, request: &Request) -> Response {
+    /// before anything is handed over, and answered once the window's prompt
+    /// door says the words reached the agent's line — taken, not done. The
+    /// text is never logged and never echoed.
+    fn instruct(&self, era: u64, device: &str, window: &dyn Window, request: &Request) -> Response {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct InstructRequest {
@@ -982,19 +1062,25 @@ impl Core {
         }
         // Read again last: a grant taken back while the pane was judged sends
         // nothing.
-        let outcome =
-            if !self.closed() && self.instruct_grant(device).as_deref() == Some(token.as_str()) {
-                Some(window.instruct(
-                    &ask.pane,
-                    &seat,
-                    instruction::prompt_for(&target, &ask.text),
-                ))
-            } else {
-                None
-            };
-        if outcome != Some(InstructOutcome::Accepted)
-            && let Ok(mut requests) = self.requests.lock()
+        let outcome = if !self.closed_since(era)
+            && self.instruct_grant(device).as_deref() == Some(token.as_str())
         {
+            Some(window.instruct(
+                &ask.pane,
+                &seat,
+                instruction::prompt_for(&target, &ask.text),
+            ))
+        } else {
+            None
+        };
+        // An id comes back only with words that never reached the agent, for
+        // the same request pressed again. One whose words may have reached it
+        // stays spent: what the door writes late is never typed twice.
+        let reached = matches!(
+            outcome,
+            Some(InstructOutcome::Accepted | InstructOutcome::Unknown)
+        );
+        if !reached && let Ok(mut requests) = self.requests.lock() {
             requests.release(device, &ask.request_id);
         }
         match outcome {
@@ -1003,6 +1089,8 @@ impl Core {
             Some(InstructOutcome::NotFound) => Response::error(404, "not-found"),
             Some(InstructOutcome::Changed) => Response::error(409, "pane-changed"),
             Some(InstructOutcome::Busy) => Response::error(409, "pane-busy"),
+            Some(InstructOutcome::Refused) => Response::error(409, "delivery-refused"),
+            Some(InstructOutcome::Unknown) => Response::error(409, "delivery-unknown"),
         }
     }
 
@@ -1024,7 +1112,7 @@ impl Core {
         }
     }
 
-    fn answer(&self, device: &str, window: &dyn Window, request: &Request) -> Response {
+    fn answer(&self, era: u64, device: &str, window: &dyn Window, request: &Request) -> Response {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct AnswerRequest {
@@ -1047,7 +1135,7 @@ impl Core {
         {
             return Response::error(400, "body");
         }
-        if self.closed() {
+        if self.closed_since(era) {
             return Response::error(503, "closed");
         }
         match window.answer_question(&req.pane_id, &req.question_id, req.selections) {
@@ -1063,6 +1151,7 @@ impl Core {
 
     fn resolve_bot_approval(
         &self,
+        era: u64,
         device: &str,
         window: &dyn Window,
         request: &Request,
@@ -1088,7 +1177,7 @@ impl Core {
         if req.approval_id.trim().is_empty() || req.decision.trim().is_empty() {
             return Response::error(400, "body");
         }
-        if self.closed() {
+        if self.closed_since(era) {
             return Response::error(503, "closed");
         }
         match window.resolve_bot_approval(req.approval_id.trim(), req.decision.trim()) {
@@ -1209,6 +1298,9 @@ pub(crate) async fn serve_connection<S>(
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    // The opening it was taken in, read before a byte of it: a road turned
+    // off while it is in hand stays off for it, whatever opens after.
+    let era = core.era();
     let read = async {
         let mut buffer = Vec::with_capacity(2048);
         let mut chunk = [0u8; 4096];
@@ -1255,7 +1347,7 @@ pub(crate) async fn serve_connection<S>(
             } else {
                 let core = std::sync::Arc::clone(&core);
                 let window = std::sync::Arc::clone(&window);
-                tokio::task::spawn_blocking(move || core.handle(window.as_ref(), &request))
+                tokio::task::spawn_blocking(move || core.handle_in(era, window.as_ref(), &request))
                     .await
                     .unwrap_or_else(|_| Response::error(500, "internal"))
             };
@@ -1578,6 +1670,69 @@ mod tests {
         let token = token["token"].as_str().unwrap();
         assert!(token.len() >= 43, "32 random bytes");
         assert!(!serde_json::to_string(&*book).unwrap().contains(token));
+    }
+
+    /// The Tailscale road pairs on the body it always took: a match code a
+    /// phone sends there is no part of it, checked or kept.
+    #[test]
+    fn the_tailscale_road_pairs_on_its_old_body_with_or_without_a_match_code() {
+        let core = core();
+        let window = window();
+        for (body, name) in [
+            (r#"{"code":"ABCD2345","name":"Old phone"}"#, "Old phone"),
+            (
+                r#"{"code":"ABCD2345","name":"New phone","matchCode":"042917"}"#,
+                "New phone",
+            ),
+            (
+                r#"{"code":"ABCD2345","name":"Odd phone","matchCode":"none"}"#,
+                "Odd phone",
+            ),
+        ] {
+            core.pairing
+                .lock()
+                .unwrap()
+                .issue_exact("ABCD2345", window.now);
+            let answer = core.handle(
+                &window,
+                &from_tailnet(
+                    "POST",
+                    "/api/pair",
+                    &[("tailscale-user-login", OWNER)],
+                    body,
+                ),
+            );
+            assert_eq!(answer.status, 200, "{body}");
+            let book = core.book.lock().unwrap();
+            assert_eq!(book.devices.last().map(|row| row.name.as_str()), Some(name));
+            assert!(
+                !serde_json::to_string(&*book)
+                    .unwrap()
+                    .contains(r#""042917""#)
+            );
+        }
+    }
+
+    /// A TLS pairing's match code is six ASCII digits, a leading zero and
+    /// all, and nothing that only looks like them.
+    #[test]
+    fn a_match_code_is_six_ascii_digits() {
+        for good in ["000000", "042917", "999999"] {
+            assert!(match_code_ok(good), "{good}");
+        }
+        for bad in [
+            "",
+            "42917",
+            "0429170",
+            "04a917",
+            " 42917",
+            "42917 ",
+            "-42917",
+            "４２９１７０",
+            "۰۴۲",
+        ] {
+            assert!(!match_code_ok(bad), "{bad}");
+        }
     }
 
     #[test]
@@ -2528,9 +2683,12 @@ mod tests {
         targets: Vec<CuTarget>,
         in_use: std::sync::atomic::AtomicBool,
         outcome: Mutex<InstructOutcome>,
-        /// What was handed over: pane, seat, words.
+        /// What may have been typed: pane, seat, words.
         sent: Mutex<Vec<(String, String, String)>>,
         stops: std::sync::atomic::AtomicUsize,
+        /// When set, the next hand-over meets the test twice on it: once
+        /// under way, and once to finish, as a delivery waits for its pane.
+        gate: Mutex<Option<std::sync::Arc<std::sync::Barrier>>>,
     }
 
     impl Window for WorkWindow {
@@ -2569,8 +2727,16 @@ mod tests {
                 .map_or(Err(Unready::NotFound), |(_, seat)| seat.clone())
         }
         fn instruct(&self, pane_id: &str, seat: &str, prompt: String) -> InstructOutcome {
+            let gate = self.gate.lock().unwrap().take();
+            if let Some(gate) = gate {
+                gate.wait();
+                gate.wait();
+            }
             let outcome = *self.outcome.lock().unwrap();
-            if outcome == InstructOutcome::Accepted {
+            if matches!(
+                outcome,
+                InstructOutcome::Accepted | InstructOutcome::Unknown
+            ) {
                 self.sent
                     .lock()
                     .unwrap()
@@ -2621,6 +2787,7 @@ mod tests {
             outcome: Mutex::new(InstructOutcome::Accepted),
             sent: Mutex::new(Vec::new()),
             stops: std::sync::atomic::AtomicUsize::new(0),
+            gate: Mutex::new(None),
         }
     }
 
@@ -3032,6 +3199,7 @@ mod tests {
             (InstructOutcome::Busy, 409, "pane-busy"),
             (InstructOutcome::Changed, 409, "pane-changed"),
             (InstructOutcome::NotFound, 404, "not-found"),
+            (InstructOutcome::Refused, 409, "delivery-refused"),
         ] {
             *win.outcome.lock().unwrap() = outcome;
             assert_eq!(send(), (status, word.to_string()));
@@ -3043,6 +3211,78 @@ mod tests {
             (200, String::new()),
             "the same request, pressed again once the pane was free"
         );
+        assert_eq!(win.sent.lock().unwrap().len(), 1);
+    }
+
+    /// Words the prompt door may have typed keep their request id spent: the
+    /// same request pressed again is a duplicate whatever the door would do
+    /// now, and nothing is typed twice. Words it wrote none of give it back.
+    #[test]
+    fn a_request_whose_words_may_be_typed_stays_spent_and_a_refused_one_comes_back() {
+        let core = core();
+        let win = work_window();
+        let (bearer, _) = work_phone(&core, true);
+        let key = key_of(&panes_for(&core, &win, &bearer), "term-4").unwrap();
+        let send = |request: &str| {
+            refused(instruct(
+                &core,
+                &win,
+                &bearer,
+                &work("term-4", &key, "pc", "Open Maps", request),
+            ))
+        };
+        *win.outcome.lock().unwrap() = InstructOutcome::Refused;
+        assert_eq!(send(REQUEST), (409, "delivery-refused".into()));
+        assert!(win.sent.lock().unwrap().is_empty());
+        *win.outcome.lock().unwrap() = InstructOutcome::Unknown;
+        assert_eq!(
+            send(REQUEST),
+            (409, "delivery-unknown".into()),
+            "the id the refusal gave back"
+        );
+        assert_eq!(win.sent.lock().unwrap().len(), 1);
+        *win.outcome.lock().unwrap() = InstructOutcome::Accepted;
+        assert_eq!(
+            send(REQUEST),
+            (409, "duplicate-request".into()),
+            "words that may stand on the agent's line, pressed again"
+        );
+        assert_eq!(win.sent.lock().unwrap().len(), 1, "typed twice");
+        assert_eq!(send(&fresh()), (200, String::new()), "a new request");
+        assert_eq!(win.sent.lock().unwrap().len(), 2);
+    }
+
+    /// A press is answered only once the prompt door says what it did, and
+    /// its request id is spent the whole while: the same request pressed
+    /// again meanwhile is a duplicate, and the words are typed once.
+    #[test]
+    fn a_press_keeps_its_request_id_while_its_words_are_on_their_way() {
+        use std::sync::{Arc, Barrier};
+
+        let core = Arc::new(core());
+        let win = Arc::new(work_window());
+        let (bearer, _) = work_phone(&core, true);
+        let key = key_of(&panes_for(&core, &win, &bearer), "term-4").unwrap();
+        let body = work("term-4", &key, "pc", "Open Maps", REQUEST);
+        let gate = Arc::new(Barrier::new(2));
+        *win.gate.lock().unwrap() = Some(Arc::clone(&gate));
+        let first = {
+            let (core, win, bearer, body) = (
+                Arc::clone(&core),
+                Arc::clone(&win),
+                bearer.clone(),
+                body.clone(),
+            );
+            std::thread::spawn(move || instruct(&core, &win, &bearer, &body))
+        };
+        gate.wait();
+        assert_eq!(
+            refused(instruct(&core, &win, &bearer, &body)),
+            (409, "duplicate-request".into()),
+            "the same request while the first waits for its delivery"
+        );
+        gate.wait();
+        assert_eq!(first.join().unwrap(), (200, json!({ "accepted": true })));
         assert_eq!(win.sent.lock().unwrap().len(), 1);
     }
 
