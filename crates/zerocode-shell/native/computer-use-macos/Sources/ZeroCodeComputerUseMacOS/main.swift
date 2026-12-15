@@ -93,10 +93,53 @@ enum ProviderError: Error {
     }
 }
 
+private func controlWaitMs(_ params: [String: JSONValue]) throws -> Int {
+    min(try optionalInteger(params, "timeoutMs") ?? Actionability.defaultWaitMs, Actionability.longestWaitMs)
+}
+
+/// A set-value may spend its control wait only once, including on a retry
+/// after the person pauses. The window's earlier deadline includes time
+/// waiting for a connection and for this app's lock.
+struct SetValueDeadline {
+    static var nowMs: Int { Int(HostUptimeClock().nowNs() / 1_000_000) }
+    private let endMs: Int
+
+    init(_ params: [String: JSONValue], startedMs: Int) throws {
+        let waitMs = try controlWaitMs(params)
+        // Zero asks for one immediate attempt. The request limit still applies.
+        let localEnd = waitMs == 0 ? Int.max : startedMs + waitMs
+        if let limit = params["setValueDeadlineUptimeMs"] {
+            guard let ms = limit.number.flatMap(Int.init(exactly:)), ms >= 0 else {
+                throw ProviderError.coded("invalid_argument", "invalid set-value deadline")
+            }
+            endMs = min(localEnd, ms)
+        } else {
+            endMs = localEnd
+        }
+    }
+
+    @discardableResult
+    func remainingMs(at nowMs: Int = SetValueDeadline.nowMs) throws -> Int {
+        guard nowMs < endMs else {
+            throw ProviderError.coded("action_timeout", "set-value timed out before writing the value")
+        }
+        return endMs - nowMs
+    }
+
+    func write<T>(in context: RequestContext, nowMs: () -> Int = { SetValueDeadline.nowMs }, _ send: () -> T) throws -> T {
+        func beforeSend() throws { try remainingMs(at: nowMs()) }
+        try context.askThePersonIfFirst()
+        try beforeSend()
+        context.sent = true
+        return send()
+    }
+}
+
 /// What one request has done so far, read on its own thread: requests in
 /// different lanes run at once, so nothing about one of them may live in a shared
 /// place.
 final class RequestContext {
+    let receivedUptimeMs = SetValueDeadline.nowMs
     /// Whether anything reached the app. A refusal after this may have landed.
     var sent = false
     var checkedPress: PressCertainty.Target<AXUIElement>?
@@ -1481,6 +1524,8 @@ final class Provider {
     /// still moving. Waiting holds no turn on the hand, and the control is read
     /// again once the turn is held.
     private func waitUntilActionable(method: String, params: [String: JSONValue]) throws {
+        let deadline = try method == "setValue" ? SetValueDeadline(params, startedMs: RequestContext.current.receivedUptimeMs) : nil
+        try deadline?.remainingMs()
         if method == "click", try optionalInteger(params, "elementIndex") == nil {
             waitForWebPressByReading(params)
             return
@@ -1494,11 +1539,12 @@ final class Provider {
         // check runs with or without a cached window before dispatch can ask.
         if params["background"]?.bool == true, MenuBarCommand.menuOwnerRoles.contains(record.role) { return }
         if method == "click" { waitForWebPress(record, pid: cached.app.pid) }
-        let waitMs = min(try optionalInteger(params, "timeoutMs") ?? Actionability.defaultWaitMs, Actionability.longestWaitMs)
+        let waitMs = try controlWaitMs(params)
         let giveUp = Date().addingTimeInterval(TimeInterval(waitMs) / 1_000)
         let lastSeen = record.localFrame.map { $0.offsetBy(dx: cached.windowBounds.minX, dy: cached.windowBounds.minY) }
         var previous = lastSeen
         while true {
+            try deadline?.remainingMs()
             var probe: CFTypeRef?
             switch AXUIElementCopyAttributeValue(record.element, kAXRoleAttribute as CFString, &probe) {
             case .success:
@@ -1517,13 +1563,15 @@ final class Provider {
                 needsFrame: !record.onSurface,
                 scrollsIntoView: record.actions.contains(Self.scrollToVisibleAction)
             )
+            // A slow AX read can return a ready control after the deadline.
+            let pollMs = min(Actionability.pollMs, try deadline?.remainingMs() ?? Actionability.pollMs)
             // Ready, or scrolled out of view: the press brings that one in itself (`inView`).
             guard case let .wait(why) = verdict else { return }
             guard Date() < giveUp else {
                 throw ProviderError.coded("not_actionable", "element \(index) \(why) after waiting \(waitMs) ms; nothing was pressed")
             }
             previous = frame
-            usleep(useconds_t(Actionability.pollMs * 1_000))
+            usleep(useconds_t(pollMs * 1_000))
         }
     }
 
@@ -3118,6 +3166,9 @@ final class Provider {
     }
 
     private func setValue(params: [String: JSONValue]) throws -> [String: Any] {
+        let context = RequestContext.current
+        let deadline = try SetValueDeadline(params, startedMs: context.receivedUptimeMs)
+        try deadline.remainingMs()
         let snapshot = try currentSnapshot(params: params)
         let found = try element(snapshot, try requiredInteger(params, "elementIndex"))
         if params["background"]?.bool == true, try backgroundTargetIsInFront(snapshot) {
@@ -3133,24 +3184,28 @@ final class Provider {
         guard isSettable(found.element, kAXValueAttribute as String) else {
             throw ProviderError.coded("value_not_settable", "element \(found.index) is not settable")
         }
-        let record = try inView(found, in: snapshot)
+        let record = try inView(found, in: snapshot) {
+            try deadline.remainingMs()
+        }
         if params["background"]?.bool == true {
             try requireReachable(record, in: snapshot)
         }
         let current = rawAttributeValue(record.element, kAXValueAttribute as String)
         let coercion = AttributeValueCoercion(existingValue: current, requested: expected)
-        try RequestContext.current.askThePersonIfFirst()
-        RequestContext.current.sent = true
-        let result: AXError
+        let value: CFTypeRef
         switch coercion.writeValue {
         case .string:
-            result = AXUIElementSetAttributeValue(record.element, kAXValueAttribute as CFString, expected as CFString)
-        case let .integer(value):
-            result = AXUIElementSetAttributeValue(record.element, kAXValueAttribute as CFString, NSNumber(value: value))
-        case let .double(value):
-            result = AXUIElementSetAttributeValue(record.element, kAXValueAttribute as CFString, NSNumber(value: value))
-        case let .boolean(value):
-            result = AXUIElementSetAttributeValue(record.element, kAXValueAttribute as CFString, value ? kCFBooleanTrue : kCFBooleanFalse)
+            value = expected as CFString
+        case let .integer(number):
+            value = NSNumber(value: number)
+        case let .double(number):
+            value = NSNumber(value: number)
+        case let .boolean(flag):
+            value = flag ? kCFBooleanTrue : kCFBooleanFalse
+        }
+        try OperatorHandHost.sleep(nanoseconds: 0)
+        let result = try deadline.write(in: context) {
+            AXUIElementSetAttributeValue(record.element, kAXValueAttribute as CFString, value)
         }
         guard result == .success else {
             throw ProviderError.coded("accessibility_error", "AXUIElementSetAttributeValue failed with \(result.rawValue)")

@@ -7,14 +7,20 @@ fn press_key_combinations_run_as_hotkey_once() {
     use super::call_with_the_persons_last_step;
     use crate::computer_use::confirm::Asking;
     use zerocode_core::computer_use_protocol::keys::parse_key_spec;
-    for key in ["cmd+v", "command+v", "Ctrl+Shift+T"] {
+    for (key, scope) in [
+        ("cmd+a", "background"),
+        ("command+a", "background"),
+        ("Ctrl+Shift+T", "background"),
+        ("cmd+v", "foreground"),
+        ("command+v", "foreground"),
+    ] {
         let command = zerocode_core::computer_use::parse_command(&words(&[
             "press-key",
             "--app",
             "Fixture",
             "--window-id",
             "41",
-            "--background",
+            &format!("--{scope}"),
             "--key",
             key,
             "--no-screenshot",
@@ -23,6 +29,7 @@ fn press_key_combinations_run_as_hotkey_once() {
         let mut calls = Vec::new();
         let answer =
             call_with_the_persons_last_step(&command, Asking::HandBack, &mut |method, params| {
+                assert_eq!(params[scope], true);
                 calls.push((
                     method.to_string(),
                     parse_key_spec(params["key"].as_str().unwrap()).unwrap(),
@@ -42,7 +49,7 @@ fn press_key_combinations_run_as_hotkey_once() {
             call_with_the_persons_last_step(&hotkey, Asking::HandBack, &mut |method, params| {
                 assert_eq!(params["app"], "Fixture");
                 assert_eq!(params["windowId"], 41);
-                assert_eq!(params["background"], true);
+                assert_eq!(params[scope], true);
                 assert_eq!(params["noScreenshot"], true);
                 hotkey_calls.push((
                     method.to_string(),

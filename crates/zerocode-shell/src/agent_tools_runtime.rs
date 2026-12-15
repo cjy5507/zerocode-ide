@@ -8377,6 +8377,24 @@ pub(super) fn answer_computer_command_with(
     }
 }
 
+/// A pinned mark supplies the target and value checks. The set-value caller
+/// still chooses how long it can wait for that control.
+fn command_for_mark(
+    command: &zerocode_core::computer_use::ComputerCommand,
+    mut params: serde_json::Value,
+) -> zerocode_core::computer_use::ComputerCommand {
+    if command.method == zerocode_core::computer_use::ComputerMethod::SetValue
+        && let Some(timeout) = command.params.get("timeoutMs")
+    {
+        params["timeoutMs"] = timeout.clone();
+    }
+    zerocode_core::computer_use::ComputerCommand {
+        method: command.method,
+        params,
+        json: command.json,
+    }
+}
+
 /// `click --mark N --look L` (§7.1): the mark's own element click on the
 /// look's window, pinned by what the look saw, down the same road as every
 /// press — the person's last step, the stop, the evidence — and answered
@@ -8393,11 +8411,7 @@ fn click_by_mark(
     workspace: Option<&Path>,
 ) -> Result<serde_json::Value, computer_use::ComputerUseError> {
     let mark = computer_use::marks::pinned_click(&command.params)?;
-    let resolved = zerocode_core::computer_use::ComputerCommand {
-        method: command.method,
-        params: serde_json::Value::Object(mark.params.clone()),
-        json: command.json,
-    };
+    let resolved = command_for_mark(command, serde_json::Value::Object(mark.params.clone()));
     let mut press = || call_with_the_persons_last_step(&resolved, asking, &mut computer_use::call);
     if command.method == zerocode_core::computer_use::ComputerMethod::SetValue {
         return press()
@@ -8636,6 +8650,41 @@ pub(super) fn call_with_the_persons_last_step(
     call_with_confirmation_asker(command, asking, call, &mut computer_use::confirm::ask)
 }
 
+/// The same host clock as the macOS helper's `HostUptimeClock`.
+#[cfg(target_os = "macos")]
+fn set_value_uptime_ms() -> Result<u64, computer_use::ComputerUseError> {
+    let mut now = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: clock_gettime writes one timespec to this live local.
+    if unsafe { libc::clock_gettime(libc::CLOCK_UPTIME_RAW, &raw mut now) } != 0 {
+        return Err(computer_use::ended_before_input());
+    }
+    let seconds = u64::try_from(now.tv_sec).map_err(|_| computer_use::ended_before_input())?;
+    let nanos = u64::try_from(now.tv_nsec).map_err(|_| computer_use::ended_before_input())?;
+    Ok(seconds * 1_000 + nanos / 1_000_000)
+}
+
+/// Sending a duration would restart the wait after the connection queue,
+/// app lock or a slow accessibility read.
+#[cfg(target_os = "macos")]
+fn set_value_deadline_ms(
+    command: &zerocode_core::computer_use::ComputerCommand,
+) -> Result<u64, computer_use::ComputerUseError> {
+    use zerocode_core::computer_use::{held_ms, parsed_deadline_ms};
+    let uptime_ms = set_value_uptime_ms()?;
+    // Read the remaining time *after* the clock so rounding and scheduling
+    // can only shorten the request. Zero disables polling, not the request limit.
+    let left =
+        computer_use::remaining_request_ms().unwrap_or_else(|| parsed_deadline_ms(Some(command)));
+    if left == 0 {
+        return Err(computer_use::ended_before_input());
+    }
+    let wait = held_ms(command);
+    Ok(uptime_ms.saturating_add(if wait == 0 { left } else { left.min(wait) }))
+}
+
 pub(super) fn call_with_confirmation_asker(
     command: &zerocode_core::computer_use::ComputerCommand,
     asking: computer_use::confirm::Asking,
@@ -8725,6 +8774,10 @@ pub(super) fn call_with_confirmation_asker(
             error_code::ACTION_TIMEOUT,
             "request deadline elapsed or caller disconnected before sending input; nothing was sent",
         ));
+    }
+    #[cfg(target_os = "macos")]
+    if verb == zerocode_core::computer_use::ComputerMethod::SetValue {
+        params["setValueDeadlineUptimeMs"] = set_value_deadline_ms(command)?.into();
     }
     match call(method, params.clone()) {
         Err(error)
@@ -11867,6 +11920,75 @@ mod tests {
 
         alive.store(false, std::sync::atomic::Ordering::Release);
         assert!(super::computer_use::caller_disconnected());
+    }
+
+    #[test]
+    fn set_value_reserves_the_native_control_wait_in_milliseconds() {
+        use zerocode_core::computer_use::{ComputerMethod, hold_of};
+        let control = hold_of(ComputerMethod::SetValue).unwrap();
+        let native = include_str!(
+            "../native/computer-use-macos/Sources/ZeroCodeComputerUseMacOSCore/ActionDelivery.swift"
+        )
+        .replace('_', "");
+        for (name, ms) in [
+            ("defaultWaitMs", control.absent_ms),
+            ("longestWaitMs", control.max_ms),
+        ] {
+            assert!(
+                native.contains(&format!("var {name}: Int {{ {ms} }}")),
+                "{name}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_marked_set_value_sends_the_earlier_control_or_request_deadline() {
+        use super::computer_use::{confirm::Asking, enter_request_scope, remaining_request_ms};
+        use serde_json::json;
+        use zerocode_core::computer_use::{ComputerCommand, ComputerMethod, hold_of};
+
+        let control = hold_of(ComputerMethod::SetValue).unwrap();
+        let long = control.max_ms * 2;
+        let short = control.max_ms / 2;
+        for (timeout, request, bound) in [
+            (None, long, control.absent_ms),
+            (Some(375), long, 375),
+            (Some(long), long, control.max_ms),
+            (Some(long), short, short),
+            (Some(0), short, short),
+        ] {
+            let mut command = ComputerCommand {
+                method: ComputerMethod::SetValue,
+                params: json!({"mark": 1, "look": "fixture", "value": "x"}),
+                json: true,
+            };
+            if let Some(ms) = timeout {
+                command.params["timeoutMs"] = ms.into();
+            }
+            let resolved = super::command_for_mark(
+                &command,
+                json!({"app": "Fixture", "elementIndex": 1, "plainInputOnly": true, "value": "x"}),
+            );
+            let _scope = enter_request_scope(std::time::Instant::now(), request, || true);
+            let before = super::set_value_uptime_ms().unwrap();
+            let sent = super::call_with_confirmation_asker(
+                &resolved,
+                Asking::Person,
+                &mut |method, params| {
+                    assert_eq!(method, "setValue");
+                    Ok(params)
+                },
+                &mut |_, _, _| panic!("set-value does not ask for a press"),
+            )
+            .unwrap();
+            let after = super::set_value_uptime_ms().unwrap();
+            assert_eq!(sent["plainInputOnly"], true);
+            assert_eq!(sent["timeoutMs"], command.params["timeoutMs"]);
+            let deadline = sent["setValueDeadlineUptimeMs"].as_u64().unwrap();
+            let least = before + remaining_request_ms().unwrap().min(bound);
+            assert!((least..=after + bound).contains(&deadline), "{sent}");
+        }
     }
 
     #[test]
