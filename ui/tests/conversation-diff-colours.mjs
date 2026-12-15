@@ -92,12 +92,14 @@ const PROBE = () => {
   const frames = async (count) => {
     for (let beat = 0; beat < count; beat += 1) await window.__PAINTED__();
   };
-  /* Until no fence is in line for colour, and the frames after it. */
+  /* Until no fence is in line for colour, and the frames after it. A row that showed before the editor's
+   * script arrived waits for it outside the queue (`pendingDiffRows`), and is in line all the same. */
   const settle = async () => {
     const until = performance.now() + 3000;
     await frames(3);
     while (performance.now() < until) {
-      const idle = typeof codeColour === "undefined" || (codeColour.queue.length === 0 && codeColour.job === null && !codeColour.asked);
+      const idle = typeof codeColour === "undefined" || (codeColour.queue.length === 0 && codeColour.job === null && !codeColour.asked
+        && !codeColour.pendingDiffRows?.size && !codeColour.pendingHosts?.size);
       if (idle) break;
       await frames(1);
     }
@@ -143,6 +145,7 @@ export async function testConversationDiffColours(browser, origin, ok) {
       const tools = [...list.querySelectorAll(":scope > .helper-turn.is-tool")];
       const [colourStep, plainStep, longStep] = tools;
       for (const row of tools) row.open = true;
+      colourStep.scrollIntoView({ block: "center" });
       await settle();
 
       // 1. The known language wears its colours, line by line, under the word mark.

@@ -3940,6 +3940,7 @@
       dom.activeStatus.hidden = true;
       dom.activeDetails.hidden = true;
       dom.activeSummary.textContent = "";
+      dom.activeSummary.title = "";
       dom.activeAvatar.innerHTML = "";
       return;
     }
@@ -3971,6 +3972,7 @@
     }
     const summary = typeof bot.summary === "string" ? bot.summary.trim() : "";
     dom.activeSummary.textContent = [bot.binding.model, bot.binding.effort].filter(Boolean).join(" · ");
+    dom.activeSummary.title = dom.activeSummary.textContent;
     dom.activeDetails.textContent = [summary, bot.workspace_path].filter(Boolean).join("\n");
     dom.activeDetails.hidden = !dom.activeDetails.textContent;
 

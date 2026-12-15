@@ -662,6 +662,9 @@ body {
   background: var(--surface-raised);
   color: var(--ink-mist);
   font-size: 11px;
+  /* The line macOS draws these at, set: `normal` follows each platform's fallback face, and Windows' made the
+   * composer a pixel taller. */
+  line-height: 14px;
   font-family: var(--font-ui);
   cursor: pointer;
   transition:
@@ -855,6 +858,14 @@ body {
   color: var(--ink-mist);
 }
 
+/* The model and effort keep one line, as a list row's sub line does (its title holds the whole). Wrapped where
+ * Windows' faces run wider, the header grew a line and put Stop past a 320x580 window's edge. */
+#active-bot-summary {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .bots-stage-controls {
   display: flex;
   align-items: center;
@@ -893,6 +904,9 @@ body {
   background: var(--signal-you-ground);
   color: var(--signal-you-ink);
   flex-wrap: wrap;
+  /* A focused decision scrolls its card in (bots.js, focusin) to a whole pixel; a card whose top falls between two
+   * would lose that fraction of its edge. */
+  scroll-margin-block: var(--space-1);
 }
 
 .bots-approval-actions {

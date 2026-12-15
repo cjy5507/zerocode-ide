@@ -1062,6 +1062,11 @@ function isNonLatinControlChord(event) {
     (Array.from(event.key).length === 1 && event.key.codePointAt(0) > 0x7f);
 }
 
+const MODIFIER_ONLY_KEYS = new Set([
+  "Control", "Shift", "Alt", "Meta", "AltGraph", "CapsLock", "NumLock", "ScrollLock",
+  "OS", "Fn", "FnLock", "Symbol", "SymbolLock", "Hyper", "Super",
+]);
+
 function terminalKeyForEvent(event, optionSendsAlt) {
   if (isNonLatinControlChord(event)) return physicalPrintableKey(event) ?? event.key;
   if (!usesCommandModifier || !event.altKey || !optionSendsAlt) return event.key;
@@ -1875,6 +1880,10 @@ window.addEventListener("keydown", (event) => {
   // half-composed syllable — must not ALSO reach the pty as itself.
   if (event.defaultPrevented) return;
   if (terminalClipboardShortcut(event, target)) return;
+  // A modifier or lock key alone is no key to a program: the encoder has no
+  // bytes for it, and Windows' Control ahead of Control+] must not count as
+  // typing into the pane that chord is about to leave.
+  if (MODIFIER_ONLY_KEYS.has(event.key)) return;
   event.preventDefault();
   // Hangul arriving HERE — past `rearmKeySink`, which pulls body-focused
   // typing back to the sink at capture so the insert lands there and the
