@@ -62,32 +62,19 @@ class Cert {
 
   List<int> get pem => File('${folder.path}/$name.pem').readAsBytesSync();
   List<int> get key => File('${folder.path}/$name.key').readAsBytesSync();
-  String get base64Der => File(
-    '${folder.path}/$name.pem',
-  ).readAsLinesSync().where((line) => !line.startsWith('-----')).join();
+  String get base64Der =>
+      File('${folder.path}/$name.pem').readAsLinesSync().where((line) => !line.startsWith('-----')).join();
 }
 
 void openssl(List<String> args) {
-  final result = Process.runSync(
-    'openssl',
-    args,
-    workingDirectory: folder.path,
-  );
+  final result = Process.runSync('openssl', args, workingDirectory: folder.path);
   if (result.exitCode != 0) {
     throw StateError('openssl ${args.first}: ${result.stderr}');
   }
 }
 
 Cert keyed(String name) {
-  openssl([
-    'ecparam',
-    '-name',
-    'prime256v1',
-    '-genkey',
-    '-noout',
-    '-out',
-    '$name.key',
-  ]);
+  openssl(['ecparam', '-name', 'prime256v1', '-genkey', '-noout', '-out', '$name.key']);
   return Cert(name);
 }
 
@@ -140,25 +127,11 @@ class Seen {
     final lines = text.substring(0, end).split('\r\n');
     final headers = [
       for (final line in lines.skip(1))
-        (
-          line.substring(0, line.indexOf(':')).trim().toLowerCase(),
-          line.substring(line.indexOf(':') + 1).trim(),
-        ),
+        (line.substring(0, line.indexOf(':')).trim().toLowerCase(), line.substring(line.indexOf(':') + 1).trim()),
     ];
-    final length = int.parse(
-      headers
-          .firstWhere(
-            (pair) => pair.$1 == 'content-length',
-            orElse: () => ('', '0'),
-          )
-          .$2,
-    );
+    final length = int.parse(headers.firstWhere((pair) => pair.$1 == 'content-length', orElse: () => ('', '0')).$2);
     if (bytes.length < end + 4 + length) return null;
-    return Seen(
-      lines.first,
-      headers,
-      utf8.decode(bytes.sublist(end + 4, end + 4 + length)),
-    );
+    return Seen(lines.first, headers, utf8.decode(bytes.sublist(end + 4, end + 4 + length)));
   }
 }
 
@@ -232,9 +205,7 @@ class FakePc {
         if (said != null) {
           socket.add(latin1.encode(said));
         } else {
-          final answer = utf8.encode(
-            body ?? jsonEncode({'path': request.path, 'count': seen.length}),
-          );
+          final answer = utf8.encode(body ?? jsonEncode({'path': request.path, 'count': seen.length}));
           socket
             ..add(
               latin1.encode(
@@ -275,9 +246,7 @@ class Silent {
   }
 
   static Future<Silent> start() async {
-    final silent = Silent._(
-      await ServerSocket.bind(InternetAddress.loopbackIPv4, 0),
-    );
+    final silent = Silent._(await ServerSocket.bind(InternetAddress.loopbackIPv4, 0));
     addTearDown(silent._stop);
     return silent;
   }
@@ -311,13 +280,7 @@ class Net {
   }
 }
 
-Map<String, Object?> qr(Cert cert) => {
-  'v': 1,
-  'direct': direct,
-  'relay': relay,
-  'cert': cert.base64Der,
-  'code': code,
-};
+Map<String, Object?> qr(Cert cert) => {'v': 1, 'direct': direct, 'relay': relay, 'cert': cert.base64Der, 'code': code};
 
 String qrWith(Map<String, Object?> changes, {List<String> without = const []}) {
   final json = qr(pcCert)..addAll(changes);
@@ -325,26 +288,15 @@ String qrWith(Map<String, Object?> changes, {List<String> without = const []}) {
   return jsonEncode(json);
 }
 
-PhoneConnection phoneFor(
-  Cert pin,
-  Net net, {
-  DateTime Function()? clock,
-  bool withRelay = true,
-}) {
+PhoneConnection phoneFor(Cert pin, Net net, {DateTime Function()? clock, bool withRelay = true}) {
   final json = qr(pin);
   if (!withRelay) json.remove('relay');
-  final phone = PhoneConnection(
-    PcInvite.parse(jsonEncode(json)).pc,
-    dialForTesting: net.dial,
-    clockForTesting: clock,
-  );
+  final phone = PhoneConnection(PcInvite.parse(jsonEncode(json)).pc, dialForTesting: net.dial, clockForTesting: clock);
   addTearDown(phone.close);
   return phone;
 }
 
-Matcher failsWith(String reason) => throwsA(
-  isA<PhoneException>().having((error) => error.reason, 'reason', reason),
-);
+Matcher failsWith(String reason) => throwsA(isA<PhoneException>().having((error) => error.reason, 'reason', reason));
 
 void main() {
   setUpAll(() {
@@ -352,12 +304,7 @@ void main() {
     File('${folder.path}/openssl.cnf').writeAsStringSync(opensslConfig);
     pcCert = selfSigned('pc', 'pc');
     otherCert = selfSigned('other', 'pc');
-    expiredCert = selfSigned(
-      'expired',
-      'pc',
-      from: '20200101000000Z',
-      until: '20210101000000Z',
-    );
+    expiredCert = selfSigned('expired', 'pc', from: '20200101000000Z', until: '20210101000000Z');
     issuerCert = selfSigned('issuer', 'issuer');
     childCert = keyed('child');
     openssl([
@@ -386,9 +333,7 @@ void main() {
       final stored = invite.pc.toJson();
       expect(stored.keys.toSet(), {'v', 'direct', 'relay', 'cert'});
       expect(jsonEncode(stored), isNot(contains(code)));
-      final again = PairedPc.fromJson(
-        jsonDecode(jsonEncode(stored)) as Map<String, dynamic>,
-      );
+      final again = PairedPc.fromJson(jsonDecode(jsonEncode(stored)) as Map<String, dynamic>);
       expect(again.direct, direct);
       expect(again.relay, relay);
       expect(again.cert, invite.pc.cert);
@@ -402,10 +347,7 @@ void main() {
         ('relay', 'relay-1.eu.example.net:1024'),
         ('relay', 'xn--80ak6aa92e.com:443'),
       ]) {
-        expect(
-          PcInvite.parse(qrWith({field: value})).pc.toJson()[field],
-          value,
-        );
+        expect(PcInvite.parse(qrWith({field: value})).pc.toJson()[field], value);
       }
       final relayOnly = PcInvite.parse(qrWith({}, without: ['direct'])).pc;
       expect((relayOnly.direct, relayOnly.relay), (null, relay));
@@ -482,22 +424,19 @@ void main() {
       }
     });
 
-    test(
-      'refuse a stored PC that carries the code, a token or a bad route',
-      () {
-        final stored = PcInvite.parse(jsonEncode(qr(pcCert))).pc.toJson();
-        for (final bad in <Map<String, dynamic>>[
-          {...stored, 'code': code},
-          {...stored, 'token': token},
-          {...stored, 'deviceId': 'd-1'},
-          {...stored}..remove('v'),
-          {...stored}..remove('cert'),
-          {...stored, 'direct': '127.0.0.1:9443'},
-        ]) {
-          expect(() => PairedPc.fromJson(bad), throwsFormatException);
-        }
-      },
-    );
+    test('refuse a stored PC that carries the code, a token or a bad route', () {
+      final stored = PcInvite.parse(jsonEncode(qr(pcCert))).pc.toJson();
+      for (final bad in <Map<String, dynamic>>[
+        {...stored, 'code': code},
+        {...stored, 'token': token},
+        {...stored, 'deviceId': 'd-1'},
+        {...stored}..remove('v'),
+        {...stored}..remove('cert'),
+        {...stored, 'direct': '127.0.0.1:9443'},
+      ]) {
+        expect(() => PairedPc.fromJson(bad), throwsFormatException);
+      }
+    });
   });
 
   group('PhoneConnection', () {
@@ -513,12 +452,7 @@ void main() {
         'paneId': 'p-1',
         'answers': ['yes'],
       };
-      final reply = await phone.request(
-        'POST',
-        '/api/panes/answer',
-        token: token,
-        body: body,
-      );
+      final reply = await phone.request('POST', '/api/panes/answer', token: token, body: body);
       expect(reply.status, 200);
       expect(reply.value, {'path': '/api/panes/answer', 'count': 1});
       expect(phone.route, 'direct');
@@ -528,17 +462,9 @@ void main() {
       expect(posted.header('origin'), 'https://phone.zeroide.invalid');
       expect(posted.header('authorization'), 'Bearer $token');
       expect(posted.header('content-type'), startsWith('application/json'));
-      expect(
-        posted.header('content-length'),
-        '${utf8.encode(posted.body).length}',
-      );
+      expect(posted.header('content-length'), '${utf8.encode(posted.body).length}');
       expect(posted.header('transfer-encoding'), isNull);
-      for (final name in [
-        'host',
-        'origin',
-        'authorization',
-        'content-length',
-      ]) {
+      for (final name in ['host', 'origin', 'authorization', 'content-length']) {
         expect(posted.count(name), 1, reason: name);
       }
       expect(jsonDecode(posted.body), body);
@@ -571,10 +497,7 @@ void main() {
       for (final (method, path) in calls) {
         expect((await phone.request(method, path, token: token)).status, 200);
       }
-      expect(
-        [for (final seen in pc.seen) seen.line],
-        [for (final (method, path) in calls) '$method $path HTTP/1.1'],
-      );
+      expect([for (final seen in pc.seen) seen.line], [for (final (method, path) in calls) '$method $path HTTP/1.1']);
       expect(pc.seen.last.body, '{}');
     });
 
@@ -597,18 +520,9 @@ void main() {
       ]) {
         await expectLater(phone.request(method, path), throwsArgumentError);
       }
-      await expectLater(
-        phone.request('GET', '/api/status', token: 'a\r\nHost: evil.example'),
-        throwsArgumentError,
-      );
-      await expectLater(
-        phone.request('GET', '/api/status', body: {}),
-        throwsArgumentError,
-      );
-      await expectLater(
-        phone.request('POST', '/api/cu/instruct', body: {'text': 'x' * 9000}),
-        throwsArgumentError,
-      );
+      await expectLater(phone.request('GET', '/api/status', token: 'a\r\nHost: evil.example'), throwsArgumentError);
+      await expectLater(phone.request('GET', '/api/status', body: {}), throwsArgumentError);
+      await expectLater(phone.request('POST', '/api/cu/instruct', body: {'text': 'x' * 9000}), throwsArgumentError);
       expect(net.dials, isEmpty);
     });
 
@@ -645,41 +559,26 @@ void main() {
       final impostor = await FakePc.start(otherCert);
       net.routes[relay] = impostor.port;
       final phone = phoneFor(pcCert, net);
-      await expectLater(
-        phone.request('POST', '/api/cu/stop', token: token),
-        failsWith('untrusted'),
-      );
-      await expectLater(
-        phone.request('GET', '/api/panes', token: token),
-        failsWith('untrusted'),
-      );
+      await expectLater(phone.request('POST', '/api/cu/stop', token: token), failsWith('untrusted'));
+      await expectLater(phone.request('GET', '/api/panes', token: token), failsWith('untrusted'));
       expect(net.dials, [direct, relay, relay]);
       expect(impostor.seen, isEmpty);
     });
 
-    test(
-      'checks the certificate dates itself before any request byte',
-      () async {
-        final net = Net();
-        final pc = await FakePc.start(pcCert);
-        final relayPc = await FakePc.start(pcCert);
-        net.routes[direct] = pc.port;
-        net.routes[relay] = relayPc.port;
-        for (final at in [
-          DateTime.now().add(const Duration(days: 400)),
-          DateTime.utc(2020),
-        ]) {
-          final phone = phoneFor(pcCert, net, clock: () => at);
-          await expectLater(
-            phone.request('GET', '/api/status', token: token),
-            failsWith('untrusted'),
-          );
-        }
-        expect(net.dials, [direct, direct]);
-        expect(pc.seen, isEmpty);
-        expect(relayPc.seen, isEmpty);
-      },
-    );
+    test('checks the certificate dates itself before any request byte', () async {
+      final net = Net();
+      final pc = await FakePc.start(pcCert);
+      final relayPc = await FakePc.start(pcCert);
+      net.routes[direct] = pc.port;
+      net.routes[relay] = relayPc.port;
+      for (final at in [DateTime.now().add(const Duration(days: 400)), DateTime.utc(2020)]) {
+        final phone = phoneFor(pcCert, net, clock: () => at);
+        await expectLater(phone.request('GET', '/api/status', token: token), failsWith('untrusted'));
+      }
+      expect(net.dials, [direct, direct]);
+      expect(pc.seen, isEmpty);
+      expect(relayPc.seen, isEmpty);
+    });
 
     test('takes a direct route that is offline or not TLS as offline and '
         'uses the relay', () async {
@@ -699,12 +598,7 @@ void main() {
         final net = Net()..routes[relay] = relayPc.port;
         if (port != null) net.routes[direct] = port;
         final phone = phoneFor(pcCert, net);
-        final reply = await phone.request(
-          'POST',
-          '/api/panes/answer',
-          token: token,
-          body: {'requestId': 'r-$port'},
-        );
+        final reply = await phone.request('POST', '/api/panes/answer', token: token, body: {'requestId': 'r-$port'});
         expect(reply.status, 200);
         expect(phone.route, 'relay');
         expect(net.dials, [direct, relay]);
@@ -719,67 +613,51 @@ void main() {
       expect(offline.dials, [direct, relay]);
     });
 
-    test(
-      'falls back to the relay before any byte and comes back to direct',
-      () async {
-        final net = Net();
-        final relayPc = await FakePc.start(pcCert);
-        net.routes[relay] = relayPc.port;
-        var now = DateTime.now();
-        final phone = phoneFor(pcCert, net, clock: () => now);
+    test('falls back to the relay before any byte and comes back to direct', () async {
+      final net = Net();
+      final relayPc = await FakePc.start(pcCert);
+      net.routes[relay] = relayPc.port;
+      var now = DateTime.now();
+      final phone = phoneFor(pcCert, net, clock: () => now);
 
-        expect(
-          (await phone.request('GET', '/api/status', token: token)).status,
-          200,
-        );
-        expect(phone.route, 'relay');
-        expect(net.dials, [direct, relay]);
-        final stop = await phone.request('POST', '/api/cu/stop', token: token);
-        expect(stop.status, 200);
-        expect(net.dials, [direct, relay, relay]);
+      expect((await phone.request('GET', '/api/status', token: token)).status, 200);
+      expect(phone.route, 'relay');
+      expect(net.dials, [direct, relay]);
+      final stop = await phone.request('POST', '/api/cu/stop', token: token);
+      expect(stop.status, 200);
+      expect(net.dials, [direct, relay, relay]);
 
-        final directPc = await FakePc.start(pcCert);
-        net.routes[direct] = directPc.port;
-        await phone.request('GET', '/api/panes', token: token);
-        expect(phone.route, 'relay');
-        now = now.add(const Duration(seconds: 31));
-        await phone.request('GET', '/api/panes', token: token);
-        expect(phone.route, 'direct');
-        expect(net.dials, [direct, relay, relay, relay, direct]);
-        expect(
-          [for (final seen in relayPc.seen) seen.line],
-          [
-            'GET /api/status HTTP/1.1',
-            'POST /api/cu/stop HTTP/1.1',
-            'GET /api/panes HTTP/1.1',
-          ],
-        );
-        expect(directPc.seen.single.line, 'GET /api/panes HTTP/1.1');
-      },
-    );
+      final directPc = await FakePc.start(pcCert);
+      net.routes[direct] = directPc.port;
+      await phone.request('GET', '/api/panes', token: token);
+      expect(phone.route, 'relay');
+      now = now.add(const Duration(seconds: 31));
+      await phone.request('GET', '/api/panes', token: token);
+      expect(phone.route, 'direct');
+      expect(net.dials, [direct, relay, relay, relay, direct]);
+      expect(
+        [for (final seen in relayPc.seen) seen.line],
+        ['GET /api/status HTTP/1.1', 'POST /api/cu/stop HTTP/1.1', 'GET /api/panes HTTP/1.1'],
+      );
+      expect(directPc.seen.single.line, 'GET /api/panes HTTP/1.1');
+    });
 
-    test(
-      'closes a direct handshake that never answers and uses the relay',
-      () async {
-        final net = Net();
-        final silent = await Silent.start();
-        final relayPc = await FakePc.start(pcCert);
-        net.routes[direct] = silent.port;
-        net.routes[relay] = relayPc.port;
-        final phone = phoneFor(pcCert, net);
-        final watch = Stopwatch()..start();
-        await phone.request('GET', '/api/status', token: token);
-        expect(
-          watch.elapsed,
-          allOf(
-            greaterThanOrEqualTo(const Duration(milliseconds: 2900)),
-            lessThan(const Duration(seconds: 8)),
-          ),
-        );
-        expect(phone.route, 'relay');
-        await silent.ended.future.timeout(const Duration(seconds: 2));
-      },
-    );
+    test('closes a direct handshake that never answers and uses the relay', () async {
+      final net = Net();
+      final silent = await Silent.start();
+      final relayPc = await FakePc.start(pcCert);
+      net.routes[direct] = silent.port;
+      net.routes[relay] = relayPc.port;
+      final phone = phoneFor(pcCert, net);
+      final watch = Stopwatch()..start();
+      await phone.request('GET', '/api/status', token: token);
+      expect(
+        watch.elapsed,
+        allOf(greaterThanOrEqualTo(const Duration(milliseconds: 2900)), lessThan(const Duration(seconds: 8))),
+      );
+      expect(phone.route, 'relay');
+      await silent.ended.future.timeout(const Duration(seconds: 2));
+    });
 
     test('never sends a write twice when its answer is lost', () async {
       final net = Net();
@@ -794,90 +672,71 @@ void main() {
         ('/api/bots/approvals/resolve', {'approvalId': 'a-1'}),
       ]) {
         final phone = phoneFor(pcCert, net);
-        await expectLater(
-          phone.request('POST', path, token: token, body: body),
-          failsWith('lost'),
-        );
+        await expectLater(phone.request('POST', path, token: token, body: body), failsWith('lost'));
         expect(phone.route, isNull);
         expect(net.dials, [direct]);
         net.dials.clear();
       }
       expect(
         [for (final seen in directPc.seen) seen.path],
-        [
-          '/api/panes/answer',
-          '/api/cu/instruct',
-          '/api/bots/approvals/resolve',
-        ],
+        ['/api/panes/answer', '/api/cu/instruct', '/api/bots/approvals/resolve'],
       );
       expect(relayPc.seen, isEmpty);
     });
 
-    test(
-      'reads once more on the relay when a read is lost, at the same pin',
-      () async {
-        final net = Net();
-        final directPc = await FakePc.start(pcCert)
-          ..mode = 'drop';
-        final relayPc = await FakePc.start(pcCert);
-        net.routes[direct] = directPc.port;
-        net.routes[relay] = relayPc.port;
-        final phone = phoneFor(pcCert, net);
-        final reply = await phone.request('GET', '/api/panes', token: token);
-        expect(reply.status, 200);
-        expect(phone.route, 'relay');
-        expect(directPc.seen, hasLength(1));
-        expect(relayPc.seen, hasLength(1));
+    test('reads once more on the relay when a read is lost, at the same pin', () async {
+      final net = Net();
+      final directPc = await FakePc.start(pcCert)
+        ..mode = 'drop';
+      final relayPc = await FakePc.start(pcCert);
+      net.routes[direct] = directPc.port;
+      net.routes[relay] = relayPc.port;
+      final phone = phoneFor(pcCert, net);
+      final reply = await phone.request('GET', '/api/panes', token: token);
+      expect(reply.status, 200);
+      expect(phone.route, 'relay');
+      expect(directPc.seen, hasLength(1));
+      expect(relayPc.seen, hasLength(1));
 
-        final strangeRelay = await FakePc.start(otherCert);
-        final other = Net()
-          ..routes[direct] = directPc.port
-          ..routes[relay] = strangeRelay.port;
-        await expectLater(
-          phoneFor(pcCert, other).request('GET', '/api/panes', token: token),
-          failsWith('untrusted'),
-        );
-        expect(directPc.seen, hasLength(2));
-        expect(strangeRelay.seen, isEmpty);
-      },
-    );
+      final strangeRelay = await FakePc.start(otherCert);
+      final other = Net()
+        ..routes[direct] = directPc.port
+        ..routes[relay] = strangeRelay.port;
+      await expectLater(phoneFor(pcCert, other).request('GET', '/api/panes', token: token), failsWith('untrusted'));
+      expect(directPc.seen, hasLength(2));
+      expect(strangeRelay.seen, isEmpty);
+    });
 
-    test(
-      'hands a refusal back as an answer and sends its token once',
-      () async {
-        final net = Net();
-        final pc = await FakePc.start(pcCert)
-          ..status = 401
-          ..head = 'WWW-Authenticate: Bearer\r\n'
-          ..body = '{"error":"token"}';
-        final relayPc = await FakePc.start(pcCert);
-        net.routes[direct] = pc.port;
-        net.routes[relay] = relayPc.port;
-        final phone = phoneFor(pcCert, net);
-        final refused = await phone.request('GET', '/api/panes', token: token);
-        expect(refused.status, 401);
+    test('hands a refusal back as an answer and sends its token once', () async {
+      final net = Net();
+      final pc = await FakePc.start(pcCert)
+        ..status = 401
+        ..head = 'WWW-Authenticate: Bearer\r\n'
+        ..body = '{"error":"token"}';
+      final relayPc = await FakePc.start(pcCert);
+      net.routes[direct] = pc.port;
+      net.routes[relay] = relayPc.port;
+      final phone = phoneFor(pcCert, net);
+      final refused = await phone.request('GET', '/api/panes', token: token);
+      expect(refused.status, 401);
       expect(refused.value, {'error': 'token'});
-        expect(phone.route, 'direct');
+      expect(phone.route, 'direct');
 
-        pc
-          ..status = 403
-          ..head = ''
-          ..body = '{"error":"pair-denied"}';
-        final denied = await phone.request(
-          'POST',
-          '/api/pair',
-          body: {'code': code, 'name': 'Phone', 'matchCode': '012345'},
-        );
-        expect(denied.status, 403);
+      pc
+        ..status = 403
+        ..head = ''
+        ..body = '{"error":"pair-denied"}';
+      final denied = await phone.request(
+        'POST',
+        '/api/pair',
+        body: {'code': code, 'name': 'Phone', 'matchCode': '012345'},
+      );
+      expect(denied.status, 403);
       expect(denied.value, {'error': 'pair-denied'});
-        expect(
-          [for (final seen in pc.seen) seen.header('authorization')],
-          ['Bearer $token', null],
-        );
-        expect(relayPc.seen, isEmpty);
-        expect(net.dials, [direct, direct]);
-      },
-    );
+      expect([for (final seen in pc.seen) seen.header('authorization')], ['Bearer $token', null]);
+      expect(relayPc.seen, isEmpty);
+      expect(net.dials, [direct, direct]);
+    });
 
     test('refuses an answer that is not framed like the PC', () async {
       final net = Net();
@@ -913,53 +772,39 @@ void main() {
       expect(relayPc.seen, hasLength(1));
     });
 
-    test(
-      'close stops a request mid-answer and mid-handshake at once',
-      () async {
-        final net = Net();
-        final pc = await FakePc.start(pcCert)
-          ..mode = 'hold';
-        net.routes[direct] = pc.port;
-        final phone = phoneFor(pcCert, net, withRelay: false);
-        final pending = expectLater(
-          phone.request(
-            'POST',
-            '/api/cu/instruct',
-            token: token,
-            body: {'requestId': 'r-3', 'text': 'go'},
-          ),
-          failsWith('closed'),
-        );
-        await pc.arrivals.first;
-        final ended = pc.ends.first;
-        final watch = Stopwatch()..start();
-        phone.close();
-        await pending;
-        await ended.timeout(const Duration(seconds: 2));
-        expect(watch.elapsed, lessThan(const Duration(seconds: 2)));
-        expect(phone.route, isNull);
-        await expectLater(
-          phone.request('GET', '/api/status', token: token),
-          failsWith('closed'),
-        );
-        expect(net.dials, [direct]);
-        expect(pc.seen, hasLength(1));
+    test('close stops a request mid-answer and mid-handshake at once', () async {
+      final net = Net();
+      final pc = await FakePc.start(pcCert)
+        ..mode = 'hold';
+      net.routes[direct] = pc.port;
+      final phone = phoneFor(pcCert, net, withRelay: false);
+      final pending = expectLater(
+        phone.request('POST', '/api/cu/instruct', token: token, body: {'requestId': 'r-3', 'text': 'go'}),
+        failsWith('closed'),
+      );
+      await pc.arrivals.first;
+      final ended = pc.ends.first;
+      final watch = Stopwatch()..start();
+      phone.close();
+      await pending;
+      await ended.timeout(const Duration(seconds: 2));
+      expect(watch.elapsed, lessThan(const Duration(seconds: 2)));
+      expect(phone.route, isNull);
+      await expectLater(phone.request('GET', '/api/status', token: token), failsWith('closed'));
+      expect(net.dials, [direct]);
+      expect(pc.seen, hasLength(1));
 
-        final silent = await Silent.start();
-        final stalled = Net()..routes[direct] = silent.port;
-        final waiting = phoneFor(pcCert, stalled, withRelay: false);
-        final shaking = expectLater(
-          waiting.request('GET', '/api/status', token: token),
-          failsWith('closed'),
-        );
-        await silent.accepted.future;
-        watch.reset();
-        waiting.close();
-        await shaking;
-        await silent.ended.future.timeout(const Duration(seconds: 2));
-        expect(watch.elapsed, lessThan(const Duration(seconds: 2)));
-      },
-    );
+      final silent = await Silent.start();
+      final stalled = Net()..routes[direct] = silent.port;
+      final waiting = phoneFor(pcCert, stalled, withRelay: false);
+      final shaking = expectLater(waiting.request('GET', '/api/status', token: token), failsWith('closed'));
+      await silent.accepted.future;
+      watch.reset();
+      waiting.close();
+      await shaking;
+      await silent.ended.future.timeout(const Duration(seconds: 2));
+      expect(watch.elapsed, lessThan(const Duration(seconds: 2)));
+    });
 
     test('keeps two paired PCs apart', () async {
       final pcA = await FakePc.start(pcCert);
@@ -969,37 +814,16 @@ void main() {
       final phoneA = phoneFor(pcCert, netA, withRelay: false);
       final phoneB = phoneFor(otherCert, netB, withRelay: false);
 
-      expect(
-        (await phoneA.request('GET', '/api/status', token: 'token-a')).status,
-        200,
-      );
-      await expectLater(
-        phoneB.request('GET', '/api/status', token: 'token-b'),
-        failsWith('untrusted'),
-      );
+      expect((await phoneA.request('GET', '/api/status', token: 'token-a')).status, 200);
+      await expectLater(phoneB.request('GET', '/api/status', token: 'token-b'), failsWith('untrusted'));
       netB.routes[direct] = pcB.port;
-      expect(
-        (await phoneB.request('GET', '/api/status', token: 'token-b')).status,
-        200,
-      );
+      expect((await phoneB.request('GET', '/api/status', token: 'token-b')).status, 200);
       netA.routes[direct] = pcB.port;
-      await expectLater(
-        phoneA.request('GET', '/api/status', token: 'token-a'),
-        failsWith('untrusted'),
-      );
+      await expectLater(phoneA.request('GET', '/api/status', token: 'token-a'), failsWith('untrusted'));
       phoneA.close();
-      expect(
-        (await phoneB.request('GET', '/api/panes', token: 'token-b')).status,
-        200,
-      );
-      expect(
-        [for (final seen in pcA.seen) seen.header('authorization')],
-        ['Bearer token-a'],
-      );
-      expect(
-        [for (final seen in pcB.seen) seen.header('authorization')],
-        ['Bearer token-b', 'Bearer token-b'],
-      );
+      expect((await phoneB.request('GET', '/api/panes', token: 'token-b')).status, 200);
+      expect([for (final seen in pcA.seen) seen.header('authorization')], ['Bearer token-a']);
+      expect([for (final seen in pcB.seen) seen.header('authorization')], ['Bearer token-b', 'Bearer token-b']);
     });
   });
 }
