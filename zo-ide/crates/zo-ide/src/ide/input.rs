@@ -277,6 +277,18 @@ fn pump_unbuffered(reader: &mut impl io::Read, tx: &mpsc::Sender<InputEvent>) {
     pump_lines(&mut source, tx, OpenPasteOnEof::Flush);
 }
 
+#[cfg(windows)]
+fn is_seekable_file(file: &mut std::fs::File) -> bool {
+    // Windows: `Metadata::is_file()` and `stream_position()` both accept an
+    // anonymous pipe, so `GetFileType == FILE_TYPE_DISK` is required to keep
+    // pipes on the unbuffered path. winapi-util wraps the call safely
+    // (the workspace forbids `unsafe`).
+    winapi_util::file::typ(&*file).is_ok_and(|t| t.is_disk())
+        && file.metadata().is_ok_and(|meta| meta.is_file())
+        && file.stream_position().is_ok()
+}
+
+#[cfg(not(windows))]
 fn is_seekable_file(file: &mut std::fs::File) -> bool {
     file.metadata().is_ok_and(|meta| meta.is_file()) && file.stream_position().is_ok()
 }

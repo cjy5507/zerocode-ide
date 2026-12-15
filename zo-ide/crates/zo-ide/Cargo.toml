@@ -63,6 +63,11 @@ zerocode-core = { path = "../../../crates/zerocode-core" }
 [lints]
 workspace = true
 
+[target.'cfg(windows)'.dependencies]
+# `GetFileType` without `unsafe`: a Windows pipe passes `Metadata::is_file()`
+# and `stream_position()`, so the stdin probe asks for FILE_TYPE_DISK.
+winapi-util = "0.1"
+
 [target.'cfg(unix)'.dependencies]
 # 트러스트 스토어 파일 권한(0600) 검증, 그리고 판 pty 가 끊겼는지 읽지 않고
 # 묻는 poll 에 쓰인다. 워크스페이스 정책이 `unsafe_code = "forbid"` 이므로

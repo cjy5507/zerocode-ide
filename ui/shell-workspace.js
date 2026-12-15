@@ -14378,7 +14378,10 @@ listen("bots:handoff-task", async (event) => {
   paintWorktreeName();
   wtSpec.focus();
   if (title) wtSpec.setSelectionRange(0, title.length);
-  toast(t("bots.handoffReceived", "봇 토론 결과를 작업 트리 만들기에 채웠습니다."));
+  // Each accepted handoff fills the form again: the same sentence stands once, the newest.
+  const received = t("bots.handoffReceived", "봇 토론 결과를 작업 트리 만들기에 채웠습니다.");
+  standingToast(received)?.remove();
+  toast(received);
 });
 
 /* ---- removing one (F7: never without showing what goes) ---- */
