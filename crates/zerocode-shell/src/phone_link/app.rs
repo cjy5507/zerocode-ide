@@ -2502,20 +2502,22 @@ mod tests {
         store.allow(SecretOperation::Delete);
     }
 
-    /// A build with no OS credential store never kept a leaf or sealed a
-    /// book, so no phone app pairing can be trusted on it: the person's off
-    /// holds there, and still writes the book off.
-    #[test]
-    fn an_off_holds_where_this_build_has_no_credential_store_and_writes_the_book_off() {
+    /// An off whose credential store is unavailable still writes the book
+    /// off, but it can take neither the seal of a book sealed before nor the
+    /// leaf, and that store cannot say that no seal stands: the off answers
+    /// that it was not written down, and a second off answers so again.
+    #[tokio::test]
+    async fn an_off_with_an_unavailable_credential_store_writes_the_book_off_and_says_so() {
         let dir = tempfile::tempdir().expect("tempdir");
         let store = Arc::new(MemorySecretStore::default());
+        let pc = Arc::new(Pc::default());
+        start_with_phone(&home_in(dir.path(), &store, true, None), &pc);
         let path = dir.path().join(BOOK_FILE);
-        let mut armed = book::Book {
-            enabled: true,
-            ..book::Book::default()
-        };
-        armed.pair("Copied", PHONE_TOKEN, PHONE.into(), 1_000);
-        book::save(&path, &armed).expect("a book asking for the road");
+        let sealed = book::load(&path);
+        assert!(
+            sealed.enabled && !sealed.devices.is_empty() && store.secret(SEAL_ACCOUNT).is_some(),
+            "the start wrote no sealed book naming a phone"
+        );
         let none: Arc<dyn SecretStore> = Arc::new(UnavailableSecretStore);
         let home = Home {
             secrets: Arc::new(move || VerifiedSecretStore::with_store(Arc::clone(&none))),
@@ -2523,15 +2525,19 @@ mod tests {
         };
         assert_eq!(
             home.disarm(),
-            Ok(()),
-            "an off where no store can hold a seal answered as unsaved"
+            Err(UNSAVED.to_string()),
+            "an off whose store was unavailable answered as if it took the seal"
         );
         let left = book::load(&path);
         assert!(
             !left.enabled && left.devices.is_empty(),
             "the off left the book asking for the road or naming a phone"
         );
-        assert_eq!(home.disarm(), Ok(()), "a second off");
+        assert_eq!(
+            home.disarm(),
+            Err(UNSAVED.to_string()),
+            "a second off whose store was unavailable answered as if it took the seal"
+        );
     }
 
     /// A change in trust whose write fails ends the trust with the book's
