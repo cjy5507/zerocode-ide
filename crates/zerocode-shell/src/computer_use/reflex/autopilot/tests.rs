@@ -116,7 +116,12 @@ impl Helper {
                         rgba.swap(0, 1);
                     }
                 }
-                assert_eq!(params, json!({"windowOnly": 7, "windowOwner": 9}));
+                assert_eq!(
+                    params,
+                    json!({"windowOnly": 7, "windowOwner": 9, "reflexWindow": {
+                        "id":7,"pid":9,"started":100,"x":10,"y":10,"width":80,"height":40
+                    }})
+                );
                 let pixels = image
                     .pixels
                     .chunks_exact(100 * 4)
@@ -127,7 +132,7 @@ impl Helper {
                 let image = crate::computer_use::screenshot_png::RgbaImage::new(80, 40, pixels)
                     .expect("window");
                 let png = image.encode().expect("a png");
-                json!({ "windowOnly": 7, "display": { "id": 42 }, "origin": {"x":10, "y":10}, "screenshot": {
+                json!({ "windowOnly": 7, "windowProcessStart": 100, "display": { "id": 42 }, "origin": {"x":10, "y":10}, "screenshot": {
                     "data": base64::engine::general_purpose::STANDARD.encode(png),
                     "format": "png", "width": image.width, "height": image.height,
                 } })
@@ -619,6 +624,8 @@ fn good() -> Result<String, String> {
 fn a_plan_never_starts_on_another_window_or_a_moved_capture() {
     for (field, replacement, asked_model) in [
         ("/windowOnly", json!(8), false),
+        ("/windowProcessStart", json!(101), false),
+        ("/windowProcessStart", Value::Null, false),
         ("/origin/x", json!(24), false),
         ("/display/id", json!(99), false),
         ("/windows/0/id", json!(22), true),

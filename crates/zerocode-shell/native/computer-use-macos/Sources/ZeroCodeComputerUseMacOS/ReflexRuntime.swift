@@ -168,6 +168,14 @@ extension ReflexActingScope.Window {
         }
         return Self(id: id, started: birth, bounds: CGRect(x: x, y: y, width: width, height: height))
     }
+
+    /// The image used for planning must belong to the same window before
+    /// and after capture, including when the server reuses its number.
+    func requireCapture(id: CGWindowID, bounds: CGRect?) throws {
+        guard self.id == id, let bounds, matches(bounds) else {
+            throw ProviderError.coded("window_stale", "the planned window changed during capture")
+        }
+    }
 }
 
 /// What a reflex run's press may land on (`ReflexInputBoundary`): the verbs'

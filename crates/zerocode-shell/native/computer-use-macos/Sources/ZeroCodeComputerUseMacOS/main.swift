@@ -8376,6 +8376,7 @@ enum DesktopScreen {
         /// The window this is a picture of, alone, when one was asked for
         /// (`windowOnly`); nil for the screen.
         var windowOnly: CGWindowID? = nil
+        var windowProcessStart: UInt64? = nil
     }
 
     static func capture(params: [String: JSONValue]) throws -> [String: Any] {
@@ -8408,6 +8409,7 @@ enum DesktopScreen {
         // window is never taken for one.
         if let alone = frame.windowOnly {
             answer[windowOnlyKey] = Int(alone)
+            if let started = frame.windowProcessStart { answer["windowProcessStart"] = started }
         }
         return answer
     }
@@ -8555,8 +8557,18 @@ enum DesktopScreen {
             throw ProviderError.coded("window_not_found", "no window \(windowId) of process \(expected) on this desktop")
         }
         try ShareControlPanel.refuseHelper(pid: owner)
+        let planned = try params["reflexWindow"].map { pin in
+            let window = try ReflexActingScope.Window.read(pin, for: owner)
+            try window.requireCapture(id: windowId, bounds: bounds)
+            return window
+        }
         guard let captured = WindowCapture.captureImage(windowId: windowId, bounds: bounds) else {
             throw ProviderError.coded("accessibility_error", "capturing window \(windowId) failed")
+        }
+        if let planned {
+            let process = WindowOwner(pid: owner, started: planned.started)
+            let current = DesktopWindows.visibleBounds(windowId: windowId, owner: process)
+            try planned.requireCapture(id: windowId, bounds: WindowOwner.live(owner) == process ? current : nil)
         }
         let index = desktopDisplayIndex(showing: bounds, among: all.map(\.bounds))
         return Frame(
@@ -8566,7 +8578,7 @@ enum DesktopScreen {
             pointsHeight: bounds.height,
             display: all[index],
             displayIndex: index,
-            windowOnly: windowId
+            windowOnly: windowId, windowProcessStart: planned?.started
         )
     }
 }

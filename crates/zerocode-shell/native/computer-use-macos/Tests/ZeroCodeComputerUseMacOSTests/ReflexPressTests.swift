@@ -256,6 +256,16 @@ final class ReflexPressTests: XCTestCase {
         XCTAssertTrue(rig.poster.presses.isEmpty)
     }
 
+    func testPlanningDiscardsAPictureAfterAMoveResizeOrReplacement() throws {
+        let bounds = CGRect(x: -10, y: 5, width: 90, height: 40)
+        let planned = ReflexActingScope.Window(id: 7, started: 20, bounds: bounds)
+        try planned.requireCapture(id: 7, bounds: bounds.offsetBy(dx: 0.3, dy: -0.2))
+        XCTAssertThrowsError(try planned.requireCapture(id: 8, bounds: bounds))
+        XCTAssertThrowsError(try planned.requireCapture(id: 7, bounds: nil))
+        XCTAssertThrowsError(try planned.requireCapture(id: 7, bounds: bounds.offsetBy(dx: 1, dy: 0)))
+        XCTAssertThrowsError(try planned.requireCapture(id: 7, bounds: bounds.insetBy(dx: 1, dy: 0)))
+    }
+
     func test_a_planned_window_requires_its_original_process_and_keyboard_focus() throws {
         let pin = JSONValue.object([
             "id": .number(7), "pid": .number(17), "started": .number(20),

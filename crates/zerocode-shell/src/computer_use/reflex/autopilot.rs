@@ -820,9 +820,10 @@ impl View {
     fn palette(&self, call: Call<'_>) -> Result<Palette, ComputerUseError> {
         let frame = call(
             "screenshotDesktop",
-            json!({ "windowOnly": self.id, "windowOwner": self.owner }),
+            json!({ "windowOnly": self.id, "windowOwner": self.owner, "reflexWindow": self.pin() }),
         )?;
         if frame["windowOnly"] != self.id
+            || frame["windowProcessStart"] != self.started
             || frame["display"]["id"] != self.display
             // listWindows reports points rounded to the nearest integer.
             || frame["origin"]["x"].as_f64().map(f64::round) != Some(f64::from(self.origin.0))
