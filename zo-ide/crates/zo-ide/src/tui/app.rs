@@ -6702,12 +6702,8 @@ impl Ui {
         // 이므로 답변 행이 그 앞을 지나가면 순서가 뒤집힌다. 아직 도는 셀은
         // 그대로 둔다(codex 도 활성 칸은 하나지만 도는 exec 을 버리지 않는다).
         self.flush_tool_cell();
-        let stream = if self.compact_turns() && self.turn_tally.calls > 0 {
-            MarkdownStream::tool_summary(self.width())
-        } else {
-            MarkdownStream::answer(self.width())
-        };
-        self.segment = Segment::Text(id, stream);
+        self.segment =
+            Segment::Text(id, MarkdownStream::answer(self.width()));
         self.segment_drawn = 0;
     }
 
