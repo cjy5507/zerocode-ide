@@ -2668,6 +2668,16 @@ class StatefulBackend {
           }),
         };
         return clone(this.phoneLink);
+      case "phone_link_set_device_can_instruct":
+        if (this.rejectNext.delete(command)) throw new Error(`refused: ${command}`);
+        // Its own grant: answers and bot approvals stay as they are.
+        this.phoneLink = {
+          ...this.phoneLink,
+          devices: this.phoneLink.devices.map((device) => (device.id === args.id
+            ? { ...device, canInstruct: Boolean(args.canInstruct) }
+            : device)),
+        };
+        return clone(this.phoneLink);
       case "phone_link_test_push": return { sent: 1, gone: 0, failed: 0 };
       case "developer_permission_statuses": return clone(DEVELOPER_PERMISSION_STATES);
       case "request_developer_permission": return {
@@ -11695,6 +11705,150 @@ await test("Remote link turns the phone link on, shows a one-time QR, and revoke
     document.querySelector("#remote-link-summary")?.dataset.state === "disconnected");
   assert(await pageA.locator("#remote-link-pair").isHidden(), "the QR outlived the link");
   return "tailnet-only status + one-time QR + revoke + pairing notice + off";
+});
+
+await test("Remote link gives a phone the instruction grant on its own: asked first, off at once, never with another", async () => {
+  backend.phoneLink = {
+    ...backend.phoneLink,
+    devices: [
+      // Written before instructions existed: no canInstruct at all.
+      { id: "phone-1", name: "Fixture phone", pairedMs: 1, lastSeenMs: 1, push: true, canAnswer: false, canApproveBots: false },
+      {
+        id: "phone-2", name: "Second phone", pairedMs: 1, lastSeenMs: 1, push: false,
+        canAnswer: true, canApproveBots: true, canInstruct: true,
+      },
+    ],
+  };
+  const openedAt = backend.calls.length;
+  await openSettings(pageA, "remote-link");
+  await backend.waitForCall("A", "phone_link_status", openedAt);
+  const row = (id) => pageA.locator(`#remote-link-devices [data-device-id='${id}']`);
+  const summary = (id) => row(id).locator(".integration-site-summary").innerText();
+  const button = (id) => row(id).locator(".remote-link-can-instruct");
+  const says = (id, words) => pageA.waitForFunction(([device, text]) => document
+    .querySelector(`#remote-link-devices [data-device-id='${device}'] .integration-site-summary`)
+    ?.textContent.includes(text), [id, words]);
+  const grants = (from) => backend.calls.slice(from).filter((call) => call.command.startsWith("phone_link_set_device_"));
+  const ON = "작업 지시 허용(이번 실행만)";
+  const OFF = "작업 지시 안 함";
+  await says("phone-2", ON);
+  assert((await summary("phone-1")).includes(OFF) && (await summary("phone-1")).includes("읽기 전용"),
+    "a phone the book never let instruct was drawn with the grant", await summary("phone-1"));
+  assert((await summary("phone-2")).includes("질문 답 허용") && (await summary("phone-2")).includes("봇 1회 승인 허용"),
+    "the instruction grant hid the answer and bot grants beside it", await summary("phone-2"));
+  assertEqual(await button("phone-1").innerText(), "작업 지시 허용", "a phone without the grant was not offered it");
+  assertEqual(await button("phone-2").innerText(), "작업 지시 끄기", "a phone with the grant was not offered to drop it");
+
+  // Allowing asks first, naming the phone and what the grant reaches; a no changes nothing.
+  const deniedAt = backend.calls.length;
+  await button("phone-1").click();
+  await pageA.waitForFunction(() => !document.getElementById("ask-scrim")?.hidden);
+  const question = await pageA.evaluate(() => ({
+    title: document.getElementById("ask-title").textContent,
+    body: document.getElementById("ask-body").textContent,
+    onYes: document.activeElement === document.getElementById("ask-yes"),
+  }));
+  assert(
+    question.title.includes("Fixture phone") && question.body.includes("Computer Use")
+      && question.body.includes("민감한 확인은 이 PC에서만") && question.body.includes("ZeroCode를 다시 시작하면 꺼집니다")
+      && !question.onYes,
+    "the question did not name the phone, the reach of the grant and its end, or Enter could answer it",
+    question,
+  );
+  await pageA.click("#ask-no");
+  await renderSettled(pageA);
+  assertEqual(grants(deniedAt).length, 0, "a refused question still changed a grant");
+
+  const allowAt = backend.calls.length;
+  await button("phone-1").click();
+  await pageA.waitForFunction(() => !document.getElementById("ask-scrim")?.hidden);
+  await pageA.click("#ask-yes");
+  const allowed = await backend.waitForCall("A", "phone_link_set_device_can_instruct", allowAt);
+  assertEqual(allowed.args, { id: "phone-1", canInstruct: true }, "allowing did not name the phone and the one flag");
+  assertEqual(allowed.hand, "person", "allowing did not say the person pressed it");
+  await says("phone-1", ON);
+  assertEqual(grants(allowAt).length, 1, "allowing instructions changed another grant too");
+  assert((await summary("phone-1")).includes("읽기 전용"), "allowing instructions let the phone answer", await summary("phone-1"));
+  assertEqual(await row("phone-1").locator(".remote-link-can-approve-bots").count(), 0,
+    "allowing instructions offered bot approvals to a read-only phone");
+
+  // Answers come and go beside it without touching it.
+  const answerAt = backend.calls.length;
+  await row("phone-1").locator(".remote-link-can-answer").click();
+  const answered = await backend.waitForCall("A", "phone_link_set_device_can_answer", answerAt);
+  assertEqual(answered.args, { id: "phone-1", canAnswer: true }, "allowing answers carried the instruction grant");
+  await says("phone-1", "질문 답 허용");
+  assert((await summary("phone-1")).includes(ON), "answers took the instruction grant away", await summary("phone-1"));
+
+  // Off at once, without a question, and the answers stay.
+  const offAt = backend.calls.length;
+  await button("phone-1").click();
+  const off = await backend.waitForCall("A", "phone_link_set_device_can_instruct", offAt);
+  assertEqual(off.args, { id: "phone-1", canInstruct: false }, "turning instructions off did not name the phone and the flag");
+  assertEqual(off.hand, "person", "turning instructions off did not say the person pressed it");
+  assert(await pageA.locator("#ask-scrim").isHidden(), "turning instructions off asked first");
+  await says("phone-1", OFF);
+  assert((await summary("phone-1")).includes("질문 답 허용"), "turning instructions off took the answers too", await summary("phone-1"));
+
+  // A refused withdrawal says so and draws the grant as it still is.
+  backend.rejectOnce("phone_link_set_device_can_instruct");
+  const failAt = backend.calls.length;
+  await button("phone-2").click();
+  await backend.waitForCall("A", "phone_link_set_device_can_instruct", failAt);
+  await pageA.locator("#remote-link-error").waitFor({ state: "visible" });
+  await pageA.waitForFunction(() => !document.getElementById("remote-link-refresh").disabled);
+  assert((await summary("phone-2")).includes(ON), "a refused withdrawal drew the grant as gone", await summary("phone-2"));
+  const againAt = backend.calls.length;
+  await button("phone-2").click();
+  const again = await backend.waitForCall("A", "phone_link_set_device_can_instruct", againAt);
+  assertEqual(again.args, { id: "phone-2", canInstruct: false }, "the second withdrawal did not name the phone and the flag");
+  await says("phone-2", OFF);
+  assert((await summary("phone-2")).includes("질문 답 허용") && (await summary("phone-2")).includes("봇 1회 승인 허용"),
+    "withdrawing instructions took answers or bot approvals with it", await summary("phone-2"));
+  assert(await pageA.locator("#remote-link-error").isHidden(), "the refusal outlived the withdrawal that went through");
+  return "off by default + asked before on + off at once + apart from answers and bots + a refusal drawn as one";
+});
+
+await test("Remote link loads its pane on demand: phone events before the pane ever opened are heard, a link already on is drawn, and the code loads once", async () => {
+  backend.phoneLink = {
+    ...backend.phoneLink,
+    enabled: true,
+    listening: true,
+    exposure: "ours",
+    url: "https://host.example.test:10443/",
+  };
+  const fresh = await context.newPage();
+  attachFaultRecorder(fresh, "C");
+  await installTauri(fresh, "C");
+  try {
+    await bootPage(fresh, "C");
+    const loaded = () => fresh.evaluate(() => ({
+      ready: typeof remoteLinkRead === "function",
+      scripts: document.querySelectorAll('script[src="./shell-remote-link.js"]').length,
+    }));
+    assertEqual(await loaded(), { ready: false, scripts: 0 }, "the phone pane's code loaded with the window");
+    await fresh.evaluate(() => {
+      window.__SETTINGS_TEST_EMIT__("phone-link:paired", { name: "Morning phone", atMs: Date.now() });
+      window.__SETTINGS_TEST_EMIT__("phone-link:paired", { name: "Evening phone", atMs: Date.now() });
+    });
+    await fresh.locator(".toast", { hasText: "Morning phone" }).waitFor({ state: "visible" });
+    await fresh.locator(".toast", { hasText: "Evening phone" }).waitFor({ state: "visible" });
+    assertEqual(await loaded(), { ready: true, scripts: 1 },
+      "two phone events before the pane opened did not load its code exactly once");
+    const at = backend.calls.length;
+    await openSettings(fresh, "remote-link");
+    await backend.waitForCall("C", "phone_link_status", at);
+    await fresh.waitForFunction(() => document.getElementById("remote-link-summary")?.dataset.state === "connected");
+    await fresh.locator("#remote-link-devices [data-device-id='phone-1']").waitFor();
+    const reads = backend.calls.slice(at).filter((call) => call.window_id === "C" && call.command === "phone_link_status");
+    assertEqual(reads.length, 1, "opening the pane read the link other than once");
+    assertEqual((await loaded()).scripts, 1, "opening the pane loaded its code again");
+    assert(!faults.some((fault) => fault.startsWith("C:")), "the fresh window raised page errors", faults);
+  } finally {
+    await fresh.close();
+    backend.pages.delete("C");
+  }
+  return "events before first open + link already on + one load + one read";
 });
 
 await test("Remote link drops a pairing code once it is spent, burned or past its time", async () => {
