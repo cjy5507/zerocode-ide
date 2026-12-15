@@ -1068,6 +1068,10 @@ class StatefulBackend {
       ],
     };
     this.phoneLinkCodeLifetimeMs = 10 * 60 * 1000;
+    /* What the next `phone_link_enable_tls` calls refuse with, in order, and
+     * the phones a TLS road lists once it is on. */
+    this.phoneLinkTlsRefusals = [];
+    this.phoneLinkTlsDevices = [];
     this.nextRemoteTerm = 900;
     this.keyboardLayout = { category: "us" };
     this.pwshAvailable = true;
@@ -2668,6 +2672,22 @@ class StatefulBackend {
           }),
         };
         return clone(this.phoneLink);
+      case "phone_link_enable_tls": {
+        const refusal = this.phoneLinkTlsRefusals.shift();
+        if (refusal) throw new Error(refusal);
+        this.phoneLink = {
+          ...this.phoneLink,
+          mode: args.mode,
+          enabled: true,
+          listening: true,
+          exposure: "absent",
+          pushReady: false,
+          url: args.origin,
+          devices: clone(this.phoneLinkTlsDevices),
+        };
+        return clone(this.phoneLink);
+      }
+      case "phone_link_confirm_pairing": return null;
       case "phone_link_set_device_can_instruct":
         if (this.rejectNext.delete(command)) throw new Error(`refused: ${command}`);
         // Its own grant: answers and bot approvals stay as they are.
@@ -11849,6 +11869,296 @@ await test("Remote link loads its pane on demand: phone events before the pane e
     backend.pages.delete("C");
   }
   return "events before first open + link already on + one load + one read";
+});
+
+await test("Remote link turns a TLS road on and off: same Wi-Fi and the relay, each with its own words, refusals and the press's hand", async () => {
+  const before = backend.phoneLink;
+  backend.phoneLink = {
+    enabled: false,
+    listening: false,
+    // No Tailscale at all: a TLS road does not need it.
+    tailscale: { installed: false, running: false, dnsName: "", httpsReady: false },
+    exposure: "absent",
+    pushReady: false,
+    devices: [],
+  };
+  backend.phoneLinkTlsDevices = [
+    { id: "tls-phone", name: "Wi-Fi phone", pairedMs: 1, lastSeenMs: 1, push: false, canAnswer: false, canApproveBots: false },
+  ];
+  const view = () => pageA.evaluate(() => {
+    const shown = (id) => !document.getElementById(id).hidden;
+    return {
+      radios: [...document.querySelectorAll("input[name='remote-link-mode']")]
+        .map((radio) => `${radio.value}:${radio.checked ? "on" : "off"}:${radio.disabled ? "locked" : "open"}`),
+      mark: document.getElementById("remote-link-mark").textContent,
+      title: document.getElementById("remote-link-road-title").textContent,
+      state: document.getElementById("remote-link-summary").dataset.state,
+      desc: document.getElementById("remote-link-road-desc").textContent,
+      error: shown("remote-link-error") ? document.getElementById("remote-link-error").textContent : "",
+      fields: shown("remote-link-tls"),
+      fieldsHint: document.getElementById("remote-link-fields-hint").textContent,
+      locked: shown("remote-link-mode-locked"),
+      certHint: shown("remote-link-cert-hint"),
+      phonesHint: shown("remote-link-phones-hint"),
+      phonesHintTls: shown("remote-link-phones-hint-tls"),
+      toggle: `${document.getElementById("remote-link-toggle").textContent.trim()}:${document.getElementById("remote-link-toggle").disabled ? "off" : "on"}`,
+      newCode: !document.getElementById("remote-link-new-code").disabled,
+      testPush: !document.getElementById("remote-link-test").disabled,
+      devices: [...document.querySelectorAll("#remote-link-devices [data-device-id]")].map((row) => row.dataset.deviceId),
+    };
+  });
+  const settled = () => pageA.waitForFunction(() => !document.getElementById("remote-link-refresh").disabled);
+  const tlsCalls = (from) => backend.calls.slice(from).filter((call) => call.command === "phone_link_enable_tls");
+  try {
+    const openedAt = backend.calls.length;
+    await openSettings(pageA, "remote-link");
+    await backend.waitForCall("A", "phone_link_status", openedAt);
+    await settled();
+    const tailscale = await view();
+    assertEqual(tailscale.radios, ["tailscale:on:open", "lan:off:open", "relay:off:open"],
+      "a link off with no road named did not start on Tailscale with every road open");
+    assert(tailscale.toggle === "켜기:off" && tailscale.desc.includes("Tailscale이 없습니다") && tailscale.certHint
+      && tailscale.phonesHint && !tailscale.phonesHintTls && !tailscale.fields, "the Tailscale road was not drawn as before", tailscale);
+
+    // Same Wi-Fi: its own title, words and fields, and none of Tailscale's.
+    await pageA.locator("#remote-link-mode input[value='lan']").check();
+    const lan = await view();
+    assert(lan.mark === "LAN" && lan.title === "같은 Wi-Fi" && lan.fields && lan.fieldsHint.includes("사설 IPv4")
+      && !lan.certHint && !lan.phonesHint && lan.phonesHintTls && !lan.desc.includes("Tailscale") && lan.state === "disconnected"
+      && lan.toggle === "켜기:off", "the same-Wi-Fi road was not drawn on its own, or turned on with no address", lan);
+    await pageA.locator("#remote-link-origin").fill("https://192.168.1.20:8443");
+    await pageA.locator("#remote-link-bind").fill("192.168.1.20:8443");
+    assertEqual((await view()).toggle, "켜기:on", "both addresses written did not offer to turn the road on");
+
+    // Refusals by code; a closed file panel says nothing.
+    const refusals = [];
+    backend.phoneLinkTlsRefusals = ["tls-address", "tls-cancelled", "tls-certificate", "tls-listen"];
+    for (const code of ["tls-address", "tls-cancelled", "tls-certificate", "tls-listen"]) {
+      const at = backend.calls.length;
+      await pageA.locator("#remote-link-toggle").click();
+      await backend.waitForCall("A", "phone_link_enable_tls", at);
+      await settled();
+      const seen = await view();
+      refusals.push({ code, error: seen.error, state: seen.state, fields: seen.fields });
+    }
+    const words = Object.fromEntries(refusals.map((one) => [one.code, one.error]));
+    assert(words["tls-address"].includes("이 방식에 맞지 않습니다") && words["tls-cancelled"] === ""
+      && words["tls-certificate"].includes("PEM 파일") && words["tls-listen"].includes("받을 수 없습니다")
+      && refusals.every((one) => one.state === "disconnected" && one.fields),
+    "a TLS refusal was not said in its own words, or a closed file panel was called a failure", refusals);
+
+    const onAt = backend.calls.length;
+    await pageA.locator("#remote-link-toggle").click();
+    await backend.waitForCall("A", "phone_link_enable_tls", onAt);
+    await pageA.waitForFunction(() => document.getElementById("remote-link-summary").dataset.state === "connected");
+    const lanOn = await view();
+    assert(lanOn.radios.every((one) => one.endsWith(":locked")) && lanOn.radios[1] === "lan:on:locked" && lanOn.locked
+      && !lanOn.fields && lanOn.desc.includes("https://192.168.1.20:8443") && lanOn.desc.includes("사설 네트워크")
+      && lanOn.toggle === "끄기:on" && lanOn.newCode && !lanOn.testPush && lanOn.error === ""
+      && JSON.stringify(lanOn.devices) === '["tls-phone"]', "the same-Wi-Fi road on was not drawn as on, held, and with its phones", lanOn);
+    assertEqual(await pageA.locator("#remote-link-devices [data-device-id='tls-phone'] .remote-link-can-instruct").count(), 1,
+      "the road's own phone had no instruction grant of its own");
+    const codeAt = backend.calls.length;
+    await pageA.locator("#remote-link-new-code").click();
+    await backend.waitForCall("A", "phone_link_new_code", codeAt);
+    await pageA.locator("#remote-link-pair").waitFor({ state: "visible" });
+    const offAt = backend.calls.length;
+    await pageA.locator("#remote-link-toggle").click();
+    const off = await backend.waitForCall("A", "phone_link_disable", offAt);
+    assertEqual(off.hand, "person", "turning the TLS road off did not say the person pressed it");
+    await pageA.waitForFunction(() => document.getElementById("remote-link-summary").dataset.state === "disconnected");
+    await pageA.locator("#remote-link-pair").waitFor({ state: "hidden" });
+    const lanOff = await view();
+    assert(lanOff.radios.every((one) => one.endsWith(":open")) && lanOff.radios[1] === "lan:on:open" && !lanOff.locked
+      && lanOff.fields, "turning the road off did not open the roads again", lanOff);
+
+    // The relay: 127.0.0.1 only, and never a word that a phone gets through.
+    await pageA.locator("#remote-link-mode input[value='relay']").check();
+    const relay = await view();
+    assert(relay.mark === "TLS" && relay.title === "암호화 중계" && relay.fieldsHint.includes("127.0.0.1")
+      && relay.fieldsHint.includes("frpc"), "the relay road did not say what the person runs themselves", relay);
+    await pageA.locator("#remote-link-origin").fill("https://relay.example.test");
+    await pageA.locator("#remote-link-bind").fill("127.0.0.1:8443");
+    backend.phoneLinkTlsRefusals = ["tls-busy"];
+    const busyAt = backend.calls.length;
+    await pageA.locator("#remote-link-toggle").click();
+    await backend.waitForCall("A", "phone_link_enable_tls", busyAt);
+    await settled();
+    assert((await view()).error.includes("먼저 끄세요"), "a road already busy was not said so", await view());
+    const relayAt = backend.calls.length;
+    await pageA.locator("#remote-link-toggle").click();
+    await backend.waitForCall("A", "phone_link_enable_tls", relayAt);
+    await pageA.waitForFunction(() => document.getElementById("remote-link-summary").dataset.state === "connected");
+    const relayOn = await view();
+    assert(relayOn.desc.includes("127.0.0.1") && relayOn.desc.includes("알 수 없습니다")
+      && !/연결됨|연결되었|접속됨/.test(relayOn.desc), "the relay on claimed more than this PC can see", relayOn);
+    const relayOffAt = backend.calls.length;
+    await pageA.locator("#remote-link-toggle").click();
+    await backend.waitForCall("A", "phone_link_disable", relayOffAt);
+    await settled();
+
+    const calls = tlsCalls(openedAt);
+    assertEqual(calls.map((call) => call.args), [
+      ...Array(5).fill({ mode: "lan", origin: "https://192.168.1.20:8443", bind: "192.168.1.20:8443" }),
+      ...Array(2).fill({ mode: "relay", origin: "https://relay.example.test", bind: "127.0.0.1:8443" }),
+    ], "a TLS road was turned on with other words than the person wrote");
+    assert(calls.every((call) => call.hand === "person"), "a TLS road was turned on without the person's hand", calls);
+    assertEqual(backend.calls.slice(openedAt).filter((call) => call.command === "phone_link_enable").length, 0,
+      "a TLS road turned the Tailscale road on");
+  } finally {
+    backend.phoneLink = before;
+    backend.phoneLinkTlsRefusals = [];
+    backend.phoneLinkTlsDevices = [];
+  }
+  return "Tailscale as before + LAN and relay words + 5 refusal codes + on/held/QR/off + person's hand";
+});
+
+await test("Remote link asks the PC to allow a phone pairing on a TLS road, in a window that never opened settings, one request at a time", async () => {
+  const fresh = await context.newPage();
+  attachFaultRecorder(fresh, "C");
+  await installTauri(fresh, "C");
+  const confirms = (from) => backend.calls.slice(from).filter((call) => call.command === "phone_link_confirm_pairing");
+  const emit = (name, payload) => fresh.evaluate(([event, body]) => window.__SETTINGS_TEST_EMIT__(event, body), [name, payload]);
+  const card = () => fresh.evaluate(() => {
+    const box = document.getElementById("remote-link-asks");
+    const row = box.querySelector("[data-ask-id]");
+    return {
+      shown: !box.hidden,
+      id: row?.dataset.askId ?? "",
+      words: row?.querySelector(".integration-site-pick")?.textContent ?? "",
+      buttons: [...(row?.querySelectorAll("button") ?? [])].map((button) => button.textContent),
+      toasts: [...document.querySelectorAll(".toast")].map((note) => note.textContent).filter((text) => text.includes("폰이")),
+    };
+  });
+  try {
+    await bootPage(fresh, "C");
+    const from = backend.calls.length;
+    await emit("phone-link:pair-request", { id: "ask-1", name: "Field phone", mode: "lan" });
+    const notice = fresh.locator(".toast", { hasText: "Field phone" });
+    await notice.waitFor({ state: "visible" });
+    assert((await notice.innerText()).includes("같은 Wi-Fi"), "the notice did not name the road", await notice.innerText());
+    await notice.locator(".toast-action").click();
+    await notice.waitFor({ state: "detached" });
+    await fresh.locator("#remote-link-asks [data-ask-id='ask-1']").waitFor();
+    const first = await card();
+    assert(first.shown && first.words.includes("Field phone") && first.words.includes("내 폰이 맞을 때만")
+      && JSON.stringify(first.buttons) === '["거부","허용"]', "the request was not drawn on the PC with its own allow and deny", first);
+    assert(await fresh.evaluate(() => document.activeElement?.closest?.("#remote-link-asks [data-ask-id]") === null),
+      "a key could answer the request before the person chose");
+
+    // Closed by the native side: card and notice go, nothing is sent.
+    await emit("phone-link:pair-closed", { id: "ask-1" });
+    const closed = await card();
+    assert(!closed.shown && closed.toasts.length === 0 && confirms(from).length === 0, "a closed request stood or was answered", closed);
+
+    // One at a time: a newer request replaces the older card, and a press meant for the older answers nothing.
+    await emit("phone-link:pair-request", { id: "ask-2", name: "Old phone", mode: "relay" });
+    const stale = await fresh.locator("#remote-link-asks [data-ask-id='ask-2'] .remote-link-ask-allow").elementHandle();
+    await emit("phone-link:pair-request", { id: "ask-3", name: "New phone", mode: "relay" });
+    await fresh.locator(".toast", { hasText: "Old phone" }).waitFor({ state: "detached" });
+    const replaced = await card();
+    assert(replaced.id === "ask-3" && replaced.words.includes("암호화 중계") && replaced.toasts.length === 1
+      && replaced.toasts[0].includes("New phone"), "a newer request did not replace the older one, card and notice", replaced);
+    await stale.evaluate((button) => button.click());
+    assertEqual(confirms(from).length, 0, "a press on a replaced request answered the next one");
+
+    const allowAt = backend.calls.length;
+    await fresh.locator("#remote-link-asks [data-ask-id='ask-3'] .remote-link-ask-allow").click();
+    const allowed = await backend.waitForCall("C", "phone_link_confirm_pairing", allowAt);
+    assertEqual(allowed.args, { id: "ask-3", allow: true }, "allowing did not name the request it answered");
+    assertEqual(allowed.hand, "person", "allowing did not carry the press's own hand");
+    await backend.waitForCall("C", "phone_link_status", allowAt);
+    await fresh.locator(".toast", { hasText: "New phone" }).waitFor({ state: "detached" });
+    const answered = await card();
+    assert(!answered.shown && answered.toasts.length === 0, "an answered request stood", answered);
+
+    await emit("phone-link:pair-request", { id: "ask-4", name: "Stranger phone", mode: "lan" });
+    const denyAt = backend.calls.length;
+    await fresh.locator("#remote-link-asks [data-ask-id='ask-4'] .remote-link-ask-deny").click();
+    const denied = await backend.waitForCall("C", "phone_link_confirm_pairing", denyAt);
+    assertEqual(denied.args, { id: "ask-4", allow: false }, "denying did not name the request it answered");
+    assertEqual(denied.hand, "person", "denying did not carry the press's own hand");
+    // A close for a request already answered changes nothing.
+    await emit("phone-link:pair-closed", { id: "ask-4" });
+    assertEqual(confirms(from).length, 2, "a request was answered other than once");
+    assert(!(await card()).shown, "the denied request stood");
+    assert(!faults.some((fault) => fault.startsWith("C:")), "the fresh window raised page errors", faults);
+  } finally {
+    await fresh.close();
+    backend.pages.delete("C");
+  }
+  return "heard before settings opened + card on the PC + closed + replaced + stale press inert + allow/deny with the press's hand";
+});
+
+await test("Remote link's TLS road and pairing request read in all five languages, pass axe in both themes and fit a narrow window", async () => {
+  const before = backend.phoneLink;
+  backend.phoneLink = {
+    enabled: false,
+    listening: false,
+    tailscale: { installed: true, running: true, dnsName: "host.example.test", httpsReady: true },
+    exposure: "absent",
+    pushReady: false,
+    mode: "lan",
+    devices: [{
+      id: "tls-phone", name: "Wi-Fi phone", pairedMs: 1, lastSeenMs: 1, push: false,
+      canAnswer: true, canApproveBots: false, canInstruct: true,
+    }],
+  };
+  const shots = process.env.REMOTE_LINK_SHOTS;
+  if (shots) await mkdir(shots, { recursive: true });
+  const sections = [
+    "section[aria-labelledby='remote-link-road-title']",
+    "section[aria-labelledby='remote-link-phones-title']",
+  ];
+  const findings = [];
+  try {
+    const at = backend.calls.length;
+    await openSettings(pageA, "remote-link");
+    await backend.waitForCall("A", "phone_link_status", at);
+    await pageA.waitForFunction(() => !document.getElementById("remote-link-refresh").disabled);
+    await pageA.locator("#remote-link-mode input[value='lan']").check();
+    await pageA.locator("#remote-link-origin").fill("https://192.168.1.20:8443");
+    await pageA.locator("#remote-link-bind").fill("192.168.1.20:8443");
+    await pageA.evaluate(() => window.__SETTINGS_TEST_EMIT__("phone-link:pair-request", { id: "ask-q", name: "Field phone", mode: "lan" }));
+    await pageA.locator("#remote-link-asks [data-ask-id='ask-q']").waitFor();
+    for (const locale of SETTINGS_QUALITY_SPEC.locales) {
+      await setQualityLocale(pageA, locale);
+      // The device rows are drawn from the status; a language switch draws them again.
+      await pageA.evaluate(() => paintRemoteLink());
+      const text = await pageA.evaluate((list) => list.map((one) => document.querySelector(one).innerText).join("\n"), sections);
+      const korean = text.split("\n").filter((line) => /[\uac00-\ud7a3]/.test(line));
+      if (locale !== "ko" && korean.length) findings.push({ locale, korean });
+      for (const theme of SETTINGS_QUALITY_SPEC.themes) {
+        await setQualityTheme(pageA, theme);
+        for (const scope of sections) {
+          const violations = await axeViolations(pageA, AxeBuilder, scope);
+          if (violations.length) findings.push({ locale, theme, scope, violations });
+        }
+      }
+    }
+    assertEqual(findings, [], "the TLS road or the pairing request left its language or failed axe");
+    await setQualityLocale(pageA, "ko");
+    await pageA.evaluate(() => paintRemoteLink());
+    for (const [theme, width] of [["dark", 320], ["light", 320], ["dark", 768], ["light", 768]]) {
+      await setQualityTheme(pageA, theme);
+      await pageA.setViewportSize({ width, height: 1069 });
+      await settlePaint(pageA);
+      const fit = await pageA.locator(".settings-pane:not([hidden])").evaluate((pane) => ({ width: pane.clientWidth, scroll: pane.scrollWidth }));
+      assert(fit.scroll <= fit.width + 1, `the phone link pane overflows at ${width}px (${theme})`, fit);
+      if (shots) {
+        for (const [at, scope] of sections.entries()) {
+          await pageA.locator(scope).screenshot({ path: resolve(shots, `remote-link-${at ? "phones" : "road"}-${theme}-${width}.png`), animations: "disabled" });
+        }
+      }
+    }
+  } finally {
+    await pageA.evaluate(() => window.__SETTINGS_TEST_EMIT__("phone-link:pair-closed", { id: "ask-q" }));
+    await pageA.setViewportSize({ width: 1280, height: 860 });
+    await setQualityTheme(pageA, "dark");
+    await setQualityLocale(pageA, "ko");
+    backend.phoneLink = before;
+  }
+  return "ko/en/ja/zh/es × dark/light axe + no Korean left + 320/768 fit";
 });
 
 await test("Remote link drops a pairing code once it is spent, burned or past its time", async () => {
