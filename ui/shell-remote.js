@@ -1903,6 +1903,7 @@ function remoteLinkRoad(status) {
 }
 
 function remoteLinkDeviceNode(device) {
+  const instructs = device.canInstruct === true;
   const row = document.createElement("div");
   row.className = "integration-site";
   row.dataset.deviceId = device.id;
@@ -1927,6 +1928,9 @@ function remoteLinkDeviceNode(device) {
         ? t("settings.remoteLink.canApproveBotsOn", "봇 1회 승인 허용")
         : t("settings.remoteLink.canApproveBotsOff", "봇 승인 안 함")]
       : []),
+    instructs
+      ? t("settings.remoteLink.canInstructOn", "작업 지시 허용(이번 실행만)")
+      : t("settings.remoteLink.canInstructOff", "작업 지시 안 함"),
   ].join(" · "));
   row.appendChild(summary);
   const actions = document.createElement("div");
@@ -1957,6 +1961,21 @@ function remoteLinkDeviceNode(device) {
       ),
     ));
   }
+  const grant = instructs
+    ? t("settings.remoteLink.disallowInstruct", "작업 지시 끄기")
+    : t("settings.remoteLink.allowInstruct", "작업 지시 허용");
+  actions.appendChild(integrationActionButton("remote-link-can-instruct", grant, remoteLinkBusy, async () => {
+    const started = handNow();
+    if (!instructs && await askConfirm({
+      title: t("settings.remoteLink.instructTitle", "{{name}}에 작업 지시를 허용할까요?", { name: device.name }),
+      body: t("settings.remoteLink.instructBody", "이 폰이 에이전트에게 작업을 지시하고 이 PC의 Computer Use를 모두 멈출 수 있습니다. 화면 공유와 민감한 확인은 이 PC에서만 합니다. 답·봇 승인과 별개이며 ZeroCode를 다시 시작하면 꺼집니다."),
+      confirm: grant,
+      deny: t("app.cancel", "취소"),
+      initial: null,
+    }) !== true) return;
+    void remoteLinkPress("phone_link_set_device_can_instruct", { id: device.id, canInstruct: !instructs },
+      instructs ? started : flowHand(started));
+  }));
   actions.appendChild(integrationActionButton(
     "btn--halt remote-link-revoke",
     t("settings.remoteLink.revoke", "철회"),
