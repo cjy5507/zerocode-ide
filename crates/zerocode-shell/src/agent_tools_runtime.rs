@@ -6109,6 +6109,9 @@ async fn gesture_result(
     use zerocode_core::computer_use_protocol::ProviderError;
 
     let device = command.device.clone().unwrap_or_default();
+    if is_real_phone(&device) {
+        crate::phone_link::real_device_driven(&device);
+    }
     let (x, y) = (command.x.unwrap_or_default(), command.y.unwrap_or_default());
     let from = (
         command.x1.unwrap_or_default(),
@@ -6376,6 +6379,7 @@ async fn answer_real_phone(
             &format!("this verb takes a real phone's id ({REAL_PHONE_PREFIX}…, from list)"),
         );
     };
+    crate::phone_link::real_device_driven(&handle);
     if is_android_phone(&handle) {
         return answer_android_phone(command, handle, cwd).await;
     }

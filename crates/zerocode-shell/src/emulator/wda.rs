@@ -289,7 +289,7 @@ fn allowed_team(handle: &str) -> Option<String> {
 }
 
 /// Whether the person allowed this phone now, an iPhone or an Android phone.
-pub(super) fn allowed_now(handle: &str) -> bool {
+pub(crate) fn allowed_now(handle: &str) -> bool {
     document().is_some_and(|document| seal().allows(&document, handle))
 }
 

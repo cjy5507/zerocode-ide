@@ -138,6 +138,16 @@ fn task_word(task_id: Option<&str>) -> Option<String> {
         .then(|| id.to_string())
 }
 
+/// The pane's name on the phone: its checkout's folder, else its agent.
+fn name_of(raw: &RawPane<'_>) -> String {
+    let name = raw.worktree.map(place_of).unwrap_or_default();
+    if name.is_empty() {
+        raw.agent.to_string()
+    } else {
+        name
+    }
+}
+
 pub(crate) fn project(raw: &RawPane<'_>) -> Option<PaneView> {
     let bucket = match Bucket::of_pane(raw.state, raw.ledger, raw.autonomy) {
         // The phone has no idle column, so a finished turn with a pause behind it stays done.
@@ -150,12 +160,7 @@ pub(crate) fn project(raw: &RawPane<'_>) -> Option<PaneView> {
         Bucket::Done => "done",
         Bucket::Idle => return None,
     };
-    let name = raw.worktree.map(place_of).unwrap_or_default();
-    let name = if name.is_empty() {
-        raw.agent.to_string()
-    } else {
-        name
-    };
+    let name = name_of(raw);
     let since_ms = waiting_since_ms(raw.state_started_at, raw.at);
     let question = if bucket == Bucket::Attention && !raw.approval && raw.ask_from_hook {
         raw.ask
@@ -197,6 +202,21 @@ pub(crate) fn project(raw: &RawPane<'_>) -> Option<PaneView> {
         since_ms,
         question,
     })
+}
+
+/// A pane at rest that [`project`] leaves off, for a phone allowed to send
+/// work: the agents such work goes to, in an `idle` group of their own.
+pub(crate) fn resting(raw: &RawPane<'_>) -> PaneView {
+    PaneView {
+        id: format!("term-{}", raw.term),
+        agent: raw.agent.to_string(),
+        name: name_of(raw),
+        task: task_word(raw.task_id),
+        group: "idle",
+        waiting: None,
+        since_ms: waiting_since_ms(raw.state_started_at, raw.at),
+        question: None,
+    }
 }
 
 /// Rings from one pane inside this long fold into the next notice.
@@ -350,6 +370,19 @@ mod tests {
         assert!(project(&raw("idle")).is_none());
         assert_eq!(project(&raw("done")).unwrap().group, "done");
         assert_eq!(project(&raw("working")).unwrap().waiting, None);
+    }
+
+    #[test]
+    fn a_resting_pane_is_drawn_idle_by_its_folder_name_alone() {
+        let view = resting(&raw("idle"));
+        assert_eq!(view.id, "term-7");
+        assert_eq!(view.group, "idle");
+        assert_eq!(view.name, "checkout-a");
+        assert_eq!(view.task.as_deref(), Some("t-123"));
+        assert_eq!(view.waiting, None);
+        assert!(view.question.is_none());
+        let text = serde_json::to_string(&view).unwrap();
+        assert!(!text.contains('/'), "{text}");
     }
 
     #[test]

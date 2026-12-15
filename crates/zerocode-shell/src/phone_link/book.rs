@@ -62,6 +62,12 @@ pub(crate) struct Device {
     /// it existed approves nothing.
     #[serde(default)]
     pub(crate) can_approve_bots: bool,
+    /// The token hash this phone was allowed to send work to an agent under.
+    /// Held while the window runs and never written or read with the file:
+    /// every start asks the person again, a value typed into the file grants
+    /// nothing, and a token that changes under the row ends the grant.
+    #[serde(skip)]
+    pub(crate) instruct_grant: Option<String>,
 }
 
 /// A browser's push subscription, as `PushSubscription.toJSON()` gives it.
@@ -84,6 +90,7 @@ pub(crate) struct DeviceView {
     pub(crate) push: bool,
     pub(crate) can_answer: bool,
     pub(crate) can_approve_bots: bool,
+    pub(crate) can_instruct: bool,
 }
 
 pub(crate) fn token_hash(token: &str) -> String {
@@ -136,6 +143,7 @@ impl Book {
             push: None,
             can_answer: false,
             can_approve_bots: false,
+            instruct_grant: None,
         });
         self.devices.last().expect("just pushed")
     }
@@ -195,6 +203,37 @@ impl Book {
         self.set_can_answer(id, can_answer);
     }
 
+    /// Grant or take back sending work to an agent, for this phone under the
+    /// token it holds now. A grant of its own: answers and bot approval
+    /// neither give it nor take it. `false` when no such phone is paired.
+    pub(crate) fn set_can_instruct(&mut self, id: &str, allowed: bool) -> bool {
+        let Some(device) = self.devices.iter_mut().find(|device| device.id == id) else {
+            return false;
+        };
+        device.instruct_grant = allowed.then(|| device.token_hash.clone());
+        true
+    }
+
+    /// The token hash a phone's standing grant to send work is bound to.
+    pub(crate) fn instruct_grant(&self, id: &str) -> Option<String> {
+        self.devices
+            .iter()
+            .find(|device| device.id == id)
+            .filter(|device| device.instruct_grant.as_deref() == Some(device.token_hash.as_str()))
+            .map(|device| device.token_hash.clone())
+    }
+
+    pub(crate) fn can_instruct(&self, id: &str) -> bool {
+        self.instruct_grant(id).is_some()
+    }
+
+    /// Take back every phone's grant to send work: the link was turned off.
+    pub(crate) fn forget_instruct_grants(&mut self) {
+        for device in &mut self.devices {
+            device.instruct_grant = None;
+        }
+    }
+
     pub(crate) fn revoke(&mut self, id: &str) -> bool {
         let before = self.devices.len();
         self.devices.retain(|device| device.id != id);
@@ -228,6 +267,7 @@ impl Book {
                 push: device.push.is_some(),
                 can_answer: device.can_answer,
                 can_approve_bots: device.can_answer && device.can_approve_bots,
+                can_instruct: device.instruct_grant.as_deref() == Some(device.token_hash.as_str()),
             })
             .collect()
     }
@@ -706,5 +746,93 @@ mod tests {
         assert!(!edited.views()[0].can_approve_bots);
         assert!(edited.set_can_answer("d1", true));
         assert!(!edited.can_approve_bots("d1"));
+    }
+
+    #[test]
+    fn sending_work_is_its_own_grant_that_answers_and_bot_approval_never_give() {
+        let mut book = Book::default();
+        book.pair("Phone", "fixture-token", "d1".into(), 10);
+        assert!(!book.can_instruct("d1"), "a new phone sends work");
+        assert!(!book.views()[0].can_instruct);
+
+        book.set_grants("d1", true, None);
+        book.set_grants("d1", true, Some(true));
+        assert!(book.can_approve_bots("d1"));
+        assert!(
+            !book.can_instruct("d1"),
+            "answers or bot approval gave the grant"
+        );
+
+        assert!(book.set_can_instruct("d1", true));
+        assert!(book.can_instruct("d1"));
+        assert!(book.views()[0].can_instruct);
+        assert_eq!(
+            book.instruct_grant("d1").as_deref(),
+            Some(token_hash("fixture-token").as_str())
+        );
+        book.set_grants("d1", false, Some(false));
+        assert!(
+            book.can_instruct("d1"),
+            "taking answers took the grant to send work"
+        );
+
+        assert!(book.set_can_instruct("d1", false));
+        assert!(!book.can_instruct("d1"));
+        assert!(!book.views()[0].can_instruct);
+        assert!(!book.set_can_instruct("missing", true));
+        assert!(!book.can_instruct("missing"));
+    }
+
+    #[test]
+    fn the_grant_to_send_work_never_reaches_the_file_and_a_file_cannot_give_it() {
+        let mut book = Book::default();
+        book.pair("Phone", "fixture-token", "d1".into(), 10);
+        assert!(book.set_can_instruct("d1", true));
+        let text = serde_json::to_string(&book).expect("json");
+        assert!(!text.contains("instruct"), "the grant was written: {text}");
+        let reread: Book = serde_json::from_str(&text).expect("json");
+        assert!(!reread.can_instruct("d1"), "a restart kept the grant");
+
+        let typed = r#"{
+            "enabled": true,
+            "devices": [
+                {
+                    "id": "d1",
+                    "name": "Legacy phone",
+                    "tokenHash": "abc",
+                    "pairedMs": 10,
+                    "lastSeenMs": 20,
+                    "canAnswer": true,
+                    "canApproveBots": true,
+                    "canInstruct": true,
+                    "instructGrant": "abc"
+                }
+            ]
+        }"#;
+        let typed: Book = serde_json::from_str(typed).expect("json");
+        assert!(!typed.can_instruct("d1"), "a value typed into the file");
+        assert!(!typed.views()[0].can_instruct);
+    }
+
+    #[test]
+    fn the_grant_to_send_work_is_bound_to_the_token_it_was_given_under() {
+        let mut book = Book::default();
+        book.pair("a", "fixture-a", "d1".into(), 10);
+        book.pair("b", "fixture-b", "d2".into(), 11);
+        assert!(book.set_can_instruct("d1", true));
+        assert!(
+            !book.can_instruct("d2"),
+            "one phone's grant reached another"
+        );
+
+        book.devices[0].token_hash = token_hash("fixture-other");
+        assert!(!book.can_instruct("d1"), "a new token kept the grant");
+        assert!(!book.views()[0].can_instruct);
+
+        assert!(book.set_can_instruct("d1", true));
+        book.forget_instruct_grants();
+        assert!(!book.can_instruct("d1"), "turning the link off kept it");
+        assert!(book.revoke("d1"));
+        assert!(!book.can_instruct("d1"));
     }
 }

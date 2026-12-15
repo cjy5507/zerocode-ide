@@ -2894,6 +2894,7 @@ fn main() -> ExitCode {
             phone_link::phone_link_revoke,
             phone_link::phone_link_test_push,
             phone_link::phone_link_set_device_can_answer,
+            phone_link::phone_link_set_device_can_instruct,
             developer_permission_statuses,
             request_developer_permission,
             open_developer_permission_settings,

@@ -15,12 +15,13 @@
 //! stage 2.
 
 mod book;
+mod instruction;
 mod server;
 mod tailscale;
 mod view;
 mod web_push;
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
@@ -52,6 +53,29 @@ const ACCEPT_REST: Duration = Duration::from_millis(100);
 /// Minute looks in a row that may fail to read Tailscale before the listener
 /// closes: one is a hiccup, two is a link nobody can vouch for.
 const MISSED_LOOKS_BEFORE_CLOSING: u32 = 2;
+/// How long after an agent's last verb on a real device the phones answer,
+/// approve and send work for nobody: the device may be a paired phone, and
+/// what the agent taps there must not do any of it in the person's name.
+const REAL_DEVICE_QUIET_MS: i64 = 60 * 1000;
+
+/// When an agent's verb last reached a real device, epoch ms; zero for never.
+static REAL_DEVICE_DRIVEN_MS: AtomicI64 = AtomicI64::new(0);
+
+/// An agent's verb is about to reach the real device `handle`
+/// (`agent_tools_runtime`'s phone roads). Only a device the person approved
+/// counts: a verb the device's road refuses reaches nothing, and an agent
+/// trying one must not keep the phones from answering.
+pub(crate) fn real_device_driven(handle: &str) {
+    if crate::emulator::real_phone_allowed_now(handle) {
+        REAL_DEVICE_DRIVEN_MS.store(crate::usage_runtime::epoch_ms_now(), Ordering::SeqCst);
+    }
+}
+
+/// Whether a verb at `driven_ms` still keeps the phones from writing at
+/// `now_ms`. A clock that went back keeps them from it too.
+fn driven_lately(driven_ms: i64, now_ms: i64) -> bool {
+    driven_ms > 0 && now_ms.saturating_sub(driven_ms) < REAL_DEVICE_QUIET_MS
+}
 
 /// `count` bytes from the operating system's generator.
 pub(crate) fn random_bytes<const N: usize>() -> Option<[u8; N]> {
@@ -707,6 +731,11 @@ impl Link {
         if let Ok(mut pairing) = self.core.pairing.lock() {
             pairing.clear();
         }
+        // A link turned off takes back every phone's grant to send work, as
+        // a restart does.
+        if let Ok(mut book) = self.core.book.lock() {
+            book.forget_instruct_grants();
+        }
         let look = self.look();
         self.remember(look);
         outcome
@@ -1080,6 +1109,212 @@ impl Window for AppWindow {
             decision,
         )
     }
+
+    fn instructable(&self) -> Vec<server::Instructable> {
+        let state = self.app.state::<AppState>();
+        agent_rows(&self.app)
+            .into_iter()
+            .filter_map(|row| {
+                let heard = heard_of(&state, row.agent.term);
+                let seat = seat_now(&state, &row.agent, row.task.as_deref(), heard).ok()?;
+                let raw = raw_of(&row.agent, row.worktree.as_deref(), row.task.as_deref());
+                let view = view::project(&raw).unwrap_or_else(|| view::resting(&raw));
+                Some(server::Instructable { view, seat })
+            })
+            .collect()
+    }
+
+    fn instruct_seat(&self, pane_id: &str) -> Result<String, instruction::Unready> {
+        let state = self.app.state::<AppState>();
+        let row = agent_row_of(&self.app, pane_id)?;
+        let heard = heard_of(&state, row.agent.term);
+        seat_now(&state, &row.agent, row.task.as_deref(), heard)
+    }
+
+    fn instruct(&self, pane_id: &str, seat: &str, prompt: String) -> server::InstructOutcome {
+        use instruction::Unready;
+        use server::InstructOutcome;
+        let state = self.app.state::<AppState>();
+        let Ok(row) = agent_row_of(&self.app, pane_id) else {
+            return InstructOutcome::NotFound;
+        };
+        let heard = heard_of(&state, row.agent.term);
+        match seat_now(&state, &row.agent, row.task.as_deref(), heard) {
+            Ok(standing) if standing == seat => {}
+            Err(Unready::Busy | Unready::Composing) => return InstructOutcome::Busy,
+            _ => return InstructOutcome::Changed,
+        }
+        type_at_rest(&state, row.agent.term, row.agent.agent, heard, prompt)
+    }
+
+    fn cu_targets(&self) -> Vec<instruction::CuTarget> {
+        let state = self.app.state::<AppState>();
+        let document = crate::settings_runtime::load_settings_resilient(state.settings()).document;
+        let seal = crate::emulator::real_phone_seal();
+        document
+            .emulator_real_phone_consent
+            .keys()
+            .filter(|handle| {
+                matches!(
+                    instruction::Target::parse(handle),
+                    Some(instruction::Target::Device(_))
+                ) && seal.allows(&document, handle)
+            })
+            .map(|handle| instruction::CuTarget::of(handle.as_str()))
+            .collect()
+    }
+
+    fn real_device_in_use(&self) -> bool {
+        driven_lately(
+            REAL_DEVICE_DRIVEN_MS.load(Ordering::SeqCst),
+            crate::usage_runtime::epoch_ms_now(),
+        )
+    }
+
+    fn stop_computer_use(&self) -> bool {
+        crate::cmd::settings::computer_stop(self.app.clone())
+            .get("stopped")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
+    }
+}
+
+/// What a pane's agent last reported of itself: its state and when it
+/// entered it.
+type Heard = (zerocode_core::hook::HookState, i64);
+
+fn heard_of(state: &AppState, term: u32) -> Option<Heard> {
+    state
+        .pane_states()
+        .get(&term)
+        .map(|pane| (pane.state, pane.state_started_at))
+}
+
+/// The pane a phone names and its agent, or why it holds none.
+fn agent_row_of(app: &AppHandle, pane_id: &str) -> Result<AgentRow, instruction::Unready> {
+    let term = pane_id
+        .strip_prefix("term-")
+        .and_then(|digits| digits.parse::<u32>().ok())
+        .filter(|term| format!("term-{term}") == pane_id)
+        .ok_or(instruction::Unready::NotFound)?;
+    if !app.state::<AppState>().terminals().contains_key(&term) {
+        return Err(instruction::Unready::NotFound);
+    }
+    agent_rows(app)
+        .into_iter()
+        .find(|row| row.agent.term == term)
+        .ok_or(instruction::Unready::NotAgent)
+}
+
+/// Whether `agent`'s pane takes a phone's work now, read off the window's
+/// own records, and the seat that names it.
+fn seat_now(
+    state: &AppState,
+    agent: &crate::window_runtime::PaneAgent,
+    task: Option<&str>,
+    heard: Option<Heard>,
+) -> Result<String, instruction::Unready> {
+    let term = agent.term;
+    let shell_pane = state.shell_panes().contains(&term);
+    let session = state
+        .pane_sessions()
+        .get(&term)
+        .map(|session| session.id.clone());
+    instruction::seat_of(&instruction::Pane {
+        term,
+        agent: agent.agent,
+        state: &agent.state,
+        ledger: &agent.ledger,
+        autonomy: agent.autonomy.as_ref(),
+        asking: agent.approval.is_some() || agent.ask_prompt.is_some() || agent.ask.is_some(),
+        heard_since: heard.map(|(_, since)| since),
+        shell_pane,
+        launch: crate::cmd::terminal::launch_of(state, term),
+        session: session.as_deref(),
+        task,
+        line_taken: line_taken(state, term),
+        draft: crate::human_input::line_of(term).0,
+    })
+}
+
+/// A delivery holds the pane's line or waits behind one, or an account move
+/// holds it.
+fn line_taken(state: &AppState, term: u32) -> bool {
+    let held = crate::prompt_transaction::line_is_taken(
+        &state.deliveries(),
+        &state.shell_runtime().moving_terms,
+        term,
+    );
+    held || state
+        .prompt_queue()
+        .get(&term)
+        .is_some_and(|queued| !queued.is_empty())
+}
+
+/// Type a phone's words at `term`'s agent through the window's one prompt
+/// door, the way the ledger's mail pointer types between turns: only while
+/// no prompt holds the line, and only while the agent's own report still says
+/// what it said when the pane was judged — at rest — held still from the look
+/// to the registration. The delivery then yields at the write itself to the
+/// person's draft or hand, a parked question and a relaunch, and clears
+/// nothing on the line.
+fn type_at_rest(
+    state: &AppState,
+    term: u32,
+    agent: &'static str,
+    heard: Option<Heard>,
+    prompt: String,
+) -> server::InstructOutcome {
+    use server::InstructOutcome;
+    use zerocode_core::hook::HookState;
+    let at_rest = heard.is_some_and(|(word, _)| matches!(word, HookState::Done | HookState::Idle));
+    if !at_rest {
+        return InstructOutcome::Changed;
+    }
+    let runtime = state.shell_runtime();
+    let lines = crate::prompt_transaction::PromptLines {
+        deliveries: &runtime.deliveries,
+        waiters: &runtime.delivery_waiters,
+        queue: &runtime.prompt_queue,
+        moving: &runtime.moving_terms,
+    };
+    let looked = std::cell::Cell::new(false);
+    let mut words = Some(prompt);
+    let mut handed = None;
+    crate::prompt_transaction::with_no_prompt_in_flight(&lines, term, &mut || {
+        crate::prompt_transaction::observed_then_committed(
+            &runtime.pane_states,
+            &runtime.pane_holds,
+            term,
+            &|states| {
+                looked.set(true);
+                states
+                    .get(&term)
+                    .map(|pane| (pane.state, pane.state_started_at))
+                    == heard
+            },
+            &mut || {
+                if let Some(text) = words.take() {
+                    handed = Some(crate::cmd::terminal::type_prompt_at_term(
+                        state,
+                        term,
+                        text,
+                        true,
+                        Some(agent),
+                        crate::cmd::terminal::PromptReadiness::RestingBesideADraft,
+                    ));
+                }
+            },
+        );
+    });
+    // The prompt the hold queued, and the bytes the pump left for the hold.
+    state.cadence().wake();
+    match handed {
+        Some(Ok(_)) => InstructOutcome::Accepted,
+        Some(Err(_)) => InstructOutcome::NotFound,
+        None if looked.get() => InstructOutcome::Changed,
+        None => InstructOutcome::Busy,
+    }
 }
 
 fn validate_answer_target(
@@ -1122,7 +1357,15 @@ fn project_agent(
     worktree: Option<&str>,
     task_id: Option<&str>,
 ) -> Option<PaneView> {
-    view::project(&RawPane {
+    view::project(&raw_of(agent, worktree, task_id))
+}
+
+fn raw_of<'a>(
+    agent: &'a crate::window_runtime::PaneAgent,
+    worktree: Option<&'a str>,
+    task_id: Option<&'a str>,
+) -> RawPane<'a> {
+    RawPane {
         term: agent.term,
         agent: agent.agent,
         state: &agent.state,
@@ -1137,7 +1380,7 @@ fn project_agent(
         ask: (agent.ask_from_hook && agent.approval.is_none())
             .then_some(agent.ask_prompt.as_ref())
             .flatten(),
-    })
+    }
 }
 
 /// What the window hears when a phone pairs (`ui/shell-remote.js`).
@@ -1150,7 +1393,15 @@ struct Paired {
     at_ms: i64,
 }
 
-fn panes_of(app: &AppHandle) -> Vec<PaneView> {
+/// An agent pane, the checkout it stands in and the task the ledger gave it:
+/// what the phone's rows are drawn from.
+struct AgentRow {
+    agent: crate::window_runtime::PaneAgent,
+    worktree: Option<String>,
+    task: Option<String>,
+}
+
+fn agent_rows(app: &AppHandle) -> Vec<AgentRow> {
     let state = app.state::<AppState>();
     let agents = crate::cmd::board::pane_agents(app.state::<AppState>());
     let ledger = crate::orchestration::board_ledger_snapshot();
@@ -1158,8 +1409,8 @@ fn panes_of(app: &AppHandle) -> Vec<PaneView> {
     // when the folder is inside one. Only its last segment leaves this file.
     let cwds = state.pane_cwds().clone();
     agents
-        .iter()
-        .filter_map(|agent| {
+        .into_iter()
+        .map(|agent| {
             let worktree = crate::pane_runtime::seated_worktree(&state, agent.term).or_else(|| {
                 cwds.get(&agent.term).map(|cwd| {
                     crate::pane_cwd_runtime::checkout_of(cwd).unwrap_or_else(|| cwd.clone())
@@ -1170,8 +1421,19 @@ fn panes_of(app: &AppHandle) -> Vec<PaneView> {
                 .iter()
                 .find(|row| row.term == Some(agent.term))
                 .map(|row| row.task_id.clone());
-            project_agent(agent, worktree.as_deref(), task.as_deref())
+            AgentRow {
+                agent,
+                worktree,
+                task,
+            }
         })
+        .collect()
+}
+
+fn panes_of(app: &AppHandle) -> Vec<PaneView> {
+    agent_rows(app)
+        .iter()
+        .filter_map(|row| project_agent(&row.agent, row.worktree.as_deref(), row.task.as_deref()))
         .collect()
 }
 
@@ -1360,6 +1622,34 @@ pub(crate) async fn phone_link_set_device_can_answer(
     blocking(move || {
         let link = the_link()?;
         link.write_book(|book| book.set_grants(&id, can_answer, can_approve_bots));
+        Ok(link.status())
+    })
+    .await
+}
+
+/// The person's grant to one phone to send work to an agent here, and to
+/// stop Computer Use. Held in memory only, bound to the phone's token, so a
+/// restart or the link turned off asks again; a phone it did not reach is
+/// an error, never a quiet success.
+#[tauri::command]
+pub(crate) async fn phone_link_set_device_can_instruct(
+    id: String,
+    can_instruct: bool,
+) -> Result<LinkStatus, String> {
+    let _crumb = crate::crumbs::Command::enter("phone_link_set_device_can_instruct");
+    blocking(move || {
+        let link = the_link()?;
+        let set = link
+            .core
+            .book
+            .lock()
+            .map(|mut book| {
+                book.set_can_instruct(&id, can_instruct) && book.can_instruct(&id) == can_instruct
+            })
+            .unwrap_or(false);
+        if !set {
+            return Err("phone_link_device_not_found: that phone is not paired".to_string());
+        }
         Ok(link.status())
     })
     .await
@@ -1623,6 +1913,18 @@ mod tests {
     fn random_bytes_are_not_all_zero() {
         let bytes = super::random_bytes::<32>().expect("os random");
         assert!(bytes.iter().any(|byte| *byte != 0));
+    }
+
+    /// A paired phone may be the real device an agent drives: for a while
+    /// after its last verb, no phone answers, approves or sends work.
+    #[test]
+    fn a_real_device_driven_a_moment_ago_keeps_the_phones_from_writing() {
+        use super::{REAL_DEVICE_QUIET_MS, driven_lately};
+        assert!(!driven_lately(0, 1_000), "never driven");
+        assert!(driven_lately(1_000, 1_000));
+        assert!(driven_lately(1_000, 1_000 + REAL_DEVICE_QUIET_MS - 1));
+        assert!(!driven_lately(1_000, 1_000 + REAL_DEVICE_QUIET_MS));
+        assert!(driven_lately(5_000, 1_000), "a clock that went back");
     }
 
     /// The real road on the machine that runs it, by hand only: this
