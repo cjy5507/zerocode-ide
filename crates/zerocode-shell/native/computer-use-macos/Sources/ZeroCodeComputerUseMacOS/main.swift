@@ -3277,6 +3277,9 @@ final class Provider {
         }
         func requireWindow() throws {
             try self.requireValueWindow(found, in: snapshot)
+            // The request may have scrolled already. A stop followed by
+            // resume during the window check still revokes the write.
+            try context.requireInput()
             try OperatorHandHost.sleep(nanoseconds: 0)
         }
         func beforeScroll() throws { try deadline.beforeSend(requireWindow: requireWindow) }
