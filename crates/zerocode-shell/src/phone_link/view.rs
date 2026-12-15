@@ -139,7 +139,11 @@ fn task_word(task_id: Option<&str>) -> Option<String> {
 }
 
 pub(crate) fn project(raw: &RawPane<'_>) -> Option<PaneView> {
-    let bucket = Bucket::of_pane(raw.state, raw.ledger, raw.autonomy);
+    let bucket = match Bucket::of_pane(raw.state, raw.ledger, raw.autonomy) {
+        // The phone has no idle column, so a finished turn with a pause behind it stays done.
+        Bucket::Idle if Bucket::of_word(raw.state) == Bucket::Done => Bucket::Done,
+        bucket => bucket,
+    };
     let group = match bucket {
         Bucket::Attention => "attention",
         Bucket::Working => "working",

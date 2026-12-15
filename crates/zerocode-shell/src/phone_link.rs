@@ -2122,12 +2122,14 @@ mod tests {
 
         // A finished run stays on the phone: no one there has seen it yet.
         assert_eq!(group(&pane("done", "", None)), Some("done"));
-        // A running goal keeps a finished turn at work; a paused one rests.
+        // A running goal keeps a finished turn at work.
         assert_eq!(
             group(&pane("done", "", Some(goal("running")))),
             Some("working")
         );
-        assert_eq!(group(&pane("done", "", Some(goal("paused")))), None);
+        // The phone has no idle column, so a paused goal's finished turn stays done.
+        assert_eq!(group(&pane("done", "", Some(goal("paused")))), Some("done"));
+        assert_eq!(group(&pane("idle", "", None)), None);
         // A pause never silences a question the agent is asking.
         let paused_asking = pane("needs-attention", "", Some(goal("paused")));
         assert_eq!(group(&paused_asking), Some("attention"));
