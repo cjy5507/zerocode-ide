@@ -1284,17 +1284,24 @@ fn dacl_is_private(dacl: Option<&[AccessEntry]>, owner: &str, user: &str) -> boo
 }
 
 #[cfg(windows)]
+pub use windows_root::handle_is_private;
+
+#[cfg(windows)]
 mod windows_root {
-    //! A directory's owner and DACL, and this process's account, read as
-    //! SID strings for [`super::dacl_is_private`].
+    //! A directory's or a file's owner and DACL, read by its name or through
+    //! an open handle, and this process's account, read as SID strings for
+    //! [`super::dacl_is_private`].
 
     use super::AccessEntry;
     use std::os::windows::ffi::OsStrExt as _;
+    use std::os::windows::io::{AsRawHandle as _, BorrowedHandle};
     use std::path::Path;
     use std::ptr::null_mut;
-    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, HANDLE, LocalFree};
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_SUCCESS, HANDLE, LocalFree, WIN32_ERROR,
+    };
     use windows_sys::Win32::Security::Authorization::{
-        ConvertSidToStringSidW, GetNamedSecurityInfoW, SE_FILE_OBJECT,
+        ConvertSidToStringSidW, GetNamedSecurityInfoW, GetSecurityInfo, SE_FILE_OBJECT,
     };
     use windows_sys::Win32::Security::{
         ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, DACL_SECURITY_INFORMATION, GetAce,
@@ -1310,26 +1317,63 @@ mod windows_root {
     /// its security descriptor or this process's account cannot be read,
     /// which the caller refuses like an open root.
     pub(super) fn is_private(root: &Path) -> Option<bool> {
-        let user = current_user()?;
         let wide: Vec<u16> = root.as_os_str().encode_wide().chain(Some(0)).collect();
+        private_by(|owner, dacl, descriptor| {
+            // SAFETY: `wide` is NUL-terminated and outlives the call; the
+            // out-pointers are `private_by`'s live locals.
+            unsafe {
+                GetNamedSecurityInfoW(
+                    wide.as_ptr(),
+                    SE_FILE_OBJECT,
+                    OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                    owner,
+                    null_mut(),
+                    dacl,
+                    null_mut(),
+                    descriptor,
+                )
+            }
+        })
+    }
+
+    /// Whether the file or folder open as `handle` is private by the rule a
+    /// verification root is held to (`dacl_is_private`): owned by this
+    /// process's account, SYSTEM or Administrators, and reaching nobody but
+    /// its owner, that account, SYSTEM and Administrators. The owner and DACL
+    /// are the open object's own, so a name swapped after the open changes
+    /// nothing. `None` when they or this process's account cannot be read — a
+    /// handle opened without `READ_CONTROL` among them — which a caller
+    /// refuses like a reachable file.
+    pub fn handle_is_private(handle: BorrowedHandle<'_>) -> Option<bool> {
+        private_by(|owner, dacl, descriptor| {
+            // SAFETY: `handle` is open for the whole borrow; the out-pointers
+            // are `private_by`'s live locals.
+            unsafe {
+                GetSecurityInfo(
+                    handle.as_raw_handle(),
+                    SE_FILE_OBJECT,
+                    OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                    owner,
+                    null_mut(),
+                    dacl,
+                    null_mut(),
+                    descriptor,
+                )
+            }
+        })
+    }
+
+    /// [`super::dacl_is_private`] of the owner and DACL that `query` reads
+    /// into the out-pointers it is handed; the descriptor it allocates is
+    /// freed here.
+    fn private_by(
+        query: impl FnOnce(*mut PSID, *mut *mut ACL, *mut PSECURITY_DESCRIPTOR) -> WIN32_ERROR,
+    ) -> Option<bool> {
+        let user = current_user()?;
         let mut owner: PSID = null_mut();
         let mut dacl: *mut ACL = null_mut();
         let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
-        // SAFETY: `wide` is NUL-terminated and outlives the call; the four
-        // out-pointers are live locals; the descriptor is freed below.
-        let status = unsafe {
-            GetNamedSecurityInfoW(
-                wide.as_ptr(),
-                SE_FILE_OBJECT,
-                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
-                &mut owner,
-                null_mut(),
-                &mut dacl,
-                null_mut(),
-                &mut descriptor,
-            )
-        };
-        if status != ERROR_SUCCESS {
+        if query(&raw mut owner, &raw mut dacl, &raw mut descriptor) != ERROR_SUCCESS {
             return None;
         }
         let owner = sid_string(owner);
@@ -1338,8 +1382,8 @@ mod windows_root {
         } else {
             entries_of(dacl).map(Some)
         };
-        // SAFETY: the descriptor GetNamedSecurityInfoW allocated; `owner`
-        // and `dacl` point into it and are not used past this line.
+        // SAFETY: the descriptor `query` allocated; `owner` and `dacl` point
+        // into it and are not used past this line.
         unsafe {
             LocalFree(descriptor);
         }
@@ -1347,7 +1391,7 @@ mod windows_root {
     }
 
     fn entries_of(dacl: *mut ACL) -> Option<Vec<AccessEntry>> {
-        // SAFETY: a DACL GetNamedSecurityInfoW returned, alive with its
+        // SAFETY: a DACL `private_by`'s query returned, alive with its
         // descriptor for the whole walk.
         let count = unsafe { (*dacl).AceCount };
         let mut entries = Vec::with_capacity(usize::from(count));
@@ -1527,6 +1571,42 @@ mod root_privacy_tests {
             ANOTHER,
             ME
         ));
+    }
+}
+
+#[cfg(all(test, windows))]
+mod handle_privacy_tests {
+    //! [`super::handle_is_private`] reads the open file's own DACL.
+
+    use std::os::windows::io::AsHandle as _;
+    use std::path::Path;
+    use std::process::Command;
+
+    fn icacls(path: &Path, words: &[&str]) {
+        let output = Command::new("icacls")
+            .arg(path)
+            .args(words)
+            .output()
+            .expect("icacls runs");
+        assert!(output.status.success(), "icacls {words:?}");
+    }
+
+    /// A file only OWNER RIGHTS may reach is private, and the same open file
+    /// is not once Everyone may read it.
+    #[test]
+    fn an_open_file_is_private_until_its_dacl_reaches_another_account() {
+        let scratch = tempfile::tempdir().expect("a scratch folder");
+        let path = scratch.path().join("secret");
+        std::fs::write(&path, b"secret").expect("a file");
+        icacls(&path, &["/inheritance:r", "/grant:r", "*S-1-3-4:F"]);
+        let file = std::fs::File::open(&path).expect("its owner opens it");
+        assert_eq!(super::handle_is_private(file.as_handle()), Some(true));
+        icacls(&path, &["/grant", "*S-1-1-0:R"]);
+        assert_eq!(
+            super::handle_is_private(file.as_handle()),
+            Some(false),
+            "Everyone may read it"
+        );
     }
 }
 

@@ -519,12 +519,16 @@ fn secret_text(bytes: &[u8]) -> Option<&str> {
 }
 
 /// The secret file opened for reading, when it is a plain file — no link,
-/// pipe or folder ([`crate::plain_read::open_plain`]) — that belongs to this
-/// user and that nobody else may read or write.
+/// pipe or folder ([`crate::plain_read::open_plain`]) — below folders that
+/// are not links either ([`through_real_folders`]), that belongs to this user
+/// and that nobody else may read or write.
 #[cfg(unix)]
 fn private_file(path: &Path) -> Option<std::fs::File> {
     use std::os::unix::fs::MetadataExt as _;
 
+    if !through_real_folders(path) {
+        return None;
+    }
     let file = crate::plain_read::open_plain(path)?;
     let metadata = file.metadata().ok()?;
     // SAFETY: `geteuid` reads this process's effective user id; it has no
@@ -533,15 +537,30 @@ fn private_file(path: &Path) -> Option<std::fs::File> {
     (metadata.uid() == user && (metadata.mode() & 0o077) == 0).then_some(file)
 }
 
+/// Whether every folder above `path`, from the root down, is a folder itself
+/// and not a link to one: the file read is the one the path names.
+#[cfg(unix)]
+fn through_real_folders(path: &Path) -> bool {
+    let mut folders = path.components();
+    folders.next_back();
+    let mut walked = std::path::PathBuf::new();
+    folders.all(|part| {
+        walked.push(part);
+        std::fs::symlink_metadata(&walked).is_ok_and(|metadata| metadata.is_dir())
+    })
+}
+
 /// The secret file opened for reading, when it is a plain file
 /// ([`crate::plain_read::open_plain`]) inside this user's profile folder on a
-/// local disk, and neither it nor a folder between it and the profile is a
-/// reparse point (a link or a junction). The profile folder's access list
-/// admits its owner, SYSTEM and Administrators only; the file's own access
-/// list is not read here.
+/// local disk, neither it nor a folder between it and the profile is a
+/// reparse point (a link or a junction), and the opened file's own owner and
+/// access list keep it to this user, SYSTEM and Administrators
+/// ([`zerocode_orchestrator::test_evidence::handle_is_private`]). An access
+/// list that cannot be read refuses the file.
 #[cfg(windows)]
 fn private_file(path: &Path) -> Option<std::fs::File> {
     use std::os::windows::fs::MetadataExt as _;
+    use std::os::windows::io::AsHandle as _;
     use std::path::Prefix;
     use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 
@@ -568,7 +587,9 @@ fn private_file(path: &Path) -> Option<std::fs::File> {
             return None;
         }
     }
-    crate::plain_read::open_plain(path)
+    let file = crate::plain_read::open_plain(path)?;
+    let private = zerocode_orchestrator::test_evidence::handle_is_private(file.as_handle());
+    (private == Some(true)).then_some(file)
 }
 
 /// Elsewhere nothing here can tell that only this user can read the file.
@@ -1048,9 +1069,12 @@ mod tests {
         use std::os::unix::fs::PermissionsExt as _;
 
         let scratch = tempfile::tempdir().expect("a scratch folder");
+        // The folder's real path: macOS reaches its temporary folders through
+        // the `/var` link, and a link on the way is refused.
+        let root = scratch.path().canonicalize().expect("its real path");
         let strong = fresh_secret();
         let write = |name: &str, body: &[u8], mode: u32| {
-            let path = scratch.path().join(name);
+            let path = root.join(name);
             std::fs::write(&path, body).expect("a file");
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode))
                 .expect("its mode");
@@ -1086,15 +1110,32 @@ mod tests {
         assert!(read_secret(&huge).is_none(), "past the size limit");
 
         let real = write("real", strong.as_bytes(), 0o600);
-        let link = scratch.path().join("link");
+        let link = root.join("link");
         std::os::unix::fs::symlink(&real, &link).expect("a link");
         assert!(read_secret(&link).is_none(), "a link to a good file");
-        std::fs::create_dir(scratch.path().join("sub")).expect("a folder");
-        let around = scratch.path().join("sub").join("..").join("real");
-        assert!(read_secret(&around).is_none(), "a path through ..");
-        assert!(read_secret(scratch.path()).is_none(), "a folder");
+        std::fs::create_dir(root.join("sub")).expect("a folder");
+        let deeper = write("sub/real", strong.as_bytes(), 0o600);
         assert!(
-            read_secret(&scratch.path().join("missing")).is_none(),
+            read_secret(&deeper).is_some(),
+            "a good file in a real folder"
+        );
+        let linked = root.join("linked");
+        std::os::unix::fs::symlink(&root, &linked).expect("a linked folder");
+        let through_parent = linked.join("real");
+        for (what, path) in [
+            ("a linked parent", &through_parent),
+            (
+                "a linked folder further up",
+                &linked.join("sub").join("real"),
+            ),
+        ] {
+            assert!(read_secret(path).is_none(), "a good file through {what}");
+        }
+        let around = root.join("sub").join("..").join("real");
+        assert!(read_secret(&around).is_none(), "a path through ..");
+        assert!(read_secret(&root).is_none(), "a folder");
+        assert!(
+            read_secret(&root.join("missing")).is_none(),
             "a missing file"
         );
         assert!(
@@ -1113,6 +1154,10 @@ mod tests {
         assert!(!relay.online(), "online before any run");
         let refusals = [
             (OsStr::new("relay.example.com:24080"), link.as_os_str()),
+            (
+                OsStr::new("relay.example.com:24080"),
+                through_parent.as_os_str(),
+            ),
             (OsStr::new("127.0.0.1:24080"), real.as_os_str()),
             (
                 OsStr::from_bytes(b"relay.example.com:2408\xff"),

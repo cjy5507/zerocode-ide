@@ -5,8 +5,9 @@
 #   zeroide-relay.sh --port PORT --secret-file /ABSOLUTE/PATH [--bind IPV4] [--check]
 #
 #   --port         the PC's tunnel port: 443, or 1024-65535 but not 7835
-#   --secret-file  a plain file only this user can read, holding one line of
-#                  32 to 512 characters from A-Z a-z 0-9 - . _ ~ + / =
+#   --secret-file  a plain file only this user can read, named by a path with
+#                  no link in it, holding one line of 32 to 512 characters
+#                  from A-Z a-z 0-9 - . _ ~ + / =
 #   --bind         where both ports listen; 127.0.0.1 unless named, so a
 #                  forgotten flag never opens a public listener
 #   --check        check everything, say where it would listen, and exit
@@ -85,6 +86,11 @@ esac
 case /$secret_file/ in
     */../* | */./*) refuse "--secret-file must not pass through . or .." ;;
 esac
+folder=${secret_file%/*}
+while [ -n "$folder" ]; do
+    [ ! -L "$folder" ] || refuse "a folder on the secret file's path is a link; name its real path"
+    folder=${folder%/*}
+done
 if [ -L "$secret_file" ] || [ ! -f "$secret_file" ]; then
     refuse "the secret file must be a plain file, not a link"
 fi
