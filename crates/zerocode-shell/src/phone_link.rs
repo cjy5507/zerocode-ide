@@ -67,8 +67,16 @@ static REAL_DEVICE_DRIVEN_MS: AtomicI64 = AtomicI64::new(0);
 /// trying one must not keep the phones from answering.
 pub(crate) fn real_device_driven(handle: &str) {
     if crate::emulator::real_phone_allowed_now(handle) {
-        REAL_DEVICE_DRIVEN_MS.store(crate::usage_runtime::epoch_ms_now(), Ordering::SeqCst);
+        mark_real_device_input();
     }
+}
+
+/// A phone is being driven as an input device now — an agent's verb on a
+/// real device the person approved, or a mirrored phone's input: for
+/// [`REAL_DEVICE_QUIET_MS`] after it, no phone answers, approves or sends
+/// work.
+pub(crate) fn mark_real_device_input() {
+    REAL_DEVICE_DRIVEN_MS.store(crate::usage_runtime::epoch_ms_now(), Ordering::SeqCst);
 }
 
 /// Whether a verb at `driven_ms` still keeps the phones from writing at

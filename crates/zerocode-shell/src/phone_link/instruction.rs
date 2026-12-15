@@ -44,6 +44,7 @@ pub(crate) const MAX_REQUESTS: usize = 64;
 const MAX_HANDLE_DIGITS: usize = 16;
 const KEY_MAC_BYTES: usize = 16;
 const KEY_CONTEXT: &[u8] = b"zerocode-phone-instruct-v1";
+const SEAT_CONTEXT: &[u8] = b"zerocode-phone-instruct-seat-v1";
 
 /// Where the agent is asked to do the work.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -314,26 +315,45 @@ impl Keys {
     }
 
     fn at(&self, device: &str, token: &str, seat: &str, window: i64) -> Option<String> {
-        let secret = self.secret.as_ref()?;
         let window_text = window.to_string();
-        let mut message = Vec::new();
-        for part in [
+        let mac = self.mac(&[
             KEY_CONTEXT,
             device.as_bytes(),
             token.as_bytes(),
             window_text.as_bytes(),
             seat.as_bytes(),
-        ] {
+        ])?;
+        Some(format!("{window:x}.{mac}"))
+    }
+
+    /// The pane's name for this phone across key renewals: the same while the
+    /// phone, its grant and the pane's seat stand, made for another use than
+    /// a key, so no key is ever taken for it.
+    pub(crate) fn seat_tag(&self, device: &str, token: &str, seat: &str) -> Option<String> {
+        self.mac(&[
+            SEAT_CONTEXT,
+            device.as_bytes(),
+            token.as_bytes(),
+            seat.as_bytes(),
+        ])
+    }
+
+    /// A MAC of `parts` under this listener's secret, in hex.
+    fn mac(&self, parts: &[&[u8]]) -> Option<String> {
+        let secret = self.secret.as_ref()?;
+        let mut message = Vec::new();
+        for part in parts {
             message.extend_from_slice(&part.len().to_le_bytes());
             message.extend_from_slice(part);
         }
         // HKDF's extract step is HMAC-SHA-256 keyed by its salt (RFC 5869 §2.2).
         let (mac, _) = Hkdf::<Sha256>::extract(Some(secret.as_slice()), &message);
-        let mut key = format!("{window:x}.");
-        for byte in &mac.as_slice()[..KEY_MAC_BYTES] {
-            key.push_str(&format!("{byte:02x}"));
-        }
-        Some(key)
+        Some(
+            mac.as_slice()[..KEY_MAC_BYTES]
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect(),
+        )
     }
 
     pub(crate) fn check(
@@ -771,6 +791,42 @@ mod tests {
             Keys::new(None).check(&key, "d1", "hash-1", "seat", now),
             KeyVerdict::Malformed
         );
+    }
+
+    #[test]
+    fn a_seat_tag_holds_across_key_renewals_and_is_never_a_key() {
+        let keys = Keys::new(Some([7; 32]));
+        let tag = keys.seat_tag("d1", "hash-1", "seat").expect("a tag");
+        assert_eq!(keys.seat_tag("d1", "hash-1", "seat"), Some(tag.clone()));
+        for (device, token, seat) in [
+            ("d2", "hash-1", "seat"),
+            ("d1", "hash-2", "seat"),
+            ("d1", "hash-1", "other seat"),
+        ] {
+            assert_ne!(
+                keys.seat_tag(device, token, seat),
+                Some(tag.clone()),
+                "{device} {token} {seat}"
+            );
+        }
+        assert_ne!(
+            Keys::new(Some([8; 32])).seat_tag("d1", "hash-1", "seat"),
+            Some(tag.clone()),
+            "another listener's tag"
+        );
+        let now = 10 * KEY_WINDOW_MS;
+        let key = keys.mint("d1", "hash-1", "seat", now).unwrap();
+        assert!(!key.contains(&tag), "a key carries the tag");
+        assert_eq!(
+            keys.check(&tag, "d1", "hash-1", "seat", now),
+            KeyVerdict::Malformed
+        );
+        assert_eq!(
+            keys.check(&format!("{:x}.{tag}", 10), "d1", "hash-1", "seat", now),
+            KeyVerdict::Changed,
+            "a tag in a key's place"
+        );
+        assert_eq!(Keys::new(None).seat_tag("d1", "hash-1", "seat"), None);
     }
 
     #[test]

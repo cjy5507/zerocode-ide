@@ -610,6 +610,8 @@ impl Core {
             pane: PaneView,
             #[serde(rename = "instructKey", skip_serializing_if = "Option::is_none")]
             instruct_key: Option<String>,
+            #[serde(rename = "instructSeat", skip_serializing_if = "Option::is_none")]
+            instruct_seat: Option<String>,
         }
         let can_answer = self.device_can_answer(device);
         let grant = self.instruct_grant(device);
@@ -619,6 +621,7 @@ impl Core {
             .map(|pane| Row {
                 pane,
                 instruct_key: None,
+                instruct_seat: None,
             })
             .collect();
         let mut targets = Vec::new();
@@ -626,11 +629,16 @@ impl Core {
             let now = window.now_ms();
             for found in window.instructable() {
                 let key = self.keys.mint(device, token, &found.seat, now);
+                let seat = self.keys.seat_tag(device, token, &found.seat);
                 match rows.iter_mut().find(|row| row.pane.id == found.view.id) {
-                    Some(row) => row.instruct_key = key,
+                    Some(row) => {
+                        row.instruct_key = key;
+                        row.instruct_seat = seat;
+                    }
                     None => rows.push(Row {
                         pane: found.view,
                         instruct_key: key,
+                        instruct_seat: seat,
                     }),
                 }
             }
@@ -2368,6 +2376,78 @@ mod tests {
             .and_then(|row| row["instructKey"].as_str().map(str::to_string))
     }
 
+    fn seat_of_row(listed: &serde_json::Value, pane: &str) -> Option<String> {
+        listed["panes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == pane)
+            .and_then(|row| row["instructSeat"].as_str().map(str::to_string))
+    }
+
+    #[test]
+    fn a_pane_keeps_its_seat_across_key_renewals_and_loses_it_when_the_pane_or_grant_changes() {
+        let core = core();
+        let win = work_window();
+        let (bearer, id) = work_phone(&core, true);
+        let first = panes_for(&core, &win, &bearer);
+        let seat = seat_of_row(&first, "term-4").expect("a seat");
+        let key = key_of(&first, "term-4").expect("a key");
+        assert!(
+            !seat.contains("seat-4"),
+            "the seat names what it is made of"
+        );
+        assert_ne!(seat_of_row(&first, "term-5"), Some(seat.clone()));
+
+        win.now.store(
+            1_000 + instruction::KEY_WINDOW_MS,
+            std::sync::atomic::Ordering::SeqCst,
+        );
+        let renewed = panes_for(&core, &win, &bearer);
+        assert_eq!(
+            seat_of_row(&renewed, "term-4"),
+            Some(seat.clone()),
+            "a renewal"
+        );
+        assert_ne!(key_of(&renewed, "term-4"), Some(key.clone()), "no renewal");
+
+        win.seats.lock().unwrap()[1].1 = Ok("seat-4-later".into());
+        let moved = panes_for(&core, &win, &bearer);
+        assert_ne!(
+            seat_of_row(&moved, "term-4"),
+            Some(seat.clone()),
+            "a new session"
+        );
+        let send = |key: &str| {
+            refused(instruct(
+                &core,
+                &win,
+                &bearer,
+                &work("term-4", key, "pc", "Open Maps", &fresh()),
+            ))
+        };
+        assert_eq!(send(&key), (409, "pane-changed".into()));
+        win.seats.lock().unwrap()[1].1 = Ok("seat-4".into());
+
+        assert!(core.book.lock().unwrap().set_can_instruct(&id, false));
+        assert!(core.book.lock().unwrap().set_can_instruct(&id, true));
+        let regranted = panes_for(&core, &win, &bearer);
+        assert_ne!(
+            seat_of_row(&regranted, "term-4"),
+            Some(seat),
+            "a grant given again"
+        );
+        assert_eq!(
+            send(&key),
+            (409, "pane-changed".into()),
+            "a key from before the grant was taken back"
+        );
+        assert!(win.sent.lock().unwrap().is_empty());
+        let fresh_key = key_of(&regranted, "term-4").unwrap();
+        assert_eq!(send(&fresh_key), (200, String::new()));
+        assert_eq!(win.sent.lock().unwrap().len(), 1);
+    }
+
     fn work(pane: &str, key: &str, target: &str, text: &str, request: &str) -> serde_json::Value {
         json!({
             "pane": pane,
@@ -2423,7 +2503,10 @@ mod tests {
         let rows = listed["panes"].as_array().unwrap();
         let ids: Vec<&str> = rows.iter().map(|row| row["id"].as_str().unwrap()).collect();
         assert_eq!(ids, ["term-3", "term-4"], "an idle agent was listed");
-        assert!(rows.iter().all(|row| row.get("instructKey").is_none()));
+        assert!(
+            rows.iter()
+                .all(|row| row.get("instructKey").is_none() && row.get("instructSeat").is_none())
+        );
 
         let answer = instruct(
             &core,
@@ -2509,9 +2592,24 @@ mod tests {
             (sent[0].0.as_str(), sent[0].1.as_str()),
             ("term-4", "seat-4")
         );
-        assert!(sent[0].2.starts_with("[ZeroCode phone request]"));
-        assert!(sent[0].2.contains("this PC, with desktop Computer Use"));
-        assert!(sent[0].2.ends_with(&format!("\n\n{words}")));
+        assert_eq!(
+            sent[0].2,
+            instruction::prompt_for(&Target::Pc, words),
+            "the words handed over are the one line made for them"
+        );
+        assert!(sent[0].2.starts_with("[ZeroCode phone request] "));
+        assert!(
+            sent[0]
+                .2
+                .contains(" to be done on this PC with desktop Computer Use")
+        );
+        assert!(sent[0].2.ends_with(&format!(" Request: {words}")));
+        assert_eq!(sent[0].2.matches("Request: ").count(), 1);
+        assert!(
+            !sent[0].2.contains(['\n', '\r', '\u{1b}']),
+            "a line break or an escape reached the agent: {:?}",
+            sent[0].2
+        );
 
         let again = instruct(
             &core,

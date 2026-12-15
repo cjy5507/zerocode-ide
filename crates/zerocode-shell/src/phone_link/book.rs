@@ -62,12 +62,31 @@ pub(crate) struct Device {
     /// it existed approves nothing.
     #[serde(default)]
     pub(crate) can_approve_bots: bool,
-    /// The token hash this phone was allowed to send work to an agent under.
-    /// Held while the window runs and never written or read with the file:
-    /// every start asks the person again, a value typed into the file grants
-    /// nothing, and a token that changes under the row ends the grant.
+    /// This phone's grant to send work to an agent. Held while the window
+    /// runs and never written or read with the file: every start asks the
+    /// person again, a value typed into the file grants nothing, and a token
+    /// that changes under the row ends the grant.
     #[serde(skip)]
-    pub(crate) instruct_grant: Option<String>,
+    pub(crate) instruct_grant: Option<InstructGrant>,
+}
+
+/// A phone's grant to send work: the token it was given under, and a value
+/// drawn for this grant alone, so what was made under a grant taken back
+/// opens nothing once the grant is given again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct InstructGrant {
+    token_hash: String,
+    drawn: String,
+}
+
+impl Device {
+    /// What the phone's keys are made under while its grant stands.
+    fn instruct_binding(&self) -> Option<String> {
+        self.instruct_grant
+            .as_ref()
+            .filter(|grant| grant.token_hash == self.token_hash)
+            .map(|grant| format!("{}.{}", grant.token_hash, grant.drawn))
+    }
 }
 
 /// A browser's push subscription, as `PushSubscription.toJSON()` gives it.
@@ -210,17 +229,27 @@ impl Book {
         let Some(device) = self.devices.iter_mut().find(|device| device.id == id) else {
             return false;
         };
-        device.instruct_grant = allowed.then(|| device.token_hash.clone());
+        if !allowed {
+            device.instruct_grant = None;
+            return true;
+        }
+        let Some(drawn) = super::random_bytes::<16>() else {
+            return false;
+        };
+        device.instruct_grant = Some(InstructGrant {
+            token_hash: device.token_hash.clone(),
+            drawn: drawn.iter().map(|byte| format!("{byte:02x}")).collect(),
+        });
         true
     }
 
-    /// The token hash a phone's standing grant to send work is bound to.
+    /// What a phone's standing grant to send work is bound to: its token and
+    /// this grant.
     pub(crate) fn instruct_grant(&self, id: &str) -> Option<String> {
         self.devices
             .iter()
             .find(|device| device.id == id)
-            .filter(|device| device.instruct_grant.as_deref() == Some(device.token_hash.as_str()))
-            .map(|device| device.token_hash.clone())
+            .and_then(Device::instruct_binding)
     }
 
     pub(crate) fn can_instruct(&self, id: &str) -> bool {
@@ -267,7 +296,7 @@ impl Book {
                 push: device.push.is_some(),
                 can_answer: device.can_answer,
                 can_approve_bots: device.can_answer && device.can_approve_bots,
-                can_instruct: device.instruct_grant.as_deref() == Some(device.token_hash.as_str()),
+                can_instruct: device.instruct_binding().is_some(),
             })
             .collect()
     }
@@ -766,10 +795,8 @@ mod tests {
         assert!(book.set_can_instruct("d1", true));
         assert!(book.can_instruct("d1"));
         assert!(book.views()[0].can_instruct);
-        assert_eq!(
-            book.instruct_grant("d1").as_deref(),
-            Some(token_hash("fixture-token").as_str())
-        );
+        let first = book.instruct_grant("d1").expect("granted");
+        assert!(first.starts_with(&token_hash("fixture-token")));
         book.set_grants("d1", false, Some(false));
         assert!(
             book.can_instruct("d1"),
@@ -779,6 +806,12 @@ mod tests {
         assert!(book.set_can_instruct("d1", false));
         assert!(!book.can_instruct("d1"));
         assert!(!book.views()[0].can_instruct);
+        assert!(book.set_can_instruct("d1", true));
+        assert_ne!(
+            book.instruct_grant("d1"),
+            Some(first),
+            "a grant given again is the grant taken back"
+        );
         assert!(!book.set_can_instruct("missing", true));
         assert!(!book.can_instruct("missing"));
     }
