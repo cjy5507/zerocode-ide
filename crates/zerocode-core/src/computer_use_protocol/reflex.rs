@@ -614,6 +614,7 @@ pub fn validate(plan: ReflexPlan) -> Result<ValidatedPlan, ReflexError> {
     }
     let mut detector_ids = BTreeSet::new();
     let mut work = 0_u64;
+    let mut samples = 0_u64;
     for detector in &plan.detectors {
         if !identifier(&detector.id) {
             return Err(ReflexError::Id);
@@ -669,8 +670,14 @@ pub fn validate(plan: ReflexPlan) -> Result<ValidatedPlan, ReflexError> {
         {
             return Err(ReflexError::Unsupported);
         }
-        game_state::validate_color(color, &detector.roi, &game_state::LIMITS)
+        let cost = game_state::validate_color(color, &detector.roi, &game_state::LIMITS)
             .map_err(|_| ReflexError::Perception)?;
+        // One tick reads every detector out of one sample budget: past it the
+        // last ones would never be read.
+        samples = samples.checked_add(cost).ok_or(ReflexError::Budget)?;
+        if samples > game_state::LIMITS.max_tick_samples {
+            return Err(ReflexError::Budget);
+        }
         // A pick chooses among blobs: a cells layout has none to choose among.
         if !detector.pick.is_first() && !matches!(color.layout, Layout::Blobs { .. }) {
             return Err(ReflexError::Unsupported);

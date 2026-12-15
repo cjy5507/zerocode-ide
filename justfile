@@ -96,6 +96,8 @@ tools-test:
     t tools/computer-bench/test_fixture_support.py; \
     t tools/computer-bench/test_fixture_rts.py; \
     t tools/computer-bench/long-form/test_long_form.py; \
+    t tools/game-state-probe/test_summarize.py; \
+    macos beside "builds the game-state probe with swiftc and the helper's Core sources" tools/game-state-probe/test_probe.py; \
     t tools/tests/test_decision_shadow_summary.py; \
     t tools/tests/test_jev_token_diet_baseline.py; \
     t tools/tests/test_hedge_replay_seed.py; \

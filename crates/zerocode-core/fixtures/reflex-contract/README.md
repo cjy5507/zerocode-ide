@@ -31,6 +31,21 @@ re-hashed under version 2 with a valid spec on each colour detector, and
 `valid_cells` are the cases version 2 adds. A version-1 plan is refused,
 never read as a colour detector with nothing to read its ROI with.
 
+## The samples one tick reads (t-189675)
+
+One tick reads every detector out of one sample budget, so the plan's
+detectors are held to it together: the sum of the samples
+`game_state::validate_color` answers for each — its layout's and one per
+anchor — is at most the perception table's `max_tick_samples`. The limit
+itself is allowed; one more, or a sum that overflows, is `budget`. It is read
+right after each detector's spec, before its pick. `samples_under_limit`,
+`samples_at_limit` and `samples_over_limit` are one plan, a board of cells and
+a field of blobs, whose field names no anchor, one and two: each detector
+alone is inside `max_detector_samples`, and only the sum tells the three
+apart. The helper's kernel reads all three in
+`testAPlanAtTheTicksSampleLimitReadsEveryDetector`. A tick's time,
+`max_tick_ns`, is no part of this: the kernel still holds each reading to it.
+
 ## A detector's pick (t-10223 R8)
 
 A colour detector may carry `pick`: which blob its target follows when it

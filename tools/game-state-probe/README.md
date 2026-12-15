@@ -24,8 +24,11 @@ buffer the display stream hands the helper. Outputs belong outside git.
   and motion kernels no plan runs yet over fixed ROIs. Every row records the
   load before and after.
 - `summarize.py <out.json>` reports nearest-rank p50/p95 and the maximum in
-  milliseconds and nanoseconds per sample. `python3 -m unittest discover -s
-  tools/game-state-probe` checks it.
+  milliseconds and nanoseconds per sample; `test_summarize.py` checks it on
+  made-up rows.
+- `test_probe.py` builds the probe and runs `measure` to its end on one
+  committed scene, so a kernel call the probe no longer spells right fails a
+  test. It judges no timing. `just tools-test` runs both tests.
 
 Timings are this machine's under the load each row records; they bound the
 limits table (`game_state::LIMITS`) and are not a claim about other machines,

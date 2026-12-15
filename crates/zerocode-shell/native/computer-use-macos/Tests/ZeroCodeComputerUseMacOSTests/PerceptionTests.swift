@@ -412,6 +412,31 @@ final class PerceptionTests: XCTestCase {
         XCTAssertThrowsError(try session([greedy]))
     }
 
+    /// The shared sample-sum plans (`reflex-contract/samples_*_limit.json`) through the kernel, at the
+    /// reference's size and twice it: a tick pays for every detector up to its limit, reading exactly
+    /// the samples the validators sum, and one sample more leaves the last detector unread.
+    func testAPlanAtTheTicksSampleLimitReadsEveryDetector() throws {
+        let limits = try contractLimits()
+        let contract = fixtureRoot.deletingLastPathComponent().appendingPathComponent("reflex-contract")
+        for (name, samples) in [("samples_under_limit", limits.max_tick_samples - 1),
+                                ("samples_at_limit", limits.max_tick_samples), ("samples_over_limit", nil)] {
+            let raw = try Data(contentsOf: contract.appendingPathComponent("\(name).json"))
+            let envelope = try XCTUnwrap(JSONSerialization.jsonObject(with: raw) as? [String: Any], name)
+            let plan = try JSONDecoder().decode(ReflexPlan.self,
+                                                from: JSONSerialization.data(withJSONObject: XCTUnwrap(envelope["plan"])))
+            for scale in [1, 2] {
+                let reader = try PerceptionSession(detectors: plan.detectors.map {
+                    ($0.id, $0.roi, try XCTUnwrap($0.color), $0.pick)
+                }, limits: limits)
+                let canvas = Canvas(width: 800 * scale, height: 500 * scale, ground: Self.black)
+                let seen = look(reader, canvas, capture: 1,
+                                budget: budget(samples: limits.max_tick_samples, deadlineHostNs: .max, now: { 0 }))
+                XCTAssertEqual(seen.map { $0.unknown == .budget }, [false, samples == nil], "\(name) at \(scale)")
+                if let samples { XCTAssertEqual(seen.reduce(0) { $0 + $1.samples }, samples, "\(name) at \(scale)") }
+            }
+        }
+    }
+
     /// A tick with time left when a detector began reading and none when it finished: what that
     /// detector read is not an answer, and no detector after it reads.
     func testDeadlinePassedWhileReadingReturnsUnknown() throws {
