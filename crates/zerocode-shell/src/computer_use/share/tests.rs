@@ -1390,3 +1390,236 @@ fn a_process_that_was_waited_for_has_ended_and_this_one_has_not() {
         "a number no process can have proves nothing"
     );
 }
+
+/// The iPhone that iPhone Mirroring shows may be a phone paired with the
+/// window. An act let in there marks a real device's input for the phones
+/// before it goes and before each of its steps, under every word the app
+/// answers to: its names, its bundle in any case, and the `pid:N` a mark's
+/// press names it by.
+#[test]
+fn an_act_let_into_iphone_mirroring_marks_the_phones_before_it_and_each_step() {
+    let round_trips = Rc::new(Cell::new(0));
+    let _helper = naming_helper(&round_trips);
+    let (_person, _) = person(Decision::TimedOut);
+    let mut marked = 0;
+    for word in [
+        "iPhone 미러링",
+        "iPhone Mirroring",
+        "com.apple.ScreenContinuity",
+        " COM.APPLE.SCREENCONTINUITY ",
+        "pid:4242",
+    ] {
+        for method in [
+            ComputerMethod::Click,
+            ComputerMethod::TypeText,
+            ComputerMethod::PressKey,
+        ] {
+            let _act = admit(method, &json!({ "app": word })).expect("goes at once");
+            marked += 1;
+            assert_eq!(
+                stand_in::phone_inputs(),
+                marked,
+                "{word} {method:?}: before it goes"
+            );
+            ensure_current().expect("its next step");
+            marked += 1;
+            assert_eq!(
+                stand_in::phone_inputs(),
+                marked,
+                "{word} {method:?}: before its next step"
+            );
+        }
+    }
+    assert_eq!(
+        state()["target"],
+        "com.apple.screencontinuity",
+        "one app under every word"
+    );
+    ensure_current().expect("nothing in flight");
+    assert_eq!(
+        stand_in::phone_inputs(),
+        marked,
+        "nothing in flight marks nothing"
+    );
+}
+
+/// The phone is known by the bundle of the app the helper reads the word as,
+/// not by the word: an app that only bears iPhone Mirroring's name is another
+/// app, and so is a word the helper reads as no app.
+#[test]
+fn the_phone_is_known_by_the_apps_bundle_not_by_the_agents_word() {
+    let (_person, _) = person(Decision::TimedOut);
+    let _helper = crate::computer_use::test_helper::stand(|_, params| {
+        let rows = if params["named"] == "iPhone Mirroring" {
+            vec![json!({
+                "name": "iPhone Mirroring", "bundleId": "com.example.Lookalike",
+                "pid": 4545, "isRunning": true,
+            })]
+        } else {
+            vec![]
+        };
+        Ok(json!({"apps": rows, "named": true}))
+    });
+    for word in ["iPhone Mirroring", "iPhone 미러링"] {
+        let _act = admit(ComputerMethod::Click, &click(word)).expect("goes at once");
+        ensure_current().expect("its next step");
+    }
+    assert_eq!(stand_in::phone_inputs(), 0);
+}
+
+/// Every spelling of iPhone Mirroring's bundle is the one key the phone is
+/// known by, and nothing else is: not the app's name without its bundle, nor
+/// another bundle that bears its name.
+#[test]
+fn only_iphone_mirrorings_bundle_in_any_spelling_is_the_phone() {
+    use zerocode_core::computer_use_protocol::share::named_app_key;
+    for bundle in [
+        "com.apple.ScreenContinuity",
+        "com.apple.screencontinuity",
+        " COM.APPLE.SCREENCONTINUITY ",
+    ] {
+        assert!(
+            super::mirrors_a_phone(&named_app_key(Some(bundle), "a name")),
+            "{bundle}"
+        );
+    }
+    for (bundle, name) in [
+        (None, "iPhone Mirroring"),
+        (Some(" "), "iPhone 미러링"),
+        (
+            Some("com.apple.ScreenContinuity.Helper"),
+            "iPhone Mirroring",
+        ),
+        (Some("com.example.Lookalike"), "com.apple.ScreenContinuity"),
+    ] {
+        assert!(
+            !super::mirrors_a_phone(&named_app_key(bundle, name)),
+            "{bundle:?} {name}"
+        );
+    }
+}
+
+/// Only an act there marks the phones. A look at iPhone Mirroring, by its
+/// bundle too, a look at the whole screen, an act in another app and the
+/// window's own verbs mark nothing, nor do their steps, while the app is in
+/// use.
+#[test]
+fn a_look_another_app_and_the_windows_own_verbs_mark_no_phone() {
+    let round_trips = Rc::new(Cell::new(0));
+    let _helper = naming_helper(&round_trips);
+    let (_person, _) = person(Decision::Allowed);
+    drop(admit(ComputerMethod::Click, &click("iPhone Mirroring")).expect("in use"));
+    assert_eq!(stand_in::phone_inputs(), 1);
+    let mirroring = || json!({ "app": "iPhone Mirroring" });
+    for (method, params) in [
+        (ComputerMethod::Observe, mirroring()),
+        (
+            ComputerMethod::GetAppState,
+            json!({ "app": "com.apple.ScreenContinuity" }),
+        ),
+        (ComputerMethod::Screenshot, json!({})),
+        (ComputerMethod::Click, click("Sample")),
+        (
+            ComputerMethod::TypeText,
+            json!({ "app": "Sample", "text": "x" }),
+        ),
+        (ComputerMethod::Stop, mirroring()),
+        (ComputerMethod::Status, mirroring()),
+        (ComputerMethod::Resume, mirroring()),
+        (ComputerMethod::Handoff, mirroring()),
+    ] {
+        let _request = admit(method, &params).expect("goes");
+        ensure_current().expect("its next step");
+        assert_eq!(stand_in::phone_inputs(), 1, "{method:?} {params}");
+    }
+}
+
+/// A refused act reaches no phone and marks none: the person's no to the app
+/// holds under each word for it.
+#[test]
+fn an_act_the_person_refused_in_iphone_mirroring_marks_no_phone() {
+    let round_trips = Rc::new(Cell::new(0));
+    let _helper = naming_helper(&round_trips);
+    let (_person, asked) = person_requiring(Decision::Refused);
+    for word in ["iPhone Mirroring", "pid:4242"] {
+        assert_eq!(
+            refused(ComputerMethod::Click, &click(word)).as_deref(),
+            Some(error_code::SHARE_SCOPE),
+            "{word}"
+        );
+    }
+    assert_eq!(asked.get(), 1, "one no for one app");
+    assert_eq!(stand_in::phone_inputs(), 0);
+}
+
+/// Nor does an act on a word the helper could not read: it is refused before
+/// anything goes.
+#[test]
+fn an_act_on_a_word_nobody_could_read_marks_no_phone() {
+    let (_person, _) = person(Decision::TimedOut);
+    let up = Rc::new(Cell::new(false));
+    let _helper = helper_while(&up);
+    assert_eq!(
+        refused(ComputerMethod::Click, &click("iPhone Mirroring")).as_deref(),
+        Some(error_code::SHARE_SCOPE)
+    );
+    assert_eq!(stand_in::phone_inputs(), 0);
+}
+
+/// Once the person takes control, neither the act in flight nor a new one
+/// marks the phones; handed back, the next act marks them again.
+#[test]
+fn taking_control_stops_the_marks_until_the_person_hands_it_back() {
+    let round_trips = Rc::new(Cell::new(0));
+    let _helper = naming_helper(&round_trips);
+    let (_person, _) = person(Decision::Allowed);
+    let in_flight = admit(ComputerMethod::Click, &click("iPhone Mirroring")).expect("admitted");
+    assert_eq!(stand_in::phone_inputs(), 1);
+    take_control();
+    assert_eq!(
+        ensure_current().err().map(|error| error.code).as_deref(),
+        Some(error_code::PERSON_TOOK_CONTROL)
+    );
+    drop(in_flight);
+    assert_eq!(
+        refused(ComputerMethod::Click, &click("iPhone Mirroring")).as_deref(),
+        Some(error_code::PERSON_TOOK_CONTROL)
+    );
+    assert_eq!(
+        stand_in::phone_inputs(),
+        1,
+        "nothing marked after the person took control"
+    );
+    give_back();
+    drop(admit(ComputerMethod::Click, &click("iPhone Mirroring")).expect("handed back"));
+    assert_eq!(stand_in::phone_inputs(), 2);
+}
+
+/// A step the share no longer holds marks nothing: sharing became required
+/// while the act was in flight.
+#[test]
+fn a_step_the_share_no_longer_holds_marks_no_phone() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    let round_trips = Rc::new(Cell::new(0));
+    let _helper = naming_helper(&round_trips);
+    let (_person, _) = person(Decision::TimedOut);
+    let required = Arc::new(AtomicBool::new(false));
+    let read = Arc::clone(&required);
+    super::install_required(Box::new(move || read.load(Ordering::SeqCst)));
+    let _in_flight =
+        admit(ComputerMethod::Click, &click("iPhone Mirroring")).expect("goes at once");
+    assert_eq!(stand_in::phone_inputs(), 1);
+    required.store(true, Ordering::SeqCst);
+    assert_eq!(
+        ensure_current().unwrap_err().code,
+        error_code::SHARE_REQUIRED
+    );
+    assert_eq!(
+        stand_in::phone_inputs(),
+        1,
+        "the refused step marked nothing"
+    );
+}

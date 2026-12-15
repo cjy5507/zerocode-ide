@@ -23,6 +23,7 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use serde::Serialize;
 use serde_json::{Value, json};
+use zerocode_core::agent_emulator::physical::IPHONE_MIRRORING_APP;
 use zerocode_core::computer_use::ComputerMethod;
 #[cfg(test)]
 pub(crate) use zerocode_core::computer_use_protocol::share::SHARE_ASK_AGAIN_MS;
@@ -326,6 +327,26 @@ fn whole_screen(method: ComputerMethod, params: &Value) -> bool {
         || (unnamed && matches!(method, ComputerMethod::Observe | ComputerMethod::Watch))
 }
 
+/// Whether the app the share holds under `key` is iPhone Mirroring: by its
+/// bundle identifier, the key the helper's row gives it under every word,
+/// `pid:N` or mark that names it ([`named_app_key`]).
+fn mirrors_a_phone(key: &str) -> bool {
+    key == app_key(IPHONE_MIRRORING_APP)
+}
+
+/// An act let into iPhone Mirroring is input on a real phone, which may be one
+/// paired with the window: the phones answer, approve and send work for nobody
+/// until it has been quiet a while (`phone_link`).
+fn mark_mirrored_phone(acts: bool, app: Option<&str>) {
+    if !acts || !app.is_some_and(mirrors_a_phone) {
+        return;
+    }
+    #[cfg(not(test))]
+    crate::phone_link::mark_real_device_input();
+    #[cfg(test)]
+    stand_in::PHONE_INPUTS.with(|inputs| inputs.set(inputs.get() + 1));
+}
+
 /// Admit `method` with `params` under the share: ask the person when it is
 /// the first act in an app, refuse what lies outside the shared window.
 pub(crate) fn admit(method: ComputerMethod, params: &Value) -> Result<Scope, ComputerUseError> {
@@ -431,6 +452,7 @@ pub(crate) fn admit(method: ComputerMethod, params: &Value) -> Result<Scope, Com
                         tell();
                     }
                 }
+                mark_mirrored_phone(acts, named.as_ref().map(|named| named.key.as_str()));
                 return Ok(scope(Some(Admitted {
                     generation,
                     app: named.as_ref().map(|named| named.key.clone()),
@@ -486,7 +508,7 @@ pub(crate) fn ensure_current() -> Result<(), ComputerUseError> {
     };
     refresh_required();
     let now = now_ms();
-    with_held(|held| {
+    let current = with_held(|held| {
         if held.share.generation() != admitted.generation {
             return Err(took_control());
         }
@@ -504,7 +526,11 @@ pub(crate) fn ensure_current() -> Result<(), ComputerUseError> {
             held.share.used(app, now);
         }
         holds
-    })
+    });
+    if current.is_ok() {
+        mark_mirrored_phone(admitted.acts, admitted.app.as_deref());
+    }
+    current
 }
 
 /// Let go of the apps whose use is over (`Share::lapse`): one whose process
@@ -953,6 +979,8 @@ pub(crate) mod stand_in {
         pub(super) static ENDED: RefCell<Vec<i64>> = const { RefCell::new(Vec::new()) };
         /// Whether a test says the person is being asked something.
         pub(super) static ASKING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// How many times this thread let an act into iPhone Mirroring.
+        pub(super) static PHONE_INPUTS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     }
 
     /// On this thread the person is, or is no longer, being asked something.
@@ -981,6 +1009,7 @@ pub(crate) mod stand_in {
             NOTICES.with(|notices| notices.borrow_mut().clear());
             ENDED.with(|ended| ended.borrow_mut().clear());
             ASKING.with(|asking| asking.set(false));
+            PHONE_INPUTS.with(|inputs| inputs.set(0));
         }
     }
 
@@ -992,6 +1021,12 @@ pub(crate) mod stand_in {
     /// What the band was told so far on this thread.
     pub(crate) fn notices() -> Vec<Value> {
         NOTICES.with(|notices| notices.borrow().clone())
+    }
+
+    /// How many times this thread let an act into iPhone Mirroring, where the
+    /// window marks a real device's input for the phones.
+    pub(crate) fn phone_inputs() -> u32 {
+        PHONE_INPUTS.with(std::cell::Cell::get)
     }
 }
 
