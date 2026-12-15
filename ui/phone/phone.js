@@ -1,8 +1,10 @@
 /* The phone app: one list of this window's agents, and a way to be told.
  *
  * Plain DOM and fetch, no framework and no window internals: the same files
- * can later sit inside an app shell. The device token lives in this origin's
- * localStorage; a 401 forgets it and shows pairing again. */
+ * also sit inside the installed app (mobile/). In a browser the device token
+ * lives in this origin's localStorage; a 401 forgets it and shows pairing
+ * again. In the app the native side holds the token and the road to the PC,
+ * and this page asks through its channel. */
 (() => {
   "use strict";
 
@@ -14,9 +16,23 @@
   /* What an instruction may not hold: C0 and C1 controls (a line break among
    * them), the line and paragraph separators and the bidi overrides. */
   const CONTROL = /[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]/u;
+  /* How long a request through the app waits for its reply: past the PC's own
+   * longest hold — an instruction waits on its delivery, well under a minute. */
+  const APP_REPLY_MS = 60_000;
   const lang = language(navigator.languages?.length ? navigator.languages : [navigator.language]);
   const t = (key, vars) => phoneT(lang, key, vars);
   const el = (id) => document.getElementById(id);
+
+  /* The installed app opens these files from its own bundle, already paired,
+   * and sets one channel, `ZeroIDEApp`, before this script runs. Only a page
+   * of its own — a local file, a data document or about:blank, and never one
+   * over http(s), the PC's included — takes that road. */
+  function appBridge() {
+    const local = location.protocol === "file:" || location.protocol === "data:" || location.href === "about:blank";
+    const channel = self.ZeroIDEApp;
+    return local && self === self.top && typeof channel?.postMessage === "function" ? channel : null;
+  }
+  const bridge = appBridge();
 
   let vapidKey = null;
   let pollTimer = null;
@@ -65,15 +81,24 @@
     try { return localStorage.getItem(TOKEN_KEY); } catch { return null; }
   }
   function writeToken(token) {
-    try {
-      if (token) localStorage.setItem(TOKEN_KEY, token);
-      else localStorage.removeItem(TOKEN_KEY);
-    } catch { /* private mode: the session keeps it in memory below */ }
-    memoryToken = token;
+    if (bridge) {
+      // The app's token is native and this page stores nothing: a 401 ends
+      // the pairing the app made, and the app pairs again on its own screen.
+      appPaired = false;
+    } else {
+      try {
+        if (token) localStorage.setItem(TOKEN_KEY, token);
+        else localStorage.removeItem(TOKEN_KEY);
+      } catch { /* private mode: the session keeps it in memory below */ }
+      memoryToken = token;
+    }
     session += 1;
     wanted = null;
   }
-  let memoryToken = readToken();
+  let memoryToken = bridge ? null : readToken();
+  let appPaired = bridge !== null;
+  /* Whether this page reads the PC: on its own token, or on the app's pairing. */
+  const linked = () => (bridge ? appPaired : !!memoryToken);
 
   function applyTheme() {
     const light = matchMedia("(prefers-color-scheme: light)").matches;
@@ -88,6 +113,7 @@
   }
 
   async function api(method, path, body) {
+    if (bridge) return appApi(method, path, body);
     const headers = { Accept: "application/json" };
     if (memoryToken) headers.Authorization = `Bearer ${memoryToken}`;
     if (body !== undefined) headers["Content-Type"] = "application/json";
@@ -101,6 +127,44 @@
     let value = null;
     try { value = await response.json(); } catch { value = null; }
     return { status: response.status, value };
+  }
+
+  /* One request through the app: `{id, method, path, body}` as JSON text,
+   * and one `zeroideReply(id, status, value)` back with the PC's decoded
+   * JSON, or status 0 and null when the PC was not reached. The native side
+   * adds the token and sends nothing again; a reply that never comes ends the
+   * request as one unheard, and a reply for no request waiting is dropped. */
+  const appWaiting = new Map();
+  let appAsked = 0;
+
+  function appApi(method, path, body) {
+    return new Promise((resolve) => {
+      const id = ++appAsked;
+      appWaiting.set(id, { resolve, timer: setTimeout(() => appSettle(id, 0, null), APP_REPLY_MS) });
+      try {
+        bridge.postMessage(JSON.stringify({ id, method, path, body: body ?? null }));
+      } catch {
+        appSettle(id, 0, null);
+      }
+    });
+  }
+
+  function appSettle(id, status, value) {
+    const waiting = appWaiting.get(id);
+    if (!waiting) return;
+    appWaiting.delete(id);
+    clearTimeout(waiting.timer);
+    waiting.resolve({ status, value });
+  }
+
+  if (bridge) {
+    Object.defineProperty(self, "zeroideReply", {
+      value: (id, status, value) => {
+        if (!Number.isSafeInteger(id) || id < 1) return;
+        const heard = Number.isInteger(status) && status >= 100 && status <= 599;
+        appSettle(id, heard ? status : 0, heard ? value ?? null : null);
+      },
+    });
   }
 
   function show(id, visible) {
@@ -163,7 +227,7 @@
   }
 
   async function pair(code) {
-    if (pairing) return;
+    if (pairing || bridge) return;
     pairing = true;
     const submit = el("phone-pair-submit");
     submit.disabled = true;
@@ -208,7 +272,8 @@
     show("phone-list", false);
     show("phone-notify", false);
     show("phone-install", false);
-    show("phone-pair", true);
+    // The app pairs on its own native screen, never on this page.
+    show("phone-pair", !bridge);
     el("phone-machine").textContent = "";
   }
 
@@ -595,6 +660,18 @@
     return "";
   }
 
+  /* A request id as the PC takes one, a hyphenated lowercase UUID. A page the
+   * app opens from its bundle may be no secure context, where the browser
+   * keeps `randomUUID` back; `getRandomValues` is there in every context. */
+  function requestId() {
+    if (typeof crypto.randomUUID === "function") return crypto.randomUUID();
+    const bytes = crypto.getRandomValues(new Uint8Array(16));
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    const hex = Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+    return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+  }
+
   /* Each row a list lets this phone instruct keeps one draft. A row whose seat
    * changed holds another task or session: what was written for the last one
    * is dropped, sent or not, never sent to this one. A key turned over on the
@@ -824,7 +901,7 @@
     if (!key || seatOf(pane) !== seat || !listed || !text || orderFault(text)) return;
     const asked = session;
     const again = draft.retry?.target === target && draft.retry.text === text;
-    draft.retry = { requestId: again ? draft.retry.requestId : crypto.randomUUID(), target, text };
+    draft.retry = { requestId: again ? draft.retry.requestId : requestId(), target, text };
     draft.sending = true;
     draft.note = "";
     paintList(lastPanes);
@@ -1120,7 +1197,8 @@
     // A first list refused with 401 has shown pairing: no timer, no notification card.
     if (asked !== session) return;
     startPolling();
-    await paintNotify().catch(() => {});
+    // The app takes no web notification.
+    if (!bridge) await paintNotify().catch(() => {});
   }
 
   /* ---- boot ------------------------------------------------------------- */
@@ -1129,13 +1207,16 @@
   matchMedia("(prefers-color-scheme: light)").addEventListener("change", applyTheme);
   buildMatch();
   applyWords();
-  if (pushSupported()) {
+  // The app keeps no service worker: no notice, no cache, no second page.
+  if (!bridge && pushSupported()) {
     navigator.serviceWorker.register("/sw.js", { scope: "/" }).catch(() => {});
   }
-  navigator.serviceWorker?.addEventListener("message", (event) => {
-    if (typeof event.data?.open !== "string") return;
-    if (aim(new URL(event.data.open, location.href).hash) && memoryToken) void refresh();
-  });
+  if (!bridge) {
+    navigator.serviceWorker?.addEventListener("message", (event) => {
+      if (typeof event.data?.open !== "string") return;
+      if (aim(new URL(event.data.open, location.href).hash) && memoryToken) void refresh();
+    });
+  }
   el("phone-pair-form").addEventListener("submit", (event) => {
     event.preventDefault();
     const code = el("phone-pair-code").value;
@@ -1144,7 +1225,7 @@
   el("phone-notify-enable").addEventListener("click", () => void enableNotifications());
   el("phone-cu-stop").addEventListener("click", () => void stopComputerUse());
   document.addEventListener("visibilitychange", () => {
-    if (!memoryToken) return;
+    if (!linked()) return;
     if (document.visibilityState === "visible") {
       void refresh();
       startPolling();
@@ -1153,8 +1234,10 @@
     }
   });
 
-  const offered = location.pathname === "/pair" ? location.hash.slice(1) : "";
-  if (!offered && aim(location.hash)) history.replaceState(null, "", location.pathname);
+  // The app opens this page paired, at no address of the PC's: no code to
+  // spend and no notice to aim at.
+  const offered = !bridge && location.pathname === "/pair" ? location.hash.slice(1) : "";
+  if (!bridge && !offered && aim(location.hash)) history.replaceState(null, "", location.pathname);
   if (offered && isIos() && !standalone()) {
     // A Home Screen app keeps its own storage: a token taken here, in Safari,
     // would not reach it. The code is kept on screen, unspent, for the app.
@@ -1165,7 +1248,7 @@
     showPairing();
     el("phone-pair-code").value = offered;
     void pair(offered);
-  } else if (memoryToken) {
+  } else if (linked()) {
     void start();
   } else {
     showPairing();

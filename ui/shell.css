@@ -24267,6 +24267,33 @@ button.integration-context-action:hover {
   letter-spacing: var(--tracking-label);
 }
 
+/* The app's QR holds this PC's certificate as well, up to 1,600 bytes and 157
+ * modules a side with its quiet zone, which the legacy tile draws a pixel
+ * apiece, under what a camera takes. So it takes a row of its own with its
+ * words under it, in a square tile of up to two and a half legacy tiles.
+ * Inside, the script draws it centred at a whole number of pixels a module
+ * (--qr-side) and the edges stay crisp: a module blurred grey, or rounded to
+ * two widths, reads as neither. */
+.remote-link-pair--app {
+  flex-direction: column;
+  align-items: flex-start;
+}
+
+.remote-link-pair--app .remote-link-qr {
+  display: grid;
+  place-items: center;
+  width: min(100%, calc(var(--qr-size) * 2.5));
+  height: auto;
+  aspect-ratio: 1;
+}
+
+.remote-link-pair--app .remote-link-qr svg {
+  width: var(--qr-side, 100%);
+  height: auto;
+  aspect-ratio: 1;
+  shape-rendering: crispEdges;
+}
+
 /* Settings › Remote link: the road chosen, and the two addresses a TLS road
  * is turned on with. */
 .remote-link-mode,
