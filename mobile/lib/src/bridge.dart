@@ -36,7 +36,7 @@ class PhoneBridge {
     required Send send,
     required RunScript run,
     required void Function() onUnauthorized,
-    void Function(bool answered)? onOutcome,
+    void Function(Object? failure)? onOutcome,
     bool Function()? canWrite,
   }) : _send = send,
        _run = run,
@@ -59,7 +59,10 @@ class PhoneBridge {
   final Send _send;
   final RunScript _run;
   final void Function() _onUnauthorized;
-  final void Function(bool answered)? _onOutcome;
+
+  /// Hears how each request ended: null when the PC answered, else what
+  /// [Send] threw. The page hears only status 0, never the reason.
+  final void Function(Object? failure)? _onOutcome;
   final bool Function()? _canWrite;
   final Set<int> _inFlight = {};
   bool _closed = false;
@@ -109,13 +112,14 @@ class PhoneBridge {
 
   Future<void> _forward(int id, String method, String path, Map<String, dynamic>? body) async {
     Reply? reply;
+    Object? failure;
     try {
       reply = await _send(method, path, body);
-    } catch (_) {
-      reply = null;
+    } catch (error) {
+      failure = error;
     }
     if (_closed || !_inFlight.remove(id)) return;
-    _onOutcome?.call(reply != null);
+    _onOutcome?.call(failure);
     if (reply == null) {
       _answer(id, 0, null);
     } else if (reply.status == 401) {

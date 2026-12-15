@@ -1,13 +1,14 @@
 /// The phone's road to one paired PC: the app QR read strictly, then plain
-/// TCP to the PC's private address or to its relay, end-to-end TLS to the
-/// exact certificate the QR carried, and one HTTP/1.1 request per connection.
+/// TCP to the PC's private address, its Tailscale address or its relay,
+/// end-to-end TLS to the exact certificate the QR carried, and one HTTP/1.1
+/// request per connection.
 ///
 /// Nothing goes over a connection before its certificate is the QR's own,
 /// byte for byte, and inside its validity. A route that shows any other
 /// certificate ends the request: no other route is tried for it. Only a
-/// route that is offline gives way to the other one. A write that went out
+/// route that is offline gives way to the next one. A write that went out
 /// is never sent again; only a read whose connection broke goes once more,
-/// on the other route, which ends at the same pinned certificate.
+/// on the next route, which ends at the same pinned certificate.
 ///
 /// The sockets are raw ones, not `HttpClient`'s: `SecureSocket.secure` takes
 /// the TCP socket out of reach until its handshake ends, and a closed
@@ -33,8 +34,11 @@ const _maxHead = 16 * 1024;
 const _maxBody = 8 * 1024;
 const _maxAnswer = 1024 * 1024;
 
-/// TCP, TLS and the certificate check together, per route.
+/// TCP, TLS and the certificate check together, per route. The tailnet may
+/// need a WireGuard handshake first, through Tailscale's DERP servers at
+/// worst.
 const _directConnect = Duration(seconds: 3);
+const _tailnetConnect = Duration(seconds: 6);
 const _relayConnect = Duration(seconds: 10);
 
 /// From the first request byte to the last answer byte. A pairing waits up
@@ -42,8 +46,9 @@ const _relayConnect = Duration(seconds: 10);
 const _answerWait = Duration(seconds: 30);
 const _pairWait = Duration(seconds: 75);
 
-/// How long a direct route that failed is tried after the relay, not first.
-const _directRest = Duration(seconds: 30);
+/// How long a direct or tailnet route that failed is tried after the
+/// others, not in its turn.
+const _rest = Duration(seconds: 30);
 
 /// The calls the app makes, each with its one method (`API` and `PAIR` in
 /// `phone_link/server.rs`). Push is the browser's and the TLS road refuses it.
@@ -84,7 +89,7 @@ class PcInvite {
   /// at most 1600 bytes and with at least one route:
   ///
   /// ```json
-  /// {"v":1,"direct":"10.0.0.2:8443","relay":"relay.example.com:443","cert":"MIIB…","code":"ABCD2345"}
+  /// {"v":1,"direct":"10.0.0.2:8443","tailnet":"100.101.102.103:8443","relay":"relay.example.com:443","cert":"MIIB…","code":"ABCD2345"}
   /// ```
   factory PcInvite.parse(String jsonText) {
     if (utf8.encode(jsonText).length > _maxInvite) throw _bad;
@@ -95,7 +100,7 @@ class PcInvite {
       throw _bad;
     }
     if (json is! Map<String, dynamic>) throw _bad;
-    _onlyKeys(json, const {'v', 'direct', 'relay', 'cert', 'code'});
+    _onlyKeys(json, const {'v', 'direct', 'tailnet', 'relay', 'cert', 'code'});
     final code = json['code'];
     if (code is! String || !_codeShape.hasMatch(code)) throw _bad;
     return PcInvite._(code, PairedPc._read(json));
@@ -107,11 +112,11 @@ class PcInvite {
 
 /// A PC's routes and its public certificate: what the phone keeps.
 class PairedPc {
-  PairedPc._(this.direct, this.relay, this.cert);
+  PairedPc._(this.direct, this.tailnet, this.relay, this.cert);
 
   /// Reads what [toJson] wrote, checked as strictly as a scanned QR.
   factory PairedPc.fromJson(Map<String, dynamic> json) {
-    _onlyKeys(json, const {'v', 'direct', 'relay', 'cert'});
+    _onlyKeys(json, const {'v', 'direct', 'tailnet', 'relay', 'cert'});
     return _read(json);
   }
 
@@ -119,13 +124,17 @@ class PairedPc {
     final v = json['v'];
     if (v is! int || v != 1) throw _bad;
     final direct = json.containsKey('direct') ? _direct(json['direct']) : null;
+    final tailnet = json.containsKey('tailnet') ? _tailnet(json['tailnet']) : null;
     final relay = json.containsKey('relay') ? _relay(json['relay']) : null;
-    if (direct == null && relay == null) throw _bad;
-    return PairedPc._(direct, relay, _cert(json['cert']));
+    if (direct == null && tailnet == null && relay == null) throw _bad;
+    return PairedPc._(direct, tailnet, relay, _cert(json['cert']));
   }
 
   /// `a.b.c.d:port` on a private network, or null.
   final String? direct;
+
+  /// `a.b.c.d:port` on the PC's Tailscale network, or null.
+  final String? tailnet;
 
   /// `name:port` or `a.b.c.d:port` on the internet, or null.
   final String? relay;
@@ -136,6 +145,7 @@ class PairedPc {
   Map<String, dynamic> toJson() => {
     'v': 1,
     if (direct != null) 'direct': direct,
+    if (tailnet != null) 'tailnet': tailnet,
     if (relay != null) 'relay': relay,
     'cert': base64.encode(cert),
   };
@@ -188,11 +198,13 @@ class PhoneConnection {
   final SecurityContext _trust;
   final Set<_Attempt> _live = {};
   String? _route;
-  DateTime? _directMissed;
+
+  /// When the direct or tailnet route was last offline.
+  final Map<String, DateTime> _missed = {};
   bool _closed = false;
 
-  /// `direct` or `relay`: the route of the last answer. Null before one,
-  /// after a request that got none, and after [close].
+  /// `direct`, `tailnet` or `relay`: the route of the last answer. Null
+  /// before one, after a request that got none, and after [close].
   String? get route => _route;
 
   /// Closes every connection at once, mid-dial and mid-handshake included,
@@ -226,13 +238,14 @@ class PhoneConnection {
     final out = _requestBytes(method, path, token, payload);
     final wait = path == '/api/pair' ? _pairWait : _answerWait;
     var reason = 'unreachable';
+    var lost = false;
     for (final route in _order()) {
       final attempt = _Attempt();
       _live.add(attempt);
       try {
         final reply = await Future.any([_try(attempt, route, out, wait), attempt.gone.future]);
         _route = route;
-        if (route == 'direct') _directMissed = null;
+        _missed.remove(route);
         return reply;
       } catch (error) {
         reason = _closed
@@ -242,10 +255,11 @@ class PhoneConnection {
             : attempt.sent
             ? 'lost'
             : 'unreachable';
-        if (route == 'direct' && (reason == 'unreachable' || reason == 'lost')) {
-          _directMissed = _clock();
+        if (route != 'relay' && (reason == 'unreachable' || reason == 'lost')) {
+          _missed[route] = _clock();
         }
-        final again = reason != 'untrusted' && (!attempt.sent || (method == 'GET' && reason == 'lost'));
+        final again = reason != 'untrusted' && (!attempt.sent || (method == 'GET' && reason == 'lost' && !lost));
+        if (reason == 'lost') lost = true;
         if (_closed || !again) break;
       } finally {
         _live.remove(attempt);
@@ -256,28 +270,29 @@ class PhoneConnection {
     throw PhoneException(reason);
   }
 
-  /// Direct first, unless it was offline in the last [_directRest]: then
-  /// the relay first, and direct only if the relay is offline too.
+  /// Direct, then tailnet, then the relay. A direct or tailnet route that
+  /// was offline in the last [_rest] goes after the others.
   List<String> _order() {
-    final missed = _directMissed;
-    final rested = missed == null || !_clock().isBefore(missed.add(_directRest));
-    return [
-      if (pc.direct != null && rested) 'direct',
-      if (pc.relay != null) 'relay',
-      if (pc.direct != null && !rested) 'direct',
-    ];
+    final now = _clock();
+    bool rested(String route) {
+      final missed = _missed[route];
+      return missed == null || !now.isBefore(missed.add(_rest));
+    }
+
+    final routes = [if (pc.direct != null) 'direct', if (pc.tailnet != null) 'tailnet', if (pc.relay != null) 'relay'];
+    return [...routes.where(rested), ...routes.where((route) => !rested(route))];
   }
 
   Future<PhoneReply> _try(_Attempt attempt, String route, List<int> out, Duration wait) async {
-    final address = route == 'direct' ? pc.direct! : pc.relay!;
+    final (address, connect) = switch (route) {
+      'direct' => (pc.direct!, _directConnect),
+      'tailnet' => (pc.tailnet!, _tailnetConnect),
+      _ => (pc.relay!, _relayConnect),
+    };
     final colon = address.lastIndexOf(':');
     final host = address.substring(0, colon);
     final port = int.parse(address.substring(colon + 1));
-    final socket = await _pin(
-      attempt,
-      host,
-      port,
-    ).timeout(route == 'direct' ? _directConnect : _relayConnect, onTimeout: attempt.fail);
+    final socket = await _pin(attempt, host, port).timeout(connect, onTimeout: attempt.fail);
     attempt.sent = true;
     return _exchange(socket, out).timeout(wait, onTimeout: attempt.fail);
   }
@@ -479,6 +494,16 @@ String _direct(Object? value) {
   return value;
 }
 
+String _tailnet(Object? value) {
+  if (value is! String) throw _bad;
+  final colon = value.lastIndexOf(':');
+  final octets = colon < 0 ? null : _octets(value.substring(0, colon));
+  if (octets == null || !_tailscale(octets) || !_portOk(value.substring(colon + 1), relay: false)) {
+    throw _bad;
+  }
+  return value;
+}
+
 String _relay(Object? value) {
   if (value is! String) throw _bad;
   final colon = value.lastIndexOf(':');
@@ -522,6 +547,14 @@ bool _portOk(String text, {required bool relay}) {
 
 /// RFC 1918.
 bool _private(List<int> o) => o[0] == 10 || (o[0] == 172 && o[1] >= 16 && o[1] <= 31) || (o[0] == 192 && o[1] == 168);
+
+/// Where Tailscale assigns node addresses (`IsTailscaleIPv4` in its
+/// `net/tsaddr`): 100.64.0.0/10 without the ChromeOS VM block
+/// 100.115.92.0/23, and not 100.100.100.100, its own resolver.
+bool _tailscale(List<int> o) {
+  final [a, b, c, d] = o;
+  return a == 100 && b >= 64 && b <= 127 && !(b == 115 && (c == 92 || c == 93)) && !(b == 100 && c == 100 && d == 100);
+}
 
 /// Not in a block the IANA special-purpose registry marks as not globally
 /// reachable: private, shared, loopback, link-local (cloud metadata),

@@ -3,14 +3,16 @@ import 'dart:math';
 
 import 'package:flutter/foundation.dart';
 
+import '../connection.dart' show PhoneException;
 import 'bridge.dart';
 import 'store.dart';
 
 /// The connection to one paired PC, as lib/connection.dart provides it.
 abstract interface class Link {
-  /// 'direct' or 'relay' once a request went through, else null.
+  /// 'direct', 'tailnet' or 'relay' once a request went through, else null.
   String? get route;
 
+  /// Throws when no answer came; a [PhoneException] says why.
   Future<Reply> request(String method, String path, {String? token, Map<String, dynamic>? body});
 
   void close();
@@ -30,9 +32,16 @@ const appProtocol = 1;
 
 enum Notice { removed, unreadable, eraseFailed, storeBusy }
 
-enum PairProblem { codeWrong, codeGone, denied, timedOut, busy, closed, unreachable, failed }
+enum PairProblem { codeWrong, codeGone, denied, timedOut, busy, closed, unreachable, untrusted, failed }
 
-enum PcRoute { connecting, direct, relay, offline }
+/// How the last request ended: the route that answered it, no route in
+/// time, or a PC that did not prove it is the paired one.
+enum PcRoute { connecting, direct, tailnet, relay, offline, untrusted }
+
+/// The connection stopped before sending anything: a route showed a
+/// certificate that is not the paired PC's, or one outside its dates, and
+/// no other route was tried.
+bool _untrusted(Object? failure) => failure is PhoneException && failure.reason == 'untrusted';
 
 sealed class Phase {
   const Phase();
@@ -264,17 +273,20 @@ class AppController extends ChangeNotifier {
     _pairingLink = link;
     _enter(Pairing(digits));
     Reply? reply;
+    Object? failure;
     try {
       // The PC holds this request until the person there answers, for 60
       // seconds at most; it goes once.
       reply = await link.request('POST', '/api/pair', body: {'code': code, 'name': _deviceName, 'matchCode': digits});
-    } catch (_) {
-      reply = null;
+    } catch (error) {
+      failure = error;
     }
     if (attempt != _attempt || _disposed) return;
     _pairingLink = null;
     link.close();
-    final problem = reply == null ? PairProblem.unreachable : pairProblem(reply.status, reply.value);
+    final problem = reply == null
+        ? (_untrusted(failure) ? PairProblem.untrusted : PairProblem.unreachable)
+        : pairProblem(reply.status, reply.value);
     if (problem != null) {
       _enter(Pairing(digits, problem));
       return;
@@ -327,7 +339,7 @@ class AppController extends ChangeNotifier {
       send: (method, path, body) => _sendFor(session, method, path, body),
       run: run,
       onUnauthorized: () => unawaited(_lost(session)),
-      onOutcome: (answered) => _outcome(session, answered),
+      onOutcome: (failure) => _outcome(session, failure),
       canWrite: () => _isSession(session) && _compatible == true,
     );
     if (!_isSession(session)) {
@@ -348,7 +360,18 @@ class AppController extends ChangeNotifier {
     final line = _line;
     final pairing = _paired;
     if (!_isSession(session) || line == null || pairing == null) throw StateError('not paired');
+    // The PC keeps a pairing it just allowed in memory until its first
+    // authorized status, and refuses any other request of it with the 401 a
+    // removed phone gets. A read sent before a status of this pairing was
+    // answered cannot tell the two apart.
+    final unconfirmed = method == 'GET' && path != '/api/status' && _compatible == null;
     final reply = await _request(session, line, pairing, method, path, body);
+    if (unconfirmed && reply.status == 401) {
+      // A status decides, the one in flight or one asked now; the page
+      // hears that this read got no answer.
+      if (_isSession(session) && _statusAsks == 0) unawaited(_askStatus(session));
+      return (status: 0, value: null);
+    }
     if (method != 'GET' || reply.status != 200 || !_isSession(session)) return reply;
     if (path == '/api/status') return (status: reply.status, value: _readStatus(session, pairing, reply.value));
     // The page asks for the status once, as it opens: when that went
@@ -379,21 +402,23 @@ class AppController extends ChangeNotifier {
 
   /// The app's own status request of pairing [session]. Its answer counts as
   /// the page's would, a 401 included, and reaches no page; with no answer,
-  /// the next read the PC answers asks again.
+  /// the next read the PC answers, or refuses before any status, asks again.
   Future<void> _askStatus(int session) async {
     final pairing = _paired!;
     final Reply reply;
     try {
       reply = await _request(session, _line!, pairing, 'GET', '/api/status', null);
-    } catch (_) {
+    } catch (error) {
+      _outcome(session, error);
       return;
     }
     if (!_isSession(session)) return;
     if (reply.status == 401) {
       await _lost(session);
-    } else if (reply.status == 200) {
-      _readStatus(session, pairing, reply.value);
+      return;
     }
+    _outcome(session, null);
+    if (reply.status == 200) _readStatus(session, pairing, reply.value);
   }
 
   /// An authorized status of this pairing, read over its pinned connection:
@@ -417,7 +442,7 @@ class AppController extends ChangeNotifier {
   void _adoptRoutes(int session, SavedPairing pairing, Object? routes) {
     if (routes is! Map || _paired != pairing) return;
     final merged = Map<String, dynamic>.of(pairing.pc);
-    for (final key in const ['direct', 'relay']) {
+    for (final key in const ['direct', 'tailnet', 'relay']) {
       final route = routes[key];
       if (route is String && route.isNotEmpty && route.length <= 255 && !route.contains(RegExp(r'\s'))) {
         merged[key] = route;
@@ -443,12 +468,15 @@ class AppController extends ChangeNotifier {
     );
   }
 
-  void _outcome(int session, bool answered) {
+  /// How a request of pairing [session] ended: [failure] is null when the PC
+  /// answered, else what the connection threw.
+  void _outcome(int session, Object? failure) {
     if (!_isSession(session)) return;
-    final route = !answered
-        ? PcRoute.offline
+    final route = failure != null
+        ? (_untrusted(failure) ? PcRoute.untrusted : PcRoute.offline)
         : switch (_line?.link.route) {
             'direct' => PcRoute.direct,
+            'tailnet' => PcRoute.tailnet,
             'relay' => PcRoute.relay,
             _ => PcRoute.connecting,
           };
