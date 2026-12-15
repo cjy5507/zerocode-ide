@@ -65,7 +65,14 @@ enum State {
     /// A start is picking its certificate; the number names that start.
     Opening(u64),
     On(Serving, tauri::async_runtime::JoinHandle<()>),
+    /// The window's close ended the phone app's road: nothing serves, and
+    /// nothing will.
+    AppClosed,
 }
+
+/// The window's close ended the phone app's road, so a change in its
+/// phones' trust has no book left to take it ([`Roads::serving_unless_app_closed`]).
+pub(super) struct AppClosed;
 
 /// What turning the TLS road off found.
 pub(super) enum Off {
@@ -206,9 +213,20 @@ impl Roads {
         }
     }
 
+    /// [`Self::serving`], read for a change in a phone's trust: once the
+    /// window's close has ended the phone app's road, that and not "none",
+    /// so the change is never taken for the Tailscale road's.
+    pub(super) fn serving_unless_app_closed(&self) -> Result<Option<Serving>, AppClosed> {
+        match &*self.state() {
+            State::On(serving, _) => Ok(Some(serving.clone())),
+            State::AppClosed => Err(AppClosed),
+            _ => Ok(None),
+        }
+    }
+
     /// A TLS road serves or opens.
     pub(super) fn engaged(&self) -> bool {
-        !matches!(*self.state(), State::Off)
+        !matches!(*self.state(), State::Off | State::AppClosed)
     }
 
     /// Turn the TLS road off: a start still picking is cancelled; a road
@@ -227,7 +245,8 @@ impl Roads {
     /// The window is closing: the road goes off and stays off, and a phone
     /// app road's book is sealed as the window left it
     /// ([`Core::seal_closed`]) — the one seal its phones' bot approvals come
-    /// back under, which the person's off never leaves.
+    /// back under, which the person's off never leaves. A phone app road it
+    /// ends is remembered as ended ([`Self::serving_unless_app_closed`]).
     pub(super) fn shut(&self) -> Off {
         self.closing.store(true, Ordering::SeqCst);
         self.stop(true, || {})
@@ -241,12 +260,19 @@ impl Roads {
         let was = std::mem::replace(&mut *state, State::Off);
         let off = match was {
             State::Off => Off::Already,
+            State::AppClosed => {
+                *state = State::AppClosed;
+                Off::Already
+            }
             State::Opening(_) => Off::Stopped(None),
             State::On(serving, task) => {
                 task.abort();
                 let waited = serving.core.close();
                 if shut {
                     serving.core.seal_closed();
+                    if serving.app.is_some() {
+                        *state = State::AppClosed;
+                    }
                 }
                 Off::Stopped(waited)
             }

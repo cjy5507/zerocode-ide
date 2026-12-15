@@ -1923,16 +1923,27 @@ pub(crate) async fn phone_link_new_code() -> Result<PairingCode, String> {
 /// A person's change in a phone's trust — a revoke, or its answers or bot
 /// approval turned on or off — written on the road the person's commands act
 /// on ([`active`]), as `roads` and `link` name it, with `home` for the phone
-/// app's book ([`Active::write_book`]). Answers that road.
+/// app's book ([`Active::write_book`]). Answers that road. After the window's
+/// close ended the phone app's road, its book takes no write, and the change
+/// ends that road's trust as one its book cannot keep does
+/// ([`app::Home::persist`]).
 fn change_trust(
     roads: &road::Roads,
     link: impl FnOnce() -> Result<&'static Link, String>,
     home: Option<&app::Home>,
     change: impl FnOnce(&mut Book),
 ) -> Result<Active, String> {
-    let active = match roads.serving() {
-        Some(serving) => Active::Tls(serving),
-        None => Active::Tailscale(link()?),
+    let active = match roads.serving_unless_app_closed() {
+        Ok(Some(serving)) => Active::Tls(serving),
+        Ok(None) => Active::Tailscale(link()?),
+        // The Tailscale road's book holds none of the app's phones and would
+        // answer the change as done, while the app's book brings them back.
+        Err(road::AppClosed) => {
+            if let Some(home) = home {
+                home.end_trust();
+            }
+            return Err(app::UNSAVED.to_string());
+        }
     };
     active.write_book(home, change)?;
     Ok(active)

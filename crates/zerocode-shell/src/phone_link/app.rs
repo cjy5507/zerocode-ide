@@ -293,7 +293,7 @@ impl Home {
     /// back trusts a phone. When either stays, the leaf leaves the
     /// credential store, and no later start serves the road until the
     /// person turns it on again.
-    fn end_trust(&self) {
+    pub(super) fn end_trust(&self) {
         let secrets = (self.secrets)();
         let unsealed = secrets.delete(SEAL_ACCOUNT).is_ok();
         let removed = match std::fs::remove_file(&self.path) {
