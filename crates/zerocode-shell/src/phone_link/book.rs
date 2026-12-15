@@ -524,6 +524,7 @@ mod tests {
         let mut pairing = Pairing::default();
         let (first, until) = pairing.issue(0).expect("random");
         assert_eq!(until, CODE_LIFETIME_MS);
+        assert_eq!(pairing.standing_until(0), Some(until));
         assert_eq!(first.len(), CODE_LEN);
         assert!(first.bytes().all(|byte| CODE_ALPHABET.contains(&byte)));
         let (second, _) = pairing.issue(1).expect("random");
