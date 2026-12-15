@@ -1228,9 +1228,21 @@ mod tests {
         assert_eq!(pressed.then, Then::Refuse(Refusal::NoFreePort));
     }
 
+    /// The settings pane, as the window's parts: `ui/shell-remote.js` and
+    /// the link half it loads on demand, `ui/shell-remote-link.js`.
+    fn pane() -> [(&'static str, &'static str); 2] {
+        ["shell-remote.js", "shell-remote-link.js"].map(|file| {
+            crate::ui_source::WINDOW_PARTS
+                .iter()
+                .copied()
+                .find(|(name, _)| *name == file)
+                .unwrap_or_else(|| panic!("the window has no {file}"))
+        })
+    }
+
     #[test]
     fn refusals_say_the_words_the_pane_knows() {
-        let pane = include_str!("../../../../ui/shell-remote.js");
+        let pane = pane().map(|(_, part)| part).concat();
         for word in [
             Refusal::Funnel,
             Refusal::HookExposed,
@@ -1253,12 +1265,17 @@ mod tests {
     /// from the status, and no word of it names one.
     #[test]
     fn the_pane_says_the_phone_ports_the_window_sends() {
-        let pane = include_str!("../../../../ui/shell-remote.js");
+        let pane = pane();
         let words = crate::ui_source::I18N_CATALOGS;
-        assert!(pane.contains("status?.phonePorts"));
+        assert!(
+            pane.iter()
+                .any(|(_, part)| part.contains("status?.phonePorts"))
+        );
         for https in HTTPS_PORTS {
             let port = https.to_string();
-            assert!(!pane.contains(&port), "shell-remote.js names {port}");
+            for (file, part) in pane {
+                assert!(!part.contains(&port), "{file} names {port}");
+            }
             assert!(
                 !words
                     .lines()
