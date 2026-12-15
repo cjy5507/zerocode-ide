@@ -13020,7 +13020,8 @@ await test("a stale settings snapshot still reports storage health without repla
     await bootPage(healthPage, "stale-health");
     await openSettings(healthPage, "appearance");
     const observed = await healthPage.evaluate(() => {
-      const seeded = applySettingsSnapshot({ revision: 100, theme: "light" });
+      const targetRevision = Math.max(100, Number(settingsRevision || 0) + 1);
+      const seeded = applySettingsSnapshot({ revision: targetRevision, theme: "light" });
       const before = { revision: settingsRevision, theme };
       const accepted = applySettingsSnapshot({
         revision: 0,
@@ -13029,6 +13030,7 @@ await test("a stale settings snapshot still reports storage health without repla
         theme: "dark",
       });
       return {
+        targetRevision,
         seeded,
         accepted,
         before,
@@ -13045,8 +13047,8 @@ await test("a stale settings snapshot still reports storage health without repla
     }));
 
     assert(
-      observed.seeded === true && observed.before.revision === 100 && observed.before.theme === "light",
-      "revision-100 settings fixture was not established",
+      observed.seeded === true && observed.before.revision === observed.targetRevision && observed.before.theme === "light",
+      "seeded settings fixture was not established",
       observed,
     );
     assert(observed.accepted === false, "revision-0 settings data was accepted", observed);
