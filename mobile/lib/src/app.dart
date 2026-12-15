@@ -416,13 +416,18 @@ class _PairedScreenState extends State<PairedScreen> {
                 padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
                 child: Note(text: words('paired.incompatible'), problem: true),
               ),
-            if (widget.route == PcRoute.offline)
+            if (widget.route == PcRoute.offline || widget.route == PcRoute.untrusted)
               Padding(
                 padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
-                    Note(text: unreachableWords(context, 'offline.help'), problem: true),
+                    Note(
+                      text: widget.route == PcRoute.untrusted
+                          ? words('untrusted.help')
+                          : unreachableWords(context, 'offline.help'),
+                      problem: true,
+                    ),
                     Align(
                       alignment: Alignment.centerRight,
                       child: TextButton(onPressed: _confirmForget, child: Text(words('forget.action'))),
@@ -440,7 +445,8 @@ class _PairedScreenState extends State<PairedScreen> {
   }
 }
 
-/// Which road the last answer from the PC came by, in words and an icon.
+/// Which road the last answer from the PC came by, in words and an icon, or
+/// why none came.
 class RouteBadge extends StatelessWidget {
   const RouteBadge({super.key, required this.route});
 
@@ -450,8 +456,12 @@ class RouteBadge extends StatelessWidget {
   Widget build(BuildContext context) {
     final words = Words.of(context);
     final palette = Palette.of(context);
-    final offline = route == PcRoute.offline;
-    final tone = offline ? palette.wait : palette.mist;
+    final warned = route == PcRoute.offline || route == PcRoute.untrusted;
+    final tone = switch (route) {
+      PcRoute.untrusted => palette.halt,
+      PcRoute.offline => palette.wait,
+      _ => palette.mist,
+    };
     final Widget mark = switch (route) {
       PcRoute.connecting => SizedBox.square(
         dimension: 12,
@@ -460,6 +470,7 @@ class RouteBadge extends StatelessWidget {
       PcRoute.direct => Icon(Icons.wifi, size: 14, color: tone),
       PcRoute.relay => Icon(Icons.public, size: 14, color: tone),
       PcRoute.offline => Icon(Icons.cloud_off, size: 14, color: tone),
+      PcRoute.untrusted => Icon(Icons.gpp_bad, size: 14, color: tone),
     };
     return Semantics(
       liveRegion: true,
@@ -470,7 +481,7 @@ class RouteBadge extends StatelessWidget {
         padding: const EdgeInsets.symmetric(horizontal: 8),
         decoration: BoxDecoration(
           borderRadius: const BorderRadius.all(Radius.circular(999)),
-          border: Border.all(color: offline ? tone : palette.edge),
+          border: Border.all(color: warned ? tone : palette.edge),
         ),
         child: Row(
           mainAxisSize: MainAxisSize.min,

@@ -47,6 +47,21 @@ request (a path off the list, a write before the PC confirmed
 A 401 from the PC erases the pairing and closes the page. A reply that
 arrives after the page closed goes nowhere.
 
+One 401 does not erase it. The PC confirms a new pairing at its first
+authorized status, and until then it answers 401 to every other request of
+that pairing. A 401 to a read that the page sent before any status of this
+pairing was answered therefore reaches the page as status 0. The app then
+asks the status itself, unless a status is already waiting. A 401 to that
+status, or to any request sent after a status was answered, erases the
+pairing.
+
+A route that shows a certificate other than the paired PC's, or one outside
+its dates, ends the request before anything is sent, and the app tries no
+other route. The page gets status 0, as for no answer. The app shows "Not
+verified" and says what to check: the phone's date and time, the PC's
+network, and a new QR code from that PC. The pairing stays until the person
+forgets it. A pairing request that meets such a certificate says the same.
+
 The app reads two fields from an authorized `GET /api/status`:
 
 - `appProtocol`: writes stay closed until it is `1`. Another value shows an
@@ -57,8 +72,9 @@ The app reads two fields from an authorized `GET /api/status`:
 
 The page asks for the status once, when it opens. If that request gets no
 answer, the app asks for the status itself after the next list read that the
-PC answers. It asks one at a time, and the page never gets that answer. A
-write refused before then is not sent later: the person presses again.
+PC answers or refuses with that early 401. It asks one at a time, and the
+page never gets that answer. A write refused before then is not sent later:
+the person presses again.
 
 ## Requirements
 

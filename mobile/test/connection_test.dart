@@ -10,6 +10,11 @@ import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:zeroide_mobile/connection.dart';
+import 'package:zeroide_mobile/src/bridge.dart';
+import 'package:zeroide_mobile/src/controller.dart';
+import 'package:zeroide_mobile/src/store.dart';
+
+import 'fakes.dart' as fakes;
 
 const direct = '10.0.0.2:9443';
 const relay = 'relay.example.com:443';
@@ -297,6 +302,66 @@ PhoneConnection phoneFor(Cert pin, Net net, {DateTime Function()? clock, bool wi
 }
 
 Matcher failsWith(String reason) => throwsA(isA<PhoneException>().having((error) => error.reason, 'reason', reason));
+
+/// main.dart's link: the connection's answer as the controller reads it.
+class ConnectionLink implements Link {
+  ConnectionLink(this.connection);
+
+  final PhoneConnection connection;
+
+  @override
+  String? get route => connection.route;
+
+  @override
+  Future<Reply> request(String method, String path, {String? token, Map<String, dynamic>? body}) async {
+    final reply = await connection.request(method, path, token: token, body: body);
+    return (status: reply.status, value: reply.value);
+  }
+
+  @override
+  void close() => connection.close();
+}
+
+/// The app's controller over the real pinned connection, wired as main.dart
+/// wires it, with the test's dial and clock.
+class AppRig {
+  AppRig(Net net, {String? saved, DateTime Function()? clock}) {
+    if (saved != null) vault.data[PairingStore.key] = saved;
+    controller = AppController(
+      store: PairingStore(vault),
+      readInvite: (text) {
+        final invite = PcInvite.parse(text);
+        return (code: invite.code, pc: invite.pc.toJson());
+      },
+      openLink: (pc) =>
+          ConnectionLink(PhoneConnection(PairedPc.fromJson(pc), dialForTesting: net.dial, clockForTesting: clock)),
+      deviceName: 'iPhone',
+    );
+    addTearDown(controller.dispose);
+  }
+
+  final vault = fakes.FakeVault();
+  late final AppController controller;
+  final scripts = <String>[];
+
+  Future<void> run(String script) async => scripts.add(script);
+}
+
+/// A saved pairing with the PC of [pin]'s QR code, as the app writes it.
+String savedFor(Cert pin, {Map<String, Object?> changes = const {}, List<String> without = const []}) {
+  final json = qr(pin)..addAll(changes);
+  without.forEach(json.remove);
+  return jsonEncode({'v': 1, 'pc': PcInvite.parse(jsonEncode(json)).pc.toJson(), 'token': token});
+}
+
+/// Waits on real sockets until [done], for ten seconds at most.
+Future<void> until(bool Function() done) async {
+  final watch = Stopwatch()..start();
+  while (!done()) {
+    if (watch.elapsed > const Duration(seconds: 10)) fail('timed out');
+    await Future<void>.delayed(const Duration(milliseconds: 10));
+  }
+}
 
 void main() {
   setUpAll(() {
@@ -824,6 +889,60 @@ void main() {
       expect((await phoneB.request('GET', '/api/panes', token: 'token-b')).status, 200);
       expect([for (final seen in pcA.seen) seen.header('authorization')], ['Bearer token-a']);
       expect([for (final seen in pcB.seen) seen.header('authorization')], ['Bearer token-b', 'Bearer token-b']);
+    });
+  });
+
+  group('The app over the pinned connection', () {
+    test('a pairing whose PC shows another certificate reads untrusted, dials no relay and saves nothing', () async {
+      final net = Net();
+      final impostor = await FakePc.start(otherCert);
+      final relayPc = await FakePc.start(pcCert)
+        ..body = jsonEncode({'token': token});
+      net.routes[direct] = impostor.port;
+      net.routes[relay] = relayPc.port;
+      final app = AppRig(net);
+      await app.controller.start();
+      app.controller.scan();
+      app.controller.scanned(jsonEncode(qr(pcCert)));
+      await until(
+        () => switch (app.controller.phase) {
+          Pairing(:final problem) => problem != null,
+          _ => true,
+        },
+      );
+      expect(app.controller.phase, isA<Pairing>().having((phase) => phase.problem?.name, 'problem', 'untrusted'));
+      expect(net.dials, [direct]);
+      expect(impostor.seen, isEmpty);
+      expect(relayPc.seen, isEmpty);
+      expect(app.vault.data, isEmpty);
+    });
+
+    test('a paired phone whose PC shows another or an expired certificate, or whose clock is wrong, '
+        'reads untrusted and keeps its pairing', () async {
+      for (final (pin, served, clock) in <(Cert, Cert, DateTime Function()?)>[
+        (pcCert, otherCert, null),
+        (expiredCert, expiredCert, null),
+        (pcCert, pcCert, () => DateTime.utc(2020)),
+      ]) {
+        final net = Net();
+        final atDirect = await FakePc.start(served);
+        final relayPc = await FakePc.start(pin);
+        net.routes[direct] = atDirect.port;
+        net.routes[relay] = relayPc.port;
+        final record = savedFor(pin);
+        final app = AppRig(net, saved: record, clock: clock);
+        await app.controller.start();
+        final bridge = app.controller.attachPage((app.controller.phase as Paired).session, app.run);
+        bridge.receive('{"id":1,"method":"GET","path":"/api/status"}');
+        await until(() => app.scripts.isNotEmpty);
+        final reason = '${pin.name} served ${served.name}, clock ${clock?.call()}';
+        expect((app.controller.phase as Paired).route.name, 'untrusted', reason: reason);
+        expect(fakes.decode(app.scripts.single), [1, 0, null], reason: reason);
+        expect(app.vault.data[PairingStore.key], record, reason: reason);
+        expect(net.dials, [direct], reason: reason);
+        expect(atDirect.seen, isEmpty, reason: reason);
+        expect(relayPc.seen, isEmpty, reason: reason);
+      }
     });
   });
 }

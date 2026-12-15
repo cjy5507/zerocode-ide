@@ -17,7 +17,7 @@ class BridgeRig {
       },
       run: (script) async => scripts.add(script),
       onUnauthorized: () => unauthorized++,
-      onOutcome: outcomes.add,
+      onOutcome: (failure) => outcomes.add(failure == null),
       canWrite: () => writes,
     );
   }
@@ -167,6 +167,25 @@ void main() {
       [7, 0, null],
     ]);
     expect(rig.outcomes, [false]);
+  });
+
+  test('the app hears why a request got no answer, and the page hears only 0/null', () async {
+    final failure = StateError('untrusted: certificate at 198.51.100.7');
+    final failures = <Object?>[];
+    final scripts = <String>[];
+    final bridge = PhoneBridge(
+      send: (method, path, body) => Future.error(failure),
+      run: (script) async => scripts.add(script),
+      onUnauthorized: () {},
+      onOutcome: failures.add,
+    );
+    bridge.receive('{"id":1,"method":"GET","path":"/api/status"}');
+    await settle();
+    expect(failures.single, same(failure));
+    expect(replies(scripts), [
+      [1, 0, null],
+    ]);
+    expect(scripts.join(), allOf(isNot(contains('untrusted')), isNot(contains('198.51.100.7'))));
   });
 
   test('a 401 closes the bridge, tells the app once and answers nothing more', () async {

@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:zeroide_mobile/connection.dart' show PhoneException;
 import 'package:zeroide_mobile/src/app.dart';
 import 'package:zeroide_mobile/src/controller.dart';
 import 'package:zeroide_mobile/src/scanner.dart';
@@ -38,6 +39,16 @@ Future<void> pumpApp(
     ),
   );
   await tester.pump();
+}
+
+/// The route badge and the forget button sit inside the screen, side by side.
+void expectBarFits(WidgetTester tester, String reason) {
+  final screen = tester.view.physicalSize / tester.view.devicePixelRatio;
+  final badge = tester.getRect(find.byKey(const Key('route-badge')));
+  final forget = tester.getRect(find.byIcon(Icons.link_off));
+  expect(badge.left, greaterThanOrEqualTo(0), reason: reason);
+  expect(badge.right, lessThanOrEqualTo(forget.left), reason: reason);
+  expect(forget.right, lessThanOrEqualTo(screen.width), reason: reason);
 }
 
 void main() {
@@ -109,6 +120,48 @@ void main() {
     expect(find.text('Connect to your PC'), findsOneWidget);
   });
 
+  testWidgets('a PC that does not prove itself says what to check, apart from offline, and keeps forget at hand', (
+    tester,
+  ) async {
+    final rig = Rig(saved: {PairingStore.key: savedRecord()});
+    await rig.controller.start();
+    await pumpApp(tester, rig);
+    final bridge = rig.controller.attachPage((rig.controller.phase as Paired).session, rig.run);
+    bridge.receive('{"id":1,"method":"GET","path":"/api/status"}');
+    rig.links.single.calls.single.answer.completeError(const PhoneException('untrusted'));
+    await tester.pump();
+    await tester.pump();
+    expect(find.text('Not verified'), findsOneWidget);
+    expect(find.textContaining("phone's date and time"), findsOneWidget);
+    expect(find.text('Offline'), findsNothing);
+    expect(find.textContaining('keeps trying'), findsNothing);
+    expect(find.widgetWithText(TextButton, 'Forget this PC'), findsOneWidget);
+    expect(rig.vault.data, isNotEmpty, reason: 'nothing erased by itself');
+
+    bridge.receive('{"id":2,"method":"GET","path":"/api/panes"}');
+    rig.links.single.calls.last.answer.completeError(const PhoneException('unreachable'));
+    await tester.pump();
+    await tester.pump();
+    expect(find.text('Offline'), findsOneWidget);
+    expect(find.textContaining("phone's date and time"), findsNothing);
+  });
+
+  testWidgets('a pairing refused by its certificate says what to check and offers a new scan', (tester) async {
+    final rig = Rig();
+    await rig.controller.start();
+    await pumpApp(tester, rig, locale: const Locale('ko'));
+    await tester.tap(find.text('QR 코드 스캔'));
+    await tester.pump();
+    await tester.tap(find.byKey(const Key('fake-camera')));
+    await tester.pump();
+    rig.links.single.calls.single.answer.completeError(const PhoneException('untrusted'));
+    await tester.pump();
+    await tester.pump();
+    expect(find.textContaining('날짜와 시간'), findsOneWidget);
+    expect(find.textContaining('PC에 닿지 못했습니다'), findsNothing);
+    expect(find.text('다시 스캔'), findsOneWidget);
+  });
+
   testWidgets('a PC that removed this phone shows why on the start screen', (tester) async {
     final rig = Rig(saved: {PairingStore.key: savedRecord()});
     await rig.controller.start();
@@ -136,16 +189,30 @@ void main() {
         await tester.pump();
         rig.controller.scan();
         rig.controller.scanned('{"v":1}');
-        rig.links[1].calls.single.answer.complete((status: 200, value: {'token': token}));
+        rig.links[1].calls.single.answer.completeError(const PhoneException('untrusted'));
+        await tester.pump();
+        await tester.pump();
+        expect(tester.takeException(), isNull, reason: '$language $theme pairing untrusted');
+        rig.controller.scan();
+        rig.controller.scanned('{"v":1}');
+        rig.links[2].calls.single.answer.complete((status: 200, value: {'token': token}));
         await tester.pump();
         await tester.pump();
         final bridge = rig.controller.attachPage((rig.controller.phase as Paired).session, rig.run);
+        final link = rig.links[3];
         bridge.receive('{"id":1,"method":"GET","path":"/api/panes"}');
-        rig.links[2].calls.single.answer.completeError(StateError('down'));
+        link.calls.single.answer.completeError(StateError('down'));
         await tester.pump();
         await tester.pump();
         await tester.pump(const Duration(seconds: 1));
         expect(tester.takeException(), isNull, reason: '$language $theme');
+        expectBarFits(tester, '$language $theme offline');
+        bridge.receive('{"id":2,"method":"GET","path":"/api/panes"}');
+        link.calls.last.answer.completeError(const PhoneException('untrusted'));
+        await tester.pump();
+        await tester.pump();
+        expect(tester.takeException(), isNull, reason: '$language $theme untrusted');
+        expectBarFits(tester, '$language $theme untrusted');
         final background = Theme.of(tester.element(find.byType(Scaffold))).scaffoldBackgroundColor;
         expect(background, theme == ThemeMode.dark ? Palette.dark.abyss : Palette.light.abyss);
       }
