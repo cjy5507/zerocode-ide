@@ -1821,6 +1821,10 @@ let remoteLinkBusy = false;
 let remoteLinkError = null;
 let remoteLinkCode = null;
 let remoteLinkTested = null;
+/* Status reads asked for so far. A code keeps the count it arrived at: only a
+ * read asked for after that can say the code no longer stands. */
+let remoteLinkReads = 0;
+let remoteLinkCodeTimer = null;
 
 function remoteLinkAgo(epochMs) {
   if (!epochMs) return "";
@@ -1917,6 +1921,12 @@ function remoteLinkDeviceNode(device) {
     device.canAnswer
       ? t("settings.remoteLink.canAnswerOn", "질문 답 허용")
       : t("settings.remoteLink.canAnswerOff", "읽기 전용"),
+    // A bot's approval is a grant only an answering phone can hold.
+    ...(device.canAnswer
+      ? [device.canApproveBots
+        ? t("settings.remoteLink.canApproveBotsOn", "봇 1회 승인 허용")
+        : t("settings.remoteLink.canApproveBotsOff", "봇 승인 안 함")]
+      : []),
   ].join(" · "));
   row.appendChild(summary);
   const actions = document.createElement("div");
@@ -1933,6 +1943,20 @@ function remoteLinkDeviceNode(device) {
       handNow(),
     ),
   ));
+  if (device.canAnswer) {
+    actions.appendChild(integrationActionButton(
+      "remote-link-can-approve-bots",
+      device.canApproveBots
+        ? t("settings.remoteLink.disallowBotApproval", "봇 승인 끄기")
+        : t("settings.remoteLink.allowBotApproval", "봇 1회 승인 허용"),
+      remoteLinkBusy,
+      () => void remoteLinkPress(
+        "phone_link_set_device_can_answer",
+        { id: device.id, canAnswer: true, canApproveBots: !device.canApproveBots },
+        handNow(),
+      ),
+    ));
+  }
   actions.appendChild(integrationActionButton(
     "btn--halt remote-link-revoke",
     t("settings.remoteLink.revoke", "철회"),
@@ -1944,13 +1968,17 @@ function remoteLinkDeviceNode(device) {
 }
 
 function paintRemoteLinkCode() {
+  clearTimeout(remoteLinkCodeTimer);
+  remoteLinkCodeTimer = null;
+  if (remoteLinkCode && !(remoteLinkCode.expiresMs > Date.now())) remoteLinkCode = null;
   const pair = el("remote-link-pair");
-  const live = remoteLinkCode && remoteLinkCode.expiresMs > Date.now()
-    && remoteLinkStatus?.listening;
+  const live = remoteLinkCode && remoteLinkStatus?.listening;
   pair.hidden = !live;
   const qr = el("remote-link-qr");
   if (!live) {
     qr.replaceChildren();
+    say(el("remote-link-code"), () => "");
+    say(el("remote-link-expires"), () => "");
     return;
   }
   const drawn = new DOMParser().parseFromString(remoteLinkCode.qrSvg, "image/svg+xml").documentElement;
@@ -1966,6 +1994,19 @@ function paintRemoteLinkCode() {
   say(el("remote-link-expires"), () => t("settings.remoteLink.expires", "{{time}}까지", {
     time: new Date(expiresMs).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
   }));
+  // The code goes when its own clock runs out, whether or not anything is read.
+  remoteLinkCodeTimer = setTimeout(paintRemoteLinkCode, Math.max(0, expiresMs - Date.now()));
+}
+
+/* What a status read says of the code on screen: the native side names the
+ * one code standing (`codeExpiresMs`). A read asked for before this code
+ * arrived predates it and says nothing about it. */
+function settleRemoteLinkCode(status, read) {
+  if (!remoteLinkCode) return;
+  if (!status?.listening
+    || (read > remoteLinkCode.read && status.codeExpiresMs !== remoteLinkCode.expiresMs)) {
+    remoteLinkCode = null;
+  }
 }
 
 function paintRemoteLink() {
@@ -2014,9 +2055,10 @@ async function remoteLinkPress(command, args, hand) {
   remoteLinkBusy = true;
   remoteLinkError = null;
   paintRemoteLink();
+  const read = ++remoteLinkReads;
   try {
     remoteLinkStatus = await invoke(command, args, { hand });
-    if (!remoteLinkStatus?.listening) remoteLinkCode = null;
+    settleRemoteLinkCode(remoteLinkStatus, read);
   } catch (error) {
     remoteLinkError = String(error);
   }
@@ -2029,8 +2071,10 @@ async function refreshRemoteLink() {
   remoteLinkBusy = true;
   remoteLinkError = null;
   paintRemoteLink();
+  const read = ++remoteLinkReads;
   try {
     remoteLinkStatus = await invoke("phone_link_status");
+    settleRemoteLinkCode(remoteLinkStatus, read);
   } catch (error) {
     remoteLinkError = String(error);
   }
@@ -2044,6 +2088,9 @@ el("remote-link-refresh").addEventListener("click", () => void refreshRemoteLink
  * reach the listener from loopback, so the person is the one who knows the
  * phone is theirs: the window says its name and time until they look. */
 listen("phone-link:paired", (event) => {
+  // A phone pairs by spending the one code standing.
+  remoteLinkCode = null;
+  paintRemoteLinkCode();
   const name = String(event.payload?.name ?? "");
   const at = Number(event.payload?.atMs) || Date.now();
   const time = new Date(at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
@@ -2073,7 +2120,8 @@ el("remote-link-new-code").addEventListener("click", async () => {
   remoteLinkError = null;
   paintRemoteLink();
   try {
-    remoteLinkCode = await invoke("phone_link_new_code", {}, { hand: handNow() });
+    const made = await invoke("phone_link_new_code", {}, { hand: handNow() });
+    remoteLinkCode = { ...made, read: remoteLinkReads };
   } catch (error) {
     remoteLinkCode = null;
     remoteLinkError = String(error);

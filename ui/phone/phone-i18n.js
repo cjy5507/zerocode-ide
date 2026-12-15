@@ -9,7 +9,7 @@
   const CATALOG = {
     ko: {
       "pair.heading": "이 폰 연결하기",
-      "pair.help": "창의 설정 › 원격 연결에서 「새 코드」를 누르고 QR을 찍거나, 코드를 아래에 입력하세요.",
+      "pair.help": "창의 설정 › SSH 호스트 › 폰에서 「새 코드」를 누르고 QR을 찍거나, 코드를 아래에 입력하세요.",
       "pair.code": "연결 코드",
       "pair.submit": "연결",
       "pair.working": "연결 중…",
@@ -51,7 +51,7 @@
     },
     en: {
       "pair.heading": "Pair this phone",
-      "pair.help": "In the window, open Settings › Remote link, press “New code”, then scan the QR or type the code below.",
+      "pair.help": "In the window, open Settings › SSH Hosts › Phones, press “New code”, then scan the QR or type the code below.",
       "pair.code": "Pairing code",
       "pair.submit": "Pair",
       "pair.working": "Pairing…",
@@ -93,7 +93,7 @@
     },
     ja: {
       "pair.heading": "このスマートフォンを接続",
-      "pair.help": "ウィンドウの設定 › リモート接続で「新しいコード」を押し、QRを読み取るか下にコードを入力してください。",
+      "pair.help": "ウィンドウの設定 › SSH ホスト › スマートフォンで「新しいコード」を押し、QRを読み取るか下にコードを入力してください。",
       "pair.code": "接続コード",
       "pair.submit": "接続",
       "pair.working": "接続中…",
@@ -135,7 +135,7 @@
     },
     zh: {
       "pair.heading": "连接这台手机",
-      "pair.help": "在窗口的设置 › 远程连接中按“新代码”，然后扫描二维码或在下方输入代码。",
+      "pair.help": "在窗口的设置 › SSH 主机 › 手机中按“新代码”，然后扫描二维码或在下方输入代码。",
       "pair.code": "连接代码",
       "pair.submit": "连接",
       "pair.working": "正在连接…",
@@ -177,7 +177,7 @@
     },
     es: {
       "pair.heading": "Vincular este teléfono",
-      "pair.help": "En la ventana, abre Ajustes › Conexión remota, pulsa «Código nuevo» y escanea el QR o escribe el código abajo.",
+      "pair.help": "En la ventana, abre Ajustes › Hosts SSH › Teléfonos, pulsa «Código nuevo» y escanea el QR o escribe el código abajo.",
       "pair.code": "Código de vinculación",
       "pair.submit": "Vincular",
       "pair.working": "Vinculando…",
