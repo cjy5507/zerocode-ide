@@ -1679,15 +1679,19 @@ impl Active {
     }
 
     /// Change the road's book. The Tailscale road's and the phone app's are
-    /// written down, and a change the phone app's book cannot keep ends its
-    /// pairings instead ([`app::Home::persist`]).
-    fn write_book(&self, change: impl FnOnce(&mut Book)) -> Result<(), String> {
+    /// written down, the phone app's in `home`, and a change the phone app's
+    /// book cannot keep ends its pairings instead ([`app::Home::persist`]).
+    fn write_book(
+        &self,
+        home: Option<&app::Home>,
+        change: impl FnOnce(&mut Book),
+    ) -> Result<(), String> {
         match self {
             Self::Tls(serving) if serving.app.is_some() => {
                 if let Ok(mut book) = serving.core.book.lock() {
                     change(&mut book);
                 }
-                app::home().map_or(Ok(()), |home| home.persist(&serving.core))
+                home.map_or(Ok(()), |home| home.persist(&serving.core))
             }
             _ => {
                 write_book_of(self.core(), change);
@@ -1916,12 +1920,29 @@ pub(crate) async fn phone_link_new_code() -> Result<PairingCode, String> {
     .await
 }
 
+/// A person's change in a phone's trust — a revoke, or its answers or bot
+/// approval turned on or off — written on the road the person's commands act
+/// on ([`active`]), as `roads` and `link` name it, with `home` for the phone
+/// app's book ([`Active::write_book`]). Answers that road.
+fn change_trust(
+    roads: &road::Roads,
+    link: impl FnOnce() -> Result<&'static Link, String>,
+    home: Option<&app::Home>,
+    change: impl FnOnce(&mut Book),
+) -> Result<Active, String> {
+    let active = match roads.serving() {
+        Some(serving) => Active::Tls(serving),
+        None => Active::Tailscale(link()?),
+    };
+    active.write_book(home, change)?;
+    Ok(active)
+}
+
 #[tauri::command]
 pub(crate) async fn phone_link_revoke(id: String) -> Result<LinkStatus, String> {
     let _crumb = crate::crumbs::Command::enter("phone_link_revoke");
     blocking(move || {
-        let active = active()?;
-        active.write_book(|book| {
+        let active = change_trust(&road::ROADS, the_link, app::home(), |book| {
             book.revoke(&id);
         })?;
         Ok(active.status())
@@ -1937,8 +1958,9 @@ pub(crate) async fn phone_link_set_device_can_answer(
 ) -> Result<LinkStatus, String> {
     let _crumb = crate::crumbs::Command::enter("phone_link_set_device_can_answer");
     blocking(move || {
-        let active = active()?;
-        active.write_book(|book| book.set_grants(&id, can_answer, can_approve_bots))?;
+        let active = change_trust(&road::ROADS, the_link, app::home(), |book| {
+            book.set_grants(&id, can_answer, can_approve_bots);
+        })?;
         Ok(active.status())
     })
     .await

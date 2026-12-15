@@ -1196,6 +1196,7 @@ mod tests {
     };
 
     use super::super::server::{PaneView, Request, StatusView, UNCONFIRMED_MS};
+    use super::super::{Active, Link, change_trust};
     use super::*;
 
     /// The private address the tests' QR names for the direct seat, which
@@ -3014,6 +3015,202 @@ mod tests {
             Some(road::CANCELLED),
             "a restart after the person's off brought the road back"
         );
+    }
+
+    /// The Tailscale road as a test's change in trust reaches it: a word of
+    /// its own, told apart from every refusal — the link no test makes
+    /// answers `phone link is not ready`.
+    const TAILSCALE_ROAD: &str = "fixture-tailscale-road";
+
+    fn tailscale_road() -> Result<&'static Link, String> {
+        Err(TAILSCALE_ROAD.to_string())
+    }
+
+    /// The person's changes in [`PHONE`]'s trust, as `phone_link_revoke` and
+    /// `phone_link_set_device_can_answer` make them: a revoke, its bot
+    /// approval taken back, and the phone made read-only.
+    fn trust_changes() -> [(&'static str, fn(&mut book::Book)); 3] {
+        [
+            ("a revoke", |book: &mut book::Book| {
+                book.revoke(PHONE);
+            }),
+            ("a bot approval taken back", |book: &mut book::Book| {
+                book.set_grants(PHONE, true, Some(false));
+            }),
+            ("a phone made read-only", |book: &mut book::Book| {
+                book.set_grants(PHONE, false, None);
+            }),
+        ]
+    }
+
+    /// A change in a phone's trust that finds its road only after the
+    /// window's close ended the phone app's road never reaches the Tailscale
+    /// road, whose book holds none of the app's phones and would answer it
+    /// as done. The app's book takes no write after the close, so the change
+    /// ends its trust as an unwritten one does: it answers [`UNSAVED`], the
+    /// seal and the book go, and the next start brings no bot approval back
+    /// — after a second close too. With the window open, after the person's
+    /// off, or at a close with no app road serving, the change is the
+    /// Tailscale road's and the app's book stays as it was; a revoke while
+    /// the road serves, on again after the off, is written and stays past
+    /// the close.
+    #[tokio::test]
+    async fn a_change_after_the_window_closed_the_app_road_never_reaches_the_tailscale_road() {
+        let revoke = trust_changes()[0].1;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Arc::new(MemorySecretStore::default());
+        let pc = Arc::new(Pc::default());
+        start_with_approver(&home_in(dir.path(), &store, true, None), &pc);
+        let home = home_in(dir.path(), &store, false, None);
+        let kept = || (std::fs::read(&home.path).ok(), store.secret(SEAL_ACCOUNT));
+        let closed_on = kept();
+        let roads = Roads::new();
+        assert_eq!(
+            change_trust(&roads, tailscale_road, Some(&home), revoke)
+                .err()
+                .as_deref(),
+            Some(TAILSCALE_ROAD),
+            "with the window open and no road serving, a change missed the Tailscale road"
+        );
+        let closing = Roads::new();
+        assert!(matches!(closing.shut(), road::Off::Already));
+        assert_eq!(
+            change_trust(&closing, tailscale_road, Some(&home), revoke)
+                .err()
+                .as_deref(),
+            Some(TAILSCALE_ROAD),
+            "a close with no app road serving kept a change from the Tailscale road"
+        );
+        assert_eq!(
+            kept(),
+            closed_on,
+            "a change for the Tailscale road touched the app's book or seal"
+        );
+
+        up(&roads, &home, &pc, false).expect("a restart after a close");
+        assert!(matches!(roads.turn_off(), road::Off::Stopped(None)));
+        let off = kept();
+        assert_eq!(
+            change_trust(&roads, tailscale_road, Some(&home), revoke)
+                .err()
+                .as_deref(),
+            Some(TAILSCALE_ROAD),
+            "after the person's off, a change missed the Tailscale road"
+        );
+        assert_eq!(
+            kept(),
+            off,
+            "a change after the person's off touched the app's book"
+        );
+        up(&roads, &home, &pc, false).expect("the road on again after the off");
+        assert!(
+            matches!(
+                change_trust(&roads, tailscale_road, Some(&home), revoke),
+                Ok(Active::Tls(_))
+            ),
+            "a revoke while the road serves was not written there"
+        );
+        roads.shut();
+        let roads = Roads::new();
+        let serving = up(&roads, &home, &pc, false).expect("a restart after the revoke");
+        assert_eq!(
+            approve(&serving.core, &pc, PHONE_TOKEN),
+            (401, "token".to_string()),
+            "a revoke written before the window closed came undone"
+        );
+        assert_eq!(
+            grants(&serving.core, &pc, ANSWERER_TOKEN),
+            (200, true, false)
+        );
+        roads.shut();
+
+        for (what, change) in trust_changes() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let store = Arc::new(MemorySecretStore::default());
+            let pc = Arc::new(Pc::default());
+            start_with_approver(&home_in(dir.path(), &store, true, None), &pc);
+            let home = home_in(dir.path(), &store, false, None);
+            let roads = Roads::new();
+            let serving = up(&roads, &home, &pc, false).expect("a restart after a close");
+            assert_eq!(
+                approve(&serving.core, &pc, PHONE_TOKEN),
+                (404, "not-found".to_string()),
+                "a restart after the window closed lost the bot approval"
+            );
+            assert!(matches!(roads.shut(), road::Off::Stopped(None)));
+            assert!(matches!(roads.shut(), road::Off::Already));
+            assert_eq!(
+                change_trust(&roads, tailscale_road, Some(&home), change)
+                    .err()
+                    .as_deref(),
+                Some(UNSAVED),
+                "{what} after the window closed the app road reached another road"
+            );
+            assert_eq!(
+                store.secret(SEAL_ACCOUNT),
+                None,
+                "{what} after the close left the app's seal"
+            );
+            assert!(
+                !home.path.exists(),
+                "{what} after the close left the app's book"
+            );
+            assert_eq!(
+                restart(dir.path(), &store, None).err(),
+                Some(road::CANCELLED),
+                "{what} after the close, the next start brought the phone back"
+            );
+        }
+    }
+
+    /// A change in a phone's trust that found the phone app's road while it
+    /// served, and reaches the road's book only after the window's close:
+    /// the closed road writes nothing more, so the change ends its trust as
+    /// an unwritten one does — it answers [`UNSAVED`], the seal the close
+    /// left and the book go, and the next start brings no bot approval back.
+    #[tokio::test]
+    async fn a_change_the_windows_close_overtook_on_the_app_road_still_ends_its_trust() {
+        for (what, change) in trust_changes() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let store = Arc::new(MemorySecretStore::default());
+            let pc = Arc::new(Pc::default());
+            start_with_approver(&home_in(dir.path(), &store, true, None), &pc);
+            let home = home_in(dir.path(), &store, false, None);
+            let roads = Roads::new();
+            let serving = up(&roads, &home, &pc, false).expect("a restart after a close");
+            assert_eq!(
+                approve(&serving.core, &pc, PHONE_TOKEN),
+                (404, "not-found".to_string()),
+                "a restart after the window closed lost the bot approval"
+            );
+            // The change found the road while it served; the window closes
+            // it before the change reaches the book.
+            let found = Active::Tls(serving);
+            assert!(matches!(roads.shut(), road::Off::Stopped(None)));
+            assert!(
+                store.secret(SEAL_ACCOUNT).is_some(),
+                "the window's close left no seal"
+            );
+            assert_eq!(
+                found.write_book(Some(&home), change),
+                Err(UNSAVED.to_string()),
+                "{what} the close overtook did not end the trust as unwritten"
+            );
+            assert_eq!(
+                store.secret(SEAL_ACCOUNT),
+                None,
+                "{what} the close overtook left the app's seal"
+            );
+            assert!(
+                !home.path.exists(),
+                "{what} the close overtook left the app's book"
+            );
+            assert_eq!(
+                restart(dir.path(), &store, None).err(),
+                Some(road::CANCELLED),
+                "{what} the close overtook, the next start brought the phone back"
+            );
+        }
     }
 
     fn ids(book: &book::Book) -> Vec<String> {
