@@ -1759,11 +1759,14 @@ export async function testCoordinatorDesk(browser, origin, ok) {
      * 모른다 — 이름은 기록의 말이고, 말이 없으면 기록의 이름 그대로다. */
     await page.evaluate(() => chooseBoardTab(document.querySelector("#board-view"), "now", false));
     // The step list is built for whoever opens it — open it on request, read, and fold it back.
-    const readBuilds = (open = false) => page.evaluate(async (open) => {
+    // `at`, when given, is the drawing clock's time for this read's paint.
+    const readBuilds = (open = false, at = null) => page.evaluate(async ({ open, at }) => {
       const view = document.querySelector("#board-view");
       const block = view.querySelector('[data-desk-block="builds"]');
       for (const log of block?.querySelectorAll(".board-build-log") ?? []) log.open = open;
-      paintCoordinatorDesk(view);
+      const trueNow = Date.now;
+      if (at !== null) Date.now = () => at;
+      try { paintCoordinatorDesk(view); } finally { Date.now = trueNow; }
       const shown = (node) => Boolean(node) && !node.hidden;
       const said = {
         shown: shown(block), head: block?.querySelector(".board-desk-head")?.textContent,
@@ -1786,7 +1789,7 @@ export async function testCoordinatorDesk(browser, origin, ok) {
       for (const log of block?.querySelectorAll(".board-build-log") ?? []) log.open = false;
       paintCoordinatorDesk(view);
       return said;
-    }, open);
+    }, { open, at });
     // A changed record (`change`, a page function) is asked for and drawn the way the window takes it: the
     // answer, then the paint.
     const recordBuilds = async (change) => {
@@ -1796,7 +1799,10 @@ export async function testCoordinatorDesk(browser, origin, ok) {
         paintCoordinatorDesk(document.querySelector("#board-view"));
       });
     };
-    const builds = await readBuilds();
+    // The running step's minutes are counted on the drawing clock, and the scenes before take more than a minute
+    // on a slow runner: these two reads draw two minutes into the step, as the record was written.
+    const twoMinutesIn = await page.evaluate(() => window.__BUILDS__.find((one) => one.id === "app").running_since_ms + 2 * 60_000);
+    const builds = await readBuilds(false, twoMinutesIn);
     const [app, image] = builds.builds;
     ok("the build card stands one card per recorded build in the record's order, each with its state dot, name, label, tool and state word at its right",
       builds.shown && builds.head === "빌드" && JSON.stringify(builds.builds.map((one) => one.id)) === JSON.stringify(["app", "image"])
@@ -1814,7 +1820,7 @@ export async function testCoordinatorDesk(browser, origin, ok) {
         ["is-ahead", "package", "—"]])
         && JSON.stringify(app.band.map((seg) => seg.grow)) === JSON.stringify([40, 240, 141, 140.33]) && app.band[1].fill === "50%",
       JSON.stringify(app.band));
-    const unfolded = await readBuilds(true);
+    const unfolded = await readBuilds(true, twoMinutesIn);
     ok("behind 「단계 N개」 each step has its mark and its time — built only when opened",
       app.log === "단계 4개" && app.rows.length === 0 && JSON.stringify(unfolded.builds[0].rows) === JSON.stringify([
         ["done", "컴파일", "1분 미만"], ["running", "단위 시험", "2분째 · 평소 4분"], ["ahead", "통합 시험", "약 2분"], ["ahead", "package", "—"]]),
