@@ -3646,8 +3646,8 @@ pub(super) async fn computer_loop(
                                 expired_computer_answer(json, deadline_ms)
                             } else {
                                 computer_cli_error(
-                                    json, zerocode_core::computer_use_protocol::error_code::PROVIDER_UNAVAILABLE,
-                                    "could not resolve the request's apps. Nothing was sent",
+                                    json, zerocode_core::computer_use_protocol::error_code::APP_NOT_FOUND,
+                                    "could not verify the app or window owner. Look again before acting. Nothing was sent",
                                 )
                             }
                         });
