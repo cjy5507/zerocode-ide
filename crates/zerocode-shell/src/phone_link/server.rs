@@ -360,6 +360,9 @@ pub(crate) struct Core {
     road: Road,
     /// The road closed: a request still in hand changes nothing after it.
     closed: std::sync::atomic::AtomicBool,
+    /// Moves when the road closes and when it opens again, so a connection
+    /// taken in one opening changes nothing in another ([`Self::era`]).
+    turns: std::sync::atomic::AtomicU64,
     pending: Mutex<Option<PendingPair>>,
     pair_wait: std::time::Duration,
     /// Held across the copy and the write of one save, so two saves land in
@@ -380,6 +383,7 @@ impl Core {
             requests: Mutex::new(Requests::default()),
             road: Road::Tailscale,
             closed: std::sync::atomic::AtomicBool::new(false),
+            turns: std::sync::atomic::AtomicU64::new(0),
             pending: Mutex::new(None),
             pair_wait: PAIR_WAIT,
             saving: Mutex::new(()),
@@ -409,29 +413,64 @@ impl Core {
         matches!(self.road, Road::Tls { .. })
     }
 
-    fn closed(&self) -> bool {
+    pub(crate) fn closed(&self) -> bool {
         self.closed.load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    /// Close a TLS road: a request still in hand changes nothing after this,
-    /// its phones' tokens and grants go with its memory book, and a pairing
-    /// that waits is refused. Answers that pairing's id, for the window to
-    /// close its card.
+    /// The opening of the road a connection taken now belongs to.
+    pub(crate) fn era(&self) -> u64 {
+        self.turns.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Whether a connection taken in `era` may change nothing any more: the
+    /// road is closed, or closed and opened again since.
+    fn closed_since(&self, era: u64) -> bool {
+        self.closed() || self.era() != era
+    }
+
+    /// Close the road: a request still in hand changes nothing after this,
+    /// its code goes, and every grant to send work is taken back — on a TLS
+    /// road with its phones and their tokens, which go with its memory book,
+    /// while the Tailscale road's phones stay in its book. A pairing that
+    /// waits is refused. Answers that pairing's id, for the window to close
+    /// its card.
     pub(crate) fn close(&self) -> Option<String> {
-        self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+        {
+            // Under the book's lock, so a pairing that read the road open
+            // there has written its phone already, and none writes one after.
+            let book = self.book.lock();
+            self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+            self.turns.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if let Ok(mut book) = book {
+                if self.is_tls() {
+                    book.devices.clear();
+                } else {
+                    book.forget_instruct_grants();
+                }
+            }
+        }
         if let Ok(mut pairing) = self.pairing.lock() {
             pairing.clear();
-        }
-        if self.is_tls()
-            && let Ok(mut book) = self.book.lock()
-        {
-            book.devices.clear();
         }
         self.pending
             .lock()
             .ok()
             .and_then(|mut held| held.take())
             .map(|pending| pending.id)
+    }
+
+    /// Open the Tailscale road again for a turn-on, after a turn-off closed
+    /// it: its phones' tokens open it as before, and nothing taken before it
+    /// closed. A TLS road never opens again; its next start is a new core.
+    pub(crate) fn reopen(&self) {
+        if self.is_tls() || !self.closed() {
+            return;
+        }
+        // The era moves first: a connection that read it while the road was
+        // closed never finds the road open in the era it read.
+        self.turns.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.closed
+            .store(false, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// The person's answer at this PC to the pairing `id`. `false` when no
@@ -513,11 +552,17 @@ impl Core {
     }
 
     pub(crate) fn handle(&self, window: &dyn Window, request: &Request) -> Response {
-        with_headers(self.route(window, request))
+        self.handle_in(self.era(), window, request)
     }
 
-    fn route(&self, window: &dyn Window, request: &Request) -> Response {
-        if self.closed() {
+    /// [`Self::handle`] for a connection taken in `era`: once the road has
+    /// closed since, it changes nothing, even after the road opens again.
+    pub(crate) fn handle_in(&self, era: u64, window: &dyn Window, request: &Request) -> Response {
+        with_headers(self.route(era, window, request))
+    }
+
+    fn route(&self, era: u64, window: &dyn Window, request: &Request) -> Response {
+        if self.closed_since(era) {
             return Response::error(503, "closed");
         }
         if let Some(refused) = self.refuse(request) {
@@ -542,7 +587,7 @@ impl Core {
             if self.is_tls() {
                 return Response::error(404, "not found");
             }
-            return self.pair(window, request);
+            return self.pair(era, window, request);
         }
         if !API.iter().any(|(_, known)| *known == path) {
             return Response::error(404, "not found");
@@ -573,7 +618,7 @@ impl Core {
             }
             "/api/panes" => self.panes(&device, window),
             "/api/panes/answer" if !json_body(request) => Response::error(415, "json"),
-            "/api/panes/answer" => self.answer(&device, window, request),
+            "/api/panes/answer" => self.answer(era, &device, window, request),
             "/api/bots/approvals" => {
                 let can_answer = self.device_can_answer(&device);
                 let can_approve_bots = self.device_can_approve_bots(&device);
@@ -593,7 +638,9 @@ impl Core {
                 )
             }
             "/api/bots/approvals/resolve" if !json_body(request) => Response::error(415, "json"),
-            "/api/bots/approvals/resolve" => self.resolve_bot_approval(&device, window, request),
+            "/api/bots/approvals/resolve" => {
+                self.resolve_bot_approval(era, &device, window, request)
+            }
             "/api/push/subscribe" | "/api/push/unsubscribe" if self.is_tls() => {
                 Response::error(409, "push-unsupported")
             }
@@ -603,7 +650,7 @@ impl Core {
             "/api/cu/instruct" | "/api/cu/stop" if !json_body(request) => {
                 Response::error(415, "json")
             }
-            "/api/cu/instruct" => self.instruct(&device, window, request),
+            "/api/cu/instruct" => self.instruct(era, &device, window, request),
             "/api/cu/stop" => self.stop(&device, window, request),
             _ => Response::error(404, "not found"),
         }
@@ -631,7 +678,7 @@ impl Core {
         Some(id)
     }
 
-    fn pair(&self, window: &dyn Window, request: &Request) -> Response {
+    fn pair(&self, era: u64, window: &dyn Window, request: &Request) -> Response {
         #[derive(Deserialize)]
         struct Ask {
             code: String,
@@ -668,6 +715,11 @@ impl Core {
             let Ok(mut book) = self.book.lock() else {
                 return Response::error(500, "book");
             };
+            // Read under the lock `close` takes: a road turned off while this
+            // was in hand pairs no phone.
+            if self.closed_since(era) {
+                return Response::error(503, "closed");
+            }
             book.pair(&ask.name, &token, id.clone(), now);
             book.devices
                 .iter()
@@ -921,7 +973,7 @@ impl Core {
     /// before anything is handed over, and answered once the window's prompt
     /// door says the words reached the agent's line — taken, not done. The
     /// text is never logged and never echoed.
-    fn instruct(&self, device: &str, window: &dyn Window, request: &Request) -> Response {
+    fn instruct(&self, era: u64, device: &str, window: &dyn Window, request: &Request) -> Response {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct InstructRequest {
@@ -990,16 +1042,17 @@ impl Core {
         }
         // Read again last: a grant taken back while the pane was judged sends
         // nothing.
-        let outcome =
-            if !self.closed() && self.instruct_grant(device).as_deref() == Some(token.as_str()) {
-                Some(window.instruct(
-                    &ask.pane,
-                    &seat,
-                    instruction::prompt_for(&target, &ask.text),
-                ))
-            } else {
-                None
-            };
+        let outcome = if !self.closed_since(era)
+            && self.instruct_grant(device).as_deref() == Some(token.as_str())
+        {
+            Some(window.instruct(
+                &ask.pane,
+                &seat,
+                instruction::prompt_for(&target, &ask.text),
+            ))
+        } else {
+            None
+        };
         // An id comes back only with words that never reached the agent, for
         // the same request pressed again. One whose words may have reached it
         // stays spent: what the door writes late is never typed twice.
@@ -1039,7 +1092,7 @@ impl Core {
         }
     }
 
-    fn answer(&self, device: &str, window: &dyn Window, request: &Request) -> Response {
+    fn answer(&self, era: u64, device: &str, window: &dyn Window, request: &Request) -> Response {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct AnswerRequest {
@@ -1062,7 +1115,7 @@ impl Core {
         {
             return Response::error(400, "body");
         }
-        if self.closed() {
+        if self.closed_since(era) {
             return Response::error(503, "closed");
         }
         match window.answer_question(&req.pane_id, &req.question_id, req.selections) {
@@ -1078,6 +1131,7 @@ impl Core {
 
     fn resolve_bot_approval(
         &self,
+        era: u64,
         device: &str,
         window: &dyn Window,
         request: &Request,
@@ -1103,7 +1157,7 @@ impl Core {
         if req.approval_id.trim().is_empty() || req.decision.trim().is_empty() {
             return Response::error(400, "body");
         }
-        if self.closed() {
+        if self.closed_since(era) {
             return Response::error(503, "closed");
         }
         match window.resolve_bot_approval(req.approval_id.trim(), req.decision.trim()) {
@@ -1224,6 +1278,9 @@ pub(crate) async fn serve_connection<S>(
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    // The opening it was taken in, read before a byte of it: a road turned
+    // off while it is in hand stays off for it, whatever opens after.
+    let era = core.era();
     let read = async {
         let mut buffer = Vec::with_capacity(2048);
         let mut chunk = [0u8; 4096];
@@ -1270,7 +1327,7 @@ pub(crate) async fn serve_connection<S>(
             } else {
                 let core = std::sync::Arc::clone(&core);
                 let window = std::sync::Arc::clone(&window);
-                tokio::task::spawn_blocking(move || core.handle(window.as_ref(), &request))
+                tokio::task::spawn_blocking(move || core.handle_in(era, window.as_ref(), &request))
                     .await
                     .unwrap_or_else(|_| Response::error(500, "internal"))
             };

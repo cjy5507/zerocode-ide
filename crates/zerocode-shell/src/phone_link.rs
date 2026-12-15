@@ -213,6 +213,47 @@ fn turn_off(core: &Core, cli: Option<&dyn Cli>, listening: Option<u16>) -> Resul
     outcome
 }
 
+/// The Tailscale road shut to phones at once, its port still held: every
+/// request refused, new or in hand, its code gone, every grant to send work
+/// taken back, and nothing accepted. Its phones stay in the book.
+fn shut<T: Stop>(core: &Core, seat: &Mutex<Seat<T>>) {
+    core.close();
+    seat.lock().unwrap_or_else(PoisonError::into_inner).pause();
+}
+
+/// Turning the Tailscale road off under its turn: shut again — a turn-on
+/// that held the turn may have opened it — and only then `cli` asked to take
+/// the window's mappings down, the port let go once they are known gone.
+fn turn_road_off<T: Stop>(
+    core: &Core,
+    seat: &Mutex<Seat<T>>,
+    cli: Option<&dyn Cli>,
+) -> Result<(), String> {
+    shut(core, seat);
+    let held = seat.lock().unwrap_or_else(PoisonError::into_inner).port();
+    let outcome = turn_off(core, cli, held);
+    if outcome.is_ok() {
+        seat.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .release();
+    }
+    outcome
+}
+
+/// More than a held port's listen queue holds — std listens with a backlog
+/// of 128 — so a drain that gets this far is meeting new arrivals.
+const QUEUED_AT_MOST: usize = 256;
+
+/// Close, unread, what waits in a held socket's listen queue. The socket
+/// does not block, so this ends at the first accept that finds nothing.
+fn drop_queued(socket: &std::net::TcpListener) {
+    for _ in 0..QUEUED_AT_MOST {
+        if socket.accept().is_err() {
+            return;
+        }
+    }
+}
+
 /// A start with the link off still owns the mapping its book names — an off
 /// whose take-down failed, a press that failed after mapping — and takes it
 /// down without opening anything. `None` when the book names none.
@@ -592,7 +633,12 @@ impl Link {
             let epoch = self.epoch.fetch_add(1, Ordering::SeqCst) + 1;
             let outcome = self.bring_up_at(asked);
             match outcome {
-                Ok(()) => self.watch(epoch),
+                Ok(()) => {
+                    // Only a turn-on opens a road a turn-off closed, never a
+                    // minute's look serving again, and only once it serves.
+                    self.core.reopen();
+                    self.watch(epoch);
+                }
                 Err(_) => self.stop_listener(),
             }
             outcome
@@ -730,30 +776,21 @@ impl Link {
         self.seat().release();
     }
 
-    /// Turn the link off: the Serve mappings this window made, then the
-    /// port. A mapping that could not be taken down stays named in the book
-    /// and its port stays held, and the next start takes it down.
+    /// Turn the link off: shut to phones first — no request, new or in
+    /// hand, answers, approves, sends work or pairs, the code and every grant
+    /// to send work are gone, and nothing is accepted, the port still held —
+    /// then the Serve mappings this window made, and the port. A mapping
+    /// that could not be taken down stays named in the book and its port
+    /// stays held, and the next start takes it down.
     fn bring_down(&self) -> Result<(), String> {
+        // Before the turn: a minute's look may hold it while the CLI answers.
+        shut(&self.core, &self.seat);
         let outcome = {
             let _turn = self.turn();
             self.epoch.fetch_add(1, Ordering::SeqCst);
             let cli = Installed::find();
-            let outcome = turn_off(&self.core, as_cli(cli.as_ref()), self.held_port());
-            if outcome.is_ok() {
-                self.release_port();
-            } else {
-                self.stop_listener();
-            }
-            outcome
+            turn_road_off(&self.core, &self.seat, as_cli(cli.as_ref()))
         };
-        if let Ok(mut pairing) = self.core.pairing.lock() {
-            pairing.clear();
-        }
-        // A link turned off takes back every phone's grant to send work, as
-        // a restart does.
-        if let Ok(mut book) = self.core.book.lock() {
-            book.forget_instruct_grants();
-        }
         let look = self.look();
         self.remember(look);
         outcome
@@ -796,6 +833,12 @@ impl Link {
         let Socket::Bound(bound, port) = socket else {
             return Ok(());
         };
+        // What queued at a held port since a turn-off closed the road was
+        // sent to the road that was off: it is closed unread, not served by
+        // the turn-on that opens it.
+        if self.core.closed() {
+            drop_queued(&bound);
+        }
         let kept = match bound.try_clone() {
             Ok(kept) => kept,
             Err(error) => {
@@ -2124,6 +2167,374 @@ mod tests {
         seat.release();
         assert_eq!(seat.port(), None);
         assert!(free(port), "let go once the mapping is gone");
+    }
+
+    const OWNER: &str = "owner@example.test";
+    const NOW: i64 = 1_000;
+    const BEARER: &str = "Bearer fixture-phone-token";
+    /// The writes a phone makes that an off refuses: an answer, a bot
+    /// approval and work for an agent.
+    const WRITES: [(&str, &str); 3] = [
+        (
+            "/api/panes/answer",
+            r#"{"paneId":"term-3","questionId":"0123456789abcdef","selections":[{"indices":[0],"other":""}]}"#,
+        ),
+        (
+            "/api/bots/approvals/resolve",
+            r#"{"approvalId":"approval-1","decision":"allow_once"}"#,
+        ),
+        ("/api/cu/instruct", "{}"),
+    ];
+
+    /// A request from the tailnet, as Serve hands it over.
+    fn phone(
+        method: &str,
+        path: &str,
+        extra: &[(&str, &str)],
+        body: &str,
+    ) -> super::server::Request {
+        let mut headers = vec![
+            ("host".to_string(), format!("{HOST}:8443")),
+            ("content-type".to_string(), "application/json".to_string()),
+        ];
+        headers.extend(
+            extra
+                .iter()
+                .map(|(name, value)| ((*name).to_string(), (*value).to_string())),
+        );
+        super::server::Request {
+            method: method.into(),
+            path: path.into(),
+            headers,
+            body: body.as_bytes().to_vec(),
+        }
+    }
+
+    /// The Tailscale road's core with its mapping named, one paired phone
+    /// allowed to answer, approve a bot once and send work, and a code
+    /// standing.
+    fn paired_core() -> Core {
+        let core = core(true);
+        *core.hosts.lock().expect("hosts") = super::server::Hosts {
+            dns_name: Some(HOST.into()),
+            listener_port: 5000,
+        };
+        *core.owner.lock().expect("owner") = Some(OWNER.into());
+        {
+            let mut book = core.book.lock().expect("book");
+            book.pair("Fixture phone", "fixture-phone-token", "d-1".into(), NOW);
+            assert!(book.set_can_answer("d-1", true));
+            assert!(book.set_can_approve_bots("d-1", true));
+            assert!(book.set_can_instruct("d-1", true));
+        }
+        core.pairing
+            .lock()
+            .expect("pairing")
+            .issue_exact("ABCD2345", NOW);
+        core
+    }
+
+    /// A seat serving a fresh loopback port on a stand-in accept loop: the
+    /// seat, its port, and whether the loop was told to stop.
+    fn serving_seat() -> (
+        Mutex<super::Seat<Task>>,
+        u16,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        let socket = std::net::TcpListener::bind((tailscale::LOOPBACK, 0)).expect("bind");
+        let port = socket.local_addr().expect("address").port();
+        let stopped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut seat = super::Seat::new(None);
+        seat.serve(port, Task(std::sync::Arc::clone(&stopped)), socket);
+        (Mutex::new(seat), port, stopped)
+    }
+
+    /// The window as the listener reads it, with no panes. It counts the
+    /// answers and bot approvals that reach it; one that `closes` a core
+    /// closes that road when a handler asks about a real device — after the
+    /// request passed the road's door, before it reaches the window.
+    struct Quiet<'a> {
+        reached: std::sync::atomic::AtomicUsize,
+        closes: Option<&'a Core>,
+    }
+
+    impl super::server::Window for Quiet<'_> {
+        fn now_ms(&self) -> i64 {
+            NOW
+        }
+        fn status(&self) -> super::server::StatusView {
+            super::server::StatusView {
+                version: "9.9.9".into(),
+                name: "Fixture".into(),
+            }
+        }
+        fn panes(&self) -> Vec<super::server::PaneView> {
+            Vec::new()
+        }
+        fn answer_question(
+            &self,
+            _pane_id: &str,
+            _question_id: &str,
+            _selections: Vec<zerocode_core::ask::AskSelection>,
+        ) -> super::server::AnswerOutcome {
+            self.reached
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            super::server::AnswerOutcome::Answered
+        }
+        fn resolve_bot_approval(
+            &self,
+            _approval_id: &str,
+            _decision: &str,
+        ) -> Result<crate::bots_runtime::BotApproval, String> {
+            self.reached
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err("approval not found".to_string())
+        }
+        fn real_device_in_use(&self) -> bool {
+            if let Some(core) = self.closes {
+                core.close();
+            }
+            false
+        }
+    }
+
+    fn quiet() -> Quiet<'static> {
+        Quiet {
+            reached: std::sync::atomic::AtomicUsize::new(0),
+            closes: None,
+        }
+    }
+
+    /// A CLI slow to answer: before its first answer, `meanwhile` sees what
+    /// a phone meets while the person waits on it.
+    struct Slow<'a> {
+        fixture: Fixture,
+        meanwhile: &'a dyn Fn(),
+        answered: std::cell::Cell<bool>,
+    }
+
+    impl Slow<'_> {
+        fn first(&self) {
+            if !self.answered.replace(true) {
+                (self.meanwhile)();
+            }
+        }
+    }
+
+    impl Cli for Slow<'_> {
+        fn status(&self) -> Result<Tailnet, String> {
+            self.first();
+            self.fixture.status()
+        }
+        fn serve(&self) -> Result<ServeConfig, String> {
+            self.first();
+            self.fixture.serve()
+        }
+        fn run(&self, args: &[String]) -> Result<String, String> {
+            self.first();
+            self.fixture.run(args)
+        }
+    }
+
+    /// 「끄기」 on the Tailscale road while the CLI is slow to answer: before
+    /// the CLI is asked anything, no phone's request — new, or taken before
+    /// the press — answers, approves, sends work or pairs; the code and the
+    /// grant to send work are gone; nothing is accepted and the port is still
+    /// held. The paired phone and its kept grants stay in the book.
+    #[test]
+    fn turning_off_shuts_every_phone_out_before_the_cli_is_asked() {
+        use std::sync::atomic::Ordering::SeqCst;
+
+        let core = paired_core();
+        let window = quiet();
+        let (seat, port, stopped) = serving_seat();
+        let taken = core.era();
+        let asked = std::cell::Cell::new(false);
+        let meanwhile = || {
+            asked.set(true);
+            for (path, body) in WRITES {
+                let write = phone("POST", path, &[("authorization", BEARER)], body);
+                assert_eq!(
+                    core.handle(&window, &write).status,
+                    503,
+                    "{path}, pressed while the CLI is asked"
+                );
+                assert_eq!(
+                    core.handle_in(taken, &window, &write).status,
+                    503,
+                    "{path}, taken before the press"
+                );
+            }
+            let late = phone(
+                "POST",
+                "/api/pair",
+                &[("tailscale-user-login", OWNER)],
+                r#"{"code":"ABCD2345","name":"Late phone"}"#,
+            );
+            assert_eq!(core.handle(&window, &late).status, 503, "a pairing");
+            assert_eq!(
+                core.pairing.lock().expect("pairing").standing_until(NOW),
+                None,
+                "the code"
+            );
+            let book = core.book.lock().expect("book");
+            assert_eq!(book.instruct_grant("d-1"), None, "the grant to send work");
+            assert_eq!(book.devices.len(), 1, "the paired phone");
+            assert!(
+                book.can_answer("d-1") && book.can_approve_bots("d-1"),
+                "its kept grants"
+            );
+            drop(book);
+            assert!(stopped.load(SeqCst), "the listener still accepts");
+            let held = seat.lock().expect("seat");
+            assert_eq!(held.serving_port(), None);
+            assert_eq!(held.port(), Some(port), "the port is still the window's");
+        };
+        let slow = Slow {
+            fixture: Fixture::named(ours()),
+            meanwhile: &meanwhile,
+            answered: std::cell::Cell::new(false),
+        };
+        assert_eq!(super::turn_road_off(&core, &seat, Some(&slow)), Ok(()));
+        assert!(asked.get(), "the CLI was never asked");
+        assert_eq!(slow.fixture.ran(), [tailscale::serve_off_args(10443)]);
+        assert_eq!(window.reached.load(SeqCst), 0);
+        assert_eq!(pair(&core), (None, None), "gone, then forgotten");
+        assert_eq!(seat.lock().expect("seat").port(), None);
+        assert!(free(port), "let go once the mapping is gone");
+        assert_eq!(super::book_of(&core).devices.len(), 1);
+    }
+
+    /// An off whose mapping could not be taken down keeps the port, and the
+    /// turn-on after it opens the road again: the paired phone's token and
+    /// kept grants work as before, the grant to send work is asked again,
+    /// only the owner's login pairs, and nothing taken before the off comes
+    /// back to life.
+    #[test]
+    fn a_turn_on_after_an_off_takes_the_book_again_and_nothing_from_before() {
+        use std::sync::atomic::Ordering::SeqCst;
+
+        let core = paired_core();
+        let window = quiet();
+        let (seat, port, _) = serving_seat();
+        let taken = core.era();
+        let mut unread = Fixture::named(ours());
+        unread.status = Err("tailscale did not answer in time".into());
+        assert!(super::turn_road_off(&core, &seat, Some(&unread)).is_err());
+        assert_eq!(
+            seat.lock().expect("seat").port(),
+            Some(port),
+            "the port is still the window's"
+        );
+        assert!(!free(port), "no other program can take it");
+        assert_eq!(
+            pair(&core),
+            (Some(10443), Some(5000)),
+            "kept for the next start"
+        );
+
+        core.reopen();
+        for (path, body) in WRITES {
+            let write = phone("POST", path, &[("authorization", BEARER)], body);
+            assert_eq!(
+                core.handle_in(taken, &window, &write).status,
+                503,
+                "{path}, taken before the off"
+            );
+        }
+        assert_eq!(window.reached.load(SeqCst), 0);
+        let status = phone("GET", "/api/status", &[("authorization", BEARER)], "");
+        assert_eq!(
+            core.handle(&window, &status).status,
+            200,
+            "the phone's token"
+        );
+        let (path, body) = WRITES[0];
+        let answer = phone("POST", path, &[("authorization", BEARER)], body);
+        assert_eq!(core.handle(&window, &answer).status, 200, "its kept grant");
+        assert_eq!(window.reached.load(SeqCst), 1);
+        assert_eq!(
+            core.book.lock().expect("book").instruct_grant("d-1"),
+            None,
+            "the grant to send work is asked again"
+        );
+
+        core.pairing
+            .lock()
+            .expect("pairing")
+            .issue_exact("WXYZ6789", NOW);
+        let ask = r#"{"code":"WXYZ6789","name":"Second phone"}"#;
+        let stranger = phone(
+            "POST",
+            "/api/pair",
+            &[("tailscale-user-login", "someone@example.test")],
+            ask,
+        );
+        assert_eq!(core.handle(&window, &stranger).status, 403, "another login");
+        let owner = phone("POST", "/api/pair", &[("tailscale-user-login", OWNER)], ask);
+        assert_eq!(
+            core.handle(&window, &owner).status,
+            200,
+            "the owner's login"
+        );
+        assert_eq!(core.book.lock().expect("book").devices.len(), 2);
+    }
+
+    /// An answer or a bot approval that passed the road's door before the
+    /// road closed reaches nothing; the same on a road left open does.
+    #[test]
+    fn an_answer_or_approval_in_hand_when_the_road_closes_reaches_nothing() {
+        use std::sync::atomic::Ordering::SeqCst;
+
+        let core = paired_core();
+        let closing = Quiet {
+            reached: std::sync::atomic::AtomicUsize::new(0),
+            closes: Some(&core),
+        };
+        for &(path, body) in &WRITES[..2] {
+            let write = phone("POST", path, &[("authorization", BEARER)], body);
+            assert_eq!(core.handle(&closing, &write).status, 503, "{path}");
+            core.reopen();
+        }
+        assert_eq!(closing.reached.load(SeqCst), 0);
+        let open = quiet();
+        let statuses: Vec<u16> = WRITES[..2]
+            .iter()
+            .map(|&(path, body)| {
+                let write = phone("POST", path, &[("authorization", BEARER)], body);
+                core.handle(&open, &write).status
+            })
+            .collect();
+        assert_eq!(statuses, [200, 404]);
+        assert_eq!(open.reached.load(SeqCst), 2);
+    }
+
+    /// What queued at a held port while nothing accepted there is closed
+    /// unread, and nothing of it is left for the turn-on to serve.
+    #[test]
+    fn a_held_port_closes_what_queued_there_unread() {
+        use std::io::Read as _;
+
+        let socket = std::net::TcpListener::bind((tailscale::LOOPBACK, 0)).expect("bind");
+        socket.set_nonblocking(true).expect("non-blocking");
+        let port = socket.local_addr().expect("address").port();
+        let mut queued =
+            std::net::TcpStream::connect((tailscale::LOOPBACK, port)).expect("connect");
+        queued
+            .set_read_timeout(Some(std::time::Duration::from_millis(50)))
+            .expect("read timeout");
+        // The connection reaches the listen queue a moment after its connect
+        // returns; each round drains again until it is seen to end.
+        let ended = (0..100).any(|_| {
+            super::drop_queued(&socket);
+            let mut byte = [0_u8; 1];
+            match queued.read(&mut byte) {
+                Ok(read) => read == 0,
+                Err(error) => error.kind() == std::io::ErrorKind::ConnectionReset,
+            }
+        });
+        assert!(ended, "a connection queued while the road was off was kept");
+        assert!(socket.accept().is_err(), "something is left in the queue");
     }
 
     /// A phone hears "accepted" only for words the prompt door typed with
