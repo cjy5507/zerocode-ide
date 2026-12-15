@@ -108,6 +108,11 @@ impl Request {
             .find(|(key, _)| key == name)
             .map(|(_, value)| value.as_str())
     }
+
+    /// How many times the head names `name`.
+    pub(crate) fn count(&self, name: &str) -> usize {
+        self.headers.iter().filter(|(key, _)| key == name).count()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -188,6 +193,9 @@ pub(crate) struct StatusView {
 pub(crate) struct Instructable {
     pub(crate) view: PaneView,
     pub(crate) seat: String,
+    /// The pane's agent, launch, session and task, without the turn or any
+    /// time: what the phone's name for the pane is made of.
+    pub(crate) identity: String,
 }
 
 /// What became of words handed to a pane's agent.
@@ -263,6 +271,37 @@ pub(crate) trait Window: Send + Sync {
     fn stop_computer_use(&self) -> bool {
         false
     }
+    /// A TLS road's right code: put the phone's name before the person at
+    /// this PC, to allow or refuse with `phone_link_confirm_pairing`.
+    fn pair_request(&self, _id: &str, _name: &str, _mode: &str) {}
+    /// That pairing no longer waits, whatever became of it.
+    fn pair_closed(&self, _id: &str) {}
+}
+
+/// Which road a listener serves, fixed when it is made.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Road {
+    /// Tailscale Serve terminates TLS and names the machine's owner.
+    Tailscale,
+    /// This process terminates TLS for exactly this origin, on a LAN
+    /// address or behind the person's relay; the person at this PC allows
+    /// every pairing.
+    Tls {
+        mode: &'static str,
+        /// `https://host[:port]`.
+        origin: String,
+        /// `host[:port]`, as a Host header carries it.
+        authority: String,
+    },
+}
+
+/// How long a TLS road's pairing waits for the person's answer at this PC.
+pub(crate) const PAIR_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The one TLS pairing that waits for the person.
+struct PendingPair {
+    id: String,
+    answer: tokio::sync::oneshot::Sender<bool>,
 }
 
 /// Which Host headers are this machine.
@@ -310,6 +349,11 @@ pub(crate) struct Core {
     keys: Keys,
     /// The request ids of work this listener took.
     requests: Mutex<Requests>,
+    road: Road,
+    /// The road closed: a request still in hand changes nothing after it.
+    closed: std::sync::atomic::AtomicBool,
+    pending: Mutex<Option<PendingPair>>,
+    pair_wait: std::time::Duration,
     /// Held across the copy and the write of one save, so two saves land in
     /// the order their copies were taken and never share the staging file.
     saving: Mutex<()>,
@@ -326,7 +370,119 @@ impl Core {
             vapid_public: Mutex::new(None),
             keys: Keys::new(super::random_bytes::<32>()),
             requests: Mutex::new(Requests::default()),
+            road: Road::Tailscale,
+            closed: std::sync::atomic::AtomicBool::new(false),
+            pending: Mutex::new(None),
+            pair_wait: PAIR_WAIT,
             saving: Mutex::new(()),
+        }
+    }
+
+    /// A TLS road's listener, with a memory book of its own: nothing it
+    /// pairs or grants is written anywhere, and none of it outlives the road.
+    pub(crate) fn tls(
+        mode: &'static str,
+        origin: String,
+        authority: String,
+        pair_wait: std::time::Duration,
+    ) -> Self {
+        Self {
+            road: Road::Tls {
+                mode,
+                origin,
+                authority,
+            },
+            pair_wait,
+            ..Self::new(None, Book::default())
+        }
+    }
+
+    pub(crate) fn is_tls(&self) -> bool {
+        matches!(self.road, Road::Tls { .. })
+    }
+
+    fn closed(&self) -> bool {
+        self.closed.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Close a TLS road: a request still in hand changes nothing after this,
+    /// its phones' tokens and grants go with its memory book, and a pairing
+    /// that waits is refused. Answers that pairing's id, for the window to
+    /// close its card.
+    pub(crate) fn close(&self) -> Option<String> {
+        self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Ok(mut pairing) = self.pairing.lock() {
+            pairing.clear();
+        }
+        if self.is_tls()
+            && let Ok(mut book) = self.book.lock()
+        {
+            book.devices.clear();
+        }
+        self.pending
+            .lock()
+            .ok()
+            .and_then(|mut held| held.take())
+            .map(|pending| pending.id)
+    }
+
+    /// The person's answer at this PC to the pairing `id`. `false` when no
+    /// pairing of that id waits: an old card, another phone's, or too late.
+    pub(crate) fn answer_pairing(&self, id: &str, allow: bool) -> bool {
+        self.take_pending(id)
+            .is_some_and(|pending| pending.answer.send(allow).is_ok())
+    }
+
+    fn take_pending(&self, id: &str) -> Option<PendingPair> {
+        let mut held = self.pending.lock().ok()?;
+        if held.as_ref().is_some_and(|pending| pending.id == id) {
+            held.take()
+        } else {
+            None
+        }
+    }
+
+    /// Whether this request is a TLS road's pairing, which waits for the
+    /// person and so is served by the connection's own task.
+    pub(crate) fn waits_for_the_person(&self, request: &Request) -> bool {
+        self.is_tls() && (request.method.as_str(), request.path.as_str()) == PAIR
+    }
+
+    /// Where a request says it goes, against this road: the tailnet's Host
+    /// rule on the Tailscale road; on a TLS road exactly its authority and
+    /// origin, one of each header that names them or the body, and an
+    /// Origin on every write.
+    fn refuse(&self, request: &Request) -> Option<Response> {
+        let Road::Tls {
+            origin, authority, ..
+        } = &self.road
+        else {
+            let admitted = self
+                .hosts
+                .lock()
+                .map(|hosts| hosts.admits(request.header("host")))
+                .unwrap_or(false);
+            return (!admitted).then(|| Response::error(421, "host"));
+        };
+        if ["host", "origin", "authorization", "content-length"]
+            .iter()
+            .any(|name| request.count(name) > 1)
+        {
+            return Some(Response::error(400, "duplicate-header"));
+        }
+        let host = request
+            .header("host")
+            .is_some_and(|host| host.eq_ignore_ascii_case(authority));
+        if !host {
+            return Some(Response::error(421, "host"));
+        }
+        let reads = matches!(request.method.as_str(), "GET" | "HEAD");
+        match request.header("origin") {
+            Some(said) if !said.eq_ignore_ascii_case(origin) => {
+                Some(Response::error(403, "origin"))
+            }
+            None if !reads => Some(Response::error(403, "origin")),
+            _ => None,
         }
     }
 
@@ -349,27 +505,15 @@ impl Core {
     }
 
     pub(crate) fn handle(&self, window: &dyn Window, request: &Request) -> Response {
-        let mut response = self.route(window, request);
-        response.extra.push(("Cache-Control", "no-store".into()));
-        response
-            .extra
-            .push(("X-Content-Type-Options", "nosniff".into()));
-        response
-            .extra
-            .push(("Referrer-Policy", "no-referrer".into()));
-        response.extra.push(("X-Frame-Options", "DENY".into()));
-        response.extra.push(("Content-Security-Policy", CSP.into()));
-        response
+        with_headers(self.route(window, request))
     }
 
     fn route(&self, window: &dyn Window, request: &Request) -> Response {
-        let admitted = self
-            .hosts
-            .lock()
-            .map(|hosts| hosts.admits(request.header("host")))
-            .unwrap_or(false);
-        if !admitted {
-            return Response::error(421, "host");
+        if self.closed() {
+            return Response::error(503, "closed");
+        }
+        if let Some(refused) = self.refuse(request) {
+            return refused;
         }
         let method = request.method.as_str();
         let path = request.path.as_str();
@@ -384,6 +528,11 @@ impl Core {
         if (method, path) == PAIR {
             if !json_body(request) {
                 return Response::error(415, "json");
+            }
+            // A TLS road's pairing waits for the person, which only the
+            // connection's own task does (`pair_tls`).
+            if self.is_tls() {
+                return Response::error(404, "not found");
             }
             return self.pair(window, request);
         }
@@ -437,6 +586,9 @@ impl Core {
             }
             "/api/bots/approvals/resolve" if !json_body(request) => Response::error(415, "json"),
             "/api/bots/approvals/resolve" => self.resolve_bot_approval(&device, window, request),
+            "/api/push/subscribe" | "/api/push/unsubscribe" if self.is_tls() => {
+                Response::error(409, "push-unsupported")
+            }
             "/api/push/subscribe" if !json_body(request) => Response::error(415, "json"),
             "/api/push/subscribe" => self.subscribe(&device, request),
             "/api/push/unsubscribe" => self.unsubscribe(&device),
@@ -521,6 +673,102 @@ impl Core {
         Response::json(
             200,
             &json!({ "token": token, "deviceId": id, "vapidPublicKey": vapid }),
+        )
+    }
+
+    /// A TLS road's pairing. The person at this PC allows it: a right code
+    /// puts the phone's name before them, one pairing at a time, and a token
+    /// is made only when they allow it there within the wait. No header the
+    /// phone sends stands in for that answer.
+    pub(crate) async fn pair_tls(&self, window: &dyn Window, request: &Request) -> Response {
+        with_headers(self.wait_for_the_person(window, request).await)
+    }
+
+    async fn wait_for_the_person(&self, window: &dyn Window, request: &Request) -> Response {
+        #[derive(Deserialize)]
+        struct Ask {
+            code: String,
+            #[serde(default)]
+            name: String,
+        }
+        let Road::Tls { mode, .. } = &self.road else {
+            return Response::error(404, "not found");
+        };
+        if self.closed() {
+            return Response::error(503, "closed");
+        }
+        if let Some(refused) = self.refuse(request) {
+            return refused;
+        }
+        if !json_body(request) {
+            return Response::error(415, "json");
+        }
+        let Ok(ask) = serde_json::from_slice::<Ask>(&request.body) else {
+            return Response::error(400, "body");
+        };
+        let waiting = match self.pending.lock() {
+            Ok(held) => held.is_some(),
+            Err(_) => true,
+        };
+        if waiting {
+            return Response::error(409, "pair-pending");
+        }
+        let now = window.now_ms();
+        let verdict = match self.pairing.lock() {
+            Ok(mut pairing) => pairing.redeem(&ask.code, now),
+            Err(_) => Redeem::NoCode,
+        };
+        match verdict {
+            Redeem::Accepted => {}
+            Redeem::Wrong => return Response::error(403, "code"),
+            Redeem::Burned => return Response::error(403, "burned"),
+            Redeem::Expired => return Response::error(410, "expired"),
+            Redeem::NoCode => return Response::error(410, "no code"),
+        }
+        let id = uuid::Uuid::new_v4().to_string();
+        let name = book::clean_name(&ask.name);
+        let (answer, heard) = tokio::sync::oneshot::channel();
+        {
+            let Ok(mut held) = self.pending.lock() else {
+                return Response::error(500, "pairing");
+            };
+            if held.is_some() {
+                return Response::error(409, "pair-pending");
+            }
+            *held = Some(PendingPair {
+                id: id.clone(),
+                answer,
+            });
+        }
+        window.pair_request(&id, &name, mode);
+        let said = tokio::time::timeout(self.pair_wait, heard).await;
+        let _ = self.take_pending(&id);
+        window.pair_closed(&id);
+        match said {
+            Ok(Ok(true)) if !self.closed() => {}
+            Ok(Ok(false)) => return Response::error(403, "pair-denied"),
+            _ => return Response::error(410, "pair-expired"),
+        }
+        let Some(token) = super::random_bytes::<32>().map(|bytes| super::web_push::encode(&bytes))
+        else {
+            return Response::error(500, "random");
+        };
+        let device = uuid::Uuid::new_v4().to_string();
+        let named = {
+            let Ok(mut book) = self.book.lock() else {
+                return Response::error(500, "book");
+            };
+            book.pair(&name, &token, device.clone(), now);
+            book.devices
+                .iter()
+                .find(|row| row.id == device)
+                .map(|row| row.name.clone())
+                .unwrap_or_default()
+        };
+        window.paired(&named, now);
+        Response::json(
+            200,
+            &json!({ "token": token, "deviceId": device, "vapidPublicKey": null }),
         )
     }
 
@@ -629,7 +877,7 @@ impl Core {
             let now = window.now_ms();
             for found in window.instructable() {
                 let key = self.keys.mint(device, token, &found.seat, now);
-                let seat = self.keys.seat_tag(device, token, &found.seat);
+                let seat = self.keys.seat_tag(device, token, &found.identity);
                 match rows.iter_mut().find(|row| row.pane.id == found.view.id) {
                     Some(row) => {
                         row.instruct_key = key;
@@ -734,15 +982,16 @@ impl Core {
         }
         // Read again last: a grant taken back while the pane was judged sends
         // nothing.
-        let outcome = if self.instruct_grant(device).as_deref() == Some(token.as_str()) {
-            Some(window.instruct(
-                &ask.pane,
-                &seat,
-                instruction::prompt_for(&target, &ask.text),
-            ))
-        } else {
-            None
-        };
+        let outcome =
+            if !self.closed() && self.instruct_grant(device).as_deref() == Some(token.as_str()) {
+                Some(window.instruct(
+                    &ask.pane,
+                    &seat,
+                    instruction::prompt_for(&target, &ask.text),
+                ))
+            } else {
+                None
+            };
         if outcome != Some(InstructOutcome::Accepted)
             && let Ok(mut requests) = self.requests.lock()
         {
@@ -798,6 +1047,9 @@ impl Core {
         {
             return Response::error(400, "body");
         }
+        if self.closed() {
+            return Response::error(503, "closed");
+        }
         match window.answer_question(&req.pane_id, &req.question_id, req.selections) {
             AnswerOutcome::Answered => Response::json(200, &json!({ "answered": true })),
             AnswerOutcome::NotFound => Response::error(404, "not-found"),
@@ -836,6 +1088,9 @@ impl Core {
         if req.approval_id.trim().is_empty() || req.decision.trim().is_empty() {
             return Response::error(400, "body");
         }
+        if self.closed() {
+            return Response::error(503, "closed");
+        }
         match window.resolve_bot_approval(req.approval_id.trim(), req.decision.trim()) {
             Ok(resolved) => Response::json(200, &json!({ "resolved": resolved })),
             Err(err) if err == "remote_only_allows_once" => {
@@ -848,6 +1103,20 @@ impl Core {
             Err(_) => Response::error(500, "resolve-failed"),
         }
     }
+}
+
+/// The headers every answer carries.
+fn with_headers(mut response: Response) -> Response {
+    response.extra.push(("Cache-Control", "no-store".into()));
+    response
+        .extra
+        .push(("X-Content-Type-Options", "nosniff".into()));
+    response
+        .extra
+        .push(("Referrer-Policy", "no-referrer".into()));
+    response.extra.push(("X-Frame-Options", "DENY".into()));
+    response.extra.push(("Content-Security-Policy", CSP.into()));
+    response
 }
 
 /// A body declared as JSON. A page on another origin can send a plain-text
@@ -904,6 +1173,7 @@ pub(crate) fn reason(status: u16) -> &'static str {
         415 => "Unsupported Media Type",
         421 => "Misdirected Request",
         429 => "Too Many Requests",
+        503 => "Service Unavailable",
         _ => "Error",
     }
 }
@@ -931,11 +1201,13 @@ pub(crate) fn encode_response(response: &Response, head_only: bool) -> Vec<u8> {
 }
 
 /// Serve one connection: one request, one answer, then close.
-pub(crate) async fn serve_connection(
-    mut stream: tokio::net::TcpStream,
+pub(crate) async fn serve_connection<S>(
+    mut stream: S,
     core: std::sync::Arc<Core>,
     window: std::sync::Arc<dyn Window>,
-) {
+) where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     let read = async {
         let mut buffer = Vec::with_capacity(2048);
@@ -978,12 +1250,15 @@ pub(crate) async fn serve_connection(
     let (response, head_only) = match outcome {
         Ok(Ok(request)) => {
             let head_only = request.method == "HEAD";
-            let core = std::sync::Arc::clone(&core);
-            let window = std::sync::Arc::clone(&window);
-            let response =
+            let response = if core.waits_for_the_person(&request) {
+                core.pair_tls(window.as_ref(), &request).await
+            } else {
+                let core = std::sync::Arc::clone(&core);
+                let window = std::sync::Arc::clone(&window);
                 tokio::task::spawn_blocking(move || core.handle(window.as_ref(), &request))
                     .await
-                    .unwrap_or_else(|_| Response::error(500, "internal"));
+                    .unwrap_or_else(|_| Response::error(500, "internal"))
+            };
             (response, head_only)
         }
         Ok(Err(status)) => (Response::error(status, "request"), false),
@@ -2247,7 +2522,8 @@ mod tests {
         now: std::sync::atomic::AtomicI64,
         panes: Vec<PaneView>,
         /// Each pane a phone may name as it stands now: its view, and its
-        /// seat or why it takes no work.
+        /// seat or why it takes no work. What stands after a seat's `@` is
+        /// the turn it rests after, which is no part of its identity.
         seats: Mutex<Vec<(PaneView, Result<String, Unready>)>>,
         targets: Vec<CuTarget>,
         in_use: std::sync::atomic::AtomicBool,
@@ -2278,6 +2554,7 @@ mod tests {
                 .filter_map(|(view, seat)| {
                     seat.clone().ok().map(|seat| Instructable {
                         view: view.clone(),
+                        identity: seat.split('@').next().unwrap_or_default().to_string(),
                         seat,
                     })
                 })
@@ -2411,6 +2688,14 @@ mod tests {
         );
         assert_ne!(key_of(&renewed, "term-4"), Some(key.clone()), "no renewal");
 
+        win.seats.lock().unwrap()[1].1 = Ok("seat-4@2".into());
+        let next_turn = panes_for(&core, &win, &bearer);
+        assert_eq!(
+            seat_of_row(&next_turn, "term-4"),
+            Some(seat.clone()),
+            "a new turn renamed the pane"
+        );
+        assert_ne!(key_of(&next_turn, "term-4"), Some(key.clone()));
         win.seats.lock().unwrap()[1].1 = Ok("seat-4-later".into());
         let moved = panes_for(&core, &win, &bearer);
         assert_ne!(

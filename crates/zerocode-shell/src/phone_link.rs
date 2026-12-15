@@ -16,8 +16,10 @@
 
 mod book;
 mod instruction;
+mod road;
 mod server;
 mod tailscale;
+mod tls;
 mod view;
 mod web_push;
 
@@ -236,6 +238,7 @@ fn sweep_off(core: &Core, cli: Option<&dyn Cli>, held: Option<u16>) -> Option<Re
 /// most: the CLI runs on a thread of its own, and a close that outlives it
 /// is finished by the next start.
 pub(crate) fn shutdown() {
+    let _ = road::ROADS.shut();
     let Some(link) = link() else {
         return;
     };
@@ -415,6 +418,8 @@ impl Socket {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct LinkStatus {
+    /// Which road serves: `tailscale`, or a TLS road's `lan` or `relay`.
+    mode: &'static str,
     enabled: bool,
     listening: bool,
     tailscale: Tailnet,
@@ -493,6 +498,7 @@ impl Link {
         };
         let now = crate::usage_runtime::epoch_ms_now();
         LinkStatus {
+            mode: "tailscale",
             enabled: book.enabled,
             listening,
             tailscale: look.tailnet,
@@ -579,6 +585,10 @@ impl Link {
     fn bring_up(&'static self, asked: bool) -> Result<(), String> {
         let outcome = {
             let _turn = self.turn();
+            // One road at a time: the TLS road goes off before this one comes up.
+            if road::ROADS.engaged() {
+                return Err(road::BUSY.to_string());
+            }
             let epoch = self.epoch.fetch_add(1, Ordering::SeqCst) + 1;
             let outcome = self.bring_up_at(asked);
             match outcome {
@@ -1050,6 +1060,19 @@ impl Window for AppWindow {
         );
     }
 
+    fn pair_request(&self, id: &str, name: &str, mode: &str) {
+        use tauri::Emitter as _;
+        let _ = self.app.emit_to(
+            crate::MAIN_WINDOW_LABEL,
+            PAIR_REQUEST_EVENT,
+            serde_json::json!({ "id": id, "name": name, "mode": mode }),
+        );
+    }
+
+    fn pair_closed(&self, id: &str) {
+        pair_closed(&self.app, id);
+    }
+
     fn answer_question(
         &self,
         pane_id: &str,
@@ -1127,7 +1150,11 @@ impl Window for AppWindow {
                 let seat = seat_now(&state, &row.agent, row.task.as_deref(), heard).ok()?;
                 let raw = raw_of(&row.agent, row.worktree.as_deref(), row.task.as_deref());
                 let view = view::project(&raw).unwrap_or_else(|| view::resting(&raw));
-                Some(server::Instructable { view, seat })
+                Some(server::Instructable {
+                    view,
+                    seat: seat.now,
+                    identity: seat.identity,
+                })
             })
             .collect()
     }
@@ -1136,7 +1163,7 @@ impl Window for AppWindow {
         let state = self.app.state::<AppState>();
         let row = agent_row_of(&self.app, pane_id)?;
         let heard = heard_of(&state, row.agent.term);
-        seat_now(&state, &row.agent, row.task.as_deref(), heard)
+        seat_now(&state, &row.agent, row.task.as_deref(), heard).map(|seat| seat.now)
     }
 
     fn instruct(&self, pane_id: &str, seat: &str, prompt: String) -> server::InstructOutcome {
@@ -1148,7 +1175,7 @@ impl Window for AppWindow {
         };
         let heard = heard_of(&state, row.agent.term);
         match seat_now(&state, &row.agent, row.task.as_deref(), heard) {
-            Ok(standing) if standing == seat => {}
+            Ok(standing) if standing.now == seat => {}
             Err(Unready::Busy | Unready::Composing) => return InstructOutcome::Busy,
             _ => return InstructOutcome::Changed,
         }
@@ -1221,7 +1248,7 @@ fn seat_now(
     agent: &crate::window_runtime::PaneAgent,
     task: Option<&str>,
     heard: Option<Heard>,
-) -> Result<String, instruction::Unready> {
+) -> Result<instruction::Seat, instruction::Unready> {
     let term = agent.term;
     let shell_pane = state.shell_panes().contains(&term);
     let session = state
@@ -1393,6 +1420,19 @@ fn raw_of<'a>(
 
 /// What the window hears when a phone pairs (`ui/shell-remote.js`).
 const PAIRED_EVENT: &str = "phone-link:paired";
+/// What the main window hears when a phone asks to pair on a TLS road, and
+/// when that ask no longer waits; `phone_link_confirm_pairing` answers it.
+const PAIR_REQUEST_EVENT: &str = "phone-link:pair-request";
+const PAIR_CLOSED_EVENT: &str = "phone-link:pair-closed";
+
+fn pair_closed(app: &AppHandle, id: &str) {
+    use tauri::Emitter as _;
+    let _ = app.emit_to(
+        crate::MAIN_WINDOW_LABEL,
+        PAIR_CLOSED_EVENT,
+        serde_json::json!({ "id": id }),
+    );
+}
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -1528,6 +1568,81 @@ fn the_link() -> Result<&'static Link, String> {
     link().ok_or_else(|| "phone link is not ready".to_string())
 }
 
+/// The road the person's commands act on: the TLS road while one serves,
+/// else the Tailscale road.
+enum Active {
+    Tls(road::Serving),
+    Tailscale(&'static Link),
+}
+
+fn active() -> Result<Active, String> {
+    match road::ROADS.serving() {
+        Some(serving) => Ok(Active::Tls(serving)),
+        None => the_link().map(Active::Tailscale),
+    }
+}
+
+impl Active {
+    fn core(&self) -> &Core {
+        match self {
+            Self::Tls(serving) => &serving.core,
+            Self::Tailscale(link) => &link.core,
+        }
+    }
+
+    /// Change the road's book; only the Tailscale road's is written down.
+    fn write_book(&self, change: impl FnOnce(&mut Book)) {
+        write_book_of(self.core(), change);
+    }
+
+    fn status(&self) -> LinkStatus {
+        match self {
+            Self::Tls(serving) => tls_status(serving),
+            Self::Tailscale(link) => link.status(),
+        }
+    }
+}
+
+/// A TLS road's picture, read from its own book alone: no Tailscale CLI and
+/// no watch.
+fn tls_status(serving: &road::Serving) -> LinkStatus {
+    let now = crate::usage_runtime::epoch_ms_now();
+    LinkStatus {
+        mode: serving.mode,
+        enabled: true,
+        listening: true,
+        tailscale: Tailnet::default(),
+        exposure: None,
+        problem: None,
+        url: Some(format!("{}/", serving.origin)),
+        push_ready: false,
+        devices: book_of(&serving.core).views(),
+        phone_ports: tailscale::HTTPS_PORTS,
+        code_expires_ms: serving
+            .core
+            .pairing
+            .lock()
+            .ok()
+            .and_then(|pairing| pairing.standing_until(now)),
+    }
+}
+
+/// The Tailscale road is turned on or serves.
+fn tailscale_on(link: &Link) -> bool {
+    link.book().enabled || link.listening_port().is_some()
+}
+
+/// A TLS start's first step, under the Tailscale road's own turn so the two
+/// roads never come up at once.
+fn tls_begin() -> Result<u64, String> {
+    let link = link();
+    let _turn = link.map(Link::turn);
+    if link.is_some_and(tailscale_on) {
+        return Err(road::BUSY.to_string());
+    }
+    road::ROADS.begin().map_err(str::to_string)
+}
+
 async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
@@ -1540,6 +1655,9 @@ async fn blocking<T: Send + 'static>(
 pub(crate) async fn phone_link_status() -> Result<LinkStatus, String> {
     let _crumb = crate::crumbs::Command::enter("phone_link_status");
     blocking(|| {
+        if let Some(serving) = road::ROADS.serving() {
+            return Ok(tls_status(&serving));
+        }
         let link = the_link()?;
         let look = link.look();
         link.remember(look);
@@ -1564,9 +1682,16 @@ pub(crate) async fn phone_link_enable() -> Result<LinkStatus, String> {
 }
 
 #[tauri::command]
-pub(crate) async fn phone_link_disable() -> Result<LinkStatus, String> {
+pub(crate) async fn phone_link_disable(app: AppHandle) -> Result<LinkStatus, String> {
     let _crumb = crate::crumbs::Command::enter("phone_link_disable");
-    blocking(|| {
+    blocking(move || {
+        // A TLS road, or a start still picking, is all this press turns off.
+        if let road::Off::Stopped(waited) = road::ROADS.turn_off() {
+            if let Some(id) = waited {
+                pair_closed(&app, &id);
+            }
+            return Ok(the_link()?.status());
+        }
         let link = the_link()?;
         if let Err(word) = link.bring_down()
             && let Ok(mut look) = link.last.lock()
@@ -1582,14 +1707,14 @@ pub(crate) async fn phone_link_disable() -> Result<LinkStatus, String> {
 pub(crate) async fn phone_link_new_code() -> Result<PairingCode, String> {
     let _crumb = crate::crumbs::Command::enter("phone_link_new_code");
     blocking(|| {
-        let link = the_link()?;
-        let url = link
+        let active = active()?;
+        let url = active
             .status()
             .url
             .ok_or_else(|| "phone link is not on".to_string())?;
         let now = crate::usage_runtime::epoch_ms_now();
-        let (code, expires_ms) = link
-            .core
+        let (code, expires_ms) = active
+            .core()
             .pairing
             .lock()
             .map_err(|error| error.to_string())?
@@ -1611,11 +1736,11 @@ pub(crate) async fn phone_link_new_code() -> Result<PairingCode, String> {
 pub(crate) async fn phone_link_revoke(id: String) -> Result<LinkStatus, String> {
     let _crumb = crate::crumbs::Command::enter("phone_link_revoke");
     blocking(move || {
-        let link = the_link()?;
-        link.write_book(|book| {
+        let active = active()?;
+        active.write_book(|book| {
             book.revoke(&id);
         });
-        Ok(link.status())
+        Ok(active.status())
     })
     .await
 }
@@ -1628,9 +1753,9 @@ pub(crate) async fn phone_link_set_device_can_answer(
 ) -> Result<LinkStatus, String> {
     let _crumb = crate::crumbs::Command::enter("phone_link_set_device_can_answer");
     blocking(move || {
-        let link = the_link()?;
-        link.write_book(|book| book.set_grants(&id, can_answer, can_approve_bots));
-        Ok(link.status())
+        let active = active()?;
+        active.write_book(|book| book.set_grants(&id, can_answer, can_approve_bots));
+        Ok(active.status())
     })
     .await
 }
@@ -1646,9 +1771,9 @@ pub(crate) async fn phone_link_set_device_can_instruct(
 ) -> Result<LinkStatus, String> {
     let _crumb = crate::crumbs::Command::enter("phone_link_set_device_can_instruct");
     blocking(move || {
-        let link = the_link()?;
-        let set = link
-            .core
+        let active = active()?;
+        let set = active
+            .core()
             .book
             .lock()
             .map(|mut book| {
@@ -1658,7 +1783,7 @@ pub(crate) async fn phone_link_set_device_can_instruct(
         if !set {
             return Err("phone_link_device_not_found: that phone is not paired".to_string());
         }
-        Ok(link.status())
+        Ok(active.status())
     })
     .await
 }
@@ -1666,9 +1791,75 @@ pub(crate) async fn phone_link_set_device_can_instruct(
 #[tauri::command]
 pub(crate) async fn phone_link_test_push() -> Result<TestPush, String> {
     let _crumb = crate::crumbs::Command::enter("phone_link_test_push");
+    // A TLS road has no push, and its test reaches no other road's phones.
+    if road::ROADS.serving().is_some() {
+        return Ok(TestPush {
+            sent: 0,
+            gone: 0,
+            failed: 0,
+        });
+    }
     let link = the_link()?;
     link.load_vapid(false);
     Ok(link.deliver(&Notice::test()).await)
+}
+
+/// The person turns a TLS road on: `mode` is `lan` or `relay`, `origin` the
+/// `https://` address the phone opens, `bind` the one address of this
+/// machine to listen on. The certificate is picked in the native panel and
+/// held in memory only. A refusal is one of `tls-address`,
+/// `tls-certificate`, `tls-listen`, `tls-cancelled` or `tls-busy`, and
+/// nothing else of it leaves this call.
+#[tauri::command]
+pub(crate) async fn phone_link_enable_tls(
+    app: AppHandle,
+    mode: String,
+    origin: String,
+    bind: String,
+) -> Result<LinkStatus, String> {
+    let _crumb = crate::crumbs::Command::enter("phone_link_enable_tls");
+    let start = blocking(tls_begin).await?;
+    let endpoint = match tls::open(&app, &mode, &origin, &bind).await {
+        Ok(endpoint) => endpoint,
+        Err(code) => {
+            road::ROADS.abandon(start);
+            return Err(road::ui_code(&code).to_string());
+        }
+    };
+    let mode = if mode == tls::RELAY {
+        tls::RELAY
+    } else {
+        tls::LAN
+    };
+    let window: Arc<dyn Window> = Arc::new(AppWindow { app: app.clone() });
+    blocking(move || {
+        let link = link();
+        let _turn = link.map(Link::turn);
+        if link.is_some_and(tailscale_on) {
+            road::ROADS.abandon(start);
+            return Err(road::BUSY.to_string());
+        }
+        road::ROADS
+            .finish(start, mode, endpoint, window)
+            .map_err(str::to_string)
+    })
+    .await?;
+    active().map(|active| active.status())
+}
+
+/// The person's answer at this PC to a phone that asks to pair on the TLS
+/// road. An answer to a card that no longer waits changes nothing.
+#[tauri::command]
+pub(crate) async fn phone_link_confirm_pairing(id: String, allow: bool) -> Result<(), String> {
+    let _crumb = crate::crumbs::Command::enter("phone_link_confirm_pairing");
+    let answered = road::ROADS
+        .serving()
+        .is_some_and(|serving| serving.core.answer_pairing(&id, allow));
+    if answered {
+        Ok(())
+    } else {
+        Err("phone_link_pair_not_found: that pairing no longer waits".to_string())
+    }
 }
 
 /// A QR code as SVG, dark modules in `currentColor` on nothing, so the pane
