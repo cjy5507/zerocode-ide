@@ -19300,10 +19300,12 @@ mod tests {
             let sentence = rows_of(&frames, "1. Case");
             let (first, row) = *sentence.first().unwrap_or_else(|| panic!("{pane}: the answer is drawn: {:#?}", frames[last]));
             // Rows include scrollback: stable absolute positions alone would
-            // miss a scroll. Once the answer is drawn, the rows a full pane
-            // scrolls are the turn's end — its gap row and the row itself.
-            let scrolled = frames[last].len() - frames[first].len();
-            assert!(scrolled <= 2, "{pane}: scrolled {scrolled} rows under the answer: {:#?}", frames[last]);
+            // miss a scroll. With its gap rows and the composer the turn is 28
+            // rows (29 under the band): the 24-row pane has to scroll, and a
+            // pane that holds the turn never does.
+            if rows > 24 {
+                assert_eq!(frames[last].len(), usize::from(rows), "{pane}: a pane that holds the turn scrolled: {:#?}", frames[last]);
+            }
             let moved: Vec<(usize, usize)> = sentence.iter().copied().filter(|(_, at)| *at != row).collect();
             assert!(
                 moved.is_empty() && sentence.len() == last - first + 1,
