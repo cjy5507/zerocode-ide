@@ -2356,8 +2356,8 @@ async fn malformed_function_call_empty_turn_surfaces_reason_and_steps_down_effor
     assert_eq!(
         warn_texts(&blocks),
         vec![
-            "empty answer; retrying (attempt 2 of 6) — gemini-4-neon sent no text and no tool call (MALFORMED_FUNCTION_CALL)".to_string(),
-            "empty answer; retrying (attempt 3 of 6) — gemini-4-neon sent no text and no tool call (MALFORMED_FUNCTION_CALL)".to_string(),
+            "empty answer; retrying (attempt 2 of 5) — gemini-4-neon sent no text and no tool call (MALFORMED_FUNCTION_CALL)".to_string(),
+            "empty answer; retrying (attempt 3 of 5) — gemini-4-neon sent no text and no tool call (MALFORMED_FUNCTION_CALL)".to_string(),
         ]
     );
 
@@ -2389,12 +2389,277 @@ async fn malformed_function_call_empty_turn_surfaces_reason_and_steps_down_effor
     );
     assert_eq!(requests[2].effort_step, None);
     assert_eq!(requests[2].effort_ceiling, Some(api::EffortLevel::Low));
+    assert_eq!(
+        empty_answer_reminders(&requests[2]),
+        (false, true),
+        "the second ask is not the first one's request again"
+    );
     assert_eq!(requests[3].effort_step, None);
     assert_eq!(
         requests[3].effort_ceiling,
         None,
         "effort cap must clear on the subsequent turn after recovery"
     );
+}
+
+/// Which of the two empty-answer reminders the newest reminder message of a
+/// request says — the retry's words, and the continuation's. The newest,
+/// since the transcript keeps the ones before it: a reminder is written into
+/// the session when its request goes out.
+fn empty_answer_reminders(request: &ApiRequest) -> (bool, bool) {
+    let newest = request
+        .messages
+        .iter()
+        .rev()
+        .find(|message| message.role == runtime::session::MessageRole::System);
+    let says = |marker: &str| {
+        newest.is_some_and(|message| {
+            message.blocks.iter().any(|block| {
+                matches!(block, runtime::ContentBlock::Text { text } if text.contains(marker))
+            })
+        })
+    };
+    (
+        says("[zo:empty-response-retry]"),
+        says("[zo:empty-response-continuation]"),
+    )
+}
+
+/// An endpoint whose every answer ends with nothing but one stop reason, and
+/// that keeps what it was sent.
+struct AlwaysStoppingAsyncApi {
+    stop: &'static str,
+    requests: std::sync::Mutex<Vec<ApiRequest>>,
+}
+
+impl AlwaysStoppingAsyncApi {
+    fn new(stop: &'static str) -> Self {
+        Self {
+            stop,
+            requests: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    fn asked(&self) -> usize {
+        self.requests.lock().expect("requests").len()
+    }
+}
+
+impl AsyncApiClient for AlwaysStoppingAsyncApi {
+    fn stream_async<'a>(
+        &'a self,
+        request: ApiRequest,
+        _render_tx: mpsc::Sender<RenderBlock>,
+        _text_block_id: BlockId,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<AssistantEvent>, RuntimeError>> + Send + 'a>> {
+        self.requests.lock().expect("requests").push(request);
+        Box::pin(async {
+            Ok(vec![
+                AssistantEvent::StopReason(self.stop.to_string()),
+                AssistantEvent::MessageStop,
+            ])
+        })
+    }
+}
+
+/// An endpoint that answers every request with one text, and that keeps what
+/// it was sent.
+struct AnsweringAsyncApi {
+    answer: &'static str,
+    requests: std::sync::Mutex<Vec<ApiRequest>>,
+}
+
+impl AnsweringAsyncApi {
+    fn new(answer: &'static str) -> Self {
+        Self {
+            answer,
+            requests: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    fn asked(&self) -> usize {
+        self.requests.lock().expect("requests").len()
+    }
+}
+
+impl AsyncApiClient for AnsweringAsyncApi {
+    fn stream_async<'a>(
+        &'a self,
+        request: ApiRequest,
+        render_tx: mpsc::Sender<RenderBlock>,
+        text_block_id: BlockId,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<AssistantEvent>, RuntimeError>> + Send + 'a>> {
+        self.requests.lock().expect("requests").push(request);
+        Box::pin(async move {
+            render_tx
+                .send(RenderBlock::TextDelta {
+                    id: text_block_id,
+                    text: self.answer.to_string(),
+                    done: true,
+                })
+                .await
+                .map_err(|_| RuntimeError::new("channel closed"))?;
+            Ok(vec![
+                AssistantEvent::TextDelta(self.answer.to_string()),
+                AssistantEvent::StopReason("end_turn".to_string()),
+                AssistantEvent::MessageStop,
+            ])
+        })
+    }
+}
+
+/// The row an empty answer asked again leaves, for a malformed stop.
+fn malformed_again(attempt: usize) -> String {
+    format!(
+        "empty answer; retrying (attempt {attempt} of 5) — gemini-4-neon sent no text and no tool call (MALFORMED_RESPONSE)"
+    )
+}
+
+/// A model whose every answer the provider called malformed ended the turn
+/// with a row that told the person to switch models. Where the person has
+/// said a turn may leave its model without a question, and another
+/// provider's model is installed for the turn that runs out of quota, the
+/// turn goes on there — for that turn only, under a badge and a row of its
+/// own — after the model was asked every way the ladder has. On one machine's
+/// records (2026-12-12..15) 33 of 33 such turns were answered inside the
+/// ladder, so this is the step behind all of them.
+#[tokio::test]
+async fn a_model_that_only_answers_malformed_hands_the_turn_to_the_other_provider_for_that_turn() {
+    crate::trace_root::isolate();
+    let _env = hermetic_env();
+    let main = Arc::new(AlwaysStoppingAsyncApi::new("MALFORMED_RESPONSE"));
+    let mut runtime = runtime_on(main.clone(), "gemini-4-neon");
+    let other = Arc::new(AnsweringAsyncApi::new("the other model's answer"));
+    runtime.set_quota_fallback_client(Some((other.clone(), "gpt-peer-x".to_string())));
+    runtime.set_classifier_fallback(runtime::ClassifierFallback::Auto);
+
+    let (result, blocks) = run_turn_reporting(&mut runtime, "hi").await;
+    assert_eq!(result, Ok(6), "five asks of the model, one of the other");
+    assert_eq!(
+        warn_texts(&blocks),
+        vec![
+            malformed_again(2),
+            malformed_again(3),
+            malformed_again(4),
+            malformed_again(5),
+            "gemini-4-neon sent no answer in 5 attempts (MALFORMED_RESPONSE); this turn continues on gpt-peer-x. The next turn starts on gemini-4-neon again.".to_string(),
+        ]
+    );
+    assert!(history_text(&runtime).contains("the other model's answer"));
+    assert_eq!((main.asked(), other.asked()), (5, 1));
+    {
+        let handed = other.requests.lock().expect("requests");
+        let asked = main.requests.lock().expect("requests");
+        assert_eq!(
+            handed[0].messages, asked[4].messages,
+            "the other model reads the transcript the model was last sent, and no reminder more"
+        );
+        assert_eq!(handed[0].effort_ceiling, None, "and is not held to its lowered effort");
+    }
+    let wires: Vec<(String, &str)> = blocks
+        .iter()
+        .filter_map(|block| match block {
+            RenderBlock::WireModel(wire) => Some((wire.model.clone(), wire.source.as_tag())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        wires.last(),
+        Some(&("gpt-peer-x".to_string(), "no_answer_fallback")),
+        "the footer says which model answered and why: {wires:?}"
+    );
+    assert!(
+        wires[..wires.len() - 1].iter().all(|wire| wire == &("gemini-4-neon".to_string(), "session")),
+        "{wires:?}"
+    );
+
+    let (_, next) = run_turn_reporting(&mut runtime, "again").await;
+    assert_eq!(main.asked(), 10, "the next turn starts on the model again");
+    assert_eq!(warn_texts(&next).first(), Some(&malformed_again(2)));
+}
+
+/// The turn stays on its model wherever nothing allowed the switch: a launch
+/// that pinned the model (`off`), a person who is asked first and was not, a
+/// stop that is a decline and so the refusal ladder's to route, and a session
+/// with no other provider's model installed.
+#[tokio::test]
+async fn a_turn_with_no_answer_stays_on_its_model_where_nothing_allowed_the_switch() {
+    use runtime::ClassifierFallback;
+    crate::trace_root::isolate();
+    let _env = hermetic_env();
+    for (mode, stop, installed, asks) in [
+        (Some(ClassifierFallback::Off), "MALFORMED_RESPONSE", true, 5),
+        (None, "MALFORMED_RESPONSE", true, 5),
+        (Some(ClassifierFallback::Auto), "safety", true, 6),
+        (Some(ClassifierFallback::Auto), "MALFORMED_RESPONSE", false, 5),
+    ] {
+        let main = Arc::new(AlwaysStoppingAsyncApi::new(stop));
+        let mut runtime = runtime_on(main.clone(), "gemini-4-neon");
+        let other = Arc::new(AnsweringAsyncApi::new("the other model's answer"));
+        if installed {
+            runtime.set_quota_fallback_client(Some((other.clone(), "gpt-peer-x".to_string())));
+        }
+        if let Some(mode) = mode {
+            runtime.set_classifier_fallback(mode);
+        }
+
+        let (result, blocks) = run_turn_reporting(&mut runtime, "hi").await;
+        let case = format!("{mode:?} {stop} installed={installed}");
+        assert_eq!(result, Ok(asks), "{case}");
+        assert_eq!((main.asked(), other.asked()), (asks, 0), "{case}");
+        assert_eq!(
+            warn_texts(&blocks).last(),
+            Some(&format!(
+                "no answer after {asks} attempts. Send the message again, or switch models with /model."
+            )),
+            "{case}"
+        );
+    }
+}
+
+/// A malformed answer is asked again at low effort with the words that say
+/// what was wrong. A second ask of that kind is the first one's request
+/// again, and on one machine's records (2026-12-12..15) that request lost 7
+/// times in 7 while the ask behind the continuation reminder won 3 of those 7
+/// and the one after it the other 4. So the request that just lost is not sent
+/// again, and each row counts the requests that go out.
+#[tokio::test]
+async fn a_malformed_answer_is_not_asked_again_with_the_request_that_just_lost() {
+    crate::trace_root::isolate();
+    let _env = hermetic_env();
+
+    let client = Arc::new(AlwaysStoppingAsyncApi::new("MALFORMED_RESPONSE"));
+    let mut runtime = runtime_on(client.clone(), "gemini-4-neon");
+
+    let (result, blocks) = run_turn_reporting(&mut runtime, "hi").await;
+    assert_eq!(result, Ok(5));
+    assert_eq!(
+        warn_texts(&blocks),
+        vec![
+            malformed_again(2),
+            malformed_again(3),
+            malformed_again(4),
+            malformed_again(5),
+            "no answer after 5 attempts. Send the message again, or switch models with /model.".to_string(),
+        ]
+    );
+
+    let requests = client.requests.lock().expect("requests");
+    let carried: Vec<(bool, bool)> = requests.iter().map(empty_answer_reminders).collect();
+    assert_eq!(
+        carried,
+        vec![
+            (false, false),
+            (true, false),
+            (false, true),
+            (true, true),
+            (true, true),
+        ],
+        "the retry's words once, then the continuation's, then both"
+    );
+    for request in &requests[1..] {
+        assert_eq!(request.effort_ceiling, Some(api::EffortLevel::Low));
+    }
 }
 
 #[tokio::test]

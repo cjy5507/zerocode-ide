@@ -19652,6 +19652,91 @@ fn run_turn_records_fallback_when_empty_recovery_also_exhausts() {
     );
 }
 
+/// The headless loop walks the same ladder: a model whose every answer the
+/// provider called malformed hands the turn to the other provider's client,
+/// where the switch needs no question and one is installed — and the switch
+/// observer is told through which door.
+#[test]
+fn run_turn_hands_a_turn_of_malformed_answers_to_the_other_provider() {
+    use crate::ModelSwitch;
+
+    struct AlwaysMalformedApi {
+        calls: usize,
+    }
+
+    impl ApiClient for AlwaysMalformedApi {
+        fn stream(&mut self, _request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
+            self.calls += 1;
+            Ok(vec![
+                AssistantEvent::StopReason("MALFORMED_RESPONSE".to_string()),
+                AssistantEvent::MessageStop,
+            ])
+        }
+    }
+
+    struct OtherAnswers;
+
+    impl AsyncApiClient for OtherAnswers {
+        fn stream_async<'a>(
+            &'a self,
+            _request: ApiRequest,
+            _render_tx: tokio::sync::mpsc::Sender<crate::message_stream::types::RenderBlock>,
+            _text_block_id: crate::message_stream::types::BlockId,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<Vec<AssistantEvent>, RuntimeError>> + Send + 'a>,
+        > {
+            Box::pin(async {
+                Ok(vec![
+                    AssistantEvent::TextDelta("the other model's answer".to_string()),
+                    AssistantEvent::MessageStop,
+                ])
+            })
+        }
+    }
+
+    let mut runtime = ConversationRuntime::new(
+        Session::new(),
+        AlwaysMalformedApi { calls: 0 },
+        StaticToolExecutor::new(),
+        PermissionPolicy::new(PermissionMode::DangerFullAccess),
+        vec!["system".to_string()],
+    );
+    runtime.set_context_model("gemini-4-neon");
+    runtime.set_classifier_fallback(crate::ClassifierFallback::Auto);
+    runtime.set_quota_fallback_client(Some((Arc::new(OtherAnswers), "gpt-5.6-sol".to_string())));
+    let seen: Arc<Mutex<Vec<ModelSwitch>>> = Arc::new(Mutex::new(Vec::new()));
+    let observer: crate::SwitchObserver = {
+        let seen = Arc::clone(&seen);
+        Arc::new(move |switch: &ModelSwitch| seen.lock().unwrap().push(switch.clone()))
+    };
+    runtime.set_switch_observer(Some(observer));
+
+    let summary = runtime
+        .run_turn("please answer", None)
+        .expect("the turn goes on at the other model");
+
+    assert_eq!(summary.iterations, 6, "five asks of the model, one of the other");
+    assert_eq!(runtime.api_client.calls, 5);
+    {
+        let seen = seen.lock().unwrap();
+        let doors: Vec<(&str, &str, &str)> = seen
+            .iter()
+            .map(|switch| (switch.trigger.as_str(), switch.from.as_str(), switch.to.as_str()))
+            .collect();
+        assert_eq!(doors, [("no-answer", "gemini-4-neon", "gpt-5.6-sol")]);
+    }
+    let last = runtime.session().messages.last().expect("session has messages");
+    assert!(matches!(
+        &last.blocks[0],
+        ContentBlock::Text { text } if text == "the other model's answer"
+    ));
+    assert!(
+        runtime.transient_reminders.iter().all(|section| !section.starts_with("[zo:empty-response")),
+        "none of the first model's reminders stands: {:?}",
+        runtime.transient_reminders
+    );
+}
+
 /// A turn the provider failed is on record in the turn trace and nowhere
 /// else: it writes no self-improvement candidate, with dreaming on as much as
 /// with it off. Nothing read that store.
