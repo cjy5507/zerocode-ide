@@ -324,6 +324,9 @@ def reflex_row(folder, judged):
         "floors": judged.get("floors") or {},
         # The autopilot's own columns (t-10223 R9): None for a person's plan.
         "goal_to_first_press_ms": measured.get("goal_to_first_press_ms"),
+        "goal_to_first_hit_ms": measured.get("goal_to_first_hit_ms"),
+        "scene_to_first_hit_ms": measured.get("scene_to_first_hit_ms") or {},
+        "between_actions": measured.get("between_actions"),
         "replan_gap_ms": measured.get("replan_gap_ms") or {},
         "applied": piloted.get("applied"),
         "not_carried_out": piloted.get("invalid"),
@@ -340,7 +343,7 @@ def reflex_row(folder, judged):
 
 
 REFLEX_MEDIANS = ("apm", "apm_steady", "oracle", "oracle_goal", "decisions", "preparation_s", "wall_s",
-                  "goal_to_first_press_ms", "plans")
+                  "goal_to_first_press_ms", "goal_to_first_hit_ms", "plans")
 # The autopilot's decisions carried out, in the order a column prints them.
 REFLEX_DECISIONS = ("continue", "pause", "replan")
 
@@ -376,12 +379,13 @@ def summarize_reflex(rows, values=None):
                 roads[road] = roads.get(road, 0) + int((count or {}).get("n") or 0)
         entry["roads"] = roads
         for name, column in (("replan_gap", "replan_gap_ms"), ("l1_rtt", "l1_rtt_ms"),
+                             ("scene_to_first_hit", "scene_to_first_hit_ms"),
                              ("appear_to_receive", "appear_to_receive_ms"), ("press_to_receive", "press_to_receive_ms")):
             for share in ("p50", "p95"):
                 seen = [row[column][share] for row in judged
                         if isinstance((row.get(column) or {}).get(share), (int, float))]
                 entry[f"median_{name}_{share}"] = statistics.median(seen) if seen else None
-        for name in ("appear_to_receive", "press_to_receive"):
+        for name in ("appear_to_receive", "press_to_receive", "scene_to_first_hit"):
             entry[name + "_n"] = sum(int((row.get(name + "_ms") or {}).get("n") or 0) for row in judged)
         piloted = [row for row in judged if row.get("applied") is not None]
         entry["applied"] = {word: sum(int(row["applied"].get(word) or 0) for row in piloted)
@@ -400,8 +404,9 @@ def render_reflex(summary):
     lines = ["| scenario | config | runs | pass | APM (goal) | APM (steady) | wrong | oracle | decisions | "
              "appear→press p50/p95/p99 ms | roads | goal→press ms | plans | applied c/p/r | re-plan gap ms | "
              "L1 RTT p50/p95 ms | tokens in/out | $ | appear→receive p50/p95 ms (run medians) [n] | "
-             "press→receive p50/p95 ms (run medians) [n] |",
-             "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
+             "press→receive p50/p95 ms (run medians) [n] | goal→first hit ms | "
+             "scene→first hit on first try p50/p95 ms (run medians) [n] |"]
+    lines.append("|" + "---|" * (lines[0].count("|") - 1))
     for entry in summary.values():
         roads = ", ".join(f"{road} {count}" for road, count in entry["roads"].items()) or "-"
         reaction = "/".join(fmt_n(entry["reaction_" + name]) for name in ("p50", "p95", "p99"))
@@ -421,7 +426,9 @@ def render_reflex(summary):
             f"{reaction} | {roads} | {fmt_n(entry['median_goal_to_first_press_ms'])} | "
             f"{fmt_n(entry['median_plans'])} | {applied} | {fmt_n(entry['median_replan_gap_p50'])} | {rtt} | "
             f"{tokens} | {usd} | {received} [{entry['appear_to_receive_n']}] | "
-            f"{delivery} [{entry['press_to_receive_n']}] |")
+            f"{delivery} [{entry['press_to_receive_n']}] | {fmt_n(entry['median_goal_to_first_hit_ms'])} | "
+            f"{fmt_n(entry['median_scene_to_first_hit_p50'])}/{fmt_n(entry['median_scene_to_first_hit_p95'])} "
+            f"[{entry['scene_to_first_hit_n']}] |")
     return "\n".join(lines)
 
 

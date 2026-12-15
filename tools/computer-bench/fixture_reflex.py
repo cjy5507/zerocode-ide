@@ -600,6 +600,38 @@ def effect_numbers(record):
             "press_to_fixture_update_ms": spread(posted_ms), "receive_to_fixture_update_ms": spread(received_ms)}
 
 
+def between_actions(receipts):
+    """Gaps between consecutive successful leaves of one run, on the host clock."""
+    observation, event, overlapped = [], [], 0
+    for before, after in zip(receipts, receipts[1:]):
+        seq = before.get("seq")
+        if (before.get("outcome") != "done" or after.get("outcome") != "done"
+                or before.get("run") != after.get("run") or type(seq) is not int
+                or type(after.get("seq")) is not int or after["seq"] != seq + 1):
+            continue
+        ended, first = before.get("endedHostNs"), after.get("firstEventHostNs")
+        if type(ended) is not int or type(first) is not int or not 0 < ended <= first:
+            continue
+        event.append((first - ended) / 1e6)
+        delivered = after.get("decidedDeliveredHostNs")
+        if type(delivered) is int and 0 < delivered <= first:
+            if delivered >= ended:
+                observation.append((delivered - ended) / 1e6)
+            else:
+                overlapped += 1
+    return {"to_observation_ms": spread(observation), "to_input_ms": spread(event),
+            "observations_before_end": overlapped}
+
+
+def received_since(event, start, end):
+    """No synthetic zero for an unobserved frame or missing app receipt."""
+    posted, received = event.get("evNs"), event.get("rxNs")
+    if (type(start) is int and type(posted) is int and type(received) is int
+            and 0 < start <= posted <= received <= end):
+        return (received - start) / 1e6
+    return None
+
+
 def measure(record, values, limits):
     """The run's numbers, every one from the fixture's record and the round;
     the runtime's receipts give only their own timings and the claims."""
@@ -613,8 +645,10 @@ def measure(record, values, limits):
     in_run = [event for event in judged_hits if start <= event["evNs"] <= deadline]
     apm = len(judged_hits) / (wall_ns / 60e9) if wall_ns > 0 else None
     apm_steady = len(in_run) / ((deadline - start) / 60e9) if deadline > start else None
-    shown = {}
+    shown, scenes = {}, {}
     for frame in record.get("frames") or []:
+        if type(frame.get("phase")) is int:
+            scenes.setdefault(frame["phase"], frame.get("ns"))
         for name in frame.get("shown") or []:
             shown.setdefault(name, frame["ns"])
     reaction = [(event["evNs"] - shown.get(event["judged"]["hit"], at_ns(record, targets[event["judged"]["hit"]]["appearMs"])))
@@ -628,14 +662,18 @@ def measure(record, values, limits):
         appeared = shown.get(event["judged"]["hit"])
         if type(appeared) is int and 0 < appeared <= posted:
             received_reaction.append((received - appeared) / 1e6)
-    decided = 0
+    decided, first_hits = 0, []
+    downs = presses(record)
     for index in facts["transitions"]:
         phase = record["schedule"]["phases"][index]
         begin, end = at_ns(record, phase["startMs"]), at_ns(record, phase["endMs"])
-        first = next((event for event in presses(record) if begin <= event["evNs"] < end), None)
+        first = next((event for event in downs if begin <= event["evNs"] < end), None)
         if first is not None and "hit" in (first.get("judged") or {}) and \
                 targets.get(first["judged"]["hit"], {}).get("phase") == index:
             decided += 1
+            elapsed = received_since(first, scenes.get(index), min(end, deadline))
+            if elapsed is not None:
+                first_hits.append(elapsed)
     leaves = {}
     for receipt in record["receipts"]:
         kind = "click" if receipt["actionId"].startswith("click") else "move"
@@ -665,7 +703,7 @@ def measure(record, values, limits):
     fires = sum(status.get("fires", 0) for _report, status, _kept in traces(record))
     passed = verdict(record, values, limits)["verdict"] == "pass"
     piloted = autopilot_numbers(record)
-    downs = [event["evNs"] for event in presses(record)]
+    first_success = received_since(judged_hits[0], run["t0Ns"], run["verdictNs"]) if judged_hits else None
     return {
         "hits": len(judged_hits),
         "hits_in_run": len(in_run),
@@ -692,7 +730,10 @@ def measure(record, values, limits):
         "leaves": leaves,
         "roads": roads(fires, piloted),
         "autopilot": piloted,
-        "goal_to_first_press_ms": (min(downs) - run["t0Ns"]) / 1e6 if downs else None,
+        "goal_to_first_press_ms": (min(event["evNs"] for event in downs) - run["t0Ns"]) / 1e6 if downs else None,
+        "goal_to_first_hit_ms": first_success,
+        "scene_to_first_hit_ms": spread(first_hits),
+        "between_actions": between_actions(record["receipts"]),
         "replan_gap_ms": spread(replan_gaps(record.get("calls") or [])),
         "l1": l1_numbers(record) if piloted is not None else None,
         "cost": plan_cost(record, values) if piloted is not None else None,

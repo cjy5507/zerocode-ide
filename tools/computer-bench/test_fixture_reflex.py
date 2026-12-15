@@ -852,6 +852,40 @@ class RealtimeTimings(unittest.TestCase):
 
 
 class DeliveryTimings(unittest.TestCase):
+    def test_first_success_uses_actual_delivery_and_only_first_attempts_after_scene_changes(self):
+        record = clean()
+        first = reflex.hits(record)[0]
+        measured = reflex.measure(record, VALUES, LIMITS)
+        self.assertEqual(measured["goal_to_first_hit_ms"], (first["rxNs"]-T0) / MS)
+        changes = measured["scene_to_first_hit_ms"]
+        self.assertGreater(changes["n"], 0)
+        self.assertEqual(changes["p50"], 150.5)
+        first["judged"] = {"miss": "off"}
+        later = reflex.hits(record)[0]
+        measured = reflex.measure(record, VALUES, LIMITS)
+        self.assertEqual(measured["goal_to_first_hit_ms"], (later["rxNs"] - T0) / MS)
+        self.assertGreater(measured["goal_to_first_hit_ms"], measured["goal_to_first_press_ms"])
+        record["frames"] = []
+        self.assertEqual(reflex.measure(record, VALUES, LIMITS)["scene_to_first_hit_ms"], reflex.spread([]))
+        for event in reflex.hits(record):
+            event["rxNs"] = 0
+        self.assertIsNone(reflex.measure(record, VALUES, LIMITS)["goal_to_first_hit_ms"])
+
+    def test_between_actions_never_bridges_a_restart_missing_receipt_or_unposted_work(self):
+        def done(seq, ended, delivered, first):
+            return {"run": "a", "seq": seq, "outcome": "done", "endedHostNs": ended * MS,
+                    "decidedDeliveredHostNs": delivered * MS, "firstEventHostNs": first * MS}
+        before, current = done(1, 190, 100, 125), done(2, 300, 205, 220)
+        result = reflex.between_actions([before, current])
+        self.assertEqual(result["to_observation_ms"], reflex.spread([15]))
+        self.assertEqual(result["to_input_ms"], reflex.spread([30]))
+        overlap = reflex.between_actions([before, done(2, 300, 185, 210)])
+        self.assertEqual(overlap["observations_before_end"], 1)
+        self.assertEqual(overlap["to_observation_ms"]["n"], 0)
+        for change in ({"run": "b"}, {"seq": 3}, {"outcome": "failed"},
+                       {"firstEventHostNs": 0}, {"firstEventHostNs": True}):
+            self.assertEqual(reflex.between_actions([before, {**current, **change}])["to_input_ms"]["n"], 0)
+
     def test_event_posting_and_receiving_have_separate_latency(self):
         record = clean()
         measured = reflex.measure(record, VALUES, LIMITS)
