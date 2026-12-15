@@ -660,6 +660,22 @@ impl Core {
         book::save(path, &snapshot)
     }
 
+    /// The window closed this phone app core: its seal becomes the one the
+    /// next start brings its phones' bot approvals back under
+    /// ([`super::app::Seal::close`]). Under the save lock, after the core
+    /// closed, so no write of the core lands after this one.
+    pub(crate) fn seal_closed(&self) {
+        let Some(seal) = &self.seal else {
+            return;
+        };
+        let Ok(_saving) = self.saving.lock() else {
+            return;
+        };
+        if let Ok(book) = self.book.lock().map(|book| book.clone()) {
+            seal.close(&book);
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn handle(&self, window: &dyn Window, request: &Request) -> Response {
         self.handle_in(self.era(), window, request)

@@ -440,7 +440,11 @@ fn identity(home: &Home, asked: bool) -> Result<(Identity, bool), &'static str> 
 /// does not match starts nothing and trusts no phone: a row typed in, a
 /// grant, an "on" or a relay set by hand, a leaf it was not sealed with, or
 /// a copy from before a revoke or an off. A phone's last-seen time is no
-/// part of it, so a phone that only reads never reaches the store.
+/// part of it, so a phone that only reads never reaches the store. A write
+/// while the road serves seals the book as one a start brings back without
+/// its phones' bot approvals; only the window's close seals it with them
+/// ([`Self::close`]), so a book a crash left, or one a change in trust the
+/// store refused left behind, gives no bot approval back.
 pub(super) struct Seal {
     secrets: Arc<dyn Fn() -> VerifiedSecretStore + Send + Sync>,
     /// The leaf, base64 DER.
@@ -478,15 +482,17 @@ impl Seal {
     }
 
     /// The seal of `book`; `None` when it cannot be written out, which no
-    /// seal matches.
-    fn digest(&self, book: &book::Book) -> Option<String> {
+    /// seal matches. A book whose phones may approve bots is sealed apart
+    /// when the window closes on it (`closed`).
+    fn digest(&self, book: &book::Book, closed: bool) -> Option<String> {
         let mut trust = book.clone();
         trust.https_port = None;
         for device in &mut trust.devices {
             device.last_seen_ms = 0;
         }
+        let approves = trust.devices.iter().any(|device| device.can_approve_bots);
         let text = serde_json::to_string(&Sealed {
-            v: 1,
+            v: if closed && approves { 2 } else { 1 },
             leaf: &self.leaf,
             book: &trust,
         })
@@ -494,10 +500,17 @@ impl Seal {
         Some(book::token_hash(&text))
     }
 
-    /// Whether the store's seal vouches for `book`.
+    /// Whether the store's seal vouches for `book`, sealed while its road
+    /// served or as the window closed on it.
     fn vouches_for(&self, book: &book::Book) -> bool {
+        self.holds(book, false) || self.holds(book, true)
+    }
+
+    /// Whether the store's seal is `book`'s, as the window closed on it
+    /// (`closed`) or as a write while its road serves leaves it.
+    fn holds(&self, book: &book::Book, closed: bool) -> bool {
         let held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
-        held.is_some() && *held == self.digest(book)
+        held.is_some() && *held == self.digest(book, closed)
     }
 
     /// Seal `book` before it is written, unless the store holds its seal
@@ -507,7 +520,7 @@ impl Seal {
     /// on again.
     pub(super) fn commit(&self, book: &book::Book) -> std::io::Result<()> {
         let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
-        let digest = self.digest(book);
+        let digest = self.digest(book, false);
         if digest.is_some() && *held == digest {
             return Ok(());
         }
@@ -525,6 +538,29 @@ impl Seal {
             let _ = secrets.delete(IDENTITY_ACCOUNT);
         }
         Err(std::io::Error::other("the phone app book's seal"))
+    }
+
+    /// The window closes the road on `book`: the seal its road wrote for
+    /// `book` while it served gives way to the one a start brings its
+    /// phones' bot approvals back under. No other seal is sealed again —
+    /// none, a failed one, or one of a book changed since — and a seal the
+    /// store does not take stays as it was: the next start brings no bot
+    /// approval back.
+    pub(super) fn close(&self, book: &book::Book) {
+        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        let (Some(serving), Some(closed)) = (self.digest(book, false), self.digest(book, true))
+        else {
+            return;
+        };
+        if held.as_ref() != Some(&serving) || closed == serving {
+            return;
+        }
+        if (self.secrets)()
+            .write(SEAL_ACCOUNT, Zeroizing::new(closed.clone()))
+            .is_ok()
+        {
+            *held = Some(closed);
+        }
     }
 }
 
@@ -794,6 +830,8 @@ pub(super) struct Opened {
     task: road::Task,
     asked: bool,
     port: Option<u16>,
+    /// The store holds the seal a write of the book leaves while it serves.
+    sealed: bool,
 }
 
 /// Open the road for a person's start (`asked`) or a restart. A relay
@@ -803,9 +841,10 @@ pub(super) struct Opened {
 /// restart serves even with none — the direct seat binds once a private
 /// address comes, the tailnet seat once Tailscale runs — but never a book
 /// its seal does not vouch for, nor through a relay the person did not turn
-/// it on with (`tls-cancelled`). Tailscale is read only past those checks,
-/// and a Tailscale that cannot be read or bound leaves the other roads as
-/// they are.
+/// it on with (`tls-cancelled`). A phone's bot approval comes back only with
+/// a book the window closed on ([`Seal::close`]). Tailscale is read only
+/// past those checks, and a Tailscale that cannot be read or bound leaves
+/// the other roads as they are.
 pub(super) fn open(
     home: &Home,
     window: Arc<dyn Window>,
@@ -838,6 +877,14 @@ pub(super) fn open(
     if !book.enabled || fresh || !vouched {
         book.devices.clear();
     }
+    // A phone's bot approval comes back only from a book the window closed
+    // on: after a crash, or a change in trust the store refused, the person
+    // gives it again.
+    if !seal.holds(&book, true) {
+        for device in &mut book.devices {
+            device.can_approve_bots = false;
+        }
+    }
     book.https_port = None;
     book.relay = relay_at;
     let (port, first) = seat(home, book.port, asked);
@@ -847,6 +894,7 @@ pub(super) fn open(
         return Err(road::LISTEN);
     }
     book.port = port;
+    let sealed = seal.holds(&book, false);
     let acceptor = identity.acceptor()?;
     let live = Arc::new(Live {
         cert,
@@ -885,25 +933,30 @@ pub(super) fn open(
         task,
         asked,
         port,
+        sealed,
     })
 }
 
 impl Opened {
     /// Serve on `start`. A person's start writes the road down as it begins,
-    /// and one whose book cannot be written does not begin (`tls-listen`).
+    /// and so does a restart whose store holds another seal than the one its
+    /// book is served under — the window's close, or a book whose bot
+    /// approvals did not come back — so no seal it began from outlives the
+    /// start. One whose book cannot be written does not begin (`tls-listen`).
     pub(super) fn finish(self, roads: &Roads, start: u64) -> Result<(), &'static str> {
         let Self {
             serving,
             task,
             asked,
             port,
+            sealed,
         } = self;
         let core = Arc::clone(&serving.core);
         roads.finish_app(start, serving, task, || {
-            if !asked {
+            if !asked && sealed {
                 return Ok(());
             }
-            if let Ok(mut book) = core.book.lock() {
+            if asked && let Ok(mut book) = core.book.lock() {
                 book.enabled = true;
                 book.port = port;
             }

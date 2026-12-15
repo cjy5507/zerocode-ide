@@ -221,6 +221,22 @@ impl Roads {
     /// [`Self::turn_off`], then `after` before any start may arm again: the
     /// person's off is written down where no new start lands in between.
     pub(super) fn turn_off_with(&self, after: impl FnOnce()) -> Off {
+        self.stop(false, after)
+    }
+
+    /// The window is closing: the road goes off and stays off, and a phone
+    /// app road's book is sealed as the window left it
+    /// ([`Core::seal_closed`]) — the one seal its phones' bot approvals come
+    /// back under, which the person's off never leaves.
+    pub(super) fn shut(&self) -> Off {
+        self.closing.store(true, Ordering::SeqCst);
+        self.stop(true, || {})
+    }
+
+    /// Turn the road off, then `after`, under the road's own lock: the
+    /// window's close (`shut`) seals the book of the road it ends there, so
+    /// a person's off that comes after it takes that seal away again.
+    fn stop(&self, shut: bool, after: impl FnOnce()) -> Off {
         let mut state = self.state();
         let was = std::mem::replace(&mut *state, State::Off);
         let off = match was {
@@ -228,17 +244,15 @@ impl Roads {
             State::Opening(_) => Off::Stopped(None),
             State::On(serving, task) => {
                 task.abort();
-                Off::Stopped(serving.core.close())
+                let waited = serving.core.close();
+                if shut {
+                    serving.core.seal_closed();
+                }
+                Off::Stopped(waited)
             }
         };
         after();
         off
-    }
-
-    /// The window is closing: the road goes off and stays off.
-    pub(super) fn shut(&self) -> Off {
-        self.closing.store(true, Ordering::SeqCst);
-        self.turn_off()
     }
 }
 
