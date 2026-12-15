@@ -330,6 +330,7 @@ function paintRemoteLinkCode() {
     : t("settings.remoteLink.scan", "폰 카메라로 QR을 찍으세요")));
   if (!live) {
     qr.replaceChildren();
+    qr.style.removeProperty("--qr-side");
     say(el("remote-link-code"), () => "");
     say(el("remote-link-expires"), () => "");
     return;
@@ -340,6 +341,7 @@ function paintRemoteLinkCode() {
     drawn.setAttribute("focusable", "false");
     qr.replaceChildren(document.importNode(drawn, true));
   }
+  fitRemoteLinkQr();
   // Held here, not read back later: a language change re-asks these words
   // after the code may have gone.
   const { code, expiresMs } = remoteLinkCode;
@@ -349,6 +351,33 @@ function paintRemoteLinkCode() {
   }));
   // The code goes when its own clock runs out, whether or not anything is read.
   remoteLinkCodeTimer = setTimeout(paintRemoteLinkCode, Math.max(0, expiresMs - Date.now()));
+}
+
+/* The native side draws a QR as the qrcode crate does: one square path a dark
+ * module, the first at the corner of a quiet zone four modules wide. Its side
+ * gives the modules across; a drawing of another shape gives none. */
+function remoteLinkQrModules(svg) {
+  const side = svg.viewBox.baseVal?.width ?? 0;
+  const first = /^M(\d+) (\d+)h(\d+)v\3(?!\d)/.exec(svg.querySelector("path[fill='currentColor']")?.getAttribute("d") ?? "");
+  if (!first) return 0;
+  const [left, top, unit] = first.slice(1).map(Number);
+  return unit > 0 && left === 4 * unit && top === 4 * unit && side % unit === 0 ? side / unit : 0;
+}
+
+/* A camera reads the app's long QR when its modules share one width: it is
+ * drawn at the most whole device pixels a module its tile holds. Stretched
+ * to fill the tile, rounding gives its modules two widths, and some sizes
+ * then read as no code at all. */
+function fitRemoteLinkQr() {
+  const qr = el("remote-link-qr");
+  const svg = qr.querySelector("svg");
+  const modules = svg && el("remote-link-pair").classList.contains("remote-link-pair--app") ? remoteLinkQrModules(svg) : 0;
+  const style = getComputedStyle(qr);
+  const room = qr.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
+  const scale = window.devicePixelRatio || 1;
+  const perModule = modules ? Math.floor((room * scale) / modules) : 0;
+  if (perModule > 0) qr.style.setProperty("--qr-side", `${(perModule * modules) / scale}px`);
+  else qr.style.removeProperty("--qr-side");
 }
 
 /* What a status read says of the code on screen: the native side names the
@@ -498,6 +527,8 @@ function remoteLinkPaired(payload) {
   });
   if (settingsPane === "ssh" && !settingsView.hidden) void remoteLinkRead();
 }
+// The tile's width follows the pane's, and its QR is fitted again to each.
+new ResizeObserver(fitRemoteLinkQr).observe(el("remote-link-qr"));
 el("remote-link-toggle").addEventListener("click", () => {
   const mode = remoteLinkModeOf(remoteLinkStatus);
   if (remoteLinkStatus?.enabled || mode === "tailscale") {

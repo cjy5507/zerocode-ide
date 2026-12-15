@@ -910,6 +910,38 @@ const SETTINGS_MUTATION_COMMANDS = new Set([
   "save_worktree_prefs",
 ]);
 
+/* The app road's QR as the qrcode crate draws it: a transparent rect, then
+ * one square path a dark module, with a quiet zone of four modules around.
+ * Its three finders and two timing lines stand where a real code has them. */
+function crateQrSvg(modules) {
+  const unit = Math.ceil(192 / modules);
+  const side = unit * modules;
+  const size = modules - 8;
+  const dark = [];
+  for (const [x0, y0] of [[4, 4], [4 + size - 7, 4], [4, 4 + size - 7]]) {
+    for (let y = 0; y < 7; y += 1) {
+      for (let x = 0; x < 7; x += 1) {
+        if (x === 0 || y === 0 || x === 6 || y === 6 || (x >= 2 && x <= 4 && y >= 2 && y <= 4)) dark.push([x0 + x, y0 + y]);
+      }
+    }
+  }
+  for (let i = 8; i < size - 8; i += 2) dark.push([4 + i, 10], [10, 4 + i]);
+  dark.sort(([ax, ay], [bx, by]) => ay - by || ax - bx);
+  const d = dark.map(([x, y]) => `M${x * unit} ${y * unit}h${unit}v${unit}H${x * unit}V${y * unit}`).join("");
+  return `<?xml version="1.0" standalone="yes"?><svg xmlns="http://www.w3.org/2000/svg" version="1.1" width="${side}" height="${side}" viewBox="0 0 ${side} ${side}" shape-rendering="crispEdges"><rect x="0" y="0" width="${side}" height="${side}" fill="transparent"/><path fill="currentColor" d="${d}"/></svg>`;
+}
+
+/* The modules a side of a QR drawn that way, read from its first square. */
+function qrModulesOf(svg) {
+  const side = Number(/viewBox="0 0 (\d+) \1"/.exec(svg)?.[1] ?? 0);
+  const unit = Number(/fill="currentColor" d="M(\d+) \1h(\d+)v\2/.exec(svg)?.[2] ?? 0);
+  return unit ? side / unit : 0;
+}
+
+/* A real invitation's QR, drawn by the PC, for a check on this machine only:
+ * REMOTE_LINK_QR_SVG names its file, and none is ever committed. */
+const APP_QR_SVG = process.env.REMOTE_LINK_QR_SVG ? await readFile(process.env.REMOTE_LINK_QR_SVG, "utf8") : null;
+
 class StatefulBackend {
   constructor() {
     this.settings = clone(DEFAULT_SETTINGS);
@@ -1075,6 +1107,9 @@ class StatefulBackend {
     /* What the app road reports once on: its private-network address and its
      * relay connection, each as this PC sees it. */
     this.phoneLinkAppRoads = { appDirect: true, appRelay: false };
+    /* The modules a side of the app road's QR, its quiet zone included: 105
+     * is a real invitation's, 157 the longest code's. */
+    this.phoneLinkQrModules = 105;
     this.nextRemoteTerm = 900;
     this.keyboardLayout = { category: "us" };
     this.pwshAvailable = true;
@@ -2644,14 +2679,13 @@ class StatefulBackend {
         // The native side keeps the one standing code; its status says until when.
         const expiresMs = Date.now() + this.phoneLinkCodeLifetimeMs;
         this.phoneLink = { ...this.phoneLink, codeExpiresMs: expiresMs };
-        // The app road's QR is drawn as the qrcode crate draws a long one: a
-        // fixed pixel size and a viewBox, a module two units wide.
+        // The app road's QR as the qrcode crate draws it, or a real one for a local check.
         if (this.phoneLink.mode === "app") {
           return {
             code: "ABCD2345",
             url: "zeroide:mobile",
             expiresMs,
-            qrSvg: '<?xml version="1.0" standalone="yes"?><svg xmlns="http://www.w3.org/2000/svg" version="1.1" width="338" height="338" viewBox="0 0 338 338" shape-rendering="crispEdges"><path fill="transparent" d="M0 0h338v338H0z"/><path fill="currentColor" d="M8 8h14v14H8zM316 8h14v14h-14zM8 316h14v14H8zM40 40h2v2h-2z"/></svg>',
+            qrSvg: APP_QR_SVG ?? crateQrSvg(this.phoneLinkQrModules),
           };
         }
         return {
@@ -12400,6 +12434,10 @@ await test("Remote link turns the mobile app road on and off: no address or cert
       const svg = document.querySelector("#remote-link-qr svg").getBoundingClientRect();
       const style = getComputedStyle(document.getElementById("remote-link-qr"));
       return {
+        room: document.getElementById("remote-link-qr").clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight),
+        scale: devicePixelRatio,
+        centred: Math.abs((svg.left - tile.left) - (tile.right - svg.right)) < 0.51
+          && Math.abs((svg.top - tile.top) - (tile.bottom - svg.bottom)) < 0.51,
         app: document.getElementById("remote-link-pair").classList.contains("remote-link-pair--app"),
         label: document.getElementById("remote-link-qr-label").textContent,
         code: document.getElementById("remote-link-code").textContent,
@@ -12419,6 +12457,33 @@ await test("Remote link turns the mobile app road on and off: no address or cert
     "the app's QR was not drawn large, square and crisp, dark on light, with the scanner's words and no code", qr);
     assert(!page.includes("ABCD2345") && !page.includes("zeroide:mobile") && JSON.stringify(qr.held) === '["expiresMs","qrSvg","read"]',
       "the app's code or its address stood in the page, or the pane kept a copy of it", qr.held);
+    // The QR takes the most whole pixels a module its tile holds, centred:
+    // a real invitation's 105 modules at four pixels each in a wide pane.
+    const modules = qrModulesOf(APP_QR_SVG ?? crateQrSvg(backend.phoneLinkQrModules));
+    const whole = (Math.floor((qr.room * qr.scale) / modules) * modules) / qr.scale;
+    assert(modules > 0 && Math.abs(qr.svg[0] - whole) < 0.01 && qr.centred && (modules !== 105 || qr.svg[0] === 420),
+      "the app's QR was stretched between whole pixels a module, or not centred in its tile", { modules, whole, ...qr });
+    // The longest code, 157 modules a side: two pixels a module in a wide
+    // pane, one in a 320px window, fitted again as the window changes.
+    if (!APP_QR_SVG) {
+      backend.phoneLinkQrModules = 157;
+      try {
+        const longAt = backend.calls.length;
+        await pageA.locator("#remote-link-new-code").click();
+        await backend.waitForCall("A", "phone_link_new_code", longAt);
+        await pageA.waitForFunction(() => document.querySelector("#remote-link-qr svg")?.viewBox.baseVal.width === 314);
+        const sides = [];
+        for (const [width, want] of [[1280, 314], [320, 157], [1280, 314]]) {
+          await pageA.setViewportSize({ width, height: 860 });
+          await pageA.waitForFunction((side) => document.querySelector("#remote-link-qr svg").getBoundingClientRect().width === side, want, { timeout: 2000 }).catch(() => {});
+          sides.push(await pageA.evaluate(() => document.querySelector("#remote-link-qr svg").getBoundingClientRect().width));
+        }
+        assertEqual(sides, [314, 157, 314], "the longest app code was not fitted at whole pixels a module as the window changed");
+      } finally {
+        backend.phoneLinkQrModules = 105;
+        await pageA.setViewportSize({ width: 1280, height: 860 });
+      }
+    }
 
     // A phone asking on the app road: the six digits, allow and deny, the press's hand.
     await pageA.evaluate(() => window.__SETTINGS_TEST_EMIT__("phone-link:pair-request", { id: "ask-app", name: "App phone", mode: "app", matchCode: "042913" }));
@@ -12527,17 +12592,34 @@ await test("Remote link's app road reads in all five languages, passes axe in bo
       }
     }
     const fits = [];
+    const modules = qrModulesOf(APP_QR_SVG ?? crateQrSvg(backend.phoneLinkQrModules));
     for (const [theme, width] of [["dark", 320], ["light", 320], ["dark", 768], ["light", 1280]]) {
       await setQualityTheme(pageA, theme);
       await pageA.setViewportSize({ width, height: 1069 });
+      // The QR is fitted again once the tile has its new width.
+      await pageA.waitForFunction((count) => {
+        const node = document.getElementById("remote-link-qr");
+        const style = getComputedStyle(node);
+        const room = node.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
+        const whole = (Math.floor((room * devicePixelRatio) / count) * count) / devicePixelRatio;
+        return Math.abs(node.querySelector("svg").getBoundingClientRect().width - whole) < 0.01;
+      }, modules, { timeout: 2000 }).catch(() => {});
       for (const locale of SETTINGS_QUALITY_SPEC.locales) {
         await speak(locale);
         await settlePaint(pageA);
-        const fit = await pageA.locator(".settings-pane:not([hidden])").evaluate((pane) => {
-          const tile = document.getElementById("remote-link-qr").getBoundingClientRect();
-          const svg = document.querySelector("#remote-link-qr svg").getBoundingClientRect();
+        const fit = await pageA.locator(".settings-pane:not([hidden])").evaluate((pane, count) => {
+          const node = document.getElementById("remote-link-qr");
+          const tile = node.getBoundingClientRect();
+          const svg = node.querySelector("svg").getBoundingClientRect();
           const row = document.getElementById("remote-link-pair").getBoundingClientRect();
+          const style = getComputedStyle(node);
+          const room = node.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
           return {
+            side: svg.width,
+            // The most whole pixels a module the tile holds.
+            whole: (Math.floor((room * devicePixelRatio) / count) * count) / devicePixelRatio,
+            centred: Math.abs((svg.left - tile.left) - (tile.right - svg.right)) < 0.51
+              && Math.abs((svg.top - tile.top) - (tile.bottom - svg.bottom)) < 0.51,
             width: pane.clientWidth,
             scroll: pane.scrollWidth,
             tile: Math.round(tile.width),
@@ -12547,14 +12629,20 @@ await test("Remote link's app road reads in all five languages, passes axe in bo
             filled: Math.round(Math.min(row.width, parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--qr-size")) * 2.5)),
             number: document.querySelector("#remote-link-asks .remote-link-ask-number")?.textContent ?? "",
           };
-        });
-        if (fit.scroll > fit.width + 1 || !fit.square || !fit.inside || fit.tile !== fit.filled || fit.number !== "042913") {
-          fits.push({ locale, theme, width, ...fit });
+        }, modules);
+        // A real invitation's 105 modules: two pixels each at 320px, four in a wide pane.
+        const sized = Math.abs(fit.side - fit.whole) < 0.01 && fit.whole > 0
+          && (modules !== 105 || fit.side === ({ 320: 210, 1280: 420 })[width] || width === 768);
+        if (fit.scroll > fit.width + 1 || !fit.square || !fit.inside || fit.tile !== fit.filled || fit.number !== "042913"
+          || !sized || !fit.centred) {
+          fits.push({ locale, theme, width, modules, ...fit });
         }
         if (shots && locale === "en") {
           for (const [index, scope] of sections.entries()) {
             await pageA.locator(scope).screenshot({ path: resolve(shots, `remote-link-app-${index ? "phones" : "road"}-${theme}-${width}.png`), animations: "disabled" });
           }
+          // The QR alone, at the pixels it is drawn with, for a reader to try.
+          await pageA.locator("#remote-link-qr svg").screenshot({ path: resolve(shots, `remote-link-app-qr-${theme}-${width}.png`), animations: "disabled" });
         }
       }
     }
