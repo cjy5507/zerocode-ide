@@ -160,6 +160,14 @@ sha2_11 = { package = "sha2", version = "0.11" }
 # the repository had no QR encoder and the code a phone camera reads is not
 # one worth hand-writing.
 qrcode = { version = "0.14", default-features = false, features = ["svg"] }
+# The phone link's LAN and relay seats terminate TLS in this process with the
+# certificate the person's phone already trusts (`phone_link/tls.rs`). All
+# three are already in the lock through reqwest, at these versions. aws-lc-rs
+# is the provider reqwest compiles in already; it is named explicitly because
+# the lock also carries ring, and rustls's own default refuses to pick.
+rustls = { version = "0.23.43", default-features = false, features = ["std", "tls12", "aws_lc_rs"] }
+rustls-pki-types = { version = "1.15.1", features = ["std"] }
+tokio-rustls = { version = "0.26.4", default-features = false, features = ["tls12", "aws_lc_rs"] }
 pbkdf2 = "0.13.0"
 sha1 = "0.11.0"
 # The import's readers (browser_cookie_import.rs): Chromium and Firefox keep
@@ -412,3 +420,7 @@ zerocode-shell-state = { workspace = true, features = ["test-memory"] }
 # fixture with the decoder's sibling encoder; the decoder's reading of the
 # reference encoder's frames is `zerocode_core::record_file`'s test.
 ruzstd = { version = "0.9.1", default-features = false, features = ["std"] }
+# The TLS seats' tests make a throwaway CA and leaf in memory for each
+# handshake (`phone_link/tls.rs`), so no key file is ever written. It adds
+# rcgen and yasna to the lock; the crypto is the aws-lc-rs above.
+rcgen = { version = "0.14.10", default-features = false, features = ["aws_lc_rs"] }
