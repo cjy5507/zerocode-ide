@@ -300,6 +300,123 @@ void main() {
     }
   });
 
+  testWidgets('a long warning at 320 by 480 scrolls to its forget button, and the page keeps its room and bridge', (
+    tester,
+  ) async {
+    for (final language in Words.languages) {
+      final words = Words(language);
+      final rig = Rig(saved: {PairingStore.key: savedRecord()});
+      await rig.controller.start();
+      await pumpApp(tester, rig, locale: Locale(language), size: const Size(320, 480), textScale: 1.3);
+      final bridge = pageBridge(tester);
+      final link = rig.links.single;
+      final page = find.byKey(const Key('fake-page'));
+      final warnings = find.descendant(of: find.byType(PairedScreen), matching: find.byType(Scrollable));
+      final forget = find.widgetWithText(TextButton, words('forget.action'));
+      final whole = tester.getRect(page);
+      var id = 0;
+      Future<void> ask(String path, void Function(Call call) reply) async {
+        final asked = link.calls.length;
+        bridge.receive('{"id":${++id},"method":"GET","path":"$path"}');
+        expect(link.calls, hasLength(asked + 1), reason: '$language $path');
+        reply(link.calls.last);
+        await tester.pump();
+        await tester.pump();
+      }
+
+      // A PC on another protocol that does not prove itself: both warnings.
+      Future<void> warn(String state) async {
+        await ask('/api/status', (call) => call.answer.complete((status: 200, value: {...status(), 'appProtocol': 0})));
+        await ask('/api/panes', (call) => call.answer.completeError(const PhoneException('untrusted')));
+        expect(tester.takeException(), isNull, reason: '$language $state');
+        expect(find.text(words('paired.incompatible')), findsOneWidget, reason: '$language $state');
+        expect(find.text(words('untrusted.help')), findsOneWidget, reason: '$language $state');
+        expectBarFits(tester, '$language $state');
+        expectSameBridge(tester, bridge, '$language $state');
+      }
+
+      // The page starts where the warnings end and reaches [bottom], at least
+      // as tall as they are.
+      void expectRoom(double bottom, String state) {
+        final area = tester.getRect(warnings);
+        final shown = tester.getRect(page);
+        expect(shown.top, moreOrLessEquals(area.bottom), reason: '$language $state');
+        expect(shown.bottom, moreOrLessEquals(bottom), reason: '$language $state');
+        expect(shown.height, greaterThan(0), reason: '$language $state');
+        expect(shown.height, greaterThanOrEqualTo(area.height), reason: '$language $state');
+      }
+
+      await warn('warned');
+      var position = tester.state<ScrollableState>(warnings).position;
+      expect(position.pixels, 0, reason: '$language warned');
+      expect(position.maxScrollExtent, greaterThan(0), reason: '$language warned');
+      expect(forget, findsOneWidget, reason: '$language warned');
+      expect(forget.hitTestable(), findsNothing, reason: '$language warned');
+      expectRoom(whole.bottom, 'warned');
+
+      tester.view.viewInsets = const FakeViewPadding(bottom: 200);
+      await tester.pump();
+      expect(tester.takeException(), isNull, reason: '$language keyboard');
+      expectRoom(whole.bottom - 200, 'keyboard');
+      expectSameBridge(tester, bridge, '$language keyboard');
+      tester.view.resetViewInsets();
+      await tester.pump();
+
+      link.route = 'tailnet';
+      await ask('/api/status', (call) => call.answer.complete((status: 200, value: status())));
+      expect(tester.takeException(), isNull, reason: '$language tailnet');
+      expect(find.text(words('route.tailnet')), findsOneWidget, reason: '$language tailnet');
+      expect(warnings, findsNothing, reason: '$language tailnet');
+      expect(tester.getRect(page), rectMoreOrLessEquals(whole), reason: '$language tailnet');
+      expectSameBridge(tester, bridge, '$language tailnet');
+
+      await warn('warned again');
+      position = tester.state<ScrollableState>(warnings).position;
+      await tester.drag(warnings, Offset(0, -(position.maxScrollExtent + 100)));
+      await tester.pumpAndSettle();
+      expect(position.pixels, moreOrLessEquals(position.maxScrollExtent), reason: '$language scrolled');
+      expect(forget.hitTestable(), findsOneWidget, reason: '$language scrolled');
+      expect(
+        tester.getRect(forget).bottom,
+        moreOrLessEquals(tester.getRect(warnings).bottom),
+        reason: '$language scrolled',
+      );
+      expectRoom(whole.bottom, 'scrolled');
+      await tester.tap(forget);
+      await tester.pumpAndSettle();
+      expect(find.text(words('forget.title')), findsOneWidget, reason: '$language forget');
+      await tester.tap(find.widgetWithText(FilledButton, words('forget.confirm')));
+      await tester.pumpAndSettle();
+      expect(rig.vault.data, isEmpty, reason: '$language forget');
+      expect(link.closed, isTrue, reason: '$language forget');
+      expect(bridge.isClosed, isTrue, reason: '$language forget');
+      expect(find.text(words('start.heading')), findsOneWidget, reason: '$language forget');
+    }
+  });
+
+  testWidgets('a short warning takes only its own height, and the page fills the rest', (tester) async {
+    for (final language in Words.languages) {
+      final words = Words(language);
+      final rig = Rig(saved: {PairingStore.key: savedRecord()});
+      await rig.controller.start();
+      await pumpApp(tester, rig, locale: Locale(language));
+      final bridge = pageBridge(tester);
+      final page = find.byKey(const Key('fake-page'));
+      final whole = tester.getRect(page);
+      bridge.receive('{"id":1,"method":"GET","path":"/api/panes"}');
+      rig.links.single.calls.single.answer.completeError(StateError('down'));
+      await tester.pump();
+      await tester.pump();
+      expect(tester.takeException(), isNull, reason: language);
+      expect(find.text(words('route.offline')), findsOneWidget, reason: language);
+      final forget = tester.getRect(find.widgetWithText(TextButton, words('forget.action')));
+      final shown = tester.getRect(page);
+      expect(shown.top, moreOrLessEquals(forget.bottom), reason: language);
+      expect(shown.bottom, moreOrLessEquals(whole.bottom), reason: language);
+      expectSameBridge(tester, bridge, language);
+    }
+  });
+
   testWidgets('a denied camera says how to allow it and can try again', (tester) async {
     var retried = 0;
     await tester.pumpWidget(
