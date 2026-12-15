@@ -563,11 +563,12 @@ impl Core {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn handle(&self, window: &dyn Window, request: &Request) -> Response {
         self.handle_in(self.era(), window, request)
     }
 
-    /// [`Self::handle`] for a connection taken in `era`: once the road has
+    /// Handle a request on a connection accepted in `era`. Once the road has
     /// closed since, it changes nothing, even after the road opens again.
     pub(crate) fn handle_in(&self, era: u64, window: &dyn Window, request: &Request) -> Response {
         with_headers(self.route(era, window, request))
