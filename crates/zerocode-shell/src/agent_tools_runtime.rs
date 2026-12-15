@@ -8393,13 +8393,18 @@ pub(crate) fn click_by_words(
     let params = &command.params;
     let says = |key: &str| params.get(key) == Some(&serde_json::Value::Bool(true));
     let may_borrow = says(MAY_BORROW_DESKTOP) || says(FOREGROUND) || says("restoreWindow");
-    if says("background") && !may_borrow {
+    if says("background") || !may_borrow {
         return Err(zerocode_core::computer_use_protocol::execution::unavailable());
     }
     let word = |key: &str| params.get(key).and_then(serde_json::Value::as_str);
+    let app = zerocode_core::computer_use_protocol::identity::AppQuery::parse(
+        word("app").unwrap_or_default(),
+    )?;
     let reading = ocr_reading_of(params);
-    let lines = words::lines(&call("readText", reading.clone())?);
-    computer_use::pressed_reading::keep(&reading, &lines);
+    let mut request = reading.clone();
+    request["pinOCRWindow"] = true.into();
+    let answer = call("readText", request)?;
+    let lines = words::lines(&answer);
     let line = words::choose(&lines, word("text").unwrap_or_default(), word("afterText"))?;
     let (x, y) = line.center();
     let nudge = |key: &str| {
@@ -8408,9 +8413,31 @@ pub(crate) fn click_by_words(
             .and_then(serde_json::Value::as_f64)
             .unwrap_or(0.0)
     };
-    let mut press =
-        serde_json::json!({ "x": x + nudge("dx"), "y": y + nudge("dy"), "label": line.text });
-    for key in ["mouseButton", "clickCount", "modifiers", "confirming"] {
+    let point = (x + nudge("dx"), y + nudge("dy"));
+    let Some(window) = ocr_click_window(&app, params.get("windowId"), &answer, line, point) else {
+        use zerocode_core::computer_use_protocol::{NOT_DELIVERED, error_code};
+        return Err(computer_use::ComputerUseError::new(
+            error_code::WINDOW_STALE,
+            "the OCR reading cannot prove the target window and point. Look again before pressing",
+        )
+        .with_delivery(Some(NOT_DELIVERED)));
+    };
+    // An index or focus can change during confirmation. Only the actual
+    // window read above may receive the click, including a confirmed retry.
+    let mut press = serde_json::json!({
+        "x": point.0, "y": point.1, "label": line.text,
+        "windowId": window["id"], "ocrWindow": window,
+        "borrowApp": params["app"], MAY_BORROW_DESKTOP: true,
+    });
+    for key in [
+        "mouseButton",
+        "clickCount",
+        "modifiers",
+        "confirming",
+        "session",
+        "worktree",
+        "agent",
+    ] {
         if let Some(value) = params.get(key) {
             press[key] = value.clone();
         }
@@ -8420,22 +8447,57 @@ pub(crate) fn click_by_words(
     {
         press["confirming"] = kind.as_str().into();
     }
-    // Pixels have no background road: a press the call asked for borrows the
-    // pointer, brings the window up so the point lands on it, and gives both back.
-    if may_borrow {
-        press[MAY_BORROW_DESKTOP] = true.into();
-        press["borrowApp"] = params.get("app").cloned().unwrap_or_default();
-    }
     let resolved = ComputerCommand {
         method: ComputerMethod::MouseClick,
         params: press,
         json: command.json,
     };
     let clicked = call_with_the_persons_last_step(&resolved, asking, call)?;
+    computer_use::pressed_reading::keep(&reading, &lines);
     Ok(serde_json::json!({
         "pressed": { "words": line.text, "x": x, "y": y },
         "click": clicked,
     }))
+}
+
+/// An older helper may answer with only the title and ID. Never turn such
+/// a reading into an unscoped desktop click. Swift checks the live process,
+/// window and exact frame again before it moves the pointer or presses.
+fn ocr_click_window<'a>(
+    app: &zerocode_core::computer_use_protocol::identity::AppQuery,
+    requested_id: Option<&serde_json::Value>,
+    answer: &'a serde_json::Value,
+    line: &zerocode_core::computer_use_protocol::words::ReadLine,
+    point: (f64, f64),
+) -> Option<&'a serde_json::Value> {
+    use zerocode_core::computer_use_protocol::identity::AppQuery;
+    let window = answer.get("window")?;
+    let id = u32::try_from(window["id"].as_u64()?).ok()?;
+    let pid = u32::try_from(window["pid"].as_u64()?).ok()?;
+    let started = window["started"].as_u64()?;
+    if answer["source"] != "ocr"
+        || id == 0
+        || pid == 0
+        || i32::try_from(pid).is_err()
+        // Swift decodes JSON numbers as doubles. Start times must be exact.
+        || !(1..(1_u64 << f64::MANTISSA_DIGITS)).contains(&started)
+        || matches!(app, AppQuery::Pid(requested) if *requested != pid)
+        || requested_id.is_some_and(|requested| requested.as_u64() != Some(u64::from(id)))
+    {
+        return None;
+    }
+    let x = window["x"].as_f64()?;
+    let y = window["y"].as_f64()?;
+    let right = x + window["width"].as_f64()?;
+    let bottom = y + window["height"].as_f64()?;
+    let inside = |(px, py)| (x..right).contains(&px) && (y..bottom).contains(&py);
+    (right.is_finite()
+        && bottom.is_finite()
+        && line.width > 0.0
+        && line.height > 0.0
+        && inside(line.center())
+        && inside(point))
+    .then_some(window)
 }
 
 /// The helper's reading of the window a command names, by its tree.
@@ -8454,6 +8516,11 @@ fn ocr_reading_of(params: &serde_json::Value) -> serde_json::Value {
     let mut read = tree_reading_of(params);
     if let Some(read) = read.as_object_mut() {
         read.insert("ocr".into(), serde_json::Value::Bool(true));
+        for key in ["session", "worktree"] {
+            if let Some(value) = params.get(key) {
+                read.insert(key.into(), value.clone());
+            }
+        }
     }
     read
 }
