@@ -12286,10 +12286,16 @@ mod tests {
             return;
         }
         super::super::style::init(&crate::preferences::Preferences::default());
-        for (preamble, width) in [(false, 80), (true, 201), (false, 201), (true, 80)] {
+        for (preamble, banded, width) in [(false, true, 80), (true, true, 201), (false, false, 201), (true, false, 80)] {
             let mut ui = test_ui();
             ui.view = super::super::style::ConversationView::Turns;
             ui.user_cell("find where the parser is wired");
+            // A terminal that answers the colour query has the band
+            // close on a blank row of its own; this one does not answer
+            // (nor did the capture's), and the work keeps its gap row.
+            if banded {
+                ui.history_tail = super::HistoryTail::UserBand;
+            }
             ui.status = Some(crate::tui::view::Status::working(Duration::from_secs(3)));
             let frames = three_calls_frames(&mut ui, preamble, width);
             assert_call_rows_stand_still(&frames, preamble);
@@ -12807,7 +12813,7 @@ mod tests {
 }
 
     #[test]
-    fn compact_post_tool_prose_keeps_code_spacing_and_full_view_keeps_every_gap() {
+    fn an_answer_after_tools_keeps_every_block_gap_in_both_views() {
         let answer = "**Result**\n\nDetails.\n\n- first\n- second\n\n```\nline one\n\nline two\n```\n";
         for view in [super::super::style::ConversationView::Turns, super::super::style::ConversationView::Full] {
             let mut ui = test_ui();
@@ -12823,10 +12829,31 @@ mod tests {
             ui.close_segment();
             let rows = history(&ui);
             let at = |word: &str| rows.iter().position(|row| row.contains(word)).unwrap_or_else(|| panic!("{word}: {rows:?}"));
-            let gap = usize::from(!ui.compact_turns());
-            assert_eq!(at("Details.") - at("Result"), 1 + gap, "{view:?}: {rows:?}");
-            assert_eq!(at("first") - at("Details."), 1 + gap, "{view:?}: {rows:?}");
+            assert_eq!(at("Details.") - at("Result"), 2, "{view:?}: {rows:?}");
+            assert_eq!(at("first") - at("Details."), 2, "{view:?}: {rows:?}");
             assert_eq!(at("line two") - at("line one"), 2, "{view:?}: {rows:?}");
+        }
+    }
+
+    /// The question is not the first line of its answer: one blank row stands
+    /// between the person's words and what the turn says or does first
+    /// ("간격이 너무 붙어있는데", v1.1.213).
+    #[test]
+    fn a_blank_row_stands_between_the_question_and_what_follows_it() {
+        for tool_first in [false, true] {
+            let mut ui = test_ui();
+            ui.view = super::super::style::ConversationView::Turns;
+            let ids = BlockIdGen::default();
+            ui.user_cell("where is the parser wired");
+            if tool_first {
+                read_then_run(&mut ui, &ids);
+            } else {
+                says(&mut ui, &ids, "It is wired in main.");
+            }
+            let rows = work_screen(&ui, ui.width());
+            let said = rows.iter().position(|row| row.contains("where is the parser wired")).expect("the question");
+            assert!(rows[said + 1].trim().is_empty(), "tool first {tool_first}: {rows:#?}");
+            assert!(!rows[said + 2].trim().is_empty(), "tool first {tool_first}: {rows:#?}");
         }
     }
 
@@ -13582,17 +13609,23 @@ mod tests {
     }
 
     /// A turn on a pane `cols` × `rows` in the marks look: the person's
-    /// `words`, the `events`, and the turn's end, with or without colour.
-    fn turn_frames(cols: u16, rows: u16, color: bool, words: &str, events: Vec<Event>) -> Vec<Vec<String>> {
+    /// `words`, the `events`, and the turn's end — what the screen showed
+    /// after every event, and after every piece of words. `banded`: the
+    /// person's band closes on a blank row of its own, as where the terminal
+    /// answers the colour query.
+    fn turn_frames(cols: u16, rows: u16, banded: bool, words: &str, events: Vec<Event>) -> Vec<Vec<String>> {
         use crate::tui::test_screen::TestScreen;
         let mut ui = marks_turn();
         ui.view = super::super::style::ConversationView::Turns;
-        ui.painter = super::super::painter::Painter::new(std::io::stdout(), cols, rows, 1, color);
+        ui.painter = super::super::painter::Painter::new(std::io::stdout(), cols, rows, 1, false);
         ui.painter.set_height(1);
         ui.painter.take_frame();
         let mut screen = TestScreen::new(cols, rows);
         let ids = BlockIdGen::default();
         ui.user_cell(words);
+        if banded {
+            ui.history_tail = super::HistoryTail::UserBand;
+        }
         // Keep real scrollback with every frame so ordinary scrolling after
         // saturation cannot be mistaken for a call folding or disappearing.
         let frame = |ui: &mut super::Ui, screen: &mut TestScreen| {
@@ -13634,7 +13667,7 @@ mod tests {
         ui.flush_transcript_reasoning();
         ui.retire_tool_cell();
         ui.status = None;
-        ui.finish_cell(Line::from_text("✓ Done in 3s"), ui.turn_tally.calls);
+        ui.history(&[Line::empty(), Line::from_text("✓ Done in 3s")]);
         frames.push(frame(&mut ui, &mut screen));
         frames
     }
@@ -13651,7 +13684,7 @@ mod tests {
 
     /// The person's turn from the recording (t-135806, F6): a preamble, two
     /// reads, a preamble, an edit and a run, then `answer`.
-    fn leap_year_turn_frames(cols: u16, rows: u16, color: bool, answer: &str) -> Vec<Vec<String>> {
+    fn leap_year_turn_frames(cols: u16, rows: u16, banded: bool, answer: &str) -> Vec<Vec<String>> {
         use runtime::message_stream::types::ToolResultBody;
         let text = |content: &str| ToolResultBody::Text { content: content.to_string(), truncated: false };
         let edited = json!({
@@ -13670,7 +13703,7 @@ mod tests {
             Event::Step("toolu_run", "bash", json!({ "command": "python3 test_dates.py" }), run),
             Event::Says(answer.to_string()),
         ];
-        turn_frames(cols, rows, color, "Make the month counts right for leap years and run the tests.", events)
+        turn_frames(cols, rows, banded, "Make the month counts right for leap years and run the tests.", events)
     }
 
     /// Replays the two preambles, reads, edit and command in the position report.
@@ -19229,16 +19262,13 @@ mod tests {
             assert_eq!(geometry(&painted(&mut ui, &mut screen)), base, "answer fragment {text:?}");
         }
         ui.status = None;
-        let before = painted(&mut ui, &mut screen);
-        let sentence = |frame: &[String]| frame.iter().position(|row| row.contains("All checked.")).expect("answer");
-        let end = ui.turn_summary(5, super::TurnEndKind::Completed, &[]);
-        ui.finish_cell(end, ui.turn_tally.calls);
-        for _ in 0..2 {
-            let after = painted(&mut ui, &mut screen);
-            assert_eq!(sentence(&after), sentence(&before), "the end row should use a spare gap before scrolling");
-            assert!(after[sentence(&after) + 1].contains("Worked for"));
-            assert_eq!(geometry(&after), (base.0, base.1 - 1));
-        }
+        ui.history(&[Line::empty(), ui.turn_summary(5, super::TurnEndKind::Completed, &[])]);
+        let after = painted(&mut ui, &mut screen);
+        assert_eq!(geometry(&after), base, "turn ended");
+        // The end row is a cell of its own: a blank row stands between it and
+        // the answer after tools too ("이거 붙는거", "간격이 너무 붙어있는데").
+        let sentence = after.iter().position(|row| row.contains("All checked.")).expect("answer");
+        assert!(after[sentence + 1].trim().is_empty() && after[sentence + 2].contains("Worked for"), "{after:#?}");
     }
 
     #[test]
@@ -19263,7 +19293,7 @@ mod tests {
     }
 
     /// An answer that fits in the pane keeps its first row from the first
-    /// streamed fragment through the final frame, with and without colour.
+    /// streamed fragment through the final frame, both under a band and on a plain terminal.
     #[test]
     fn the_answers_first_sentence_stands_where_it_is_first_drawn_until_the_turn_ends() {
         let module = module_path!().split_once("::").map_or(module_path!(), |(_crate, path)| path);
@@ -19274,10 +19304,10 @@ mod tests {
         }
         super::super::style::init(&crate::preferences::Preferences::default());
         let answer = (1..=6).map(|n| format!("{n}. Case {n} holds at the month's end.\n")).collect::<Vec<_>>().concat();
-        for (cols, rows, color) in [(100u16, 30u16, false), (100, 30, true), (80, 24, false), (80, 24, true), (120, 40, false), (120, 40, true)] {
-            let frames = leap_year_turn_frames(cols, rows, color, &answer);
+        for (cols, rows, banded) in [(100u16, 30u16, false), (100, 30, true), (80, 24, false), (80, 24, true), (120, 40, false), (120, 40, true)] {
+            let frames = leap_year_turn_frames(cols, rows, banded, &answer);
             let last = frames.len() - 1;
-            let pane = format!("{cols}×{rows} color={color}");
+            let pane = format!("{cols}×{rows}{}", if banded { " under the band" } else { "" });
             let said = rows_of(&frames, "Make the month counts");
             assert!(
                 said.len() == frames.len() && said.iter().all(|(_, row)| *row == said[0].1),
@@ -19286,9 +19316,11 @@ mod tests {
             );
             let sentence = rows_of(&frames, "1. Case");
             let (first, row) = *sentence.first().unwrap_or_else(|| panic!("{pane}: the answer is drawn: {:#?}", frames[last]));
-            // Rows include scrollback. Stable absolute positions alone would
-            // miss an avoidable scroll on the last line of a plain terminal.
-            assert_eq!(frames[first].len(), frames[last].len(), "{pane}: {:#?}", frames[last]);
+            // Rows include scrollback: stable absolute positions alone would
+            // miss a scroll. Once the answer is drawn, the rows a full pane
+            // scrolls are the turn's end — its gap row and the row itself.
+            let scrolled = frames[last].len() - frames[first].len();
+            assert!(scrolled <= 2, "{pane}: scrolled {scrolled} rows under the answer: {:#?}", frames[last]);
             let moved: Vec<(usize, usize)> = sentence.iter().copied().filter(|(_, at)| *at != row).collect();
             assert!(
                 moved.is_empty() && sentence.len() == last - first + 1,
