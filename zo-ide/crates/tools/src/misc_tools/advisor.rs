@@ -408,29 +408,60 @@ fn auto_advisor(
         })
 }
 
+/// Index where the current turn begins: right after the person's last prompt
+/// (or `0` when the conversation holds none).
+fn current_turn_start(messages: &[ConversationMessage]) -> usize {
+    messages
+        .iter()
+        .rposition(ConversationMessage::is_user_prompt)
+        .map_or(0, |index| index + 1)
+}
+
+/// Index where the active (still-running) assistant batch begins inside the
+/// current turn.
+///
+/// Messages before this index — earlier turns and any earlier batch in the
+/// current turn separated by a non-assistant message — are completed or
+/// interrupted history whose orphan `tool_use` blocks are sealed in place.
+/// Contiguous trailing `Assistant` messages with no intervening message stay
+/// together as the active batch.
+fn active_batch_start(messages: &[ConversationMessage]) -> usize {
+    let turn_start = current_turn_start(messages);
+    let Some(rel_last_assistant) = messages[turn_start..]
+        .iter()
+        .rposition(|message| message.role == MessageRole::Assistant)
+    else {
+        return messages.len();
+    };
+    let mut start = turn_start + rel_last_assistant;
+    while start > turn_start && messages[start - 1].role == MessageRole::Assistant {
+        start -= 1;
+    }
+    start
+}
+
 /// How many `Advisor` calls the turn now running has made, this one counted:
 /// those since the person's last message.
 fn calls_this_turn(messages: &[ConversationMessage]) -> usize {
-    messages
+    messages[current_turn_start(messages)..]
         .iter()
-        .rev()
-        .take_while(|message| message.role != MessageRole::User)
         .flat_map(|message| &message.blocks)
         .filter(|block| matches!(block, ContentBlock::ToolUse { name, input, .. } if is_advisor_call(name, input)))
         .count()
 }
 
-/// The `Advisor` calls the conversation has not answered yet: this one and
-/// any of the same batch.
+/// The `Advisor` calls the active batch has not answered yet: this one and
+/// any sibling of the same batch.
 fn unanswered_calls(messages: &[ConversationMessage]) -> usize {
-    let asks = advisor_call_ids(messages);
-    super::agent_tools::pending_tool_uses(messages)
+    let active = &messages[active_batch_start(messages)..];
+    let asks = advisor_call_ids(active);
+    super::agent_tools::pending_tool_uses(active)
         .into_iter()
         .filter(|(id, _)| asks.contains(id))
         .count()
 }
 
-/// The ids of the conversation's `Advisor` calls, by name or carried.
+/// The ids of `Advisor` calls in `messages`, by name or carried.
 fn advisor_call_ids(messages: &[ConversationMessage]) -> BTreeSet<String> {
     messages
         .iter()
@@ -442,11 +473,20 @@ fn advisor_call_ids(messages: &[ConversationMessage]) -> BTreeSet<String> {
         .collect()
 }
 
-/// Answer each call the conversation has not — the caller's own advisor call
-/// with [`ASKED`], any other with [`STILL_RUNNING`] — and then ask.
+/// Seal any interrupted historical `tool_use` blocks in place, answer the
+/// active batch's pending calls — the caller's own advisor call with [`ASKED`],
+/// any other with [`STILL_RUNNING`] — and then ask.
 fn answer_pending_calls(messages: &mut Vec<ConversationMessage>) {
-    let asks = advisor_call_ids(messages);
-    for (id, name) in super::agent_tools::pending_tool_uses(messages) {
+    let mut active_start = active_batch_start(messages);
+    if let Some(sealed) = core_types::session::seal_orphan_tool_uses(&messages[..active_start]) {
+        let sealed_len = sealed.len();
+        messages.splice(..active_start, sealed);
+        active_start = sealed_len;
+    }
+    let active = &messages[active_start..];
+    let asks = advisor_call_ids(active);
+    let pending = super::agent_tools::pending_tool_uses(active);
+    for (id, name) in pending {
         let answer = if asks.contains(&id) { ASKED } else { STILL_RUNNING };
         messages.push(ConversationMessage::tool_result(id, name, answer, false));
     }
@@ -1060,5 +1100,293 @@ mod tests {
             ),
             "a strict provider is sent no call of a tool its request does not define"
         );
+    }
+
+    fn tool_use(id: &str, name: &str) -> ContentBlock {
+        ContentBlock::ToolUse {
+            id: id.to_string(),
+            name: name.to_string(),
+            input: "{}".to_string(),
+        }
+    }
+
+    fn carried_advisor_use(id: &str) -> ContentBlock {
+        ContentBlock::ToolUse {
+            id: id.to_string(),
+            name: core_types::tool_names::CAPABILITY_INVOKE.to_string(),
+            input: json!({"name": ADVISOR, "input": {}}).to_string(),
+        }
+    }
+
+    fn wire_tool_results(message: &api::InputMessage) -> Vec<(&str, &str, bool)> {
+        message
+            .content
+            .iter()
+            .filter_map(|block| match block {
+                api::InputContentBlock::ToolResult {
+                    tool_use_id,
+                    content,
+                    is_error,
+                    ..
+                } => {
+                    let text = content
+                        .iter()
+                        .find_map(|part| match part {
+                            api::ToolResultContentBlock::Text { text } => Some(text.as_str()),
+                            _ => None,
+                        })
+                        .unwrap_or("");
+                    Some((tool_use_id.as_str(), text, *is_error))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn wire_tool_use_ids(message: &api::InputMessage) -> Vec<&str> {
+        message
+            .content
+            .iter()
+            .filter_map(|block| match block {
+                api::InputContentBlock::ToolUse { id, .. } => Some(id.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn anthropic_wire(messages: Vec<ConversationMessage>) -> Vec<api::InputMessage> {
+        let tools = vec![
+            api::ToolDefinition {
+                name: "read_file".into(),
+                description: None,
+                input_schema: json!({"type": "object"}),
+            },
+            api::ToolDefinition {
+                name: "bash".into(),
+                description: None,
+                input_schema: json!({"type": "object"}),
+            },
+        ];
+        let carried = carried_calls(messages, &tools, "claude-opus-4-6");
+        runtime::convert_messages_for(
+            &carried,
+            runtime::WireTarget::for_model("claude-opus-4-6"),
+        )
+    }
+
+    #[test]
+    fn interrupted_historical_tool_uses_are_sealed_before_next_user_message() {
+        let mut messages = vec![
+            ConversationMessage::user_text("first prompt"),
+            ConversationMessage::assistant(vec![
+                tool_use("ok_read", "read_file"),
+                tool_use("miss_bash", "bash"),
+                carried_advisor_use("miss_advisor"),
+            ]),
+            ConversationMessage::tool_result("ok_read", "read_file", "preserved real output", false),
+            ConversationMessage::user_text("resume after interrupt"),
+            ConversationMessage::assistant(vec![
+                tool_use("cur_advisor", ADVISOR),
+                tool_use("cur_read", "read_file"),
+            ]),
+        ];
+
+        answer_pending_calls(&mut messages);
+        let wire = anthropic_wire(messages);
+
+        assert_eq!(
+            wire.len(),
+            7,
+            "expected [user, asst, sealed-results, user, asst, cur-results, ask]"
+        );
+        assert_eq!(wire[1].role, "assistant");
+        assert_eq!(wire_tool_use_ids(&wire[1]), vec!["ok_read", "miss_bash", "miss_advisor"]);
+
+        assert_eq!(wire[2].role, "user");
+        let past_results = wire_tool_results(&wire[2]);
+        assert_eq!(
+            past_results.len(),
+            3,
+            "all three historical results must sit in one user message: {past_results:?}"
+        );
+        assert_eq!(past_results[0], ("ok_read", "preserved real output", false));
+        for &(id, text, is_error) in &past_results[1..] {
+            assert!(is_error, "interrupted historical call {id} must be is_error=true");
+            assert_ne!(text, ASKED, "interrupted historical call {id} must not be marked ASKED");
+            assert_ne!(
+                text, STILL_RUNNING,
+                "interrupted historical call {id} must not be marked STILL_RUNNING"
+            );
+        }
+        assert_eq!(
+            past_results.iter().map(|&(id, _, _)| id).collect::<Vec<_>>(),
+            vec!["ok_read", "miss_bash", "miss_advisor"]
+        );
+
+        let all_result_ids: Vec<&str> = wire
+            .iter()
+            .flat_map(wire_tool_results)
+            .map(|(id, _, _)| id)
+            .collect();
+        for historical_id in ["ok_read", "miss_bash", "miss_advisor"] {
+            assert_eq!(
+                all_result_ids.iter().filter(|&&id| id == historical_id).count(),
+                1,
+                "historical result {historical_id} must appear once across the wire request: {all_result_ids:?}"
+            );
+        }
+
+        assert_eq!(wire[3].role, "user");
+        assert!(matches!(
+            wire[3].content.as_slice(),
+            [api::InputContentBlock::Text { text, .. }] if text == "resume after interrupt"
+        ));
+        assert_eq!(wire[4].role, "assistant");
+        assert_eq!(wire_tool_use_ids(&wire[4]), vec!["cur_advisor", "cur_read"]);
+        assert_eq!(wire[5].role, "user");
+        assert_eq!(
+            wire_tool_results(&wire[5]),
+            vec![("cur_advisor", ASKED, false), ("cur_read", STILL_RUNNING, false)]
+        );
+        assert_eq!(wire[6].role, "user");
+        assert!(matches!(
+            wire[6].content.as_slice(),
+            [api::InputContentBlock::Text { text, .. }] if text == ASK
+        ));
+    }
+
+    #[test]
+    fn historical_unanswered_advisor_does_not_lower_turn_cap() {
+        let dir = tempfile::tempdir().expect("dir");
+        let transcript = dir.path().join("interrupted-cap.session.jsonl");
+        let mut session = Session::new();
+        let interrupted_prev = ConversationMessage::assistant(vec![
+            tool_use("prev_ok", "read_file"),
+            carried_advisor_use("prev_advisor"),
+        ]);
+        for message in [
+            ConversationMessage::user_text("first"),
+            interrupted_prev,
+            ConversationMessage::tool_result("prev_ok", "read_file", "ok", false),
+            ConversationMessage::user_text("resume"),
+            call("turn_a1", ADVISOR),
+            ConversationMessage::tool_result("turn_a1", ADVISOR, "advice", false),
+            call("turn_a2", ADVISOR),
+        ] {
+            session.push_message(message).expect("push");
+        }
+        assert_eq!(calls_this_turn(&session.messages), 2);
+        assert_eq!(
+            unanswered_calls(&session.messages),
+            1,
+            "a historical unanswered advisor call must not inflate this turn's unanswered count"
+        );
+        session.save_to_path(&transcript).expect("save");
+        let ctx = ToolContext::new();
+        ctx.set_advisor_model(Some(crate::HelperModel {
+            model: "sample/advisor".into(),
+            effort: None,
+        }));
+        ctx.set_advisor_max_calls_per_turn(Some(1));
+        ctx.install_fork_source(crate::ForkSource {
+            transcript,
+            system_prompt: vec!["system".into()],
+            tools: Vec::new(),
+        });
+        assert!(
+            matches!(run_advisor(&ctx), Err(ToolError::Declined(text)) if text == CAP_REACHED),
+            "second advisor call of this turn must still hit the cap of 1"
+        );
+    }
+
+    #[test]
+    fn reused_historical_tool_id_does_not_mask_current_turn_call() {
+        let mut answered_earlier = vec![
+            ConversationMessage::user_text("turn 1"),
+            ConversationMessage::assistant(vec![tool_use("dup_id", "bash")]),
+            ConversationMessage::tool_result("dup_id", "bash", "old bash output", false),
+            ConversationMessage::user_text("turn 2"),
+            ConversationMessage::assistant(vec![
+                tool_use("dup_id", ADVISOR),
+                tool_use("cur_read", "read_file"),
+            ]),
+        ];
+        assert_eq!(unanswered_calls(&answered_earlier), 1);
+        answer_pending_calls(&mut answered_earlier);
+        let wire = anthropic_wire(answered_earlier);
+        assert_eq!(wire.len(), 7);
+        assert_eq!(wire_tool_results(&wire[2]), vec![("dup_id", "old bash output", false)]);
+        assert_eq!(
+            wire_tool_results(&wire[5]),
+            vec![("dup_id", ASKED, false), ("cur_read", STILL_RUNNING, false)]
+        );
+
+        let mut interrupted_advisor_earlier = vec![
+            ConversationMessage::user_text("turn 1"),
+            ConversationMessage::assistant(vec![carried_advisor_use("dup_adv")]),
+            ConversationMessage::user_text("turn 2"),
+            ConversationMessage::assistant(vec![
+                tool_use("dup_adv", "read_file"),
+                tool_use("cur_adv", ADVISOR),
+            ]),
+        ];
+        assert_eq!(unanswered_calls(&interrupted_advisor_earlier), 1);
+        answer_pending_calls(&mut interrupted_advisor_earlier);
+        let wire_second = anthropic_wire(interrupted_advisor_earlier);
+        assert_eq!(wire_second.len(), 7);
+        let sealed = wire_tool_results(&wire_second[2]);
+        assert_eq!(sealed.len(), 1);
+        assert_eq!(sealed[0].0, "dup_adv");
+        assert!(sealed[0].2, "historical interrupted advisor must be sealed with is_error=true");
+        assert_ne!(sealed[0].1, ASKED);
+        assert_eq!(
+            wire_tool_results(&wire_second[5]),
+            vec![("dup_adv", STILL_RUNNING, false), ("cur_adv", ASKED, false)]
+        );
+    }
+
+    #[test]
+    fn same_turn_earlier_interrupted_batch_is_sealed_before_next_assistant() {
+        let mut messages = vec![
+            ConversationMessage::user_text("single turn"),
+            ConversationMessage::assistant(vec![
+                tool_use("batch1_ok", "read_file"),
+                tool_use("batch1_miss", "bash"),
+            ]),
+            ConversationMessage::tool_result("batch1_ok", "read_file", "first batch output", false),
+            ConversationMessage::assistant(vec![
+                tool_use("batch2_adv", ADVISOR),
+                tool_use("batch2_read", "read_file"),
+            ]),
+        ];
+
+        answer_pending_calls(&mut messages);
+        let wire = anthropic_wire(messages);
+
+        assert_eq!(wire.len(), 6);
+        assert_eq!(wire[1].role, "assistant");
+        assert_eq!(wire_tool_use_ids(&wire[1]), vec!["batch1_ok", "batch1_miss"]);
+        assert_eq!(wire[2].role, "user");
+        let first_batch_results = wire_tool_results(&wire[2]);
+        assert_eq!(first_batch_results.len(), 2);
+        assert_eq!(first_batch_results[0], ("batch1_ok", "first batch output", false));
+        assert_eq!(first_batch_results[1].0, "batch1_miss");
+        assert!(
+            first_batch_results[1].2,
+            "earlier interrupted call in same turn must be sealed as error"
+        );
+        assert_ne!(first_batch_results[1].1, STILL_RUNNING);
+        assert_eq!(wire[3].role, "assistant");
+        assert_eq!(wire_tool_use_ids(&wire[3]), vec!["batch2_adv", "batch2_read"]);
+        assert_eq!(wire[4].role, "user");
+        assert_eq!(
+            wire_tool_results(&wire[4]),
+            vec![("batch2_adv", ASKED, false), ("batch2_read", STILL_RUNNING, false)]
+        );
+        assert_eq!(wire[5].role, "user");
+        assert!(matches!(
+            wire[5].content.as_slice(),
+            [api::InputContentBlock::Text { text, .. }] if text == ASK
+        ));
     }
 }
