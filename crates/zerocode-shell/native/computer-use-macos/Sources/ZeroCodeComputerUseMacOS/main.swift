@@ -20,7 +20,7 @@ struct Request: Decodable {
     let token: String?
 }
 
-enum JSONValue: Decodable {
+enum JSONValue: Decodable, Sendable {
     case string(String)
     case number(Double)
     case bool(Bool)
