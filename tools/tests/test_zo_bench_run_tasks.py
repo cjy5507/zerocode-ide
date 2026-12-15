@@ -577,14 +577,16 @@ class RoundTripTasks(unittest.TestCase):
                 with self.assertRaises(ValueError, msg=f"judge should reject {bad_task}"):
                     run_tasks.judge(bad_task, work_ok, ans_ok)
 
-        try:
-            with tempfile.TemporaryDirectory(prefix="zo-bench-abs-sym-") as tmp:
-                exercise_root(Path(tmp))
-            if sys.platform == "darwin" and Path("/tmp").is_dir():
-                with tempfile.TemporaryDirectory(prefix="zo-bench-tmp-sym-", dir="/tmp") as tmp_alias:
-                    exercise_root(Path(tmp_alias))
-        finally:
-            os.chdir(prev_cwd)
+        def run_in_temp_root(prefix: str, dir=None):
+            with tempfile.TemporaryDirectory(prefix=prefix, dir=dir) as tmp:
+                try:
+                    exercise_root(Path(tmp))
+                finally:
+                    os.chdir(prev_cwd)
+
+        run_in_temp_root("zo-bench-abs-sym-")
+        if sys.platform == "darwin" and Path("/tmp").is_dir():
+            run_in_temp_root("zo-bench-tmp-sym-", dir="/tmp")
 
     def test_edit_task_rejects_symlinks_and_line_ending_changes_while_preserving_existing_links(self):
         task_dir = BENCH / "tasks" / "29-one-line-edit"
