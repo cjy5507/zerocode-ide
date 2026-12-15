@@ -3,9 +3,11 @@
 /// exact certificate the QR carried, and one HTTP/1.1 request per connection.
 ///
 /// Nothing goes over a connection before its certificate is the QR's own,
-/// byte for byte, and inside its validity. A write that went out is never
-/// sent again; only a read whose connection broke goes once more, on the
-/// other route, which ends at the same pinned certificate.
+/// byte for byte, and inside its validity. A route that shows any other
+/// certificate ends the request: no other route is tried for it. Only a
+/// route that is offline gives way to the other one. A write that went out
+/// is never sent again; only a read whose connection broke goes once more,
+/// on the other route, which ends at the same pinned certificate.
 ///
 /// The sockets are raw ones, not `HttpClient`'s: `SecureSocket.secure` takes
 /// the TCP socket out of reach until its handshake ends, and a closed
@@ -151,8 +153,9 @@ class PhoneReply {
 
 /// A request that got no answer. [reason] is one of:
 ///
-/// * `unreachable`: nothing was sent. No route reached a server holding this
-///   PC's certificate in time.
+/// * `untrusted`: nothing was sent. A route showed a certificate that is not
+///   this PC's, or is outside its dates, and the request stopped there.
+/// * `unreachable`: nothing was sent. No route was online in time.
 /// * `lost`: the request went out and no whole answer came back. A write
 ///   may have happened.
 /// * `protocol`: the answer was too large or not JSON. A write may have
@@ -255,8 +258,12 @@ class PhoneConnection {
             : attempt.sent
             ? 'lost'
             : 'unreachable';
-        if (route == 'direct' && reason != 'protocol') _directMissed = _clock();
-        final again = !attempt.sent || (method == 'GET' && reason == 'lost');
+        if (route == 'direct' && (reason == 'unreachable' || reason == 'lost')) {
+          _directMissed = _clock();
+        }
+        final again =
+            reason != 'untrusted' &&
+            (!attempt.sent || (method == 'GET' && reason == 'lost'));
         if (_closed || !again) break;
       } finally {
         _live.remove(attempt);
@@ -267,8 +274,8 @@ class PhoneConnection {
     throw PhoneException(reason);
   }
 
-  /// Direct first, unless it gave no answer in the last [_directRest]: then
-  /// the relay first, and direct only if the relay fails too.
+  /// Direct first, unless it was offline in the last [_directRest]: then
+  /// the relay first, and direct only if the relay is offline too.
   List<String> _order() {
     final missed = _directMissed;
     final rested =
@@ -308,7 +315,8 @@ class PhoneConnection {
       host: _name,
       context: _trust,
       supportedProtocols: const ['http/1.1'],
-    );
+    ).catchError(_untrusted, test: _refusedCertificate);
+    if (attempt.dead) attempt.fail();
     final cert = tls.peerCertificate;
     final now = _clock();
     final pinned =
@@ -316,7 +324,10 @@ class PhoneConnection {
         _sameBytes(cert.der, pc.cert) &&
         !now.isBefore(cert.startValidity) &&
         !now.isAfter(cert.endValidity);
-    if (attempt.dead || !pinned) attempt.fail();
+    if (!pinned) {
+      tls.close().ignore();
+      throw const PhoneException('untrusted');
+    }
     return tls;
   }
 }
@@ -346,6 +357,16 @@ class _Attempt {
     throw const _Refused();
   }
 }
+
+/// The platform's verifier refused the certificate (wrong key, name or
+/// dates) against the QR's certificate as the only anchor. BoringSSL names
+/// that `CERTIFICATE_VERIFY_FAILED` on every platform, Apple's verifier
+/// included; a peer that is not TLS or hangs up fails otherwise.
+bool _refusedCertificate(Object error) =>
+    error is HandshakeException &&
+    (error.osError?.message.contains('CERTIFICATE_VERIFY_FAILED') ?? false);
+
+Never _untrusted(Object? _) => throw const PhoneException('untrusted');
 
 /// A connection that ended without an answer; [PhoneConnection.request]
 /// says which way from what it knows.

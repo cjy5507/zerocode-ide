@@ -612,26 +612,49 @@ void main() {
       expect(net.dials, isEmpty);
     });
 
-    test('refuses another key, an expired pin and a leaf the pin signed, '
-        'before any request byte', () async {
+    test('stops at a route with another certificate and tries no other: '
+        'another key, an expired pin, a leaf the pin signed', () async {
       for (final (pin, served, chain) in [
         (pcCert, otherCert, null),
         (expiredCert, expiredCert, null),
         (issuerCert, childCert, [...childCert.pem, ...issuerCert.pem]),
       ]) {
         final net = Net();
-        final pc = await FakePc.start(served, chain: chain);
-        net.routes[direct] = pc.port;
-        net.routes[relay] = pc.port;
+        final impostor = await FakePc.start(served, chain: chain);
+        final relayPc = await FakePc.start(pin);
+        net.routes[direct] = impostor.port;
+        net.routes[relay] = relayPc.port;
         final phone = phoneFor(pin, net);
-        await expectLater(
-          phone.request('GET', '/api/status', token: token),
-          failsWith('unreachable'),
-        );
-        expect(pc.seen, isEmpty, reason: served.name);
-        expect(net.dials, [direct, relay]);
-        expect(phone.route, isNull);
+        for (final (method, path, body) in [
+          ('GET', '/api/status', null),
+          ('POST', '/api/cu/instruct', {'requestId': 'r-9', 'text': 'go'}),
+        ]) {
+          await expectLater(
+            phone.request(method, path, token: token, body: body),
+            failsWith('untrusted'),
+            reason: '${served.name} $method',
+          );
+          expect(phone.route, isNull);
+        }
+        expect(net.dials, [direct, direct], reason: served.name);
+        expect(impostor.seen, isEmpty, reason: served.name);
+        expect(relayPc.seen, isEmpty, reason: served.name);
       }
+
+      final net = Net();
+      final impostor = await FakePc.start(otherCert);
+      net.routes[relay] = impostor.port;
+      final phone = phoneFor(pcCert, net);
+      await expectLater(
+        phone.request('POST', '/api/cu/stop', token: token),
+        failsWith('untrusted'),
+      );
+      await expectLater(
+        phone.request('GET', '/api/panes', token: token),
+        failsWith('untrusted'),
+      );
+      expect(net.dials, [direct, relay, relay]);
+      expect(impostor.seen, isEmpty);
     });
 
     test(
@@ -639,25 +662,62 @@ void main() {
       () async {
         final net = Net();
         final pc = await FakePc.start(pcCert);
+        final relayPc = await FakePc.start(pcCert);
         net.routes[direct] = pc.port;
+        net.routes[relay] = relayPc.port;
         for (final at in [
           DateTime.now().add(const Duration(days: 400)),
           DateTime.utc(2020),
         ]) {
-          final phone = phoneFor(
-            pcCert,
-            net,
-            clock: () => at,
-            withRelay: false,
-          );
+          final phone = phoneFor(pcCert, net, clock: () => at);
           await expectLater(
             phone.request('GET', '/api/status', token: token),
-            failsWith('unreachable'),
+            failsWith('untrusted'),
           );
         }
+        expect(net.dials, [direct, direct]);
         expect(pc.seen, isEmpty);
+        expect(relayPc.seen, isEmpty);
       },
     );
+
+    test('takes a direct route that is offline or not TLS as offline and '
+        'uses the relay', () async {
+      final relayPc = await FakePc.start(pcCert);
+      final notTls = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+      notTls.listen(
+        (socket) => socket.listen((_) {
+          socket.write('HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n');
+          socket.close();
+        }),
+      );
+      final hangUp = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+      hangUp.listen((socket) => socket.listen((_) => socket.destroy()));
+      addTearDown(notTls.close);
+      addTearDown(hangUp.close);
+      for (final port in [null, notTls.port, hangUp.port]) {
+        final net = Net()..routes[relay] = relayPc.port;
+        if (port != null) net.routes[direct] = port;
+        final phone = phoneFor(pcCert, net);
+        final reply = await phone.request(
+          'POST',
+          '/api/panes/answer',
+          token: token,
+          body: {'requestId': 'r-$port'},
+        );
+        expect(reply.status, 200);
+        expect(phone.route, 'relay');
+        expect(net.dials, [direct, relay]);
+      }
+      expect(relayPc.seen, hasLength(3));
+
+      final offline = Net();
+      await expectLater(
+        phoneFor(pcCert, offline).request('GET', '/api/status', token: token),
+        failsWith('unreachable'),
+      );
+      expect(offline.dials, [direct, relay]);
+    });
 
     test(
       'falls back to the relay before any byte and comes back to direct',
@@ -775,7 +835,7 @@ void main() {
           ..routes[relay] = strangeRelay.port;
         await expectLater(
           phoneFor(pcCert, other).request('GET', '/api/panes', token: token),
-          failsWith('unreachable'),
+          failsWith('untrusted'),
         );
         expect(directPc.seen, hasLength(2));
         expect(strangeRelay.seen, isEmpty);
@@ -915,7 +975,7 @@ void main() {
       );
       await expectLater(
         phoneB.request('GET', '/api/status', token: 'token-b'),
-        failsWith('unreachable'),
+        failsWith('untrusted'),
       );
       netB.routes[direct] = pcB.port;
       expect(
@@ -925,7 +985,7 @@ void main() {
       netA.routes[direct] = pcB.port;
       await expectLater(
         phoneA.request('GET', '/api/status', token: 'token-a'),
-        failsWith('unreachable'),
+        failsWith('untrusted'),
       );
       phoneA.close();
       expect(
