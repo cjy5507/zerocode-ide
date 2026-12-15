@@ -2356,8 +2356,8 @@ async fn malformed_function_call_empty_turn_surfaces_reason_and_steps_down_effor
     assert_eq!(
         warn_texts(&blocks),
         vec![
-            "empty answer; retrying (attempt 2 of 6) — gemini-4-neon sent no text and no tool call (MALFORMED_FUNCTION_CALL)".to_string(),
-            "empty answer; retrying (attempt 3 of 6) — gemini-4-neon sent no text and no tool call (MALFORMED_FUNCTION_CALL)".to_string(),
+            "empty answer; retrying (attempt 2 of 5) — gemini-4-neon sent no text and no tool call (MALFORMED_FUNCTION_CALL)".to_string(),
+            "empty answer; retrying (attempt 3 of 5) — gemini-4-neon sent no text and no tool call (MALFORMED_FUNCTION_CALL)".to_string(),
         ]
     );
 
@@ -2389,12 +2389,113 @@ async fn malformed_function_call_empty_turn_surfaces_reason_and_steps_down_effor
     );
     assert_eq!(requests[2].effort_step, None);
     assert_eq!(requests[2].effort_ceiling, Some(api::EffortLevel::Low));
+    assert_eq!(
+        empty_answer_reminders(&requests[2]),
+        (false, true),
+        "the second ask is not the first one's request again"
+    );
     assert_eq!(requests[3].effort_step, None);
     assert_eq!(
         requests[3].effort_ceiling,
         None,
         "effort cap must clear on the subsequent turn after recovery"
     );
+}
+
+/// Which of the two empty-answer reminders the newest reminder message of a
+/// request says — the retry's words, and the continuation's. The newest,
+/// since the transcript keeps the ones before it: a reminder is written into
+/// the session when its request goes out.
+fn empty_answer_reminders(request: &ApiRequest) -> (bool, bool) {
+    let newest = request
+        .messages
+        .iter()
+        .rev()
+        .find(|message| message.role == runtime::session::MessageRole::System);
+    let says = |marker: &str| {
+        newest.is_some_and(|message| {
+            message.blocks.iter().any(|block| {
+                matches!(block, runtime::ContentBlock::Text { text } if text.contains(marker))
+            })
+        })
+    };
+    (
+        says("[zo:empty-response-retry]"),
+        says("[zo:empty-response-continuation]"),
+    )
+}
+
+/// A malformed answer is asked again at low effort with the words that say
+/// what was wrong. A second ask of that kind is the first one's request
+/// again, and on one machine's records (2026-12-12..15) that request lost 7
+/// times in 7 while the ask behind the continuation reminder won 3 of those 7
+/// and the one after it the other 4. So the request that just lost is not sent
+/// again, and each row counts the requests that go out.
+#[tokio::test]
+async fn a_malformed_answer_is_not_asked_again_with_the_request_that_just_lost() {
+    crate::trace_root::isolate();
+    let _env = hermetic_env();
+
+    #[derive(Default)]
+    struct AlwaysMalformedApi {
+        requests: std::sync::Mutex<Vec<ApiRequest>>,
+    }
+
+    impl AsyncApiClient for AlwaysMalformedApi {
+        fn stream_async<'a>(
+            &'a self,
+            request: ApiRequest,
+            _render_tx: mpsc::Sender<RenderBlock>,
+            _text_block_id: BlockId,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<AssistantEvent>, RuntimeError>> + Send + 'a>>
+        {
+            self.requests.lock().expect("requests").push(request);
+            Box::pin(async {
+                Ok(vec![
+                    AssistantEvent::StopReason("MALFORMED_RESPONSE".to_string()),
+                    AssistantEvent::MessageStop,
+                ])
+            })
+        }
+    }
+
+    let client = Arc::new(AlwaysMalformedApi::default());
+    let mut runtime = runtime_on(client.clone(), "gemini-4-neon");
+
+    let (result, blocks) = run_turn_reporting(&mut runtime, "hi").await;
+    assert_eq!(result, Ok(5));
+    let retried = |attempt: usize| {
+        format!(
+            "empty answer; retrying (attempt {attempt} of 5) — gemini-4-neon sent no text and no tool call (MALFORMED_RESPONSE)"
+        )
+    };
+    assert_eq!(
+        warn_texts(&blocks),
+        vec![
+            retried(2),
+            retried(3),
+            retried(4),
+            retried(5),
+            "no answer after 5 attempts. Send the message again, or switch models with /model.".to_string(),
+        ]
+    );
+
+    let requests = client.requests.lock().expect("requests");
+    let carried: Vec<(bool, bool)> = requests.iter().map(empty_answer_reminders).collect();
+    assert_eq!(
+        carried,
+        vec![
+            (false, false),
+            (true, false),
+            (false, true),
+            (true, true),
+            (true, true),
+        ],
+        "the retry's words once, then the continuation's, then both"
+    );
+    for request in &requests[1..] {
+        assert_eq!(request.effort_ceiling, Some(api::EffortLevel::Low));
+    }
 }
 
 #[tokio::test]
