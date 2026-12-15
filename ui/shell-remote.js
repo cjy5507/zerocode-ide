@@ -1825,6 +1825,8 @@ function refreshRemoteLink() {
 }
 
 listen("phone-link:paired", (event) => void withRemoteLink(() => remoteLinkPaired(event.payload)));
+listen("phone-link:pair-request", (event) => void withRemoteLink(() => remoteLinkAsked(event.payload)));
+listen("phone-link:pair-closed", (event) => void withRemoteLink(() => remoteLinkClosed(event.payload)));
 
 /* ---- macOS developer permissions ---------------------------------------
  *

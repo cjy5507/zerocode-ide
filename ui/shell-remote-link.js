@@ -2,8 +2,9 @@
  *
  * The native side owns every decision — Tailscale's state, which HTTPS port,
  * whether Funnel or the hook bridge refuse the link, the pairing code and its
- * QR. This pane draws what `phone_link_status` answers and sends five
- * presses: on/off, a new code, revoke, and a test notice.
+ * QR. This pane draws what `phone_link_status` answers and sends the
+ * person's presses: on/off by the road chosen, a new code, revoke, a test
+ * notice, and the answer to a phone asking to pair on a TLS road.
  *
  * Loaded on demand (shell-boot.js `ensureRemoteLink`): the first time the
  * pane opens or a phone event reaches the window (shell-remote.js). */
@@ -16,6 +17,14 @@ let remoteLinkTested = null;
  * read asked for after that can say the code no longer stands. */
 let remoteLinkReads = 0;
 let remoteLinkCodeTimer = null;
+/* The road the person picked while the link is off; null keeps the status's. */
+let remoteLinkMode = null;
+/* The one phone waiting to pair on a TLS road (`phone-link:pair-request`),
+ * with the notice that points at it, until it is answered or closed. */
+let remoteLinkAsk = null;
+/* What `phone_link_enable_tls` refuses with (phone_link.rs); a closed file
+ * panel is the person's own no and says nothing. */
+const REMOTE_LINK_TLS_REFUSALS = new Set(["tls-address", "tls-certificate", "tls-listen", "tls-busy", "tls-cancelled"]);
 
 function remoteLinkAgo(epochMs) {
   if (!epochMs) return "";
@@ -54,6 +63,16 @@ function remoteLinkProblemWords(problem, status) {
       return t("settings.remoteLink.serveShape", "Tailscale Serve 설정에 이 판이 모르는 항목이 있어 폰 기능을 켜지 않았습니다. ZeroCode를 업데이트하세요.");
     case "port-moved":
       return t("settings.remoteLink.portMoved", "폰 기능이 쓰던 HTTPS 포트를 지금은 쓸 수 없어 꺼 두었습니다. 끄고 다시 켜면 빈 포트를 고릅니다.");
+    case "tls-address":
+      return t("settings.remoteLink.tlsAddress", "HTTPS 주소나 받을 주소가 이 방식에 맞지 않습니다. 이 방식의 규칙을 확인하세요.");
+    case "tls-certificate":
+      return t("settings.remoteLink.tlsCertificate", "인증서가 HTTPS 주소의 이름과 맞지 않거나 키가 인증서와 짝이 아닙니다. 인증서와 그 키가 함께 든 PEM 파일을 고르세요.");
+    case "tls-listen":
+      return t("settings.remoteLink.tlsListen", "그 주소와 포트에서 받을 수 없습니다. 다른 프로그램이 쓰고 있는지 확인하세요.");
+    case "tls-busy":
+      return t("settings.remoteLink.tlsBusy", "다른 연결이 켜져 있습니다. 먼저 끄세요.");
+    case "tls-cancelled":
+      return null;
     default:
       return problem ? String(problem) : null;
   }
@@ -91,6 +110,36 @@ function remoteLinkRoad(status) {
     words: t("settings.remoteLink.offWords", "켜면 이 기기의 tailnet 이름에 HTTPS 포트 하나를 열고, 다른 Serve 매핑은 건드리지 않습니다."),
     can: true,
   };
+}
+
+/* The road the pane shows: the one the link is on, or the one picked while it
+ * is off. A status that names none is Tailscale's. */
+function remoteLinkModeOf(status) {
+  const listed = status?.mode === "lan" || status?.mode === "relay" ? status.mode : "tailscale";
+  return status?.enabled ? listed : remoteLinkMode ?? listed;
+}
+
+function remoteLinkModeName(mode) {
+  if (mode === "lan") return t("settings.remoteLink.modeLan", "같은 Wi-Fi");
+  if (mode === "relay") return t("settings.remoteLink.modeRelay", "암호화 중계");
+  return "Tailscale";
+}
+
+/* A TLS road needs no Tailscale. The relay's says what this PC can see —
+ * TLS taken on 127.0.0.1 — and never that a phone gets through. */
+function remoteLinkTlsRoad(status, mode) {
+  if (status.enabled && status.listening && status.url) {
+    const url = status.url;
+    return {
+      state: "connected",
+      summary: t("settings.remoteLink.on", "켜짐"),
+      words: mode === "relay"
+        ? t("settings.remoteLink.relayOn", "127.0.0.1에서 TLS를 받고 있습니다 · {{url}}. 중계가 폰까지 이어지는지는 이 PC가 알 수 없습니다.", { url })
+        : t("settings.remoteLink.lanOn", "같은 사설 네트워크의 폰만 들어옵니다 · {{url}}", { url }),
+      can: true,
+    };
+  }
+  return { state: "disconnected", summary: t("settings.remoteLink.off", "꺼짐"), words: "", can: true };
 }
 
 function remoteLinkDeviceNode(device) {
@@ -222,7 +271,25 @@ function settleRemoteLinkCode(status, read) {
 function paintRemoteLink() {
   const status = remoteLinkStatus;
   const summary = el("remote-link-summary");
-  const road = status ? remoteLinkRoad(status) : null;
+  const mode = remoteLinkModeOf(status);
+  const tls = mode !== "tailscale";
+  const road = status ? (tls ? remoteLinkTlsRoad(status, mode) : remoteLinkRoad(status)) : null;
+  const on = status?.enabled === true;
+  el("remote-link-mark").textContent = tls ? (mode === "lan" ? "LAN" : "TLS") : "TS";
+  say(el("remote-link-road-title"), () => (tls ? remoteLinkModeName(mode) : "Tailscale Serve"));
+  // One road at a time: picked while the link is off, held while it is on.
+  for (const radio of document.querySelectorAll("input[name='remote-link-mode']")) {
+    radio.checked = radio.value === mode;
+    radio.disabled = remoteLinkBusy || !status || on;
+  }
+  el("remote-link-mode-locked").hidden = !on;
+  el("remote-link-tls").hidden = !tls || on;
+  say(el("remote-link-fields-hint"), () => (mode === "relay"
+    ? t("settings.remoteLink.relayFields", "HTTPS 주소는 중계가 쓰는 https://이름[:포트], 받을 주소는 127.0.0.1:포트(1024 이상)입니다. 그 이름의 DNS와 이 포트로 넘겨주는 TCP 중계(frpc 등)는 직접 준비해 둡니다.")
+    : t("settings.remoteLink.lanFields", "HTTPS 주소는 https://이름:포트 또는 https://사설 IPv4:포트, 받을 주소는 이 PC의 사설 IPv4와 같은 포트(1024 이상)입니다.")));
+  el("remote-link-cert-hint").hidden = tls;
+  el("remote-link-phones-hint").hidden = tls;
+  el("remote-link-phones-hint-tls").hidden = !tls;
   if (remoteLinkBusy && !status) {
     summary.dataset.state = "checking";
     say(summary, () => t("settings.integrations.checking", "확인 중…"));
@@ -231,17 +298,20 @@ function paintRemoteLink() {
     say(summary, () => road.summary);
   }
   say(el("remote-link-road-desc"), () => road?.words ?? "");
-  const problem = remoteLinkError ?? remoteLinkProblemWords(status?.problem, status);
+  // A TLS road says its own problems, never Tailscale's.
+  const listed = tls && !REMOTE_LINK_TLS_REFUSALS.has(status?.problem) ? null : status?.problem;
+  const problem = remoteLinkError ?? remoteLinkProblemWords(listed, status);
   const error = el("remote-link-error");
   error.hidden = !problem;
   if (problem) say(error, () => problem);
   const toggle = el("remote-link-toggle");
-  const on = status?.enabled === true;
   say(toggle, () => (on
     ? t("settings.remoteLink.turnOff", "끄기")
     : t("settings.remoteLink.turnOn", "켜기")));
   toggle.classList.toggle("btn--primary", !on);
-  toggle.disabled = remoteLinkBusy || !road?.can;
+  // A TLS road turns on with both addresses written; the native side judges them.
+  const written = ["remote-link-origin", "remote-link-bind"].every((id) => el(id).value.trim() !== "");
+  toggle.disabled = remoteLinkBusy || !road?.can || (tls && !on && !written);
   el("remote-link-refresh").disabled = remoteLinkBusy;
   const devices = status?.devices ?? [];
   el("remote-link-devices").replaceChildren(...devices.map(remoteLinkDeviceNode));
@@ -256,7 +326,9 @@ function paintRemoteLink() {
     say(tested, () => t("settings.remoteLink.testResult", "보냄 {{sent}} · 실패 {{failed}}", counts));
   }
   paintRemoteLinkCode();
+  paintRemoteLinkAsk();
 }
+
 
 /* `hand` is the press's own (shell-boot.js `handNow`), taken where the press
  * is answered: these five commands are the person's alone. */
@@ -270,7 +342,8 @@ async function remoteLinkPress(command, args, hand) {
     remoteLinkStatus = await invoke(command, args, { hand });
     settleRemoteLinkCode(remoteLinkStatus, read);
   } catch (error) {
-    remoteLinkError = String(error);
+    const code = typeof error === "string" ? error : error?.message;
+    remoteLinkError = REMOTE_LINK_TLS_REFUSALS.has(code) ? remoteLinkProblemWords(code) : String(error);
   }
   remoteLinkBusy = false;
   paintRemoteLink();
@@ -319,11 +392,26 @@ function remoteLinkPaired(payload) {
   });
   if (settingsPane === "ssh" && !settingsView.hidden) void remoteLinkRead();
 }
-el("remote-link-toggle").addEventListener("click", () => void remoteLinkPress(
-  remoteLinkStatus?.enabled ? "phone_link_disable" : "phone_link_enable",
-  {},
-  handNow(),
-));
+el("remote-link-toggle").addEventListener("click", () => {
+  const mode = remoteLinkModeOf(remoteLinkStatus);
+  if (remoteLinkStatus?.enabled || mode === "tailscale") {
+    void remoteLinkPress(remoteLinkStatus?.enabled ? "phone_link_disable" : "phone_link_enable", {}, handNow());
+    return;
+  }
+  // The certificate is picked in the native panel this opens, never typed here.
+  void remoteLinkPress("phone_link_enable_tls", {
+    mode,
+    origin: el("remote-link-origin").value.trim(),
+    bind: el("remote-link-bind").value.trim(),
+  }, handNow());
+});
+el("remote-link-mode").addEventListener("change", (event) => {
+  if (remoteLinkStatus?.enabled || event.target.name !== "remote-link-mode") return;
+  remoteLinkMode = event.target.value;
+  remoteLinkError = null;
+  paintRemoteLink();
+});
+for (const id of ["remote-link-origin", "remote-link-bind"]) el(id).addEventListener("input", paintRemoteLink);
 el("remote-link-new-code").addEventListener("click", async () => {
   if (remoteLinkBusy) return;
   remoteLinkBusy = true;
@@ -356,3 +444,98 @@ el("remote-link-test").addEventListener("click", async () => {
   remoteLinkBusy = false;
   await remoteLinkRead();
 });
+
+/* ---- a phone asking to pair on a TLS road ------------------------------
+ *
+ * The native side sends `phone-link:pair-request` {id, name, mode} once a
+ * phone hands over a valid code, and `phone-link:pair-closed` {id} when the
+ * question ends — answered, its 60 seconds gone, or withdrawn. One stands at
+ * a time. Its card is drawn anew for each id, so a press meant for one
+ * request never answers the next, and the answer is the press's own hand. */
+function remoteLinkAskWords(ask) {
+  return t("settings.remoteLink.askWords", "{{name}} 폰이 {{road}}로 연결하려고 합니다. 내 폰이 맞을 때만 허용하세요.", {
+    name: ask.name,
+    road: remoteLinkModeName(ask.mode),
+  });
+}
+
+function remoteLinkAsked(payload) {
+  remoteLinkDropAsk();
+  const ask = { id: String(payload?.id ?? ""), name: String(payload?.name ?? ""), mode: payload?.mode, note: null };
+  remoteLinkAsk = ask;
+  ask.note = toast(remoteLinkAskWords(ask), "", {
+    sticky: true,
+    action: {
+      label: t("settings.remoteLink.pairedOpen", "기기 보기"),
+      run: () => {
+        const note = ask.note;
+        ask.note = null;
+        closing(note, () => note.remove());
+        setSettingsOpen(true, "remote-link");
+        el("remote-link-asks").scrollIntoView({ block: "center" });
+      },
+    },
+  });
+  paintRemoteLinkAsk();
+}
+
+function remoteLinkClosed(payload) {
+  if (remoteLinkAsk?.id === String(payload?.id ?? "")) remoteLinkDropAsk();
+}
+
+function remoteLinkDropAsk() {
+  const note = remoteLinkAsk?.note;
+  if (note) closing(note, () => note.remove());
+  remoteLinkAsk = null;
+  paintRemoteLinkAsk();
+}
+
+function paintRemoteLinkAsk() {
+  const box = el("remote-link-asks");
+  const ask = remoteLinkAsk;
+  box.hidden = !ask;
+  if (!ask) {
+    box.replaceChildren();
+    return;
+  }
+  if (box.firstElementChild?.dataset.askId === ask.id) return;
+  const row = document.createElement("div");
+  row.className = "integration-site remote-link-ask";
+  row.dataset.askId = ask.id;
+  row.setAttribute("role", "listitem");
+  const words = document.createElement("span");
+  words.className = "integration-site-pick";
+  say(words, () => remoteLinkAskWords(ask));
+  const hint = document.createElement("span");
+  hint.className = "integration-site-summary";
+  say(hint, () => t("settings.remoteLink.askHint", "60초 안에 아무도 답하지 않으면 연결하지 않습니다."));
+  const actions = document.createElement("div");
+  actions.className = "integration-site-actions";
+  const answer = (allow) => {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = allow ? "btn btn--primary remote-link-ask-allow" : "btn btn--halt remote-link-ask-deny";
+    say(button, () => (allow ? t("perm.allow", "허용") : t("perm.deny", "거부")));
+    button.addEventListener("click", () => void remoteLinkAnswer(ask.id, allow, handNow()));
+    return button;
+  };
+  actions.append(answer(false), answer(true));
+  row.append(words, hint, actions);
+  box.replaceChildren(row);
+}
+
+async function remoteLinkAnswer(id, allow, hand) {
+  if (remoteLinkAsk?.id !== id) return;
+  remoteLinkDropAsk();
+  let refused = null;
+  try {
+    await invoke("phone_link_confirm_pairing", { id, allow }, { hand });
+  } catch (error) {
+    refused = String(error);
+  }
+  await remoteLinkRead();
+  if (refused !== null) {
+    remoteLinkError = refused;
+    paintRemoteLink();
+  }
+}

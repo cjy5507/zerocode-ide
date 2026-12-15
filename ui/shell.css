@@ -24267,6 +24267,18 @@ button.integration-context-action:hover {
   letter-spacing: var(--tracking-label);
 }
 
+/* Settings › Remote link: the road chosen, and the two addresses a TLS road
+ * is turned on with. */
+.remote-link-mode,
+.remote-link-tls {
+  margin-top: var(--space-3);
+}
+
+.remote-link-tls {
+  display: grid;
+  gap: var(--space-2);
+}
+
 .integration-error,
 .integration-empty {
   margin: var(--space-3) 0 0 var(--integration-indent);
