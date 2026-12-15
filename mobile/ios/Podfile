@@ -1,4 +1,4 @@
-platform :ios, '13.0'
+platform :ios, '15.0'
 
 # CocoaPods analytics sends network stats synchronously affecting flutter build latency.
 ENV['COCOAPODS_DISABLE_STATS'] = 'true'
@@ -38,5 +38,13 @@ end
 post_install do |installer|
   installer.pods_project.targets.each do |target|
     flutter_additional_ios_build_settings(target)
+    # Xcode builds no iOS target below 15.0. A pod that names less inherits
+    # the 15.0 above from the project; one that needs more keeps its own.
+    target.build_configurations.each do |config|
+      version = config.build_settings['IPHONEOS_DEPLOYMENT_TARGET'].to_s
+      next unless Gem::Version.correct?(version) && Gem::Version.new(version) < Gem::Version.new('15.0')
+
+      config.build_settings.delete('IPHONEOS_DEPLOYMENT_TARGET')
+    end
   end
 end

@@ -64,7 +64,9 @@ write refused before then is not sent later: the person presses again.
 
 - Flutter 3.41.7 with Dart 3.11.5 (`flutter --version`).
 - iOS: Xcode with an iOS device or simulator runtime, and an Apple
-  development team for a device build.
+  development team for a device build. The app needs iOS 15.0 or later, the
+  lowest version current Xcode builds for. The phone link in a browser keeps
+  its own requirements.
 - Android: JDK 21, Android SDK platform 36 with build tools, and NDK
   28.2.13676358 (Flutter's default). Set the JDK for the shell:
 
