@@ -25177,6 +25177,13 @@ pub(crate) mod computer_desktop_wait {
         assert!(sent[1].get("confirmGuard").is_none());
     }
 
+    fn ocr_window(id: u32) -> serde_json::Value {
+        serde_json::json!({
+            "id": id, "pid": 4243, "started": 1_800_000_000_123_456_u64,
+            "x": -10.25, "y": 40.5, "width": 1280, "height": 960,
+        })
+    }
+
     /// t-37883: a click by the words a mirrored phone shows reads the app's
     /// window once, presses the chosen line's centre (nudged) as a click at a
     /// point, and declares a payment its words name — handed back unpressed
@@ -25213,7 +25220,7 @@ pub(crate) mod computer_desktop_wait {
                 .map(|word| (*word).to_string())
                 .collect::<Vec<_>>()
         };
-        let screen = serde_json::json!({ "source": "ocr", "lines": [
+        let screen = serde_json::json!({ "source": "ocr", "window": ocr_window(71), "lines": [
             { "text": "No", "x": 1060.0, "y": 300.0, "width": 20.0, "height": 17.0 },
             { "text": "Have you visited a farm?", "x": 760.0, "y": 380.0, "width": 300.0, "height": 17.0 },
             { "text": "No", "x": 1060.0, "y": 420.0, "width": 20.0, "height": 17.0 },
@@ -25224,6 +25231,13 @@ pub(crate) mod computer_desktop_wait {
             "--app",
             "iPhone Mirroring",
             "--ocr",
+            "--foreground",
+            "--window-index",
+            "0",
+            "--session",
+            "named",
+            "--worktree",
+            "fixture",
             "--text",
             "No",
             "--after-text",
@@ -25260,12 +25274,27 @@ pub(crate) mod computer_desktop_wait {
             (Some(1070.0), Some(430.5)),
             "the No after the farm question, two points lower"
         );
+        assert_eq!(asked[0].1["windowIndex"], 0);
+        assert_eq!(asked[0].1["pinOCRWindow"], true);
+        let press = &asked[1].1;
+        assert_eq!(press["windowId"], 71);
+        assert_eq!(press["ocrWindow"], screen["window"]);
+        assert_eq!(press["borrowApp"], asked[0].1["app"]);
+        assert_eq!(press["mayBorrowDesktop"], true);
+        for key in ["session", "worktree"] {
+            assert_eq!(asked[0].1[key], command.params[key]);
+            assert_eq!(press[key], command.params[key]);
+        }
+        assert!(press.get("windowIndex").is_none());
+        assert!(press.get("confirmGuard").is_some());
+        assert!(press.get("confirmed").is_none());
         assert_eq!(answer["pressed"]["words"], "No");
         let pay = zerocode_core::computer_use::parse_command(&words(&[
             "click",
             "--app",
             "iPhone Mirroring",
             "--ocr",
+            "--foreground",
             "--text",
             "Pay",
         ]))
@@ -25285,6 +25314,72 @@ pub(crate) mod computer_desktop_wait {
             presses, 0,
             "a payment the words name never reaches the helper unasked"
         );
+    }
+
+    #[test]
+    fn ocr_requires_the_requested_window_and_a_point_inside_it_before_posting() {
+        use crate::agent_tools_runtime::click_by_words;
+        use crate::computer_use::confirm::Asking;
+        use zerocode_core::computer_use_protocol::{NOT_DELIVERED, error_code};
+        let command = zerocode_core::computer_use::parse_command(&words(&[
+            "click",
+            "--app",
+            "pid:4243",
+            "--window-id",
+            "71",
+            "--ocr",
+            "--foreground",
+            "--text",
+            "Continue",
+            "--dx",
+            "12",
+        ]))
+        .unwrap();
+        let reading = |window: serde_json::Value| {
+            serde_json::json!({"source":"ocr", "window":window, "lines":[
+                {"text":"Continue", "x":90, "y":90, "width":20, "height":20}
+            ]})
+        };
+        let mut invalid = vec![
+            serde_json::Value::Null,
+            serde_json::json!({"id":71}),
+            ocr_window(72),
+        ];
+        for (field, bad) in [
+            ("id", serde_json::json!(0)),
+            ("pid", serde_json::json!(4244)),
+            ("started", serde_json::json!(0)),
+            ("started", serde_json::json!(1_u64 << f64::MANTISSA_DIGITS)),
+            ("x", serde_json::Value::Null),
+            ("height", serde_json::json!(-1)),
+            ("width", serde_json::json!(120)),
+        ] {
+            let mut window = ocr_window(71);
+            window[field] = bad;
+            invalid.push(window);
+        }
+        for window in invalid {
+            let error = click_by_words(&command, Asking::HandBack, &mut |method, params| {
+                assert_eq!(
+                    method, "readText",
+                    "an unproved window must never receive input"
+                );
+                assert_eq!(params["windowId"], 71);
+                Ok(reading(window.clone()))
+            })
+            .unwrap_err();
+            assert_eq!(error.code, error_code::WINDOW_STALE);
+            assert_eq!(error.delivery.as_deref(), Some(NOT_DELIVERED));
+        }
+        for (key, flag) in [("background", true), ("foreground", false)] {
+            let mut denied = command.clone();
+            denied.params[key] = flag.into();
+            let refused = click_by_words(&denied, Asking::HandBack, &mut |_, _| {
+                panic!("an OCR click cannot silently borrow the desktop")
+            })
+            .unwrap_err();
+            assert_eq!(refused.code, "requires_foreground");
+        }
     }
 
     /// The answer a window with no tree gives to keys: posted, read back by
@@ -25502,7 +25597,13 @@ pub(crate) mod computer_desktop_wait {
                 .push((method.to_string(), params.clone()));
             Ok(match method {
                 "typeText" => keys_nobody_read_back(),
-                "readText" if params["ocr"] == true => read_as(screen),
+                "readText" if params["ocr"] == true => {
+                    let mut answer = read_as(screen);
+                    if params["pinOCRWindow"] == true {
+                        answer["window"] = ocr_window(71);
+                    }
+                    answer
+                }
                 "readText" => a_window_with_elements(elements),
                 "click" | "mouseClick" => serde_json::json!({ "action": { "path": "window" } }),
                 _ => serde_json::json!({ "stopped": false }),
@@ -27493,9 +27594,12 @@ pub(crate) mod computer_desktop_wait {
                         },
                     })
                 }
-                "readText" => serde_json::json!({ "source": "ocr", "lines": [
-                    { "text": "검색", "x": 200.0, "y": 110.0, "width": 40.0, "height": 20.0 },
-                ] }),
+                "readText" => {
+                    serde_json::json!({
+                        "source": "ocr", "window": ocr_window(33265),
+                        "lines": [{ "text": "검색", "x": 200.0, "y": 110.0, "width": 40.0, "height": 20.0 }],
+                    })
+                }
                 _ => serde_json::json!({ "stopped": false }),
             })
         });
@@ -27575,6 +27679,11 @@ pub(crate) mod computer_desktop_wait {
             1,
             "one press: {:?}",
             pressed.borrow()
+        );
+        assert_eq!(pressed.borrow()[0]["params"]["windowId"], 33265);
+        assert_eq!(
+            pressed.borrow()[0]["params"]["ocrWindow"],
+            ocr_window(33265)
         );
         count.set(9);
         let treed = envelope(&answer_computer_command(&words(&point)));
