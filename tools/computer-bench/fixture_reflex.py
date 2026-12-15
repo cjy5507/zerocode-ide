@@ -429,15 +429,89 @@ def account(record):
     return (record.get("ended") or {}).get("autopilot")
 
 
-def traces(record):
-    """Each run's report, status and the receipts on disk for it: one for a
-    person's plan, one a run the autopilot started."""
+def trace_runs(record):
+    """The driver copies the last autopilot run to the top level. A hand
+    plan has just that top level and the id in started.json."""
     ended = record.get("ended") or {}
-    runs = ended.get("runs")
-    if runs is None:
-        return [(ended.get("report") or {}, ended.get("status") or {}, len(record["receipts"]))]
-    return [(run.get("report") or {}, run.get("status") or {},
-             sum(1 for receipt in record["receipts"] if receipt.get("run") == run["runId"])) for run in runs]
+    if "runs" not in ended:
+        return [{"runId": (record.get("started") or {}).get("runId"),
+                 "status": ended.get("status"), "report": ended.get("report")}]
+    runs = ended["runs"]
+    return runs if isinstance(runs, list) and all(isinstance(run, dict) for run in runs) else []
+
+
+def traces(record):
+    """Each run's report, terminal status and receipt count on disk."""
+    first = (record.get("started") or {}).get("runId")
+    kept = collections.Counter(receipt.get("run", first) for receipt in record["receipts"])
+    return [(run.get("report") or {}, run.get("status") or {}, kept[run.get("runId")])
+            for run in trace_runs(record)]
+
+
+def is_count(value):
+    """The writers' unsigned counts and clock readings never include booleans."""
+    return type(value) is int and 0 <= value < 2**64
+
+
+def trace_errors(record):
+    """Verify the watch's sequence in each run, independently of the number
+    of fixture hits. A replan can stop its own hand and start again at seq 1."""
+    ended = record.get("ended") or {}
+    runs = trace_runs(record)
+    ids = [run.get("runId") for run in runs]
+    pilot = account(record)
+    if (not ids or any(not isinstance(name, str) or not name for name in ids) or len(set(ids)) != len(ids)
+            or ids[0] != record["started"].get("runId") or ("runs" in ended) != (pilot is not None)
+            or any(ended.get(key) != runs[-1].get(key) for key in ("report", "status"))):
+        return ["runs"]
+    if pilot is not None and [plan.get("run") for plan in pilot.get("plans", [])] != ids:
+        return ["runs"]
+    errors = set()
+    if record.get("archive_errors"):
+        errors.add("archive")
+    positions = dict.fromkeys(ids, 0)
+    outcomes = {name: collections.Counter() for name in ids}
+    for row in record["receipts"]:
+        name = row.get("run", ids[0] if pilot is None else None)
+        if not isinstance(name, str) or name not in positions:
+            errors.add("receipts")
+            continue
+        positions[name] += 1
+        if (not is_count(row.get("seq")) or row["seq"] != positions[name]
+                or not isinstance(row.get("outcome"), str) or not row["outcome"]):
+            errors.add("receipts")
+        else:
+            outcomes[name][row["outcome"]] += 1
+    reasons = ("deadline", ON_REQUEST) if pilot is not None else ("deadline",)
+    for run in runs:
+        name = run["runId"]
+        report, status = run.get("report") or {}, run.get("status") or {}
+        if (report.get("verified") is not True or report.get("ended") is not True
+                or not is_count(report.get("writeFailures")) or report["writeFailures"] != 0
+                or not is_count(report.get("through")) or not is_count(status.get("receiptsIssued"))
+                or not report["through"] == status["receiptsIssued"] == positions[name]
+                or status.get("outcomes", outcomes[name]) != outcomes[name]):
+            errors.add("receipts")
+        # The watch persists before acknowledging. A lost acknowledgement
+        # can leave receipts pending without losing anything on disk.
+        if "receiptsPending" in status or "receiptsAcknowledged" in status:
+            pending, acknowledged = status.get("receiptsPending"), status.get("receiptsAcknowledged")
+            if not is_count(pending) or not is_count(acknowledged) or pending + acknowledged != positions[name]:
+                errors.add("receipts")
+        if (status.get("state") != "stopped" or status.get("reason") not in reasons
+                or status.get("runId", name) != name or status.get("monitor") != "hearing"
+                or not is_count(status.get("othersHeard")) or status["othersHeard"]):
+            errors.add("interrupted")
+    return sorted(errors)
+
+
+def driver_interrupted(record):
+    """The runner and driver can each observe a stop the other missed."""
+    run, ended = record["run"], record.get("ended") or {}
+    return (run.get("stoppedBy") is not None or ended.get("stoppedBy") is not None
+            or ended.get("stop") is not None or ended.get("refused") is not None
+            or ended.get("startedNothing") is not None or run.get("refused") is not None
+            or not is_count(run.get("driverExit", 0)) or run.get("driverExit", 0) != 0)
 
 
 def aborted(record):
@@ -450,6 +524,8 @@ def aborted(record):
     if not record.get("started") or not record.get("ended"):
         refused = (record.get("ended") or {}).get("refused") or {}
         return f"never started: {refused.get('code') or 'no answer from the driver'}"
+    if driver_interrupted(record):
+        return "driver interrupted"
     helper = record["geometry"]["helperPid"]
     if any(event.get("sourcePid") != helper for event in record["events"]):
         return FOREIGN
@@ -473,8 +549,7 @@ def verdict(record, values, limits):
     mistakes = wrong(record)
     claimed = claims(record, limits)
     runs = traces(record)
-    whole = sum(1 for report, status, kept in runs
-                if report.get("verified") is True and report.get("through") == status.get("receiptsIssued") == kept)
+    evidence = trace_errors(record)
     ups = sum(1 for event in record["events"] if event["kind"] == "up")
 
     def the_rounds(event):
@@ -502,8 +577,8 @@ def verdict(record, values, limits):
          f"{len(presses(record))} presses, {ups} releases, held {fixture.get('held')}"),
         ("every done click is a fixture hit", claimed["unconfirmed"] == 0,
          f"{claimed['done']} done clicks, {claimed['confirmed']} confirmed"),
-        ("the trace is whole", whole == len(runs),
-         f"{whole} of {len(runs)} runs verified with every receipt on disk: "
+        ("the trace is whole", not evidence,
+         f"{len(runs)} runs, errors {evidence}: "
          + "; ".join(f"{report.get('through')} of {status.get('receiptsIssued')}, {kept} kept"
                      for report, status, kept in runs)),
         ("the wall starts at the goal", started["requestNs"] >= run["t0Ns"] and start >= run["t0Ns"]
@@ -1084,33 +1159,58 @@ def write_atomic(path, value):
 
 
 def load(folder):
-    """A run's record from its folder: the round, the fixture's files, the
-    driver's files and the runner's own."""
-    folder = str(folder)
-    read = lambda name: tally.read_json(folder, name)
-    lines = lambda name: tally.read_lines(folder, name)
-    ended = read("ended.json")
-    runs = (ended or {}).get("runs")
-    ledgers = (ended or {}).get("ledgers") or {}
-    receipts = lines("receipts.jsonl") if runs is None else [
-        {**receipt, "run": run["runId"]} for run in runs for receipt in lines(run["receipts"])]
-    return {
-        "run": read("run.json"),
-        "schedule": (read("round.json") or {}).get("schedule"),
-        "geometry": read("geometry.json"),
-        "ready": read("ready.json"),
-        "fixture": read("fixture.json"),
-        "frames": lines("frames.jsonl"),
-        "events": lines("events.jsonl"),
-        "statuses": lines("status.jsonl"),
-        "started": read("started.json"),
-        "receipts": receipts,
-        "ended": ended,
-        "calls": lines("calls.jsonl"),
-        "scenes": lines("oracle.jsonl"),
-        "decisions": lines(ledgers["decisions"]) if ledgers.get("decisions") else [],
-        "plans": lines(ledgers["plans"]) if ledgers.get("plans") else [],
-    }
+    """Read the fixture and driver evidence, retaining failed reads. Files
+    named by an archive are relative to this run, never external paths."""
+    root = pathlib.Path(folder)
+    errors, seen = [], set()
+
+    def read(name, *, lines=False, optional=False, label=None):
+        empty = [] if lines else None
+        try:
+            if not isinstance(name, str) or pathlib.Path(name).anchor or ".." in pathlib.Path(name).parts:
+                raise ValueError("invalid path")
+            path = (root / name).resolve(strict=True)
+            path.relative_to(root.resolve())
+            if path in seen or not path.is_file():
+                raise ValueError("expected a separate regular file")
+            seen.add(path)
+            reader = tally.read_lines if lines else tally.read_json
+            return reader(path.parent, path.name, strict=True)
+        except FileNotFoundError:
+            if not optional:
+                errors.append({"file": label or name, "error": "missing"})
+        except (OSError, ValueError, RuntimeError):
+            errors.append({"file": label or name, "error": "invalid"})
+        return empty
+
+    record = {key: read(key + ".json") for key in
+              ("run", "round", "start", "request", "geometry", "ready", "fixture", "started", "ended")}
+    record["schedule"] = (record["round"] or {}).get("schedule")
+    for key, name in (("frames", "frames"), ("events", "events"), ("statuses", "status"),
+                      ("calls", "calls"), ("scenes", "oracle")):
+        record[key] = read(name + ".jsonl", lines=True, optional=key == "scenes")
+    ended = record["ended"] or {}
+    receipts = []
+    for run in trace_runs(record):
+        name = run.get("receipts") if "runs" in ended else "receipts.jsonl"
+        status = run.get("status")
+        # FileSink opens a file only on the first receipt. A replan can
+        # replace a run before it issues any.
+        unused = isinstance(status, dict) and status.get("receiptsIssued") == 0
+        rows = read(name, lines=True, optional=unused, label="receipts")
+        if any(row.get("run") != run.get("runId") for row in rows):
+            errors.append({"file": "receipts", "error": "wrong_run"})
+        receipts.extend(rows)
+    record["receipts"] = receipts
+    ledgers = ended.get("ledgers") or {}
+    if not isinstance(ledgers, dict):
+        errors.append({"file": "ended.json", "error": "ledgers"})
+        ledgers = {}
+    for key in ("decisions", "plans"):
+        name = ledgers.get(key)
+        record[key] = read(name, lines=True, optional=key == "decisions", label=key) if name is not None else []
+    record["archive_errors"] = errors
+    return record
 
 
 def the_round(owner, seed, values, table_limits, kind=None):
@@ -1322,6 +1422,7 @@ class Desk:
         finally:
             if driver_process:
                 self.end_driver(driver_process)
+                record["driverExit"] = driver_process.returncode
             cover_scenes.take_down(cover_process, safety["grace_s"])
             self.quit()
             write_atomic(run / "run.json", record)
