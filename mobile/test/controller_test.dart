@@ -123,6 +123,22 @@ void main() {
     expect(rig.controller.phase, isA<Scanning>());
   });
 
+  test("the PC's two Tailscale refusals read apart from each other and from every other refusal", () async {
+    expect(pairProblem(403, {'error': 'owner'})?.name, 'tailnetOwner');
+    expect(pairProblem(429, {'error': 'busy'})?.name, 'tailnetBusy');
+    expect(pairProblem(409, {'error': 'pair-pending'}), PairProblem.busy);
+    for (final reply in [(429, 'owner'), (403, 'busy'), (409, 'busy'), (429, 'pair-pending'), (429, null)]) {
+      expect(pairProblem(reply.$1, {'error': reply.$2}), PairProblem.failed, reason: '$reply');
+    }
+
+    final rig = await pairing();
+    rig.links.single.calls.single.answer.complete((status: 403, value: {'error': 'owner'}));
+    await settle();
+    expect((rig.controller.phase as Pairing).problem?.name, 'tailnetOwner');
+    expect(rig.vault.data, isEmpty);
+    expect(rig.links.single.calls, hasLength(1), reason: 'nothing is asked again by itself');
+  });
+
   test('no answer from the PC is unreachable, and nothing is asked again by itself', () async {
     final rig = await pairing();
     rig.links.single.calls.single.answer.completeError(StateError('timed out'));

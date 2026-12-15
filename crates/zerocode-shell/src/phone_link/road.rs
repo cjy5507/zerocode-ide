@@ -805,6 +805,77 @@ mod tests {
         );
     }
 
+    /// A listener that restarts while a pairing waits for the person drops
+    /// that pairing's connection, and the pairing stops waiting with it: its
+    /// card closes, its code stays spent and its id answers nothing. The
+    /// next phone reaches the person on the listener that serves next,
+    /// rather than being told another pairing waits.
+    #[tokio::test]
+    async fn a_pairing_dropped_with_its_listener_stops_waiting_and_lets_the_next_one_in() {
+        let cert = tls::TestCert::new(&[NAME]);
+        let (core, pc, port, task) = serve(tls::LAN, &cert, Duration::from_secs(60));
+        let pair = format!(
+            "POST /api/pair HTTP/1.1\r\nHost: {NAME}:{port}\r\nOrigin: https://{NAME}:{port}\r\n\
+             Content-Type: application/json"
+        );
+        core.pairing.lock().unwrap().issue_exact("ABCD2345", 1_000);
+        let code = r#"{"code":"ABCD2345","name":"Fixture phone","matchCode":"042917"}"#.to_string();
+        let dropped = tokio::spawn(ask(
+            local(port),
+            cert.ca.clone(),
+            pair.clone(),
+            code.clone(),
+        ));
+        let shown = card(&pc, 0).await;
+
+        // The listener restarts: its task ends, and every connection it
+        // held ends with it.
+        task.abort();
+        let _ = task.await;
+        assert_eq!(dropped.await.unwrap().0, 0, "a dropped pairing answered");
+        for _ in 0..500 {
+            if pc.closed.lock().unwrap().contains(&shown.id) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            pc.closed.lock().unwrap().contains(&shown.id),
+            "the dropped pairing's card stayed open"
+        );
+
+        // The same road on a new listener, as a seat binds again at a new
+        // address: a phone still names the road's own origin.
+        let (endpoint, again) = seat(tls::LAN, &cert);
+        let window: Arc<dyn Window> = pc.clone();
+        let task = tokio::spawn(serve_tls(
+            endpoint.listener,
+            endpoint.acceptor,
+            tls::LAN,
+            Arc::clone(&core),
+            window,
+        ));
+        assert_eq!(
+            word(&ask(local(again), cert.ca.clone(), pair.clone(), code).await),
+            (410, "no code"),
+            "the dropped pairing's code was not spent once and for all"
+        );
+        core.pairing.lock().unwrap().issue_exact("WXYZ6789", 1_000);
+        let next = r#"{"code":"WXYZ6789","name":"Next phone","matchCode":"135790"}"#.to_string();
+        let waiting = tokio::spawn(ask(local(again), cert.ca.clone(), pair, next));
+        let second = card(&pc, 1).await;
+        assert_ne!(second.id, shown.id, "a card id was used twice");
+        assert!(
+            !core.answer_pairing(&shown.id, true),
+            "the dropped pairing's id still answered"
+        );
+        assert!(core.answer_pairing(&second.id, true));
+        let (status, paired) = waiting.await.unwrap();
+        assert_eq!(status, 200, "{paired}");
+        assert_eq!(core.book.lock().unwrap().devices.len(), 1);
+        task.abort();
+    }
+
     /// The relay road over a real TCP passthrough: the relay carries only
     /// ciphertext, and a pairing nobody answers expires.
     #[tokio::test]

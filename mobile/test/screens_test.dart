@@ -206,6 +206,29 @@ void main() {
     expect(find.text('다시 스캔'), findsOneWidget);
   });
 
+  testWidgets('a Tailscale refusal says what to check, or to wait, at 320px in every language', (tester) async {
+    for (final language in Words.languages) {
+      final words = Words(language);
+      for (final (status, error, key) in [(403, 'owner', 'pair.tailnetOwner'), (429, 'busy', 'pair.tailnetBusy')]) {
+        final rig = Rig();
+        await rig.controller.start();
+        await pumpApp(tester, rig, locale: Locale(language), size: const Size(320, 480), textScale: 1.3);
+        rig.controller.scan();
+        rig.controller.scanned('{"v":1}');
+        await tester.pump();
+        rig.links.single.calls.single.answer.complete((status: status, value: {'error': error}));
+        await tester.pump();
+        await tester.pump();
+        expect(tester.takeException(), isNull, reason: '$language $error');
+        expect(find.text(words(key)), findsOneWidget, reason: '$language $error');
+        for (final other in ['pair.failed', 'pair.busy']) {
+          expect(find.text(words(other)), findsNothing, reason: '$language $error $other');
+        }
+        expect(find.text(words('pair.again')), findsOneWidget, reason: '$language $error');
+      }
+    }
+  });
+
   testWidgets('a PC that removed this phone shows why on the start screen', (tester) async {
     final rig = Rig(saved: {PairingStore.key: savedRecord()});
     await rig.controller.start();

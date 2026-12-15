@@ -1107,6 +1107,9 @@ class StatefulBackend {
     /* What the app road reports once on: its private-network address and its
      * relay connection, each as this PC sees it. */
     this.phoneLinkAppRoads = { appDirect: true, appRelay: false };
+    /* While set, `phone_link_disable` turns the link off and then answers that
+     * the phone app's book could not record it (app.rs `UNSAVED`). */
+    this.phoneLinkOffUnsaved = false;
     /* The modules a side of the app road's QR, its quiet zone included: 105
      * is a real invitation's, 157 the longest code's. */
     this.phoneLinkQrModules = 105;
@@ -2659,7 +2662,9 @@ class StatefulBackend {
         this.remoteServers = this.remoteServers.filter((server) => server.id !== args.id);
       });
       case "test_remote_server": return null;
-      case "phone_link_status": return clone(this.phoneLink);
+      case "phone_link_status":
+        if (this.rejectNext.delete(command)) throw new Error(`refused: ${command}`);
+        return clone(this.phoneLink);
       case "phone_link_enable":
         this.phoneLink = {
           ...this.phoneLink,
@@ -2671,8 +2676,12 @@ class StatefulBackend {
         };
         return clone(this.phoneLink);
       case "phone_link_disable": {
+        if (this.rejectNext.delete(command)) throw new Error(`refused: ${command}`);
         const { url: _url, codeExpiresMs: _code, ...rest } = this.phoneLink;
         this.phoneLink = { ...rest, enabled: false, listening: false, exposure: "absent" };
+        if (this.phoneLinkOffUnsaved) {
+          throw new Error("phone_link_book_unsaved: this PC could not write that down, so its phone app pairings ended");
+        }
         return clone(this.phoneLink);
       }
       case "phone_link_new_code": {
@@ -12867,6 +12876,112 @@ await test("Remote link drops a pairing code once it is spent, burned or past it
   await pageA.waitForFunction(() =>
     document.querySelector("#remote-link-summary")?.dataset.state === "disconnected");
   return "paired event drops it at once + new code not hidden by an older status + burned + expired";
+});
+
+await test("Remote link reads the link again after an off it could not write down, and says what to check in its own words", async () => {
+  const before = backend.phoneLink;
+  const appOn = () => ({
+    mode: "app",
+    enabled: true,
+    listening: true,
+    url: "zeroide:mobile",
+    appDirect: true,
+    appRelay: false,
+    tailscale: { installed: false, running: false, dnsName: "", httpsReady: false },
+    exposure: "absent",
+    pushReady: false,
+    devices: [{ id: "app-phone", name: "App phone", pairedMs: 1, lastSeenMs: 1, push: false, canAnswer: false, canApproveBots: false }],
+  });
+  const view = () => pageA.evaluate(() => {
+    const shown = (id) => !document.getElementById(id).hidden;
+    return {
+      state: document.getElementById("remote-link-summary").dataset.state,
+      summary: document.getElementById("remote-link-summary").textContent,
+      error: shown("remote-link-error") ? document.getElementById("remote-link-error").textContent : "",
+      toggle: `${document.getElementById("remote-link-toggle").textContent.trim()}:${document.getElementById("remote-link-toggle").disabled ? "off" : "on"}`,
+      devices: document.querySelectorAll("#remote-link-devices [data-device-id]").length,
+      pair: shown("remote-link-pair"),
+      qr: document.querySelectorAll("#remote-link-qr *").length,
+      newCode: !document.getElementById("remote-link-new-code").disabled,
+    };
+  });
+  const settled = () => pageA.waitForFunction(() => !document.getElementById("remote-link-refresh").disabled);
+  const since = (from, command) => backend.calls.slice(from).filter((call) => call.command === command);
+  // The app road on, read as such, with a code on screen.
+  const onWithCode = async () => {
+    backend.phoneLink = appOn();
+    const readAt = backend.calls.length;
+    await pageA.locator("#remote-link-refresh").click();
+    await backend.waitForCall("A", "phone_link_status", readAt);
+    await settled();
+    const codeAt = backend.calls.length;
+    await pageA.locator("#remote-link-new-code").click();
+    await backend.waitForCall("A", "phone_link_new_code", codeAt);
+    await pageA.locator("#remote-link-pair").waitFor({ state: "visible" });
+  };
+  const turnOff = async () => {
+    const at = backend.calls.length;
+    await pageA.locator("#remote-link-toggle").click();
+    const off = await backend.waitForCall("A", "phone_link_disable", at);
+    assertEqual(off.hand, "person", "turning the link off did not carry the press's hand");
+    return at;
+  };
+  try {
+    const openedAt = backend.calls.length;
+    await openSettings(pageA, "remote-link");
+    await backend.waitForCall("A", "phone_link_status", openedAt);
+    await settled();
+
+    // The off went through and its record did not: the pane reads the link
+    // once more without a second off, drops the code, and says what to check.
+    backend.phoneLinkOffUnsaved = true;
+    await onWithCode();
+    const offAt = await turnOff();
+    await backend.waitForCall("A", "phone_link_status", offAt);
+    await settled();
+    const read = await view();
+    assert(read.state === "disconnected" && read.summary === "꺼짐" && read.toggle === "켜기:on" && !read.pair && read.qr === 0
+      && !read.newCode && read.error.includes("기록하지 못했습니다") && read.error.includes("OS 자격증명 저장소")
+      && !read.error.includes("phone_link_book_unsaved") && !read.error.includes("pairings ended"),
+    "an off it could not write down kept the old state or its code, or said the raw error", read);
+    assertEqual([since(offAt, "phone_link_disable").length, since(offAt, "phone_link_status").length], [1, 1],
+      "an off it could not write down was sent again, or the link was not read once after it");
+
+    // A status that cannot be read after it says neither on nor off, and
+    // leaves no control of the state before.
+    await setQualityLocale(pageA, "en");
+    await onWithCode();
+    backend.rejectOnce("phone_link_status");
+    const blindAt = await turnOff();
+    await backend.waitForCall("A", "phone_link_status", blindAt);
+    await settled();
+    const blind = await view();
+    assert(blind.state === "unchecked" && blind.summary === "Not checked" && blind.toggle.endsWith(":off") && blind.devices === 0
+      && !blind.pair && blind.qr === 0 && !blind.newCode && blind.error.includes("OS credential store")
+      && !/[\uac00-\ud7a3]/.test(blind.error) && !blind.error.includes("phone_link_book_unsaved"),
+    "an off whose status could not be read after it said on or off, kept old controls, or left its language", blind);
+    assertEqual(since(blindAt, "phone_link_disable").length, 1, "an off it could not write down was sent again");
+
+    // Any other failure of the off reads as before: no second read, its own words.
+    await setQualityLocale(pageA, "ko");
+    backend.phoneLinkOffUnsaved = false;
+    await onWithCode();
+    backend.rejectOnce("phone_link_disable");
+    const refusedAt = await turnOff();
+    await settled();
+    const refused = await view();
+    assert(refused.state === "connected" && refused.toggle === "끄기:on" && refused.error.includes("refused: phone_link_disable"),
+      "another failure of the off was not said as before", refused);
+    assertEqual(since(refusedAt, "phone_link_status").length, 0, "another failure of the off read the link again");
+  } finally {
+    backend.phoneLinkOffUnsaved = false;
+    backend.rejectNext.delete("phone_link_status");
+    backend.rejectNext.delete("phone_link_disable");
+    backend.phoneLink = before;
+    await setQualityLocale(pageA, "ko");
+    await pageA.evaluate(() => { remoteLinkMode = null; remoteLinkCode = null; remoteLinkError = null; paintRemoteLink(); });
+  }
+  return "unsaved off: one off, one read, off as read, code gone, its own words + unreadable status after it: not checked, no old controls, English words + another failure as before";
 });
 
 await test("Remote link pairing help on the phone names the window's own settings path", async () => {

@@ -1134,7 +1134,7 @@ mod tests {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     use zerocode_shell_state::credential_store::{
         MemorySecretStore, SecretOperation, SecretProtection, SecretResult, SecretStanding,
-        SecretStore, SecretStoreError, SecretStoreErrorKind,
+        SecretStore, SecretStoreError, SecretStoreErrorKind, UnavailableSecretStore,
     };
 
     use super::super::server::{PaneView, Request, StatusView, UNCONFIRMED_MS};
@@ -2421,6 +2421,104 @@ mod tests {
             401,
             "a phone of the old leaf was trusted again"
         );
+    }
+
+    /// An off holds where the store says it holds no seal, though it cannot
+    /// delete: on a machine that never turned the phone app on, and after an
+    /// earlier off took the seal, when the leaf the phones know stays. A
+    /// store that cannot say whether it holds a seal, or one that holds the
+    /// seal of a book, still answers that the off was not written down.
+    #[tokio::test]
+    async fn an_off_holds_where_the_store_says_no_seal_stands_and_says_so_where_one_may() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Arc::new(MemorySecretStore::default());
+        let home = home_in(dir.path(), &store, false, None);
+        store.fail(SecretOperation::Delete, SecretStoreErrorKind::AccessDenied);
+        store.fail(SecretOperation::Probe, SecretStoreErrorKind::AccessDenied);
+        assert_eq!(
+            home.disarm(),
+            Err(UNSAVED.to_string()),
+            "a locked store that could not say whether it held a seal"
+        );
+        store.allow(SecretOperation::Probe);
+        assert_eq!(
+            home.disarm(),
+            Ok(()),
+            "an off on a machine that never used the phone app answered as unsaved"
+        );
+        store.allow(SecretOperation::Delete);
+
+        let pc = Arc::new(Pc::default());
+        start_with_phone(&home_in(dir.path(), &store, true, None), &pc);
+        let leaf = store.secret(IDENTITY_ACCOUNT).expect("the leaf");
+        assert_eq!(home.disarm(), Ok(()));
+        let stuck: Arc<dyn SecretStore> = Arc::new(SealStuck(Arc::clone(&store)));
+        let stuck_home = Home {
+            secrets: Arc::new(move || VerifiedSecretStore::with_store(Arc::clone(&stuck))),
+            ..home_in(dir.path(), &store, false, None)
+        };
+        assert_eq!(
+            stuck_home.disarm(),
+            Ok(()),
+            "an off after the seal was gone answered as unsaved"
+        );
+        assert_eq!(
+            store.secret(IDENTITY_ACCOUNT),
+            Some(leaf),
+            "an off with no seal to take cost the leaf"
+        );
+
+        start_with_phone(&home_in(dir.path(), &store, true, None), &pc);
+        assert!(
+            store.secret(SEAL_ACCOUNT).is_some(),
+            "the start sealed no book"
+        );
+        store.fail(SecretOperation::Delete, SecretStoreErrorKind::AccessDenied);
+        store.fail(SecretOperation::Probe, SecretStoreErrorKind::AccessDenied);
+        assert_eq!(
+            home.disarm(),
+            Err(UNSAVED.to_string()),
+            "a locked store that holds a seal"
+        );
+        store.allow(SecretOperation::Probe);
+        assert_eq!(
+            home.disarm(),
+            Err(UNSAVED.to_string()),
+            "a store that holds a seal it cannot delete"
+        );
+        store.allow(SecretOperation::Delete);
+    }
+
+    /// A build with no OS credential store never kept a leaf or sealed a
+    /// book, so no phone app pairing can be trusted on it: the person's off
+    /// holds there, and still writes the book off.
+    #[test]
+    fn an_off_holds_where_this_build_has_no_credential_store_and_writes_the_book_off() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Arc::new(MemorySecretStore::default());
+        let path = dir.path().join(BOOK_FILE);
+        let mut armed = book::Book {
+            enabled: true,
+            ..book::Book::default()
+        };
+        armed.pair("Copied", PHONE_TOKEN, PHONE.into(), 1_000);
+        book::save(&path, &armed).expect("a book asking for the road");
+        let none: Arc<dyn SecretStore> = Arc::new(UnavailableSecretStore);
+        let home = Home {
+            secrets: Arc::new(move || VerifiedSecretStore::with_store(Arc::clone(&none))),
+            ..home_in(dir.path(), &store, false, None)
+        };
+        assert_eq!(
+            home.disarm(),
+            Ok(()),
+            "an off where no store can hold a seal answered as unsaved"
+        );
+        let left = book::load(&path);
+        assert!(
+            !left.enabled && left.devices.is_empty(),
+            "the off left the book asking for the road or naming a phone"
+        );
+        assert_eq!(home.disarm(), Ok(()), "a second off");
     }
 
     /// A change in trust whose write fails ends the trust with the book's
