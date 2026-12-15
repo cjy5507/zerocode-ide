@@ -201,6 +201,28 @@ final class PerceptionTests: XCTestCase {
         return canvas.withPixels { session.observe(frame: frame, pixels: $0, hand: hand, budget: &budget) }
     }
 
+    func testBlobMasksMatchFullClassificationAndNeverReuseAPreviousFrame() throws {
+        let spec = blobSpec()
+        let palette = try XCTUnwrap(PerceptionPalette(spec))
+        let width = Int(spec.reference_width), height = Int(spec.reference_height)
+        let lattice = PerceptionBlobLattice(roi: wholeRoi(width, height), step: 1)
+        var marks: [UInt8] = []
+        for colour in [Self.red, Self.green, Self.grey, Self.black] {
+            let canvas = Canvas(width: width, height: height, ground: colour)
+            canvas.withPixels { pixels in
+                let plane = PerceptionPlane(pixels)
+                let expected = palette.withMasks { PerceptionPalette.classify(plane.pixel(0, 0), $0) }
+                for index in 1...spec.classes.count {
+                    let scan = PerceptionBlobsReader.read(klass: index, minSamples: 1, lattice: lattice, plane: plane,
+                                                         palette: palette, marks: &marks)
+                    XCTAssertEqual(scan.foreign, expected == PerceptionPalette.foreign ? lattice.samples : 0)
+                    XCTAssertEqual(scan.blobs.count, expected == index ? 1 : 0)
+                    XCTAssertEqual(scan.blobs.first?.samples, expected == index ? lattice.samples : nil)
+                }
+            }
+        }
+    }
+
     func testUnknownOccludedOrAmbiguousFeaturesAreNotActionable() throws {
         let reader = try session([boardSpec()])
         // Clean: the first red cell is the second, and it is the target.

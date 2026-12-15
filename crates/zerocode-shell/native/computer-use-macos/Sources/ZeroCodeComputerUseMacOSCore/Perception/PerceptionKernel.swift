@@ -54,7 +54,7 @@ public final class PerceptionSession: ReflexPerceptionSession {
         var confirm = PerceptionConfirm()
         var cells: [Int: UInt64] = [:]
         var blobs = PerceptionBlobTracks()
-        var marks: [Int32] = []
+        var marks: [UInt8] = []
         var sampling: (Sampling, UInt64)?
 
         mutating func positions(on frame: ReflexPixelExtent) -> (Sampling, UInt64)? {
