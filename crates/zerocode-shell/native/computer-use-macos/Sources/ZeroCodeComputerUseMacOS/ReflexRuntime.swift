@@ -151,6 +151,33 @@ enum ProcessStart {
     }
 }
 
+extension ReflexActingScope.Window {
+    /// The window read by the planner. A partial or stale pin cannot be
+    /// downgraded to permission to use every window of the app.
+    static func read(_ value: JSONValue, for pid: pid_t,
+                     started: (pid_t) -> UInt64? = ProcessStart.of) throws -> Self {
+        guard case let .object(fields) = value,
+              let id = fields["id"]?.number.flatMap(UInt32.init(exactly:)), id > 0,
+              pid > 0, fields["pid"]?.number == Double(pid),
+              let birth = fields["started"]?.number.flatMap(UInt64.init(exactly:)),
+              birth > 0, birth == started(pid),
+              let x = fields["x"]?.number, x.isFinite, let y = fields["y"]?.number, y.isFinite,
+              let width = fields["width"]?.number, width.isFinite, width > 0,
+              let height = fields["height"]?.number, height.isFinite, height > 0 else {
+            throw ProviderError.coded("window_stale", "the planned window or its process changed")
+        }
+        return Self(id: id, started: birth, bounds: CGRect(x: x, y: y, width: width, height: height))
+    }
+
+    /// The image used for planning must belong to the same window before
+    /// and after capture, including when the server reuses its number.
+    func requireCapture(id: CGWindowID, bounds: CGRect?) throws {
+        guard self.id == id, let bounds, matches(bounds) else {
+            throw ProviderError.coded("window_stale", "the planned window changed during capture")
+        }
+    }
+}
+
 /// What a reflex run's press may land on (`ReflexInputBoundary`): the verbs'
 /// own policy — never ZeroCode's own window (`DesktopSelf.refuseOwn`) — and
 /// only a window of the app the run was started for. Whose window is under a
@@ -165,31 +192,44 @@ struct DesktopRunBoundary: ReflexInputBoundary {
     let started: @Sendable (pid_t) -> UInt64?
     /// When the scope's process started, read as the run began.
     let scopeStarted: UInt64?
+    let focused: @Sendable (pid_t, UInt64) -> CGWindowID?
 
     init(
         scope: ReflexActingScope,
-        owner: @escaping @Sendable (CGPoint) -> pid_t? = { DesktopSelf.ownerPid(at: $0) },
+        owner: (@Sendable (CGPoint) -> pid_t?)? = nil,
         isOwn: @escaping @Sendable (pid_t) -> Bool = { DesktopSelf.isOwn($0) },
-        started: @escaping @Sendable (pid_t) -> UInt64? = { ProcessStart.of($0) }
+        started: @escaping @Sendable (pid_t) -> UInt64? = { ProcessStart.of($0) },
+        focused: (@Sendable (pid_t, UInt64) -> CGWindowID?)? = nil
     ) {
         self.scope = scope
-        self.owner = owner
+        self.owner = owner ?? { DesktopSelf.ownerPid(at: $0, window: scope.window) }
+        self.focused = focused ?? { pid, limit in
+            guard let window = scope.window else { return nil }
+            return DesktopSelf.focusedWindowId(of: pid, maxWaitNs: limit, expected: window)
+        }
         self.isOwn = isOwn
         self.started = started
-        scopeStarted = started(scope.pid)
+        scopeStarted = scope.window?.started ?? started(scope.pid)
     }
 
     /// The run's app's process, while it is the process the run began with —
     /// never the desktop's event tap, where a key reaches whatever app a person
     /// has in front.
-    func keyRoute() -> ReflexKeyRoute {
+    func keyRoute(maxWaitNs: UInt64) -> ReflexKeyRoute {
         guard let scopeStarted, started(scope.pid) == scopeStarted else {
             return .refused("\(scope.target), the app this run acts in, no longer runs as pid \(scope.pid); its keys go nowhere else")
+        }
+        if let window = scope.window,
+           focused(scope.pid, maxWaitNs) != window.id || started(scope.pid) != window.started {
+            return .refused("the planned window no longer has keyboard focus in its app")
         }
         return .process(scope.pid)
     }
 
     func refusal(_ input: ReflexLeaseInput, at point: SmoothPointerPath.Point) -> String? {
+        if let window = scope.window, started(scope.pid) != window.started {
+            return "the process that owned the planned window has changed"
+        }
         let at = CGPoint(x: point.x, y: point.y)
         let pid = owner(at)
         do {

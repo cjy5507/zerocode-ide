@@ -36,6 +36,13 @@ private struct PerceptionScene: Equatable {
 }
 
 public final class PerceptionSession: ReflexPerceptionSession {
+    /// Read positions depend only on the plan and frame geometry. No
+    /// observations, pixel buffers or targets live in this cache.
+    private enum Sampling {
+        case cells(PerceptionCells, [PerceptionCellPlace])
+        case blobs(PerceptionBlobs, PerceptionBlobLattice, step: Int, gate: Int)
+    }
+
     private struct Detector {
         let id: String
         /// The detector's ROI, written against its spec's reference extent.
@@ -47,7 +54,31 @@ public final class PerceptionSession: ReflexPerceptionSession {
         var confirm = PerceptionConfirm()
         var cells: [Int: UInt64] = [:]
         var blobs = PerceptionBlobTracks()
-        var marks: [Int32] = []
+        var marks: [UInt8] = []
+        var sampling: (Sampling, UInt64)?
+
+        mutating func positions(on frame: ReflexPixelExtent) -> (Sampling, UInt64)? {
+            if let sampling { return sampling }
+            guard let (placed, _) = PerceptionSpecs.frameRoi(roi, spec: spec, frame: frame) else { return nil }
+            let anchors = UInt64(spec.anchors.count)
+            switch spec.layout {
+            case .cells(let layout):
+                guard let places = PerceptionCellsReader.place(layout, roi: placed, withGround: spec.ground != nil) else {
+                    return nil
+                }
+                sampling = (.cells(layout, places), anchors + UInt64(places.reduce(0) { $0 + $1.samples }))
+            case .blobs(let layout):
+                let width = UInt64(frame.width), across = UInt64(spec.reference_width)
+                func scaled(_ n: UInt64) -> Int { Int(max(1, (n * width + across - 1) / across)) }
+                let step = scaled(layout.step)
+                let rows = Int((UInt64(roi.height) + layout.step - 1) / layout.step)
+                let lattice = PerceptionBlobLattice(roi: placed, step: step, maxRows: rows)
+                let tallest = (Int(placed.height) + lattice.ys.count - 1) / lattice.ys.count
+                sampling = (.blobs(layout, lattice, step: max(step, tallest), gate: scaled(layout.gate)),
+                            anchors + UInt64(lattice.samples))
+            }
+            return sampling
+        }
 
         mutating func forget() {
             confirm.reset()
@@ -94,7 +125,10 @@ public final class PerceptionSession: ReflexPerceptionSession {
         }
         let scene = PerceptionScene(frame)
         if scene != self.scene {
-            for at in detectors.indices { detectors[at].forget() }
+            for at in detectors.indices {
+                detectors[at].forget()
+                detectors[at].sampling = nil
+            }
             (self.scene, lastCapture) = (scene, nil)
         }
         if let refusal = refusal(frame, pixels) {
@@ -149,40 +183,21 @@ public final class PerceptionSession: ReflexPerceptionSession {
             self.observation(detector, frame, reference, unknown: unknown, value: value, target: target, cells: cells,
                              samples: samples)
         }
-        guard let (roi, _) = PerceptionSpecs.frameRoi(detector.roi, spec: detector.spec, frame: frame.pixel_extent) else {
+        guard let (sampling, cost) = detector.positions(on: frame.pixel_extent) else {
             detector.forget()
             return observation(detector, unknown: .extent)
         }
-        let (width, across) = (UInt64(frame.pixel_extent.width), UInt64(detector.spec.reference_width))
-        var places: [PerceptionCellPlace] = []
-        var lattice: PerceptionBlobLattice?
-        var step = 1
-        switch detector.spec.layout {
-        case .cells(let layout):
-            guard let placed = PerceptionCellsReader.place(layout, roi: roi, withGround: detector.spec.ground != nil) else {
-                detector.forget()
-                return observation(detector, unknown: .extent)
-            }
-            places = placed
-        case .blobs(let layout):
-            // The step is written in reference pixels; at another scale it keeps the same sample count.
-            step = Int(max(1, (layout.step * width + across - 1) / across))
-            lattice = PerceptionBlobLattice(roi: roi, step: step)
-        }
-        let anchors = UInt64(detector.spec.anchors.count)
-        let samples = UInt64(lattice?.samples ?? places.reduce(0) { $0 + $1.samples })
-        if exhausted || !budget.spend(anchors + samples) {
+        if exhausted || !budget.spend(cost) {
             exhausted = true
             detector.forget()
             return observation(detector, unknown: .budget)
         }
         guard anchorsHold(detector, frame, plane) else {
             detector.forget()
-            return observation(detector, unknown: .scene, samples: anchors)
+            return observation(detector, unknown: .scene, samples: UInt64(detector.spec.anchors.count))
         }
-        let cost = anchors + samples
-        switch detector.spec.layout {
-        case .cells(let layout):
+        switch sampling {
+        case let .cells(layout, places):
             let cells = PerceptionCellsReader.read(places, plane: plane, palette: detector.palette,
                                                    minShare: layout.min_share_permille)
             // No cell read at all: the board this plan was written for is not on the screen.
@@ -213,9 +228,7 @@ public final class PerceptionSession: ReflexPerceptionSession {
                 return observation(detector, unknown: .unconfirmed, cells: cells, samples: cost)
             }
             return observation(detector, value: value, target: target, cells: cells, samples: cost)
-        case .blobs(let layout):
-            guard let lattice else { return observation(detector, unknown: .extent) }
-            let gate = Int(max(1, (layout.gate * width + across - 1) / across))
+        case let .blobs(layout, lattice, step, gate):
             let scan = PerceptionBlobsReader.read(klass: Int(layout.class), minSamples: Int(layout.min_samples),
                                                   lattice: lattice, plane: plane, palette: detector.palette,
                                                   marks: &detector.marks)

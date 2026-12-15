@@ -3443,8 +3443,7 @@ async fn run_guarded_single_step(
     json: bool,
     deadline_ms: u64,
     received_at: Option<std::time::Instant>,
-    waited: std::time::Duration,
-    behind: Option<String>,
+    delay: computer_use::sequence::Delay,
     on_expired: impl FnOnce(&zerocode_hookd::TeamAnswer) + Send + 'static,
     step: impl FnOnce() -> zerocode_hookd::TeamAnswer + Send + 'static,
 ) {
@@ -3494,7 +3493,7 @@ async fn run_guarded_single_step(
                 .is_some_and(|tx| !tx.is_closed())
         });
         let answer = step();
-        let answer = computer_use::sequence::noting_the_wait(answer, waited, behind.as_deref());
+        let answer = delay.note(answer);
         if let Some(tx) = worker_reply
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -3529,6 +3528,7 @@ pub(super) async fn computer_loop(
     install_watch_notice(app.clone());
     let sequences = computer_use::sequence::SequenceGate::default();
     while let Some(request) = requests.recv().await {
+        let (generation, stopped_on_arrival) = computer_use::guard::arrival();
         let steering = app.clone();
         let sequences = sequences.clone();
         tauri::async_runtime::spawn(async move {
@@ -3549,13 +3549,13 @@ pub(super) async fn computer_loop(
             // left for the parse to refuse.
             let argv =
                 zerocode_core::computer_use::flags_apart(&request.argv).unwrap_or(request.argv);
-            let deadline_ms = zerocode_core::computer_use::computer_deadline_ms(&argv);
+            let parsed = zerocode_core::computer_use::parse_command(&argv).ok();
+            let deadline_ms = zerocode_core::computer_use::parsed_deadline_ms(parsed.as_ref());
             let local_data_root = steering.state::<AppState>().local_data_root().to_path_buf();
             computer_use::evidence::set_root(&local_data_root);
             // A verb that reads or writes the step log waits for the steps
             // already answered to be written: the writer is behind the
             // answers by a settle and a frame.
-            let parsed = zerocode_core::computer_use::parse_command(&argv).ok();
             let json = parsed.as_ref().map_or_else(
                 || argv.iter().any(|arg| arg == "--json"),
                 |command| command.json,
@@ -3567,8 +3567,42 @@ pub(super) async fn computer_loop(
             // A batch's apps are let go one by one as it is done with each (B4):
             // the step after which it never acts in them again, asked with the names.
             let mut last_steps = std::collections::HashMap::new();
+            let mut groups = Vec::new();
+            let mut owners = computer_use::sequence::Owners::default();
+            let mut delay = computer_use::sequence::Delay::default();
+            let policy = parsed
+                .as_ref()
+                .filter(|command| computer_use::sequence::can_change(command))
+                .map(|_| {
+                    computer_use::input_policy::RequestPolicy::action(
+                        crate::settings_runtime::computer_input_policy(
+                            steering.state::<AppState>().settings(),
+                        ),
+                        generation,
+                    )
+                });
             let _sequence = if let Some(command) = parsed.as_ref() {
                 if reply.is_closed() {
+                    return;
+                }
+                if let Some(policy) = policy
+                    && (stopped_on_arrival.is_some() || policy.revoked())
+                {
+                    let error = stopped_on_arrival.as_deref().map_or_else(
+                        computer_use::input_policy::revoked,
+                        computer_use::guard::refusal,
+                    );
+                    let answer = computer_cli_error(json, &error.code, &error.message);
+                    leave_step(
+                        &steering,
+                        &local_data_root,
+                        evidence.as_deref(),
+                        &argv,
+                        &argv,
+                        &answer,
+                        None,
+                    );
+                    let _ = reply.send(answer);
                     return;
                 }
                 if computer_request_expired(deadline_ms, received_at) {
@@ -3586,44 +3620,54 @@ pub(super) async fn computer_loop(
                     let _ = reply.send(answer);
                     return;
                 }
-                let names = if computer_use::sequence::takes_a_turn(command.method) {
+                let names = if computer_use::sequence::takes_a_turn(command) {
+                    let resolving = std::time::Instant::now();
                     let (asked, root) = (command.clone(), local_data_root.clone());
-                    let places = if received_at.is_some() {
-                        let places_budget = std::time::Duration::from_millis(
-                            remaining_deadline_ms(deadline_ms, received_at),
-                        );
-                        tokio::select! {
-                            biased;
-                            () = reply.closed() => return,
-                            resolved = tauri::async_runtime::spawn_blocking(move || {
-                                computer_use::sequence::places_of(&asked, &root)
-                            }) => resolved.unwrap_or_default(),
-                            () = tokio::time::sleep(places_budget) => {
-                                let answer = refused_at_the_door(command)
-                                    .unwrap_or_else(|| expired_computer_answer(json, deadline_ms));
-                                leave_step(
-                                    &steering,
-                                    &local_data_root,
-                                    evidence.as_deref(),
-                                    &argv,
-                                    &argv,
-                                    &answer,
-                                    None,
-                                );
-                                let _ = reply.send(answer);
-                                return;
+                    let places_budget = std::time::Duration::from_millis(remaining_deadline_ms(
+                        deadline_ms,
+                        received_at,
+                    ));
+                    let places = tokio::select! {
+                        biased;
+                        () = reply.closed() => return,
+                        () = computer_use::guard::stopped_after(generation), if policy.is_some() => None,
+                        resolved = tauri::async_runtime::spawn_blocking(move || {
+                            let _policy = policy.map(computer_use::input_policy::enter_captured);
+                            computer_use::sequence::places_of(&asked, &root)
+                        }) => resolved.ok().flatten(),
+                        () = tokio::time::sleep(places_budget), if received_at.is_some() => None,
+                    };
+                    delay.resolving = resolving.elapsed();
+                    let Some(places) = places else {
+                        let answer = refused_at_the_door(command).unwrap_or_else(|| {
+                            if policy.is_some_and(computer_use::input_policy::RequestPolicy::revoked) {
+                                let error = computer_use::input_policy::revoked();
+                                computer_cli_error(json, &error.code, &error.message)
+                            } else if computer_request_expired(deadline_ms, received_at) {
+                                expired_computer_answer(json, deadline_ms)
+                            } else {
+                                computer_cli_error(
+                                    json, zerocode_core::computer_use_protocol::error_code::APP_NOT_FOUND,
+                                    "could not verify the app or window owner. Look again before acting. Nothing was sent",
+                                )
                             }
-                        }
-                    } else {
-                        tokio::select! {
-                            biased;
-                            () = reply.closed() => return,
-                            resolved = tauri::async_runtime::spawn_blocking(move || {
-                                computer_use::sequence::places_of(&asked, &root)
-                            }) => resolved.unwrap_or_default(),
-                        }
+                        });
+                        let answer = delay.note(answer);
+                        leave_step(
+                            &steering,
+                            &local_data_root,
+                            evidence.as_deref(),
+                            &argv,
+                            &argv,
+                            &answer,
+                            None,
+                        );
+                        let _ = reply.send(answer);
+                        return;
                     };
                     last_steps = places.last_steps;
+                    groups = places.groups;
+                    owners = places.owners;
                     places.names
                 } else {
                     std::collections::BTreeSet::new()
@@ -3650,13 +3694,20 @@ pub(super) async fn computer_loop(
                     std::time::Duration::from_millis(remaining_deadline_ms(deadline_ms, Some(at)))
                         .min(computer_use::sequence::TURN_WAIT)
                 });
+                let waiting = std::time::Instant::now();
                 let entered = tokio::select! {
                     biased;
                     () = reply.closed() => return,
-                    res = sequences.enter_within(command, &names, wait_budget) => res,
+                    res = sequences.enter_request(command, &names, wait_budget, policy.map(|_| generation)) => res,
                 };
                 match entered {
-                    Ok(owner) => owner,
+                    Ok(owner) => {
+                        if let Some(lease) = &owner {
+                            delay.waited = lease.waited;
+                            delay.behind.clone_from(&lease.waited_for);
+                        }
+                        owner
+                    }
                     Err(error) => {
                         // Preserve a person's stop/confirmation over contention,
                         // and preserve the same evidence road as other refusals.
@@ -3667,6 +3718,8 @@ pub(super) async fn computer_loop(
                                 computer_cli_error(command.json, &error.code, &error.message)
                             }
                         });
+                        delay.waited = waiting.elapsed();
+                        let answer = delay.note(answer);
                         leave_step(
                             &steering,
                             &local_data_root,
@@ -3742,13 +3795,6 @@ pub(super) async fn computer_loop(
             }
             let cwd = request.cwd;
             let pane = request.pane;
-            // How long this request stood behind another agent's work for its
-            // turn, said in its answer when a person would notice the wait.
-            let (waited, behind) = _sequence
-                .as_ref()
-                .map_or((std::time::Duration::ZERO, None), |lease| {
-                    (lease.waited, lease.waited_for.clone())
-                });
             // Who this request's steps are taken for (t-36910): asked once,
             // here, where the pane is known; every step the request walks —
             // down whichever road — is recorded under it.
@@ -3776,6 +3822,7 @@ pub(super) async fn computer_loop(
                 let worker_reply = std::sync::Arc::clone(&reply_slot);
                 let joined = tauri::async_runtime::spawn_blocking(move || {
                     let mut sequence = _sequence;
+                    let _queued = policy.map(computer_use::input_policy::enter_captured);
                     let reply_closed = || {
                         worker_reply
                             .lock()
@@ -3789,7 +3836,7 @@ pub(super) async fn computer_loop(
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .take()
                         {
-                            let _ = tx.send(answer);
+                            let _ = tx.send(delay.note(answer));
                         }
                     };
                     if reply_closed() {
@@ -3825,10 +3872,18 @@ pub(super) async fn computer_loop(
                         },
                     );
                     let _acting = run_evidence::acting_for(actor);
+                    computer_use::bind_request_owners(owners);
                     let _input_policy = computer_use::input_policy::enter_with(|| {
                         crate::settings_runtime::computer_input_policy(
                             app.state::<AppState>().settings(),
                         )
+                    });
+                    // An explicit scope only narrows the captured permission. Its
+                    // generation still travels to every worker for revocation.
+                    let _background = (command.params["background"] == true).then(|| {
+                        computer_use::input_policy::enter_with(|| {
+                            computer_use::input_policy::InputPolicy::Background
+                        })
                     });
                     if let Err(error) = computer_use::browser_route::command(&command) {
                         let answer = computer_cli_error(command.json, &error.code, &error.message);
@@ -3844,7 +3899,8 @@ pub(super) async fn computer_loop(
                         send_reply(answer);
                         return;
                     }
-                    if let Err(error) = computer_use::input_policy::current().prepare(&mut command)
+                    if let Err(error) = computer_use::input_policy::ensure_current()
+                        .and_then(|()| computer_use::input_policy::current().prepare(&mut command))
                     {
                         let answer = computer_cli_error(command.json, &error.code, &error.message);
                         leave_step(
@@ -3867,7 +3923,10 @@ pub(super) async fn computer_loop(
                             &root,
                             evidence.as_deref(),
                             cwd.as_deref(),
-                            &command,
+                            computer_use::sequence::Parallel {
+                                groups,
+                                lease: std::sync::Mutex::new(sequence.take()),
+                            },
                             deadline_ms,
                             &|| !reply_closed(),
                         )
@@ -4145,8 +4204,7 @@ pub(super) async fn computer_loop(
                     json,
                     deadline_ms,
                     received_at,
-                    waited,
-                    behind,
+                    delay,
                     move |answer| {
                         leave_step(
                             &exp_app,
@@ -4159,6 +4217,8 @@ pub(super) async fn computer_loop(
                         );
                     },
                     move || {
+                        let _queued = policy.map(computer_use::input_policy::enter_captured);
+                        computer_use::bind_request_owners(owners);
                         let _acting = run_evidence::acting_for(actor);
                         desktop_step(
                             &app,
@@ -4174,7 +4234,7 @@ pub(super) async fn computer_loop(
                 .await;
                 return;
             };
-            let answer = computer_use::sequence::noting_the_wait(answer, waited, behind.as_deref());
+            let answer = delay.note(answer);
             let _ = reply.send(answer);
         });
     }
@@ -4548,12 +4608,7 @@ pub(super) fn look_group(
     }
 }
 
-/// How many groups of one `parallel` are at work at the same time. A request
-/// holds as many groups as it likes, and those past this many take their turn
-/// as a place comes free. Sixty-four at once is what was measured to land
-/// every press (2026-11-15); more at once is not measured, and each group at
-/// work holds a thread here and a connection and a thread in the helper.
-pub(crate) const PARALLEL_AT_ONCE: usize = 64;
+pub(crate) use zerocode_core::computer_use::PARALLEL_AT_ONCE;
 // Every group at work may be a marked look whose numbers a later request
 // presses by, and the looks of every agent and pane are kept in one table:
 // it holds four such turns, so no look is pushed out by its own request's.
@@ -4568,46 +4623,103 @@ const _: () = assert!(zerocode_core::computer_use::MARK_LOOKS_KEPT >= 4 * PARALL
 pub(super) fn at_most_at_once<T: Sync, A: Send, G>(
     items: &[T],
     at_once: usize,
+    after: impl Fn(&T) -> &[usize],
     enter: impl Fn() -> G + Sync,
     work: impl Fn(&T) -> A + Sync,
     refused: impl Fn(String) -> A + Sync,
 ) -> Vec<A> {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{Mutex, PoisonError};
+    use std::collections::VecDeque;
+    use std::sync::{Condvar, Mutex, PoisonError};
 
-    let next = AtomicUsize::new(0);
-    let answers: Vec<Mutex<Option<A>>> = items.iter().map(|_| Mutex::new(None)).collect();
+    // Each edge points from an earlier group to a later one. Only ready
+    // groups take worker slots, so a queue of work for one app cannot keep
+    // another app waiting behind it.
+    struct Queue<A> {
+        ready: VecDeque<usize>,
+        pending: Vec<usize>,
+        active: usize,
+        answers: Vec<Option<std::thread::Result<A>>>,
+    }
+    let mut state = Queue {
+        ready: VecDeque::new(),
+        pending: Vec::with_capacity(items.len()),
+        active: 0,
+        answers: (0..items.len()).map(|_| None).collect(),
+    };
+    let mut followers = vec![Vec::new(); items.len()];
+    for (at, item) in items.iter().enumerate() {
+        let earlier = after(item);
+        if earlier.is_empty() {
+            state.ready.push_back(at);
+        }
+        state.pending.push(earlier.len());
+        for &before in earlier {
+            followers[before].push(at);
+        }
+    }
+    // A straight chain needs one worker, even for a long request.
+    let width = state.ready.len()
+        + followers
+            .iter()
+            .map(|next| next.len().saturating_sub(1))
+            .sum::<usize>();
+    let workers = items.len().min(width).min(at_once.max(1));
+    let queue = Mutex::new(state);
+    let changed = Condvar::new();
+    let lock = || queue.lock().unwrap_or_else(PoisonError::into_inner);
     let run = || {
         let _held = enter();
         loop {
-            let at = next.fetch_add(1, Ordering::Relaxed);
-            let Some(item) = items.get(at) else { return };
-            let answer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(item)))
-                .unwrap_or_else(|panic| {
-                    refused(crate::system_runtime::panic_payload(panic.as_ref()))
-                });
-            *answers[at].lock().unwrap_or_else(PoisonError::into_inner) = Some(answer);
+            let at = {
+                let mut state = changed
+                    .wait_while(lock(), |state| state.ready.is_empty() && state.active != 0)
+                    .unwrap_or_else(PoisonError::into_inner);
+                let Some(at) = state.ready.pop_front() else {
+                    return;
+                };
+                state.active += 1;
+                at
+            };
+            let answer =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&items[at])));
+            let mut state = lock();
+            state.answers[at] = Some(answer);
+            state.active -= 1;
+            for &next in &followers[at] {
+                state.pending[next] -= 1;
+                if state.pending[next] == 0 {
+                    state.ready.push_back(next);
+                }
+            }
+            if state.active == 0 || !followers[at].is_empty() {
+                changed.notify_all();
+            }
         }
     };
-    std::thread::scope(|scope| {
-        let workers: Vec<_> = (0..items.len().min(at_once.max(1)))
-            .filter_map(|_| std::thread::Builder::new().spawn_scoped(scope, run).ok())
-            .collect();
-        if workers.is_empty() {
-            run();
-        }
-        for worker in workers {
-            // A worker that ended badly left its item unanswered: said below.
-            let _ = worker.join();
-        }
-    });
-    answers
+    if workers == 1 {
+        run();
+    } else {
+        std::thread::scope(|scope| {
+            let started: Vec<_> = (0..workers)
+                .filter_map(|_| std::thread::Builder::new().spawn_scoped(scope, run).ok())
+                .collect();
+            if started.is_empty() && !items.is_empty() {
+                run();
+            }
+            for worker in started {
+                let _ = worker.join();
+            }
+        });
+    }
+    queue
+        .into_inner()
+        .unwrap_or_else(PoisonError::into_inner)
+        .answers
         .into_iter()
-        .map(|answer| {
-            answer
-                .into_inner()
-                .unwrap_or_else(PoisonError::into_inner)
-                .unwrap_or_else(|| refused("its worker ended before it".to_string()))
+        .map(|answer| match answer {
+            Some(Ok(answer)) => answer,
+            Some(Err(panic)) => refused(crate::system_runtime::panic_payload(panic.as_ref())),
+            None => refused("its worker ended before it".to_string()),
         })
         .collect()
 }
@@ -4622,15 +4734,17 @@ fn run_parallel(
     root: &Path,
     evidence: Option<&str>,
     cwd: Option<&str>,
-    command: &zerocode_core::computer_use::ComputerCommand,
+    parallel: computer_use::sequence::Parallel,
     deadline_ms: u64,
     caller_waits: &(dyn Fn() -> bool + Sync),
 ) -> zerocode_hookd::TeamAnswer {
     use computer_use::confirm::Asking;
     use zerocode_core::computer_use::{
         BATCH_COMMANDS_FLAG, ComputerCommand, ComputerMethod, parallel_group_is_a_look,
-        parallel_steps,
     };
+    if parallel.groups.is_empty() {
+        return computer_refused("no parallel groups could be resolved".to_owned());
+    }
 
     let actor = run_evidence::actor();
     let policy = computer_use::input_policy::capture();
@@ -4647,8 +4761,9 @@ fn run_parallel(
             .map_or(local_left, |scope_left| local_left.min(scope_left))
     };
     let answers: Vec<zerocode_hookd::TeamAnswer> = at_most_at_once(
-        &parallel_steps(command),
+        &parallel.groups,
         PARALLEL_AT_ONCE,
+        |group| &group.after,
         || {
             (
                 actor.clone().map(run_evidence::acting_for),
@@ -4658,7 +4773,8 @@ fn run_parallel(
                     .map(computer_use::enter_captured_request_scope),
             )
         },
-        |steps| {
+        |group| {
+            let steps = &group.steps;
             let step = |step: &[String]| {
                 desktop_step(
                     app,
@@ -4670,29 +4786,32 @@ fn run_parallel(
                     cwd.map(Path::new),
                 )
             };
-            if parallel_group_is_a_look(steps) {
-                if !caller_waits() {
-                    return computer_refused(
+            let answer = if parallel_group_is_a_look(steps) {
+                if caller_waits() {
+                    look_group(&steps[0], left_ms(), step)
+                } else {
+                    computer_refused(
                         zerocode_core::computer_use::batch_answer(Vec::new(), 1, 0, true)
                             .to_string(),
-                    );
+                    )
                 }
-                return look_group(&steps[0], left_ms(), step);
-            }
-            let batch = ComputerCommand {
-                method: ComputerMethod::Batch,
-                params: serde_json::json!({ BATCH_COMMANDS_FLAG: steps }),
-                json: true,
+            } else {
+                let batch = ComputerCommand {
+                    method: ComputerMethod::Batch,
+                    params: serde_json::json!({ BATCH_COMMANDS_FLAG: steps }),
+                    json: true,
+                };
+                run_batch(
+                    &batch,
+                    left_ms(),
+                    step,
+                    |step, refusal| leave_step(app, root, evidence, step, step, refusal, None),
+                    caller_waits,
+                    |_| {},
+                )
             };
-            run_batch(
-                &batch,
-                left_ms(),
-                step,
-                |step, refusal| leave_step(app, root, evidence, step, step, refusal, None),
-                caller_waits,
-                // A parallel group's apps are the whole request's: held to its end.
-                |_| {},
-            )
+            parallel.finished(group);
+            answer
         },
         |why| computer_refused(format!("computer task failed: {why}")),
     );
@@ -5732,7 +5851,7 @@ pub(super) fn door_refusal_with(
 ) -> Option<computer_use::ComputerUseError> {
     use zerocode_core::computer_use_protocol::error_code::PERSON_ASKED;
 
-    if !command.method.acts() {
+    if !computer_use::sequence::can_change(command) {
         // A card with a line shows what the person types, in clear: a picture
         // of the display taken meanwhile would carry it into a file, and so
         // would a look at the app the card is drawn in, which the helper
@@ -8262,6 +8381,24 @@ pub(super) fn answer_computer_command_with(
     }
 }
 
+/// A pinned mark supplies the target and value checks. The set-value caller
+/// still chooses how long it can wait for that control.
+fn command_for_mark(
+    command: &zerocode_core::computer_use::ComputerCommand,
+    mut params: serde_json::Value,
+) -> zerocode_core::computer_use::ComputerCommand {
+    if command.method == zerocode_core::computer_use::ComputerMethod::SetValue
+        && let Some(timeout) = command.params.get("timeoutMs")
+    {
+        params["timeoutMs"] = timeout.clone();
+    }
+    zerocode_core::computer_use::ComputerCommand {
+        method: command.method,
+        params,
+        json: command.json,
+    }
+}
+
 /// `click --mark N --look L` (§7.1): the mark's own element click on the
 /// look's window, pinned by what the look saw, down the same road as every
 /// press — the person's last step, the stop, the evidence — and answered
@@ -8278,11 +8415,7 @@ fn click_by_mark(
     workspace: Option<&Path>,
 ) -> Result<serde_json::Value, computer_use::ComputerUseError> {
     let mark = computer_use::marks::pinned_click(&command.params)?;
-    let resolved = zerocode_core::computer_use::ComputerCommand {
-        method: command.method,
-        params: serde_json::Value::Object(mark.params.clone()),
-        json: command.json,
-    };
+    let resolved = command_for_mark(command, serde_json::Value::Object(mark.params.clone()));
     let mut press = || call_with_the_persons_last_step(&resolved, asking, &mut computer_use::call);
     if command.method == zerocode_core::computer_use::ComputerMethod::SetValue {
         return press()
@@ -8312,19 +8445,40 @@ pub(crate) fn click_by_words(
         serde_json::Value,
     ) -> Result<serde_json::Value, computer_use::ComputerUseError>,
 ) -> Result<serde_json::Value, computer_use::ComputerUseError> {
+    click_by_words_with_asker(command, asking, call, &mut computer_use::confirm::ask)
+}
+
+pub(super) fn click_by_words_with_asker(
+    command: &zerocode_core::computer_use::ComputerCommand,
+    asking: computer_use::confirm::Asking,
+    call: &mut dyn FnMut(
+        &str,
+        serde_json::Value,
+    ) -> Result<serde_json::Value, computer_use::ComputerUseError>,
+    ask: &mut dyn FnMut(
+        zerocode_core::computer_use::ConfirmKind,
+        &str,
+        &str,
+    ) -> computer_use::confirm::Decision,
+) -> Result<serde_json::Value, computer_use::ComputerUseError> {
     use zerocode_core::computer_use::{ComputerCommand, ComputerMethod};
     use zerocode_core::computer_use_protocol::execution::{FOREGROUND, MAY_BORROW_DESKTOP};
     use zerocode_core::computer_use_protocol::words;
     let params = &command.params;
     let says = |key: &str| params.get(key) == Some(&serde_json::Value::Bool(true));
     let may_borrow = says(MAY_BORROW_DESKTOP) || says(FOREGROUND) || says("restoreWindow");
-    if says("background") && !may_borrow {
+    if says("background") || !may_borrow {
         return Err(zerocode_core::computer_use_protocol::execution::unavailable());
     }
     let word = |key: &str| params.get(key).and_then(serde_json::Value::as_str);
+    let app = zerocode_core::computer_use_protocol::identity::AppQuery::parse(
+        word("app").unwrap_or_default(),
+    )?;
     let reading = ocr_reading_of(params);
-    let lines = words::lines(&call("readText", reading.clone())?);
-    computer_use::pressed_reading::keep(&reading, &lines);
+    let mut request = reading.clone();
+    request["pinOCRWindow"] = true.into();
+    let answer = call("readText", request)?;
+    let lines = words::lines(&answer);
     let line = words::choose(&lines, word("text").unwrap_or_default(), word("afterText"))?;
     let (x, y) = line.center();
     let nudge = |key: &str| {
@@ -8333,34 +8487,119 @@ pub(crate) fn click_by_words(
             .and_then(serde_json::Value::as_f64)
             .unwrap_or(0.0)
     };
-    let mut press =
-        serde_json::json!({ "x": x + nudge("dx"), "y": y + nudge("dy"), "label": line.text });
-    for key in ["mouseButton", "clickCount", "modifiers", "confirming"] {
+    let (dx, dy) = (nudge("dx"), nudge("dy"));
+    let point = (x + dx, y + dy);
+    let Some(window) = ocr_click_window(&app, params.get("windowId"), &answer, line, point) else {
+        use zerocode_core::computer_use_protocol::{NOT_DELIVERED, error_code};
+        return Err(computer_use::ComputerUseError::new(
+            error_code::WINDOW_STALE,
+            "the OCR reading cannot prove the target window and point. Look again before pressing",
+        )
+        .with_delivery(Some(NOT_DELIVERED)));
+    };
+    // An index or focus can change during confirmation. Only the actual
+    // window read above may receive the click, including a confirmed retry.
+    let mut press = serde_json::json!({
+        "x": point.0, "y": point.1, "label": line.text,
+        "windowId": window["id"], "ocrWindow": window,
+        "borrowApp": params["app"], MAY_BORROW_DESKTOP: true,
+    });
+    for key in [
+        "mouseButton",
+        "clickCount",
+        "modifiers",
+        "confirming",
+        "session",
+        "worktree",
+        "agent",
+    ] {
         if let Some(value) = params.get(key) {
             press[key] = value.clone();
         }
-    }
-    if press.get("confirming").is_none()
-        && let Some(kind) = zerocode_core::guarded::confirm_kind_of(&line.text)
-    {
-        press["confirming"] = kind.as_str().into();
-    }
-    // Pixels have no background road: a press the call asked for borrows the
-    // pointer, brings the window up so the point lands on it, and gives both back.
-    if may_borrow {
-        press[MAY_BORROW_DESKTOP] = true.into();
-        press["borrowApp"] = params.get("app").cloned().unwrap_or_default();
     }
     let resolved = ComputerCommand {
         method: ComputerMethod::MouseClick,
         params: press,
         json: command.json,
     };
-    let clicked = call_with_the_persons_last_step(&resolved, asking, call)?;
+    // Both kinds of approval retain the original OCR line. The AX label
+    // at a nudged point can be different, or missing altogether. Only an
+    // approved press needs the helper to read the pixels again.
+    let mut send = |method: &str, mut press: serde_json::Value| {
+        if press["confirmed"] == true {
+            press["ocrLine"] = serde_json::json!({
+                "x": line.x, "y": line.y, "width": line.width, "height": line.height,
+                "dx": dx, "dy": dy,
+            });
+            if let Some(after) = word("afterText") {
+                // choose uses the first matching anchor in reading order.
+                let anchor = lines
+                    .iter()
+                    .find_map(|candidate| {
+                        words::choose(std::slice::from_ref(candidate), after, None).ok()
+                    })
+                    .ok_or_else(|| {
+                        use zerocode_core::computer_use_protocol::{NOT_DELIVERED, error_code};
+                        computer_use::ComputerUseError::new(
+                            error_code::ELEMENT_NOT_FOUND,
+                            "the approved OCR row cannot be verified. Look again before pressing",
+                        )
+                        .with_delivery(Some(NOT_DELIVERED))
+                    })?;
+                press["ocrLine"]["anchor"] = serde_json::json!({
+                    "text": anchor.text, "x": anchor.x, "y": anchor.y,
+                    "width": anchor.width, "height": anchor.height,
+                });
+            }
+        }
+        call(method, press)
+    };
+    let clicked = call_with_confirmation_asker(&resolved, asking, &mut send, ask)?;
+    computer_use::pressed_reading::keep(&reading, &lines);
     Ok(serde_json::json!({
         "pressed": { "words": line.text, "x": x, "y": y },
         "click": clicked,
     }))
+}
+
+/// An older helper may answer with only the title and ID. Never turn such
+/// a reading into an unscoped desktop click. Swift checks the live process,
+/// window and exact frame again before it moves the pointer or presses.
+fn ocr_click_window<'a>(
+    app: &zerocode_core::computer_use_protocol::identity::AppQuery,
+    requested_id: Option<&serde_json::Value>,
+    answer: &'a serde_json::Value,
+    line: &zerocode_core::computer_use_protocol::words::ReadLine,
+    point: (f64, f64),
+) -> Option<&'a serde_json::Value> {
+    use zerocode_core::computer_use_protocol::identity::AppQuery;
+    let window = answer.get("window")?;
+    let id = u32::try_from(window["id"].as_u64()?).ok()?;
+    let pid = u32::try_from(window["pid"].as_u64()?).ok()?;
+    let started = window["started"].as_u64()?;
+    if answer["source"] != "ocr"
+        || id == 0
+        || pid == 0
+        || i32::try_from(pid).is_err()
+        // Swift decodes JSON numbers as doubles. Start times must be exact.
+        || !(1..(1_u64 << f64::MANTISSA_DIGITS)).contains(&started)
+        || matches!(app, AppQuery::Pid(requested) if *requested != pid)
+        || requested_id.is_some_and(|requested| requested.as_u64() != Some(u64::from(id)))
+    {
+        return None;
+    }
+    let x = window["x"].as_f64()?;
+    let y = window["y"].as_f64()?;
+    let right = x + window["width"].as_f64()?;
+    let bottom = y + window["height"].as_f64()?;
+    let inside = |(px, py)| (x..right).contains(&px) && (y..bottom).contains(&py);
+    (right.is_finite()
+        && bottom.is_finite()
+        && line.width > 0.0
+        && line.height > 0.0
+        && inside(line.center())
+        && inside(point))
+    .then_some(window)
 }
 
 /// The helper's reading of the window a command names, by its tree.
@@ -8379,6 +8618,11 @@ fn ocr_reading_of(params: &serde_json::Value) -> serde_json::Value {
     let mut read = tree_reading_of(params);
     if let Some(read) = read.as_object_mut() {
         read.insert("ocr".into(), serde_json::Value::Bool(true));
+        for key in ["session", "worktree"] {
+            if let Some(value) = params.get(key) {
+                read.insert(key.into(), value.clone());
+            }
+        }
     }
     read
 }
@@ -8454,6 +8698,25 @@ pub(super) fn call_with_the_persons_last_step(
     call_with_confirmation_asker(command, asking, call, &mut computer_use::confirm::ask)
 }
 
+/// Sending a duration would restart the wait after the connection queue,
+/// app lock or a slow accessibility read.
+#[cfg(target_os = "macos")]
+fn set_value_deadline_ms(
+    command: &zerocode_core::computer_use::ComputerCommand,
+) -> Result<u64, computer_use::ComputerUseError> {
+    use zerocode_core::computer_use::{held_ms, parsed_deadline_ms};
+    let uptime_ms = computer_use::host_uptime_ns()? / 1_000_000;
+    // Read the remaining time *after* the clock so rounding and scheduling
+    // can only shorten the request. Zero disables polling, not the request limit.
+    let left =
+        computer_use::remaining_request_ms().unwrap_or_else(|| parsed_deadline_ms(Some(command)));
+    if left == 0 {
+        return Err(computer_use::ended_before_input());
+    }
+    let wait = held_ms(command);
+    Ok(uptime_ms.saturating_add(if wait == 0 { left } else { left.min(wait) }))
+}
+
 pub(super) fn call_with_confirmation_asker(
     command: &zerocode_core::computer_use::ComputerCommand,
     asking: computer_use::confirm::Asking,
@@ -8510,6 +8773,12 @@ pub(super) fn call_with_confirmation_asker(
             .and_then(serde_json::Value::as_str)
             .and_then(ConfirmKind::parse)
             .filter(|kind| policy.asks(*kind))
+            .or_else(|| {
+                // A disabled declaration must not suppress a guarded OCR label.
+                params.get("ocrWindow")?;
+                zerocode_core::guarded::confirm_kind_of(params.get("label")?.as_str()?)
+                    .filter(|kind| policy.asks(*kind))
+            })
         {
             let label = params
                 .get("label")
@@ -8543,6 +8812,10 @@ pub(super) fn call_with_confirmation_asker(
             error_code::ACTION_TIMEOUT,
             "request deadline elapsed or caller disconnected before sending input; nothing was sent",
         ));
+    }
+    #[cfg(target_os = "macos")]
+    if verb == zerocode_core::computer_use::ComputerMethod::SetValue {
+        params["setValueDeadlineUptimeMs"] = set_value_deadline_ms(command)?.into();
     }
     match call(method, params.clone()) {
         Err(error)
@@ -8957,7 +9230,6 @@ pub(super) fn desktop_wait_for_with(
 ) -> Result<serde_json::Value, computer_use::ComputerUseError> {
     use zerocode_core::computer_use::{
         COMPUTER_WAIT_FOR_POLL_MS, desktop_wait_for_ms, wait_for_retries, wait_for_settled,
-        window_title_matches,
     };
     let absent = params.get("absent").and_then(serde_json::Value::as_bool) == Some(true);
     let wanted_title = params
@@ -8967,16 +9239,18 @@ pub(super) fn desktop_wait_for_with(
     let scoped = ["app", "windowId", "windowIndex"]
         .iter()
         .any(|key| params.get(key).is_some());
+    let title_app = params
+        .get("app")
+        .and_then(serde_json::Value::as_str)
+        .filter(|app| !app.trim().is_empty());
     if wanted_title.is_some()
-        && (scoped
-            || params
-                .get("background")
-                .and_then(serde_json::Value::as_bool)
-                == Some(true))
+        && (params.get("windowId").is_some()
+            || params.get("windowIndex").is_some()
+            || (title_app.is_none() && (scoped || params["background"] == true)))
     {
         return Err(computer_use::ComputerUseError::new(
             zerocode_core::computer_use_protocol::error_code::INVALID_ARGUMENT,
-            "a title wait cannot honor app/window or background scope; use a scoped element condition",
+            "a background title wait needs --app. A title cannot be combined with a window ID or index",
         ));
     }
     let (budget_ms, capped) =
@@ -9009,32 +9283,18 @@ pub(super) fn desktop_wait_for_with(
         let seen = if unchanged {
             Ok(last_read.clone())
         } else if let Some(title) = wanted_title.as_deref() {
-            helper("listAllWindows", serde_json::json!({})).map(|answer| {
-                let windows = answer
-                    .get("windows")
-                    .and_then(serde_json::Value::as_array)
-                    .cloned()
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter(|window| {
-                        // ZeroCode's own window is never the one waited for:
-                        // "Code" is in its title.
-                        window.get("own").and_then(serde_json::Value::as_bool) != Some(true)
-                            && window
-                                .get("title")
-                                .and_then(serde_json::Value::as_str)
-                                .is_some_and(|shown| window_title_matches(shown, title))
-                    })
-                    .collect::<Vec<_>>();
-                serde_json::json!({ "matches": windows })
-            })
+            let listing = match title_app {
+                Some(app) => helper("listWindows", serde_json::json!({"app": app})),
+                None => helper("listAllWindows", serde_json::json!({})),
+            };
+            listing.and_then(|answer| title_observation(answer, title_app, title))
         } else {
             let asked = computer_use::eye::reading_with(memory, &probe, helper);
             helper("findElements", asked)
         };
         let seen = match seen {
             Ok(answer) => {
-                if scoped {
+                if scoped && wanted_title.is_none() {
                     checked_wait_scope(params, &answer)?;
                 }
                 excluded_regions = answer
@@ -9092,6 +9352,59 @@ pub(super) fn desktop_wait_for_with(
         }
         sleep(poll);
     }
+}
+
+/// Preserve app scope even when there are no matches. A missing list or
+/// a row without proof of ownership cannot establish that a title is gone.
+fn title_observation(
+    mut answer: serde_json::Value,
+    title_app: Option<&str>,
+    title: &str,
+) -> Result<serde_json::Value, computer_use::ComputerUseError> {
+    use zerocode_core::computer_use::window_title_matches;
+    let invalid = || {
+        computer_use::ComputerUseError::new(
+            "window_scope_unverified",
+            "the window list did not prove its app or windows",
+        )
+    };
+    let owner = title_app
+        .map(|app| {
+            use zerocode_core::computer_use_protocol::identity::AppQuery;
+            let pid = answer["app"]["pid"]
+                .as_u64()
+                .filter(|pid| *pid > 0)
+                .ok_or_else(invalid)?;
+            if let AppQuery::Pid(requested) = AppQuery::parse(app)?
+                && u64::from(requested) != pid
+            {
+                return Err(invalid());
+            }
+            Ok(pid)
+        })
+        .transpose()?;
+    let mut windows = answer["windows"].take();
+    let rows = windows.as_array_mut().ok_or_else(invalid)?;
+    if let Some(pid) = owner
+        && rows.iter().any(|row| {
+            row["app"]["pid"] != pid
+                || row["id"].as_u64().is_none_or(|n| n == 0)
+                || !row["title"].is_string()
+        })
+    {
+        return Err(invalid());
+    }
+    rows.retain(|window| {
+        window["own"] != true
+            && window["title"]
+                .as_str()
+                .is_some_and(|shown| window_title_matches(shown, title))
+    });
+    let mut result = serde_json::json!({"matches": windows});
+    if owner.is_some() {
+        result["app"] = answer["app"].take();
+    }
+    Ok(result)
 }
 
 fn checked_wait_scope(
@@ -11438,8 +11751,7 @@ mod tests {
                         true,
                         30,
                         None,
-                        std::time::Duration::ZERO,
-                        None,
+                        super::computer_use::sequence::Delay::default(),
                         move |_| {
                             expired_records.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                         },
@@ -11508,8 +11820,7 @@ mod tests {
                         true,
                         5_000,
                         Some(received_at),
-                        std::time::Duration::ZERO,
-                        None,
+                        super::computer_use::sequence::Delay::default(),
                         move |_| {
                             expired_records.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                         },
@@ -11577,8 +11888,7 @@ mod tests {
                         true,
                         30,
                         Some(received_at),
-                        std::time::Duration::ZERO,
-                        None,
+                        super::computer_use::sequence::Delay::default(),
                         move |_| {
                             expired_records.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                         },
@@ -11688,6 +11998,75 @@ mod tests {
 
         alive.store(false, std::sync::atomic::Ordering::Release);
         assert!(super::computer_use::caller_disconnected());
+    }
+
+    #[test]
+    fn set_value_reserves_the_native_control_wait_in_milliseconds() {
+        use zerocode_core::computer_use::{ComputerMethod, hold_of};
+        let control = hold_of(ComputerMethod::SetValue).unwrap();
+        let native = include_str!(
+            "../native/computer-use-macos/Sources/ZeroCodeComputerUseMacOSCore/ActionDelivery.swift"
+        )
+        .replace('_', "");
+        for (name, ms) in [
+            ("defaultWaitMs", control.absent_ms),
+            ("longestWaitMs", control.max_ms),
+        ] {
+            assert!(
+                native.contains(&format!("var {name}: Int {{ {ms} }}")),
+                "{name}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_marked_set_value_sends_the_earlier_control_or_request_deadline() {
+        use super::computer_use::{confirm::Asking, enter_request_scope, remaining_request_ms};
+        use serde_json::json;
+        use zerocode_core::computer_use::{ComputerCommand, ComputerMethod, hold_of};
+
+        let control = hold_of(ComputerMethod::SetValue).unwrap();
+        let long = control.max_ms * 2;
+        let short = control.max_ms / 2;
+        for (timeout, request, bound) in [
+            (None, long, control.absent_ms),
+            (Some(375), long, 375),
+            (Some(long), long, control.max_ms),
+            (Some(long), short, short),
+            (Some(0), short, short),
+        ] {
+            let mut command = ComputerCommand {
+                method: ComputerMethod::SetValue,
+                params: json!({"mark": 1, "look": "fixture", "value": "x"}),
+                json: true,
+            };
+            if let Some(ms) = timeout {
+                command.params["timeoutMs"] = ms.into();
+            }
+            let resolved = super::command_for_mark(
+                &command,
+                json!({"app": "Fixture", "elementIndex": 1, "plainInputOnly": true, "value": "x"}),
+            );
+            let _scope = enter_request_scope(std::time::Instant::now(), request, || true);
+            let before = crate::computer_use::host_uptime_ns().unwrap() / 1_000_000;
+            let sent = super::call_with_confirmation_asker(
+                &resolved,
+                Asking::Person,
+                &mut |method, params| {
+                    assert_eq!(method, "setValue");
+                    Ok(params)
+                },
+                &mut |_, _, _| panic!("set-value does not ask for a press"),
+            )
+            .unwrap();
+            let after = crate::computer_use::host_uptime_ns().unwrap() / 1_000_000;
+            assert_eq!(sent["plainInputOnly"], true);
+            assert_eq!(sent["timeoutMs"], command.params["timeoutMs"]);
+            let deadline = sent["setValueDeadlineUptimeMs"].as_u64().unwrap();
+            let least = before + remaining_request_ms().unwrap().min(bound);
+            assert!((least..=after + bound).contains(&deadline), "{sent}");
+        }
     }
 
     #[test]

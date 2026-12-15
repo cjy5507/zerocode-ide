@@ -48,7 +48,18 @@ final class ScriptedSleeper: HandSleeper, @unchecked Sendable {
         clock.set(deadlineNs)
     }
 
-    func wake() {}
+    private var wakes = 0
+    var wakeCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return wakes
+    }
+
+    func wake() {
+        lock.lock()
+        wakes += 1
+        lock.unlock()
+    }
 }
 
 /// A sleeper nothing wakes but a wake: a hold with no end of its own. Real
@@ -2349,6 +2360,21 @@ extension ReflexFixtures {
 }
 
 final class ReflexKernelAndPolicyTests: XCTestCase {
+    func testPlanningContextReportsTheSameDisplayOrderAndCurrentCapability() throws {
+        let displays = [
+            DesktopScreen.Display(id: 7, bounds: CGRect(x: 0, y: 0, width: 600, height: 400), scale: 2, main: true),
+            DesktopScreen.Display(id: 9, bounds: CGRect(x: -800, y: 0, width: 800, height: 500), scale: 1, main: false),
+        ]
+        let context = DesktopScreen.reflexContext(displays)
+        let rows = try XCTUnwrap(context["displays"] as? [[String: Any]])
+        XCTAssertEqual(rows.compactMap { $0["index"] as? Int }, displays.indices.map { $0 })
+        XCTAssertEqual(rows.compactMap { $0["id"] as? CGDirectDisplayID }, displays.map { $0.id })
+        XCTAssertEqual(rows as NSArray, DesktopScreen.renderedDisplays(displays) as NSArray)
+        let capability = try XCTUnwrap(context["reflex"] as? [String: Any])
+        XCTAssertEqual(capability as NSDictionary, ReflexRuntimeHost.handshake() as NSDictionary)
+        XCTAssertTrue(JSONSerialization.isValidJSONObject(context))
+    }
+
     // MARK: K — the kernel, installed and read as the window sent it
 
     /// The helper's launch installs the perception kernel in one place: before it,
@@ -2450,6 +2476,51 @@ final class ReflexKernelAndPolicyTests: XCTestCase {
         XCTAssertEqual(ballSeen()?.value, 1, "two in agreement again")
         XCTAssertEqual(rig.session.status.fires, 1)
         rig.session.stop(reason: StopReason.request)
+    }
+
+    /// Real colour perception and the actual scheduler, with no desktop or
+    /// OS input. A pre-existing capture and successive new target positions
+    /// must be read from the pixels, even when a new target occupies a
+    /// different part of the region and continues to be shown after a click.
+    func test_new_frames_retarget_from_pixels_and_ignore_held_or_empty_scenes() throws {
+        let frames = DrawnFrames()
+        let plan = try ReflexFixtures.clickPlan(maxFires: 4)
+        let rig = try LiveRig(plan: plan, source: frames, kernel: PerceptionKernel())
+        defer { rig.session.stop(reason: StopReason.request) }
+        let roi = try XCTUnwrap(plan.plan.detectors.first?.roi)
+        let half = roi.width / 2
+        let places = [(half, half), (0, 0), (half, 0), (0, half)]
+        let target = Box<ReflexRoi>()
+        let seq = Box<UInt64>()
+        func publish(_ ball: ReflexRoi?) {
+            let next = (seq.value ?? 1) + 1
+            seq.value = next
+            frames.publish(ReflexFixtures.capture(next, capturedNs: rig.clock.nowNs()), ball: ball)
+            rig.settle(next, taken: frames.taken, poke: frames.poke)
+        }
+        frames.publish(ReflexFixtures.capture(1, capturedNs: rig.clock.nowNs()), ball: nil)
+        try rig.session.start()
+        XCTAssertTrue(eventually { rig.session.status.framesEvaluated == 1 })
+        XCTAssertEqual(rig.session.status.fires, 0)
+        rig.sleeper.onSleep = { _, _ in publish(target.value) }
+        defer { rig.sleeper.onSleep = nil }
+        for (index, position) in places.enumerated() {
+            let box = ReflexRoi(x: roi.x + position.0, y: roi.y + position.1,
+                                width: half, height: half, space: .pixel)
+            rig.poster.movePointer(to: .init(x: Double(roi.width), y: Double(roi.height)))
+            target.value = box
+            publish(box)
+            let receipt = try XCTUnwrap(rig.receipts(1).first)
+            XCTAssertEqual(receipt.outcome, .done)
+            XCTAssertTrue(eventually { rig.session.status.leaves == UInt64(index + 1) })
+            let press = try XCTUnwrap(rig.poster.presses.last)
+            XCTAssertTrue(box.contains(x: press.x, y: press.y), "the pointer must follow the current capture")
+            publish(box)
+            publish(nil)
+            XCTAssertEqual(rig.downs, index + 1)
+            XCTAssertEqual(rig.ups, rig.downs)
+            XCTAssertTrue(rig.hand.snapshot.held.isEmpty)
+        }
     }
 
     /// Every run gets its own kernel session — never the one before it, whether that

@@ -467,6 +467,7 @@ public enum ReflexContract {
             (plan.pointer.instant && plan.pointer.duration_ms != limits.instant_duration_ms) { throw ReflexContractError.budget }
         var detectors = Set<String>()
         var work: UInt64 = 0
+        var samples: UInt64 = 0
         for item in plan.detectors {
             if !identifier(item.id) { throw ReflexContractError.id }
             if !detectors.insert(item.id).inserted { throw ReflexContractError.duplicate }
@@ -484,11 +485,16 @@ public enum ReflexContract {
             if item.patches != 1 || item.scale.numerator != 1 || item.scale.denominator != 1 {
                 throw ReflexContractError.unsupported
             }
+            let cost: UInt64
             do {
-                _ = try PerceptionSpecs.validate(color, roi: item.roi, limits: perception)
+                cost = try PerceptionSpecs.validate(color, roi: item.roi, limits: perception)
             } catch {
                 throw ReflexContractError.perception
             }
+            // One tick reads every detector out of one sample budget (`ReflexPerceptionBudget`):
+            // past it the last ones would never be read.
+            samples = try plus(samples, cost)
+            if samples > perception.max_tick_samples { throw ReflexContractError.budget }
             // A pick chooses among blobs: a cells layout has none to choose among.
             if item.pick != .first, case .cells = color.layout { throw ReflexContractError.unsupported }
         }

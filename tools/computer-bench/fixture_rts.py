@@ -4,7 +4,10 @@ The existing reflex Desk supplies the authenticated helper, idle/stop checks,
 supervision and cleanup. This module supplies only its round, plan and oracle.
 """
 import argparse
+import bisect
+import collections
 import json
+import math
 import pathlib
 import random
 import sys
@@ -14,7 +17,9 @@ import fixture_support
 import tally
 
 HERE = pathlib.Path(__file__).resolve().parent
-SCENARIO = 'rts-fixture'
+SCENARIO = tally.RTS_SCENARIO
+SECOND = 1_000_000_000
+MINUTE = 60 * SECOND
 
 
 def schedule(seed, values, stress=False):
@@ -109,100 +114,446 @@ def goal(values):
     return values['rts_goal'].format(hud=values['reflex_hud_pt'])
 
 
-def judged(record, values, table_limits):
-    """Only fixture hit ids count. Repeated ids, foreign events and held inputs
-    invalidate a run, even if the hand claims every action completed."""
-    schedule = record['schedule']
-    expected = {action['id']: (target, action['input']) for target in schedule['targets'] for action in target['actions']}
-    t0 = record['run']['t0Ns']
-    started = record.get('started') or {}
-    start = started.get('acceptedNs', t0)
-    deadline = started.get('deadlineNs', record['run']['verdictNs'])
-    def inside(target, since):
-        return t0 + int(target['appearMs'] * 1e6) >= since and t0 + int(target['expireMs'] * 1e6) <= deadline
-    due = {identity for identity, (target, _) in expected.items() if inside(target, start)}
-    from_goal = {identity for identity, (target, _) in expected.items() if inside(target, t0)}
-    shown = {}
-    for frame in record['frames']:
-        for identity in frame['shown']:
-            shown.setdefault(identity, frame['ns'])
-    good, wrong, foreign, duplicate = {}, [], 0, 0
+def verify_round(record, values, table_limits):
+    run, ready, fixture = record['run'], record['ready'], record['fixture']
+    request, drawn = record['request'], record['schedule']
+    seed, owner, pid = run['seed'], run['owner'], run['fixturePid']
     helper = record['geometry']['helperPid']
-    for event in record['events']:
-        if event.get('sourcePid') != helper:
-            foreign += 1
-        verdict = event.get('judged') or {}
-        if verdict.get('miss'):
-            wrong.append(verdict['miss'])
-        identity = verdict.get('hit')
-        if identity is None:
+    if (type(seed) is not int or not isinstance(owner, str) or not owner or type(drawn['stress']) is not bool
+            or not reflex.is_count(pid) or not reflex.is_count(helper) or min(pid, helper) == 0 or pid == helper
+            or record['round'] != the_round(owner, seed, values, table_limits, drawn['stress'])
+            or record['round']['schedule'] != drawn
+            or any(row['owner'] != owner or type(row['pid']) is not int or row['pid'] != pid
+                   or type(row['seed']) is not int or row['seed'] != seed for row in (ready, fixture))
+            or not record['start']['t0Ns'] == fixture['t0Ns'] == run['t0Ns']
+            or not run['readyNs'] == ready['readyNs'] <= run['t0Ns']
+            or not isinstance(request['bundle'], str) or not request['bundle'] or ready['bundleId'] != request['bundle']
+            or ready['pointerInside'] is not True or ready['active'] is not False
+            or any(type(ready[key]) is not int or ready[key] for key in ('events', 'hits', 'misses'))):
+        return ['identity']
+    return []
+
+
+def verify_driver(record, table_limits, errors):
+    """Keep preparation and replan gaps on the clock. Only calls to a
+    standing hand can bound its input. A stop from the runner is never a replan."""
+    run, started, ended = record['run'], record['started'], record['ended']
+    start, deadline = reflex.acting(record)
+    clocks = (run['readyNs'], run['t0Ns'], started['requestNs'], start, started['answeredNs'],
+              ended['endedNs'], run['verdictNs'])
+    if (not all(reflex.is_count(t) and t > 0 for t in (*clocks, deadline)) or tuple(sorted(clocks)) != clocks
+            or ended['endedNs'] >= run['verdictNs'] or not 0 < deadline - start <= table_limits['max_run_ns']
+            or deadline - start != record['request']['seconds'] * SECOND):
+        raise ValueError('invalid chronology')
+    if reflex.driver_interrupted(record) or ended.get('restored', True) is not True:
+        errors.add('interrupted')
+    pilot = reflex.account(record)
+    if pilot is not None:
+        reason = pilot['ended']['reason']
+        if reason in ('paused', reflex.ESCALATED):
+            errors.add('incomplete')
+        elif reason != 'deadline':
+            errors.add('interrupted')
+    runs = reflex.trace_runs(record)
+    statuses = {row['runId']: row['status'] for row in runs}
+    if (not isinstance(started['planHash'], str) or not started['planHash']
+            or any(status['runId'] != name for name, status in statuses.items())):
+        errors.add('identity')
+    answer = started.get('answer')
+    if answer is not None and (answer['runId'] != started['runId'] or answer['planHash'] != started['planHash']
+                               or answer.get('autopilot') != (pilot or {}).get('id')
+                               or answer.get('deadlineNs', deadline) != deadline
+                               or answer.get('runNs', deadline - start) != deadline - start
+                               or answer.get('state') != 'running' or answer.get('reason') is not None
+                               or answer.get('othersHeard', 0) != 0 or answer.get('monitor', 'hearing') != 'hearing'):
+        errors.add('start')
+    periods = {}
+    current, previous = None, started['requestNs']
+    for call in record['calls']:
+        name, asked, answered = call['run'], call['askedNs'], call['answeredNs']
+        if (call.get('refused') is not None or not reflex.is_count(asked) or not reflex.is_count(answered)
+                or not previous <= asked <= answered <= ended['endedNs'] or name not in statuses):
+            errors.add('calls')
             continue
-        if identity in good:
-            duplicate += 1
-        elif identity not in expected or verdict.get('input') != expected[identity][1]:
-            wrong.append('unknown_hit')
-        elif expected[identity][0]['id'] not in shown or event['rxNs'] < shown[expected[identity][0]['id']]:
-            wrong.append('unshown_hit')
+        previous = answered
+        if call['method'] == 'reflexStart' and current is None and name not in periods:
+            until = call['deadlineNs']
+            if (not reflex.is_count(until) or until <= asked or until != statuses[name]['deadlineNs']
+                    or not periods and (not asked <= start <= answered <= started['answeredNs'] or until != deadline)):
+                errors.add('calls')
+                continue
+            periods[name] = (asked if periods else start, min(until, ended['endedNs']))
+            current = name
+        elif call['method'] == 'reflexStop' and name == current and pilot is not None:
+            begin, until = periods[name]
+            periods[name] = (begin, min(until, answered))
+            current = None
         else:
-            good[identity] = event
-    wall = (record['run']['verdictNs'] - record['run']['t0Ns']) / 1e9
+            errors.add('calls')
+    if not periods or list(periods) != list(statuses):
+        errors.add('calls')
+        return {}
+    if current is not None and statuses[current]['reason'] != 'deadline':
+        errors.add('interrupted')
+    for name, (begin, until) in periods.items():
+        if until <= begin or (statuses[name]['reason'] == 'deadline' and until < statuses[name]['deadlineNs']):
+            errors.add('time')
+    if statuses[started['runId']]['planHash'] != started['planHash']:
+        errors.add('start')
+    verify_samples(record, periods, statuses, errors)
+    return periods
+
+
+def verify_samples(record, periods, statuses, errors):
+    last, issued, stopped = record['started']['acceptedNs'], {}, set()
+    for row in record['statuses']:
+        sample, at = row['status'], row['ns']
+        name = sample['runId']
+        final = statuses.get(name)
+        if (not final or row.get('run', name) != name or sample['planHash'] != final['planHash']
+                or sample['deadlineNs'] != final['deadlineNs'] or not reflex.is_count(at)
+                or not last <= at <= record['ended']['endedNs'] or at < periods[name][0]
+                or not reflex.is_count(sample['receiptsIssued'])
+                or not issued.get(name, 0) <= sample['receiptsIssued'] <= final['receiptsIssued']
+                or sample['monitor'] != 'hearing' or not reflex.is_count(sample['othersHeard']) or sample['othersHeard']
+                or sample['state'] == 'running' and name in stopped
+                or sample['reason'] == 'deadline' and at < final['deadlineNs']
+                or (sample['state'], sample['reason']) not in (('running', None), ('stopped', final['reason']))):
+            errors.add('interrupted')
+            break
+        if sample['state'] == 'stopped':
+            stopped.add(name)
+        last, issued[name] = at, sample['receiptsIssued']
+    if not record['statuses']:
+        errors.add('status')
+
+
+def receipt_events(record, periods):
+    """One leaf can post several events, or none. A receipt's completion
+    can follow cancellation, but cannot follow the driver's final collect."""
+    previous, posted = {}, 0
+    for row in record['receipts']:
+        name, at = row.get('run'), row.get('endedHostNs')
+        if (name not in periods or not reflex.is_count(at) or not reflex.is_count(row.get('events'))
+                or not previous.get(name, periods[name][0]) <= at <= record['ended']['endedNs']):
+            return None
+        previous[name] = at
+        posted += row['events']
+    return posted
+
+
+def pilot_numbers(record, errors):
+    """Plans name their author. Only decisions the driver applied and the
+    decision ledger confirms count toward control. Shadow answers stay separate."""
+    asked, request = record['run'].get('autopilot'), record['request']
+    pilot = reflex.account(record)
+    if pilot is None:
+        if asked is not None or 'goal' in request or record['ended'].get('road') == 'autopilot':
+            errors.add('model_plan')
+        return None
+    numbers = reflex.autopilot_numbers(record)
+    mode = (asked or {}).get('l1')
+    plans = pilot['plans']
+    executed = [row for row in reflex.plan_rows(record) if row['outcome'] == reflex.ASKED_OUTCOME]
+    runs = reflex.trace_runs(record)
+    if (not asked or mode not in ('auto', 'shadow', 'off') or request.get('l1') != mode or pilot.get('current') is not None
+            or pilot['l1']['forced'] != mode or request.get('generator') != 'window' or asked['generator'] != 'window'
+            or not request.get('goal') or record['ended'].get('road') != 'autopilot'
+            or not plans or len(plans) != len(runs) or len(plans) != len(executed)
+            or set(numbers['sources']) != {reflex.MODEL}):
+        errors.add('model_plan')
+    for epoch, (plan, row, run) in enumerate(zip(plans, executed, runs), 1):
+        if (plan['epoch'] != epoch or plan['planHash'] != run['status']['planHash']
+                or any(row[key] != plan[key] for key in ('run', 'epoch', 'source', 'planHash'))):
+            errors.add('model_plan')
+    # Each watch counts even coalesced readings. Labels in the ledger have
+    # no decision id and cannot substantiate an answer.
+    decisions = [row for row in record['decisions'] if 'decision' in row]
+    answers = [row for row in decisions if row.get('outcome') == reflex.ASKED_OUTCOME]
+    applied = [row for row in answers if row.get('applied') is True]
+    stamps = {plan['run']: (plan['epoch'], plan['planHash']) for plan in plans}
+    counts = {name: collections.Counter() for name in stamps}
+    for row in decisions:
+        stamp = row['provenance']
+        if (row['mode'] != mode or stamp['forced'] is not True or type(row['applied']) is not bool
+                or (row['applied'] and row['outcome'] != reflex.ASKED_OUTCOME) or row['run'] not in stamps
+                or stamps[row['run']] != (stamp['epoch'], stamp['planHash'])):
+            errors.add('decisions')
+        else:
+            counts[row['run']][row['road']] += 1
+    for run in runs:
+        if run['report'].get('decisions', {}) != counts[run['runId']]:
+            errors.add('decisions')
+    if (not all(reflex.is_count(n) for totals in (pilot['applied'], pilot['roads']) for n in totals.values())
+            or any(row['chosen'] not in tally.REFLEX_DECISIONS for row in answers)
+            or not numbers['roads_add_up'] or (mode != 'auto' and applied) or (mode == 'off' and decisions)
+            or collections.Counter(row['chosen'] for row in applied) != +collections.Counter(pilot['applied'])
+            or collections.Counter(row['road'] for row in applied) != +collections.Counter(pilot['roads'])):
+        errors.add('decisions')
+    numbers.update(generator=request.get('generator'), l1=mode, applied_count=None if 'decisions' in errors else len(applied),
+                   shadow_answers=len(answers) if mode == 'shadow' else 0,
+                   control_answers=len(answers) if mode == 'auto' else 0)
+    return numbers
+
+
+def frame_history(record, targets, errors):
+    """The first frame determines latency. The latest frame at receipt
+    determines whether the fixture could still have judged that target."""
+    t0, verdict = record['run']['t0Ns'], record['run']['verdictNs']
+    shown, times, displayed, previous = {}, [], [], t0
+    for seq, frame in enumerate(record['frames'], 1):
+        at, names = frame['ns'], frame['shown']
+        if (not reflex.is_count(at) or not previous <= at < verdict or not reflex.is_count(frame['seq'])
+                or frame['seq'] != seq or not isinstance(names, list) or len(names) > 1):
+            errors.add('frames')
+            continue
+        for name in names:
+            if name not in targets or not targets[name][0] <= at < targets[name][1]:
+                errors.add('frames')
+            else:
+                shown.setdefault(name, at)
+        times.append(at)
+        displayed.append(names)
+        previous = at
+    return shown, times, displayed
+
+
+def received(record, values, periods, targets, expected, errors):
+    """RtsArena gives a verdict to presses and drag releases only. A hit
+    needs a visible, live target and a receipt time inside an acting run."""
+    run, ended, fixture = record['run'], record['ended'], record['fixture']
+    t0, verdict = run['t0Ns'], run['verdictNs']
+    shown, times, displayed = frame_history(record, targets, errors)
+
+    def visible(name, posted, at):
+        return (name in shown and shown[name] <= posted <= at < targets[name][1]
+                and name in displayed[bisect.bisect_right(times, at) - 1])
+
+    good, held, modifiers = {}, set(), []
+    misses = collections.Counter()
+    wrong = foreign = duplicate = 0
+    first_action, pending, previous = None, None, t0
+    for n, event in enumerate(record['events'], 1):
+        kind, at, posted = event['kind'], event['rxNs'], event['evNs']
+        judged = event.get('judged', {})
+        if not reflex.is_count(event['sourcePid']) or event['sourcePid'] != record['geometry']['helperPid']:
+            foreign += 1
+            continue
+        if judged.get('hit') in good:
+            duplicate += 1
+            continue
+        if (not reflex.is_count(event['n']) or event['n'] != n or not reflex.is_count(at) or not reflex.is_count(posted)
+                or not t0 <= posted <= at < verdict or at < previous):
+            wrong += 1
+            continue
+        previous = at
+        # Bench.end moves the pointer home *after* endedNs. No other event
+        # is a restoration and a restoration can never score.
+        if kind == 'move' and not judged and ended.get('restored') is True and posted >= ended['endedNs']:
+            continue
+        if (at >= record['started']['deadlineNs']
+                or not any(begin <= posted <= at < until for begin, until in periods.values())):
+            wrong += 1
+            continue
+        if first_action is None and kind in ('down', 'keyDown'):
+            first_action = (at - t0) / 1e6
+        if kind in ('flags', 'keyDown', 'keyUp'):
+            modifiers = event['modifiers']
+        if 'miss' in judged:
+            misses[judged['miss']] += 1
+            wrong += 1
+            continue
+        if kind in ('move', 'flags', 'drag'):
+            if judged or (kind == 'drag' and pending is None):
+                wrong += 1
+            continue
+        if kind not in ('keyDown', 'keyUp', 'down', 'up') or event.get('repeat', False) is not False:
+            wrong += 1
+            continue
+        key = 'keyCode' if kind.startswith('key') else 'button'
+        token = (key, event[key])
+        down = kind in ('keyDown', 'down')
+        if not reflex.is_count(event[key]) or (token in held) == down:
+            wrong += 1
+            continue
+        if down:
+            held.add(token)
+        else:
+            held.remove(token)
+            if kind == 'keyUp' or pending is None:
+                if judged:
+                    wrong += 1
+                continue
+        if 'pending' in judged:
+            name = judged['pending']
+            if (kind != 'down' or pending is not None or set(judged) != {'pending'}
+                    or not visible(name, posted, at)
+                    or event['button'] != 0 or event['modifiers'] != []):
+                wrong += 1
+            else:
+                pending = name
+            continue
+        identity = judged.get('hit')
+        if identity not in expected or set(judged) != {'hit', 'input'}:
+            wrong += 1
+            continue
+        target, action = expected[identity]
+        name = target['id']
+        wanted = values['rts_inputs'][target['kind']]
+        if kind == 'up':
+            matches = pending == name and action == 'drag' and event['button'] == 0 and event['modifiers'] == []
+            pending = None
+        else:
+            matches = (action == wanted['input'] and event['modifiers'] == wanted['modifiers']
+                       and (kind == 'keyDown' if 'key' in wanted
+                            else kind == 'down' and event['button'] == int(wanted['button'] == 'right'))
+                       and all(a['id'] in good for a in target['actions'] if a['id'] != identity))
+        if not matches or action != judged['input'] or not visible(name, posted, at):
+            wrong += 1
+            continue
+        good[identity] = (at, (at - shown[name]) / 1e6)
+    if wrong or foreign or duplicate or held or modifiers or pending or fixture['held'] != []:
+        errors.add('input')
+    if fixture['becameActive'] is not False:
+        errors.add('focus')
+    counts = {'frames': len(record['frames']), 'events': len(record['events']), 'hits': len(good)}
+    if (not counts['frames'] or fixture['misses'] != dict(misses)
+            or any(not reflex.is_count(fixture[key]) or fixture[key] != value for key, value in counts.items())):
+        errors.add('fixture')
+    counts = {'wrong': wrong, 'foreign': foreign, 'duplicates': duplicate, 'held': fixture['held'],
+              'goal_to_first_action_ms': first_action}
+    return good, times[-1] if times else t0, counts
+
+
+def failures(sample, values):
+    floor, result = values['rts_floor'], set()
+    if sample['oracle'] < values['reflex_floor']['oracle']:
+        result.add('oracle')
+    if sample['apm'] < floor['apm']:
+        result.add('apm')
+    median = sample['reaction_ms']['p50']
+    if median is None or median > floor['reaction_p50_ms']:
+        result.add('reaction')
+    return result
+
+
+def score(record, values, table_limits):
+    errors = set(reflex.trace_errors(record))
+    errors.update(verify_round(record, values, table_limits))
+    periods = verify_driver(record, table_limits, errors)
+    autopilot = pilot_numbers(record, errors)
+    run, drawn = record['run'], record['schedule']
+    t0, start = run['t0Ns'], record['started']['acceptedNs']
+    wall_ns = run['verdictNs'] - t0
+    deadline = record['started']['deadlineNs']
+    end = min(deadline, next(reversed(periods.values()))[1]) if periods else start
+    # A draw at appearMs is visible. A draw at expireMs is already blank.
+    targets = {t['id']: (t0 + math.ceil(t['appearMs'] * 1e6), t0 + math.ceil(t['expireMs'] * 1e6))
+               for t in drawn['targets']}
+    expected = {a['id']: (t, a['input']) for t in drawn['targets'] for a in t['actions']}
+    good, last_frame, inputs = received(record, values, periods, targets, expected, errors)
+    posted = receipt_events(record, periods)
+    if posted is None or posted < len(good):
+        errors.add('receipts')
+
+    def offered(begin, until):
+        return {name for name, (target, _) in expected.items()
+                if begin <= targets[target['id']][0] and targets[target['id']][1] <= until}
+
+    def sample(wanted, actions, duration_ns):
+        hits = len(wanted & actions)
+        return {'offered': len(wanted), 'hits': hits, 'oracle': hits / len(wanted) if wanted else 0,
+                'actions': len(actions), 'apm': len(actions) * MINUTE / duration_ns if duration_ns > 0 else 0,
+                'reaction_ms': reflex.spread([good[name][1] for name in actions])}
+
+    # The schedule is exogenous. Losing a run early must not remove missed
+    # stimuli from the denominator. Preparation remains in the wall rate.
+    due, goal_due = offered(start, deadline), offered(t0, deadline)
+    whole = sample(due, set(good), wall_ns)
+    goal_hits = len(goal_due & good.keys())
+    supply_end = t0 + int(drawn['steps'][-1]['endMs'] * 1e6)
+    observed_end = min(end, last_frame, supply_end)
+    if wall_ns < values['reflex_floor']['wall_s'] * SECOND:
+        errors.add('wall')
+    if observed_end - t0 < values['reflex_floor']['wall_s'] * SECOND:
+        errors.add('incomplete')
+    verified, completed = not errors, not errors.difference({'input'})
+
+    def minute(begin):
+        # Stress supply ends one minute from the goal even when preparation
+        # consumed part of it. Never project a short tail to a full minute.
+        until = begin + MINUTE
+        observed = max(0, min(until, observed_end) - begin)
+        actions = {name for name, (at, _) in good.items() if begin <= at < until}
+        result = sample(offered(begin, until), actions, MINUTE)
+        full = observed == MINUTE
+        result.update(observed_s=observed / SECOND, complete=full,
+                      passed=(verified and not failures(result, values)) if full else None)
+        if not full:
+            result['apm'] = None
+        return result
+
+    cold, hot = minute(t0), minute(start)
     per_input = {}
     for name in sorted({name for _, name in expected.values()}):
-        named = [identity for identity, (_, input_name) in expected.items() if input_name == name]
-        wanted = [identity for identity in named if identity in due]
-        hits = [identity for identity in named if identity in good]
-        latencies = [(good[identity]['rxNs'] - shown[expected[identity][0]['id']]) / 1e6 for identity in hits]
-        per_input[name] = {'offered': len(wanted), 'hits': len(set(hits) & due), 'actions': len(hits),
-                           'apm': len(hits) * 60 / wall if wall > 0 else 0,
-                           'reaction_ms': reflex.spread(latencies)}
+        named = {identity for identity, (_, input_name) in expected.items() if input_name == name}
+        per_input[name] = sample(named & due, named & good.keys(), wall_ns)
     steps = []
-    for index, step in enumerate(schedule['steps']):
-        wanted = [identity for identity, (target, _) in expected.items() if target['step'] == index and identity in due]
-        hits = sum(identity in good for identity in wanted)
-        steps.append({**step, 'offered': len(wanted), 'hits': hits, 'oracle': hits / len(wanted) if wanted else 0,
-                      'achieved_apm': hits * 60_000 / (step['endMs'] - step['startMs'])})
-    floor = values['rts_floor']
-    ceiling = max((step['apm'] for step in steps if step['oracle'] >= floor['stress_oracle']), default=0)
-    latencies = [(event['rxNs'] - shown[expected[identity][0]['id']]) / 1e6 for identity, event in good.items()]
-    reaction = reflex.spread(latencies)
-    oracle = len(good.keys() & due) / len(due) if due else 0
-    apm = len(good) * 60 / wall if wall > 0 else 0
-    fixture, ended = record.get('fixture') or {}, record.get('ended') or {}
-    status, report = ended.get('status') or {}, ended.get('report') or {}
-    autopilot = reflex.autopilot_numbers(record)
-    errors = []
-    if not started:
-        errors.append('start')
-    if record['run'].get('autopilot') and (
-            not autopilot or not autopilot['plans'] or set(autopilot['sources']) != {reflex.MODEL}):
-        errors.append('model_plan')
-    if wrong or foreign or duplicate or fixture.get('held'):
-        errors.append('input')
-    if fixture.get('becameActive'):
-        errors.append('focus')
-    if record['run'].get('stoppedBy') or status.get('othersHeard') or status.get('monitor') != 'hearing':
-        errors.append('interrupted')
-    if not report.get('verified') or report.get('writeFailures'):
-        errors.append('receipts')
-    if wall < values['reflex_floor']['wall_s']:
-        errors.append('wall')
-    if not schedule['stress']:
-        if oracle < values['reflex_floor']['oracle']:
-            errors.append('oracle')
-        if apm < floor['apm']:
-            errors.append('apm')
-        if reaction['p50'] is None or reaction['p50'] > floor['reaction_p50_ms']:
-            errors.append('reaction')
-    elif not ceiling:
-        errors.append('ceiling')
-    return {'scenario': SCENARIO, 'seed': schedule['seed'], 'passed': not errors, 'errors': errors,
-            'wall_s': wall, 'apm': apm, 'oracle': oracle, 'wrong': len(wrong), 'foreign': foreign,
-            'oracle_offered': len(due), 'oracle_hits': len(good.keys() & due),
-            'goal_oracle': len(good.keys() & from_goal) / len(from_goal) if from_goal else 0,
-            'duplicates': duplicate, 'held': fixture.get('held'), 'reaction_ms': reaction,
-            'inputs': per_input, 'steps': steps, 'ceiling_apm': ceiling if schedule['stress'] else None,
-            'ceiling_capped': schedule['stress'] and ceiling == max(step['apm'] for step in steps),
+    for index, step in enumerate(drawn['steps']):
+        wanted = {name for name in due if expected[name][0]['step'] == index}
+        hits = len(wanted & good.keys())
+        oracle = hits / len(wanted) if wanted else 0
+        duration_ms = step['endMs'] - step['startMs']
+        step_score = {'offered': len(wanted), 'hits': hits, 'oracle': oracle, 'achieved_apm': hits * 60_000 / duration_ms}
+        if drawn['stress']:
+            step_score['passed'] = verified and oracle >= values['rts_floor']['stress_oracle']
+        steps.append({**step, **step_score})
+    ceiling = max((step['apm'] for step in steps if step.get('passed')), default=0)
+    errors.update(failures(whole, values))
+    if drawn['stress']:
+        if not ceiling:
+            errors.add('ceiling')
+        if cold['passed'] is not True:
+            errors.add('stress_round')
+    return {**inputs, 'seed': drawn['seed'], 'stress': drawn['stress'], 'errors': sorted(errors),
+            'completed': completed, 'receipts': len(record['receipts']), 'posted_events': posted,
+            'verified_apm': whole['apm'] if verified else None,
+            'wall_s': wall_ns / SECOND, 'preparation_s': (start - t0) / SECOND, 'active_s': (end - start) / SECOND,
+            'apm': whole['apm'], 'active_apm': len(good) * MINUTE / (end - start) if end > start else None,
+            'oracle': whole['oracle'], 'oracle_hits': whole['hits'], 'oracle_offered': whole['offered'],
+            'goal_oracle': goal_hits / len(goal_due) if goal_due else 0, 'goal_hits': goal_hits,
+            'goal_offered': len(goal_due), 'actions': len(good), 'reaction_ms': whole['reaction_ms'],
+            'cold_60s': cold, 'hot_60s': hot, 'inputs': per_input, 'steps': steps,
+            'ceiling_apm': ceiling if drawn['stress'] else None,
+            'ceiling_capped': drawn['stress'] and ceiling == max(step['apm'] for step in steps),
             'autopilot': autopilot}
+
+
+def judged(record, values, table_limits):
+    """A malformed or incomplete archive is a failed measurement, including
+    when the command was able to read some of its files."""
+    result = {'scenario': SCENARIO, 'passed': False, 'completed': False, 'errors': [], 'seed': None,
+              'wall_s': None, 'active_s': None, 'apm': None, 'verified_apm': None, 'active_apm': None,
+              'oracle': None, 'oracle_hits': None, 'oracle_offered': None, 'goal_oracle': None,
+              'wrong': None, 'duplicates': None, 'foreign': None, 'held': None, 'reaction_ms': reflex.spread([]),
+              'cold_60s': None, 'hot_60s': None, 'inputs': {}, 'steps': [], 'ceiling_apm': None,
+              'ceiling_capped': False, 'autopilot': None}
+    try:
+        run = record.get('run') or {}
+        config = run.get('config') or reflex.CONFIG
+        if not isinstance(config, str) or type(run.get('driverExit', 0)) is not int:
+            raise ValueError('invalid driver metadata')
+        if (record.get('schedule') or {}).get('stress'):
+            config += '+stress'
+        result.update(config=config, driver_exit=run.get('driverExit'))
+        if record.get('archive_errors'):
+            result.update(errors=['archive'], archive_errors=record['archive_errors'])
+        else:
+            result.update(score(record, values, table_limits))
+        result['passed'] = not result['errors']
+    except (AttributeError, KeyError, IndexError, TypeError, ValueError, ArithmeticError, RecursionError):
+        result['errors'] = ['invalid_record']
+    return result
 
 
 class Desk(reflex.Desk):
@@ -260,8 +611,8 @@ def main(argv=None):
                 autopilot = {'generator': args.generator, 'words': goal(values), 'l1': args.l1} if args.autopilot else None
                 result = desk.run(args.seed, args.driver, args.helper_app, autopilot=autopilot,
                                   pointer_ms=args.pointer_ms)
-        print(json.dumps(result, indent=2))
-        return 0
+        print(json.dumps(result, indent=2, allow_nan=False))
+        return int(args.command in ('judge', 'run') and not result['passed'])
     except (reflex.Refused, reflex.Stopped) as error:
         print(f'REFUSED: {error}', file=sys.stderr)
         return 3

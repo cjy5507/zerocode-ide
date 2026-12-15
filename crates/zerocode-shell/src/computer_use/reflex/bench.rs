@@ -169,16 +169,7 @@ impl Generator for Stub {
 /// The host's uptime clock — the clock the helper's receipts, the fixture's
 /// frames and events and the runner's goal are all on.
 fn uptime_ns() -> u64 {
-    let mut now = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    // SAFETY: `now` outlives the call, and `clock_gettime` writes one timespec
-    // into it and nothing else.
-    let read = unsafe { libc::clock_gettime(libc::CLOCK_UPTIME_RAW, &raw mut now) };
-    assert_eq!(read, 0, "the uptime clock reads");
-    u64::try_from(now.tv_sec).unwrap_or_default() * 1_000_000_000
-        + u64::try_from(now.tv_nsec).unwrap_or_default()
+    crate::computer_use::host_uptime_ns().expect("the uptime clock reads")
 }
 
 fn read(path: &Path) -> Value {
@@ -731,7 +722,7 @@ impl Bench<'_> {
                 // or a plan that came back since is carried out at the poll.
                 pilot.settle(&mut world!());
             }
-            std::thread::sleep(self.poll);
+            std::thread::park_timeout(self.poll);
         }
         let ended_ns = uptime_ns();
         let account = pilot.rendered();

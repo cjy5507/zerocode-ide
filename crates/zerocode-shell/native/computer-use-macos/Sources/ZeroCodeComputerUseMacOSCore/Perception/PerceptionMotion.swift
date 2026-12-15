@@ -17,7 +17,7 @@ struct PerceptionMotion {
     let cutPermille: Int
     private var lattice: PerceptionBlobLattice?
     private var previous: [UInt32] = []
-    private var marks: [Int32] = []
+    private var marks: [UInt8] = []
 
     init(step: Int, threshold: Int, cutPermille: Int) {
         self.step = step
@@ -33,7 +33,7 @@ struct PerceptionMotion {
         }
         defer { (self.lattice, previous) = (lattice, current) }
         guard lattice == self.lattice else { return .baseline }
-        if marks.count < current.count { marks = [Int32](repeating: 0, count: current.count) }
+        if marks.count < current.count { marks = [UInt8](repeating: 0, count: current.count) }
         var changed = 0
         for at in current.indices {
             let (now, before) = (current[at], previous[at])

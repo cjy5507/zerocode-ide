@@ -1,7 +1,7 @@
 //! The reflex autopilot (t-10223 §2.4): a goal and an app in; a palette read
 //! off the app's window, a plan a model writes from it with no picture of the
 //! screen ([`super::plan`]), the door and the start a person's plan passes
-//! ([`super::admit_plan`], [`super::launch`]), and the reflex decision
+//! ([`super::require_desktop`], [`super::launch`]), and the reflex decision
 //! carried out on the run.
 //!
 //! ```text
@@ -41,7 +41,9 @@ use zerocode_core::computer_use::{
     REFLEX_REPLAN_COMPARE_MS, REFLEX_SETTLE_MS,
 };
 use zerocode_core::computer_use_protocol::error_code;
-use zerocode_core::computer_use_protocol::reflex::{ReflexPlan, Scope, Surface, ValidatedPlan};
+use zerocode_core::computer_use_protocol::reflex::{
+    ReflexPlan, RunPolicy, Scope, Surface, ValidatedPlan,
+};
 use zerocode_core::jev::promote::names_a_schema_failure;
 use zerocode_core::jev::reflex_decide::{
     self, ANSWERED, CONTINUE, KIND_KEY, LABEL_KIND, NOT_REPLANNED, PAUSE, Pending, REPLAN,
@@ -52,9 +54,7 @@ use zerocode_core::jev::summary::{AT, LABEL, REQUEST_AT};
 use zerocode_core::jev::{JevMode, REFLEX_DECIDE, Run as Asking};
 
 use super::plan::{self, Generator, Palette, Previous, Stage};
-use super::{
-    Admitted, Asker, Call, Carrier, DoorFacts, FileSink, ReceiptSink, Watch, admit_plan, launch,
-};
+use super::{Asker, Call, Carrier, DoorFacts, FileSink, ReceiptSink, Watch, launch};
 use crate::computer_use::ComputerUseError;
 use crate::computer_use::confirm::Decision;
 use crate::computer_use::cover::{
@@ -63,8 +63,8 @@ use crate::computer_use::cover::{
 use crate::computer_use::errand::value::{LiveWriter, Setup};
 use crate::systemone::{self, Wire};
 use zerocode_core::computer_use_protocol::cover::cover_of;
-use zerocode_core::computer_use_protocol::reflex::CoordinateSpace;
 use zerocode_core::computer_use_protocol::render::Rect as ScreenRect;
+use zerocode_core::computer_use_protocol::{game_state::frame_roi, reflex::PixelExtent};
 
 /// The key a status carries an autopilot's own account under.
 pub(crate) const AUTOPILOT: &str = "autopilot";
@@ -220,7 +220,6 @@ struct Run {
     /// The plan the helper says it runs.
     helper_plan: Option<String>,
     snapshot: Option<reflex_decide::Snapshot>,
-    outcomes: Value,
     /// Collects running whose reading found nothing.
     blind: u32,
     /// The helper's word once it ended or held the run by itself.
@@ -254,11 +253,20 @@ impl Run {
             series: vec![(now, 0, 0)],
             helper_plan: None,
             snapshot: None,
-            outcomes: json!({}),
             blind: 0,
             helper_ended: None,
             stopped: false,
             done: false,
+        }
+    }
+
+    fn previous(&self) -> Previous {
+        Previous {
+            plan: self.plan.clone(),
+            state: self
+                .snapshot
+                .as_ref()
+                .map_or_else(|| json!({}), |snapshot| snapshot.state.clone()),
         }
     }
 
@@ -299,9 +307,6 @@ impl Run {
         self.series.push((now, self.pressed, self.missed));
         if let Some(hash) = read.get("planHash").and_then(Value::as_str) {
             self.helper_plan = Some(hash.to_string());
-        }
-        if let Some(outcomes) = read.get("outcomes") {
-            self.outcomes = outcomes.clone();
         }
         if self.helper_ended.is_none()
             && let Some(state @ ("stopped" | "paused" | "missing")) =
@@ -573,16 +578,37 @@ impl Carrier for Seat<'_> {
     }
 }
 
+enum NextPlan {
+    /// A blank frame during a transition waits for the next ordinary collect.
+    Screen {
+        previous: Box<Previous>,
+        waiting: bool,
+    },
+    Writing(plan::PendingPlan),
+    Ready(Box<plan::Written>),
+}
+
 /// A plan being written while a run stands: its answer, polled; the run it
 /// was asked beside and the scene that run's reading showed, both of which
 /// must still stand for the answer to run; whether the reflex decision asked
 /// for it — the seat must still apply when it comes — and when it was asked.
 struct Replanning {
-    answer: plan::PendingPlan,
+    next: NextPlan,
     run: Option<String>,
     scene: Option<reflex_decide::Scene>,
     judged: bool,
     request_at: i64,
+}
+
+impl Replanning {
+    fn receive(&mut self) -> Result<(), String> {
+        if let NextPlan::Writing(answer) = &self.next
+            && let Some(written) = answer.poll()?
+        {
+            self.next = NextPlan::Ready(Box::new(written));
+        }
+        Ok(())
+    }
 }
 
 /// One autopilot: the goal and the scope it acts in, what it read of the
@@ -591,15 +617,13 @@ pub(crate) struct Autopilot {
     id: String,
     asked: Asked,
     scope: Scope,
-    stage: Stage,
-    palette: Palette,
-    /// The app's window the stage was read from, by the number the window
-    /// list gives it — what the hand's place is uncovered in (t-12979).
-    window: Option<u64>,
+    observed: Observed,
     workspace: Option<PathBuf>,
     facts: DoorFacts,
     /// The steady moment the whole autopilot's wall comes.
     deadline_ms: u64,
+    /// The same steady clock as `World::now_ms`, sampled again after I/O.
+    clock: Box<dyn Fn() -> u64 + Send>,
     epoch: u64,
     current: Option<Run>,
     /// Runs stopped or ended: their watch until it has every receipt, and
@@ -618,8 +642,17 @@ pub(crate) struct Autopilot {
 struct Registered {
     stop: Arc<AtomicBool>,
     current: Option<String>,
+    /// The previous run has stopped. Stop can reach the replacement before
+    /// the helper answers its start and before the next report is published.
+    pending: Option<String>,
     report: Value,
     runs: Vec<String>,
+}
+
+impl Registered {
+    fn owns(&self, run: &str) -> bool {
+        self.pending.as_deref() == Some(run) || self.runs.iter().any(|owned| owned == run)
+    }
 }
 
 fn registry() -> &'static Mutex<BTreeMap<String, Registered>> {
@@ -633,7 +666,7 @@ pub(crate) fn report(run: &str) -> Option<Value> {
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .values()
-        .find(|registered| registered.runs.iter().any(|owned| owned == run))
+        .find(|registered| registered.owns(run))
         .map(|registered| registered.report.clone())
 }
 
@@ -645,10 +678,14 @@ pub(crate) fn stop_owner(run: &str) -> Option<Option<String>> {
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .values()
-        .find(|registered| registered.runs.iter().any(|owned| owned == run))
+        .find(|registered| registered.owns(run))
         .map(|registered| {
             registered.stop.store(true, Ordering::SeqCst);
-            registered.current.clone()
+            registered
+                .pending
+                .as_ref()
+                .or(registered.current.as_ref())
+                .cloned()
         })
 }
 
@@ -662,28 +699,178 @@ fn new_autopilot_id() -> String {
     )
 }
 
-/// The number the window list gives the app's first window — the one its
-/// stage was read from ([`plan::stage_of`]).
-fn window_of(windows: &Value) -> Option<u64> {
-    windows
-        .get("windows")
-        .and_then(Value::as_array)
-        .and_then(|windows| windows.first())
-        .and_then(|window| window.get("id"))
-        .and_then(Value::as_u64)
+/// The local screen data a plan was written from. Preparation and
+/// model time are measured separately from actual input receipts.
+struct Observed {
+    view: View,
+    palette: Palette,
+    began: std::time::Instant,
+    read_ms: u64,
 }
 
-/// Where a plan's detectors read, in points from the app window's corner:
-/// the one rectangle around every ROI — which lies inside the window, in the
-/// display's extent — or `None`, the whole window, when a detector reads in
-/// other units.
+impl Observed {
+    fn read(asked: &Asked, call: Call<'_>, prior: Option<&View>) -> Result<Self, ComputerUseError> {
+        let began = std::time::Instant::now();
+        let view = match prior {
+            Some(view) => view.latest(asked, call)?,
+            None => View::read(asked, call, None)?,
+        };
+        let palette = view.palette(call)?;
+        let read_ms = u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX);
+        Ok(Self {
+            view,
+            palette,
+            began,
+            read_ms,
+        })
+    }
+}
+
+/// One concrete surface for the whole run. App names alone cannot
+/// distinguish an app restart or a second window in the same process.
+#[derive(Debug, PartialEq, Eq)]
+struct View {
+    id: u64,
+    owner: u64,
+    started: u64,
+    display: u64,
+    target: String,
+    stage: Stage,
+    origin: (i32, i32),
+    separate_handshake: bool,
+}
+
+impl View {
+    fn stale() -> ComputerUseError {
+        ComputerUseError::new(
+            error_code::WINDOW_STALE,
+            "the app window changed while planning",
+        )
+    }
+
+    fn read(
+        asked: &Asked,
+        call: Call<'_>,
+        selected: Option<u64>,
+    ) -> Result<Self, ComputerUseError> {
+        let mut windows = call(
+            "listWindows",
+            json!({
+                "app": asked.app, "includeProcessStart": true, "includeReflexContext": true
+            }),
+        )?;
+        if let Some(id) = selected {
+            let listed = windows["windows"].as_array_mut().ok_or_else(Self::stale)?;
+            listed.retain(|window| window["id"] == id);
+            if listed.len() != 1 {
+                return Err(Self::stale());
+            }
+        }
+        // A helper predating the combined reply needs the separate reads.
+        // A present but incomplete reply is not a reason to change helpers.
+        let legacy;
+        let displays = if let Some(context) = windows.get("reflexContext") {
+            super::require_reflex(&context["reflex"])?;
+            context
+        } else {
+            legacy = call("displays", json!({}))?;
+            &legacy
+        };
+        let (stage, target) = plan::stage_of(displays, &windows, asked.display)
+            .map_err(ComputerUseError::invalid_argument)?;
+        let window = &windows["windows"][0];
+        let pin = |value: &Value| value.as_u64().filter(|id| *id > 0).ok_or_else(Self::stale);
+        let display = displays["displays"]
+            .as_array()
+            .and_then(|all| all.iter().find(|item| item["index"] == asked.display))
+            .ok_or_else(Self::stale)?;
+        if window["isOffscreen"] == true || window["isMinimized"] == true {
+            return Err(Self::stale());
+        }
+        Ok(Self {
+            id: pin(&window["id"])?,
+            separate_handshake: windows.get("reflexContext").is_none(),
+            owner: pin(&window["app"]["pid"])?,
+            started: pin(&windows["processStart"])?,
+            display: pin(&display["id"])?,
+            origin: (
+                i32::try_from(window["x"].as_i64().ok_or_else(Self::stale)?)
+                    .map_err(|_| Self::stale())?,
+                i32::try_from(window["y"].as_i64().ok_or_else(Self::stale)?)
+                    .map_err(|_| Self::stale())?,
+            ),
+            target,
+            stage,
+        })
+    }
+
+    /// Re-read a moved window, never a replacement process, window or display.
+    fn latest(&self, asked: &Asked, call: Call<'_>) -> Result<Self, ComputerUseError> {
+        let next = Self::read(asked, call, Some(self.id))?;
+        if self.id != next.id
+            || self.owner != next.owner
+            || self.started != next.started
+            || self.display != next.display
+            || self.target != next.target
+        {
+            return Err(Self::stale());
+        }
+        Ok(next)
+    }
+
+    fn pin(&self) -> Value {
+        json!({
+            "id": self.id, "pid": self.owner, "started": self.started,
+            "x": self.origin.0, "y": self.origin.1,
+            "width": self.stage.window.width, "height": self.stage.window.height,
+        })
+    }
+
+    /// Request just this window. The provider checks its owner before the
+    /// capture. Never substitute the desktop or another app's pixels.
+    fn palette(&self, call: Call<'_>) -> Result<Palette, ComputerUseError> {
+        let frame = call(
+            "screenshotDesktop",
+            json!({ "windowOnly": self.id, "windowOwner": self.owner, "reflexWindow": self.pin() }),
+        )?;
+        if frame["windowOnly"] != self.id
+            || frame["windowProcessStart"] != self.started
+            || frame["display"]["id"] != self.display
+            // listWindows reports points rounded to the nearest integer.
+            || frame["origin"]["x"].as_f64().map(f64::round) != Some(f64::from(self.origin.0))
+            || frame["origin"]["y"].as_f64().map(f64::round) != Some(f64::from(self.origin.1))
+        {
+            return Err(Self::stale());
+        }
+        let image = crate::computer_use::screenshot_png(&frame)
+            .and_then(|png| crate::computer_use::compare::decode_png(&png))
+            .ok_or_else(|| {
+                ComputerUseError::new(
+                    error_code::SCREENSHOT_FAILED,
+                    "the app window capture does not read",
+                )
+            })?;
+        let visible = self.stage.in_window();
+        plan::palette_of(&image, &visible).ok_or_else(|| {
+            ComputerUseError::new(
+                error_code::SCREENSHOT_FAILED,
+                "the visible part of the app window has no distinct colours to follow",
+            )
+        })
+    }
+}
+
+/// Map the reference pixels by the same rule the detector uses, with a
+/// point-sized frame. A missing or inconsistent mapping falls back to
+/// checking the whole window.
 fn acting_place(plan: &ReflexPlan, stage: &Stage) -> Option<ScreenRect> {
+    let display = PixelExtent {
+        width: u32::try_from(stage.width).ok()?,
+        height: u32::try_from(stage.height).ok()?,
+    };
     let mut around: Option<(i64, i64, i64, i64)> = None;
     for detector in &plan.detectors {
-        let roi = &detector.roi;
-        if roi.space != CoordinateSpace::Point {
-            return None;
-        }
+        let (roi, _) = frame_roi(&detector.roi, detector.color.as_ref()?, &display)?;
         let edges = (roi.x, roi.y, roi.x + roi.width, roi.y + roi.height);
         around = Some(around.map_or(edges, |(left, top, right, bottom)| {
             (
@@ -695,6 +882,13 @@ fn acting_place(plan: &ReflexPlan, stage: &Stage) -> Option<ScreenRect> {
         }));
     }
     let (left, top, right, bottom) = around?;
+    if left < stage.window.x
+        || top < stage.window.y
+        || right > stage.window.x.checked_add(stage.window.width)?
+        || bottom > stage.window.y.checked_add(stage.window.height)?
+    {
+        return None;
+    }
     // Points on a display are well inside f64's whole numbers.
     #[allow(clippy::cast_precision_loss)]
     let place = ScreenRect::new(
@@ -724,6 +918,25 @@ impl Autopilot {
         workspace: Option<PathBuf>,
         world: &mut World<'_>,
     ) -> Result<(Self, Value), ComputerUseError> {
+        Self::start_with_clock(asked, facts, workspace, world, super::steady_ms)
+    }
+
+    fn start_with_clock(
+        asked: Asked,
+        facts: DoorFacts,
+        workspace: Option<PathBuf>,
+        world: &mut World<'_>,
+        clock: impl Fn() -> u64 + Send + 'static,
+    ) -> Result<(Self, Value), ComputerUseError> {
+        super::door_opens(&DoorFacts {
+            enabled: enabled_now(&facts, world),
+            ..facts.clone()
+        })?;
+        if asked.seconds == 0 {
+            return Err(no_time());
+        }
+        super::run_policy(asked.seconds, asked.renew)?;
+        plan::check_request()?;
         if let Some(why) = world.generator.unready() {
             return Err(ComputerUseError::new(
                 error_code::UNSUPPORTED_CAPABILITY,
@@ -733,41 +946,31 @@ impl Autopilot {
                 ),
             ));
         }
-        super::door_opens(&DoorFacts {
-            enabled: enabled_now(&facts, world),
-            ..facts.clone()
-        })?;
-        let displays = (world.call)("displays", json!({}))?;
-        let windows = (world.call)("listWindows", json!({ "app": asked.app }))?;
-        let (stage, target) = plan::stage_of(&displays, &windows, asked.display)
-            .map_err(ComputerUseError::invalid_argument)?;
-        let frame = (world.call)("screenshotDesktop", json!({ "display": asked.display }))?;
-        let image = crate::computer_use::screenshot_png(&frame)
-            .and_then(|png| crate::computer_use::compare::decode_png(&png))
-            .ok_or_else(|| {
-                ComputerUseError::new(
-                    error_code::SCREENSHOT_FAILED,
-                    "the display's capture does not read",
-                )
-            })?;
-        let palette = plan::palette_of(&image, &stage).ok_or_else(|| {
-            ComputerUseError::invalid_argument(
-                "the app's window shows one colour, or none this capture shows: there is nothing for a plan to find",
-            )
+        let observed = Observed::read(&asked, world.call, None).inspect_err(|error| {
+            if error.code == error_code::UNSUPPORTED_CAPABILITY {
+                let refused = plan::unwritten(&error.code, world.generator.source());
+                (world.plans)(vec![plan::ledger_row(
+                    world.wall_ms,
+                    None,
+                    1,
+                    &asked.goal,
+                    None,
+                    None,
+                    &refused,
+                    &error.code,
+                )]);
+            }
         })?;
         let mut autopilot = Self {
             id: new_autopilot_id(),
             scope: Scope {
                 surface: Surface::MacosDesktop,
-                target,
+                target: observed.view.target.clone(),
             },
-            deadline_ms: world
-                .now_ms
-                .saturating_add(asked.seconds.saturating_mul(1_000)),
+            deadline_ms: 0,
+            clock: Box::new(clock),
             asked,
-            stage,
-            palette,
-            window: window_of(&windows),
+            observed,
             workspace,
             facts,
             epoch: 0,
@@ -785,7 +988,7 @@ impl Autopilot {
             cancelled_plans: 0,
             stop: Arc::new(AtomicBool::new(false)),
         };
-        let answer = autopilot.plan_and_start(world, None)?;
+        let answer = autopilot.plan_and_start(world)?;
         autopilot.publish();
         Ok((autopilot, answer))
     }
@@ -793,72 +996,62 @@ impl Autopilot {
     /// Ask for a plan and start it: the model's plan, the door, the helper's
     /// start, a new run under the next epoch — and the plan's ledger row,
     /// whatever became of it.
-    fn plan_and_start(
-        &mut self,
-        world: &mut World<'_>,
-        previous: Option<Previous<'_>>,
-    ) -> Result<Value, ComputerUseError> {
-        if self.deadline_ms.saturating_sub(world.now_ms) < LEAST_PLAN_WALL_MS {
-            return Err(no_time());
-        }
+    fn plan_and_start(&mut self, world: &mut World<'_>) -> Result<Value, ComputerUseError> {
+        // Capture can take longer than the caller has left.
+        self.permitted(world)?;
         let written = plan::write_plan(
             world.generator,
             &plan::Ask {
                 goal: &self.asked.goal,
                 scope: &self.scope,
-                stage: &self.stage,
-                palette: &self.palette,
-                previous,
+                stage: &self.observed.view.stage,
+                palette: &self.observed.palette,
+                seconds: self.asked.seconds,
+                renew: self.asked.renew,
+                previous: None,
             },
         );
-        // The wall counts from the first plan's start: the person's seconds
-        // are seconds of acting. A later plan runs what is left once it is
-        // written.
-        let written_at = world.now_ms.saturating_add(written.rtt_ms);
         let request_at = world.wall_ms;
-        self.start_written(world, written, written_at, request_at)
+        self.start_written(world, written, request_at)
     }
 
     /// A written plan through the door and onto the helper: the wall it has
     /// left, the door every plan passes read as it stands now, the run
     /// standing — if one still stands — stopped only once the door let the
     /// new plan through, the new run under the next epoch, and the plan's
-    /// ledger row whatever became of it. `written_at` is the steady moment
-    /// the plan was in hand, `request_at` the moment it was asked.
+    /// ledger row whatever became of it. `request_at` is when it was asked.
     fn start_written(
         &mut self,
         world: &mut World<'_>,
         written: plan::Written,
-        written_at: u64,
         request_at: i64,
     ) -> Result<Value, ComputerUseError> {
-        if self.epoch == 0 {
-            self.deadline_ms = written_at.saturating_add(self.asked.seconds.saturating_mul(1_000));
-        }
-        let seconds = self.deadline_ms.saturating_sub(written_at) / 1_000;
         self.epoch += 1;
-        let model = world.generator.model();
-        let wall_ms = request_at;
-        let row = |run: Option<&str>, outcome: &str| {
+        let model = if written
+            .answered
+            .as_ref()
+            .is_some_and(|row| !row.model.is_empty())
+        {
+            None
+        } else {
+            world.generator.model()
+        };
+        let row = |pilot: &Self, run: Option<&str>, outcome: &str| {
             plan::ledger_row(
-                wall_ms,
+                request_at,
                 run,
-                self.epoch,
-                &self.asked.goal,
-                &self.palette,
+                pilot.epoch,
+                &pilot.asked.goal,
+                Some(&pilot.observed.palette),
                 model.as_deref(),
                 &written,
                 outcome,
             )
         };
         let validated = match &written.plan {
-            Ok(_) if seconds == 0 => {
-                (world.plans)(vec![row(None, NO_TIME)]);
-                return Err(no_time());
-            }
-            Ok(validated) => validated.clone(),
+            Ok(validated) => validated,
             Err(word) => {
-                (world.plans)(vec![row(None, word)]);
+                (world.plans)(vec![row(self, None, word)]);
                 return Err(ComputerUseError::new(
                     word.clone(),
                     format!(
@@ -872,119 +1065,190 @@ impl Autopilot {
                 ));
             }
         };
-        let started = self
-            .admitted(validated, seconds, world)
-            .and_then(|admitted| {
-                if let Some(run) = &mut self.current
-                    && !run.stopped
-                {
-                    (world.call)("reflexStop", json!({ "run": run.id }))?;
-                    run.stopped = true;
-                }
-                launch(&admitted, world.call).map(|answer| (answer, admitted))
-            });
-        let (answer, admitted) = match started {
+        let (run, answer, policy) = match self.start_run(validated, world) {
             Ok(started) => started,
             Err(refusal) => {
-                (world.plans)(vec![row(None, &refusal.code)]);
+                (world.plans)(vec![row(self, None, &refusal.code)]);
                 return Err(refusal);
             }
         };
-        let id = answer
-            .get("runId")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string();
-        (world.plans)(vec![row(Some(&id), ANSWERED)]);
-        let plan = admitted.plan.plan();
-        let kept = (world.keeper)(&id);
-        let evidence = kept.0.clone();
-        let stamp = Stamp {
-            epoch: self.epoch,
-            plan_hash: plan.plan_hash.clone(),
-            forced: self.asked.forced.is_some(),
-        };
+        let id = run.id.clone();
+        let plan_hash = run.stamp.plan_hash.clone();
+        let start_ms = run.since_ms;
+        let evidence = run.watch.report().evidence.clone();
+        (world.plans)(vec![row(self, Some(&id), ANSWERED)]);
+        let ready_ms = u64::try_from(self.observed.began.elapsed().as_millis()).unwrap_or(u64::MAX);
         self.judge.tally.plans.push(json!({
             "run": id,
             "epoch": self.epoch,
-            "planHash": plan.plan_hash,
+            "planHash": plan_hash,
             "source": written.source,
             "promptVersion": plan::PROMPT_VERSION,
             "requests": written.requests,
+            "readMs": self.observed.read_ms,
             "rttMs": written.rtt_ms,
+            "readyMs": ready_ms,
             "refusals": written.refusals.len(),
         }));
         self.written.push(Written {
             run: id.clone(),
-            request_at: wall_ms,
-            since_ms: world.now_ms,
+            request_at,
+            since_ms: start_ms,
         });
         for replanned in self
             .replanned
             .iter_mut()
             .filter(|replanned| replanned.after.is_none())
         {
-            replanned.after = Some((id.clone(), world.now_ms));
+            replanned.after = Some((id.clone(), start_ms));
         }
         if let Some(old) = self.current.take() {
             self.finishing.push(old);
         }
-        self.current = Some(Run::new(&id, stamp, plan, kept, world.now_ms));
+        self.current = Some(run);
         Ok(json!({
             "runId": id,
             "state": answer.get("state").cloned().unwrap_or(Value::Null),
             AUTOPILOT: self.id,
             "epoch": self.epoch,
-            "planHash": plan.plan_hash,
-            "renew": admitted.policy.renew,
-            "runNs": admitted.policy.run_ns,
+            "planHash": plan_hash,
+            "renew": policy.renew,
+            "runNs": policy.run_ns,
             "evidence": evidence,
             "plan": {
                 "requests": written.requests,
                 "refusals": written.refusals,
+                "readMs": self.observed.read_ms,
                 "rttMs": written.rtt_ms,
+                "readyMs": ready_ms,
             },
         }))
     }
 
-    /// The door every plan passes, for the seconds left of the wall — the
-    /// operator's stop read as it stands now — and the plan written beside
-    /// the run's receipts, in the sections a Flow document carries.
-    fn admitted(
-        &self,
-        plan: ValidatedPlan,
-        seconds: u64,
+    fn check_stop(&self) -> Result<(), ComputerUseError> {
+        if self.stop.load(Ordering::SeqCst) {
+            return Err(ComputerUseError::new(
+                STOPPED,
+                "a person stopped the autopilot",
+            ));
+        }
+        plan::check_request()
+    }
+
+    fn permitted(&self, world: &mut World<'_>) -> Result<(), ComputerUseError> {
+        // A racing stop must not wait for a settings read. If the stop
+        // happens during that read, check it again before dispatch.
+        self.check_stop()?;
+        super::door_opens(&DoorFacts {
+            enabled: enabled_now(&self.facts, world),
+            stopped: world
+                .stopped
+                .clone()
+                .or_else(super::super::guard::stopped_reason)
+                .or_else(|| self.facts.stopped.clone()),
+            ..self.facts.clone()
+        })?;
+        self.check_stop()
+    }
+
+    /// The first run gets the full request. Every replacement draws from
+    /// the deadline fixed at the first dispatch, including time spent in I/O.
+    fn start_budget(&self, world: &mut World<'_>) -> Result<(u64, u64), ComputerUseError> {
+        self.permitted(world)?;
+        let now = (self.clock)();
+        let seconds = if self.epoch == 1 {
+            self.asked.seconds
+        } else {
+            Duration::from_millis(self.deadline_ms.saturating_sub(now)).as_secs()
+        };
+        if seconds == 0 {
+            return Err(no_time());
+        }
+        Ok((now, seconds))
+    }
+
+    fn start_run(
+        &mut self,
+        plan: &ValidatedPlan,
         world: &mut World<'_>,
-    ) -> Result<Admitted, ComputerUseError> {
+    ) -> Result<(Run, Value, RunPolicy), ComputerUseError> {
+        self.start_budget(world)?;
+        super::require_desktop(plan)?;
         if let Some(workspace) = &self.workspace {
             let _ = std::fs::write(
                 workspace.join(format!("reflex-auto-{}-{}.md", self.id, self.epoch)),
                 plan.plan().written_sections(),
             );
         }
-        admit_plan(
-            plan,
-            &json!({
-                "seconds": seconds,
-                "renew": self.asked.renew,
-                "display": self.asked.display,
-            }),
-            self.workspace.clone(),
-            &DoorFacts {
-                enabled: enabled_now(&self.facts, world),
-                stopped: world
-                    .stopped
-                    .clone()
-                    .or_else(|| {
-                        self.stop
-                            .load(Ordering::SeqCst)
-                            .then(|| STOPPED.to_string())
-                    })
-                    .or_else(super::super::guard::stopped_reason)
-                    .or_else(|| self.facts.stopped.clone()),
-                ..self.facts.clone()
-            },
-        )
+        let id = super::new_run_id();
+        let mut params = super::start_params(plan, self.asked.display, &id);
+        params["reflexWindow"] = self.observed.view.pin();
+        if self.observed.view.latest(&self.asked, world.call)? != self.observed.view {
+            return Err(View::stale());
+        }
+        if self.observed.view.separate_handshake {
+            self.check_stop()?;
+            super::handshake(world.call)?;
+        }
+        if self.epoch > 1 {
+            self.start_budget(world)?;
+        }
+        if let Some(run) = &mut self.current
+            && !run.stopped
+        {
+            (world.call)("reflexStop", json!({ "run": run.id }))?;
+            run.stopped = true;
+        }
+        if self.epoch > 1 {
+            // Stop and registration use the same lock. A stop before this
+            // point sets the flag checked below. A later stop sees this id.
+            let mut pilots = registry().lock().unwrap_or_else(PoisonError::into_inner);
+            let pilot = pilots.get_mut(&self.id).ok_or_else(|| {
+                ComputerUseError::new(STOPPED, "the autopilot is no longer registered")
+            })?;
+            pilot.pending = Some(id.clone());
+        }
+        let (start_ms, seconds) = self.start_budget(world)?;
+        let policy = super::run_policy(seconds, self.asked.renew)?;
+        if self.epoch == 1 {
+            self.deadline_ms = start_ms.saturating_add(seconds.saturating_mul(1_000));
+        }
+        self.check_stop()?;
+        let answer = launch(&id, params, &policy, world.call);
+        // Stop can reach the helper before it has registered the start.
+        // Stop this id again on return and drain even a refused start:
+        // the helper may have issued receipts before it saw cancellation.
+        let result = if self.epoch > 1 {
+            self.permitted(world).and_then(|()| {
+                if (self.clock)() >= self.deadline_ms {
+                    Err(no_time())
+                } else {
+                    answer
+                }
+            })
+        } else {
+            answer
+        };
+        let plan = plan.plan();
+        let stamp = Stamp {
+            epoch: self.epoch,
+            plan_hash: plan.plan_hash.clone(),
+            forced: self.asked.forced.is_some(),
+        };
+        let make_run =
+            |world: &mut World<'_>| Run::new(&id, stamp, plan, (world.keeper)(&id), start_ms);
+        match result {
+            Ok(answer) => Ok((make_run(world), answer, policy)),
+            Err(error) if self.epoch == 1 => Err(error),
+            Err(error) => {
+                let _ = (world.call)("reflexStop", json!({ "run": id }));
+                let mut run = make_run(world);
+                run.stopped = true;
+                run.watch.cancel();
+                self.finishing.push(run);
+                Err(error)
+            }
+        }
     }
 
     /// Why the autopilot ended, once it has: `{reason, said}`.
@@ -1017,11 +1281,7 @@ impl Autopilot {
         }
     }
 
-    /// One collect: every run's watch passes — a stopped run's until its
-    /// receipts are on disk — the decision the pass settled carried out, the
-    /// escalation counted, the labels whose window closed written. True
-    /// once the autopilot ended and every run's watch is done.
-    pub(crate) fn tick(&mut self, world: &mut World<'_>) -> bool {
+    fn check_controls(&mut self, world: &mut World<'_>) {
         if self.judge.tally.ended.is_none() {
             if !(world.enabled)() {
                 self.end(
@@ -1033,11 +1293,24 @@ impl Autopilot {
                 self.end(world, STOPPED, "a person stopped the autopilot");
             } else if let Some(reason) = world.stopped.clone() {
                 self.end(world, &reason, "the operator is stopped");
-            } else if world.now_ms >= self.deadline_ms {
+            } else if let Err(error) = super::super::input_policy::ensure_current() {
+                self.end(world, &error.code, &error.message);
+            } else if (self.clock)() >= self.deadline_ms {
                 self.end(world, NO_TIME, "the autopilot's wall ended");
             }
         }
+    }
+
+    /// One collect: every run's watch passes — a stopped run's until its
+    /// receipts are on disk — the decision the pass settled carried out, the
+    /// escalation counted, the labels whose window closed written. True
+    /// once the autopilot ended and every run's watch is done.
+    pub(crate) fn tick(&mut self, world: &mut World<'_>) -> bool {
+        self.check_controls(world);
         self.pass_every_run(world);
+        if super::super::input_policy::capture().revoked() || self.stop.load(Ordering::SeqCst) {
+            self.check_controls(world);
+        }
         self.mind_the_cover(world);
         if self.judge.tally.ended.is_none()
             && let Some(reason) = self
@@ -1049,7 +1322,7 @@ impl Autopilot {
             // person's input, a full queue — and nothing re-plans after it.
             self.end(world, &reason, "the helper ended the run");
         }
-        self.act_on_what_settled(world);
+        self.act_on_what_settled(world, true);
         let done = self.judge.tally.ended.is_some()
             && self.current.is_none()
             && self.finishing.iter().all(|run| run.done);
@@ -1066,7 +1339,19 @@ impl Autopilot {
     /// showed, and its age is the reading's. Only the run standing settles
     /// here; a run finishing settles at its collect, as before.
     pub(crate) fn settle(&mut self, world: &mut World<'_>) {
+        if self.judge.tally.ended.is_some()
+            || (self.planning.is_none()
+                && self.judge.carry.is_none()
+                && self
+                    .current
+                    .as_ref()
+                    .is_none_or(|run| run.watch.in_flight.is_none()))
+        {
+            return;
+        }
+        self.check_controls(world);
         if self.judge.tally.ended.is_some() {
+            self.publish();
             return;
         }
         let running = self.running();
@@ -1094,14 +1379,14 @@ impl Autopilot {
                 super::publish(&run.id, run.watch.report().clone());
             }
         }
-        self.act_on_what_settled(world);
+        self.act_on_what_settled(world, false);
         self.publish();
     }
 
     /// What a collect or a settle left to do: the decision it settled is
     /// carried out, three unusable answers running end the autopilot, and a
     /// plan written meanwhile is started.
-    fn act_on_what_settled(&mut self, world: &mut World<'_>) {
+    fn act_on_what_settled(&mut self, world: &mut World<'_>, collected: bool) {
         if let Some(carry) = self.judge.carry.take()
             && self.judge.tally.ended.is_none()
             && self.current.as_ref().is_some_and(|run| run.id == carry.run)
@@ -1116,7 +1401,7 @@ impl Autopilot {
             );
         }
         if self.judge.tally.ended.is_none() {
-            self.poll_plan(world);
+            self.poll_plan(world, collected);
         }
     }
 
@@ -1194,7 +1479,7 @@ impl Autopilot {
                 failed: false,
             });
         }
-        let (plan, outcomes) = (run.plan.clone(), run.outcomes.clone());
+        let previous = run.previous();
         if carry.chosen == PAUSE {
             self.cancel_plan();
             if let Some(mut run) = self.current.take() {
@@ -1207,14 +1492,7 @@ impl Autopilot {
                 return;
             }
         }
-        self.queue_plan(
-            world,
-            Previous {
-                plan: &plan,
-                outcomes: &outcomes,
-            },
-            true,
-        );
+        self.queue_plan(world, previous, true);
     }
 
     /// Ask for a later plan without waiting for it: one at a time — a plan
@@ -1222,28 +1500,15 @@ impl Autopilot {
     /// wall, remembered beside the run and the scene it was asked on.
     /// `judged` says the reflex decision asked for it, so the seat must
     /// still apply when its answer comes.
-    fn queue_plan(&mut self, world: &mut World<'_>, previous: Previous<'_>, judged: bool) {
+    fn queue_plan(&mut self, world: &mut World<'_>, previous: Previous, judged: bool) {
         if self.planning.is_some() {
             return;
         }
-        let left_ms = self.deadline_ms.saturating_sub(world.now_ms);
-        if left_ms < LEAST_PLAN_WALL_MS {
-            let refused = no_time();
-            self.end(world, &refused.code, &refused.message);
-            return;
-        }
-        let answer = world.generator.plan_later(
-            &plan::Ask {
-                goal: &self.asked.goal,
-                scope: &self.scope,
-                stage: &self.stage,
-                palette: &self.palette,
-                previous: Some(previous),
-            },
-            Duration::from_millis(left_ms).min(Duration::from_secs(self.asked.seconds)),
-        );
         self.planning = Some(Replanning {
-            answer,
+            next: NextPlan::Screen {
+                previous: Box::new(previous),
+                waiting: false,
+            },
             run: self.current.as_ref().map(|run| run.id.clone()),
             scene: self
                 .current
@@ -1253,6 +1518,54 @@ impl Autopilot {
             judged,
             request_at: world.wall_ms,
         });
+    }
+
+    /// Refresh once, then give only the remaining wall to the writer. A
+    /// transient blank never replays the initial palette or stops a valid
+    /// run. An identity or permission failure is terminal.
+    fn read_for_plan(&mut self, world: &mut World<'_>) -> Result<(), ComputerUseError> {
+        let Some(planning) = self.planning.as_mut() else {
+            return Ok(());
+        };
+        let NextPlan::Screen { previous, waiting } = &mut planning.next else {
+            return Ok(());
+        };
+        let left = self.deadline_ms.saturating_sub((self.clock)());
+        if left < LEAST_PLAN_WALL_MS {
+            return Err(no_time());
+        }
+        self.observed = match Observed::read(&self.asked, world.call, Some(&self.observed.view)) {
+            Ok(observed) => observed,
+            Err(error) if error.code == error_code::SCREENSHOT_FAILED => {
+                *waiting = true;
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+        if !(world.enabled)() || self.stop.load(Ordering::SeqCst) {
+            return Err(super::super::input_policy::revoked());
+        }
+        super::super::input_policy::ensure_current()?;
+        let left = self.deadline_ms.saturating_sub((self.clock)());
+        if left < LEAST_PLAN_WALL_MS {
+            return Err(no_time());
+        }
+        planning.request_at = world.wall_ms;
+        planning.next = NextPlan::Writing(world.generator.plan_later(
+            &plan::Ask {
+                goal: &self.asked.goal,
+                scope: &self.scope,
+                stage: &self.observed.view.stage,
+                palette: &self.observed.palette,
+                seconds: left / 1_000,
+                renew: self.asked.renew,
+                previous: Some(previous),
+            },
+            Duration::from_millis(left).min(Duration::from_secs(self.asked.seconds)),
+        ));
+        planning.receive().map_err(|word| {
+            ComputerUseError::new(word, "the background plan writer ended without an answer")
+        })
     }
 
     /// Withdraw the plan being written, if one is: its answer is never
@@ -1270,10 +1583,28 @@ impl Autopilot {
     /// then. A premise that changed ends the autopilot — a plan for another
     /// scene is never run — a reading too old to prove the scene holds the
     /// plan for the next one, and a writer that went ends it by its word.
-    fn poll_plan(&mut self, world: &mut World<'_>) {
-        let Some(planning) = self.planning.as_ref() else {
+    fn poll_plan(&mut self, world: &mut World<'_>, collected: bool) {
+        let Some(planning) = self.planning.as_mut() else {
             return;
         };
+        if let Err(word) = planning.receive() {
+            self.end(
+                world,
+                &word,
+                "the background plan writer ended without an answer",
+            );
+            return;
+        }
+        // Recheck the standing seat at every collect and immediately upon
+        // a reply. A blank frame is sampled only once per collect.
+        if !collected
+            && matches!(
+                planning.next,
+                NextPlan::Writing(_) | NextPlan::Screen { waiting: true, .. }
+            )
+        {
+            return;
+        }
         let applicable = !planning.judged
             || match self.asked.forced {
                 Some(mode) => mode.applies_with(true),
@@ -1298,7 +1629,7 @@ impl Autopilot {
                 return Err(Why::EpochMismatch);
             }
             if snapshot.capture.is_none()
-                || reflex_decide::age_at(snapshot, world.now_ms)
+                || reflex_decide::age_at(snapshot, (self.clock)())
                     .is_none_or(|age| age > REFLEX_APPLY_MAX_AGE_MS)
             {
                 return Err(Why::Stale);
@@ -1326,20 +1657,31 @@ impl Autopilot {
                 return;
             }
         }
-        let written = match planning.answer.poll() {
-            Ok(None) => return,
-            Ok(Some(written)) => written,
-            Err(word) => {
-                self.end(
-                    world,
-                    &word,
-                    "the background plan writer ended without an answer",
-                );
+        if matches!(planning.next, NextPlan::Screen { .. }) {
+            self.check_controls(world);
+            if self.judge.tally.ended.is_some() {
                 return;
             }
+            if let Err(error) = self.read_for_plan(world) {
+                self.end(world, &error.code, &error.message);
+                return;
+            }
+        }
+        if !self
+            .planning
+            .as_ref()
+            .is_some_and(|plan| matches!(plan.next, NextPlan::Ready(_)))
+        {
+            return;
+        }
+        let Some(Replanning {
+            next: NextPlan::Ready(written),
+            request_at,
+            ..
+        }) = self.planning.take()
+        else {
+            return;
         };
-        let request_at = planning.request_at;
-        self.planning = None;
         if let Some(run) = &self.current {
             let to = run.last_ms();
             let before = run.share_between(to.saturating_sub(REFLEX_REPLAN_COMPARE_MS), to);
@@ -1351,8 +1693,7 @@ impl Autopilot {
                 replan.before = before;
             }
         }
-        let written_at = world.now_ms;
-        if let Err(refusal) = self.start_written(world, written, written_at, request_at) {
+        if let Err(refusal) = self.start_written(world, *written, request_at) {
             self.end(world, &refusal.code, &refusal.message);
         }
     }
@@ -1365,16 +1706,14 @@ impl Autopilot {
     /// for the person, the hand still. A window list that does not read, or
     /// a window not on it, is the helper's own boundary to answer, as before.
     fn mind_the_cover(&mut self, world: &mut World<'_>) {
-        let Some(window) = self.window else {
-            return;
-        };
+        let window = self.observed.view.id;
         let Some(run) = self.current.as_ref().filter(|run| run.standing()) else {
             return;
         };
         if self.judge.tally.ended.is_some() {
             return;
         }
-        let local = acting_place(&run.plan, &self.stage);
+        let local = acting_place(&run.plan, &self.observed.view.stage);
         let needs = Needs::Under(REFLEX_COVER_STOP_PERMILLE);
         let covered = crate::computer_use::marks::desktop_windows(world.call)
             .ok()
@@ -1389,7 +1728,7 @@ impl Autopilot {
         self.cancel_plan();
         let _ = (world.call)("reflexStop", json!({ "run": run.id }));
         run.stopped = true;
-        let (plan, outcomes) = (run.plan.clone(), run.outcomes.clone());
+        let previous = run.previous();
         self.finishing.push(run);
         let wall = world.wall_ms;
         let at = move || wall;
@@ -1408,23 +1747,7 @@ impl Autopilot {
             &mut *world.cover,
         );
         match uncovered {
-            Ok(Uncovered::Clear { .. }) => {
-                // The window may stand elsewhere now: the next plan is
-                // written for where it is.
-                let displays = (world.call)("displays", json!({}));
-                let windows = (world.call)("listWindows", json!({ "app": self.asked.app }));
-                if let (Ok(displays), Ok(windows)) = (displays, windows)
-                    && let Ok((stage, _)) =
-                        plan::stage_of(&displays, &windows, self.asked.display)
-                {
-                    self.stage = stage;
-                }
-                let previous = Previous {
-                    plan: &plan,
-                    outcomes: &outcomes,
-                };
-                self.queue_plan(world, previous, false);
-            }
+            Ok(Uncovered::Clear { .. }) => self.queue_plan(world, previous, false),
             Ok(Uncovered::Held { held, over }) => self.end(
                 world,
                 COVERED,
@@ -1585,6 +1908,7 @@ impl Autopilot {
                 "run": run.id, "epoch": run.stamp.epoch, "planHash": run.stamp.plan_hash,
             })),
             "planning": self.planning.is_some(),
+            "waitingForScreen": self.planning.as_ref().is_some_and(|plan| matches!(plan.next, NextPlan::Screen { waiting: true, .. })),
             "cancelledPlans": self.cancelled_plans,
             "planAccountingComplete": self.planning.is_none() && self.cancelled_plans == 0,
             "l1": { "forced": self.asked.forced.map(JevMode::key) },
@@ -1600,29 +1924,36 @@ impl Autopilot {
     }
 
     fn publish(&self) {
+        let registration = Registered {
+            stop: Arc::clone(&self.stop),
+            current: self.current.as_ref().map(|run| run.id.clone()),
+            pending: None,
+            report: self.rendered(),
+            runs: self
+                .finishing
+                .iter()
+                .chain(&self.current)
+                .map(|run| run.id.clone())
+                .collect(),
+        };
         registry()
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(
-                self.id.clone(),
-                Registered {
-                    stop: Arc::clone(&self.stop),
-                    current: self.current.as_ref().map(|run| run.id.clone()),
-                    report: self.rendered(),
-                    runs: self
-                        .finishing
-                        .iter()
-                        .chain(&self.current)
-                        .map(|run| run.id.clone())
-                        .collect(),
-                },
-            );
+            .insert(self.id.clone(), registration);
     }
 
     /// The helper's session went: nothing more can be read of any run, and
     /// the autopilot ends on it.
     fn lost_the_session(&mut self) {
         self.cancel_plan();
+        if let Some(run) = self.current.take() {
+            self.finishing.push(run);
+        }
+        for run in self.finishing.iter_mut().filter(|run| !run.done) {
+            run.watch.unverified();
+            run.done = true;
+            super::publish(&run.id, run.watch.report().clone());
+        }
         if self.judge.tally.ended.is_none() {
             self.judge.tally.ended = Some(json!({
                 "reason": SESSION, "said": "the helper's session ended",
@@ -1630,6 +1961,15 @@ impl Autopilot {
         }
         self.publish();
     }
+}
+
+/// Wait for a decision or plan, at most until the next session check.
+fn wait_for_reply(next_collect: std::time::Instant) -> bool {
+    let Some(left) = next_collect.checked_duration_since(std::time::Instant::now()) else {
+        return false;
+    };
+    std::thread::park_timeout(left.min(Duration::from_millis(REFLEX_SETTLE_MS)));
+    std::time::Instant::now() < next_collect
 }
 
 /// `reflex-auto`, as the window answers it: the first plan run on this
@@ -1651,37 +1991,54 @@ pub(crate) fn begin(
     let wire = Wire::of_this_machine();
     let ask = super::asker(wire.clone(), workspace.clone());
     let setup = generator;
+    let mut epoch = super::super::session_epoch();
     let (autopilot, answer) = {
+        // Bind the collector when the helper answers. Writing the plan's
+        // ledger row can outlast this session.
+        let mut starting = |method: &str, params: Value| {
+            let answer = call(method, params)?;
+            if method == "reflexStart" {
+                epoch = super::super::session_epoch();
+            }
+            Ok(answer)
+        };
         let mut generator = LiveWriter::window(setup.clone());
         let mut roads = Roads::of(&wire, workspace.clone());
-        let mut world = roads.world(call, &ask, &mut generator, &mut enabled);
+        let mut world = roads.world(&mut starting, &ask, &mut generator, &mut enabled);
         Autopilot::start(asked, facts, workspace.clone(), &mut world)?
     };
     let input_policy = super::super::input_policy::capture();
     std::thread::spawn(move || {
         let _input_policy = super::super::input_policy::enter_captured(input_policy);
         let mut autopilot = autopilot;
+        let id = autopilot.id.clone();
+        let mut call = super::collector_call(epoch, |run| {
+            registry()
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(&id)
+                .is_some_and(|registered| registered.owns(run))
+        });
         let mut generator = plan::Background::window(setup);
         let mut roads = Roads::of(&wire, workspace);
         loop {
-            if !super::super::session_stands() {
+            if !super::super::session_stands() || super::super::session_epoch() != epoch {
                 autopilot.lost_the_session();
                 return;
             }
-            let mut call = |method: &str, params: Value| super::super::call(method, params);
             let mut world = roads.world(&mut call, &ask, &mut generator, &mut enabled);
+            let next = std::time::Instant::now() + Duration::from_millis(REFLEX_COLLECT_MS);
             if autopilot.tick(&mut world) {
                 return;
             }
-            // Between collects, what came back is carried out as it comes
-            // (t-22110): an answer, a written plan — the helper is not read.
-            for _ in 0..REFLEX_COLLECT_MS / REFLEX_SETTLE_MS {
-                std::thread::sleep(Duration::from_millis(REFLEX_SETTLE_MS));
-                if !super::super::session_stands() {
+            // A reply unblocks this thread after sending. A pending unpark
+            // token also covers replies that arrived just before the wait.
+            // An early wake never advances the regular collection deadline.
+            while wait_for_reply(next) {
+                if !super::super::session_stands() || super::super::session_epoch() != epoch {
                     autopilot.lost_the_session();
                     return;
                 }
-                let mut call = |method: &str, params: Value| super::super::call(method, params);
                 let mut world = roads.world(&mut call, &ask, &mut generator, &mut enabled);
                 autopilot.settle(&mut world);
             }

@@ -83,11 +83,52 @@ fn structured_marks_revoke_the_pixel_diff_baseline() {
         0,
         false,
     );
-    let answer = structured_look(&request, Map::new(), &mut |_, _| Ok(frame()), 0, next_seq())
-        .unwrap()
-        .unwrap();
+    let Structured::Answer(answer) =
+        structured_look(&request, Map::new(), &mut |_, _| Ok(frame()), 0, next_seq()).unwrap()
+    else {
+        panic!("readable controls need no capture")
+    };
     assert!(answer["changed"].is_null());
     assert!(take_last(&resolved).is_none());
+}
+
+#[test]
+fn a_treeless_first_look_uses_its_own_capture_without_another_tree_walk() {
+    let mut empty = frame();
+    empty["snapshot"][ELEMENTS_KEY] = json!([]);
+    let captured = with_picture(empty);
+    let mut calls = Vec::new();
+    let answer = observe_with(
+        &params("structured-one-capture"),
+        &super::super::eye::Memory::new(),
+        &mut |method, request| {
+            calls.push(method.to_owned());
+            match method {
+                "getAppState" => {
+                    if cfg!(target_os = "macos") {
+                        assert_eq!(request["captureIfEmpty"], true);
+                    }
+                    Ok(captured.clone())
+                }
+                "readText" => {
+                    assert_eq!(
+                        request["capturedFrame"]["window"],
+                        captured["snapshot"]["window"]
+                    );
+                    assert_eq!(
+                        request["capturedFrame"]["screenshot"],
+                        captured["screenshot"]
+                    );
+                    Ok(json!({"capturedFrame": true, "pixelTextPins": true, "lines": []}))
+                }
+                _ => panic!("unexpected {method}"),
+            }
+        },
+        &mut |_| panic!("no timer should run"),
+    )
+    .expect("a captured frame");
+    assert_eq!(calls, ["getAppState", "readText"]);
+    assert!(answer["screenshot"].is_null());
 }
 
 #[test]

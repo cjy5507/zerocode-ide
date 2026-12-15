@@ -53,7 +53,7 @@ struct PerceptionPalette {
                 for level in low...high { masks[channel * 256 + level] |= bit }
             }
         }
-        for (at, item) in spec.classes.enumerated() { accept(item, bit: 1 << UInt16(at)) }
+        for (at, item) in spec.classes.enumerated() { accept(item, bit: Self.classMask(at + 1)) }
         if let ground = spec.ground { accept(ground, bit: Self.groundBit) }
         self.masks = masks
         classes = spec.classes.count
@@ -65,10 +65,18 @@ struct PerceptionPalette {
         try masks.withUnsafeBufferPointer { try body($0.baseAddress!) }
     }
 
+    static func classMask(_ index: Int) -> UInt16 { 1 << (index - 1) }
+
+    /// The disjoint palettes guarantee that at most one bit survives.
+    @inline(__always)
+    static func matching(_ pixel: UInt32, _ masks: UnsafePointer<UInt16>) -> UInt16 {
+        masks[Int((pixel >> 16) & 0xFF)] & masks[256 + Int((pixel >> 8) & 0xFF)] & masks[512 + Int(pixel & 0xFF)]
+    }
+
     /// The class a pixel is (1-based), `ground`, or `foreign`.
     @inline(__always)
     static func classify(_ pixel: UInt32, _ masks: UnsafePointer<UInt16>) -> Int {
-        let hit = masks[Int((pixel >> 16) & 0xFF)] & masks[256 + Int((pixel >> 8) & 0xFF)] & masks[512 + Int(pixel & 0xFF)]
+        let hit = matching(pixel, masks)
         if hit == 0 { return foreign }
         if hit & groundBit != 0 { return ground }
         return hit.trailingZeroBitCount + 1

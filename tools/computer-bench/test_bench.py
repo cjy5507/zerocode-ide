@@ -270,6 +270,8 @@ class Bench(unittest.TestCase):
         self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
         words = [words for _dir, words in self.calls()]
         self.assertIn("quit --app TextEdit --json", words)
+        after_quit = words[words.index("quit --app TextEdit --json") + 1:]
+        self.assertFalse(any(line.startswith("wait-for --app TextEdit --window") for line in after_quit))
         self.assertNotIn("quit --app TextEdit --force --json", words, "a quit that went needs no force")
         # The person opens their own TextEdit while zo runs: a pid the run did not open.
         (self.state / "calls-evidence").unlink()

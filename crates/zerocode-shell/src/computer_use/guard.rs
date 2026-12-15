@@ -33,6 +33,28 @@ static STOPPED: Mutex<Stop> = Mutex::new(Stop {
     unconfirmed: false,
 });
 static STOP_GENERATION: AtomicU64 = AtomicU64::new(0);
+static STOP_CHANGED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+fn revoke_requests() {
+    STOP_GENERATION.fetch_add(1, Ordering::AcqRel);
+    STOP_CHANGED.notify_waiters();
+}
+
+/// Read before dispatch, so even a stop lifted while this request is still
+/// waiting for its first resource invalidates the original request.
+pub(crate) fn arrival() -> (u64, Option<String>) {
+    let held = stopped();
+    (stop_generation(), held.reason.clone())
+}
+
+/// Subscribe before checking the generation. A stop between those operations
+/// either changes the comparison or wakes the already-created future.
+pub(crate) async fn stopped_after(generation: u64) {
+    let changed = STOP_CHANGED.notified();
+    if stop_generation() == generation {
+        changed.await;
+    }
+}
 
 fn stopped() -> std::sync::MutexGuard<'static, Stop> {
     STOPPED
@@ -141,7 +163,7 @@ pub fn adopt(reason: &str) -> bool {
     let takes =
         held.reason.is_none() || (!persons(held.reason.as_deref()) && persons(Some(reason)));
     if takes {
-        STOP_GENERATION.fetch_add(1, Ordering::AcqRel);
+        revoke_requests();
         held.reason = Some(reason.to_string());
         held.revision += 1;
         held.unconfirmed = false;
@@ -213,7 +235,7 @@ pub fn stop_hearing(
         let made = !persons(held.reason.as_deref()) || persons(Some(reason));
         let marked_before = held.reason.is_some() && held.unconfirmed;
         if made {
-            STOP_GENERATION.fetch_add(1, Ordering::AcqRel);
+            revoke_requests();
             held.reason = Some(reason.to_string());
             held.revision += 1;
             held.unconfirmed = marked_before || !persons(Some(reason));

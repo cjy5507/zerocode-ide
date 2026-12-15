@@ -46,6 +46,7 @@ final class ScreenEye: NSObject, SCStreamOutput, SCStreamDelegate, EyeFeed, @unc
     private let firstFrame = DispatchSemaphore(value: 0)
     private var ring: EyeRing
     private var stream: SCStream?
+    private var closed = false
     private var failure: String?
     // The newest frame and the repaint it came with; its answer, once encoded.
     private var newest: CVPixelBuffer?
@@ -305,6 +306,7 @@ final class ScreenEye: NSObject, SCStreamOutput, SCStreamDelegate, EyeFeed, @unc
     private func end() {
         stateLock.lock()
         let stream = self.stream
+        closed = true
         self.stream = nil
         newest = nil
         encoded = nil
@@ -421,23 +423,33 @@ final class ScreenEye: NSObject, SCStreamOutput, SCStreamDelegate, EyeFeed, @unc
         let dirty = Self.rects(info[.dirtyRects])
         let atMs = Self.nowMs()
         let space = Self.colorSpace(pixels)
-        let now = DesktopScreen.geometry(of: display.id)
+        // The capture queue is serial. Retain the previous buffer for the
+        // exact comparison, letting readers use the last complete snapshot.
         stateLock.lock()
-        let per = unitsPerPoint ?? EyeFrameSize.unitsPerPoint(
+        let previous = newest
+        let knownScale = unitsPerPoint
+        stateLock.unlock()
+        let repaint = EyePixels.isRepaint(previous, pixels)
+        let per = knownScale ?? EyeFrameSize.unitsPerPoint(
             firstExtent: dirty.map(\.maxX).max(),
             frameWidth: width,
             displayBounds: display.bounds,
             displayScale: display.scale
         )
-        unitsPerPoint = per
         // A frame that names nothing changed everywhere.
         let rects = dirty.isEmpty
             ? [display.bounds]
             : dirty.map { EyeFrameSize.onScreen($0, unitsPerPoint: per, displayBounds: display.bounds) }
-        // The stream can repeat a whole-display invalidation at startup.
-        // Only identical pixels are a repeat: time since opening says
-        // nothing about whether a real scene transition happened.
-        if EyePixels.isRepaint(newest, pixels) {
+        let now = DesktopScreen.geometry(of: display.id)
+        stateLock.lock()
+        // Closing can race the comparison. A first frame, however, can
+        // arrive before startCapture has returned the stream to begin().
+        guard !closed, failure == nil else {
+            stateLock.unlock()
+            return
+        }
+        unitsPerPoint = per
+        if repaint {
             newestSeq = ring.note(rects: rects, atMs: atMs).seq
         }
         newest = pixels

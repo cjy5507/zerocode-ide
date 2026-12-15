@@ -293,7 +293,7 @@ class RedFirst(unittest.TestCase):
         self.assertIn("the wall starts at the goal", failed(reflex.verdict(short, VALUES, LIMITS)))
 
     def test_trace_overflow_cannot_claim_a_verified_apm(self):
-        for change in ({"verified": False}, {"through": 3}):
+        for change in ({"verified": False}, {"through": 3}, {"ended": False}, {"writeFailures": 1}):
             record = clean()
             record["ended"]["report"].update(change)
             verdict = reflex.verdict(record, VALUES, LIMITS)
@@ -301,6 +301,25 @@ class RedFirst(unittest.TestCase):
             self.assertIn("the trace is whole", failed(verdict))
             self.assertIsNone(reflex.measure(record, VALUES, LIMITS)["verified_apm"])
         self.assertIsNotNone(reflex.measure(clean(), VALUES, LIMITS)["verified_apm"])
+
+    def test_receipt_sequence_and_terminal_status_are_verified_for_each_run(self):
+        for part, change in (("receipt", {"seq": 2}), ("receipt", {"run": "other"}),
+                             ("status", {"reason": "interrupted"}), ("status", {"othersHeard": 1}),
+                             ("status", {"state": "running"}), ("status", {"monitor": "unavailable"}),
+                             ("early", {"runId": "rx-2"}), ("end", {"runs": []})):
+            with self.subTest(part=part, change=change):
+                record = piloted()
+                early = record["ended"]["runs"][0]
+                items = {"receipt": record["receipts"][0], "status": early["status"],
+                         "early": early, "end": record["ended"]}
+                items[part].update(change)
+                self.assertNotEqual(reflex.verdict(record, VALUES, LIMITS)["verdict"], "pass")
+
+    def test_the_driver_can_report_a_stop_before_the_runner_hears_of_it(self):
+        for change in ({"stop": {}}, {"stoppedBy": "stop"}, {"startedNothing": True}):
+            record = clean()
+            record["ended"].update(change)
+            self.assertEqual(reflex.verdict(record, VALUES, LIMITS)["verdict"], "aborted")
 
     def test_a_judgment_only_done_is_not_a_success_sample(self):
         # Every leaf says done and the run reports itself verified, but the
@@ -852,6 +871,62 @@ class RealtimeTimings(unittest.TestCase):
 
 
 class DeliveryTimings(unittest.TestCase):
+    def test_first_success_uses_actual_delivery_and_only_first_attempts_after_scene_changes(self):
+        record = clean()
+        first = reflex.hits(record)[0]
+        measured = reflex.measure(record, VALUES, LIMITS)
+        self.assertEqual(measured["goal_to_first_hit_ms"], (first["rxNs"]-T0) / MS)
+        changes = measured["scene_to_first_hit_ms"]
+        self.assertGreater(changes["n"], 0)
+        self.assertEqual(changes["p50"], 150.5)
+        first["judged"] = {"miss": "off"}
+        later = reflex.hits(record)[0]
+        measured = reflex.measure(record, VALUES, LIMITS)
+        self.assertEqual(measured["goal_to_first_hit_ms"], (later["rxNs"] - T0) / MS)
+        self.assertGreater(measured["goal_to_first_hit_ms"], measured["goal_to_first_press_ms"])
+        record["frames"] = []
+        self.assertEqual(reflex.measure(record, VALUES, LIMITS)["scene_to_first_hit_ms"], reflex.spread([]))
+        for event in reflex.hits(record):
+            event["rxNs"] = 0
+        self.assertIsNone(reflex.measure(record, VALUES, LIMITS)["goal_to_first_hit_ms"])
+
+    def test_scene_timing_excludes_a_miss_followed_by_a_hit_in_the_same_scene(self):
+        record = clean()
+        measured = reflex.measure(record, VALUES, LIMITS)
+        phase = reflex.due(record, VALUES, LIMITS)["transitions"][0]
+        attempts = [event for event in reflex.presses(record)
+                    if reflex.phase_of(record, event["evNs"])["index"] == phase]
+        self.assertGreater(len(attempts), 1)
+        attempts[0]["judged"] = {"miss": "off"}
+        changed = reflex.measure(record, VALUES, LIMITS)
+        self.assertEqual(changed["scene_to_first_hit_ms"]["n"], measured["scene_to_first_hit_ms"]["n"] - 1)
+        self.assertEqual(changed["decisions_due"], measured["decisions_due"])
+        self.assertEqual(changed["decisions"], measured["decisions"] - 1)
+
+    def test_action_timings_use_the_reported_kind_independently_of_the_action_name(self):
+        record = clean()
+        for entry in record["receipts"]:
+            entry["kind"] = "click" if entry["downHostNs"] else "move"
+            entry["actionId"] = "arbitrary-id"
+        measured = reflex.measure(record, VALUES, LIMITS)
+        for kind in ("click", "move"):
+            self.assertEqual(measured["leaves"][kind]["outcomes"]["done"], measured["hits"])
+
+    def test_between_actions_never_bridges_a_restart_missing_receipt_or_unposted_work(self):
+        def done(seq, ended, delivered, first):
+            return {"run": "a", "seq": seq, "outcome": "done", "endedHostNs": ended * MS,
+                    "decidedDeliveredHostNs": delivered * MS, "firstEventHostNs": first * MS}
+        before, current = done(1, 190, 100, 125), done(2, 300, 205, 220)
+        result = reflex.between_actions([before, current])
+        self.assertEqual(result["to_observation_ms"], reflex.spread([15]))
+        self.assertEqual(result["to_input_ms"], reflex.spread([30]))
+        overlap = reflex.between_actions([before, done(2, 300, 185, 210)])
+        self.assertEqual(overlap["observations_before_end"], 1)
+        self.assertEqual(overlap["to_observation_ms"]["n"], 0)
+        for change in ({"run": "b"}, {"seq": 3}, {"outcome": "failed"},
+                       {"firstEventHostNs": 0}, {"firstEventHostNs": True}):
+            self.assertEqual(reflex.between_actions([before, {**current, **change}])["to_input_ms"]["n"], 0)
+
     def test_event_posting_and_receiving_have_separate_latency(self):
         record = clean()
         measured = reflex.measure(record, VALUES, LIMITS)
@@ -900,6 +975,9 @@ class DeliveryTimings(unittest.TestCase):
             summary = tally.summarize_reflex([row], VALUES)
             entry = next(iter(summary.values()))
             self.assertEqual(row["press_to_receive_ms"]["n"], row["hits"])
+            self.assertGreater(row["goal_to_first_hit_ms"], row["goal_to_first_press_ms"])
+            self.assertEqual(entry["median_scene_to_first_hit_p95"], 150.5)
+            self.assertGreater(entry["scene_to_first_hit_n"], 0)
             self.assertEqual(entry["median_press_to_receive_p50"], 0.5)
             self.assertEqual(entry["median_appear_to_receive_p95"], 150.5)
             self.assertEqual(entry["press_to_receive_n"], row["hits"])
@@ -909,11 +987,14 @@ class DeliveryTimings(unittest.TestCase):
             for text in ("appear→receive", "press→receive", "run medians", "150.5", "0.5"):
                 self.assertIn(text, rendered)
 
-            for name in ("press_to_receive_ms", "appear_to_receive_ms"):
+            for name in ("press_to_receive_ms", "appear_to_receive_ms", "goal_to_first_hit_ms",
+                         "scene_to_first_hit_ms", "between_actions"):
                 judged["measure"].pop(name)
             pathlib.Path(run, tally.REFLEX_RUN).write_text(json.dumps(judged))
             old = next(iter(tally.summarize_reflex([tally.measure(run)], VALUES).values()))
             self.assertIsNone(old["median_press_to_receive_p50"])
+            self.assertIsNone(old["median_goal_to_first_hit_ms"])
+            self.assertEqual(old["scene_to_first_hit_n"], 0)
             self.assertIsNone(old["median_appear_to_receive_p95"])
             self.assertEqual((old["press_to_receive_n"], old["appear_to_receive_n"]), (0, 0))
 

@@ -30,15 +30,24 @@ struct Held {
     policy: Value,
 }
 
+/// A test can advance the clock or deliver Stop inside a helper request.
+type DuringCall = Box<dyn FnMut(&mut Helper, &str, &Value)>;
+
 /// A helper as an autopilot meets it — a display, the app's window on it,
 /// one capture of it — and every run it was started on.
 struct Helper {
+    clock: Arc<AtomicU64>,
+    during: Option<DuringCall>,
+    recolour: bool,
+    blank: bool,
+    changed: Option<(&'static str, Value)>,
     calls: Vec<(String, Value)>,
     /// When each call came, beside [`Self::calls`].
     called_at: Vec<Instant>,
     runs: Vec<String>,
     held: BTreeMap<String, Held>,
     kernel: bool,
+    combined: bool,
     /// What every reading says: a known target, or why none is known; how
     /// old its capture is; which plan the helper says it runs, when not the
     /// one it was started with; and a count that moves when the test says
@@ -61,11 +70,17 @@ struct Helper {
 impl Helper {
     fn new() -> Self {
         Self {
+            clock: Arc::new(AtomicU64::new(0)),
+            during: None,
             calls: Vec::new(),
+            recolour: false,
+            blank: false,
+            changed: None,
             called_at: Vec::new(),
             runs: Vec::new(),
             held: BTreeMap::new(),
             kernel: true,
+            combined: true,
             unknown: None,
             age_ns: 3_000_000,
             capture_known: true,
@@ -77,23 +92,63 @@ impl Helper {
         }
     }
 
+    fn screens() -> Value {
+        json!([{
+            "index": 0, "id": 42, "scale": 1, "bounds": { "x": 0, "y": 0, "width": 100, "height": 60 }
+        }])
+    }
+
     fn call(&mut self, method: &str, params: Value) -> Result<Value, ComputerUseError> {
         use base64::Engine as _;
         self.calls.push((method.to_string(), params.clone()));
         self.called_at.push(Instant::now());
+        if let Some(mut during) = self.during.take() {
+            during(self, method, &params);
+            self.during = Some(during);
+        }
         let run = params["run"].as_str().unwrap_or_default().to_string();
-        Ok(match method {
-            "displays" => json!({ "displays": [
-                { "index": 0, "scale": 1, "bounds": { "x": 0, "y": 0, "width": 100, "height": 60 } },
-            ] }),
-            "listWindows" => json!({ "windows": [{
-                "id": 7, "x": 10, "y": 10, "width": 80, "height": 40,
-                "app": { "name": "Fixture", "bundleId": "com.example.Fixture", "pid": 9 },
-            }] }),
+        let mut answer = match method {
+            "displays" => json!({ "displays": Self::screens() }),
+            "listWindows" => {
+                assert_eq!(params["includeProcessStart"], true);
+                assert_eq!(params["includeReflexContext"], true);
+                let mut result = json!({ "processStart": 100, "windows": [{
+                    "id": 7, "x": 10, "y": 10, "width": 80, "height": 40,
+                    "app": { "name": "Fixture", "bundleId": "com.example.Fixture", "pid": 9 },
+                }] });
+                if self.combined {
+                    let mut kernel = reading_handshake()["supports"]["desktop"]["reflex"].clone();
+                    kernel["kernel"] = json!(self.kernel);
+                    result["reflexContext"] = json!({"reflex":kernel,"displays":Self::screens()});
+                }
+                result
+            }
             "screenshotDesktop" => {
-                let (image, _) = capture();
+                let (mut image, _) = capture();
+                if self.blank {
+                    image.pixels.fill(0);
+                } else if self.recolour {
+                    for rgba in image.pixels.chunks_exact_mut(4) {
+                        rgba.swap(0, 1);
+                    }
+                }
+                assert_eq!(
+                    params,
+                    json!({"windowOnly": 7, "windowOwner": 9, "reflexWindow": {
+                        "id":7,"pid":9,"started":100,"x":10,"y":10,"width":80,"height":40
+                    }})
+                );
+                let pixels = image
+                    .pixels
+                    .chunks_exact(100 * 4)
+                    .skip(10)
+                    .take(40)
+                    .flat_map(|row| row[10 * 4..90 * 4].iter().copied())
+                    .collect();
+                let image = crate::computer_use::screenshot_png::RgbaImage::new(80, 40, pixels)
+                    .expect("window");
                 let png = image.encode().expect("a png");
-                json!({ "screenshot": {
+                json!({ "windowOnly": 7, "windowProcessStart": 100, "display": { "id": 42 }, "origin": {"x":10, "y":10}, "screenshot": {
                     "data": base64::engine::general_purpose::STANDARD.encode(png),
                     "format": "png", "width": image.width, "height": image.height,
                 } })
@@ -101,6 +156,12 @@ impl Helper {
             "handshake" if self.kernel => reading_handshake(),
             "handshake" => json!({ "supports": { "desktop": { "reflex": { "kernel": false } } } }),
             "reflexStart" => {
+                assert_eq!(
+                    params["reflexWindow"],
+                    json!({
+                        "id":7,"pid":9,"started":100,"x":10,"y":10,"width":80,"height":40
+                    })
+                );
                 let id = params["runId"].as_str().expect("a run id").to_string();
                 let plan: ReflexPlan =
                     serde_json::from_str(params["plan"].as_str().expect("the plan's wire"))
@@ -158,9 +219,10 @@ impl Helper {
                 json!({})
             }
             "reflexStop" => {
-                if let Some(held) = self.held.get_mut(&run)
-                    && held.state != "stopped"
-                {
+                let Some(held) = self.held.get_mut(&run) else {
+                    return Ok(json!({ "runId": run, "state": "missing" }));
+                };
+                if held.state != "stopped" {
                     held.state = "stopped";
                     held.reason = Some("request".into());
                 }
@@ -185,7 +247,17 @@ impl Helper {
                 json!({})
             }
             other => json!({ "unexpected": other }),
-        })
+        };
+        if let Some((path, value)) = &self.changed
+            && self
+                .calls
+                .iter()
+                .any(|(name, _)| name == "screenshotDesktop")
+            && let Some(field) = answer.pointer_mut(path)
+        {
+            field.clone_from(value);
+        }
+        Ok(answer)
     }
 
     /// The runs a stop was sent for, in order.
@@ -350,6 +422,7 @@ struct Fake {
     ask: Asker,
     /// The seat's word and whether it applies.
     standing: (JevMode, bool),
+    mode_reads: usize,
     generator: Scripted,
     decisions: Vec<Value>,
     plans: Vec<Value>,
@@ -368,6 +441,7 @@ impl Fake {
             ask: teacher.asker(),
             teacher,
             standing,
+            mode_reads: 0,
             generator: Scripted {
                 answers: plans.into(),
                 asked: Vec::new(),
@@ -389,6 +463,7 @@ impl Fake {
             helper,
             ask,
             standing,
+            mode_reads,
             generator: scripted,
             decisions,
             plans,
@@ -398,8 +473,13 @@ impl Fake {
             ..
         } = self;
         let (mode, applies) = *standing;
+        let clock = Arc::clone(&helper.clock);
+        clock.store(*now, Ordering::SeqCst);
         let mut call = |method: &str, params: Value| helper.call(method, params);
-        let mut read_mode = move || mode;
+        let mut read_mode = || {
+            *mode_reads += 1;
+            mode
+        };
         let mut read_standing = move || (mode, applies);
         let mut read_enabled = || *enabled;
         let mut record = |rows: Vec<Value>| decisions.extend(rows);
@@ -436,11 +516,26 @@ impl Fake {
             pause: &mut pause,
             person: &mut person,
         };
-        act(&mut world)
+        let result = act(&mut world);
+        *now = clock.load(Ordering::SeqCst);
+        result
     }
 
     fn start(&mut self, asked: Asked) -> Result<(Autopilot, Value), ComputerUseError> {
-        self.with(None, |world| Autopilot::start(asked, open(), None, world))
+        self.start_with(asked, None)
+    }
+
+    fn start_with(
+        &mut self,
+        asked: Asked,
+        generator: Option<&mut dyn Generator>,
+    ) -> Result<(Autopilot, Value), ComputerUseError> {
+        let clock = Arc::clone(&self.helper.clock);
+        self.with(generator, |world| {
+            Autopilot::start_with_clock(asked, open(), None, world, move || {
+                clock.load(Ordering::SeqCst)
+            })
+        })
     }
 
     fn tick(&mut self, autopilot: &mut Autopilot) -> bool {
@@ -541,6 +636,199 @@ fn good() -> Result<String, String> {
     Ok(answer_for(&scope()).to_string())
 }
 
+#[test]
+fn the_combined_read_checks_the_target_twice_and_keeps_old_helpers_usable() {
+    for combined in [true, false] {
+        let mut fake = Fake::new((JevMode::Auto, true), vec![good()]);
+        fake.helper.combined = combined;
+        let (mut pilot, _) = fake.start(asked(None)).expect("usable helper");
+        let methods = fake
+            .helper
+            .calls
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect::<Vec<_>>();
+        if combined {
+            assert_eq!(
+                methods,
+                [
+                    "listWindows",
+                    "screenshotDesktop",
+                    "listWindows",
+                    "reflexStart"
+                ]
+            );
+        } else {
+            assert_eq!(
+                methods,
+                [
+                    "listWindows",
+                    "displays",
+                    "screenshotDesktop",
+                    "listWindows",
+                    "displays",
+                    "handshake",
+                    "reflexStart"
+                ]
+            );
+        }
+        assert_eq!(fake.generator.asked.len(), 1);
+        fake.stopped = Some("request".into());
+        fake.tick(&mut pilot);
+    }
+}
+
+#[test]
+fn a_changed_or_partial_contract_never_starts_on_a_second_lookup() {
+    for (path, replacement) in [
+        ("/reflexContext", Value::Null),
+        ("/reflexContext/reflex/kernel", json!(false)),
+        ("/reflexContext/reflex/planVersion", Value::Null),
+        ("/reflexContext/reflex/runPolicy", Value::Null),
+    ] {
+        let mut fake = Fake::new((JevMode::Auto, true), vec![good()]);
+        fake.helper.changed = Some((path, replacement));
+        let error = fake.start(asked(None)).err().expect("incompatible helper");
+        assert_eq!(error.code, error_code::UNSUPPORTED_CAPABILITY, "{path}");
+        assert_eq!(fake.generator.asked.len(), 1);
+        assert!(
+            !fake
+                .helper
+                .calls
+                .iter()
+                .any(|(name, _)| name == "handshake")
+        );
+        assert!(fake.helper.runs.is_empty());
+    }
+}
+
+#[test]
+fn an_invalid_wall_or_an_ended_request_does_not_capture_or_ask() {
+    for seconds in [0, u64::MAX] {
+        let mut fake = Fake::new((JevMode::Auto, true), vec![]);
+        let mut request = asked(None);
+        request.seconds = seconds;
+        assert!(fake.start(request).is_err());
+        assert!(fake.helper.calls.is_empty());
+        assert!(fake.generator.asked.is_empty());
+    }
+    for (ms, alive) in [(0, true), (5_000, false)] {
+        let _scope = crate::computer_use::enter_request_scope(Instant::now(), ms, move || alive);
+        let mut fake = Fake::new((JevMode::Auto, true), vec![]);
+        let error = fake.start(asked(None)).err().expect("request ended");
+        assert_eq!(error.code, error_code::ACTION_TIMEOUT);
+        assert!(fake.helper.calls.is_empty());
+        assert!(fake.generator.asked.is_empty());
+    }
+}
+
+#[test]
+fn disconnect_during_capture_never_sends_a_prompt() {
+    let alive = Arc::new(AtomicBool::new(true));
+    let status = Arc::clone(&alive);
+    let _scope = crate::computer_use::enter_request_scope(Instant::now(), 5_000, move || {
+        status.load(Ordering::SeqCst)
+    });
+    let mut fake = Fake::new((JevMode::Auto, true), vec![]);
+    fake.helper.during = Some(Box::new(move |_, method, _| {
+        if method == "screenshotDesktop" {
+            alive.store(false, Ordering::SeqCst);
+        }
+    }));
+    let error = fake.start(asked(None)).err().expect("caller left");
+    assert_eq!(error.code, error_code::ACTION_TIMEOUT);
+    assert!(fake.generator.asked.is_empty() && fake.helper.runs.is_empty());
+}
+
+#[test]
+fn a_plan_never_starts_on_another_window_or_a_moved_capture() {
+    for (field, replacement, asked_model) in [
+        ("/windowOnly", json!(8), false),
+        ("/windowProcessStart", json!(101), false),
+        ("/windowProcessStart", Value::Null, false),
+        ("/origin/x", json!(24), false),
+        ("/display/id", json!(99), false),
+        ("/windows/0/id", json!(22), true),
+        ("/windows/0/app/pid", json!(11), true),
+        ("/processStart", json!(101), true),
+        ("/windows/0/x", json!(21), true),
+        ("/windows/0/width", json!(79), true),
+        ("/reflexContext/displays/0/id", json!(12), true),
+    ] {
+        let mut fake = Fake::new((JevMode::Auto, true), vec![good()]);
+        fake.helper.changed = Some((field, replacement));
+        let refusal = fake.start(asked(None)).err().expect("a different view");
+        assert_eq!(refusal.code, error_code::WINDOW_STALE, "{field}");
+        assert_eq!(!fake.generator.asked.is_empty(), asked_model, "{field}");
+        assert!(fake.helper.runs.is_empty(), "{field}");
+    }
+}
+
+#[test]
+fn the_selected_window_can_move_down_the_list_without_losing_its_identity() {
+    let mut fake = Fake::new((JevMode::Auto, true), vec![good()]);
+    fake.helper.changed = Some((
+        "/windows",
+        json!([
+            {"id":9,"x":0,"y":0,"width":95,"height":55,"app":{"name":"Fixture","pid":9}},
+            {"id":7,"x":10,"y":10,"width":80,"height":40,"app":{"name":"Fixture","bundleId":"com.example.Fixture","pid":9}}
+        ]),
+    ));
+    let (mut pilot, _) = fake
+        .start(asked(None))
+        .expect("the original is still there");
+    assert_eq!(pilot.observed.view.id, 7);
+    fake.stopped = Some("request".into());
+    fake.tick(&mut pilot);
+}
+
+#[test]
+fn a_blank_transition_waits_for_one_fresh_window_read_and_honours_a_stop() {
+    for stop in [false, true] {
+        let mut fake = Fake::new((JevMode::Auto, true), vec![good(), good()]);
+        fake.teacher.says(REPLAN);
+        let (mut pilot, _) = fake.start(asked(None)).expect("a first plan");
+        fake.helper.blank = true;
+        fake.until_settled(&mut pilot);
+        assert_eq!(pilot.rendered()["waitingForScreen"], true);
+        assert!(fake.helper.stops().is_empty());
+        assert_eq!(fake.generator.asked.len(), 1);
+        let calls = fake.helper.calls.len();
+        fake.settle(&mut pilot);
+        assert_eq!(
+            fake.helper.calls.len(),
+            calls,
+            "no screen reads on an idle poll"
+        );
+        fake.helper.blank = false;
+        fake.helper.recolour = true;
+        if stop {
+            fake.stopped = Some("request".into());
+        }
+        fake.tick(&mut pilot);
+        assert_eq!(fake.generator.asked.len(), if stop { 1 } else { 2 });
+        assert_eq!(fake.helper.runs.len(), if stop { 1 } else { 2 });
+        assert_eq!(fake.helper.stops().len(), 1);
+        assert_eq!(pilot.rendered()["waitingForScreen"], false);
+        if !stop {
+            let next: Value =
+                serde_json::from_str(&fake.generator.asked[1].1).expect("the request");
+            assert_eq!(next["palette"]["classes"][0]["g"], 255);
+        }
+    }
+}
+
+#[test]
+fn an_idle_settle_does_not_read_settings_or_capture() {
+    let mut fake = Fake::new((JevMode::Auto, true), vec![good()]);
+    let (mut pilot, _) = fake.start(asked(None)).expect("started");
+    let before = fake.helper.calls.len();
+    let reads = fake.mode_reads;
+    fake.settle(&mut pilot);
+    assert_eq!(fake.mode_reads, reads);
+    assert_eq!(fake.helper.calls.len(), before);
+}
+
 /// A pause carried out stops the run, says why, and writes no new plan while
 /// the run's detectors still found something: its row says it was carried
 /// out, on the grounds it was asked on — the run, its epoch and its plan —
@@ -554,6 +842,13 @@ fn a_pause_carried_out_stops_the_run_and_says_why() {
     let run = answer["runId"].as_str().expect("a run").to_string();
     assert_eq!(answer["epoch"], json!(1));
     assert_eq!(answer["plan"]["requests"], json!(1));
+    let read_ms = answer["plan"]["readMs"]
+        .as_u64()
+        .expect("local screen preparation");
+    let ready_ms = answer["plan"]["readyMs"]
+        .as_u64()
+        .expect("time to admission");
+    assert!(read_ms <= ready_ms);
     fake.until_settled(&mut autopilot);
     let row = fake.asked_rows()[0].clone();
     assert_eq!(row["chosen"], json!(PAUSE));
@@ -596,6 +891,7 @@ fn a_pause_after_collects_that_found_nothing_writes_a_new_plan() {
     fake.helper.unknown = Some("occluded");
     let open = fake.teacher.holds(PAUSE);
     let (mut autopilot, answer) = fake.start(asked(None)).expect("started");
+    fake.helper.recolour = true;
     let first = answer["runId"].as_str().expect("a run").to_string();
     for _ in 0..REFLEX_REPLAN_AFTER_UNKNOWN_PASSES {
         fake.tick(&mut autopilot);
@@ -610,6 +906,8 @@ fn a_pause_after_collects_that_found_nothing_writes_a_new_plan() {
     let asked_again: Value = serde_json::from_str(asked_again).expect("json");
     assert_eq!(asked_again["previous"]["plan"]["scope"], json!(scope()));
     assert!(asked_again["previous"]["outcomes"].is_object());
+    assert_eq!(asked_again["palette"]["classes"][0]["g"], json!(255));
+    assert_eq!(asked_again["previous"]["unknown"]["occluded"], json!(1));
     let status = report(&second).expect("the account");
     assert_eq!(status["current"]["epoch"], json!(2));
     assert_eq!(status["plans"].as_array().map(Vec::len), Some(2));
@@ -971,6 +1269,16 @@ fn every_plan_passes_the_door_and_the_handshake() {
     let refused = fake.start(asked(None)).err().expect("refused");
     assert_eq!(refused.code, error_code::UNSUPPORTED_CAPABILITY);
     assert!(fake.helper.runs.is_empty());
+    assert!(fake.generator.asked.is_empty());
+    assert!(
+        fake.helper
+            .calls
+            .iter()
+            .all(|(name, _)| name == "listWindows")
+    );
+    assert_eq!(fake.plans[0]["requests"], 0);
+    assert_eq!(fake.plans[0]["bytesOut"], 0);
+    assert!(fake.plans[0]["palette"].is_null());
     assert_eq!(
         fake.plans.last().map(|row| row["outcome"].clone()),
         Some(json!(error_code::UNSUPPORTED_CAPABILITY))
@@ -1163,6 +1471,40 @@ fn a_pause_about_a_hand_with_nothing_to_stop_leaves_the_run_standing() {
     );
 }
 
+#[test]
+fn cover_follows_detector_pixels_at_the_displays_scale_and_window_origin() {
+    let (_, stage) = capture();
+    let mut plan = serde_json::from_value::<ReflexPlan>(answer_for(&scope())).expect("a plan");
+    let detector = &mut plan.detectors[0];
+    let spec = detector.color.as_mut().expect("colour");
+    spec.reference_width = 200;
+    spec.reference_height = 120;
+    detector.roi.x = 40;
+    detector.roi.y = 24;
+    detector.roi.width = 20;
+    detector.roi.height = 8;
+    let mut second = detector.clone();
+    assert_eq!(
+        acting_place(&plan, &stage),
+        Some(ScreenRect::new(10., 2., 10., 4.))
+    );
+    second.roi.x = 100;
+    plan.detectors.push(second);
+    assert_eq!(
+        acting_place(&plan, &stage),
+        Some(ScreenRect::new(10., 2., 40., 4.))
+    );
+    plan.detectors[0].roi.x = 0;
+    assert_eq!(acting_place(&plan, &stage), None, "outside the window");
+    plan.detectors[0].roi.x = 40;
+    plan.detectors[0]
+        .color
+        .as_mut()
+        .expect("colour")
+        .reference_width = 180;
+    assert_eq!(acting_place(&plan, &stage), None, "incompatible aspect");
+}
+
 /// The fixture's window, as the desk lists it, and another app's window at
 /// `layer` over its middle.
 fn covered_desk(layer: i64) -> Vec<Value> {
@@ -1340,6 +1682,46 @@ fn an_answer_that_came_back_between_collects_is_carried_out_before_the_next_coll
     assert!(
         waited < REFLEX_COLLECT_MS / 2,
         "waited {waited} ms; far less than a collect"
+    );
+}
+
+/// Measure from releasing a held answer to applying its pause. The same
+/// decision and fake helper take both paths. Only the wait changes.
+#[test]
+#[ignore = "offline latency measurement, no desktop input or live generator"]
+fn measure_response_wake_without_a_desktop() {
+    let mut polled = Vec::new();
+    let mut signalled = Vec::new();
+    for _ in 0..REFLEX_COLLECT_MS / REFLEX_SETTLE_MS {
+        for notify in [false, true] {
+            let mut fake = Fake::new((JevMode::Auto, true), vec![good()]);
+            let gate = fake.teacher.holds(PAUSE);
+            let (mut pilot, _) = fake.start(asked(None)).expect("a run");
+            fake.tick(&mut pilot);
+            let start = Instant::now();
+            let until = start + Duration::from_millis(REFLEX_COLLECT_MS);
+            gate.send(()).expect("the decision is released");
+            while fake.helper.stops().is_empty() {
+                if notify {
+                    assert!(wait_for_reply(until), "the decision was never applied");
+                } else {
+                    std::thread::sleep(Duration::from_millis(REFLEX_SETTLE_MS));
+                    assert!(Instant::now() < until, "the decision was never applied");
+                }
+                fake.with(None, |world| pilot.settle(world));
+            }
+            let elapsed = start.elapsed().as_micros();
+            if notify {
+                signalled.push(elapsed);
+            } else {
+                polled.push(elapsed);
+            }
+            assert_eq!(pilot.ended().expect("stopped")["reason"], PAUSED);
+        }
+    }
+    println!(
+        "{}",
+        json!({ "periodicUs": polled, "notifiedUs": signalled })
     );
 }
 

@@ -747,8 +747,7 @@ mod tests {
     /// review t-128744 §1): under the shared desktop a mark's press is sent
     /// without the `--foreground` its words carried — the mark gives the
     /// press its app and its window, and nothing of the desk — so it goes to
-    /// the background; and a click asked `--background --foreground` keeps
-    /// the background road it asked for, the one the helper reads.
+    /// the background. Contradictory CLI flags are refused by the parser.
     #[test]
     fn a_press_may_go_to_the_background_whatever_its_words_say_of_the_desk() {
         let press = json!({
@@ -766,18 +765,6 @@ mod tests {
             HAS_BACKGROUND_ROAD,
             "a mark's press: {sent}"
         );
-        let mut both = command(&[
-            "click",
-            "--app",
-            "Fixture",
-            "--element-index",
-            "3",
-            "--background",
-            "--foreground",
-        ]);
-        InputPolicy::SharedDesktop.prepare(&mut both).unwrap();
-        assert_eq!(both.params[BACKGROUND], true);
-        assert!(!went_in_the_background(&both), "its words say the desk");
     }
 
     /// What an act did is read off what was sent and what the helper

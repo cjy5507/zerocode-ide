@@ -430,6 +430,7 @@ final class DesktopBorrowTests: XCTestCase {
             marks += 1
             let previous = lines[at - 1].trimmingCharacters(in: .whitespaces)
             let finalAXCheck = previous == "try beforeSend()" || previous == "try requireSameRow()"
+                || previous == "try beforeSend(requireWindow: requireWindow, nowMs: nowMs)"
             let ask = lines[at - (finalAXCheck ? 2 : 1)]
             XCTAssertTrue(ask.contains("askThePersonIfFirst()"), "line \(at + 1) of main.swift: \(line)")
         }
@@ -511,10 +512,11 @@ final class DesktopBorrowTests: XCTestCase {
     /// waits between an act's look at the screen and its press.
     func testTheLookJustBeforeAnActDoesNotWait() throws {
         let source = try helperSource()
-        let look = try XCTUnwrap(source.range(of: "func askThePersonIfFirst() throws {"))
-        let body = source[look.upperBound...].prefix(220)
-        XCTAssertTrue(body.contains("try DesktopBorrowHost.refuseIfThePersonIsBusy()"))
-        XCTAssertFalse(body.contains("waitFor"))
+        let check = try body(of: "func askThePersonIfFirst() throws {", in: source)
+        let revision = try XCTUnwrap(check.range(of: "try requireInput()"))
+        let busy = try XCTUnwrap(check.range(of: "try DesktopBorrowHost.refuseIfThePersonIsBusy()"))
+        XCTAssertLessThan(revision.upperBound, busy.lowerBound)
+        XCTAssertFalse(check.contains("waitFor"))
     }
 
     /// Going again has no time of its own for a request that began with a wait:

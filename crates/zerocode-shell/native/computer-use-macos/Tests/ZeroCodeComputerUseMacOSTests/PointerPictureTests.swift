@@ -19,6 +19,25 @@ final class PointerPictureTests: XCTestCase {
         ]
     }
 
+    func testAnAppWithTwoOverlappingWindowsCannotRedirectAPlannedPress() {
+        let bounds = CGRect(x: 50, y: 20, width: 300, height: 200)
+        let pin = ReflexActingScope.Window(id: 7, started: 10, bounds: bounds)
+        func window(_ id: CGWindowID, _ bounds: CGRect) -> [String: Any] {
+            var row = info(pid: 6, owner: "Fixture", layer: 0, bounds)
+            row[kCGWindowNumber as String] = id
+            return row
+        }
+        func owner(_ rows: [[String: Any]]) -> pid_t? {
+            DesktopFrontOwner.pid(at: CGPoint(x: 100, y: 60), infos: rows,
+                                  displays: [], window: pin) { _ in nil }
+        }
+        let target = window(7, bounds)
+        XCTAssertEqual(owner([target]), 6)
+        XCTAssertNil(owner([window(8, bounds), target]))
+        XCTAssertNil(owner([window(7, bounds.offsetBy(dx: 1, dy: 0))]))
+        XCTAssertNil(owner([window(7, bounds.insetBy(dx: 0, dy: 1))]))
+    }
+
     /// The one shared table of rows read on this Mac and of guards: answered
     /// here as the window's `is_pointer_picture` answers it.
     func testEveryExampleOfTheSharedTableIsAnsweredAsTheTableSays() throws {

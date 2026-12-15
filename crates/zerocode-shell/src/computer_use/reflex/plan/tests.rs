@@ -67,6 +67,31 @@ pub(in crate::computer_use::reflex) fn capture() -> (RgbaImage, Stage) {
     )
 }
 
+#[test]
+fn a_window_capture_excludes_offscreen_pixels_and_counts_all_visible_rows() {
+    let stage = Stage {
+        width: 4,
+        height: 6,
+        window: Rect {
+            x: -2,
+            y: 0,
+            width: 6,
+            height: 6,
+        },
+    };
+    let mut pixels = [0, 0, 0, 255].repeat(3 * 4);
+    for (y, row) in pixels.chunks_exact_mut(3 * 4).enumerate() {
+        row[0] = 255; // A column outside the display.
+        row[7] = u8::try_from(y).expect("a row"); // Vary alpha alone.
+    }
+    let last = pixels.len() - 4;
+    pixels[last + 1] = 255;
+    let image = RgbaImage::new(3, 4, pixels).expect("a bounded window");
+    let result = palette_of(&image, &stage.in_window()).expect("the last row");
+    assert_eq!(result.area_permille, [875, 125]);
+    assert_eq!(result.classes[0].g, 255);
+}
+
 /// The palette is the app's window and nothing around it: its largest
 /// colour the ground and the rest by area, a shade a class at the table's
 /// widest tolerance cannot tell apart merged into the larger colour, each
@@ -231,6 +256,15 @@ fn a_plan_is_read_the_contracts_way_for_the_scope_the_person_named() {
     let plan = plan_of(&answer.to_string(), &scope()).expect("the golden reads");
     assert_eq!(plan.plan().plan_hash, plan_hash(plan.plan()));
     assert_eq!(plan.plan().scope, scope());
+    // Evidence is saved as Flow sections. Its independent reader must
+    // accept the same plan and preserve the exact canonical wire.
+    let saved = reflex::read_sections(&plan.plan().written_sections())
+        .expect("read")
+        .expect("sections");
+    assert_eq!(
+        reflex::wire_bytes(saved.plan()),
+        reflex::wire_bytes(plan.plan())
+    );
     // One pair of code fences, its language word and all, is taken off.
     let fenced = format!(
         "```json\n{}\n```",
@@ -347,6 +381,8 @@ fn ask_of<'a>(stage: &'a Stage, palette: &'a Palette, scope: &'a Scope) -> Ask<'
         scope,
         stage,
         palette,
+        seconds: 35,
+        renew: true,
         previous: None,
     }
 }
@@ -444,7 +480,7 @@ fn a_road_whose_plans_the_contract_refused_is_passed_over_for_the_next_login() {
         None,
         1,
         "g",
-        &palette,
+        Some(&palette),
         Some("first-model"),
         &written,
         "answered",
@@ -570,9 +606,9 @@ fn a_retry_carries_only_the_last_rejected_answer_and_keeps_the_running_plan() {
     let written = write_plan(
         &mut generator,
         &Ask {
-            previous: Some(Previous {
-                plan: previous.plan(),
-                outcomes: &outcomes,
+            previous: Some(&Previous {
+                plan: previous.plan().clone(),
+                state: json!({ "outcomes": outcomes }),
             }),
             ..ask_of(&stage, &palette, &scope)
         },
@@ -611,7 +647,7 @@ fn a_plan_is_asked_from_words_and_numbers_with_no_picture() {
     assert_eq!(
         keys,
         [
-            "contract", "display", "example", "goal", "limits", "palette", "window"
+            "contract", "display", "example", "goal", "limits", "palette", "run", "window"
         ]
     );
     assert_eq!(sent["contract"]["version"], json!(VERSION));
@@ -622,6 +658,7 @@ fn a_plan_is_asked_from_words_and_numbers_with_no_picture() {
     );
     assert_eq!(sent["contract"]["scope"], json!(scope));
     assert_eq!(sent["palette"], palette.json());
+    assert_eq!(sent["run"], json!({ "seconds": 35, "renew": true }));
     assert_eq!(sent["limits"]["reflex"], json!(reflex::LIMITS));
     assert_eq!(sent["limits"]["perception"], json!(game_state::LIMITS));
     assert_eq!(
@@ -641,9 +678,9 @@ fn a_plan_is_asked_from_words_and_numbers_with_no_picture() {
     let outcomes = json!({ "done": 4, "moved": 9 });
     let again = user_text(
         &Ask {
-            previous: Some(Previous {
-                plan: old.plan(),
-                outcomes: &outcomes,
+            previous: Some(&Previous {
+                plan: old.plan().clone(),
+                state: json!({ "outcomes": outcomes }),
             }),
             ..ask_of(&stage, &palette, &scope)
         },
@@ -656,14 +693,30 @@ fn a_plan_is_asked_from_words_and_numbers_with_no_picture() {
     assert_eq!(again["refused"], json!(["refused once"]));
 }
 
+#[test]
+fn the_example_is_one_glide_per_appearance_and_has_a_real_rearming_edge() {
+    use reflex::Truth;
+    let mut answer = example().clone();
+    answer["scope"] = json!(scope());
+    let validated = plan_of(&answer.to_string(), &scope()).expect("the example must run");
+    let plan = validated.plan();
+    let rule = &plan.rules[0];
+    assert!(rule.max_fires > 1);
+    assert_eq!(rule.predicate.evaluate(Some(0)), Truth::False);
+    assert_eq!(rule.predicate.evaluate(Some(1)), Truth::True);
+    assert_eq!(rule.predicate.evaluate(None), Truth::Unknown);
+    assert_eq!(plan.macros[0].actions.len(), 1);
+    assert!(plan.macros[0].actions[0].kind.presses());
+}
+
 /// The words are pinned to their version: a word changed without a new
 /// version is red here, because a plan's label is read per version.
 #[test]
 fn the_version_is_pinned_to_the_words() {
-    assert_eq!(PROMPT_VERSION, 4);
+    assert_eq!(PROMPT_VERSION, 5);
     assert_eq!(
         zerocode_core::jev::fingerprint_of(INSTRUCTIONS),
-        "6a6a0d7e654286a2"
+        "321ee7900837e677"
     );
 }
 
@@ -685,7 +738,7 @@ fn a_plan_leaves_one_row_with_its_cost_and_the_goal_by_its_fingerprint() {
         Some("rx-1"),
         1,
         goal,
-        &palette,
+        Some(&palette),
         Some("a-model"),
         &written,
         "answered",
@@ -773,6 +826,8 @@ fn measure_the_plan_road() {
         scope: &scope,
         stage: &stage,
         palette: &palette,
+        seconds: 35,
+        renew: true,
         previous: None,
     };
     let said = user_text(&ask, &[], None);
@@ -826,7 +881,7 @@ fn a_plan_says_which_generator_wrote_it() {
         Some("rx-1"),
         1,
         "press the red dots, never the blue",
-        &palette,
+        Some(&palette),
         None,
         &written,
         "answered",
@@ -852,4 +907,45 @@ fn the_instructions_say_what_the_glide_costs_and_what_a_short_lived_target_wants
             "the instructions say nothing of {words:?}"
         );
     }
+}
+
+#[test]
+fn a_cancelled_prompt_gets_no_retry_and_each_request_shares_its_callers_wall() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    struct Disconnect(Scripted, Arc<AtomicBool>);
+    impl Generator for Disconnect {
+        fn unready(&self) -> Option<String> {
+            None
+        }
+        fn model(&self) -> Option<String> {
+            None
+        }
+        fn ask(&mut self, system: &str, user: &str, left: Duration) -> Result<Said, String> {
+            assert!(left <= Duration::from_secs(2));
+            self.1.store(false, Ordering::SeqCst);
+            self.0.ask(system, user, left)
+        }
+    }
+    let (image, stage) = capture();
+    let palette = palette_of(&image, &stage).expect("a palette");
+    let alive = Arc::new(AtomicBool::new(true));
+    let mut writer = Disconnect(
+        Scripted {
+            answers: vec![Ok("incomplete".into())].into(),
+            asked: Vec::new(),
+        },
+        Arc::clone(&alive),
+    );
+    let _scope = crate::computer_use::enter_request_scope(Instant::now(), 2000, move || {
+        alive.load(Ordering::SeqCst)
+    });
+    let written = write_plan(&mut writer, &ask_of(&stage, &palette, &scope()));
+    assert_eq!(written.requests, 1);
+    assert_eq!(writer.0.asked.len(), 1);
+    assert_eq!(
+        written.plan.err().as_deref(),
+        Some(zerocode_core::computer_use_protocol::error_code::ACTION_TIMEOUT)
+    );
+    assert!(written.bytes_in > 0 && written.bytes_out > 0);
 }

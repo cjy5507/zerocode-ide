@@ -24190,6 +24190,7 @@ pub(crate) mod computer_desktop_wait {
         let answers = crate::agent_tools_runtime::at_most_at_once(
             &groups,
             AT_ONCE,
+            |_| &[],
             || entered.fetch_add(1, Ordering::SeqCst),
             |group| {
                 let now = at_work.fetch_add(1, Ordering::SeqCst) + 1;
@@ -24219,6 +24220,7 @@ pub(crate) mod computer_desktop_wait {
         let answers = crate::agent_tools_runtime::at_most_at_once(
             &["a", "b", "c"],
             64,
+            |_| &[],
             || entered.fetch_add(1, Ordering::SeqCst),
             |group| group.to_uppercase(),
             |why| why,
@@ -24234,6 +24236,7 @@ pub(crate) mod computer_desktop_wait {
         let answers = crate::agent_tools_runtime::at_most_at_once(
             &[1, 2, 3, 4],
             2,
+            |_| &[],
             || (),
             |group| {
                 assert_ne!(*group, 2, "the second group broke");
@@ -25177,6 +25180,13 @@ pub(crate) mod computer_desktop_wait {
         assert!(sent[1].get("confirmGuard").is_none());
     }
 
+    fn ocr_window(id: u32) -> serde_json::Value {
+        serde_json::json!({
+            "id": id, "pid": 4243, "started": 1_800_000_000_123_456_u64,
+            "x": -10.25, "y": 40.5, "width": 1280, "height": 960,
+        })
+    }
+
     /// t-37883: a click by the words a mirrored phone shows reads the app's
     /// window once, presses the chosen line's centre (nudged) as a click at a
     /// point, and declares a payment its words name — handed back unpressed
@@ -25186,7 +25196,7 @@ pub(crate) mod computer_desktop_wait {
         use crate::agent_tools_runtime::click_by_words;
         use crate::computer_use::confirm::{self, Asking};
         use zerocode_core::computer_use_protocol::error_code;
-        let background = zerocode_core::computer_use::parse_command(
+        let parse_error = zerocode_core::computer_use::parse_command(
             &[
                 "click",
                 "--app",
@@ -25198,7 +25208,18 @@ pub(crate) mod computer_desktop_wait {
             ]
             .map(str::to_owned),
         )
-        .unwrap();
+        .unwrap_err();
+        assert!(
+            parse_error.contains("--background") && parse_error.contains("--ocr"),
+            "{parse_error}"
+        );
+        let background = ComputerCommand {
+            method: zerocode_core::computer_use::ComputerMethod::Click,
+            params: serde_json::json!({
+                "app": "Fixture", "ocr": true, "text": "Continue", "background": true,
+            }),
+            json: true,
+        };
         let refusal = click_by_words(&background, Asking::HandBack, &mut |_, _| {
             panic!("background OCR must not escape into a desktop coordinate click")
         })
@@ -25213,7 +25234,7 @@ pub(crate) mod computer_desktop_wait {
                 .map(|word| (*word).to_string())
                 .collect::<Vec<_>>()
         };
-        let screen = serde_json::json!({ "source": "ocr", "lines": [
+        let screen = serde_json::json!({ "source": "ocr", "window": ocr_window(71), "lines": [
             { "text": "No", "x": 1060.0, "y": 300.0, "width": 20.0, "height": 17.0 },
             { "text": "Have you visited a farm?", "x": 760.0, "y": 380.0, "width": 300.0, "height": 17.0 },
             { "text": "No", "x": 1060.0, "y": 420.0, "width": 20.0, "height": 17.0 },
@@ -25224,6 +25245,13 @@ pub(crate) mod computer_desktop_wait {
             "--app",
             "iPhone Mirroring",
             "--ocr",
+            "--foreground",
+            "--window-index",
+            "0",
+            "--session",
+            "named",
+            "--worktree",
+            "fixture",
             "--text",
             "No",
             "--after-text",
@@ -25260,12 +25288,28 @@ pub(crate) mod computer_desktop_wait {
             (Some(1070.0), Some(430.5)),
             "the No after the farm question, two points lower"
         );
+        assert_eq!(asked[0].1["windowIndex"], 0);
+        assert_eq!(asked[0].1["pinOCRWindow"], true);
+        let press = &asked[1].1;
+        assert_eq!(press["windowId"], 71);
+        assert_eq!(press["ocrWindow"], screen["window"]);
+        assert_eq!(press["borrowApp"], asked[0].1["app"]);
+        assert_eq!(press["mayBorrowDesktop"], true);
+        for key in ["session", "worktree"] {
+            assert_eq!(asked[0].1[key], command.params[key]);
+            assert_eq!(press[key], command.params[key]);
+        }
+        assert!(press.get("windowIndex").is_none());
+        assert!(press.get("confirmGuard").is_some());
+        assert!(press.get("confirmed").is_none());
+        assert!(press.get("ocrLine").is_none());
         assert_eq!(answer["pressed"]["words"], "No");
         let pay = zerocode_core::computer_use::parse_command(&words(&[
             "click",
             "--app",
             "iPhone Mirroring",
             "--ocr",
+            "--foreground",
             "--text",
             "Pay",
         ]))
@@ -25285,6 +25329,215 @@ pub(crate) mod computer_desktop_wait {
             presses, 0,
             "a payment the words name never reaches the helper unasked"
         );
+    }
+
+    #[test]
+    fn ocr_approvals_keep_the_original_line_separate_from_the_ax_label() {
+        use crate::agent_tools_runtime::click_by_words_with_asker;
+        use crate::computer_use::confirm::{self, Asking, Decision};
+        use serde_json::json;
+        use zerocode_core::computer_use::{ConfirmKind, parse_command};
+        use zerocode_core::computer_use_protocol::error_code;
+
+        let _hand = ONE_HAND
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        confirm::set_policy(confirm::Policy::default());
+        // The words can declare a payment themselves, the caller can declare
+        // it, or the helper can find a different guarded AX label at the point.
+        for (label, declared, ax) in [
+            ("Pay 30 USD", false, None),
+            ("Continue", true, None),
+            ("Continue", false, Some("Pay now")),
+        ] {
+            let mut argv = words(&[
+                "click",
+                "--app",
+                "pid:4243",
+                "--ocr",
+                "--foreground",
+                "--window-index",
+                "0",
+                "--text",
+                label,
+                "--after-text",
+                "Review",
+                "--dx",
+                "5",
+                "--dy",
+                "2",
+            ]);
+            if declared {
+                argv.extend(words(&["--confirming", "payment"]));
+            }
+            let command = parse_command(&argv).unwrap();
+            let screen = json!({"source":"ocr", "window":ocr_window(71), "lines":[
+                {"text":label, "x":100, "y":100, "width":80, "height":20},
+                {"text":"Review this total", "x":100, "y":150, "width":80, "height":20},
+                {"text":label, "x":100.25, "y":200.5, "width":80, "height":20},
+                {"text":"Review", "x":100, "y":250, "width":80, "height":20}
+            ]});
+            let mut asked = Vec::new();
+            let mut sent = Vec::new();
+            let mut reads = 0;
+            click_by_words_with_asker(
+                &command,
+                Asking::Person,
+                &mut |method, params| {
+                    if method == "readText" {
+                        reads += 1;
+                        assert_eq!(params["pinOCRWindow"], true);
+                        return Ok(screen.clone());
+                    }
+                    assert_eq!(method, "mouseClick");
+                    sent.push(params);
+                    if let Some(target) = ax.filter(|_| sent.len() == 1) {
+                        return Err(crate::computer_use::ComputerUseError::new(
+                            error_code::CONFIRMATION_REQUIRED,
+                            format!("payment: {target}"),
+                        ));
+                    }
+                    Ok(json!({}))
+                },
+                &mut |kind, text, _| {
+                    asked.push((kind, text.to_owned()));
+                    Decision::Allowed
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                asked,
+                [(ConfirmKind::Payment, ax.unwrap_or(label).to_owned())]
+            );
+            assert_eq!(
+                reads, 1,
+                "the provider verifies the line after it has the desktop"
+            );
+            assert_eq!(sent.len(), if ax.is_some() { 2 } else { 1 });
+            let press = sent.last().unwrap();
+            assert_eq!(press["confirmed"], true);
+            assert_eq!(press["confirmedTarget"].as_str(), ax);
+            assert_eq!(press["label"], label);
+            assert_eq!(press["windowId"], 71);
+            assert_eq!(press["ocrWindow"], screen["window"]);
+            assert!(press.get("windowIndex").is_none());
+            assert_eq!(
+                press["ocrLine"],
+                json!({
+                    "x":100.25, "y":200.5, "width":80.0, "height":20.0, "dx":5.0, "dy":2.0,
+                    "anchor":{"text":"Review this total", "x":100.0, "y":150.0, "width":80.0, "height":20.0}
+                })
+            );
+            assert_eq!(
+                (press["x"].as_f64(), press["y"].as_f64()),
+                (Some(145.25), Some(212.5))
+            );
+        }
+    }
+
+    #[test]
+    fn a_disabled_declaration_cannot_skip_a_guarded_ocr_payment() {
+        use crate::agent_tools_runtime::click_by_words;
+        use crate::computer_use::confirm::{self, Asking};
+        use zerocode_core::computer_use_protocol::error_code;
+        let _hand = ONE_HAND
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let command = zerocode_core::computer_use::parse_command(&words(&[
+            "click",
+            "--app",
+            "Fixture",
+            "--ocr",
+            "--foreground",
+            "--text",
+            "Pay",
+            "--confirming",
+            "delete",
+        ]))
+        .unwrap();
+        let previous = confirm::policy();
+        confirm::set_policy(confirm::Policy {
+            delete: false,
+            ..confirm::Policy::default()
+        });
+        let mut methods = Vec::new();
+        let result = click_by_words(&command, Asking::HandBack, &mut |method, _| {
+            methods.push(method.to_owned());
+            Ok(
+                serde_json::json!({"source":"ocr", "window":ocr_window(71), "lines":[
+                    {"text":"Pay", "x":100, "y":100, "width":80, "height":20}
+                ]}),
+            )
+        });
+        confirm::set_policy(previous);
+        assert_eq!(result.unwrap_err().code, error_code::CONFIRMATION_REQUIRED);
+        assert_eq!(methods, ["readText"]);
+    }
+
+    #[test]
+    fn ocr_requires_the_requested_window_and_a_point_inside_it_before_posting() {
+        use crate::agent_tools_runtime::click_by_words;
+        use crate::computer_use::confirm::Asking;
+        use zerocode_core::computer_use_protocol::{NOT_DELIVERED, error_code};
+        let command = zerocode_core::computer_use::parse_command(&words(&[
+            "click",
+            "--app",
+            "pid:4243",
+            "--window-id",
+            "71",
+            "--ocr",
+            "--foreground",
+            "--text",
+            "Continue",
+            "--dx",
+            "12",
+        ]))
+        .unwrap();
+        let reading = |window: serde_json::Value| {
+            serde_json::json!({"source":"ocr", "window":window, "lines":[
+                {"text":"Continue", "x":90, "y":90, "width":20, "height":20}
+            ]})
+        };
+        let mut invalid = vec![
+            serde_json::Value::Null,
+            serde_json::json!({"id":71}),
+            ocr_window(72),
+        ];
+        for (field, bad) in [
+            ("id", serde_json::json!(0)),
+            ("pid", serde_json::json!(4244)),
+            ("started", serde_json::json!(0)),
+            ("started", serde_json::json!(1_u64 << f64::MANTISSA_DIGITS)),
+            ("x", serde_json::Value::Null),
+            ("height", serde_json::json!(-1)),
+            ("width", serde_json::json!(120)),
+        ] {
+            let mut window = ocr_window(71);
+            window[field] = bad;
+            invalid.push(window);
+        }
+        for window in invalid {
+            let error = click_by_words(&command, Asking::HandBack, &mut |method, params| {
+                assert_eq!(
+                    method, "readText",
+                    "an unproved window must never receive input"
+                );
+                assert_eq!(params["windowId"], 71);
+                Ok(reading(window.clone()))
+            })
+            .unwrap_err();
+            assert_eq!(error.code, error_code::WINDOW_STALE);
+            assert_eq!(error.delivery.as_deref(), Some(NOT_DELIVERED));
+        }
+        for (key, flag) in [("background", true), ("foreground", false)] {
+            let mut denied = command.clone();
+            denied.params[key] = flag.into();
+            let refused = click_by_words(&denied, Asking::HandBack, &mut |_, _| {
+                panic!("an OCR click cannot silently borrow the desktop")
+            })
+            .unwrap_err();
+            assert_eq!(refused.code, "requires_foreground");
+        }
     }
 
     /// The answer a window with no tree gives to keys: posted, read back by
@@ -25502,7 +25755,13 @@ pub(crate) mod computer_desktop_wait {
                 .push((method.to_string(), params.clone()));
             Ok(match method {
                 "typeText" => keys_nobody_read_back(),
-                "readText" if params["ocr"] == true => read_as(screen),
+                "readText" if params["ocr"] == true => {
+                    let mut answer = read_as(screen);
+                    if params["pinOCRWindow"] == true {
+                        answer["window"] = ocr_window(71);
+                    }
+                    answer
+                }
                 "readText" => a_window_with_elements(elements),
                 "click" | "mouseClick" => serde_json::json!({ "action": { "path": "window" } }),
                 _ => serde_json::json!({ "stopped": false }),
@@ -27493,9 +27752,12 @@ pub(crate) mod computer_desktop_wait {
                         },
                     })
                 }
-                "readText" => serde_json::json!({ "source": "ocr", "lines": [
-                    { "text": "검색", "x": 200.0, "y": 110.0, "width": 40.0, "height": 20.0 },
-                ] }),
+                "readText" => {
+                    serde_json::json!({
+                        "source": "ocr", "window": ocr_window(33265),
+                        "lines": [{ "text": "검색", "x": 200.0, "y": 110.0, "width": 40.0, "height": 20.0 }],
+                    })
+                }
                 _ => serde_json::json!({ "stopped": false }),
             })
         });
@@ -27575,6 +27837,11 @@ pub(crate) mod computer_desktop_wait {
             1,
             "one press: {:?}",
             pressed.borrow()
+        );
+        assert_eq!(pressed.borrow()[0]["params"]["windowId"], 33265);
+        assert_eq!(
+            pressed.borrow()[0]["params"]["ocrWindow"],
+            ocr_window(33265)
         );
         count.set(9);
         let treed = envelope(&answer_computer_command(&words(&point)));
@@ -35728,9 +35995,9 @@ mod desktop_wait_for_tests {
     }
 
     #[test]
-    fn backend_title_scope_is_rejected_before_any_helper_call() {
+    fn invalid_title_scopes_are_rejected_before_any_helper_call() {
         for scope in [
-            json!({"app":"Fixture"}),
+            json!({"app":"","background":true}),
             json!({"windowId":41}),
             json!({"windowIndex":0}),
             json!({"background":true}),
@@ -35747,6 +36014,45 @@ mod desktop_wait_for_tests {
                 .unwrap_err();
                 assert_eq!(error.code, error_code::INVALID_ARGUMENT);
             }
+        }
+    }
+
+    #[test]
+    fn scoped_title_waits_read_only_the_requested_app_and_reject_unproved_absence() {
+        let request = json!({"app":"pid:41","window":"Document","background":true});
+        for absent in [false, true] {
+            let mut params = request.clone();
+            params["absent"] = json!(absent);
+            let result = probe(&params, &mut |method, ask| {
+                assert_eq!(method, "listWindows");
+                assert_eq!(ask, json!({"app":"pid:41"}));
+                let mut rows = vec![json!({"id":1,"app":{"pid":41},"title":"Other"})];
+                if !absent {
+                    rows.push(json!({"id":2,"app":{"pid":41},"title":"My document"}));
+                }
+                Ok(json!({"app":{"name":"Fixture","pid":41},"windows":rows}))
+            })
+            .expect("a scoped title");
+            assert_eq!(result["satisfied"], true);
+            assert_eq!(result["app"]["pid"], 41);
+            assert_eq!(
+                result["matches"].as_array().unwrap().len(),
+                usize::from(!absent)
+            );
+        }
+        let mut missing = request;
+        missing["absent"] = true.into();
+        for invalid in [
+            json!({"app":{"pid":41}}),
+            json!({"app":{"pid":42},"windows":[]}),
+            json!({"app":{"pid":41},"windows":[{"id":1,"app":{"pid":42},"title":"Other"}]}),
+        ] {
+            let error = probe(&missing, &mut |method, _| {
+                assert_eq!(method, "listWindows");
+                Ok(invalid.clone())
+            })
+            .expect_err("no absence without proof");
+            assert_eq!(error.code, "window_scope_unverified");
         }
     }
 
@@ -38702,7 +39008,6 @@ mod bot_turns {
 
     #[test]
     fn bots_room_peers_stop_at_the_byte_budget_without_splitting_utf8() {
-
         let root = tempfile::tempdir().expect("temp config");
         let mut bots = vec![bot("bot-lead", BotProvider::Codex, None, None)];
         ensure_bot_docs(root.path(), &bots[0], None).expect("write role and memory");

@@ -157,6 +157,65 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_refused_recipe_omits_parameters_from_the_log_and_operator_state() {
+        let payload = serde_json::json!({"text-2":"private recipe input"}).to_string();
+        for params in [
+            vec!["--params".to_owned(), payload.clone()],
+            vec![format!("--params={payload}")],
+        ] {
+            let mut argv = vec!["recipe-run".to_owned(), "--name".into(), "demo".into()];
+            argv.extend(params);
+            let line = crate::run_evidence::redacted("computer", &argv);
+            assert!(!line.join(" ").contains("private recipe input"));
+            let mut state = OperatorState::default();
+            state.note_action("recipe-run", &fingerprint(&argv), false, Some("stopped"), 1);
+            let status = serde_json::to_string(&state).expect("the persisted state");
+            assert!(!status.contains("private recipe input"));
+            assert!(status.contains("demo"));
+        }
+    }
+
+    #[test]
+    fn a_refused_parent_never_records_nested_form_values() {
+        let text = "private form fixture";
+        let steps = serde_json::json!([
+            ["type-text", "--app", "A", "--text", text],
+            [
+                "set-value",
+                "--app",
+                "B",
+                "--element-index",
+                "3",
+                "--value",
+                text
+            ],
+        ]);
+        for (verb, payload) in [
+            ("batch", steps.clone()),
+            ("parallel", serde_json::json!([steps])),
+        ] {
+            for words in [
+                vec![verb.into(), "--commands".into(), payload.to_string()],
+                vec![
+                    verb.into(),
+                    "--background".into(),
+                    format!("--commands={payload}"),
+                ],
+                vec![verb.into(), "--commands".into(), format!("[{text}")],
+            ] {
+                let stored = fingerprint(&words);
+                assert!(stored.starts_with(verb));
+                assert!(!stored.contains(text));
+                assert!(
+                    !crate::run_evidence::redacted("computer", &words)
+                        .join(" ")
+                        .contains(text)
+                );
+            }
+        }
+    }
+
+    #[test]
     fn the_state_counts_failures_in_a_row_and_a_repeated_action_with_no_change_is_stuck() {
         let mut state = OperatorState::default();
         state.note_action(
