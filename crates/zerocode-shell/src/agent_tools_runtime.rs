@@ -3528,6 +3528,7 @@ pub(super) async fn computer_loop(
     install_watch_notice(app.clone());
     let sequences = computer_use::sequence::SequenceGate::default();
     while let Some(request) = requests.recv().await {
+        let (generation, stopped_on_arrival) = computer_use::guard::arrival();
         let steering = app.clone();
         let sequences = sequences.clone();
         tauri::async_runtime::spawn(async move {
@@ -3568,8 +3569,39 @@ pub(super) async fn computer_loop(
             let mut last_steps = std::collections::HashMap::new();
             let mut groups = Vec::new();
             let mut delay = computer_use::sequence::Delay::default();
+            let policy = parsed
+                .as_ref()
+                .filter(|command| computer_use::sequence::can_change(command))
+                .map(|_| {
+                    computer_use::input_policy::RequestPolicy::action(
+                        crate::settings_runtime::computer_input_policy(
+                            steering.state::<AppState>().settings(),
+                        ),
+                        generation,
+                    )
+                });
             let _sequence = if let Some(command) = parsed.as_ref() {
                 if reply.is_closed() {
+                    return;
+                }
+                if let Some(policy) = policy
+                    && (stopped_on_arrival.is_some() || policy.revoked())
+                {
+                    let error = stopped_on_arrival.as_deref().map_or_else(
+                        computer_use::input_policy::revoked,
+                        computer_use::guard::refusal,
+                    );
+                    let answer = computer_cli_error(json, &error.code, &error.message);
+                    leave_step(
+                        &steering,
+                        &local_data_root,
+                        evidence.as_deref(),
+                        &argv,
+                        &argv,
+                        &answer,
+                        None,
+                    );
+                    let _ = reply.send(answer);
                     return;
                 }
                 if computer_request_expired(deadline_ms, received_at) {
@@ -3587,7 +3619,7 @@ pub(super) async fn computer_loop(
                     let _ = reply.send(answer);
                     return;
                 }
-                let names = if computer_use::sequence::takes_a_turn(command.method) {
+                let names = if computer_use::sequence::takes_a_turn(command) {
                     let resolving = std::time::Instant::now();
                     let (asked, root) = (command.clone(), local_data_root.clone());
                     let places_budget = std::time::Duration::from_millis(remaining_deadline_ms(
@@ -3597,15 +3629,20 @@ pub(super) async fn computer_loop(
                     let places = tokio::select! {
                         biased;
                         () = reply.closed() => return,
+                        () = computer_use::guard::stopped_after(generation), if policy.is_some() => None,
                         resolved = tauri::async_runtime::spawn_blocking(move || {
+                            let _policy = policy.map(computer_use::input_policy::enter_captured);
                             computer_use::sequence::places_of(&asked, &root)
-                        }) => resolved.ok(),
+                        }) => resolved.ok().flatten(),
                         () = tokio::time::sleep(places_budget), if received_at.is_some() => None,
                     };
                     delay.resolving = resolving.elapsed();
                     let Some(places) = places else {
                         let answer = refused_at_the_door(command).unwrap_or_else(|| {
-                            if computer_request_expired(deadline_ms, received_at) {
+                            if policy.is_some_and(computer_use::input_policy::RequestPolicy::revoked) {
+                                let error = computer_use::input_policy::revoked();
+                                computer_cli_error(json, &error.code, &error.message)
+                            } else if computer_request_expired(deadline_ms, received_at) {
                                 expired_computer_answer(json, deadline_ms)
                             } else {
                                 computer_cli_error(
@@ -3659,7 +3696,7 @@ pub(super) async fn computer_loop(
                 let entered = tokio::select! {
                     biased;
                     () = reply.closed() => return,
-                    res = sequences.enter_within(command, &names, wait_budget) => res,
+                    res = sequences.enter_request(command, &names, wait_budget, policy.map(|_| generation)) => res,
                 };
                 match entered {
                     Ok(owner) => {
@@ -3783,6 +3820,7 @@ pub(super) async fn computer_loop(
                 let worker_reply = std::sync::Arc::clone(&reply_slot);
                 let joined = tauri::async_runtime::spawn_blocking(move || {
                     let mut sequence = _sequence;
+                    let _queued = policy.map(computer_use::input_policy::enter_captured);
                     let reply_closed = || {
                         worker_reply
                             .lock()
@@ -3858,7 +3896,8 @@ pub(super) async fn computer_loop(
                         send_reply(answer);
                         return;
                     }
-                    if let Err(error) = computer_use::input_policy::current().prepare(&mut command)
+                    if let Err(error) = computer_use::input_policy::ensure_current()
+                        .and_then(|()| computer_use::input_policy::current().prepare(&mut command))
                     {
                         let answer = computer_cli_error(command.json, &error.code, &error.message);
                         leave_step(
@@ -4175,6 +4214,7 @@ pub(super) async fn computer_loop(
                         );
                     },
                     move || {
+                        let _queued = policy.map(computer_use::input_policy::enter_captured);
                         let _acting = run_evidence::acting_for(actor);
                         desktop_step(
                             &app,
@@ -5807,7 +5847,7 @@ pub(super) fn door_refusal_with(
 ) -> Option<computer_use::ComputerUseError> {
     use zerocode_core::computer_use_protocol::error_code::PERSON_ASKED;
 
-    if !command.method.acts() {
+    if !computer_use::sequence::can_change(command) {
         // A card with a line shows what the person types, in clear: a picture
         // of the display taken meanwhile would carry it into a file, and so
         // would a look at the app the card is drawn in, which the helper
