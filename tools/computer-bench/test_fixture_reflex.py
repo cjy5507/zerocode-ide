@@ -293,7 +293,7 @@ class RedFirst(unittest.TestCase):
         self.assertIn("the wall starts at the goal", failed(reflex.verdict(short, VALUES, LIMITS)))
 
     def test_trace_overflow_cannot_claim_a_verified_apm(self):
-        for change in ({"verified": False}, {"through": 3}):
+        for change in ({"verified": False}, {"through": 3}, {"ended": False}, {"writeFailures": 1}):
             record = clean()
             record["ended"]["report"].update(change)
             verdict = reflex.verdict(record, VALUES, LIMITS)
@@ -301,6 +301,25 @@ class RedFirst(unittest.TestCase):
             self.assertIn("the trace is whole", failed(verdict))
             self.assertIsNone(reflex.measure(record, VALUES, LIMITS)["verified_apm"])
         self.assertIsNotNone(reflex.measure(clean(), VALUES, LIMITS)["verified_apm"])
+
+    def test_receipt_sequence_and_terminal_status_are_verified_for_each_run(self):
+        for part, change in (("receipt", {"seq": 2}), ("receipt", {"run": "other"}),
+                             ("status", {"reason": "interrupted"}), ("status", {"othersHeard": 1}),
+                             ("status", {"state": "running"}), ("status", {"monitor": "unavailable"}),
+                             ("early", {"runId": "rx-2"}), ("end", {"runs": []})):
+            with self.subTest(part=part, change=change):
+                record = piloted()
+                early = record["ended"]["runs"][0]
+                items = {"receipt": record["receipts"][0], "status": early["status"],
+                         "early": early, "end": record["ended"]}
+                items[part].update(change)
+                self.assertNotEqual(reflex.verdict(record, VALUES, LIMITS)["verdict"], "pass")
+
+    def test_the_driver_can_report_a_stop_before_the_runner_hears_of_it(self):
+        for change in ({"stop": {}}, {"stoppedBy": "stop"}, {"startedNothing": True}):
+            record = clean()
+            record["ended"].update(change)
+            self.assertEqual(reflex.verdict(record, VALUES, LIMITS)["verdict"], "aborted")
 
     def test_a_judgment_only_done_is_not_a_success_sample(self):
         # Every leaf says done and the run reports itself verified, but the
