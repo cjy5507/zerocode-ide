@@ -63,16 +63,6 @@ const REAL_DEVICE_QUIET_MS: i64 = 60 * 1000;
 /// When an agent's verb last reached a real device, epoch ms; zero for never.
 static REAL_DEVICE_DRIVEN_MS: AtomicI64 = AtomicI64::new(0);
 
-/// An agent's verb is about to reach the real device `handle`
-/// (`agent_tools_runtime`'s phone roads). Only a device the person approved
-/// counts: a verb the device's road refuses reaches nothing, and an agent
-/// trying one must not keep the phones from answering.
-pub(crate) fn real_device_driven(handle: &str) {
-    if crate::emulator::real_phone_allowed_now(handle) {
-        mark_real_device_input();
-    }
-}
-
 /// A phone is being driven as an input device now — an agent's verb on a
 /// real device the person approved, or a mirrored phone's input: for
 /// [`REAL_DEVICE_QUIET_MS`] after it, no phone answers, approves or sends
