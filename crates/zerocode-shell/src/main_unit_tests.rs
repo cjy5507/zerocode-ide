@@ -24190,6 +24190,7 @@ pub(crate) mod computer_desktop_wait {
         let answers = crate::agent_tools_runtime::at_most_at_once(
             &groups,
             AT_ONCE,
+            |_| &[],
             || entered.fetch_add(1, Ordering::SeqCst),
             |group| {
                 let now = at_work.fetch_add(1, Ordering::SeqCst) + 1;
@@ -24219,6 +24220,7 @@ pub(crate) mod computer_desktop_wait {
         let answers = crate::agent_tools_runtime::at_most_at_once(
             &["a", "b", "c"],
             64,
+            |_| &[],
             || entered.fetch_add(1, Ordering::SeqCst),
             |group| group.to_uppercase(),
             |why| why,
@@ -24234,6 +24236,7 @@ pub(crate) mod computer_desktop_wait {
         let answers = crate::agent_tools_runtime::at_most_at_once(
             &[1, 2, 3, 4],
             2,
+            |_| &[],
             || (),
             |group| {
                 assert_ne!(*group, 2, "the second group broke");
@@ -38699,7 +38702,6 @@ mod bot_turns {
 
     #[test]
     fn bots_room_peers_stop_at_the_byte_budget_without_splitting_utf8() {
-
         let root = tempfile::tempdir().expect("temp config");
         let mut bots = vec![bot("bot-lead", BotProvider::Codex, None, None)];
         ensure_bot_docs(root.path(), &bots[0], None).expect("write role and memory");

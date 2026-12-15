@@ -3443,8 +3443,7 @@ async fn run_guarded_single_step(
     json: bool,
     deadline_ms: u64,
     received_at: Option<std::time::Instant>,
-    waited: std::time::Duration,
-    behind: Option<String>,
+    delay: computer_use::sequence::Delay,
     on_expired: impl FnOnce(&zerocode_hookd::TeamAnswer) + Send + 'static,
     step: impl FnOnce() -> zerocode_hookd::TeamAnswer + Send + 'static,
 ) {
@@ -3494,7 +3493,7 @@ async fn run_guarded_single_step(
                 .is_some_and(|tx| !tx.is_closed())
         });
         let answer = step();
-        let answer = computer_use::sequence::noting_the_wait(answer, waited, behind.as_deref());
+        let answer = delay.note(answer);
         if let Some(tx) = worker_reply
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -3549,13 +3548,13 @@ pub(super) async fn computer_loop(
             // left for the parse to refuse.
             let argv =
                 zerocode_core::computer_use::flags_apart(&request.argv).unwrap_or(request.argv);
-            let deadline_ms = zerocode_core::computer_use::computer_deadline_ms(&argv);
+            let parsed = zerocode_core::computer_use::parse_command(&argv).ok();
+            let deadline_ms = zerocode_core::computer_use::parsed_deadline_ms(parsed.as_ref());
             let local_data_root = steering.state::<AppState>().local_data_root().to_path_buf();
             computer_use::evidence::set_root(&local_data_root);
             // A verb that reads or writes the step log waits for the steps
             // already answered to be written: the writer is behind the
             // answers by a settle and a frame.
-            let parsed = zerocode_core::computer_use::parse_command(&argv).ok();
             let json = parsed.as_ref().map_or_else(
                 || argv.iter().any(|arg| arg == "--json"),
                 |command| command.json,
@@ -3567,6 +3566,8 @@ pub(super) async fn computer_loop(
             // A batch's apps are let go one by one as it is done with each (B4):
             // the step after which it never acts in them again, asked with the names.
             let mut last_steps = std::collections::HashMap::new();
+            let mut groups = Vec::new();
+            let mut delay = computer_use::sequence::Delay::default();
             let _sequence = if let Some(command) = parsed.as_ref() {
                 if reply.is_closed() {
                     return;
@@ -3587,43 +3588,47 @@ pub(super) async fn computer_loop(
                     return;
                 }
                 let names = if computer_use::sequence::takes_a_turn(command.method) {
+                    let resolving = std::time::Instant::now();
                     let (asked, root) = (command.clone(), local_data_root.clone());
-                    let places = if received_at.is_some() {
-                        let places_budget = std::time::Duration::from_millis(
-                            remaining_deadline_ms(deadline_ms, received_at),
-                        );
-                        tokio::select! {
-                            biased;
-                            () = reply.closed() => return,
-                            resolved = tauri::async_runtime::spawn_blocking(move || {
-                                computer_use::sequence::places_of(&asked, &root)
-                            }) => resolved.unwrap_or_default(),
-                            () = tokio::time::sleep(places_budget) => {
-                                let answer = refused_at_the_door(command)
-                                    .unwrap_or_else(|| expired_computer_answer(json, deadline_ms));
-                                leave_step(
-                                    &steering,
-                                    &local_data_root,
-                                    evidence.as_deref(),
-                                    &argv,
-                                    &argv,
-                                    &answer,
-                                    None,
-                                );
-                                let _ = reply.send(answer);
-                                return;
+                    let places_budget = std::time::Duration::from_millis(remaining_deadline_ms(
+                        deadline_ms,
+                        received_at,
+                    ));
+                    let places = tokio::select! {
+                        biased;
+                        () = reply.closed() => return,
+                        resolved = tauri::async_runtime::spawn_blocking(move || {
+                            computer_use::sequence::places_of(&asked, &root)
+                        }) => resolved.ok(),
+                        () = tokio::time::sleep(places_budget), if received_at.is_some() => None,
+                    };
+                    delay.resolving = resolving.elapsed();
+                    let Some(places) = places else {
+                        let answer = refused_at_the_door(command).unwrap_or_else(|| {
+                            if computer_request_expired(deadline_ms, received_at) {
+                                expired_computer_answer(json, deadline_ms)
+                            } else {
+                                computer_cli_error(
+                                    json, zerocode_core::computer_use_protocol::error_code::PROVIDER_UNAVAILABLE,
+                                    "could not resolve the request's apps. Nothing was sent",
+                                )
                             }
-                        }
-                    } else {
-                        tokio::select! {
-                            biased;
-                            () = reply.closed() => return,
-                            resolved = tauri::async_runtime::spawn_blocking(move || {
-                                computer_use::sequence::places_of(&asked, &root)
-                            }) => resolved.unwrap_or_default(),
-                        }
+                        });
+                        let answer = delay.note(answer);
+                        leave_step(
+                            &steering,
+                            &local_data_root,
+                            evidence.as_deref(),
+                            &argv,
+                            &argv,
+                            &answer,
+                            None,
+                        );
+                        let _ = reply.send(answer);
+                        return;
                     };
                     last_steps = places.last_steps;
+                    groups = places.groups;
                     places.names
                 } else {
                     std::collections::BTreeSet::new()
@@ -3650,13 +3655,20 @@ pub(super) async fn computer_loop(
                     std::time::Duration::from_millis(remaining_deadline_ms(deadline_ms, Some(at)))
                         .min(computer_use::sequence::TURN_WAIT)
                 });
+                let waiting = std::time::Instant::now();
                 let entered = tokio::select! {
                     biased;
                     () = reply.closed() => return,
                     res = sequences.enter_within(command, &names, wait_budget) => res,
                 };
                 match entered {
-                    Ok(owner) => owner,
+                    Ok(owner) => {
+                        if let Some(lease) = &owner {
+                            delay.waited = lease.waited;
+                            delay.behind.clone_from(&lease.waited_for);
+                        }
+                        owner
+                    }
                     Err(error) => {
                         // Preserve a person's stop/confirmation over contention,
                         // and preserve the same evidence road as other refusals.
@@ -3667,6 +3679,8 @@ pub(super) async fn computer_loop(
                                 computer_cli_error(command.json, &error.code, &error.message)
                             }
                         });
+                        delay.waited = waiting.elapsed();
+                        let answer = delay.note(answer);
                         leave_step(
                             &steering,
                             &local_data_root,
@@ -3742,13 +3756,6 @@ pub(super) async fn computer_loop(
             }
             let cwd = request.cwd;
             let pane = request.pane;
-            // How long this request stood behind another agent's work for its
-            // turn, said in its answer when a person would notice the wait.
-            let (waited, behind) = _sequence
-                .as_ref()
-                .map_or((std::time::Duration::ZERO, None), |lease| {
-                    (lease.waited, lease.waited_for.clone())
-                });
             // Who this request's steps are taken for (t-36910): asked once,
             // here, where the pane is known; every step the request walks —
             // down whichever road — is recorded under it.
@@ -3789,7 +3796,7 @@ pub(super) async fn computer_loop(
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .take()
                         {
-                            let _ = tx.send(answer);
+                            let _ = tx.send(delay.note(answer));
                         }
                     };
                     if reply_closed() {
@@ -3830,6 +3837,13 @@ pub(super) async fn computer_loop(
                             app.state::<AppState>().settings(),
                         )
                     });
+                    // An explicit scope only narrows the captured permission. Its
+                    // generation still travels to every worker for revocation.
+                    let _background = (command.params["background"] == true).then(|| {
+                        computer_use::input_policy::enter_with(|| {
+                            computer_use::input_policy::InputPolicy::Background
+                        })
+                    });
                     if let Err(error) = computer_use::browser_route::command(&command) {
                         let answer = computer_cli_error(command.json, &error.code, &error.message);
                         leave_step(
@@ -3867,7 +3881,10 @@ pub(super) async fn computer_loop(
                             &root,
                             evidence.as_deref(),
                             cwd.as_deref(),
-                            &command,
+                            computer_use::sequence::Parallel {
+                                groups,
+                                lease: std::sync::Mutex::new(sequence.take()),
+                            },
                             deadline_ms,
                             &|| !reply_closed(),
                         )
@@ -4145,8 +4162,7 @@ pub(super) async fn computer_loop(
                     json,
                     deadline_ms,
                     received_at,
-                    waited,
-                    behind,
+                    delay,
                     move |answer| {
                         leave_step(
                             &exp_app,
@@ -4174,7 +4190,7 @@ pub(super) async fn computer_loop(
                 .await;
                 return;
             };
-            let answer = computer_use::sequence::noting_the_wait(answer, waited, behind.as_deref());
+            let answer = delay.note(answer);
             let _ = reply.send(answer);
         });
     }
@@ -4548,12 +4564,7 @@ pub(super) fn look_group(
     }
 }
 
-/// How many groups of one `parallel` are at work at the same time. A request
-/// holds as many groups as it likes, and those past this many take their turn
-/// as a place comes free. Sixty-four at once is what was measured to land
-/// every press (2026-11-15); more at once is not measured, and each group at
-/// work holds a thread here and a connection and a thread in the helper.
-pub(crate) const PARALLEL_AT_ONCE: usize = 64;
+pub(crate) use zerocode_core::computer_use::PARALLEL_AT_ONCE;
 // Every group at work may be a marked look whose numbers a later request
 // presses by, and the looks of every agent and pane are kept in one table:
 // it holds four such turns, so no look is pushed out by its own request's.
@@ -4568,46 +4579,103 @@ const _: () = assert!(zerocode_core::computer_use::MARK_LOOKS_KEPT >= 4 * PARALL
 pub(super) fn at_most_at_once<T: Sync, A: Send, G>(
     items: &[T],
     at_once: usize,
+    after: impl Fn(&T) -> &[usize],
     enter: impl Fn() -> G + Sync,
     work: impl Fn(&T) -> A + Sync,
     refused: impl Fn(String) -> A + Sync,
 ) -> Vec<A> {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{Mutex, PoisonError};
+    use std::collections::VecDeque;
+    use std::sync::{Condvar, Mutex, PoisonError};
 
-    let next = AtomicUsize::new(0);
-    let answers: Vec<Mutex<Option<A>>> = items.iter().map(|_| Mutex::new(None)).collect();
+    // Each edge points from an earlier group to a later one. Only ready
+    // groups take worker slots, so a queue of work for one app cannot keep
+    // another app waiting behind it.
+    struct Queue<A> {
+        ready: VecDeque<usize>,
+        pending: Vec<usize>,
+        active: usize,
+        answers: Vec<Option<std::thread::Result<A>>>,
+    }
+    let mut state = Queue {
+        ready: VecDeque::new(),
+        pending: Vec::with_capacity(items.len()),
+        active: 0,
+        answers: (0..items.len()).map(|_| None).collect(),
+    };
+    let mut followers = vec![Vec::new(); items.len()];
+    for (at, item) in items.iter().enumerate() {
+        let earlier = after(item);
+        if earlier.is_empty() {
+            state.ready.push_back(at);
+        }
+        state.pending.push(earlier.len());
+        for &before in earlier {
+            followers[before].push(at);
+        }
+    }
+    // A straight chain needs one worker, even for a long request.
+    let width = state.ready.len()
+        + followers
+            .iter()
+            .map(|next| next.len().saturating_sub(1))
+            .sum::<usize>();
+    let workers = items.len().min(width).min(at_once.max(1));
+    let queue = Mutex::new(state);
+    let changed = Condvar::new();
+    let lock = || queue.lock().unwrap_or_else(PoisonError::into_inner);
     let run = || {
         let _held = enter();
         loop {
-            let at = next.fetch_add(1, Ordering::Relaxed);
-            let Some(item) = items.get(at) else { return };
-            let answer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(item)))
-                .unwrap_or_else(|panic| {
-                    refused(crate::system_runtime::panic_payload(panic.as_ref()))
-                });
-            *answers[at].lock().unwrap_or_else(PoisonError::into_inner) = Some(answer);
+            let at = {
+                let mut state = changed
+                    .wait_while(lock(), |state| state.ready.is_empty() && state.active != 0)
+                    .unwrap_or_else(PoisonError::into_inner);
+                let Some(at) = state.ready.pop_front() else {
+                    return;
+                };
+                state.active += 1;
+                at
+            };
+            let answer =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&items[at])));
+            let mut state = lock();
+            state.answers[at] = Some(answer);
+            state.active -= 1;
+            for &next in &followers[at] {
+                state.pending[next] -= 1;
+                if state.pending[next] == 0 {
+                    state.ready.push_back(next);
+                }
+            }
+            if state.active == 0 || !followers[at].is_empty() {
+                changed.notify_all();
+            }
         }
     };
-    std::thread::scope(|scope| {
-        let workers: Vec<_> = (0..items.len().min(at_once.max(1)))
-            .filter_map(|_| std::thread::Builder::new().spawn_scoped(scope, run).ok())
-            .collect();
-        if workers.is_empty() {
-            run();
-        }
-        for worker in workers {
-            // A worker that ended badly left its item unanswered: said below.
-            let _ = worker.join();
-        }
-    });
-    answers
+    if workers == 1 {
+        run();
+    } else {
+        std::thread::scope(|scope| {
+            let started: Vec<_> = (0..workers)
+                .filter_map(|_| std::thread::Builder::new().spawn_scoped(scope, run).ok())
+                .collect();
+            if started.is_empty() && !items.is_empty() {
+                run();
+            }
+            for worker in started {
+                let _ = worker.join();
+            }
+        });
+    }
+    queue
+        .into_inner()
+        .unwrap_or_else(PoisonError::into_inner)
+        .answers
         .into_iter()
-        .map(|answer| {
-            answer
-                .into_inner()
-                .unwrap_or_else(PoisonError::into_inner)
-                .unwrap_or_else(|| refused("its worker ended before it".to_string()))
+        .map(|answer| match answer {
+            Some(Ok(answer)) => answer,
+            Some(Err(panic)) => refused(crate::system_runtime::panic_payload(panic.as_ref())),
+            None => refused("its worker ended before it".to_string()),
         })
         .collect()
 }
@@ -4622,15 +4690,17 @@ fn run_parallel(
     root: &Path,
     evidence: Option<&str>,
     cwd: Option<&str>,
-    command: &zerocode_core::computer_use::ComputerCommand,
+    parallel: computer_use::sequence::Parallel,
     deadline_ms: u64,
     caller_waits: &(dyn Fn() -> bool + Sync),
 ) -> zerocode_hookd::TeamAnswer {
     use computer_use::confirm::Asking;
     use zerocode_core::computer_use::{
         BATCH_COMMANDS_FLAG, ComputerCommand, ComputerMethod, parallel_group_is_a_look,
-        parallel_steps,
     };
+    if parallel.groups.is_empty() {
+        return computer_refused("no parallel groups could be resolved".to_owned());
+    }
 
     let actor = run_evidence::actor();
     let policy = computer_use::input_policy::capture();
@@ -4647,8 +4717,9 @@ fn run_parallel(
             .map_or(local_left, |scope_left| local_left.min(scope_left))
     };
     let answers: Vec<zerocode_hookd::TeamAnswer> = at_most_at_once(
-        &parallel_steps(command),
+        &parallel.groups,
         PARALLEL_AT_ONCE,
+        |group| &group.after,
         || {
             (
                 actor.clone().map(run_evidence::acting_for),
@@ -4658,7 +4729,8 @@ fn run_parallel(
                     .map(computer_use::enter_captured_request_scope),
             )
         },
-        |steps| {
+        |group| {
+            let steps = &group.steps;
             let step = |step: &[String]| {
                 desktop_step(
                     app,
@@ -4670,29 +4742,32 @@ fn run_parallel(
                     cwd.map(Path::new),
                 )
             };
-            if parallel_group_is_a_look(steps) {
-                if !caller_waits() {
-                    return computer_refused(
+            let answer = if parallel_group_is_a_look(steps) {
+                if caller_waits() {
+                    look_group(&steps[0], left_ms(), step)
+                } else {
+                    computer_refused(
                         zerocode_core::computer_use::batch_answer(Vec::new(), 1, 0, true)
                             .to_string(),
-                    );
+                    )
                 }
-                return look_group(&steps[0], left_ms(), step);
-            }
-            let batch = ComputerCommand {
-                method: ComputerMethod::Batch,
-                params: serde_json::json!({ BATCH_COMMANDS_FLAG: steps }),
-                json: true,
+            } else {
+                let batch = ComputerCommand {
+                    method: ComputerMethod::Batch,
+                    params: serde_json::json!({ BATCH_COMMANDS_FLAG: steps }),
+                    json: true,
+                };
+                run_batch(
+                    &batch,
+                    left_ms(),
+                    step,
+                    |step, refusal| leave_step(app, root, evidence, step, step, refusal, None),
+                    caller_waits,
+                    |_| {},
+                )
             };
-            run_batch(
-                &batch,
-                left_ms(),
-                step,
-                |step, refusal| leave_step(app, root, evidence, step, step, refusal, None),
-                caller_waits,
-                // A parallel group's apps are the whole request's: held to its end.
-                |_| {},
-            )
+            parallel.finished(group);
+            answer
         },
         |why| computer_refused(format!("computer task failed: {why}")),
     );
@@ -11438,8 +11513,7 @@ mod tests {
                         true,
                         30,
                         None,
-                        std::time::Duration::ZERO,
-                        None,
+                        super::computer_use::sequence::Delay::default(),
                         move |_| {
                             expired_records.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                         },
@@ -11508,8 +11582,7 @@ mod tests {
                         true,
                         5_000,
                         Some(received_at),
-                        std::time::Duration::ZERO,
-                        None,
+                        super::computer_use::sequence::Delay::default(),
                         move |_| {
                             expired_records.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                         },
@@ -11577,8 +11650,7 @@ mod tests {
                         true,
                         30,
                         Some(received_at),
-                        std::time::Duration::ZERO,
-                        None,
+                        super::computer_use::sequence::Delay::default(),
                         move |_| {
                             expired_records.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                         },
