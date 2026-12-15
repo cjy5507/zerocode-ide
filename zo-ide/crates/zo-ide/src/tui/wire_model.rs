@@ -28,6 +28,7 @@ pub const fn label(source: WireModelSource) -> Option<&'static str> {
         WireModelSource::RefusalFallback => Some("safety fallback"),
         WireModelSource::RefusalCooldown => Some("safety cooldown"),
         WireModelSource::QuotaFallback => Some("quota fallback"),
+        WireModelSource::NoAnswerFallback => Some("no-answer fallback"),
         WireModelSource::OverloadDemotion => Some("overload fallback"),
         WireModelSource::Escalation => Some("escalated"),
         WireModelSource::DeepVerify => Some("deep verify"),

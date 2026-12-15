@@ -221,8 +221,8 @@ pub struct PlanShadowRow {
 }
 
 /// The models a switch may be scored against. A forced switch — a quota
-/// wall, a refusal, a shed tier — could not have stayed, so the model it
-/// left is not a candidate; a quota wall takes its whole provider with it,
+/// wall, a refusal, a shed tier, an answer that never came — could not have
+/// stayed, so the model it left is not a candidate; a quota wall takes its whole provider with it,
 /// since the wall is the account's window, not one model's. Every other door
 /// keeps the full set: the person's or the leg's choice is compared with
 /// what the scorer would have done, staying included.

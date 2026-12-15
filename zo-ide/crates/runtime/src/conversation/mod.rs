@@ -107,7 +107,7 @@ use verify_treadmill::{batch_had_successful_mutation, is_verify_class_tool};
 pub(crate) use verified_state::receipt_in;
 // Refusal/quota-fallback items the sync + streaming turn loops still reference.
 use fallback::{
-    demotion_warn, is_refusal_stop_reason, quota_fallback_swap_warn,
+    demotion_warn, is_refusal_stop_reason, no_answer_handover_warn, quota_fallback_swap_warn,
     quota_wait_hold_warn,
     refusal_surfaced_message, surfaced_refusal_notice, QuotaEscape, RefusalDecision,
     REFUSAL_CONTEXT_CLEANED_WARN,
@@ -1535,6 +1535,15 @@ struct PreparedSyncTool<'a> {
 enum EmptyAssistantAction {
     Retry,
     ContinueOnce,
+    /// The ladder is spent and the turn goes on at the other provider's
+    /// model (`decide_no_answer_handover`): `from` gave no answer in
+    /// `attempts` requests, and the next turn starts on `home`.
+    HandOver {
+        from: String,
+        to: String,
+        home: String,
+        attempts: usize,
+    },
     Exhausted,
 }
 
@@ -3250,6 +3259,19 @@ where
                             &mut empty_recovery_attempted,
                         ) {
                             EmptyAssistantAction::Retry | EmptyAssistantAction::ContinueOnce => {
+                                continue;
+                            }
+                            EmptyAssistantAction::HandOver { from, to, home, attempts } => {
+                                eprintln!(
+                                    "[zo] {}",
+                                    no_answer_handover_warn(
+                                        &from,
+                                        &to,
+                                        &home,
+                                        attempts,
+                                        stop_reason.as_deref()
+                                    )
+                                );
                                 continue;
                             }
                             EmptyAssistantAction::Exhausted => {}

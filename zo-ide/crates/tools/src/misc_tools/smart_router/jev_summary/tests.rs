@@ -1744,8 +1744,9 @@ fn a_comparison_row_marks_the_keyword_tables_on_the_probes_answer() {
     );
 }
 
-/// Which doors unseat a route: a wall, a refusal, a shed tier, the person —
-/// not a leg borrowing a client, not the step governor's rung.
+/// Which doors unseat a route: a wall, a refusal, a shed tier, an answer
+/// that never came, the person — not a leg borrowing a client, not the step
+/// governor's rung.
 #[test]
 fn a_route_is_unseated_by_the_forced_doors_and_the_person_and_nothing_else() {
     use runtime::SwitchTrigger;
@@ -1755,7 +1756,13 @@ fn a_route_is_unseated_by_the_forced_doors_and_the_person_and_nothing_else() {
         .collect();
     assert_eq!(
         unseating,
-        [SwitchTrigger::Person, SwitchTrigger::Quota, SwitchTrigger::Refusal, SwitchTrigger::Starvation]
+        [
+            SwitchTrigger::Person,
+            SwitchTrigger::Quota,
+            SwitchTrigger::Refusal,
+            SwitchTrigger::Starvation,
+            SwitchTrigger::NoAnswer
+        ]
     );
 }
 
