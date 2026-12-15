@@ -9746,13 +9746,8 @@ enum DesktopBorrowHost {
 /// point that lands on it, or keys while it is frontmost, are refused unless
 /// the caller said `--allow-self` (the test harness does).
 enum DesktopSelf {
-    /// Whose window a click at `point` lands on: the frontmost that hides
-    /// what is under it — an overlay (`DesktopOverlay`) does not, and taking
-    /// the Dock's for one let every click through to ZeroCode's own window;
-    /// nor does the pointer's own picture (`DesktopPointerPicture`), and
-    /// taking it for one let a click where the pointer rests through to
-    /// ZeroCode's own window (t-12979). The walk is `DesktopFrontOwner`'s.
-    static func focusedWindowId(of pid: pid_t, maxWaitNs: UInt64) -> CGWindowID? {
+    /// Focus is checked against the pinned window within the frame budget.
+    static func focusedWindowId(of pid: pid_t, maxWaitNs: UInt64, expected: ReflexActingScope.Window) -> CGWindowID? {
         let began = DispatchTime.now().uptimeNanoseconds
         func bound(_ element: AXUIElement) -> Bool {
             let elapsed = DispatchTime.now().uptimeNanoseconds - began
@@ -9762,10 +9757,24 @@ enum DesktopSelf {
         let app = AXUIElementCreateApplication(pid)
         guard bound(app), let focused = copyElement(app, kAXFocusedWindowAttribute as String),
               bound(focused) else { return nil }
-        let id = windowNumber(focused) ?? WindowServerNumber.of(focused)
-        return DispatchTime.now().uptimeNanoseconds - began < maxWaitNs ? id : nil
+        // Use the same proof as a synthetic click. If the app publishes
+        // no number, only one visible window may occupy this frame.
+        let id = windowNumber(focused) ?? uniqueWindowAtFrame(of: focused) {
+            WindowCapture.candidates(pid: pid).filter(\.isOnScreen)
+        }
+        guard let id, id == expected.id,
+              let frame = DesktopWindows.visibleBounds(windowId: id, owner: WindowOwner(pid: pid, started: expected.started)),
+              expected.matches(frame),
+              DispatchTime.now().uptimeNanoseconds - began < maxWaitNs else { return nil }
+        return id
     }
 
+    /// Whose window a click at `point` lands on: the frontmost that hides
+    /// what is under it — an overlay (`DesktopOverlay`) does not, and taking
+    /// the Dock's for one let every click through to ZeroCode's own window;
+    /// nor does the pointer's own picture (`DesktopPointerPicture`), and
+    /// taking it for one let a click where the pointer rests through to
+    /// ZeroCode's own window (t-12979). The walk is `DesktopFrontOwner`'s.
     static func ownerPid(at point: CGPoint, window: ReflexActingScope.Window? = nil) -> pid_t? {
         guard let infos = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] else { return nil }
         return DesktopFrontOwner.pid(at: point, infos: infos.filter { !BackgroundPointerOverlay.owns($0) },

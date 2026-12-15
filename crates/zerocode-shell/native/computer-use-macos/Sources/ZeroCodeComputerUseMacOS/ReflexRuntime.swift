@@ -191,11 +191,14 @@ struct DesktopRunBoundary: ReflexInputBoundary {
         owner: (@Sendable (CGPoint) -> pid_t?)? = nil,
         isOwn: @escaping @Sendable (pid_t) -> Bool = { DesktopSelf.isOwn($0) },
         started: @escaping @Sendable (pid_t) -> UInt64? = { ProcessStart.of($0) },
-        focused: @escaping @Sendable (pid_t, UInt64) -> CGWindowID? = { DesktopSelf.focusedWindowId(of: $0, maxWaitNs: $1) }
+        focused: (@Sendable (pid_t, UInt64) -> CGWindowID?)? = nil
     ) {
         self.scope = scope
         self.owner = owner ?? { DesktopSelf.ownerPid(at: $0, window: scope.window) }
-        self.focused = focused
+        self.focused = focused ?? { pid, limit in
+            guard let window = scope.window else { return nil }
+            return DesktopSelf.focusedWindowId(of: pid, maxWaitNs: limit, expected: window)
+        }
         self.isOwn = isOwn
         self.started = started
         scopeStarted = scope.window?.started ?? started(scope.pid)
@@ -208,7 +211,8 @@ struct DesktopRunBoundary: ReflexInputBoundary {
         guard let scopeStarted, started(scope.pid) == scopeStarted else {
             return .refused("\(scope.target), the app this run acts in, no longer runs as pid \(scope.pid); its keys go nowhere else")
         }
-        if let window = scope.window, focused(scope.pid, maxWaitNs) != window.id {
+        if let window = scope.window,
+           focused(scope.pid, maxWaitNs) != window.id || started(scope.pid) != window.started {
             return .refused("the planned window no longer has keyboard focus in its app")
         }
         return .process(scope.pid)
