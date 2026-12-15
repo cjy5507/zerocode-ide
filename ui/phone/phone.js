@@ -38,8 +38,13 @@
   const answered = new Map();
   /* What a phone allowed to instruct is writing to each agent, by pane, for
    * the key the list gave that row: in memory alone, never stored or logged,
-   * and gone with the key, the permission or the pairing. */
+   * and gone with the seat, the permission or the pairing. */
   const orders = new Map();
+  /* A draft whose row the last list showed with no key, or not at all — as
+   * the PC does while it passes an instruction on — with words, a send or
+   * the PC's reply to one: out of sight, in memory alone, until a list shows
+   * the row on the same seat again. */
+  const paused = new Map();
   /* The stop for the PC's Computer Use, one request at a time. */
   let stop = { sending: false, note: "", at: 0 };
   /* One pairing request at a time, and what the PC's refusals of it say. */
@@ -215,6 +220,7 @@
     drafts.clear();
     answered.clear();
     orders.clear();
+    paused.clear();
     stop = { sending: false, note: "", at: 0 };
     instructing = false;
     revoked = false;
@@ -592,7 +598,8 @@
   /* Each row a list lets this phone instruct keeps one draft. A row whose seat
    * changed holds another task or session: what was written for the last one
    * is dropped, sent or not, never sent to this one. A key turned over on the
-   * same seat keeps it. A chosen device the list no longer names leaves the
+   * same seat keeps it, and so does a row back on its seat after a list that
+   * gave it no key. A chosen device the list no longer names leaves the
    * choice empty — the PC is never chosen in its place. */
   function syncOrders(answer) {
     const allowed = answer?.canInstruct === true;
@@ -601,6 +608,7 @@
     instructing = allowed;
     if (!allowed) {
       orders.clear();
+      paused.clear();
       return;
     }
     const targets = cuTargets(answer);
@@ -609,7 +617,8 @@
       const seat = seatOf(pane);
       if (!seat) continue;
       live.add(pane.id);
-      const held = orders.get(pane.id);
+      const held = orders.get(pane.id) ?? paused.get(pane.id);
+      paused.delete(pane.id);
       if (!held || held.seat !== seat) {
         const dropped = !!held && !held.sending && held.text.trim() !== "";
         orders.set(pane.id, {
@@ -622,12 +631,24 @@
           at: 0,
           retry: null,
         });
-      } else if (held.target && held.target !== "pc" && !targets.some((one) => one.id === held.target)) {
-        held.target = "";
-        held.note = "gone";
+      } else {
+        orders.set(pane.id, held);
       }
     }
-    for (const id of [...orders.keys()]) if (!live.has(id)) orders.delete(id);
+    // A draft holding nothing but a choice, or a note of the phone's own, goes
+    // with its key; its words, its send and the PC's reply wait for the seat.
+    for (const [id, draft] of [...orders]) {
+      if (live.has(id)) continue;
+      orders.delete(id);
+      const kept = draft.sending || draft.text.trim() !== "" || !["", "reset", "gone"].includes(draft.note);
+      if (kept) paused.set(id, draft);
+    }
+    for (const draft of [...orders.values(), ...paused.values()]) {
+      if (draft.target && draft.target !== "pc" && !targets.some((one) => one.id === draft.target)) {
+        draft.target = "";
+        draft.note = "gone";
+      }
+    }
   }
 
   function orderPart(pane, targets) {
@@ -821,8 +842,9 @@
       status = 0;
     }
     // A reply for an earlier pairing, a withdrawn permission or the row's last
-    // task changes nothing on the screen there is now.
-    if (asked !== session || orders.get(paneId) !== draft) return;
+    // task changes nothing on the screen there is now. One for a draft out of
+    // sight while its row has no key waits in it for the row's seat.
+    if (asked !== session || (orders.get(paneId) !== draft && paused.get(paneId) !== draft)) return;
     draft.sending = false;
     if (status === 401) {
       writeToken(null);
