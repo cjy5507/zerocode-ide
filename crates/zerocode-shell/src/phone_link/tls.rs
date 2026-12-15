@@ -104,9 +104,7 @@ pub(super) async fn open(
     bind: &str,
 ) -> Result<Endpoint, String> {
     let plan = plan(mode, origin, bind, false)?;
-    let request = PickRequest::new(PickKind::File)
-        .titled("인증서 체인과 개인 키가 든 PEM 파일")
-        .filtered("PEM", &["pem"]);
+    let request = PickRequest::new(PickKind::File).filtered("PEM", &["pem"]);
     let mut picked = match crate::pick_paths(app, request).await {
         Ok(picked) => picked,
         Err(said) if said == crate::FOLDER_PANEL_STANDING => return Err(PICK_BUSY.to_string()),

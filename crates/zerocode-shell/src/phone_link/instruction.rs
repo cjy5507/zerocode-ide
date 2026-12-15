@@ -243,11 +243,22 @@ pub(crate) struct Pane<'a> {
     pub(crate) draft: bool,
 }
 
+/// What a pane's key and the phone's name for the pane are made of.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Seat {
+    /// The pane as it stands: its agent, launch, session, task and the turn
+    /// it rests after. A key is made for exactly this.
+    pub(crate) now: String,
+    /// The same without the turn or any time: the phone's name for the pane
+    /// while its agent, launch, session and task stand.
+    pub(crate) identity: String,
+}
+
 /// The seat a pane's key is made of, or why it takes no work now. Only an
 /// agent the window launched as the pane's own program, heard at rest, with
 /// nothing on its line or waiting for it, takes work: when that program
 /// ends, its terminal goes with it, so no word typed for it reaches a shell.
-pub(crate) fn seat_of(pane: &Pane<'_>) -> Result<String, Unready> {
+pub(crate) fn seat_of(pane: &Pane<'_>) -> Result<Seat, Unready> {
     if pane.shell_pane {
         return Err(Unready::NotAgent);
     }
@@ -271,15 +282,17 @@ pub(crate) fn seat_of(pane: &Pane<'_>) -> Result<String, Unready> {
     if pane.draft {
         return Err(Unready::Composing);
     }
-    Ok(serde_json::json!([
+    let identity = serde_json::json!([
         pane.term,
         pane.agent,
         launch,
         pane.session.unwrap_or_default(),
         pane.task.unwrap_or_default(),
-        since,
-    ])
-    .to_string())
+    ]);
+    Ok(Seat {
+        now: serde_json::json!([identity, since]).to_string(),
+        identity: identity.to_string(),
+    })
 }
 
 /// How a key a phone sent reads against the pane as it stands now.
@@ -608,7 +621,8 @@ mod tests {
     #[test]
     fn only_a_launched_agent_heard_at_rest_with_a_free_line_takes_work() {
         let seat = seat_of(&pane()).expect("at rest");
-        assert_eq!(seat, r#"[7,"claude",99,"session-a","t-1",40]"#);
+        assert_eq!(seat.identity, r#"[7,"claude",99,"session-a","t-1"]"#);
+        assert_eq!(seat.now, r#"[[7,"claude",99,"session-a","t-1"],40]"#);
         assert!(
             seat_of(&Pane {
                 state: "idle",
@@ -728,7 +742,13 @@ mod tests {
                 "agent",
             ),
         ] {
-            assert_ne!(seat_of(&changed).unwrap(), seat, "{what}");
+            let moved = seat_of(&changed).unwrap();
+            assert_ne!(moved.now, seat.now, "{what}");
+            if what == "rest" {
+                assert_eq!(moved.identity, seat.identity, "a new turn renamed the pane");
+            } else {
+                assert_ne!(moved.identity, seat.identity, "{what}");
+            }
         }
     }
 
