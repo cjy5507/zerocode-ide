@@ -33,7 +33,9 @@ use base64::engine::general_purpose::STANDARD;
 use rustls::client::danger::ServerCertVerifier as _;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
 use serde::Serialize;
-use zerocode_shell_state::credential_store::{VerifiedSecretError, VerifiedSecretStore};
+use zerocode_shell_state::credential_store::{
+    SecretProtection, SecretStanding, VerifiedSecretError, VerifiedSecretStore,
+};
 use zeroize::Zeroizing;
 
 use super::app_tailnet;
@@ -260,13 +262,15 @@ impl Home {
     /// and grant. The port is kept for the next start. The seal goes first,
     /// whatever the book reads as now — one blank, damaged or gone at the
     /// off may be put back after it — so no copy of the book from before the
-    /// off matches it; when the seal cannot go, the leaf does. A book that
-    /// asks for nothing is left as it is, so a second off changes nothing.
+    /// off matches it; when the seal cannot go, the leaf does, unless no
+    /// seal stands ([`no_seal`]). A book that asks for nothing is left as it
+    /// is, so a second off changes nothing.
     fn disarm(&self) -> Result<(), String> {
         let _saving = self.saving.lock().unwrap_or_else(PoisonError::into_inner);
         let secrets = (self.secrets)();
-        let unsealed =
-            secrets.delete(SEAL_ACCOUNT).is_ok() || secrets.delete(IDENTITY_ACCOUNT).is_ok();
+        let unsealed = secrets.delete(SEAL_ACCOUNT).is_ok()
+            || no_seal(&secrets)
+            || secrets.delete(IDENTITY_ACCOUNT).is_ok();
         let mut book = book::load(&self.path);
         if book.enabled || !book.devices.is_empty() {
             book.enabled = false;
@@ -299,6 +303,15 @@ impl Home {
             let _ = secrets.delete(IDENTITY_ACCOUNT);
         }
     }
+}
+
+/// Whether no seal stands for a copy of the book to match: this build has
+/// no OS credential store to hold one (`credential_store.rs` has no provider
+/// for this OS), or the store answers that it holds none. A store that
+/// cannot answer now, a locked one say, tells nothing either way.
+fn no_seal(secrets: &VerifiedSecretStore) -> bool {
+    secrets.protection() == SecretProtection::Unavailable
+        || secrets.standing(SEAL_ACCOUNT) == SecretStanding::Missing
 }
 
 /// This PC's leaf and its PKCS#8 key.

@@ -43,6 +43,9 @@ class Words {
       'pair.denied': 'PC에서 이 폰의 연결을 거절했습니다.',
       'pair.timedOut': 'PC가 60초 안에 허용하지 않아 연결하지 않았습니다. 새 QR 코드로 다시 시도하세요.',
       'pair.busy': '다른 폰이 PC의 허용을 기다리고 있습니다. 그 확인이 끝난 뒤 다시 시도하세요.',
+      'pair.tailnetOwner':
+          'PC가 이 폰이 PC와 같은 Tailscale 계정의 기기인지 확인하지 못했습니다. 폰과 PC가 같은 Tailscale 계정에 로그인되어 있는지 확인한 뒤 다시 스캔하세요.',
+      'pair.tailnetBusy': 'PC가 지금 다른 기기를 Tailscale로 확인하고 있습니다. 잠시 기다린 뒤 다시 스캔하세요.',
       'pair.closed': 'PC에서 모바일 앱 연결이 꺼졌습니다.',
       'pair.unreachable': 'PC에 닿지 못했습니다. 같은 네트워크나 Tailscale에 있는지, 중계가 켜져 있는지 확인하세요.',
       'pair.untrusted':
@@ -95,6 +98,9 @@ class Words {
       'pair.timedOut':
           'The PC did not allow it within 60 seconds, so the phone was not paired. Try again with a new QR code.',
       'pair.busy': 'Another phone is waiting for the PC to allow it. Try again once that is settled.',
+      'pair.tailnetOwner':
+          'The PC could not confirm that this phone uses the same Tailscale account as the PC. Check that both are signed in to the same Tailscale account, then scan again.',
+      'pair.tailnetBusy': 'The PC is checking another device on Tailscale right now. Wait a moment, then scan again.',
       'pair.closed': 'The PC turned off the mobile app link.',
       'pair.unreachable':
           'The phone could not reach the PC. Check that both are on the same network or Tailscale, or that the relay is on.',
@@ -148,6 +154,9 @@ class Words {
       'pair.denied': 'PCがこのスマートフォンの接続を拒否しました。',
       'pair.timedOut': '60秒以内にPCで許可されなかったため、接続しませんでした。新しいQRコードでもう一度試してください。',
       'pair.busy': '別のスマートフォンがPCの許可を待っています。その確認が終わってから、もう一度試してください。',
+      'pair.tailnetOwner':
+          'このスマートフォンがPCと同じTailscaleアカウントの端末であることを、PCで確認できませんでした。スマートフォンとPCが同じTailscaleアカウントにログインしているかを確認してから、もう一度読み取ってください。',
+      'pair.tailnetBusy': 'PCは今、別の端末をTailscaleで確認しています。少し待ってから、もう一度読み取ってください。',
       'pair.closed': 'PCでモバイルアプリ接続がオフになりました。',
       'pair.unreachable': 'PCに接続できませんでした。同じネットワークかTailscaleにいるか、中継がオンになっているかを確認してください。',
       'pair.untrusted':
@@ -198,6 +207,8 @@ class Words {
       'pair.denied': '电脑拒绝了这台手机的连接。',
       'pair.timedOut': '电脑未在 60 秒内允许，因此没有连接。请用新的二维码重试。',
       'pair.busy': '另一台手机正在等待电脑允许。请在那次确认结束后重试。',
+      'pair.tailnetOwner': '电脑无法确认这台手机与电脑使用同一个 Tailscale 账户。请确认两者登录的是同一个 Tailscale 账户，然后重新扫描。',
+      'pair.tailnetBusy': '电脑正在通过 Tailscale 确认另一台设备。请稍等片刻，然后重新扫描。',
       'pair.closed': '电脑已关闭移动应用连接。',
       'pair.unreachable': '无法连接到电脑。请确认两者在同一网络或 Tailscale 中，或中继已开启。',
       'pair.untrusted': '无法确认这是显示该二维码的电脑，因此没有发送任何内容。请确认手机的日期和时间正确，并确认二维码来自你自己的电脑。然后在那台电脑上显示新的二维码并扫描。',
@@ -249,6 +260,10 @@ class Words {
       'pair.timedOut':
           'El PC no lo permitió en 60 segundos, así que no se vinculó. Vuelve a intentarlo con un código QR nuevo.',
       'pair.busy': 'Otro teléfono está esperando a que el PC lo permita. Vuelve a intentarlo cuando termine.',
+      'pair.tailnetOwner':
+          'El PC no pudo confirmar que este teléfono use la misma cuenta de Tailscale que el PC. Comprueba que ambos hayan iniciado sesión en la misma cuenta de Tailscale y vuelve a escanear.',
+      'pair.tailnetBusy':
+          'El PC está comprobando otro dispositivo por Tailscale. Espera un momento y vuelve a escanear.',
       'pair.closed': 'El PC desactivó el enlace con la app móvil.',
       'pair.unreachable':
           'El teléfono no pudo llegar al PC. Comprueba que estén en la misma red o en Tailscale, o que el relé esté activo.',

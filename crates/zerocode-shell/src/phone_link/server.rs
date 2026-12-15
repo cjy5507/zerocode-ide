@@ -326,6 +326,23 @@ struct PendingPair {
     answer: tokio::sync::oneshot::Sender<bool>,
 }
 
+/// Held across a TLS pairing's wait. However the wait ends — an answer, the
+/// time running out, or its connection dropped as its listener restarts —
+/// that pairing stops waiting and its card closes. Only its own id is
+/// taken, so a pairing that came after it waits on.
+struct Waiting<'a> {
+    core: &'a Core,
+    window: &'a dyn Window,
+    id: &'a str,
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        let _ = self.core.take_pending(self.id);
+        self.window.pair_closed(self.id);
+    }
+}
+
 /// How long a phone app pairing the person allowed waits for its phone's
 /// first status before it is forgotten.
 pub(crate) const UNCONFIRMED_MS: i64 = 10 * 60 * 1000;
@@ -1012,10 +1029,14 @@ impl Core {
                 answer,
             });
         }
+        let waiting = Waiting {
+            core: self,
+            window,
+            id: &id,
+        };
         window.pair_request(&id, &name, mode, &ask.match_code);
         let said = tokio::time::timeout(self.pair_wait, heard).await;
-        let _ = self.take_pending(&id);
-        window.pair_closed(&id);
+        drop(waiting);
         match said {
             Ok(Ok(true)) if !self.closed() => {}
             Ok(Ok(false)) => return Response::error(403, "pair-denied"),

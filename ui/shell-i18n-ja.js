@@ -3760,6 +3760,7 @@ registerI18nCatalog("ja", {
     "settings.remoteLink.askWordsApp": "{{name}} がモバイルアプリで接続しようとしています。自分のスマートフォンのときだけ許可してください。",
     "settings.remoteLink.appListen": "このPCでアプリの接続を受け付けられません。ほかのプログラムがポートを使っていないか確認してください。",
     "settings.remoteLink.appFailed": "モバイルアプリの接続をオンにできませんでした。もう一度オンにしてください。",
+    "settings.remoteLink.offUnsaved": "このPCは、モバイルアプリ接続をオフにしたことを記録できませんでした。ディスクとOS認証情報ストアに書き込めるかを確認してから、接続をもう一度オンにしてオフにしてください。",
     "settings.remoteLink.modeUnknown": "不明な接続",
     "settings.remoteLink.modeUnknownOn": "このバージョンが知らない接続方法でオンになっています。オフにはできます。使うにはZeroCodeをアップデートしてください。",
     "settings.remoteLink.modeUnknownOff": "このPCが最後に使った接続方法を、このバージョンは知りません。オンにするには上で方法を選んでください。",

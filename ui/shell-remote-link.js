@@ -435,6 +435,10 @@ function paintRemoteLink() {
   } else if (road) {
     summary.dataset.state = road.state;
     say(summary, () => road.summary);
+  } else {
+    // No status in hand says neither on nor off.
+    summary.dataset.state = "unchecked";
+    say(summary, () => t("settings.integrations.unchecked", "확인 전"));
   }
   say(el("remote-link-road-desc"), () => road?.words ?? "");
   // A TLS road says its own problems, never Tailscale's.
@@ -486,7 +490,21 @@ async function remoteLinkPress(command, args, hand) {
   } catch (error) {
     const code = typeof error === "string" ? error : error?.message;
     const words = args?.mode === "app" ? remoteLinkAppProblemWords : remoteLinkProblemWords;
-    remoteLinkError = REMOTE_LINK_TLS_REFUSALS.has(code) ? words(code) : String(error);
+    if (command === "phone_link_disable" && typeof code === "string" && code.startsWith("phone_link_book_unsaved:")) {
+      // The off went through and only its record did not (app.rs `UNSAVED`):
+      // the pane reads the link as it stands now, never turns it off twice,
+      // and says what to check. A status it cannot read says neither on nor off.
+      const after = ++remoteLinkReads;
+      try {
+        remoteLinkStatus = await invoke("phone_link_status");
+      } catch {
+        remoteLinkStatus = null;
+      }
+      settleRemoteLinkCode(remoteLinkStatus, after);
+      remoteLinkError = t("settings.remoteLink.offUnsaved", "이 PC가 모바일 앱 연결을 끈 것을 기록하지 못했습니다. 디스크와 OS 자격증명 저장소에 쓸 수 있는지 확인한 뒤, 연결을 다시 켰다가 끄세요.");
+    } else {
+      remoteLinkError = REMOTE_LINK_TLS_REFUSALS.has(code) ? words(code) : String(error);
+    }
   }
   remoteLinkBusy = false;
   paintRemoteLink();

@@ -3760,6 +3760,7 @@ registerI18nCatalog("es", {
     "settings.remoteLink.askWordsApp": "{{name}} quiere vincularse por la app móvil. Permítelo solo si es tu teléfono.",
     "settings.remoteLink.appListen": "Este PC no puede escuchar a la app. Comprueba si otro programa usa su puerto.",
     "settings.remoteLink.appFailed": "No se pudo activar el enlace de la app móvil. Intenta activarlo de nuevo.",
+    "settings.remoteLink.offUnsaved": "Este PC no pudo registrar que se desactivó el enlace de la app móvil. Comprueba que pueda escribir en el disco y en el almacén de credenciales del sistema, y luego activa y desactiva el enlace de nuevo.",
     "settings.remoteLink.modeUnknown": "Conexión desconocida",
     "settings.remoteLink.modeUnknownOn": "El enlace está encendido con una conexión que esta versión no conoce. Puedes apagarlo; actualiza ZeroCode para usarla.",
     "settings.remoteLink.modeUnknownOff": "Esta versión no conoce la conexión que este PC usó por última vez. Elige una conexión arriba para encender el enlace.",

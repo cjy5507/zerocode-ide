@@ -32,7 +32,19 @@ const appProtocol = 1;
 
 enum Notice { removed, unreadable, eraseFailed, storeBusy }
 
-enum PairProblem { codeWrong, codeGone, denied, timedOut, busy, closed, unreachable, untrusted, failed }
+enum PairProblem {
+  codeWrong,
+  codeGone,
+  denied,
+  timedOut,
+  busy,
+  tailnetOwner,
+  tailnetBusy,
+  closed,
+  unreachable,
+  untrusted,
+  failed,
+}
 
 /// How the last request ended: the route that answered it, no route in
 /// time, or a PC that did not prove it is the paired one.
@@ -93,6 +105,8 @@ PairProblem? pairProblem(int status, Object? value) {
     (403, 'pair-denied') => PairProblem.denied,
     (410, 'pair-expired') => PairProblem.timedOut,
     (409, 'pair-pending') => PairProblem.busy,
+    (403, 'owner') => PairProblem.tailnetOwner,
+    (429, 'busy') => PairProblem.tailnetBusy,
     (503, 'closed') => PairProblem.closed,
     _ => PairProblem.failed,
   };

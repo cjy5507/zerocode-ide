@@ -3760,6 +3760,7 @@ registerI18nCatalog("zh", {
     "settings.remoteLink.askWordsApp": "{{name}} 想通过移动应用连接。只有确认是你的手机时才允许。",
     "settings.remoteLink.appListen": "这台 PC 无法接收应用连接。请检查是否有其他程序占用了端口。",
     "settings.remoteLink.appFailed": "未能开启移动应用连接。请再开启一次。",
+    "settings.remoteLink.offUnsaved": "这台 PC 未能记录移动应用连接已关闭。请确认它可以写入磁盘和操作系统凭据存储，然后重新打开并关闭连接。",
     "settings.remoteLink.modeUnknown": "未知连接",
     "settings.remoteLink.modeUnknownOn": "连接正以此版本不认识的方式开启。可以关闭；要使用它，请更新 ZeroCode。",
     "settings.remoteLink.modeUnknownOff": "此版本不认识这台 PC 上次使用的连接方式。要开启，请在上方选择一种方式。",

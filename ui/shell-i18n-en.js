@@ -4025,6 +4025,7 @@ registerI18nCatalog("en", {
     "settings.remoteLink.askWordsApp": "{{name}} wants to pair through the mobile app. Allow it only if it is your phone.",
     "settings.remoteLink.appListen": "This PC cannot listen for the app. Check whether another program uses its port.",
     "settings.remoteLink.appFailed": "The mobile app link could not be turned on. Try turning it on again.",
+    "settings.remoteLink.offUnsaved": "This PC could not record that the mobile app link was turned off. Check that it can write to its disk and to the OS credential store, then turn the link on and off again.",
     "settings.remoteLink.modeUnknown": "Unknown connection",
     "settings.remoteLink.modeUnknownOn": "The link is on with a connection this version does not know. You can turn it off; update ZeroCode to use it.",
     "settings.remoteLink.modeUnknownOff": "This version does not know the connection this PC last used. Pick a connection above to turn the link on.",
