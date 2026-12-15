@@ -628,7 +628,8 @@ enum HistoryTail {
     Answer,
     /// A compact turn's end sits directly under its answer.
     Summary,
-    /// The prompt mark or the full view's band already separates the question.
+    /// The person's words on their band, whose last row is blank: the cell
+    /// that follows leaves off the gap row it opens with (the marks look).
     UserBand,
     Other,
 }
@@ -2881,8 +2882,8 @@ impl Ui {
 
     /// Whether the work in the viewport stands on the row right under the
     /// transcript's last, with no gap row above it — where the cell it
-    /// becomes is committed: any cell under the person's band
-    /// ([`Self::push_history`]), and a tool cell under a
+    /// becomes is committed: any cell under the person's band, whose last row
+    /// is blank already ([`Self::push_history`]), and a tool cell under a
     /// tool cell ([`Self::commit_group`]). With the gap it would stand a
     /// row lower than it lands, and jump when it is said.
     fn work_opens_dense(&self, tail_owns_slot: bool) -> bool {
@@ -3178,18 +3179,14 @@ impl Ui {
 
     fn user_cell(&mut self, text: &str) {
         let width = self.width();
-        let first = self.transcript_items.is_empty();
         self.record_transcript(ReplayItem::User(text.to_string()));
-        let compact = self.compact_turns();
-        let cell = if compact {
-            // Separate turns, not the prompt from its own work.
-            if !first { self.history(&[Line::empty()]); }
-            cells::user_words(text, width, cells::user_message_style())
-        } else {
-            cells::user_cell(text, width)
-        };
+        let cell = cells::user_cell(text, width);
+        // A band that closes on its own blank row is the gap before what
+        // follows it. Flush under the words, the answer read as part of the
+        // question ("간격이 너무 붙어있는데", v1.1.213).
+        let banded = cell.last().is_some_and(|row| row.spans.is_empty() && row.style != Style::new());
         self.history(&cell);
-        if compact || super::palette::terminal_palette().is_some() {
+        if banded {
             self.history_tail = HistoryTail::UserBand;
         }
     }

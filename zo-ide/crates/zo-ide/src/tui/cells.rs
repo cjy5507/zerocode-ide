@@ -354,18 +354,6 @@ fn user_cell_for_palette(
     terminal_palette: Option<palette::TerminalPalette>,
 ) -> Vec<Line> {
     let band = user_message_style_for_palette(terminal_palette);
-    // The full view centers the message on a tinted band. Without a
-    // measured palette only the leading gap separates it from history.
-    let mut out = vec![Line::empty().styled(band)];
-    out.extend(user_words(text, width, band));
-    if terminal_palette.is_some() {
-        out.push(Line::empty().styled(band));
-    }
-    out
-}
-
-/// Compact turns separate the question with its prompt mark, not padding.
-pub(super) fn user_words(text: &str, width: usize, band: Style) -> Vec<Line> {
     // What was said, without the blank lines before and after it: a message
     // handed over with a newline on either side — the window's pointer while
     // a turn works — is its words, not a band a row taller for each.
@@ -383,8 +371,22 @@ pub(super) fn user_words(text: &str, width: usize, band: Style) -> Vec<Line> {
     } else {
         body
     };
-    let mut out = prefixed_prose(&body, width, &Prefix::user(), true);
-    // A blank line inside the message carries the band's tint too.
+    // The tinted band is one leading blank + body + one trailing blank
+    // (codex history_cell/messages.rs:265-270), so the text sits in the
+    // band's vertical center instead of hugging its top edge, and the band's
+    // own blank rows are the cell's gap (the app drops the one after it). A
+    // terminal that answered no palette query draws no tint, and there the
+    // band's blank rows are only more gap: the message stands under one
+    // untinted gap alone (t-51389).
+    if terminal_palette.is_none() {
+        let mut out = vec![Line::empty()];
+        out.extend(prefixed_prose(&body, width, &Prefix::user(), true));
+        return out;
+    }
+    let mut out = vec![Line::empty()];
+    out.extend(prefixed_prose(&body, width, &Prefix::user(), true));
+    out.push(Line::empty());
+    // The band's blank rows, and a blank line inside the message.
     for line in &mut out {
         line.style = band;
     }
