@@ -29,10 +29,16 @@ struct PerceptionBlobLattice: Equatable {
     let xs: [Int]
     let ys: [Int]
 
-    init(roi: ReflexRoi, step: Int) {
+    init(roi: ReflexRoi, step: Int, maxRows: Int? = nil) {
         let (x, y, width, height) = (Int(roi.x), Int(roi.y), Int(roi.width), Int(roi.height))
         xs = stride(from: 0, to: width, by: step).map { x + min($0 + step / 2, width - 1) }
-        ys = stride(from: 0, to: height, by: step).map { y + min($0 + step / 2, height - 1) }
+        // A frame may be a pixel taller than its width's scale predicts.
+        // Spread the approved rows across that whole height in this case.
+        if let maxRows, maxRows > 0, (height + step - 1) / step > maxRows {
+            ys = (0..<maxRows).map { y + ($0 * height + height / 2) / maxRows }
+        } else {
+            ys = stride(from: 0, to: height, by: step).map { y + min($0 + step / 2, height - 1) }
+        }
     }
 
     var samples: Int { xs.count * ys.count }

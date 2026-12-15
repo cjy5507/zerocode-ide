@@ -160,6 +160,27 @@ final class PerceptionTests: XCTestCase {
         }, limits: limits ?? contractLimits())
     }
 
+    func testOnePixelOfRoundingDoesNotAddAnUnbudgetedRow() throws {
+        let spec = blobSpec()
+        let reader = try session([spec])
+        let width = Int(spec.reference_width), height = Int(spec.reference_height)
+        let cost = try PerceptionSpecs.validate(spec, roi: wholeRoi(width, height), limits: contractLimits())
+        // Keep one session through changes of scale and back again.
+        for (index, scale) in [1, 2, 1].enumerated() {
+            var image = Canvas(width: width * scale, height: height * scale + 1, ground: Self.black)
+            let capture = UInt64(index * 2 + 1)
+            let empty = look(reader, image, capture: capture, budget: budget(samples: cost, deadlineHostNs: .max, now: { 0 }))
+            XCTAssertEqual(empty.first?.samples, cost)
+            XCTAssertEqual(empty.first?.value, 0)
+            image.fill(width * scale - 16, height * scale - 15, 16, 16, Self.red)
+            let next = look(reader, image, capture: capture + 1, budget: budget(samples: cost, deadlineHostNs: .max, now: { 0 }))
+            XCTAssertEqual(next.first?.samples, cost)
+            let target = try XCTUnwrap(next.first?.target)
+            XCTAssertGreaterThanOrEqual(target.point_y, Int64(height * scale - 15))
+            XCTAssertGreaterThanOrEqual(target.point_x, Int64(width * scale - 16))
+        }
+    }
+
     /// The board painted cell by cell in reading order; a nil colour leaves the cell as ground.
     private func board(_ cells: [[UInt8]?], scale: Int = 1) -> Canvas {
         var canvas = Canvas(width: 64 * scale, height: 64 * scale, ground: Self.black)
