@@ -6379,7 +6379,37 @@ async fn answer_real_phone(
             &format!("this verb takes a real phone's id ({REAL_PHONE_PREFIX}…, from list)"),
         );
     };
-    crate::phone_link::real_device_driven(&handle);
+    // A verb that acts on the phone keeps the phone link from answering for a
+    // while, as the phone may be the one paired with it. A read, and a verb
+    // refused before it reaches the phone, leave the phone link alone. A
+    // batch's gesture is marked in `gesture_result`.
+    let acts = match method {
+        EmulatorMethod::Tap
+        | EmulatorMethod::Swipe
+        | EmulatorMethod::Text
+        | EmulatorMethod::Button
+        | EmulatorMethod::Click
+        | EmulatorMethod::Press
+        | EmulatorMethod::Scroll
+        | EmulatorMethod::ScrollUntil
+        | EmulatorMethod::Collect
+        | EmulatorMethod::PhoneInstall
+        | EmulatorMethod::PhoneRemove => true,
+        EmulatorMethod::Tree
+        | EmulatorMethod::Marks
+        | EmulatorMethod::Find
+        | EmulatorMethod::Foreground
+        | EmulatorMethod::WaitFor
+        | EmulatorMethod::Screenshot
+        | EmulatorMethod::PhoneCheck
+        | EmulatorMethod::Open
+        | EmulatorMethod::Rotate
+        | EmulatorMethod::List
+        | EmulatorMethod::Batch => false,
+    };
+    if acts && real_phone_platform_refusal(&command).is_none() {
+        crate::phone_link::real_device_driven(&handle);
+    }
     if is_android_phone(&handle) {
         return answer_android_phone(command, handle, cwd).await;
     }
