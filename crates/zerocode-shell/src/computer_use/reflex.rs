@@ -39,6 +39,7 @@ use zerocode_core::jev::reflex_decide::{
 use zerocode_core::jev::{JevMode, REFLEX_DECIDE, REFLEX_DECIDE_DEADLINE_MS};
 
 use super::ComputerUseError;
+use super::session::{ProviderSession as _, SessionFailure};
 use crate::settings_runtime::setting_key::COMPUTER_LIVE_REFLEX;
 use crate::systemone::{self, Spent, Wire};
 
@@ -273,17 +274,15 @@ pub(crate) fn start(
     call: Call<'_>,
 ) -> Result<(Value, Admitted), ComputerUseError> {
     let admitted = admit(params, read, facts)?;
-    let answer = launch(&admitted, None, call)?;
+    handshake(call)?;
+    let id = new_run_id();
+    let answer = launch(&id, start_params(&admitted, &id), call)?;
     Ok((answer, admitted))
 }
 
-/// An admitted plan to the helper: its handshake, then its start under a
-/// new run's id — every start's second half, whoever's plan it runs.
-fn launch(
-    admitted: &Admitted,
-    window: Option<Value>,
-    call: Call<'_>,
-) -> Result<Value, ComputerUseError> {
+/// Keep the handshake separate so a replacement can still be cancelled
+/// and its remaining time measured after the helper replies.
+fn handshake(call: Call<'_>) -> Result<(), ComputerUseError> {
     let handshake = call("handshake", json!({}))?;
     if !helper_reads_it(&handshake) {
         return Err(refused(
@@ -291,12 +290,20 @@ fn launch(
             HELPER_DOES_NOT_READ,
         ));
     }
-    let run_id = new_run_id();
-    let mut params = start_params(admitted, &run_id);
-    if let Some(window) = window {
-        params["reflexWindow"] = window;
+    Ok(())
+}
+
+/// A collector only ever follows the id the window actually submitted.
+fn launch(id: &str, params: Value, call: Call<'_>) -> Result<Value, ComputerUseError> {
+    let answer = call("reflexStart", params)?;
+    if answer["runId"] != id {
+        let _ = call("reflexStop", json!({ "run": id }));
+        return Err(refused(
+            error_code::PROVIDER_INCOMPATIBLE,
+            "the helper answered for a different reflex run",
+        ));
     }
-    call("reflexStart", params)
+    Ok(answer)
 }
 
 /// Where one run stands, from the helper — read, never taking a receipt —
@@ -432,7 +439,10 @@ pub(crate) fn stop(params: &Value, call: Call<'_>) -> Result<Value, ComputerUseE
     if let Some(Some(current)) = autopilot::stop_owner(run)
         && current != run
     {
-        let _ = call("reflexStop", json!({ "run": current }));
+        let active = call("reflexStop", json!({ "run": current }));
+        let named = call("reflexStop", json!({ "run": run }));
+        active?;
+        return named;
     }
     call("reflexStop", json!({ "run": run }))
 }
@@ -456,6 +466,7 @@ pub(crate) fn answer(
                 &facts,
                 &mut call,
             )?;
+            let epoch = super::session_epoch();
             let run = answer
                 .get("runId")
                 .and_then(Value::as_str)
@@ -463,7 +474,7 @@ pub(crate) fn answer(
                 .to_string();
             let evidence = super::evidence::session_dir(crate::project_runtime::now_epoch_ms())
                 .map(|dir| receipts_file(&dir, &run));
-            watch_in_the_background(&run, evidence.clone(), admitted.workspace);
+            watch_in_the_background(&run, evidence.clone(), admitted.workspace, epoch);
             Ok(json!({
                 "runId": run,
                 "state": answer.get("state").cloned().unwrap_or(Value::Null),
@@ -658,6 +669,15 @@ struct InFlight {
     asked_ms: u64,
 }
 
+/// A cancelled start or a revoked request needs receipts only. One last
+/// pass lets a racing stop settle or a failed write or ack be retried.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Collection {
+    Active,
+    Cancelled,
+    FinalRead,
+}
+
 /// One run's watch. Each pass reads the run's receipts after the last number
 /// on disk — the read carries the run's status — keeps them, and only then
 /// acknowledges them; a batch read again is written once. The same status is
@@ -666,6 +686,9 @@ struct InFlight {
 pub(crate) struct Watch {
     run: String,
     durable: u64,
+    /// The helper can miss an acknowledgement even after the write succeeded.
+    unacknowledged: bool,
+    collection: Collection,
     report: Report,
     decider: Decider,
     in_flight: Option<InFlight>,
@@ -689,6 +712,8 @@ impl Watch {
         Self {
             run: run.to_string(),
             durable: 0,
+            unacknowledged: false,
+            collection: Collection::Active,
             report: Report {
                 evidence,
                 ..Report::default()
@@ -712,6 +737,18 @@ impl Watch {
 
     pub(crate) fn report(&self) -> &Report {
         &self.report
+    }
+
+    fn unverified(&mut self) {
+        self.report.ended = true;
+        self.report.verified = Some(false);
+    }
+
+    fn cancel(&mut self) {
+        self.in_flight = None;
+        if self.collection == Collection::Active {
+            self.collection = Collection::Cancelled;
+        }
     }
 
     /// One pass; true once the run has ended with every receipt it issued on
@@ -744,6 +781,13 @@ impl Watch {
             "reflexReceipts",
             json!({ "run": self.run, "after": self.report.through }),
         ) else {
+            if self.collection != Collection::Active || super::input_policy::capture().revoked() {
+                self.unverified();
+                return Passed {
+                    done: self.finish(record, JevMode::Off),
+                    read: None,
+                };
+            }
             return Passed {
                 done: false,
                 read: None,
@@ -753,14 +797,11 @@ impl Watch {
             .get("state")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        let mode = carrier.mode();
-        if state == reflex_missing() {
-            // The helper does not know the run: what it did cannot be read.
-            self.report.ended = true;
-            self.report.verified = Some(false);
+        if state == reflex_missing() || read["runId"].as_str() != Some(self.run.as_str()) {
+            self.unverified();
             return Passed {
-                done: self.finish(record, mode),
-                read: Some(read),
+                done: self.finish(record, JevMode::Off),
+                read: Some(json!({ "runId": self.run, "state": reflex_missing() })),
             };
         }
         carrier.reading(&read);
@@ -768,6 +809,16 @@ impl Watch {
         let mut rows = Vec::new();
         let ended = state == "stopped";
         self.seen_ended = ended;
+        // A stop can revoke the request during the read or disk sync. Only
+        // finish the receipts now. A decision cannot hold cleanup open.
+        if super::input_policy::capture().revoked() {
+            self.cancel();
+        }
+        let mode = if self.collection == Collection::Active {
+            carrier.mode()
+        } else {
+            JevMode::Off
+        };
         // A run that ended is asked about no more.
         let scene = if mode.asks() && !ended {
             let mut snapshot = reflex_decide::snapshot_of(&read);
@@ -797,11 +848,9 @@ impl Watch {
         if !rows.is_empty() {
             record(rows);
         }
-        let issued = read
-            .get("receiptsIssued")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        if ended && self.report.through >= issued && self.in_flight.is_none() {
+        let complete =
+            read["receiptsIssued"].as_u64() == Some(self.report.through) && !self.unacknowledged;
+        if ended && complete && self.in_flight.is_none() {
             self.report.ended = true;
             let overflowed = read.get("reason").and_then(Value::as_str) == Some("overflow");
             self.report.verified = Some(!overflowed);
@@ -809,6 +858,22 @@ impl Watch {
                 done: self.finish(record, mode),
                 read: Some(read),
             };
+        }
+        if self.collection != Collection::Active || (ended && self.unacknowledged) {
+            if self.collection == Collection::FinalRead {
+                self.unverified();
+                return Passed {
+                    done: self.finish(record, mode),
+                    read: Some(read),
+                };
+            }
+            // The helper may still be processing the global stop. Ask only
+            // for this run to stop and collect its final batch on the next pass.
+            if !ended {
+                let _ = call("reflexStop", json!({ "run": self.run }));
+            }
+            self.cancel();
+            self.collection = Collection::FinalRead;
         }
         Passed {
             done: false,
@@ -819,6 +884,25 @@ impl Watch {
     /// Write what came after the last durable receipt, then acknowledge it: a
     /// write that failed acknowledges nothing, and the same receipts come back.
     fn keep(&mut self, read: &Value, call: Call<'_>, sink: &mut dyn ReceiptSink) {
+        self.write_receipts(read, sink);
+        if self.unacknowledged {
+            let ack = call(
+                "reflexAck",
+                json!({ "run": self.run, "through": self.report.through }),
+            );
+            self.unacknowledged = !ack.is_ok_and(|answer| {
+                answer["state"] != reflex_missing()
+                    && answer["runId"]
+                        .as_str()
+                        .is_none_or(|id| id == self.run.as_str())
+                    && answer["receiptsAcknowledged"]
+                        .as_u64()
+                        .is_none_or(|through| through >= self.report.through)
+            });
+        }
+    }
+
+    fn write_receipts(&mut self, read: &Value, sink: &mut dyn ReceiptSink) {
         let fresh: Vec<&Value> = read
             .get("receipts")
             .and_then(Value::as_array)
@@ -848,9 +932,7 @@ impl Watch {
             Ok(durable) => {
                 self.durable = durable;
                 self.report.through = last;
-                // A lost acknowledgement only means the same receipts are read
-                // again, and written once.
-                let _ = call("reflexAck", json!({ "run": self.run, "through": last }));
+                self.unacknowledged = true;
             }
             Err(_) => self.report.write_failures += 1,
         }
@@ -1098,9 +1180,67 @@ fn watch_report(run: &str) -> Option<Value> {
         .map(Report::rendered)
 }
 
+/// Only a run's own collector may finish it after a stop. Rebuild these
+/// requests from the run and receipt numbers alone. All other operations
+/// still need the original request's permission, even after a resume.
+fn collector_call(
+    epoch: u64,
+    owns: impl Fn(&str) -> bool,
+) -> impl FnMut(&str, Value) -> Result<Value, ComputerUseError> {
+    move |method: &str, params: Value| {
+        let gone = || refused(error_code::ACCESSIBILITY_ERROR, "the reflex session ended");
+        if super::session_epoch() != epoch {
+            return Err(gone());
+        }
+        let run = params["run"].as_str().unwrap_or_default();
+        let number = |key: &str| {
+            params[key].as_u64().ok_or_else(|| {
+                ComputerUseError::invalid_argument("expected a reflex receipt number")
+            })
+        };
+        let request = match method {
+            "reflexReceipts" => json!({ "run": run, "after": number("after")? }),
+            "reflexAck" => json!({ "run": run, "through": number("through")? }),
+            "reflexStop" => json!({ "run": run }),
+            _ => return super::call(method, params),
+        };
+        if run.is_empty() || !owns(run) {
+            return Err(ComputerUseError::invalid_argument(
+                "the collector does not own this reflex run",
+            ));
+        }
+        // Never start a session or transfer a run to a replacement helper.
+        // Clone the standing session under the lock and release it before I/O.
+        #[cfg(test)]
+        if let Some(answer) = super::test_helper::answer(method, &request) {
+            return answer;
+        }
+        let session = {
+            let held = super::held_client()
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            held.as_ref()
+                .filter(|_| super::session_epoch() == epoch)
+                .cloned()
+                .ok_or_else(gone)?
+        };
+        session
+            .request(method, request)
+            .map_err(|failure| match failure {
+                SessionFailure::Provider(error) => error,
+                SessionFailure::Transport(error) => super::discard(&session, error),
+            })
+    }
+}
+
 /// A run's watch on a thread of its own, every `REFLEX_COLLECT_MS`, while
 /// the window's helper session stands — never starting one.
-fn watch_in_the_background(run: &str, evidence: Option<PathBuf>, workspace: Option<PathBuf>) {
+fn watch_in_the_background(
+    run: &str,
+    evidence: Option<PathBuf>,
+    workspace: Option<PathBuf>,
+    epoch: u64,
+) {
     let run = run.to_string();
     let input_policy = super::input_policy::capture();
     std::thread::spawn(move || {
@@ -1110,16 +1250,14 @@ fn watch_in_the_background(run: &str, evidence: Option<PathBuf>, workspace: Opti
         let ask = asker(wire, workspace);
         let mut sink = FileSink(evidence.clone());
         let mut watch = Watch::new(&run, evidence);
+        let mut call = collector_call(epoch, |id| id == run.as_str());
         let mut record = |rows: Vec<Value>| record_decisions(ledger.as_deref(), rows);
         loop {
-            if !super::session_stands() {
-                let mut report = watch.report().clone();
-                report.ended = true;
-                report.verified = Some(false);
-                publish(&run, report);
+            if !super::session_stands() || super::session_epoch() != epoch {
+                watch.unverified();
+                publish(&run, watch.report().clone());
                 return;
             }
-            let mut call = |method: &str, params: Value| super::call(method, params);
             let done = watch.pass(
                 &mut call,
                 &mut sink,

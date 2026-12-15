@@ -41,7 +41,9 @@ use zerocode_core::computer_use::{
     REFLEX_REPLAN_COMPARE_MS, REFLEX_SETTLE_MS,
 };
 use zerocode_core::computer_use_protocol::error_code;
-use zerocode_core::computer_use_protocol::reflex::{ReflexPlan, Scope, Surface, ValidatedPlan};
+use zerocode_core::computer_use_protocol::reflex::{
+    ReflexPlan, RunPolicy, Scope, Surface, ValidatedPlan,
+};
 use zerocode_core::jev::promote::names_a_schema_failure;
 use zerocode_core::jev::reflex_decide::{
     self, ANSWERED, CONTINUE, KIND_KEY, LABEL_KIND, NOT_REPLANNED, PAUSE, Pending, REPLAN,
@@ -622,6 +624,8 @@ pub(crate) struct Autopilot {
     facts: DoorFacts,
     /// The steady moment the whole autopilot's wall comes.
     deadline_ms: u64,
+    /// The same steady clock as `World::now_ms`, sampled again after I/O.
+    clock: Box<dyn Fn() -> u64 + Send>,
     epoch: u64,
     current: Option<Run>,
     /// Runs stopped or ended: their watch until it has every receipt, and
@@ -640,8 +644,17 @@ pub(crate) struct Autopilot {
 struct Registered {
     stop: Arc<AtomicBool>,
     current: Option<String>,
+    /// The previous run has stopped. Stop can reach the replacement before
+    /// the helper answers its start and before the next report is published.
+    pending: Option<String>,
     report: Value,
     runs: Vec<String>,
+}
+
+impl Registered {
+    fn owns(&self, run: &str) -> bool {
+        self.pending.as_deref() == Some(run) || self.runs.iter().any(|owned| owned == run)
+    }
 }
 
 fn registry() -> &'static Mutex<BTreeMap<String, Registered>> {
@@ -655,7 +668,7 @@ pub(crate) fn report(run: &str) -> Option<Value> {
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .values()
-        .find(|registered| registered.runs.iter().any(|owned| owned == run))
+        .find(|registered| registered.owns(run))
         .map(|registered| registered.report.clone())
 }
 
@@ -667,10 +680,14 @@ pub(crate) fn stop_owner(run: &str) -> Option<Option<String>> {
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .values()
-        .find(|registered| registered.runs.iter().any(|owned| owned == run))
+        .find(|registered| registered.owns(run))
         .map(|registered| {
             registered.stop.store(true, Ordering::SeqCst);
-            registered.current.clone()
+            registered
+                .pending
+                .as_ref()
+                .or(registered.current.as_ref())
+                .cloned()
         })
 }
 
@@ -889,6 +906,16 @@ impl Autopilot {
         workspace: Option<PathBuf>,
         world: &mut World<'_>,
     ) -> Result<(Self, Value), ComputerUseError> {
+        Self::start_with_clock(asked, facts, workspace, world, super::steady_ms)
+    }
+
+    fn start_with_clock(
+        asked: Asked,
+        facts: DoorFacts,
+        workspace: Option<PathBuf>,
+        world: &mut World<'_>,
+        clock: impl Fn() -> u64 + Send + 'static,
+    ) -> Result<(Self, Value), ComputerUseError> {
         if let Some(why) = world.generator.unready() {
             return Err(ComputerUseError::new(
                 error_code::UNSUPPORTED_CAPABILITY,
@@ -909,9 +936,8 @@ impl Autopilot {
                 surface: Surface::MacosDesktop,
                 target: observed.view.target.clone(),
             },
-            deadline_ms: world
-                .now_ms
-                .saturating_add(asked.seconds.saturating_mul(1_000)),
+            deadline_ms: 0,
+            clock: Box::new(clock),
             asked,
             observed,
             workspace,
@@ -940,7 +966,7 @@ impl Autopilot {
     /// start, a new run under the next epoch — and the plan's ledger row,
     /// whatever became of it.
     fn plan_and_start(&mut self, world: &mut World<'_>) -> Result<Value, ComputerUseError> {
-        if self.deadline_ms.saturating_sub(world.now_ms) < LEAST_PLAN_WALL_MS {
+        if self.asked.seconds == 0 {
             return Err(no_time());
         }
         let written = plan::write_plan(
@@ -955,57 +981,39 @@ impl Autopilot {
                 previous: None,
             },
         );
-        // The wall counts from the first plan's start: the person's seconds
-        // are seconds of acting. A later plan runs what is left once it is
-        // written.
-        let written_at = world
-            .now_ms
-            .saturating_add(self.observed.read_ms)
-            .saturating_add(written.rtt_ms);
         let request_at = world.wall_ms;
-        self.start_written(world, written, written_at, request_at)
+        self.start_written(world, written, request_at)
     }
 
     /// A written plan through the door and onto the helper: the wall it has
     /// left, the door every plan passes read as it stands now, the run
     /// standing — if one still stands — stopped only once the door let the
     /// new plan through, the new run under the next epoch, and the plan's
-    /// ledger row whatever became of it. `written_at` is the steady moment
-    /// the plan was in hand, `request_at` the moment it was asked.
+    /// ledger row whatever became of it. `request_at` is when it was asked.
     fn start_written(
         &mut self,
         world: &mut World<'_>,
         written: plan::Written,
-        written_at: u64,
         request_at: i64,
     ) -> Result<Value, ComputerUseError> {
-        if self.epoch == 0 {
-            self.deadline_ms = written_at.saturating_add(self.asked.seconds.saturating_mul(1_000));
-        }
-        let seconds = self.deadline_ms.saturating_sub(written_at) / 1_000;
         self.epoch += 1;
         let model = world.generator.model();
-        let wall_ms = request_at;
-        let row = |run: Option<&str>, outcome: &str| {
+        let row = |pilot: &Self, run: Option<&str>, outcome: &str| {
             plan::ledger_row(
-                wall_ms,
+                request_at,
                 run,
-                self.epoch,
-                &self.asked.goal,
-                &self.observed.palette,
+                pilot.epoch,
+                &pilot.asked.goal,
+                &pilot.observed.palette,
                 model.as_deref(),
                 &written,
                 outcome,
             )
         };
         let validated = match &written.plan {
-            Ok(_) if seconds == 0 => {
-                (world.plans)(vec![row(None, NO_TIME)]);
-                return Err(no_time());
-            }
             Ok(validated) => validated.clone(),
             Err(word) => {
-                (world.plans)(vec![row(None, word)]);
+                (world.plans)(vec![row(self, None, word)]);
                 return Err(ComputerUseError::new(
                     word.clone(),
                     format!(
@@ -1019,47 +1027,23 @@ impl Autopilot {
                 ));
             }
         };
-        let started = self
-            .admitted(validated, seconds, world)
-            .and_then(|admitted| {
-                if self.observed.view.latest(&self.asked, world.call)? != self.observed.view {
-                    return Err(View::stale());
-                }
-                if let Some(run) = &mut self.current
-                    && !run.stopped
-                {
-                    (world.call)("reflexStop", json!({ "run": run.id }))?;
-                    run.stopped = true;
-                }
-                launch(&admitted, Some(self.observed.view.pin()), world.call)
-                    .map(|answer| (answer, admitted))
-            });
-        let (answer, admitted) = match started {
+        let (run, answer, policy) = match self.start_run(validated, world) {
             Ok(started) => started,
             Err(refusal) => {
-                (world.plans)(vec![row(None, &refusal.code)]);
+                (world.plans)(vec![row(self, None, &refusal.code)]);
                 return Err(refusal);
             }
         };
-        let id = answer
-            .get("runId")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string();
-        (world.plans)(vec![row(Some(&id), ANSWERED)]);
-        let plan = admitted.plan.plan();
-        let kept = (world.keeper)(&id);
-        let evidence = kept.0.clone();
-        let stamp = Stamp {
-            epoch: self.epoch,
-            plan_hash: plan.plan_hash.clone(),
-            forced: self.asked.forced.is_some(),
-        };
+        let id = run.id.clone();
+        let plan_hash = run.stamp.plan_hash.clone();
+        let start_ms = run.since_ms;
+        let evidence = run.watch.report().evidence.clone();
+        (world.plans)(vec![row(self, Some(&id), ANSWERED)]);
         let ready_ms = u64::try_from(self.observed.began.elapsed().as_millis()).unwrap_or(u64::MAX);
         self.judge.tally.plans.push(json!({
             "run": id,
             "epoch": self.epoch,
-            "planHash": plan.plan_hash,
+            "planHash": plan_hash,
             "source": written.source,
             "promptVersion": plan::PROMPT_VERSION,
             "requests": written.requests,
@@ -1070,28 +1054,28 @@ impl Autopilot {
         }));
         self.written.push(Written {
             run: id.clone(),
-            request_at: wall_ms,
-            since_ms: world.now_ms,
+            request_at,
+            since_ms: start_ms,
         });
         for replanned in self
             .replanned
             .iter_mut()
             .filter(|replanned| replanned.after.is_none())
         {
-            replanned.after = Some((id.clone(), world.now_ms));
+            replanned.after = Some((id.clone(), start_ms));
         }
         if let Some(old) = self.current.take() {
             self.finishing.push(old);
         }
-        self.current = Some(Run::new(&id, stamp, plan, kept, world.now_ms));
+        self.current = Some(run);
         Ok(json!({
             "runId": id,
             "state": answer.get("state").cloned().unwrap_or(Value::Null),
             AUTOPILOT: self.id,
             "epoch": self.epoch,
-            "planHash": plan.plan_hash,
-            "renew": admitted.policy.renew,
-            "runNs": admitted.policy.run_ns,
+            "planHash": plan_hash,
+            "renew": policy.renew,
+            "runNs": policy.run_ns,
             "evidence": evidence,
             "plan": {
                 "requests": written.requests,
@@ -1103,15 +1087,128 @@ impl Autopilot {
         }))
     }
 
-    /// The door every plan passes, for the seconds left of the wall — the
-    /// operator's stop read as it stands now — and the plan written beside
-    /// the run's receipts, in the sections a Flow document carries.
-    fn admitted(
-        &self,
+    fn check_stop(&self) -> Result<(), ComputerUseError> {
+        if self.stop.load(Ordering::SeqCst) {
+            return Err(ComputerUseError::new(
+                STOPPED,
+                "a person stopped the autopilot",
+            ));
+        }
+        super::super::input_policy::ensure_current()
+    }
+
+    fn permitted(&self, world: &mut World<'_>) -> Result<(), ComputerUseError> {
+        // A racing stop must not wait for a settings read. If the stop
+        // happens during that read, check it again before dispatch.
+        self.check_stop()?;
+        super::door_opens(&DoorFacts {
+            enabled: enabled_now(&self.facts, world),
+            stopped: world
+                .stopped
+                .clone()
+                .or_else(super::super::guard::stopped_reason)
+                .or_else(|| self.facts.stopped.clone()),
+            ..self.facts.clone()
+        })?;
+        self.check_stop()
+    }
+
+    /// The first run gets the full request. Every replacement draws from
+    /// the deadline fixed at the first dispatch, including time spent in I/O.
+    fn start_budget(&self, world: &mut World<'_>) -> Result<(u64, u64), ComputerUseError> {
+        self.permitted(world)?;
+        let now = (self.clock)();
+        let seconds = if self.epoch == 1 {
+            self.asked.seconds
+        } else {
+            Duration::from_millis(self.deadline_ms.saturating_sub(now)).as_secs()
+        };
+        if seconds == 0 {
+            return Err(no_time());
+        }
+        Ok((now, seconds))
+    }
+
+    fn start_run(
+        &mut self,
         plan: ValidatedPlan,
-        seconds: u64,
         world: &mut World<'_>,
-    ) -> Result<Admitted, ComputerUseError> {
+    ) -> Result<(Run, Value, RunPolicy), ComputerUseError> {
+        let (_, seconds) = self.start_budget(world)?;
+        let mut admitted = self.admitted(plan, seconds)?;
+        if self.observed.view.latest(&self.asked, world.call)? != self.observed.view {
+            return Err(View::stale());
+        }
+        self.start_budget(world)?;
+        if let Some(run) = &mut self.current
+            && !run.stopped
+        {
+            (world.call)("reflexStop", json!({ "run": run.id }))?;
+            run.stopped = true;
+            self.start_budget(world)?;
+        }
+        super::handshake(world.call)?;
+        let id = super::new_run_id();
+        let mut params = super::start_params(&admitted, &id);
+        params["reflexWindow"] = self.observed.view.pin();
+        if self.epoch > 1 {
+            // Stop and registration use the same lock. A stop before this
+            // point sets the flag checked below. A later stop sees this id.
+            let mut pilots = registry().lock().unwrap_or_else(PoisonError::into_inner);
+            let pilot = pilots.get_mut(&self.id).ok_or_else(|| {
+                ComputerUseError::new(STOPPED, "the autopilot is no longer registered")
+            })?;
+            pilot.pending = Some(id.clone());
+        }
+        let (start_ms, seconds) = self.start_budget(world)?;
+        if self.epoch == 1 {
+            self.deadline_ms = start_ms.saturating_add(seconds.saturating_mul(1_000));
+        } else {
+            admitted.policy =
+                RunPolicy::for_seconds(seconds, self.asked.renew).map_err(|_| no_time())?;
+            params["runPolicy"] =
+                Value::String(String::from_utf8(admitted.policy.wire()).unwrap_or_default());
+        }
+        self.check_stop()?;
+        let answer = launch(&id, params, world.call);
+        // Stop can reach the helper before it has registered the start.
+        // Stop this id again on return and drain even a refused start:
+        // the helper may have issued receipts before it saw cancellation.
+        let result = if self.epoch > 1 {
+            self.permitted(world).and_then(|()| {
+                if (self.clock)() >= self.deadline_ms {
+                    Err(no_time())
+                } else {
+                    answer
+                }
+            })
+        } else {
+            answer
+        };
+        let plan = admitted.plan.plan();
+        let stamp = Stamp {
+            epoch: self.epoch,
+            plan_hash: plan.plan_hash.clone(),
+            forced: self.asked.forced.is_some(),
+        };
+        let make_run =
+            |world: &mut World<'_>| Run::new(&id, stamp, plan, (world.keeper)(&id), start_ms);
+        match result {
+            Ok(answer) => Ok((make_run(world), answer, admitted.policy)),
+            Err(error) if self.epoch == 1 => Err(error),
+            Err(error) => {
+                let _ = (world.call)("reflexStop", json!({ "run": id }));
+                let mut run = make_run(world);
+                run.stopped = true;
+                run.watch.cancel();
+                self.finishing.push(run);
+                Err(error)
+            }
+        }
+    }
+
+    /// Keep the plan beside the run's receipts in the sections a Flow carries.
+    fn admitted(&self, plan: ValidatedPlan, seconds: u64) -> Result<Admitted, ComputerUseError> {
         if let Some(workspace) = &self.workspace {
             let _ = std::fs::write(
                 workspace.join(format!("reflex-auto-{}-{}.md", self.id, self.epoch)),
@@ -1126,20 +1223,7 @@ impl Autopilot {
                 "display": self.asked.display,
             }),
             self.workspace.clone(),
-            &DoorFacts {
-                enabled: enabled_now(&self.facts, world),
-                stopped: world
-                    .stopped
-                    .clone()
-                    .or_else(|| {
-                        self.stop
-                            .load(Ordering::SeqCst)
-                            .then(|| STOPPED.to_string())
-                    })
-                    .or_else(super::super::guard::stopped_reason)
-                    .or_else(|| self.facts.stopped.clone()),
-                ..self.facts.clone()
-            },
+            &self.facts,
         )
     }
 
@@ -1185,7 +1269,9 @@ impl Autopilot {
                 self.end(world, STOPPED, "a person stopped the autopilot");
             } else if let Some(reason) = world.stopped.clone() {
                 self.end(world, &reason, "the operator is stopped");
-            } else if world.now_ms >= self.deadline_ms {
+            } else if let Err(error) = super::super::input_policy::ensure_current() {
+                self.end(world, &error.code, &error.message);
+            } else if (self.clock)() >= self.deadline_ms {
                 self.end(world, NO_TIME, "the autopilot's wall ended");
             }
         }
@@ -1198,6 +1284,9 @@ impl Autopilot {
     pub(crate) fn tick(&mut self, world: &mut World<'_>) -> bool {
         self.check_controls(world);
         self.pass_every_run(world);
+        if super::super::input_policy::capture().revoked() || self.stop.load(Ordering::SeqCst) {
+            self.check_controls(world);
+        }
         self.mind_the_cover(world);
         if self.judge.tally.ended.is_none()
             && let Some(reason) = self
@@ -1234,6 +1323,11 @@ impl Autopilot {
                     .as_ref()
                     .is_none_or(|run| run.watch.in_flight.is_none()))
         {
+            return;
+        }
+        self.check_controls(world);
+        if self.judge.tally.ended.is_some() {
+            self.publish();
             return;
         }
         let running = self.running();
@@ -1412,7 +1506,7 @@ impl Autopilot {
         let NextPlan::Screen { previous, waiting } = &mut planning.next else {
             return Ok(());
         };
-        let left = self.deadline_ms.saturating_sub(world.now_ms);
+        let left = self.deadline_ms.saturating_sub((self.clock)());
         if left < LEAST_PLAN_WALL_MS {
             return Err(no_time());
         }
@@ -1424,12 +1518,13 @@ impl Autopilot {
             }
             Err(error) => return Err(error),
         };
-        let left = left.saturating_sub(self.observed.read_ms);
+        if !(world.enabled)() || self.stop.load(Ordering::SeqCst) {
+            return Err(super::super::input_policy::revoked());
+        }
+        super::super::input_policy::ensure_current()?;
+        let left = self.deadline_ms.saturating_sub((self.clock)());
         if left < LEAST_PLAN_WALL_MS {
             return Err(no_time());
-        }
-        if self.stop.load(Ordering::SeqCst) || !(world.enabled)() {
-            return Err(super::super::input_policy::revoked());
         }
         planning.request_at = world.wall_ms;
         planning.next = NextPlan::Writing(world.generator.plan_later(
@@ -1510,7 +1605,7 @@ impl Autopilot {
                 return Err(Why::EpochMismatch);
             }
             if snapshot.capture.is_none()
-                || reflex_decide::age_at(snapshot, world.now_ms)
+                || reflex_decide::age_at(snapshot, (self.clock)())
                     .is_none_or(|age| age > REFLEX_APPLY_MAX_AGE_MS)
             {
                 return Err(Why::Stale);
@@ -1574,8 +1669,7 @@ impl Autopilot {
                 replan.before = before;
             }
         }
-        let written_at = world.now_ms;
-        if let Err(refusal) = self.start_written(world, *written, written_at, request_at) {
+        if let Err(refusal) = self.start_written(world, *written, request_at) {
             self.end(world, &refusal.code, &refusal.message);
         }
     }
@@ -1806,29 +1900,36 @@ impl Autopilot {
     }
 
     fn publish(&self) {
+        let registration = Registered {
+            stop: Arc::clone(&self.stop),
+            current: self.current.as_ref().map(|run| run.id.clone()),
+            pending: None,
+            report: self.rendered(),
+            runs: self
+                .finishing
+                .iter()
+                .chain(&self.current)
+                .map(|run| run.id.clone())
+                .collect(),
+        };
         registry()
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(
-                self.id.clone(),
-                Registered {
-                    stop: Arc::clone(&self.stop),
-                    current: self.current.as_ref().map(|run| run.id.clone()),
-                    report: self.rendered(),
-                    runs: self
-                        .finishing
-                        .iter()
-                        .chain(&self.current)
-                        .map(|run| run.id.clone())
-                        .collect(),
-                },
-            );
+            .insert(self.id.clone(), registration);
     }
 
     /// The helper's session went: nothing more can be read of any run, and
     /// the autopilot ends on it.
     fn lost_the_session(&mut self) {
         self.cancel_plan();
+        if let Some(run) = self.current.take() {
+            self.finishing.push(run);
+        }
+        for run in self.finishing.iter_mut().filter(|run| !run.done) {
+            run.watch.unverified();
+            run.done = true;
+            super::publish(&run.id, run.watch.report().clone());
+        }
         if self.judge.tally.ended.is_none() {
             self.judge.tally.ended = Some(json!({
                 "reason": SESSION, "said": "the helper's session ended",
@@ -1866,24 +1967,41 @@ pub(crate) fn begin(
     let wire = Wire::of_this_machine();
     let ask = super::asker(wire.clone(), workspace.clone());
     let setup = generator;
+    let mut epoch = super::super::session_epoch();
     let (autopilot, answer) = {
+        // Bind the collector when the helper answers. Writing the plan's
+        // ledger row can outlast this session.
+        let mut starting = |method: &str, params: Value| {
+            let answer = call(method, params)?;
+            if method == "reflexStart" {
+                epoch = super::super::session_epoch();
+            }
+            Ok(answer)
+        };
         let mut generator = LiveWriter::window(setup.clone());
         let mut roads = Roads::of(&wire, workspace.clone());
-        let mut world = roads.world(call, &ask, &mut generator, &mut enabled);
+        let mut world = roads.world(&mut starting, &ask, &mut generator, &mut enabled);
         Autopilot::start(asked, facts, workspace.clone(), &mut world)?
     };
     let input_policy = super::super::input_policy::capture();
     std::thread::spawn(move || {
         let _input_policy = super::super::input_policy::enter_captured(input_policy);
         let mut autopilot = autopilot;
+        let id = autopilot.id.clone();
+        let mut call = super::collector_call(epoch, |run| {
+            registry()
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(&id)
+                .is_some_and(|registered| registered.owns(run))
+        });
         let mut generator = plan::Background::window(setup);
         let mut roads = Roads::of(&wire, workspace);
         loop {
-            if !super::super::session_stands() {
+            if !super::super::session_stands() || super::super::session_epoch() != epoch {
                 autopilot.lost_the_session();
                 return;
             }
-            let mut call = |method: &str, params: Value| super::super::call(method, params);
             let mut world = roads.world(&mut call, &ask, &mut generator, &mut enabled);
             let next = std::time::Instant::now() + Duration::from_millis(REFLEX_COLLECT_MS);
             if autopilot.tick(&mut world) {
@@ -1893,11 +2011,10 @@ pub(crate) fn begin(
             // token also covers replies that arrived just before the wait.
             // An early wake never advances the regular collection deadline.
             while wait_for_reply(next) {
-                if !super::super::session_stands() {
+                if !super::super::session_stands() || super::super::session_epoch() != epoch {
                     autopilot.lost_the_session();
                     return;
                 }
-                let mut call = |method: &str, params: Value| super::super::call(method, params);
                 let mut world = roads.world(&mut call, &ask, &mut generator, &mut enabled);
                 autopilot.settle(&mut world);
             }
