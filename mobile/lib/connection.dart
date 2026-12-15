@@ -60,9 +60,7 @@ const _calls = {
 
 const _bad = FormatException('Not a ZeroIDE PC');
 final _codeShape = RegExp(r'^[ABCDEFGHJKMNPQRSTUVWXYZ23456789]{8}$');
-final _ipv4 = RegExp(
-  r'^(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})$',
-);
+final _ipv4 = RegExp(r'^(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})$');
 final _portShape = RegExp(r'^[1-9][0-9]{0,4}$');
 final _label = RegExp(r'^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$');
 
@@ -172,19 +170,15 @@ class PhoneException implements Exception {
 
 /// Opens a route's TCP connection. Only tests pass one, to map a QR's
 /// private address to a loopback server; a QR itself never names loopback.
-typedef PhoneDial =
-    Future<ConnectionTask<RawSocket>> Function(String host, int port);
+typedef PhoneDial = Future<ConnectionTask<RawSocket>> Function(String host, int port);
 
 /// Requests to one paired PC. Each request has a connection of its own and
 /// closes it, as the PC answers one request per connection.
 class PhoneConnection {
-  PhoneConnection(
-    this.pc, {
-    PhoneDial? dialForTesting,
-    DateTime Function()? clockForTesting,
-  }) : _dial = dialForTesting ?? RawSocket.startConnect,
-       _clock = clockForTesting ?? DateTime.now,
-       _trust = _trustOnly(pc.cert);
+  PhoneConnection(this.pc, {PhoneDial? dialForTesting, DateTime Function()? clockForTesting})
+    : _dial = dialForTesting ?? RawSocket.startConnect,
+      _clock = clockForTesting ?? DateTime.now,
+      _trust = _trustOnly(pc.cert);
 
   final PairedPc pc;
   final PhoneDial _dial;
@@ -214,12 +208,7 @@ class PhoneConnection {
   /// One call from [_calls]. Throws [ArgumentError] for any other call, a
   /// malformed token or a body over 8 KiB, before any connection; throws
   /// [PhoneException] when no answer came. A POST without a body sends `{}`.
-  Future<PhoneReply> request(
-    String method,
-    String path, {
-    String? token,
-    Map<String, dynamic>? body,
-  }) async {
+  Future<PhoneReply> request(String method, String path, {String? token, Map<String, dynamic>? body}) async {
     if (!_calls.contains('$method $path')) {
       throw ArgumentError.value('$method $path', 'call');
     }
@@ -229,9 +218,7 @@ class PhoneConnection {
     if (method == 'GET' && body != null) {
       throw ArgumentError('A read has no body', 'body');
     }
-    final payload = method == 'POST'
-        ? utf8.encode(jsonEncode(body ?? const <String, dynamic>{}))
-        : null;
+    final payload = method == 'POST' ? utf8.encode(jsonEncode(body ?? const <String, dynamic>{})) : null;
     if (payload != null && payload.length > _maxBody) {
       throw ArgumentError('Body over $_maxBody bytes', 'body');
     }
@@ -243,10 +230,7 @@ class PhoneConnection {
       final attempt = _Attempt();
       _live.add(attempt);
       try {
-        final reply = await Future.any([
-          _try(attempt, route, out, wait),
-          attempt.gone.future,
-        ]);
+        final reply = await Future.any([_try(attempt, route, out, wait), attempt.gone.future]);
         _route = route;
         if (route == 'direct') _directMissed = null;
         return reply;
@@ -261,9 +245,7 @@ class PhoneConnection {
         if (route == 'direct' && (reason == 'unreachable' || reason == 'lost')) {
           _directMissed = _clock();
         }
-        final again =
-            reason != 'untrusted' &&
-            (!attempt.sent || (method == 'GET' && reason == 'lost'));
+        final again = reason != 'untrusted' && (!attempt.sent || (method == 'GET' && reason == 'lost'));
         if (_closed || !again) break;
       } finally {
         _live.remove(attempt);
@@ -278,8 +260,7 @@ class PhoneConnection {
   /// the relay first, and direct only if the relay is offline too.
   List<String> _order() {
     final missed = _directMissed;
-    final rested =
-        missed == null || !_clock().isBefore(missed.add(_directRest));
+    final rested = missed == null || !_clock().isBefore(missed.add(_directRest));
     return [
       if (pc.direct != null && rested) 'direct',
       if (pc.relay != null) 'relay',
@@ -287,20 +268,16 @@ class PhoneConnection {
     ];
   }
 
-  Future<PhoneReply> _try(
-    _Attempt attempt,
-    String route,
-    List<int> out,
-    Duration wait,
-  ) async {
+  Future<PhoneReply> _try(_Attempt attempt, String route, List<int> out, Duration wait) async {
     final address = route == 'direct' ? pc.direct! : pc.relay!;
     final colon = address.lastIndexOf(':');
     final host = address.substring(0, colon);
     final port = int.parse(address.substring(colon + 1));
-    final socket = await _pin(attempt, host, port).timeout(
-      route == 'direct' ? _directConnect : _relayConnect,
-      onTimeout: attempt.fail,
-    );
+    final socket = await _pin(
+      attempt,
+      host,
+      port,
+    ).timeout(route == 'direct' ? _directConnect : _relayConnect, onTimeout: attempt.fail);
     attempt.sent = true;
     return _exchange(socket, out).timeout(wait, onTimeout: attempt.fail);
   }
@@ -363,8 +340,7 @@ class _Attempt {
 /// that `CERTIFICATE_VERIFY_FAILED` on every platform, Apple's verifier
 /// included; a peer that is not TLS or hangs up fails otherwise.
 bool _refusedCertificate(Object error) =>
-    error is HandshakeException &&
-    (error.osError?.message.contains('CERTIFICATE_VERIFY_FAILED') ?? false);
+    error is HandshakeException && (error.osError?.message.contains('CERTIFICATE_VERIFY_FAILED') ?? false);
 
 Never _untrusted(Object? _) => throw const PhoneException('untrusted');
 
@@ -377,12 +353,7 @@ class _Refused implements Exception {
 /// The request as the PC's listener reads it (`parse_head` and `refuse` in
 /// `phone_link/server.rs`): one of each header that names where it goes,
 /// a Content-Length body and never a chunked one.
-List<int> _requestBytes(
-  String method,
-  String path,
-  String? token,
-  List<int>? payload,
-) {
+List<int> _requestBytes(String method, String path, String? token, List<int>? payload) {
   final head = StringBuffer()
     ..write('$method $path HTTP/1.1\r\n')
     ..write('Host: $_name\r\n')
@@ -446,21 +417,14 @@ Future<PhoneReply> _exchange(RawSecureSocket socket, List<int> out) {
     }
   }
 
-  socket.listen(
-    handle,
-    onError: (Object _) => end(const _Refused()),
-    onDone: () => end(const _Refused()),
-  );
+  socket.listen(handle, onError: (Object _) => end(const _Refused()), onDone: () => end(const _Refused()));
   handle(RawSocketEvent.write);
   return reply.future;
 }
 
 int _headEnd(Uint8List bytes) {
   for (var at = 0; at + 3 < bytes.length; at++) {
-    if (bytes[at] == 13 &&
-        bytes[at + 1] == 10 &&
-        bytes[at + 2] == 13 &&
-        bytes[at + 3] == 10) {
+    if (bytes[at] == 13 && bytes[at + 1] == 10 && bytes[at + 2] == 13 && bytes[at + 3] == 10) {
       return at;
     }
   }
@@ -470,9 +434,7 @@ int _headEnd(Uint8List bytes) {
 /// The status and the body length. A chunked or unsized answer is not the
 /// PC's.
 (int, int) _head(Uint8List bytes, int end) {
-  final lines = latin1
-      .decode(Uint8List.sublistView(bytes, 0, end))
-      .split('\r\n');
+  final lines = latin1.decode(Uint8List.sublistView(bytes, 0, end)).split('\r\n');
   final status = _statusLine.firstMatch(lines.first);
   if (status == null) throw const PhoneException('protocol');
   int? length;
@@ -511,9 +473,7 @@ String _direct(Object? value) {
   if (value is! String) throw _bad;
   final colon = value.lastIndexOf(':');
   final octets = colon < 0 ? null : _octets(value.substring(0, colon));
-  if (octets == null ||
-      !_private(octets) ||
-      !_portOk(value.substring(colon + 1), relay: false)) {
+  if (octets == null || !_private(octets) || !_portOk(value.substring(colon + 1), relay: false)) {
     throw _bad;
   }
   return value;
@@ -536,10 +496,7 @@ Uint8List _cert(Object? value) {
     throw _bad;
   }
   final der = base64.decode(value);
-  if (der.length < 100 ||
-      der.length > 1200 ||
-      der[0] != 0x30 ||
-      base64.encode(der) != value) {
+  if (der.length < 100 || der.length > 1200 || der[0] != 0x30 || base64.encode(der) != value) {
     throw _bad;
   }
   try {
@@ -564,10 +521,7 @@ bool _portOk(String text, {required bool relay}) {
 }
 
 /// RFC 1918.
-bool _private(List<int> o) =>
-    o[0] == 10 ||
-    (o[0] == 172 && o[1] >= 16 && o[1] <= 31) ||
-    (o[0] == 192 && o[1] == 168);
+bool _private(List<int> o) => o[0] == 10 || (o[0] == 172 && o[1] >= 16 && o[1] <= 31) || (o[0] == 192 && o[1] == 168);
 
 /// Not in a block the IANA special-purpose registry marks as not globally
 /// reachable: private, shared, loopback, link-local (cloud metadata),
@@ -601,13 +555,10 @@ bool _dnsName(String host) {
 SecurityContext _trustOnly(List<int> der) {
   final text = base64.encode(der);
   final lines = [
-    for (var at = 0; at < text.length; at += 64)
-      text.substring(at, at + 64 < text.length ? at + 64 : text.length),
+    for (var at = 0; at < text.length; at += 64) text.substring(at, at + 64 < text.length ? at + 64 : text.length),
   ];
-  final pem =
-      '-----BEGIN CERTIFICATE-----\n${lines.join('\n')}\n-----END CERTIFICATE-----\n';
-  return SecurityContext(withTrustedRoots: false)
-    ..setTrustedCertificatesBytes(ascii.encode(pem));
+  final pem = '-----BEGIN CERTIFICATE-----\n${lines.join('\n')}\n-----END CERTIFICATE-----\n';
+  return SecurityContext(withTrustedRoots: false)..setTrustedCertificatesBytes(ascii.encode(pem));
 }
 
 bool _sameBytes(List<int> a, List<int> b) {

@@ -2,15 +2,15 @@
 ///
 /// Flutter runs this on assets/phone_page.html at every build, test and run
 /// (an asset transformer, see pubspec.yaml), so the app carries the page of
-/// the checkout it was built from and no copy of it is committed:
+/// the checkout it was built from and no copy of it is committed. The page
+/// comes from ui/ alone: Flutter's `--input` names the asset and is not read.
 ///
-///     dart run zeroide_mobile:bundle_web --input=assets/phone_page.html \
-///       --output=<file> [--ui=../ui]
+///     dart run zeroide_mobile:bundle_web --output=<file> [--ui=../ui]
 ///
 /// The result is one document with nothing to fetch: styles and scripts are
-/// inline, the frame's script runs first, and its CSP allows exactly those
-/// blocks by hash and no network at all. A release build also refuses a
-/// phone.js that cannot talk to the app (`window.ZeroIDEApp`).
+/// inline, and its CSP allows exactly those blocks by hash and no network at
+/// all. A release build also refuses a phone.js whose code does not talk to
+/// the app (the `ZeroIDEApp` channel and `zeroideReply`).
 library;
 
 import 'dart:convert';
@@ -91,17 +91,15 @@ String _inlineScript(String js, String name) {
   return js;
 }
 
-/// The bundled page: [index] with [files] (by the path the page names) inlined
-/// and [frame]'s one script run before them.
-String bundlePage({
-  required String frame,
-  required String index,
-  required Map<String, String> files,
-  bool requireBridge = false,
-}) {
-  final framed = RegExp(r'<script>([\s\S]*?)</script>').allMatches(frame).toList();
-  if (framed.length != 1) throw BundleError('the frame must hold exactly one <script>');
-  final scripts = [_inlineScript(framed.single[1]!, 'the frame')];
+/// The app's channel and reply as code names them, a property or a quoted
+/// key (`self.ZeroIDEApp`, `defineProperty(self, "zeroideReply", …)`): prose
+/// that only mentions them does not count.
+final _channelInCode = RegExp(r'''\.ZeroIDEApp\b|["']ZeroIDEApp["']''');
+final _replyInCode = RegExp(r'''\.zeroideReply\b|["']zeroideReply["']''');
+
+/// The bundled page: [index] with [files] (by the path the page names) inlined.
+String bundlePage({required String index, required Map<String, String> files, bool requireBridge = false}) {
+  final scripts = <String>[];
   final styles = <String>[];
 
   var page = index.replaceAllMapped(RegExp(r'<link\b[^>]*>', caseSensitive: false), (match) {
@@ -132,9 +130,10 @@ String bundlePage({
   if (remote != null) throw BundleError('index.html still loads or leaves for something: ${remote[0]!.trim()}');
   if (requireBridge) {
     final phone = files['/phone.js'] ?? '';
-    if (!phone.contains('ZeroIDEApp') || !phone.contains('zeroideReply')) {
+    if (!phone.contains(_channelInCode) || !phone.contains(_replyInCode)) {
       throw BundleError(
-        'ui/phone/phone.js does not talk to window.ZeroIDEApp: a release app would show a page that cannot reach the PC',
+        'ui/phone/phone.js does not talk to the app (ZeroIDEApp, zeroideReply): '
+        'a release app would show a page that cannot reach the PC',
       );
     }
   }
@@ -151,8 +150,8 @@ String bundlePage({
   return page.replaceFirstMapped(RegExp('</body>', caseSensitive: false), (match) => '$run\n${match[0]}');
 }
 
-/// Reads ui/ under [ui] and builds the page around [frame].
-String bundleCheckout({required String frame, required String ui, bool requireBridge = false}) {
+/// Reads ui/ under [ui] and builds the page.
+String bundleCheckout({required String ui, bool requireBridge = false}) {
   String read(String path) {
     final file = File('$ui/$path');
     if (!file.existsSync()) throw BundleError('missing ${file.path}: build ZeroIDE Mobile inside the ZeroIDE checkout');
@@ -160,7 +159,6 @@ String bundleCheckout({required String frame, required String ui, bool requireBr
   }
 
   return bundlePage(
-    frame: frame,
     index: read('phone/index.html'),
     files: {for (final entry in pageFiles.entries) entry.key: read(entry.value)},
     requireBridge: requireBridge,
@@ -178,16 +176,14 @@ void main(List<String> arguments) {
     }
     options[argument.substring(2, at)] = argument.substring(at + 1);
   }
-  final input = options['input'];
   final output = options['output'];
-  if (input == null || output == null) {
-    stderr.writeln('usage: dart run zeroide_mobile:bundle_web --input=<frame> --output=<page> [--ui=../ui]');
+  if (output == null) {
+    stderr.writeln('usage: dart run zeroide_mobile:bundle_web --output=<page> [--ui=../ui]');
     exitCode = 64;
     return;
   }
   try {
     final page = bundleCheckout(
-      frame: File(input).readAsStringSync(),
       ui: options['ui'] ?? '../ui',
       requireBridge: Platform.environment['FLUTTER_BUILD_MODE'] == 'release',
     );

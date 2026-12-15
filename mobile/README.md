@@ -55,11 +55,18 @@ The app reads two fields from an authorized `GET /api/status`:
   certificate and uses them for the next requests. The page gets the status
   without this field.
 
+The page asks for the status once, when it opens. If that request gets no
+answer, the app asks for the status itself after the next list read that the
+PC answers. It asks one at a time, and the page never gets that answer. A
+write refused before then is not sent later: the person presses again.
+
 ## Requirements
 
 - Flutter 3.41.7 with Dart 3.11.5 (`flutter --version`).
 - iOS: Xcode with an iOS device or simulator runtime, and an Apple
-  development team for a device build.
+  development team for a device build. The app needs iOS 15.0 or later, the
+  lowest version current Xcode builds for. The phone link in a browser keeps
+  its own requirements.
 - Android: JDK 21, Android SDK platform 36 with build tools, and NDK
   28.2.13676358 (Flutter's default). Set the JDK for the shell:
 
@@ -84,14 +91,15 @@ checkout. One test runs JavaScript through `node` and skips itself when
 To see the page alone:
 
 ```sh
-dart run zeroide_mobile:bundle_web --input=assets/phone_page.html --output=/tmp/phone_page.html
+dart run zeroide_mobile:bundle_web --output=/tmp/phone_page.html
 ```
 
-A release build refuses a `ui/phone/phone.js` that does not use
-`window.ZeroIDEApp`. To check that refusal without a build:
+A release build refuses a `ui/phone/phone.js` whose code does not read the
+`ZeroIDEApp` channel and take replies at `zeroideReply`. A comment that names
+them is not enough. To check that refusal without a build:
 
 ```sh
-FLUTTER_BUILD_MODE=release dart run zeroide_mobile:bundle_web --input=assets/phone_page.html --output=/tmp/phone_page.html
+FLUTTER_BUILD_MODE=release dart run zeroide_mobile:bundle_web --output=/tmp/phone_page.html
 ```
 
 ## Android

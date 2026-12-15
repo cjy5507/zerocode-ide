@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:zeroide_mobile/src/bridge.dart';
 import 'package:zeroide_mobile/src/controller.dart';
 import 'package:zeroide_mobile/src/store.dart';
 
@@ -168,6 +169,135 @@ void main() {
     expect(rig.controller.phase, isA<Paired>().having((phase) => phase.incompatible, 'incompatible', isFalse));
     bridge.receive('{"id":6,"method":"POST","path":"/api/cu/stop","body":{}}');
     expect(link.calls.last.path, '/api/cu/stop');
+  });
+
+  test(
+    'a first status lost while the PC was offline is asked again after a list read, and writes wait for it',
+    () async {
+      final rig = await paired();
+      final bridge = rig.controller.attachPage((rig.controller.phase as Paired).session, rig.run);
+      final link = rig.links.single;
+      bridge.receive('{"id":1,"method":"GET","path":"/api/status"}');
+      link.calls.last.answer.completeError(StateError('PC offline'));
+      await settle();
+      for (final id in [2, 3]) {
+        bridge.receive('{"id":$id,"method":"GET","path":"/api/panes"}');
+        link.calls.last.answer.completeError(StateError('PC offline'));
+        await settle();
+      }
+      expect((rig.controller.phase as Paired).route, PcRoute.offline);
+      expect(link.calls.map((call) => call.path), [
+        '/api/status',
+        '/api/panes',
+        '/api/panes',
+      ], reason: 'one dial a poll');
+
+      bridge.receive('{"id":4,"method":"POST","path":"/api/cu/stop","body":{}}');
+      bridge.receive('{"id":5,"method":"GET","path":"/api/panes"}');
+      link.route = 'direct';
+      link.calls.last.answer.complete((status: 200, value: {'panes': []}));
+      await settle();
+      expect((rig.controller.phase as Paired).route, PcRoute.direct);
+      final asked = link.calls.last;
+      expect((asked.method, asked.path, asked.token, asked.body), ('GET', '/api/status', token, null));
+
+      bridge.receive('{"id":6,"method":"GET","path":"/api/panes"}');
+      link.calls.last.answer.complete((status: 200, value: {'panes': []}));
+      await settle();
+      bridge.receive('{"id":7,"method":"POST","path":"/api/cu/stop","body":{}}');
+      expect(link.calls, hasLength(6), reason: 'one status at a time, and no write before it says yes');
+
+      asked.answer.complete((status: 200, value: status(routes: {'direct': '192.0.2.10:47100'})));
+      await settle();
+      expect(rig.controller.phase, isA<Paired>().having((phase) => phase.incompatible, 'incompatible', isFalse));
+      bridge.receive('{"id":8,"method":"POST","path":"/api/cu/stop","body":{}}');
+      bridge.receive('{"id":9,"method":"GET","path":"/api/panes"}');
+      link.calls.last.answer.complete((status: 200, value: {'panes': []}));
+      await settle();
+      expect(
+        link.calls.skip(6).map((call) => (call.method, call.path)),
+        [('POST', '/api/cu/stop'), ('GET', '/api/panes')],
+        reason: 'the person presses again; nothing refused goes again, and a known status is not asked again',
+      );
+      final heard = {for (final reply in replies(rig.scripts)) reply[0]: reply.sublist(1)};
+      expect(heard.keys, unorderedEquals([1, 2, 3, 4, 5, 6, 7, 9]), reason: "the app's own status reaches no page");
+      expect([heard[4], heard[7]], everyElement([0, null]));
+      expect(rig.scripts.join(), allOf(isNot(contains('appRoutes')), isNot(contains(token))));
+    },
+  );
+
+  test("a status the app asked again for keeps an older PC read-only, and a 401 to it forgets the PC", () async {
+    Future<(Rig, PhoneBridge, Call)> recovering() async {
+      final rig = await paired();
+      final bridge = rig.controller.attachPage((rig.controller.phase as Paired).session, rig.run);
+      final link = rig.links.single;
+      bridge.receive('{"id":1,"method":"GET","path":"/api/status"}');
+      link.calls.last.answer.completeError(StateError('PC offline'));
+      await settle();
+      bridge.receive('{"id":2,"method":"GET","path":"/api/panes"}');
+      link.calls.last.answer.complete((status: 200, value: {'panes': []}));
+      await settle();
+      expect(link.calls.map((call) => call.path), ['/api/status', '/api/panes', '/api/status']);
+      return (rig, bridge, link.calls.last);
+    }
+
+    final (old, oldPage, oldAsk) = await recovering();
+    oldAsk.answer.complete((status: 200, value: {'version': '0.9', 'name': 'Old'}));
+    await settle();
+    expect(old.controller.phase, isA<Paired>().having((phase) => phase.incompatible, 'incompatible', isTrue));
+    oldPage.receive('{"id":3,"method":"POST","path":"/api/cu/stop","body":{}}');
+    oldPage.receive('{"id":4,"method":"GET","path":"/api/panes"}');
+    old.links.single.calls.last.answer.complete((status: 200, value: {'panes': []}));
+    await settle();
+    expect(old.links.single.calls.skip(3).map((call) => call.path), [
+      '/api/panes',
+    ], reason: 'reads go on, and only reads');
+    expect(old.controller.phase, isA<Paired>().having((phase) => phase.incompatible, 'incompatible', isTrue));
+
+    final (lost, lostPage, lostAsk) = await recovering();
+    lostAsk.answer.complete((status: 401, value: {'error': 'token'}));
+    await settle();
+    expect(lost.controller.phase, isA<Start>().having((start) => start.notice, 'notice', Notice.removed));
+    expect(lost.vault.data, isEmpty);
+    expect(lost.links.single.closed, isTrue);
+    expect(lostPage.isClosed, isTrue);
+  });
+
+  test("the app asks no status while the page's own waits, and one answered after a forget changes nothing", () async {
+    for (final late in <Reply>[
+      (status: 200, value: status()),
+      (status: 401, value: {'error': 'token'}),
+    ]) {
+      final rig = await paired();
+      final bridge = rig.controller.attachPage((rig.controller.phase as Paired).session, rig.run);
+      final link = rig.links.single;
+      bridge.receive('{"id":1,"method":"GET","path":"/api/status"}');
+      bridge.receive('{"id":2,"method":"GET","path":"/api/panes"}');
+      link.calls.last.answer.complete((status: 200, value: {'panes': []}));
+      await settle();
+      expect(link.calls, hasLength(2), reason: "the page's own status still waits");
+      link.calls.first.answer.completeError(StateError('PC offline'));
+      await settle();
+      bridge.receive('{"id":3,"method":"GET","path":"/api/panes"}');
+      link.calls.last.answer.complete((status: 200, value: {'panes': []}));
+      await settle();
+      final asked = link.calls.last;
+      expect(asked.path, '/api/status');
+
+      await rig.controller.forget();
+      rig.controller.scan();
+      rig.controller.scanned('{"v":1}');
+      rig.links[1].calls.single.answer.complete((status: 200, value: {'token': token}));
+      await settle();
+      final session = (rig.controller.phase as Paired).session;
+      final fresh = rig.controller.attachPage(session, rig.run);
+      asked.answer.complete(late);
+      await settle();
+      expect(rig.controller.phase, isA<Paired>().having((phase) => phase.session, 'session', session), reason: '$late');
+      expect(rig.vault.data, isNotEmpty, reason: '$late');
+      fresh.receive('{"id":1,"method":"POST","path":"/api/cu/stop","body":{}}');
+      expect(rig.links.last.calls, isEmpty, reason: "the forgotten pairing's status opens no write here: $late");
+    }
   });
 
   test("a pinned status moves the PC's routes, keeps its identity and lets requests in flight finish", () async {

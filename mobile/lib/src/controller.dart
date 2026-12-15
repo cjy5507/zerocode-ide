@@ -144,8 +144,12 @@ class AppController extends ChangeNotifier {
   PhoneBridge? _bridge;
 
   /// Whether the PC of this pairing said it speaks [appProtocol]; null until
-  /// its first `/api/status`. Writes wait for true.
+  /// an authorized `/api/status` of it is read. Writes wait for true.
   bool? _compatible;
+
+  /// Status requests of this pairing waiting for the PC, the page's and the
+  /// app's own.
+  int _statusAsks = 0;
 
   /// Every read and write of the store, one after another: a save or an
   /// erase that started earlier finishes before a later one looks.
@@ -344,18 +348,52 @@ class AppController extends ChangeNotifier {
     final line = _line;
     final pairing = _paired;
     if (!_isSession(session) || line == null || pairing == null) throw StateError('not paired');
+    final reply = await _request(session, line, pairing, method, path, body);
+    if (method != 'GET' || reply.status != 200 || !_isSession(session)) return reply;
+    if (path == '/api/status') return (status: reply.status, value: _readStatus(session, pairing, reply.value));
+    // The page asks for the status once, as it opens: when that went
+    // unanswered, a read the PC answers is the moment to ask again.
+    if (_compatible == null && _statusAsks == 0) unawaited(_askStatus(session));
+    return reply;
+  }
+
+  Future<Reply> _request(
+    int session,
+    _Line line,
+    SavedPairing pairing,
+    String method,
+    String path,
+    Map<String, dynamic>? body,
+  ) async {
+    final status = method == 'GET' && path == '/api/status';
     line.busy++;
-    final Reply reply;
+    if (status) _statusAsks++;
     try {
-      reply = await line.link.request(method, path, token: pairing.token, body: body);
+      return await line.link.request(method, path, token: pairing.token, body: body);
     } finally {
       line.busy--;
       line.closeIfIdle();
+      if (status && _isSession(session)) _statusAsks--;
     }
-    if (method == 'GET' && path == '/api/status' && reply.status == 200 && _isSession(session)) {
-      return (status: reply.status, value: _readStatus(session, pairing, reply.value));
+  }
+
+  /// The app's own status request of pairing [session]. Its answer counts as
+  /// the page's would, a 401 included, and reaches no page; with no answer,
+  /// the next read the PC answers asks again.
+  Future<void> _askStatus(int session) async {
+    final pairing = _paired!;
+    final Reply reply;
+    try {
+      reply = await _request(session, _line!, pairing, 'GET', '/api/status', null);
+    } catch (_) {
+      return;
     }
-    return reply;
+    if (!_isSession(session)) return;
+    if (reply.status == 401) {
+      await _lost(session);
+    } else if (reply.status == 200) {
+      _readStatus(session, pairing, reply.value);
+    }
   }
 
   /// An authorized status of this pairing, read over its pinned connection:
@@ -448,6 +486,7 @@ class AppController extends ChangeNotifier {
     _retired.clear();
     _paired = null;
     _compatible = null;
+    _statusAsks = 0;
   }
 
   @override
