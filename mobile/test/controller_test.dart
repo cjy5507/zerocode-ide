@@ -605,6 +605,10 @@ void main() {
       {'direct': 'has space:1'},
       {'direct': 'not-an-endpoint'},
       {'direct': '192.0.2.10:47100'},
+      {'tailnet': '', 'relay': 7},
+      {'tailnet': 7},
+      {'tailnet': 'has space:1'},
+      {'tailnet': 'not-an-endpoint'},
     ]) {
       final rig = await paired();
       final bridge = rig.controller.attachPage((rig.controller.phase as Paired).session, rig.run);
@@ -614,6 +618,32 @@ void main() {
       expect(rig.links, hasLength(1), reason: '$routes');
       expect(rig.vault.writes, isEmpty, reason: '$routes');
     }
+  });
+
+  test('a pinned status adds a tailnet route at the same identity, and an answer by it shows on the badge', () async {
+    final rig = await paired();
+    final bridge = rig.controller.attachPage((rig.controller.phase as Paired).session, rig.run);
+    final first = rig.links.single;
+    bridge.receive('{"id":1,"method":"GET","path":"/api/status"}');
+    first.calls.single.answer.complete((
+      status: 200,
+      value: status(routes: {'tailnet': '100.101.102.103:47100', 'cert': 'OTHER', 'v': 9}),
+    ));
+    await settle();
+    expect(rig.links, hasLength(2));
+    final second = rig.links.last;
+    expect(second.pc, {...pc, 'tailnet': '100.101.102.103:47100'});
+    final record = jsonDecode(rig.vault.data[PairingStore.key]!) as Map<String, dynamic>;
+    expect(record['pc'], second.pc);
+    expect(record['token'], token);
+    expect(first.closed, isTrue, reason: 'nothing else waits on it');
+    expect(rig.scripts.join(), isNot(contains('100.101.102.103')), reason: 'no route reaches the page');
+
+    bridge.receive('{"id":2,"method":"GET","path":"/api/panes"}');
+    second.route = 'tailnet';
+    second.calls.single.answer.complete((status: 200, value: {'panes': []}));
+    await settle();
+    expect((rig.controller.phase as Paired).route.name, 'tailnet');
   });
 
   test('a store that cannot answer now keeps the pairing and lets the person retry or erase', () async {

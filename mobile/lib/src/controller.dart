@@ -9,7 +9,7 @@ import 'store.dart';
 
 /// The connection to one paired PC, as lib/connection.dart provides it.
 abstract interface class Link {
-  /// 'direct' or 'relay' once a request went through, else null.
+  /// 'direct', 'tailnet' or 'relay' once a request went through, else null.
   String? get route;
 
   /// Throws when no answer came; a [PhoneException] says why.
@@ -36,7 +36,7 @@ enum PairProblem { codeWrong, codeGone, denied, timedOut, busy, closed, unreacha
 
 /// How the last request ended: the route that answered it, no route in
 /// time, or a PC that did not prove it is the paired one.
-enum PcRoute { connecting, direct, relay, offline, untrusted }
+enum PcRoute { connecting, direct, tailnet, relay, offline, untrusted }
 
 /// The connection stopped before sending anything: a route showed a
 /// certificate that is not the paired PC's, or one outside its dates, and
@@ -442,7 +442,7 @@ class AppController extends ChangeNotifier {
   void _adoptRoutes(int session, SavedPairing pairing, Object? routes) {
     if (routes is! Map || _paired != pairing) return;
     final merged = Map<String, dynamic>.of(pairing.pc);
-    for (final key in const ['direct', 'relay']) {
+    for (final key in const ['direct', 'tailnet', 'relay']) {
       final route = routes[key];
       if (route is String && route.isNotEmpty && route.length <= 255 && !route.contains(RegExp(r'\s'))) {
         merged[key] = route;
@@ -476,6 +476,7 @@ class AppController extends ChangeNotifier {
         ? (_untrusted(failure) ? PcRoute.untrusted : PcRoute.offline)
         : switch (_line?.link.route) {
             'direct' => PcRoute.direct,
+            'tailnet' => PcRoute.tailnet,
             'relay' => PcRoute.relay,
             _ => PcRoute.connecting,
           };

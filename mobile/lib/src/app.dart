@@ -468,6 +468,7 @@ class RouteBadge extends StatelessWidget {
         child: CircularProgressIndicator(strokeWidth: 1.5, color: tone),
       ),
       PcRoute.direct => Icon(Icons.wifi, size: 14, color: tone),
+      PcRoute.tailnet => Icon(Icons.vpn_lock, size: 14, color: tone),
       PcRoute.relay => Icon(Icons.public, size: 14, color: tone),
       PcRoute.offline => Icon(Icons.cloud_off, size: 14, color: tone),
       PcRoute.untrusted => Icon(Icons.gpp_bad, size: 14, color: tone),

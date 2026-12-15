@@ -14,7 +14,7 @@ flowchart LR
   Native[Flutter app: lib/] -->|POST /api/pair, then the token| Store[(Keychain / Keystore)]
   Page[Bundled phone page in a WebView] -->|ZeroIDEApp.postMessage| Native
   Native -->|zeroideReply| Page
-  Native -->|lib/connection.dart: pinned TLS, direct or relay| PC[PC phone listener]
+  Native -->|lib/connection.dart: pinned TLS, direct, tailnet or relay| PC[PC phone listener]
 ```
 
 - `lib/connection.dart` reads the QR code and talks to the PC. Another
@@ -66,15 +66,67 @@ The app reads two fields from an authorized `GET /api/status`:
 
 - `appProtocol`: writes stay closed until it is `1`. Another value shows an
   update hint, and the page can still read.
-- `appRoutes`: `{direct, relay}`. The app saves new addresses for the same
-  certificate and uses them for the next requests. The page gets the status
-  without this field.
+- `appRoutes`: `{direct, tailnet, relay}`. The app saves new addresses for
+  the same certificate and uses them for the next requests. The page gets
+  the status without this field.
 
 The page asks for the status once, when it opens. If that request gets no
 answer, the app asks for the status itself after the next list read that the
 PC answers or refuses with that early 401. It asks one at a time, and the
 page never gets that answer. A write refused before then is not sent later:
 the person presses again.
+
+## Routes
+
+A QR code and a saved pairing name one, two or three routes. Every route
+reaches the same PC, the same certificate and the same pairing:
+
+- `direct`: the PC's private IPv4 address (RFC 1918) and port.
+- `tailnet`: the PC's Tailscale IPv4 address and port. The app takes only an
+  address in `100.64.0.0/10`, outside `100.115.92.0/23` and other than
+  `100.100.100.100`, with a port from 1024 to 65535.
+- `relay`: an operator's relay, by public name or address
+  (`relay/README.md`).
+
+The app tries `direct`, then `tailnet`, then `relay`. A direct or tailnet
+route that was offline goes last for 30 seconds, so the next request does
+not wait on it again. Every route ends in TLS at the PC with the pinned
+certificate, the name `phone.zeroide.invalid`, and the same Host and Origin.
+A route that shows another certificate stops the request, and the app tries
+no other route. Only a route that took no byte gives way to the next one. A
+read whose answer was lost goes once more, on the next route. A write that
+went out never goes again. The page never sees a route.
+
+A pairing with only `direct`, only `relay`, or both, works as before.
+
+### Tailscale in the app and in the browser
+
+The browser phone link and the installed app use Tailscale differently:
+
+- The browser opens the PC's `ts.net` name. Tailscale Serve on the PC ends
+  TLS with a Tailscale certificate and hands the request to the window on
+  loopback, with the person's Tailscale login in a header.
+- The installed app uses no Tailscale Serve, no MagicDNS name and no `ts.net`
+  certificate. It opens TCP to the PC's Tailscale IPv4 address through the
+  Tailscale app that already runs on the phone. TLS ends in the PC's app
+  listener, with the certificate from the QR code. The app sends no
+  Tailscale identity.
+
+The app never signs in to Tailscale, installs it or turns it on.
+
+Limits of the tailnet route:
+
+- It works only while Tailscale on the phone is connected to the PC's
+  tailnet, and the tailnet's access rules let the phone reach that port.
+  Otherwise the route is offline, and the app goes on to the relay if the
+  pairing has one.
+- IPv4 only: no Tailscale IPv6 address and no MagicDNS name.
+- The PC names its Tailscale address in the QR code and in an authorized
+  status. A saved address stays until a status names another one.
+- Some mobile networks use `100.64.0.0/10` themselves. With Tailscale off,
+  another host there could answer at the PC's address. It cannot show the
+  pinned certificate, so the app sends nothing and shows "Not verified" for
+  that request.
 
 ## Requirements
 

@@ -84,7 +84,9 @@ class Rig {
       },
       openLink: (pc) {
         // As PairedPc.fromJson refuses a route it cannot use.
-        if (pc['direct'] == 'not-an-endpoint') throw const FormatException('bad route');
+        if (pc['direct'] == 'not-an-endpoint' || pc['tailnet'] == 'not-an-endpoint') {
+          throw const FormatException('bad route');
+        }
         final link = FakeLink(pc);
         links.add(link);
         return link;

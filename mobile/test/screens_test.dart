@@ -8,6 +8,7 @@ import 'package:zeroide_mobile/src/scanner.dart';
 import 'package:zeroide_mobile/src/store.dart';
 import 'package:zeroide_mobile/src/system.dart';
 import 'package:zeroide_mobile/src/theme.dart';
+import 'package:zeroide_mobile/src/words.dart';
 
 import 'fakes.dart';
 
@@ -213,6 +214,14 @@ void main() {
         await tester.pump();
         expect(tester.takeException(), isNull, reason: '$language $theme untrusted');
         expectBarFits(tester, '$language $theme untrusted');
+        bridge.receive('{"id":3,"method":"GET","path":"/api/panes"}');
+        link.route = 'tailnet';
+        link.calls.last.answer.complete((status: 200, value: {'panes': []}));
+        await tester.pump();
+        await tester.pump();
+        expect(find.text(Words(language)('route.tailnet')), findsOneWidget, reason: '$language $theme tailnet');
+        expect(tester.takeException(), isNull, reason: '$language $theme tailnet');
+        expectBarFits(tester, '$language $theme tailnet');
         final background = Theme.of(tester.element(find.byType(Scaffold))).scaffoldBackgroundColor;
         expect(background, theme == ThemeMode.dark ? Palette.dark.abyss : Palette.light.abyss);
       }
