@@ -142,6 +142,19 @@ function remoteLinkTlsRoad(status, mode) {
   return { state: "disconnected", summary: t("settings.remoteLink.off", "꺼짐"), words: "", can: true };
 }
 
+/* What tells two phones of one name apart: when each paired and the end of
+ * the id this PC gave it. Both are the PC's own and stand apart from the
+ * name, which the phone chose. */
+function remoteLinkDeviceTag(device) {
+  const paired = Number(device.pairedMs) > 0
+    ? t("settings.remoteLink.pairedAt", "{{time}} 등록", {
+      time: new Date(Number(device.pairedMs)).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }),
+    })
+    : null;
+  const tail = t("settings.remoteLink.idTail", "ID 끝 {{tail}}", { tail: String(device.id ?? "").slice(-4) });
+  return [paired, tail].filter(Boolean).join(" · ");
+}
+
 function remoteLinkDeviceNode(device) {
   const instructs = device.canInstruct === true;
   const row = document.createElement("div");
@@ -155,6 +168,7 @@ function remoteLinkDeviceNode(device) {
   const summary = document.createElement("span");
   summary.className = "integration-site-summary";
   say(summary, () => [
+    remoteLinkDeviceTag(device),
     t("settings.remoteLink.lastSeen", "{{when}} 접속", { when: remoteLinkAgo(device.lastSeenMs) }),
     device.push
       ? t("settings.remoteLink.pushOn", "알림 켜짐")
@@ -209,6 +223,7 @@ function remoteLinkDeviceNode(device) {
     if (!instructs && await askConfirm({
       title: t("settings.remoteLink.instructTitle", "{{name}}에 작업 지시를 허용할까요?", { name: device.name }),
       body: t("settings.remoteLink.instructBody", "이 폰이 에이전트에게 작업을 지시하고 이 PC의 Computer Use를 모두 멈출 수 있습니다. 화면 공유와 민감한 확인은 이 PC에서만 합니다. 답·봇 승인과 별개이며 ZeroCode를 다시 시작하면 꺼집니다."),
+      detail: t("settings.remoteLink.instructWhich", "이 기기: {{tag}}", { tag: remoteLinkDeviceTag(device) }),
       confirm: grant,
       deny: t("app.cancel", "취소"),
       initial: null,
@@ -447,11 +462,14 @@ el("remote-link-test").addEventListener("click", async () => {
 
 /* ---- a phone asking to pair on a TLS road ------------------------------
  *
- * The native side sends `phone-link:pair-request` {id, name, mode} once a
- * phone hands over a valid code, and `phone-link:pair-closed` {id} when the
- * question ends — answered, its 60 seconds gone, or withdrawn. One stands at
- * a time. Its card is drawn anew for each id, so a press meant for one
- * request never answers the next, and the answer is the press's own hand. */
+ * The native side sends `phone-link:pair-request` {id, name, mode, matchCode}
+ * once a phone hands over a valid code, and `phone-link:pair-closed` {id} when
+ * the question ends — answered, its 60 seconds gone, or withdrawn. One stands
+ * at a time. Its card is drawn anew for each request, so a press meant for one
+ * request never answers the next, and the answer is the press's own hand.
+ * `matchCode` is the six digits the asking phone shows on its own screen: the
+ * card sets them apart from the name the phone chose, and a request without
+ * them can only be refused. */
 function remoteLinkAskWords(ask) {
   return t("settings.remoteLink.askWords", "{{name}} 폰이 {{road}}로 연결하려고 합니다. 내 폰이 맞을 때만 허용하세요.", {
     name: ask.name,
@@ -461,7 +479,8 @@ function remoteLinkAskWords(ask) {
 
 function remoteLinkAsked(payload) {
   remoteLinkDropAsk();
-  const ask = { id: String(payload?.id ?? ""), name: String(payload?.name ?? ""), mode: payload?.mode, note: null };
+  const match = typeof payload?.matchCode === "string" && /^[0-9]{6}$/.test(payload.matchCode) ? payload.matchCode : "";
+  const ask = { id: String(payload?.id ?? ""), name: String(payload?.name ?? ""), mode: payload?.mode, match, note: null };
   remoteLinkAsk = ask;
   ask.note = toast(remoteLinkAskWords(ask), "", {
     sticky: true,
@@ -506,6 +525,27 @@ function paintRemoteLinkAsk() {
   const words = document.createElement("span");
   words.className = "integration-site-pick";
   say(words, () => remoteLinkAskWords(ask));
+  // The number in a block of its own, under a label of the PC's own: the
+  // phone's name never shares a line with it.
+  const match = document.createElement("div");
+  match.className = "remote-link-pair-text remote-link-ask-match";
+  const label = document.createElement("p");
+  label.className = "remote-link-pair-label";
+  match.append(label);
+  if (ask.match) {
+    const caption = document.createElement("span");
+    say(caption, () => t("settings.remoteLink.askMatch", "확인 번호"));
+    const digits = document.createElement("code");
+    digits.className = "remote-link-code remote-link-ask-number";
+    digits.textContent = ask.match;
+    label.append(caption, " ", digits);
+    const rule = document.createElement("span");
+    rule.className = "integration-site-summary";
+    say(rule, () => t("settings.remoteLink.askMatchHint", "폰 화면에도 이 번호가 똑같이 보일 때만 허용하세요. 다르면 거부하세요."));
+    match.append(rule);
+  } else {
+    say(label, () => t("settings.remoteLink.askNoMatch", "이 요청에는 확인 번호가 없어 내 폰인지 맞춰 볼 수 없습니다. 거부하세요."));
+  }
   const hint = document.createElement("span");
   hint.className = "integration-site-summary";
   say(hint, () => t("settings.remoteLink.askHint", "60초 안에 아무도 답하지 않으면 연결하지 않습니다."));
@@ -519,13 +559,14 @@ function paintRemoteLinkAsk() {
     button.addEventListener("click", () => void remoteLinkAnswer(ask.id, allow, handNow()));
     return button;
   };
-  actions.append(answer(false), answer(true));
-  row.append(words, hint, actions);
+  actions.append(answer(false));
+  if (ask.match) actions.append(answer(true));
+  row.append(words, match, hint, actions);
   box.replaceChildren(row);
 }
 
 async function remoteLinkAnswer(id, allow, hand) {
-  if (remoteLinkAsk?.id !== id) return;
+  if (remoteLinkAsk?.id !== id || (allow && !remoteLinkAsk.match)) return;
   remoteLinkDropAsk();
   let refused = null;
   try {

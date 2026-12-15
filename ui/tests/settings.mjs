@@ -11829,6 +11829,62 @@ await test("Remote link gives a phone the instruction grant on its own: asked fi
   return "off by default + asked before on + off at once + apart from answers and bots + a refusal drawn as one";
 });
 
+await test("Remote link tells two phones of one name apart, in the list and in the question before instructions are allowed", async () => {
+  const before = backend.phoneLink;
+  const morning = new Date(2026, 11, 14, 9, 5).getTime();
+  const evening = new Date(2026, 11, 14, 21, 40).getTime();
+  const early = "5d1c0f3e-0b6a-4c2e-9a51-6f0e2b7da1b2";
+  const late = "9e4a7c21-3f58-4d0b-8c66-1a2b3c4dc3d4";
+  const phone = (id, pairedMs) => ({
+    id, name: "iPhone", pairedMs, lastSeenMs: pairedMs, push: false, canAnswer: false, canApproveBots: false, canInstruct: false,
+  });
+  backend.phoneLink = { ...backend.phoneLink, devices: [phone(early, morning), phone(late, evening)] };
+  try {
+    const openedAt = backend.calls.length;
+    await openSettings(pageA, "remote-link");
+    await backend.waitForCall("A", "phone_link_status", openedAt);
+    await pageA.locator(`#remote-link-devices [data-device-id='${late}']`).waitFor();
+    const rows = await pageA.evaluate(() => [...document.querySelectorAll("#remote-link-devices [data-device-id]")].map((row) => ({
+      id: row.dataset.deviceId,
+      name: row.querySelector(".integration-site-pick").textContent,
+      summary: row.querySelector(".integration-site-summary").textContent,
+    })));
+    const stamp = (ms) => pageA.evaluate((at) => new Date(at).toLocaleString([], {
+      month: "short", day: "numeric", hour: "2-digit", minute: "2-digit",
+    }), ms);
+    const [earlyStamp, lateStamp] = [await stamp(morning), await stamp(evening)];
+    assert(rows.length === 2 && rows.every((row) => row.name === "iPhone") && rows[0].summary !== rows[1].summary
+      && rows[0].summary.startsWith(`${earlyStamp} 등록 · ID 끝 a1b2`) && rows[1].summary.startsWith(`${lateStamp} 등록 · ID 끝 c3d4`),
+    "two phones of one name were not told apart by when each paired and the end of its id, beside the name", { rows, earlyStamp, lateStamp });
+
+    const grants = (from) => backend.calls.slice(from).filter((call) => call.command.startsWith("phone_link_set_device_"));
+    const button = (id) => pageA.locator(`#remote-link-devices [data-device-id='${id}'] .remote-link-can-instruct`);
+    const askedAt = backend.calls.length;
+    await button(late).click();
+    await pageA.waitForFunction(() => !document.getElementById("ask-scrim")?.hidden);
+    const question = await pageA.evaluate(() => ({
+      title: document.getElementById("ask-title").textContent,
+      detail: document.querySelector(".ask-detail:not([hidden])")?.textContent ?? "",
+    }));
+    assert(question.title.includes("iPhone") && !question.title.includes("c3d4")
+      && question.detail.includes(`${lateStamp} 등록`) && question.detail.includes("ID 끝 c3d4") && !question.detail.includes("a1b2"),
+    "the question did not say which of the two phones it would let instruct, apart from its name", question);
+    await pageA.click("#ask-no");
+    await renderSettled(pageA);
+    assertEqual(grants(askedAt).length, 0, "a refused question still changed a grant");
+    await button(late).click();
+    await pageA.waitForFunction(() => !document.getElementById("ask-scrim")?.hidden);
+    await pageA.click("#ask-yes");
+    const allowed = await backend.waitForCall("A", "phone_link_set_device_can_instruct", askedAt);
+    assertEqual(allowed.args, { id: late, canInstruct: true }, "allowing named another phone than the one asked about");
+    assertEqual(allowed.hand, "person", "allowing did not say the person pressed it");
+    assertEqual(grants(askedAt).length, 1, "allowing one phone changed another grant too");
+  } finally {
+    backend.phoneLink = before;
+  }
+  return "paired time + id's last four apart from the name, in the row and the question + the grant names the phone asked about";
+});
+
 await test("Remote link loads its pane on demand: phone events before the pane ever opened are heard, a link already on is drawn, and the code loads once", async () => {
   backend.phoneLink = {
     ...backend.phoneLink,
@@ -12026,6 +12082,8 @@ await test("Remote link asks the PC to allow a phone pairing on a TLS road, in a
       shown: !box.hidden,
       id: row?.dataset.askId ?? "",
       words: row?.querySelector(".integration-site-pick")?.textContent ?? "",
+      number: row?.querySelector(".remote-link-ask-number")?.textContent ?? "",
+      match: row?.querySelector(".remote-link-ask-match")?.textContent ?? "",
       buttons: [...(row?.querySelectorAll("button") ?? [])].map((button) => button.textContent),
       toasts: [...document.querySelectorAll(".toast")].map((note) => note.textContent).filter((text) => text.includes("폰이")),
     };
@@ -12033,16 +12091,21 @@ await test("Remote link asks the PC to allow a phone pairing on a TLS road, in a
   try {
     await bootPage(fresh, "C");
     const from = backend.calls.length;
-    await emit("phone-link:pair-request", { id: "ask-1", name: "Field phone", mode: "lan" });
+    await emit("phone-link:pair-request", { id: "ask-1", name: "Field phone", mode: "lan", matchCode: "042913" });
     const notice = fresh.locator(".toast", { hasText: "Field phone" });
     await notice.waitFor({ state: "visible" });
     assert((await notice.innerText()).includes("같은 Wi-Fi"), "the notice did not name the road", await notice.innerText());
+    assert(!(await notice.innerText()).includes("042913"), "the notice set the match number in one sentence with the phone's name",
+      await notice.innerText());
     await notice.locator(".toast-action").click();
     await notice.waitFor({ state: "detached" });
     await fresh.locator("#remote-link-asks [data-ask-id='ask-1']").waitFor();
     const first = await card();
     assert(first.shown && first.words.includes("Field phone") && first.words.includes("내 폰이 맞을 때만")
       && JSON.stringify(first.buttons) === '["거부","허용"]', "the request was not drawn on the PC with its own allow and deny", first);
+    assert(first.number === "042913" && first.match.includes("확인 번호") && first.match.includes("똑같이 보일 때만 허용")
+      && !first.match.includes("Field phone") && !first.words.includes("042913"),
+    "the match number did not stand on its own labelled line, apart from the phone's name, with the rule for it", first);
     assert(await fresh.evaluate(() => document.activeElement?.closest?.("#remote-link-asks [data-ask-id]") === null),
       "a key could answer the request before the person chose");
 
@@ -12052,13 +12115,14 @@ await test("Remote link asks the PC to allow a phone pairing on a TLS road, in a
     assert(!closed.shown && closed.toasts.length === 0 && confirms(from).length === 0, "a closed request stood or was answered", closed);
 
     // One at a time: a newer request replaces the older card, and a press meant for the older answers nothing.
-    await emit("phone-link:pair-request", { id: "ask-2", name: "Old phone", mode: "relay" });
+    await emit("phone-link:pair-request", { id: "ask-2", name: "Old phone", mode: "relay", matchCode: "111111" });
     const stale = await fresh.locator("#remote-link-asks [data-ask-id='ask-2'] .remote-link-ask-allow").elementHandle();
-    await emit("phone-link:pair-request", { id: "ask-3", name: "New phone", mode: "relay" });
+    await emit("phone-link:pair-request", { id: "ask-3", name: "New phone", mode: "relay", matchCode: "222222" });
     await fresh.locator(".toast", { hasText: "Old phone" }).waitFor({ state: "detached" });
     const replaced = await card();
     assert(replaced.id === "ask-3" && replaced.words.includes("암호화 중계") && replaced.toasts.length === 1
-      && replaced.toasts[0].includes("New phone"), "a newer request did not replace the older one, card and notice", replaced);
+      && replaced.toasts[0].includes("New phone") && replaced.number === "222222",
+    "a newer request did not replace the older one, card, number and notice", replaced);
     await stale.evaluate((button) => button.click());
     assertEqual(confirms(from).length, 0, "a press on a replaced request answered the next one");
 
@@ -12072,7 +12136,7 @@ await test("Remote link asks the PC to allow a phone pairing on a TLS road, in a
     const answered = await card();
     assert(!answered.shown && answered.toasts.length === 0, "an answered request stood", answered);
 
-    await emit("phone-link:pair-request", { id: "ask-4", name: "Stranger phone", mode: "lan" });
+    await emit("phone-link:pair-request", { id: "ask-4", name: "Stranger phone", mode: "lan", matchCode: "333333" });
     const denyAt = backend.calls.length;
     await fresh.locator("#remote-link-asks [data-ask-id='ask-4'] .remote-link-ask-deny").click();
     const denied = await backend.waitForCall("C", "phone_link_confirm_pairing", denyAt);
@@ -12082,12 +12146,41 @@ await test("Remote link asks the PC to allow a phone pairing on a TLS road, in a
     await emit("phone-link:pair-closed", { id: "ask-4" });
     assertEqual(confirms(from).length, 2, "a request was answered other than once");
     assert(!(await card()).shown, "the denied request stood");
+
+    // A name made to look like a number stays the name: the number line is the PC's own.
+    await emit("phone-link:pair-request", { id: "ask-5", name: "확인 번호 999999", mode: "lan", matchCode: "042913" });
+    await fresh.locator("#remote-link-asks [data-ask-id='ask-5']").waitFor();
+    const lookalike = await card();
+    assert(lookalike.number === "042913" && lookalike.words.includes("확인 번호 999999") && !lookalike.match.includes("999999"),
+      "a phone's name reached the match number's line", lookalike);
+    await emit("phone-link:pair-closed", { id: "ask-5" });
+
+    // Without six ASCII digits there is nothing to compare: the request can only be refused.
+    const unmatched = [];
+    for (const [at, matchCode] of [undefined, "", "12345", "1234567", "12a456", "１２３４５６", "12 456", 123456, ["123456"]].entries()) {
+      const id = `ask-bare-${at}`;
+      await emit("phone-link:pair-request", { id, name: "Bare phone", mode: "relay", ...(matchCode === undefined ? {} : { matchCode }) });
+      await fresh.locator(`#remote-link-asks [data-ask-id='${id}']`).waitFor();
+      const bare = await card();
+      // Even a press made by hand on the allow path answers nothing.
+      await fresh.evaluate((ask) => remoteLinkAnswer(ask, true, "person"), id);
+      if (bare.number !== "" || JSON.stringify(bare.buttons) !== '["거부"]' || !bare.match.includes("확인 번호가 없어")
+        || confirms(from).length !== 2) unmatched.push({ matchCode, bare });
+      await emit("phone-link:pair-closed", { id });
+    }
+    assertEqual(unmatched, [], "a request without a well-formed match number could be allowed or showed a number");
+    await emit("phone-link:pair-request", { id: "ask-bare", name: "Bare phone", mode: "lan" });
+    const bareAt = backend.calls.length;
+    await fresh.locator("#remote-link-asks [data-ask-id='ask-bare'] .remote-link-ask-deny").click();
+    const bareDenied = await backend.waitForCall("C", "phone_link_confirm_pairing", bareAt);
+    assertEqual(bareDenied.args, { id: "ask-bare", allow: false }, "a request without a number could not be refused");
+    assertEqual(confirms(from).length, 3, "a request without a number was answered other than by its refusal");
     assert(!faults.some((fault) => fault.startsWith("C:")), "the fresh window raised page errors", faults);
   } finally {
     await fresh.close();
     backend.pages.delete("C");
   }
-  return "heard before settings opened + card on the PC + closed + replaced + stale press inert + allow/deny with the press's hand";
+  return "heard before settings opened + card on the PC + match number on its own line + closed + replaced + stale press inert + allow/deny with the press's hand + lookalike name + 9 malformed numbers refuse-only";
 });
 
 await test("Remote link's TLS road and pairing request read in all five languages, pass axe in both themes and fit a narrow window", async () => {
@@ -12119,7 +12212,7 @@ await test("Remote link's TLS road and pairing request read in all five language
     await pageA.locator("#remote-link-mode input[value='lan']").check();
     await pageA.locator("#remote-link-origin").fill("https://192.168.1.20:8443");
     await pageA.locator("#remote-link-bind").fill("192.168.1.20:8443");
-    await pageA.evaluate(() => window.__SETTINGS_TEST_EMIT__("phone-link:pair-request", { id: "ask-q", name: "Field phone", mode: "lan" }));
+    await pageA.evaluate(() => window.__SETTINGS_TEST_EMIT__("phone-link:pair-request", { id: "ask-q", name: "Field phone", mode: "lan", matchCode: "042913" }));
     await pageA.locator("#remote-link-asks [data-ask-id='ask-q']").waitFor();
     for (const locale of SETTINGS_QUALITY_SPEC.locales) {
       await setQualityLocale(pageA, locale);
@@ -12137,6 +12230,23 @@ await test("Remote link's TLS road and pairing request read in all five language
       }
     }
     assertEqual(findings, [], "the TLS road or the pairing request left its language or failed axe");
+    // Each language at 320px: its words for the request and the phone rows fold
+    // inside the pane, and the number reads as it came.
+    await setQualityTheme(pageA, "dark");
+    await pageA.setViewportSize({ width: 320, height: 1069 });
+    const narrow = [];
+    for (const locale of SETTINGS_QUALITY_SPEC.locales) {
+      await setQualityLocale(pageA, locale);
+      await pageA.evaluate(() => paintRemoteLink());
+      await settlePaint(pageA);
+      const fit = await pageA.locator(".settings-pane:not([hidden])").evaluate((pane) => ({
+        width: pane.clientWidth,
+        scroll: pane.scrollWidth,
+        number: document.querySelector("#remote-link-asks .remote-link-ask-number")?.textContent ?? "",
+      }));
+      if (fit.scroll > fit.width + 1 || fit.number !== "042913") narrow.push({ locale, ...fit });
+    }
+    assertEqual(narrow, [], "the pairing request or the phone rows overflow a 320px pane in some language, or lost the number");
     await setQualityLocale(pageA, "ko");
     await pageA.evaluate(() => paintRemoteLink());
     for (const [theme, width] of [["dark", 320], ["light", 320], ["dark", 768], ["light", 768]]) {
@@ -12158,7 +12268,7 @@ await test("Remote link's TLS road and pairing request read in all five language
     await setQualityLocale(pageA, "ko");
     backend.phoneLink = before;
   }
-  return "ko/en/ja/zh/es × dark/light axe + no Korean left + 320/768 fit";
+  return "ko/en/ja/zh/es × dark/light axe + no Korean left + five languages at 320px + 320/768 fit";
 });
 
 await test("Remote link drops a pairing code once it is spent, burned or past its time", async () => {

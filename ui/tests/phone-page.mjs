@@ -104,7 +104,7 @@ const instructList = (now, panes, { canAnswer = false, canInstruct = true, cuTar
 function holdFetch(worker) {
   window.__desk = [];
   window.__asked = [];
-  window.fetch = (url, init = {}) => new Promise((resolve) => {
+  window.fetch = (url, init = {}) => new Promise((resolve, reject) => {
     const call = {
       url: String(url),
       method: init.method ?? "GET",
@@ -112,7 +112,11 @@ function holdFetch(worker) {
       body: init.body ? JSON.parse(init.body) : null,
     };
     window.__asked.push(call);
-    window.__desk.push({ ...call, settle: (status, value) => resolve({ status, json: async () => value }) });
+    window.__desk.push({
+      ...call,
+      settle: (status, value) => resolve({ status, json: async () => value }),
+      lose: () => reject(new TypeError("Failed to fetch")),
+    });
   });
   // The page is plain http here, where the browser keeps randomUUID back: each
   // send gets the next numbered id, so a check can tell two sends apart.
@@ -126,15 +130,35 @@ function holdFetch(worker) {
   }
 }
 
+// The page's random draws, planned: each Uint32Array of one the page asks to
+// fill takes the next value, and the browser's own draws take over after them.
+function planDraws(values) {
+  const real = crypto.getRandomValues.bind(crypto);
+  Object.defineProperty(crypto, "getRandomValues", {
+    configurable: true,
+    value: (array) => {
+      if (values.length && array instanceof Uint32Array && array.length === 1) {
+        array[0] = values.shift();
+        return array;
+      }
+      return real(array);
+    },
+  });
+}
+
 async function heldPhone(browser, {
   token = "fixture-token", path = "/", worker = false, viewport = { width: 390, height: 844 }, colorScheme,
+  locale = "ko-KR", draws = null,
 } = {}) {
-  const context = await browser.newContext({ viewport, locale: "ko-KR", ...(colorScheme ? { colorScheme } : {}) });
+  const context = await browser.newContext({ viewport, locale, ...(colorScheme ? { colorScheme } : {}) });
   const page = await context.newPage();
   const faults = [];
   page.on("pageerror", (error) => faults.push(String(error)));
+  const logged = [];
+  page.on("console", (message) => logged.push(message.text()));
   if (token) await page.addInitScript((value) => localStorage.setItem("zerocode.phone.token", value), token);
   await page.addInitScript(holdFetch, worker);
+  if (draws) await page.addInitScript(planDraws, draws);
   await page.route(`${ORIGIN}/**`, async (route) => {
     const file = FILES[new URL(route.request().url()).pathname];
     if (!file) return route.fulfill({ status: 404, body: "" });
@@ -156,8 +180,18 @@ async function heldPhone(browser, {
     await page.clock.runFor(1);
   };
   const waiting = (url) => page.evaluate((want) => window.__desk.filter((call) => call.url === want).length, url);
+  // The oldest request waiting on `url` gets no reply at all: the link dropped it.
+  const lose = async (url) => {
+    await page.waitForFunction((want) => window.__desk.some((call) => call.url === want), url, { timeout: 3000 });
+    await page.evaluate((want) => {
+      const call = window.__desk.find((one) => one.url === want);
+      window.__desk.splice(window.__desk.indexOf(call), 1);
+      call.lose();
+    }, url);
+    await page.clock.runFor(1);
+  };
   const tick = () => page.clock.runFor(5000);
-  return { context, page, faults, reply, waiting, tick, close: () => context.close() };
+  return { context, page, faults, logged, reply, lose, waiting, tick, close: () => context.close() };
 }
 
 const paired = async (phone, list) => {
@@ -255,6 +289,28 @@ const said = (page, key, vars = {}) => page.evaluate(([name, more]) => {
   const time = new Date(Date.now()).toLocaleTimeString(lang, { hour: "2-digit", minute: "2-digit" });
   return self.PHONE_I18N.phoneT(lang, name, { time, ...more });
 }, [key, vars]);
+
+// Each key's words in every language, set in turn into the node on screen at
+// `selector`: those that stick out of it or make the page scroll sideways.
+// Korean, Japanese and Chinese wrap only between words here (keep-all), so a
+// long run of them cannot fold.
+const overflows = (page, selector, keys) => page.evaluate(([where, names]) => {
+  const node = document.querySelector(where);
+  const root = document.documentElement;
+  const before = { text: node.textContent, hidden: node.hidden, lang: root.lang };
+  const wide = [];
+  node.hidden = false;
+  for (const lang of Object.keys(self.PHONE_I18N.CATALOG)) {
+    root.lang = lang;
+    for (const name of names) {
+      node.textContent = self.PHONE_I18N.phoneT(lang, name, { time: "12:34", n: 1200 });
+      if (node.scrollWidth > node.clientWidth + 1 || document.scrollingElement.scrollWidth > innerWidth) wide.push(`${lang}:${name}`);
+    }
+  }
+  Object.assign(node, { textContent: before.text, hidden: before.hidden });
+  root.lang = before.lang;
+  return wide;
+}, [selector, keys]);
 
 // The stop as drawn: whether it shows, its words, and what the PC answered.
 const stopView = (page) => page.evaluate(() => {
@@ -744,16 +800,16 @@ export async function testPhonePage(browser, ok) {
         await phone.reply("/api/panes", 200, instructList(NOW + step * MINUTE, panes));
       }
       const quiet = await sentTo(page, "/api/cu/instruct");
-      ok("a failed send says so, keeps the words and the device, and sends nothing again by itself through three lists",
-        failed.note === await said(page, "instruct.failed") && failed.tone === "error" && failed.text === "앱을 다시 열어 줘"
+      ok("a 503 says the PC may or may not have it — never that it failed — keeps the words and the device, and sends nothing again by itself through three lists",
+        failed.note === await said(page, "instruct.unsure") && failed.tone === "error" && failed.text === "앱을 다시 열어 줘"
           && JSON.stringify(failed.checked) === '["dev-android"]' && quiet.length === 1, JSON.stringify({ failed, sent: quiet.length }));
       await send();
       await phone.reply("/api/cu/instruct", 200, { accepted: false });
       const notTaken = await orderView(page, "term-12");
       const again = (await sentTo(page, "/api/cu/instruct")).map((call) => call.body);
-      ok("a second press is the person's own, with a new request id, and a 200 that does not say accepted is no receipt",
-        again.length === 2 && again[1].requestId === "uuid-2" && again[1].target === "dev-android"
-          && notTaken.note === await said(page, "instruct.failed"), JSON.stringify({ again, notTaken }));
+      ok("a second press of the same words to the same place is the person's own and carries the first one's request id, and a 200 that does not say accepted is no receipt",
+        again.length === 2 && again[1].requestId === "uuid-1" && again[1].target === "dev-android"
+          && notTaken.note === await said(page, "instruct.unsure") && notTaken.text === "앱을 다시 열어 줘", JSON.stringify({ again, notTaken }));
       await send();
       await phone.reply("/api/cu/instruct", 400, { error: "text" });
       const rejected = await orderView(page, "term-12");
@@ -786,10 +842,127 @@ export async function testPhonePage(browser, ok) {
         reset.open && reset.text === "" && reset.checked.length === 0 && reset.note === await said(page, "instruct.reset"),
         JSON.stringify(reset));
       const all = (await sentTo(page, "/api/cu/instruct")).map((call) => call.body);
-      ok("six presses made six requests, every one to the device chosen and none to the PC in its place",
-        all.length === 6 && all.every((body) => body.target === "dev-android") && new Set(all.map((body) => body.requestId)).size === 6,
+      ok("six presses made six requests, every one to the device chosen and none to the PC in its place: the same words kept one request id until a plain no from the PC, and each press after a no had a new one",
+        all.length === 6 && all.every((body) => body.target === "dev-android")
+          && JSON.stringify(all.map((body) => body.requestId)) === '["uuid-1","uuid-1","uuid-1","uuid-2","uuid-3","uuid-4"]',
         JSON.stringify(all));
       ok("failed instructions raise no page errors", phone.faults.length === 0, phone.faults.join("\n"));
+    } finally { await phone.close(); }
+  });
+
+  await scene(ok, "an instruction whose fate is not known", async () => {
+    const phone = await heldPhone(browser);
+    const { page } = phone;
+    const at = (key, seat = "seat-12") => [seated(running(12), seat, key)];
+    const part = order("term-12");
+    const send = () => page.locator(`${part} .phone-order-send`).click();
+    const write = (words) => page.locator(`${part} .phone-order-text`).fill(words);
+    const pick = (target) => page.locator(`${part} input[value="${target}"]`).check();
+    const bodies = async () => (await sentTo(page, "/api/cu/instruct")).map((call) => call.body);
+    const ids = async () => (await bodies()).map((body) => body.requestId);
+    try {
+      await paired(phone, instructList(NOW, at("key-a")));
+      await openOrder(page, "term-12");
+      await pick("dev-ios");
+      await write("사진 앱을 열어 줘");
+      await send();
+      await phone.lose("/api/cu/instruct");
+      const lost = await orderView(page, "term-12");
+      // Five minutes on, the PC turns the key over; the seat stands.
+      for (let step = 1; step <= 3; step++) {
+        await phone.tick();
+        await phone.reply("/api/panes", 200, instructList(NOW + step * MINUTE, at(step < 3 ? "key-a" : "key-b")));
+      }
+      ok("a reply the link lost says the PC may or may not have it, keeps the words and the device, and sends nothing again by itself through three lists",
+        lost.note === await said(page, "instruct.unsure") && lost.text === "사진 앱을 열어 줘"
+          && JSON.stringify(lost.checked) === '["dev-ios"]' && (await ids()).length === 1, JSON.stringify(lost));
+      // The same words with spaces around them are the same draft.
+      await write("  사진 앱을 열어 줘 ");
+      await send();
+      const resent = (await bodies())[1];
+      ok("the same words to the same place, pressed again, go as the same request with the newest key the list gave the row",
+        resent?.requestId === "uuid-1" && resent.instructKey === "key-b" && resent.text === "사진 앱을 열어 줘"
+          && resent.target === "dev-ios" && resent.pane === "term-12", JSON.stringify(resent));
+      await phone.reply("/api/cu/instruct", 409, { error: "duplicate-request" });
+      const duplicate = await orderView(page, "term-12");
+      const dupRead = await phone.waiting("/api/panes");
+      ok("a 409 duplicate-request says the PC holds that request already and passed nothing on again — no receipt — keeps the words and reads the list again",
+        duplicate.note === await said(page, "instruct.duplicate") && duplicate.note !== await said(page, "instruct.accepted")
+          && duplicate.tone === "error" && duplicate.text === "  사진 앱을 열어 줘 " && !duplicate.readOnly && dupRead === 1,
+        JSON.stringify({ duplicate, dupRead }));
+      await phone.reply("/api/panes", 200, instructList(NOW + 4 * MINUTE, at("key-b")));
+      await send();
+      await phone.reply("/api/cu/instruct", 409, { error: "delivery-unknown" });
+      const unknown = await orderView(page, "term-12");
+      await phone.reply("/api/panes", 200, instructList(NOW + 5 * MINUTE, at("key-c")));
+      ok("a 409 delivery-unknown says the PC took it but could not tell it reached the agent, keeps the words, and the request id still stands",
+        unknown.note === await said(page, "instruct.unknown") && unknown.text === "  사진 앱을 열어 줘 "
+          && JSON.stringify(await ids()) === '["uuid-1","uuid-1","uuid-1"]', JSON.stringify(unknown));
+      await write("사진 앱을 열어 줘요");
+      await send();
+      await phone.reply("/api/cu/instruct", 409, { error: "delivery-refused" });
+      const undelivered = await orderView(page, "term-12");
+      await phone.reply("/api/panes", 200, instructList(NOW + 6 * MINUTE, at("key-c")));
+      ok("other words are a new request, and a 409 delivery-refused says the PC did not pass it on, keeping the words and the device",
+        JSON.stringify(await ids()) === '["uuid-1","uuid-1","uuid-1","uuid-2"]' && (await bodies())[3].instructKey === "key-c"
+          && undelivered.note === await said(page, "instruct.undelivered") && undelivered.text === "사진 앱을 열어 줘요"
+          && JSON.stringify(undelivered.checked) === '["dev-ios"]', JSON.stringify(undelivered));
+      await send();
+      await phone.reply("/api/cu/instruct", 502, {});
+      ok("a plain no from the PC ends that request: the same words pressed again go as a new one, and a 502 is not known either way",
+        (await ids())[4] === "uuid-3" && (await orderView(page, "term-12")).note === await said(page, "instruct.unsure"));
+      await pick("dev-android");
+      await send();
+      await phone.reply("/api/cu/instruct", 504, {});
+      await pick("dev-ios");
+      await send();
+      await phone.reply("/api/cu/instruct", 200, { accepted: true });
+      const took = await orderView(page, "term-12");
+      ok("another place is a new request, and so is the first place chosen again; {accepted: true} then says it was passed to the agent and clears the words",
+        JSON.stringify((await bodies()).slice(5).map((body) => [body.requestId, body.target]))
+          === '[["uuid-4","dev-android"],["uuid-5","dev-ios"]]' && took.note === await said(page, "instruct.accepted") && took.text === "",
+        JSON.stringify(took));
+      await write("사진 앱을 열어 줘요");
+      await send();
+      await phone.lose("/api/cu/instruct");
+      // Another task or session takes the seat: the draft goes, and its request with it.
+      await phone.tick();
+      await phone.reply("/api/panes", 200, instructList(NOW + 7 * MINUTE, at("key-d", "seat-12-next")));
+      const reseated = await orderView(page, "term-12");
+      await pick("dev-ios");
+      await write("사진 앱을 열어 줘요");
+      await send();
+      await phone.lose("/api/cu/instruct");
+      ok("after a receipt the same words are a new instruction, and a new seat drops the draft and its request: written there again, they go as a new one",
+        reseated.text === "" && reseated.note === await said(page, "instruct.reset")
+          && JSON.stringify((await ids()).slice(7)) === '["uuid-6","uuid-7"]' && (await bodies())[8].instructKey === "key-d",
+        JSON.stringify({ reseated, ids: await ids() }));
+      // The permission taken away and given back.
+      await phone.tick();
+      await phone.reply("/api/panes", 200, instructList(NOW + 8 * MINUTE, [running(12)], { canInstruct: false, cuTargets: [] }));
+      await phone.tick();
+      await phone.reply("/api/panes", 200, instructList(NOW + 9 * MINUTE, at("key-e", "seat-12-next")));
+      await openOrder(page, "term-12");
+      await pick("dev-ios");
+      await write("사진 앱을 열어 줘요");
+      await send();
+      // A 401 ends the pairing; the next pairing starts from nothing.
+      await phone.reply("/api/cu/instruct", 401, {});
+      const pairingShown = (await view(page)).pair;
+      await pairAgain(phone, "token-2");
+      await phone.reply("/api/panes", 200, instructList(NOW + 10 * MINUTE, at("key-f", "seat-12-next")));
+      await openOrder(page, "term-12");
+      await pick("dev-ios");
+      await write("사진 앱을 열어 줘요");
+      await send();
+      await phone.reply("/api/cu/instruct", 200, { accepted: true });
+      const last = (await sentTo(page, "/api/cu/instruct")).at(-1);
+      ok("a permission given back, and a new pairing, each start a new request for the same words",
+        JSON.stringify((await ids()).slice(9)) === '["uuid-8","uuid-9"]' && pairingShown
+          && last.auth === "Bearer token-2" && last.body.instructKey === "key-f", JSON.stringify({ ids: await ids(), pairingShown }));
+      ok("eleven presses made eleven requests and nothing went without a press",
+        (await ids()).length === 11, JSON.stringify(await ids()));
+      ok("instructions of unknown fate raise no page errors", phone.faults.length === 0, phone.faults.join("\n"));
     } finally { await phone.close(); }
   });
 
@@ -873,9 +1046,9 @@ export async function testPhonePage(browser, ok) {
       }
       const after = await orderView(page, "term-13");
       const calls = await sentTo(page, "/api/cu/instruct");
-      ok("an instruction out when its device left fails without a second send and without the PC put in its place",
+      ok("an instruction out when its device left ends without a second send, without the PC put in its place, and with its fate unknown",
         calls.length === 1 && calls[0].body.target === "dev-android" && after.checked.length === 0 && after.blocked === "true"
-          && after.note === await said(page, "instruct.failed") && JSON.stringify(after.targets) === '["pc"]',
+          && after.note === await said(page, "instruct.unsure") && JSON.stringify(after.targets) === '["pc"]',
         JSON.stringify({ calls: calls.length, after }));
       await page.locator(`${order("term-12")} input[value="pc"]`).check();
       await page.locator(`${order("term-12")} .phone-order-send`).click();
@@ -1144,7 +1317,11 @@ export async function testPhonePage(browser, ok) {
   });
 
   await scene(ok, "pairing that waits for the PC", async () => {
-    const phone = await heldPhone(browser, { token: null });
+    // Two draws at or above the last full million are drawn again; the rest
+    // keep their leading zeros.
+    const phone = await heldPhone(browser, {
+      token: null, draws: [4_294_967_295, 42, 4_294_000_000, 4_293_999_999, 123_456, 7_000_001],
+    });
     const { page } = phone;
     const press = async () => {
       await page.locator("#phone-pair-code").fill("ABCD2345");
@@ -1153,10 +1330,17 @@ export async function testPhonePage(browser, ok) {
     const pairView = () => page.evaluate(() => {
       const wait = document.getElementById("phone-pair-wait");
       const error = document.getElementById("phone-pair-error");
+      const match = document.getElementById("phone-pair-match");
       return {
         wait: wait.hidden ? "" : wait.textContent,
         error: error.hidden ? "" : error.textContent,
         busy: document.getElementById("phone-pair-submit").disabled,
+        match: getComputedStyle(match).display === "none" ? "" : document.getElementById("phone-pair-match-code").textContent,
+        kept: document.getElementById("phone-pair-match-code").textContent,
+        label: match.querySelector(".phone-label").textContent,
+        help: match.querySelector(".phone-note").textContent,
+        named: match.getAttribute("aria-labelledby") === "phone-pair-match-label",
+        stored: JSON.stringify({ ...localStorage }) + JSON.stringify({ ...sessionStorage }) + location.href,
       };
     });
     try {
@@ -1164,25 +1348,101 @@ export async function testPhonePage(browser, ok) {
       const waiting = await pairView();
       await page.locator("#phone-pair-code").press("Enter");
       await page.locator("#phone-pair-submit").click({ force: true });
+      const first = (await sentTo(page, "/api/pair"))[0]?.body;
       ok("a pairing request in flight says the PC may ask for this phone to be allowed within 60 seconds, and a second press sends nothing",
         waiting.wait === await said(page, "pair.wait") && waiting.busy && (await sentTo(page, "/api/pair")).length === 1,
         JSON.stringify(waiting));
+      ok("... it shows a six-digit match number on a line of its own, named, and asks to allow on the PC only when the PC shows the same",
+        waiting.match === "000042" && waiting.named && waiting.label === await said(page, "pair.match")
+          && waiting.help === await said(page, "pair.matchHelp"), JSON.stringify(waiting));
+      ok("... and POST /api/pair carries that number as matchCode beside the code and the name, the code untouched by it",
+        JSON.stringify(first) === JSON.stringify({ code: "ABCD2345", name: "Phone", matchCode: "000042" }), JSON.stringify(first));
       const outcomes = [];
       for (const [status, error, key] of [
         [403, "pair-denied", "pair.denied"], [409, "pair-pending", "pair.pending"],
         [410, "pair-expired", "pair.expired"], [410, "burned", "pair.code_gone"],
       ]) {
         if (outcomes.length) await press();
+        const shown = (await pairView()).match;
         await phone.reply("/api/pair", status, { error });
         const seen = await pairView();
-        outcomes.push({ error, ok: seen.error === await said(page, key) && seen.wait === "" && !seen.busy, seen });
+        outcomes.push({ error, shown, ok: seen.error === await said(page, key) && seen.wait === "" && !seen.busy && seen.match === "" && seen.kept === "", seen });
       }
       await page.clock.runFor(120000);
-      const asked = (await sentTo(page, "/api/pair")).length;
+      const asked = await sentTo(page, "/api/pair");
       ok("a refusal on the PC, a request already waiting, 60 seconds gone by and a spent code each say so, and nothing goes again by itself",
-        outcomes.every((one) => one.ok) && asked === 4, JSON.stringify({ outcomes, asked }));
+        outcomes.every((one) => one.ok) && asked.length === 4, JSON.stringify({ outcomes, asked: asked.length }));
+      const numbers = ["000042", "999999", "123456", "000001"];
+      ok("each request draws its own number, shows exactly the number it sends, and takes it off the screen once the PC answers",
+        JSON.stringify(asked.map((call) => call.body.matchCode)) === JSON.stringify(numbers)
+          && JSON.stringify(outcomes.map((one) => one.shown)) === JSON.stringify(numbers), JSON.stringify(outcomes.map((one) => one.shown)));
+      await press();
+      const drawn = await pairView();
+      const fifth = (await sentTo(page, "/api/pair"))[4]?.body.matchCode;
+      await phone.reply("/api/pair", 403, { error: "code" });
+      ok("the browser's own draw is six ASCII digits too, and the screen shows the one sent",
+        /^[0-9]{6}$/.test(fifth ?? "") && drawn.match === fifth, JSON.stringify({ fifth, drawn: drawn.match }));
+      const after = await pairView();
+      const leaks = [...numbers, fifth].filter((number) => after.stored.includes(number)
+        || phone.logged.some((line) => line.includes(number)));
+      ok("no match number is kept in storage or the address, or written to the console", leaks.length === 0, JSON.stringify({ leaks, after }));
       ok("pairing that waits raises no page errors", phone.faults.length === 0, phone.faults.join("\n"));
     } finally { await phone.close(); }
+  });
+
+  await scene(ok, "the match number drawn at 320px, dark and light, and in five languages", async () => {
+    const shots = process.env.PHONE_SHOTS;
+    for (const colorScheme of ["dark", "light"]) {
+      const phone = await heldPhone(browser, { token: null, viewport: { width: 320, height: 640 }, colorScheme, draws: [204_913] });
+      const { page } = phone;
+      try {
+        await page.locator("#phone-pair-code").fill("ABCD2345");
+        await page.locator("#phone-pair-submit").click();
+        const fit = await page.evaluate(() => {
+          const digits = document.getElementById("phone-pair-match-code");
+          const box = digits.getBoundingClientRect();
+          const note = document.querySelector("#phone-pair-match .phone-note");
+          return {
+            theme: document.documentElement.dataset.theme,
+            digits: digits.textContent,
+            wide: document.scrollingElement.scrollWidth,
+            inside: box.left >= 0 && box.right <= innerWidth && box.height > 0,
+            larger: parseFloat(getComputedStyle(digits).fontSize) > parseFloat(getComputedStyle(note).fontSize),
+            ink: getComputedStyle(digits).color === getComputedStyle(document.body).color,
+          };
+        });
+        ok(`at 320px (${colorScheme}) the match number stands on screen in the words' own ink, larger than its help, and nothing scrolls sideways`,
+          fit.theme === colorScheme && fit.digits === "204913" && fit.wide <= 320 && fit.inside && fit.larger && fit.ink, JSON.stringify(fit));
+        const wide = [
+          ...await overflows(page, "#phone-pair-wait", ["pair.wait"]),
+          ...await overflows(page, "#phone-pair-match .phone-label", ["pair.match"]),
+          ...await overflows(page, "#phone-pair-match .phone-note", ["pair.matchHelp"]),
+        ];
+        ok(`at 320px (${colorScheme}) the wait, the number's label and its help fit in each of the five languages`, wide.length === 0, wide.join(" "));
+        if (shots) await page.screenshot({ path: join(shots, `phone-pair-match-${colorScheme}-320.png`), fullPage: true });
+        await phone.reply("/api/pair", 403, { error: "pair-denied" });
+        ok(`drawing the match number (${colorScheme}) raises no page errors`, phone.faults.length === 0, phone.faults.join("\n"));
+      } finally { await phone.close(); }
+    }
+    for (const locale of ["en-US", "ja-JP", "zh-CN", "es-ES"]) {
+      const phone = await heldPhone(browser, { token: null, locale, draws: [5] });
+      const { page } = phone;
+      try {
+        await page.locator("#phone-pair-code").fill("ABCD2345");
+        await page.locator("#phone-pair-submit").click();
+        const words = await page.evaluate(() => ({
+          lang: document.documentElement.lang,
+          label: document.getElementById("phone-pair-match-label").textContent,
+          digits: document.getElementById("phone-pair-match-code").textContent,
+          help: document.querySelector("#phone-pair-match .phone-note").textContent,
+        }));
+        const lang = locale.slice(0, 2);
+        ok(`(${lang}) the match number's label and help are in the phone's own language`,
+          words.lang === lang && words.digits === "000005" && words.label === await said(page, "pair.match")
+            && words.help === await said(page, "pair.matchHelp") && !/[\uac00-\ud7a3]/.test(words.label + words.help), JSON.stringify(words));
+        if (shots && lang === "ja") await page.screenshot({ path: join(shots, `phone-pair-match-${lang}.png`), fullPage: true });
+      } finally { await phone.close(); }
+    }
   });
 
   await scene(ok, "an answer refused while a device is in use", async () => {
@@ -1233,6 +1493,23 @@ export async function testPhonePage(browser, ok) {
     };
     ok("the receipt says received in every language, never done or run",
       Object.entries(claims).every(([lang, claim]) => !claim.test(receipt(lang))), JSON.stringify(Object.keys(claims).map(receipt)));
+    // What the PC answered when it passed nothing on, or when nobody knows: none
+    // says done or run, none opens as the receipt does, and the one nobody heard
+    // back from claims no failure either.
+    const doubtful = ["instruct.unsure", "instruct.unknown", "instruct.duplicate"];
+    const failures = {
+      ko: /못했|실패/, en: /\b(could not|failed|failure)\b/i, ja: /できませんでした|失敗/, zh: /未能|没能|失败/, es: /no se pudo|no pudo|fall[oó]/i,
+    };
+    const overclaims = [];
+    for (const [lang, claim] of Object.entries(claims)) {
+      const opening = receipt(lang).split(" · ")[0];
+      for (const key of doubtful) {
+        if (claim.test(CATALOG[lang][key]) || CATALOG[lang][key].includes(opening)) overclaims.push(`${lang}:${key}`);
+      }
+      if (failures[lang].test(CATALOG[lang]["instruct.unsure"])) overclaims.push(`${lang}:instruct.unsure fails`);
+    }
+    ok("in every language, a request the PC already holds, one it could not confirm and one nobody heard back from never claim a receipt, a finish or a failure",
+      overclaims.length === 0, overclaims.join(" "));
   });
 
   await scene(ok, "an instruction drawn at 320px, dark and light, and by keyboard", async () => {
@@ -1264,6 +1541,9 @@ export async function testPhonePage(browser, ok) {
         });
         ok(`at 320px wide (${colorScheme}) nothing scrolls sideways and every instruction control is a 44px target on screen`,
           fit.theme === colorScheme && fit.wide <= 320 && fit.inside && fit.tall && fit.count >= 7, JSON.stringify(fit));
+        const notes = ["accepted", "unsure", "unknown", "duplicate", "undelivered", "failed"].map((note) => `instruct.${note}`);
+        const wide = await overflows(page, `${order("term-12")} .phone-order-note`, notes);
+        ok(`at 320px (${colorScheme}) what the PC answered fits under the instruction in each of the five languages`, wide.length === 0, wide.join(" "));
         const ink = await page.evaluate(() => {
           const halt = getComputedStyle(document.querySelector("#phone-list-error")).color;
           const chalk = getComputedStyle(document.body).color;

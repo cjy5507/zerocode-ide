@@ -118,6 +118,45 @@
     return "Phone";
   }
 
+  /* The six digits one pairing request shows here and hands the PC, whose
+   * question shows them again: the person allows the phone there only when
+   * both screens show the same number. Drawn anew for each request, kept
+   * nowhere and proving nothing alone — the PC's allow is the decision. */
+  function matchNumber() {
+    const drawn = new Uint32Array(1);
+    // 4,294,000,000 is the last multiple of a million under 2^32: a draw at or
+    // above it is drawn again, so no number comes up more often than another.
+    do crypto.getRandomValues(drawn); while (drawn[0] >= 4_294_000_000);
+    return String(drawn[0] % 1_000_000).padStart(6, "0");
+  }
+
+  /* The number's own lines on the pairing card, under the wait. */
+  function buildMatch() {
+    const part = document.createElement("div");
+    part.className = "phone-form";
+    part.id = "phone-pair-match";
+    part.hidden = true;
+    part.setAttribute("role", "group");
+    part.setAttribute("aria-labelledby", "phone-pair-match-label");
+    const label = document.createElement("span");
+    label.className = "phone-label";
+    label.id = "phone-pair-match-label";
+    label.dataset.i18n = "pair.match";
+    const digits = document.createElement("p");
+    digits.className = "phone-title";
+    digits.id = "phone-pair-match-code";
+    const help = document.createElement("p");
+    help.className = "phone-note";
+    help.dataset.i18n = "pair.matchHelp";
+    part.append(label, digits, help);
+    el("phone-pair-wait").after(part);
+  }
+
+  function showMatch(number) {
+    el("phone-pair-match-code").textContent = number;
+    show("phone-pair-match", !!number);
+  }
+
   async function pair(code) {
     if (pairing) return;
     pairing = true;
@@ -128,11 +167,15 @@
     // A PC on its own TLS road holds the request until the person there
     // answers, for 60 seconds at most; nothing goes again meanwhile.
     say("phone-pair-wait", t("pair.wait"));
+    const matchCode = matchNumber();
+    showMatch(matchCode);
     try {
       const { status, value } = await api("POST", "/api/pair", {
         code: String(code).trim().toUpperCase(),
         name: phoneName(),
+        matchCode,
       });
+      showMatch("");
       if (status === 200 && value?.token) {
         writeToken(value.token);
         vapidKey = value.vapidPublicKey ?? null;
@@ -148,6 +191,7 @@
     } finally {
       pairing = false;
       say("phone-pair-wait", "");
+      showMatch("");
       submit.disabled = false;
       submit.textContent = t("pair.submit");
     }
@@ -576,6 +620,7 @@
           sending: false,
           note: dropped ? "reset" : "",
           at: 0,
+          retry: null,
         });
       } else if (held.target && held.target !== "pc" && !targets.some((one) => one.id === held.target)) {
         held.target = "";
@@ -631,6 +676,7 @@
       const draft = held();
       if (!draft || draft.sending || event.target?.type !== "radio") return;
       draft.target = event.target.value;
+      if (draft.retry && draft.retry.target !== draft.target) draft.retry = null;
       if (draft.note === "gone") draft.note = "";
       paintOrder(part);
       remember();
@@ -655,6 +701,7 @@
       const draft = held();
       if (!draft || draft.sending) return;
       draft.text = input.value;
+      if (draft.retry && draft.retry.text !== draft.text.trim()) draft.retry = null;
       paintOrder(part);
     });
     input.addEventListener("keydown", (event) => {
@@ -740,7 +787,11 @@
 
   /* One press sends one request, to the target chosen on screen, with the key
    * the last list gave the row, and nothing is sent again by itself: a
-   * failure says so and waits for the person. */
+   * failure says so and waits for the person. A press after a send whose fate
+   * the phone does not know, of the same words to the same place on the same
+   * seat, carries that send's request id, so a PC that took the first takes no
+   * second; other words, another place or a plain no from the PC starts a new
+   * one. The seat, the permission and the pairing take the id with the draft. */
   async function sendOrder(paneId, seat) {
     const draft = orders.get(paneId);
     if (!draft || draft.seat !== seat || draft.sending || !lastPanes) return;
@@ -751,6 +802,8 @@
     const listed = target === "pc" || cuTargets(lastPanes).some((one) => one.id === target);
     if (!key || seatOf(pane) !== seat || !listed || !text || orderFault(text)) return;
     const asked = session;
+    const again = draft.retry?.target === target && draft.retry.text === text;
+    draft.retry = { requestId: again ? draft.retry.requestId : crypto.randomUUID(), target, text };
     draft.sending = true;
     draft.note = "";
     paintList(lastPanes);
@@ -762,7 +815,7 @@
         instructKey: key,
         target,
         text,
-        requestId: crypto.randomUUID(),
+        requestId: draft.retry.requestId,
       }));
     } catch {
       status = 0;
@@ -776,20 +829,36 @@
       showPairing();
       return;
     }
+    const error = status === 409 ? value?.error : "";
     if (status === 200 && value?.accepted === true) {
+      // Handed to the agent, which is not the work done.
       draft.text = "";
+      draft.retry = null;
       draft.note = "accepted";
       draft.at = Date.now();
-    } else if (status === 403) {
-      draft.note = "refused";
-    } else if (status === 409) {
-      // Busy is for now: the words stay for the same row. Any other 409 is a
-      // row that moved on, and the list read below drops them if its key did.
-      draft.note = value?.error === "real-device-in-use" ? "busy" : "changed";
-    } else if (status === 400 || status === 413 || status === 422) {
-      draft.note = "rejected";
+    } else if (error === "duplicate-request") {
+      // The PC holds this request already and passed nothing on again.
+      draft.note = "duplicate";
+    } else if (error === "delivery-unknown") {
+      draft.note = "unknown";
+    } else if (status < 400 || status >= 500) {
+      // No reply, a reply that says nothing, or a PC in trouble: only a 4xx is
+      // the PC's plain no, and a 503 is no proof it took nothing.
+      draft.note = "unsure";
     } else {
-      draft.note = "failed";
+      draft.retry = null;
+      if (status === 403) {
+        draft.note = "refused";
+      } else if (status === 409) {
+        // Busy is for now: the words stay for the same row. A refused delivery
+        // was never passed on. Any other 409 is a row that moved on, and the
+        // list read below drops the words if its key did.
+        draft.note = error === "real-device-in-use" ? "busy" : error === "delivery-refused" ? "undelivered" : "changed";
+      } else if (status === 400 || status === 413 || status === 422) {
+        draft.note = "rejected";
+      } else {
+        draft.note = "failed";
+      }
     }
     paintList(lastPanes);
     if (status === 403 || status === 409) await refresh();
@@ -1036,6 +1105,7 @@
 
   applyTheme();
   matchMedia("(prefers-color-scheme: light)").addEventListener("change", applyTheme);
+  buildMatch();
   applyWords();
   if (pushSupported()) {
     navigator.serviceWorker.register("/sw.js", { scope: "/" }).catch(() => {});
