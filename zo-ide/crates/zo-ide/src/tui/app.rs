@@ -12269,16 +12269,10 @@ mod tests {
             return;
         }
         super::super::style::init(&crate::preferences::Preferences::default());
-        for (preamble, banded, width) in [(false, true, 80), (true, true, 201), (false, false, 201), (true, false, 80)] {
+        for (preamble, width) in [(false, 80), (true, 201), (false, 201), (true, 80)] {
             let mut ui = test_ui();
             ui.view = super::super::style::ConversationView::Turns;
             ui.user_cell("find where the parser is wired");
-            // A terminal that answers the colour query has the band
-            // close on a blank row of its own; this one does not answer
-            // (nor did the capture's), and the work keeps its gap row.
-            if banded {
-                ui.history_tail = super::HistoryTail::UserBand;
-            }
             ui.status = Some(crate::tui::view::Status::working(Duration::from_secs(3)));
             let frames = three_calls_frames(&mut ui, preamble, width);
             assert_call_rows_stand_still(&frames, preamble);
@@ -13592,23 +13586,17 @@ mod tests {
     }
 
     /// A turn on a pane `cols` × `rows` in the marks look: the person's
-    /// `words`, the `events`, and the turn's end — what the screen showed
-    /// after every event, and after every piece of words. `banded`: the
-    /// person's band closes on a blank row of its own, as where the terminal
-    /// answers the colour query.
-    fn turn_frames(cols: u16, rows: u16, banded: bool, words: &str, events: Vec<Event>) -> Vec<Vec<String>> {
+    /// `words`, the `events`, and the turn's end, with or without colour.
+    fn turn_frames(cols: u16, rows: u16, color: bool, words: &str, events: Vec<Event>) -> Vec<Vec<String>> {
         use crate::tui::test_screen::TestScreen;
         let mut ui = marks_turn();
         ui.view = super::super::style::ConversationView::Turns;
-        ui.painter = super::super::painter::Painter::new(std::io::stdout(), cols, rows, 1, false);
+        ui.painter = super::super::painter::Painter::new(std::io::stdout(), cols, rows, 1, color);
         ui.painter.set_height(1);
         ui.painter.take_frame();
         let mut screen = TestScreen::new(cols, rows);
         let ids = BlockIdGen::default();
         ui.user_cell(words);
-        if banded {
-            ui.history_tail = super::HistoryTail::UserBand;
-        }
         // Keep real scrollback with every frame so ordinary scrolling after
         // saturation cannot be mistaken for a call folding or disappearing.
         let frame = |ui: &mut super::Ui, screen: &mut TestScreen| {
@@ -13667,7 +13655,7 @@ mod tests {
 
     /// The person's turn from the recording (t-135806, F6): a preamble, two
     /// reads, a preamble, an edit and a run, then `answer`.
-    fn leap_year_turn_frames(cols: u16, rows: u16, banded: bool, answer: &str) -> Vec<Vec<String>> {
+    fn leap_year_turn_frames(cols: u16, rows: u16, color: bool, answer: &str) -> Vec<Vec<String>> {
         use runtime::message_stream::types::ToolResultBody;
         let text = |content: &str| ToolResultBody::Text { content: content.to_string(), truncated: false };
         let edited = json!({
@@ -13686,7 +13674,7 @@ mod tests {
             Event::Step("toolu_run", "bash", json!({ "command": "python3 test_dates.py" }), run),
             Event::Says(answer.to_string()),
         ];
-        turn_frames(cols, rows, banded, "Make the month counts right for leap years and run the tests.", events)
+        turn_frames(cols, rows, color, "Make the month counts right for leap years and run the tests.", events)
     }
 
     /// Replays the two preambles, reads, edit and command in the position report.
@@ -19276,7 +19264,7 @@ mod tests {
     }
 
     /// An answer that fits in the pane keeps its first row from the first
-    /// streamed fragment through the final frame, both under a band and on a plain terminal.
+    /// streamed fragment through the final frame, with and without colour.
     #[test]
     fn the_answers_first_sentence_stands_where_it_is_first_drawn_until_the_turn_ends() {
         let module = module_path!().split_once("::").map_or(module_path!(), |(_crate, path)| path);
@@ -19287,10 +19275,10 @@ mod tests {
         }
         super::super::style::init(&crate::preferences::Preferences::default());
         let answer = (1..=6).map(|n| format!("{n}. Case {n} holds at the month's end.\n")).collect::<Vec<_>>().concat();
-        for (cols, rows, banded) in [(100u16, 30u16, false), (100, 30, true), (80, 24, false), (80, 24, true), (120, 40, false), (120, 40, true)] {
-            let frames = leap_year_turn_frames(cols, rows, banded, &answer);
+        for (cols, rows, color) in [(100u16, 30u16, false), (100, 30, true), (80, 24, false), (80, 24, true), (120, 40, false), (120, 40, true)] {
+            let frames = leap_year_turn_frames(cols, rows, color, &answer);
             let last = frames.len() - 1;
-            let pane = format!("{cols}×{rows}{}", if banded { " under the band" } else { "" });
+            let pane = format!("{cols}×{rows} color={color}");
             let said = rows_of(&frames, "Make the month counts");
             assert!(
                 said.len() == frames.len() && said.iter().all(|(_, row)| *row == said[0].1),
@@ -19300,9 +19288,8 @@ mod tests {
             let sentence = rows_of(&frames, "1. Case");
             let (first, row) = *sentence.first().unwrap_or_else(|| panic!("{pane}: the answer is drawn: {:#?}", frames[last]));
             // Rows include scrollback: stable absolute positions alone would
-            // miss a scroll. With its gap rows and the composer the turn is 28
-            // rows (29 under the band): the 24-row pane has to scroll, and a
-            // pane that holds the turn never does.
+            // miss a scroll. With its gap rows the turn outgrows the 24-row
+            // pane, which has to scroll; a pane that holds the turn never does.
             if rows > 24 {
                 assert_eq!(frames[last].len(), usize::from(rows), "{pane}: a pane that holds the turn scrolled: {:#?}", frames[last]);
             }

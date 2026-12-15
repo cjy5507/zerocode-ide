@@ -10414,8 +10414,8 @@ async fn e2e_marks_work_in_progress_stands_under_the_words_and_the_composer_on_t
         working.saturating_sub(words)
     );
     assert!(
-        !visible[words + 2].trim().is_empty(),
-        "the running step stands right under the words, after one row at most: {visible:#?}"
+        visible[words + 1].trim().is_empty() && row_of(&visible, "Run(") == Some(words + 2),
+        "one blank row stands between the prompt and the command: {visible:#?}"
     );
     assert!(
         composer >= ROWS - 4,
@@ -10439,8 +10439,8 @@ async fn e2e_marks_work_in_progress_stands_under_the_words_and_the_composer_on_t
     let answer = row_of(&visible, "the held command landed").expect("the answer");
     let composer = row_of(&visible, COMPOSER).expect("the composer");
     assert!(
-        worked > words && worked - words <= 3,
-        "the work stayed where it ran, right under the words: {visible:#?}"
+        visible[words + 1].trim().is_empty() && worked == words + 2,
+        "the command stayed one blank row under the prompt: {visible:#?}"
     );
     assert!(answer > worked, "the answer stands under the work: {visible:#?}");
     assert!(
