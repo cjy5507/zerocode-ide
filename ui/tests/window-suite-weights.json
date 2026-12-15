@@ -1,1192 +1,1282 @@
 [
  {
   "suite": "window-harness",
-  "ms": 1726,
-  "checks": 4
+  "ms": 3860,
+  "checks": 6
+ },
+ {
+  "suite": "i18n-lazy-catalogs",
+  "ms": 3151,
+  "checks": 9
  },
  {
   "suite": "explorer",
-  "ms": 586,
+  "ms": 1096,
   "checks": 7
  },
  {
   "suite": "explorer-agent-activity",
-  "ms": 7581,
+  "ms": 7957,
   "checks": 11
  },
  {
   "suite": "explorer-agent-burst",
-  "ms": 15508,
+  "ms": 15549,
   "checks": 9
  },
  {
   "suite": "explorer-agent-writing",
-  "ms": 21330,
+  "ms": 21566,
   "checks": 19
  },
  {
   "suite": "explorer-agent-memory",
-  "ms": 20661,
+  "ms": 21134,
   "checks": 3
  },
  {
   "suite": "explorer-git",
-  "ms": 4191,
+  "ms": 4303,
   "checks": 5
  },
  {
   "suite": "explorer-mentions",
-  "ms": 408,
+  "ms": 433,
   "checks": 3
  },
  {
   "suite": "explorer-keys",
-  "ms": 343,
+  "ms": 486,
   "checks": 4
  },
  {
   "suite": "explorer-root",
-  "ms": 583,
+  "ms": 611,
   "checks": 4
  },
  {
   "suite": "explorer-vcs",
-  "ms": 516,
+  "ms": 547,
   "checks": 4
  },
  {
   "suite": "explorer-selection",
-  "ms": 374,
+  "ms": 402,
   "checks": 2
  },
  {
   "suite": "crash",
-  "ms": 539,
+  "ms": 590,
   "checks": 13
  },
  {
   "suite": "ledger-poll",
-  "ms": 2250,
+  "ms": 2272,
   "checks": 3
  },
  {
   "suite": "usage-refresh",
-  "ms": 9081,
+  "ms": 9114,
   "checks": 14
  },
  {
   "suite": "usage-google-login",
-  "ms": 454,
+  "ms": 475,
   "checks": 4
  },
  {
   "suite": "terminal-door",
-  "ms": 5983,
-  "checks": 10
+  "ms": 6906,
+  "checks": 33
  },
  {
   "suite": "account-switch",
-  "ms": 2015,
-  "checks": 21
+  "ms": 2755,
+  "checks": 34
  },
  {
   "suite": "inbox",
-  "ms": 915,
-  "checks": 38
+  "ms": 3883,
+  "checks": 67
  },
  {
   "suite": "palette-recent",
-  "ms": 2537,
+  "ms": 2660,
   "checks": 10
  },
  {
   "suite": "palette-folder",
-  "ms": 3076,
+  "ms": 3600,
   "checks": 27
  },
  {
   "suite": "design-system",
-  "ms": 632,
+  "ms": 871,
   "checks": 14
  },
  {
   "suite": "toast-clear-of-drawer",
-  "ms": 1071,
+  "ms": 1761,
   "checks": 7
  },
  {
   "suite": "skills-pickers",
-  "ms": 3310,
+  "ms": 3890,
   "checks": 200
  },
  {
   "suite": "library-page",
-  "ms": 2730,
-  "checks": 27
+  "ms": 3405,
+  "checks": 35
  },
  {
   "suite": "board-waits",
-  "ms": 311,
+  "ms": 411,
   "checks": 1
  },
  {
   "suite": "answer-door",
-  "ms": 4728,
+  "ms": 4961,
   "checks": 5
  },
  {
   "suite": "your-turn",
-  "ms": 1875,
+  "ms": 2307,
   "checks": 13
  },
  {
   "suite": "pane-head",
-  "ms": 11375,
+  "ms": 11447,
   "checks": 10
  },
  {
   "suite": "pane-head-reach",
-  "ms": 569,
+  "ms": 633,
   "checks": 4
  },
  {
   "suite": "pane-first-view",
-  "ms": 2798,
+  "ms": 2890,
   "checks": 9
  },
  {
   "suite": "stacked-work",
-  "ms": 434,
-  "checks": 6
+  "ms": 524,
+  "checks": 7
  },
  {
   "suite": "right-column-geist",
-  "ms": 6565,
+  "ms": 7045,
   "checks": 10
  },
  {
   "suite": "dialog-shells-geist",
-  "ms": 1754,
+  "ms": 1927,
   "checks": 3
  },
  {
   "suite": "phone-awake",
-  "ms": 517,
+  "ms": 715,
   "checks": 8
  },
  {
   "suite": "chat-list",
-  "ms": 543,
-  "checks": 10
+  "ms": 1153,
+  "checks": 15
  },
  {
   "suite": "chat-list-keyed",
-  "ms": 467,
+  "ms": 523,
   "checks": 3
  },
  {
   "suite": "new-chat",
-  "ms": 899,
+  "ms": 1200,
   "checks": 12
  },
  {
   "suite": "new-chat-start",
-  "ms": 674,
+  "ms": 852,
   "checks": 8
  },
  {
   "suite": "pass2-b-fit",
-  "ms": 560,
+  "ms": 834,
   "checks": 2
  },
  {
   "suite": "self-act",
-  "ms": 5345,
-  "checks": 71
+  "ms": 6559,
+  "checks": 73
  },
  {
   "suite": "computer-share",
-  "ms": 7550,
+  "ms": 8344,
   "checks": 76
  },
  {
   "suite": "explain",
-  "ms": 6864,
+  "ms": 7231,
   "checks": 19
  },
  {
   "suite": "task-board",
-  "ms": 992,
+  "ms": 1480,
   "checks": 24
  },
  {
   "suite": "scm-health",
-  "ms": 346,
+  "ms": 534,
   "checks": 9
  },
  {
   "suite": "scm-notice-window",
-  "ms": 7777,
+  "ms": 8192,
   "checks": 15
  },
  {
   "suite": "artifact-preferences",
-  "ms": 1349,
+  "ms": 1904,
   "checks": 13
  },
  {
   "suite": "artifact-cards",
-  "ms": 7529,
+  "ms": 7689,
   "checks": 38
  },
  {
   "suite": "artifact-tasks",
-  "ms": 11480,
+  "ms": 11830,
   "checks": 46
  },
  {
   "suite": "artifact-reopen",
-  "ms": 3774,
-  "checks": 12
+  "ms": 11171,
+  "checks": 33
  },
  {
   "suite": "artifact-diagrams",
-  "ms": 641,
+  "ms": 782,
   "checks": 18
  },
  {
   "suite": "markdown-diagrams",
-  "ms": 1457,
-  "checks": 15
+  "ms": 1535,
+  "checks": 16
  },
  {
   "suite": "markdown-reader",
-  "ms": 900,
-  "checks": 6
+  "ms": 555,
+  "checks": 9
  },
  {
   "suite": "artifact-stage2",
-  "ms": 9374,
+  "ms": 9534,
   "checks": 20
  },
  {
   "suite": "artifact-flow",
-  "ms": 13485,
+  "ms": 15753,
   "checks": 47
  },
  {
   "suite": "artifact-geist",
-  "ms": 2416,
+  "ms": 2689,
   "checks": 16
  },
  {
   "suite": "artifact-seams",
-  "ms": 3397,
+  "ms": 3622,
   "checks": 22
  },
  {
+  "suite": "artifact-press",
+  "ms": 3027,
+  "checks": 20
+ },
+ {
   "suite": "agent-support",
-  "ms": 270,
+  "ms": 266,
   "checks": 5
  },
  {
   "suite": "coordinator-desk",
-  "ms": 6155,
+  "ms": 8855,
   "checks": 142
  },
  {
   "suite": "quota-wall-chip",
-  "ms": 7942,
+  "ms": 8156,
   "checks": 35
  },
  {
   "suite": "coordinator-desk-layout",
-  "ms": 820,
+  "ms": 1298,
   "checks": 12
  },
  {
   "suite": "board-now",
-  "ms": 5670,
-  "checks": 139
+  "ms": 7898,
+  "checks": 167
  },
  {
   "suite": "agent-relations",
-  "ms": 4236,
+  "ms": 4605,
   "checks": 30
  },
  {
   "suite": "agent-graph-teams",
-  "ms": 2497,
+  "ms": 2632,
   "checks": 23
  },
  {
   "suite": "agent-graph-rail",
-  "ms": 1690,
+  "ms": 2142,
   "checks": 11
  },
  {
   "suite": "board-live",
-  "ms": 6466,
+  "ms": 7316,
   "checks": 107
  },
  {
   "suite": "board-orbit",
-  "ms": 124530,
-  "checks": 92
+  "ms": 224209,
+  "checks": 93
  },
  {
   "suite": "board-schedule",
-  "ms": 5854,
+  "ms": 6136,
   "checks": 107
  },
  {
   "suite": "board-schedule-week",
-  "ms": 12727,
+  "ms": 14177,
   "checks": 106
  },
  {
   "suite": "autonomy-board",
-  "ms": 1120,
+  "ms": 2045,
   "checks": 20
  },
  {
   "suite": "connected-workbench",
-  "ms": 2278,
-  "checks": 24
+  "ms": 1885,
+  "checks": 25
  },
  {
   "suite": "workbench-responsive",
-  "ms": 2759,
+  "ms": 3482,
   "checks": 33
  },
  {
   "suite": "tabstrip-overflow",
-  "ms": 2812,
-  "checks": 154
+  "ms": 5498,
+  "checks": 192
+ },
+ {
+  "suite": "csv-find",
+  "ms": 508,
+  "checks": 7
  },
  {
   "suite": "narrow-window",
-  "ms": 5975,
+  "ms": 6982,
   "checks": 345
  },
  {
   "suite": "chrome-geist",
-  "ms": 5619,
+  "ms": 6773,
   "checks": 81
  },
  {
   "suite": "panel-rails",
-  "ms": 24269,
-  "checks": 167
+  "ms": 27217,
+  "checks": 168
  },
  {
   "suite": "panel-rails-boot",
-  "ms": 520,
+  "ms": 638,
   "checks": 2
  },
  {
   "suite": "sidebar-aria",
-  "ms": 1973,
+  "ms": 2729,
   "checks": 22
  },
  {
   "suite": "question-close-rows",
-  "ms": 1939,
-  "checks": 28
+  "ms": 2896,
+  "checks": 30
  },
  {
   "suite": "paste-road",
-  "ms": 2748,
+  "ms": 2859,
   "checks": 3
  },
  {
   "suite": "room-hand",
-  "ms": 1000,
+  "ms": 1045,
   "checks": 5
  },
  {
   "suite": "term-mouse-motion",
-  "ms": 263,
+  "ms": 321,
   "checks": 2
  },
  {
   "suite": "fault-report-storm",
-  "ms": 3765,
+  "ms": 3778,
   "checks": 4
  },
  {
   "suite": "startup-projects",
-  "ms": 380,
-  "checks": 5
+  "ms": 2855,
+  "checks": 13
  },
  {
   "suite": "phone-page",
-  "ms": 140,
+  "ms": 189,
   "checks": 5
  },
  {
   "suite": "workspace-board",
-  "ms": 4082,
-  "checks": 37
+  "ms": 4585,
+  "checks": 42
  },
  {
   "suite": "flow-console",
-  "ms": 606,
+  "ms": 965,
   "checks": 26
  },
  {
   "suite": "worktree-evidence",
-  "ms": 3186,
+  "ms": 3749,
   "checks": 30
  },
  {
   "suite": "agent-conversation",
-  "ms": 1813,
-  "checks": 10
+  "ms": 5327,
+  "checks": 17
  },
  {
   "suite": "helper-doors",
-  "ms": 4633,
+  "ms": 5147,
   "checks": 10
  },
  {
   "suite": "browser-recovery",
-  "ms": 1315,
+  "ms": 1404,
   "checks": 8
  },
  {
+  "suite": "browser-toolbar",
+  "ms": 7042,
+  "checks": 22
+ },
+ {
+  "suite": "browser-beside",
+  "ms": 10799,
+  "checks": 29
+ },
+ {
   "suite": "browser-panes-survive",
-  "ms": 1542,
+  "ms": 1759,
   "checks": 9
  },
  {
   "suite": "browser-workspace",
-  "ms": 53594,
-  "checks": 150
+  "ms": 59637,
+  "checks": 166
  },
  {
   "suite": "emulator-seat",
-  "ms": 3887,
+  "ms": 4225,
   "checks": 8
  },
  {
   "suite": "ssh-seat",
-  "ms": 2341,
+  "ms": 2446,
   "checks": 8
  },
  {
   "suite": "artifact-beside",
-  "ms": 5809,
+  "ms": 7066,
   "checks": 15
  },
  {
   "suite": "artifact-band",
-  "ms": 12889,
+  "ms": 15688,
   "checks": 30
  },
  {
   "suite": "artifact-followed",
-  "ms": 2665,
+  "ms": 2730,
   "checks": 7
  },
  {
   "suite": "artifact-other-project",
-  "ms": 7057,
+  "ms": 7263,
   "checks": 16
  },
  {
   "suite": "emulator-loans",
-  "ms": 1745,
+  "ms": 1800,
   "checks": 4
  },
  {
   "suite": "coordinator-panel",
-  "ms": 1019,
+  "ms": 1027,
   "checks": 10
  },
  {
   "suite": "jev-dashboard",
-  "ms": 22986,
+  "ms": 20460,
   "checks": 134
  },
  {
   "suite": "jev-builtin-decisions",
-  "ms": 9622,
+  "ms": 9804,
   "checks": 36
  },
  {
   "suite": "jev-custom-decisions",
-  "ms": 3983,
-  "checks": 29
+  "ms": 7578,
+  "checks": 45
  },
  {
   "suite": "native-folder-picker",
-  "ms": 918,
+  "ms": 975,
   "checks": 16
  },
  {
   "suite": "create-flow",
-  "ms": 7081,
-  "checks": 26
+  "ms": 7386,
+  "checks": 27
  },
  {
   "suite": "sftp",
-  "ms": 964,
+  "ms": 980,
   "checks": 22
  },
  {
   "suite": "pane-follow",
-  "ms": 5346,
-  "checks": 11
+  "ms": 21793,
+  "checks": 68
  },
  {
   "suite": "pane-strays",
-  "ms": 2250,
+  "ms": 2234,
   "checks": 10
  },
  {
   "suite": "terminal-grid-fit",
-  "ms": 706,
+  "ms": 726,
   "checks": 14
  },
  {
   "suite": "zo-restore",
-  "ms": 592,
-  "checks": 6
+  "ms": 28493,
+  "checks": 86
  },
  {
   "suite": "idle-sleep",
-  "ms": 298,
+  "ms": 314,
   "checks": 8
  },
  {
   "suite": "pane-lifecycle",
-  "ms": 1259,
+  "ms": 1265,
   "checks": 16
  },
  {
   "suite": "pane-preview-lifecycle",
-  "ms": 316,
+  "ms": 331,
   "checks": 4
  },
  {
   "suite": "restart-same-panes",
-  "ms": 1086,
-  "checks": 6
+  "ms": 2361,
+  "checks": 12
  },
  {
   "suite": "finished-worker-resume",
-  "ms": 846,
-  "checks": 4
+  "ms": 859,
+  "checks": 7
  },
  {
   "suite": "finished-worker-inspection",
-  "ms": 356,
+  "ms": 408,
   "checks": 2
  },
  {
   "suite": "sidebar-reclaim-reason",
-  "ms": 375,
+  "ms": 419,
   "checks": 6
  },
  {
   "suite": "sidebar-stage",
-  "ms": 7273,
+  "ms": 7222,
   "checks": 10
  },
  {
   "suite": "keybinding-text",
-  "ms": 414,
+  "ms": 482,
   "checks": 31
  },
  {
   "suite": "terminal-close-result",
-  "ms": 8300,
+  "ms": 8699,
   "checks": 68
  },
  {
   "suite": "permission-card",
-  "ms": 7054,
+  "ms": 7065,
   "checks": 3
  },
  {
   "suite": "ask-popup",
-  "ms": 67617,
+  "ms": 69506,
   "checks": 138
  },
  {
   "suite": "secret-prompt",
-  "ms": 32159,
+  "ms": 32630,
   "checks": 26
  },
  {
   "suite": "settings-secrets",
-  "ms": 5307,
+  "ms": 7883,
   "checks": 32
  },
  {
   "suite": "computer-progress",
-  "ms": 9338,
-  "checks": 82
+  "ms": 93425,
+  "checks": 175
  },
  {
   "suite": "editor-selection",
-  "ms": 437,
+  "ms": 538,
   "checks": 4
  },
  {
   "suite": "editor-recovery",
-  "ms": 3150,
+  "ms": 3239,
   "checks": 10
  },
  {
   "suite": "ime-broken-commit",
-  "ms": 5055,
+  "ms": 5093,
   "checks": 7
  },
  {
   "suite": "ime-korean-regression",
-  "ms": 36804,
+  "ms": 36692,
   "checks": 9
  },
  {
   "suite": "ime-stage-switch",
-  "ms": 66236,
+  "ms": 66325,
   "checks": 22
  },
  {
   "suite": "vault",
-  "ms": 884,
+  "ms": 1010,
   "checks": 0
  },
  {
   "suite": "vault-dock",
-  "ms": 2733,
+  "ms": 2813,
   "checks": 9
  },
  {
   "suite": "workers",
-  "ms": 28249,
-  "checks": 70
+  "ms": 30332,
+  "checks": 82
  },
  {
   "suite": "superseded-model",
-  "ms": 631,
+  "ms": 738,
   "checks": 4
  },
  {
   "suite": "sidebar-agents",
-  "ms": 1140,
-  "checks": 9
+  "ms": 1499,
+  "checks": 10
  },
  {
   "suite": "sidebar-review-mark",
-  "ms": 471,
+  "ms": 630,
   "checks": 4
  },
  {
   "suite": "sidebar-review-state",
-  "ms": 11960,
-  "checks": 24
+  "ms": 12884,
+  "checks": 30
  },
  {
   "suite": "sidebar-landing-state",
-  "ms": 1630,
+  "ms": 1864,
   "checks": 32
  },
  {
   "suite": "sidebar-activity",
-  "ms": 766,
-  "checks": 7
+  "ms": 962,
+  "checks": 8
  },
  {
   "suite": "sidebar-roles",
-  "ms": 2331,
+  "ms": 2895,
   "checks": 13
  },
  {
   "suite": "sidebar-crew-reclaim",
-  "ms": 4805,
-  "checks": 20
+  "ms": 10664,
+  "checks": 34
+ },
+ {
+  "suite": "sidebar-hierarchy",
+  "ms": 25060,
+  "checks": 38
  },
  {
   "suite": "close-guard",
-  "ms": 1892,
-  "checks": 7
+  "ms": 2477,
+  "checks": 8
  },
  {
   "suite": "restart-notice",
-  "ms": 1745,
+  "ms": 2300,
   "checks": 7
  },
  {
   "suite": "sidebar-task-fold",
-  "ms": 769,
+  "ms": 963,
   "checks": 10
  },
  {
   "suite": "sidebar-finished-fold",
-  "ms": 1183,
+  "ms": 1696,
   "checks": 9
  },
  {
   "suite": "sidebar-team",
-  "ms": 1971,
+  "ms": 2272,
   "checks": 24
  },
  {
   "suite": "sidebar-team-families",
-  "ms": 4683,
-  "checks": 9
+  "ms": 4995,
+  "checks": 10
+ },
+ {
+  "suite": "sidebar-flicker",
+  "ms": 23799,
+  "checks": 16
  },
  {
   "suite": "sidebar-team-settled",
-  "ms": 2475,
+  "ms": 2575,
   "checks": 13
  },
  {
   "suite": "sidebar-scroll",
-  "ms": 44778,
-  "checks": 20
+  "ms": 57354,
+  "checks": 25
  },
  {
   "suite": "landing-alerts",
-  "ms": 323,
+  "ms": 383,
   "checks": 3
  },
  {
   "suite": "land-check-letter",
-  "ms": 422,
+  "ms": 571,
   "checks": 5
  },
  {
   "suite": "land-batch",
-  "ms": 10113,
+  "ms": 10505,
   "checks": 81
  },
  {
   "suite": "conversation-font",
-  "ms": 458,
+  "ms": 797,
   "checks": 2
  },
  {
   "suite": "conversation-folds",
-  "ms": 559,
+  "ms": 642,
   "checks": 5
  },
  {
   "suite": "conversation-paths",
-  "ms": 898,
+  "ms": 950,
   "checks": 3
  },
  {
   "suite": "conversation-chip-doors",
-  "ms": 734,
+  "ms": 802,
   "checks": 5
  },
  {
   "suite": "conversation-link-lookup",
-  "ms": 988,
+  "ms": 1074,
   "checks": 7
  },
  {
   "suite": "conversation-outside-links",
-  "ms": 774,
+  "ms": 1495,
   "checks": 5
  },
  {
   "suite": "conversation-keys",
-  "ms": 1547,
+  "ms": 1585,
   "checks": 5
  },
  {
   "suite": "conversation-status",
-  "ms": 2936,
+  "ms": 2977,
   "checks": 2
  },
  {
   "suite": "conversation-scroll",
-  "ms": 1659,
+  "ms": 1914,
   "checks": 4
  },
  {
   "suite": "conversation-foot",
-  "ms": 2805,
+  "ms": 3338,
   "checks": 6
  },
  {
   "suite": "conversation-agents",
-  "ms": 498,
+  "ms": 563,
   "checks": 4
  },
  {
   "suite": "conversation-todos",
-  "ms": 538,
+  "ms": 629,
   "checks": 3
  },
  {
   "suite": "conversation-images",
-  "ms": 957,
+  "ms": 1111,
   "checks": 4
  },
  {
   "suite": "conversation-copies",
-  "ms": 2475,
+  "ms": 2514,
   "checks": 3
  },
  {
   "suite": "conversation-shelf",
-  "ms": 7252,
+  "ms": 7781,
   "checks": 4
  },
  {
   "suite": "conversation-release",
-  "ms": 582,
+  "ms": 687,
   "checks": 2
  },
  {
   "suite": "conversation-steps",
-  "ms": 22391,
+  "ms": 29796,
   "checks": 157
  },
  {
   "suite": "conversation-code-colours",
-  "ms": 6901,
+  "ms": 7428,
   "checks": 16
  },
  {
   "suite": "conversation-stream-work",
-  "ms": 623,
+  "ms": 935,
   "checks": 3
  },
  {
   "suite": "conversation-typing-work",
-  "ms": 333,
+  "ms": 562,
   "checks": 2
  },
  {
   "suite": "conversation-diff-colours",
-  "ms": 2730,
+  "ms": 2990,
   "checks": 12
  },
  {
   "suite": "conversation-send-face",
-  "ms": 537,
+  "ms": 799,
   "checks": 4
  },
  {
   "suite": "conversation-redesign",
-  "ms": 10795,
+  "ms": 12424,
   "checks": 47
  },
  {
   "suite": "conversation-b",
-  "ms": 1188,
+  "ms": 1335,
   "checks": 21
  },
  {
   "suite": "conversation-b-tail",
-  "ms": 403,
+  "ms": 532,
   "checks": 8
  },
  {
   "suite": "conversation-b-wide",
-  "ms": 808,
+  "ms": 1017,
   "checks": 8
  },
  {
   "suite": "conversation-find",
-  "ms": 1403,
+  "ms": 1559,
   "checks": 9
  },
  {
   "suite": "conversation-find-pane",
-  "ms": 472,
+  "ms": 464,
   "checks": 2
  },
  {
   "suite": "conversation-after",
-  "ms": 883,
+  "ms": 952,
   "checks": 16
  },
  {
   "suite": "conversation-t3",
-  "ms": 1513,
+  "ms": 1473,
   "checks": 14
  },
  {
   "suite": "conversation-behind-tab",
-  "ms": 528,
+  "ms": 589,
   "checks": 3
  },
  {
   "suite": "conversation-result",
-  "ms": 1552,
+  "ms": 1386,
   "checks": 18
  },
  {
   "suite": "conversation-beside",
-  "ms": 2430,
+  "ms": 2369,
   "checks": 28
  },
  {
   "suite": "conversation-view-menu",
-  "ms": 909,
+  "ms": 1020,
   "checks": 9
  },
  {
   "suite": "conversation-pin",
-  "ms": 1203,
+  "ms": 1229,
   "checks": 10
  },
  {
   "suite": "conversation-outputs-notes",
-  "ms": 369,
+  "ms": 430,
   "checks": 7
  },
  {
   "suite": "conversation-outputs-failed",
-  "ms": 379,
+  "ms": 494,
   "checks": 5
  },
  {
   "suite": "conversation-outputs-table",
-  "ms": 633,
+  "ms": 734,
   "checks": 7
  },
  {
   "suite": "conversation-outputs-code",
-  "ms": 896,
+  "ms": 1162,
   "checks": 13
  },
  {
   "suite": "conversation-outputs-long",
-  "ms": 462,
+  "ms": 566,
   "checks": 7
  },
  {
   "suite": "conversation-first-ask",
-  "ms": 649,
+  "ms": 804,
   "checks": 3
  },
  {
   "suite": "conversation-turn-gap",
-  "ms": 374,
+  "ms": 526,
   "checks": 4
  },
  {
   "suite": "conversation-budget",
-  "ms": 1460,
+  "ms": 1995,
   "checks": 8
  },
  {
   "suite": "conversation-archive",
-  "ms": 524,
+  "ms": 618,
   "checks": 5
  },
  {
   "suite": "conversation-recovery",
-  "ms": 539,
+  "ms": 777,
   "checks": 8
  },
  {
   "suite": "conversation-review-tests",
-  "ms": 480,
+  "ms": 561,
   "checks": 11
  },
  {
   "suite": "conversation-review-undo",
-  "ms": 471,
+  "ms": 666,
   "checks": 6
  },
  {
   "suite": "conversation-composer-next",
-  "ms": 409,
+  "ms": 617,
   "checks": 4
  },
  {
   "suite": "pane-rewind",
-  "ms": 2698,
+  "ms": 2821,
   "checks": 9
  },
  {
   "suite": "conversation-earlier",
-  "ms": 10352,
+  "ms": 11053,
   "checks": 32
  },
  {
   "suite": "conversation-switch",
-  "ms": 15057,
+  "ms": 17092,
   "checks": 36
  },
  {
   "suite": "composer-hold",
-  "ms": 25643,
+  "ms": 26808,
   "checks": 45
  },
  {
   "suite": "composer-queue-acts",
-  "ms": 141914,
+  "ms": 148089,
   "checks": 216
  },
  {
   "suite": "composer-queue-observation",
-  "ms": 2243,
+  "ms": 2475,
   "checks": 6
  },
  {
   "suite": "conversation-diagrams",
-  "ms": 1212,
+  "ms": 1392,
   "checks": 8
  },
  {
   "suite": "conversation-pane-diagrams",
-  "ms": 291,
+  "ms": 366,
   "checks": 2
  },
  {
   "suite": "conversation-align",
-  "ms": 696,
+  "ms": 895,
   "checks": 5
  },
  {
   "suite": "conversation-column",
-  "ms": 1084,
+  "ms": 1330,
   "checks": 33
  },
  {
+  "suite": "conversation-perf",
+  "ms": 4943,
+  "checks": 1
+ },
+ {
   "suite": "terminal-throughput",
-  "ms": 12184,
+  "ms": 13035,
   "checks": 25
  },
  {
   "suite": "terminal-cadence",
-  "ms": 1641,
+  "ms": 1735,
   "checks": 6
  },
  {
   "suite": "terminal-dim",
-  "ms": 256,
+  "ms": 338,
   "checks": 5
  },
  {
+  "suite": "terminal-pacing",
+  "ms": 104264,
+  "checks": 63
+ },
+ {
   "suite": "window",
-  "ms": 423618,
-  "checks": 1015
+  "ms": 446351,
+  "checks": 1050
  },
  {
   "suite": "sidebar-activity-border",
-  "ms": 966,
+  "ms": 1283,
   "checks": 25
  },
  {
   "suite": "sidebar-nav-redesign",
-  "ms": 488,
+  "ms": 593,
   "checks": 10
  },
  {
   "suite": "tasks-view-sources",
-  "ms": 958,
+  "ms": 1044,
   "checks": 8
  },
  {
   "suite": "finished-work",
-  "ms": 466,
+  "ms": 513,
   "checks": 5
  },
  {
-  "suite": "composer-chips",
-  "ms": 2989,
+  "suite": "artifact-gallery",
+  "ms": 16288,
+  "checks": 64
+ },
+ {
+  "suite": "knowledge-live",
+  "ms": 8946,
   "checks": 6
  },
  {
+  "suite": "attach",
+  "ms": 11132,
+  "checks": 12
+ },
+ {
+  "suite": "composer-chips",
+  "ms": 7915,
+  "checks": 12
+ },
+ {
+  "suite": "composer-chips-before-catalog",
+  "ms": 550,
+  "checks": 5
+ },
+ {
   "suite": "composer-effort",
-  "ms": 4759,
+  "ms": 4883,
   "checks": 12
  },
  {
   "suite": "composer-menu-position",
-  "ms": 3392,
-  "checks": 5
+  "ms": 5131,
+  "checks": 8
  },
  {
   "suite": "continue-dialog-geist",
-  "ms": 516,
+  "ms": 581,
   "checks": 1
  },
  {
   "suite": "composer-menu-handling",
-  "ms": 1977,
+  "ms": 2050,
   "checks": 4
  },
  {
   "suite": "pane-conversation-view",
-  "ms": 1743,
+  "ms": 1721,
   "checks": 2
  },
  {
   "suite": "focus-view",
-  "ms": 781,
+  "ms": 828,
   "checks": 6
  },
  {
   "suite": "composer-under-question",
-  "ms": 5167,
+  "ms": 5327,
   "checks": 9
  },
  {
   "suite": "question-passed",
-  "ms": 1338,
+  "ms": 1491,
   "checks": 3
  },
  {
   "suite": "question-passed-wire",
-  "ms": 997,
+  "ms": 1109,
   "checks": 4
  },
  {
   "suite": "worker-question-raised",
-  "ms": 3488,
+  "ms": 4072,
   "checks": 5
  },
  {
   "suite": "wire-session",
-  "ms": 1383,
+  "ms": 1411,
   "checks": 2
  },
  {
   "suite": "composer-queue",
-  "ms": 3798,
+  "ms": 3860,
   "checks": 3
  },
  {
   "suite": "term-withheld",
-  "ms": 697,
+  "ms": 768,
   "checks": 5
  },
  {
+  "suite": "term-run-links",
+  "ms": 5375,
+  "checks": 7
+ },
+ {
   "suite": "term-osc8-links",
-  "ms": 1277,
-  "checks": 8
+  "ms": 1358,
+  "checks": 9
+ },
+ {
+  "suite": "terminal-link-shimmer",
+  "ms": 1571,
+  "checks": 4
  },
  {
   "suite": "context-meter",
-  "ms": 2033,
+  "ms": 2077,
   "checks": 3
  },
  {
   "suite": "pane-hands-over-to-wire",
-  "ms": 1264,
+  "ms": 1281,
   "checks": 1
  },
  {
   "suite": "plan-card",
-  "ms": 1123,
+  "ms": 1137,
   "checks": 3
  },
  {
-  "suite": "wire-live-stream",
-  "ms": 576,
+  "suite": "pane-leaves-while-its-hand-over-is-out",
+  "ms": 545,
   "checks": 1
+ },
+ {
+  "suite": "wire-ends-with-its-page",
+  "ms": 1123,
+  "checks": 1
+ },
+ {
+  "suite": "wire-live-stream",
+  "ms": 572,
+  "checks": 1
+ },
+ {
+  "suite": "p6-blame-pr",
+  "ms": 2970,
+  "checks": 2
  }
 ]
