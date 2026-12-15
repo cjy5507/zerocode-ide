@@ -11809,6 +11809,48 @@ await test("Remote link gives a phone the instruction grant on its own: asked fi
   return "off by default + asked before on + off at once + apart from answers and bots + a refusal drawn as one";
 });
 
+await test("Remote link loads its pane on demand: phone events before the pane ever opened are heard, a link already on is drawn, and the code loads once", async () => {
+  backend.phoneLink = {
+    ...backend.phoneLink,
+    enabled: true,
+    listening: true,
+    exposure: "ours",
+    url: "https://host.example.test:10443/",
+  };
+  const fresh = await context.newPage();
+  attachFaultRecorder(fresh, "C");
+  await installTauri(fresh, "C");
+  try {
+    await bootPage(fresh, "C");
+    const loaded = () => fresh.evaluate(() => ({
+      ready: typeof remoteLinkRead === "function",
+      scripts: document.querySelectorAll('script[src="./shell-remote-link.js"]').length,
+    }));
+    assertEqual(await loaded(), { ready: false, scripts: 0 }, "the phone pane's code loaded with the window");
+    await fresh.evaluate(() => {
+      window.__SETTINGS_TEST_EMIT__("phone-link:paired", { name: "Morning phone", atMs: Date.now() });
+      window.__SETTINGS_TEST_EMIT__("phone-link:paired", { name: "Evening phone", atMs: Date.now() });
+    });
+    await fresh.locator(".toast", { hasText: "Morning phone" }).waitFor({ state: "visible" });
+    await fresh.locator(".toast", { hasText: "Evening phone" }).waitFor({ state: "visible" });
+    assertEqual(await loaded(), { ready: true, scripts: 1 },
+      "two phone events before the pane opened did not load its code exactly once");
+    const at = backend.calls.length;
+    await openSettings(fresh, "remote-link");
+    await backend.waitForCall("C", "phone_link_status", at);
+    await fresh.waitForFunction(() => document.getElementById("remote-link-summary")?.dataset.state === "connected");
+    await fresh.locator("#remote-link-devices [data-device-id='phone-1']").waitFor();
+    const reads = backend.calls.slice(at).filter((call) => call.window_id === "C" && call.command === "phone_link_status");
+    assertEqual(reads.length, 1, "opening the pane read the link other than once");
+    assertEqual((await loaded()).scripts, 1, "opening the pane loaded its code again");
+    assert(!faults.some((fault) => fault.startsWith("C:")), "the fresh window raised page errors", faults);
+  } finally {
+    await fresh.close();
+    backend.pages.delete("C");
+  }
+  return "events before first open + link already on + one load + one read";
+});
+
 await test("Remote link drops a pairing code once it is spent, burned or past its time", async () => {
   // On from the start, whatever the scenario before left behind.
   backend.phoneLink = {

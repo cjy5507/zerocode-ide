@@ -171,6 +171,10 @@ pub(crate) const WINDOW_PARTS: &[(&str, &str)] = &[
         "shell-remote.js",
         include_str!("../../../ui/shell-remote.js"),
     ),
+    (
+        "shell-remote-link.js",
+        include_str!("../../../ui/shell-remote-link.js"),
+    ),
     ("shell-sftp.js", include_str!("../../../ui/shell-sftp.js")),
     (
         "shell-conversation-view.js",

@@ -595,6 +595,10 @@ function ensureBoardOrbit() {
   return loadShellScript("./shell-board-orbit.js", () => typeof paintAgentOrbit === "function");
 }
 
+function ensureRemoteLink() {
+  return loadShellScript("./shell-remote-link.js", () => typeof remoteLinkRead === "function");
+}
+
 const tabstrip = el("tabstrip");
 const stage = el("stage");
 const placeholder = el("placeholder");
