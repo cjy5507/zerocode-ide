@@ -682,6 +682,9 @@ final class Provider {
     }
 
     func handle(method: String, params: [String: JSONValue]) throws -> Any {
+        if let expected = params["requestOwner"] {
+            try WindowOwner.requireReservation(expected, current: RequestContext.current.laneOwner)
+        }
         if let id = params["windowId"]?.number.flatMap(UInt32.init(exactly:)), let owner = DesktopWindows.ownerPid(windowId: id) {
             try ShareControlPanel.refuseHelper(pid: owner)
             if let expected = RequestContext.current.laneOwner, owner != expected.pid {
@@ -8007,7 +8010,9 @@ func handleRequest(
     // The name a sequence holds an app by: however it was spelled, the lane it runs in.
     if request.method == "appKey" {
         let key = provider.lane(method: request.method, params: params) ?? RequestLane.desktop
-        return ["id": request.id, "ok": true, "result": ["key": key]]
+        var answer: [String: Any] = ["key": key]
+        if let owner = parsePid(key).flatMap(WindowOwner.live) { answer["processStart"] = owner.started }
+        return ["id": request.id, "ok": true, "result": answer]
     }
     // One lane per app: a slow or hung app holds up only the requests naming it.
     // A read that touches no app and no input waits in none.

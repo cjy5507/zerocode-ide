@@ -1405,9 +1405,9 @@ fn check_background_target(command: &ComputerCommand) -> Result<(), String> {
         ComputerMethod::Click if params["ocr"] == true => {
             Err("--background cannot include a click by --ocr".into())
         }
-        ComputerMethod::WaitFor if params.get("app").is_none() => {
-            Err("--background requires wait-for --app. Desktop titles and screen-wide OCR cannot target one app.".into())
-        }
+        ComputerMethod::WaitFor if params.get("app").is_none() => Err(
+            "--background requires wait-for --app. A desktop-wide search has no app target.".into(),
+        ),
         ComputerMethod::PressKey | ComputerMethod::Hotkey
             if params["key"]
                 .as_str()
@@ -5399,8 +5399,8 @@ fn validate(
                     "wait-for watches either a window title or an element, not both".into(),
                 );
             }
-            if has("window") && (has("app") || has("windowId") || has("windowIndex")) {
-                return Err("wait-for --window reads desktop titles and cannot use --app, --window-id or --background".into());
+            if has("window") && (has("windowId") || has("windowIndex")) {
+                return Err("wait-for --window matches titles in --app or on the desktop. It cannot select a window by index or ID.".into());
             }
             if !has("window") && !has("app") && !has("ocr") {
                 return Err(
@@ -6101,7 +6101,7 @@ pub fn usage() -> String {
         "  the meaning layer — find, wait for, read (--ocr reads pixels when the tree is empty):",
         "  zerocode-computer find (--app <app> | --ocr [--display N] [--region x,y,w,h]) (--text <t> | --role <r> [--label <l>]) [--json]",
         "  zerocode-computer wait-for (--text <t> | --role <r> [--label <l>]) (--app <app> | --ocr) [--timeout-ms N] [--absent] [--json]",
-        "  zerocode-computer wait-for --window <title fragment> [--timeout-ms N] [--absent] [--json]",
+        "  zerocode-computer wait-for [--app <app>] --window <title fragment> [--timeout-ms N] [--absent] [--json]",
         "  zerocode-computer read (--app <app> [--window-id N] | --ocr [--display N] [--region x,y,w,h]) [--json]",
         "",
         "  the one hand on the operator — a stop refuses every action until resume, looks still answer:",
@@ -11968,7 +11968,6 @@ mod tests {
             json!(["hotkey", "--app=B", "--key=Cmd+V"]),
             json!(["press-key", "--app=B", "--key", "CommandOrControl+Shift+V"]),
             json!(["wait-for", "--window=Done", "--timeout-ms=25"]),
-            json!(["wait-for", "--app=B", "--window=Done", "--timeout-ms=25"]),
             json!(["wait-for", "--ocr", "--text=Done", "--timeout-ms=25"]),
             json!([
                 "perform-secondary-action",
@@ -12047,6 +12046,7 @@ mod tests {
             ["wait", "--ms=5"],
             ["sound-wait", "--timeout-ms=5"],
             ["watch", "--until=quiet", "--timeout-ms=5"],
+            ["wait-for", "--app=B", "--window=Done", "--timeout-ms=25"],
             [
                 "wait-for",
                 "--app=B",

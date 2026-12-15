@@ -13,6 +13,18 @@ struct WindowOwner: Equatable {
         return WindowOwner(pid: pid, started: started)
     }
 
+    /// Verify the owner the caller reserved before waiting. Never resolve
+    /// an old group into a new process with the same name or PID.
+    static func requireReservation(_ expected: JSONValue, current: WindowOwner?,
+                                   live: (pid_t) -> WindowOwner? = WindowOwner.live) throws {
+        guard let current, case let .object(pin) = expected,
+              pin["pid"]?.number == Double(current.pid),
+              pin["started"]?.number.flatMap(UInt64.init(exactly:)) == current.started,
+              live(current.pid) == current else {
+            throw ProviderError.coded("window_stale", "the reserved app restarted or changed while waiting")
+        }
+    }
+
     /// A lookup by number can also return a hidden window. Reuse the
     /// server filter for a fresh observation and require explicit presence.
     func visibleBounds(windowId: CGWindowID, in rows: [[String: Any]]) -> CGRect? {

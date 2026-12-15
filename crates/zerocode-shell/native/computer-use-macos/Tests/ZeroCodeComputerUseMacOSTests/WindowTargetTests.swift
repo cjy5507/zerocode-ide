@@ -4,6 +4,17 @@ import XCTest
 @testable import ZeroCodeComputerUseMacOSCore
 
 final class WindowTargetTests: XCTestCase {
+    func testAQueuedOwnerIsBoundBeforeTheAppLockAndAfterIt() throws {
+        let owner = WindowOwner(pid: 17, started: 200)
+        let pin = JSONValue.object(["pid": .number(17), "started": .number(200)])
+        XCTAssertNoThrow(try WindowOwner.requireReservation(pin, current: owner, live: { _ in owner }))
+        for other in [nil, WindowOwner(pid: 18, started: 200), WindowOwner(pid: 17, started: 201)] {
+            XCTAssertThrowsError(try WindowOwner.requireReservation(pin, current: other, live: { _ in other }))
+            XCTAssertThrowsError(try WindowOwner.requireReservation(pin, current: owner, live: { _ in other }))
+        }
+        XCTAssertThrowsError(try WindowOwner.requireReservation(.null, current: owner, live: { _ in owner }))
+    }
+
     private let a = WindowOwner(pid: 101, started: 1001)
     private let b = WindowOwner(pid: 202, started: 2002)
     private let bounds = CGRect(x: 20, y: 60, width: 400, height: 300)

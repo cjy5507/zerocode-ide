@@ -3568,6 +3568,7 @@ pub(super) async fn computer_loop(
             // the step after which it never acts in them again, asked with the names.
             let mut last_steps = std::collections::HashMap::new();
             let mut groups = Vec::new();
+            let mut owners = computer_use::sequence::Owners::default();
             let mut delay = computer_use::sequence::Delay::default();
             let policy = parsed
                 .as_ref()
@@ -3666,6 +3667,7 @@ pub(super) async fn computer_loop(
                     };
                     last_steps = places.last_steps;
                     groups = places.groups;
+                    owners = places.owners;
                     places.names
                 } else {
                     std::collections::BTreeSet::new()
@@ -3870,6 +3872,7 @@ pub(super) async fn computer_loop(
                         },
                     );
                     let _acting = run_evidence::acting_for(actor);
+                    computer_use::bind_request_owners(owners);
                     let _input_policy = computer_use::input_policy::enter_with(|| {
                         crate::settings_runtime::computer_input_policy(
                             app.state::<AppState>().settings(),
@@ -4215,6 +4218,7 @@ pub(super) async fn computer_loop(
                     },
                     move || {
                         let _queued = policy.map(computer_use::input_policy::enter_captured);
+                        computer_use::bind_request_owners(owners);
                         let _acting = run_evidence::acting_for(actor);
                         desktop_step(
                             &app,
@@ -9176,7 +9180,6 @@ pub(super) fn desktop_wait_for_with(
 ) -> Result<serde_json::Value, computer_use::ComputerUseError> {
     use zerocode_core::computer_use::{
         COMPUTER_WAIT_FOR_POLL_MS, desktop_wait_for_ms, wait_for_retries, wait_for_settled,
-        window_title_matches,
     };
     let absent = params.get("absent").and_then(serde_json::Value::as_bool) == Some(true);
     let wanted_title = params
@@ -9186,16 +9189,18 @@ pub(super) fn desktop_wait_for_with(
     let scoped = ["app", "windowId", "windowIndex"]
         .iter()
         .any(|key| params.get(key).is_some());
+    let title_app = params
+        .get("app")
+        .and_then(serde_json::Value::as_str)
+        .filter(|app| !app.trim().is_empty());
     if wanted_title.is_some()
-        && (scoped
-            || params
-                .get("background")
-                .and_then(serde_json::Value::as_bool)
-                == Some(true))
+        && (params.get("windowId").is_some()
+            || params.get("windowIndex").is_some()
+            || (title_app.is_none() && (scoped || params["background"] == true)))
     {
         return Err(computer_use::ComputerUseError::new(
             zerocode_core::computer_use_protocol::error_code::INVALID_ARGUMENT,
-            "a title wait cannot honor app/window or background scope; use a scoped element condition",
+            "a background title wait needs --app. A title cannot be combined with a window ID or index",
         ));
     }
     let (budget_ms, capped) =
@@ -9228,32 +9233,18 @@ pub(super) fn desktop_wait_for_with(
         let seen = if unchanged {
             Ok(last_read.clone())
         } else if let Some(title) = wanted_title.as_deref() {
-            helper("listAllWindows", serde_json::json!({})).map(|answer| {
-                let windows = answer
-                    .get("windows")
-                    .and_then(serde_json::Value::as_array)
-                    .cloned()
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter(|window| {
-                        // ZeroCode's own window is never the one waited for:
-                        // "Code" is in its title.
-                        window.get("own").and_then(serde_json::Value::as_bool) != Some(true)
-                            && window
-                                .get("title")
-                                .and_then(serde_json::Value::as_str)
-                                .is_some_and(|shown| window_title_matches(shown, title))
-                    })
-                    .collect::<Vec<_>>();
-                serde_json::json!({ "matches": windows })
-            })
+            let listing = match title_app {
+                Some(app) => helper("listWindows", serde_json::json!({"app": app})),
+                None => helper("listAllWindows", serde_json::json!({})),
+            };
+            listing.and_then(|answer| title_observation(answer, title_app, title))
         } else {
             let asked = computer_use::eye::reading_with(memory, &probe, helper);
             helper("findElements", asked)
         };
         let seen = match seen {
             Ok(answer) => {
-                if scoped {
+                if scoped && wanted_title.is_none() {
                     checked_wait_scope(params, &answer)?;
                 }
                 excluded_regions = answer
@@ -9311,6 +9302,59 @@ pub(super) fn desktop_wait_for_with(
         }
         sleep(poll);
     }
+}
+
+/// Preserve app scope even when there are no matches. A missing list or
+/// a row without proof of ownership cannot establish that a title is gone.
+fn title_observation(
+    mut answer: serde_json::Value,
+    title_app: Option<&str>,
+    title: &str,
+) -> Result<serde_json::Value, computer_use::ComputerUseError> {
+    use zerocode_core::computer_use::window_title_matches;
+    let invalid = || {
+        computer_use::ComputerUseError::new(
+            "window_scope_unverified",
+            "the window list did not prove its app or windows",
+        )
+    };
+    let owner = title_app
+        .map(|app| {
+            use zerocode_core::computer_use_protocol::identity::AppQuery;
+            let pid = answer["app"]["pid"]
+                .as_u64()
+                .filter(|pid| *pid > 0)
+                .ok_or_else(invalid)?;
+            if let AppQuery::Pid(requested) = AppQuery::parse(app)?
+                && u64::from(requested) != pid
+            {
+                return Err(invalid());
+            }
+            Ok(pid)
+        })
+        .transpose()?;
+    let mut windows = answer["windows"].take();
+    let rows = windows.as_array_mut().ok_or_else(invalid)?;
+    if let Some(pid) = owner
+        && rows.iter().any(|row| {
+            row["app"]["pid"] != pid
+                || row["id"].as_u64().is_none_or(|n| n == 0)
+                || !row["title"].is_string()
+        })
+    {
+        return Err(invalid());
+    }
+    rows.retain(|window| {
+        window["own"] != true
+            && window["title"]
+                .as_str()
+                .is_some_and(|shown| window_title_matches(shown, title))
+    });
+    let mut result = serde_json::json!({"matches": windows});
+    if owner.is_some() {
+        result["app"] = answer["app"].take();
+    }
+    Ok(result)
 }
 
 fn checked_wait_scope(

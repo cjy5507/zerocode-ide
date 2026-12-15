@@ -157,6 +157,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_refused_recipe_omits_parameters_from_the_log_and_operator_state() {
+        let payload = serde_json::json!({"text-2":"private recipe input"}).to_string();
+        for params in [
+            vec!["--params".to_owned(), payload.clone()],
+            vec![format!("--params={payload}")],
+        ] {
+            let mut argv = vec!["recipe-run".to_owned(), "--name".into(), "demo".into()];
+            argv.extend(params);
+            let line = crate::run_evidence::redacted("computer", &argv);
+            assert!(!line.join(" ").contains("private recipe input"));
+            let mut state = OperatorState::default();
+            state.note_action("recipe-run", &fingerprint(&argv), false, Some("stopped"), 1);
+            let status = serde_json::to_string(&state).expect("the persisted state");
+            assert!(!status.contains("private recipe input"));
+            assert!(status.contains("demo"));
+        }
+    }
+
+    #[test]
     fn a_refused_parent_never_records_nested_form_values() {
         let text = "private form fixture";
         let steps = serde_json::json!([

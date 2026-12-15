@@ -231,6 +231,50 @@ pub struct Places {
     pub last_steps: HashMap<usize, Vec<String>>,
     /// Groups in request order, including read-only groups.
     pub groups: Vec<Group>,
+    pub owners: Owners,
+}
+
+/// Process identities resolved before queuing, shared across a request's
+/// worker threads. The app name remains intact for authorization and logs.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Owners(Arc<HashMap<String, Value>>);
+
+impl Owners {
+    pub(super) fn pin(&self, params: &mut Value) {
+        if self.0.is_empty() {
+            return;
+        }
+        if let Some(owner) = self.0.get(&asked_by(params)) {
+            params["requestOwner"] = owner.clone();
+        }
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    fn record(&mut self, params: &Value, lane: &str, started: u64) -> Option<()> {
+        let pid = lane
+            .strip_prefix("pid:")?
+            .parse::<i32>()
+            .ok()
+            .filter(|pid| *pid > 0)?;
+        if !(1..(1_u64 << f64::MANTISSA_DIGITS)).contains(&started) {
+            return None;
+        }
+        let owner = json!({"pid":pid,"started":started});
+        let pins = Arc::make_mut(&mut self.0);
+        // An alias, an explicit pid and clicks derived from a mark must
+        // agree. A changed process during lookup invalidates this request.
+        let keys = [asked_by(params), format!("app:{lane}")];
+        if keys
+            .iter()
+            .any(|key| pins.get(key).is_some_and(|held| held != &owner))
+        {
+            return None;
+        }
+        for key in keys {
+            pins.insert(key, owner.clone());
+        }
+        Some(())
+    }
 }
 
 /// Earlier groups touching the same resource must finish first. Release
@@ -270,11 +314,14 @@ impl Parallel {
 #[must_use]
 pub fn places_of(command: &ComputerCommand, root: &Path) -> Option<Places> {
     let opens = command.method.opens_something() || command.method == ComputerMethod::RecipeRun;
-    resolved_by(
+    let owners = RefCell::new(Owners::default());
+    let mut places = resolved_by(
         command,
-        &|params| the_helpers_name(params, opens),
+        &|params| the_helpers_name(params, opens, &owners),
         &|recipe| apps_a_recipe_names(recipe, root),
-    )
+    )?;
+    places.owners = owners.into_inner();
+    Some(places)
 }
 
 /// One answer for each way a place is written within one request. Asking the
@@ -375,7 +422,13 @@ fn visit_resources(
 ) -> Option<()> {
     let step = parse_command(words).ok()?;
     let acts = step.method.acts();
-    if acts || step.method.looks_at_an_app() || step.method == ComputerMethod::WaitFor {
+    if step.method == ComputerMethod::WaitFor {
+        // An earlier click may be what opens the app. A passive wait can
+        // discover it later, but no write is ever granted an unknown owner.
+        if let Some(name) = asked.name(&step.params) {
+            visit(name, false);
+        }
+    } else if acts || step.method.looks_at_an_app() {
         visit(asked.name(&step.params)?, acts);
     }
     if uses_desktop(&step) {
@@ -422,6 +475,7 @@ fn parallel_places(command: &ComputerCommand, asked: &AskedOnce<'_>) -> Option<P
 fn named_app(params: &Value) -> Option<String> {
     params
         .get("app")
+        .or_else(|| params.get("borrowApp"))
         .and_then(Value::as_str)
         .map(str::to_owned)
         .or_else(|| {
@@ -432,9 +486,7 @@ fn named_app(params: &Value) -> Option<String> {
         })
 }
 
-/// The lane of an app written by its process number (`pid:N`): the helper
-/// names that lane by the number itself (`RequestLane`, `parsePid`), so the
-/// window needs no round trip to learn it. `None` for any other spelling.
+/// Normalize a process-number spelling before comparing it to the helper's reply.
 #[cfg(any(target_os = "macos", test))]
 fn pid_lane(app: &str) -> Option<String> {
     use zerocode_core::computer_use_protocol::identity::AppQuery;
@@ -450,12 +502,11 @@ fn pid_lane(app: &str) -> Option<String> {
 fn resolved_name(
     params: &Value,
     opens: bool,
+    owners: &RefCell<Owners>,
     request: impl FnOnce(Value) -> Option<Value>,
 ) -> Option<String> {
     let app = named_app(params);
-    if let Some(pid) = app.as_deref().and_then(pid_lane) {
-        return Some(pid);
-    }
+    let expected = app.as_deref().and_then(pid_lane);
     let ask = if let Some(app) = app {
         json!({ "app": app })
     } else if let Some(window) = params.get("windowId") {
@@ -470,29 +521,41 @@ fn resolved_name(
     if opens && key.starts_with("app:") {
         return Some(DESKTOP.to_owned());
     }
-    pid_lane(key)
+    let lane = pid_lane(key)?;
+    if expected.as_ref().is_some_and(|pid| *pid != lane) {
+        return None;
+    }
+    owners
+        .borrow_mut()
+        .record(params, &lane, answer["processStart"].as_u64()?)?;
+    Some(lane)
 }
 
 #[cfg(all(target_os = "macos", not(test)))]
-fn the_helpers_name(params: &Value, opens: bool) -> Option<String> {
-    use super::session::ProviderSession as _;
-    resolved_name(params, opens, |asked| {
-        super::standing_session()
-            .ok()?
-            .request("appKey", asked)
-            .ok()
+fn the_helpers_name(params: &Value, opens: bool, owners: &RefCell<Owners>) -> Option<String> {
+    use super::session::{ProviderSession as _, SessionFailure};
+    resolved_name(params, opens, owners, |asked| {
+        let session = super::standing_session().ok()?;
+        match session.request("appKey", asked) {
+            Ok(answer) => Some(answer),
+            Err(SessionFailure::Provider(_)) => None,
+            Err(SessionFailure::Transport(error)) => {
+                let _ = super::discard(&session, error);
+                None
+            }
+        }
     })
 }
 
 #[cfg(all(not(target_os = "macos"), not(test)))]
-fn the_helpers_name(_: &Value, _: bool) -> Option<String> {
+fn the_helpers_name(_: &Value, _: bool, _: &RefCell<Owners>) -> Option<String> {
     // These providers use shared desktop input even for app commands.
     super::input_policy::ensure_current().ok()?;
     Some(DESKTOP.to_owned())
 }
 
 #[cfg(test)]
-fn the_helpers_name(params: &Value, _: bool) -> Option<String> {
+fn the_helpers_name(params: &Value, _: bool, _: &RefCell<Owners>) -> Option<String> {
     Some(written_name(params))
 }
 
@@ -1038,23 +1101,63 @@ mod tests {
     #[test]
     fn a_failed_lookup_never_treats_a_spelling_as_an_independent_app() {
         let app = json!({ "app": "Fixture" });
+        let owners = RefCell::new(Owners::default());
         for reply in [
             None,
             Some(json!({})),
             Some(json!({"key":"app:fixture"})),
             Some(json!({"key":"desktop"})),
+            Some(json!({"key":"pid:17"})),
         ] {
-            assert_eq!(resolved_name(&app, false, |_| reply), None);
+            assert_eq!(resolved_name(&app, false, &owners, |_| reply), None);
         }
-        let pid = resolved_name(&app, false, |_| Some(json!({"key":"pid:17"})));
-        assert_eq!(pid.as_deref(), Some("pid:17"));
+        let resolve = |params: &Value, start: u64| {
+            resolved_name(params, false, &owners, |_| {
+                Some(json!({"key":"pid:17","processStart":start}))
+            })
+        };
+        assert_eq!(resolve(&app, 1).as_deref(), Some("pid:17"));
         assert_eq!(
-            resolved_name(&json!({"app":"pid:17"}), false, |_| panic!("local")),
-            pid
+            resolve(&json!({"app":"pid:17"}), 1).as_deref(),
+            Some("pid:17")
         );
+        assert!(resolve(&json!({"app":"pid:18"}), 1).is_none());
+        assert!(
+            resolve(&json!({"app":"alias"}), 2).is_none(),
+            "the PID was reused"
+        );
+        let mut input = json!({"borrowApp":"Fixture"});
+        owners.borrow().pin(&mut input);
+        assert_eq!(input["requestOwner"], json!({"pid":17, "started":1}));
         assert_eq!(
-            resolved_name(&app, true, |_| Some(json!({"key":"app:fixture"}))).as_deref(),
+            resolved_name(&app, true, &owners, |_| Some(json!({"key":"app:fixture"}))).as_deref(),
             Some(DESKTOP)
+        );
+    }
+
+    #[test]
+    fn an_app_can_appear_during_a_passive_wait_but_a_missing_writer_fails_preflight() {
+        let launch = ["click", "--app", "A", "--x", "1", "--y", "2"];
+        let wait = [
+            "wait-for",
+            "--app",
+            "B",
+            "--text",
+            "Ready",
+            "--timeout-ms",
+            "100",
+        ];
+        let resolve = |params: &Value| (params["app"] == "A").then(|| "pid:1".to_string());
+        let check = |request: ComputerCommand| resolved_by(&request, &resolve, &|_| Vec::new());
+        let places = check(batch(&[&launch, &wait])).expect("B need not exist yet");
+        assert_eq!(places.names, BTreeSet::from(["pid:1".to_owned()]));
+        assert!(
+            check(batch(&[
+                &launch,
+                &wait,
+                &["type-text", "--app", "B", "--text", "input"]
+            ]))
+            .is_none()
         );
     }
 

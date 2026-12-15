@@ -992,7 +992,7 @@ struct ReflexLeafRunner {
             children: UInt64(chord.downs(route: .desktop).count + chord.ups(route: .desktop).count), limits: limits
         )
         decided(target, lease, on: source, &draft)
-        func checkedFrame() throws -> ReflexSightings.Seen {
+        func checkedFrame() throws -> (ReflexSightings.Seen, ReflexTarget) {
             let (frame, now) = try newer(than: lease, evidence: evidence, draft: &draft)
             guard case let (_, moved)? = frame.sighting(of: leaf.detector, track: target.track_id) else {
                 throw Halt.outcome(.moved)
@@ -1001,13 +1001,18 @@ struct ReflexLeafRunner {
             guard lease.permits(frame.frame, now_host_ns: now, input: .key_press, limits: limits) else {
                 throw Halt.outcome(.lease)
             }
-            return frame
+            return (frame, moved)
         }
-        _ = try checkedFrame()
+        let (before, visible) = try checkedFrame()
+        // A matching colour could belong to an overlapping window. A key
+        // must be based on a point owned by the intended app too.
+        let x = Double(visible.point_x), y = Double(visible.point_y)
+        try within(.key_press, at: before.frame.point(ofPixelX: x, y: y), &draft)
         // Checking focus can block. Read the newest evidence and the clock
         // again after it returns, before a single modifier or key goes out.
         guard try keyRoute(&draft) == process else { throw Halt.outcome(.scope) }
-        let frame = try checkedFrame()
+        let (frame, current) = try checkedFrame()
+        guard current.roi.contains(x: x, y: y) else { throw Halt.outcome(.moved) }
         let route = HandRoute.process(process)
         let ups = chord.ups(route: route)
         do {

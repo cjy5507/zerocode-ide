@@ -216,7 +216,12 @@ pub fn call(method: &str, params: Value) -> Result<Value, ComputerUseError> {
         return answer;
     }
     let params = input_policy::current().prepare_provider(method, params)?;
-    let (params, card_held_the_borrow) = keep_off_the_desk(params, confirm::asking())?;
+    let (mut params, card_held_the_borrow) = keep_off_the_desk(params, confirm::asking())?;
+    REQUEST_SCOPE.with(|slot| {
+        if let Some(scope) = slot.borrow().as_ref() {
+            scope.owners.pin(&mut params);
+        }
+    });
     if let Some(params) = params.as_object() {
         zerocode_core::computer_use_protocol::execution::validate(method, params)?;
     }
@@ -455,6 +460,7 @@ pub(super) fn shutdown_session(token: StandingSessionToken) {
 
 #[derive(Clone)]
 pub(crate) struct CapturedRequestScope {
+    owners: sequence::Owners,
     deadline_at: std::time::Instant,
     caller_alive: Arc<dyn Fn() -> bool + Send + Sync>,
 }
@@ -614,11 +620,21 @@ pub(crate) fn enter_request_scope(
         .checked_add(std::time::Duration::from_millis(deadline_ms))
         .unwrap_or(received_at);
     let next = CapturedRequestScope {
+        owners: sequence::Owners::default(),
         deadline_at,
         caller_alive: Arc::new(caller_alive),
     };
     let prev = REQUEST_SCOPE.with(|slot| slot.borrow_mut().replace(next));
     RequestScopeGuard(prev)
+}
+
+/// The same reservations follow the request into every parallel group.
+pub(crate) fn bind_request_owners(owners: sequence::Owners) {
+    REQUEST_SCOPE.with(|slot| {
+        if let Some(scope) = slot.borrow_mut().as_mut() {
+            scope.owners = owners;
+        }
+    });
 }
 
 #[must_use]

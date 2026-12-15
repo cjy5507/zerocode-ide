@@ -40,6 +40,7 @@ pub fn value_positions(tool: &str, argv: &[String]) -> Vec<usize> {
             .filter(|&at| !matches!(argv[at].as_str(), "--commands" | "--background" | "--json"))
             .collect();
     }
+    let recipe = method == Some(ComputerMethod::RecipeRun);
     let needle = matches!(
         method,
         Some(ComputerMethod::Click | ComputerMethod::Find | ComputerMethod::WaitFor)
@@ -51,6 +52,9 @@ pub fn value_positions(tool: &str, argv: &[String]) -> Vec<usize> {
     (0..argv.len())
         .filter(|&index| {
             browser_text && index + 1 == argv.len()
+                || recipe
+                    && ((index > 0 && argv[index - 1] == "--params")
+                        || argv[index].starts_with("--params="))
                 || !needle && index > 0 && matches!(argv[index - 1].as_str(), "--text" | "--value")
                 || index > 0 && argv[index - 1] == crate::computer_sheet::SHEET_CELLS_FLAG
         })

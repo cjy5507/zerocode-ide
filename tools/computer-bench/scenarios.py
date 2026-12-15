@@ -328,8 +328,9 @@ def quit_own(step, shim, values, state):
     if own is None or now != own:
         return f"{app} left running: it is not the process this run opened"
     shim(["quit", "--app", app])
-    gone = shim(["wait-for", "--app", app, "--window", step.get("title") or app, "--absent", "--timeout-ms", str(values["quit_wait_ms"])])
-    if ok(gone) and exited(app, values["quit_wait_ms"]):
+    # Once the process exits it cannot answer a scoped title query.
+    # Waiting for that query first would charge the full timeout twice.
+    if exited(app, values["quit_wait_ms"]):
         return None
     seen = matching_windows(shim, app, "")
     own_titles = step.get("titles") or [step.get("title") or app]

@@ -11,10 +11,13 @@ final class KeyRouting: ReflexInputBoundary, @unchecked Sendable {
     private let routes: [ReflexKeyRoute]
     private var asks = 0
     var onRecheck: (() -> Void)?
+    var covered = false
 
     init(_ routes: ReflexKeyRoute...) { self.routes = routes }
 
-    func refusal(_ input: ReflexLeaseInput, at point: SmoothPointerPath.Point) -> String? { nil }
+    func refusal(_ input: ReflexLeaseInput, at point: SmoothPointerPath.Point) -> String? {
+        covered && input == .key_press ? "foreign window" : nil
+    }
 
     func keyRoute(maxWaitNs: UInt64) -> ReflexKeyRoute {
         lock.lock()
@@ -76,6 +79,18 @@ final class ReflexPressTests: XCTestCase {
     /// — the modifier down, the key down and up under it, the modifier up — on
     /// one admission, once a capture newer than the one that decided it still
     /// shows its target; the receipt names the key and what it held.
+    func test_matching_pixels_over_the_app_cannot_trigger_a_key() throws {
+        let rig = try LeafRig()
+        rig.decide()
+        rig.showBall()
+        let boundary = KeyRouting(.process(42))
+        boundary.covered = true
+        let receipt = try rig.runner(boundary: boundary).run(keyLeaf(ctrlOne), index: 0)
+        XCTAssertEqual(receipt.outcome, .scope)
+        XCTAssertEqual(receipt.reason, "foreign window")
+        XCTAssertTrue(rig.poster.events.isEmpty)
+    }
+
     func test_a_slow_key_destination_check_cannot_press_on_expired_or_replaced_evidence() throws {
         for expired in [false, true] {
             let rig = try LeafRig()

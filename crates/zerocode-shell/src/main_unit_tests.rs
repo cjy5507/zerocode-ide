@@ -35840,9 +35840,9 @@ mod desktop_wait_for_tests {
     }
 
     #[test]
-    fn backend_title_scope_is_rejected_before_any_helper_call() {
+    fn invalid_title_scopes_are_rejected_before_any_helper_call() {
         for scope in [
-            json!({"app":"Fixture"}),
+            json!({"app":"","background":true}),
             json!({"windowId":41}),
             json!({"windowIndex":0}),
             json!({"background":true}),
@@ -35859,6 +35859,45 @@ mod desktop_wait_for_tests {
                 .unwrap_err();
                 assert_eq!(error.code, error_code::INVALID_ARGUMENT);
             }
+        }
+    }
+
+    #[test]
+    fn scoped_title_waits_read_only_the_requested_app_and_reject_unproved_absence() {
+        let request = json!({"app":"pid:41","window":"Document","background":true});
+        for absent in [false, true] {
+            let mut params = request.clone();
+            params["absent"] = json!(absent);
+            let result = probe(&params, &mut |method, ask| {
+                assert_eq!(method, "listWindows");
+                assert_eq!(ask, json!({"app":"pid:41"}));
+                let mut rows = vec![json!({"id":1,"app":{"pid":41},"title":"Other"})];
+                if !absent {
+                    rows.push(json!({"id":2,"app":{"pid":41},"title":"My document"}));
+                }
+                Ok(json!({"app":{"name":"Fixture","pid":41},"windows":rows}))
+            })
+            .expect("a scoped title");
+            assert_eq!(result["satisfied"], true);
+            assert_eq!(result["app"]["pid"], 41);
+            assert_eq!(
+                result["matches"].as_array().unwrap().len(),
+                usize::from(!absent)
+            );
+        }
+        let mut missing = request;
+        missing["absent"] = true.into();
+        for invalid in [
+            json!({"app":{"pid":41}}),
+            json!({"app":{"pid":42},"windows":[]}),
+            json!({"app":{"pid":41},"windows":[{"id":1,"app":{"pid":42},"title":"Other"}]}),
+        ] {
+            let error = probe(&missing, &mut |method, _| {
+                assert_eq!(method, "listWindows");
+                Ok(invalid.clone())
+            })
+            .expect_err("no absence without proof");
+            assert_eq!(error.code, "window_scope_unverified");
         }
     }
 
