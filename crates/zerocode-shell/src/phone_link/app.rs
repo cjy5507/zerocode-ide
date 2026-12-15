@@ -1160,6 +1160,10 @@ mod tests {
     /// A phone's token that a test writes into a book itself.
     const PHONE_TOKEN: &str = "fixture-token-phone";
     const PHONE: &str = "d-phone";
+    /// A second phone's token that a test writes into a book: one that
+    /// answers and approves no bot.
+    const ANSWERER_TOKEN: &str = "fixture-token-answerer";
+    const ANSWERER: &str = "d-answerer";
 
     /// This PC, as a test reads it: the pairing cards it was shown, the
     /// ones closed, and how far its clock has moved past 1 s.
@@ -1438,6 +1442,50 @@ mod tests {
         }
         home.persist(&serving.core).expect("the pairing is written");
         roads.shut();
+    }
+
+    /// [`start_with_phone`], with that phone allowed to approve bots as well
+    /// and a second, [`ANSWERER_TOKEN`]'s, allowed to answer: the window
+    /// closes on both.
+    fn start_with_approver(home: &Home, pc: &Arc<Pc>) {
+        let roads = Roads::new();
+        let serving = up(&roads, home, pc, true).expect("the person's start");
+        {
+            let mut book = serving.core.book.lock().unwrap();
+            book.pair("Phone", PHONE_TOKEN, PHONE.into(), 1_000);
+            assert!(book.set_can_answer(PHONE, true));
+            assert!(book.set_can_approve_bots(PHONE, true));
+            book.pair("Answerer", ANSWERER_TOKEN, ANSWERER.into(), 1_000);
+            assert!(book.set_can_answer(ANSWERER, true));
+        }
+        home.persist(&serving.core).expect("the grants are written");
+        roads.shut();
+    }
+
+    /// What the bot approval list tells `token`'s phone: its status, and
+    /// whether the phone may answer and approve bots.
+    fn grants(core: &Core, pc: &Pc, token: &str) -> (u16, bool, bool) {
+        let answer = core.handle(pc, &api("GET", "/api/bots/approvals", token));
+        let json: serde_json::Value =
+            serde_json::from_slice(&answer.body).unwrap_or(serde_json::Value::Null);
+        (
+            answer.status,
+            json["canAnswer"] == true,
+            json["canApproveBots"] == true,
+        )
+    }
+
+    /// `token`'s phone allows a bot's waiting approval, as the phone app
+    /// sends it: the status and its error word. A phone the PC lets approve
+    /// reaches the window, which holds no such approval (`404 not-found`).
+    fn approve(core: &Core, pc: &Pc, token: &str) -> (u16, String) {
+        let mut request = api("POST", "/api/bots/approvals/resolve", token);
+        request.body = br#"{"approvalId":"approval-1","decision":"allow_once"}"#.to_vec();
+        let answer = core.handle(pc, &request);
+        let json: serde_json::Value =
+            serde_json::from_slice(&answer.body).unwrap_or(serde_json::Value::Null);
+        let word = json["error"].as_str().unwrap_or_default().to_string();
+        (answer.status, word)
     }
 
     /// A restart's open of the book in `dir`, binding nothing: its core, or
@@ -2702,6 +2750,216 @@ mod tests {
         assert_eq!(
             restart(dir.path(), &store, None).err(),
             Some(road::CANCELLED)
+        );
+    }
+
+    /// A phone's bot approval taken back — the phone revoked, its bot
+    /// approval or its answers turned off — while the credential store can
+    /// neither change nor delete the book's seal or the leaf, and the book
+    /// stays on disk as it was: the running road ends every pairing and
+    /// answers so, and the next start, which finds that book and that seal,
+    /// brings the bot approval back for no phone, though the window closed
+    /// after the failure with the store working again.
+    #[tokio::test]
+    async fn a_bot_approval_the_pc_could_not_take_back_never_comes_back_at_the_next_start() {
+        let changes: [(&str, fn(&mut book::Book) -> bool); 3] = [
+            ("a revoke", |book: &mut book::Book| book.revoke(PHONE)),
+            ("a bot approval turned off", |book: &mut book::Book| {
+                book.set_can_approve_bots(PHONE, false)
+            }),
+            ("answers turned off", |book: &mut book::Book| {
+                book.set_can_answer(PHONE, false)
+            }),
+        ];
+        for (what, change) in changes {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let store = Arc::new(MemorySecretStore::default());
+            let pc = Arc::new(Pc::default());
+            start_with_approver(&home_in(dir.path(), &store, true, None), &pc);
+            let home = home_in(dir.path(), &store, false, None);
+            let roads = Roads::new();
+            let serving = up(&roads, &home, &pc, false).expect("an ordinary restart");
+            assert_eq!(
+                approve(&serving.core, &pc, PHONE_TOKEN),
+                (404, "not-found".to_string()),
+                "a restart after the window closed lost the bot approval the PC gave"
+            );
+            assert_eq!(
+                grants(&serving.core, &pc, ANSWERER_TOKEN),
+                (200, true, false)
+            );
+
+            let before = std::fs::read(&home.path).expect("the book");
+            let sealed = store.secret(SEAL_ACCOUNT).expect("the seal");
+            store.fail(SecretOperation::Write, SecretStoreErrorKind::Unavailable);
+            store.fail(SecretOperation::Delete, SecretStoreErrorKind::Unavailable);
+            let changed = change(&mut serving.core.book.lock().unwrap());
+            assert!(changed, "{what} changed nothing");
+            assert_eq!(
+                home.persist(&serving.core),
+                Err(UNSAVED.to_string()),
+                "{what} that could not be written answered as written"
+            );
+            for token in [PHONE_TOKEN, ANSWERER_TOKEN] {
+                assert_eq!(
+                    status_of(&serving.core, &pc, token).0,
+                    401,
+                    "after {what} that could not be written a phone still read"
+                );
+            }
+            let answering = serving.core.handle(
+                pc.as_ref(),
+                &api("POST", "/api/panes/answer", ANSWERER_TOKEN),
+            );
+            assert_eq!(answering.status, 401, "after {what} a phone still answered");
+            assert_eq!(
+                approve(&serving.core, &pc, PHONE_TOKEN),
+                (401, "token".to_string()),
+                "after {what} that could not be written the phone still approved a bot"
+            );
+            assert_eq!(
+                store.secret(SEAL_ACCOUNT),
+                Some(sealed.clone()),
+                "the store changed the seal it was to refuse"
+            );
+            assert!(store.secret(IDENTITY_ACCOUNT).is_some());
+            // The book could not be removed either: it stays as it was.
+            std::fs::write(&home.path, &before).expect("the book as it was");
+            store.allow(SecretOperation::Write);
+            store.allow(SecretOperation::Delete);
+            roads.shut();
+            assert_eq!(
+                store.secret(SEAL_ACCOUNT),
+                Some(sealed),
+                "the window's close after {what} that could not be written sealed again"
+            );
+
+            let roads = Roads::new();
+            let serving = up(&roads, &home, &pc, false).expect("the next start");
+            let word = approve(&serving.core, &pc, PHONE_TOKEN);
+            assert!(
+                matches!(
+                    (word.0, word.1.as_str()),
+                    (401, "token") | (403, "bot-approval-not-allowed")
+                ),
+                "{what} not written down, the next start let the phone approve a bot: {word:?}"
+            );
+            assert!(
+                !grants(&serving.core, &pc, PHONE_TOKEN).2,
+                "after {what} the phone was told it may approve bots at the next start"
+            );
+            roads.shut();
+        }
+    }
+
+    /// A phone's bot approval comes back with a start only from a book the
+    /// window closed on, as often as it closes; a road that stopped without
+    /// the window's close, as a crash leaves it, brings its phones back
+    /// without it. The approval given again comes back after the next close;
+    /// a book the window closed on, put back after a later change, brings
+    /// nothing back; a book that grants no bot approval comes back with no
+    /// write to the store; and after the person's off nothing comes back.
+    #[tokio::test]
+    async fn a_bot_approval_comes_back_only_from_a_book_the_window_closed_on() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Arc::new(MemorySecretStore::default());
+        let pc = Arc::new(Pc::default());
+        start_with_approver(&home_in(dir.path(), &store, true, None), &pc);
+        let home = home_in(dir.path(), &store, false, None);
+        for _ in 0..2 {
+            let roads = Roads::new();
+            let serving = up(&roads, &home, &pc, false).expect("a restart after a close");
+            assert_eq!(
+                approve(&serving.core, &pc, PHONE_TOKEN),
+                (404, "not-found".to_string()),
+                "a restart after the window closed lost the bot approval"
+            );
+            assert_eq!(
+                grants(&serving.core, &pc, ANSWERER_TOKEN),
+                (200, true, false)
+            );
+            assert!(matches!(roads.shut(), road::Off::Stopped(None)));
+        }
+
+        let roads = Roads::new();
+        up(&roads, &home, &pc, false).expect("a restart after a close");
+        // The road stops without the window's close, as a crash leaves it.
+        roads.turn_off();
+        let roads = Roads::new();
+        let serving = up(&roads, &home, &pc, false).expect("a restart after a crash");
+        assert_eq!(
+            approve(&serving.core, &pc, PHONE_TOKEN),
+            (403, "bot-approval-not-allowed".to_string()),
+            "a bot approval came back after a road stopped without the close"
+        );
+        assert_eq!(
+            grants(&serving.core, &pc, PHONE_TOKEN),
+            (200, true, false),
+            "a crash cost the phone more than its bot approval"
+        );
+        assert_eq!(
+            grants(&serving.core, &pc, ANSWERER_TOKEN),
+            (200, true, false)
+        );
+
+        assert!(
+            serving
+                .core
+                .book
+                .lock()
+                .unwrap()
+                .set_can_approve_bots(PHONE, true)
+        );
+        home.persist(&serving.core)
+            .expect("the bot approval given again is written");
+        roads.shut();
+        let closed_on = std::fs::read(&home.path).expect("the book the window closed on");
+        let roads = Roads::new();
+        let serving = up(&roads, &home, &pc, false).expect("a restart after a close");
+        assert_eq!(
+            approve(&serving.core, &pc, PHONE_TOKEN),
+            (404, "not-found".to_string()),
+            "a bot approval given again did not come back after a close"
+        );
+
+        assert!(
+            serving
+                .core
+                .book
+                .lock()
+                .unwrap()
+                .set_can_approve_bots(PHONE, false)
+        );
+        home.persist(&serving.core)
+            .expect("the bot approval taken back is written");
+        roads.shut();
+        let taken_back = std::fs::read(&home.path).expect("the book");
+        std::fs::write(&home.path, &closed_on).expect("the book the window closed on");
+        assert_eq!(
+            restart(dir.path(), &store, None).err(),
+            Some(road::CANCELLED),
+            "a book the window closed on, put back after a change, came back"
+        );
+
+        std::fs::write(&home.path, &taken_back).expect("the book as written");
+        store.fail(SecretOperation::Write, SecretStoreErrorKind::Unavailable);
+        let roads = Roads::new();
+        let serving = up(&roads, &home, &pc, false).expect("a restart with no store write");
+        store.allow(SecretOperation::Write);
+        assert_eq!(
+            approve(&serving.core, &pc, PHONE_TOKEN),
+            (403, "bot-approval-not-allowed".to_string())
+        );
+        assert_eq!(grants(&serving.core, &pc, PHONE_TOKEN), (200, true, false));
+
+        let mut disarmed = None;
+        let off = roads.turn_off_with(|| disarmed = Some(home.disarm()));
+        assert!(matches!(off, road::Off::Stopped(None)));
+        assert_eq!(disarmed, Some(Ok(())));
+        assert_eq!(
+            up(&roads, &home, &pc, false).err(),
+            Some(road::CANCELLED),
+            "a restart after the person's off brought the road back"
         );
     }
 
