@@ -9,6 +9,11 @@
   const { language, phoneT } = self.PHONE_I18N;
   const TOKEN_KEY = "zerocode.phone.token";
   const POLL_MS = 5000;
+  /* The longest instruction the PC takes, in UTF-8 bytes. */
+  const INSTRUCT_BYTES = 1000;
+  /* What an instruction may not hold: C0 and C1 controls (a line break among
+   * them), the line and paragraph separators and the bidi overrides. */
+  const CONTROL = /[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]/u;
   const lang = language(navigator.languages?.length ? navigator.languages : [navigator.language]);
   const t = (key, vars) => phoneT(lang, key, vars);
   const el = (id) => document.getElementById(id);
@@ -31,6 +36,16 @@
   /* The question each pane's answer was taken for: it stays closed until a
    * list shows that pane on another question or none. */
   const answered = new Map();
+  /* What a phone allowed to instruct is writing to each agent, by pane, for
+   * the key the list gave that row: in memory alone, never stored or logged,
+   * and gone with the key, the permission or the pairing. */
+  const orders = new Map();
+  /* The stop for the PC's Computer Use, one request at a time. */
+  let stop = { sending: false, note: "", at: 0 };
+  /* Whether the last list let this phone instruct, and whether a later list
+   * of the same pairing took that away. */
+  let instructing = false;
+  let revoked = false;
 
   function readToken() {
     try { return localStorage.getItem(TOKEN_KEY); } catch { return null; }
@@ -142,6 +157,11 @@
     drawn = "";
     drafts.clear();
     answered.clear();
+    orders.clear();
+    stop = { sending: false, note: "", at: 0 };
+    instructing = false;
+    revoked = false;
+    paintStop(false);
     el("phone-groups").replaceChildren();
     el("phone-updated").textContent = "";
     show("phone-list-empty", false);
@@ -241,7 +261,7 @@
     return words.filter(Boolean).join(" · ");
   }
 
-  function row(pane, nowMs, canAnswer) {
+  function row(pane, nowMs, view) {
     const item = document.createElement("li");
     item.className = "phone-row";
     item.dataset.group = pane.group;
@@ -253,14 +273,16 @@
     text.className = "phone-row-text";
     const title = document.createElement("p");
     title.className = "phone-row-title";
+    title.id = `phone-title-${pane.id}`;
     title.textContent = pane.task ? `${pane.name} · ${pane.task}` : pane.name;
     const sub = document.createElement("p");
     sub.className = "phone-row-sub";
     sub.textContent = rowSub(pane, nowMs);
     text.append(title, sub);
-    if (canAnswer && pane.group === "attention" && pane.question && drafts.has(pane.id)) {
+    if (view.canAnswer && pane.group === "attention" && pane.question && drafts.has(pane.id)) {
       text.append(questionCard(pane));
     }
+    if (orders.has(pane.id)) text.append(orderPart(pane, view.targets));
     item.append(mark, text);
     return item;
   }
@@ -301,9 +323,14 @@
     }
   }
 
-  /* The row whose answer box holds the focus, while its question stands. */
+  /* The row whose answer box holds the focus, while its question stands, or
+   * whose instruction holds it anywhere, while its key stands. */
   function typingRow() {
     const active = document.activeElement;
+    const order = active?.closest?.(".phone-order");
+    if (order) {
+      return orders.get(order.dataset.paneId)?.key === order.dataset.key ? order.closest(".phone-row") : null;
+    }
     const card = active?.tagName === "INPUT" ? active.closest(".phone-answer") : null;
     return card && drafts.get(card.dataset.paneId)?.questionId === card.dataset.questionId
       ? card.closest(".phone-row")
@@ -442,7 +469,9 @@
       draft.submitting = false;
       const code = value?.error;
       if (status === 409) {
-        draft.error = code === "answer-in-flight" ? t("answer.inFlight") : t("answer.changed");
+        // A device in use refuses for now: the answer stays as chosen.
+        draft.error = code === "answer-in-flight" ? t("answer.inFlight")
+          : code === "real-device-in-use" ? t("answer.busy") : t("answer.changed");
         await refresh();
         return;
       }
@@ -461,31 +490,370 @@
     }
   }
 
+  /* ---- instructions and the stop ---------------------------------------- */
+
+  function clock(ms) {
+    return new Date(ms).toLocaleTimeString(lang, { hour: "2-digit", minute: "2-digit" });
+  }
+
+  function keyOf(pane) {
+    return typeof pane?.instructKey === "string" ? pane.instructKey : "";
+  }
+
+  /* The devices the PC lets an agent work on besides itself, as the list names
+   * them. The PC is the phone's own first choice (`pc`), never one of these. */
+  function cuTargets(answer) {
+    if (answer?.canInstruct !== true || !Array.isArray(answer.cuTargets)) return [];
+    const seen = new Set(["pc"]);
+    const targets = [];
+    for (const one of answer.cuTargets) {
+      const id = typeof one?.id === "string" ? one.id : "";
+      const label = typeof one?.label === "string" ? one.label.trim() : "";
+      if (!id || !label || seen.has(id)) continue;
+      seen.add(id);
+      targets.push({ id, label });
+    }
+    return targets;
+  }
+
+  /* What keeps a sentence from going: the PC takes one short line of words. */
+  function orderFault(text) {
+    if (CONTROL.test(text)) return "control";
+    if (text.startsWith("/")) return "slash";
+    if (new TextEncoder().encode(text).length > INSTRUCT_BYTES) return "long";
+    return "";
+  }
+
+  /* Each row a list lets this phone instruct keeps one draft. A row whose key
+   * changed holds another task or session: what was written for the last one
+   * is dropped, never sent to this one. A chosen device the list no longer
+   * names leaves the choice empty — the PC is never chosen in its place. */
+  function syncOrders(answer) {
+    const allowed = answer?.canInstruct === true;
+    if (instructing && !allowed) revoked = true;
+    if (allowed) revoked = false;
+    instructing = allowed;
+    if (!allowed) {
+      orders.clear();
+      return;
+    }
+    const targets = cuTargets(answer);
+    const live = new Set();
+    for (const pane of Array.isArray(answer.panes) ? answer.panes : []) {
+      const key = keyOf(pane);
+      if (!key) continue;
+      live.add(pane.id);
+      const held = orders.get(pane.id);
+      if (!held || held.key !== key) {
+        const dropped = !!held && !held.sending && held.text.trim() !== "";
+        orders.set(pane.id, {
+          key,
+          open: held?.open ?? false,
+          target: "",
+          text: "",
+          sending: false,
+          note: dropped ? "reset" : "",
+          at: 0,
+        });
+      } else if (held.target && held.target !== "pc" && !targets.some((one) => one.id === held.target)) {
+        held.target = "";
+        held.note = "gone";
+      }
+    }
+    for (const id of [...orders.keys()]) if (!live.has(id)) orders.delete(id);
+  }
+
+  function orderPart(pane, targets) {
+    const part = document.createElement("div");
+    part.className = "phone-order";
+    part.dataset.paneId = pane.id;
+    part.dataset.key = orders.get(pane.id).key;
+    const held = () => {
+      const draft = orders.get(pane.id);
+      return draft?.key === part.dataset.key ? draft : null;
+    };
+
+    const toggle = document.createElement("button");
+    toggle.type = "button";
+    toggle.className = "phone-button phone-order-toggle";
+    toggle.textContent = t("instruct.open");
+    toggle.setAttribute("aria-controls", `phone-order-${pane.id}`);
+    toggle.setAttribute("aria-describedby", `phone-title-${pane.id}`);
+    toggle.addEventListener("click", () => {
+      const draft = held();
+      if (!draft) return;
+      draft.open = !draft.open;
+      paintOrder(part);
+      remember();
+    });
+
+    const form = document.createElement("form");
+    form.className = "phone-order-form";
+    form.id = `phone-order-${pane.id}`;
+    form.noValidate = true;
+    form.addEventListener("submit", (event) => event.preventDefault());
+
+    const to = document.createElement("p");
+    to.className = "phone-order-to";
+    to.textContent = t("instruct.to", { who: [pane.agent, pane.name, pane.task].filter(Boolean).join(" · ") });
+
+    const where = document.createElement("fieldset");
+    where.className = "phone-order-targets";
+    const legend = document.createElement("legend");
+    legend.textContent = t("instruct.target");
+    const whereHelp = document.createElement("p");
+    whereHelp.className = "phone-note phone-order-where";
+    whereHelp.textContent = t("instruct.targetHelp");
+    where.append(legend, whereHelp);
+    where.addEventListener("change", (event) => {
+      const draft = held();
+      if (!draft || draft.sending || event.target?.type !== "radio") return;
+      draft.target = event.target.value;
+      if (draft.note === "gone") draft.note = "";
+      paintOrder(part);
+      remember();
+    });
+
+    const label = document.createElement("label");
+    label.className = "phone-label";
+    label.htmlFor = `phone-order-text-${pane.id}`;
+    label.textContent = t("instruct.label");
+    // A box that wraps, so the whole sentence is read before it goes, and
+    // keeps a pasted line break for the check below to refuse, not hide.
+    const input = document.createElement("textarea");
+    input.rows = 3;
+    input.id = `phone-order-text-${pane.id}`;
+    input.className = "phone-order-text";
+    input.autocomplete = "off";
+    input.enterKeyHint = "send";
+    input.placeholder = t("instruct.placeholder");
+    input.value = orders.get(pane.id).text;
+    input.setAttribute("aria-describedby", `phone-order-problem-${pane.id}`);
+    input.addEventListener("input", () => {
+      const draft = held();
+      if (!draft || draft.sending) return;
+      draft.text = input.value;
+      paintOrder(part);
+    });
+    input.addEventListener("keydown", (event) => {
+      // The Enter that closes a syllable still being composed sends nothing.
+      if (event.key !== "Enter" || event.isComposing || event.keyCode === 229) return;
+      event.preventDefault();
+      void sendOrder(pane.id, part.dataset.key);
+    });
+
+    const problem = document.createElement("p");
+    problem.className = "phone-note phone-order-problem";
+    problem.id = `phone-order-problem-${pane.id}`;
+    problem.setAttribute("aria-live", "polite");
+    const help = document.createElement("p");
+    help.className = "phone-note";
+    help.textContent = t("instruct.help");
+    const send = document.createElement("button");
+    send.type = "button";
+    send.className = "phone-button phone-button--primary phone-order-send";
+    send.addEventListener("click", () => void sendOrder(pane.id, part.dataset.key));
+    const note = document.createElement("p");
+    note.className = "phone-note phone-order-note";
+    note.setAttribute("role", "status");
+
+    form.append(to, where, label, input, problem, help, send, note);
+    part.append(toggle, form);
+    paintOrder(part, targets);
+    return part;
+  }
+
+  /* Draws a row's instruction from its draft, in place: the box being typed in
+   * keeps its node, its words and the syllable being composed. */
+  function paintOrder(part, targets = cuTargets(lastPanes)) {
+    const draft = orders.get(part.dataset.paneId);
+    if (!draft || draft.key !== part.dataset.key) return;
+    const form = part.querySelector(".phone-order-form");
+    part.querySelector(".phone-order-toggle").setAttribute("aria-expanded", String(draft.open));
+    form.hidden = !draft.open;
+    const where = form.querySelector(".phone-order-targets");
+    const choices = [{ id: "pc", label: t("instruct.pc") }, ...targets];
+    const listed = JSON.stringify(choices);
+    if (where.dataset.choices !== listed) {
+      where.dataset.choices = listed;
+      for (const tile of where.querySelectorAll(".phone-order-target")) tile.remove();
+      const help = where.querySelector(".phone-order-where");
+      for (const choice of choices) {
+        const tile = document.createElement("label");
+        tile.className = "phone-order-target";
+        const radio = document.createElement("input");
+        radio.type = "radio";
+        radio.name = `phone-order-target-${part.dataset.paneId}`;
+        radio.value = choice.id;
+        const words = document.createElement("span");
+        words.textContent = choice.label;
+        tile.append(radio, words);
+        where.insertBefore(tile, help);
+      }
+    }
+    for (const radio of where.querySelectorAll("input")) {
+      radio.checked = radio.value === draft.target;
+      radio.disabled = draft.sending;
+    }
+    const input = form.querySelector(".phone-order-text");
+    if (input.value !== draft.text) input.value = draft.text;
+    input.readOnly = draft.sending;
+    const text = draft.text.trim();
+    const fault = orderFault(text);
+    const problem = form.querySelector(".phone-order-problem");
+    problem.textContent = fault
+      ? t(`instruct.${fault}`, { n: new TextEncoder().encode(text).length })
+      : text && !draft.target && draft.note !== "gone" ? t("instruct.pick") : "";
+    problem.hidden = !problem.textContent;
+    problem.dataset.tone = fault ? "error" : "";
+    const send = form.querySelector(".phone-order-send");
+    send.textContent = draft.sending ? t("instruct.sending") : t("instruct.send");
+    // Never `disabled`: a press in flight keeps its button, and the focus on it.
+    send.setAttribute("aria-disabled", String(draft.sending || !text || !!fault || !draft.target));
+    const note = form.querySelector(".phone-order-note");
+    note.textContent = draft.note ? t(`instruct.${draft.note}`, { time: clock(draft.at) }) : "";
+    note.hidden = !draft.note;
+    note.dataset.tone = draft.note && draft.note !== "accepted" ? "error" : "";
+  }
+
+  /* One press sends one request, to the target chosen on screen, and nothing
+   * is sent again by itself: a failure says so and waits for the person. */
+  async function sendOrder(paneId, key) {
+    const draft = orders.get(paneId);
+    if (!draft || draft.key !== key || draft.sending || !lastPanes) return;
+    const pane = (Array.isArray(lastPanes.panes) ? lastPanes.panes : []).find((one) => one.id === paneId);
+    const text = draft.text.trim();
+    const { target } = draft;
+    const listed = target === "pc" || cuTargets(lastPanes).some((one) => one.id === target);
+    if (keyOf(pane) !== key || !listed || !text || orderFault(text)) return;
+    const asked = session;
+    draft.sending = true;
+    draft.note = "";
+    paintList(lastPanes);
+    let status = 0;
+    let value = null;
+    try {
+      ({ status, value } = await api("POST", "/api/cu/instruct", {
+        pane: paneId,
+        instructKey: key,
+        target,
+        text,
+        requestId: crypto.randomUUID(),
+      }));
+    } catch {
+      status = 0;
+    }
+    // A reply for an earlier pairing, a withdrawn permission or the row's last
+    // task changes nothing on the screen there is now.
+    if (asked !== session || orders.get(paneId) !== draft) return;
+    draft.sending = false;
+    if (status === 401) {
+      writeToken(null);
+      showPairing();
+      return;
+    }
+    if (status === 200 && value?.accepted === true) {
+      draft.text = "";
+      draft.note = "accepted";
+      draft.at = Date.now();
+    } else if (status === 403) {
+      draft.note = "refused";
+    } else if (status === 409) {
+      // Busy is for now: the words stay for the same row. Any other 409 is a
+      // row that moved on, and the list read below drops them if its key did.
+      draft.note = value?.error === "real-device-in-use" ? "busy" : "changed";
+    } else if (status === 400 || status === 413 || status === 422) {
+      draft.note = "rejected";
+    } else {
+      draft.note = "failed";
+    }
+    paintList(lastPanes);
+    if (status === 403 || status === 409) await refresh();
+  }
+
+  function paintStop(allowed) {
+    show("phone-cu", allowed);
+    const button = el("phone-cu-stop");
+    const words = stop.sending ? t("cu.stopping") : t("cu.stop");
+    if (button.textContent !== words) button.textContent = words;
+    button.setAttribute("aria-disabled", String(stop.sending));
+    say("phone-cu-state", stop.note ? t(`cu.${stop.note}`, { time: clock(stop.at) }) : "");
+    el("phone-cu-state").dataset.tone = stop.note && stop.note !== "stopped" ? "error" : "";
+    say("phone-instruct-note", revoked ? t("instruct.revoked") : "");
+  }
+
+  /* The PC's Computer Use, all of it, and nothing else: agents keep running. */
+  async function stopComputerUse() {
+    if (stop.sending || lastPanes?.canInstruct !== true) return;
+    const asked = session;
+    stop = { sending: true, note: "", at: 0 };
+    paintStop(true);
+    let status = 0;
+    let value = null;
+    try {
+      ({ status, value } = await api("POST", "/api/cu/stop", {}));
+    } catch {
+      status = 0;
+    }
+    if (asked !== session) return;
+    if (status === 401) {
+      writeToken(null);
+      showPairing();
+      return;
+    }
+    const refused = status === 403 || status === 409;
+    stop = {
+      sending: false,
+      note: status === 200 && value?.stopped === true ? "stopped" : refused ? "refused" : "failed",
+      at: Date.now(),
+    };
+    paintStop(lastPanes?.canInstruct === true);
+    if (refused) await refresh();
+  }
+
+  /* What the rows on screen are drawn from, less the clock and the words being
+   * typed. */
+  function picture(answer) {
+    return JSON.stringify([
+      answer.canAnswer === true,
+      Array.isArray(answer.panes) ? answer.panes : [],
+      [...drafts].map(([id, draft]) => [id, draft.questionId, draft.submitting, draft.error]),
+      cuTargets(answer),
+      [...orders].map(([id, order]) => [id, order.key, order.open, order.target, order.sending, order.note, order.at]),
+    ]);
+  }
+
+  /* A row a press changed in place now is what a fresh draw of it would be. */
+  function remember() {
+    if (lastPanes) drawn = picture(lastPanes);
+  }
+
   function paintList(answer, fresh) {
     syncDrafts(answer);
+    syncOrders(answer);
     const nowMs = answer.now || Date.now();
-    const canAnswer = answer.canAnswer === true;
+    const view = { canAnswer: answer.canAnswer === true, targets: cuTargets(answer) };
     const panes = Array.isArray(answer.panes) ? answer.panes : [];
     // A list that only moved in time keeps its nodes, and the focus in them.
-    const shows = JSON.stringify([canAnswer, panes,
-      [...drafts].map(([id, draft]) => [id, draft.questionId, draft.submitting, draft.error])]);
+    const shows = picture(answer);
     if (shows === drawn) {
       for (const item of el("phone-groups").querySelectorAll(".phone-row")) {
         const pane = panes.find((one) => one.id === item.dataset.paneId);
         if (pane) item.querySelector(".phone-row-sub").textContent = rowSub(pane, nowMs);
       }
     } else {
-      drawRows(panes, nowMs, canAnswer);
+      drawRows(panes, nowMs, view);
       drawn = shows;
     }
+    paintStop(answer.canInstruct === true);
     const time = new Date(nowMs).toLocaleTimeString(lang, { hour: "2-digit", minute: "2-digit" });
     el("phone-updated").textContent = t("list.updated", { time });
     if (fresh && wanted) showWanted(panes);
   }
 
-  function drawRows(panes, nowMs, canAnswer) {
+  function drawRows(panes, nowMs, view) {
     const sections = [];
-    for (const group of ["attention", "working", "done"]) {
+    for (const group of ["attention", "working", "idle", "done"]) {
       const members = panes
         .filter((pane) => pane.group === group)
         .sort((one, other) => (other.sinceMs || 0) - (one.sinceMs || 0));
@@ -503,25 +871,41 @@
       head.append(label, count);
       const list = document.createElement("ul");
       list.className = "phone-rows";
-      list.append(...members.map((pane) => row(pane, nowMs, canAnswer)));
+      list.append(...members.map((pane) => row(pane, nowMs, view)));
       section.append(head, list);
       sections.push(section);
     }
     const typing = typingRow();
-    if (typing) keepRow(typing, sections);
+    if (typing) keepRow(typing, sections, view);
     else el("phone-groups").replaceChildren(...sections);
     show("phone-list-empty", sections.length === 0);
   }
 
   /* The row a person is typing an answer in stays the node it is — moving it
    * would drop the focus and a Korean syllable still being composed — and the
-   * freshly drawn rows and groups are set around it. */
-  function keepRow(kept, sections) {
+   * freshly drawn rows and groups are set around it. Its part being typed in
+   * stays too; its other parts are the fresh list's. */
+  function keepRow(kept, sections, view) {
     const twin = sections.flatMap((section) => [...section.querySelectorAll(".phone-row")])
       .find((item) => item.dataset.paneId === kept.dataset.paneId);
     for (const part of [".phone-row-title", ".phone-row-sub"]) {
       kept.querySelector(part).textContent = twin.querySelector(part).textContent;
     }
+    kept.dataset.group = twin.dataset.group;
+    const active = document.activeElement;
+    const text = kept.querySelector(".phone-row-text");
+    for (const part of [".phone-answer", ".phone-order"]) {
+      const mine = text.querySelector(`:scope > ${part}`);
+      if (mine?.contains(active)) continue;
+      const theirs = twin.querySelector(`.phone-row-text > ${part}`);
+      if (mine && theirs) mine.replaceWith(theirs);
+      else if (mine) mine.remove();
+      else if (theirs) {
+        text.insertBefore(theirs, part === ".phone-answer" ? text.querySelector(":scope > .phone-order") : null);
+      }
+    }
+    const order = text.querySelector(":scope > .phone-order");
+    if (order?.contains(active)) paintOrder(order, view.targets);
     const list = kept.parentElement;
     const section = list.parentElement;
     const neighbours = [...twin.parentElement.children];
@@ -530,6 +914,7 @@
     kept.before(...neighbours.slice(0, at));
     kept.after(...neighbours.slice(at + 1));
     const fresh = twin.closest(".phone-group");
+    section.dataset.group = fresh.dataset.group;
     section.firstElementChild.replaceWith(fresh.firstElementChild);
     const place = sections.indexOf(fresh);
     for (const other of [...el("phone-groups").children]) if (other !== section) other.remove();
@@ -641,6 +1026,7 @@
     if (code.trim()) void pair(code);
   });
   el("phone-notify-enable").addEventListener("click", () => void enableNotifications());
+  el("phone-cu-stop").addEventListener("click", () => void stopComputerUse());
   document.addEventListener("visibilitychange", () => {
     if (!memoryToken) return;
     if (document.visibilityState === "visible") {
