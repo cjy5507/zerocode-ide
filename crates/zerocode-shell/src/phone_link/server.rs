@@ -9,7 +9,7 @@
 //! own command surface is not reachable from here at all.
 
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -379,7 +379,9 @@ pub(crate) struct Core {
     pair_wait: std::time::Duration,
     /// Held across the copy and the write of one save, so two saves land in
     /// the order their copies were taken and never share the staging file.
-    saving: Mutex<()>,
+    /// The phone app's cores share one with the person's off (`app.rs`), so
+    /// no write of a closed core lands after it.
+    saving: Arc<Mutex<()>>,
 }
 
 impl Core {
@@ -398,7 +400,7 @@ impl Core {
             turns: std::sync::atomic::AtomicU64::new(0),
             pending: Mutex::new(None),
             pair_wait: PAIR_WAIT,
-            saving: Mutex::new(()),
+            saving: Arc::new(Mutex::new(())),
         }
     }
 
@@ -421,8 +423,32 @@ impl Core {
         }
     }
 
+    /// The phone app's road: its book is written down, so a restart brings
+    /// its phones back, and it serves the app's API alone.
+    pub(crate) fn app(
+        book_path: PathBuf,
+        book: Book,
+        saving: Arc<Mutex<()>>,
+        pair_wait: std::time::Duration,
+    ) -> Self {
+        Self {
+            road: Road::Tls {
+                mode: super::tls::APP,
+                origin: super::app::ORIGIN.to_string(),
+                authority: super::app::NAME.to_string(),
+            },
+            pair_wait,
+            saving,
+            ..Self::new(Some(book_path), book)
+        }
+    }
+
     pub(crate) fn is_tls(&self) -> bool {
         matches!(self.road, Road::Tls { .. })
+    }
+
+    pub(crate) fn is_app(&self) -> bool {
+        matches!(self.road, Road::Tls { mode, .. } if mode == super::tls::APP)
     }
 
     pub(crate) fn closed(&self) -> bool {
@@ -454,7 +480,9 @@ impl Core {
             self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
             self.turns.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             if let Ok(mut book) = book {
-                if self.is_tls() {
+                // The phone app's phones are on disk for the next start; a
+                // closed core opens nothing for them meanwhile.
+                if self.is_tls() && self.book_path.is_none() {
                     book.devices.clear();
                 } else {
                     book.forget_instruct_grants();
@@ -549,18 +577,32 @@ impl Core {
     /// own lock and let go of it first: the copy is taken here, under the
     /// save lock, so a later save always writes a later book.
     pub(crate) fn save(&self) {
-        let Some(path) = &self.book_path else {
-            return;
-        };
-        let Ok(_saving) = self.saving.lock() else {
-            return;
-        };
-        let Some(snapshot) = self.book.lock().ok().map(|book| book.clone()) else {
-            return;
-        };
-        if let Err(error) = book::save(path, &snapshot) {
+        if let Err(error) = self.try_save() {
             eprintln!("zerocode-shell: phone link book not saved: {error}");
         }
+    }
+
+    /// [`Self::save`], answering whether the book reached the disk. A closed
+    /// phone app core writes nothing more: its last word was the person's
+    /// off or the window closing, and a late write would bring back what
+    /// the off took away.
+    pub(crate) fn try_save(&self) -> std::io::Result<()> {
+        let Some(path) = &self.book_path else {
+            return Ok(());
+        };
+        let _saving = self
+            .saving
+            .lock()
+            .map_err(|_| std::io::Error::other("save lock"))?;
+        if self.is_app() && self.closed() {
+            return Err(std::io::Error::other("closed"));
+        }
+        let snapshot = self
+            .book
+            .lock()
+            .map(|book| book.clone())
+            .map_err(|_| std::io::Error::other("book lock"))?;
+        book::save(path, &snapshot)
     }
 
     #[cfg(test)]
@@ -583,7 +625,9 @@ impl Core {
         }
         let method = request.method.as_str();
         let path = request.path.as_str();
-        if method == "GET" || method == "HEAD" {
+        // The phone app carries its own screens: its road serves no page a
+        // browser could open.
+        if !self.is_app() && (method == "GET" || method == "HEAD") {
             if matches!(path, "/" | "/pair" | "/index.html") {
                 return Response::text(200, "text/html; charset=utf-8", INDEX);
             }
@@ -839,6 +883,11 @@ impl Core {
             let Ok(mut book) = self.book.lock() else {
                 return Response::error(500, "book");
             };
+            // Read under the lock `close` takes: a road closed while the
+            // person answered pairs no phone.
+            if self.closed() {
+                return Response::error(503, "closed");
+            }
             book.pair(&name, &token, device.clone(), now);
             book.devices
                 .iter()
@@ -846,6 +895,14 @@ impl Core {
                 .map(|row| row.name.clone())
                 .unwrap_or_default()
         };
+        // The phone app's phone is on disk before its token leaves: one the
+        // book cannot keep is not paired.
+        if self.try_save().is_err() {
+            if let Ok(mut book) = self.book.lock() {
+                book.revoke(&device);
+            }
+            return Response::error(500, "book");
+        }
         window.paired(&named, now);
         Response::json(
             200,

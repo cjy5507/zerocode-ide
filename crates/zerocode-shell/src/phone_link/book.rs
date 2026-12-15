@@ -22,8 +22,8 @@ pub(crate) const MAX_DEVICES: usize = 8;
 /// The longest device name kept, in characters.
 const MAX_NAME_CHARS: usize = 40;
 /// No 0/O or 1/I/L: a code can be typed off the screen without a QR.
-const CODE_ALPHABET: &[u8] = b"ABCDEFGHJKMNPQRSTUVWXYZ23456789";
-const CODE_LEN: usize = 8;
+pub(crate) const CODE_ALPHABET: &[u8] = b"ABCDEFGHJKMNPQRSTUVWXYZ23456789";
+pub(crate) const CODE_LEN: usize = 8;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

@@ -52,7 +52,13 @@ pub(super) struct Serving {
     /// `https://host[:port]`.
     pub(super) origin: String,
     pub(super) core: Arc<Core>,
+    /// The phone app's road: what its status and QR read while it serves.
+    pub(super) app: Option<Arc<super::app::Live>>,
 }
+
+/// A phone app road's whole work: its direct seat and its relay, ended
+/// together when dropped.
+pub(super) type Task = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
 
 enum State {
     Off,
@@ -152,7 +158,43 @@ impl Roads {
             Arc::clone(&core),
             window,
         ));
-        *state = State::On(Serving { mode, origin, core }, task);
+        *state = State::On(
+            Serving {
+                mode,
+                origin,
+                core,
+                app: None,
+            },
+            task,
+        );
+        Ok(())
+    }
+
+    /// A phone app start's last step: `arm` writes the road down and `task`
+    /// serves — unless the road was turned off meanwhile, or the window began
+    /// to close. Then nothing is armed and `task` is dropped unstarted. An
+    /// arm that fails leaves the road off.
+    pub(super) fn finish_app(
+        &self,
+        start: u64,
+        serving: Serving,
+        task: Task,
+        arm: impl FnOnce() -> Result<(), &'static str>,
+    ) -> Result<(), &'static str> {
+        let mut state = self.state();
+        let ours = matches!(*state, State::Opening(standing) if standing == start);
+        if !ours || self.closing.load(Ordering::SeqCst) {
+            if ours {
+                *state = State::Off;
+            }
+            return Err(CANCELLED);
+        }
+        if let Err(word) = arm() {
+            *state = State::Off;
+            return Err(word);
+        }
+        let task = tauri::async_runtime::spawn(task);
+        *state = State::On(serving, task);
         Ok(())
     }
 
@@ -173,15 +215,24 @@ impl Roads {
     /// that serves stops accepting, drops every connection and closes its
     /// book, so no token or grant of it opens anything again.
     pub(super) fn turn_off(&self) -> Off {
-        let was = std::mem::replace(&mut *self.state(), State::Off);
-        match was {
+        self.turn_off_with(|| {})
+    }
+
+    /// [`Self::turn_off`], then `after` before any start may arm again: the
+    /// person's off is written down where no new start lands in between.
+    pub(super) fn turn_off_with(&self, after: impl FnOnce()) -> Off {
+        let mut state = self.state();
+        let was = std::mem::replace(&mut *state, State::Off);
+        let off = match was {
             State::Off => Off::Already,
             State::Opening(_) => Off::Stopped(None),
             State::On(serving, task) => {
                 task.abort();
                 Off::Stopped(serving.core.close())
             }
-        }
+        };
+        after();
+        off
     }
 
     /// The window is closing: the road goes off and stays off.

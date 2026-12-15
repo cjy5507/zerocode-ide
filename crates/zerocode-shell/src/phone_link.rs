@@ -14,6 +14,8 @@
 //! steps, and nothing else happens. Read-only — answering from the phone is
 //! stage 2.
 
+mod app;
+mod app_relay;
 mod book;
 mod instruction;
 mod road;
@@ -291,6 +293,9 @@ pub(crate) fn boot(app: &AppHandle, local_data_root: &std::path::Path) {
     let path = book::book_path(local_data_root);
     let held = book::load(&path);
     let start = start_of(&held);
+    // The phone app's road comes back only while the Tailscale road stays
+    // off: one road serves at a time.
+    let resume_app = app::boot(local_data_root) && start != Start::BringUp;
     // The loopback port the book's mapping points at is bound first, before
     // the hook bridge binds, so nothing this process starts is handed it.
     let reserved = held
@@ -309,6 +314,12 @@ pub(crate) fn boot(app: &AppHandle, local_data_root: &std::path::Path) {
         turn: Mutex::new(()),
         closing: AtomicBool::new(false),
     });
+    if made.is_ok() && resume_app {
+        let window: Arc<dyn Window> = Arc::new(AppWindow { app: app.clone() });
+        std::thread::spawn(move || {
+            let _ = app_start(window, false);
+        });
+    }
     if made.is_err() || start == Start::Nothing {
         return;
     }
@@ -449,7 +460,8 @@ impl Socket {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct LinkStatus {
-    /// Which road serves: `tailscale`, or a TLS road's `lan` or `relay`.
+    /// Which road serves: `tailscale`, a TLS road's `lan` or `relay`, or the
+    /// phone app's `app`.
     mode: &'static str,
     enabled: bool,
     listening: bool,
@@ -466,6 +478,13 @@ pub(crate) struct LinkStatus {
     phone_ports: [u16; 2],
     #[serde(skip_serializing_if = "Option::is_none")]
     code_expires_ms: Option<i64>,
+    /// The phone app's road only: its relay reaches the relay server now.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    app_relay: Option<bool>,
+    /// The phone app's road only: its direct seat is bound on a private
+    /// address now.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    app_direct: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -545,6 +564,8 @@ impl Link {
                 .lock()
                 .ok()
                 .and_then(|pairing| pairing.standing_until(now)),
+            app_relay: None,
+            app_direct: None,
         }
     }
 
@@ -1649,9 +1670,22 @@ impl Active {
         }
     }
 
-    /// Change the road's book; only the Tailscale road's is written down.
-    fn write_book(&self, change: impl FnOnce(&mut Book)) {
-        write_book_of(self.core(), change);
+    /// Change the road's book. The Tailscale road's and the phone app's are
+    /// written down, and a change the phone app's book cannot keep ends its
+    /// pairings instead ([`app::Home::persist`]).
+    fn write_book(&self, change: impl FnOnce(&mut Book)) -> Result<(), String> {
+        match self {
+            Self::Tls(serving) if serving.app.is_some() => {
+                if let Ok(mut book) = serving.core.book.lock() {
+                    change(&mut book);
+                }
+                app::home().map_or(Ok(()), |home| home.persist(&serving.core))
+            }
+            _ => {
+                write_book_of(self.core(), change);
+                Ok(())
+            }
+        }
     }
 
     fn status(&self) -> LinkStatus {
@@ -1663,17 +1697,31 @@ impl Active {
 }
 
 /// A TLS road's picture, read from its own book alone: no Tailscale CLI and
-/// no watch.
+/// no watch. The phone app's road names no address, and listens while its
+/// direct seat is bound or its relay is online.
 fn tls_status(serving: &road::Serving) -> LinkStatus {
     let now = crate::usage_runtime::epoch_ms_now();
+    let (url, listening, app_direct, app_relay) = match &serving.app {
+        Some(live) => {
+            let direct = live.direct().is_some();
+            let relay = live.relay_online();
+            (
+                app::URL.to_string(),
+                direct || relay,
+                Some(direct),
+                Some(relay),
+            )
+        }
+        None => (format!("{}/", serving.origin), true, None, None),
+    };
     LinkStatus {
         mode: serving.mode,
         enabled: true,
-        listening: true,
+        listening,
         tailscale: Tailnet::default(),
         exposure: None,
         problem: None,
-        url: Some(format!("{}/", serving.origin)),
+        url: Some(url),
         push_ready: false,
         devices: book_of(&serving.core).views(),
         phone_ports: tailscale::HTTPS_PORTS,
@@ -1683,6 +1731,8 @@ fn tls_status(serving: &road::Serving) -> LinkStatus {
             .lock()
             .ok()
             .and_then(|pairing| pairing.standing_until(now)),
+        app_relay,
+        app_direct,
     }
 }
 
@@ -1700,6 +1750,57 @@ fn tls_begin() -> Result<u64, String> {
         return Err(road::BUSY.to_string());
     }
     road::ROADS.begin().map_err(str::to_string)
+}
+
+/// Bring the phone app's road up: a person's start (`asked`) or a restart's.
+/// Its leaf and book are read before the Tailscale road's turn is taken, and
+/// it serves only while that road is off.
+fn app_start(window: Arc<dyn Window>, asked: bool) -> Result<(), String> {
+    let start = tls_begin()?;
+    let Some(home) = app::home() else {
+        road::ROADS.abandon(start);
+        return Err(road::CANCELLED.to_string());
+    };
+    let opened = match app::open(home, window, asked) {
+        Ok(opened) => opened,
+        Err(word) => {
+            road::ROADS.abandon(start);
+            return Err(word.to_string());
+        }
+    };
+    let link = link();
+    let _turn = link.map(Link::turn);
+    if link.is_some_and(tailscale_on) {
+        road::ROADS.abandon(start);
+        return Err(road::BUSY.to_string());
+    }
+    opened.finish(&road::ROADS, start).map_err(str::to_string)
+}
+
+/// A pairing code for the phone app, and the QR of the app's own JSON. The
+/// JSON goes no further than the QR; a code that no QR could carry is
+/// withdrawn.
+fn app_code(core: &Core, live: &app::Live) -> Result<PairingCode, String> {
+    let now = crate::usage_runtime::epoch_ms_now();
+    let mut pairing = core.pairing.lock().map_err(|error| error.to_string())?;
+    let (code, expires_ms) = pairing
+        .issue(now)
+        .ok_or_else(|| "no random bytes".to_string())?;
+    match live
+        .payload(&code)
+        .and_then(|text| qr_svg(&text).ok_or("qr"))
+    {
+        Ok(svg) => Ok(PairingCode {
+            code,
+            url: app::URL.to_string(),
+            expires_ms,
+            qr_svg: svg,
+        }),
+        Err(word) => {
+            pairing.clear();
+            Err(word.to_string())
+        }
+    }
 }
 
 async fn blocking<T: Send + 'static>(
@@ -1744,13 +1845,19 @@ pub(crate) async fn phone_link_enable() -> Result<LinkStatus, String> {
 pub(crate) async fn phone_link_disable(app: AppHandle) -> Result<LinkStatus, String> {
     let _crumb = crate::crumbs::Command::enter("phone_link_disable");
     blocking(move || {
+        // Every off reaches the phone app's book as well, so nothing it
+        // paired resumes at the next start, whichever road served.
+        let mut unsaved = Ok(());
+        let off = road::ROADS.turn_off_with(|| unsaved = app::disarm());
         // A TLS road, or a start still picking, is all this press turns off.
-        if let road::Off::Stopped(waited) = road::ROADS.turn_off() {
+        if let road::Off::Stopped(waited) = off {
             if let Some(id) = waited {
                 pair_closed(&app, &id);
             }
+            unsaved?;
             return Ok(the_link()?.status());
         }
+        unsaved?;
         let link = the_link()?;
         if let Err(word) = link.bring_down()
             && let Ok(mut look) = link.last.lock()
@@ -1767,6 +1874,11 @@ pub(crate) async fn phone_link_new_code() -> Result<PairingCode, String> {
     let _crumb = crate::crumbs::Command::enter("phone_link_new_code");
     blocking(|| {
         let active = active()?;
+        if let Active::Tls(serving) = &active
+            && let Some(live) = &serving.app
+        {
+            return app_code(&serving.core, live);
+        }
         let url = active
             .status()
             .url
@@ -1798,7 +1910,7 @@ pub(crate) async fn phone_link_revoke(id: String) -> Result<LinkStatus, String> 
         let active = active()?;
         active.write_book(|book| {
             book.revoke(&id);
-        });
+        })?;
         Ok(active.status())
     })
     .await
@@ -1813,7 +1925,7 @@ pub(crate) async fn phone_link_set_device_can_answer(
     let _crumb = crate::crumbs::Command::enter("phone_link_set_device_can_answer");
     blocking(move || {
         let active = active()?;
-        active.write_book(|book| book.set_grants(&id, can_answer, can_approve_bots));
+        active.write_book(|book| book.set_grants(&id, can_answer, can_approve_bots))?;
         Ok(active.status())
     })
     .await
@@ -1866,9 +1978,10 @@ pub(crate) async fn phone_link_test_push() -> Result<TestPush, String> {
 /// The person turns a TLS road on: `mode` is `lan` or `relay`, `origin` the
 /// `https://` address the phone opens, `bind` the one address of this
 /// machine to listen on. The certificate is picked in the native panel and
-/// held in memory only. A refusal is one of `tls-address`,
-/// `tls-certificate`, `tls-listen`, `tls-cancelled` or `tls-busy`, and
-/// nothing else of it leaves this call.
+/// held in memory only. `mode` `app` is the phone app's road, which brings
+/// its own leaf and address and takes an empty `origin` and `bind`. A
+/// refusal is one of `tls-address`, `tls-certificate`, `tls-listen`,
+/// `tls-cancelled` or `tls-busy`, and nothing else of it leaves this call.
 #[tauri::command]
 pub(crate) async fn phone_link_enable_tls(
     app: AppHandle,
@@ -1877,6 +1990,12 @@ pub(crate) async fn phone_link_enable_tls(
     bind: String,
 ) -> Result<LinkStatus, String> {
     let _crumb = crate::crumbs::Command::enter("phone_link_enable_tls");
+    if mode == tls::APP {
+        app::words_ok(&origin, &bind).map_err(str::to_string)?;
+        let window: Arc<dyn Window> = Arc::new(AppWindow { app: app.clone() });
+        blocking(move || app_start(window, true)).await?;
+        return active().map(|active| active.status());
+    }
     let start = blocking(tls_begin).await?;
     let endpoint = match tls::open(&app, &mode, &origin, &bind).await {
         Ok(endpoint) => endpoint,

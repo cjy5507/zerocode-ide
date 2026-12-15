@@ -168,6 +168,13 @@ qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 rustls = { version = "0.23.43", default-features = false, features = ["std", "tls12", "aws_lc_rs"] }
 rustls-pki-types = { version = "1.15.1", features = ["std"] }
 tokio-rustls = { version = "0.26.4", default-features = false, features = ["tls12", "aws_lc_rs"] }
+# The phone app's own PC identity (`phone_link/app.rs`): one ECDSA P-256 leaf
+# made once on this PC, its key in the OS credential store. Already in the
+# lock through the TLS seats' tests; the crypto is the aws-lc-rs above.
+rcgen = { version = "0.14.10", default-features = false, features = ["aws_lc_rs"] }
+# The phone app's relay road (`phone_link/app_relay.rs`) speaks bore's
+# control protocol and its HMAC challenge to the operator's relay.
+bore-cli = "=0.6.0"
 pbkdf2 = "0.13.0"
 sha1 = "0.11.0"
 # The import's readers (browser_cookie_import.rs): Chromium and Firefox keep
@@ -420,7 +427,3 @@ zerocode-shell-state = { workspace = true, features = ["test-memory"] }
 # fixture with the decoder's sibling encoder; the decoder's reading of the
 # reference encoder's frames is `zerocode_core::record_file`'s test.
 ruzstd = { version = "0.9.1", default-features = false, features = ["std"] }
-# The TLS seats' tests make a throwaway CA and leaf in memory for each
-# handshake (`phone_link/tls.rs`), so no key file is ever written. It adds
-# rcgen and yasna to the lock; the crypto is the aws-lc-rs above.
-rcgen = { version = "0.14.10", default-features = false, features = ["aws_lc_rs"] }
