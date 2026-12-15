@@ -1,0 +1,486 @@
+import 'package:flutter/material.dart';
+import 'package:flutter_localizations/flutter_localizations.dart';
+
+import 'controller.dart';
+import 'phone_page.dart';
+import 'scanner.dart';
+import 'system.dart';
+import 'theme.dart';
+import 'words.dart';
+
+/// The page of one pairing; tests put a stand-in here.
+typedef PageBuilder = Widget Function(BuildContext context, AttachPage attach, VoidCallback onReload);
+
+/// The camera; tests put a stand-in here.
+typedef ScannerBuilder = Widget Function(BuildContext context, ValueChanged<String> onCode);
+
+Widget _page(BuildContext context, AttachPage attach, VoidCallback onReload) =>
+    PhonePage(attach: attach, onReload: onReload);
+
+Widget _scanner(BuildContext context, ValueChanged<String> onCode) => QrScanner(onCode: onCode);
+
+class ZeroIdeApp extends StatelessWidget {
+  const ZeroIdeApp({
+    super.key,
+    required this.controller,
+    this.page = _page,
+    this.scanner = _scanner,
+    this.locale,
+    this.themeMode = ThemeMode.system,
+  });
+
+  final AppController controller;
+  final PageBuilder page;
+  final ScannerBuilder scanner;
+  final Locale? locale;
+  final ThemeMode themeMode;
+
+  @override
+  Widget build(BuildContext context) {
+    return MaterialApp(
+      debugShowCheckedModeBanner: false,
+      onGenerateTitle: (context) => Words.of(context)('app.title'),
+      theme: buildTheme(Brightness.light),
+      darkTheme: buildTheme(Brightness.dark),
+      themeMode: themeMode,
+      locale: locale,
+      supportedLocales: Words.locales,
+      localizationsDelegates: GlobalMaterialLocalizations.delegates,
+      home: ListenableBuilder(
+        listenable: controller,
+        builder: (context, _) => switch (controller.phase) {
+          Loading() => const _Waiting(),
+          Start(:final notice) => StartScreen(
+            notice: notice,
+            onScan: controller.scan,
+            onRetryLoad: controller.retryLoad,
+            onErase: controller.eraseSaved,
+          ),
+          Scanning(:final notOurs) => ScanScreen(
+            notOurs: notOurs,
+            onCancel: controller.cancel,
+            camera: scanner(context, controller.scanned),
+          ),
+          Pairing(:final digits, :final problem) => PairScreen(
+            digits: digits,
+            problem: problem,
+            onScan: controller.scan,
+            onCancel: controller.cancel,
+          ),
+          Paired(:final session, :final route, :final incompatible) => PairedScreen(
+            key: ValueKey(session),
+            route: route,
+            incompatible: incompatible,
+            onForget: controller.forget,
+            page: (context, onReload) => page(context, (run) => controller.attachPage(session, run), onReload),
+          ),
+        },
+      ),
+    );
+  }
+}
+
+class _Waiting extends StatelessWidget {
+  const _Waiting();
+
+  @override
+  Widget build(BuildContext context) => Scaffold(
+    body: Center(child: CircularProgressIndicator(semanticsLabel: Words.of(context)('page.loading'))),
+  );
+}
+
+/// A column of a screen's own words, as wide as a phone and scrolling when
+/// the screen is short.
+class _Sheet extends StatelessWidget {
+  const _Sheet({required this.children});
+
+  final List<Widget> children;
+
+  @override
+  Widget build(BuildContext context) => SafeArea(
+    child: Align(
+      alignment: Alignment.topCenter,
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 520),
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.all(16),
+          child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: children),
+        ),
+      ),
+    ),
+  );
+}
+
+class _Heading extends StatelessWidget {
+  const _Heading(this.text);
+
+  final String text;
+
+  @override
+  Widget build(BuildContext context) => Semantics(
+    header: true,
+    child: Text(text, style: const TextStyle(fontSize: 24, fontWeight: FontWeight.w600, height: 1.25)),
+  );
+}
+
+/// A note in words and a shape: the icon tells a problem from a hint even
+/// without its colour.
+class Note extends StatelessWidget {
+  const Note({super.key, required this.text, this.problem = false});
+
+  final String text;
+  final bool problem;
+
+  @override
+  Widget build(BuildContext context) {
+    final palette = Palette.of(context);
+    final tone = problem ? palette.halt : palette.mist;
+    return Semantics(
+      liveRegion: true,
+      child: Container(
+        padding: const EdgeInsets.all(12),
+        decoration: BoxDecoration(
+          color: palette.deck,
+          borderRadius: const BorderRadius.all(Radius.circular(6)),
+          border: Border.all(color: problem ? tone : palette.edge),
+        ),
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Icon(problem ? Icons.error_outline : Icons.info_outline, size: 20, color: tone),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Text(text, style: TextStyle(color: palette.chalk, fontSize: 14, height: 1.4)),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+String noticeWords(Words words, Notice notice) => words(switch (notice) {
+  Notice.removed => 'notice.removed',
+  Notice.unreadable => 'notice.unreadable',
+  Notice.eraseFailed => 'notice.eraseFailed',
+  Notice.storeBusy => 'notice.storeBusy',
+});
+
+/// The words of a PC out of reach. On iPhone a refused Local Network
+/// permission looks the same, so they say where to allow it.
+String unreachableWords(BuildContext context, String key) {
+  final words = Words.of(context);
+  final ios = Theme.of(context).platform == TargetPlatform.iOS;
+  return ios ? '${words(key)} ${words('hint.localNetwork')}' : words(key);
+}
+
+/// Asks before the phone forgets its PC.
+Future<bool> confirmForget(BuildContext context) async {
+  final words = Words.of(context);
+  final palette = Palette.of(context);
+  final forget = await showDialog<bool>(
+    context: context,
+    builder: (context) => AlertDialog(
+      title: Text(words('forget.title')),
+      content: Text(words('forget.body')),
+      actions: [
+        TextButton(onPressed: () => Navigator.of(context).pop(false), child: Text(words('common.cancel'))),
+        FilledButton(
+          style: FilledButton.styleFrom(backgroundColor: palette.halt, foregroundColor: palette.abyss),
+          onPressed: () => Navigator.of(context).pop(true),
+          child: Text(words('forget.confirm')),
+        ),
+      ],
+    ),
+  );
+  return forget == true;
+}
+
+String problemWords(Words words, PairProblem problem) => words('pair.${problem.name}');
+
+class StartScreen extends StatelessWidget {
+  const StartScreen({super.key, this.notice, required this.onScan, required this.onRetryLoad, required this.onErase});
+
+  final Notice? notice;
+  final VoidCallback onScan;
+  final Future<void> Function() onRetryLoad;
+  final Future<void> Function() onErase;
+
+  @override
+  Widget build(BuildContext context) {
+    final words = Words.of(context);
+    final palette = Palette.of(context);
+    return Scaffold(
+      appBar: AppBar(title: Text(words('app.title'))),
+      body: _Sheet(
+        children: [
+          _Heading(words('start.heading')),
+          const SizedBox(height: 12),
+          Text(words('start.help'), style: TextStyle(color: palette.mist, fontSize: 14, height: 1.5)),
+          if (notice case final notice?) ...[
+            const SizedBox(height: 16),
+            Note(text: noticeWords(words, notice), problem: notice == Notice.eraseFailed || notice == Notice.storeBusy),
+            if (notice == Notice.storeBusy)
+              Wrap(
+                alignment: WrapAlignment.end,
+                children: [
+                  TextButton(onPressed: onRetryLoad, child: Text(words('common.retry'))),
+                  TextButton(
+                    onPressed: () async {
+                      if (await confirmForget(context)) await onErase();
+                    },
+                    child: Text(words('forget.action')),
+                  ),
+                ],
+              ),
+            if (notice == Notice.eraseFailed)
+              Align(
+                alignment: Alignment.centerRight,
+                child: TextButton(onPressed: onErase, child: Text(words('common.retry'))),
+              ),
+          ],
+          const SizedBox(height: 24),
+          FilledButton.icon(
+            onPressed: onScan,
+            icon: const Icon(Icons.qr_code_scanner),
+            label: Text(words('start.scan')),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class ScanScreen extends StatelessWidget {
+  const ScanScreen({super.key, required this.notOurs, required this.onCancel, required this.camera});
+
+  final bool notOurs;
+  final VoidCallback onCancel;
+  final Widget camera;
+
+  @override
+  Widget build(BuildContext context) {
+    final words = Words.of(context);
+    return PopScope(
+      canPop: false,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop) onCancel();
+      },
+      child: Scaffold(
+        appBar: AppBar(
+          title: Text(words('start.scan')),
+          leading: IconButton(onPressed: onCancel, tooltip: words('common.cancel'), icon: const Icon(Icons.close)),
+        ),
+        body: SafeArea(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Expanded(child: ClipRect(child: camera)),
+              Padding(
+                padding: const EdgeInsets.all(16),
+                child: Note(text: words(notOurs ? 'scan.notOurs' : 'scan.hint'), problem: notOurs),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class PairScreen extends StatelessWidget {
+  const PairScreen({super.key, required this.digits, this.problem, required this.onScan, required this.onCancel});
+
+  final String digits;
+  final PairProblem? problem;
+  final VoidCallback onScan;
+  final VoidCallback onCancel;
+
+  @override
+  Widget build(BuildContext context) {
+    final words = Words.of(context);
+    final palette = Palette.of(context);
+    final problem = this.problem;
+    return PopScope(
+      canPop: false,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop) onCancel();
+      },
+      child: Scaffold(
+        appBar: AppBar(title: Text(words('app.title'))),
+        body: _Sheet(
+          children: [
+            _Heading(words('pair.heading')),
+            const SizedBox(height: 16),
+            Text(words('pair.match'), style: TextStyle(color: palette.mist, fontSize: 13)),
+            const SizedBox(height: 4),
+            Semantics(
+              label: '${words('pair.match')} ${digits.split('').join(' ')}',
+              excludeSemantics: true,
+              child: FittedBox(
+                fit: BoxFit.scaleDown,
+                alignment: Alignment.centerLeft,
+                child: Text(
+                  digits,
+                  key: const Key('match-digits'),
+                  style: TextStyle(
+                    color: palette.chalk,
+                    fontSize: 44,
+                    fontWeight: FontWeight.w600,
+                    letterSpacing: 6,
+                    fontFeatures: const [FontFeature.tabularFigures()],
+                  ),
+                ),
+              ),
+            ),
+            const SizedBox(height: 8),
+            Text(words('pair.matchHelp'), style: TextStyle(color: palette.mist, fontSize: 14, height: 1.5)),
+            const SizedBox(height: 16),
+            if (problem == null)
+              KeepAwake(
+                child: Row(
+                  children: [
+                    const SizedBox.square(dimension: 20, child: CircularProgressIndicator(strokeWidth: 2)),
+                    const SizedBox(width: 12),
+                    Expanded(child: Text(words('pair.wait'), style: const TextStyle(fontSize: 14, height: 1.4))),
+                  ],
+                ),
+              )
+            else
+              Note(
+                text: problem == PairProblem.unreachable
+                    ? unreachableWords(context, 'pair.unreachable')
+                    : problemWords(words, problem),
+                problem: true,
+              ),
+            const SizedBox(height: 24),
+            if (problem != null) ...[
+              FilledButton.icon(
+                onPressed: onScan,
+                icon: const Icon(Icons.qr_code_scanner),
+                label: Text(words('pair.again')),
+              ),
+              const SizedBox(height: 8),
+            ],
+            OutlinedButton(onPressed: onCancel, child: Text(words('common.cancel'))),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class PairedScreen extends StatefulWidget {
+  const PairedScreen({
+    super.key,
+    required this.route,
+    this.incompatible = false,
+    required this.onForget,
+    required this.page,
+  });
+
+  final PcRoute route;
+  final bool incompatible;
+  final Future<void> Function() onForget;
+  final Widget Function(BuildContext context, VoidCallback onReload) page;
+
+  @override
+  State<PairedScreen> createState() => _PairedScreenState();
+}
+
+class _PairedScreenState extends State<PairedScreen> {
+  int _page = 0;
+
+  Future<void> _confirmForget() async {
+    if (await confirmForget(context)) await widget.onForget();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final words = Words.of(context);
+    return Scaffold(
+      appBar: AppBar(
+        title: Text(words('app.title')),
+        actions: [
+          RouteBadge(route: widget.route),
+          IconButton(onPressed: _confirmForget, tooltip: words('forget.action'), icon: const Icon(Icons.link_off)),
+        ],
+      ),
+      body: SafeArea(
+        top: false,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            if (widget.incompatible)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
+                child: Note(text: words('paired.incompatible'), problem: true),
+              ),
+            if (widget.route == PcRoute.offline)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Note(text: unreachableWords(context, 'offline.help'), problem: true),
+                    Align(
+                      alignment: Alignment.centerRight,
+                      child: TextButton(onPressed: _confirmForget, child: Text(words('forget.action'))),
+                    ),
+                  ],
+                ),
+              ),
+            Expanded(
+              child: KeyedSubtree(key: ValueKey(_page), child: widget.page(context, () => setState(() => _page++))),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// Which road the last answer from the PC came by, in words and an icon.
+class RouteBadge extends StatelessWidget {
+  const RouteBadge({super.key, required this.route});
+
+  final PcRoute route;
+
+  @override
+  Widget build(BuildContext context) {
+    final words = Words.of(context);
+    final palette = Palette.of(context);
+    final offline = route == PcRoute.offline;
+    final tone = offline ? palette.wait : palette.mist;
+    final Widget mark = switch (route) {
+      PcRoute.connecting => SizedBox.square(
+        dimension: 12,
+        child: CircularProgressIndicator(strokeWidth: 1.5, color: tone),
+      ),
+      PcRoute.direct => Icon(Icons.wifi, size: 14, color: tone),
+      PcRoute.relay => Icon(Icons.public, size: 14, color: tone),
+      PcRoute.offline => Icon(Icons.cloud_off, size: 14, color: tone),
+    };
+    return Semantics(
+      liveRegion: true,
+      container: true,
+      child: Container(
+        key: const Key('route-badge'),
+        margin: const EdgeInsets.symmetric(vertical: 12),
+        padding: const EdgeInsets.symmetric(horizontal: 8),
+        decoration: BoxDecoration(
+          borderRadius: const BorderRadius.all(Radius.circular(999)),
+          border: Border.all(color: offline ? tone : palette.edge),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ExcludeSemantics(child: mark),
+            const SizedBox(width: 4),
+            Text(words('route.${route.name}'), style: TextStyle(color: tone, fontSize: 12)),
+          ],
+        ),
+      ),
+    );
+  }
+}

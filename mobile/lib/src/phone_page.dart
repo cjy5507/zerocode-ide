@@ -1,0 +1,160 @@
+import 'package:flutter/foundation.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:webview_flutter/webview_flutter.dart';
+import 'package:webview_flutter_android/webview_flutter_android.dart';
+import 'package:webview_flutter_wkwebview/webview_flutter_wkwebview.dart';
+
+import 'bridge.dart';
+import 'words.dart';
+
+/// The asset bin/bundle_web.dart builds from ui/phone at every build.
+const pageAsset = 'assets/phone_page.html';
+
+/// The JavaScript channel the page talks to the app through.
+const channelName = 'ZeroIDEApp';
+
+typedef AttachPage = PhoneBridge Function(RunScript run);
+
+/// The bundled phone page of one pairing. It is a local document and may
+/// stay one: any navigation after it starts, or a second start, stops the
+/// page and its bridge, and only a new page asks the PC anything again.
+class PhonePage extends StatefulWidget {
+  const PhonePage({super.key, required this.attach, required this.onReload});
+
+  final AttachPage attach;
+  final VoidCallback onReload;
+
+  @override
+  State<PhonePage> createState() => _PhonePageState();
+}
+
+/// The document webview_flutter's loadHtmlString makes: about:blank, or no
+/// URL at all where the platform reports none.
+bool isPageUrl(String? url) => url == null || url.isEmpty || url == 'about:blank';
+
+class _PhonePageState extends State<PhonePage> {
+  late final WebViewController _web;
+  late final PhoneBridge _bridge;
+  int _starts = 0;
+  bool _loading = false;
+  bool _shown = false;
+  bool _stopped = false;
+
+  @override
+  void initState() {
+    super.initState();
+    final PlatformWebViewControllerCreationParams params = WebViewPlatform.instance is WebKitWebViewPlatform
+        ? WebKitWebViewControllerCreationParams(
+            mediaTypesRequiringUserAction: const {PlaybackMediaTypes.audio, PlaybackMediaTypes.video},
+          )
+        : const PlatformWebViewControllerCreationParams();
+    _web = WebViewController.fromPlatformCreationParams(params, onPermissionRequest: (request) => request.deny());
+    _bridge = widget.attach(_web.runJavaScript);
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (_starts == 0 && !_stopped && !_loading) {
+      _loading = true;
+      _load(Theme.of(context).scaffoldBackgroundColor);
+    }
+  }
+
+  Future<void> _load(Color background) async {
+    try {
+      final html = await rootBundle.loadString(pageAsset);
+      await _lockDown(background);
+      if (!mounted || _stopped) return;
+      await _web.loadHtmlString(html);
+    } catch (_) {
+      _stop();
+    }
+  }
+
+  Future<void> _lockDown(Color background) async {
+    await _web.setJavaScriptMode(JavaScriptMode.unrestricted);
+    await _web.setBackgroundColor(background);
+    await _web.setNavigationDelegate(
+      NavigationDelegate(
+        onNavigationRequest: (request) => _starts == 0 && request.isMainFrame && isPageUrl(request.url)
+            ? NavigationDecision.navigate
+            : NavigationDecision.prevent,
+        onPageStarted: (url) {
+          _starts++;
+          if (_starts > 1 || !isPageUrl(url)) _stop();
+        },
+        onUrlChange: (change) {
+          if (!isPageUrl(change.url)) _stop();
+        },
+        onPageFinished: (url) {
+          if (!_stopped && isPageUrl(url) && mounted) setState(() => _shown = true);
+        },
+        onWebResourceError: (error) {
+          if (!_shown && (error.isForMainFrame ?? true)) _stop();
+        },
+        onHttpAuthRequest: (request) => request.onCancel(),
+        onSslAuthError: (error) => error.cancel(),
+      ),
+    );
+    await _web.addJavaScriptChannel(channelName, onMessageReceived: (message) => _bridge.receive(message.message));
+    final platform = _web.platform;
+    if (platform is AndroidWebViewController) {
+      await AndroidWebViewController.enableDebugging(kDebugMode);
+      await platform.setAllowFileAccess(false);
+      await platform.setAllowContentAccess(false);
+      await platform.setGeolocationEnabled(false);
+      await platform.setMediaPlaybackRequiresUserGesture(true);
+      await platform.setOnShowFileSelector((_) async => const <String>[]);
+    } else if (platform is WebKitWebViewController) {
+      await platform.setInspectable(kDebugMode);
+      await platform.setAllowsLinkPreview(false);
+      await platform.setAllowsBackForwardNavigationGestures(false);
+    }
+  }
+
+  void _stop() {
+    _bridge.close();
+    if (mounted && !_stopped) setState(() => _stopped = true);
+    _stopped = true;
+  }
+
+  @override
+  void dispose() {
+    _bridge.close();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final words = Words.of(context);
+    if (_stopped) {
+      return Center(
+        child: Padding(
+          padding: const EdgeInsets.all(24),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text(words('page.stopped'), textAlign: TextAlign.center),
+              const SizedBox(height: 16),
+              OutlinedButton(onPressed: widget.onReload, child: Text(words('page.reload'))),
+            ],
+          ),
+        ),
+      );
+    }
+    return Stack(
+      children: [
+        WebViewWidget(controller: _web),
+        if (!_shown)
+          Positioned.fill(
+            child: ColoredBox(
+              color: Theme.of(context).scaffoldBackgroundColor,
+              child: Center(child: CircularProgressIndicator(semanticsLabel: words('page.loading'))),
+            ),
+          ),
+      ],
+    );
+  }
+}

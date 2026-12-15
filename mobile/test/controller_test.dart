@@ -1,0 +1,354 @@
+import 'dart:async';
+import 'dart:convert';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:zeroide_mobile/src/controller.dart';
+import 'package:zeroide_mobile/src/store.dart';
+
+import 'fakes.dart';
+
+Future<Rig> paired() async {
+  final rig = Rig(saved: {PairingStore.key: savedRecord()});
+  await rig.controller.start();
+  return rig;
+}
+
+Future<Rig> pairing() async {
+  final rig = Rig();
+  await rig.controller.start();
+  rig.controller.scan();
+  rig.controller.scanned('{"v":1}');
+  return rig;
+}
+
+void main() {
+  test('a phone with nothing saved starts at the scan button', () async {
+    final rig = Rig();
+    await rig.controller.start();
+    expect(rig.controller.phase, isA<Start>().having((start) => start.notice, 'notice', isNull));
+    expect(rig.links, isEmpty);
+  });
+
+  test('a phone paired before reopens onto its PC without pairing again', () async {
+    final rig = await paired();
+    expect(rig.controller.phase, isA<Paired>().having((phase) => phase.route, 'route', PcRoute.connecting));
+    expect(rig.links.single.pc, pc);
+    expect(rig.links.single.calls, isEmpty);
+  });
+
+  test('a saved record it cannot read is erased and the phone pairs again', () async {
+    for (final record in ['{', '{"v":2}', savedRecord(tokenValue: 'short'), '{"v":1,"pc":[],"token":"$token"}']) {
+      final rig = Rig(saved: {PairingStore.key: record});
+      await rig.controller.start();
+      expect(rig.controller.phase, isA<Start>().having((start) => start.notice, 'notice', Notice.unreadable));
+      expect(rig.vault.data, isEmpty);
+      expect(rig.links, isEmpty);
+    }
+    final stuck = Rig(saved: {PairingStore.key: '{'})..vault.failDelete = true;
+    await stuck.controller.start();
+    expect(stuck.controller.phase, isA<Start>().having((start) => start.notice, 'notice', Notice.eraseFailed));
+  });
+
+  test('another QR code keeps the camera open and says so', () async {
+    final rig = Rig();
+    await rig.controller.start();
+    rig.controller.scan();
+    rig.controller.scanned('https://example.invalid/');
+    expect(rig.controller.phase, isA<Scanning>().having((scan) => scan.notOurs, 'notOurs', isTrue));
+    expect(rig.links, isEmpty);
+  });
+
+  test('a scanned app code asks the PC once, with the match number shown here and no token', () async {
+    final rig = await pairing();
+    final phase = rig.controller.phase as Pairing;
+    expect(phase.digits, matches(RegExp(r'^\d{6}$')));
+    expect(phase.problem, isNull);
+    final ask = rig.links.single.calls.single;
+    expect((ask.method, ask.path, ask.token), ('POST', '/api/pair', null));
+    expect(ask.body, {'code': 'ABCD2345', 'name': 'iPhone', 'matchCode': phase.digits});
+    expect(rig.links.single.pc.containsKey('code'), isFalse);
+    rig.controller.scanned('{"v":1}');
+    expect(rig.links, hasLength(1));
+  });
+
+  test('an allowed pairing keeps the token in the vault and opens a fresh connection', () async {
+    final rig = await pairing();
+    rig.links.single.calls.single.answer.complete((status: 200, value: {'token': token, 'deviceId': 'd1'}));
+    await settle();
+    expect(rig.links.first.closed, isTrue);
+    expect(rig.controller.phase, isA<Paired>());
+    expect(rig.links, hasLength(2));
+    final record = jsonDecode(rig.vault.data[PairingStore.key]!) as Map<String, dynamic>;
+    expect(record, {'v': 1, 'pc': pc, 'token': token});
+  });
+
+  test("the PC's refusals each say what to do next", () async {
+    final cases = {
+      (403, 'code'): PairProblem.codeWrong,
+      (403, 'burned'): PairProblem.codeGone,
+      (410, 'expired'): PairProblem.codeGone,
+      (410, 'no code'): PairProblem.codeGone,
+      (403, 'pair-denied'): PairProblem.denied,
+      (410, 'pair-expired'): PairProblem.timedOut,
+      (409, 'pair-pending'): PairProblem.busy,
+      (503, 'closed'): PairProblem.closed,
+      (400, 'body'): PairProblem.failed,
+      (500, 'random'): PairProblem.failed,
+    };
+    cases.forEach((reply, problem) => expect(pairProblem(reply.$1, {'error': reply.$2}), problem, reason: '$reply'));
+    expect(pairProblem(200, {'token': token}), isNull);
+    expect(pairProblem(200, {'token': 'x'}), PairProblem.failed);
+    expect(pairProblem(200, null), PairProblem.failed);
+
+    final rig = await pairing();
+    rig.links.single.calls.single.answer.complete((status: 403, value: {'error': 'pair-denied'}));
+    await settle();
+    expect(rig.controller.phase, isA<Pairing>().having((phase) => phase.problem, 'problem', PairProblem.denied));
+    expect(rig.vault.data, isEmpty);
+    rig.controller.scan();
+    expect(rig.controller.phase, isA<Scanning>());
+  });
+
+  test('no answer from the PC is unreachable, and nothing is asked again by itself', () async {
+    final rig = await pairing();
+    rig.links.single.calls.single.answer.completeError(StateError('timed out'));
+    await settle();
+    expect(rig.controller.phase, isA<Pairing>().having((phase) => phase.problem, 'problem', PairProblem.unreachable));
+    expect(rig.links.single.calls, hasLength(1));
+    expect(rig.links.single.closed, isTrue);
+  });
+
+  test('a pairing cancelled here ignores the PC allowing it later', () async {
+    final rig = await pairing();
+    rig.controller.cancel();
+    expect(rig.links.single.closed, isTrue);
+    rig.links.single.calls.single.answer.complete((status: 200, value: {'token': token}));
+    await settle();
+    expect(rig.controller.phase, isA<Start>());
+    expect(rig.vault.data, isEmpty);
+  });
+
+  test('the page asks through the bridge with the token, which never reaches the page', () async {
+    final rig = await paired();
+    final session = (rig.controller.phase as Paired).session;
+    final bridge = rig.controller.attachPage(session, rig.run);
+    bridge.receive('{"id":1,"method":"GET","path":"/api/status"}');
+    final ask = rig.links.single.calls.single;
+    expect((ask.method, ask.path, ask.token), ('GET', '/api/status', token));
+    rig.links.single.route = 'relay';
+    ask.answer.complete((status: 200, value: status()));
+    await settle();
+    expect(decode(rig.scripts.single), [1, 200, status()]);
+    expect(rig.scripts.join(), isNot(contains(token)));
+    expect(rig.controller.phase, isA<Paired>().having((phase) => phase.route, 'route', PcRoute.relay));
+  });
+
+  test('writes wait for a status of a PC that speaks this protocol, and stop for one that does not', () async {
+    final rig = await paired();
+    final session = (rig.controller.phase as Paired).session;
+    final bridge = rig.controller.attachPage(session, rig.run);
+    final link = rig.links.single;
+    bridge.receive('{"id":1,"method":"POST","path":"/api/cu/stop","body":{}}');
+    await settle();
+    expect(link.calls, isEmpty, reason: 'no write before the protocol is known');
+    expect(decode(rig.scripts.removeLast()), [1, 0, null]);
+
+    bridge.receive('{"id":2,"method":"GET","path":"/api/status"}');
+    link.calls.last.answer.complete((status: 200, value: {'version': '0.9', 'name': 'Old'}));
+    await settle();
+    expect(rig.controller.phase, isA<Paired>().having((phase) => phase.incompatible, 'incompatible', isTrue));
+    bridge.receive('{"id":3,"method":"POST","path":"/api/cu/stop","body":{}}');
+    bridge.receive('{"id":4,"method":"GET","path":"/api/panes"}');
+    await settle();
+    expect(link.calls.map((call) => call.path), ['/api/status', '/api/panes'], reason: 'reads go on');
+
+    bridge.receive('{"id":5,"method":"GET","path":"/api/status"}');
+    link.calls.last.answer.complete((status: 200, value: status()));
+    await settle();
+    expect(rig.controller.phase, isA<Paired>().having((phase) => phase.incompatible, 'incompatible', isFalse));
+    bridge.receive('{"id":6,"method":"POST","path":"/api/cu/stop","body":{}}');
+    expect(link.calls.last.path, '/api/cu/stop');
+  });
+
+  test("a pinned status moves the PC's routes, keeps its identity and lets requests in flight finish", () async {
+    final rig = await paired();
+    final session = (rig.controller.phase as Paired).session;
+    final bridge = rig.controller.attachPage(session, rig.run);
+    final first = rig.links.single;
+    bridge.receive('{"id":1,"method":"GET","path":"/api/panes"}');
+    bridge.receive('{"id":2,"method":"GET","path":"/api/status"}');
+    first.calls[1].answer.complete((
+      status: 200,
+      value: status(routes: {'direct': '192.0.2.20:47100', 'relay': 'relay.example.com:443', 'cert': 'OTHER', 'v': 9}),
+    ));
+    await settle();
+    final second = rig.links.last;
+    expect(rig.links, hasLength(2));
+    expect(second.pc, {'v': 1, 'direct': '192.0.2.20:47100', 'cert': 'MIIB', 'relay': 'relay.example.com:443'});
+    expect(first.closed, isFalse, reason: 'the list read still waits on it');
+    expect(decode(rig.scripts.single)[2], isNot(contains('appRoutes')));
+    final record = jsonDecode(rig.vault.data[PairingStore.key]!) as Map<String, dynamic>;
+    expect(record['pc'], second.pc);
+    expect(record['token'], token);
+
+    bridge.receive('{"id":3,"method":"GET","path":"/api/panes"}');
+    expect(second.calls.single.path, '/api/panes');
+    first.calls[0].answer.complete((status: 200, value: {'panes': []}));
+    await settle();
+    expect(first.closed, isTrue);
+    expect(second.closed, isFalse);
+  });
+
+  test('routes that are empty, malformed or refused by the connection change nothing', () async {
+    for (final routes in <Object?>[
+      null,
+      'direct',
+      {'direct': '', 'relay': 7},
+      {'direct': 'has space:1'},
+      {'direct': 'not-an-endpoint'},
+      {'direct': '192.0.2.10:47100'},
+    ]) {
+      final rig = await paired();
+      final bridge = rig.controller.attachPage((rig.controller.phase as Paired).session, rig.run);
+      bridge.receive('{"id":1,"method":"GET","path":"/api/status"}');
+      rig.links.single.calls.single.answer.complete((status: 200, value: status(routes: routes)));
+      await settle();
+      expect(rig.links, hasLength(1), reason: '$routes');
+      expect(rig.vault.writes, isEmpty, reason: '$routes');
+    }
+  });
+
+  test('a store that cannot answer now keeps the pairing and lets the person retry or erase', () async {
+    final rig = Rig(saved: {PairingStore.key: savedRecord()})..vault.failRead = true;
+    await rig.controller.start();
+    expect(rig.controller.phase, isA<Start>().having((start) => start.notice, 'notice', Notice.storeBusy));
+    expect(rig.vault.data, isNotEmpty);
+    rig.vault.failRead = false;
+    await rig.controller.retryLoad();
+    expect(rig.controller.phase, isA<Paired>());
+
+    final erase = Rig(saved: {PairingStore.key: savedRecord()})..vault.failRead = true;
+    await erase.controller.start();
+    await erase.controller.eraseSaved();
+    expect(erase.controller.phase, isA<Start>().having((start) => start.notice, 'notice', isNull));
+    expect(erase.vault.data, isEmpty);
+  });
+
+  test('a pairing cancelled while it is being saved does not come back after a restart', () async {
+    final rig = await pairing();
+    rig.vault.holdWrite = Completer<void>();
+    rig.links.single.calls.single.answer.complete((status: 200, value: {'token': token}));
+    await settle();
+    rig.controller.cancel();
+    rig.vault.holdWrite!.complete();
+    await settle();
+    await settle();
+    expect(rig.vault.writes, hasLength(1));
+    expect(rig.vault.data, isEmpty);
+    expect(rig.controller.phase, isA<Start>());
+
+    final reopened = Rig(saved: rig.vault.data);
+    await reopened.controller.start();
+    expect(reopened.controller.phase, isA<Start>());
+  });
+
+  test("a stale save or erase never clobbers the pairing made after it", () async {
+    final rig = await pairing();
+    rig.vault.holdWrite = Completer<void>();
+    rig.links.single.calls.single.answer.complete((status: 200, value: {'token': token}));
+    await settle();
+    rig.controller.cancel();
+    rig.controller.scan();
+    rig.controller.scanned('{"v":1}');
+    const newer = 'tok_newer_0123456789abcdefghijklmnopqrstuvwxyz';
+    rig.links[1].calls.single.answer.complete((status: 200, value: {'token': newer}));
+    await settle();
+    rig.vault.holdWrite!.complete();
+    for (var turn = 0; turn < 4; turn++) {
+      await settle();
+    }
+    expect(rig.controller.phase, isA<Paired>());
+    expect((jsonDecode(rig.vault.data[PairingStore.key]!) as Map)['token'], newer);
+  });
+
+  test('a route save still queued when the PC is forgotten does not bring the pairing back', () async {
+    final rig = await paired();
+    final bridge = rig.controller.attachPage((rig.controller.phase as Paired).session, rig.run);
+    rig.vault.holdWrite = Completer<void>();
+    bridge.receive('{"id":1,"method":"GET","path":"/api/status"}');
+    rig.links.single.calls.single.answer.complete((status: 200, value: status(routes: {'direct': '192.0.2.30:47100'})));
+    await settle();
+    final forgetting = rig.controller.forget();
+    rig.vault.holdWrite!.complete();
+    await forgetting;
+    expect(rig.vault.data, isEmpty);
+    expect(rig.controller.phase, isA<Start>().having((start) => start.notice, 'notice', isNull));
+  });
+
+  test('the route reads offline while the PC is out of reach and comes back on its own', () async {
+    final rig = await paired();
+    final session = (rig.controller.phase as Paired).session;
+    final bridge = rig.controller.attachPage(session, rig.run);
+    bridge.receive('{"id":1,"method":"GET","path":"/api/panes"}');
+    rig.links.single.calls[0].answer.completeError(StateError('network down'));
+    await settle();
+    expect((rig.controller.phase as Paired).route, PcRoute.offline);
+    bridge.receive('{"id":2,"method":"GET","path":"/api/panes"}');
+    rig.links.single.route = 'direct';
+    rig.links.single.calls[1].answer.complete((status: 200, value: {'panes': []}));
+    await settle();
+    expect((rig.controller.phase as Paired).route, PcRoute.direct);
+    expect(rig.links, hasLength(1));
+  });
+
+  test('a 401 forgets the PC, closes the connection and stops the page', () async {
+    final rig = await paired();
+    final session = (rig.controller.phase as Paired).session;
+    final bridge = rig.controller.attachPage(session, rig.run);
+    bridge.receive('{"id":1,"method":"GET","path":"/api/status"}');
+    bridge.receive('{"id":2,"method":"GET","path":"/api/panes"}');
+    rig.links.single.calls[0].answer.complete((status: 401, value: {'error': 'token'}));
+    await settle();
+    expect(rig.controller.phase, isA<Start>().having((start) => start.notice, 'notice', Notice.removed));
+    expect(rig.vault.data, isEmpty);
+    expect(rig.links.single.closed, isTrue);
+    expect(bridge.isClosed, isTrue);
+    rig.links.single.calls[1].answer.complete((status: 200, value: {'panes': []}));
+    await settle();
+    expect(rig.scripts, isEmpty);
+  });
+
+  test('forgetting erases the pairing, and a late reply of that pairing reaches no later one', () async {
+    final rig = await paired();
+    final first = (rig.controller.phase as Paired).session;
+    final old = rig.controller.attachPage(first, rig.run);
+    old.receive('{"id":1,"method":"GET","path":"/api/panes"}');
+    await rig.controller.forget();
+    expect(rig.controller.phase, isA<Start>().having((start) => start.notice, 'notice', isNull));
+    expect(rig.vault.data, isEmpty);
+    expect(rig.links.single.closed, isTrue);
+
+    rig.controller.scan();
+    rig.controller.scanned('{"v":1}');
+    rig.links[1].calls.single.answer.complete((status: 200, value: {'token': token}));
+    await settle();
+    final second = (rig.controller.phase as Paired).session;
+    expect(second, isNot(first));
+    final scripts = <String>[];
+    final fresh = rig.controller.attachPage(second, (script) async => scripts.add(script));
+    expect(rig.controller.attachPage(first, rig.run).isClosed, isTrue);
+
+    rig.links.first.calls.single.answer.complete((status: 401, value: {'error': 'token'}));
+    await settle();
+    expect(rig.controller.phase, isA<Paired>().having((phase) => phase.session, 'session', second));
+    expect(rig.scripts, isEmpty);
+    expect(fresh.isClosed, isFalse);
+  });
+
+  test('a phone that could not erase the pairing says so', () async {
+    final rig = await paired();
+    rig.vault.failDelete = true;
+    await rig.controller.forget();
+    expect(rig.controller.phase, isA<Start>().having((start) => start.notice, 'notice', Notice.eraseFailed));
+  });
+}
