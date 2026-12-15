@@ -1653,7 +1653,9 @@ pub enum ClassifierFallback {
     /// Ask the person at the keyboard before a switch; unattended, stay.
     #[default]
     Ask,
-    /// Switch to the category's route at once, and say so.
+    /// Switch to the category's route at once, and say so. The one mode
+    /// under which a turn whose model sent only malformed answers goes on at
+    /// the quota fallback's model (`decide_no_answer_handover`).
     Auto,
 }
 
