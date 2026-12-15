@@ -213,8 +213,8 @@ function remoteLinkDeviceNode(device) {
       deny: t("app.cancel", "취소"),
       initial: null,
     }) !== true) return;
-    void remoteLinkPress("phone_link_set_device_can_instruct", { id: device.id, canInstruct: !instructs },
-      instructs ? started : flowHand(started));
+    const hand = instructs ? started : flowHand(started);
+    void remoteLinkPress("phone_link_set_device_can_instruct", { id: device.id, canInstruct: !instructs }, hand);
   }));
   actions.appendChild(integrationActionButton(
     "btn--halt remote-link-revoke",
