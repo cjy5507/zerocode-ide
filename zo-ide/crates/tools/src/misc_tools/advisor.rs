@@ -408,29 +408,60 @@ fn auto_advisor(
         })
 }
 
+/// Index where the current turn begins: right after the person's last prompt
+/// (or `0` when the conversation holds none).
+fn current_turn_start(messages: &[ConversationMessage]) -> usize {
+    messages
+        .iter()
+        .rposition(ConversationMessage::is_user_prompt)
+        .map_or(0, |index| index + 1)
+}
+
+/// Index where the active (still-running) assistant batch begins inside the
+/// current turn.
+///
+/// Messages before this index — earlier turns and any earlier batch in the
+/// current turn separated by a non-assistant message — are completed or
+/// interrupted history whose orphan `tool_use` blocks are sealed in place.
+/// Contiguous trailing `Assistant` messages with no intervening message stay
+/// together as the active batch.
+fn active_batch_start(messages: &[ConversationMessage]) -> usize {
+    let turn_start = current_turn_start(messages);
+    let Some(rel_last_assistant) = messages[turn_start..]
+        .iter()
+        .rposition(|message| message.role == MessageRole::Assistant)
+    else {
+        return messages.len();
+    };
+    let mut start = turn_start + rel_last_assistant;
+    while start > turn_start && messages[start - 1].role == MessageRole::Assistant {
+        start -= 1;
+    }
+    start
+}
+
 /// How many `Advisor` calls the turn now running has made, this one counted:
 /// those since the person's last message.
 fn calls_this_turn(messages: &[ConversationMessage]) -> usize {
-    messages
+    messages[current_turn_start(messages)..]
         .iter()
-        .rev()
-        .take_while(|message| message.role != MessageRole::User)
         .flat_map(|message| &message.blocks)
         .filter(|block| matches!(block, ContentBlock::ToolUse { name, input, .. } if is_advisor_call(name, input)))
         .count()
 }
 
-/// The `Advisor` calls the conversation has not answered yet: this one and
-/// any of the same batch.
+/// The `Advisor` calls the active batch has not answered yet: this one and
+/// any sibling of the same batch.
 fn unanswered_calls(messages: &[ConversationMessage]) -> usize {
-    let asks = advisor_call_ids(messages);
-    super::agent_tools::pending_tool_uses(messages)
+    let active = &messages[active_batch_start(messages)..];
+    let asks = advisor_call_ids(active);
+    super::agent_tools::pending_tool_uses(active)
         .into_iter()
         .filter(|(id, _)| asks.contains(id))
         .count()
 }
 
-/// The ids of the conversation's `Advisor` calls, by name or carried.
+/// The ids of `Advisor` calls in `messages`, by name or carried.
 fn advisor_call_ids(messages: &[ConversationMessage]) -> BTreeSet<String> {
     messages
         .iter()
@@ -442,11 +473,20 @@ fn advisor_call_ids(messages: &[ConversationMessage]) -> BTreeSet<String> {
         .collect()
 }
 
-/// Answer each call the conversation has not — the caller's own advisor call
-/// with [`ASKED`], any other with [`STILL_RUNNING`] — and then ask.
+/// Seal any interrupted historical `tool_use` blocks in place, answer the
+/// active batch's pending calls — the caller's own advisor call with [`ASKED`],
+/// any other with [`STILL_RUNNING`] — and then ask.
 fn answer_pending_calls(messages: &mut Vec<ConversationMessage>) {
-    let asks = advisor_call_ids(messages);
-    for (id, name) in super::agent_tools::pending_tool_uses(messages) {
+    let mut active_start = active_batch_start(messages);
+    if let Some(sealed) = core_types::session::seal_orphan_tool_uses(&messages[..active_start]) {
+        let sealed_len = sealed.len();
+        messages.splice(..active_start, sealed);
+        active_start = sealed_len;
+    }
+    let active = &messages[active_start..];
+    let asks = advisor_call_ids(active);
+    let pending = super::agent_tools::pending_tool_uses(active);
+    for (id, name) in pending {
         let answer = if asks.contains(&id) { ASKED } else { STILL_RUNNING };
         messages.push(ConversationMessage::tool_result(id, name, answer, false));
     }
