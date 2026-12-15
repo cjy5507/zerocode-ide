@@ -5827,41 +5827,68 @@ const CSV_ROW_CAP = 500;
  * 글자가 아니라 표식이라 첫 칸의 이름에 섞이지 않는다. 가장 넓은 줄의 칸 수도
  * 함께 세어 둔다: 짧은 줄은 표에서 빈 칸으로 메워져야 한다. */
 function parseCsvText(source, delimiter = ",") {
-  const text = source.charCodeAt(0) === CSV_BOM ? source.slice(1) : source;
+  const len = source.length;
+  let at = source.charCodeAt(0) === CSV_BOM ? 1 : 0;
+  const delim = typeof delimiter === "string" && delimiter.length === 1 ? delimiter.charCodeAt(0) : -1;
   const rows = [];
   let row = [];
-  let field = "";
-  let quoted = false;
   let maxColumns = 0;
-  const closeRow = () => {
-    row.push(field);
-    field = "";
-    rows.push(row);
-    if (row.length > maxColumns) maxColumns = row.length;
-    row = [];
-  };
-  for (let at = 0; at < text.length; at += 1) {
-    const c = text[at];
-    if (quoted) {
-      if (c !== '"') field += c;
-      else if (text[at + 1] === '"') {
-        field += '"';
-        at += 1;
-      } else quoted = false;
-      continue;
+
+  while (at < len) {
+    let field = "";
+    let c = source.charCodeAt(at);
+    if (c === 34) {
+      let start = at + 1;
+      for (;;) {
+        const q = source.indexOf('"', start);
+        if (q === -1) {
+          field += source.slice(start);
+          at = len;
+          break;
+        }
+        if (source.charCodeAt(q + 1) === 34) {
+          field += source.slice(start, q + 1);
+          start = q + 2;
+          continue;
+        }
+        field += source.slice(start, q);
+        at = q + 1;
+        break;
+      }
+      if (at === len) {
+        if (field !== "" || row.length > 0) row.push(field);
+        break;
+      }
+      c = source.charCodeAt(at);
     }
-    if (c === '"' && field === "") quoted = true;
-    else if (c === delimiter) {
-      row.push(field);
-      field = "";
-    } else if (c === "\n" || c === "\r") {
+    if (c !== delim && c !== 10 && c !== 13) {
+      let i = at + 1;
+      while (i < len) {
+        c = source.charCodeAt(i);
+        if (c === delim || c === 10 || c === 13) break;
+        i += 1;
+      }
+      field += source.slice(at, i);
+      at = i;
+    }
+    row.push(field);
+    if (at === len) break;
+    if (c === delim) {
+      at += 1;
+      if (at === len) row.push("");
+    } else {
       // A CRLF is one ending, not two — counted as two it puts an empty row
       // between every pair of real ones.
-      if (c === "\r" && text[at + 1] === "\n") at += 1;
-      closeRow();
-    } else field += c;
+      at += c === 13 && source.charCodeAt(at + 1) === 10 ? 2 : 1;
+      rows.push(row);
+      if (row.length > maxColumns) maxColumns = row.length;
+      row = [];
+    }
   }
-  if (field !== "" || row.length > 0) closeRow();
+  if (row.length > 0) {
+    rows.push(row);
+    if (row.length > maxColumns) maxColumns = row.length;
+  }
   return { rows, maxColumns };
 }
 
