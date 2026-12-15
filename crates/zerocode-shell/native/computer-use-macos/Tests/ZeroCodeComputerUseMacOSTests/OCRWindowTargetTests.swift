@@ -9,6 +9,8 @@ final class OCRWindowTargetTests: XCTestCase {
         bounds: CGRect(x: -20.25, y: 60.5, width: 400, height: 300))
     private let point = CGPoint(x: 200, y: 180)
     private let display = CGRect(x: -500, y: 0, width: 1400, height: 900)
+    private let line = RecognizedLine(text: "Pay 30 USD", confidence: 1,
+                                      frame: CGRect(x: 155.5, y: 160, width: 80, height: 20))
 
     private func window(
         _ id: CGWindowID = 111, pid: pid_t = 101, frame: CGRect? = nil, onScreen: Bool = true
@@ -23,6 +25,9 @@ final class OCRWindowTargetTests: XCTestCase {
         let body: [String: Any] = [
             "windowId": Int(target.id), "ocrWindow": target.answer, "borrowApp": "Fixture",
             "x": point.x, "y": point.y, "mayBorrowDesktop": true,
+            "label": line.text,
+            "ocrLine": ["x": line.frame.minX, "y": line.frame.minY, "width": line.frame.width, "height": line.frame.height,
+                        "dx": point.x - line.frame.midX, "dy": point.y - line.frame.midY],
         ]
         return try JSONDecoder().decode([String: JSONValue].self, from: JSONSerialization.data(withJSONObject: body))
     }
@@ -34,7 +39,8 @@ final class OCRWindowTargetTests: XCTestCase {
         XCTAssertEqual(try OCRWindowTarget.requested(params), target)
         for (field, bad): (String, JSONValue?) in [
             ("background", .bool(true)), ("mayBorrowDesktop", nil), ("borrowApp", nil),
-            ("ocrWindow", nil), ("windowId", nil), ("windowId", .number(112)),
+            ("confirmed", .string("true")), ("confirmedTarget", .string("")),
+            ("ocrWindow", nil), ("ocrLine", nil), ("windowId", nil), ("windowId", .number(112)),
             ("windowIndex", .number(0)), ("x", .number(400)), ("y", .number(.nan)),
         ] {
             var broken = params
@@ -49,6 +55,91 @@ final class OCRWindowTargetTests: XCTestCase {
             XCTAssertThrowsError(try OCRWindowTarget.requested(params), key)
         }
         XCTAssertNil(try OCRWindowTarget.requested(["x": .number(100), "y": .number(150)]))
+        XCTAssertThrowsError(try OCRWindowTarget.requested(["ocrLine": .object([:])]))
+    }
+
+    func testOnlyApprovalReadsThePinnedWindowAgain() throws {
+        var params = try request()
+        var reads = 0
+        func read() -> [RecognizedLine] {
+            reads += 1
+            return [line]
+        }
+        let original = params.removeValue(forKey: "ocrLine")
+        XCTAssertEqual(try OCRWindowTarget.requested(params), target)
+        try target.requireConfirmedContent(params, read: read)
+        XCTAssertEqual(reads, 0)
+        params["confirmed"] = .bool(true)
+        params["ocrLine"] = original
+        try target.requireConfirmedContent(params, read: read)
+        XCTAssertEqual(reads, 1, "a declared approval has no AX label")
+        params["confirmedTarget"] = .string("Pay now")
+        try target.requireConfirmedContent(params, read: read)
+        XCTAssertEqual(reads, 2, "an AX approval still needs the OCR line")
+    }
+
+    func testApprovalCannotMoveToAnotherRowOrToNewWordsAtTheSamePoint() throws {
+        var params = try request()
+        params["confirmed"] = .bool(true)
+        let changed = RecognizedLine(text: "Pay 90 USD", confidence: 1, frame: line.frame)
+        let moved = RecognizedLine(text: line.text, confidence: 1, frame: line.frame.offsetBy(dx: 0, dy: 30))
+        let resized = RecognizedLine(text: line.text, confidence: 1, frame: line.frame.insetBy(dx: 1, dy: 0))
+        for axLabel: JSONValue? in [nil, .string("Pay now")] {
+            params["confirmedTarget"] = axLabel
+            let pinned = try XCTUnwrap(OCRWindowTarget.requested(params))
+            for replacement: [RecognizedLine] in [[], [changed], [moved], [changed, moved], [resized], [line, line]] {
+                XCTAssertThrowsError(try pinned.requireConfirmedContent(params) { replacement }) {
+                    XCTAssertEqual(($0 as? ProviderError)?.code, "element_not_found")
+                }
+            }
+            XCTAssertThrowsError(try pinned.requireConfirmedContent(params) { throw OCRWindowTarget.stale })
+            try pinned.requireConfirmedContent(params) { [moved, line] }
+        }
+    }
+
+    func testApprovalRequiresACompleteLineAndItsOriginalOffset() throws {
+        var params = try request()
+        params["confirmed"] = .bool(true)
+        guard case let .object(line)? = params["ocrLine"] else { return XCTFail("missing line") }
+        for key in ["x", "y", "width", "height", "dx", "dy"] {
+            var partial = line
+            partial[key] = nil
+            var broken = params
+            broken["ocrLine"] = .object(partial)
+            XCTAssertThrowsError(try target.requireConfirmedContent(broken) { [self.line] }, key)
+        }
+        for (field, bad): (String, JSONValue?) in [
+            ("label", nil), ("label", .string("")), ("ocrLine", nil),
+            ("x", .number(201)), ("y", .number(181)),
+        ] {
+            var broken = params
+            broken[field] = bad
+            XCTAssertThrowsError(try target.requireConfirmedContent(broken) { [self.line] }, field)
+        }
+    }
+
+    func testAnIdenticalAnswerAtTheSamePlaceRequiresItsOriginalQuestion() throws {
+        var params = try request()
+        params["confirmed"] = .bool(true)
+        guard case var .object(fields)? = params["ocrLine"] else { return XCTFail("missing line") }
+        fields["anchor"] = .object([
+            "text": .string("First order"), "x": .number(150), "y": .number(110),
+            "width": .number(90), "height": .number(20),
+        ])
+        params["ocrLine"] = .object(fields)
+        let frame = CGRect(x: 150, y: 110, width: 90, height: 20)
+        let original = RecognizedLine(text: "First order", confidence: 1, frame: frame)
+        let changed = RecognizedLine(text: "Second order", confidence: 1, frame: frame)
+        let moved = RecognizedLine(text: original.text, confidence: 1, frame: frame.offsetBy(dx: 0, dy: 10))
+        var reads = 0
+        try target.requireConfirmedContent(params) {
+            reads += 1
+            return [original, line]
+        }
+        XCTAssertEqual(reads, 1)
+        for replacement in [[line], [changed, line], [moved, line]] {
+            XCTAssertThrowsError(try target.requireConfirmedContent(params) { replacement })
+        }
     }
 
     func testAutomaticApprovalCannotTransferToAnotherLabel() {

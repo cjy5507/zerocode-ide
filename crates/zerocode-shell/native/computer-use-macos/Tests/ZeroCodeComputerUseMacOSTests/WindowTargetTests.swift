@@ -83,6 +83,44 @@ final class WindowTargetTests: XCTestCase {
         XCTAssertThrowsError(try request.requireLaneOwner(WindowOwner(pid: a.pid, started: a.started + 1)))
     }
 
+    func testTwoWindowsOfOneProcessCannotExchangeFieldNumbers() throws {
+        let deadline = try SetValueDeadline(["timeoutMs": .number(20)], startedMs: 100)
+        let context = RequestContext()
+        var writes = 0
+        func write(observed: Int?, containing: Int?) throws {
+            try deadline.write(in: context, requireWindow: {
+                try PressCertainty.requireElementWindow(
+                    readFor: observed, target: 112, targetPID: a.pid, elementPID: { self.a.pid },
+                    onSurface: false, menuWindows: nil, containingWindow: { containing },
+                    same: ==, sheetParent: { _ in nil })
+            }, nowMs: { 110 }) { writes += 1 }
+        }
+        for (observed, current): (Int?, Int?) in [(111, 111), (111, 112), (112, 111), (nil, 112), (112, nil)] {
+            XCTAssertThrowsError(try write(observed: observed, containing: current)) {
+                XCTAssertEqual($0 as? PressCertainty.Refusal, .observedWindowChanged)
+            }
+        }
+        XCTAssertEqual(writes, 0)
+        XCTAssertFalse(context.sent)
+        try write(observed: 112, containing: 112)
+        XCTAssertEqual(writes, 1)
+    }
+
+    func testFallbackRecordsAndWritesBothCheckTheWindow() throws {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+        let code = try String(contentsOf: root.appendingPathComponent("Sources/ZeroCodeComputerUseMacOS/main.swift"), encoding: .utf8)
+        XCTAssertFalse(code.contains("?? knownRecord(pid:"))
+        XCTAssertTrue(code.contains("try knownRecord(in: cached, index: index)"))
+        XCTAssertTrue(code.contains("try knownRecord(in: current, index: index)"))
+        XCTAssertTrue(code.contains("try knownRecord(in: snapshot, index: index)"))
+        let proof = "try requireRecordWindow(record, window: snapshot.axWindow, pid: snapshot.app.pid)"
+        XCTAssertEqual(code.components(separatedBy: proof).count - 1, 2, "a process-table lookup and a field change")
+        XCTAssertTrue(code.contains("try self.requireValueWindow(found, in: snapshot)"))
+        XCTAssertTrue(code.contains("windowNumber(snapshot.axWindow) ?? uniqueWindowAtFrame(of: snapshot.axWindow)"))
+        XCTAssertTrue(code.contains("id == snapshot.windowId, pidAttribute(snapshot.axWindow) == owner.pid"))
+    }
+
     func testFocusAndWindowOrderAreResolvedAgain() {
         let first = WindowSnapshotKey(namespace: "default", owner: a, windowId: 111)
         let next = WindowSnapshotKey(namespace: "default", owner: a, windowId: 112)

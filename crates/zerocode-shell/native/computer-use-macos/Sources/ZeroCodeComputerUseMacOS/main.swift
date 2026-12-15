@@ -126,10 +126,19 @@ struct SetValueDeadline {
         return endMs - nowMs
     }
 
-    func write<T>(in context: RequestContext, nowMs: () -> Int = { SetValueDeadline.nowMs }, _ send: () -> T) throws -> T {
-        func beforeSend() throws { try remainingMs(at: nowMs()) }
+    /// The hit test, action lookup and window check may all wait on AX.
+    /// Read the clock last, for a scroll as well as for the write.
+    func beforeSend(requireWindow: () throws -> Void, nowMs: () -> Int = { SetValueDeadline.nowMs }) throws {
+        try requireWindow()
+        try remainingMs(at: nowMs())
+    }
+
+    func write<T>(
+        in context: RequestContext, requireWindow: () throws -> Void,
+        nowMs: () -> Int = { SetValueDeadline.nowMs }, _ send: () -> T
+    ) throws -> T {
         try context.askThePersonIfFirst()
-        try beforeSend()
+        try beforeSend(requireWindow: requireWindow, nowMs: nowMs)
         context.sent = true
         return send()
     }
@@ -613,6 +622,31 @@ final class Provider {
         return tables[pid]?[index]
     }
 
+    /// The process table also contains the app's other windows. A partial
+    /// walk may borrow a record only from the window that still holds it.
+    private func knownRecord(in snapshot: Snapshot, index: Int) throws -> ElementRecord? {
+        if let record = snapshot.elements[index] { return record }
+        guard let record = knownRecord(pid: snapshot.app.pid, index: index) else { return nil }
+        try requireRecordWindow(record, window: snapshot.axWindow, pid: snapshot.app.pid)
+        return record
+    }
+
+    private func requireRecordWindow(_ record: ElementRecord, window: AXUIElement, pid: pid_t) throws {
+        do {
+            try PressCertainty.requireElementWindow(
+                readFor: record.observedWindow, target: window, targetPID: pid,
+                elementPID: { pidAttribute(record.element) }, onSurface: record.onSurface, menuWindows: nil,
+                containingWindow: { containingWindow(record.element) }, same: { CFEqual($0, $1) },
+                sheetParent: {
+                    guard stringAttribute($0, kAXRoleAttribute as String) == kAXSheetRole as String else { return nil }
+                    return copyElement($0, kAXParentAttribute as String)
+                }
+            )
+        } catch {
+            throw ProviderError.backgroundRefusal("window_stale", "element \(record.index) cannot be verified in the requested window. Look again")
+        }
+    }
+
     /// File what a walk showed under its numbers. `gone` left the screen.
     private func fileRecords(pid: pid_t, records: [Int: ElementRecord], gone: [Int]) {
         cacheLock.lock()
@@ -908,7 +942,7 @@ final class Provider {
         }
     }
 
-    private func requireOCRWindow(_ target: OCRWindowTarget, params: [String: JSONValue]) throws {
+    private func requireOCRWindow(_ target: OCRWindowTarget, params: [String: JSONValue], checkContent: Bool) throws {
         let query = try requiredString(params, "borrowApp")
         let app = try resolveApp(query)
         try refuseOwn(app, named: query)
@@ -918,6 +952,18 @@ final class Provider {
             throw ProviderError.coded("permission_denied", "an OCR click needs Accessibility and Screen Recording")
         }
         let point = try desktopPoint(params, "x", "y")
+        if checkContent {
+            // Read once after the approval and any wait for the desktop. The
+            // recipient check below verifies ownership and bounds again after OCR.
+            try target.requireConfirmedContent(params) {
+                try target.requireCapture(owner: owner, frame: DesktopWindows.visibleBounds(windowId: target.id, owner: owner))
+                guard let captured = WindowCapture.captureImage(windowId: target.id, bounds: target.bounds) else {
+                    throw OCRWindowTarget.stale
+                }
+                return try recognizeText(in: captured.image, origin: target.bounds.origin,
+                                         pointsWidth: target.bounds.width, pointsHeight: target.bounds.height)
+            }
+        }
         try target.requireApproval(params["confirmedTarget"]?.string, label: faceLabelAtPoint(point))
         let observed = currentSyntheticClickRecipient(target: target.recipient, point: point)
         let displays = DesktopScreen.displays().map(\.bounds)
@@ -951,7 +997,7 @@ final class Provider {
         let context = RequestContext.current
         // Read a confirmation label only on the window the OCR read saw.
         if method == "mouseClick", let target = context.ocrWindow {
-            try requireOCRWindow(target, params: params)
+            try requireOCRWindow(target, params: params, checkContent: true)
         }
         if let token = params["pressApproval"]?.string {
             try validatePressApproval(token, method: method, params: params, snapshot: snapshotForDispatch, shortcut: shortcutForDispatch)
@@ -1117,7 +1163,7 @@ final class Provider {
                 post: OperatorHandHost.post
             ) {
                 if let target = context.ocrWindow {
-                    try self.requireOCRWindow(target, params: params)
+                    try self.requireOCRWindow(target, params: params, checkContent: false)
                     try ShareControlPanel.refuseInput(method: method, params: params)
                     try DesktopBorrowHost.refuseIfThePersonIsBusy()
                 }
@@ -1270,7 +1316,7 @@ final class Provider {
         guard Self.actsWithNoPoint.contains(params["method"]?.string ?? "") else { return }
         let pid = look.app.pid
         let named = (try? optionalInteger(params, "elementIndex")).flatMap { $0 }.flatMap { index in
-            look.elements[index] ?? knownRecord(pid: pid, index: index)
+            try? knownRecord(in: look, index: index)
         }
         let frame = named.flatMap { absoluteFrame($0.element) } ?? appFocusedElement(pid).flatMap { absoluteFrame($0) }
         let bounds = DesktopWindows.bounds(windowId: look.windowId, ownerPid: pid) ?? look.windowBounds
@@ -1482,7 +1528,7 @@ final class Provider {
         if try markPin(params) == nil { try requireShownToThisAgent(requested, pid: cached.app.pid) }
         var live: [Int: ElementRecord] = [:]
         for index in requested {
-            guard let record = cached.elements[index] ?? knownRecord(pid: cached.app.pid, index: index) else { return nil }
+            guard let record = try knownRecord(in: cached, index: index) else { return nil }
             live[index] = try liveRecord(record, windowBounds: bounds)
         }
         let focus = appFocusedElement(cached.app.pid)
@@ -1563,7 +1609,7 @@ final class Provider {
         guard ["click", "performSecondaryAction", "setValue"].contains(method),
               let index = try optionalInteger(params, "elementIndex"),
               let cached = try cachedSnapshot(params: params)?.snapshot,
-              let record = cached.elements[index] ?? knownRecord(pid: cached.app.pid, index: index)
+              let record = try knownRecord(in: cached, index: index)
         else { return }
         // Menu commands have no actionable wait. The same eligibility
         // check runs with or without a cached window before dispatch can ask.
@@ -1708,7 +1754,7 @@ final class Provider {
         guard !requestedIndexes.isEmpty else { return }
         for index in requestedIndexes {
             // A number names one object, so the walk just made has it or it is gone.
-            guard let actual = current.elements[index] ?? knownRecord(pid: current.app.pid, index: index) else {
+            guard let actual = try knownRecord(in: current, index: index) else {
                 throw staleElement(index)
             }
             if let expected = cached?.elements[index], expected.signature != actual.signature {
@@ -2155,9 +2201,7 @@ final class Provider {
             guard let record = knownRecord(pid: app.pid, index: rootIndex) else {
                 throw ProviderError.coded("element_not_found", "element \(rootIndex) is gone; look at the window again")
             }
-            if record.onSurface, record.observedWindow.map({ CFEqual($0, window) }) != true {
-                throw pressRefusal(.observedWindowChanged, app: app.name, title: record.title)
-            }
+            try requireRecordWindow(record, window: window, pid: app.pid)
             startsAt = record.element
             // A menu read closed is filed under its own root: a later look at
             // the whole window never meets it, and must not forget its numbers.
@@ -3195,6 +3239,23 @@ final class Provider {
         return actionMetadata(path: "accessibility", actionName: attribute, verification: verification)
     }
 
+    /// A field can move to a different window while its AX object survives.
+    /// Check the live container and its window-server identity before each change.
+    private func requireValueWindow(_ record: ElementRecord, in snapshot: Snapshot) throws {
+        guard !record.onSurface else {
+            throw ProviderError.backgroundRefusal("window_stale", "a menu or surface cannot identify a field in the requested window")
+        }
+        try requireRecordWindow(record, window: snapshot.axWindow, pid: snapshot.app.pid)
+        let id = windowNumber(snapshot.axWindow) ?? uniqueWindowAtFrame(of: snapshot.axWindow) {
+            WindowCapture.candidates(pid: snapshot.app.pid)
+        }
+        let owner = try windowOwner(snapshot.app)
+        guard id == snapshot.windowId, pidAttribute(snapshot.axWindow) == owner.pid,
+              DesktopWindows.visibleBounds(windowId: snapshot.windowId, owner: owner) == snapshot.windowBounds else {
+            throw ProviderError.backgroundRefusal("window_stale", "the field's window or position cannot be verified. Look again")
+        }
+    }
+
     private func setValue(params: [String: JSONValue]) throws -> [String: Any] {
         let context = RequestContext.current
         let deadline = try SetValueDeadline(params, startedMs: context.receivedUptimeMs)
@@ -3214,11 +3275,14 @@ final class Provider {
         guard isSettable(found.element, kAXValueAttribute as String) else {
             throw ProviderError.coded("value_not_settable", "element \(found.index) is not settable")
         }
-        let record = try inView(found, in: snapshot) {
-            try deadline.remainingMs()
+        func requireWindow() throws {
+            try self.requireValueWindow(found, in: snapshot)
+            try OperatorHandHost.sleep(nanoseconds: 0)
         }
+        func beforeScroll() throws { try deadline.beforeSend(requireWindow: requireWindow) }
+        let record = try inView(found, in: snapshot) { try beforeScroll() }
         if params["background"]?.bool == true {
-            try requireReachable(record, in: snapshot)
+            try requireReachable(record, in: snapshot, beforeScroll: beforeScroll)
         }
         let current = rawAttributeValue(record.element, kAXValueAttribute as String)
         let coercion = AttributeValueCoercion(existingValue: current, requested: expected)
@@ -3233,8 +3297,7 @@ final class Provider {
         case let .boolean(flag):
             value = flag ? kCFBooleanTrue : kCFBooleanFalse
         }
-        try OperatorHandHost.sleep(nanoseconds: 0)
-        let result = try deadline.write(in: context) {
+        let result = try deadline.write(in: context, requireWindow: requireWindow) {
             AXUIElementSetAttributeValue(record.element, kAXValueAttribute as CFString, value)
         }
         guard result == .success else {
@@ -3748,10 +3811,9 @@ final class Provider {
     }
 
     private func element(_ snapshot: Snapshot, _ index: Int) throws -> ElementRecord {
-        if let record = snapshot.elements[index] { return record }
-        guard let known = knownRecord(pid: snapshot.app.pid, index: index) else { throw staleElement(index) }
-        // This walk did not reach it: cut short, or another window. The table's
-        // frame is from an older look, so it is read from the element itself.
+        guard let known = try knownRecord(in: snapshot, index: index) else { throw staleElement(index) }
+        if snapshot.elements[index] != nil { return known }
+        // The table's frame is from an older look. Read the element again.
         return try liveRecord(known, windowBounds: snapshot.windowBounds)
     }
 
