@@ -1033,6 +1033,72 @@ void main() {
       },
     );
 
+    test('a stop goes first by the route of the last answer, also once direct and tailnet may be tried '
+        'again, and the next read comes back to direct', () async {
+      final net = Net();
+      final directPc = await FakePc.start(pcCert);
+      final relayPc = await FakePc.start(pcCert);
+      net.routes[relay] = relayPc.port;
+      var now = DateTime.now();
+      final phone = phoneFor(pcCert, net, clock: () => now, withTailnet: true);
+
+      expect((await phone.request('GET', '/api/status', token: token)).status, 200);
+      expect(phone.route, 'relay');
+      expect(net.dials, [direct, tailnet, relay]);
+
+      now = now.add(const Duration(seconds: 31));
+      expect((await phone.request('POST', '/api/cu/stop', token: token)).status, 200);
+      expect(phone.route, 'relay');
+      expect(net.dials.skip(3), [relay], reason: 'a stop waits on no route back from its rest');
+
+      net.routes[direct] = directPc.port;
+      expect((await phone.request('GET', '/api/panes', token: token)).status, 200);
+      expect(phone.route, 'direct');
+      expect(net.dials.skip(4), [direct], reason: 'a read tries direct again in its turn');
+
+      expect([for (final seen in relayPc.seen) seen.line], ['GET /api/status HTTP/1.1', 'POST /api/cu/stop HTTP/1.1']);
+      expect(directPc.seen.single.line, 'GET /api/panes HTTP/1.1');
+      for (final seen in [...relayPc.seen, ...directPc.seen]) {
+        expect(seen.header('authorization'), 'Bearer $token', reason: seen.line);
+      }
+    });
+
+    test('a stop whose last route took no byte tries each other route once, in its order, and one '
+        'that met another certificate or lost its answer tries none', () async {
+      final directPc = await FakePc.start(pcCert);
+      final relayPc = await FakePc.start(pcCert);
+      final impostor = await FakePc.start(otherCert);
+      final dropping = await FakePc.start(pcCert)
+        ..mode = 'drop';
+      for (final (atRelay, reason, dials) in <(int?, String, List<String>)>[
+        (null, 'unreachable', [relay, direct, tailnet]),
+        (impostor.port, 'untrusted', [relay]),
+        (dropping.port, 'lost', [relay]),
+      ]) {
+        final net = Net()..routes[relay] = relayPc.port;
+        var now = DateTime.now();
+        final phone = phoneFor(pcCert, net, clock: () => now, withTailnet: true);
+        expect((await phone.request('GET', '/api/status', token: token)).status, 200);
+        expect(phone.route, 'relay');
+
+        now = now.add(const Duration(seconds: 31));
+        if (atRelay == null) {
+          net.routes.remove(relay);
+        } else {
+          net.routes
+            ..[relay] = atRelay
+            ..[direct] = directPc.port;
+        }
+        await expectLater(phone.request('POST', '/api/cu/stop', token: token), failsWith(reason));
+        expect(phone.route, isNull, reason: reason);
+        expect(net.dials.skip(3), dials, reason: reason);
+      }
+      expect(directPc.seen, isEmpty);
+      expect(impostor.seen, isEmpty);
+      expect(dropping.seen.single.line, 'POST /api/cu/stop HTTP/1.1');
+      expect([for (final seen in relayPc.seen) seen.line], List.filled(3, 'GET /api/status HTTP/1.1'));
+    });
+
     test('a tailnet-only phone pairs and reads by tailnet alone, and is offline without it', () async {
       final net = Net();
       final pc = await FakePc.start(pcCert)
