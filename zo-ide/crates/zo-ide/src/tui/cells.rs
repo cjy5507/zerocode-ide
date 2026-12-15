@@ -273,7 +273,6 @@ struct Segment {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MarkdownStreamKind {
     Answer,
-    ToolSummary,
     Reasoning,
 }
 
@@ -971,16 +970,6 @@ impl MarkdownStream {
         }
     }
 
-    /// Compact summaries spend the remaining rows on words, not Markdown
-    /// block padding. The source, code lines and full view are unchanged.
-    pub(super) fn tool_summary(width: usize) -> Self {
-        Self { kind: MarkdownStreamKind::ToolSummary, ..Self::answer(width) }
-    }
-
-    fn block_gap(&self) -> Option<Line> {
-        (self.kind != MarkdownStreamKind::ToolSummary).then(Line::empty)
-    }
-
     /// reasoning 셀 — 본문 전체에 dim+italic 을 덧입힌다.
     #[must_use]
     pub fn reasoning(width: usize) -> Self {
@@ -1136,7 +1125,7 @@ impl MarkdownStream {
             // 말고 그냥 렌더한다.
             return self.render(&self.committed[..cut]).len();
         }
-        self.stable_lines + self.stable_pad.len() + usize::from(self.block_gap().is_some()) + middle.lines.len()
+        self.stable_lines + self.stable_pad.len() + 1 + middle.lines.len()
     }
 
     /// 확정되어 큐에 대기 중인 행을 모두 꺼내 스크롤백으로 넘긴다.
@@ -1382,7 +1371,7 @@ impl MarkdownStream {
         if !written.lines.is_empty() {
             if self.stable_cut > 0 {
                 rows.extend(self.stable_pad.iter().cloned());
-                rows.extend(self.block_gap());
+                rows.push(Line::empty());
             }
             rows.extend(written.lines);
         }
@@ -1535,9 +1524,6 @@ impl MarkdownStream {
         let prose = prose_columns(self.width, measure, prefix);
         let content = self.width.saturating_sub(prefix.width()).max(1);
         let mut md = markdown::render_segment(source, Some(content), Some(prose));
-        if self.kind == MarkdownStreamKind::ToolSummary {
-            md.retain(|line| line.code || line.wide || !line.spans.is_empty());
-        }
         if let Some(style) = self.style {
             md = md.into_iter().map(|line| line.patched(style)).collect();
         }
@@ -1616,7 +1602,7 @@ impl MarkdownStream {
         if !visible.is_empty() {
             if self.total_rows() == self.stable_lines && self.stable_cut > 0 {
                 self.rendered.extend(self.stable_pad.iter().cloned());
-                self.rendered.extend(self.block_gap());
+                self.rendered.push(Line::empty());
             }
             let first = !self.stable_marker && self.total_rows() == 0;
             self.rendered
@@ -1664,7 +1650,7 @@ impl MarkdownStream {
         if self.stable_cut > 0 {
             let mut pad = std::mem::take(&mut self.stable_pad);
             self.rendered.append(&mut pad);
-            self.rendered.extend(self.block_gap());
+            self.rendered.push(Line::empty());
         }
         self.rendered.append(&mut fresh.lines);
         self.stable_lines = self.total_rows();
@@ -1687,7 +1673,7 @@ impl MarkdownStream {
         }
         if self.stable_cut > 0 {
             self.rendered.extend(self.stable_pad.iter().cloned());
-            self.rendered.extend(self.block_gap());
+            self.rendered.push(Line::empty());
         }
         self.rendered.extend(tail.lines);
     }
@@ -2238,6 +2224,21 @@ mod tests {
             plain(&user_cell_for_palette("안녕!", 40, Some(terminal))),
             vec![String::new(), format!("{}안녕!", glyphs().user), String::new()]
         );
+    }
+
+    /// The turns view's question is a band as high as its words and no
+    /// higher: the blank rows around it are other cells' gap rows, plain
+    /// ("회색 칸은 그대로 유지", 2026-12-15).
+    #[test]
+    fn the_words_alone_are_a_band_with_no_blank_row_of_its_own() {
+        use crate::tui::palette::{ColorLevel, TerminalPalette};
+
+        let terminal = TerminalPalette::new((255, 255, 255), (0, 0, 0), ColorLevel::TrueColor);
+        let band = super::user_message_style_for_palette(Some(terminal));
+        let rows = super::user_words("\nfix the parser\n", 40, band);
+        assert_eq!(rows.len(), 1, "{rows:#?}");
+        assert_eq!(rows[0].plain(), format!("{}fix the parser", glyphs().user));
+        assert!(rows[0].style.bg.is_some(), "the words stand on the band: {rows:#?}");
     }
 
     #[test]
@@ -3555,10 +3556,8 @@ mod tests {
     #[test]
     fn the_incremental_render_matches_a_full_render_at_every_commit() {
         for source in equivalence_corpus() {
-            for (width, mut stream) in [16, 40, 120].into_iter().flat_map(|width| [
-                (width, MarkdownStream::answer(width)),
-                (width, MarkdownStream::tool_summary(width)),
-            ]) {
+            for width in [16, 40, 120] {
+                let mut stream = MarkdownStream::answer(width);
                 for line in source.split_inclusive('\n') {
                     stream.push(line);
                     assert_eq!(
@@ -3583,9 +3582,8 @@ mod tests {
     /// 한 번 다시 세운다(codex `set_width` 의 자리).
     #[test]
     fn a_resize_mid_stream_still_matches_a_full_render() {
-        for (source, mut stream) in equivalence_corpus().into_iter().flat_map(|source| [
-            (source, MarkdownStream::answer(40)), (source, MarkdownStream::tool_summary(40)),
-        ]) {
+        for source in equivalence_corpus() {
+            let mut stream = MarkdownStream::answer(40);
             let lines: Vec<&str> = source.split_inclusive('\n').collect();
             for (index, line) in lines.iter().enumerate() {
                 stream.push(line);
