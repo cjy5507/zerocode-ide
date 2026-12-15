@@ -473,6 +473,37 @@ export async function testPhonePage(browser, ok) {
       ok("a notice tapped with the page open reads a fresh list, then scrolls to its pane's row and focuses it",
         fresh === 1 && seen.title.startsWith("done-40") && seen.inView && seen.scrolled > 0, JSON.stringify({ fresh, ...seen }));
       ok("... and nothing is pressed or sent", seen.pressed === 0 && seen.answers === 0, JSON.stringify(seen));
+      // The notices below name pane term-12 on task t-12; by the tap either may have moved on.
+      const on = (n, task) => ({ ...running(n), task });
+      const focused = () => page.evaluate(() => document.activeElement.closest(".phone-row")?.dataset.paneId ?? "");
+      const tap = async (notice, status, panes = []) => {
+        await page.evaluate(() => document.activeElement.blur());
+        await post(notice);
+        await phone.reply("/api/panes", status, listOf(NOW, true, panes));
+        return focused();
+      };
+      for (const [panes, want, name] of [
+        [[on(12, "t-12"), on(13, "t-12")], "term-12", "its own pane while that pane holds its task, before another row holding it"],
+        [[on(12, "t-30"), on(13, "t-13")], "", "nothing when its pane holds another task and no row holds its own"],
+        [[on(12), on(13, "t-13")], "", "nothing when its task is gone from every row, its pane left without one"],
+        [[on(12), on(13, "t-12")], "term-13", "the next pane when its task moved there"],
+      ]) {
+        const at = await tap("/#pane=term-12&task=t-12", 200, panes);
+        ok(`a notice lands on ${name}`, at === want, JSON.stringify({ want, at }));
+      }
+      const byPane = await tap("/#pane=term-12", 200, [on(12, "t-30"), on(13, "t-12")]);
+      ok("a notice naming no task lands on its pane by id, whatever task that pane holds", byPane === "term-12", byPane);
+      const failed = await tap("/#pane=term-12&task=t-12", 503);
+      ok("a notice whose fresh list fails lands nowhere on the list already on screen", failed === "", failed);
+      await phone.tick();
+      await phone.reply("/api/panes", 200, listOf(NOW, true, [on(12), on(13, "t-12"), on(14)]));
+      const read = await focused();
+      ok("... and lands on its row in the next list read", read === "term-13", read);
+      await tap("/#pane=term-12&task=t-12", 401);
+      await pairAgain(phone, "token-2");
+      await phone.reply("/api/panes", 200, listOf(NOW, true, [on(12), on(13, "t-12")]));
+      const after = await focused();
+      ok("a notice still waiting when its pairing ends is dropped: the next pairing's list focuses nothing", after === "", after);
     } finally { await phone.close(); }
   });
 

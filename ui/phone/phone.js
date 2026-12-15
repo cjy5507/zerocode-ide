@@ -24,7 +24,8 @@
   let listShown = 0;
   /* What the rows on screen were drawn from, less the clock. */
   let drawn = "";
-  /* The pane a tapped notice points at, until the next list is drawn. */
+  /* The row a tapped notice points at, until the next list read in this
+   * pairing is drawn. */
   let wanted = null;
   const drafts = new Map();
   /* The question each pane's answer was taken for: it stays closed until a
@@ -41,6 +42,7 @@
     } catch { /* private mode: the session keeps it in memory below */ }
     memoryToken = token;
     session += 1;
+    wanted = null;
   }
   let memoryToken = readToken();
 
@@ -459,7 +461,7 @@
     }
   }
 
-  function paintList(answer) {
+  function paintList(answer, fresh) {
     syncDrafts(answer);
     const nowMs = answer.now || Date.now();
     const canAnswer = answer.canAnswer === true;
@@ -478,7 +480,7 @@
     }
     const time = new Date(nowMs).toLocaleTimeString(lang, { hour: "2-digit", minute: "2-digit" });
     el("phone-updated").textContent = t("list.updated", { time });
-    if (wanted) showWanted(panes);
+    if (fresh && wanted) showWanted(panes);
   }
 
   function drawRows(panes, nowMs, canAnswer) {
@@ -546,14 +548,14 @@
     return true;
   }
 
-  /* The notice's pane — by its id, or by its task when that id now holds
-   * another task — is scrolled to and focused, once. A pane that has ended
-   * leaves the list as it is; nothing is pressed or sent. */
+  /* The notice's row is scrolled to and focused, once: the row holding its
+   * task, its own pane first, or — for a notice naming no task — its pane.
+   * With no such row the list stays as it is; nothing is pressed or sent. */
   function showWanted(panes) {
     const { pane, task } = wanted;
     wanted = null;
-    const found = panes.find((one) => one.id === pane && !(task && one.task && one.task !== task))
-      ?? (task ? panes.find((one) => one.task === task) : undefined);
+    const matches = panes.filter((one) => (task ? one.task === task : one.id === pane));
+    const found = matches.find((one) => one.id === pane) ?? matches[0];
     const item = found
       ? [...el("phone-groups").querySelectorAll(".phone-row")].find((one) => one.dataset.paneId === found.id)
       : null;
@@ -580,7 +582,7 @@
       listShown = mine;
       lastPanes = value;
       say("phone-list-error", "");
-      paintList(value);
+      paintList(value, true);
     } catch {
       if (late()) return;
       say("phone-list-error", t("list.offline"));
