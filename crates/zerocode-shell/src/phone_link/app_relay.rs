@@ -1034,7 +1034,7 @@ mod tests {
             assert_eq!(secret_text(crlf.as_bytes()), Some(secret), "{length}");
         }
         for length in [0, 31, 513] {
-            assert_eq!(secret_text(long[..length].as_bytes()), None, "{length}");
+            assert_eq!(secret_text(&long.as_bytes()[..length]), None, "{length}");
         }
         for punctuation in ['-', '.', '_', '~', '+', '/', '='] {
             let secret = format!("{}{punctuation}", &long[..40]);

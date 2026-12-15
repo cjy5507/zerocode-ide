@@ -824,7 +824,7 @@ pub(super) fn open(
     let relay_at = relay.as_ref().map(|relay| relay.address().to_string());
     // Only a book its seal vouches for comes back by itself, and only
     // through the relay the person turned it on with.
-    if !asked && !(vouched && book.relay == relay_at) {
+    if !(asked || vouched && book.relay == relay_at) {
         return Err(road::CANCELLED);
     }
     // A book the person turned off, or one its seal does not vouch for,
