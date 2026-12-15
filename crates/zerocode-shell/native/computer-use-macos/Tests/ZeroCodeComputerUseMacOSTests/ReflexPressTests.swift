@@ -219,6 +219,57 @@ final class ReflexPressTests: XCTestCase {
         XCTAssertTrue(rig.poster.presses.isEmpty)
     }
 
+    func test_a_planned_window_requires_its_original_process_and_keyboard_focus() throws {
+        let pin = JSONValue.object([
+            "id": .number(7), "pid": .number(17), "started": .number(20),
+            "x": .number(-10), "y": .number(5), "width": .number(90), "height": .number(40),
+        ])
+        let window = try ReflexActingScope.Window.read(pin, for: 17, started: { _ in 20 })
+        XCTAssertThrowsError(try ReflexActingScope.Window.read(.null, for: 17, started: { _ in 20 }))
+        XCTAssertThrowsError(try ReflexActingScope.Window.read(pin, for: 18, started: { _ in 20 }))
+        XCTAssertThrowsError(try ReflexActingScope.Window.read(pin, for: 17, started: { _ in 21 }))
+        let scope = ReflexActingScope(surface: .macos_desktop, target: "fixture", pid: 17, window: window)
+        func boundary(_ birth: UInt64, _ focus: CGWindowID) -> DesktopRunBoundary {
+            DesktopRunBoundary(scope: scope, owner: { _ in 17 }, isOwn: { _ in false },
+                               started: { _ in birth }, focused: { _ in focus })
+        }
+        XCTAssertEqual(boundary(20, 7).keyRoute(), .process(17))
+        guard case .refused = boundary(20, 8).keyRoute() else { return XCTFail("another window") }
+        guard case .refused = boundary(21, 7).keyRoute() else { return XCTFail("a reused pid") }
+        XCTAssertNotNil(boundary(21, 7).refusal(.pointer_move, at: .init(x: 12, y: 15)))
+    }
+
+    func test_a_known_empty_screen_preserves_the_first_usable_edge() throws {
+        let plan = try ReflexFixtures.plan { object in
+            object["macros"] = [["id": "tap", "repeat": 1, "actions": [["id": "click1", "kind": "click", "target": "ball"]]]]
+        }
+        let rig = try LiveRig(plan: plan)
+        defer { rig.session.stop(reason: StopReason.request) }
+        try rig.session.start()
+        rig.frame(.absent)
+        rig.frame(.unknown)
+        XCTAssertEqual(rig.session.status.fires, 0)
+        XCTAssertTrue(rig.poster.presses.isEmpty)
+        rig.sleeper.onSleep = { _, _ in rig.frame(.ball(track: 5, box: LiveRig.box)) }
+        rig.frame(.ball(track: 5, box: LiveRig.box))
+        XCTAssertEqual(rig.receipts(1).first?.outcome, .done)
+        rig.frame(.ball(track: 5, box: LiveRig.box))
+        XCTAssertEqual(rig.downs, 1)
+        XCTAssertEqual(rig.session.status.fires, 1)
+    }
+
+    func test_only_a_new_observation_or_revocation_wakes_the_hand() throws {
+        let rig = try LiveRig(plan: ReflexFixtures.clickPlan())
+        defer { rig.session.stop(reason: StopReason.request) }
+        try rig.session.start()
+        let before = rig.sleeper.wakeCount
+        // frame also pokes the source a second time for the same capture.
+        rig.frame(.absent)
+        XCTAssertEqual(rig.sleeper.wakeCount - before, 1, "one new observation")
+        rig.frame(.absent, status: .interrupted)
+        XCTAssertEqual(rig.sleeper.wakeCount - before, 2, "a revoked frame wakes a waiting hand")
+    }
+
     func test_an_unaimable_sliver_does_not_spend_the_edge_before_the_target_is_exposed() throws {
         let rig = try LiveRig(plan: ReflexFixtures.clickPlan(maxFires: 1))
         defer { rig.session.stop(reason: StopReason.request) }

@@ -900,7 +900,7 @@ final class Provider {
                 hand: OperatorHandHost.hand,
                 admit: { OperatorGuardHost.admission() },
                 standing: { OperatorGuardHost.standing() },
-                actingScope: { try actingScope($0) },
+                actingScope: { try actingScope($0, window: params["reflexWindow"]) },
                 benchPressAim: params["benchPressAim"]?.string
             )
         case "resume":
@@ -917,7 +917,18 @@ final class Provider {
         case "getAppState":
             // Only a look asks for the faces a marked look plans from; an
             // action's answer never carries them.
-            return try renderSnapshot(observe(params: params), elementFrames: params[MarkPin.elementFramesKey]?.bool == true)
+            let snapshot = try observe(params: params)
+            let faces = params[MarkPin.elementFramesKey]?.bool == true
+            var answer = renderSnapshot(snapshot, elementFrames: faces)
+            // A marked look needs pixels for OCR when there are no controls.
+            // Keep the window from this walk, without walking it a second time.
+            if faces, params["captureIfEmpty"]?.bool == true,
+               params["noScreenshot"]?.bool == true,
+               let elements = (answer["snapshot"] as? [String: Any])?["elements"] as? [[String: Any]],
+               elements.isEmpty {
+                try captureForEmptyMarks(snapshot, into: &answer)
+            }
+            return answer
         case "click":
             return try actionResult(params: params) { try click(params: params, snapshot: snapshotForDispatch()) }
         case "performSecondaryAction":
@@ -1879,10 +1890,11 @@ final class Provider {
     /// verb names an app (`resolveApp`, blocked apps refused), and never
     /// ZeroCode itself — once, when the run starts; every press is held to it
     /// (`DesktopRunBoundary`).
-    private func actingScope(_ scope: ReflexScope) throws -> ReflexActingScope {
+    private func actingScope(_ scope: ReflexScope, window: JSONValue?) throws -> ReflexActingScope {
         let app = try resolveApp(scope.target)
         try refuseOwn(app, named: scope.target)
-        return ReflexActingScope(surface: scope.surface, target: scope.target, pid: app.pid)
+        let expected = try window.map { try ReflexActingScope.Window.read($0, for: app.pid) }
+        return ReflexActingScope(surface: scope.surface, target: scope.target, pid: app.pid, window: expected)
     }
 
     private func rejectBlockedApp(_ app: AppDescriptor) throws {
@@ -1921,10 +1933,11 @@ final class Provider {
                     ],
                 ]
             }
-        return [
-            "app": renderListedApp(app),
-            "windows": windows,
-        ]
+        var answer: [String: Any] = ["app": renderListedApp(app), "windows": windows]
+        if params["includeProcessStart"]?.bool == true {
+            answer["processStart"] = jsonNullable(ProcessStart.of(app.pid))
+        }
+        return answer
     }
 
     private func appByPid(_ pid: pid_t) -> AppDescriptor? {
@@ -2215,6 +2228,29 @@ final class Provider {
                 empty: record.name == nil && (copyArray(record.element, kAXChildrenAttribute as String) ?? []).isEmpty
             )
         })
+    }
+
+    private func captureForEmptyMarks(_ snapshot: Snapshot, into answer: inout [String: Any]) throws {
+        let id = snapshot.windowId
+        let pid = snapshot.app.pid
+        func checkWindow() throws {
+            guard id > 0, !snapshot.app.app.isTerminated, !snapshot.app.app.isHidden,
+                  DesktopWindows.bounds(windowId: id, ownerPid: pid) == snapshot.windowBounds else {
+                throw ProviderError.coded("window_stale", "the window moved or closed while reading its controls")
+            }
+        }
+        try checkWindow()
+        do {
+            let capture = try DesktopScreen.capture(params: [
+                DesktopScreen.windowOnlyKey: .number(Double(id)),
+                DesktopScreen.windowOwnerKey: .number(Double(pid)),
+            ])
+            try checkWindow()
+            answer["screenshot"] = capture["screenshot"]
+            answer["screenshotStatus"] = renderScreenshotStatus(.captured, snapshot: snapshot)
+        } catch let error as ProviderError where error.code == "permission_denied" || error.code == "accessibility_error" {
+            answer["screenshotStatus"] = renderScreenshotStatus(.failed(error.message), snapshot: snapshot)
+        }
     }
 
     private func renderSnapshot(_ snapshot: Snapshot, elementFrames: Bool = false) -> [String: Any] {
@@ -9723,9 +9759,16 @@ enum DesktopSelf {
     /// nor does the pointer's own picture (`DesktopPointerPicture`), and
     /// taking it for one let a click where the pointer rests through to
     /// ZeroCode's own window (t-12979). The walk is `DesktopFrontOwner`'s.
-    static func ownerPid(at point: CGPoint) -> pid_t? {
+    static func focusedWindowId(of pid: pid_t) -> CGWindowID? {
+        let app = AXUIElementCreateApplication(pid)
+        guard let focused = copyElement(app, kAXFocusedWindowAttribute as String) else { return nil }
+        return windowNumber(focused) ?? WindowServerNumber.of(focused)
+    }
+
+    static func ownerPid(at point: CGPoint, window: ReflexActingScope.Window? = nil) -> pid_t? {
         guard let infos = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] else { return nil }
-        return DesktopFrontOwner.pid(at: point, infos: infos.filter { !BackgroundPointerOverlay.owns($0) }, displays: DesktopScreen.displays().map(\.bounds)) { point in
+        return DesktopFrontOwner.pid(at: point, infos: infos.filter { !BackgroundPointerOverlay.owns($0) },
+                                     displays: DesktopScreen.displays().map(\.bounds), window: window) { point in
             var hit: AXUIElement?
             guard AXUIElementCopyElementAtPosition(AXUIElementCreateSystemWide(), Float(point.x), Float(point.y), &hit) == .success,
                   let hit else { return nil }

@@ -33,6 +33,8 @@ struct Held {
 /// A helper as an autopilot meets it — a display, the app's window on it,
 /// one capture of it — and every run it was started on.
 struct Helper {
+    recolour: bool,
+    changed: Option<(&'static str, Value)>,
     calls: Vec<(String, Value)>,
     /// When each call came, beside [`Self::calls`].
     called_at: Vec<Instant>,
@@ -62,6 +64,8 @@ impl Helper {
     fn new() -> Self {
         Self {
             calls: Vec::new(),
+            recolour: false,
+            changed: None,
             called_at: Vec::new(),
             runs: Vec::new(),
             held: BTreeMap::new(),
@@ -82,18 +86,33 @@ impl Helper {
         self.calls.push((method.to_string(), params.clone()));
         self.called_at.push(Instant::now());
         let run = params["run"].as_str().unwrap_or_default().to_string();
-        Ok(match method {
+        let mut answer = match method {
             "displays" => json!({ "displays": [
-                { "index": 0, "scale": 1, "bounds": { "x": 0, "y": 0, "width": 100, "height": 60 } },
+                { "index": 0, "id": 42, "scale": 1, "bounds": { "x": 0, "y": 0, "width": 100, "height": 60 } },
             ] }),
-            "listWindows" => json!({ "windows": [{
+            "listWindows" => json!({ "processStart": 100, "windows": [{
                 "id": 7, "x": 10, "y": 10, "width": 80, "height": 40,
                 "app": { "name": "Fixture", "bundleId": "com.example.Fixture", "pid": 9 },
             }] }),
             "screenshotDesktop" => {
-                let (image, _) = capture();
+                let (mut image, _) = capture();
+                if self.recolour {
+                    for rgba in image.pixels.chunks_exact_mut(4) {
+                        rgba.swap(0, 1);
+                    }
+                }
+                assert_eq!(params, json!({"windowOnly": 7, "windowOwner": 9}));
+                let pixels = image
+                    .pixels
+                    .chunks_exact(100 * 4)
+                    .skip(10)
+                    .take(40)
+                    .flat_map(|row| row[10 * 4..90 * 4].iter().copied())
+                    .collect();
+                let image = crate::computer_use::screenshot_png::RgbaImage::new(80, 40, pixels)
+                    .expect("window");
                 let png = image.encode().expect("a png");
-                json!({ "screenshot": {
+                json!({ "windowOnly": 7, "display": { "id": 42 }, "origin": {"x":10, "y":10}, "screenshot": {
                     "data": base64::engine::general_purpose::STANDARD.encode(png),
                     "format": "png", "width": image.width, "height": image.height,
                 } })
@@ -101,6 +120,12 @@ impl Helper {
             "handshake" if self.kernel => reading_handshake(),
             "handshake" => json!({ "supports": { "desktop": { "reflex": { "kernel": false } } } }),
             "reflexStart" => {
+                assert_eq!(
+                    params["reflexWindow"],
+                    json!({
+                        "id":7,"pid":9,"started":100,"x":10,"y":10,"width":80,"height":40
+                    })
+                );
                 let id = params["runId"].as_str().expect("a run id").to_string();
                 let plan: ReflexPlan =
                     serde_json::from_str(params["plan"].as_str().expect("the plan's wire"))
@@ -185,7 +210,17 @@ impl Helper {
                 json!({})
             }
             other => json!({ "unexpected": other }),
-        })
+        };
+        if let Some((path, value)) = &self.changed
+            && self
+                .calls
+                .iter()
+                .any(|(name, _)| name == "screenshotDesktop")
+            && let Some(field) = answer.pointer_mut(path)
+        {
+            field.clone_from(value);
+        }
+        Ok(answer)
     }
 
     /// The runs a stop was sent for, in order.
@@ -350,6 +385,7 @@ struct Fake {
     ask: Asker,
     /// The seat's word and whether it applies.
     standing: (JevMode, bool),
+    mode_reads: usize,
     generator: Scripted,
     decisions: Vec<Value>,
     plans: Vec<Value>,
@@ -368,6 +404,7 @@ impl Fake {
             ask: teacher.asker(),
             teacher,
             standing,
+            mode_reads: 0,
             generator: Scripted {
                 answers: plans.into(),
                 asked: Vec::new(),
@@ -389,6 +426,7 @@ impl Fake {
             helper,
             ask,
             standing,
+            mode_reads,
             generator: scripted,
             decisions,
             plans,
@@ -399,7 +437,10 @@ impl Fake {
         } = self;
         let (mode, applies) = *standing;
         let mut call = |method: &str, params: Value| helper.call(method, params);
-        let mut read_mode = move || mode;
+        let mut read_mode = || {
+            *mode_reads += 1;
+            mode
+        };
         let mut read_standing = move || (mode, applies);
         let mut read_enabled = || *enabled;
         let mut record = |rows: Vec<Value>| decisions.extend(rows);
@@ -541,6 +582,39 @@ fn good() -> Result<String, String> {
     Ok(answer_for(&scope()).to_string())
 }
 
+#[test]
+fn a_plan_never_starts_on_another_window_or_a_moved_capture() {
+    for (field, replacement, asked_model) in [
+        ("/windowOnly", json!(8), false),
+        ("/origin/x", json!(24), false),
+        ("/display/id", json!(99), false),
+        ("/windows/0/id", json!(22), true),
+        ("/windows/0/app/pid", json!(11), true),
+        ("/processStart", json!(101), true),
+        ("/windows/0/x", json!(21), true),
+        ("/windows/0/width", json!(79), true),
+        ("/displays/0/id", json!(12), true),
+    ] {
+        let mut fake = Fake::new((JevMode::Auto, true), vec![good()]);
+        fake.helper.changed = Some((field, replacement));
+        let refusal = fake.start(asked(None)).err().expect("a different view");
+        assert_eq!(refusal.code, error_code::WINDOW_STALE, "{field}");
+        assert_eq!(!fake.generator.asked.is_empty(), asked_model, "{field}");
+        assert!(fake.helper.runs.is_empty(), "{field}");
+    }
+}
+
+#[test]
+fn an_idle_settle_does_not_read_settings_or_capture() {
+    let mut fake = Fake::new((JevMode::Auto, true), vec![good()]);
+    let (mut pilot, _) = fake.start(asked(None)).expect("started");
+    let before = fake.helper.calls.len();
+    let reads = fake.mode_reads;
+    fake.settle(&mut pilot);
+    assert_eq!(fake.mode_reads, reads);
+    assert_eq!(fake.helper.calls.len(), before);
+}
+
 /// A pause carried out stops the run, says why, and writes no new plan while
 /// the run's detectors still found something: its row says it was carried
 /// out, on the grounds it was asked on — the run, its epoch and its plan —
@@ -596,6 +670,7 @@ fn a_pause_after_collects_that_found_nothing_writes_a_new_plan() {
     fake.helper.unknown = Some("occluded");
     let open = fake.teacher.holds(PAUSE);
     let (mut autopilot, answer) = fake.start(asked(None)).expect("started");
+    fake.helper.recolour = true;
     let first = answer["runId"].as_str().expect("a run").to_string();
     for _ in 0..REFLEX_REPLAN_AFTER_UNKNOWN_PASSES {
         fake.tick(&mut autopilot);
@@ -610,6 +685,8 @@ fn a_pause_after_collects_that_found_nothing_writes_a_new_plan() {
     let asked_again: Value = serde_json::from_str(asked_again).expect("json");
     assert_eq!(asked_again["previous"]["plan"]["scope"], json!(scope()));
     assert!(asked_again["previous"]["outcomes"].is_object());
+    assert_eq!(asked_again["palette"]["classes"][0]["g"], json!(255));
+    assert_eq!(asked_again["previous"]["unknown"]["occluded"], json!(1));
     let status = report(&second).expect("the account");
     assert_eq!(status["current"]["epoch"], json!(2));
     assert_eq!(status["plans"].as_array().map(Vec::len), Some(2));
@@ -1161,6 +1238,40 @@ fn a_pause_about_a_hand_with_nothing_to_stop_leaves_the_run_standing() {
         autopilot.ended().map(|ended| ended["reason"].clone()),
         Some(json!(PAUSED))
     );
+}
+
+#[test]
+fn cover_follows_detector_pixels_at_the_displays_scale_and_window_origin() {
+    let (_, stage) = capture();
+    let mut plan = serde_json::from_value::<ReflexPlan>(answer_for(&scope())).expect("a plan");
+    let detector = &mut plan.detectors[0];
+    let spec = detector.color.as_mut().expect("colour");
+    spec.reference_width = 200;
+    spec.reference_height = 120;
+    detector.roi.x = 40;
+    detector.roi.y = 24;
+    detector.roi.width = 20;
+    detector.roi.height = 8;
+    let mut second = detector.clone();
+    assert_eq!(
+        acting_place(&plan, &stage),
+        Some(ScreenRect::new(10., 2., 10., 4.))
+    );
+    second.roi.x = 100;
+    plan.detectors.push(second);
+    assert_eq!(
+        acting_place(&plan, &stage),
+        Some(ScreenRect::new(10., 2., 40., 4.))
+    );
+    plan.detectors[0].roi.x = 0;
+    assert_eq!(acting_place(&plan, &stage), None, "outside the window");
+    plan.detectors[0].roi.x = 40;
+    plan.detectors[0]
+        .color
+        .as_mut()
+        .expect("colour")
+        .reference_width = 180;
+    assert_eq!(acting_place(&plan, &stage), None, "incompatible aspect");
 }
 
 /// The fixture's window, as the desk lists it, and another app's window at

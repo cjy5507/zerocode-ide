@@ -273,13 +273,17 @@ pub(crate) fn start(
     call: Call<'_>,
 ) -> Result<(Value, Admitted), ComputerUseError> {
     let admitted = admit(params, read, facts)?;
-    let answer = launch(&admitted, call)?;
+    let answer = launch(&admitted, None, call)?;
     Ok((answer, admitted))
 }
 
 /// An admitted plan to the helper: its handshake, then its start under a
 /// new run's id — every start's second half, whoever's plan it runs.
-pub(crate) fn launch(admitted: &Admitted, call: Call<'_>) -> Result<Value, ComputerUseError> {
+fn launch(
+    admitted: &Admitted,
+    window: Option<Value>,
+    call: Call<'_>,
+) -> Result<Value, ComputerUseError> {
     let handshake = call("handshake", json!({}))?;
     if !helper_reads_it(&handshake) {
         return Err(refused(
@@ -288,7 +292,11 @@ pub(crate) fn launch(admitted: &Admitted, call: Call<'_>) -> Result<Value, Compu
         ));
     }
     let run_id = new_run_id();
-    call("reflexStart", start_params(admitted, &run_id))
+    let mut params = start_params(admitted, &run_id);
+    if let Some(window) = window {
+        params["reflexWindow"] = window;
+    }
+    call("reflexStart", params)
 }
 
 /// Where one run stands, from the helper — read, never taking a receipt —
@@ -758,11 +766,10 @@ impl Watch {
         carrier.reading(&read);
         self.keep(&read, call, sink);
         let mut rows = Vec::new();
-        let asks = mode.asks();
         let ended = state == "stopped";
         self.seen_ended = ended;
         // A run that ended is asked about no more.
-        if asks && !ended {
+        let scene = if mode.asks() && !ended {
             let mut snapshot = reflex_decide::snapshot_of(&read);
             snapshot.read_ms = Some(carrier.now_ms());
             let reading = snapshot.clone();
@@ -780,8 +787,13 @@ impl Watch {
             if changed {
                 rows.extend(self.decide_ahead(&reading, carrier, mode));
             }
-        }
-        rows.extend(self.collect(&read, asks, ended, ask, carrier, mode));
+            reading.scene
+        } else if self.in_flight.is_some() {
+            reflex_decide::snapshot_of(&read).scene
+        } else {
+            None
+        };
+        rows.extend(self.settle_in_flight(scene.as_ref(), ended, ask, carrier, Some(mode)));
         if !rows.is_empty() {
             record(rows);
         }
@@ -888,30 +900,20 @@ impl Watch {
         let (answered, answer) = mpsc::channel();
         let state = pending.snapshot.state.clone();
         let ask = Arc::clone(ask);
+        // Only the autopilot has a collector waiting between passes.
+        let collector = self.stamp.as_ref().map(|_| std::thread::current());
         std::thread::spawn(move || {
-            let _ = answered.send(ask(state));
+            if answered.send(ask(state)).is_ok()
+                && let Some(collector) = collector
+            {
+                collector.unpark();
+            }
         });
         self.in_flight = Some(InFlight {
             pending,
             answer,
             asked_ms: now_ms,
         });
-    }
-
-    /// The question in flight, if it came back: its row, judged by `carrier`,
-    /// and the reading waiting behind it sent next — against the scene the
-    /// pass's own reading shows.
-    fn collect(
-        &mut self,
-        read: &Value,
-        asks: bool,
-        ended: bool,
-        ask: &Asker,
-        carrier: &mut dyn Carrier,
-        mode: JevMode,
-    ) -> Vec<Value> {
-        let now = reflex_decide::snapshot_of(read).scene;
-        self.settle_in_flight(now.as_ref(), asks, ended, ask, carrier, mode)
     }
 
     /// Between two collects (t-22110): the question in flight, if it came
@@ -926,8 +928,7 @@ impl Watch {
         carrier: &mut dyn Carrier,
         record: &mut dyn FnMut(Vec<Value>),
     ) -> bool {
-        let mode = carrier.mode();
-        let rows = self.settle_in_flight(scene, mode.asks(), self.seen_ended, ask, carrier, mode);
+        let rows = self.settle_in_flight(scene, self.seen_ended, ask, carrier, None);
         if rows.is_empty() {
             return false;
         }
@@ -942,11 +943,10 @@ impl Watch {
     fn settle_in_flight(
         &mut self,
         now: Option<&reflex_decide::Scene>,
-        asks: bool,
         ended: bool,
         ask: &Asker,
         carrier: &mut dyn Carrier,
-        mode: JevMode,
+        mode: Option<JevMode>,
     ) -> Vec<Value> {
         let Some(InFlight {
             pending,
@@ -964,8 +964,12 @@ impl Watch {
             });
             return Vec::new();
         };
+        // A collect already read the setting. Between collects, read it only
+        // when there is an answer to judge, never on an empty poll.
+        let mode = mode.unwrap_or_else(|| carrier.mode());
         let settled_ms = carrier.now_ms();
-        let mut row = reflex_decide::asked_row(&self.run, &pending, &wired, now, asks, ended);
+        let mut row =
+            reflex_decide::asked_row(&self.run, &pending, &wired, now, mode.asks(), ended);
         row["waitedMs"] = json!(
             settled_ms
                 .saturating_sub(asked_ms)

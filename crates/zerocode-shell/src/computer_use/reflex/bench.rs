@@ -731,7 +731,7 @@ impl Bench<'_> {
                 // or a plan that came back since is carried out at the poll.
                 pilot.settle(&mut world!());
             }
-            std::thread::sleep(self.poll);
+            std::thread::park_timeout(self.poll);
         }
         let ended_ns = uptime_ns();
         let account = pilot.rendered();

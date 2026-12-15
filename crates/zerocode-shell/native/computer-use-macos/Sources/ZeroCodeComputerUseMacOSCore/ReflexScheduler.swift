@@ -1361,11 +1361,32 @@ public struct ReflexActingScope: Equatable, Sendable {
     public let surface: ReflexSurface
     public let target: String
     public let pid: Int32
+    /// A plan built from a live window is bound to that window. An
+    /// explicitly authored app-scoped plan keeps its original scope.
+    public let window: Window?
 
-    public init(surface: ReflexSurface, target: String, pid: Int32) {
+    public struct Window: Equatable, Sendable {
+        public let id: UInt32
+        public let started: UInt64
+        public let bounds: CGRect
+
+        public init(id: UInt32, started: UInt64, bounds: CGRect) {
+            self.id = id
+            self.started = started
+            self.bounds = bounds
+        }
+
+        public func matches(_ frame: CGRect) -> Bool {
+            CGRect(x: frame.origin.x.rounded(), y: frame.origin.y.rounded(),
+                   width: frame.width.rounded(), height: frame.height.rounded()) == bounds
+        }
+    }
+
+    public init(surface: ReflexSurface, target: String, pid: Int32, window: Window? = nil) {
         self.surface = surface
         self.target = target
         self.pid = pid
+        self.window = window
     }
 }
 
@@ -1749,10 +1770,12 @@ public final class ReflexSession: @unchecked Sendable {
         let stopped: Bool
         if case .stopped = state { stopped = true } else { stopped = false }
         if !stopped {
-            source.onCapture { [weak self] in
-                self?.evaluate.signal()
-                self?.hand.wake()
-            }
+            // A raw capture has no new evidence for a waiting leaf yet.
+            // Publish or revoke the evaluated sightings before waking it.
+            source.onCapture { [weak self] in self?.evaluate.signal() }
+            // The stream may already have delivered its first frame before
+            // registration. Read it now. lastRead coalesces a concurrent poke.
+            evaluate.signal()
         }
         lock.unlock()
         if stopped { throw ReflexRunError.stoppedWhileStarting }
@@ -1916,7 +1939,8 @@ public final class ReflexSession: @unchecked Sendable {
                 }
                 byDetector[sighting.detector_id] = sighting
             }
-            sightings.publish(ReflexSightings.Seen(frame: facts, byDetector: byDetector))
+            let frame = ReflexSightings.Seen(frame: facts, byDetector: byDetector)
+            sightings.publish(frame)
             hand.wake()
             let values = byDetector.compactMapValues(\.value)
             let now = hand.nowNs()
@@ -1932,8 +1956,11 @@ public final class ReflexSession: @unchecked Sendable {
                 // inside. Keep its edge armed until a capture can support the
                 // first pointer leaf; never re-arm an edge or spend its quota
                 // merely because an unsafe fragment was counted.
-                guard settings.pressAim != .resting, let first = begins[rule.id], first.kind != .key,
-                      let sighting = byDetector[first.detector], let target = sighting.target else { return true }
+                // Every leaf, including a key, needs a current, nonempty
+                // target in perform(). A known zero must not spend a fire.
+                guard let first = begins[rule.id],
+                      let (sighting, target) = frame.sighting(of: first.detector) else { return false }
+                if first.kind == .key || settings.pressAim == .resting { return true }
                 return target.aim(atHostNs: now, capturedHostNs: sighting.frame.captured_host_ns,
                                   maxAgeNs: settings.limits.max_frame_age_ns) != nil
             })

@@ -801,20 +801,44 @@ fn tree_answer(frame: &Value) -> Value {
     })
 }
 
+enum Structured {
+    Answer(Value),
+    Captured(Value),
+    NeedPicture,
+}
+
 fn structured_look(
     params: &Map<String, Value>,
     mut ask: Map<String, Value>,
     call: &mut dyn FnMut(&str, Value) -> Result<Value, ComputerUseError>,
     epoch: u64,
     seq: u64,
-) -> Result<Option<Value>, ComputerUseError> {
+) -> Result<Structured, ComputerUseError> {
     let began = std::time::Instant::now();
     ask.insert("noScreenshot".into(), true.into());
     if params.get("marks") == Some(&Value::Bool(true)) {
         ask.insert(ELEMENT_FRAMES_KEY.into(), true.into());
+        if cfg!(target_os = "macos") {
+            ask.insert("captureIfEmpty".into(), true.into());
+        }
     }
     let frame = call("getAppState", Value::Object(ask))?;
-    tree_look(params, &frame, epoch, seq, began, "app-structured")
+    // A helper that found no controls can include the same window's
+    // capture with the first look. A failed capture also ends that look.
+    if frame.pointer("/screenshot/data").is_some() {
+        return Ok(Structured::Captured(frame));
+    }
+    if frame
+        .pointer("/screenshotStatus/state")
+        .and_then(Value::as_str)
+        == Some("failed")
+    {
+        return pictureless_look(params, &frame, epoch, seq, began).map(Structured::Answer);
+    }
+    Ok(
+        tree_look(params, &frame, epoch, seq, began, "app-structured")?
+            .map_or(Structured::NeedPicture, Structured::Answer),
+    )
 }
 
 /// An app's look answered from its tree alone — asked so, or read without a
@@ -937,15 +961,20 @@ fn look(
             ask.insert(key.to_string(), value.clone());
         }
     }
-    if app
+    let captured = if app
         && params.get("noScreenshot") == Some(&Value::Bool(true))
         && !diffing
         && params.get("ocr") != Some(&Value::Bool(true))
         && params.get("settle") != Some(&Value::Bool(true))
-        && let Some(answer) = structured_look(params, ask.clone(), call, epoch, seq)?
     {
-        return Ok(answer);
-    }
+        match structured_look(params, ask.clone(), call, epoch, seq)? {
+            Structured::Answer(answer) => return Ok(answer),
+            Structured::Captured(frame) => Some(frame),
+            Structured::NeedPicture => None,
+        }
+    } else {
+        None
+    };
     let display = ask.get("display").and_then(Value::as_u64);
     let whole_display = !app && !ask.contains_key("region") && !marks;
     let (acts, act_at_ms) = last_act();
@@ -956,7 +985,9 @@ fn look(
     // A marked desktop look lists the windows before its picture: the window
     // it marks is chosen from what the picture shows, and must stand still.
     let before = (marks && !app).then(|| super::marks::desktop_windows(call));
-    let (frame, road) = if app {
+    let (mut frame, road) = if let Some(frame) = captured {
+        (frame, Road::App)
+    } else if app {
         let mut look = ask.clone();
         if marks {
             look.insert(ELEMENT_FRAMES_KEY.into(), Value::Bool(true));
@@ -1007,13 +1038,11 @@ fn look(
     // Recording not granted, or a window the window server keeps from
     // capture (t-66753 C1): the look answers the tree and the helper's reason
     // for no picture, never a picture it does not have.
-    if road == Road::App
-        && frame.get("snapshot").is_some()
-        && super::screenshot_png(&frame).is_none()
-    {
+    let png = super::screenshot_png(&frame);
+    if road == Road::App && frame.get("snapshot").is_some() && png.is_none() {
         return pictureless_look(params, &frame, epoch, seq, began);
     }
-    let png = super::screenshot_png(&frame).ok_or_else(|| {
+    let png = png.ok_or_else(|| {
         ComputerUseError::new(
             error_code::SCREENSHOT_FAILED,
             "the helper answered without a frame",
@@ -1163,7 +1192,7 @@ fn look(
         }
     }
     let mut answer = serde_json::json!({
-        "screenshot": frame.get("screenshot").cloned().unwrap_or(Value::Null),
+        "screenshot": null,
         "origin": { "x": placed.origin().0, "y": placed.origin().1 },
         "scale": placed.scale(),
         "tree": tree_answer(&frame),
@@ -1193,8 +1222,8 @@ fn look(
         "changedShare": share,
         "by": by,
         "fromBeforeAct": from_before_act,
-        "width": answer.pointer("/screenshot/width"),
-        "height": answer.pointer("/screenshot/height"),
+        "width": frame.pointer("/screenshot/width"),
+        "height": frame.pointer("/screenshot/height"),
         "scale": placed.scale(),
         "frameSeq": frame_seq,
         "actSeq": standing.as_ref().and_then(|standing| standing.act).map(|act| act.seq),
@@ -1203,6 +1232,7 @@ fn look(
         "acts": acts,
         "lastActEpochMs": act_at_ms,
     }));
+    let mut annotated = None;
     if marks {
         answer["marks"] = match (&clean, fingerprint) {
             (Some(clean), Some(fingerprint)) => {
@@ -1215,9 +1245,7 @@ fn look(
                     epoch,
                 };
                 let marked = super::marks::mark_look(params, &frame, &picture, before, call);
-                if let Some(png) = &marked.png {
-                    super::marks::put_picture(&mut answer, png);
-                }
+                annotated = marked.png;
                 marked.answer
             }
             _ => {
@@ -1225,8 +1253,13 @@ fn look(
             }
         };
     }
-    if params.get("noScreenshot") == Some(&Value::Bool(true)) {
-        answer["screenshot"] = Value::Null;
+    // All readers are done with the original. Move its metadata and data
+    // once, and only when a picture is meant to leave the window.
+    if params.get("noScreenshot") != Some(&Value::Bool(true)) {
+        answer["screenshot"] = frame.get_mut("screenshot").map_or(Value::Null, Value::take);
+        if let Some(png) = annotated {
+            super::marks::put_picture(&mut answer, &png);
+        }
     }
     Ok(answer)
 }

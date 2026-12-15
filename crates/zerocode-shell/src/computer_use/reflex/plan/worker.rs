@@ -70,16 +70,25 @@ struct Request {
     scope: Scope,
     stage: Stage,
     palette: Palette,
-    previous: Option<(ReflexPlan, Value)>,
+    seconds: u64,
+    renew: bool,
+    previous: Option<Previous>,
     began: Instant,
     left: Duration,
     cancelled: Arc<AtomicBool>,
     stamp: u64,
     newest: Arc<AtomicU64>,
     answer: Sender<Written>,
+    collector: std::thread::Thread,
 }
 
 impl Request {
+    fn reply(&self, written: Written) {
+        if self.answer.send(written).is_ok() {
+            self.collector.unpark();
+        }
+    }
+
     /// Withdrawn by whoever asked, or passed by a newer request.
     fn withdrawn(&self) -> bool {
         self.cancelled.load(Ordering::SeqCst) || self.newest.load(Ordering::SeqCst) != self.stamp
@@ -133,9 +142,7 @@ impl Background {
                     let mut generator = factory();
                     while let Ok(request) = requests.recv() {
                         if request.withdrawn() {
-                            let _ = request
-                                .answer
-                                .send(unwritten(PLAN_SUPERSEDED, generator.source()));
+                            request.reply(unwritten(PLAN_SUPERSEDED, generator.source()));
                             continue;
                         }
                         let ask = Ask {
@@ -143,17 +150,16 @@ impl Background {
                             scope: &request.scope,
                             stage: &request.stage,
                             palette: &request.palette,
-                            previous: request
-                                .previous
-                                .as_ref()
-                                .map(|(plan, outcomes)| Previous { plan, outcomes }),
+                            seconds: request.seconds,
+                            renew: request.renew,
+                            previous: request.previous.as_ref(),
                         };
                         let mut bounded = Bounded {
                             generator: generator.as_mut(),
                             request: &request,
                         };
                         let written = write_plan(&mut bounded, &ask);
-                        let _ = request.answer.send(written);
+                        request.reply(written);
                     }
                 });
             self.requests = started.ok().map(|_| send);
@@ -192,15 +198,15 @@ impl Generator for Background {
             scope: ask.scope.clone(),
             stage: *ask.stage,
             palette: ask.palette.clone(),
-            previous: ask
-                .previous
-                .as_ref()
-                .map(|previous| (previous.plan.clone(), previous.outcomes.clone())),
+            seconds: ask.seconds,
+            renew: ask.renew,
+            previous: ask.previous.cloned(),
             began: Instant::now(),
             left,
             cancelled: Arc::clone(&cancelled),
             stamp,
             newest: Arc::clone(&self.newest),
+            collector: std::thread::current(),
             answer,
         };
         // A writer that went, or never began, drops the request with the
@@ -292,6 +298,8 @@ mod tests {
             scope: scope(),
             stage,
             palette: palette_of(&image, &stage).expect("a palette"),
+            seconds: left.as_secs(),
+            renew: false,
             previous: None,
             began: Instant::now(),
             left,
@@ -299,6 +307,7 @@ mod tests {
             stamp,
             newest: Arc::clone(newest),
             answer: mpsc::channel().0,
+            collector: std::thread::current(),
         }
     }
 
@@ -409,6 +418,8 @@ mod tests {
             scope: &scope,
             stage: &stage,
             palette: &palette,
+            seconds: 5,
+            renew: false,
             previous: None,
         };
         let wall = Duration::from_secs(5);
