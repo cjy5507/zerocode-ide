@@ -103,10 +103,6 @@ impl VerifiedSecretStore {
         Self { store }
     }
 
-    pub fn protection(&self) -> SecretProtection {
-        self.store.protection()
-    }
-
     pub fn standing(&self, account: &str) -> SecretStanding {
         self.store.standing(account)
     }
