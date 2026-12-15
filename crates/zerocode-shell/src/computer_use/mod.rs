@@ -485,6 +485,26 @@ impl CapturedRequestScope {
 pub(crate) const ENDED_BEFORE_INPUT_REASON: &str =
     "request deadline elapsed or caller disconnected before sending input; nothing was sent";
 
+/// Shared host clock for macOS input deadlines, native receipts and fixture
+/// events. Wall-clock corrections cannot extend a pending write.
+#[cfg(target_os = "macos")]
+pub(crate) fn host_uptime_ns() -> Result<u64, ComputerUseError> {
+    let mut now = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: clock_gettime writes one timespec into this live local.
+    if unsafe { libc::clock_gettime(libc::CLOCK_UPTIME_RAW, &raw mut now) } != 0 {
+        return Err(ended_before_input());
+    }
+    let seconds = u64::try_from(now.tv_sec).map_err(|_| ended_before_input())?;
+    let nanos = u64::try_from(now.tv_nsec).map_err(|_| ended_before_input())?;
+    seconds
+        .checked_mul(1_000_000_000)
+        .and_then(|n| n.checked_add(nanos))
+        .ok_or_else(ended_before_input)
+}
+
 #[must_use]
 pub(crate) fn ended_before_input() -> ComputerUseError {
     ComputerUseError::new(

@@ -8650,22 +8650,6 @@ pub(super) fn call_with_the_persons_last_step(
     call_with_confirmation_asker(command, asking, call, &mut computer_use::confirm::ask)
 }
 
-/// The same host clock as the macOS helper's `HostUptimeClock`.
-#[cfg(target_os = "macos")]
-fn set_value_uptime_ms() -> Result<u64, computer_use::ComputerUseError> {
-    let mut now = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    // SAFETY: clock_gettime writes one timespec to this live local.
-    if unsafe { libc::clock_gettime(libc::CLOCK_UPTIME_RAW, &raw mut now) } != 0 {
-        return Err(computer_use::ended_before_input());
-    }
-    let seconds = u64::try_from(now.tv_sec).map_err(|_| computer_use::ended_before_input())?;
-    let nanos = u64::try_from(now.tv_nsec).map_err(|_| computer_use::ended_before_input())?;
-    Ok(seconds * 1_000 + nanos / 1_000_000)
-}
-
 /// Sending a duration would restart the wait after the connection queue,
 /// app lock or a slow accessibility read.
 #[cfg(target_os = "macos")]
@@ -8673,7 +8657,7 @@ fn set_value_deadline_ms(
     command: &zerocode_core::computer_use::ComputerCommand,
 ) -> Result<u64, computer_use::ComputerUseError> {
     use zerocode_core::computer_use::{held_ms, parsed_deadline_ms};
-    let uptime_ms = set_value_uptime_ms()?;
+    let uptime_ms = computer_use::host_uptime_ns()? / 1_000_000;
     // Read the remaining time *after* the clock so rounding and scheduling
     // can only shorten the request. Zero disables polling, not the request limit.
     let left =
@@ -11971,7 +11955,7 @@ mod tests {
                 json!({"app": "Fixture", "elementIndex": 1, "plainInputOnly": true, "value": "x"}),
             );
             let _scope = enter_request_scope(std::time::Instant::now(), request, || true);
-            let before = super::set_value_uptime_ms().unwrap();
+            let before = crate::computer_use::host_uptime_ns().unwrap() / 1_000_000;
             let sent = super::call_with_confirmation_asker(
                 &resolved,
                 Asking::Person,
@@ -11982,7 +11966,7 @@ mod tests {
                 &mut |_, _, _| panic!("set-value does not ask for a press"),
             )
             .unwrap();
-            let after = super::set_value_uptime_ms().unwrap();
+            let after = crate::computer_use::host_uptime_ns().unwrap() / 1_000_000;
             assert_eq!(sent["plainInputOnly"], true);
             assert_eq!(sent["timeoutMs"], command.params["timeoutMs"]);
             let deadline = sent["setValueDeadlineUptimeMs"].as_u64().unwrap();
