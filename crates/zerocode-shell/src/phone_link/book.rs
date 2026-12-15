@@ -39,6 +39,10 @@ pub(crate) struct Book {
     /// The tailnet HTTPS port the window's own Serve mapping uses.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) https_port: Option<u16>,
+    /// The relay the person turned the phone app's road on with, held to
+    /// that road's seal (`app.rs`); no other road writes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) relay: Option<String>,
     #[serde(default)]
     pub(crate) devices: Vec<Device>,
 }
@@ -80,6 +84,22 @@ pub(crate) struct InstructGrant {
 }
 
 impl Device {
+    /// A phone paired at `now_ms` under `token`, kept by the token's hash
+    /// alone: read-only, granted nothing.
+    pub(crate) fn fresh(name: &str, token: &str, id: String, now_ms: i64) -> Self {
+        Self {
+            id,
+            name: clean_name(name),
+            token_hash: token_hash(token),
+            paired_ms: now_ms,
+            last_seen_ms: now_ms,
+            push: None,
+            can_answer: false,
+            can_approve_bots: false,
+            instruct_grant: None,
+        }
+    }
+
     /// What the phone's keys are made under while its grant stands.
     fn instruct_binding(&self) -> Option<String> {
         self.instruct_grant
@@ -143,6 +163,11 @@ impl Book {
     /// Add a phone under a fresh token; the token is returned once and the
     /// book keeps only its hash. The oldest phone gives way past the cap.
     pub(crate) fn pair(&mut self, name: &str, token: &str, id: String, now_ms: i64) -> &Device {
+        self.admit(Device::fresh(name, token, id, now_ms))
+    }
+
+    /// Add `device`. The least recently seen phone gives way past the cap.
+    pub(crate) fn admit(&mut self, device: Device) -> &Device {
         while self.devices.len() >= MAX_DEVICES {
             let oldest = self
                 .devices
@@ -153,17 +178,7 @@ impl Book {
                 .unwrap_or(0);
             self.devices.remove(oldest);
         }
-        self.devices.push(Device {
-            id,
-            name: clean_name(name),
-            token_hash: token_hash(token),
-            paired_ms: now_ms,
-            last_seen_ms: now_ms,
-            push: None,
-            can_answer: false,
-            can_approve_bots: false,
-            instruct_grant: None,
-        });
+        self.devices.push(device);
         self.devices.last().expect("just pushed")
     }
 
@@ -386,16 +401,32 @@ struct StandingCode {
     code: String,
     expires_ms: i64,
     misses: u32,
+    /// The relay's wrong guesses, counted apart ([`Route::Relay`]).
+    relay_misses: u32,
+}
+
+/// The way a pairing request reached this PC. The phone app's relay, which
+/// anyone on the internet reaches, spends wrong guesses of its own: its
+/// last one closes the code to the relay alone, never to a phone on the LAN.
+/// A right code is spent once, whichever way it came.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Route {
+    /// A listener of this PC's own: the Tailscale road's, a TLS road's seat.
+    Seat,
+    /// The phone app's relay.
+    Relay,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Redeem {
     Accepted,
-    /// No code is standing — never made, already used, expired or burned.
+    /// No code is standing — never made, already used, expired or burned —
+    /// or none for the relay any more.
     NoCode,
     Expired,
     Wrong,
-    /// That wrong guess was the last one; the code is gone.
+    /// That wrong guess was the last one its way had: the code is gone, or
+    /// through the relay, gone for the relay.
     Burned,
 }
 
@@ -412,6 +443,7 @@ impl Pairing {
             code: code.clone(),
             expires_ms,
             misses: 0,
+            relay_misses: 0,
         });
         Some((code, expires_ms))
     }
@@ -422,6 +454,7 @@ impl Pairing {
             code: code.to_string(),
             expires_ms: now_ms + CODE_LIFETIME_MS,
             misses: 0,
+            relay_misses: 0,
         });
     }
 
@@ -433,6 +466,11 @@ impl Pairing {
     }
 
     pub(crate) fn redeem(&mut self, offered: &str, now_ms: i64) -> Redeem {
+        self.redeem_via(offered, now_ms, Route::Seat)
+    }
+
+    /// [`Self::redeem`] for a request that came by `route`.
+    pub(crate) fn redeem_via(&mut self, offered: &str, now_ms: i64, route: Route) -> Redeem {
         let Some(standing) = self.code.as_mut() else {
             return Redeem::NoCode;
         };
@@ -440,17 +478,26 @@ impl Pairing {
             self.code = None;
             return Redeem::Expired;
         }
+        let misses = match route {
+            Route::Seat => &mut standing.misses,
+            Route::Relay => &mut standing.relay_misses,
+        };
+        if *misses >= CODE_ATTEMPTS {
+            return Redeem::NoCode;
+        }
         let offered = offered.trim().to_ascii_uppercase();
         if same(offered.as_bytes(), standing.code.as_bytes()) {
             self.code = None;
             return Redeem::Accepted;
         }
-        standing.misses += 1;
-        if standing.misses >= CODE_ATTEMPTS {
-            self.code = None;
-            return Redeem::Burned;
+        *misses += 1;
+        if *misses < CODE_ATTEMPTS {
+            return Redeem::Wrong;
         }
-        Redeem::Wrong
+        if route == Route::Seat {
+            self.code = None;
+        }
+        Redeem::Burned
     }
 
     pub(crate) fn clear(&mut self) {
@@ -589,6 +636,61 @@ mod tests {
     }
 
     #[test]
+    fn guesses_through_the_relay_never_burn_the_code_a_phone_on_the_lan_holds() {
+        let mut pairing = Pairing::default();
+        pairing.issue_exact("ABCD2345", 0);
+        for _ in 1..CODE_ATTEMPTS {
+            assert_eq!(
+                pairing.redeem_via("ZZZZZZZZ", 1, Route::Relay),
+                Redeem::Wrong
+            );
+        }
+        assert_eq!(
+            pairing.redeem_via("ZZZZZZZZ", 1, Route::Relay),
+            Redeem::Burned
+        );
+        assert_eq!(
+            pairing.redeem_via("ABCD2345", 1, Route::Relay),
+            Redeem::NoCode,
+            "the relay is closed to the code after its limit"
+        );
+        assert_eq!(
+            pairing.standing_until(1),
+            Some(CODE_LIFETIME_MS),
+            "the code stands for the LAN"
+        );
+        assert_eq!(
+            pairing.redeem_via("ZZZZZZZZ", 1, Route::Seat),
+            Redeem::Wrong,
+            "the relay spent the LAN's guesses"
+        );
+        assert_eq!(pairing.redeem("ABCD2345", 1), Redeem::Accepted);
+        assert_eq!(pairing.redeem("ABCD2345", 2), Redeem::NoCode);
+    }
+
+    #[test]
+    fn a_code_is_spent_once_whichever_way_and_a_burn_on_the_lan_ends_it_everywhere() {
+        let mut pairing = Pairing::default();
+        pairing.issue_exact("ABCD2345", 0);
+        assert_eq!(
+            pairing.redeem_via("ABCD2345", 1, Route::Relay),
+            Redeem::Accepted
+        );
+        assert_eq!(pairing.redeem("ABCD2345", 1), Redeem::NoCode);
+
+        pairing.issue_exact("ABCD2345", 0);
+        for _ in 1..CODE_ATTEMPTS {
+            assert_eq!(pairing.redeem("ZZZZZZZZ", 1), Redeem::Wrong);
+        }
+        assert_eq!(pairing.redeem("ZZZZZZZZ", 1), Redeem::Burned);
+        assert_eq!(
+            pairing.redeem_via("ABCD2345", 1, Route::Relay),
+            Redeem::NoCode
+        );
+        assert_eq!(pairing.standing_until(1), None);
+    }
+
+    #[test]
     fn issued_codes_use_the_unambiguous_alphabet_and_replace_the_last() {
         let mut pairing = Pairing::default();
         let (first, until) = pairing.issue(0).expect("random");
@@ -612,6 +714,7 @@ mod tests {
             enabled: true,
             port: Some(4321),
             https_port: Some(10443),
+            relay: None,
             devices: Vec::new(),
         };
         book.pair("p", "fixture-x", "d1".into(), 5);

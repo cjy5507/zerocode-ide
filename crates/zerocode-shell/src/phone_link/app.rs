@@ -10,10 +10,12 @@
 //!
 //! Unlike the LAN and relay seats, what a phone pairs here is written down
 //! (`phone-link-app.json`, this user's alone): an ordinary restart brings the
-//! road back with its phones, its port and the same leaf. The person's off
-//! ends all of it — nothing resumes, and no phone it paired opens anything
-//! again — and a change in trust the book cannot record ends the trust rather
-//! than leave the old book to restore it.
+//! road back with its phones, its port and the same leaf. The book is held
+//! to a seal in the credential store ([`Seal`]), so a book changed by hand
+//! or put back from before a revoke starts nothing and trusts nobody. The
+//! person's off ends all of it — nothing resumes, and no phone it paired
+//! opens anything again — and a change in trust the book cannot record ends
+//! the trust rather than leave the old book to restore it.
 
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, SocketAddrV4};
@@ -41,6 +43,9 @@ pub(super) const NAME: &str = "phone.zeroide.invalid";
 pub(super) const ORIGIN: &str = "https://phone.zeroide.invalid";
 /// What the pane shows for this road's address: nothing a browser opens.
 pub(super) const URL: &str = "zeroide:mobile";
+/// The app API's level, as an authorized status names it: a phone app whose
+/// bundled screens know another level can tell before it acts.
+pub(super) const PROTOCOL: u8 = 1;
 /// What a person's change in trust answers when the book could not keep it.
 pub(super) const UNSAVED: &str =
     "phone_link_book_unsaved: this PC could not write that down, so its phone app pairings ended";
@@ -48,6 +53,8 @@ pub(super) const UNSAVED: &str =
 const BOOK_FILE: &str = "phone-link-app.json";
 /// The leaf and its key, in the credential store under the link's service.
 const IDENTITY_ACCOUNT: &str = "app-tls-p256";
+/// The book's seal, beside the leaf.
+const SEAL_ACCOUNT: &str = "app-book-seal";
 /// The most a QR's text may hold.
 const QR_MAX_BYTES: usize = 1600;
 /// What a QR that could not be made answers.
@@ -200,10 +207,14 @@ impl Home {
 
     /// A change in trust the person made — a phone revoked, a grant given or
     /// taken back — written down. When the book cannot be written the trust
-    /// ends instead ([`Self::end_trust`]) and the change answers [`UNSAVED`].
+    /// ends instead, in this run and on disk ([`Self::end_trust`]), and the
+    /// change answers [`UNSAVED`].
     pub(super) fn persist(&self, core: &Core) -> Result<(), String> {
         if core.try_save().is_ok() {
             return Ok(());
+        }
+        if let Ok(mut book) = core.book.lock() {
+            book.devices.clear();
         }
         self.end_trust();
         Err(UNSAVED.to_string())
@@ -211,20 +222,29 @@ impl Home {
 
     /// Under the book's write lock, so no write of the closed core lands
     /// after it: the book stops asking for the road and forgets every phone
-    /// and grant. The port is kept for the next start.
+    /// and grant. The port is kept for the next start. The seal goes first,
+    /// so no copy of the book from before the off matches it; when the seal
+    /// cannot go, the leaf does.
     fn disarm(&self) -> Result<(), String> {
         let _saving = self.saving.lock().unwrap_or_else(PoisonError::into_inner);
         let mut book = book::load(&self.path);
         if !book.enabled && book.devices.is_empty() {
             return Ok(());
         }
+        let secrets = (self.secrets)();
+        let unsealed =
+            secrets.delete(SEAL_ACCOUNT).is_ok() || secrets.delete(IDENTITY_ACCOUNT).is_ok();
         book.enabled = false;
         book.devices.clear();
-        if book::save(&self.path, &book).is_ok() {
-            return Ok(());
+        if book::save(&self.path, &book).is_err() {
+            self.end_trust();
+            return Err(UNSAVED.to_string());
         }
-        self.end_trust();
-        Err(UNSAVED.to_string())
+        if unsealed {
+            Ok(())
+        } else {
+            Err(UNSAVED.to_string())
+        }
     }
 
     /// The book could not be written: it is removed, so the next start finds
@@ -369,6 +389,101 @@ fn identity(home: &Home, asked: bool) -> Result<(Identity, bool), &'static str> 
     Ok((made, true))
 }
 
+/// What vouches for the phone app's book: the SHA-256 of the trust the book
+/// holds — whether a restart serves, its port, the relay the person turned
+/// it on with, its phones and their grants — with this PC's leaf, kept in
+/// the OS credential store and changed there before the book is. A book it
+/// does not match starts nothing and trusts no phone: a row typed in, a
+/// grant, an "on" or a relay set by hand, a leaf it was not sealed with, or
+/// a copy from before a revoke or an off. A phone's last-seen time is no
+/// part of it, so a phone that only reads never reaches the store.
+pub(super) struct Seal {
+    secrets: Arc<dyn Fn() -> VerifiedSecretStore + Send + Sync>,
+    /// The leaf, base64 DER.
+    leaf: String,
+    /// What the store holds now, as this road last read or wrote it.
+    held: Mutex<Option<String>>,
+}
+
+#[derive(Serialize)]
+struct Sealed<'a> {
+    v: u8,
+    leaf: &'a str,
+    book: &'a book::Book,
+}
+
+impl Seal {
+    /// The seal the store holds, for a road that serves `leaf`. A store that
+    /// cannot be read now is `tls-certificate`: no start judges the book on
+    /// a guess, and none discards it on one.
+    fn read(home: &Home, leaf: &str) -> Result<Self, &'static str> {
+        let held = match (home.secrets)().read(SEAL_ACCOUNT) {
+            Ok(text) => Some(String::from(text.as_str())),
+            Err(
+                VerifiedSecretError::Missing
+                | VerifiedSecretError::Empty
+                | VerifiedSecretError::InvalidEncoding,
+            ) => None,
+            Err(_) => return Err(road::CERTIFICATE),
+        };
+        Ok(Self {
+            secrets: Arc::clone(&home.secrets),
+            leaf: leaf.to_string(),
+            held: Mutex::new(held),
+        })
+    }
+
+    /// The seal of `book`; `None` when it cannot be written out, which no
+    /// seal matches.
+    fn digest(&self, book: &book::Book) -> Option<String> {
+        let mut trust = book.clone();
+        trust.https_port = None;
+        for device in &mut trust.devices {
+            device.last_seen_ms = 0;
+        }
+        let text = serde_json::to_string(&Sealed {
+            v: 1,
+            leaf: &self.leaf,
+            book: &trust,
+        })
+        .ok()?;
+        Some(book::token_hash(&text))
+    }
+
+    /// Whether the store's seal vouches for `book`.
+    fn vouches_for(&self, book: &book::Book) -> bool {
+        let held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        held.is_some() && *held == self.digest(book)
+    }
+
+    /// Seal `book` before it is written, unless the store holds its seal
+    /// already. A seal that cannot be written leaves the store, so no copy
+    /// of the book from before this change matches; when even that fails the
+    /// leaf leaves, and no restart serves the road until the person turns it
+    /// on again.
+    pub(super) fn commit(&self, book: &book::Book) -> std::io::Result<()> {
+        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        let digest = self.digest(book);
+        if digest.is_some() && *held == digest {
+            return Ok(());
+        }
+        let secrets = (self.secrets)();
+        if let Some(digest) = digest
+            && secrets
+                .write(SEAL_ACCOUNT, Zeroizing::new(digest.clone()))
+                .is_ok()
+        {
+            *held = Some(digest);
+            return Ok(());
+        }
+        *held = None;
+        if secrets.delete(SEAL_ACCOUNT).is_err() {
+            let _ = secrets.delete(IDENTITY_ACCOUNT);
+        }
+        Err(std::io::Error::other("the phone app book's seal"))
+    }
+}
+
 /// A road that serves, as its status and QR read it.
 pub(super) struct Live {
     /// The leaf, base64 DER, as the QR carries it.
@@ -405,6 +520,33 @@ impl Live {
             code,
         )
     }
+
+    /// The routes an authorized status names, so a paired phone follows the
+    /// direct seat to a new address and learns a relay its QR left out: the
+    /// QR's roads, on the QR's rules. Never the leaf, a code or a token.
+    pub(super) fn routes(&self) -> Routes {
+        Routes {
+            direct: self
+                .direct()
+                .filter(|at| direct_ok(*at))
+                .map(|at| at.to_string()),
+            relay: self
+                .relay
+                .as_ref()
+                .map(|relay| relay.address())
+                .filter(|at| relay_ok(at))
+                .map(str::to_string),
+        }
+    }
+}
+
+/// `appRoutes`: a road that is not there is left out, never `null`.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub(super) struct Routes {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    direct: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    relay: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -556,10 +698,12 @@ pub(super) struct Opened {
 }
 
 /// Open the road for a person's start (`asked`) or a restart. A relay
-/// configured wrong is `tls-address`; a leaf that cannot be read or made is
-/// `tls-certificate`; a person's start with no private address to bind and
-/// no relay is `tls-listen`. A restart serves even with neither: the direct
-/// seat binds once a private address comes.
+/// configured wrong is `tls-address`; a leaf or seal that cannot be read, or
+/// a leaf that cannot be made, is `tls-certificate`; a person's start with no
+/// private address to bind and no relay is `tls-listen`. A restart serves
+/// even with neither — the direct seat binds once a private address comes —
+/// but never a book its seal does not vouch for, nor through a relay the
+/// person did not turn it on with (`tls-cancelled`).
 pub(super) fn open(
     home: &Home,
     window: Arc<dyn Window>,
@@ -577,31 +721,44 @@ pub(super) fn open(
         return Err(road::CANCELLED);
     }
     let (identity, fresh) = identity(home, asked)?;
-    // A book the person turned off trusts nobody, and no phone that pinned
-    // an earlier leaf is carried to a new one.
-    if !book.enabled || fresh {
+    let cert = STANDARD.encode(identity.cert.as_ref());
+    let seal = Seal::read(home, &cert)?;
+    let vouched = seal.vouches_for(&book);
+    let relay_at = relay.as_ref().map(|relay| relay.address().to_string());
+    // Only a book its seal vouches for comes back by itself, and only
+    // through the relay the person turned it on with.
+    if !asked && !(vouched && book.relay == relay_at) {
+        return Err(road::CANCELLED);
+    }
+    // A book the person turned off, or one its seal does not vouch for,
+    // trusts nobody, and no phone that pinned an earlier leaf is carried to
+    // a new one.
+    if !book.enabled || fresh || !vouched {
         book.devices.clear();
     }
     book.https_port = None;
+    book.relay = relay_at;
     let (port, first) = seat(home, book.port, asked);
     if asked && first.is_none() && relay.is_none() {
         return Err(road::LISTEN);
     }
     book.port = port;
     let acceptor = identity.acceptor()?;
-    let core = Arc::new(Core::app(
-        home.path.clone(),
-        book,
-        Arc::clone(&home.saving),
-        home.pair_wait,
-    ));
     let live = Arc::new(Live {
-        cert: STANDARD.encode(identity.cert.as_ref()),
+        cert,
         port,
         direct: Mutex::new(first.as_ref().map(|(_, named)| *named)),
         relay,
         lan: Arc::clone(&home.lan),
     });
+    let core = Arc::new(Core::app(
+        home.path.clone(),
+        book,
+        Arc::clone(&home.saving),
+        home.pair_wait,
+        Arc::clone(&live),
+        seal,
+    ));
     let task = Box::pin(serve(
         Arc::clone(&live),
         first,
@@ -723,14 +880,14 @@ async fn moved(live: &Live, named: Ipv4Addr) {
 #[cfg(test)]
 mod tests {
     use std::net::SocketAddr;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     use zerocode_shell_state::credential_store::{
         MemorySecretStore, SecretOperation, SecretStore, SecretStoreErrorKind,
     };
 
-    use super::super::server::{PaneView, Request, StatusView};
+    use super::super::server::{PaneView, Request, StatusView, UNCONFIRMED_MS};
     use super::*;
 
     /// The private address the tests' QR names for the direct seat, which
@@ -740,13 +897,17 @@ mod tests {
     const CODE: &str = "ABCDEFGH";
     const MATCH: &str = "123456";
     const RELAY_AT: &str = "relay.example.com:24080";
+    /// A phone's token that a test writes into a book itself.
+    const PHONE_TOKEN: &str = "fixture-token-phone";
+    const PHONE: &str = "d-phone";
 
-    /// This PC, as a test reads it: the pairing cards it was shown, and the
-    /// ones closed.
+    /// This PC, as a test reads it: the pairing cards it was shown, the
+    /// ones closed, and how far its clock has moved past 1 s.
     #[derive(Default)]
     struct Pc {
         cards: Mutex<Vec<Card>>,
         closed: Mutex<Vec<String>>,
+        later: AtomicI64,
     }
 
     #[derive(Debug, Clone)]
@@ -758,7 +919,7 @@ mod tests {
 
     impl Window for Pc {
         fn now_ms(&self) -> i64 {
-            1_000
+            1_000 + self.later.load(Ordering::SeqCst)
         }
         fn status(&self) -> StatusView {
             StatusView {
@@ -836,6 +997,27 @@ mod tests {
         }
     }
 
+    /// A relay the person configured that never reaches its server: the
+    /// road names it, offline, and nothing comes through it.
+    struct DownRelay(&'static str);
+
+    impl Remote for DownRelay {
+        fn address(&self) -> &str {
+            self.0
+        }
+        fn online(&self) -> bool {
+            false
+        }
+        fn run(
+            &self,
+            _acceptor: tokio_rustls::TlsAcceptor,
+            _core: Arc<Core>,
+            _window: Arc<dyn Window>,
+        ) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+            Box::pin(std::future::pending())
+        }
+    }
+
     /// A home in `dir` with `store` for its credential store, the LAN as the
     /// stand-in on loopback (or none), and `relay`.
     fn home_in(
@@ -874,6 +1056,78 @@ mod tests {
         };
         opened.finish(roads, start)?;
         Ok(roads.serving().expect("a road that serves"))
+    }
+
+    /// A request to the app road as the phone app sends it, without TLS.
+    fn api(method: &str, path: &str, token: &str) -> Request {
+        Request {
+            method: method.into(),
+            path: path.into(),
+            headers: vec![
+                ("host".into(), NAME.into()),
+                ("origin".into(), ORIGIN.into()),
+                ("content-type".into(), "application/json".into()),
+                ("authorization".into(), format!("Bearer {token}")),
+            ],
+            body: Vec::new(),
+        }
+    }
+
+    /// An authorized status from `core`: its status and its JSON.
+    fn status_of(core: &Core, pc: &Pc, token: &str) -> (u16, serde_json::Value) {
+        let answer = core.handle(pc, &api("GET", "/api/status", token));
+        let json = serde_json::from_slice(&answer.body).unwrap_or(serde_json::Value::Null);
+        (answer.status, json)
+    }
+
+    /// The person turns the road on, allows a phone that holds
+    /// [`PHONE_TOKEN`] and may answer, and the window closes: the book a
+    /// restart finds, sealed.
+    fn start_with_phone(home: &Home, pc: &Arc<Pc>) {
+        let roads = Roads::new();
+        let serving = up(&roads, home, pc, true).expect("the person's start");
+        {
+            let mut book = serving.core.book.lock().unwrap();
+            book.pair("Phone", PHONE_TOKEN, PHONE.into(), 1_000);
+            assert!(book.set_can_answer(PHONE, true));
+        }
+        home.persist(&serving.core).expect("the pairing is written");
+        roads.shut();
+    }
+
+    /// A restart's open of the book in `dir`, binding nothing: its core, or
+    /// the word it did not open with.
+    fn restart(
+        dir: &Path,
+        store: &Arc<MemorySecretStore>,
+        relay: Option<Arc<dyn Remote>>,
+    ) -> Result<Arc<Core>, &'static str> {
+        let window: Arc<dyn Window> = Arc::new(Pc::default());
+        open(&home_in(dir, store, false, relay), window, false)
+            .map(|opened| Arc::clone(&opened.serving.core))
+    }
+
+    /// A phone app core that writes `book` to `path`, sealed in `home`'s
+    /// store under the leaf kept there, serving nothing.
+    fn core_on(home: &Home, path: PathBuf, book: book::Book) -> Core {
+        let (kept, _) = identity(home, false).expect("a kept leaf");
+        let cert = STANDARD.encode(kept.cert.as_ref());
+        let seal = Seal::read(home, &cert).expect("a readable store");
+        let live = Arc::new(Live {
+            cert,
+            port: book.port,
+            direct: Mutex::new(None),
+            relay: None,
+            lan: Arc::clone(&home.lan),
+        });
+        Core::app(
+            path,
+            book,
+            Arc::clone(&home.saving),
+            home.pair_wait,
+            live,
+            seal,
+        )
     }
 
     /// The QR's text for a fresh code, as the PC shows it, parsed.
@@ -1246,12 +1500,16 @@ mod tests {
         assert_eq!(wrong_host.0, 421, "a Host with a port");
 
         let (token, device) = pair(&serving, &pc, at, &pinned).await;
+        assert!(
+            book::load(&home.path).devices.is_empty(),
+            "a phone was written down before its first status"
+        );
+        let status = ask(at, &pinned, &head("GET", "/api/status", Some(&token)), "").await;
+        assert_eq!(status.0, 200, "{}", status.1);
         let written = std::fs::read_to_string(&home.path).expect("the book");
         assert!(!written.contains(&token), "the token itself was written");
         assert_eq!(book::load(&home.path).devices.len(), 1);
         assert!(book::load(&home.path).enabled);
-        let status = ask(at, &pinned, &head("GET", "/api/status", Some(&token)), "").await;
-        assert_eq!(status.0, 200, "{}", status.1);
         assert!(store.secret(IDENTITY_ACCOUNT).is_some());
         assert!(
             !written.contains(&qr["cert"].as_str().expect("cert")[..32]),
@@ -1471,12 +1729,7 @@ mod tests {
             ..book::Book::default()
         };
         book::save(&home.path, &book).expect("a book");
-        let core = Core::app(
-            home.path.clone(),
-            book.clone(),
-            Arc::clone(&home.saving),
-            home.pair_wait,
-        );
+        let core = core_on(&home, home.path.clone(), book.clone());
         // Its staging file cannot be cleared: the write fails, the book goes.
         std::fs::create_dir(home.path.with_extension("json.tmp")).expect("a blocking dir");
         assert_eq!(home.persist(&core), Err(UNSAVED.to_string()));
@@ -1493,16 +1746,516 @@ mod tests {
             path: stuck.clone(),
             ..home_in(dir.path(), &store, true, None)
         };
-        let core = Core::app(stuck, book, Arc::clone(&home.saving), home.pair_wait);
+        let core = core_on(&home, stuck, book);
         assert_eq!(home.persist(&core), Err(UNSAVED.to_string()));
         assert!(store.secret(IDENTITY_ACCOUNT).is_none());
         assert_eq!(identity(&home, false).err(), Some(road::CERTIFICATE));
+    }
+
+    /// A book changed by hand — a row typed in with both grants, a grant set
+    /// on a real phone, an "on" no person pressed — or a seal gone from the
+    /// store brings no road back at a restart, and the person's next start
+    /// trusts none of its phones. The book as the PC wrote it comes back,
+    /// whatever its phones' last-seen times say.
+    #[tokio::test]
+    async fn a_row_a_grant_or_an_on_set_by_hand_brings_nothing_back() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Arc::new(MemorySecretStore::default());
+        let pc = Arc::new(Pc::default());
+        start_with_phone(&home_in(dir.path(), &store, true, None), &pc);
+        let path = dir.path().join(BOOK_FILE);
+        let written = std::fs::read(&path).expect("the book");
+        let core = restart(dir.path(), &store, None).expect("an ordinary restart");
+        assert_eq!(
+            status_of(&core, &pc, PHONE_TOKEN).0,
+            200,
+            "a restart lost the phone"
+        );
+        drop(core);
+
+        let mut typed = book::load(&path);
+        typed.pair("Typed", "fixture-token-typed", "d-typed".into(), 1_000);
+        assert!(typed.set_can_answer("d-typed", true));
+        assert!(typed.set_can_approve_bots("d-typed", true));
+        book::save(&path, &typed).expect("a typed row");
+        assert_eq!(
+            restart(dir.path(), &store, None).err(),
+            Some(road::CANCELLED),
+            "a typed row brought the road back"
+        );
+
+        let mut granted = book::load(&path);
+        assert!(granted.revoke("d-typed"));
+        assert!(granted.set_can_approve_bots(PHONE, true));
+        book::save(&path, &granted).expect("a grant set by hand");
+        assert_eq!(
+            restart(dir.path(), &store, None).err(),
+            Some(road::CANCELLED),
+            "a grant set by hand brought the road back"
+        );
+
+        std::fs::write(&path, &written).expect("the book as written");
+        let mut seen = book::load(&path);
+        seen.devices[0].last_seen_ms = 99_000;
+        book::save(&path, &seen).expect("a later last seen");
+        let core = restart(dir.path(), &store, None).expect("a phone seen later");
+        assert_eq!(status_of(&core, &pc, PHONE_TOKEN).0, 200);
+        drop(core);
+
+        let other = tempfile::tempdir().expect("tempdir");
+        let unsealed = Arc::new(MemorySecretStore::default());
+        identity(&home_in(other.path(), &unsealed, false, None), true).expect("a leaf");
+        let mut armed = book::Book {
+            enabled: true,
+            port: Some(50123),
+            ..book::Book::default()
+        };
+        armed.pair("Typed", "fixture-token-typed", "d-typed".into(), 1_000);
+        book::save(&other.path().join(BOOK_FILE), &armed).expect("an on set by hand");
+        assert_eq!(
+            restart(other.path(), &unsealed, None).err(),
+            Some(road::CANCELLED),
+            "an on no person pressed started the road"
+        );
+
+        std::fs::write(&path, &written).expect("the book as written");
+        assert!(store.delete(SEAL_ACCOUNT).is_ok());
+        assert_eq!(
+            restart(dir.path(), &store, None).err(),
+            Some(road::CANCELLED),
+            "a book with no seal brought the road back"
+        );
+        let window: Arc<dyn Window> = Arc::clone(&pc) as Arc<dyn Window>;
+        let opened = open(&home_in(dir.path(), &store, true, None), window, true)
+            .expect("the person's start");
+        assert_eq!(
+            status_of(&opened.serving.core, &pc, PHONE_TOKEN).0,
+            401,
+            "a phone of a book with no seal was trusted"
+        );
+    }
+
+    /// A copy of the book put back from before a revoke, or from before the
+    /// person's off, brings no road back and no phone it named.
+    #[tokio::test]
+    async fn a_copy_of_the_book_from_before_a_revoke_or_an_off_restores_no_phone() {
+        const KEPT: &str = "fixture-token-kept";
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Arc::new(MemorySecretStore::default());
+        let pc = Arc::new(Pc::default());
+        let home = home_in(dir.path(), &store, true, None);
+        let roads = Roads::new();
+        let serving = up(&roads, &home, &pc, true).expect("the person's start");
+        {
+            let mut book = serving.core.book.lock().unwrap();
+            book.pair("Kept", KEPT, "d-kept".into(), 1_000);
+            book.pair("Revoked", PHONE_TOKEN, PHONE.into(), 1_000);
+        }
+        home.persist(&serving.core).expect("two phones written");
+        let before_revoke = std::fs::read(&home.path).expect("the book");
+        assert!(serving.core.book.lock().unwrap().revoke(PHONE));
+        home.persist(&serving.core).expect("the revoke is written");
+        let revoked = std::fs::read(&home.path).expect("the book");
+        roads.shut();
+
+        std::fs::write(&home.path, &before_revoke).expect("the copy from before");
+        assert_eq!(
+            restart(dir.path(), &store, None).err(),
+            Some(road::CANCELLED),
+            "a copy from before the revoke brought the road back"
+        );
+        std::fs::write(&home.path, &revoked).expect("the book as the revoke left it");
+        let core = restart(dir.path(), &store, None).expect("the book as written");
+        assert_eq!(status_of(&core, &pc, KEPT).0, 200);
+        assert_eq!(status_of(&core, &pc, PHONE_TOKEN).0, 401);
+        drop(core);
+
+        let roads = Roads::new();
+        let home = home_in(dir.path(), &store, false, None);
+        up(&roads, &home, &pc, false).expect("a restart");
+        let mut disarmed = None;
+        let off = roads.turn_off_with(|| disarmed = Some(home.disarm()));
+        assert!(matches!(off, road::Off::Stopped(None)));
+        assert_eq!(disarmed, Some(Ok(())));
+        assert!(
+            store.secret(SEAL_ACCOUNT).is_none(),
+            "the off left the seal in the store"
+        );
+        std::fs::write(&home.path, &revoked).expect("the copy from before the off");
+        assert_eq!(
+            restart(dir.path(), &store, None).err(),
+            Some(road::CANCELLED),
+            "a copy from before the off brought the road back"
+        );
+        let window: Arc<dyn Window> = Arc::clone(&pc) as Arc<dyn Window>;
+        let opened = open(&home_in(dir.path(), &store, true, None), window, true)
+            .expect("the person's next start");
+        assert_eq!(
+            status_of(&opened.serving.core, &pc, KEPT).0,
+            401,
+            "a phone from before the off was trusted again"
+        );
+    }
+
+    /// The seal holds the leaf and the relay the person turned on with: a
+    /// restart with another leaf, another relay or none serves nothing. A
+    /// store that cannot be read decides nothing, and the pairing survives
+    /// it.
+    #[tokio::test]
+    async fn the_seal_holds_the_leaf_and_the_relay_and_an_unreadable_store_decides_nothing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Arc::new(MemorySecretStore::default());
+        let pc = Arc::new(Pc::default());
+        let relay: Arc<dyn Remote> = Arc::new(DownRelay(RELAY_AT));
+        start_with_phone(
+            &home_in(dir.path(), &store, true, Some(Arc::clone(&relay))),
+            &pc,
+        );
+        assert!(restart(dir.path(), &store, Some(Arc::clone(&relay))).is_ok());
+        assert_eq!(
+            restart(dir.path(), &store, None).err(),
+            Some(road::CANCELLED),
+            "a restart without the relay the person turned on with"
+        );
+        let moved: Arc<dyn Remote> = Arc::new(DownRelay("other.example.com:24080"));
+        assert_eq!(
+            restart(dir.path(), &store, Some(Arc::clone(&moved))).err(),
+            Some(road::CANCELLED),
+            "a relay the person never turned on with"
+        );
+        let window: Arc<dyn Window> = Arc::clone(&pc) as Arc<dyn Window>;
+        let opened = open(
+            &home_in(dir.path(), &store, true, Some(moved)),
+            window,
+            true,
+        )
+        .expect("the person's start with the new relay");
+        assert_eq!(
+            status_of(&opened.serving.core, &pc, PHONE_TOKEN).0,
+            200,
+            "turning on with a new relay cost the phone its pairing"
+        );
+        drop(opened);
+
+        let kept = store.secret(IDENTITY_ACCOUNT).expect("the leaf");
+        let other = Identity::make(since_epoch()).expect("another leaf");
+        assert!(
+            store
+                .write(IDENTITY_ACCOUNT, other.encode().as_bytes())
+                .is_ok()
+        );
+        assert_eq!(
+            restart(dir.path(), &store, Some(Arc::clone(&relay))).err(),
+            Some(road::CANCELLED),
+            "a leaf the book was not sealed with"
+        );
+        assert!(store.write(IDENTITY_ACCOUNT, &kept).is_ok());
+
+        store.fail(SecretOperation::Read, SecretStoreErrorKind::Unavailable);
+        let home = home_in(dir.path(), &store, false, None);
+        assert_eq!(Seal::read(&home, "leaf").err(), Some(road::CERTIFICATE));
+        assert_eq!(
+            restart(dir.path(), &store, Some(Arc::clone(&relay))).err(),
+            Some(road::CERTIFICATE)
+        );
+        store.allow(SecretOperation::Read);
+        let core = restart(dir.path(), &store, Some(relay)).expect("the book once the store reads");
+        assert_eq!(
+            status_of(&core, &pc, PHONE_TOKEN).0,
+            200,
+            "an unreadable store ended the pairing"
+        );
+    }
+
+    /// A phone that only reads, its last-seen time written down as it goes,
+    /// never reaches the credential store. A change in trust does, and
+    /// without the store it ends the trust instead.
+    #[tokio::test]
+    async fn a_phone_that_only_reads_never_reaches_the_credential_store() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Arc::new(MemorySecretStore::default());
+        let pc = Arc::new(Pc::default());
+        start_with_phone(&home_in(dir.path(), &store, true, None), &pc);
+        let core = restart(dir.path(), &store, None).expect("an ordinary restart");
+        store.fail(SecretOperation::Read, SecretStoreErrorKind::Unavailable);
+        store.fail(SecretOperation::Write, SecretStoreErrorKind::Unavailable);
+        let hour = 60 * 60 * 1000;
+        pc.later.store(hour, Ordering::SeqCst);
+        for _ in 0..3 {
+            assert_eq!(
+                status_of(&core, &pc, PHONE_TOKEN).0,
+                200,
+                "a read needed the credential store"
+            );
+        }
+        let seen = book::load(&dir.path().join(BOOK_FILE));
+        assert_eq!(
+            seen.devices[0].last_seen_ms,
+            1_000 + hour,
+            "the phone's last seen was not written down"
+        );
+
+        let home = home_in(dir.path(), &store, false, None);
+        assert!(core.book.lock().unwrap().set_can_instruct(PHONE, true));
+        home.persist(&core)
+            .expect("a grant to send work needs no store");
+        assert!(
+            !book::load(&dir.path().join(BOOK_FILE)).can_instruct(PHONE),
+            "a grant to send work was written down"
+        );
+
+        assert!(core.book.lock().unwrap().set_can_approve_bots(PHONE, true));
+        assert_eq!(home.persist(&core), Err(UNSAVED.to_string()));
+        assert!(
+            core.book.lock().unwrap().devices.is_empty(),
+            "the running road kept trusting the phone"
+        );
+        assert!(
+            store.secret(SEAL_ACCOUNT).is_none(),
+            "a seal the store could not write stayed"
+        );
+        store.allow(SecretOperation::Read);
+        store.allow(SecretOperation::Write);
+        assert_eq!(
+            restart(dir.path(), &store, None).err(),
+            Some(road::CANCELLED)
+        );
+    }
+
+    fn ids(book: &book::Book) -> Vec<String> {
+        book.devices.iter().map(|row| row.id.clone()).collect()
+    }
+
+    /// The person allows a pairing whose reply the phone may never read: it
+    /// takes no phone's place and is written nowhere, and its token opens
+    /// nothing, until the phone's first authorized status. Only two wait at
+    /// once, and none past its wait.
+    #[tokio::test]
+    async fn a_pairing_whose_reply_may_be_lost_takes_no_place_until_its_first_status() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Arc::new(MemorySecretStore::default());
+        let pc = Arc::new(Pc::default());
+        let roads = Roads::new();
+        let home = home_in(dir.path(), &store, true, None);
+        let serving = up(&roads, &home, &pc, true).expect("the person's start");
+        let full: Vec<String> = (0..book::MAX_DEVICES).map(|n| format!("d-{n}")).collect();
+        {
+            let mut book = serving.core.book.lock().unwrap();
+            for (n, id) in full.iter().enumerate() {
+                let seen = 1_000 + i64::try_from(n).expect("a small count");
+                book.pair("Phone", &format!("fixture-token-{n}"), id.clone(), seen);
+            }
+        }
+        home.persist(&serving.core).expect("a full book");
+        let qr = scan(&serving);
+        let pinned = pinned_of(&qr);
+        let at = dialled(&qr);
+
+        let (token, device) = pair(&serving, &pc, at, &pinned).await;
+        assert_eq!(
+            ids(&serving.core.book.lock().unwrap()),
+            full,
+            "an unconfirmed phone took a place"
+        );
+        assert_eq!(
+            ids(&book::load(&home.path)),
+            full,
+            "an unconfirmed phone was written down"
+        );
+        let panes = ask(at, &pinned, &head("GET", "/api/panes", Some(&token)), "").await;
+        assert_eq!(panes.0, 401, "an unconfirmed token opened the panes");
+
+        let status = ask(at, &pinned, &head("GET", "/api/status", Some(&token)), "").await;
+        assert_eq!(status.0, 200, "{}", status.1);
+        let joined = ids(&book::load(&home.path));
+        assert_eq!(joined.len(), book::MAX_DEVICES);
+        assert!(joined.contains(&device), "the first status left it out");
+        assert!(
+            !joined.contains(&full[0]),
+            "the least recently seen phone kept its place"
+        );
+        let panes = ask(at, &pinned, &head("GET", "/api/panes", Some(&token)), "").await;
+        assert_eq!(panes.0, 200, "{}", panes.1);
+
+        let mut held = Vec::new();
+        for _ in 0..3 {
+            serving
+                .core
+                .pairing
+                .lock()
+                .unwrap()
+                .issue_exact(CODE, 1_000);
+            held.push(pair(&serving, &pc, at, &pinned).await.0);
+        }
+        let status_with = |token: &str| head("GET", "/api/status", Some(token));
+        let oldest = ask(at, &pinned, &status_with(&held[0]), "").await;
+        assert_eq!(oldest.0, 401, "more pairings waited than the bound");
+        let second = ask(at, &pinned, &status_with(&held[1]), "").await;
+        assert_eq!(second.0, 200, "{}", second.1);
+        pc.later.store(UNCONFIRMED_MS, Ordering::SeqCst);
+        let late = ask(at, &pinned, &status_with(&held[2]), "").await;
+        assert_eq!(late.0, 401, "a pairing outlived its wait");
+        roads.shut();
+    }
+
+    /// An authorized status names the app protocol and the routes a paired
+    /// phone keeps — the direct seat where it is now, and the configured
+    /// relay even while it reconnects — and nothing private. A browser
+    /// road's status is as it was.
+    #[tokio::test]
+    async fn an_authorized_status_names_the_app_protocol_and_the_routes_to_this_pc() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Arc::new(MemorySecretStore::default());
+        let pc = Arc::new(Pc::default());
+        let roads = Roads::new();
+        let relay: Arc<dyn Remote> = Arc::new(DownRelay(RELAY_AT));
+        let home = home_in(dir.path(), &store, true, Some(relay));
+        let serving = up(&roads, &home, &pc, true).expect("the person's start");
+        let qr = scan(&serving);
+        let pinned = pinned_of(&qr);
+        let at = dialled(&qr);
+        let (token, _) = pair(&serving, &pc, at, &pinned).await;
+        let live = serving.app.as_ref().expect("an app road");
+        assert!(!live.relay_online());
+        let status_head = head("GET", "/api/status", Some(&token));
+
+        let (code, status) = ask(at, &pinned, &status_head, "").await;
+        assert_eq!(code, 200, "{status}");
+        assert_eq!(status["appProtocol"], 1);
+        let direct = qr["direct"].clone();
+        assert_eq!(
+            status["appRoutes"],
+            serde_json::json!({ "direct": direct, "relay": RELAY_AT }),
+            "a relay that reconnects is named too"
+        );
+        let mut keys: Vec<&str> = status
+            .as_object()
+            .expect("an object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "appProtocol",
+                "appRoutes",
+                "name",
+                "vapidPublicKey",
+                "version"
+            ]
+        );
+        let text = status.to_string();
+        for private in [qr["cert"].as_str().expect("cert"), token.as_str(), CODE] {
+            assert!(!text.contains(private), "the status carried {private}");
+        }
+
+        let moved = SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 3), at.port());
+        live.set_direct(Some(moved));
+        let (_, refreshed) = ask(at, &pinned, &status_head, "").await;
+        assert_eq!(
+            refreshed["appRoutes"],
+            serde_json::json!({ "direct": moved.to_string(), "relay": RELAY_AT })
+        );
+        live.set_direct(None);
+        let (_, relay_only) = ask(at, &pinned, &status_head, "").await;
+        assert_eq!(
+            relay_only["appRoutes"],
+            serde_json::json!({ "relay": RELAY_AT }),
+            "a seat that is not bound was named"
+        );
+        let refused = ask(at, &pinned, &head("GET", "/api/status", None), "").await;
+        assert_eq!(refused.0, 401);
+        assert!(refused.1.get("appRoutes").is_none());
+
+        let lan = Core::tls(
+            tls::LAN,
+            "https://phone.example.test".into(),
+            "phone.example.test".into(),
+            Duration::from_secs(5),
+        );
+        lan.book.lock().unwrap().pair(
+            "Browser",
+            "fixture-token-browser",
+            "d-browser".into(),
+            1_000,
+        );
+        let request = Request {
+            method: "GET".into(),
+            path: "/api/status".into(),
+            headers: vec![
+                ("host".into(), "phone.example.test".into()),
+                (
+                    "authorization".into(),
+                    "Bearer fixture-token-browser".into(),
+                ),
+            ],
+            body: Vec::new(),
+        };
+        let answer = lan.handle(pc.as_ref(), &request);
+        assert_eq!(answer.status, 200);
+        let body: serde_json::Value = serde_json::from_slice(&answer.body).expect("JSON");
+        assert!(
+            body.get("appProtocol").is_none() && body.get("appRoutes").is_none(),
+            "{body}"
+        );
+        roads.shut();
+    }
+
+    /// Wrong codes through the relay close the code to the relay alone: a
+    /// phone on the LAN still pairs with it, and once spent it pairs nothing
+    /// through either road.
+    #[tokio::test]
+    async fn wrong_codes_through_the_relay_never_burn_the_code_for_the_direct_seat() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Arc::new(MemorySecretStore::default());
+        let pc = Arc::new(Pc::default());
+        let roads = Roads::new();
+        let (relay, relay_port) = LoopRelay::bound();
+        let home = home_in(
+            dir.path(),
+            &store,
+            true,
+            Some(Arc::clone(&relay) as Arc<dyn Remote>),
+        );
+        let serving = up(&roads, &home, &pc, true).expect("the person's start");
+        let qr = scan(&serving);
+        let pinned = pinned_of(&qr);
+        let at = dialled(&qr);
+        let relayed = SocketAddr::from((Ipv4Addr::LOCALHOST, relay_port));
+        let pair_head = head("POST", "/api/pair", None);
+        let guess = format!(r#"{{"code":"ZZZZZZZZ","name":"Guess","matchCode":"{MATCH}"}}"#);
+        for _ in 1..book::CODE_ATTEMPTS {
+            let wrong = ask(relayed, &pinned, &pair_head, &guess).await;
+            assert_eq!(wrong.0, 403, "{}", wrong.1);
+        }
+        let last = ask(relayed, &pinned, &pair_head, &guess).await;
+        assert_eq!(last.1["error"], "burned", "{}", last.1);
+        let right = format!(r#"{{"code":"{CODE}","name":"Relay","matchCode":"{MATCH}"}}"#);
+        let closed_relay = ask(relayed, &pinned, &pair_head, &right).await;
+        assert_eq!(closed_relay.0, 410, "the relay was not closed to the code");
+        assert!(pc.cards.lock().unwrap().is_empty(), "a card was shown");
+
+        let (token, _) = pair(&serving, &pc, at, &pinned).await;
+        let through = ask(
+            relayed,
+            &pinned,
+            &head("GET", "/api/status", Some(&token)),
+            "",
+        )
+        .await;
+        assert_eq!(through.0, 200, "{}", through.1);
+        let spent = ask(relayed, &pinned, &pair_head, &right).await;
+        assert_eq!(spent.0, 410, "a spent code paired again through the relay");
+        roads.shut();
     }
 
     /// A hand-run bridge for the phone app's own tests, on loopback only:
     /// it serves the road with a memory credential store in a scratch
     /// folder, writes the QR's text to `ZEROIDE_APP_SMOKE_QR`, and allows
     /// every pairing — the only place anything allows one without a person.
+    /// As on a PC, a pairing joins the book at its phone's first authorized
+    /// `GET /api/status`, which names `appProtocol` and `appRoutes`.
     /// The QR names the direct seat as a private stand-in that the bridge
     /// dials on loopback. It serves `ZEROIDE_APP_SMOKE_SECS` seconds, 120 by
     /// default:

@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use super::book::{self, Book, Pairing, PushTarget, Redeem};
+use super::book::{self, Book, Device, Pairing, PushTarget, Redeem, Route};
 use super::instruction::{self, CuTarget, KeyVerdict, Keys, Requests, Reserve, Target, Unready};
 use super::view::QuestionView;
 
@@ -86,6 +86,8 @@ const API: &[(&str, &str)] = &[
     ("POST", "/api/cu/stop"),
 ];
 const PAIR: (&str, &str) = ("POST", "/api/pair");
+/// The phone app's first authorized request after pairing.
+const STATUS: (&str, &str) = ("GET", "/api/status");
 
 const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; \
                    connect-src 'self'; manifest-src 'self'; worker-src 'self'; \
@@ -324,6 +326,21 @@ struct PendingPair {
     answer: tokio::sync::oneshot::Sender<bool>,
 }
 
+/// How long a phone app pairing the person allowed waits for its phone's
+/// first status before it is forgotten.
+pub(crate) const UNCONFIRMED_MS: i64 = 10 * 60 * 1000;
+/// The most such pairings held at once; the oldest gives way.
+const UNCONFIRMED_MAX: usize = 2;
+
+/// A phone app pairing the person allowed, whose token may never have
+/// reached the phone: the reply is lost when the phone sleeps through the
+/// wait. It opens nothing, takes no phone's place and is written nowhere
+/// until the phone's first authorized status shows the token arrived.
+struct Unconfirmed {
+    device: Device,
+    until_ms: i64,
+}
+
 /// Which Host headers are this machine.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Hosts {
@@ -376,12 +393,18 @@ pub(crate) struct Core {
     /// taken in one opening changes nothing in another ([`Self::era`]).
     turns: std::sync::atomic::AtomicU64,
     pending: Mutex<Option<PendingPair>>,
+    /// Taken after the book's lock, never before it.
+    unconfirmed: Mutex<Vec<Unconfirmed>>,
     pair_wait: std::time::Duration,
     /// Held across the copy and the write of one save, so two saves land in
     /// the order their copies were taken and never share the staging file.
     /// The phone app's cores share one with the person's off (`app.rs`), so
     /// no write of a closed core lands after it.
     saving: Arc<Mutex<()>>,
+    /// The phone app's road: the routes its status names.
+    app: Option<Arc<super::app::Live>>,
+    /// What vouches for the phone app's book, changed before the book is.
+    seal: Option<super::app::Seal>,
 }
 
 impl Core {
@@ -399,8 +422,11 @@ impl Core {
             closed: std::sync::atomic::AtomicBool::new(false),
             turns: std::sync::atomic::AtomicU64::new(0),
             pending: Mutex::new(None),
+            unconfirmed: Mutex::new(Vec::new()),
             pair_wait: PAIR_WAIT,
             saving: Arc::new(Mutex::new(())),
+            app: None,
+            seal: None,
         }
     }
 
@@ -423,13 +449,16 @@ impl Core {
         }
     }
 
-    /// The phone app's road: its book is written down, so a restart brings
-    /// its phones back, and it serves the app's API alone.
+    /// The phone app's road: its book is written down, held to `seal`, so a
+    /// restart brings its phones back; it serves the app's API alone, and
+    /// its status names the routes `live` serves.
     pub(crate) fn app(
         book_path: PathBuf,
         book: Book,
         saving: Arc<Mutex<()>>,
         pair_wait: std::time::Duration,
+        live: Arc<super::app::Live>,
+        seal: super::app::Seal,
     ) -> Self {
         Self {
             road: Road::Tls {
@@ -439,6 +468,8 @@ impl Core {
             },
             pair_wait,
             saving,
+            app: Some(live),
+            seal: Some(seal),
             ..Self::new(Some(book_path), book)
         }
     }
@@ -479,6 +510,9 @@ impl Core {
             let book = self.book.lock();
             self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
             self.turns.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if let Ok(mut held) = self.unconfirmed.lock() {
+                held.clear();
+            }
             if let Ok(mut book) = book {
                 // The phone app's phones are on disk for the next start; a
                 // closed core opens nothing for them meanwhile.
@@ -585,7 +619,8 @@ impl Core {
     /// [`Self::save`], answering whether the book reached the disk. A closed
     /// phone app core writes nothing more: its last word was the person's
     /// off or the window closing, and a late write would bring back what
-    /// the off took away.
+    /// the off took away. Its seal changes first, so a book the store no
+    /// longer vouches for is never left behind to trust.
     pub(crate) fn try_save(&self) -> std::io::Result<()> {
         let Some(path) = &self.book_path else {
             return Ok(());
@@ -602,6 +637,9 @@ impl Core {
             .lock()
             .map(|book| book.clone())
             .map_err(|_| std::io::Error::other("book lock"))?;
+        if let Some(seal) = &self.seal {
+            seal.commit(&snapshot)?;
+        }
         book::save(path, &snapshot)
     }
 
@@ -655,23 +693,34 @@ impl Core {
         {
             return Response::error(404, "not found");
         }
-        let Some(device) = self.authorize(window, request) else {
-            let mut refused = Response::error(401, "token");
-            refused.extra.push(("WWW-Authenticate", "Bearer".into()));
-            return refused;
+        let known = match self.authorize(window, request) {
+            Some(device) => Ok(Some(device)),
+            None if (method, path) == STATUS => self.confirm(era, window, request),
+            None => Ok(None),
+        };
+        let device = match known {
+            Ok(Some(device)) => device,
+            Ok(None) => {
+                let mut refused = Response::error(401, "token");
+                refused.extra.push(("WWW-Authenticate", "Bearer".into()));
+                return refused;
+            }
+            Err(failed) => return failed,
         };
         match path {
             "/api/status" => {
                 let status = window.status();
                 let vapid = self.vapid_public.lock().ok().and_then(|held| held.clone());
-                Response::json(
-                    200,
-                    &json!({
-                        "version": status.version,
-                        "name": status.name,
-                        "vapidPublicKey": vapid,
-                    }),
-                )
+                let mut body = json!({
+                    "version": status.version,
+                    "name": status.name,
+                    "vapidPublicKey": vapid,
+                });
+                if let Some(live) = &self.app {
+                    body["appProtocol"] = json!(super::app::PROTOCOL);
+                    body["appRoutes"] = json!(live.routes());
+                }
+                Response::json(200, &body)
             }
             "/api/panes" => self.panes(&device, window),
             "/api/panes/answer" if !json_body(request) => Response::error(415, "json"),
@@ -716,11 +765,7 @@ impl Core {
     /// The device id a request's bearer token names, refreshing its
     /// `last seen`.
     fn authorize(&self, window: &dyn Window, request: &Request) -> Option<String> {
-        let token = request
-            .header("authorization")
-            .and_then(|value| value.strip_prefix("Bearer "))
-            .map(str::trim)
-            .filter(|token| !token.is_empty())?;
+        let token = bearer(request)?;
         let mut book = self.book.lock().ok()?;
         let at = book.device_of_token(token)?;
         let now = window.now_ms();
@@ -733,6 +778,83 @@ impl Core {
             self.save();
         }
         Some(id)
+    }
+
+    /// The phone app's first authorized status from a phone the person
+    /// allowed ([`Unconfirmed`]): its token arrived, so it joins the book —
+    /// taking the least recently seen phone's place past the cap — and is
+    /// written down before the status answers. `None` for a token no
+    /// pairing holds.
+    fn confirm(
+        &self,
+        era: u64,
+        window: &dyn Window,
+        request: &Request,
+    ) -> Result<Option<String>, Response> {
+        if !self.is_app() {
+            return Ok(None);
+        }
+        let Some(token) = bearer(request) else {
+            return Ok(None);
+        };
+        let hash = book::token_hash(token);
+        let now = window.now_ms();
+        let (id, name) = {
+            let mut book = self.book.lock().map_err(|_| Response::error(500, "book"))?;
+            // Under the lock `close` takes: a road closed meanwhile adds no
+            // phone.
+            if self.closed_since(era) {
+                return Err(Response::error(503, "closed"));
+            }
+            let mut held = self
+                .unconfirmed
+                .lock()
+                .map_err(|_| Response::error(500, "pairing"))?;
+            held.retain(|waiting| waiting.until_ms > now);
+            let Some(at) = held.iter().position(|waiting| {
+                book::same(waiting.device.token_hash.as_bytes(), hash.as_bytes())
+            }) else {
+                return Ok(None);
+            };
+            let mut device = held.remove(at).device;
+            drop(held);
+            device.last_seen_ms = now;
+            let row = book.admit(device);
+            (row.id.clone(), row.name.clone())
+        };
+        if self.try_save().is_err() {
+            if let Ok(mut book) = self.book.lock() {
+                book.revoke(&id);
+            }
+            return Err(Response::error(500, "book"));
+        }
+        window.paired(&name, now);
+        Ok(Some(id))
+    }
+
+    /// Hold a phone app pairing the person allowed until its phone's first
+    /// status ([`Unconfirmed`]), under the book's lock, which `close` takes:
+    /// a road closed while the person answered holds nothing.
+    fn hold_unconfirmed(&self, device: Device, now_ms: i64) -> Result<(), Response> {
+        let book = self.book.lock().map_err(|_| Response::error(500, "book"))?;
+        if self.closed() {
+            return Err(Response::error(503, "closed"));
+        }
+        let mut held = self
+            .unconfirmed
+            .lock()
+            .map_err(|_| Response::error(500, "pairing"))?;
+        held.retain(|waiting| waiting.until_ms > now_ms);
+        while held.len() >= UNCONFIRMED_MAX {
+            held.remove(0);
+        }
+        held.push(Unconfirmed {
+            device,
+            until_ms: now_ms.saturating_add(UNCONFIRMED_MS),
+        });
+        drop(held);
+        drop(book);
+        Ok(())
     }
 
     fn pair(&self, era: u64, window: &dyn Window, request: &Request) -> Response {
@@ -796,12 +918,23 @@ impl Core {
     /// A TLS road's pairing. The person at this PC allows it: a right code
     /// puts the phone's name before them, one pairing at a time, and a token
     /// is made only when they allow it there within the wait. No header the
-    /// phone sends stands in for that answer.
-    pub(crate) async fn pair_tls(&self, window: &dyn Window, request: &Request) -> Response {
-        with_headers(self.wait_for_the_person(window, request).await)
+    /// phone sends stands in for that answer. A wrong code spends the wrong
+    /// guesses of the `route` it came by.
+    pub(crate) async fn pair_tls(
+        &self,
+        window: &dyn Window,
+        request: &Request,
+        route: Route,
+    ) -> Response {
+        with_headers(self.wait_for_the_person(window, request, route).await)
     }
 
-    async fn wait_for_the_person(&self, window: &dyn Window, request: &Request) -> Response {
+    async fn wait_for_the_person(
+        &self,
+        window: &dyn Window,
+        request: &Request,
+        route: Route,
+    ) -> Response {
         #[derive(Deserialize)]
         struct Ask {
             code: String,
@@ -840,7 +973,7 @@ impl Core {
         }
         let now = window.now_ms();
         let verdict = match self.pairing.lock() {
-            Ok(mut pairing) => pairing.redeem(&ask.code, now),
+            Ok(mut pairing) => pairing.redeem_via(&ask.code, now, route),
             Err(_) => Redeem::NoCode,
         };
         match verdict {
@@ -879,6 +1012,14 @@ impl Core {
             return Response::error(500, "random");
         };
         let device = uuid::Uuid::new_v4().to_string();
+        let paired = json!({ "token": token, "deviceId": device, "vapidPublicKey": null });
+        if self.is_app() {
+            let row = Device::fresh(&name, &token, device, now);
+            return match self.hold_unconfirmed(row, window.now_ms()) {
+                Ok(()) => Response::json(200, &paired),
+                Err(refused) => refused,
+            };
+        }
         let named = {
             let Ok(mut book) = self.book.lock() else {
                 return Response::error(500, "book");
@@ -895,19 +1036,8 @@ impl Core {
                 .map(|row| row.name.clone())
                 .unwrap_or_default()
         };
-        // The phone app's phone is on disk before its token leaves: one the
-        // book cannot keep is not paired.
-        if self.try_save().is_err() {
-            if let Ok(mut book) = self.book.lock() {
-                book.revoke(&device);
-            }
-            return Response::error(500, "book");
-        }
         window.paired(&named, now);
-        Response::json(
-            200,
-            &json!({ "token": token, "deviceId": device, "vapidPublicKey": null }),
-        )
+        Response::json(200, &paired)
     }
 
     fn subscribe(&self, device: &str, request: &Request) -> Response {
@@ -1278,6 +1408,15 @@ fn json_body(request: &Request) -> bool {
     })
 }
 
+/// The bearer token a request carries, if any.
+fn bearer(request: &Request) -> Option<&str> {
+    request
+        .header("authorization")
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+}
+
 /// Parse one request head. `None` for anything that is not a plain
 /// HTTP/1.x request line with headers.
 pub(crate) fn parse_head(head: &[u8]) -> Option<Request> {
@@ -1347,11 +1486,37 @@ pub(crate) fn encode_response(response: &Response, head_only: bool) -> Vec<u8> {
     bytes
 }
 
-/// Serve one connection: one request, one answer, then close.
+/// Serve one connection the phone app's relay carried in: one request, one
+/// answer, then close. A pairing on it spends the relay's wrong guesses
+/// ([`Route::Relay`]); a listener of this PC's own serves with
+/// [`serve_seat`].
 pub(crate) async fn serve_connection<S>(
+    stream: S,
+    core: std::sync::Arc<Core>,
+    window: std::sync::Arc<dyn Window>,
+) where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    serve(stream, core, window, Route::Relay).await;
+}
+
+/// [`serve_connection`] for a connection taken on a listener of this PC's
+/// own ([`Route::Seat`]).
+pub(crate) async fn serve_seat<S>(
+    stream: S,
+    core: std::sync::Arc<Core>,
+    window: std::sync::Arc<dyn Window>,
+) where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    serve(stream, core, window, Route::Seat).await;
+}
+
+async fn serve<S>(
     mut stream: S,
     core: std::sync::Arc<Core>,
     window: std::sync::Arc<dyn Window>,
+    route: Route,
 ) where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
@@ -1401,7 +1566,7 @@ pub(crate) async fn serve_connection<S>(
         Ok(Ok(request)) => {
             let head_only = request.method == "HEAD";
             let response = if core.waits_for_the_person(&request) {
-                core.pair_tls(window.as_ref(), &request).await
+                core.pair_tls(window.as_ref(), &request, route).await
             } else {
                 let core = std::sync::Arc::clone(&core);
                 let window = std::sync::Arc::clone(&window);
