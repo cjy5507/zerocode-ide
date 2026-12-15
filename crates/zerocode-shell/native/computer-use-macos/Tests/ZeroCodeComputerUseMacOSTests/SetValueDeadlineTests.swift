@@ -21,7 +21,7 @@ final class SetValueDeadlineTests: XCTestCase {
             XCTAssertEqual(try deadline.remainingMs(at: end - 1), 1)
             var writes = 0
             for late in [end, end + 1] {
-                XCTAssertThrowsError(try deadline.write(in: context, nowMs: { late }) { writes += 1 }) { error in
+                XCTAssertThrowsError(try deadline.write(in: context, requireWindow: {}, nowMs: { late }) { writes += 1 }) { error in
                     XCTAssertEqual((error as? ProviderError)?.code, "action_timeout")
                 }
             }
@@ -34,7 +34,7 @@ final class SetValueDeadlineTests: XCTestCase {
         let deadline = try SetValueDeadline(["timeoutMs": .number(0), "setValueDeadlineUptimeMs": .number(120)], startedMs: 100)
         let context = RequestContext()
         var writes = 0
-        try deadline.write(in: context, nowMs: { 119 }) {
+        try deadline.write(in: context, requireWindow: {}, nowMs: { 119 }) {
             XCTAssertTrue(context.sent)
             writes += 1
         }
@@ -51,11 +51,44 @@ final class SetValueDeadlineTests: XCTestCase {
         }
     }
 
+    func testASlowHitTestOrWindowCheckCannotAuthorizeALateScroll() throws {
+        let deadline = try SetValueDeadline(["timeoutMs": .number(20)], startedMs: 100)
+        for hitTestEnded in [119, 120] {
+            var now = hitTestEnded
+            let context = RequestContext()
+            func scroll() throws {
+                try deadline.beforeSend(requireWindow: { now += 1 }, nowMs: { now })
+                context.sent = true
+            }
+            XCTAssertThrowsError(try scroll()) {
+                XCTAssertEqual(($0 as? ProviderError)?.code, "action_timeout")
+            }
+            XCTAssertEqual(ActionDelivery.failed(anythingSent: context.sent).retry, "safe")
+        }
+    }
+
     func testTimingOutAfterAScrollPreservesItsDelivery() throws {
         let context = RequestContext()
-        context.sent = true
         let deadline = try SetValueDeadline(["timeoutMs": .number(20)], startedMs: 100)
-        XCTAssertThrowsError(try deadline.write(in: context, nowMs: { 120 }) { XCTFail("late write") })
-        XCTAssertEqual(ActionDelivery.failed(anythingSent: context.sent), .uncertain)
+        try deadline.beforeSend(requireWindow: {}, nowMs: { 119 })
+        context.sent = true
+        XCTAssertThrowsError(try deadline.write(in: context, requireWindow: {}, nowMs: { 120 }) { XCTFail("late write") })
+        let delivery = ActionDelivery.failed(anythingSent: context.sent)
+        XCTAssertEqual(delivery, .uncertain)
+        XCTAssertEqual(delivery.retry, "unsafe")
+    }
+
+    func testSizedAndClippedFieldsUseTheCheckedScroll() throws {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+        let code = try String(contentsOf: root.appendingPathComponent("Sources/ZeroCodeComputerUseMacOS/main.swift"), encoding: .utf8)
+        let start = try XCTUnwrap(code.range(of: "private func setValue(params:"))
+        let end = try XCTUnwrap(code.range(of: "AXUIElementSetAttributeValue(", range: start.upperBound..<code.endIndex))
+        let write = code[start.upperBound..<end.lowerBound]
+        XCTAssertTrue(write.contains("try deadline.beforeSend(requireWindow: requireWindow)"))
+        XCTAssertTrue(write.contains("try inView(found, in: snapshot) { try beforeScroll() }"))
+        XCTAssertTrue(write.contains("try requireReachable(record, in: snapshot, beforeScroll: beforeScroll)"))
+        XCTAssertTrue(write.contains("try deadline.write(in: context, requireWindow: requireWindow)"))
+        XCTAssertTrue(code.contains("performActionChecked(record.element, \"AXScrollToVisible\", beforeSend: beforeScroll)"))
     }
 }

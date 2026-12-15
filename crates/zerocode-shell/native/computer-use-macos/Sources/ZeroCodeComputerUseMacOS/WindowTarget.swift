@@ -104,7 +104,7 @@ struct OCRWindowTarget: Equatable {
     /// An ordinary desktop click has no window. A partial window request,
     /// including a borrow from an older caller, must never become one.
     static func requested(_ params: [String: JSONValue]) throws -> OCRWindowTarget? {
-        guard params["ocrWindow"] != nil || params["borrowApp"] != nil ||
+        guard params["ocrWindow"] != nil || params["ocrLine"] != nil || params["borrowApp"] != nil ||
               params["windowId"] != nil || params["windowIndex"] != nil else { return nil }
         guard params["background"]?.bool != true, params["mayBorrowDesktop"]?.bool == true else {
             throw ProviderError.coded("requires_foreground", "an OCR click requires explicit desktop input")
@@ -112,6 +112,9 @@ struct OCRWindowTarget: Equatable {
         guard case let .object(window)? = params["ocrWindow"],
               let query = params["borrowApp"]?.string, !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               params["app"] == nil, params["windowIndex"] == nil,
+              params["confirmed"] == nil || params["confirmed"]?.bool != nil,
+              params["confirmed"]?.bool != true || params["ocrLine"] != nil,
+              params["confirmedTarget"] == nil || (params["confirmed"]?.bool == true && params["confirmedTarget"]?.string?.isEmpty == false),
               let id = window["id"]?.number.flatMap(CGWindowID.init(exactly:)), id != 0,
               params["windowId"]?.number == Double(id),
               let pid = window["pid"]?.number.flatMap(pid_t.init(exactly:)), pid > 0,
@@ -131,7 +134,38 @@ struct OCRWindowTarget: Equatable {
         guard id != 0, current == owner, frame == bounds else { throw Self.stale }
     }
 
-    /// An automatic confirmation is for the label the person saw.
+    /// An approval for words on the screen is bound to their original box,
+    /// even when the press itself was offset from its centre. An AX label
+    /// alone cannot prove that the same row is still there.
+    func requireConfirmedContent(
+        _ params: [String: JSONValue], read: () throws -> [RecognizedLine]
+    ) throws {
+        guard params["confirmed"]?.bool == true else { return }
+        func pin(_ fields: [String: JSONValue], text: String?) throws -> PixelTextPin {
+            guard let text, let x = fields["x"]?.number, let y = fields["y"]?.number,
+                  let width = fields["width"]?.number, let height = fields["height"]?.number else { throw Self.stale }
+            let pin = PixelTextPin(text: text, frame: CGRect(x: x, y: y, width: width, height: height),
+                                   window: bounds, tolerance: 0, minimumConfidence: 0)
+            guard pin.windowStands(bounds) else { throw Self.stale }
+            return pin
+        }
+        guard case let .object(line)? = params["ocrLine"],
+              let dx = line["dx"]?.number, let dy = line["dy"]?.number else { throw Self.stale }
+        let approved = try pin(line, text: params["label"]?.string)
+        guard params["x"]?.number == Double(approved.frame.midX) + dx,
+              params["y"]?.number == Double(approved.frame.midY) + dy else { throw Self.stale }
+        var required = [approved]
+        if let anchor = line["anchor"] {
+            guard case let .object(fields) = anchor else { throw Self.stale }
+            required.append(try pin(fields, text: fields["text"]?.string))
+        }
+        let current = try read()
+        guard required.allSatisfy({ $0.holds(lines: current, window: bounds) }) else {
+            throw ProviderError.coded("element_not_found", "the approved OCR text or its position changed. Look again before pressing")
+        }
+    }
+
+    /// A helper-requested confirmation also binds the AX label at the click point.
     func requireApproval(_ approved: String?, label: @autoclosure () -> String?) throws {
         if let approved, label() != approved {
             throw ProviderError.coded("element_not_found", "the approved label changed. Look again before pressing")

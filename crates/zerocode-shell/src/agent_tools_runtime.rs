@@ -8441,6 +8441,22 @@ pub(crate) fn click_by_words(
         serde_json::Value,
     ) -> Result<serde_json::Value, computer_use::ComputerUseError>,
 ) -> Result<serde_json::Value, computer_use::ComputerUseError> {
+    click_by_words_with_asker(command, asking, call, &mut computer_use::confirm::ask)
+}
+
+pub(super) fn click_by_words_with_asker(
+    command: &zerocode_core::computer_use::ComputerCommand,
+    asking: computer_use::confirm::Asking,
+    call: &mut dyn FnMut(
+        &str,
+        serde_json::Value,
+    ) -> Result<serde_json::Value, computer_use::ComputerUseError>,
+    ask: &mut dyn FnMut(
+        zerocode_core::computer_use::ConfirmKind,
+        &str,
+        &str,
+    ) -> computer_use::confirm::Decision,
+) -> Result<serde_json::Value, computer_use::ComputerUseError> {
     use zerocode_core::computer_use::{ComputerCommand, ComputerMethod};
     use zerocode_core::computer_use_protocol::execution::{FOREGROUND, MAY_BORROW_DESKTOP};
     use zerocode_core::computer_use_protocol::words;
@@ -8467,7 +8483,8 @@ pub(crate) fn click_by_words(
             .and_then(serde_json::Value::as_f64)
             .unwrap_or(0.0)
     };
-    let point = (x + nudge("dx"), y + nudge("dy"));
+    let (dx, dy) = (nudge("dx"), nudge("dy"));
+    let point = (x + dx, y + dy);
     let Some(window) = ocr_click_window(&app, params.get("windowId"), &answer, line, point) else {
         use zerocode_core::computer_use_protocol::{NOT_DELIVERED, error_code};
         return Err(computer_use::ComputerUseError::new(
@@ -8496,17 +8513,44 @@ pub(crate) fn click_by_words(
             press[key] = value.clone();
         }
     }
-    if press.get("confirming").is_none()
-        && let Some(kind) = zerocode_core::guarded::confirm_kind_of(&line.text)
-    {
-        press["confirming"] = kind.as_str().into();
-    }
     let resolved = ComputerCommand {
         method: ComputerMethod::MouseClick,
         params: press,
         json: command.json,
     };
-    let clicked = call_with_the_persons_last_step(&resolved, asking, call)?;
+    // Both kinds of approval retain the original OCR line. The AX label
+    // at a nudged point can be different, or missing altogether. Only an
+    // approved press needs the helper to read the pixels again.
+    let mut send = |method: &str, mut press: serde_json::Value| {
+        if press["confirmed"] == true {
+            press["ocrLine"] = serde_json::json!({
+                "x": line.x, "y": line.y, "width": line.width, "height": line.height,
+                "dx": dx, "dy": dy,
+            });
+            if let Some(after) = word("afterText") {
+                // choose uses the first matching anchor in reading order.
+                let anchor = lines
+                    .iter()
+                    .find_map(|candidate| {
+                        words::choose(std::slice::from_ref(candidate), after, None).ok()
+                    })
+                    .ok_or_else(|| {
+                        use zerocode_core::computer_use_protocol::{NOT_DELIVERED, error_code};
+                        computer_use::ComputerUseError::new(
+                            error_code::ELEMENT_NOT_FOUND,
+                            "the approved OCR row cannot be verified. Look again before pressing",
+                        )
+                        .with_delivery(Some(NOT_DELIVERED))
+                    })?;
+                press["ocrLine"]["anchor"] = serde_json::json!({
+                    "text": anchor.text, "x": anchor.x, "y": anchor.y,
+                    "width": anchor.width, "height": anchor.height,
+                });
+            }
+        }
+        call(method, press)
+    };
+    let clicked = call_with_confirmation_asker(&resolved, asking, &mut send, ask)?;
     computer_use::pressed_reading::keep(&reading, &lines);
     Ok(serde_json::json!({
         "pressed": { "words": line.text, "x": x, "y": y },
@@ -8725,6 +8769,12 @@ pub(super) fn call_with_confirmation_asker(
             .and_then(serde_json::Value::as_str)
             .and_then(ConfirmKind::parse)
             .filter(|kind| policy.asks(*kind))
+            .or_else(|| {
+                // A disabled declaration must not suppress a guarded OCR label.
+                params.get("ocrWindow")?;
+                zerocode_core::guarded::confirm_kind_of(params.get("label")?.as_str()?)
+                    .filter(|kind| policy.asks(*kind))
+            })
         {
             let label = params
                 .get("label")
