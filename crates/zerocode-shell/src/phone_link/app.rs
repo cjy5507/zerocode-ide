@@ -1219,6 +1219,8 @@ mod tests {
     const ANSWERER_TOKEN: &str = "fixture-token-answerer";
     const ANSWERER: &str = "d-answerer";
 
+    type BookChange<R> = fn(&mut book::Book) -> R;
+
     /// This PC, as a test reads it: the pairing cards it was shown, the
     /// ones closed, and how far its clock has moved past 1 s.
     #[derive(Default)]
@@ -2816,7 +2818,7 @@ mod tests {
     /// after the failure with the store working again.
     #[tokio::test]
     async fn a_bot_approval_the_pc_could_not_take_back_never_comes_back_at_the_next_start() {
-        let changes: [(&str, fn(&mut book::Book) -> bool); 3] = [
+        let changes: [(&str, BookChange<bool>); 3] = [
             ("a revoke", |book: &mut book::Book| book.revoke(PHONE)),
             ("a bot approval turned off", |book: &mut book::Book| {
                 book.set_can_approve_bots(PHONE, false)
@@ -3029,7 +3031,7 @@ mod tests {
     /// The person's changes in [`PHONE`]'s trust, as `phone_link_revoke` and
     /// `phone_link_set_device_can_answer` make them: a revoke, its bot
     /// approval taken back, and the phone made read-only.
-    fn trust_changes() -> [(&'static str, fn(&mut book::Book)); 3] {
+    fn trust_changes() -> [(&'static str, BookChange<()>); 3] {
         [
             ("a revoke", |book: &mut book::Book| {
                 book.revoke(PHONE);

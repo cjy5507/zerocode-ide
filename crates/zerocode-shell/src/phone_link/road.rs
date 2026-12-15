@@ -229,15 +229,17 @@ impl Roads {
         !matches!(*self.state(), State::Off | State::AppClosed)
     }
 
-    /// Turn the TLS road off: a start still picking is cancelled; a road
-    /// that serves stops accepting, drops every connection and closes its
-    /// book, so no token or grant of it opens anything again.
+    /// [`Self::turn_off_with`], with nothing after.
+    #[cfg(test)]
     pub(super) fn turn_off(&self) -> Off {
         self.turn_off_with(|| {})
     }
 
-    /// [`Self::turn_off`], then `after` before any start may arm again: the
-    /// person's off is written down where no new start lands in between.
+    /// Turn the TLS road off: a start still picking is cancelled; a road
+    /// that serves stops accepting, drops every connection and closes its
+    /// book, so no token or grant of it opens anything again. Then `after`
+    /// runs before any start may arm again: the person's off is written
+    /// down where no new start lands in between.
     pub(super) fn turn_off_with(&self, after: impl FnOnce()) -> Off {
         self.stop(false, after)
     }
