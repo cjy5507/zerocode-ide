@@ -3900,6 +3900,34 @@ fn finish_without_finish_reason_reports_none_and_malformed_passes_through() {
     );
 }
 
+/// A malformed answer comes back with a reason and nothing else, and what the
+/// server says beside it was read by nothing. The log line keeps the server's
+/// words, clipped and on one line, and says `none` when it sent none; an
+/// answer that ended the ordinary way leaves no line.
+#[test]
+fn an_answer_the_server_ended_early_is_logged_with_the_servers_words_for_it() {
+    assert_eq!(early_finish_log_line("STOP", Some("done")), None);
+    assert_eq!(early_finish_log_line("MAX_TOKENS", None), None);
+    assert_eq!(
+        early_finish_log_line("MALFORMED_RESPONSE", None).as_deref(),
+        Some("[zo:gemini] finish_reason=MALFORMED_RESPONSE finish_message=none")
+    );
+    assert_eq!(
+        early_finish_log_line("MALFORMED_RESPONSE", Some("  ")).as_deref(),
+        Some("[zo:gemini] finish_reason=MALFORMED_RESPONSE finish_message=none")
+    );
+    let long = format!("Malformed function call:\n{}", "x".repeat(400));
+    let line = early_finish_log_line("MALFORMED_FUNCTION_CALL", Some(&long)).expect("a line");
+    assert!(
+        line.starts_with(
+            "[zo:gemini] finish_reason=MALFORMED_FUNCTION_CALL finish_message=\"Malformed function call:\\n"
+        ),
+        "{line}"
+    );
+    assert!(!line.contains('\n'), "one line: {line}");
+    assert!(line.chars().count() < 400, "clipped: {}", line.chars().count());
+}
+
 #[test]
 fn usage_metadata_only_final_chunk_without_candidates_is_recorded() {
     let mut state = GeminiStreamState::new("gemini-3.5-flash".to_string());

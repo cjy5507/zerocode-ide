@@ -1500,6 +1500,10 @@ impl GeminiStreamState {
         }
         if let Some(reason) = candidate.get("finishReason").and_then(Value::as_str) {
             self.stop_reason = Some(normalize_finish_reason(reason));
+            let said = candidate.get("finishMessage").and_then(Value::as_str);
+            if let Some(line) = early_finish_log_line(reason, said) {
+                eprintln!("{line}");
+            }
         }
         events
     }
@@ -2722,6 +2726,29 @@ fn normalize_finish_reason(reason: &str) -> String {
         other => other,
     }
     .to_string()
+}
+
+/// How much of the server's `finishMessage` a log line keeps: enough to read
+/// why, short of quoting an answer.
+const FINISH_MESSAGE_LOG_CHARS: usize = 300;
+
+/// The log line for an answer the server ended early — any reason but `STOP`
+/// and `MAX_TOKENS` — with the server's own words for it when the candidate
+/// carries a `finishMessage`. A malformed answer comes back with nothing else
+/// to go by, and whether this endpoint says more was on record nowhere: `none`
+/// on these lines is that answer.
+fn early_finish_log_line(reason: &str, said: Option<&str>) -> Option<String> {
+    if matches!(reason, "STOP" | "MAX_TOKENS") {
+        return None;
+    }
+    let said = said.map(str::trim).filter(|said| !said.is_empty()).map_or_else(
+        || "none".to_string(),
+        |said| {
+            let kept: String = said.chars().take(FINISH_MESSAGE_LOG_CHARS).collect();
+            format!("{kept:?}")
+        },
+    );
+    Some(format!("[zo:gemini] finish_reason={reason} finish_message={said}"))
 }
 
 /// Set to dump the last request body and the last error body to
