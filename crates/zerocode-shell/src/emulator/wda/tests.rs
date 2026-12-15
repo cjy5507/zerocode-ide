@@ -2287,3 +2287,135 @@ fn a_code_whose_request_ended_while_the_session_reopened_is_not_sent_again() {
     assert!(bench.fake.typed.lock().unwrap().is_empty());
     assert_eq!(bench.fake.sessions.load(Ordering::SeqCst), opened + 1);
 }
+
+/// How many inputs `act` marked for the phones (`phone_link`), and its answer.
+fn inputs_marked_by<T>(act: impl FnOnce() -> T) -> (T, u32) {
+    let before = crate::emulator::real_phone_inputs();
+    let done = act();
+    (done, crate::emulator::real_phone_inputs() - before)
+}
+
+/// What a real iPhone's runner is sent as input — a press, a drag, a scroll,
+/// keys, home — keeps the phones from answering for a while (`phone_link`),
+/// marked once at the runner's own input: a lone verb and a batch's step (a
+/// press by number, a list's scroll) alike. A read marks nothing, and nor does
+/// a verb a guard refused before the runner was sent anything: a password
+/// field, a payment screen, a lock, no consent.
+#[test]
+fn only_what_the_runner_is_sent_as_input_marks_the_phones() {
+    let bench = phone_on_a_fake();
+    let go = || screen(vec![sized("Button", "Go", 10.0, 10.0, 100.0, 100.0)]);
+    bench.fake.set_tree(go());
+    let handle = bench.handle.clone();
+    let ((look_id, mark), looked) = inputs_marked_by(|| look(&bench, "Go"));
+    assert_eq!(looked, 0, "a look");
+    for (what, (done, inputs)) in [
+        (
+            "a press by number",
+            inputs_marked_by(|| press(&bench, &look_id, mark).map(drop)),
+        ),
+        (
+            "a tap",
+            inputs_marked_by(|| run(tap(&handle, 0.5, 0.5)).map(drop)),
+        ),
+        (
+            "a swipe",
+            inputs_marked_by(|| run(swipe(&handle, (0.5, 0.8), (0.5, 0.2), None)).map(drop)),
+        ),
+        (
+            "a list's scroll",
+            inputs_marked_by(|| {
+                run(crate::emulator::lists::scroll(
+                    EmulatorPlatform::Ios,
+                    &device_of(&bench),
+                    zerocode_core::computer_use::EmulatorDirection::Down,
+                    None,
+                    None,
+                ))
+                .map(drop)
+            }),
+        ),
+        (
+            "typing",
+            inputs_marked_by(|| run(text(&handle, "x")).map(drop)),
+        ),
+        (
+            "home",
+            inputs_marked_by(|| run(button(&handle, "home")).map(drop)),
+        ),
+        (
+            "enter",
+            inputs_marked_by(|| run(button(&handle, "enter")).map(drop)),
+        ),
+    ] {
+        done.expect(what);
+        assert_eq!(inputs, 1, "{what}");
+    }
+    for (what, (done, inputs)) in [
+        ("a tree", inputs_marked_by(|| run(tree(&handle)).map(drop))),
+        (
+            "a picture",
+            inputs_marked_by(|| run(shot(&handle)).map(drop)),
+        ),
+        (
+            "the front app",
+            inputs_marked_by(|| run(foreground(&handle, "com.example.notes")).map(drop)),
+        ),
+    ] {
+        done.expect(what);
+        assert_eq!(inputs, 0, "{what}");
+    }
+
+    bench.fake.secure_focus.store(true, Ordering::SeqCst);
+    let (typed, inputs) = inputs_marked_by(|| run(text(&handle, "secret")));
+    assert_eq!(typed.unwrap_err().code, PHONE_SECURE_FIELD);
+    assert_eq!(inputs, 0, "a password field");
+    bench.fake.secure_focus.store(false, Ordering::SeqCst);
+
+    bench.fake.set_tree(screen(vec![
+        sized("Button", "결제하기", 10.0, 100.0, 100.0, 50.0),
+        sized("Button", "송금 확인", 10.0, 300.0, 100.0, 50.0),
+    ]));
+    for (what, (done, inputs)) in [
+        (
+            "a tap on a payment screen",
+            inputs_marked_by(|| run(tap(&handle, 0.9, 0.9)).map(drop)),
+        ),
+        (
+            "enter on a payment screen",
+            inputs_marked_by(|| run(button(&handle, "enter")).map(drop)),
+        ),
+    ] {
+        assert_eq!(
+            done.unwrap_err().code,
+            error_code::CONFIRMATION_REQUIRED,
+            "{what}"
+        );
+        assert_eq!(inputs, 0, "{what}");
+    }
+
+    bench.fake.set_tree(go());
+    bench.fake.locked.store(true, Ordering::SeqCst);
+    for (what, (done, inputs)) in [
+        (
+            "a tap",
+            inputs_marked_by(|| run(tap(&handle, 0.5, 0.5)).map(drop)),
+        ),
+        (
+            "typing",
+            inputs_marked_by(|| run(text(&handle, "x")).map(drop)),
+        ),
+        (
+            "home",
+            inputs_marked_by(|| run(button(&handle, "home")).map(drop)),
+        ),
+    ] {
+        assert_eq!(done.unwrap_err().code, PHONE_LOCKED, "{what}");
+        assert_eq!(inputs, 0, "{what} on a locked phone");
+    }
+    bench.fake.locked.store(false, Ordering::SeqCst);
+    bench.road.allowed.store(false, Ordering::SeqCst);
+    let (tapped, inputs) = inputs_marked_by(|| run(tap(&handle, 0.5, 0.5)));
+    assert_eq!(tapped.unwrap_err().code, PHONE_NOT_ALLOWED);
+    assert_eq!(inputs, 0, "no consent");
+}

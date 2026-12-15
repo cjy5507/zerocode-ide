@@ -183,6 +183,11 @@ impl Wda {
             if !get && crate::computer_use::code_entry_ended() {
                 return Err(CallError::Ended);
             }
+            // What the session is sent rather than asked is input on the
+            // phone: a press, a drag or keys.
+            if !get {
+                crate::emulator::mark_real_phone_input();
+            }
             match self
                 .call(get, &format!("/session/{session}{path}"), body)
                 .await
@@ -250,6 +255,7 @@ impl Wda {
     }
 
     pub(super) async fn home(&self) -> Result<(), CallError> {
+        crate::emulator::mark_real_phone_input();
         self.call(false, "/wda/homescreen", None).await.map(drop)
     }
 
