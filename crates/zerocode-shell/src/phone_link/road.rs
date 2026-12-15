@@ -252,9 +252,18 @@ mod tests {
     /// closed, and the words it handed to an agent.
     #[derive(Default)]
     struct Pc {
-        cards: Mutex<Vec<(String, String, String)>>,
+        cards: Mutex<Vec<Card>>,
         closed: Mutex<Vec<String>>,
         sent: Mutex<Vec<String>>,
+    }
+
+    /// A pairing card as the PC was shown it.
+    #[derive(Debug, Clone)]
+    struct Card {
+        id: String,
+        name: String,
+        mode: String,
+        match_code: String,
     }
 
     impl Window for Pc {
@@ -297,11 +306,13 @@ mod tests {
             self.sent.lock().unwrap().push(prompt);
             InstructOutcome::Accepted
         }
-        fn pair_request(&self, id: &str, name: &str, mode: &str) {
-            self.cards
-                .lock()
-                .unwrap()
-                .push((id.into(), name.into(), mode.into()));
+        fn pair_request(&self, id: &str, name: &str, mode: &str, match_code: &str) {
+            self.cards.lock().unwrap().push(Card {
+                id: id.into(),
+                name: name.into(),
+                mode: mode.into(),
+                match_code: match_code.into(),
+            });
         }
         fn pair_closed(&self, id: &str) {
             self.closed.lock().unwrap().push(id.into());
@@ -384,7 +395,7 @@ mod tests {
     }
 
     /// The next pairing card the PC was shown, waiting up to five seconds.
-    async fn card(pc: &Pc, seen: usize) -> (String, String, String) {
+    async fn card(pc: &Pc, seen: usize) -> Card {
         for _ in 0..500 {
             if let Some(card) = pc.cards.lock().unwrap().get(seen) {
                 return card.clone();
@@ -547,7 +558,7 @@ mod tests {
         // A right code with no Origin, or with the tailnet owner's header
         // standing in for the person, makes no card.
         core.pairing.lock().unwrap().issue_exact("ABCD2345", 1_000);
-        let code = r#"{"code":"ABCD2345","name":"Fixture phone"}"#.to_string();
+        let code = r#"{"code":"ABCD2345","name":"Fixture phone","matchCode":"042917"}"#.to_string();
         let forged = post("/api/pair", "\r\nTailscale-User-Login: owner@example.test");
         assert_eq!(
             word(&ask(at, ca(), forged, code.clone()).await),
@@ -555,19 +566,50 @@ mod tests {
         );
         assert!(pc.cards.lock().unwrap().is_empty());
 
-        // The person says no.
+        // A right code without six ASCII digits to match is refused before
+        // the code is spent or a card is shown.
         let pair = post(
             "/api/pair",
             &format!("\r\n{origin}\r\nTailscale-User-Login: owner@example.test"),
         );
+        for body in [
+            r#"{"code":"ABCD2345","name":"Fixture phone"}"#,
+            r#"{"code":"ABCD2345","name":"Fixture phone","matchCode":null}"#,
+            r#"{"code":"ABCD2345","name":"Fixture phone","matchCode":42917}"#,
+            r#"{"code":"ABCD2345","name":"Fixture phone","matchCode":""}"#,
+            r#"{"code":"ABCD2345","name":"Fixture phone","matchCode":"42917"}"#,
+            r#"{"code":"ABCD2345","name":"Fixture phone","matchCode":"0429170"}"#,
+            r#"{"code":"ABCD2345","name":"Fixture phone","matchCode":"04a917"}"#,
+            r#"{"code":"ABCD2345","name":"Fixture phone","matchCode":" 42917"}"#,
+            r#"{"code":"ABCD2345","name":"Fixture phone","matchCode":"０４２９１７"}"#,
+            r#"{"code":"ABCD2345","name":"Fixture phone","matchCode":"۰۴۲"}"#,
+        ] {
+            assert_eq!(
+                word(&ask(at, ca(), pair.clone(), body.to_string()).await),
+                (400, "body"),
+                "{body}"
+            );
+        }
+        assert!(pc.cards.lock().unwrap().is_empty());
+        assert!(
+            core.pairing.lock().unwrap().standing_until(1_000).is_some(),
+            "a refused body spent the code"
+        );
+
+        // The person says no.
         let waiting = tokio::spawn(ask(at, ca(), pair.clone(), code.clone()));
         let first = card(&pc, 0).await;
         assert_eq!(
-            (first.1.as_str(), first.2.as_str()),
-            ("Fixture phone", "lan")
+            (
+                first.name.as_str(),
+                first.mode.as_str(),
+                first.match_code.as_str()
+            ),
+            ("Fixture phone", "lan", "042917"),
+            "the card shows the phone's digits as it sent them"
         );
         core.pairing.lock().unwrap().issue_exact("WXYZ6789", 1_000);
-        let other = r#"{"code":"WXYZ6789","name":"Other phone"}"#.to_string();
+        let other = r#"{"code":"WXYZ6789","name":"Other phone","matchCode":"135790"}"#.to_string();
         assert_eq!(
             word(&ask(at, ca(), pair.clone(), other).await),
             (409, "pair-pending"),
@@ -577,21 +619,37 @@ mod tests {
             !core.answer_pairing("another-card", true),
             "another card's answer"
         );
-        assert!(core.answer_pairing(&first.0, false));
+        assert!(core.answer_pairing(&first.id, false));
         assert_eq!(word(&waiting.await.unwrap()), (403, "pair-denied"));
-        assert!(pc.closed.lock().unwrap().contains(&first.0));
-        assert!(!core.answer_pairing(&first.0, true), "a late answer");
+        assert!(pc.closed.lock().unwrap().contains(&first.id));
+        assert!(!core.answer_pairing(&first.id, true), "a late answer");
         assert!(core.book.lock().unwrap().devices.is_empty());
 
         // The person says yes.
         core.pairing.lock().unwrap().issue_exact("ABCD2345", 1_000);
         let waiting = tokio::spawn(ask(at, ca(), pair.clone(), code.clone()));
         let second = card(&pc, 1).await;
-        assert_ne!(second.0, first.0, "a card id was used twice");
-        assert!(core.answer_pairing(&second.0, true));
+        assert_ne!(second.id, first.id, "a card id was used twice");
+        assert_eq!(second.match_code, "042917");
+        assert!(core.answer_pairing(&second.id, true));
         let (status, paired) = waiting.await.unwrap();
         assert_eq!(status, 200, "{paired}");
         assert_eq!(paired["vapidPublicKey"], serde_json::Value::Null);
+        // The digits were for the person's eyes: not the phone's name, not
+        // in its book, not in the answer.
+        let kept = core.book.lock().unwrap().clone();
+        assert_eq!(kept.devices.len(), 1);
+        assert_eq!(kept.devices[0].name, "Fixture phone");
+        assert!(
+            !serde_json::to_string(&kept)
+                .unwrap()
+                .contains(r#""042917""#),
+            "the book keeps the digits"
+        );
+        assert!(
+            !paired.to_string().contains(r#""042917""#),
+            "the answer carries the digits"
+        );
         let token = paired["token"].as_str().expect("a token").to_string();
         let device = paired["deviceId"].as_str().expect("a device").to_string();
         let bearer = format!("\r\nAuthorization: Bearer {token}");
@@ -715,16 +773,19 @@ mod tests {
             "POST /api/pair HTTP/1.1\r\n{host}\r\nOrigin: https://{NAME}:{port}\r\n\
              Content-Type: application/json"
         );
-        let body = r#"{"code":"ABCD2345","name":"Relay phone"}"#.to_string();
+        let body = r#"{"code":"ABCD2345","name":"Relay phone","matchCode":"009413"}"#.to_string();
         assert_eq!(
             word(&ask(relay, cert.ca.clone(), pair, body).await),
             (410, "pair-expired")
         );
         let shown = card(&pc, 0).await;
-        assert_eq!(shown.2, "relay");
-        assert!(pc.closed.lock().unwrap().contains(&shown.0));
+        assert_eq!(
+            (shown.mode.as_str(), shown.match_code.as_str()),
+            ("relay", "009413")
+        );
+        assert!(pc.closed.lock().unwrap().contains(&shown.id));
         assert!(
-            !core.answer_pairing(&shown.0, true),
+            !core.answer_pairing(&shown.id, true),
             "an answer after the wait"
         );
         assert!(core.book.lock().unwrap().devices.is_empty());

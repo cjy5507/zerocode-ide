@@ -1103,12 +1103,12 @@ impl Window for AppWindow {
         );
     }
 
-    fn pair_request(&self, id: &str, name: &str, mode: &str) {
+    fn pair_request(&self, id: &str, name: &str, mode: &str, match_code: &str) {
         use tauri::Emitter as _;
         let _ = self.app.emit_to(
             crate::MAIN_WINDOW_LABEL,
             PAIR_REQUEST_EVENT,
-            serde_json::json!({ "id": id, "name": name, "mode": mode }),
+            serde_json::json!({ "id": id, "name": name, "mode": mode, "matchCode": match_code }),
         );
     }
 

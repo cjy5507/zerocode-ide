@@ -280,8 +280,11 @@ pub(crate) trait Window: Send + Sync {
         false
     }
     /// A TLS road's right code: put the phone's name before the person at
-    /// this PC, to allow or refuse with `phone_link_confirm_pairing`.
-    fn pair_request(&self, _id: &str, _name: &str, _mode: &str) {}
+    /// this PC, to allow or refuse with `phone_link_confirm_pairing`, with
+    /// the six digits the phone shows beside its request for the person to
+    /// compare. The digits are shown and nothing else: they open nothing,
+    /// and nothing keeps them.
+    fn pair_request(&self, _id: &str, _name: &str, _mode: &str, _match_code: &str) {}
     /// That pairing no longer waits, whatever became of it.
     fn pair_closed(&self, _id: &str) {}
 }
@@ -305,6 +308,15 @@ pub(crate) enum Road {
 
 /// How long a TLS road's pairing waits for the person's answer at this PC.
 pub(crate) const PAIR_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// How many digits a TLS pairing's match code has.
+const MATCH_CODE_DIGITS: usize = 6;
+
+/// A match code as a phone must send it on a TLS road: exactly six ASCII
+/// digits, a leading zero and all.
+fn match_code_ok(code: &str) -> bool {
+    code.len() == MATCH_CODE_DIGITS && code.bytes().all(|byte| byte.is_ascii_digit())
+}
 
 /// The one TLS pairing that waits for the person.
 struct PendingPair {
@@ -750,6 +762,10 @@ impl Core {
             code: String,
             #[serde(default)]
             name: String,
+            /// What the phone shows beside its request, for the person to
+            /// match on the card here.
+            #[serde(rename = "matchCode")]
+            match_code: String,
         }
         let Road::Tls { mode, .. } = &self.road else {
             return Response::error(404, "not found");
@@ -763,7 +779,11 @@ impl Core {
         if !json_body(request) {
             return Response::error(415, "json");
         }
-        let Ok(ask) = serde_json::from_slice::<Ask>(&request.body) else {
+        // Refused before the code is spent or a card is shown.
+        let Some(ask) = serde_json::from_slice::<Ask>(&request.body)
+            .ok()
+            .filter(|ask| match_code_ok(&ask.match_code))
+        else {
             return Response::error(400, "body");
         };
         let waiting = match self.pending.lock() {
@@ -800,7 +820,7 @@ impl Core {
                 answer,
             });
         }
-        window.pair_request(&id, &name, mode);
+        window.pair_request(&id, &name, mode, &ask.match_code);
         let said = tokio::time::timeout(self.pair_wait, heard).await;
         let _ = self.take_pending(&id);
         window.pair_closed(&id);
@@ -1650,6 +1670,69 @@ mod tests {
         let token = token["token"].as_str().unwrap();
         assert!(token.len() >= 43, "32 random bytes");
         assert!(!serde_json::to_string(&*book).unwrap().contains(token));
+    }
+
+    /// The Tailscale road pairs on the body it always took: a match code a
+    /// phone sends there is no part of it, checked or kept.
+    #[test]
+    fn the_tailscale_road_pairs_on_its_old_body_with_or_without_a_match_code() {
+        let core = core();
+        let window = window();
+        for (body, name) in [
+            (r#"{"code":"ABCD2345","name":"Old phone"}"#, "Old phone"),
+            (
+                r#"{"code":"ABCD2345","name":"New phone","matchCode":"042917"}"#,
+                "New phone",
+            ),
+            (
+                r#"{"code":"ABCD2345","name":"Odd phone","matchCode":"none"}"#,
+                "Odd phone",
+            ),
+        ] {
+            core.pairing
+                .lock()
+                .unwrap()
+                .issue_exact("ABCD2345", window.now);
+            let answer = core.handle(
+                &window,
+                &from_tailnet(
+                    "POST",
+                    "/api/pair",
+                    &[("tailscale-user-login", OWNER)],
+                    body,
+                ),
+            );
+            assert_eq!(answer.status, 200, "{body}");
+            let book = core.book.lock().unwrap();
+            assert_eq!(book.devices.last().map(|row| row.name.as_str()), Some(name));
+            assert!(
+                !serde_json::to_string(&*book)
+                    .unwrap()
+                    .contains(r#""042917""#)
+            );
+        }
+    }
+
+    /// A TLS pairing's match code is six ASCII digits, a leading zero and
+    /// all, and nothing that only looks like them.
+    #[test]
+    fn a_match_code_is_six_ascii_digits() {
+        for good in ["000000", "042917", "999999"] {
+            assert!(match_code_ok(good), "{good}");
+        }
+        for bad in [
+            "",
+            "42917",
+            "0429170",
+            "04a917",
+            " 42917",
+            "42917 ",
+            "-42917",
+            "４２９１７０",
+            "۰۴۲",
+        ] {
+            assert!(!match_code_ok(bad), "{bad}");
+        }
     }
 
     #[test]
