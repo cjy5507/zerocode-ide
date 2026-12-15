@@ -626,8 +626,6 @@ enum PublishedActivity {
 enum HistoryTail {
     ToolCell,
     Answer,
-    /// A compact turn's end sits directly under its answer.
-    Summary,
     /// The person's words on their band, whose last row is blank: the cell
     /// that follows leaves off the gap row it opens with (the marks look).
     UserBand,
@@ -2890,7 +2888,7 @@ impl Ui {
         match self.history_tail {
             HistoryTail::UserBand => true,
             HistoryTail::ToolCell | HistoryTail::Answer => !tail_owns_slot && self.tool_cell.is_some(),
-            HistoryTail::Other | HistoryTail::Summary => false,
+            HistoryTail::Other => false,
         }
     }
 
@@ -2921,13 +2919,9 @@ impl Ui {
             self.painter.set_popup_height(height);
         } else {
             let mut work = work_rows;
-            // A compact summary can use one of the idle composer's two
-            // margins. Keep the other, and never take a pending input row.
-            let share_gap = work == 0 && self.history_tail == HistoryTail::Summary
-                && rows.get(1) == Some(&Line::empty());
-            if (share_gap || (work > 0 && dense)) && rows.first() == Some(&Line::empty()) {
+            if work > 0 && dense && rows.first() == Some(&Line::empty()) {
                 rows = &rows[1..];
-                work = work.saturating_sub(1);
+                work -= 1;
                 cursor = cursor.map(|(col, row)| (col, row.saturating_sub(1)));
             }
             let height = u16::try_from(rows.len()).unwrap_or(u16::MAX);
@@ -3016,7 +3010,7 @@ impl Ui {
         };
         if lines.is_empty() { return; }
         if compact {
-            if matches!(self.history_tail, HistoryTail::Other | HistoryTail::Summary) {
+            if self.history_tail == HistoryTail::Other {
                 self.history(&[Line::empty()]);
             }
         } else if (self.history_tail == HistoryTail::ToolCell
@@ -5524,17 +5518,7 @@ impl Ui {
             &riding_actions(row.actions),
             (!self.compact_turns()).then_some(row.checks.as_slice()),
         );
-        self.finish_cell(separator, row.tally.calls);
-    }
-
-    fn finish_cell(&mut self, separator: Line, calls: usize) {
-        if calls > 0 && self.history_tail == HistoryTail::Answer && self.compact_turns() {
-            self.history(&[separator]);
-            self.history_tail = HistoryTail::Summary;
-        } else {
-            // Keep a distinct edge below code, tool diagnostics and standalone answers.
-            self.history(&[Line::empty(), separator]);
-        }
+        self.history(&[Line::empty(), separator]);
     }
 
     /// How this turn ended, now. What it leaves running is what the running
@@ -9425,7 +9409,10 @@ impl App {
             let ended = ui.turn_ended(started.elapsed().as_secs(), end_kind);
             let separator = ui.end_line(ended, &riding_actions(actions_ride));
             ui.refresh_status_line();
-            ui.finish_cell(separator, ui.turn_tally.calls);
+            // A cell of its own, so it carries the gap every cell carries:
+            // drawn flush under the answer's last line it read as part of
+            // the answer ("이거 붙는거") rather than as the turn's edge.
+            ui.history(&[Line::empty(), separator]);
             ui.had_work_activity = false;
             if let Some(cut) = self.session.as_ref().and_then(PlainSession::replay_cut) {
                 let row = EndRow {
