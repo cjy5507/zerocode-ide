@@ -676,7 +676,11 @@ def measure(record, values, limits):
                 first_hits.append(elapsed)
     leaves = {}
     for receipt in record["receipts"]:
-        kind = "click" if receipt["actionId"].startswith("click") else "move"
+        # Action IDs are chosen by the planner. Only older move/click
+        # recordings need the delivery timestamps to identify the action.
+        kind = receipt.get("kind")
+        if not isinstance(kind, str) or not kind:
+            kind = "click" if receipt.get("downHostNs") else "move" if receipt.get("firstEventHostNs") else "unknown"
         row = leaves.setdefault(kind, {"outcomes": {}, "decision_to_first_event": [], "frame_to_first_event": [],
                                        "capture_wait": [], "decision_to_admission": []})
         row["outcomes"][receipt["outcome"]] = row["outcomes"].get(receipt["outcome"], 0) + 1
@@ -703,7 +707,7 @@ def measure(record, values, limits):
     fires = sum(status.get("fires", 0) for _report, status, _kept in traces(record))
     passed = verdict(record, values, limits)["verdict"] == "pass"
     piloted = autopilot_numbers(record)
-    first_success = received_since(judged_hits[0], run["t0Ns"], run["verdictNs"]) if judged_hits else None
+    first_success = received_since(judged_hits[0], run["t0Ns"], min(deadline, run["verdictNs"])) if judged_hits else None
     return {
         "hits": len(judged_hits),
         "hits_in_run": len(in_run),

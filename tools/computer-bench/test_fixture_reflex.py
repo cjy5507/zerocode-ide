@@ -871,6 +871,28 @@ class DeliveryTimings(unittest.TestCase):
             event["rxNs"] = 0
         self.assertIsNone(reflex.measure(record, VALUES, LIMITS)["goal_to_first_hit_ms"])
 
+    def test_scene_timing_excludes_a_miss_followed_by_a_hit_in_the_same_scene(self):
+        record = clean()
+        measured = reflex.measure(record, VALUES, LIMITS)
+        phase = reflex.due(record, VALUES, LIMITS)["transitions"][0]
+        attempts = [event for event in reflex.presses(record)
+                    if reflex.phase_of(record, event["evNs"])["index"] == phase]
+        self.assertGreater(len(attempts), 1)
+        attempts[0]["judged"] = {"miss": "off"}
+        changed = reflex.measure(record, VALUES, LIMITS)
+        self.assertEqual(changed["scene_to_first_hit_ms"]["n"], measured["scene_to_first_hit_ms"]["n"] - 1)
+        self.assertEqual(changed["decisions_due"], measured["decisions_due"])
+        self.assertEqual(changed["decisions"], measured["decisions"] - 1)
+
+    def test_action_timings_use_the_reported_kind_independently_of_the_action_name(self):
+        record = clean()
+        for entry in record["receipts"]:
+            entry["kind"] = "click" if entry["downHostNs"] else "move"
+            entry["actionId"] = "arbitrary-id"
+        measured = reflex.measure(record, VALUES, LIMITS)
+        for kind in ("click", "move"):
+            self.assertEqual(measured["leaves"][kind]["outcomes"]["done"], measured["hits"])
+
     def test_between_actions_never_bridges_a_restart_missing_receipt_or_unposted_work(self):
         def done(seq, ended, delivered, first):
             return {"run": "a", "seq": seq, "outcome": "done", "endedHostNs": ended * MS,
@@ -934,6 +956,9 @@ class DeliveryTimings(unittest.TestCase):
             summary = tally.summarize_reflex([row], VALUES)
             entry = next(iter(summary.values()))
             self.assertEqual(row["press_to_receive_ms"]["n"], row["hits"])
+            self.assertGreater(row["goal_to_first_hit_ms"], row["goal_to_first_press_ms"])
+            self.assertEqual(entry["median_scene_to_first_hit_p95"], 150.5)
+            self.assertGreater(entry["scene_to_first_hit_n"], 0)
             self.assertEqual(entry["median_press_to_receive_p50"], 0.5)
             self.assertEqual(entry["median_appear_to_receive_p95"], 150.5)
             self.assertEqual(entry["press_to_receive_n"], row["hits"])
@@ -943,11 +968,14 @@ class DeliveryTimings(unittest.TestCase):
             for text in ("appear→receive", "press→receive", "run medians", "150.5", "0.5"):
                 self.assertIn(text, rendered)
 
-            for name in ("press_to_receive_ms", "appear_to_receive_ms"):
+            for name in ("press_to_receive_ms", "appear_to_receive_ms", "goal_to_first_hit_ms",
+                         "scene_to_first_hit_ms", "between_actions"):
                 judged["measure"].pop(name)
             pathlib.Path(run, tally.REFLEX_RUN).write_text(json.dumps(judged))
             old = next(iter(tally.summarize_reflex([tally.measure(run)], VALUES).values()))
             self.assertIsNone(old["median_press_to_receive_p50"])
+            self.assertIsNone(old["median_goal_to_first_hit_ms"])
+            self.assertEqual(old["scene_to_first_hit_n"], 0)
             self.assertIsNone(old["median_appear_to_receive_p95"])
             self.assertEqual((old["press_to_receive_n"], old["appear_to_receive_n"]), (0, 0))
 
