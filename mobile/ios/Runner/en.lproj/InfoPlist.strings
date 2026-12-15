@@ -1,0 +1,3 @@
+"CFBundleDisplayName" = "ZeroIDE Mobile";
+"NSCameraUsageDescription" = "The camera scans the QR code your PC shows, to pair this phone.";
+"NSLocalNetworkUsageDescription" = "ZeroIDE Mobile connects to your PC directly on the same network.";

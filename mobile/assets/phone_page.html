@@ -1,0 +1,27 @@
+<!--
+  The phone page as ZeroIDE Mobile shows it. This file is the input of the
+  asset transformer bin/bundle_web.dart (pubspec.yaml): at every build it is
+  replaced by ui/phone/index.html from this checkout, with ui/tokens.css,
+  ui/phone/phone.css, phone-i18n.js and phone.js inlined, the script below
+  run first, and a CSP that allows only those inline blocks by hash.
+-->
+<script>
+/* The app shows the page as a local document with no origin, which is not a
+ * secure context: crypto.randomUUID is missing there, and phone.js draws its
+ * request ids from it. getRandomValues is the same generator in any context. */
+(() => {
+  "use strict";
+  if (typeof crypto.randomUUID === "function") return;
+  const hex = (byte) => byte.toString(16).padStart(2, "0");
+  Object.defineProperty(crypto, "randomUUID", {
+    configurable: true,
+    value: function randomUUID() {
+      const bytes = crypto.getRandomValues(new Uint8Array(16));
+      bytes[6] = (bytes[6] & 0x0f) | 0x40;
+      bytes[8] = (bytes[8] & 0x3f) | 0x80;
+      const h = Array.from(bytes, hex).join("");
+      return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
+    },
+  });
+})();
+</script>

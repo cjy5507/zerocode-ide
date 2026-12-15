@@ -1,0 +1,3 @@
+"CFBundleDisplayName" = "ZeroIDE Mobile";
+"NSCameraUsageDescription" = "PCに表示されたQRコードをカメラで読み取り、この端末を接続します。";
+"NSLocalNetworkUsageDescription" = "同じネットワーク上のPCに直接接続します。";
