@@ -665,6 +665,51 @@ impl Core {
         book::save(path, &snapshot)
     }
 
+    /// A person's change in a phone's trust, written as [`Self::try_save`]
+    /// writes. What it takes away — a phone revoked, answers or bot approval
+    /// taken back — leaves the road's book at once, before a save in hand
+    /// ends, and stays gone whether or not the change is written. What it
+    /// gives reaches the road's book only once a copy that gives it is
+    /// sealed and on disk ([`Book::hold_back`], [`Book::give`]): until then
+    /// every request and every other save, a closing one among them, finds
+    /// the book without it, and a change whose write fails gives nothing.
+    /// The change is made again under the save lock, so it also takes away
+    /// what it takes from a grant another write gave meanwhile. A memory
+    /// book takes the change at once and writes nothing.
+    pub(crate) fn try_save_change(&self, change: impl Fn(&mut Book)) -> std::io::Result<()> {
+        let Some(path) = &self.book_path else {
+            if let Ok(mut book) = self.book.lock() {
+                change(&mut book);
+            }
+            return Ok(());
+        };
+        // Before the save lock, which a write in hand may hold a while.
+        self.book
+            .lock()
+            .map_err(|_| std::io::Error::other("book lock"))?
+            .hold_back(&change);
+        let _saving = self
+            .saving
+            .lock()
+            .map_err(|_| std::io::Error::other("save lock"))?;
+        let (changed, given) = self
+            .book
+            .lock()
+            .map_err(|_| std::io::Error::other("book lock"))?
+            .hold_back(&change);
+        if self.is_app() && self.closed() {
+            return Err(std::io::Error::other("closed"));
+        }
+        if let Some(seal) = &self.seal {
+            seal.commit(&changed)?;
+        }
+        book::save(path, &changed)?;
+        if let Ok(mut book) = self.book.lock() {
+            book.give(&given);
+        }
+        Ok(())
+    }
+
     /// The person at this PC allows `id` again: one phone this phone app
     /// road brought back waiting ([`Book::reapprove`]) reads again under the
     /// token it holds, and is granted nothing more. Under the save lock, as
