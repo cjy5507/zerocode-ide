@@ -6443,7 +6443,7 @@ function paintKnowledgeReading(view, layout) {
   if (typeof knowledgeReadingPaint === "function") return knowledgeReadingPaint(view, layout);
   if (knowledgeReadingAsked || knowledgeMode !== "local" || knowledgeFocusDepth !== 1) return;
   knowledgeReadingAsked = true;
-  loadShellScript("./shell-knowledge-reading.js", () => typeof knowledgeReadingPaint === "function").then(() => {
+  ensureKnowledgeReading().then(() => {
     const held = knowledgeLayouts.get(view);
     if (held) knowledgeReadingPaint(view, held);
   }).catch(() => {});

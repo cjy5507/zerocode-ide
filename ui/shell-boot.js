@@ -587,6 +587,10 @@ function ensureKnowledgeSupply() {
   return loadShellScript("./shell-knowledge-supply.js", () => typeof knowledgeSupplyView === "function");
 }
 
+function ensureKnowledgeReading() {
+  return loadShellScript("./shell-knowledge-reading.js", () => typeof knowledgeReadingPaint === "function");
+}
+
 function ensureKnowledgeUniverse() {
   return loadShellScript("./shell-knowledge-universe.js", () => typeof paintKnowledgeUniverse === "function");
 }

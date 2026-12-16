@@ -75,6 +75,7 @@ function buildKnowledgeReading() {
   layer.className = "knowledge-reading";
   layer.hidden = true;
   layer.setAttribute("role", "group");
+  layer.dataset.keyboardOwner = "true";
   layer.dataset.i18nAria = "knowledge.readingLabel";
   layer.setAttribute("aria-label", t("knowledge.readingLabel", "주변 연결 읽기"));
   const wires = document.createElementNS("http://www.w3.org/2000/svg", "svg");
@@ -103,6 +104,7 @@ function buildKnowledgeReading() {
   const toggle = document.createElement("button");
   toggle.type = "button";
   toggle.className = "btn knowledge-reading-toggle";
+  toggle.dataset.keyboardOwner = "true";
   toggle.hidden = true;
   return { layer, toggle };
 }

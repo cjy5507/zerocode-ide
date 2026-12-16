@@ -5198,6 +5198,98 @@ async function testKnowledgeReading(target, ok, which) {
     !kept.thrown && kept.wiresKept && kept.focus.inside && kept.focus.shown, keptNote);
   ok(reading("when the reading layer cannot be loaded the ring stays interactive, no layer is built and the load is asked for only once"),
     !kept.thrown && !kept.failed.layer && !kept.failed.inert && !kept.failed.reading && kept.failed.ring && kept.failed.asked && loadRequests === 1, keptNote);
+  /* 진짜 키보드(t-192611): 문서 포착 처리기(`rearmKeySink`)가 층의 단추에서 초점을 빼앗지 않는다 — Enter·Space로 「고리로 보기」와
+   * 카드를 눌러도 초점은 누른 곳(또는 층 안)에 남고 `.key-sink`로 가지 않는다. `dispatchEvent`·`.click()`이 아니라 `keyboard.press`다. */
+  const keyed = { thrown: null };
+  try {
+    const flow = () => target.evaluate(() => {
+      const view = document.querySelector(".knowledge-view:not([hidden])");
+      const layer = view.querySelector(".knowledge-reading");
+      const on = document.activeElement;
+      return { chosen: view.dataset.knowledgeReading ?? "", shown: layer !== null && !layer.hidden,
+        sink: on?.classList.contains("key-sink") ?? false, toggle: on?.classList.contains("knowledge-reading-toggle") ?? false,
+        card: on?.classList.contains("knowledge-reading-card") ?? false, inside: layer?.contains(on) ?? false,
+        centre: knowledgeSelectedKey };
+    });
+    const settle = (wanted, arg) => target.waitForFunction(wanted, arg, { timeout: 5000 });
+    const held = await target.evaluate(async () => {
+      const view = document.querySelector(".knowledge-view:not([hidden])");
+      const frame = () => new Promise((done) => requestAnimationFrame(done));
+      const until = async (wanted, rounds = 600) => {
+        for (let round = 0; round < rounds; round += 1) {
+          if (wanted()) return true;
+          await frame();
+        }
+        return false;
+      };
+      const kept = { dimension: knowledgeDimension, vault: secondBrainVault, report: knowledgeReport, mode: knowledgeMode,
+        key: knowledgeSelectedKey, depth: knowledgeFocusDepth, query: knowledgeQuery };
+      const answer = window.__buildVaultGraph__({ path: "/reading-keys", sources: false }, { pages: 8, ghosts: 0, tags: [],
+        customEdges: [{ from: 1, to: 0, kind: "mentions" }, { from: 0, to: 2, kind: "related" }, { from: 0, to: 3, kind: "implements" }],
+        titles: Array.from({ length: 8 }, (unused, at) => `읽기 ${at}`) });
+      noteKnowledgeExploreLines({});
+      secondBrainVault = answer.vault;
+      knowledgeReport = answer;
+      knowledgeDimension = "2d";
+      knowledgeQuery = "";
+      knowledgeFocusDepth = 1;
+      knowledgeSelectedKey = null;
+      delete view.dataset.knowledgeReading;
+      setKnowledgeMode(view, "global", { paint: false });
+      await paintKnowledgeView();
+      await until(() => (knowledgeLayouts.get(view)?.model.count ?? 0) === 8);
+      setKnowledgeMode(view, "local", { centre: knowledgeLayouts.get(view).model.keys[0] });
+      await until(() => knowledgeLayouts.get(view)?.ring?.seat === 0 && view.querySelector(".knowledge-reading-card") !== null);
+      await frame();
+      await frame();
+      window.__readingKeysHeld__ = kept;
+      return true;
+    });
+    const toggle = target.locator(".knowledge-view:not([hidden]) .knowledge-reading-toggle");
+    const card = target.locator(".knowledge-view:not([hidden]) .knowledge-reading-card");
+    await toggle.focus();
+    await target.keyboard.press("Enter");
+    await settle(() => document.querySelector(".knowledge-view:not([hidden])")?.dataset.knowledgeReading === "ring");
+    keyed.enterToggle = await flow();
+    await target.keyboard.press("Space");
+    await settle(() => document.querySelector(".knowledge-view:not([hidden])")?.dataset.knowledgeReading === "cards");
+    keyed.spaceToggle = await flow();
+    keyed.first = await card.first().getAttribute("data-knowledge-key");
+    await card.first().focus();
+    await target.keyboard.press("Enter");
+    await settle((key) => knowledgeSelectedKey === key, keyed.first).catch(() => {});
+    keyed.enterCard = await flow();
+    keyed.second = await card.first().getAttribute("data-knowledge-key");
+    await card.first().focus();
+    await target.keyboard.press("Space");
+    await settle((key) => knowledgeSelectedKey === key, keyed.second).catch(() => {});
+    keyed.spaceCard = await flow();
+    keyed.held = held;
+  } catch (error) {
+    keyed.thrown = String(error?.stack ?? error);
+  }
+  await target.evaluate(async () => {
+    const kept = window.__readingKeysHeld__;
+    if (!kept) return;
+    const view = document.querySelector(".knowledge-view:not([hidden])");
+    knowledgeDimension = kept.dimension;
+    secondBrainVault = kept.vault;
+    knowledgeReport = kept.report;
+    knowledgeSelectedKey = kept.key;
+    knowledgeFocusDepth = kept.depth;
+    knowledgeQuery = kept.query;
+    delete view.dataset.knowledgeReading;
+    setKnowledgeMode(view, kept.mode === "local" ? "local" : "global", { paint: false });
+    await paintKnowledgeView();
+    delete window.__readingKeysHeld__;
+  });
+  const keyedNote = JSON.stringify(keyed).slice(0, 3000);
+  ok(reading("a real Enter and a real Space on 「고리로 보기」 switch the view each time and the focus stays on that button, never on the key sink"),
+    !keyed.thrown && keyed.enterToggle.chosen === "ring" && !keyed.enterToggle.shown && keyed.enterToggle.toggle && !keyed.enterToggle.sink
+      && keyed.spaceToggle.chosen === "cards" && keyed.spaceToggle.shown && keyed.spaceToggle.toggle && !keyed.spaceToggle.sink, keyedNote);
+  ok(reading("a real Enter and a real Space on a reading card move the centre to that page and the focus stays inside the reading layer, never on the key sink"),
+    !keyed.thrown && keyed.enterCard.centre === keyed.first && keyed.enterCard.inside && !keyed.enterCard.sink
+      && keyed.spaceCard.centre === keyed.second && keyed.spaceCard.inside && !keyed.spaceCard.sink && keyed.second !== keyed.first, keyedNote);
   /* 좁은 판 — 같은 판에서 판의 폭만 줄인다. */
   await target.setViewportSize({ width: 640, height: 900 });
   const slim = await target.evaluate(async () => {
