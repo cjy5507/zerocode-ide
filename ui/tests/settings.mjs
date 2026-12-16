@@ -11849,9 +11849,19 @@ await test("Remote link gives a phone the instruction grant on its own: asked fi
     "the question did not name the phone, the reach of the grant and its end, or Enter could answer it",
     question,
   );
+  const offered = await pageA.locator("#ask-scrim button:visible").evaluateAll((buttons) =>
+    buttons.map((button) => `${button.id}:${button.textContent}`));
   await pageA.click("#ask-no");
   await renderSettled(pageA);
   assertEqual(grants(deniedAt).length, 0, "a refused question still changed a grant");
+  // Judged after the no, so a failure here leaves no question over the tests after it.
+  assertEqual(offered, ["ask-yes:작업 지시 허용", "ask-no:취소"], "the question did not offer its one yes and one cancel alone");
+  await button("phone-1").click();
+  await pageA.waitForFunction(() => !document.getElementById("ask-scrim")?.hidden);
+  await pageA.keyboard.press("Escape");
+  await renderSettled(pageA);
+  assert(await pageA.locator("#ask-scrim").isHidden(), "Escape did not leave the question");
+  assertEqual(grants(deniedAt).length, 0, "a question left by Escape still changed a grant");
 
   const allowAt = backend.calls.length;
   await button("phone-1").click();
@@ -13129,10 +13139,19 @@ await test("Remote link lets a phone the PC could not vouch for back in read-onl
       && question.detail.includes("ID 끝 c3d4") && !question.detail.includes("a1b2") && question.yes === "다시 승인"
       && !question.onYes,
     "the question did not say which phone comes back and that it comes back read-only, or Enter could answer it", question);
+    const offered = await pageA.locator("#ask-scrim button:visible").evaluateAll((buttons) =>
+      buttons.map((button) => `${button.id}:${button.textContent}`));
+    assertEqual(offered, ["ask-yes:다시 승인", "ask-no:취소"], "the question did not offer its one yes and one cancel alone");
     await pageA.click("#ask-no");
     await renderSettled(pageA);
     assertEqual(changes(askedAt).length, 0, "a refused question still let the phone back in");
     assertEqual(await remoteLinkRows(pageA), first, "a refused question changed a phone's row");
+    await reapprove(held).click();
+    await asked();
+    await pageA.keyboard.press("Escape");
+    await renderSettled(pageA);
+    assert(await pageA.locator("#ask-scrim").isHidden(), "Escape did not leave the question");
+    assertEqual(changes(askedAt).length, 0, "a question left by Escape still let the phone back in");
 
     // By the keyboard: the press and the yes are the person's, the command
     // names this phone alone, and nothing is drawn as back before the
