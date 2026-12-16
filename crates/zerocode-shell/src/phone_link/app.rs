@@ -4197,6 +4197,82 @@ mod tests {
         }
     }
 
+    /// A revoke the window's clean close overtook, where the credential
+    /// store deletes nothing — neither the seal the close left nor the
+    /// leaf — and the book could not be removed either, so it stays as the
+    /// window closed on it: the revoke still answers [`UNSAVED`], no restart
+    /// brings the road back, and the person's next start trusts none of its
+    /// phones, whether the revoke found the road after the close or while it
+    /// still served.
+    #[tokio::test]
+    async fn a_revoke_after_the_close_with_a_store_that_deletes_nothing_brings_no_phone_back() {
+        let revoke = trust_changes()[0].1;
+        for (what, served) in [
+            ("a revoke that found the road closed", false),
+            ("a revoke the close overtook", true),
+        ] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let store = Arc::new(MemorySecretStore::default());
+            let pc = Arc::new(Pc::default());
+            start_with_approver(&home_in(dir.path(), &store, true, None), &pc);
+            let home = home_in(dir.path(), &store, false, None);
+            let roads = Roads::new();
+            let serving = up(&roads, &home, &pc, false).expect("a restart after a close");
+            assert_eq!(
+                approve(&serving.core, &pc, PHONE_TOKEN),
+                (404, "not-found".to_string()),
+                "a restart after the window closed lost the bot approval"
+            );
+            assert!(matches!(roads.shut(), road::Off::Stopped(None)));
+            let closed_on = std::fs::read(&home.path).expect("the book the window closed on");
+            let leaf = store.secret(IDENTITY_ACCOUNT).expect("the leaf");
+            store.fail(SecretOperation::Delete, SecretStoreErrorKind::Unavailable);
+            // A revoke that found the road while it served reaches the book
+            // only after the close.
+            let answered = if served {
+                Active::Tls(serving).write_book(Some(&home), revoke).err()
+            } else {
+                change_trust(&roads, tailscale_road, Some(&home), revoke).err()
+            };
+            assert_eq!(
+                answered.as_deref(),
+                Some(UNSAVED),
+                "{what} with a store that deletes nothing answered as written"
+            );
+            assert_eq!(
+                store.secret(IDENTITY_ACCOUNT),
+                Some(leaf),
+                "the store deleted the leaf it was to refuse"
+            );
+            assert!(
+                store.secret(SEAL_ACCOUNT).is_some(),
+                "the store deleted the seal it was to refuse"
+            );
+            // The book could not be removed either: it stays as it was.
+            std::fs::write(&home.path, &closed_on).expect("the book as it was");
+            assert_eq!(
+                restart(dir.path(), &store, None).err(),
+                Some(road::CANCELLED),
+                "{what}, with a store that deletes nothing, came undone at the next start"
+            );
+            let window: Arc<dyn Window> = Arc::clone(&pc) as Arc<dyn Window>;
+            let opened = open(&home_in(dir.path(), &store, true, None), window, true)
+                .expect("the person's next start");
+            for token in [PHONE_TOKEN, ANSWERER_TOKEN] {
+                assert_eq!(
+                    status_of(&opened.serving.core, &pc, token).0,
+                    401,
+                    "{what}: the person's next start trusted a phone"
+                );
+            }
+            assert_eq!(
+                approve(&opened.serving.core, &pc, PHONE_TOKEN),
+                (401, "token".to_string()),
+                "{what}: the person's next start let the phone approve a bot"
+            );
+        }
+    }
+
     fn ids(book: &book::Book) -> Vec<String> {
         book.devices.iter().map(|row| row.id.clone()).collect()
     }
