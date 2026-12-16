@@ -10,7 +10,7 @@
       <stop offset="100%" stop-color="#52a8ff"/>
     </linearGradient>
   </defs>
-  <rect x=".5" y=".5" width="23" height="23" rx="5.5" fill="url(#zo-bg)" stroke="#ffffff" stroke-opacity=".28"/>
+  <rect x=".5" y=".5" width="23" height="23" rx="5.5" fill="url(#zo-bg)"/>
   <path fill="none" stroke="#ededed" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" d="M4 5.5 11 12 4 18.5"/>
   <rect x="12" y="17" width="9.5" height="3" rx="1.5" fill="url(#zo-bar)"/>
 </svg>

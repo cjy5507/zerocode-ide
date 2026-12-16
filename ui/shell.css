@@ -3264,7 +3264,7 @@ kbd {
   border: 2px solid var(--signal-ready);
   border-top-color: transparent;
   border-radius: 50%;
-  animation: wt-agent-spin 1s steps(12, end) infinite;
+  animation: var(--agent-working-spin);
 }
 
 /* Done and needs-attention wear a glyph instead — circle-check and
@@ -3327,10 +3327,6 @@ svg.wt-agent-dot {
   to {
     transform: rotate(1turn);
   }
-}
-
-@keyframes wt-agent-spin {
-  to { transform: rotate(360deg); }
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -40282,7 +40278,7 @@ input[type="search"]::-webkit-search-cancel-button {
   height: 9px;
   border-color: var(--signal-ready);
   border-top-color: transparent;
-  animation: wt-agent-spin 1s steps(12) infinite;
+  animation: var(--agent-working-spin);
 }
 
 .wt-dot.is-paused::before,
@@ -47046,7 +47042,7 @@ button.board-build-failure-part:focus-visible {
   border: 2px solid var(--signal-ready);
   border-top-color: transparent;
   border-radius: var(--radius-pill);
-  animation: wt-agent-spin 1s steps(12, end) infinite;
+  animation: var(--agent-working-spin);
 }
 
 .board-card-state.is-check {

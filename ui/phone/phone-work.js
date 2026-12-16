@@ -53,8 +53,12 @@ self.phoneWork = function phoneWork(context) {
   }
 
   // Resolve only marks built into this page. A PC-supplied name is never a URL.
-  const marks = new Map([...document.querySelectorAll('meta[name^="mark-"]')]
-    .map((tag) => [tag.name.slice(5), tag.content]));
+  const marks = new Map([...document.querySelectorAll('meta[name^="mark-"]')].map((tag) => {
+    const svg = atob(tag.content.split(",")[1]);
+    const name = /<title>([^<>]+)<\/title>/.exec(svg)?.[1];
+    return [tag.name.slice(5), { url: tag.content, name, tint: svg.includes("currentColor") }];
+  }));
+  const agentName = (pane) => marks.get(pane.agent?.toLowerCase())?.name || pane.agent;
   function agentMark(agent, fallback = "") {
     const name = String(agent || fallback || "?");
     const mark = node("span", "work-symbol");
@@ -65,9 +69,9 @@ self.phoneWork = function phoneWork(context) {
     };
     const data = lookup(name) || lookup(fallback);
     if (data) {
-      const img = node("img");
+      const img = node("img", data.tint ? "work-tint" : "");
       img.alt = "";
-      img.src = data;
+      img.src = data.url;
       mark.append(img);
     } else {
       const svg = document.createElementNS(SVG, "svg");
@@ -154,11 +158,11 @@ self.phoneWork = function phoneWork(context) {
   let generation = 0;
   const activity = new Map();
   const group = (pane) => t(`group.${pane.group}`);
-  const label = (pane) => pane.review?.title || [pane.agent, pane.task || pane.id].join(" · ");
+  const label = (pane) => pane.review?.title || (pane.task ? [pane.agent, pane.task].join(" · ") : agentName(pane));
   const details = (pane, ...extra) => [
-    ...extra, ...(pane.review?.title ? [pane.agent, pane.task] : []),
-    flow?.model || pane.review?.model,
-  ].filter(Boolean).join(" · ");
+    ...extra, pane.review?.title && agentName(pane), flow?.model || pane.review?.model,
+    flow && pane.review?.title && pane.task, !pane.task && !pane.review?.title && pane.id,
+  ].filter((part, index, all) => part && all.indexOf(part) === index).join(" · ");
   const updateTime = (pane) => pane.review?.at || pane.sinceMs;
   const identity = (pane) => pane.review?.seat || JSON.stringify([pane.id, pane.task, pane.agent, pane.name]);
   const panes = () => Array.isArray(board?.panes) ? board.panes : [];
@@ -349,28 +353,36 @@ self.phoneWork = function phoneWork(context) {
     sheet(t("instruct.open"), ...(items.length ? items : [empty(t("work.wait"))]));
   }
 
+  function stateMark(pane) {
+    const status = node("span", "work-state", group(pane));
+    status.dataset.state = pane.group;
+    return status;
+  }
+
+  function workRow(pane) {
+    const open = button("work-card", "", () => go("detail", pane));
+    const time = node("time", "", ago(updateTime(pane), board.now));
+    const heading = node("span", "work-line", node("strong", "", label(pane)), time);
+    const body = node("span", "work-body", heading);
+    const recent = pane.waiting ? t(`wait.${pane.waiting}`) : pane.review?.latest;
+    if (recent) body.append(node("span", "work-summary", recent));
+    const info = details(pane, pane.review?.source);
+    body.append(node("span", "work-meta", stateMark(pane), info));
+    open.append(agentMark(pane.agent), body);
+    return open;
+  }
+
   function paneList(rows) {
-    const nodes = [];
-    let folder;
+    const projects = new Map();
     for (const pane of rows) {
-      if (pane.name !== folder) {
-        folder = pane.name;
-        nodes.push(node("div", "work-folder", icon("folder"), folder));
-      }
-      const open = button("work-card", "", () => go("detail", pane));
-      const status = node("span", "work-state", group(pane));
-      status.dataset.state = pane.group;
-      const meta = node("span", "work-meta", status, details(pane, pane.review?.source));
-      const time = node("time", "", ago(updateTime(pane), board.now));
-      const body = node("span", "work-body", node("strong", "", label(pane)));
-      const recent = pane.waiting ? t(`wait.${pane.waiting}`) : pane.review?.latest;
-      if (recent) body.append(node("span", "work-summary", recent));
-      meta.append(time);
-      body.append(meta);
-      open.append(agentMark(pane.agent), body, icon("next"));
-      nodes.push(open);
+      const key = JSON.stringify([sourceOf(pane), pane.name]);
+      if (!projects.has(key)) projects.set(key, []);
+      projects.get(key).push(pane);
     }
-    return nodes;
+    return [...projects.values()].flatMap((group) => [
+      node("h3", "work-folder", icon("folder"), group[0].name, node("span", "", String(group.length))),
+      ...group.map(workRow),
+    ]);
   }
 
   function paintList() {
@@ -426,7 +438,7 @@ self.phoneWork = function phoneWork(context) {
       return;
     }
     const visible = sorted.filter((p) => q
-      ? [label(p), p.agent, p.name, p.task, p.review?.model, p.review?.latest].join(" ").toLocaleLowerCase().includes(q)
+      ? [label(p), p.agent, p.id, p.name, p.task, p.review?.model, p.review?.latest].join(" ").toLocaleLowerCase().includes(q)
       : (filter === "done") === (p.group === "done"));
     const content = visible.length ? paneList(visible) : [empty(t(q ? "work.noMatch" : "list.empty"))];
     if (!canRead()) content.unshift(button("work-info", accessHint("work.statusOnly"), permissions, "settings"));
@@ -451,7 +463,7 @@ self.phoneWork = function phoneWork(context) {
     list.replaceChildren(...items.map(({ pane, event }) => {
       const line = button("work-activity", "", () => go("detail", pane, event));
       line.append(agentMark(pane.agent), node("time", "", event.at ? clock(event.at) : "—"),
-        node("span", "work-body", node("span", "work-sub", [sourceOf(pane), pane.agent, label(pane)].join(" · ")),
+        node("span", "work-body", node("span", "work-sub", [sourceOf(pane), agentName(pane), label(pane)].join(" · ")),
           node("span", "work-summary", event.tool || event.text || group(pane))), icon("next"));
       return line;
     }));
@@ -560,9 +572,7 @@ self.phoneWork = function phoneWork(context) {
     if (stamp !== mark) {
       stamp = mark;
       detail.heading.textContent = label(pane);
-      const status = node("span", "work-state", group(pane));
-      status.dataset.state = pane.group;
-      detail.meta.replaceChildren(agentMark(pane.agent), status, details(pane, sourceOf(pane), pane.name));
+      detail.meta.replaceChildren(agentMark(pane.agent), stateMark(pane), details(pane, sourceOf(pane), pane.name));
       detail.links.replaceChildren(...links.map((p) =>
         button("work-link", t(p.id === pane.review?.parent ? "work.parent" : "work.child") + " · " + label(p),
           () => go("detail", p), "next")));
@@ -621,7 +631,7 @@ self.phoneWork = function phoneWork(context) {
       const mark = JSON.stringify([active.review?.seat, active.review?.steer, devices]);
       if (destination.dataset.options !== mark) {
         destination.dataset.options = mark;
-        const opts = active.review ? [new Option(`${active.agent} · ${t("work.thread")}`, "follow")] : [];
+        const opts = active.review ? [new Option(`${agentName(active)} · ${t("work.thread")}`, "follow")] : [];
         if (!active.review?.steer) {
           opts.push(new Option(t("instruct.pc"), "pc"));
           for (const target of devices) opts.push(new Option(target.label, target.id));
@@ -649,7 +659,7 @@ self.phoneWork = function phoneWork(context) {
   }
 
   function record(row) {
-    const who = row.role === "user" ? t("work.me") : current()?.agent;
+    const who = row.role === "user" ? t("work.me") : agentName(current());
     const time = row.at ? clock(row.at) : "";
     if (!row.role.startsWith("tool")) {
       const message = node("article", "work-message",

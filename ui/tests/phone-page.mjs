@@ -1963,7 +1963,7 @@ export async function testPhonePage(browser, ok) {
         { id: "zo", name: "Zo" }, { id: "antigravity", name: "Antigravity" },
       ];
       const tasks = agents.map(({ id }, i) => ({
-        ...running(i + 1, i < 3 ? "client" : "desktop"), agent: id,
+        ...running(i + 1, i % 2 === 0 ? "client" : "desktop"), agent: id,
         review: { seat: "test-" + id, title: ["알림 설정 검토", "모바일 연결 개선", "오류 로그 분석", "릴리즈 확인", "작업 내역 정리"][i],
           latest: ["수정한 파일 3개를 검토하고 있습니다.", "연결 테스트를 실행 중입니다.", "오류가 발생한 지점을 찾았습니다.", "", ""][i] },
       }));
@@ -1979,12 +1979,26 @@ export async function testPhonePage(browser, ok) {
         await answer("/api/status", 200, { version: "test", name: "Desktop" });
         await answer("/api/panes", 200, desk(tasks));
         const marks = page.locator(".work-card .work-symbol");
-        ok("each work row shows its own local mark", await marks.count() === tasks.length &&
-          await marks.evaluateAll((items) => items.every((item) => item.offsetWidth && item.querySelector("svg, img"))));
+        ok("each work row shows its own local mark on a transparent background", await marks.count() === tasks.length &&
+          await marks.evaluateAll((items) => items.every((item) => item.offsetWidth && item.querySelector("svg, img") &&
+            getComputedStyle(item).backgroundColor === "rgba(0, 0, 0, 0)" && !parseFloat(getComputedStyle(item).borderWidth))));
+        ok("interleaved projects each appear once and times sit with the title",
+          await page.locator(".work-folder").count() === 2 &&
+          (await page.locator(".work-folder span").allTextContents()).join() === "3,2" &&
+          await page.locator(".work-card .work-line strong + time").count() === tasks.length);
+        const ring = () => page.locator('.work-state[data-state=working]').first()
+          .evaluate((el) => getComputedStyle(el, "::before").animationName);
+        await page.emulateMedia({ reducedMotion: "reduce" });
+        ok("reducing motion leaves the work status still", await ring() === "none");
+        await page.emulateMedia({ reducedMotion: "no-preference", colorScheme: "dark" });
+        ok("the live ring uses the IDE's rotation while the agent mark stays still",
+          await ring() === "wt-agent-spin" && await marks.first().evaluate((el) => getComputedStyle(el).animationName === "none"));
         if (process.env.PHONE_INDEX) {
           ok("the released page resolves all five SVGs without the network", await marks.evaluateAll((items) =>
             items.every((item) => item.querySelector("img")?.naturalWidth && item.querySelector("img").src.startsWith("data:image/svg+xml"))));
         }
+        await capture("phone-agents-dark");
+        await page.emulateMedia({ colorScheme: "light" });
         await capture("phone-agents");
         await create();
         const prompt = sheet.locator("textarea");

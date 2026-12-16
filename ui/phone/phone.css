@@ -534,8 +534,7 @@ body {
 }
 
 
-/* Paired workspace. The old list remains the fallback for PCs without
- * history support. The two clients share this layout and the IDE tokens. */
+/* Paired workspace. Both clients share the IDE's visual tokens. */
 .phone-machine {
   border: 0;
   padding: 0;
@@ -556,6 +555,7 @@ body {
   height: 100dvh;
   min-height: 0;
   font-variant-numeric: tabular-nums;
+  word-break: keep-all;
   overflow-wrap: anywhere;
 }
 
@@ -681,21 +681,29 @@ body {
 .work-line > .work-icon:last-child { margin-right: calc(-1 * var(--space-2)); }
 .work-tabs {
   flex: none;
-  gap: var(--work-gap);
-  border-bottom: var(--work-keyline);
+  gap: var(--space-1);
+  padding: var(--space-1);
+  border-radius: var(--radius);
+  background: var(--work-panel);
   margin-top: var(--space-2);
   overflow-x: auto;
 }
 .work-tabs button {
+  flex: 1 0 auto;
   color: var(--ink-mist);
   font: var(--type-heading-14);
   white-space: nowrap;
-  border-bottom: var(--focus-ring-offset) solid transparent;
+  border-radius: var(--radius);
+  padding-inline: var(--space-2);
 }
-.work-tabs button[aria-pressed="true"] { color: var(--ink-chalk); border-color: currentColor; }
+.work-tabs button[aria-pressed="true"] {
+  color: var(--ink-chalk);
+  background: var(--surface-deck);
+  box-shadow: var(--shadow-border);
+}
 .work-source {
   margin-left: auto;
-  background: var(--surface-abyss);
+  background: transparent;
   border: 0;
   color: var(--ink-mist);
 }
@@ -715,9 +723,10 @@ body {
 .work-folder {
   font: var(--type-heading-14);
   color: var(--ink-mist);
-  margin-top: var(--space-2);
+  padding-block: var(--space-3) var(--space-1);
   --work-icon: var(--space-4);
 }
+.work-folder span { font: var(--type-label-12); }
 .work-card, .work-activity {
   justify-content: flex-start;
   width: 100%;
@@ -725,25 +734,23 @@ body {
   padding: var(--space-3) 0;
   border-bottom: var(--work-keyline);
 }
-.work-card:last-child { border-bottom: 0; }
-.work-card > svg, .work-activity > svg, .work-meta, .work-sub, .work-activity time {
+.work-card:last-child, .work-card:has(+ .work-folder) { border-bottom: 0; }
+.work-card time, .work-activity > svg, .work-meta, .work-sub, .work-activity time {
   color: var(--ink-mist);
   font: var(--type-copy-13);
   --work-icon: var(--space-4);
 }
 .work-sub { white-space: pre-wrap; }
 .work-symbol {
-  --mark: var(--space-6);
+  --mark: var(--space-5);
   display: grid;
   place-items: center;
-  width: calc(var(--mark) * 1.5);
-  height: calc(var(--mark) * 1.5);
-  background: var(--work-panel);
-  border-radius: var(--radius);
+  width: var(--mark);
+  height: var(--mark);
   flex: none;
 }
 .work-card .work-symbol { align-self: flex-start; }
-.work-symbol:has(img) { background: var(--ink-on-solid); }
+[data-theme="dark"] .work-tint { filter: invert(1) hue-rotate(180deg); }
 .work-symbol img, .work-mode .work-symbol svg { width: var(--mark); height: var(--mark); }
 .work-symbol text { font: var(--type-heading-14); fill: currentColor; stroke: none; }
 :is(.work-meta, .work-picker, .work-activity) .work-symbol { --mark: var(--space-4); }
@@ -758,16 +765,27 @@ body {
   overflow: hidden;
 }
 .work-meta { gap: var(--space-2); flex-wrap: wrap; margin-top: var(--space-1); }
-.work-meta time { margin-left: auto; }
+.work-card time { flex: none; font: var(--type-label-12); }
+.work-card .work-line { align-items: baseline; }
+.work-card .work-summary { -webkit-line-clamp: 1; }
+.work-card .work-meta { font: var(--type-label-12); }
+.work-detail .work-meta .work-symbol { --mark: var(--space-5); }
 .work-state { display: inline-flex; align-items: center; gap: var(--space-1); font-weight: 600; }
 .work-state::before { background: currentColor; }
-.work-state[data-state="working"] { color: var(--signal-wait-ink); }
+.work-state[data-state="working"] { color: var(--signal-ready-ink); }
 .work-state[data-state="attention"] { color: var(--signal-you-ink); }
 .work-state[data-state="done"], .work-ready { color: var(--signal-done); }
 .work-state[data-state="working"]::before {
+  width: var(--space-3);
+  height: var(--space-3);
   background: none;
   border: var(--focus-ring-offset) solid currentColor;
-  border-left-color: var(--edge-mark);
+}
+@media (prefers-reduced-motion: no-preference) {
+  .work-mode:not(:has(#phone-list-error:not([hidden]))) .work-state[data-state="working"]::before {
+    border-top-color: transparent;
+    animation: var(--agent-working-spin);
+  }
 }
 .work-primary, .work-send {
   font: var(--type-heading-16);
@@ -782,10 +800,10 @@ body {
   flex: none;
 }
 .work-actions { flex: none; }
-.work-actions button { flex: 1; width: auto; }
+.work-actions button { flex: 1; width: auto; border-radius: var(--radius-pill); }
+.work-actions .work-primary { flex-grow: 2; }
 .work-resume {
-  border: var(--work-keyline);
-  border-radius: var(--radius);
+  background: var(--work-panel);
   font: var(--type-heading-16);
   padding: var(--space-3);
   margin: var(--space-2) 0 var(--space-3);
@@ -881,6 +899,7 @@ body {
   background: var(--work-panel);
 }
 .work-editor { padding: var(--space-1); gap: var(--space-1); }
+.work-editor .work-send { border-radius: var(--radius-pill); }
 .work-editor .work-entry { min-width: 0; flex: 1; padding-inline: var(--space-1); border: 0; }
 .work-mode .work-entry::placeholder { color: var(--ink-mist); }
 .work-compose { padding-bottom: var(--space-2); border-top: var(--work-keyline); }
@@ -971,7 +990,6 @@ body {
 .work-choice svg:first-child { color: var(--signal-you-ink); }
 @media (max-width: 360px), (max-height: 610px) {
   .work-mode { --work-gap: var(--space-3); }
-  .work-symbol { --mark: var(--space-5); }
   .work-mode .work-heading, .work-detail .work-subheading { font: var(--type-heading-20); }
   .work-links { max-height: var(--work-hit); }
   .work-tabs { margin-top: 0; }

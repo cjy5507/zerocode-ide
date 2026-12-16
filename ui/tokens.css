@@ -1,3 +1,7 @@
+@keyframes wt-agent-spin {
+  to { transform: rotate(1turn); }
+}
+
 /* ZeroCode design tokens — the single source of truth for every visual value.
  *
  * Rationale lives in docs/design/direction.md. The rule that keeps this file
@@ -1224,7 +1228,7 @@
    * height of this window that made them the strongest vertical line on
    * screen — louder than a row rail, which is the line that is supposed
    * to be. The inset is transparent padding around the thumb, so the bar
-   * reads as thin without becoming hard to grab. */
+   * reads as thin without becoming hard to grab.
    * Orca's `.scrollbar-sleek` is 12px wide with a 3px transparent border —
    * a **6px** thumb — and the thumb is a SQUARE bar, `border-radius: 0`
    * (:24249~24281). Ours was 10/3 (a 4px thumb) rounded to a pill: thinner,
@@ -1272,6 +1276,8 @@
   --motion-fast: 150ms;
   --motion-meter: 300ms;
   --usage-refresh-period: 1s;
+  /* Sidebar, board and paired phone share the measured 12-step agent ring. */
+  --agent-working-spin: wt-agent-spin 1s steps(12, end) infinite;
   /* Ambient work indication stays slower and quieter than an attention cue. */
   --worktree-flow-period: 5s;
   --worktree-flow-ink: color-mix(in srgb, var(--ink-mist) 55%, transparent);
