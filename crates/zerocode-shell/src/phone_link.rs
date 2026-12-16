@@ -288,7 +288,9 @@ fn sweep_off(core: &Core, cli: Option<&dyn Cli>, held: Option<u16>) -> Option<Re
 /// next start. The book keeps the link on and its port, and the next start
 /// maps it again. The whole close waits [`tailscale::EXIT_CLI_TIMEOUT`] at
 /// most: the CLI runs on a thread of its own, and a close that outlives it
-/// is finished by the next start.
+/// is finished by the next start. A TLS road stops here too, and the phone
+/// app's book is sealed for its phones to come back as they were only at
+/// the window's clean exit ([`clean_exit`]).
 pub(crate) fn shutdown() {
     let _ = road::ROADS.shut_for_exit();
     let Some(link) = link() else {
@@ -303,6 +305,14 @@ pub(crate) fn shutdown() {
         let _ = done.send(());
     });
     let _ = finished.recv_timeout(tailscale::EXIT_CLI_TIMEOUT);
+}
+
+/// The window's clean exit, its very last step: the phone app's book the
+/// close left ([`shutdown`]) is sealed as one its phones come back under as
+/// they were. An exit cut short before this brings each of them back
+/// waiting for the person at this PC.
+pub(crate) fn clean_exit() {
+    road::ROADS.seal_at_clean_exit();
 }
 
 /// Read the book and, when a person had turned the link on, bring it back up
@@ -1941,7 +1951,8 @@ pub(crate) async fn phone_link_new_code() -> Result<PairingCode, String> {
 /// app's book ([`Active::write_book`]). Answers that road. After the window's
 /// close ended the phone app's road, its book takes no write, and the change
 /// ends that road's trust as one its book cannot keep does
-/// ([`app::Home::persist_change`]).
+/// ([`app::Home::persist_change`]); the window's clean exit then seals that
+/// book no more.
 fn change_trust(
     roads: &road::Roads,
     link: impl FnOnce() -> Result<&'static Link, String>,

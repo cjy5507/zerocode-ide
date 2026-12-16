@@ -482,10 +482,10 @@ fn identity(home: &Home, asked: bool) -> Result<(Identity, bool), &'static str> 
 /// part of it, so a phone that only reads never reaches the store. A write
 /// while the road serves seals the book as one a start brings back with
 /// every phone waiting for the person to allow it again at this PC; only
-/// the window's close seals a book that names a phone as one whose phones
-/// come back as they were ([`Self::close`]), so a book a crash left, or one
-/// a change in trust the store refused left behind, lets no phone read or
-/// act until the person allows it.
+/// the window's clean exit seals a book that names a phone as one whose
+/// phones come back as they were ([`Self::close`]), so a book a crash or a
+/// close cut short left, or one a change in trust the store refused left
+/// behind, lets no phone read or act until the person allows it.
 pub(super) struct Seal {
     secrets: Arc<dyn Fn() -> VerifiedSecretStore + Send + Sync>,
     /// The leaf, base64 DER.

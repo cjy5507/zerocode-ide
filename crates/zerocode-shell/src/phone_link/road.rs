@@ -66,8 +66,10 @@ enum State {
     Opening(u64),
     On(Serving, tauri::async_runtime::JoinHandle<()>),
     /// The window's close ended the phone app's road: nothing serves, and
-    /// nothing will.
-    AppClosed,
+    /// nothing will. Its core, closed, waits here for the window's clean
+    /// exit to seal its book ([`Roads::seal_at_clean_exit`]), until a change
+    /// in its phones' trust or the person's off takes it.
+    AppClosed(Option<Arc<Core>>),
 }
 
 /// The window's close ended the phone app's road, so a change in its
@@ -215,18 +217,23 @@ impl Roads {
 
     /// [`Self::serving`], read for a change in a phone's trust: once the
     /// window's close has ended the phone app's road, that and not "none",
-    /// so the change is never taken for the Tailscale road's.
+    /// so the change is never taken for the Tailscale road's. The change
+    /// takes that road's closed core with it, under the road's own lock, so
+    /// the window's clean exit seals no book whose trust it ends.
     pub(super) fn serving_unless_app_closed(&self) -> Result<Option<Serving>, AppClosed> {
-        match &*self.state() {
+        match &mut *self.state() {
             State::On(serving, _) => Ok(Some(serving.clone())),
-            State::AppClosed => Err(AppClosed),
+            State::AppClosed(closed) => {
+                *closed = None;
+                Err(AppClosed)
+            }
             _ => Ok(None),
         }
     }
 
     /// A TLS road serves or opens.
     pub(super) fn engaged(&self) -> bool {
-        !matches!(*self.state(), State::Off | State::AppClosed)
+        !matches!(*self.state(), State::Off | State::AppClosed(_))
     }
 
     /// [`Self::turn_off_with`], with nothing after.
@@ -244,20 +251,30 @@ impl Roads {
         self.stop(false, after)
     }
 
-    /// The window is closing: the road goes off and stays off, and a phone
-    /// app road's book is sealed as the window left it
-    /// ([`Core::seal_closed`]) — the one seal its phones come back under as
-    /// they were, which the person's off never leaves. A phone app road it
-    /// ends is remembered as ended ([`Self::serving_unless_app_closed`]).
+    /// The window is closing: the road goes off and stays off. A phone app
+    /// road it ends is remembered as ended
+    /// ([`Self::serving_unless_app_closed`]), and its core, closed, is kept
+    /// for the window's clean exit to seal ([`Self::seal_at_clean_exit`]);
+    /// a second close keeps it as the first left it.
     pub(super) fn shut_for_exit(&self) -> Off {
         self.closing.store(true, Ordering::SeqCst);
         self.stop(true, || {})
     }
 
-    /// The window's clean exit, its last step: nothing is left for it, for
-    /// [`Self::shut_for_exit`] seals the phone app road's book as it closes.
-    #[cfg(test)]
-    pub(super) fn seal_at_clean_exit(&self) {}
+    /// The window's clean exit, its last step: the phone app road its close
+    /// ended has its book sealed as the window left it
+    /// ([`Core::seal_closed`]) — the one seal its phones come back under as
+    /// they were, which a close that never gets here, the person's off and
+    /// a change in their trust never leave. Once, and under the road's own
+    /// lock, so an off or a change after it takes that seal away again.
+    pub(super) fn seal_at_clean_exit(&self) {
+        let mut state = self.state();
+        if let State::AppClosed(closed) = &mut *state
+            && let Some(core) = closed.take()
+        {
+            core.seal_closed();
+        }
+    }
 
     /// The window's whole close, as a clean exit runs it:
     /// [`Self::shut_for_exit`], then [`Self::seal_at_clean_exit`].
@@ -268,28 +285,26 @@ impl Roads {
         off
     }
 
-    /// Turn the road off, then `after`, under the road's own lock: the
-    /// window's close (`shut_for_exit`) seals the book of the road it ends
-    /// there, so a person's off that comes after it takes that seal away
-    /// again.
+    /// Turn the road off, then `after`, under the road's own lock. The
+    /// window's close (`shut_for_exit`) keeps the core of the phone app road
+    /// it ends for the clean exit to seal, and a second close keeps it
+    /// still; the person's off takes it before `after`, so nothing seals the
+    /// book after the off.
     fn stop(&self, shut: bool, after: impl FnOnce()) -> Off {
         let mut state = self.state();
         let was = std::mem::replace(&mut *state, State::Off);
         let off = match was {
             State::Off => Off::Already,
-            State::AppClosed => {
-                *state = State::AppClosed;
+            State::AppClosed(closed) => {
+                *state = State::AppClosed(closed.filter(|_| shut));
                 Off::Already
             }
             State::Opening(_) => Off::Stopped(None),
             State::On(serving, task) => {
                 task.abort();
                 let waited = serving.core.close();
-                if shut {
-                    serving.core.seal_closed();
-                    if serving.app.is_some() {
-                        *state = State::AppClosed;
-                    }
+                if shut && serving.app.is_some() {
+                    *state = State::AppClosed(Some(serving.core));
                 }
                 Off::Stopped(waited)
             }
