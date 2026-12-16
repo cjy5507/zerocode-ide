@@ -665,6 +665,51 @@ impl Core {
         book::save(path, &snapshot)
     }
 
+    /// A person's change in a phone's trust, written as [`Self::try_save`]
+    /// writes. What it takes away — a phone revoked, answers or bot approval
+    /// taken back — leaves the road's book at once, before a save in hand
+    /// ends, and stays gone whether or not the change is written. What it
+    /// gives reaches the road's book only once a copy that gives it is
+    /// sealed and on disk ([`Book::hold_back`], [`Book::give`]): until then
+    /// every request and every other save, a closing one among them, finds
+    /// the book without it, and a change whose write fails gives nothing.
+    /// The change is made again under the save lock, so it also takes away
+    /// what it takes from a grant another write gave meanwhile. A memory
+    /// book takes the change at once and writes nothing.
+    pub(crate) fn try_save_change(&self, change: impl Fn(&mut Book)) -> std::io::Result<()> {
+        let Some(path) = &self.book_path else {
+            if let Ok(mut book) = self.book.lock() {
+                change(&mut book);
+            }
+            return Ok(());
+        };
+        // Before the save lock, which a write in hand may hold a while.
+        self.book
+            .lock()
+            .map_err(|_| std::io::Error::other("book lock"))?
+            .hold_back(&change);
+        let _saving = self
+            .saving
+            .lock()
+            .map_err(|_| std::io::Error::other("save lock"))?;
+        let (changed, given) = self
+            .book
+            .lock()
+            .map_err(|_| std::io::Error::other("book lock"))?
+            .hold_back(&change);
+        if self.is_app() && self.closed() {
+            return Err(std::io::Error::other("closed"));
+        }
+        if let Some(seal) = &self.seal {
+            seal.commit(&changed)?;
+        }
+        book::save(path, &changed)?;
+        if let Ok(mut book) = self.book.lock() {
+            book.give(&given);
+        }
+        Ok(())
+    }
+
     /// The person at this PC allows `id` again: one phone this phone app
     /// road brought back waiting ([`Book::reapprove`]) reads again under the
     /// token it holds, and is granted nothing more. Under the save lock, as
@@ -1959,6 +2004,136 @@ mod tests {
             &from_tailnet("GET", "/api/panes", &[("authorization", &bearer)], ""),
         );
         assert_eq!(answer.status, 401);
+    }
+
+    /// A person's change in a phone's trust on the Tailscale road while
+    /// another save is in hand: what it takes away is gone at once, and what
+    /// it gives — answers to a phone that only reads, bot approval to one
+    /// that answers — reaches the phone only once the book that gives it is
+    /// written. A grant the disk refuses never reaches the phone, and the
+    /// change says so.
+    #[test]
+    fn a_grant_on_the_tailscale_road_reaches_its_phone_only_once_written() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = book::book_path(dir.path());
+        let mut held = Book::default();
+        held.pair("Fixture phone", "fixture-token", "d-1".into(), 1_000);
+        let core = Arc::new(Core::new(Some(path.clone()), held));
+        *core.hosts.lock().unwrap() = Hosts {
+            dns_name: Some(HOST.into()),
+            listener_port: 5000,
+        };
+        let window = window();
+        // What the phone is told it may do: its status, whether it may
+        // answer, and whether it may approve a bot.
+        let grants = || {
+            let answer = core.handle(
+                &window,
+                &from_tailnet(
+                    "GET",
+                    "/api/bots/approvals",
+                    &[("authorization", "Bearer fixture-token")],
+                    "",
+                ),
+            );
+            let json: serde_json::Value = serde_json::from_slice(&answer.body).unwrap_or_default();
+            (
+                answer.status,
+                json["canAnswer"] == true,
+                json["canApproveBots"] == true,
+            )
+        };
+        // The person's change, pressed on another thread while a save is in
+        // hand: what the phone is told once the change is made, while
+        // nothing can be written, and then what the change answers.
+        let during_a_save = |change: fn(&mut Book)| {
+            let saving = core.saving.lock().unwrap();
+            let (made, making) = std::sync::mpsc::channel();
+            let core = &core;
+            std::thread::scope(|scope| {
+                let pressed = scope.spawn(move || {
+                    super::super::write_trust_of(core, |book| {
+                        change(book);
+                        let _ = made.send(());
+                    })
+                });
+                making.recv().expect("the change was made");
+                let told = grants();
+                drop(saving);
+                (told, pressed.join().expect("the press"))
+            })
+        };
+
+        assert_eq!(
+            during_a_save(|book| book.set_grants("d-1", true, None)),
+            ((200, false, false), Ok(())),
+            "a phone could answer before the book that lets it was written"
+        );
+        assert_eq!(
+            grants(),
+            (200, true, false),
+            "answers written down were not given"
+        );
+        assert!(
+            book::load(&path).can_answer("d-1"),
+            "the answers given were not written down"
+        );
+
+        // The staging file cannot be cleared: the book cannot be written.
+        let staging = path.with_extension("json.tmp");
+        std::fs::create_dir(&staging).expect("a blocking dir");
+        let (told, answered) = during_a_save(|book| book.set_grants("d-1", true, Some(true)));
+        assert_eq!(
+            told,
+            (200, true, false),
+            "a phone could approve a bot before the book that lets it was written"
+        );
+        assert!(
+            answered.is_err_and(|error| error.starts_with("phone_link_book_unsaved:")),
+            "a bot approval the book could not keep answered as done"
+        );
+        assert_eq!(
+            grants(),
+            (200, true, false),
+            "a bot approval the book could not keep was given"
+        );
+        std::fs::remove_dir(&staging).expect("the blocking dir goes");
+        assert!(
+            !book::load(&path).can_approve_bots("d-1"),
+            "a bot approval the book could not keep was written"
+        );
+        assert_eq!(
+            super::super::write_trust_of(&core, |book| book.set_grants("d-1", true, Some(true))),
+            Ok(()),
+            "a bot approval the book kept"
+        );
+        assert_eq!(
+            grants(),
+            (200, true, true),
+            "bot approval written down was not given"
+        );
+
+        assert_eq!(
+            during_a_save(|book| book.set_grants("d-1", false, None)),
+            ((200, false, false), Ok(())),
+            "a phone made read-only still answered while another save was in hand"
+        );
+        let written = book::load(&path);
+        assert!(
+            !written.can_answer("d-1") && !written.can_approve_bots("d-1"),
+            "a phone made read-only was not written down"
+        );
+        assert_eq!(
+            during_a_save(|book| {
+                book.revoke("d-1");
+            }),
+            ((401, false, false), Ok(())),
+            "a phone revoked was still served while another save was in hand"
+        );
+        assert!(
+            book::load(&path).devices.is_empty(),
+            "the revoke was not written down"
+        );
     }
 
     #[test]

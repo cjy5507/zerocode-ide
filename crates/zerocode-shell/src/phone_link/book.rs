@@ -146,6 +146,18 @@ pub(crate) struct DeviceView {
     pub(crate) needs_reapproval: bool,
 }
 
+/// What a person's change in trust gave one phone that its book did not,
+/// held back from the phone until a book that gives it is written
+/// ([`Book::hold_back`], [`Book::give`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Given {
+    id: String,
+    /// The token the phone held when it was given this.
+    token_hash: String,
+    answers: bool,
+    approves: bool,
+}
+
 pub(crate) fn token_hash(token: &str) -> String {
     let digest = Sha256::digest(token.as_bytes());
     let mut out = String::with_capacity(64);
@@ -254,6 +266,66 @@ impl Book {
             self.set_can_approve_bots(id, allowed);
         }
         self.set_can_answer(id, can_answer);
+    }
+
+    /// A person's `change` made to a copy of this book. This book takes at
+    /// once what the change takes away — each phone it no longer holds,
+    /// answers or bot approval it no longer gives — and none of what it
+    /// gives. Answers the copy, and what the copy gives that this book does
+    /// not, phone by phone, for [`Self::give`] once the copy is written.
+    pub(crate) fn hold_back(&mut self, change: impl FnOnce(&mut Book)) -> (Book, Vec<Given>) {
+        let mut changed = self.clone();
+        change(&mut changed);
+        let given = changed
+            .devices
+            .iter()
+            .filter_map(|now| {
+                let was = self.devices.iter().find(|was| was.id == now.id)?;
+                let answers = now.can_answer && !was.can_answer;
+                let approves = now.can_answer
+                    && now.can_approve_bots
+                    && !(was.can_answer && was.can_approve_bots);
+                (answers || approves).then(|| Given {
+                    id: now.id.clone(),
+                    token_hash: now.token_hash.clone(),
+                    answers,
+                    approves,
+                })
+            })
+            .collect();
+        self.devices
+            .retain(|device| changed.devices.iter().any(|kept| kept.id == device.id));
+        for device in &mut self.devices {
+            if let Some(kept) = changed.devices.iter().find(|kept| kept.id == device.id) {
+                device.can_answer &= kept.can_answer;
+                device.can_approve_bots &= kept.can_approve_bots;
+            }
+        }
+        (changed, given)
+    }
+
+    /// Give what [`Self::hold_back`] held back, once a book that gives it is
+    /// written: answers, then bot approval, each to the phone it was given
+    /// to while this book still holds that phone under the same token. A
+    /// phone revoked meanwhile takes nothing, bot approval needs answers the
+    /// phone still holds, and a phone that waits to be allowed again takes
+    /// nothing.
+    pub(crate) fn give(&mut self, given: &[Given]) {
+        for one in given {
+            let holds = self
+                .devices
+                .iter()
+                .any(|device| device.id == one.id && device.token_hash == one.token_hash);
+            if !holds {
+                continue;
+            }
+            if one.answers {
+                self.set_can_answer(&one.id, true);
+            }
+            if one.approves {
+                self.set_can_approve_bots(&one.id, true);
+            }
+        }
     }
 
     /// Grant or take back sending work to an agent, for this phone under the
@@ -1129,6 +1201,72 @@ mod tests {
             serde_json::to_string(&book).expect("json"),
             before,
             "a phone allowed again left its wait in the file"
+        );
+    }
+
+    /// A person's change takes away at once and gives nothing until it is
+    /// written: the book takes only what the change took, and the copy it
+    /// answers holds the rest. Once written, a grant reaches only the phone
+    /// it was given to — still in the book under the same token, and still
+    /// able to take it.
+    #[test]
+    fn a_change_takes_away_at_once_and_gives_only_the_phone_it_was_given_to_once_written() {
+        let mut book = Book::default();
+        for id in ["d1", "d2", "d3", "d4", "d5"] {
+            book.pair("Phone", &format!("fixture-{id}"), id.into(), 10);
+        }
+        assert!(book.set_can_answer("d1", true) && book.set_can_approve_bots("d1", true));
+        assert!(book.set_can_answer("d4", true) && book.set_can_answer("d5", true));
+        let (written, given) = book.hold_back(|changed| {
+            changed.set_grants("d1", false, None);
+            changed.set_grants("d2", true, None);
+            changed.set_grants("d3", true, None);
+            changed.set_grants("d4", true, Some(true));
+            changed.set_grants("d5", true, Some(true));
+        });
+        assert!(
+            !book.can_answer("d1") && !book.can_approve_bots("d1"),
+            "what the change took away was not taken at once"
+        );
+        assert!(
+            !book.can_answer("d2")
+                && !book.can_answer("d3")
+                && !book.can_approve_bots("d4")
+                && !book.can_approve_bots("d5"),
+            "what the change gave was given before it was written"
+        );
+        assert!(
+            !written.can_answer("d1")
+                && written.can_answer("d2")
+                && written.can_answer("d3")
+                && written.can_approve_bots("d4")
+                && written.can_approve_bots("d5"),
+            "the copy to write is not the book as the change left it"
+        );
+
+        // Meanwhile one phone is revoked, another token comes to stand under
+        // one row, and one phone is made read-only.
+        assert!(book.revoke("d2"));
+        book.devices
+            .iter_mut()
+            .find(|row| row.id == "d3")
+            .expect("d3")
+            .token_hash = token_hash("fixture-other");
+        assert!(book.set_can_answer("d4", false));
+        book.give(&given);
+        assert!(
+            !book.devices.iter().any(|row| row.id == "d2"),
+            "a phone revoked meanwhile came back"
+        );
+        assert!(!book.can_answer("d3"), "a grant reached another token");
+        assert!(
+            !book.can_approve_bots("d4"),
+            "bot approval reached a phone made read-only meanwhile"
+        );
+        assert!(!book.can_answer("d1"), "what the change took came back");
+        assert!(
+            book.can_answer("d5") && book.can_approve_bots("d5"),
+            "a grant written down was not given"
         );
     }
 }

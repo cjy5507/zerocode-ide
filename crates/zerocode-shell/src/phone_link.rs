@@ -202,51 +202,14 @@ const TRUST_UNSAVED: &str = "phone_link_book_unsaved: this PC could not write th
     what it gave was not kept. Try the change again.";
 
 /// A person's change in a phone's trust, answered as the book's write went
-/// ([`Core::try_save`]); a memory book writes nothing and answers done. When
-/// the book could not be written, what the change took away stays taken
-/// while the window runs, and the answers and bot approval it gave are taken
-/// back.
-fn write_trust_of(core: &Core, change: impl FnOnce(&mut Book)) -> Result<(), String> {
-    let given = core
-        .book
-        .lock()
-        .map(|mut book| {
-            let before = book.views();
-            change(&mut book);
-            grants_given(&before, &book.views())
-        })
-        .unwrap_or_default();
-    if core.try_save().is_ok() {
-        return Ok(());
-    }
-    if let Ok(mut book) = core.book.lock() {
-        for (id, answers, approves) in given {
-            if answers {
-                book.set_can_answer(&id, false);
-            }
-            if approves {
-                book.set_can_approve_bots(&id, false);
-            }
-        }
-    }
-    Err(TRUST_UNSAVED.to_string())
-}
-
-/// The phones `after` lets answer or approve a bot where `before` did not:
-/// each phone's id, whether answers were given, whether bot approval was.
-fn grants_given(before: &[DeviceView], after: &[DeviceView]) -> Vec<(String, bool, bool)> {
-    after
-        .iter()
-        .filter_map(|now| {
-            let (answered, approved) = before
-                .iter()
-                .find(|was| was.id == now.id)
-                .map_or((false, false), |was| (was.can_answer, was.can_approve_bots));
-            let answers = now.can_answer && !answered;
-            let approves = now.can_approve_bots && !approved;
-            (answers || approves).then(|| (now.id.clone(), answers, approves))
-        })
-        .collect()
+/// ([`Core::try_save_change`]); a memory book writes nothing and answers
+/// done. What the change takes away goes at once and stays taken while the
+/// window runs, written or not; the answers and bot approval it gives reach
+/// the phone only once the book that gives them is written, so a change the
+/// book could not keep never gave them.
+fn write_trust_of(core: &Core, change: impl Fn(&mut Book)) -> Result<(), String> {
+    core.try_save_change(change)
+        .map_err(|_| TRUST_UNSAVED.to_string())
 }
 
 /// The book's half of turning off: the window's mappings taken down, the
@@ -1734,21 +1697,19 @@ impl Active {
     }
 
     /// Change the road's book. The Tailscale road's and the phone app's are
-    /// written down, the phone app's in `home`, and a change the phone app's
-    /// book cannot keep ends its pairings instead ([`app::Home::persist`]);
-    /// one the Tailscale road's book cannot keep answers [`TRUST_UNSAVED`]
-    /// ([`write_trust_of`]).
+    /// written down, the phone app's in `home`, and what a change gives
+    /// reaches a phone only once written. A change the phone app's book
+    /// cannot keep ends its pairings instead
+    /// ([`app::Home::persist_change`]); one the Tailscale road's book cannot
+    /// keep answers [`TRUST_UNSAVED`] ([`write_trust_of`]).
     fn write_book(
         &self,
         home: Option<&app::Home>,
-        change: impl FnOnce(&mut Book),
+        change: impl Fn(&mut Book),
     ) -> Result<(), String> {
-        match self {
-            Self::Tls(serving) if serving.app.is_some() => {
-                if let Ok(mut book) = serving.core.book.lock() {
-                    change(&mut book);
-                }
-                home.map_or(Ok(()), |home| home.persist(&serving.core))
+        match (self, home) {
+            (Self::Tls(serving), Some(home)) if serving.app.is_some() => {
+                home.persist_change(&serving.core, change)
             }
             _ => write_trust_of(self.core(), change),
         }
@@ -1980,12 +1941,12 @@ pub(crate) async fn phone_link_new_code() -> Result<PairingCode, String> {
 /// app's book ([`Active::write_book`]). Answers that road. After the window's
 /// close ended the phone app's road, its book takes no write, and the change
 /// ends that road's trust as one its book cannot keep does
-/// ([`app::Home::persist`]).
+/// ([`app::Home::persist_change`]).
 fn change_trust(
     roads: &road::Roads,
     link: impl FnOnce() -> Result<&'static Link, String>,
     home: Option<&app::Home>,
-    change: impl FnOnce(&mut Book),
+    change: impl Fn(&mut Book),
 ) -> Result<Active, String> {
     let active = match roads.serving_unless_app_closed() {
         Ok(Some(serving)) => Active::Tls(serving),

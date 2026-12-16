@@ -255,12 +255,17 @@ impl Home {
     }
 
     /// A change in trust the person made — a phone revoked, a grant given or
-    /// taken back — written down. When the book cannot be written the trust
+    /// taken back — written down, and what it gives given only once written
+    /// ([`Core::try_save_change`]). When the book cannot be written the trust
     /// ends instead — in this run, and on disk as far as the disk and the
     /// store let it ([`Self::end_trust`]) — and the change answers
     /// [`UNSAVED`].
-    pub(super) fn persist(&self, core: &Core) -> Result<(), String> {
-        if core.try_save().is_ok() {
+    pub(super) fn persist_change(
+        &self,
+        core: &Core,
+        change: impl Fn(&mut book::Book),
+    ) -> Result<(), String> {
+        if core.try_save_change(change).is_ok() {
             return Ok(());
         }
         if let Ok(mut book) = core.book.lock() {
@@ -268,6 +273,13 @@ impl Home {
         }
         self.end_trust();
         Err(UNSAVED.to_string())
+    }
+
+    /// The book as a test changed it, written as a person's change is
+    /// ([`Self::persist_change`]).
+    #[cfg(test)]
+    pub(super) fn persist(&self, core: &Core) -> Result<(), String> {
+        self.persist_change(core, |_| {})
     }
 
     /// Under the book's write lock, so no write of the closed core lands
@@ -3540,6 +3552,237 @@ mod tests {
         roads.shut();
     }
 
+    /// A grant the person gives a phone — answers to a phone that only
+    /// reads, bot approval to one that answers — reaches it only once the
+    /// book that gives it is sealed and written. While the store takes that
+    /// seal the road's book is free, no other save runs, the phone is told
+    /// what it was told before, and the other phone what it was; what a
+    /// change takes away is gone already. A grant whose seal the store
+    /// refuses never reaches the phone: the road's trust ends instead.
+    #[tokio::test]
+    async fn a_grant_reaches_the_phone_only_once_written_and_one_the_store_refused_never_does() {
+        type Grants = (u16, bool, bool);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Arc::new(MemorySecretStore::default());
+        let pc = Arc::new(Pc::default());
+        start_with_approver(&home_in(dir.path(), &store, true, None), &pc);
+        let saving = Arc::new(Mutex::new(()));
+        // The store as the road reaches it for a write: armed with a core, it
+        // first notes what that core tells each phone it may do, and whether
+        // another save could run.
+        let watch: Arc<Mutex<Option<Arc<Core>>>> = Arc::default();
+        let noted: Arc<Mutex<Vec<(Grants, Grants, bool)>>> = Arc::default();
+        let (watched, noting, kept, window, writing) = (
+            Arc::clone(&watch),
+            Arc::clone(&noted),
+            Arc::clone(&store),
+            Arc::clone(&pc),
+            Arc::clone(&saving),
+        );
+        let home = Home {
+            secrets: Arc::new(move || {
+                let armed = watched.lock().unwrap().take();
+                if let Some(core) = armed {
+                    drop(
+                        core.book
+                            .try_lock()
+                            .expect("the road's book is free while the seal is written"),
+                    );
+                    let other_save = writing.try_lock().is_ok();
+                    noting.lock().unwrap().push((
+                        grants(&core, &window, PHONE_TOKEN),
+                        grants(&core, &window, ANSWERER_TOKEN),
+                        other_save,
+                    ));
+                }
+                VerifiedSecretStore::with_store(Arc::clone(&kept) as Arc<dyn SecretStore>)
+            }),
+            saving: Arc::clone(&saving),
+            ..home_in(dir.path(), &store, false, None)
+        };
+        let roads = Roads::new();
+        let serving = up(&roads, &home, &pc, false).expect("a restart after a close");
+        let core = Arc::clone(&serving.core);
+        assert_eq!(grants(&core, &pc, PHONE_TOKEN), (200, true, true));
+        assert_eq!(grants(&core, &pc, ANSWERER_TOKEN), (200, true, false));
+        // The person's press, as `phone_link_set_device_can_answer` makes it:
+        // its answer, and what was noted while its seal was written.
+        let press = |change: BookChange<()>| {
+            *watch.lock().unwrap() = Some(Arc::clone(&core));
+            let answered = change_trust(&roads, tailscale_road, Some(&home), change).err();
+            let seen: Vec<(Grants, Grants, bool)> = noted.lock().unwrap().drain(..).collect();
+            (answered, seen)
+        };
+
+        assert_eq!(
+            press(|book: &mut book::Book| book.set_grants(PHONE, false, None)),
+            (None, vec![((200, false, false), (200, true, false), false)]),
+            "while a phone made read-only was written, it still answered, the other phone \
+             changed, or another save ran"
+        );
+        assert_eq!(
+            press(|book: &mut book::Book| book.set_grants(PHONE, true, None)),
+            (None, vec![((200, false, false), (200, true, false), false)]),
+            "a phone could answer before the book that lets it was written"
+        );
+        assert_eq!(
+            grants(&core, &pc, PHONE_TOKEN),
+            (200, true, false),
+            "answers written down were not given"
+        );
+        assert_eq!(
+            press(|book: &mut book::Book| book.set_grants(PHONE, true, Some(true))),
+            (None, vec![((200, true, false), (200, true, false), false)]),
+            "a phone could approve a bot before the book that lets it was written"
+        );
+        assert_eq!(
+            grants(&core, &pc, PHONE_TOKEN),
+            (200, true, true),
+            "bot approval written down was not given"
+        );
+        let written = book::load(&home.path);
+        assert!(
+            written.can_answer(PHONE) && written.can_approve_bots(PHONE),
+            "the grants given were not written down"
+        );
+
+        store.fail(SecretOperation::Write, SecretStoreErrorKind::Unavailable);
+        assert_eq!(
+            press(|book: &mut book::Book| book.set_grants(ANSWERER, true, Some(true))),
+            (
+                Some(UNSAVED.to_string()),
+                vec![((200, true, true), (200, true, false), false)]
+            ),
+            "a bot approval whose seal the store refused reached the phone while it was tried"
+        );
+        store.allow(SecretOperation::Write);
+        assert_eq!(
+            grants(&core, &pc, ANSWERER_TOKEN).0,
+            401,
+            "a grant the store refused left its phone trusted"
+        );
+        roads.shut();
+    }
+
+    /// A phone revoked while a grant to it is written stays revoked: the
+    /// revoke takes it away at once, the grant's write gives it nothing
+    /// back, and the revoke is written after it. What changed in the book
+    /// meanwhile without a write of its own — a phone that paired, another
+    /// phone's grant to send work — stays as it is.
+    #[tokio::test]
+    async fn a_phone_revoked_while_a_grant_to_it_is_written_stays_revoked() {
+        use std::sync::mpsc::{Receiver, Sender, channel};
+
+        const NEWCOMER_TOKEN: &str = "fixture-token-newcomer";
+        const NEWCOMER: &str = "d-newcomer";
+        type Watch = Option<(Arc<Core>, Sender<()>, Receiver<()>)>;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Arc::new(MemorySecretStore::default());
+        let pc = Arc::new(Pc::default());
+        start_with_approver(&home_in(dir.path(), &store, true, None), &pc);
+        // The store as the road reaches it for a write: armed with a core and
+        // a revoke's two ends, it lets the revoke be pressed, waits until the
+        // revoke has taken its phone away, changes the book as a pairing and
+        // a grant to send work do, and notes what the revoked phone is told.
+        let watch: Arc<Mutex<Watch>> = Arc::default();
+        let noted: Arc<Mutex<Vec<u16>>> = Arc::default();
+        let (watched, noting, kept, window) = (
+            Arc::clone(&watch),
+            Arc::clone(&noted),
+            Arc::clone(&store),
+            Arc::clone(&pc),
+        );
+        let home = Home {
+            secrets: Arc::new(move || {
+                let armed = watched.lock().unwrap().take();
+                if let Some((core, press, taken)) = armed {
+                    press
+                        .send(())
+                        .expect("the revoke waits for the grant's seal");
+                    taken.recv().expect("the revoke took its phone away");
+                    {
+                        let mut book = core.book.lock().unwrap();
+                        book.pair("Newcomer", NEWCOMER_TOKEN, NEWCOMER.into(), 1_000);
+                        assert!(book.set_can_instruct(PHONE, true));
+                    }
+                    noting
+                        .lock()
+                        .unwrap()
+                        .push(status_of(&core, &window, ANSWERER_TOKEN).0);
+                }
+                VerifiedSecretStore::with_store(Arc::clone(&kept) as Arc<dyn SecretStore>)
+            }),
+            ..home_in(dir.path(), &store, false, None)
+        };
+        let roads = Roads::new();
+        let serving = up(&roads, &home, &pc, false).expect("a restart after a close");
+        let core = Arc::clone(&serving.core);
+        let (press, pressing) = channel();
+        let (took, taken) = channel();
+        *watch.lock().unwrap() = Some((Arc::clone(&core), press, taken));
+        let (roads_at, home_at) = (&roads, &home);
+        let (granted, revoked) = std::thread::scope(|scope| {
+            let revoking = scope.spawn(move || {
+                pressing
+                    .recv()
+                    .map_err(|_| "the grant's seal was never written".to_string())?;
+                change_trust(
+                    roads_at,
+                    tailscale_road,
+                    Some(home_at),
+                    |book: &mut book::Book| {
+                        let _ = took.send(());
+                        book.revoke(ANSWERER);
+                    },
+                )
+                .map(|_| ())
+            });
+            let granted = change_trust(
+                &roads,
+                tailscale_road,
+                Some(&home),
+                |book: &mut book::Book| book.set_grants(ANSWERER, true, Some(true)),
+            )
+            .map(|_| ());
+            // A seal never written leaves the revoke unpressed.
+            *watch.lock().unwrap() = None;
+            (granted, revoking.join().expect("the revoke"))
+        });
+
+        assert_eq!(granted, Ok(()), "the grant was not written");
+        assert_eq!(revoked, Ok(()), "the revoke was not written");
+        assert_eq!(
+            *noted.lock().unwrap(),
+            [401],
+            "a phone revoked while a grant to it was written was still served"
+        );
+        assert_eq!(
+            status_of(&core, &pc, ANSWERER_TOKEN).0,
+            401,
+            "the grant's write gave a revoked phone back"
+        );
+        assert_eq!(
+            grants(&core, &pc, PHONE_TOKEN),
+            (200, true, true),
+            "the other phone's grants changed"
+        );
+        assert!(
+            core.book.lock().unwrap().can_instruct(PHONE),
+            "a grant to send work given meanwhile went"
+        );
+        assert_eq!(
+            status_of(&core, &pc, NEWCOMER_TOKEN).0,
+            200,
+            "a phone that paired meanwhile went"
+        );
+        assert_eq!(
+            ids(&book::load(&home.path)),
+            [PHONE, NEWCOMER],
+            "the revoke was not written after the grant"
+        );
+        roads.shut();
+    }
+
     /// Allowing a phone again reaches only a phone the phone app's open road
     /// holds waiting: another road's phone, a phone that does not wait or no
     /// such phone, and any phone of a road turned off are refused, and
@@ -3758,10 +4001,11 @@ mod tests {
         Err(TAILSCALE_ROAD.to_string())
     }
 
-    /// The person's changes in [`PHONE`]'s trust, as `phone_link_revoke` and
-    /// `phone_link_set_device_can_answer` make them: a revoke, its bot
-    /// approval taken back, and the phone made read-only.
-    fn trust_changes() -> [(&'static str, BookChange<()>); 3] {
+    /// The person's changes in trust, as `phone_link_revoke` and
+    /// `phone_link_set_device_can_answer` make them: [`PHONE`] revoked, its
+    /// bot approval taken back, or the phone made read-only, and bot
+    /// approval given to the other phone, which answers.
+    fn trust_changes() -> [(&'static str, BookChange<()>); 4] {
         [
             ("a revoke", |book: &mut book::Book| {
                 book.revoke(PHONE);
@@ -3771,6 +4015,9 @@ mod tests {
             }),
             ("a phone made read-only", |book: &mut book::Book| {
                 book.set_grants(PHONE, false, None);
+            }),
+            ("a bot approval given", |book: &mut book::Book| {
+                book.set_grants(ANSWERER, true, Some(true));
             }),
         ]
     }
