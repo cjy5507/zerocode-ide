@@ -836,9 +836,13 @@ fn chips_count_an_asked_task_as_its_line_does_and_look_for_its_files_alone() {
         .into_iter()
         .find(|line| line.task == "t-2")
         .expect("t-2's line");
-    let before = super::super::files_looked_for_on_this_thread();
-    let chips = bench.store.chips(&BTreeSet::from(["t-2".to_string()]));
-    let looked = super::super::files_looked_for_on_this_thread() - before;
+    let mut looked = 0;
+    let chips = bench
+        .store
+        .chips_with(&BTreeSet::from(["t-2".to_string()]), |row| {
+            looked += 1;
+            is_gone(row)
+        });
     let held = &chips["t-2"];
     assert_eq!(
         (held.parts, held.attempts, held.pairs, held.singles),
@@ -874,9 +878,11 @@ fn records_are_the_rows_under_the_folders_asked_and_only_their_files_are_looked_
     for at in 0..4 {
         record(&format!("theirs/{at}.md"), &theirs);
     }
-    let before = super::super::files_looked_for_on_this_thread();
-    let records = bench.store.loose(&[ours], 0, 10);
-    let looked = super::super::files_looked_for_on_this_thread() - before;
+    let mut looked = 0;
+    let records = bench.store.loose_with(&[ours], 0, 10, |row| {
+        looked += 1;
+        is_gone(row)
+    });
     let ids: Vec<&str> = records.iter().map(|row| row.id.as_str()).collect();
     assert_eq!(ids, [kept.as_str()], "the record still under our folder");
     assert_eq!(
@@ -963,9 +969,11 @@ fn measure_the_listing_by_task_a_bundle_and_the_summary_of_a_long_log() {
     // The flow's chips for the tasks in view — thirty, the weight its window
     // test draws (`ui/tests/artifact-flow.mjs`) — and the files looked for.
     let in_view: BTreeSet<String> = (0..30).map(|at| format!("t-{at}")).collect();
-    let looked = super::super::files_looked_for_on_this_thread();
-    let _ = bench.store.chips(&in_view);
-    let chips_looked_for = super::super::files_looked_for_on_this_thread() - looked;
+    let mut chips_looked_for = 0;
+    let _ = bench.store.chips_with(&in_view, |row| {
+        chips_looked_for += 1;
+        is_gone(row)
+    });
     let (chips_ms, chips_bytes) =
         timed(&|| serde_json::to_vec(&bench.store.chips(&in_view)).map_or(0, |held| held.len()));
     // The first reading of a task opens its files; the ones after it find what

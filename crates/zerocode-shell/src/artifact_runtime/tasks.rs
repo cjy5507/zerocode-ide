@@ -670,6 +670,16 @@ impl Store {
     /// report's three lines come from the excerpt the catalog keeps. A task no
     /// row names has no entry.
     pub(crate) fn chips(&self, tasks: &BTreeSet<String>) -> BTreeMap<String, Chips> {
+        self.chips_with(tasks, is_gone)
+    }
+
+    /// [`Self::chips`], asking `is_gone` whether a row's file is gone — the
+    /// store's own, or a test's that counts the files looked for (t-192658).
+    fn chips_with(
+        &self,
+        tasks: &BTreeSet<String>,
+        mut is_gone: impl FnMut(&Artifact) -> bool,
+    ) -> BTreeMap<String, Chips> {
         let index = self.index.lock().unwrap_or_else(PoisonError::into_inner);
         let mut gathered: BTreeMap<&str, (Gathering<'_>, Vec<&Artifact>)> = BTreeMap::new();
         for row in index.rows.values() {
@@ -715,6 +725,18 @@ impl Store {
     /// most `limit`. A row whose file is gone is not one, and a Computer Use
     /// session stands as its step log, not as every picture it took.
     pub(crate) fn loose(&self, roots: &[PathBuf], since_ms: i64, limit: usize) -> Vec<Artifact> {
+        self.loose_with(roots, since_ms, limit, is_gone)
+    }
+
+    /// [`Self::loose`], asking `is_gone` whether a row's file is gone, as
+    /// [`Self::chips_with`] does.
+    fn loose_with(
+        &self,
+        roots: &[PathBuf],
+        since_ms: i64,
+        limit: usize,
+        mut is_gone: impl FnMut(&Artifact) -> bool,
+    ) -> Vec<Artifact> {
         if roots.is_empty() || limit == 0 {
             return Vec::new();
         }
