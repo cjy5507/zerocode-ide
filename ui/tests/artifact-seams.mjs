@@ -191,20 +191,21 @@ export async function testArtifactSeams(browser, origin, ok) {
       for (let tries = 0; tries < 100 && !artifactCardNodeFor("p-home-old"); tries += 1) await new Promise((done) => setTimeout(done, 20));
       await window.__PAINTED__();
       const view = artifactsView();
-      const badge = artifactCardNodeFor("p-home-old")?.querySelector(".artifact-card-cited") ?? null;
-      const reader = () => (view.querySelector(".artifact-cited").hidden ? "" : view.querySelector(".artifact-cited-head").textContent);
-      const seen = {
-        asking: artifactAsking, tab: artifactFilter.tab, order: artifactOrder.join(","),
-        cited: badge ? (badge.hidden ? "" : badge.textContent) : null,
+      const badge = () => {
+        const cited = artifactCardNodeFor("p-home-old")?.querySelector(".artifact-card-cited") ?? null;
+        return cited ? (cited.hidden ? "" : cited.textContent) : null;
       };
-      selectArtifact(view, "p-home-old");
+      const reader = () => (view.querySelector(".artifact-cited").hidden ? "" : view.querySelector(".artifact-cited-head").textContent);
+      const seen = { asking: artifactAsking, tab: artifactFilter.tab, order: artifactOrder.join(","), cited: badge() };
+      // Picked as the reader's jump picks it: the narrower grid brings the card into view.
+      selectArtifact(view, "p-home-old", { reveal: true });
       await window.__PAINTED__();
       seen.reader = reader();
       window.__HELD__.artifact_citations.pass();
       window.__HELD__.artifact_flow.pass();
       for (let tries = 0; tries < 200 && artifactAsking; tries += 1) await new Promise((done) => setTimeout(done, 20));
       await window.__PAINTED__();
-      seen.after = { asking: artifactAsking, error: artifactError, picked: artifactSelectedId, reader: reader() };
+      seen.after = { asking: artifactAsking, error: artifactError, picked: artifactSelectedId, cited: badge(), reader: reader() };
       // The door's cards are read below with nothing picked.
       selectArtifact(view, null);
       await window.__PAINTED__();
@@ -217,8 +218,8 @@ export async function testArtifactSeams(browser, origin, ok) {
       JSON.stringify(held),
     );
     ok(
-      "when they come the reader lists the pages that name the card picked meanwhile, and that card is still the one picked",
-      held.after.asking === false && held.after.error === null && held.after.picked === "p-home-old"
+      "when they come the count lands on the card and the reader lists the pages that name it, and the card picked meanwhile is still the one picked",
+      held.after.asking === false && held.after.error === null && held.after.picked === "p-home-old" && held.after.cited === "2"
         && held.after.reader === "이 아티팩트를 말하는 지식 페이지 2",
       JSON.stringify(held),
     );

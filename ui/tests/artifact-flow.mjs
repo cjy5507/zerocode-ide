@@ -59,9 +59,10 @@ const SETTLED_MS = 300;
 /* How long a first read may take to draw while one answer is held: the fake runtime answers the rest at once. */
 const HELD_DRAW_MS = 2000;
 
-/* Hold the runtime's next answer to one command until the test lets it go (t-192857): that ask waits, every later one
- * answers at once. A command the suite never stood answers `empty` — for the citations `{}`, a vault in which no page
- * names an artifact. `window.__HELD__[name]` counts the asks and lets the held one pass or be refused. */
+/* Hold the runtime's next answer to one command until the test lets it go (t-192857): that ask is answered as the
+ * runtime would have answered it then, and the answer is delivered late; every later ask answers at once. A command
+ * the suite never stood answers `empty` — for the citations `{}`, a vault in which no page names an artifact.
+ * `window.__HELD__[name]` counts the asks and lets the held one pass or be refused. */
 export function holdAnswer(page, name, empty) {
   return page.evaluate(({ name, empty }) => {
     const answer = window.__ANSWER__[name] ?? (() => empty);
@@ -73,7 +74,8 @@ export function holdAnswer(page, name, empty) {
     (window.__HELD__ ??= {})[name] = hold;
     window.__ANSWER__[name] = (args, options) => {
       hold.asks += 1;
-      return hold.asks === 1 ? held.then(() => answer(args, options)) : answer(args, options);
+      const said = answer(args, options);
+      return hold.asks === 1 ? held.then(() => said) : said;
     };
   }, { name, empty });
 }
@@ -916,14 +918,18 @@ export async function testArtifactFlow(browser, origin, ok) {
     // A window of its own, so the flow's tab is read for the first time: while the flow is out the tab stays the flow's
     // and falls back to the pages only once the flow is refused. Then the catalog moves with the flow held again, the
     // person picks another project meanwhile, and the held answer — the project left behind — arrives last.
+    const standAlone = async () => {
+      const one = await openWindowTestPage(browser, origin);
+      await one.page.setViewportSize(REAL_WINDOW);
+      await installHarnessWaits(one.page);
+      await standCatalog(one.page);
+      await standTasks(one.page);
+      await standFlow(one.page);
+      return one;
+    };
     const harbor = "/tmp/zerocode-window-other/harbor";
-    const second = await openWindowTestPage(browser, origin);
+    const second = await standAlone();
     try {
-      await second.page.setViewportSize(REAL_WINDOW);
-      await installHarnessWaits(second.page);
-      await standCatalog(second.page);
-      await standTasks(second.page);
-      await standFlow(second.page);
       await holdAnswer(second.page, "artifact_flow", null);
       const waited = await second.page.evaluate(async ({ other, wait }) => {
         projects = [...projects, { name: "harbor", path: other, worktrees: [{ path: other, branch: "main", base: "", is_main: true, active: false, is_folder: false }] }];
@@ -963,6 +969,43 @@ export async function testArtifactFlow(browser, origin, ok) {
       ok("the held flows raise no browser errors", second.faults.length === 0, second.faults.join("\n"));
     } finally {
       await second.page.close();
+    }
+
+    /* ---- the ledger moves while the first read's answer is out (t-192857) ------------------------------- */
+    // The first read's own flow answer — or the citations it once waited for before writing its flow — is held; the
+    // ledger moves once in the same project, and the flow asked again arrives first and is drawn. When the held answer
+    // comes, the older flow is not drawn back over the newer one.
+    const NEWER = "원장이 움직인 뒤에 다시 물은 흐름이 먼저 왔다";
+    for (const held of ["artifact_flow", "artifact_citations"]) {
+      const one = await standAlone();
+      try {
+        await holdAnswer(one.page, held, held === "artifact_citations" ? {} : null);
+        const moved = await one.page.evaluate(async ({ held, newer, wait }) => {
+          const said = () => artifactsView()?.querySelector('.artifact-flow-item[data-task="t-501"] .artifact-flow-words')?.textContent ?? null;
+          dropTab("artifacts");
+          Object.assign(artifactFilter, { tab: ARTIFACT_FLOW_TAB, query: "", origin: null, project: null, agent: null, period: "all", showMissing: false });
+          artifactTabPicked = false;
+          el("nav-artifacts").click();
+          await window.__UNTIL__(() => window.__HELD__[held].asks === 1 && window.__FLOW__.asks.length === 1, "the first read's asks", wait).catch(() => {});
+          await window.__PAINTED__();
+          const older = said();
+          window.__FLOW__.flow.next.tasks.find((line) => line.task === "t-501").said = newer;
+          for (const speak of window.__LISTENERS__["ledger:changed"] ?? []) speak({ payload: null });
+          await window.__UNTIL__(() => said() === newer, "the flow the ledger moved", wait).catch(() => {});
+          const before = said();
+          window.__HELD__[held].pass();
+          await window.__UNTIL__(() => !artifactAsking, "the held answer", wait).catch(() => {});
+          await window.__PAINTED__();
+          return { older, before, after: said(), asks: window.__FLOW__.asks.length, asking: artifactAsking, error: artifactError };
+        }, { held, newer: NEWER, wait: HELD_DRAW_MS });
+        const what = held === "artifact_flow" ? "own flow" : "citations";
+        ok(`with the first read's ${what} held, the flow the ledger moved meanwhile is drawn, and stays drawn when the held answer comes`,
+          moved.before === NEWER && moved.after === NEWER && moved.asks === 2 && moved.asking === false && moved.error === null,
+          JSON.stringify(moved));
+        ok(`the first read with its ${what} held raises no browser errors`, one.faults.length === 0, one.faults.join("\n"));
+      } finally {
+        await one.page.close();
+      }
     }
 
     ok("the flow raises no browser errors", faults.length === 0, faults.join("\n"));
