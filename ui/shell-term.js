@@ -7786,36 +7786,21 @@ const worktreesWithSavedTabs = new Set();
  * read that workspace's stored set waits for it (`paneSaveSettled`). */
 const paneSavesInFlight = new Map();
 
-function paneSaveSettled(worktree) {
-  return paneSavesInFlight.get(worktree) ?? Promise.resolve();
+async function paneSaveSettled(worktree) {
+  while (paneSavesInFlight.has(worktree)) await paneSavesInFlight.get(worktree);
 }
 
 function persistPaneLayouts(worktree) {
   if (restoringPanes || !worktree) return;
-  const held = tabs
-    .filter(
-      (tab) =>
-        tab.kind === "term" &&
-        tab.worktree === worktree &&
-        // Orchestration owns this terminal's lifetime in its ledger. Saving
-        // it in the generic pane layout as well gives one shell two owners;
-        // after a restart the layout resurrects the old worker and the ledger
-        // opens its replacement beside it.
-        !tab.ledgerManaged &&
-        // SSH terminals belong to this window's visible workspace, but their
-        // session executes on a remote host. Restoring one as an ordinary local
-        // shell would silently change what the tab does after a restart.
-        !tab.remoteHost &&
-        // A tab still asleep is judged by the record it came from, which was
-        // judged by this same rule when it was written. Asking the live
-        // sessions about it would drop every restored agent tab the person
-        // has not opened yet — the exact tabs this file exists to keep.
-        (tab.asleep || tab.partialWake ||
-          !tab.agent ||
-          paneLeaves(tab.layout).some(
-            (term) => paneSessions.get(term)?.resumable || paneAgents.has(term),
-          )),
-    );
+  const held = tabs.filter(
+    (tab) =>
+      tab.kind === "term" &&
+      tab.worktree === worktree &&
+      !tab.ledgerManaged &&
+      !tab.remoteHost &&
+      (tab.asleep || tab.partialWake || !tab.agent ||
+        paneLeaves(tab.layout).some((term) => paneSessions.get(term)?.resumable || paneAgents.has(term))),
+  );
   // A ledger worker can arrive before its workspace's first read. Its own
   // tab is excluded above; an empty replacement would erase the unread set.
   if (!held.length && !worktreesWithSavedTabs.has(worktree)) return;
@@ -7827,19 +7812,53 @@ function persistPaneLayouts(worktree) {
     visit.retry?.();
     if (!visit.panesReady) return;
   }
+  const isUnread = () =>
+    !restoredWorkspaces.has(worktree) &&
+    !paneSetsBehind.has(worktree) &&
+    !worktreesWithSavedTabs.has(worktree) &&
+    !pendingPaneVisits.has(worktree);
+  if (isUnread()) {
+    const active = paneSavesInFlight.get(worktree);
+    if (active) return active;
+    const seeded = (async () => {
+      const layouts = await storedPaneLayouts(worktree);
+      if (!layouts) return;
+      if (isUnread()) {
+        worktreesWithSavedTabs.add(worktree);
+        const ids = new Set(tabs.filter((t) => t.kind === "term" && t.worktree === worktree && t.storedId != null).map((t) => t.storedId));
+        const records = layouts.filter((r) => r && (r.id == null || !ids.has(r.id)));
+        if (records.length) {
+          restoringPanes = true;
+          let made = [];
+          try {
+            const before = tabs.find((t) => t.kind === "term" && t.worktree === worktree) ?? null;
+            made = records.map((r) => openStoredTab(r, worktree, "restore-behind", { before }));
+          } finally {
+            restoringPanes = false;
+          }
+          const marked = made[records.findIndex((r) => r?.focused)] ?? null;
+          paneSetsBehind.set(worktree, marked?.id ?? null);
+          if (marked) activeTabByWorktree.set(worktree, marked.id);
+        }
+      }
+      if (paneSavesInFlight.get(worktree) === seeded) paneSavesInFlight.delete(worktree);
+      const next = persistPaneLayouts(worktree);
+      if (next && next !== seeded) await next;
+    })().catch(() => {}).finally(() => {
+      if (paneSavesInFlight.get(worktree) === seeded) paneSavesInFlight.delete(worktree);
+    });
+    paneSavesInFlight.set(worktree, seeded);
+    return seeded;
+  }
   worktreesWithSavedTabs.add(worktree);
   const turn = (paneSaveTurns.get(worktree) ?? 0) + 1;
   paneSaveTurns.set(worktree, turn);
   const saved = invoke("save_pane_layouts", { worktree, layouts: held.map(tabLayoutRecord) })
     .then((names) => {
-      // The name the file gave each tab, in the order sent (t-14036). A tab
-      // born in this session had none, so the stage could not say where it
-      // stood; once it has one, the stage's record is written again with it.
-      // Only the latest save's answer: two saves in flight each name a
-      // nameless tab, and the file keeps the later one's name.
       if (!Array.isArray(names) || paneSaveTurns.get(worktree) !== turn) return;
       let named = false;
       held.forEach((tab, at) => {
+        if (tab.worktree !== worktree) return;
         if (names[at] != null && tab.storedId !== names[at]) {
           tab.storedId = names[at];
           if (tab.asleep) tab.asleep.id = names[at];
@@ -7848,8 +7867,6 @@ function persistPaneLayouts(worktree) {
         }
       });
       if (named) {
-        // An assigned ID changes the stage snapshot, but is not another
-        // user change that should retry a failed stage read.
         const pending = pendingPaneVisits.get(worktree);
         if (pending) pending.stageSave = true;
         else persistStageLayouts({ worktree });
@@ -7860,6 +7877,7 @@ function persistPaneLayouts(worktree) {
       if (paneSavesInFlight.get(worktree) === saved) paneSavesInFlight.delete(worktree);
     });
   paneSavesInFlight.set(worktree, saved);
+  return saved;
 }
 
 
@@ -9104,7 +9122,7 @@ async function storedWakesSettled(worktree) {
  * `layout` of nothing. `asleep` holds the record they will be built from. */
 let asleepTabs = 0;
 
-function openStoredTab(record, worktree, road) {
+function openStoredTab(record, worktree, road, { before = null } = {}) {
   const tab = {
     // Not `termTabId` — there is no shell to name it after yet, and the id
     // has to be stable across the wake that gives it one.
@@ -9125,7 +9143,7 @@ function openStoredTab(record, worktree, road) {
   //
   // What comes back is the tab on the STRIP, not the object built above:
   // `openTab` seats a copy, and the restore mutates what it is handed.
-  return openTab(tab, { focus: false });
+  return openTab(tab, { focus: false, before });
 }
 
 /* A record's words by leaf ordinal, back onto shell ids — one reader for the
@@ -9245,13 +9263,12 @@ async function restoreWorktreeLayouts(
     }
     return held.length > 0;
   };
-  // Already on the strip — the boot put it there, and now somebody stepped
-  // in. Reading the file again would open every tab a second time; what a
-  // visit adds is the stage's seats, the eye, and the conversations that
-  // were left asleep.
-  if (paneSetsBehind.has(worktree)) {
-    if (behind) return true;
+  const restoreBehindSet = () => {
     const owned = tabs.filter((tab) => tab.worktree === worktree && tab.kind === "term");
+    if (behind) {
+      wakeStoredConversations(worktree, owned.filter((tab) => tab.asleep?.awake), null);
+      return true;
+    }
     if (inactive) {
       paneSetsBehind.delete(worktree);
       return seatInactive(owned);
@@ -9272,7 +9289,12 @@ async function restoreWorktreeLayouts(
     putRestoredEyeInFront(eye, road);
     wakeStoredConversations(worktree, owned, eye);
     return true;
-  }
+  };
+  // Already on the strip — the boot put it there, and now somebody stepped
+  // in. Reading the file again would open every tab a second time; what a
+  // visit adds is the stage's seats, the eye, and the conversations that
+  // were left asleep.
+  if (paneSetsBehind.has(worktree)) return restoreBehindSet();
   // Only entries that are records. The backend hands over a typed list, so
   // this costs nothing — but it runs at boot, and a file somebody edited must
   // not be able to stop the window on its way up.
@@ -9292,12 +9314,14 @@ async function restoreWorktreeLayouts(
   ).has(read.id);
   const layouts = stored ?? (await storedPaneLayouts(worktree));
   if (!layouts) return false;
-  const records = layouts
-    .filter(Boolean)
-    .filter((record) => record.id == null || !standing(record));
   // Asked again after the read: somebody may have stepped into this workspace
   // while it was in flight, and then the set is the visit's to put back.
   if (behind && restoredWorkspaces.has(worktree)) return false;
+  // Another read (e.g. a follow save) may have seeded the behind set during await.
+  if (paneSetsBehind.has(worktree)) return restoreBehindSet();
+  const records = layouts
+    .filter(Boolean)
+    .filter((record) => record.id == null || !standing(record));
   if (records.length === 0) {
     if (inactive) return seatInactive([]);
     return false;

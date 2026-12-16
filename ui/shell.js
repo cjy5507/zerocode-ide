@@ -21200,7 +21200,12 @@ function reseatTerm(term, extra) {
   // view, and move its ownership metadata as one operation.
   const previousWorktree = held.worktree;
   Object.assign(held, extra);
-  if (previousWorktree !== worktree) noteLeafLeft(term, held, road, `worktree ${worktree}`);
+  if (previousWorktree !== worktree) {
+    delete held.storedId;
+    if (held.asleep) delete held.asleep.id;
+    if (held.partialWake?.record) delete held.partialWake.record.id;
+    noteLeafLeft(term, held, road, `worktree ${worktree}`);
+  }
   if (previousWorktree && previousWorktree !== worktree) {
     persistPaneLayouts(previousWorktree);
   }
