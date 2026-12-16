@@ -8222,9 +8222,7 @@ async function refreshArtifacts() {
   artifactAsking = true;
   // 도착의 답은 그 도착을 싣고 물은 답뿐이다 — 이미 날아가던 답이 정하지 않는다.
   const landing = artifactLanding;
-  // 선 탭에 아직 설 것이 없으면(처음 읽기) 그 탭이 설 답 — 행과 작업의 줄, 흐름의 탭이면 흐름 — 이 오는 대로 그린다.
-  // 그 탭이 읽지 않는 인용과 흐름은 기다리지 않고, 그림 뒤에 오면 제가 그리는 자리만 다시 그린다. 이미 선 화면은
-  // 답을 다 모아 한 번 그린다.
+  // 선 탭이 비었을 때만(처음 읽기) 그 탭이 설 답이 오는 대로 일찍 그린다.
   const early = !landing && artifactTabIsEmpty();
   let painted = false;
   const standing = () => {
@@ -8250,7 +8248,6 @@ async function refreshArtifacts() {
       paintArtifactCards(view);
       paintArtifactDrawer(view);
     });
-    // 남은 둘을 적다 실패하면 그 말 — 목록의 실패처럼 화면의 오류가 된다.
     late = Promise.all([flowAsked, citedAsked]).then(() => null, (error) => String(error));
     let answer = await invoke("artifacts_list", { filter });
     // 잘렸다는 것을 처음 안 답은 전부의 답이었다 — 거르개를 실어 한 번 더 묻고,
@@ -8305,7 +8302,6 @@ async function refreshArtifacts() {
     indexArtifactTasks();
     forgetArtifactBundles();
     noteArtifactTasks(await tasksAsked);
-    // 흐름의 탭은 흐름이 설 답이다. 이미 선 화면은 남은 답까지 다 모은 뒤에 그린다.
     if (early && artifactFilter.tab === ARTIFACT_FLOW_TAB) await flowAsked;
     artifactError = early ? null : await late;
   } catch (error) {
@@ -8338,8 +8334,7 @@ async function refreshArtifacts() {
       if (artifactListing.filtered) artifactAskAgain = true;
     }
   }
-  // 선 탭이 아직 비었으면 남은 답까지 모은 뒤에 그린다 — 빈 화면을 먼저 한 번 그리지 않는다. 묻는 동안은 남은 답이
-  // 다 올 때까지다: 그 사이의 다시 읽기 청은 그 뒤에 한 번 묻는다. 그림 뒤에 남은 답을 적다 실패했으면 그 말을 그린다.
+  // 아직 빈 탭은 남은 답까지 기다린다 — 빈 화면을 먼저 그리지 않는다.
   try {
     if (artifactError === null && artifactTabIsEmpty()) artifactError = await late;
     void paintArtifactsView();

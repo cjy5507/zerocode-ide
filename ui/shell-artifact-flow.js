@@ -122,8 +122,7 @@ let artifactFlowSaid = "";
 let artifactFlowAskedFor = "";
 let artifactFlowAsking = false;
 let artifactFlowAgain = false;
-/* 흐름의 물음에 매기는 번호와 마지막으로 적은 답의 번호 — 늦게 온 옛 답이 뒤에 물은 답을 덮지 않게(작업 줄의
- * 물음처럼). 카탈로그를 다시 읽는 길과 원장 · 거르개가 다시 묻는 길이 같은 번호를 쓴다. */
+/* 물음의 번호와 마지막으로 적은 답의 번호 — 그 답보다 먼저 물은 답만 버린다(마지막 물음과 견주지 않는다). */
 let artifactFlowAskSerial = 0;
 let artifactFlowNotedSerial = 0;
 /* 사람이 펼친 것 — 줄(과업 id), 발행(판 이름), 「기록」(묶음 이름), 남은 일의 무더기(`SETTLE_PILES`의
@@ -171,8 +170,7 @@ async function askArtifactFlow() {
   }
 }
 
-/* 답을 적는다 — 같은 거르개의 같은 답이면 `false`(그릴 것이 없다). 뒤에 물은 답이 이미 적혔으면 이 답은 옛것이라
- * 적지 않는다. 사라진 줄의 펼침과 읽기는 닫는다. */
+/* 답을 적는다 — 같은 거르개의 같은 답이면 `false`(그릴 것이 없다). 사라진 줄의 펼침과 읽기는 닫는다. */
 function noteArtifactFlow({ ask, answer, serial }) {
   if (serial < artifactFlowNotedSerial) return false;
   artifactFlowNotedSerial = serial;
