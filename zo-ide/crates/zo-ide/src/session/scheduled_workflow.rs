@@ -228,6 +228,7 @@ fn summarize(raw: &str, expected_run: Option<&str>, stop: Option<StopReason>) ->
         deep_verifier_parse: None,
         deep_verifier_model: None,
         budget_exhausted,
+        unanswered_attempts: None,
     };
     Ok((ScheduledResult { summary, status: status.to_string() }, notice))
 }

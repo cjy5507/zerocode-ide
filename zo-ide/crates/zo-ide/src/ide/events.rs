@@ -498,7 +498,7 @@ impl EventsChannel {
         shells: usize,
         helpers: usize,
     ) {
-        self.finish_turn(turn_id, outcome, error, (shells, helpers), false);
+        self.finish_turn(turn_id, outcome, error, (shells, helpers), false, None);
     }
 
     pub(crate) fn finish_turn(
@@ -508,6 +508,7 @@ impl EventsChannel {
         error: Option<&str>,
         (shells, helpers): (usize, usize),
         stopped: bool,
+        unanswered: Option<usize>,
     ) {
         for prompt_id in self.state.drain_prompts() {
             self.state
@@ -520,7 +521,9 @@ impl EventsChannel {
         self.state.told_shells(shells);
         self.state.publish_snapshot(
             FRAME_TURN,
-            &channel::wire::TurnFrame::ended(turn_id, outcome, error).leaving(shells + helpers),
+            &channel::wire::TurnFrame::ended(turn_id, outcome, error)
+                .leaving(shells + helpers)
+                .with_unanswered(unanswered),
         );
     }
 

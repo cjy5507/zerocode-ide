@@ -188,6 +188,11 @@ pub struct TurnFrame<'a> {
     /// always was.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub background: Option<usize>,
+    /// Empty-answer attempts exhausted before the turn synthesized its fallback
+    /// response. Absent unless a completed turn ended in empty-answer
+    /// exhaustion, so ordinary frames stay unchanged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unanswered: Option<usize>,
 }
 
 impl<'a> TurnFrame<'a> {
@@ -202,6 +207,7 @@ impl<'a> TurnFrame<'a> {
             error: None,
             origin: None,
             background: None,
+            unanswered: None,
         }
     }
 
@@ -225,6 +231,7 @@ impl<'a> TurnFrame<'a> {
             error,
             origin: None,
             background: None,
+            unanswered: None,
         }
     }
 
@@ -236,6 +243,17 @@ impl<'a> TurnFrame<'a> {
             background: (background > 0).then_some(background),
             ..self
         }
+    }
+
+    /// Mark a completed turn end that exhausted `unanswered` empty-answer
+    /// attempts; `None`, `Some(0)`, or any non-completed outcome says nothing.
+    #[must_use]
+    pub fn with_unanswered(self, unanswered: Option<usize>) -> Self {
+        let unanswered = (self.phase == TurnPhase::End
+            && self.outcome == Some(TurnOutcome::Completed))
+            .then(|| unanswered.filter(|attempts| *attempts > 0))
+            .flatten();
+        Self { unanswered, ..self }
     }
 }
 

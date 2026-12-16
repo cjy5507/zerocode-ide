@@ -277,7 +277,15 @@ impl TurnScaffold<'_> {
             return;
         };
         let (result, error) = outcome.turn_outcome();
-        channel.finish_turn(turn_id, result, error, (self.shells, self.helpers), self.cancelled());
+        let unanswered = outcome.unanswered_attempts();
+        channel.finish_turn(
+            turn_id,
+            result,
+            error,
+            (self.shells, self.helpers),
+            self.cancelled(),
+            unanswered,
+        );
     }
 
     /// The turn leaves `shells` and `helpers` of its own running. Told before
@@ -291,6 +299,9 @@ impl TurnScaffold<'_> {
 
 pub(crate) trait TurnFinishOutcome {
     fn turn_outcome(&self) -> (TurnOutcome, Option<&str>);
+    fn unanswered_attempts(&self) -> Option<usize> {
+        None
+    }
 }
 
 impl TurnFinishOutcome for Result<TurnSummary, TurnAborted> {
@@ -299,6 +310,13 @@ impl TurnFinishOutcome for Result<TurnSummary, TurnAborted> {
             Ok(_) => (TurnOutcome::Completed, None),
             Err(TurnAborted::UserCancelled) => (TurnOutcome::Cancelled, None),
             Err(TurnAborted::Failed(error)) => (TurnOutcome::Failed, Some(error.as_str())),
+        }
+    }
+
+    fn unanswered_attempts(&self) -> Option<usize> {
+        match self {
+            Ok(summary) => summary.unanswered_attempts.filter(|attempts| *attempts > 0),
+            Err(_) => None,
         }
     }
 }

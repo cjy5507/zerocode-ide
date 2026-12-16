@@ -1544,7 +1544,9 @@ enum EmptyAssistantAction {
         home: String,
         attempts: usize,
     },
-    Exhausted,
+    Exhausted {
+        attempts: usize,
+    },
 }
 
 fn pre_hook_denial_outcome(
@@ -2600,6 +2602,7 @@ where
         microcompact: Option<crate::MicrocompactEvent>,
         turn_start_output_tokens: u32,
         budget_exhausted: Option<BudgetExhausted>,
+        unanswered_attempts: Option<usize>,
     ) -> TurnSummary {
         TurnSummary {
             assistant_messages,
@@ -2619,6 +2622,7 @@ where
             deep_verifier_parse: None,
             deep_verifier_model: None,
             budget_exhausted,
+            unanswered_attempts,
         }
     }
 
@@ -2841,6 +2845,7 @@ where
         self.overflow_recovery = overflow_recovery::OverflowRecovery::default();
         let mut microcompact = None;
         let mut budget_exhausted: Option<BudgetExhausted> = None;
+        let mut unanswered_attempts: Option<usize> = None;
 
         loop {
             if self.tool_loop_break_requested {
@@ -3252,7 +3257,7 @@ where
                     // before surfacing the original error, rather than throwing
                     // away the turn's work on a one-off empty completion.
                     AssistantTurn::Empty { usage, stop_reason } => {
-                        match self.handle_empty_assistant_turn(
+                        let exhausted_attempts = match self.handle_empty_assistant_turn(
                             usage,
                             stop_reason.as_deref(),
                             &mut empty_retries,
@@ -3274,8 +3279,8 @@ where
                                 );
                                 continue;
                             }
-                            EmptyAssistantAction::Exhausted => {}
-                        }
+                            EmptyAssistantAction::Exhausted { attempts } => attempts,
+                        };
                         let assistant_message = empty_stream_exhausted_message();
                         self.record_assistant_iteration(iterations, &assistant_message, 0);
                         self.session
@@ -3284,6 +3289,7 @@ where
                         if let Some(msg) = self.session.messages.last().cloned() {
                             assistant_messages.push(msg);
                         }
+                        unanswered_attempts = Some(exhausted_attempts);
                         break;
                     }
                 };
@@ -3804,6 +3810,7 @@ where
             microcompact,
             turn_start_output_tokens,
             budget_exhausted,
+            unanswered_attempts,
         );
         self.record_turn_completed(&summary);
 
