@@ -505,14 +505,32 @@ fn await_pane_channel_addr(
 /// workspace, so the constant cannot be imported directly).
 const MAX_LAST_WORDS_CHARS: usize = 768;
 
+/// How long an ended pane's output is read for its last words. It is the
+/// bound for an output that never ends — something the pane started still
+/// holds the pty open — and it is not taken from the caller's patience: an
+/// exit learned as the patience ran out is read as long as any other.
+const LAST_WORDS_DRAIN: Duration = Duration::from_millis(200);
+
 /// The last non-empty logical line an ended pane left on its terminal, as the
 /// clause a refusal carries (` — resume failed: …`), or nothing when it said
 /// nothing. Rejoins soft-wrapped visual rows via `GridRow::wrap` (the same
 /// ledger `TerminalGrid::flatten_logical` uses for search) so multi-row
 /// refusals never lose their start/end or split words with artificial spaces.
-/// The output is pumped here because nobody else has read this pty yet.
+/// The output is pumped here because nobody else has read this pty yet, and
+/// pumped until it ends: the exit can be learned before the pty's reader has
+/// handed over the last chunk, and one pump then read a one-line refusal as
+/// nothing said (#45).
 fn last_words_of(pty: &mut PtyHandle) -> String {
-    pty.pump();
+    let deadline = Instant::now() + LAST_WORDS_DRAIN;
+    loop {
+        let pumped = pty.pump();
+        if pumped.ended || Instant::now() >= deadline {
+            break;
+        }
+        if pumped.bytes == 0 {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
     last_logical_line_of(pty.terminal().grid())
 }
 
@@ -699,8 +717,134 @@ fn detach(_command: &mut Command) {}
 
 #[cfg(test)]
 mod tests {
-    use super::last_logical_line_of;
-    use zerocode_pty::Terminal;
+    use super::{
+        LaneError, PtyHandle, PtyTransport, PtyTransportError, await_pane_channel_addr,
+        last_logical_line_of,
+    };
+    #[cfg(unix)]
+    use super::{LocalPty, PtySpawner, PtySpec};
+    use std::time::Duration;
+    use zerocode_pty::{Pumped, Terminal};
+
+    /// What a `zo` that cannot start leaves on its terminal before it exits.
+    const REFUSAL: &str = "zo could not start in /Users/dev/project: fixture refusal";
+
+    /// A pane that has already exited with code 1. Its one line reaches the
+    /// terminal on the `speaks_on`th pump, as it does while the pty's reader
+    /// is still handing it over, and its output never reports its end, as a
+    /// pty that something else still holds open does not.
+    struct LatePane {
+        terminal: Terminal,
+        pumps: u32,
+        speaks_on: u32,
+    }
+
+    impl PtyTransport for LatePane {
+        fn pump(&mut self) -> Pumped {
+            self.pumps += 1;
+            let line = if self.pumps == self.speaks_on {
+                format!("{REFUSAL}\r\n")
+            } else {
+                String::new()
+            };
+            self.terminal.feed(line.as_bytes());
+            Pumped {
+                bytes: line.len(),
+                ended: false,
+                answered: false,
+                unanswered_since: None,
+            }
+        }
+
+        fn terminal(&self) -> &Terminal {
+            &self.terminal
+        }
+
+        fn terminal_mut(&mut self) -> &mut Terminal {
+            &mut self.terminal
+        }
+
+        fn write_input(&mut self, _bytes: &[u8]) -> Result<(), PtyTransportError> {
+            Ok(())
+        }
+
+        fn resize(&mut self, _rows: u16, _cols: u16) -> Result<(), PtyTransportError> {
+            Ok(())
+        }
+
+        fn try_wait(&mut self) -> Result<Option<u32>, PtyTransportError> {
+            Ok(Some(1))
+        }
+
+        fn kill(&mut self) -> Result<(), PtyTransportError> {
+            Ok(())
+        }
+    }
+
+    /// The exit can be learned before the last line has reached the terminal
+    /// (#45): the line is still read, with no patience left to borrow from,
+    /// and an output that never ends does not hold the refusal back for ever.
+    #[test]
+    fn an_exited_pane_is_refused_with_a_late_last_line_though_its_output_never_ends() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let addr_file = dir.path().join("pane.addr");
+        let mut pty = PtyHandle::new(LatePane {
+            terminal: Terminal::new(10, 120),
+            pumps: 0,
+            speaks_on: 3,
+        });
+        let (done, verdict) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = done.send(await_pane_channel_addr(
+                &mut pty,
+                &addr_file,
+                Duration::ZERO,
+            ));
+        });
+
+        let refused = verdict
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the read of an output that never ends was not given up");
+        match refused {
+            Err(LaneError::PaneExited { code, said }) => {
+                assert_eq!(code, 1);
+                assert_eq!(said, format!(" — {REFUSAL}"));
+            }
+            other => panic!("expected PaneExited, got {other:?}"),
+        }
+    }
+
+    /// The same on a real pty, where the child's exit and the reader's last
+    /// chunk race for real: every one of these children is refused in its own
+    /// words.
+    #[cfg(unix)]
+    #[test]
+    fn a_real_child_that_says_one_line_and_exits_is_refused_with_that_line_every_time() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let addr_file = dir.path().join("pane.addr");
+        let spec = PtySpec::new(
+            "/bin/sh",
+            &["-c".to_string(), format!("printf '{REFUSAL}\\n'; exit 1")],
+            None,
+            &[],
+            10,
+            120,
+        );
+        for round in 0..40 {
+            let mut pty = Box::new(LocalPty).spawn(&spec).expect("spawn");
+            match await_pane_channel_addr(&mut pty, &addr_file, Duration::from_secs(20)) {
+                Err(LaneError::PaneExited { code, said }) => {
+                    assert_eq!(code, 1, "round {round}");
+                    assert_eq!(
+                        said,
+                        format!(" — {REFUSAL}"),
+                        "round {round} lost the child's last line"
+                    );
+                }
+                other => panic!("round {round}: expected PaneExited, got {other:?}"),
+            }
+        }
+    }
 
     #[test]
     fn wrapped_zo_refusal_rejoins_identically_at_80_and_120_columns() {
