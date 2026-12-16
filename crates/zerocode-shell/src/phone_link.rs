@@ -26,6 +26,7 @@ mod tls;
 mod view;
 mod voice;
 mod web_push;
+mod workspace;
 
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
@@ -1139,8 +1140,32 @@ impl Window for AppWindow {
         panes_of(&self.app)
     }
 
+    fn chat_panes(&self) -> Vec<PaneView> {
+        review::chat_panes(&self.app.state::<AppState>())
+    }
+
     fn work(&self) -> Vec<review::Work> {
         review::list(&self.app)
+    }
+
+    fn project_roots(&self) -> Vec<std::path::PathBuf> {
+        workspace::open_projects(&self.app.state::<AppState>())
+    }
+
+    fn task_agents(&self) -> Vec<assistant::Provider> {
+        assistant::providers(|id| zerocode_core::agent::agent_spec(id).is_some())
+    }
+
+    fn task_models(&self, agent: &str) -> Vec<crate::slash_catalog::ModelRow> {
+        workspace::models_for(&self.app.state::<AppState>(), agent)
+    }
+
+    fn start_task(
+        &self,
+        task: workspace::Task,
+        current: &dyn Fn() -> bool,
+    ) -> Result<String, &'static str> {
+        task.start(&self.app, current)
     }
 
     fn work_identity(&self, pane: &str) -> Option<String> {
@@ -1626,6 +1651,7 @@ struct AgentRow {
     agent: crate::window_runtime::PaneAgent,
     worktree: Option<String>,
     task: Option<String>,
+    model: Option<String>,
 }
 
 fn agent_rows(app: &AppHandle) -> Vec<AgentRow> {
@@ -1643,15 +1669,15 @@ fn agent_rows(app: &AppHandle) -> Vec<AgentRow> {
                     crate::pane_cwd_runtime::checkout_of(cwd).unwrap_or_else(|| cwd.clone())
                 })
             });
-            let task = ledger
+            let worker = ledger
                 .agents
                 .iter()
-                .find(|row| row.term == Some(agent.term))
-                .map(|row| row.task_id.clone());
+                .find(|row| row.term == Some(agent.term));
             AgentRow {
                 agent,
                 worktree,
-                task,
+                task: worker.map(|row| row.task_id.clone()),
+                model: worker.and_then(|row| row.model.clone()),
             }
         })
         .collect()
@@ -2120,6 +2146,46 @@ pub(crate) async fn phone_link_set_device_access(
         Ok(active.status())
     })
     .await
+}
+
+/// Only this PC's native folder panel can expand a phone's workspace list.
+#[tauri::command]
+pub(crate) async fn phone_link_choose_parent(
+    app: AppHandle,
+    id: String,
+    clear: bool,
+) -> Result<LinkStatus, String> {
+    let _crumb = crate::crumbs::Command::enter("phone_link_choose_parent");
+    let link = active()?;
+    let grant = link
+        .core()
+        .book
+        .lock()
+        .ok()
+        .and_then(|book| book.grant(&id, book::Access::Start))
+        .ok_or("phone_link_access_unavailable")?;
+    let parent = if clear {
+        None
+    } else {
+        let Some(path) = crate::cmd::onboarding::choose_project(app, None).await? else {
+            return Ok(active()?.status());
+        };
+        Some(
+            workspace::canonical_folder(std::path::Path::new(&path))
+                .ok_or("phone_link_folder_unavailable")?,
+        )
+    };
+    let current = active()?;
+    if !std::ptr::eq(link.core(), current.core())
+        || !current
+            .core()
+            .book
+            .lock()
+            .is_ok_and(|mut book| book.change_parent(&id, &grant, parent))
+    {
+        return Err("phone_link_access_unavailable".into());
+    }
+    Ok(current.status())
 }
 
 /// Sending work and stopping Computer Use share the original grant. A

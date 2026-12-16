@@ -2896,6 +2896,7 @@ fn main() -> ExitCode {
             phone_link::phone_link_set_device_can_answer,
             phone_link::phone_link_set_device_can_instruct,
             phone_link::phone_link_set_device_access,
+            phone_link::phone_link_choose_parent,
             phone_link::phone_link_enable_tls,
             phone_link::phone_link_confirm_pairing,
             developer_permission_statuses,

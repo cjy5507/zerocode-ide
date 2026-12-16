@@ -733,15 +733,20 @@ body {
 }
 .work-sub { white-space: pre-wrap; }
 .work-symbol {
+  --mark: var(--space-6);
   display: grid;
   place-items: center;
-  width: var(--work-hit);
-  height: var(--work-hit);
+  width: calc(var(--mark) * 1.5);
+  height: calc(var(--mark) * 1.5);
   background: var(--work-panel);
   border-radius: var(--radius);
   flex: none;
-  align-self: flex-start;
 }
+.work-card .work-symbol { align-self: flex-start; }
+.work-symbol:has(img) { background: var(--ink-on-solid); }
+.work-symbol img, .work-mode .work-symbol svg { width: var(--mark); height: var(--mark); }
+.work-symbol text { font: var(--type-heading-14); fill: currentColor; stroke: none; }
+:is(.work-meta, .work-picker, .work-activity) .work-symbol { --mark: var(--space-4); }
 .work-body { flex: 1; display: grid; gap: var(--space-1); min-width: 0; }
 .work-body strong, .work-choice { font: var(--type-heading-16); letter-spacing: var(--tracking-heading-16); }
 .work-summary { font: var(--type-label-14); color: var(--ink-mist); }
@@ -776,6 +781,25 @@ body {
   margin: var(--space-2) 0 var(--space-3);
   flex: none;
 }
+.work-actions { flex: none; }
+.work-actions button { flex: 1; width: auto; }
+.work-resume {
+  border: var(--work-keyline);
+  border-radius: var(--radius);
+  font: var(--type-heading-16);
+  padding: var(--space-3);
+  margin: var(--space-2) 0 var(--space-3);
+}
+.work-task :is(.work-choice, .work-entry) { margin-top: var(--space-2); }
+.work-task .work-choice > svg:last-child { margin-left: auto; color: var(--ink-mist); }
+.work-task .work-body { overflow-wrap: anywhere; }
+.work-task .work-body .work-sub { margin: 0; }
+.work-task .work-line { gap: var(--space-3); }
+.work-task .work-back { flex-shrink: 1; }
+.work-task .work-link { flex: none; }
+.work-task .work-choice[aria-pressed=true] { box-shadow: inset 0 0 0 var(--rule-width) var(--signal-you-ink); }
+.work-task :is(.work-entry, .work-choice, .work-primary) { scroll-margin-block: var(--space-3); }
+.work-task[aria-busy=true] { opacity: .65; pointer-events: none; }
 .work-nav {
   border-top: var(--work-keyline);
   padding-block: var(--space-2);
@@ -947,7 +971,7 @@ body {
 .work-choice svg:first-child { color: var(--signal-you-ink); }
 @media (max-width: 360px), (max-height: 610px) {
   .work-mode { --work-gap: var(--space-3); }
-  .work-symbol { display: none; }
+  .work-symbol { --mark: var(--space-5); }
   .work-mode .work-heading, .work-detail .work-subheading { font: var(--type-heading-20); }
   .work-links { max-height: var(--work-hit); }
   .work-tabs { margin-top: 0; }

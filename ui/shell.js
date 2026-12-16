@@ -14736,23 +14736,13 @@ async function openHelperPage(row, sub) {
   helperClock.sync();
 }
 
-/* A CLI driven on its wire — Codex `app-server`, Gemini CLI `--acp` — has no
- * screen, so its tab IS its conversation: the helper page's skeleton, fed by
- * `wire_log` the way a helper's is fed by its transcript, its composer
- * sending down the wire (`wire_send`), its questions answered from the card
- * (`wire_answer`). docs/design/agent-wire-sessions-20260915.md. */
-/* Open a wire session as a tab. A fresh one from the composer's menu, or —
- * with `resume` and `fromTerm` — the CONTINUATION of a pane's own conversation:
- * the wire resumes the pane's session, the backend tells the pane's CLI to
- * exit, and the new tab stands where the pane's tab stood (`at`) carrying the
- * turns already said (`history`), so the swap reads as the same conversation
- * changing renderer, not as a new page. */
-async function openWirePage(agent, cwd, { resume = null, fromTerm = null, deadline = null, at = -1, history = [], historyFrom = 0, historyEnd = null, label = null, carry = null, refused = showError, model = null, effort = null } = {}) {
-  let started;
+/* A wire tab shows a fresh chat or takes over a pane's session, history and
+ * position. A paired phone supplies an already running session to attach in
+ * the background. Starting a second one would split the conversation. */
+async function openWirePage(agent, cwd, { resume = null, fromTerm = null, deadline = null, at = -1, history = [], historyFrom = 0, historyEnd = null, label = null, carry = null, refused = showError, model = null, effort = null, attached = null } = {}) {
+  let started = attached;
   try {
-    // `model` and `effort`: what the 「새 대화」 start screen picked for a fresh conversation (2026-11-08) — sent
-    // only when picked, so every other road asks the wire exactly as it did.
-    started = await invoke("wire_start", { agent, cwd, resume, fromPane: fromTerm, deadlineMs: deadline,
+    if (!started) started = await invoke("wire_start", { agent, cwd, resume, fromPane: fromTerm, deadlineMs: deadline,
       ...(model && { model }), ...(effort && { effort }) });
   } catch (error) {
     refused(error);
@@ -14797,7 +14787,7 @@ async function openWirePage(agent, cwd, { resume = null, fromTerm = null, deadli
   // waited, the half-written draft, the row being read (t-54304).
   carry?.(worker);
   try {
-    openTab({ id: tabId, kind: "worker", worker });
+    openTab({ id: tabId, kind: "worker", worker, ...(attached && { worktree: cwd }) }, { focus: !attached });
   } catch (error) {
     // A wire with no tab is a CLI nothing on screen reaches (152): it ends.
     invoke("wire_stop", { id: started.id }).catch(() => {});

@@ -3981,8 +3981,7 @@ pub struct SshCommand {
 /// The grid a pane this door opens is born with. The window resizes it to the
 /// real box as soon as the tab is on screen (`resizeTermTab`), so this is the
 /// floor a first frame is drawn against, not the size it keeps.
-const SSH_DEFAULT_ROWS: u16 = 24;
-const SSH_DEFAULT_COLS: u16 = 96;
+pub const DEFAULT_TERMINAL_GRID: (u16, u16) = (24, 96);
 
 /// What a pane may be told in one `send`. The same ceiling `--text` carries
 /// on the emulator door, for the same reason: a keystroke road is not a file
@@ -4065,8 +4064,8 @@ pub fn parse_ssh_command(argv: &[String]) -> Result<SshCommand, String> {
         let _ = fallback;
         Ok(Some(value))
     };
-    let rows = grid("rows", SSH_DEFAULT_ROWS)?;
-    let cols = grid("cols", SSH_DEFAULT_COLS)?;
+    let rows = grid("rows", DEFAULT_TERMINAL_GRID.0)?;
+    let cols = grid("cols", DEFAULT_TERMINAL_GRID.1)?;
 
     match method {
         SshMethod::Open => {
@@ -4119,8 +4118,8 @@ impl SshCommand {
     #[must_use]
     pub fn grid(&self) -> (u16, u16) {
         (
-            self.rows.unwrap_or(SSH_DEFAULT_ROWS),
-            self.cols.unwrap_or(SSH_DEFAULT_COLS),
+            self.rows.unwrap_or(DEFAULT_TERMINAL_GRID.0),
+            self.cols.unwrap_or(DEFAULT_TERMINAL_GRID.1),
         )
     }
 

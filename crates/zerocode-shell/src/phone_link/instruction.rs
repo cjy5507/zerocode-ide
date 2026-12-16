@@ -110,7 +110,7 @@ fn line_break(one: char) -> bool {
 /// Characters that do not show where they stand, or turn the text around
 /// them: controls, direction controls, zero-width marks, the invisible
 /// operators, the soft hyphen and the byte-order mark.
-fn hidden(one: char) -> bool {
+pub(super) fn hidden(one: char) -> bool {
     one.is_control()
         || matches!(
             one,

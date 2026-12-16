@@ -19386,7 +19386,7 @@ async function sendNewChat(host) {
         await invoke("wire_set_model", { id: wire, model }).catch(showError);
       }
     } else {
-      const term = await launchAgentTab({ agent: spec.id, prompt: message, rows: 24, cols: 96, model, effort });
+      const term = await launchAgentTab({ agent: spec.id, prompt: message, ...DEFAULT_TERMINAL_GRID, model, effort });
       // The first words stand at the top of the pane's conversation, the answer under them (`takeFirstAsk`).
       noteFirstAsk(term);
       mountTermTab(term, { agent: spec.name, worktree: where ?? activeWorktreePath }, { focus: true });
@@ -19412,7 +19412,7 @@ async function openNewChatTerminal() {
   try {
     const where = newChatChoice.where ?? activeWorktreePath;
     if (where && where !== activeWorktreePath && !(await activateWorktree(where))) return;
-    const term = await launchAgentTab({ agent: spec.id, prompt: "", rows: 24, cols: 96 });
+    const term = await launchAgentTab({ agent: spec.id, prompt: "", ...DEFAULT_TERMINAL_GRID });
     mountTermTab(term, { agent: spec.name, worktree: where ?? activeWorktreePath }, { focus: true });
     closeTab(NEW_CHAT_TAB.id);
   } catch (error) {

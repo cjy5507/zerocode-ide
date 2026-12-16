@@ -23,6 +23,7 @@ use super::instruction::{self, CuTarget, KeyVerdict, Keys, Requests, Reserve, Ta
 use super::review;
 use super::view::QuestionView;
 use super::voice;
+use super::workspace;
 use crate::cmd::terminal::LogRead;
 
 /// A request line and headers bigger than this are not a phone.
@@ -42,8 +43,13 @@ struct Asset {
     body: &'static str,
 }
 
-const INDEX: &str = include_str!("../../../../ui/phone/index.html");
+const INDEX: &str = include_str!(concat!(env!("OUT_DIR"), "/phone-index.html"));
 const ASSETS: &[Asset] = &[
+    Asset {
+        path: "/phone-task.js",
+        content_type: "text/javascript; charset=utf-8",
+        body: include_str!("../../../../ui/phone/phone-task.js"),
+    },
     Asset {
         path: "/phone-work.js",
         content_type: "text/javascript; charset=utf-8",
@@ -98,6 +104,7 @@ const API: &[(&str, &str)] = &[
     ("GET", "/api/status"),
     ("GET", "/api/panes"),
     ("POST", "/api/panes/history"),
+    ("POST", "/api/workspaces"),
     ("POST", "/api/assistant"),
     ("POST", "/api/panes/answer"),
     ("GET", "/api/bots/approvals"),
@@ -247,6 +254,25 @@ pub(crate) trait Window: Send + Sync {
     fn now_ms(&self) -> i64;
     fn status(&self) -> StatusView;
     fn panes(&self) -> Vec<PaneView>;
+    fn chat_panes(&self) -> Vec<PaneView> {
+        Vec::new()
+    }
+    fn project_roots(&self) -> Vec<PathBuf> {
+        Vec::new()
+    }
+    fn task_agents(&self) -> Vec<assistant::Provider> {
+        Vec::new()
+    }
+    fn task_models(&self, _agent: &str) -> Vec<crate::slash_catalog::ModelRow> {
+        Vec::new()
+    }
+    fn start_task(
+        &self,
+        _task: workspace::Task,
+        _current: &dyn Fn() -> bool,
+    ) -> Result<String, &'static str> {
+        Err("start-unavailable")
+    }
     fn work(&self) -> Vec<review::Work> {
         Vec::new()
     }
@@ -883,6 +909,8 @@ impl Core {
                 Response::json(200, &body)
             }
             "/api/panes" => self.panes(&device, window),
+            "/api/workspaces" if !json_body(request) => Response::error(415, "json"),
+            "/api/workspaces" => self.workspaces(era, &device, window, request),
             "/api/panes/history" if !json_body(request) => Response::error(415, "json"),
             "/api/panes/history" => self.history(era, &device, window, request),
             "/api/assistant" if !json_body(request) => Response::error(415, "json"),
@@ -1369,6 +1397,52 @@ impl Core {
         }
     }
 
+    fn workspaces(
+        &self,
+        era: u64,
+        device: &str,
+        window: &dyn Window,
+        request: &Request,
+    ) -> Response {
+        let access = || self.book.lock().ok()?.workspaces(device);
+        let Some((grant, parents)) = access() else {
+            return Response::error(403, "start-not-allowed");
+        };
+        let Ok(ask) = serde_json::from_slice::<workspace::Request>(&request.body) else {
+            return Response::error(400, "invalid-workspace");
+        };
+        if let Some(id) = ask.write_id() {
+            if !instruction::request_id_ok(id) {
+                return Response::error(400, "request-id");
+            }
+            if window.real_device_in_use() {
+                return Response::error(409, "real-device-in-use");
+            }
+            if let Err(error) = self.reserve_request(device, id, window.now_ms()) {
+                return error;
+            }
+        }
+        let current = || {
+            !self.closed_since(era)
+                && access().is_some_and(|(live, paths)| live == grant && paths == parents)
+        };
+        let result = workspace::Scope {
+            keys: &self.keys,
+            device,
+            grant: &grant,
+            parents: &parents,
+            window,
+        }
+        .apply(ask, &current);
+        if !current() {
+            return Response::error(403, "start-not-allowed");
+        }
+        match result {
+            Ok(value) => Response::json(200, &value),
+            Err(reason) => Response::error(409, reason),
+        }
+    }
+
     fn history(&self, era: u64, device: &str, window: &dyn Window, request: &Request) -> Response {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
@@ -1429,6 +1503,7 @@ impl Core {
         let can_answer = self.device_can_answer(device);
         let grant = self.send_grant(device);
         let review = self.grant(device, Access::Review);
+        let start = self.grant(device, Access::Start);
         let assistant = self
             .assistant_slot(device)
             .map(|slot| slot.describe(window));
@@ -1463,6 +1538,7 @@ impl Core {
             window
                 .panes()
                 .into_iter()
+                .chain(start.as_ref().into_iter().flat_map(|_| window.chat_panes()))
                 .map(|pane| Row {
                     pane,
                     review: None,
@@ -1497,6 +1573,9 @@ impl Core {
         if review.is_some() && self.grant(device, Access::Review) != review {
             return Response::error(403, "review-not-allowed");
         }
+        if start.is_some() && self.grant(device, Access::Start) != start {
+            return Response::error(403, "start-not-allowed");
+        }
         if !can_answer {
             for row in &mut rows {
                 row.pane.question = None;
@@ -1508,6 +1587,7 @@ impl Core {
                 "now": window.now_ms(),
                 "canAnswer": can_answer,
                 "canInstruct": grant.is_some(),
+                "canStart": start.is_some(),
                 "workVersion": 2,
                 "canReview": review.is_some(),
                 "assistant": assistant,
@@ -1515,6 +1595,19 @@ impl Core {
                 "panes": rows,
             }),
         )
+    }
+
+    fn reserve_request(&self, device: &str, id: &str, now: i64) -> Result<(), Response> {
+        match self
+            .requests
+            .lock()
+            .map(|mut held| held.reserve(device, id, now))
+        {
+            Ok(Reserve::Taken) => Ok(()),
+            Ok(Reserve::Duplicate) => Err(Response::error(409, "duplicate-request")),
+            Ok(Reserve::Full) => Err(Response::error(429, "too-many-requests")),
+            Err(_) => Err(Response::error(500, "requests")),
+        }
     }
 
     /// Work for an agent, from a phone the person allowed: checked in full
@@ -1587,15 +1680,8 @@ impl Core {
         {
             return Response::error(403, "target-not-allowed");
         }
-        let reserved = self
-            .requests
-            .lock()
-            .map(|mut requests| requests.reserve(device, &ask.request_id, now));
-        match reserved {
-            Ok(Reserve::Taken) => {}
-            Ok(Reserve::Duplicate) => return Response::error(409, "duplicate-request"),
-            Ok(Reserve::Full) => return Response::error(429, "too-many-requests"),
-            Err(_) => return Response::error(500, "requests"),
+        if let Err(error) = self.reserve_request(device, &ask.request_id, now) {
+            return error;
         }
         // Read again last: a grant taken back while the pane was judged sends
         // nothing.
@@ -2570,6 +2656,7 @@ mod tests {
             "/pair",
             "/phone.js",
             "/phone-work.js",
+            "/phone-task.js",
             "/phone-assistant.js",
             "/sw.js",
             "/tokens.css",
@@ -3404,6 +3491,8 @@ mod tests {
     /// A window with agents a phone may give work to.
     struct WorkWindow {
         now: std::sync::atomic::AtomicI64,
+        roots: Mutex<Vec<PathBuf>>,
+        started: Mutex<Vec<workspace::Task>>,
         panes: Vec<PaneView>,
         /// Each pane a phone may name as it stands now: its view, and its
         /// seat or why it takes no work. What stands after a seat's `@` is
@@ -3421,6 +3510,34 @@ mod tests {
     }
 
     impl Window for WorkWindow {
+        fn project_roots(&self) -> Vec<PathBuf> {
+            self.roots.lock().unwrap().clone()
+        }
+        fn task_agents(&self) -> Vec<assistant::Provider> {
+            vec![assistant::Provider {
+                id: "fixture",
+                name: "Fixture",
+            }]
+        }
+        fn task_models(&self, _: &str) -> Vec<crate::slash_catalog::ModelRow> {
+            vec![crate::slash_catalog::ModelRow {
+                id: "test-model".into(),
+                display_name: "Test".into(),
+                provider: "fixture".into(),
+                family: None,
+            }]
+        }
+        fn start_task(
+            &self,
+            task: workspace::Task,
+            current: &dyn Fn() -> bool,
+        ) -> Result<String, &'static str> {
+            if !current() {
+                return Err("root-changed");
+            }
+            self.started.lock().unwrap().push(task);
+            Ok("term-7".into())
+        }
         fn now_ms(&self) -> i64 {
             self.now.load(std::sync::atomic::Ordering::SeqCst)
         }
@@ -3570,6 +3687,8 @@ mod tests {
 
     fn work_window() -> WorkWindow {
         WorkWindow {
+            roots: Mutex::default(),
+            started: Mutex::default(),
             now: std::sync::atomic::AtomicI64::new(1_000),
             panes: vec![
                 pane_view("term-3", "attention"),
@@ -3746,6 +3865,159 @@ mod tests {
 
     fn fresh() -> String {
         uuid::Uuid::new_v4().to_string()
+    }
+
+    #[test]
+    fn phone_marks_are_bundled_in_the_desktop_page() {
+        assert!(!INDEX.contains("<!-- phone-marks -->"));
+        assert!(INDEX.contains("Copyright (c) 2023 LobeHub"));
+        for id in ["codex", "claude", "gemini", "zo", "antigravity"] {
+            assert!(INDEX.contains(&format!(
+                r#"name="mark-{id}" content="data:image/svg+xml;base64,"#
+            )));
+        }
+    }
+
+    #[test]
+    fn a_new_phone_task_creates_a_real_subfolder_and_starts_exactly_once_in_it() {
+        let core = core();
+        let win = work_window();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let project = root.join("project");
+        std::fs::create_dir_all(project.join("existing")).unwrap();
+        std::fs::create_dir(project.join(".git")).unwrap();
+        std::fs::write(project.join("file"), b"private").unwrap();
+        win.roots.lock().unwrap().push(project.clone());
+        let (token, id) = work_phone(&core, true);
+        let ask = |body| post(&core, &win, &token, "/api/workspaces", &body);
+        let catalog = || ask(json!({"action":"catalog"}));
+        assert_eq!(catalog().0, 403);
+        assert!(
+            core.book
+                .lock()
+                .unwrap()
+                .set_access(&id, Access::Start, true)
+        );
+        let listing = catalog().1;
+        assert_eq!(listing["agents"][0]["id"], "fixture");
+        assert!(!listing.to_string().contains(root.to_str().unwrap()));
+        let key = &listing["roots"][0]["id"];
+        let folder = json!({"root":key,"path":[]});
+        let browse = |folder: &serde_json::Value| ask(json!({"action":"browse","folder":folder}));
+        assert_eq!(browse(&folder).1["names"], json!(["existing"]));
+        let make =
+            |name: &str| json!({"action":"create","folder":folder,"name":name,"requestId":fresh()});
+        let create = make("앱 작업");
+        assert_eq!(ask(create.clone()).0, 200);
+        let actual = project.join("앱 작업");
+        assert!(actual.is_dir());
+        assert_eq!(ask(create).1["error"], "duplicate-request");
+        assert_eq!(ask(make("앱 작업")).1["error"], "folder-exists");
+        for bad in [
+            "..",
+            "../outside",
+            "/absolute",
+            "a/b",
+            "a\\b",
+            "C:drive",
+            ".env",
+            "bad\nname",
+        ] {
+            assert_eq!(ask(make(bad)).1["error"], "folder-name", "{bad:?}");
+            assert_ne!(browse(&json!({"root":key,"path":[bad]})).0, 200);
+        }
+        assert_ne!(browse(&json!({"root":root,"path":[]})).0, 200);
+        let start = |agent: &str, model: &str, text: &str| {
+            json!({
+                "action":"start", "folder":{"root":key,"path":["앱 작업"]},
+                "agent":agent,"model":model,"text":text,"requestId":fresh()
+            })
+        };
+        assert_eq!(
+            ask(start("absent", "test-model", "go")).1["error"],
+            "agent-unavailable"
+        );
+        assert_eq!(
+            ask(start("fixture", "--bad", "go")).1["error"],
+            "model-unavailable"
+        );
+        assert_ne!(ask(start("fixture", "test-model", "/command")).0, 200);
+        assert!(win.started.lock().unwrap().is_empty());
+        let choice = start("fixture", "test-model", "검토해 줘");
+        win.in_use.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(ask(choice.clone()).1["error"], "real-device-in-use");
+        win.in_use.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(ask(choice.clone()).1, json!({"pane":"term-7"}));
+        assert_eq!(ask(choice).1["error"], "duplicate-request");
+        let tasks = win.started.lock().unwrap();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].cwd, actual.canonicalize().unwrap());
+        assert_eq!(tasks[0].model.as_deref(), Some("test-model"));
+        assert_eq!(tasks[0].text, "검토해 줘");
+        win.roots.lock().unwrap().clear();
+        assert_eq!(ask(make("late")).1["error"], "root-changed");
+        assert!(!project.join("late").exists());
+    }
+
+    #[test]
+    fn an_extra_parent_is_local_to_one_live_device_grant_and_never_follows_a_link() {
+        let core = core();
+        let win = work_window();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let allowed = root.join("parent");
+        std::fs::create_dir(&allowed).unwrap();
+        let (token, id) = work_phone(&core, false);
+        let ask = |body| post(&core, &win, &token, "/api/workspaces", &body);
+        let catalog = || ask(json!({"action":"catalog"})).1;
+        let grant = {
+            let mut book = core.book.lock().unwrap();
+            assert!(!book.set_access(&id, Access::Start, true));
+            assert!(book.set_can_instruct(&id, true));
+            assert!(book.set_access(&id, Access::Start, true));
+            let grant = book.grant(&id, Access::Start).unwrap();
+            assert!(book.change_parent(&id, &grant, Some(allowed.clone())));
+            let saved = serde_json::to_string(&*book).unwrap();
+            assert!(!saved.contains("parent"));
+            assert!(
+                serde_json::from_str::<Book>(&saved)
+                    .unwrap()
+                    .workspaces(&id)
+                    .is_none()
+            );
+            grant
+        };
+        let listing = catalog();
+        let key = &listing["roots"][0]["id"];
+        assert_eq!(listing["roots"][0]["parent"], true);
+        let create = |path: Vec<&str>| {
+            json!({"action":"create","requestId":fresh(),
+            "folder":{"root":key, "path":path}, "name":"never"})
+        };
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&root, allowed.join("link")).unwrap();
+            assert_eq!(ask(create(vec!["link"])).1["error"], "folder-unavailable");
+            assert!(!root.join("never").exists());
+        }
+        win.now.fetch_add(
+            2 * instruction::KEY_WINDOW_MS,
+            std::sync::atomic::Ordering::SeqCst,
+        );
+        assert_eq!(ask(create(vec![])).1["error"], "root-changed");
+        assert!(core.book.lock().unwrap().change_parent(&id, &grant, None));
+        assert_eq!(catalog()["roots"], json!([]));
+        assert!(core.book.lock().unwrap().set_can_instruct(&id, false));
+        assert!(
+            !core
+                .book
+                .lock()
+                .unwrap()
+                .change_parent(&id, &grant, Some(allowed.clone()))
+        );
+        assert_eq!(ask(create(vec![])).0, 403);
+        assert!(!allowed.join("never").exists());
     }
 
     #[test]

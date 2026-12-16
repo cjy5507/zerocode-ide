@@ -143,11 +143,12 @@ self.phoneAssistant = function phoneAssistant(context) {
     if (binding?.inCall || checking === "call") return say("call.active");
     if (!binding?.providers?.length) return permissions();
     sheet(t("assistant.pick"), node("p", "work-sub", t("assistant.separate")),
-      ...binding.providers.map((provider) => button("work-choice", provider.name, () => {
+      ...binding.providers.map((provider) => button("work-choice",
+        node("span", "work-line", context.agentMark(provider.id), provider.name), () => {
         if (provider.id === binding.agent) dismiss();
         else if (!chosen()) void select(provider.id);
         else confirmSwitch(provider);
-      }, provider.id === binding.agent ? "ok" : "assistant")),
+      }, provider.id === binding.agent ? "ok" : null)),
       ...(chosen() ? [button("work-choice", t("assistant.end"), () => confirmSwitch(null), "close")] : []));
   }
 
@@ -180,6 +181,7 @@ self.phoneAssistant = function phoneAssistant(context) {
   function render() {
     root.replaceChildren();
     const pick = button("work-picker", chosen()?.name || t("assistant.pick"), picker);
+    if (chosen()) pick.prepend(context.agentMark(chosen().id));
     pick.append(icon("down"));
     const controls = device && chosen() ? ["device.settings", access] : ["work.permissions", permissions];
     root.append(node("header", "work-line", node("h2", "work-subheading", t("work.assistant")), pick,

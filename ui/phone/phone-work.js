@@ -29,6 +29,7 @@ self.phoneWork = function phoneWork(context) {
     up: "M12 20V4m-7 7 7-7 7 7", close: "m6 6 12 12M18 6 6 18",
     stop: "M5 5h14v14H5z", ok: "m4 12 5 5L20 6",
     folder: "M2 6q0-2 2-2h5l2 2h9q2 0 2 2v10q0 2-2 2H4q-2 0-2-2ZM2 10h20",
+    plus: "M5 12h14M12 5v14",
     edit: "m14 5 5 5M4 20l5-1L21 7q1-1 0-2l-2-2q-1-1-2 0L5 15ZM12 20h9",
     terminal: "M4 4h16q2 0 2 2v12q0 2-2 2H4q-2 0-2-2V6q0-2 2-2Zm3 5 3 3-3 3m6 0h4",
     clock: "M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0ZM12 6v6l4 2",
@@ -49,6 +50,37 @@ self.phoneWork = function phoneWork(context) {
     if (cls) element.className = cls;
     element.append(...children);
     return element;
+  }
+
+  // Resolve only marks built into this page. A PC-supplied name is never a URL.
+  const marks = new Map([...document.querySelectorAll('meta[name^="mark-"]')]
+    .map((tag) => [tag.name.slice(5), tag.content]));
+  function agentMark(agent, fallback = "") {
+    const name = String(agent || fallback || "?");
+    const mark = node("span", "work-symbol");
+    mark.setAttribute("aria-hidden", "true");
+    const lookup = (id) => {
+      const key = id.toLowerCase();
+      return marks.get(key) || marks.get(key.split(/[- /:]/)[0]);
+    };
+    const data = lookup(name) || lookup(fallback);
+    if (data) {
+      const img = node("img");
+      img.alt = "";
+      img.src = data;
+      mark.append(img);
+    } else {
+      const svg = document.createElementNS(SVG, "svg");
+      svg.setAttribute("viewBox", "0 0 24 24");
+      const text = document.createElementNS(SVG, "text");
+      text.setAttribute("x", "12");
+      text.setAttribute("y", "18");
+      text.setAttribute("text-anchor", "middle");
+      text.textContent = [...name].slice(0, 2).join("").toUpperCase();
+      svg.append(text);
+      mark.append(svg);
+    }
+    return mark;
   }
 
   function button(cls, label, run, glyph, iconOnly = false) {
@@ -114,6 +146,7 @@ self.phoneWork = function phoneWork(context) {
   let query = "";
   let scrollTop = 0;
   let selected = null;
+  let opening = null;
   let flow;
   let stamp = "";
   let timer;
@@ -124,6 +157,7 @@ self.phoneWork = function phoneWork(context) {
   const label = (pane) => pane.review?.title || [pane.agent, pane.task || pane.id].join(" · ");
   const details = (pane, ...extra) => [
     ...extra, ...(pane.review?.title ? [pane.agent, pane.task] : []),
+    flow?.model || pane.review?.model,
   ].filter(Boolean).join(" · ");
   const updateTime = (pane) => pane.review?.at || pane.sinceMs;
   const identity = (pane) => pane.review?.seat || JSON.stringify([pane.id, pane.task, pane.agent, pane.name]);
@@ -149,6 +183,7 @@ self.phoneWork = function phoneWork(context) {
     board = null;
     mode = "list";
     selected = flow = null;
+    opening = null;
     filter = "active";
     source = "";
     stamp = query = "";
@@ -166,6 +201,7 @@ self.phoneWork = function phoneWork(context) {
     sheet(t("work.permissions"),
       node("p", "work-sub", document.getElementById("phone-machine").textContent),
       permission("work.history", canRead()), permission("instruct.open", board.canInstruct),
+      permission("task.new", board.canStart),
       permission("work.answer", board.canAnswer), permission("work.assistant", board.assistant),
       ...(device && board.assistant ? [permission("call.delegate", board.assistant.voice)] : []),
       node("p", "work-sub", accessHint("work.pcGrant")), node("p", "work-sub", t("cu.help")),
@@ -191,6 +227,7 @@ self.phoneWork = function phoneWork(context) {
   function go(next, pane, anchor) {
     if (!board) return;
     clearTimer();
+    opening = null;
     dismiss();
     if (mode === "list") scrollTop = root.querySelector(".work-items")?.scrollTop ?? scrollTop;
     if (mode === "assistant" && next !== mode) assistant.hide();
@@ -212,7 +249,8 @@ self.phoneWork = function phoneWork(context) {
     if (board && context.supportsWork(board) !== context.supportsWork(answer)) reset();
     const first = !board;
     const lost = board && ((board.canReview && !answer.canReview) ||
-      (board.canInstruct && !answer.canInstruct) || (board.canAnswer && !answer.canAnswer));
+      (board.canInstruct && !answer.canInstruct) || (board.canStart && !answer.canStart) ||
+      (board.canAnswer && !answer.canAnswer));
     board = answer;
     if (source && !panes().some((p) => sourceOf(p) === source)) source = "";
     assistant.sync(answer);
@@ -232,6 +270,7 @@ self.phoneWork = function phoneWork(context) {
       if (!canRead()) filter = "active";
       if (mode !== "assistant") go("list");
     }
+    if (opening && !wanted) wanted = { pane: opening };
     if (wanted) {
       const matches = panes().filter((p) => wanted.task ? p.task === wanted.task : p.id === wanted.pane);
       const found = matches.find((p) => p.id === wanted.pane) ?? matches[0];
@@ -274,19 +313,39 @@ self.phoneWork = function phoneWork(context) {
     const list = node("div", "work-items");
     list.tabIndex = 0;
     list.setAttribute("aria-label", t("work.title"));
-    const send = button("work-primary", t("instruct.open"), chooseTask, "edit");
-    const content = node("section", "work-list", heading, search, filters, list, send);
+    const send = button("work-resume", t("instruct.open"), chooseTask, "edit");
+    const create = button("work-primary", t("task.new"), newTask, "plus");
+    const content = node("section", "work-list", heading, search, filters, list,
+      node("div", "work-line work-actions", send, create));
     root.replaceChildren(content, nav());
     paintList();
     list.scrollTop = scrollTop;
   }
 
+  function newTask() {
+    if (!board.canStart) {
+      return sheet(t("task.new"), node("p", "work-sub", t(board.canStart == null ? "task.update" : "task.grant")));
+    }
+    self.phoneTask({ ...context, node, icon, agentMark, button, entry, issue, sheet, dismiss,
+      opened(pane) {
+        filter = "active";
+        source = query = "";
+        go("list");
+        opening = pane;
+        const note = button("work-info", t("task.started"), () => { opening = null; note.remove(); }, "close");
+        root.querySelector(".work-actions").before(note);
+        void context.refresh();
+      },
+    });
+  }
+
   function chooseTask() {
     const available = visiblePanes().filter(keyOf);
-    const items = available.map((p) => button("work-choice", `${p.name} · ${label(p)}`, () => {
+    const items = available.map((p) => button("work-choice", node("span", "work-line",
+      agentMark(p.agent), `${p.name} · ${label(p)}`), () => {
       go("detail", p);
       root.querySelector(".work-compose input")?.focus();
-    }, "terminal"));
+    }));
     sheet(t("instruct.open"), ...(items.length ? items : [empty(t("work.wait"))]));
   }
 
@@ -308,8 +367,7 @@ self.phoneWork = function phoneWork(context) {
       if (recent) body.append(node("span", "work-summary", recent));
       meta.append(time);
       body.append(meta);
-      const glyph = pane.group === "done" ? "ok" : pane.group === "attention" ? "clock" : "terminal";
-      open.append(node("span", "work-symbol", icon(glyph)), body, icon("next"));
+      open.append(agentMark(pane.agent), body, icon("next"));
       nodes.push(open);
     }
     return nodes;
@@ -355,7 +413,8 @@ self.phoneWork = function phoneWork(context) {
       buttons.push(select);
     }
     controls.replaceChildren(...buttons);
-    const send = root.querySelector(".work-primary");
+    const send = root.querySelector(".work-resume");
+    root.querySelector(".work-actions .work-primary").disabled = isOffline();
     send.disabled = isOffline() || !board.canInstruct;
     send.hidden = !board.canInstruct || !rows.some((p) => !p.review?.readOnly);
     const q = query.trim().toLocaleLowerCase();
@@ -367,7 +426,7 @@ self.phoneWork = function phoneWork(context) {
       return;
     }
     const visible = sorted.filter((p) => q
-      ? [label(p), p.agent, p.name, p.task, p.review?.latest].join(" ").toLocaleLowerCase().includes(q)
+      ? [label(p), p.agent, p.name, p.task, p.review?.model, p.review?.latest].join(" ").toLocaleLowerCase().includes(q)
       : (filter === "done") === (p.group === "done"));
     const content = visible.length ? paneList(visible) : [empty(t(q ? "work.noMatch" : "list.empty"))];
     if (!canRead()) content.unshift(button("work-info", accessHint("work.statusOnly"), permissions, "settings"));
@@ -391,7 +450,7 @@ self.phoneWork = function phoneWork(context) {
     const y = list.scrollTop;
     list.replaceChildren(...items.map(({ pane, event }) => {
       const line = button("work-activity", "", () => go("detail", pane, event));
-      line.append(node("time", "", event.at ? clock(event.at) : "—"),
+      line.append(agentMark(pane.agent), node("time", "", event.at ? clock(event.at) : "—"),
         node("span", "work-body", node("span", "work-sub", [sourceOf(pane), pane.agent, label(pane)].join(" · ")),
           node("span", "work-summary", event.tool || event.text || group(pane))), icon("next"));
       return line;
@@ -497,13 +556,13 @@ self.phoneWork = function phoneWork(context) {
     const draft = drafts.get(pane.id);
     const order = orders.get(pane.id);
     const mark = JSON.stringify([pane.group, pane.waiting, pane.question?.questionId, draft?.error,
-      draft?.submitting, label(pane), links.map((p) => [p.id, label(p)]), order?.seat, board.canInstruct]);
+      draft?.submitting, label(pane), detail.model || pane.review?.model, links.map((p) => [p.id, label(p)]), order?.seat, board.canInstruct]);
     if (stamp !== mark) {
       stamp = mark;
       detail.heading.textContent = label(pane);
       const status = node("span", "work-state", group(pane));
       status.dataset.state = pane.group;
-      detail.meta.replaceChildren(status, details(pane, sourceOf(pane), pane.name));
+      detail.meta.replaceChildren(agentMark(pane.agent), status, details(pane, sourceOf(pane), pane.name));
       detail.links.replaceChildren(...links.map((p) =>
         button("work-link", t(p.id === pane.review?.parent ? "work.parent" : "work.child") + " · " + label(p),
           () => go("detail", p), "next")));
@@ -684,6 +743,10 @@ self.phoneWork = function phoneWork(context) {
     const cursor = older ? { before: flow.start } : flow.next == null ? {} : { after: flow.next };
     const page = await historyPage(pane, cursor);
     if (start !== generation) return;
+    if (page?.model && !older && page.model !== flow.model) {
+      flow.model = page.model;
+      updateDetail(current());
+    }
     reading = false;
     const replace = !older && page && page.next < flow.next;
     const changed = flow.waiting || flow.failed !== !page || replace ||
@@ -729,7 +792,7 @@ self.phoneWork = function phoneWork(context) {
   }
 
   const assistant = self.phoneAssistant({
-    ...context, node, icon, button, entry, issue, sheet, dismiss, empty, permissions, accessHint, liveMs: LIVE_MS,
+    ...context, node, icon, agentMark, button, entry, issue, sheet, dismiss, empty, permissions, accessHint, liveMs: LIVE_MS,
     seeWork: () => go("list"),
   });
   document.addEventListener("visibilitychange", () => {

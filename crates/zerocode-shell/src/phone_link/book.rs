@@ -83,6 +83,10 @@ pub(crate) struct Device {
     #[serde(skip)]
     instruct_grant: Option<Grant>,
     #[serde(skip)]
+    start_grant: Option<Grant>,
+    #[serde(skip)]
+    parents: Vec<PathBuf>,
+    #[serde(skip)]
     review_grant: Option<Grant>,
     #[serde(skip)]
     assistant_grant: Option<Grant>,
@@ -102,6 +106,7 @@ struct Grant {
 #[serde(rename_all = "camelCase")]
 pub(crate) enum Access {
     Instruct,
+    Start,
     Review,
     Assistant,
     Call,
@@ -122,6 +127,8 @@ impl Device {
             can_approve_bots: false,
             needs_reapproval: false,
             instruct_grant: None,
+            start_grant: None,
+            parents: Vec::new(),
             review_grant: None,
             assistant_grant: None,
         }
@@ -131,6 +138,10 @@ impl Device {
     fn binding(&self, access: Access) -> Option<String> {
         let grant = match access {
             Access::Instruct => &self.instruct_grant,
+            Access::Start => {
+                self.binding(Access::Instruct)?;
+                &self.start_grant
+            }
             Access::Review => &self.review_grant,
             Access::Assistant => &self.assistant_grant,
             Access::Call => return None, // Single use, owned by the current assistant.
@@ -143,6 +154,8 @@ impl Device {
 
     fn forget_runtime_grants(&mut self) {
         self.instruct_grant = None;
+        self.start_grant = None;
+        self.parents.clear();
         self.review_grant = None;
         self.assistant_grant = None;
     }
@@ -169,6 +182,8 @@ pub(crate) struct DeviceView {
     pub(crate) can_answer: bool,
     pub(crate) can_approve_bots: bool,
     pub(crate) can_instruct: bool,
+    pub(crate) can_start: bool,
+    pub(crate) parents: Vec<PathBuf>,
     pub(crate) can_review: bool,
     pub(crate) can_assist: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -372,8 +387,16 @@ impl Book {
         let Some(device) = self.devices.iter_mut().find(|device| device.id == id) else {
             return false;
         };
+        if access == Access::Start && allowed && device.binding(Access::Instruct).is_none() {
+            return false;
+        }
+        if matches!(access, Access::Instruct | Access::Start) {
+            device.start_grant = None;
+            device.parents.clear();
+        }
         let grant = match access {
             Access::Instruct => &mut device.instruct_grant,
+            Access::Start => &mut device.start_grant,
             Access::Review => &mut device.review_grant,
             Access::Assistant => &mut device.assistant_grant,
             Access::Call => {
@@ -434,6 +457,27 @@ impl Book {
 
     pub(crate) fn can_instruct(&self, id: &str) -> bool {
         self.instruct_grant(id).is_some()
+    }
+
+    pub(super) fn workspaces(&self, id: &str) -> Option<(String, Vec<PathBuf>)> {
+        let device = self.devices.iter().find(|d| d.id == id)?;
+        Some((device.binding(Access::Start)?, device.parents.clone()))
+    }
+
+    // The native folder panel may outlive the link or the person's grant.
+    pub(super) fn change_parent(&mut self, id: &str, grant: &str, path: Option<PathBuf>) -> bool {
+        let Some(device) = self.devices.iter_mut().find(|d| d.id == id) else {
+            return false;
+        };
+        if device.binding(Access::Start).as_deref() != Some(grant) {
+            return false;
+        }
+        match path {
+            Some(path) if !device.parents.contains(&path) => device.parents.push(path),
+            Some(_) => {}
+            None => device.parents.clear(),
+        }
+        true
     }
 
     /// Turning the link off ends every grant held only for this run.
@@ -509,6 +553,11 @@ impl Book {
                     can_answer: !waits && device.can_answer,
                     can_approve_bots: !waits && device.can_answer && device.can_approve_bots,
                     can_instruct: device.binding(Access::Instruct).is_some(),
+                    can_start: device.binding(Access::Start).is_some(),
+                    parents: self
+                        .workspaces(&device.id)
+                        .map(|(_, paths)| paths)
+                        .unwrap_or_default(),
                     can_review: device.binding(Access::Review).is_some(),
                     can_assist: device.binding(Access::Assistant).is_some(),
                     can_call: self

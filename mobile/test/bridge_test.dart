@@ -84,6 +84,7 @@ void main() {
       ('GET', '/api/status'),
       ('GET', '/api/panes'),
       ('POST', '/api/panes/history'),
+      ('POST', '/api/workspaces'),
       ('POST', '/api/assistant'),
       ('GET', '/api/bots/approvals'),
       ('POST', '/api/panes/answer'),

@@ -2762,9 +2762,15 @@ class StatefulBackend {
         return clone(this.phoneLink);
       }
       case "phone_link_confirm_pairing": return null;
+      case "phone_link_choose_parent": {
+        const row = this.phoneLink.devices.find((phone) => phone.id === args.id);
+        if (!row?.canStart) throw new Error("folder grant missing");
+        row.parents = args.clear ? [] : ["/Users/dev/projects"];
+        return clone(this.phoneLink);
+      }
       case "phone_link_set_device_access": {
         const row = this.phoneLink.devices.find((phone) => phone.id === args.id);
-        const field = { review: "canReview", assistant: "canAssist", call: "canCall" }[args.access];
+        const field = { review: "canReview", assistant: "canAssist", call: "canCall", start: "canStart" }[args.access];
         if (!row || !field) throw new Error("unknown phone or access");
         row[field] = args.allowed;
         return clone(this.phoneLink);
@@ -12364,7 +12370,7 @@ await test("Remote link's TLS road and pairing request read in all five language
 
 await test("Mobile QR shortcut selects the app without starting it, reuses a live code and keeps grants separate", async () => {
   const before = backend.phoneLink;
-  const phone = { id: "test-phone", name: "Phone", canReview: false, canAssist: false, canInstruct: false, canCall: false };
+  const phone = { id: "test-phone", name: "Phone", canReview: false, canAssist: false, canInstruct: false, canCall: false, canStart: false };
   const open = async () => {
     await pageA.evaluate(() => setSettingsOpen(false));
     const at = backend.calls.length;
@@ -12389,7 +12395,11 @@ await test("Mobile QR shortcut selects the app without starting it, reuses a liv
     assertEqual(codes().map((call) => call.hand), ["person"], "a new app code requires the person's press");
     await open();
     assertEqual(codes().length, 1, "reopening replaced a standing code");
-    for (const access of ["review", "assistant", "call"]) {
+    const device = pageA.locator("#remote-link-devices");
+    assertEqual(await device.locator(".remote-link-start").count(), 0, "read-only phone can start tasks");
+    await device.locator(".remote-link-can-instruct").click();
+    await pageA.click("#ask-yes");
+    for (const access of ["review", "assistant", "call", "start"]) {
       const button = pageA.locator(`#remote-link-devices .remote-link-${access}`);
       const at = backend.calls.length;
       await button.click();
@@ -12400,6 +12410,16 @@ await test("Mobile QR shortcut selects the app without starting it, reuses a liv
       const grant = await backend.waitForCall("A", "phone_link_set_device_access", at);
       assertEqual(grant.args, { id: phone.id, access, allowed: true }, "the wrong grant was changed");
       assertEqual(grant.hand, "person", "access requires a real press");
+      if (access === "start") {
+        for (const clear of [false, true]) {
+          const before = backend.calls.length;
+          await device.locator(clear ? ".remote-link-clear" : ".remote-link-parent").click();
+          const call = await backend.waitForCall("A", "phone_link_choose_parent", before);
+          assertEqual(call.hand, "person", "a folder requires the person's press");
+          assertEqual(call.args, { id: phone.id, clear }, "a renderer cannot supply a path");
+          await device.getByText("/Users/dev/projects", { exact: false }).waitFor({ state: clear ? "hidden" : "visible" });
+        }
+      }
       const offAt = backend.calls.length;
       await button.click();
       const off = await backend.waitForCall("A", "phone_link_set_device_access", offAt);

@@ -27,6 +27,7 @@ const FILES = {
   "/phone.js": ["phone/phone.js", "text/javascript"],
   "/phone-i18n.js": ["phone/phone-i18n.js", "text/javascript"],
   "/phone-assistant.js": ["phone/phone-assistant.js", "text/javascript"],
+  "/phone-task.js": ["phone/phone-task.js", "text/javascript"],
   "/phone-work.js": ["phone/phone-work.js", "text/javascript"],
   "/tokens.css": ["tokens.css", "text/css"],
 };
@@ -394,7 +395,7 @@ async function appBundle() {
     if (path === "/") continue;
     await cp(join(UI, file), join(dir, path.slice(1)));
   }
-  const page = await readFile(join(UI, "phone/index.html"), "utf8");
+  const page = await readFile(process.env.PHONE_INDEX || join(UI, "phone/index.html"), "utf8");
   await writeFile(join(dir, "index.html"), page.replace(/(href|src)="\//g, '$1="./'));
   return dir;
 }
@@ -403,7 +404,9 @@ async function appBundle() {
  * styles and scripts inline, the channel first. */
 async function appString() {
   const read = (file) => readFile(join(UI, file), "utf8");
-  const [page, tokens, styles] = await Promise.all(["phone/index.html", "tokens.css", "phone/phone.css"].map(read));
+  const [page, tokens, styles] = await Promise.all([
+    readFile(process.env.PHONE_INDEX || join(UI, "phone/index.html"), "utf8"), read("tokens.css"), read("phone/phone.css"),
+  ]);
   const scripts = /<script src="([^"]+)" defer><\/script>/g;
   const code = await Promise.all([...page.matchAll(scripts)].map(([, path]) => read(FILES[path][0])));
   return page
@@ -1948,6 +1951,102 @@ export async function testPhonePage(browser, ok) {
 
   const bundle = await appBundle();
   try {
+    await scene(ok, "paired new task: installed agents and a real PC folder selection", async () => {
+      const phone = await appPhone(browser, { bundle, viewport: { width: 390, height: 844 } });
+      const { page, answer, sent } = phone;
+      const path = "/api/workspaces";
+      const desk = (panes, canStart = true) => ({
+        ...instructList(NOW, panes), workVersion: 2, canReview: true, canStart,
+      });
+      const agents = [
+        { id: "claude", name: "Claude" }, { id: "codex", name: "Codex" }, { id: "gemini", name: "Gemini" },
+        { id: "zo", name: "Zo" }, { id: "antigravity", name: "Antigravity" },
+      ];
+      const tasks = agents.map(({ id }, i) => ({
+        ...running(i + 1, i < 3 ? "client" : "desktop"), agent: id,
+        review: { seat: "test-" + id, title: ["알림 설정 검토", "모바일 연결 개선", "오류 로그 분석", "릴리즈 확인", "작업 내역 정리"][i],
+          latest: ["수정한 파일 3개를 검토하고 있습니다.", "연결 테스트를 실행 중입니다.", "오류가 발생한 지점을 찾았습니다.", "", ""][i] },
+      }));
+      const catalog = { agents, roots: [{ id: "opaque", name: "client" }, { id: "extra", name: "projects", parent: true }] };
+      const shots = process.env.PHONE_SHOTS;
+      const capture = async (name) => { if (shots) await page.screenshot({ path: join(shots, name + ".png") }); };
+      const sheet = page.locator(".work-sheet");
+      const click = (label) => sheet.getByRole("button", { name: label, exact: true }).click({ timeout: 2500 });
+      const pick = (label) => sheet.locator(".work-choice").filter({ hasText: label }).first().click({ timeout: 2500 });
+      const create = () => page.locator(".work-actions .work-primary").click();
+      const requests = async () => (await sent()).filter((m) => m.path === path).map((m) => m.body);
+      try {
+        await answer("/api/status", 200, { version: "test", name: "Desktop" });
+        await answer("/api/panes", 200, desk(tasks));
+        const marks = page.locator(".work-card .work-symbol");
+        ok("each work row shows its own local mark", await marks.count() === tasks.length &&
+          await marks.evaluateAll((items) => items.every((item) => item.offsetWidth && item.querySelector("svg, img"))));
+        if (process.env.PHONE_INDEX) {
+          ok("the released page resolves all five SVGs without the network", await marks.evaluateAll((items) =>
+            items.every((item) => item.querySelector("img")?.naturalWidth && item.querySelector("img").src.startsWith("data:image/svg+xml"))));
+        }
+        await capture("phone-agents");
+        await create();
+        const prompt = sheet.locator("textarea");
+        const draft = "로그인 화면을 만들어 줘";
+        await prompt.fill(draft);
+        await pick("프로젝트");
+        await answer(path, 200, catalog);
+        await capture("phone-roots");
+        await pick("projects");
+        await answer(path, 200, { names: ["existing"], more: false });
+        await pick("existing");
+        await answer(path, 200, { names: [], more: false });
+        await click("새 폴더");
+        await sheet.locator("input").fill("새 앱");
+        await capture("phone-create");
+        ok("a name alone creates nothing", !(await requests()).some((body) => body.action === "create"));
+        await click("PC에 만들고 선택");
+        const folder = (await requests()).at(-1);
+        ok("folder creation carries only an opaque choice and relative components", folder.action === "create" &&
+          folder.folder.root === "extra" && folder.folder.path.join("/") === "existing" && folder.name === "새 앱" && UUID.test(folder.requestId));
+        await answer(path, 409, { error: "folder-exists" });
+        ok("an existing folder is never silently selected or overwritten", (await sheet.innerText()).includes("이미 있는") &&
+          await sheet.locator("input").inputValue() === "새 앱");
+        await sheet.locator("input").fill("새 프로젝트");
+        await click("PC에 만들고 선택");
+        await answer(path, 200, { created: "새 프로젝트" });
+        await pick("에이전트 선택");
+        await capture("phone-agent-picker");
+        await pick("Codex");
+        await pick("기본 모델");
+        await answer(path, 200, { models: [{ id: "test-id", provider: "openai", display_name: "Test model" }] });
+        await pick("Test model");
+        await page.clock.runFor(5000);
+        await answer("/api/panes", 200, desk(tasks));
+        ok("the task draft and folder survive list updates", await prompt.inputValue() === draft &&
+          (await sheet.innerText()).includes("projects / existing / 새 프로젝트"));
+        await capture("phone-new-task");
+        await page.setViewportSize({ width: 320, height: 640 });
+        ok("the task sheet fits a 320px screen", await sheet.evaluate((el) => el.scrollWidth <= el.clientWidth));
+        await sheet.locator(".work-primary").evaluate((b) => { b.click(); b.click(); });
+        const launches = (await requests()).filter((body) => body.action === "start");
+        const launch = launches[0];
+        ok("one press pair launches the chosen model in exactly the new folder once", launches.length === 1 &&
+          launch.folder.path.join("/") === "existing/새 프로젝트" && launch.folder.root === "extra" &&
+          launch.text === draft && launch.agent === "codex" && launch.model === "test-id" && UUID.test(launch.requestId));
+        await answer(path, 200, { pane: tasks[1].id });
+        await answer("/api/panes", 200, desk(tasks));
+        ok("the matching PC session opens directly after creation", await page.locator(".work-detail h2").innerText() === tasks[1].review.title);
+        await page.locator(".work-back").click();
+        await create();
+        await pick("프로젝트");
+        await page.clock.runFor(5000);
+        await answer("/api/panes", 200, desk(tasks, false));
+        await answer(path, 200, catalog);
+        ok("a revoked phone drops a pending folder picker and cannot reopen the old selection", await sheet.count() === 0 &&
+          !phone.faults.length, phone.faults.join("\n"));
+        await create();
+        ok("a denied start gives the PC grant instructions without probing folders", (await sheet.innerText()).includes("폰 연결") &&
+          (await requests()).filter((r) => r.action === "catalog").length === 2);
+      } finally { await phone.close(); }
+    });
+
     await scene(ok, "paired work: session-specific history, read-only sources and revocation", async () => {
       const phone = await appPhone(browser, { bundle, viewport: { width: 320, height: 640 } });
       const { page, sent, answer } = phone;

@@ -23,9 +23,13 @@ pub(crate) struct Provider {
 }
 
 pub(super) fn available() -> Vec<Provider> {
+    providers(|id| agent::wire_road(id).is_some())
+}
+
+pub(super) fn providers(include: impl Fn(&str) -> bool) -> Vec<Provider> {
     let mut providers: Vec<_> = crate::scm_runtime::detected_agents(false)
         .into_iter()
-        .filter(|row| row.installed && agent::wire_road(row.id).is_some())
+        .filter(|row| row.installed && include(row.id))
         .map(|row| Provider {
             id: row.id,
             name: row.name,
@@ -98,7 +102,13 @@ impl Drop for Chat {
     }
 }
 
-pub(super) fn start(root: &Path, id: &str) -> Result<Box<dyn Conversation>, String> {
+pub(super) fn session(
+    runtime: &WireRuntime,
+    root: &Path,
+    id: &str,
+    cwd: &Path,
+    news: WireNews,
+) -> Result<std::sync::Arc<WireSession>, String> {
     let (road, binary) = if let Some(road) = agent::wire_road(id) {
         (road, wire::wire_binary(id)?)
     } else {
@@ -106,18 +116,28 @@ pub(super) fn start(root: &Path, id: &str) -> Result<Box<dyn Conversation>, Stri
         (road, wire::acp_binary(id)?)
     };
     let env = crate::usage_runtime::account_env_for(root, id)?;
-    let workspace = tempfile::tempdir().map_err(|e| e.to_string())?;
-    let runtime = WireRuntime::default();
-    let session = runtime.start_with_road(
+    runtime.start_with_road(
         id,
         &road,
         &binary,
-        workspace.path(),
+        cwd,
         env!("CARGO_PKG_VERSION"),
         None,
         None,
         &[],
         &env,
+        news,
+    )
+}
+
+pub(super) fn start(root: &Path, id: &str) -> Result<Box<dyn Conversation>, String> {
+    let workspace = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let runtime = WireRuntime::default();
+    let session = session(
+        &runtime,
+        root,
+        id,
+        workspace.path(),
         WireNews {
             changed: Box::new(|_| {}),
             acted: Box::new(|_, _| {}),

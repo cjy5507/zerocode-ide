@@ -60597,6 +60597,18 @@ suite("wire-session", async ({ browser, origin, ok }) => {
       seen.paletteHead = face.querySelector(".composer-slash-head")?.textContent ?? "";
       seen.wantPaletteHead = `${spec.name} 0.154.0 · ${t("composer.slash.sourceSession", "이 세션")}`;
       seen.paletteRows = [...face.querySelectorAll(".composer-slash-row .composer-slash-name")].map((node) => node.textContent).join(",");
+      // The PC has already launched and sent the phone's first turn.
+      await withRemoteLink(() => {});
+      const attached = { id: 83, protocol: log.protocol, model: log.model };
+      const worktree = "/tmp/zerocode-window-test/mobile-task";
+      const before = calls.length;
+      for (const listener of window.__LISTENERS__["phone-link:task-opened"] ?? []) {
+        listener({ payload: { agent: spec.id, worktree, started: attached } });
+      }
+      await window.__PAINTED__();
+      const mobileTab = wirePageOf(attached.id);
+      seen.mobile = activeTabId === tabId && mobileTab?.worktree === worktree &&
+        mobileTab.worker.cwd === worktree && !calls.slice(before).some(([kind]) => kind === "start" || kind === "send");
       // Closing the tab stops the wire.
       closeTab(tabId);
       await settle();
@@ -60608,6 +60620,7 @@ suite("wire-session", async ({ browser, origin, ok }) => {
       for (const held of [...tabs]) dropTab(held.id);
       return seen;
     });
+    ok("a phone task attaches to its own folder in the background with no second launch or send", seen.mobile);
     ok(
       "a CLI driven on its wire is a conversation tab: opened for the checkout with the CLI's name, a composer that sends down the wire and no parent door, turns arriving through the poll with the live dot and the busy line, a question standing as the card with the wire's own options (the window's words for their kinds) and the pick going back with its id, the card left alone by a quiet poll and gone when the agent moves on, idle words between turns, the live text streaming as a thought's closed line and the answer's row that grow in place under the last turn with everything that arrived and close into turns in one paint, the session's own news read at once and read again when it came mid-read, the wire's models in the chip menu and a pick sent down the wire, the palette naming the session and its commands, and the tab's close stopping the wire",
       seen.opened && seen.startArgs === seen.wantStartArgs && seen.head === seen.wantHead && seen.composer &&

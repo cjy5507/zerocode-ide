@@ -23,9 +23,34 @@ network.
    agents running. Questions and bot approvals have their own controls.
 
 Work history can contain private project information even after masking.
-Only enable it for a trusted phone. History, instructions and personal
+Only enable it for a trusted phone. History, instructions, new tasks and personal
 assistant access end when the link stops or the PC app exits. A device
 waiting for reapproval receives no work details.
+
+### Start a task on the PC
+
+1. In the PC's phone settings, allow **Instructions** and then **New tasks**
+   for this phone. To include another location, click **Allow parent folder**
+   on the PC and pick it in the system folder dialog.
+2. Tap **New task** on the phone. Choose an open IDE project or an allowed
+   parent and browse its subfolders. **Create on PC and select** creates one
+   real directory immediately. Canceling the task leaves that directory in
+   place. Existing entries are never overwritten. Links and hidden folders
+   are skipped.
+3. Choose an installed agent, optionally select a model from the PC's list,
+   enter the task and tap **Start task**. The IDE opens a background tab.
+   Agent permissions and usage charges follow the PC's configuration.
+   The folder selection limits browsing, creation and the starting directory.
+   It does not sandbox an agent's later actions.
+
+Use **Revoke added folders** to remove the extra locations. Turning off
+instructions also ends new task access. The phone cannot supply an absolute
+path or reopen a location with an expired grant. If the connection drops
+during creation, check the folder or the list of tasks before trying again.
+
+The page bundles the agent and model marks from `ui/marks`. The installed app
+keeps its work and assistant tabs when paired with an earlier PC. Update and
+reopen the PC app to use new capabilities with that pairing.
 
 ### Optional local Orca sessions
 

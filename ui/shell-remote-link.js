@@ -310,6 +310,16 @@ function remoteLinkAccessButton(device, access, on, enable, disable, description
   });
 }
 
+function remoteLinkTaskOpened({ term, agent, worktree, started }) {
+  if (started) {
+    void openWirePage(agent, worktree, { attached: started });
+  } else {
+    noteFirstAsk(term);
+    mountTermTab(term, { agent: agentName(agent), worktree }, { focus: false, placement: "tab" });
+  }
+  void refreshWorktrees();
+}
+
 function remoteLinkDeviceNode(device) {
   const instructs = device.canInstruct === true;
   const row = document.createElement("div");
@@ -341,6 +351,7 @@ function remoteLinkDeviceNode(device) {
     instructs
       ? t("settings.remoteLink.canInstructOn", "작업 지시 허용(이번 실행만)")
       : t("settings.remoteLink.canInstructOff", "작업 지시 안 함"),
+    ...(device.canStart ? device.parents ?? [] : []),
   ].join(" · "));
   row.appendChild(summary);
   const actions = document.createElement("div");
@@ -406,6 +417,20 @@ function remoteLinkDeviceNode(device) {
     const hand = instructs ? started : flowHand(started);
     void remoteLinkPress("phone_link_set_device_can_instruct", { id: device.id, canInstruct: !instructs }, hand);
   }));
+  if (instructs && typeof device.canStart === "boolean") {
+    actions.appendChild(remoteLinkAccessButton(device, "start", device.canStart,
+      t("settings.remoteLink.allowStart", "새 작업 허용"),
+      t("settings.remoteLink.stopStart", "새 작업 끄기"),
+      t("settings.remoteLink.startBody", "이번 실행 동안 이 폰이 열린 프로젝트와 여기서 추가한 폴더 안에서 하위 폴더를 보고 만들며 PC의 에이전트를 실행할 수 있습니다. 에이전트는 PC에 설정된 권한을 사용하며 사용료가 발생할 수 있습니다.")));
+    if (device.canStart) {
+      const parent = (clear, label) => integrationActionButton(
+        clear ? "remote-link-clear" : "remote-link-parent", label, remoteLinkBusy,
+        () => void remoteLinkPress("phone_link_choose_parent", { id: device.id, clear }, handNow()));
+      actions.appendChild(parent(false, t("settings.remoteLink.addParent", "상위 폴더 허용")));
+      if (device.parents?.length) actions.appendChild(parent(true,
+        t("settings.remoteLink.clearParents", "추가 폴더 허용 취소")));
+    }
+  }
   actions.appendChild(remoteLinkRevokeButton(device));
   row.appendChild(actions);
   return row;

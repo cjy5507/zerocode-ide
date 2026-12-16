@@ -1645,9 +1645,10 @@ mod tests {
 
     /// Every request the phone app makes with its token, each with a body
     /// its route takes.
-    const EVERY_REQUEST: [(&str, &str, &str); 11] = [
+    const EVERY_REQUEST: [(&str, &str, &str); 12] = [
         ("GET", "/api/status", ""),
         ("GET", "/api/panes", ""),
+        ("POST", "/api/workspaces", r#"{"action":"catalog"}"#),
         (
             "POST",
             "/api/panes/history",
@@ -1742,6 +1743,7 @@ mod tests {
     const READ_ONLY: [(&str, u16, &str); EVERY_REQUEST.len()] = [
         ("GET /api/status", 200, ""),
         ("GET /api/panes", 200, ""),
+        ("POST /api/workspaces", 403, "start-not-allowed"),
         ("POST /api/panes/history", 403, "review-not-allowed"),
         ("POST /api/assistant", 403, "assistant-not-allowed"),
         ("POST /api/panes/answer", 403, "read-only"),

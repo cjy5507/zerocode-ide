@@ -123,6 +123,7 @@ pub(crate) const PERSON_ONLY_COMMANDS: &[&str] = &[
     "phone_link_set_device_can_answer",
     "phone_link_set_device_can_instruct",
     "phone_link_set_device_access",
+    "phone_link_choose_parent",
     "phone_link_enable_tls",
     "phone_link_confirm_pairing",
     "save_remote_workspace",

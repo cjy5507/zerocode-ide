@@ -34,6 +34,7 @@ default = ["chromium-browser"]
 chromium-browser = ["dep:cef"]
 
 [build-dependencies]
+base64 = { workspace = true }
 tauri-build = { version = "2", features = [] }
 # The identity stamp hashes the shipped UI with the same function the rest of
 # the workspace uses, so the number in the binary and the number a person
@@ -41,6 +42,8 @@ tauri-build = { version = "2", features = [] }
 sha2 = { workspace = true }
 
 [dependencies]
+cap-std = "4.0.3"
+cap-fs-ext = "4.0.3"
 local-judgment = { workspace = true }
 judgment-provider = { workspace = true }
 # `macos-private-api` is what a transparent window on macOS costs, and a

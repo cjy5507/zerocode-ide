@@ -1230,7 +1230,7 @@
 
   const work = self.phoneWork({
     root: el("phone-groups"), t, lang, ago, clock, drafts, orders, keyOf, pollMs: POLL_MS,
-    questionCard, sendOrder, orderFault, cuTargets, refresh, supportsWork,
+    questionCard, sendOrder, orderFault, cuTargets, requestId, refresh, supportsWork,
     isOffline: () => !el("phone-list-error").hidden,
     device: bridge ? (action, body) => appApi("DEVICE", action, body) : null,
     invalidate: (pane, revoked) => {

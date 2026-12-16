@@ -2355,6 +2355,19 @@ pub(crate) fn agent_terms(state: State<'_, AppState>) -> Vec<(TermId, &'static s
     listed
 }
 
+/// A renderer always launches in its active checkout. Only Rust can pass
+/// the directory checked against a paired phone's current workspace grant.
+pub(crate) enum LaunchRoot {
+    Active,
+    Phone(PathBuf),
+}
+
+impl<'a, R: tauri::Runtime> tauri::ipc::CommandArg<'a, R> for LaunchRoot {
+    fn from_command(_: tauri::ipc::CommandItem<'a, R>) -> Result<Self, tauri::ipc::InvokeError> {
+        Ok(Self::Active)
+    }
+}
+
 /// Start an agent in a fresh terminal, carrying a prompt.
 ///
 /// Orca's `launchAgentInNewTab` reached from the notes menu: the same launch
@@ -2364,10 +2377,7 @@ pub(crate) fn agent_terms(state: State<'_, AppState>) -> Vec<(TermId, &'static s
 /// (`buildAgentStartupPlan`); every other agent gets a delivery that waits
 /// for its ready signal, exactly as a scheduled prompt would.
 ///
-/// Nine wire arguments, and they stay nine: a `#[tauri::command]`'s payload
-/// parameters ARE its wire shape, so folding them into a struct would rename
-/// every field the window sends — a payload change to quiet a lint about a
-/// payload. `AppHandle` is injected by Tauri and is not a tenth wire field.
+/// Keep the existing wire fields. Tauri injects the app, state and launch root.
 #[allow(clippy::too_many_arguments)]
 #[tauri::command(async)]
 pub(crate) fn launch_agent_tab(
@@ -2413,6 +2423,7 @@ pub(crate) fn launch_agent_tab(
     // CLI's defaults stand.
     model: Option<String>,
     effort: Option<String>,
+    launch_root: LaunchRoot,
 ) -> Result<TermId, String> {
     let spec =
         agent_spec(&agent).ok_or_else(|| format!("{agent}은(는) 이 창이 모르는 에이전트입니다"))?;
@@ -2420,7 +2431,10 @@ pub(crate) fn launch_agent_tab(
     // row's answer now: the resume selectors and store, the trust menu, the
     // spawn road. A door that asks has no name to get wrong.
     let caps = spec.capabilities();
-    let root = state.active_root();
+    let (root, by_phone) = match launch_root {
+        LaunchRoot::Active => (state.active_root(), false),
+        LaunchRoot::Phone(root) => (root, true),
+    };
     // Every catalog agent launched with work receives the same provider-neutral
     // delegation law. Empty interactive launches stay empty; providers with a
     // measured context hook also receive it on session start, which covers a
@@ -2471,7 +2485,7 @@ pub(crate) fn launch_agent_tab(
         let unnamed = crate::conversation_wake::unnamed_launch_args(
             scrubbed,
             &plan.args,
-            restored_leaf.unwrap_or(false),
+            by_phone || restored_leaf.unwrap_or(false),
             neighbour,
         );
         argv.extend(unnamed.args);
@@ -2622,7 +2636,8 @@ pub(crate) fn launch_agent_tab(
     // folder?" menu reads the pasted prompt as its keystrokes (P0-8). Orca
     // pre-marks in launch prep the same way, and best-effort the same way —
     // a person can still answer the menu by hand.
-    if let Some(preset) = caps.trust_menu()
+    if !by_phone
+        && let Some(preset) = caps.trust_menu()
         && let Err(error) = agent_trust_presets::mark_workspace_trusted(preset, &root, &env)
     {
         eprintln!(

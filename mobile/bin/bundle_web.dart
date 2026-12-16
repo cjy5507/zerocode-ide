@@ -35,6 +35,7 @@ const pageFiles = {
   '/phone.css': 'phone/phone.css',
   '/phone-i18n.js': 'phone/phone-i18n.js',
   '/phone-assistant.js': 'phone/phone-assistant.js',
+  '/phone-task.js': 'phone/phone-task.js',
   '/phone-work.js': 'phone/phone-work.js',
   '/phone.js': 'phone/phone.js',
 };
@@ -160,8 +161,18 @@ String bundleCheckout({required String ui, bool requireBridge = false}) {
     return file.readAsStringSync();
   }
 
+  final marks = Directory('$ui/marks').listSync(followLinks: false).whereType<File>().toList()
+    ..sort((a, b) => a.path.compareTo(b.path));
+  final tags = StringBuffer()..writeln('<!-- ${read("marks/LICENSE-lobe-icons.txt")} -->');
+  final template = read('phone/mark.html');
+  for (final file in marks) {
+    final id = RegExp(r'^([a-z0-9-]+)\.svg$').firstMatch(file.uri.pathSegments.last)?[1];
+    if (id == null) continue;
+    final data = base64Encode(file.readAsBytesSync());
+    tags.write(template.replaceFirst('{{id}}', id).replaceFirst('{{svg}}', data));
+  }
   return bundlePage(
-    index: read('phone/index.html'),
+    index: read('phone/index.html').replaceFirst('<!-- phone-marks -->', tags.toString()),
     files: {for (final entry in pageFiles.entries) entry.key: read(entry.value)},
     requireBridge: requireBridge,
   );

@@ -5,6 +5,7 @@ const allowedRequests = <(String, String)>{
   ('GET', '/api/panes'),
   ('GET', '/api/bots/approvals'),
   ('POST', '/api/panes/history'),
+  ('POST', '/api/workspaces'),
   ('POST', '/api/panes/answer'),
   ('POST', '/api/bots/approvals/resolve'),
   ('POST', '/api/cu/instruct'),

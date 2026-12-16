@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/services.dart';
@@ -129,6 +130,11 @@ void main() {
       for (final file in pageFiles.values.where((file) => file.endsWith('.js'))) File('../ui/$file').readAsStringSync(),
     ], reason: 'the page runs its own scripts and nothing of the app');
     expect(page, contains('id="phone-groups"'));
+    for (final agent in ['claude', 'codex', 'gemini', 'antigravity', 'zo']) {
+      final data = base64Encode(File('../ui/marks/$agent.svg').readAsBytesSync());
+      expect(page.contains('name="mark-$agent" content="data:image/svg+xml;base64,$data"'), isTrue);
+    }
+    expect(page, contains('Copyright (c) 2023 LobeHub'));
   });
 
   test('the asset the app loads is the bundled page, built by the transformer', () async {

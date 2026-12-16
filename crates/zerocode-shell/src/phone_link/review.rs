@@ -43,6 +43,8 @@ pub(super) struct Info {
     pub seat: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     source: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model: Option<String>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub(super) read_only: bool,
     title: String,
@@ -67,7 +69,8 @@ pub(super) fn clean(text: &str, cap: usize) -> String {
 }
 
 fn title(text: Option<&str>) -> String {
-    text.and_then(transcript::prompt_line)
+    text.map(|s| s.strip_prefix(super::workspace::PROMPT_PREFIX).unwrap_or(s))
+        .and_then(transcript::prompt_line)
         .map(|s| clean(&s, TITLE_CHARS))
         .unwrap_or_default()
 }
@@ -95,6 +98,7 @@ pub(super) fn list(app: &AppHandle) -> Vec<Work> {
                 None => return None,
             };
             let info = Info {
+                model: row.model.as_deref().map(|id| clean(id, TITLE_CHARS)),
                 title: title(a.you.as_deref()),
                 latest: if a.approval.is_some() || a.ask.is_some() || a.ask_prompt.is_some() {
                     String::new()
@@ -171,10 +175,23 @@ fn wire_identity(wire: &WireSession, state: &WireState) -> String {
     json!(["wire", wire.id, wire.agent, state.thread, state.account]).to_string()
 }
 
-fn wire_work(wire: &WireSession) -> Option<Work> {
-    let state = wire.state.lock().ok()?;
-    let (rows, next) = state.work_turns()?;
-    let identity = wire_identity(wire, &state);
+// A phone allowed to start a chat can see its status while the separate
+// review grant is off. Do not project titles, text, keys or internal wires.
+pub(super) fn chat_panes(state: &AppState) -> Vec<PaneView> {
+    state
+        .shell_runtime()
+        .wires
+        .held()
+        .into_iter()
+        .filter_map(|wire| {
+            let held = wire.state.lock().ok()?;
+            wire_view(&wire, &held)
+        })
+        .collect()
+}
+
+fn wire_view(wire: &WireSession, state: &WireState) -> Option<PaneView> {
+    let (rows, _) = state.work_turns()?;
     let waiting = !state.asks.is_empty() || state.status == "asking";
     let group = match state.status {
         _ if waiting => "attention",
@@ -182,6 +199,28 @@ fn wire_work(wire: &WireSession) -> Option<Work> {
         "idle" if rows.is_empty() => "idle",
         _ => "done",
     };
+    Some(PaneView {
+        id: format!("wire-{}", wire.id),
+        agent: wire.agent.clone(),
+        name: view::place_of(state.cwd.as_deref().unwrap_or_default()),
+        task: None,
+        group,
+        waiting: waiting.then_some("permission"),
+        since_ms: rows
+            .iter()
+            .rev()
+            .find_map(|r| r.turn.at_ms)
+            .unwrap_or_default(),
+        question: None,
+    })
+}
+
+fn wire_work(wire: &WireSession) -> Option<Work> {
+    let state = wire.state.lock().ok()?;
+    let pane = wire_view(wire, &state)?;
+    let (rows, next) = state.work_turns()?;
+    let identity = wire_identity(wire, &state);
+    let waiting = pane.waiting.is_some();
     let steer = !waiting && state.status == "working" && wire.protocol.steers();
     let send = (!waiting && (steer || state.status == "idle")).then(|| Seat {
         now: json!([identity, state.status, state.turn, next]).to_string(),
@@ -193,27 +232,13 @@ fn wire_work(wire: &WireSession) -> Option<Work> {
             .find(|r| r.turn.role == role)
             .map(|r| &r.turn)
     };
-    let at = rows
-        .iter()
-        .rev()
-        .find_map(|r| r.turn.at_ms)
-        .unwrap_or_default();
     let info = Info {
+        model: state.model.as_deref().map(|id| clean(id, TITLE_CHARS)),
         title: title(last("user").map(|t| t.text.as_str())),
         latest: clean(last("assistant").map_or("", |t| &t.text), PREVIEW_CHARS),
-        at,
+        at: pane.since_ms,
         steer,
         ..Info::default()
-    };
-    let pane = PaneView {
-        id: format!("wire-{}", wire.id),
-        agent: wire.agent.clone(),
-        name: view::place_of(state.cwd.as_deref().unwrap_or_default()),
-        task: None,
-        group,
-        waiting: waiting.then_some("permission"),
-        since_ms: at,
-        question: None,
     };
     Some(Work {
         pane,
@@ -281,6 +306,8 @@ pub(super) fn send_wire(app: &AppHandle, pane: &str, seat: &str, text: &str) -> 
 
 #[derive(Default, Serialize)]
 pub(super) struct Page {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model: Option<String>,
     start: u64,
     next: u64,
     folded: bool,
@@ -459,6 +486,7 @@ pub(super) fn history(app: &AppHandle, pane: &str, identity: &str, read: LogRead
 
 fn from_log(log: crate::shell_runtime::SubagentLog, read: LogRead) -> Page {
     let mut page = Page {
+        model: log.model.as_deref().map(|id| clean(id, TITLE_CHARS)),
         start: log.start,
         next: log.next,
         folded: log.folded,

@@ -1,8 +1,52 @@
 fn main() {
+    phone_index();
     build_ios_emulator_helper();
     build_computer_use_helper();
     stamp_identity();
     tauri_build::build();
+}
+
+// The app bundles the same local SVGs in mobile/bin/bundle_web.dart.
+fn phone_index() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use std::{fs, path::PathBuf};
+
+    let template = include_str!("../../ui/phone/mark.html");
+
+    let ui = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../ui");
+    let marks = ui.join("marks");
+    let index = ui.join("phone/index.html");
+    println!("cargo:rerun-if-changed={}", marks.display());
+    println!("cargo:rerun-if-changed={}", index.display());
+    let mut files = fs::read_dir(&marks)
+        .expect("phone marks")
+        .map(|entry| entry.expect("mark").path())
+        .collect::<Vec<_>>();
+    files.sort();
+    let license = fs::read_to_string(marks.join("LICENSE-lobe-icons.txt")).expect("marks license");
+    let mut tags = format!("<!-- {license} -->\n");
+    for file in files {
+        if file.extension().is_none_or(|ext| ext != "svg") {
+            continue;
+        }
+        let id = file
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .expect("mark name");
+        assert!(
+            id.bytes()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+        );
+        let data = STANDARD.encode(fs::read(&file).expect("svg"));
+        tags.push_str(&template.replace("{{id}}", id).replace("{{svg}}", &data));
+    }
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR"));
+    let page = fs::read_to_string(index).expect("phone index");
+    fs::write(
+        out.join("phone-index.html"),
+        page.replace("<!-- phone-marks -->", &tags),
+    )
+    .expect("write phone page");
 }
 
 fn build_computer_use_helper() {

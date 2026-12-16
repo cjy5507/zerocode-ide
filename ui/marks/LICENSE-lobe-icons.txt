@@ -1,4 +1,4 @@
-Three marks in this folder are drawn from LobeHub's icon set, lobe-icons
+The third-party marks in this folder are from LobeHub's icon set, lobe-icons
 (https://github.com/lobehub/lobe-icons, npm @lobehub/icons-static-svg 1.102.0):
 - claude.svg from packages/static-svg/icons/claude-color.svg (Anthropic)
 - codex.svg from packages/static-svg/icons/codex.svg with the three-stop band
@@ -8,8 +8,9 @@ Three marks in this folder are drawn from LobeHub's icon set, lobe-icons
   filter passes and replacing them with pure SVG radial gradients over the
   upstream hues (#3186FF, #00B95C, #FBBC04, #FC413D).
 
-The marks themselves are trademarks of Anthropic (Claude), OpenAI (Codex),
-and Google (Antigravity); they name those agents and nothing else.
+Other third-party marks use the corresponding color or monochrome SVG
+from that package. hermes, kilo and mimo-code use hermesagent, kilocode
+and xiaomimimo respectively. Trademarks belong to their respective owners.
 
 Note: zo.svg in this folder is original first-party ZeroCode artwork and is
 not derived from lobe-icons.

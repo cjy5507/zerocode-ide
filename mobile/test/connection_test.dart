@@ -640,6 +640,7 @@ void main() {
         ('GET', '/api/bots/approvals'),
         ('POST', '/api/pair'),
         ('POST', '/api/panes/history'),
+        ('POST', '/api/workspaces'),
         ('POST', '/api/assistant'),
         ('POST', '/api/panes/answer'),
         ('POST', '/api/bots/approvals/resolve'),
