@@ -249,14 +249,29 @@ impl Roads {
     /// ([`Core::seal_closed`]) — the one seal its phones come back under as
     /// they were, which the person's off never leaves. A phone app road it
     /// ends is remembered as ended ([`Self::serving_unless_app_closed`]).
-    pub(super) fn shut(&self) -> Off {
+    pub(super) fn shut_for_exit(&self) -> Off {
         self.closing.store(true, Ordering::SeqCst);
         self.stop(true, || {})
     }
 
+    /// The window's clean exit, its last step: nothing is left for it, for
+    /// [`Self::shut_for_exit`] seals the phone app road's book as it closes.
+    #[cfg(test)]
+    pub(super) fn seal_at_clean_exit(&self) {}
+
+    /// The window's whole close, as a clean exit runs it:
+    /// [`Self::shut_for_exit`], then [`Self::seal_at_clean_exit`].
+    #[cfg(test)]
+    pub(super) fn shut(&self) -> Off {
+        let off = self.shut_for_exit();
+        self.seal_at_clean_exit();
+        off
+    }
+
     /// Turn the road off, then `after`, under the road's own lock: the
-    /// window's close (`shut`) seals the book of the road it ends there, so
-    /// a person's off that comes after it takes that seal away again.
+    /// window's close (`shut_for_exit`) seals the book of the road it ends
+    /// there, so a person's off that comes after it takes that seal away
+    /// again.
     fn stop(&self, shut: bool, after: impl FnOnce()) -> Off {
         let mut state = self.state();
         let was = std::mem::replace(&mut *state, State::Off);

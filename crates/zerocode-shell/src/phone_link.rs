@@ -290,7 +290,7 @@ fn sweep_off(core: &Core, cli: Option<&dyn Cli>, held: Option<u16>) -> Option<Re
 /// most: the CLI runs on a thread of its own, and a close that outlives it
 /// is finished by the next start.
 pub(crate) fn shutdown() {
-    let _ = road::ROADS.shut();
+    let _ = road::ROADS.shut_for_exit();
     let Some(link) = link() else {
         return;
     };
