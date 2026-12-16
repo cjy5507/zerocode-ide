@@ -1033,6 +1033,14 @@ impl PlainSession {
             });
         }
 
+        // The person's own providers, published before anything below asks
+        // where a model is served: the runtime that publishes them is built
+        // after the record is read and written, and a fresh process holds
+        // none until then — every conversation at one of them was refused as
+        // if its row were gone, and a new one recorded no provider.
+        if !ephemeral {
+            crate::runtime_support::publish_custom_providers_from_settings(&cwd);
+        }
         let recorded_selection = resumed
             .then(|| crate::resume::load_session_selection(&handle.path))
             .flatten();

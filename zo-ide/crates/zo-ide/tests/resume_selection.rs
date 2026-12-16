@@ -45,7 +45,38 @@ impl Fixture {
         path
     }
 
+    /// The settings' `providers`: the providers of the person's own.
+    fn declare_providers(&self, providers: Value) {
+        let path = self.root.path().join("config/settings.json");
+        let mut settings: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        settings["providers"] = providers;
+        fs::write(path, settings.to_string()).unwrap();
+    }
+
+    fn selection_path(&self, id: &str) -> PathBuf {
+        self.root.path().join("store/session-prefs").join(format!("{id}.json"))
+    }
+
+    /// What the conversation's preferences file records it runs on.
+    fn selection(&self, id: &str) -> Value {
+        serde_json::from_str(&fs::read_to_string(self.selection_path(id)).unwrap()).unwrap()
+    }
+
+    /// The record of a conversation that ran on `acme-model` at `acme-own`.
+    fn ran_at_the_own_provider(&self, id: &str) {
+        fs::create_dir_all(self.root.path().join("store/session-prefs")).unwrap();
+        fs::write(self.selection_path(id), json!({"model":"acme-model", "provider":"acme-own"}).to_string()).unwrap();
+    }
+
     async fn run(&self, args: &[&str]) -> String {
+        let output = self.output(args).await;
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    /// `zo` in a fresh process: nothing of this one's environment reaches it
+    /// but the path, so no provider is exported to it.
+    async fn output(&self, args: &[&str]) -> std::process::Output {
         let mut command = Command::new(env!("CARGO_BIN_EXE_zo"));
         command.env_clear();
         for key in ["PATH", "SystemRoot", "WINDIR", "COMSPEC", "PATHEXT"] {
@@ -62,10 +93,8 @@ impl Fixture {
             .env("ANTHROPIC_BASE_URL", "http://127.0.0.1:9")
             .env("ANTHROPIC_API_KEY", "test-dummy-key")
             .kill_on_drop(true);
-        let output = tokio::time::timeout(Duration::from_secs(30), command.output())
-            .await.expect("resume diagnostic did not finish").unwrap();
-        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
-        String::from_utf8(output.stdout).unwrap()
+        tokio::time::timeout(Duration::from_secs(30), command.output())
+            .await.expect("resume diagnostic did not finish").unwrap()
     }
 }
 
@@ -73,6 +102,11 @@ fn text(value: &str) -> Value { json!({"type":"text", "text":value}) }
 
 fn image() -> Value {
     json!({"type":"image", "source":{"type":"base64", "media_type":"image/png", "data":"iVBORw0KGgo="}})
+}
+
+/// A provider of the person's own that serves `acme-model`.
+fn provider(name: &str) -> Value {
+    json!({"name":name, "base_url":"http://127.0.0.1:9/v1", "requires_auth":false, "models":["acme-model"]})
 }
 
 #[tokio::test]
@@ -122,4 +156,53 @@ async fn an_explicit_empty_session_id_remains_openable() {
     fixture.session("explicit-empty", vec![], 1);
     let output = fixture.run(&["--resume", "explicit-empty", "--status", "--model", "claude-sonnet-4-6", "--permission-mode", "read-only"]).await;
     assert!(output.contains("session explicit-empty"), "{output}");
+}
+
+/// A conversation that ran at a provider of the person's own reopens in a
+/// fresh process. The window's restart exports no `ZO_CUSTOM_PROVIDERS`, so
+/// the settings' `providers` are all that say where its model is served.
+#[tokio::test]
+async fn a_conversation_at_the_persons_own_provider_reopens_in_a_fresh_process() {
+    let fixture = Fixture::new();
+    fixture.declare_providers(json!([provider("acme-own")]));
+    fixture.session("own-provider-conversation", vec![vec![text("Continue at my provider")]], 1);
+    fixture.ran_at_the_own_provider("own-provider-conversation");
+    let output = fixture.run(&["--resume", "own-provider-conversation", "--status", "--permission-mode", "read-only"]).await;
+    assert!(output.starts_with("acme-model "), "{output}");
+    assert!(output.contains("session own-provider-conversation"), "{output}");
+}
+
+/// It is still held there. Once the settings stop sending its model to that
+/// provider — its row gone, or another of the person's providers listing the
+/// model first — the conversation that reopened a moment ago is refused, and
+/// its record is left naming the provider it ran at.
+#[tokio::test]
+async fn a_conversation_is_not_reopened_once_its_provider_no_longer_serves_its_model() {
+    let fixture = Fixture::new();
+    fixture.session("held-to-its-provider", vec![vec![text("Continue at my provider")]], 1);
+    fixture.ran_at_the_own_provider("held-to-its-provider");
+    let reopen = ["--resume", "held-to-its-provider", "--status", "--permission-mode", "read-only"];
+    for since in [json!([]), json!([provider("acme-other"), provider("acme-own")])] {
+        fixture.declare_providers(json!([provider("acme-own")]));
+        fixture.run(&reopen).await;
+        fixture.declare_providers(since);
+        let refused = fixture.output(&reopen).await;
+        assert!(!refused.status.success(), "reopened elsewhere: {}", String::from_utf8_lossy(&refused.stdout));
+        let said = String::from_utf8_lossy(&refused.stderr);
+        assert!(said.contains("which no longer serves it"), "{said}");
+        assert_eq!(fixture.selection("held-to-its-provider")["provider"], "acme-own");
+    }
+}
+
+/// A new conversation opened on such a model in a fresh process records the
+/// provider it runs at: the record a later reopen is held to.
+#[tokio::test]
+async fn a_new_conversation_records_the_persons_own_provider_it_opens_at() {
+    let fixture = Fixture::new();
+    fixture.declare_providers(json!([provider("acme-own")]));
+    let output = fixture.run(&["--model", "acme-model", "--status", "--permission-mode", "read-only"]).await;
+    let id = output.split(" · ").find_map(|part| part.strip_prefix("session ")).expect("a session id in the status line");
+    let record = fixture.selection(id);
+    assert_eq!(record["model"], "acme-model", "{record}");
+    assert_eq!(record["provider"], "acme-own", "{record}");
 }
