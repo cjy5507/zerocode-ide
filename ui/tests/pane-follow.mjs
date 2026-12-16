@@ -695,6 +695,179 @@ async function testPaneCommandDuringSwitch(browser, origin, ok) {
   }
 }
 
+// Following a pane into an unvisited worktree must neither overwrite that
+// worktree's unread stored tabs nor carry the old worktree's per-worktree id.
+export async function exerciseFollowIntoUnrestoredWorktree() {
+  const settle = (ms = 80) => new Promise((done) => setTimeout(done, ms));
+  const tell = (term, cwd, root) => {
+    const payload = { term, cwd, ...(root ? { root } : {}) };
+    for (const handler of window.__LISTENERS__["term:cwd"] ?? []) handler({ payload });
+  };
+  const A = activeWorktreePath;
+  const bgTarget = `${A}/wt-unrestored-bg`;
+  const fgTarget = `${A}/wt-unrestored-fg`;
+  const priorAnswers = { ...window.__ANSWER__ };
+  let standing = A;
+  const paneFile = {};
+  const storedRecord = (id, sessionId, focused = false) => ({
+    id,
+    root: { type: "leaf" },
+    agents: { 0: { agent: "zo", key: "session_id", id: sessionId } },
+    running: { 0: "zo" },
+    focused,
+    awake: true,
+  });
+  paneFile[bgTarget] = [
+    storedRecord(1, "session-1001-0"),
+    storedRecord(2, "session-1002-0", true),
+    storedRecord(3, "session-1003-0"),
+  ];
+
+  let nextTerm = 9800;
+  const resumed = [];
+  const extraShells = [];
+  const standingSessions = new Map();
+  window.__ANSWER__.set_active_worktree = ({ path }) => {
+    standing = path;
+    return path === A ? "main" : path.split("/").at(-1);
+  };
+  window.__ANSWER__.project_catalog = () => [{
+    name: "unrestored",
+    path: A,
+    worktrees: [
+      { path: A, branch: "main", is_main: true, active: standing === A, is_folder: false },
+      { path: bgTarget, branch: "wt-unrestored-bg", is_main: false, active: standing === bgTarget, is_folder: false },
+      { path: fgTarget, branch: "wt-unrestored-fg", is_main: false, active: standing === fgTarget, is_folder: false },
+    ],
+  }];
+  // Per-worktree IDs (1, 2, 3...) matching `pane_layout.rs:store`, clearing
+  // `awake` on normal session saves as the backend does.
+  window.__ANSWER__.save_pane_layouts = ({ worktree, layouts }) => {
+    const held = paneFile[worktree] ?? [];
+    let next = Math.max(
+      0,
+      ...held.map((tab) => tab.id ?? 0),
+      ...layouts.map((tab) => tab.id ?? 0),
+    ) + 1;
+    const kept = layouts.map((tab) => {
+      const copy = JSON.parse(JSON.stringify(tab));
+      if (copy.id == null) copy.id = next++;
+      delete copy.awake;
+      return copy;
+    });
+    if (kept.length === 0) delete paneFile[worktree];
+    else paneFile[worktree] = kept;
+    return kept.map((tab) => tab.id);
+  };
+  window.__ANSWER__.pane_layouts = ({ worktree }) =>
+    JSON.parse(JSON.stringify(paneFile[worktree] ?? []));
+  window.__ANSWER__.standing_pane_worktrees = () =>
+    Object.entries(paneFile)
+      .filter(([, layouts]) => layouts.some((tab) => tab.awake))
+      .map(([worktree]) => worktree);
+  window.__ANSWER__.resume_session = async (args) => {
+    await settle(15);
+    resumed.push({ agent: args.agent, id: args.session.id, worktree: args.worktree ?? null });
+    if (standingSessions.has(args.session.id)) {
+      return { term: standingSessions.get(args.session.id), standing: true };
+    }
+    const term = (nextTerm += 1);
+    standingSessions.set(args.session.id, term);
+    return { term, standing: false };
+  };
+  window.__ANSWER__.open_term_tab = (args) => {
+    const term = (nextTerm += 1);
+    extraShells.push({ term, args });
+    return term;
+  };
+  setEveryProjectClosed(false);
+  await refreshWorktrees();
+  await settle();
+
+  const seen = { paths: { A, bgTarget, fgTarget } };
+
+  // 1. Background follow (`focus: false`) into an unvisited checkout with 3
+  //    stored zo sessions and a colliding storedId = 1 on the moving tab.
+  mountTermTab(9501, { agent: "zo", worktree: A }, { placement: "tab", focus: false });
+  paneAgents.set(9501, "zo");
+  paneSessions.set(9501, { agent: "zo", resumable: true, session: { key: "session_id", id: "session-1004-0" } });
+  tabOfTerm(9501).storedId = 1;
+  tell(9501, `${bgTarget}/src`, bgTarget);
+  await paneSaveSettled(bgTarget);
+  await settle();
+  await settle();
+  const bgSaved = paneFile[bgTarget] ?? [];
+  seen.background = {
+    movedWorktree: tabOfTerm(9501)?.worktree ?? null,
+    windowStayed: activeWorktreePath === A,
+    savedIds: bgSaved.map((rec) => rec.id),
+    savedSessions: bgSaved.map((rec) => rec.agents?.[0]?.id ?? null),
+    movedStoredId: tabOfTerm(9501)?.storedId ?? null,
+    focusedSavedId: bgSaved.find((rec) => rec.focused)?.id ?? null,
+    asleepCount: tabs.filter((tab) => tab.kind === "term" && tab.worktree === bgTarget && tab.asleep).length,
+    resumedWhileBehind: resumed.length,
+    extraShellsWhileBehind: extraShells.length,
+  };
+
+  // Boot restore-behind still wakes seeded `awake` tabs even though the
+  // background save cleared `awake` on disk.
+  await restoreStandingWorkspaces();
+  await storedWakesSettled(bgTarget);
+  await settle();
+  seen.standingAfterBackground = {
+    windowStayed: activeWorktreePath === A,
+    resumedIds: resumed.map((call) => call.id),
+    resumedWorktrees: resumed.map((call) => call.worktree),
+    bgTabCount: tabs.filter((tab) => tab.kind === "term" && tab.worktree === bgTarget).length,
+    asleepLeft: tabs.filter((tab) => tab.kind === "term" && tab.worktree === bgTarget && tab.asleep).length,
+    extraShells: extraShells.length,
+  };
+
+  // 2. In-front follow (`focus: true`) into an unvisited checkout with 3
+  //    stored zo sessions and a colliding storedId = 1 on the moving tab.
+  paneFile[fgTarget] = [
+    storedRecord(1, "session-2001-0"),
+    storedRecord(2, "session-2002-0", true),
+    storedRecord(3, "session-2003-0"),
+  ];
+  mountTermTab(9502, { agent: "zo", worktree: A }, { placement: "tab", focus: true });
+  paneAgents.set(9502, "zo");
+  paneSessions.set(9502, { agent: "zo", resumable: true, session: { key: "session_id", id: "session-2004-0" } });
+  const fgTab = tabOfTerm(9502);
+  fgTab.storedId = 1;
+  setActiveTab(fgTab.id);
+  keySink.focus();
+  const resumedBefore = resumed.length;
+  const extraShellsBefore = extraShells.length;
+  tell(9502, `${fgTarget}/src`, fgTarget);
+  await (stageGoingWithAPane ?? Promise.resolve());
+  await paneSaveSettled(fgTarget);
+  await storedWakesSettled(fgTarget);
+  await settle();
+  await settle();
+  const fgMoved = tabOfTerm(9502);
+  const fgSaved = paneFile[fgTarget] ?? [];
+  const fgResumed = resumed.slice(resumedBefore);
+  seen.inFront = {
+    windowMoved: activeWorktreePath === fgTarget,
+    movedWorktree: fgMoved?.worktree ?? null,
+    movedStoredId: fgMoved?.storedId ?? null,
+    savedIds: fgSaved.map((rec) => rec.id),
+    fgTabCount: tabs.filter((tab) => tab.kind === "term" && tab.worktree === fgTarget).length,
+    movedTabCount: tabs.filter((tab) => tab.kind === "term" && paneLeaves(tab.layout ?? null).includes(9502)).length,
+    noneAsleep: !tabs.some((tab) => tab.kind === "term" && tab.worktree === fgTarget && tab.asleep),
+    resumedIds: fgResumed.map((call) => call.id),
+    resumedWorktrees: fgResumed.map((call) => call.worktree),
+    extraShells: extraShells.length - extraShellsBefore,
+    keyboardOnMoved: frontKeyboardTarget()?.term === 9502,
+    stageOnMoved: activeTabIn(focusedPane)?.id === fgMoved?.id && currentTab()?.id === fgMoved?.id,
+  };
+
+  Object.assign(window.__ANSWER__, priorAnswers);
+  for (const key of Object.keys(window.__ANSWER__)) if (!(key in priorAnswers)) delete window.__ANSWER__[key];
+  return seen;
+}
+
 export async function testPaneFollowsCwd(browser, origin, ok) {
   await testPaneCommandDuringSwitch(browser, origin, ok);
   await testLatestPanePick(browser, origin, ok);
@@ -766,4 +939,52 @@ export async function testPaneFollowsCwd(browser, origin, ok) {
     );
     ok("following into a fresh checkout raised no renderer errors", fresh.faults.length === 0, fresh.faults.join("\n"));
   } finally { await fresh.page.close(); }
+  const unrestored = await openWindowTestPage(browser, origin);
+  try {
+    const seen = await unrestored.page.evaluate(exerciseFollowIntoUnrestoredWorktree);
+    const { bgTarget, fgTarget } = seen.paths ?? {};
+    ok(
+      "background follow into an unvisited checkout preserves its 3 stored zo tabs with distinct per-worktree ids and keeps them asleep",
+      seen.background?.movedWorktree === bgTarget &&
+        seen.background.windowStayed &&
+        JSON.stringify(seen.background.savedIds) === JSON.stringify([1, 2, 3, 4]) &&
+        JSON.stringify(seen.background.savedSessions) ===
+          JSON.stringify(["session-1001-0", "session-1002-0", "session-1003-0", "session-1004-0"]) &&
+        seen.background.movedStoredId === 4 &&
+        seen.background.focusedSavedId === 2 &&
+        seen.background.asleepCount === 3 &&
+        seen.background.resumedWhileBehind === 0 &&
+        seen.background.extraShellsWhileBehind === 0,
+      JSON.stringify(seen.background),
+    );
+    ok(
+      "restoreStandingWorkspaces still wakes seeded awake behind-tabs after a background follow save cleared awake on disk",
+      seen.standingAfterBackground?.windowStayed &&
+        JSON.stringify([...(seen.standingAfterBackground.resumedIds ?? [])].sort()) ===
+          JSON.stringify(["session-1001-0", "session-1002-0", "session-1003-0"]) &&
+        seen.standingAfterBackground.resumedWorktrees?.every((path) => path === bgTarget) &&
+        seen.standingAfterBackground.bgTabCount === 4 &&
+        seen.standingAfterBackground.asleepLeft === 0 &&
+        seen.standingAfterBackground.extraShells === 0,
+      JSON.stringify(seen.standingAfterBackground),
+    );
+    ok(
+      "in-front follow into an unvisited checkout wakes all 3 stored zo sessions once each, keeps the moved pane once with focus, and adds no extra shells",
+      seen.inFront?.windowMoved &&
+        seen.inFront.movedWorktree === fgTarget &&
+        seen.inFront.movedStoredId === 4 &&
+        JSON.stringify(seen.inFront.savedIds) === JSON.stringify([1, 2, 3, 4]) &&
+        seen.inFront.fgTabCount === 4 &&
+        seen.inFront.movedTabCount === 1 &&
+        seen.inFront.noneAsleep &&
+        JSON.stringify([...(seen.inFront.resumedIds ?? [])].sort()) ===
+          JSON.stringify(["session-2001-0", "session-2002-0", "session-2003-0"]) &&
+        seen.inFront.resumedWorktrees?.every((path) => path === fgTarget) &&
+        seen.inFront.extraShells === 0 &&
+        seen.inFront.keyboardOnMoved &&
+        seen.inFront.stageOnMoved,
+      JSON.stringify(seen.inFront),
+    );
+    ok("following into an unrestored worktree raised no renderer errors", unrestored.faults.length === 0, unrestored.faults.join("\n"));
+  } finally { await unrestored.page.close(); }
 }
