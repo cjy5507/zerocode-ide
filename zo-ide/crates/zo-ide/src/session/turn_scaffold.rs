@@ -907,4 +907,53 @@ mod tests {
         assert_eq!(end["outcome"], "completed");
         assert!(end["error"].is_null());
     }
+
+    #[tokio::test]
+    async fn ide_finish_emits_unanswered_only_for_completed_exhausted_turns() {
+        use super::TurnSummary;
+        let (channel, mut lines, _write) = open_subscribed_channel().await;
+
+        let mut normal = test_scaffold(Some(SteeringQueue::default()));
+        normal.ide = Some(&channel);
+        normal.turn_id = Some(channel.begin_turn());
+        normal.finish(&Ok(crate::session::stream::tests::test_summary(3)));
+        let end = next_turn_end_frame(&mut lines, &mut Vec::new()).await;
+        assert_eq!(end["outcome"], "completed");
+        assert!(end["error"].is_null());
+        assert!(end.get("unanswered").is_none(), "{end}");
+
+        let mut exhausted_summary = crate::session::stream::tests::test_summary(0);
+        exhausted_summary.unanswered_attempts = Some(6);
+        let mut exhausted = test_scaffold(Some(SteeringQueue::default()));
+        exhausted.ide = Some(&channel);
+        exhausted.turn_id = Some(channel.begin_turn());
+        exhausted.leaves_running(1, 0);
+        exhausted.finish(&Ok(exhausted_summary));
+        let end = next_turn_end_frame(&mut lines, &mut Vec::new()).await;
+        assert_eq!(end["outcome"], "completed");
+        assert!(end["error"].is_null());
+        assert_eq!(end["background"], 1);
+        assert_eq!(end["unanswered"], 6);
+
+        let mut cancelled = test_scaffold(Some(SteeringQueue::default()));
+        cancelled.ide = Some(&channel);
+        cancelled.turn_id = Some(channel.begin_turn());
+        cancelled.cancel_turn();
+        cancelled.finish(&Err::<TurnSummary, _>(super::TurnAborted::UserCancelled));
+        let end = next_turn_end_frame(&mut lines, &mut Vec::new()).await;
+        assert_eq!(end["outcome"], "cancelled");
+        assert!(end["error"].is_null());
+        assert!(end.get("unanswered").is_none(), "{end}");
+
+        let mut failed = test_scaffold(Some(SteeringQueue::default()));
+        failed.ide = Some(&channel);
+        failed.turn_id = Some(channel.begin_turn());
+        failed.finish(&Err::<TurnSummary, _>(super::TurnAborted::Failed(
+            "runtime: provider 500".into(),
+        )));
+        let end = next_turn_end_frame(&mut lines, &mut Vec::new()).await;
+        assert_eq!(end["outcome"], "failed");
+        assert_eq!(end["error"], "runtime: provider 500");
+        assert!(end.get("unanswered").is_none(), "{end}");
+    }
 }

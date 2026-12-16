@@ -421,6 +421,38 @@ mod tests {
     }
 
     #[test]
+    fn a_turn_end_carries_unanswered_only_for_completed_exhausted_turns() {
+        let exhausted = serde_json::to_value(
+            TurnFrame::ended(4, TurnOutcome::Completed, None).with_unanswered(Some(6)),
+        )
+        .expect("serialize");
+        assert_eq!(exhausted["outcome"], serde_json::json!("completed"));
+        assert!(exhausted["error"].is_null());
+        assert_eq!(exhausted["unanswered"], serde_json::json!(6));
+
+        let with_background = serde_json::to_value(
+            TurnFrame::ended(4, TurnOutcome::Completed, None)
+                .leaving(2)
+                .with_unanswered(Some(5)),
+        )
+        .expect("serialize");
+        assert_eq!(with_background["background"], serde_json::json!(2));
+        assert_eq!(with_background["unanswered"], serde_json::json!(5));
+
+        for omitted in [
+            TurnFrame::started(4).with_unanswered(Some(6)),
+            TurnFrame::ended(4, TurnOutcome::Completed, None),
+            TurnFrame::ended(4, TurnOutcome::Completed, None).with_unanswered(None),
+            TurnFrame::ended(4, TurnOutcome::Completed, None).with_unanswered(Some(0)),
+            TurnFrame::ended(4, TurnOutcome::Cancelled, None).with_unanswered(Some(6)),
+            TurnFrame::ended(4, TurnOutcome::Failed, Some("boom")).with_unanswered(Some(6)),
+        ] {
+            let omitted = serde_json::to_value(omitted).expect("serialize");
+            assert!(omitted.get("unanswered").is_none(), "{omitted}");
+        }
+    }
+
+    #[test]
     fn a_tokenless_request_puts_no_token_on_the_wire() {
         let request = RpcRequest {
             jsonrpc: JSONRPC_VERSION.to_string(),
