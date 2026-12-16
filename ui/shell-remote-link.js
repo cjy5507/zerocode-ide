@@ -25,6 +25,14 @@ let remoteLinkAsk = null;
 /* What `phone_link_enable_tls` refuses with (phone_link.rs); a closed file
  * panel is the person's own no and says nothing. */
 const REMOTE_LINK_TLS_REFUSALS = new Set(["tls-address", "tls-certificate", "tls-listen", "tls-busy", "tls-cancelled"]);
+/* The person's changes in one phone's trust — a grant, letting it back in, a
+ * revoke — which the native side answers `phone_link_book_unsaved:` when it
+ * could not confirm writing one down (app.rs `UNSAVED`), on any road. */
+const REMOTE_LINK_TRUST_COMMANDS = new Set([
+  "phone_link_set_device_can_answer",
+  "phone_link_set_device_can_instruct",
+  "phone_link_revoke",
+]);
 
 function remoteLinkAgo(epochMs) {
   if (!epochMs) return "";
@@ -235,6 +243,59 @@ function remoteLinkDeviceTag(device) {
   return [paired, tail].filter(Boolean).join(" · ");
 }
 
+/* A phone of the installed app's book that waits to be let back in here
+ * (`needsReapproval`): the PC could not confirm ZeroCode's last close. The
+ * web's phones never wait so, and a flag on one draws nothing. */
+function remoteLinkWaits(device) {
+  return remoteLinkStatus?.mode === "app" && device.needsReapproval === true;
+}
+
+function remoteLinkRevokeButton(device) {
+  return integrationActionButton(
+    "btn--halt remote-link-revoke",
+    t("settings.remoteLink.revoke", "철회"),
+    remoteLinkBusy,
+    () => void remoteLinkPress("phone_link_revoke", { id: device.id }, handNow()),
+  );
+}
+
+/* While it waits no grant of its is said or offered: it comes back read-only,
+ * that phone alone, by the person's press here after a question that tells
+ * it apart from a phone of the same name — or it is revoked. */
+function remoteLinkWaitingNode(row, device) {
+  const summary = document.createElement("span");
+  summary.className = "integration-site-summary";
+  say(summary, () => [
+    remoteLinkDeviceTag(device),
+    t("settings.remoteLink.lastSeen", "{{when}} 접속", { when: remoteLinkAgo(device.lastSeenMs) }),
+    t("settings.remoteLink.waiting", "다시 승인 대기"),
+  ].join(" · "));
+  const why = document.createElement("span");
+  why.className = "integration-site-summary";
+  say(why, () => t("settings.remoteLink.waitingWhy", "ZeroCode가 정상적으로 종료됐는지 확인하지 못해 이 폰의 연결을 멈췄습니다. 다시 승인하면 읽기 전용으로만 돌아옵니다."));
+  const actions = document.createElement("div");
+  actions.className = "integration-site-actions";
+  const label = t("settings.remoteLink.reapprove", "다시 승인");
+  actions.append(integrationActionButton("remote-link-reapprove", label, remoteLinkBusy, async () => {
+    const started = handNow();
+    if (await askConfirm({
+      title: t("settings.remoteLink.reapproveTitle", "{{name}}의 연결을 읽기 전용으로 다시 승인할까요?", { name: device.name }),
+      body: t("settings.remoteLink.reapproveBody", "이 폰은 읽기 전용으로만 다시 연결됩니다. 질문 답, 봇 승인, 작업 지시는 돌아오지 않으니 필요하면 따로 허용하세요. 내 폰이 맞을 때만 승인하세요."),
+      detail: t("settings.remoteLink.reapproveWhich", "이 기기: {{tag}}", { tag: remoteLinkDeviceTag(device) }),
+      confirm: label,
+      deny: t("app.cancel", "취소"),
+      initial: null,
+    }) !== true) return;
+    void remoteLinkPress(
+      "phone_link_set_device_can_answer",
+      { id: device.id, canAnswer: false, reapprove: true },
+      flowHand(started),
+    );
+  }), remoteLinkRevokeButton(device));
+  row.append(summary, why, actions);
+  return row;
+}
+
 function remoteLinkDeviceNode(device) {
   const instructs = device.canInstruct === true;
   const row = document.createElement("div");
@@ -245,6 +306,7 @@ function remoteLinkDeviceNode(device) {
   name.className = "integration-site-pick";
   say(name, () => device.name);
   row.appendChild(name);
+  if (remoteLinkWaits(device)) return remoteLinkWaitingNode(row, device);
   const summary = document.createElement("span");
   summary.className = "integration-site-summary";
   say(summary, () => [
@@ -311,12 +373,7 @@ function remoteLinkDeviceNode(device) {
     const hand = instructs ? started : flowHand(started);
     void remoteLinkPress("phone_link_set_device_can_instruct", { id: device.id, canInstruct: !instructs }, hand);
   }));
-  actions.appendChild(integrationActionButton(
-    "btn--halt remote-link-revoke",
-    t("settings.remoteLink.revoke", "철회"),
-    remoteLinkBusy,
-    () => void remoteLinkPress("phone_link_revoke", { id: device.id }, handNow()),
-  ));
+  actions.appendChild(remoteLinkRevokeButton(device));
   row.appendChild(actions);
   return row;
 }
@@ -490,10 +547,12 @@ async function remoteLinkPress(command, args, hand, turningOff = false) {
   } catch (error) {
     const code = typeof error === "string" ? error : error?.message;
     const words = args?.mode === "app" ? remoteLinkAppProblemWords : remoteLinkProblemWords;
-    if (turningOff && typeof code === "string" && code.startsWith("phone_link_book_unsaved:")) {
-      // The off went through and only its record did not (app.rs `UNSAVED`):
-      // the pane reads the link as it stands now, never turns it off twice,
-      // and says what to check. A status it cannot read says neither on nor off.
+    const unsaved = typeof code === "string" && code.startsWith("phone_link_book_unsaved:");
+    if (unsaved && (turningOff || REMOTE_LINK_TRUST_COMMANDS.has(command))) {
+      // The off, or a change in a phone's trust, was not confirmed written
+      // down (app.rs `UNSAVED`): the pane reads the link as it stands now,
+      // never sends the press twice, and says what to check in its own words.
+      // A status it cannot read says neither on nor off.
       const after = ++remoteLinkReads;
       try {
         remoteLinkStatus = await invoke("phone_link_status");
@@ -501,7 +560,9 @@ async function remoteLinkPress(command, args, hand, turningOff = false) {
         remoteLinkStatus = null;
       }
       settleRemoteLinkCode(remoteLinkStatus, after);
-      remoteLinkError = t("settings.remoteLink.offUnsaved", "이 PC가 모바일 앱 연결을 끈 것을 기록하지 못했습니다. 디스크와 OS 자격증명 저장소에 쓸 수 있는지 확인한 뒤, 연결을 다시 켰다가 끄세요.");
+      remoteLinkError = turningOff
+        ? t("settings.remoteLink.offUnsaved", "이 PC가 모바일 앱 연결을 끈 것을 기록하지 못했습니다. 디스크와 OS 자격증명 저장소에 쓸 수 있는지 확인한 뒤, 연결을 다시 켰다가 끄세요.")
+        : t("settings.remoteLink.trustUnsaved", "이 변경을 저장했는지 확인하지 못했습니다. ZeroCode를 다시 시작하면 이전 권한이 남을 수 있으니, 디스크와 OS 자격증명 저장소에 쓸 수 있는지 확인한 뒤 다시 적용하세요.");
     } else {
       remoteLinkError = REMOTE_LINK_TLS_REFUSALS.has(code) ? words(code) : String(error);
     }
