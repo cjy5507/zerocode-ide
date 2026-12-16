@@ -670,12 +670,25 @@ impl Store {
     /// report's three lines come from the excerpt the catalog keeps. A task no
     /// row names has no entry.
     pub(crate) fn chips(&self, tasks: &BTreeSet<String>) -> BTreeMap<String, Chips> {
+        self.chips_with(tasks, is_gone)
+    }
+
+    /// [`Self::chips`], asking `is_gone` whether a row's file is gone — the
+    /// store's own, or a test's that counts the files looked for (t-192658).
+    fn chips_with(
+        &self,
+        tasks: &BTreeSet<String>,
+        mut is_gone: impl FnMut(&Artifact) -> bool,
+    ) -> BTreeMap<String, Chips> {
         let index = self.index.lock().unwrap_or_else(PoisonError::into_inner);
         let mut gathered: BTreeMap<&str, (Gathering<'_>, Vec<&Artifact>)> = BTreeMap::new();
         for row in index.rows.values() {
             let artifact = &row.artifact;
-            let gone = is_gone(artifact);
+            // The disk is asked once, and only about a row an asked task names:
+            // the flow asks on every ledger change, and most rows are not its.
+            let mut asked = None;
             for task in tasks_of(artifact).filter(|task| tasks.contains(*task)) {
+                let gone = *asked.get_or_insert_with(|| is_gone(artifact));
                 let (gathering, pictures) = gathered.entry(task).or_default();
                 gathering.take(artifact, gone);
                 if !gone && part_of(artifact) == Part::Picture {
@@ -712,6 +725,18 @@ impl Store {
     /// most `limit`. A row whose file is gone is not one, and a Computer Use
     /// session stands as its step log, not as every picture it took.
     pub(crate) fn loose(&self, roots: &[PathBuf], since_ms: i64, limit: usize) -> Vec<Artifact> {
+        self.loose_with(roots, since_ms, limit, is_gone)
+    }
+
+    /// [`Self::loose`], asking `is_gone` whether a row's file is gone, as
+    /// [`Self::chips_with`] does.
+    fn loose_with(
+        &self,
+        roots: &[PathBuf],
+        since_ms: i64,
+        limit: usize,
+        mut is_gone: impl FnMut(&Artifact) -> bool,
+    ) -> Vec<Artifact> {
         if roots.is_empty() || limit == 0 {
             return Vec::new();
         }
@@ -723,7 +748,6 @@ impl Store {
             .filter(|artifact| {
                 artifact.modified_ms >= since_ms
                     && tasks_of(artifact).next().is_none()
-                    && !is_gone(artifact)
                     && (artifact.origin.automation.as_deref()
                         != Some(crate::agent_tools_runtime::EVIDENCE_AUTOMATION_ID)
                         || is_step_log(&artifact.path, artifact.source))
@@ -734,6 +758,8 @@ impl Store {
                     .into_iter()
                     .flatten()
                     .any(|path| roots.iter().any(|root| path.starts_with(root)))
+                    // The disk last, about a row the tests above kept.
+                    && !is_gone(artifact)
             })
             .collect();
         rows.sort_by(|a, b| {

@@ -56,6 +56,29 @@ const PAINT_ROUNDS = 15;
 const CPU_THROTTLE = Number(process.env.ARTIFACT_FLOW_CPU_THROTTLE ?? 4);
 /* How long a step waits for the window: a frame or two of layout and the fake runtime's answer. */
 const SETTLED_MS = 300;
+/* How long a first read may take to draw while one answer is held: the fake runtime answers the rest at once. */
+const HELD_DRAW_MS = 2000;
+
+/* Hold the runtime's next answer to one command until the test lets it go (t-192857): that ask is answered as the
+ * runtime would have answered it then, and the answer is delivered late; every later ask answers at once. A command
+ * the suite never stood answers `empty` — for the citations `{}`, a vault in which no page names an artifact.
+ * `window.__HELD__[name]` counts the asks and lets the held one pass or be refused. */
+export function holdAnswer(page, name, empty) {
+  return page.evaluate(({ name, empty }) => {
+    const answer = window.__ANSWER__[name] ?? (() => empty);
+    let gate = null;
+    const held = new Promise((pass, refuse) => {
+      gate = { pass, refuse };
+    });
+    const hold = { asks: 0, pass: () => gate.pass(), refuse: () => gate.refuse(new Error(`refused: ${name}`)) };
+    (window.__HELD__ ??= {})[name] = hold;
+    window.__ANSWER__[name] = (args, options) => {
+      hold.asks += 1;
+      const said = answer(args, options);
+      return hold.asks === 1 ? held.then(() => said) : said;
+    };
+  }, { name, empty });
+}
 
 /* The flow the runtime answers for the project in view — the draft's scene, in the catalog's own task
  * ids, so a chip opens the rows `standCatalog` and `standTasks` stand, and its records are the catalog's
@@ -316,6 +339,47 @@ export async function testArtifactFlow(browser, origin, ok) {
     await standCatalog(page);
     await standTasks(page);
     await standFlow(page);
+
+    /* ---- the first read draws the flow before the second brain answers (t-192857) ------------------ */
+    // The citations come from the vault's index (its first read of 3,873 synthetic pages took 97 ms at the median) and
+    // no line of the flow reads them. Held, the flow still stands; the tab row and the task count it shows are the ones
+    // the whole answer settles; and a chip opened meanwhile keeps its reading when the citations come — here refused. The
+    // chip is t-504's page, a row only that task's bundle carries; t-501's bundle asks are counted further down.
+    await holdAnswer(page, "artifact_citations", {});
+    const early = await page.evaluate(async ({ report, wait }) => {
+      dropTab("artifacts");
+      Object.assign(artifactFilter, { tab: ARTIFACT_FLOW_TAB, query: "", origin: null, project: null, agent: null, period: "all", showMissing: false });
+      artifactTabPicked = false;
+      artifactSelectedId = null;
+      el("nav-artifacts").click();
+      const chip = () => artifactsView()?.querySelector(report) ?? null;
+      await window.__UNTIL__(() => chip() !== null, "the flow before the citations", wait).catch(() => {});
+      await window.__PAINTED__();
+      const tabs = () => [...(artifactsView()?.querySelectorAll("[data-artifact-tab]") ?? [])]
+        .filter((one) => !one.hidden).map((one) => one.dataset.artifactTab).join(",");
+      const seen = { asking: artifactAsking, chip: chip() !== null, tab: artifactFilter.tab, tabs: tabs(), tasks: artifactTabCounts.get("tasks") ?? 0 };
+      chip()?.click();
+      await window.__UNTIL__(() => artifactSelectedId === "p-demo", "the page chip's reading", wait).catch(() => {});
+      window.__HELD__.artifact_citations.refuse();
+      await window.__UNTIL__(() => !artifactAsking, "the refused citations", wait).catch(() => {});
+      await window.__PAINTED__();
+      seen.after = {
+        asking: artifactAsking, error: artifactError, tab: artifactFilter.tab, tabs: tabs(), tasks: artifactTabCounts.get("tasks") ?? 0,
+        reading: artifactFlowReading?.task ?? null, picked: artifactSelectedId,
+        drawer: artifactsView()?.querySelector(".artifacts-detail")?.dataset.artifactId ?? null,
+      };
+      return seen;
+    }, { report: '.artifact-flow-item[data-task="t-504"] > .artifact-flow-meta [data-flow-chip="page"]', wait: HELD_DRAW_MS });
+    ok("the first read draws the flow while the second brain's citations are still out — its lines and chips stand before the load is done",
+      early.asking === true && early.chip && early.tab === "flow", JSON.stringify(early));
+    ok("the tab row and the task count drawn before the citations are the ones the whole answer settles",
+      early.tabs.split(",").length > 2 && early.tabs === early.after.tabs && early.tasks > 0 && early.tasks === early.after.tasks,
+      JSON.stringify(early));
+    ok("a chip opened while the citations are out keeps its reading — a row only its task's bundle carries — when they are refused, and no error stands",
+      early.after.asking === false && early.after.error === null && early.after.tab === "flow" && early.after.reading === "t-504"
+        && early.after.picked === "p-demo" && early.after.drawer === "p-demo",
+      JSON.stringify(early));
+
     await openFlow(page);
 
     /* ---- the tab opens on the flow of the project in view ------------------------------------------ */
@@ -849,6 +913,100 @@ export async function testArtifactFlow(browser, origin, ok) {
       frameBudgetHolds(median(fresh), PAINT_MS_MAX + CLOCK_STEP_MS, fast), JSON.stringify(fresh.map((one) => one.toFixed(2))));
     ok(`and drawn again over itself in at most ${PAINT_MS_MAX} ms (p50 ${median(again).toFixed(2)} ms, ${loadNote()})`,
       frameBudgetHolds(median(again), PAINT_MS_MAX + CLOCK_STEP_MS), JSON.stringify(again.map((one) => one.toFixed(2))));
+
+    /* ---- a held flow: its tab waits for it, and an answer to a project left behind is not written (t-192857) ---- */
+    // A window of its own, so the flow's tab is read for the first time: while the flow is out the tab stays the flow's
+    // and falls back to the pages only once the flow is refused. Then the catalog moves with the flow held again, the
+    // person picks another project meanwhile, and the held answer — the project left behind — arrives last.
+    const standAlone = async () => {
+      const one = await openWindowTestPage(browser, origin);
+      await one.page.setViewportSize(REAL_WINDOW);
+      await installHarnessWaits(one.page);
+      await standCatalog(one.page);
+      await standTasks(one.page);
+      await standFlow(one.page);
+      return one;
+    };
+    const harbor = "/tmp/zerocode-window-other/harbor";
+    const second = await standAlone();
+    try {
+      await holdAnswer(second.page, "artifact_flow", null);
+      const waited = await second.page.evaluate(async ({ other, wait }) => {
+        projects = [...projects, { name: "harbor", path: other, worktrees: [{ path: other, branch: "main", base: "", is_main: true, active: false, is_folder: false }] }];
+        dropTab("artifacts");
+        Object.assign(artifactFilter, { tab: ARTIFACT_FLOW_TAB, query: "", origin: null, project: null, agent: null, period: "all", showMissing: false });
+        artifactTabPicked = false;
+        el("nav-artifacts").click();
+        await window.__UNTIL__(() => artifactRows.size > 0, "the catalog's rows", wait).catch(() => {});
+        await window.__PAINTED__();
+        const seen = { asking: artifactAsking, tab: artifactFilter.tab, card: artifactCardNodeFor("d-loose") !== null };
+        window.__HELD__.artifact_flow.refuse();
+        await window.__UNTIL__(() => !artifactAsking, "the refused flow", wait).catch(() => {});
+        await window.__PAINTED__();
+        seen.after = { asking: artifactAsking, error: artifactError, tab: artifactFilter.tab, card: artifactCardNodeFor("d-loose") !== null };
+        return seen;
+      }, { other: harbor, wait: HELD_DRAW_MS });
+      ok("while the flow is out its tab stays the flow's — the first read neither falls back to the pages nor draws their cards early",
+        waited.asking === true && waited.tab === "flow" && !waited.card, JSON.stringify(waited));
+      ok("once the flow is refused the tab falls back to the pages and draws their cards",
+        waited.after.asking === false && waited.after.error === null && waited.after.tab === "pages" && waited.after.card,
+        JSON.stringify(waited));
+      await holdAnswer(second.page, "artifact_flow", null);
+      const stale = await second.page.evaluate(async ({ other, wait }) => {
+        for (const speak of window.__LISTENERS__["artifacts:changed"] ?? []) speak({ payload: null });
+        const held = window.__HELD__.artifact_flow.asks;
+        artifactFilter.project = other;
+        changeArtifactFilter(artifactsView());
+        const wanted = JSON.stringify(artifactFlowAsk());
+        await window.__UNTIL__(() => artifactFlowAskedFor === wanted, "the picked project's flow", wait).catch(() => {});
+        window.__HELD__.artifact_flow.pass();
+        await window.__UNTIL__(() => !artifactAsking, "the held flow", wait).catch(() => {});
+        await window.__PAINTED__();
+        return { held, asks: window.__HELD__.artifact_flow.asks, wanted, noted: artifactFlowAskedFor, root: artifactFlowAsk()?.root ?? null };
+      }, { other: harbor, wait: HELD_DRAW_MS });
+      ok("a flow held from before the person picked another project arrives last and is not written over the picked project's",
+        stale.held === 1 && stale.asks === 2 && stale.root === harbor && stale.noted === stale.wanted, JSON.stringify(stale));
+      ok("the held flows raise no browser errors", second.faults.length === 0, second.faults.join("\n"));
+    } finally {
+      await second.page.close();
+    }
+
+    /* ---- the ledger moves while the first read's answer is out (t-192857) ------------------------------- */
+    // The first read's own flow answer — or the citations it once waited for before writing its flow — is held; the
+    // ledger moves once in the same project, and the flow asked again arrives first and is drawn. When the held answer
+    // comes, the older flow is not drawn back over the newer one.
+    const NEWER = "원장이 움직인 뒤에 다시 물은 흐름이 먼저 왔다";
+    for (const held of ["artifact_flow", "artifact_citations"]) {
+      const one = await standAlone();
+      try {
+        await holdAnswer(one.page, held, held === "artifact_citations" ? {} : null);
+        const moved = await one.page.evaluate(async ({ held, newer, wait }) => {
+          const said = () => artifactsView()?.querySelector('.artifact-flow-item[data-task="t-501"] .artifact-flow-words')?.textContent ?? null;
+          dropTab("artifacts");
+          Object.assign(artifactFilter, { tab: ARTIFACT_FLOW_TAB, query: "", origin: null, project: null, agent: null, period: "all", showMissing: false });
+          artifactTabPicked = false;
+          el("nav-artifacts").click();
+          await window.__UNTIL__(() => window.__HELD__[held].asks === 1 && window.__FLOW__.asks.length === 1, "the first read's asks", wait).catch(() => {});
+          await window.__PAINTED__();
+          const older = said();
+          window.__FLOW__.flow.next.tasks.find((line) => line.task === "t-501").said = newer;
+          for (const speak of window.__LISTENERS__["ledger:changed"] ?? []) speak({ payload: null });
+          await window.__UNTIL__(() => said() === newer, "the flow the ledger moved", wait).catch(() => {});
+          const before = said();
+          window.__HELD__[held].pass();
+          await window.__UNTIL__(() => !artifactAsking, "the held answer", wait).catch(() => {});
+          await window.__PAINTED__();
+          return { older, before, after: said(), asks: window.__FLOW__.asks.length, asking: artifactAsking, error: artifactError };
+        }, { held, newer: NEWER, wait: HELD_DRAW_MS });
+        const what = held === "artifact_flow" ? "own flow" : "citations";
+        ok(`with the first read's ${what} held, the flow the ledger moved meanwhile is drawn, and stays drawn when the held answer comes`,
+          moved.before === NEWER && moved.after === NEWER && moved.asks === 2 && moved.asking === false && moved.error === null,
+          JSON.stringify(moved));
+        ok(`the first read with its ${what} held raises no browser errors`, one.faults.length === 0, one.faults.join("\n"));
+      } finally {
+        await one.page.close();
+      }
+    }
 
     ok("the flow raises no browser errors", faults.length === 0, faults.join("\n"));
   } finally {

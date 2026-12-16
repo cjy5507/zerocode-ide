@@ -820,10 +820,82 @@ fn a_failure_the_hand_in_said_to_expect_is_intended_and_a_name_says_nothing() {
     );
 }
 
+/// The flow dresses the tasks in view with their chips (t-68458): a task's are
+/// counted by the gathering its line is counted by — a file that is gone as
+/// gone, the pictures still there paired — and a row no asked task names adds
+/// nothing to them, so its file is not looked for (t-192658). Of the seventeen
+/// rows `two_tasks` holds, ten name `t-2`.
+#[test]
+fn chips_count_an_asked_task_as_its_line_does_and_look_for_its_files_alone() {
+    let bench = Bench::new(Limits::default());
+    two_tasks(&bench);
+    let line = bench
+        .store
+        .tasks(&Filter::default())
+        .tasks
+        .into_iter()
+        .find(|line| line.task == "t-2")
+        .expect("t-2's line");
+    let mut looked = 0;
+    let chips = bench
+        .store
+        .chips_with(&BTreeSet::from(["t-2".to_string()]), |row| {
+            looked += 1;
+            is_gone(row)
+        });
+    let held = &chips["t-2"];
+    assert_eq!(
+        (held.parts, held.attempts, held.pairs, held.singles),
+        (line.parts, line.attempts, 1, 0),
+        "the chips and the line say one sum"
+    );
+    assert_eq!(looked, 10, "ten of the seventeen rows name t-2");
+}
+
+/// A flow's records are the rows no task names under the project's folders
+/// (t-68458): a record whose file is gone is none, and a record of another
+/// project is not this flow's, so its file is not looked for (t-192658).
+#[test]
+fn records_are_the_rows_under_the_folders_asked_and_only_their_files_are_looked_for() {
+    let bench = Bench::new(Limits::default());
+    let ours = PathBuf::from("/projects/ours");
+    let theirs = PathBuf::from("/projects/theirs");
+    let record = |name: &str, project: &Path| {
+        bench.place(
+            name,
+            "# A record\n",
+            1,
+            Source::WorkerReport,
+            Origin {
+                project: Some(project.to_path_buf()),
+                ..Origin::default()
+            },
+        )
+    };
+    let kept = record("ours/kept.md", &ours);
+    record("ours/gone.md", &ours);
+    std::fs::remove_file(bench.files.join("ours/gone.md")).expect("removed");
+    for at in 0..4 {
+        record(&format!("theirs/{at}.md"), &theirs);
+    }
+    let mut looked = 0;
+    let records = bench.store.loose_with(&[ours], 0, 10, |row| {
+        looked += 1;
+        is_gone(row)
+    });
+    let ids: Vec<&str> = records.iter().map(|row| row.id.as_str()).collect();
+    assert_eq!(ids, [kept.as_str()], "the record still under our folder");
+    assert_eq!(
+        looked, 2,
+        "two records lie under our folder, four elsewhere"
+    );
+}
+
 /// What reading the catalog by task costs (t-36910), on a catalog the size of
 /// the measured one: 1,500 rows over 400 tasks. It times the listing of the
 /// tasks with the bytes of its answer, the bundle of one task with its logs
-/// read, and the summary of a test log of 8 MiB — beside the listing of rows
+/// read, the flow's chips for thirty tasks with the files looked for, and the
+/// summary of a test log of 8 MiB — beside the listing of rows
 /// the window asked for before, so the two can be read against each other —
 /// and reads the process's memory before and after the nine summaries of the
 /// long log: a log is read a line at a time, so its size is not held.
@@ -894,6 +966,16 @@ fn measure_the_listing_by_task_a_bundle_and_the_summary_of_a_long_log() {
     };
     let (rows_ms, rows_bytes) =
         timed(&|| serde_json::to_vec(&bench.store.list(&present)).map_or(0, |held| held.len()));
+    // The flow's chips for the tasks in view — thirty, the weight its window
+    // test draws (`ui/tests/artifact-flow.mjs`) — and the files looked for.
+    let in_view: BTreeSet<String> = (0..30).map(|at| format!("t-{at}")).collect();
+    let mut chips_looked_for = 0;
+    let _ = bench.store.chips_with(&in_view, |row| {
+        chips_looked_for += 1;
+        is_gone(row)
+    });
+    let (chips_ms, chips_bytes) =
+        timed(&|| serde_json::to_vec(&bench.store.chips(&in_view)).map_or(0, |held| held.len()));
     // The first reading of a task opens its files; the ones after it find what
     // those said already read.
     let began = Instant::now();
@@ -932,6 +1014,10 @@ fn measure_the_listing_by_task_a_bundle_and_the_summary_of_a_long_log() {
             "tasks_listing_bytes": tasks_bytes,
             "rows_listing_ms": rows_ms,
             "rows_listing_bytes": rows_bytes,
+            "chips_tasks": in_view.len(),
+            "chips_ms": chips_ms,
+            "chips_bytes": chips_bytes,
+            "chips_files_looked_for": chips_looked_for,
             "bundle_first_ms": bundle_first_ms,
             "bundle_ms": bundle_ms,
             "bundle_bytes": bundle_bytes,

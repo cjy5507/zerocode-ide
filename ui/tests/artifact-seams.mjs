@@ -14,6 +14,7 @@
  *   WINDOW_SUITES=artifact-seams node ui/tests/window.mjs */
 import { createRequire } from "node:module";
 import { openWindowTestPage } from "./window-boot.mjs";
+import { holdAnswer } from "./artifact-flow.mjs";
 
 const HOME = "/tmp/zerocode-window-test";
 const OTHER = "/tmp/zerocode-window-other/harbor";
@@ -176,15 +177,52 @@ export async function testArtifactSeams(browser, origin, ok) {
     );
 
     /* ---- the door opens on what is new --------------------------------------------------------- */
-    await page.evaluate(async () => {
+    // Its first read waits for neither the second brain's citations nor the flow — the pages' tab reads neither
+    // (t-192857). Both are held: the cards stand without them, and when they come the count lands on the card and
+    // in the reader of a card picked meanwhile, which stays picked.
+    await holdAnswer(page, "artifact_citations", {});
+    await holdAnswer(page, "artifact_flow", null);
+    const held = await page.evaluate(async () => {
       dropTab("artifacts");
       artifactTabPicked = false;
       Object.assign(artifactFilter, { tab: "flow", origin: null, project: null, agent: null, period: "all", showMissing: false, query: "" });
       el("nav-artifacts").click();
       await window.__PAINTED__();
-      for (let tries = 0; tries < 200 && (artifactAsking || artifactRows.size === 0); tries += 1) await new Promise((done) => setTimeout(done, 20));
+      for (let tries = 0; tries < 100 && !artifactCardNodeFor("p-home-old"); tries += 1) await new Promise((done) => setTimeout(done, 20));
       await window.__PAINTED__();
+      const view = artifactsView();
+      const badge = () => {
+        const cited = artifactCardNodeFor("p-home-old")?.querySelector(".artifact-card-cited") ?? null;
+        return cited ? (cited.hidden ? "" : cited.textContent) : null;
+      };
+      const reader = () => (view.querySelector(".artifact-cited").hidden ? "" : view.querySelector(".artifact-cited-head").textContent);
+      const seen = { asking: artifactAsking, tab: artifactFilter.tab, order: artifactOrder.join(","), cited: badge() };
+      // Picked as the reader's jump picks it: the narrower grid brings the card into view.
+      selectArtifact(view, "p-home-old", { reveal: true });
+      await window.__PAINTED__();
+      seen.reader = reader();
+      window.__HELD__.artifact_citations.pass();
+      window.__HELD__.artifact_flow.pass();
+      for (let tries = 0; tries < 200 && artifactAsking; tries += 1) await new Promise((done) => setTimeout(done, 20));
+      await window.__PAINTED__();
+      seen.after = { asking: artifactAsking, error: artifactError, picked: artifactSelectedId, cited: badge(), reader: reader() };
+      // The door's cards are read below with nothing picked.
+      selectArtifact(view, null);
+      await window.__PAINTED__();
+      return seen;
     });
+    ok(
+      "the door's first read draws the pages while the second brain's citations and the flow are still out — the card they will count carries no count yet",
+      held.asking === true && held.tab === "pages" && held.order === "p-home-new,p-harbor,p-stray,p-nowhere,p-home-old"
+        && held.cited === "" && held.reader === "",
+      JSON.stringify(held),
+    );
+    ok(
+      "when they come the count lands on the card and the reader lists the pages that name it, and the card picked meanwhile is still the one picked",
+      held.after.asking === false && held.after.error === null && held.after.picked === "p-home-old" && held.after.cited === "2"
+        && held.after.reader === "이 아티팩트를 말하는 지식 페이지 2",
+      JSON.stringify(held),
+    );
     const arrived = await strip(page);
     ok(
       "the door with a mark on it opens on the pages, every project listed — the new pages are in sight whatever tab and project stood before",

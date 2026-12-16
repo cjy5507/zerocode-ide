@@ -1,18 +1,5 @@
-/* 아티팩트 — 흐름 (t-68458).
- *
- * 사람이 통과시킨 2차 시안(아티팩트 p-4958d4720ba9e103 v3)의 첫 보기: 지금 보는 프로젝트에서
- * 무슨 일이 있었는지를 묶음 셋 — 지금 · 다음 발행 전 · 발행된 것 — 으로 세운다. 과업 하나는 한
- * 줄이다: 한 일의 문장과 전→후 수, 여섯 걸음의 띠와 상태의 말, 남긴 아티팩트의 칩. 줄을 펼치면
- * 무엇 · 왜 · 대가와 걸음마다의 한 줄이 시간순으로 서고, 칩을 누르면 곁의 읽는 칸(서랍 그대로)에
- * 그 아티팩트가 서며 칸의 머리가 어느 걸음의 것인지 말한다.
- *
- * 줄이 말하는 사실은 런타임이 원장과 git에서 읽은 한 벌(`artifact_flow`)뿐이다 — 단계의 낱말은
- * 데스크의 것(desk.rs `STAGES`)이고 착지 · 발행의 시각은 git이 말한다. 여기는 그 낱말에 붙는 말과
- * 표식, 걸음의 차례를 정한다.
- *
- * 그리기는 갤러리의 규칙 그대로다: 줄은 과업 id로 살아남아 바뀐 줄만 다시 입고, 같은 답이 다시
- * 오면 아무것도 쓰지 않는다. 묻는 일은 탭을 열 때 · 프로젝트를 바꿀 때 · 카탈로그나 원장이
- * 움직였다는 말이 올 때뿐이다. */
+/* 아티팩트 흐름은 원장과 git을 읽은 artifact_flow 응답으로 그린다.
+ * 과업 ID로 행을 재사용하고, 같은 응답이나 이미 반영한 응답보다 늦게 도착한 옛 응답은 건너뛴다. */
 
 /* 여섯 걸음, 차례대로 — 줄의 띠와 펼친 걸음의 목록이 이 표 하나를 읽는다. */
 const ARTIFACT_FLOW_STEPS = Object.freeze([
@@ -122,6 +109,9 @@ let artifactFlowSaid = "";
 let artifactFlowAskedFor = "";
 let artifactFlowAsking = false;
 let artifactFlowAgain = false;
+/* 물음의 번호와 마지막으로 적은 답의 번호 — 그 답보다 먼저 물은 답만 버린다(마지막 물음과 견주지 않는다). */
+let artifactFlowAskSerial = 0;
+let artifactFlowNotedSerial = 0;
 /* 사람이 펼친 것 — 줄(과업 id), 발행(판 이름), 「기록」(묶음 이름), 남은 일의 무더기(`SETTLE_PILES`의
  * 종류). 판이 다시 그려져도 남는다. */
 const artifactFlowOpen = new Set();
@@ -157,16 +147,20 @@ function artifactFlowAsk() {
 /* 흐름을 묻는다. 이 명령을 모르는 런타임(옛 답)은 흐름이 없다고 읽는다. */
 async function askArtifactFlow() {
   const ask = artifactFlowAsk();
-  if (!ask) return { ask, answer: null };
+  artifactFlowAskSerial += 1;
+  const serial = artifactFlowAskSerial;
+  if (!ask) return { ask, answer: null, serial };
   try {
-    return { ask, answer: await invoke("artifact_flow", { ask }) };
+    return { ask, answer: await invoke("artifact_flow", { ask }), serial };
   } catch {
-    return { ask, answer: null };
+    return { ask, answer: null, serial };
   }
 }
 
 /* 답을 적는다 — 같은 거르개의 같은 답이면 `false`(그릴 것이 없다). 사라진 줄의 펼침과 읽기는 닫는다. */
-function noteArtifactFlow({ ask, answer }) {
+function noteArtifactFlow({ ask, answer, serial }) {
+  if (serial < artifactFlowNotedSerial) return false;
+  artifactFlowNotedSerial = serial;
   const askedFor = JSON.stringify(ask);
   const said = JSON.stringify(answer);
   if (askedFor === artifactFlowAskedFor && said === artifactFlowSaid) return false;
