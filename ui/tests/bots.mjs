@@ -2711,6 +2711,22 @@ async function checkBubbles(page, baseUrl) {
     const growing = await measure();
     expect(growing.overlap <= 1 && growing.gap <= 2, `a long stream follows a pending send: ${JSON.stringify(growing)}`);
     await page.evaluate(() => window.__TEST_STATE__.pendingSend.resolve());
+    await frames(5);
+    const settled = await page.evaluate(() => {
+      const viewport = window.__BOTS_DEBUG__.getScrollViewport();
+      return {
+        gap: viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight,
+        latestHidden: document.getElementById("btn-latest").hidden,
+      };
+    });
+    expect(settled.gap <= 2 && settled.latestHidden && await streamIsGone(live),
+      `a resolved pending send stays at the bottom with latest hidden: ${JSON.stringify(settled)}`);
+    await tell(writing("확정 뒤 이어지는 답변\n\n" + "다음 본문\n\n".repeat(24)));
+    await live.waitFor();
+    await frames(4);
+    const following = await measure();
+    expect(following.overlap <= 1 && following.gap <= 2 && await page.locator("#btn-latest").isHidden(),
+      `a stream after send settlement keeps following the bottom: ${JSON.stringify(following)}`);
   }, scene);
 
   await stageB2Case(page, baseUrl, "bubbles: a reader who scrolled up is left where they are, one at the end is carried", async () => {

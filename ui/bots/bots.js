@@ -6875,12 +6875,14 @@
     if (!live) return;
     const active = [...state.liveStreams.values()].filter((s) => s.channelId === state.activeChannelId && !s.rested);
     if (!active.length) {
+      const wasVisible = !live.hidden;
       stopElapsedClock();
       live.hidden = true;
       live.replaceChildren();
       delete live.dataset.provider;
       live.removeAttribute("aria-label");
       live.className = "bots-live-banner";
+      if (wasVisible) vlist.followEnd();
       return;
     }
     const kept = new Map([...live.children].filter((el) => el.dataset.streamBotId).map((el) => [el.dataset.streamBotId, el]));
