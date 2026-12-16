@@ -2020,15 +2020,50 @@ pub(crate) async fn phone_link_set_device_can_answer(
     id: String,
     can_answer: bool,
     can_approve_bots: Option<bool>,
+    reapprove: Option<bool>,
 ) -> Result<LinkStatus, String> {
     let _crumb = crate::crumbs::Command::enter("phone_link_set_device_can_answer");
     blocking(move || {
+        if reapprove == Some(true) {
+            return reapprove_on_app(&id, can_answer, can_approve_bots);
+        }
         let active = change_trust(&road::ROADS, the_link, app::home(), |book| {
             book.set_grants(&id, can_answer, can_approve_bots);
         })?;
         Ok(active.status())
     })
     .await
+}
+
+/// The person's re-approval at this PC of one phone app phone: asked with
+/// the phone left read-only and no bot approval named, and taken only by the
+/// phone app's road while it serves ([`Core::reapprove`] checks the rest).
+/// Any other press or road, a closed app road among them, is refused and
+/// never becomes a change in trust on any road.
+fn reapprove_on_app(
+    id: &str,
+    can_answer: bool,
+    can_approve_bots: Option<bool>,
+) -> Result<LinkStatus, String> {
+    if can_answer || can_approve_bots.is_some() {
+        return Err(
+            "phone_link_reapprove_invalid: a re-approval leaves the phone read-only \
+            and names no bot approval"
+                .to_string(),
+        );
+    }
+    let active = active()?;
+    match &active {
+        Active::Tls(serving) if serving.app.is_some() => serving.core.reapprove(id)?,
+        _ => {
+            return Err(
+                "phone_link_reapprove_unavailable: only the phone app's road, \
+                while it serves, re-approves a phone"
+                    .to_string(),
+            );
+        }
+    }
+    Ok(active.status())
 }
 
 /// The person's grant to one phone to send work to an agent here, and to
