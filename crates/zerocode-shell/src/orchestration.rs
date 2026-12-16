@@ -2599,31 +2599,6 @@ fn with_ledger_seats<T>(read: impl FnOnce(&Ledger, &TeamSeatIndex) -> T) -> Opti
     Some(read(&ledger, &seats))
 }
 
-/// One worker the ledger still holds, as the board draws it.
-///
-/// The marker a declared `--on-transient-error resume` types a continuation
-/// on, out of an attempt whose newest letter is a turn that failed on a
-/// transient fault (t-69010) — keyed by that letter, so one failure is typed
-/// at once however many beats see it.
-fn transient_failed_turn(
-    run: &zerocode_core::orchestration::Run,
-    agent: &str,
-    dispatch: &str,
-) -> Option<zerocode_core::orchestration::TransientErrorMarker> {
-    // Read past the continuation's own receipt, so the marker stands with its
-    // key and the failure is typed at once and is no silence after.
-    let newest = zerocode_core::orchestration::standing_turn_failure(run, dispatch)?;
-    let said: serde_json::Value = serde_json::from_str(newest.body.as_str()).ok()?;
-    let error = said["error"].as_str()?;
-    crate::quota_wall::transient_turn_failure(agent, error).then(|| {
-        zerocode_core::orchestration::TransientErrorMarker {
-            source: "turn_failed".to_string(),
-            line: error.into(),
-            key: format!("turn_failed:{}", newest.id),
-        }
-    })
-}
-
 /// A failed turn as a ledger row carries it (t-69010), with the attempt and
 /// the failure's letter: a press names the failure the person was shown (the
 /// review R2, P2-10).
@@ -2633,6 +2608,35 @@ pub(crate) struct TurnFailed {
     pub(crate) at_ms: i64,
     pub(crate) dispatch: String,
     pub(crate) letter: String,
+}
+
+impl TurnFailed {
+    /// The board and the stall sweep use the same dispatch and failure.
+    fn standing(run: &zerocode_core::orchestration::Run, dispatch: &str) -> Option<Self> {
+        let newest = zerocode_core::orchestration::standing_turn_failure(run, dispatch)?;
+        let said: serde_json::Value =
+            serde_json::from_str(newest.body.as_str()).unwrap_or_default();
+        Some(Self {
+            error: said["error"].as_str().unwrap_or_default().to_string(),
+            at_ms: said["turnEndedMs"].as_i64().unwrap_or(newest.created_ms),
+            dispatch: dispatch.to_owned(),
+            letter: newest.id.clone(),
+        })
+    }
+
+    /// Reading past the continuation receipt keeps one marker per failure.
+    fn transient_marker(
+        self,
+        agent: &str,
+    ) -> Option<zerocode_core::orchestration::TransientErrorMarker> {
+        crate::quota_wall::transient_turn_failure(agent, &self.error).then(|| {
+            zerocode_core::orchestration::TransientErrorMarker {
+                source: "turn_failed".to_string(),
+                line: self.error.into(),
+                key: format!("turn_failed:{}", self.letter),
+            }
+        })
+    }
 }
 
 /// The board's THIRD source. Its first two — the panes this window opened and
@@ -3359,17 +3363,9 @@ fn ledger_agents_for_seats(ledger: &Ledger, seats: &TeamSeatIndex) -> Vec<Ledger
                 _ => Vec::new(),
             };
             // The attempt's failed turn while it stands (t-69010).
-            let turn_failed = dispatch.filter(|one| one.is_open()).and_then(|attempt| {
-                let newest = zerocode_core::orchestration::standing_turn_failure(run, &attempt.id)?;
-                let said: serde_json::Value =
-                    serde_json::from_str(newest.body.as_str()).unwrap_or_default();
-                Some(TurnFailed {
-                    error: said["error"].as_str().unwrap_or_default().to_string(),
-                    at_ms: said["turnEndedMs"].as_i64().unwrap_or(newest.created_ms),
-                    dispatch: attempt.id.clone(),
-                    letter: newest.id.clone(),
-                })
-            });
+            let turn_failed = dispatch
+                .filter(|one| one.is_open())
+                .and_then(|attempt| TurnFailed::standing(run, &attempt.id));
             let wall =
                 dispatch.and_then(|one| zerocode_core::orchestration::newest_wall(run, &one.id));
             // Asked only of a row with a wall: the chip is that wall's.
@@ -7873,6 +7869,18 @@ fn notify_stalled_workers(host: &dyn Host, now_ms: i64) {
                     .get(worker.pane.as_str())
                     .copied()?;
                 let since_ms = host.quiet_since(term, worker.started_ms, now_ms)?;
+                let failure = TurnFailed::standing(run, &dispatch.id);
+                // The coordinator already knows why this turn stopped. A
+                // generic stall notice would replace that failure and let
+                // the classifier retry it. New activity clears the marker.
+                if worker.agent == "zo"
+                    && failure.as_ref().is_some_and(|failed| {
+                        zerocode_core::orchestration::parse_unanswered_turn_failure(&failed.error)
+                            .is_some()
+                    })
+                {
+                    return None;
+                }
                 let wall =
                     zerocode_core::orchestration::wall_phase(run, worker, &dispatch.id, now_ms);
                 let walled_already = wall.as_ref().is_some_and(|(_, phase)| {
@@ -7896,7 +7904,7 @@ fn notify_stalled_workers(host: &dyn Host, now_ms: i64) {
                         .handover
                         .as_ref()
                         .is_some_and(|policy| policy.on_transient_error.is_some()),
-                    failed_turn: transient_failed_turn(run, &worker.agent, &dispatch.id),
+                    failed_turn: failure.and_then(|failed| failed.transient_marker(&worker.agent)),
                     declines_told: zerocode_core::orchestration::declines_told(run, &dispatch.id),
                     dispatch: dispatch.id.clone(),
                     task: dispatch.task.clone(),

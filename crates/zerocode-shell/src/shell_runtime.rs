@@ -968,11 +968,29 @@ pub(super) struct ZoChannelReport {
     /// The error a turn that ended `failed` names (t-69010) — empty when the
     /// frame said it failed and gave no words. `None` for any other frame.
     pub(super) failure: Option<String>,
+    /// Empty-answer attempts exhausted on a `completed` turn end, if any.
+    /// Kept separate from `failure` so `report.failure` and the build-line
+    /// hold (`report.failure.is_none()`) stay unchanged; only
+    /// `with_turn_failure` forwards it to the ledger.
+    pub(super) unanswered: Option<u64>,
     /// A turn that ended with its own background work still running
     /// (t-158340): reported `working`, because it has not ended for the
     /// person. zo's `Stop` right after lists that work and parks the end
     /// (`pane_still_working`), as a Claude `Stop` does.
     pub(super) held_by_background: bool,
+}
+
+impl ZoChannelReport {
+    /// Failure reason to pass to [`crate::orchestration::with_turn_failure`]
+    /// for this frame: an explicit `failed` turn's error, or the fixed
+    /// empty-response exhaustion reason when a `completed` turn exhausted
+    /// its empty-answer retry ladder.
+    pub(super) fn ledger_turn_failure(&self) -> Option<String> {
+        self.failure.clone().or_else(|| {
+            self.unanswered
+                .map(zerocode_core::orchestration::format_unanswered_turn_failure)
+        })
+    }
 }
 
 /// A zo pane's `PushNotification` as the channel delivers it (t-2943): the
@@ -1034,6 +1052,7 @@ pub(super) fn zo_channel_report(frame: &serde_json::Value) -> Option<ZoChannelRe
             acknowledges_prompt: frame["origin"] != "notice",
             ask: None,
             failure: None,
+            unanswered: None,
             held_by_background: false,
         }),
         (Some("turn"), Some("end")) => {
@@ -1042,6 +1061,14 @@ pub(super) fn zo_channel_report(frame: &serde_json::Value) -> Option<ZoChannelRe
                     .get("background")
                     .and_then(serde_json::Value::as_u64)
                     .is_some_and(|running| running > 0);
+            let unanswered = (outcome == Some("completed"))
+                .then(|| {
+                    frame
+                        .get("unanswered")
+                        .and_then(serde_json::Value::as_u64)
+                        .filter(|attempts| *attempts > 0)
+                })
+                .flatten();
             Some(ZoChannelReport {
                 state: if held_by_background {
                     zerocode_core::hook::HookState::Working
@@ -1056,6 +1083,7 @@ pub(super) fn zo_channel_report(frame: &serde_json::Value) -> Option<ZoChannelRe
                 // (`turn_scaffold.rs` `finish`); the window used to read the
                 // outcome only for `cancelled` and drop the rest (t-69010).
                 failure: (outcome == Some("failed")).then(|| text("error").unwrap_or_default()),
+                unanswered,
                 held_by_background,
             })
         }
@@ -1066,6 +1094,7 @@ pub(super) fn zo_channel_report(frame: &serde_json::Value) -> Option<ZoChannelRe
             acknowledges_prompt: false,
             ask: text("reasoning").or_else(|| text("tool_name")),
             failure: None,
+            unanswered: None,
             held_by_background: false,
         }),
         (Some("user_question_prompt"), _) => Some(ZoChannelReport {
@@ -1075,6 +1104,7 @@ pub(super) fn zo_channel_report(frame: &serde_json::Value) -> Option<ZoChannelRe
             acknowledges_prompt: false,
             ask: text("question"),
             failure: None,
+            unanswered: None,
             held_by_background: false,
         }),
         (Some("prompt_resolved"), _) => Some(ZoChannelReport {
@@ -1084,6 +1114,7 @@ pub(super) fn zo_channel_report(frame: &serde_json::Value) -> Option<ZoChannelRe
             acknowledges_prompt: false,
             ask: None,
             failure: None,
+            unanswered: None,
             held_by_background: false,
         }),
         _ => None,
@@ -1479,7 +1510,12 @@ pub(super) fn note_zo_session_frame(app: &AppHandle, session: &str, frame: &serd
             };
             // A failed turn's error rides this one report to the ledger,
             // which tells the turn as failed rather than gone quiet.
-            crate::orchestration::with_turn_failure(term, report.failure.clone(), || {
+            let turn_failure = if held {
+                None
+            } else {
+                report.ledger_turn_failure()
+            };
+            crate::orchestration::with_turn_failure(term, turn_failure, || {
                 note_zo_pane_state(
                     app,
                     term,

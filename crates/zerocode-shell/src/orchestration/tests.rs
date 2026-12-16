@@ -5555,6 +5555,85 @@ fn a_zo_turn_that_failed_on_a_stalled_stream_is_told_failed_and_typed_at_once_un
     );
 }
 
+#[test]
+fn an_unanswered_zo_worker_turn_notifies_coordinator_once_without_auto_resume_or_unseated_side_effects()
+ {
+    const ORDINARY_TERM: u32 = 96_529;
+    let stood = StoppedWorker::stand_with(
+        96_520,
+        "--agent zo",
+        "--on-transient-error resume",
+        Vec::new(),
+    );
+    let report = crate::shell_runtime::zo_channel_report(&serde_json::json!({
+        "type": "turn",
+        "phase": "end",
+        "turn_id": 11,
+        "outcome": "completed",
+        "unanswered": 6,
+    }))
+    .expect("a turn-end report");
+    assert_eq!(report.failure, None);
+    let reason = report
+        .ledger_turn_failure()
+        .expect("fixed empty-response exhaustion reason");
+    let at = stood.began + 9_000;
+    *stood
+        .host
+        .busy
+        .lock()
+        .unwrap_or_else(|held| held.into_inner()) = false;
+
+    // A pane with no open dispatch must incur no ledger failure or side effect.
+    super::with_turn_failure(ORDINARY_TERM, Some(reason.clone()), || {
+        super::pane_turn_ended(ORDINARY_TERM, at - 1, false, at);
+    });
+    assert!(
+        stood.news("turn_failed", at + 1).is_empty(),
+        "unseated pane must not emit turn_failed"
+    );
+
+    // The worker with an open dispatch notifies its coordinator once.
+    for now in [at, at + 5] {
+        super::with_turn_failure(stood.host.worker_term, Some(reason.clone()), || {
+            super::pane_turn_ended(stood.host.worker_term, at - 1, false, now);
+        });
+    }
+    let failed = stood.news("turn_failed", at + 10);
+    assert_eq!(
+        failed.len(),
+        1,
+        "one exhausted turn, one notice: {failed:?}"
+    );
+    assert_eq!(failed[0]["error"], reason);
+    assert_eq!(
+        failed[0]["error"]
+            .as_str()
+            .and_then(zerocode_core::orchestration::parse_unanswered_turn_failure),
+        Some(6)
+    );
+    for beat in [10_000, 11_000, 12_000] {
+        tick(&stood.host, &[], stood.began + beat);
+    }
+    assert!(
+        stood.host.typed_at(stood.host.worker_term).is_empty(),
+        "empty-response exhaustion must never trigger automatic resume"
+    );
+    assert_eq!(
+        stood.news("went_quiet", stood.began + 12_001),
+        Vec::<serde_json::Value>::new(),
+        "the exhausted turn must not also be told as a silence"
+    );
+
+    // A later turn on the same worker can still stall independently.
+    let next = stood.began + 14_000;
+    super::pane_turn_ended(stood.host.worker_term, next - 1, false, next);
+    tick(&stood.host, &[], next + 1);
+    let quiet = stood.news("went_quiet", next + 2);
+    assert_eq!(quiet.len(), 1, "the next stall was lost: {quiet:?}");
+    assert_eq!(quiet[0]["lastTurnEndedMs"], next - 1);
+}
+
 /// A switch of model is read off the FILE the cursor counted into, and is
 /// the worker's whose attempt was open when it was written (t-7153, R3).
 /// A transcript replaced under its path by another — as long as the old

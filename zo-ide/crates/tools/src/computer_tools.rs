@@ -7308,6 +7308,7 @@ printf '%s
             deep_verifier_parse: None,
             deep_verifier_model: None,
             budget_exhausted: None,
+            unanswered_attempts: None,
         };
         let roads = [
             ("wire", serde_json::to_string(&runtime::convert_messages(messages)).unwrap_or_default()),

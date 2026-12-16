@@ -2069,6 +2069,7 @@ mod tests {
             deep_verifier_parse: None,
             deep_verifier_model: None,
             budget_exhausted,
+            unanswered_attempts: None,
         }
     }
 

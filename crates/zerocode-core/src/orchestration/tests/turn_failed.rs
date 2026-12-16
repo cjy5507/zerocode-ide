@@ -220,3 +220,29 @@ fn a_confirm_shown_one_failure_is_refused_once_another_failure_stands() {
     assert_eq!(person_turn_marker(run, &worker), Some(marker.clone()));
     assert!(resume_plan(run, &worker, &marker, 19_200).is_ok());
 }
+
+#[test]
+fn unanswered_turn_failure_reason_round_trips_only_the_fixed_shape() {
+    let six = format_unanswered_turn_failure(6);
+    assert_eq!(six, "empty response retries exhausted after 6 attempts");
+    assert_eq!(parse_unanswered_turn_failure(&six), Some(6));
+
+    let one = format_unanswered_turn_failure(1);
+    assert_eq!(one, "empty response retries exhausted after 1 attempt");
+    assert_eq!(parse_unanswered_turn_failure(&one), Some(1));
+
+    for rejected in [
+        "",
+        "overloaded",
+        "api failed after 3 attempts: stream_startup_no_progress",
+        "empty response retries exhausted after 0 attempts",
+        "empty response retries exhausted after 1 attempts",
+        "empty response retries exhausted after 2 attempt",
+        "empty response retries exhausted after 06 attempts",
+        "empty response retries exhausted after +6 attempts",
+        "empty response retries exhausted after 6 attempts ",
+        "empty response retries exhausted after 6 attempts: raw provider detail",
+    ] {
+        assert_eq!(parse_unanswered_turn_failure(rejected), None, "{rejected}");
+    }
+}

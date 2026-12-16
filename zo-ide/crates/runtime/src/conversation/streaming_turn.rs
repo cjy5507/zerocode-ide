@@ -826,7 +826,9 @@ where
                 return EmptyAssistantAction::HandOver { from, to, home, attempts };
             }
             self.empty_retry_effort_cap = None;
-            EmptyAssistantAction::Exhausted
+            EmptyAssistantAction::Exhausted {
+                attempts: self.empty_answers,
+            }
         } else {
             *empty_recovery_attempted = true;
             *empty_retries = 0;
@@ -1235,6 +1237,7 @@ where
         self.overflow_recovery = OverflowRecovery::default();
         let mut microcompact = None;
         let mut budget_exhausted: Option<BudgetExhausted> = None;
+        let mut unanswered_attempts: Option<usize> = None;
         // Progress-gated deadline extensions granted so far this turn, and the
         // progress-result count at the last grant — each further extension
         // requires FRESH progress since the previous window, so a turn that
@@ -2706,7 +2709,7 @@ where
                     // of times before failing, so a one-off empty completion
                     // doesn't discard the turn's work.
                     AssistantTurn::Empty { usage, stop_reason } => {
-                        match self.handle_empty_assistant_turn(
+                        let exhausted_attempts = match self.handle_empty_assistant_turn(
                             usage.filter(|_| !usage_recorded),
                             stop_reason.as_deref(),
                             &mut empty_retries,
@@ -2763,8 +2766,8 @@ where
                                     .await;
                                 continue 'outer;
                             }
-                            EmptyAssistantAction::Exhausted => {}
-                        }
+                            EmptyAssistantAction::Exhausted { attempts } => attempts,
+                        };
                         let assistant_message = empty_stream_exhausted_message();
                         if render_tx
                             .send(RenderBlock::TextDelta {
@@ -2800,7 +2803,7 @@ where
                             .send(RenderBlock::System {
                                 id: id_gen.next(),
                                 level: SystemLevel::Warn,
-                                text: empty_stream_exhausted_notice(self.empty_answers),
+                                text: empty_stream_exhausted_notice(exhausted_attempts),
                             })
                             .await;
                         self.record_assistant_iteration(iterations, &assistant_message, 0);
@@ -2811,6 +2814,7 @@ where
                         if let Some(msg) = self.session.messages.last().cloned() {
                             assistant_messages.push(msg);
                         }
+                        unanswered_attempts = Some(exhausted_attempts);
                         break 'outer;
                     }
                 };
@@ -3741,6 +3745,7 @@ where
             microcompact,
             turn_start_output_tokens,
             budget_exhausted,
+            unanswered_attempts,
         );
         self.record_turn_completed(&summary);
 

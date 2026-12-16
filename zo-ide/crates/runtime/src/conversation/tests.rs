@@ -6789,6 +6789,7 @@ fn turn_end_hook_context_includes_review_pace_metrics() {
         deep_verifier_parse: None,
         deep_verifier_model: None,
         budget_exhausted: None,
+        unanswered_attempts: None,
     };
 
     let files_changed = vec!["src/lib.rs".to_string(), "tests/lib.rs".to_string()];

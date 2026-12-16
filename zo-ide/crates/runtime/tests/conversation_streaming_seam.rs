@@ -2927,3 +2927,97 @@ async fn anthropic_empty_retry_never_moves_effort_because_effort_keys_prompt_cac
         );
     }
 }
+
+#[tokio::test]
+async fn streaming_empty_answer_exhaustion_sets_unanswered_attempts_and_recovery_leaves_none() {
+    crate::trace_root::isolate();
+    let _env = hermetic_env();
+
+    let run_streaming = |client: Arc<dyn AsyncApiClient>| async move {
+        let mut runtime = ConversationRuntime::new(
+            Session::new(),
+            ExplodingSyncApi,
+            StaticToolExecutor::new(),
+            PermissionPolicy::new(PermissionMode::DangerFullAccess),
+            vec!["system".to_string()],
+        );
+        runtime.set_context_model("gemini-4-neon");
+        runtime.set_async_api_client(client);
+        let (tx, rx) = mpsc::channel(DEFAULT_STREAMING_CHANNEL_CAPACITY);
+        let drain = drain_task(rx);
+        let prompter: Arc<dyn PermissionPrompter> = Arc::new(DenyPrompter);
+        let summary = runtime
+            .run_turn_streaming("hi", tx, prompter)
+            .await
+            .expect("empty streaming turn completes");
+        let _ = drain.await;
+        summary
+    };
+
+    let exhausted = run_streaming(Arc::new(AlwaysEmptyAsyncApi::default())).await;
+    assert_eq!(exhausted.unanswered_attempts, Some(6));
+
+    let malformed_exhausted =
+        run_streaming(Arc::new(AlwaysStoppingAsyncApi::new("MALFORMED_RESPONSE"))).await;
+    assert_eq!(malformed_exhausted.unanswered_attempts, Some(5));
+
+    let recovered = run_streaming(Arc::new(ExhaustedEmptyThenTextAsyncApi::new())).await;
+    assert_eq!(recovered.unanswered_attempts, None);
+}
+
+#[test]
+fn sync_empty_answer_exhaustion_sets_unanswered_attempts_and_recovery_leaves_none() {
+    crate::trace_root::isolate();
+    let _env = hermetic_env();
+
+    struct AlwaysEmptySyncApi;
+    impl ApiClient for AlwaysEmptySyncApi {
+        fn stream(&mut self, _request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
+            Ok(vec![AssistantEvent::MessageStop])
+        }
+    }
+
+    struct EmptyThenTextSyncApi {
+        calls: usize,
+    }
+    impl ApiClient for EmptyThenTextSyncApi {
+        fn stream(&mut self, _request: ApiRequest) -> Result<Vec<AssistantEvent>, RuntimeError> {
+            let call = self.calls;
+            self.calls += 1;
+            if call < 2 {
+                Ok(vec![AssistantEvent::MessageStop])
+            } else {
+                Ok(vec![
+                    AssistantEvent::TextDelta("sync recovered".to_string()),
+                    AssistantEvent::MessageStop,
+                ])
+            }
+        }
+    }
+
+    let mut exhausted_runtime = ConversationRuntime::new(
+        Session::new(),
+        AlwaysEmptySyncApi,
+        StaticToolExecutor::new(),
+        PermissionPolicy::new(PermissionMode::DangerFullAccess),
+        vec!["system".to_string()],
+    );
+    let exhausted = exhausted_runtime
+        .run_turn("hi", None)
+        .expect("sync exhausted empty turn completes");
+    assert_eq!(exhausted.iterations, 6);
+    assert_eq!(exhausted.unanswered_attempts, Some(6));
+
+    let mut recovered_runtime = ConversationRuntime::new(
+        Session::new(),
+        EmptyThenTextSyncApi { calls: 0 },
+        StaticToolExecutor::new(),
+        PermissionPolicy::new(PermissionMode::DangerFullAccess),
+        vec!["system".to_string()],
+    );
+    let recovered = recovered_runtime
+        .run_turn("hi", None)
+        .expect("sync recovered empty turn completes");
+    assert_eq!(recovered.iterations, 3);
+    assert_eq!(recovered.unanswered_attempts, None);
+}

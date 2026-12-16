@@ -20421,6 +20421,31 @@ fn kept_worker_model(
 /// failure — a provider's whole answer is not a notice.
 pub const TURN_FAILED_WORDS: usize = 200;
 
+/// Fixed `turn_failed` error prefix when a zo worker exhausted empty-answer
+/// retries without producing assistant content. Deliberately distinct from
+/// transient provider-error patterns so `--on-transient-error resume` never
+/// auto-resumes an already-exhausted retry ladder.
+const UNANSWERED_TURN_FAILURE_PREFIX: &str = "empty response retries exhausted after ";
+
+/// Format the fixed `turn_failed` reason for an empty-answer exhaustion of
+/// `attempts` requests (no user text, no raw provider error).
+#[must_use]
+pub fn format_unanswered_turn_failure(attempts: u64) -> String {
+    let unit = if attempts == 1 { "attempt" } else { "attempts" };
+    format!("{UNANSWERED_TURN_FAILURE_PREFIX}{attempts} {unit}")
+}
+
+/// Parse the attempt count back out of a fixed empty-answer exhaustion
+/// `turn_failed` reason — matches only the exact fixed format, rejecting
+/// arbitrary trailing text or raw errors.
+#[must_use]
+pub fn parse_unanswered_turn_failure(error: &str) -> Option<u64> {
+    let rest = error.strip_prefix(UNANSWERED_TURN_FAILURE_PREFIX)?;
+    let (digits, _) = rest.split_once(' ')?;
+    let attempts = digits.parse::<u64>().ok()?;
+    (attempts > 0 && format_unanswered_turn_failure(attempts) == error).then_some(attempts)
+}
+
 /// Whether a worker row in `state` still carries its conversation on
 /// (t-57717): at work, asleep for its coordinator to seat again, or orphaned
 /// with its pane perhaps still working. Every other state is a row that

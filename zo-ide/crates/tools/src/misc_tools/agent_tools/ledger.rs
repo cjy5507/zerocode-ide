@@ -677,7 +677,21 @@ fn stop_news(message: &Value, seat: &Seat) -> Option<(&'static str, String, Opti
             let cause = body["cause"].as_str().filter(|cause| STOPPING_CAUSES.contains(cause))?;
             Some(("went_quiet", format!("went quiet without reporting, and the window read its silence as {cause}: it does not go on by itself"), None))
         }
-        "turn_failed" => Some(("turn_failed", "ended a turn on an error its CLI named, without reporting".into(), None)),
+        "turn_failed" => {
+            let what = body["error"]
+                .as_str()
+                .and_then(zerocode_core::orchestration::parse_unanswered_turn_failure)
+                .map_or_else(
+                    || "ended a turn on an error its CLI named, without reporting".to_string(),
+                    |attempts| {
+                        let unit = if attempts == 1 { "attempt" } else { "attempts" };
+                        format!(
+                            "ended a turn with no assistant answer after exhausting {attempts} empty-response {unit}, without reporting"
+                        )
+                    },
+                );
+            Some(("turn_failed", what, None))
+        }
         "resumed" if body["ceilingReached"] == true => Some(if body["status"] == "submitted" {
             ("resume_ceiling", "stopped again after the window typed its last automatic continuation for transient API errors; nothing continues it".into(),
                 body["settledMs"].as_i64())

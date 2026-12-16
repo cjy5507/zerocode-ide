@@ -741,6 +741,37 @@ fn only_a_stop_the_worker_does_not_leave_by_itself_says_it_stopped() {
     assert_eq!(stop_news(&json!({"type":"turn_failed","source":"ledger","dispatchId":"dp-3","body":json!({"workerId":"w-9"}).to_string()}), &seat()), None, "another worker");
 }
 
+#[test]
+fn stop_news_identifies_unanswered_exhaustion_without_exposing_raw_errors() {
+    let letter = |error: &str| {
+        json!({
+            "type": "turn_failed",
+            "source": "ledger",
+            "dispatchId": "dp-3",
+            "body": json!({"workerId": "w-2", "error": error}).to_string(),
+        })
+    };
+
+    let fixed = zerocode_core::orchestration::format_unanswered_turn_failure(6);
+    let (kind, words, after) = stop_news(&letter(&fixed), &seat()).expect("unanswered stop");
+    assert_eq!((kind, after), ("turn_failed", None));
+    assert!(words.contains("6 empty-response attempts"), "{words}");
+
+    for raw in [
+        "secret raw provider error",
+        "empty response retries exhausted after 6 attempts: secret raw error",
+        "empty response retries exhausted after 0 attempts",
+    ] {
+        let (kind, words, after) = stop_news(&letter(raw), &seat()).expect("generic turn_failed");
+        assert_eq!((kind, after), ("turn_failed", None));
+        assert_eq!(
+            words,
+            "ended a turn on an error its CLI named, without reporting"
+        );
+        assert!(!words.contains("secret"), "{words}");
+    }
+}
+
 /// A running manifest of a launch this process holds, for a stop to be written on.
 #[cfg(unix)]
 fn running_manifest(root: &std::path::Path) -> AgentOutput {

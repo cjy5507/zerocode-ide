@@ -188,6 +188,11 @@ pub struct TurnFrame<'a> {
     /// always was.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub background: Option<usize>,
+    /// Empty-answer attempts exhausted before the turn synthesized its fallback
+    /// response. Absent unless a completed turn ended in empty-answer
+    /// exhaustion, so ordinary frames stay unchanged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unanswered: Option<usize>,
 }
 
 impl<'a> TurnFrame<'a> {
@@ -202,6 +207,7 @@ impl<'a> TurnFrame<'a> {
             error: None,
             origin: None,
             background: None,
+            unanswered: None,
         }
     }
 
@@ -225,6 +231,7 @@ impl<'a> TurnFrame<'a> {
             error,
             origin: None,
             background: None,
+            unanswered: None,
         }
     }
 
@@ -236,6 +243,17 @@ impl<'a> TurnFrame<'a> {
             background: (background > 0).then_some(background),
             ..self
         }
+    }
+
+    /// Mark a completed turn end that exhausted `unanswered` empty-answer
+    /// attempts; `None`, `Some(0)`, or any non-completed outcome says nothing.
+    #[must_use]
+    pub fn with_unanswered(self, unanswered: Option<usize>) -> Self {
+        let unanswered = (self.phase == TurnPhase::End
+            && self.outcome == Some(TurnOutcome::Completed))
+            .then(|| unanswered.filter(|attempts| *attempts > 0))
+            .flatten();
+        Self { unanswered, ..self }
     }
 }
 
@@ -417,6 +435,38 @@ mod tests {
         ] {
             let quiet = serde_json::to_value(quiet).expect("serialize");
             assert!(quiet.get("background").is_none(), "{quiet}");
+        }
+    }
+
+    #[test]
+    fn a_turn_end_carries_unanswered_only_for_completed_exhausted_turns() {
+        let exhausted = serde_json::to_value(
+            TurnFrame::ended(4, TurnOutcome::Completed, None).with_unanswered(Some(6)),
+        )
+        .expect("serialize");
+        assert_eq!(exhausted["outcome"], serde_json::json!("completed"));
+        assert!(exhausted["error"].is_null());
+        assert_eq!(exhausted["unanswered"], serde_json::json!(6));
+
+        let with_background = serde_json::to_value(
+            TurnFrame::ended(4, TurnOutcome::Completed, None)
+                .leaving(2)
+                .with_unanswered(Some(5)),
+        )
+        .expect("serialize");
+        assert_eq!(with_background["background"], serde_json::json!(2));
+        assert_eq!(with_background["unanswered"], serde_json::json!(5));
+
+        for omitted in [
+            TurnFrame::started(4).with_unanswered(Some(6)),
+            TurnFrame::ended(4, TurnOutcome::Completed, None),
+            TurnFrame::ended(4, TurnOutcome::Completed, None).with_unanswered(None),
+            TurnFrame::ended(4, TurnOutcome::Completed, None).with_unanswered(Some(0)),
+            TurnFrame::ended(4, TurnOutcome::Cancelled, None).with_unanswered(Some(6)),
+            TurnFrame::ended(4, TurnOutcome::Failed, Some("boom")).with_unanswered(Some(6)),
+        ] {
+            let omitted = serde_json::to_value(omitted).expect("serialize");
+            assert!(omitted.get("unanswered").is_none(), "{omitted}");
         }
     }
 

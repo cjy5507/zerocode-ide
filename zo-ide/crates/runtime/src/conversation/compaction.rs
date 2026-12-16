@@ -436,6 +436,11 @@ pub struct TurnSummary {
     /// agents surface this as a partial result — status `failed` with the work
     /// so far — instead of discarding the whole turn.
     pub budget_exhausted: Option<BudgetExhausted>,
+    /// Set when the turn ended by exhausting the empty-answer retry ladder and
+    /// synthesizing the fallback assistant response, carrying the actual empty
+    /// attempt count. `None` when the turn produced content (including after
+    /// intermediate empty retries or recovery).
+    pub unanswered_attempts: Option<usize>,
 }
 
 impl TurnSummary {

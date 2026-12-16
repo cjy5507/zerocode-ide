@@ -2482,6 +2482,7 @@ struct DeepSummaryAcc {
     auto_compaction: Option<AutoCompactionEvent>,
     microcompact: Option<crate::MicrocompactEvent>,
     budget_exhausted: Option<BudgetExhausted>,
+    unanswered_attempts: Option<usize>,
 }
 
 impl DeepSummaryAcc {
@@ -2518,6 +2519,7 @@ impl DeepSummaryAcc {
         if summary.budget_exhausted.is_some() {
             self.budget_exhausted = summary.budget_exhausted;
         }
+        self.unanswered_attempts = summary.unanswered_attempts;
     }
 
     fn into_summary(self) -> TurnSummary {
@@ -2539,6 +2541,7 @@ impl DeepSummaryAcc {
             deep_verifier_parse: None,
             deep_verifier_model: None,
             budget_exhausted: self.budget_exhausted,
+            unanswered_attempts: self.unanswered_attempts,
         }
     }
 }
@@ -3219,6 +3222,7 @@ where
                     // and parsing the synthetic closer would misread the stop
                     // as a rejection. It becomes the verdict instead.
                     let verify_budget_stopped = verify_summary.budget_exhausted.take().is_some();
+                    verify_summary.unanswered_attempts = None;
                     acc.fold(verify_summary);
                     if verify_budget_stopped {
                         deep_note(
@@ -4072,6 +4076,7 @@ where
                     // must neither budget-stop the whole turn nor read as a
                     // rejection.
                     let verify_budget_stopped = summary.budget_exhausted.take().is_some();
+                    summary.unanswered_attempts = None;
                     acc.fold(summary);
                     if verify_budget_stopped {
                         deep_note(
@@ -5501,6 +5506,7 @@ mod tests {
             deep_verifier_parse: None,
             deep_verifier_model: None,
             budget_exhausted: None,
+            unanswered_attempts: None,
         };
 
         assert_eq!(
@@ -5555,6 +5561,7 @@ mod tests {
             deep_verifier_parse: None,
             deep_verifier_model: None,
             budget_exhausted: None,
+            unanswered_attempts: None,
         };
         let consulted = exec_consulted_paths(&summary);
         let union = verify_attachment_paths(
@@ -5720,6 +5727,7 @@ mod tests {
             deep_verifier_parse: None,
             deep_verifier_model: None,
             budget_exhausted: None,
+            unanswered_attempts: None,
         };
 
         assert_eq!(
@@ -5900,6 +5908,7 @@ mod tests {
             deep_verifier_parse: None,
             deep_verifier_model: None,
             budget_exhausted: None,
+            unanswered_attempts: None,
         };
         let mut acc = DeepSummaryAcc::default();
         acc.fold(sub_turn(2, 100, 100)); // cumulative 100, this leg produced 100
@@ -5938,6 +5947,7 @@ mod tests {
             deep_verifier_parse: None,
             deep_verifier_model: None,
             budget_exhausted,
+            unanswered_attempts: None,
         };
         let mut acc = DeepSummaryAcc::default();
         acc.fold(sub_turn(None));

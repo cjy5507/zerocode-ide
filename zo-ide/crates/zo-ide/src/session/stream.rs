@@ -477,6 +477,7 @@ pub(crate) mod tests {
             deep_verifier_parse: None,
             deep_verifier_model: None,
             budget_exhausted: None,
+            unanswered_attempts: None,
         }
     }
 
