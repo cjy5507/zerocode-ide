@@ -5,8 +5,10 @@
 //! loopback — so loopback proves nothing here, unlike the hook bridge. Every
 //! request is judged on its own: the Host header must name this machine
 //! (DNS rebinding), the path must be on the list (everything else is 404),
-//! and an API path needs a device token the book knows (else 401). The window's
-//! own command surface is not reachable from here at all.
+//! and an API path needs a device token the book knows (else 401). A phone
+//! that waits to be allowed again at the PC is refused (403) before anything
+//! is read for it. The window's own command surface is not reachable from
+//! here at all.
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -24,6 +26,9 @@ const MAX_HEAD: usize = 16 * 1024;
 const MAX_BODY: usize = 8 * 1024;
 /// A phone's `last seen` is written to disk at most this often.
 const SEEN_WRITE_MS: i64 = 60 * 1000;
+/// What every authorized request of a phone that waits to be allowed again
+/// at the PC is answered, and nothing more.
+const REAPPROVAL: &str = "reapproval-required";
 
 /// The phone app, served without a token: it holds nothing but code.
 struct Asset {
@@ -660,8 +665,46 @@ impl Core {
         book::save(path, &snapshot)
     }
 
+    /// The person at this PC allows `id` again: one phone this phone app
+    /// road brought back waiting ([`Book::reapprove`]) reads again under the
+    /// token it holds, and is granted nothing more. Under the save lock, as
+    /// [`Self::try_save`] writes, a copy of the book that allows it is
+    /// sealed and written while every request and every other save still
+    /// finds the phone waiting; only once that copy is on disk does the
+    /// road's own book let the phone read. A copy that cannot be written
+    /// leaves the phone waiting, and the seal the store refused leaves the
+    /// store as with any write ([`super::app::Seal::commit`]): the answer is
+    /// [`super::app::STILL_WAITING`]. Another road's core, a closed one, and
+    /// a phone that does not wait are refused, and nothing changes.
+    pub(super) fn reapprove(&self, id: &str) -> Result<(), String> {
+        let Some(path) = self.book_path.as_ref().filter(|_| self.is_app()) else {
+            return Err(super::app::NOT_WAITING.to_string());
+        };
+        let still_waiting = || super::app::STILL_WAITING.to_string();
+        let _saving = self.saving.lock().map_err(|_| still_waiting())?;
+        if self.closed() {
+            return Err(super::road::CANCELLED.to_string());
+        }
+        let mut allowed = self
+            .book
+            .lock()
+            .map(|book| book.clone())
+            .map_err(|_| still_waiting())?;
+        if !allowed.reapprove(id) {
+            return Err(super::app::NOT_WAITING.to_string());
+        }
+        if let Some(seal) = &self.seal {
+            seal.commit(&allowed).map_err(|_| still_waiting())?;
+        }
+        book::save(path, &allowed).map_err(|_| still_waiting())?;
+        let mut book = self.book.lock().map_err(|_| still_waiting())?;
+        // A phone revoked while the copy was written stays revoked.
+        book.reapprove(id);
+        Ok(())
+    }
+
     /// The window closed this phone app core: its seal becomes the one the
-    /// next start brings its phones' bot approvals back under
+    /// next start brings its phones back under as they were
     /// ([`super::app::Seal::close`]). Under the save lock, after the core
     /// closed, so no write of the core lands after this one.
     pub(crate) fn seal_closed(&self) {
@@ -727,7 +770,8 @@ impl Core {
             return Response::error(404, "not found");
         }
         let known = match self.authorize(window, request) {
-            Some(device) => Ok(Some(device)),
+            Some(Ok(device)) => Ok(Some(device)),
+            Some(Err(refused)) => Err(refused),
             None if (method, path) == STATUS => self.confirm(era, window, request),
             None => Ok(None),
         };
@@ -796,11 +840,20 @@ impl Core {
     }
 
     /// The device id a request's bearer token names, refreshing its
-    /// `last seen`.
-    fn authorize(&self, window: &dyn Window, request: &Request) -> Option<String> {
+    /// `last seen`; `None` for a token no phone holds. A phone that waits to
+    /// be allowed again at this PC ([`Device::needs_reapproval`]) is refused
+    /// here, before anything is read for it or written of it.
+    fn authorize(
+        &self,
+        window: &dyn Window,
+        request: &Request,
+    ) -> Option<Result<String, Response>> {
         let token = bearer(request)?;
         let mut book = self.book.lock().ok()?;
         let at = book.device_of_token(token)?;
+        if book.devices[at].needs_reapproval {
+            return Some(Err(Response::error(403, REAPPROVAL)));
+        }
         let now = window.now_ms();
         let device = &mut book.devices[at];
         let id = device.id.clone();
@@ -810,7 +863,7 @@ impl Core {
             drop(book);
             self.save();
         }
-        Some(id)
+        Some(Ok(id))
     }
 
     /// The phone app's first authorized status from a phone the person
