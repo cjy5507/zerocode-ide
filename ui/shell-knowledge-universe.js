@@ -1021,7 +1021,7 @@ ${knowledgeUniverseDefines("STAR", KNOWLEDGE_UNIVERSE_STAR)}
       }`;
 
 const KNOWLEDGE_UNIVERSE_STARS_FRAG = `${knowledgeUniverseDefines("STAR", KNOWLEDGE_UNIVERSE_STAR)}
-      uniform float uTime; uniform float uDpr;
+      uniform float uTime; uniform float uDpr; uniform float uFlow;
       varying vec3 vCol; varying float vI; varying float vCore; varying float vSprite; varying float vState; varying float vGlow; varying float vWhite;
       void main(){
         vec2 p = (gl_PointCoord - 0.5) * 2.0 * vSprite;
@@ -1029,7 +1029,7 @@ const KNOWLEDGE_UNIVERSE_STARS_FRAG = `${knowledgeUniverseDefines("STAR", KNOWLE
         float disc = 1.0 - smoothstep(vCore - STAR_EDGE * uDpr, vCore + STAR_EDGE * uDpr, r);
         float halo = exp(-(r * r) / (STAR_HALO_FALL * vSprite * vSprite)) * vGlow * (1.0 - smoothstep(STAR_HALO_RIM * vSprite, vSprite, r));
         float ring = 0.0;
-        if (vState > 2.5) ring = exp(-pow((r - STAR_HIT_RING * vSprite) / (STAR_HIT_WIDE * uDpr), 2.0)) * (STAR_HIT_INK + STAR_HIT_BLINK * sin(uTime * STAR_HIT_BEAT));
+        if (vState > 2.5) ring = exp(-pow((r - STAR_HIT_RING * vSprite) / (STAR_HIT_WIDE * uDpr), 2.0)) * (STAR_HIT_INK + STAR_HIT_BLINK * uFlow * sin(uTime * STAR_HIT_BEAT));
         else if (vState > 1.5) ring = exp(-pow((r - (vCore + STAR_RING_GAP * uDpr)) / (STAR_RING_WIDE * uDpr), 2.0)) * STAR_RING_INK;
         vec3 o = (mix(vCol, vec3(1.0), vWhite) * disc + vCol * halo) * vI + mix(vCol, vec3(1.0), STAR_RING_WHITE) * ring;
         gl_FragColor = vec4(o, 0.0);
@@ -3341,11 +3341,9 @@ function makeKnowledgeUniverse(view) {
           this.spin = 0;
         }
         ambient = true;
-      } else if (this.hits > 0 && !knowledgeMotionReduced() && !this.folding) {
-        /* 찾은 별의 조준 고리는 움직임을 끈 판에서도 깜박인다 — 움직임을 줄이라는 판에서만 멈춘다(시안 `frame`). */
-        this.time += dt;
-        ambient = true;
       }
+      /* 움직임을 끈 판(또는 움직임을 줄이라는 판)은 찾은 별의 조준 고리도 깜박이지 않고 고른 자세로 서 있다(`uFlow` 0) —
+       * 손이 부른 장만 그린다. */
       this.uniforms.uTime.value = this.time;
       this.uniforms.uFlow.value = this.moving() ? 1 : 0;
       this.uniforms.uLift.value = this.lift;

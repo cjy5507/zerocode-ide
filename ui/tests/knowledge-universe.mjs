@@ -1809,6 +1809,23 @@ export async function testKnowledgeUniverseMotion(page, ok) {
       await frames(30);
       const off = { pressed: button?.getAttribute("aria-pressed") ?? "", motion: universe.motion,
         drawn: universe.frames - before, flow: universe.uniforms.uFlow.value };
+      /* 움직임을 끈 채 진짜 검색어로 찾는다 — 찾은 별이 생기고 카메라가 멎은 뒤에는 조준 고리도 한 장을 더 청하지 않는다
+       * (손이 부른 장만 그린다). 지우고 다시 켜면 흐름이 돌아온다. */
+      const searchModel = knowledgeLayouts.get(view)?.model ?? null;
+      const word = String(searchModel?.titles?.[0] ?? "").trim();
+      knowledgeQuery = word;
+      await paintKnowledgeView();
+      const hitsOn = await until(() => universe.hits > 0 && !universe.tween.on && universe.raf === 0, 400);
+      await frames(3);
+      const hitFrames = universe.frames;
+      const hitTimer = universe.wait;
+      await pause(600);
+      await frames(20);
+      const hitsOff = { word, hits: universe.hits, settled: hitsOn, drawn: universe.frames - hitFrames,
+        waiting: hitTimer !== 0 || universe.wait !== 0, raf: universe.raf, flow: universe.uniforms.uFlow.value };
+      knowledgeQuery = "";
+      await paintKnowledgeView();
+      await frames(3);
       /* 켠다 — 이미 쉰 것으로 쳐서(시안 8000 ms) 곧 돈다. */
       button?.click();
       const rested = performance.now() - universe.lastTouch;
@@ -1864,7 +1881,7 @@ export async function testKnowledgeUniverseMotion(page, ok) {
       knowledgeDimension = heldDimension;
       secondBrainVault = heldVault;
       await paintKnowledgeView();
-      return { up, off, on, flatShown, again, refold, dark, light, birth };
+      return { up, off, hitsOff, on, flatShown, again, refold, dark, light, birth };
     } catch (error) {
       return { thrown: String(error?.stack ?? error) };
     }
@@ -1878,6 +1895,10 @@ export async function testKnowledgeUniverseMotion(page, ok) {
   ok("t-12443 ⑦: while the universe stands the view menu carries 「움직임」, pressed; switched off the universe draws nothing at rest and its light stops flowing",
     !seen.thrown && seen.up.exists && seen.up.shown && seen.up.pressed === "true" && seen.up.moving
       && seen.off.pressed === "false" && !seen.off.motion && seen.off.drawn === 0 && seen.off.flow === 0,
+    detail);
+  ok("t-192533: with the motion switched off a real search leaves hits yet the universe draws no frame and holds no timer once the camera has stopped — the aiming ring stands still",
+    !seen.thrown && seen.hitsOff.word !== "" && seen.hitsOff.hits > 0 && seen.hitsOff.settled && seen.hitsOff.drawn === 0
+      && !seen.hitsOff.waiting && seen.hitsOff.raf === 0 && seen.hitsOff.flow === 0,
     detail);
   ok("universe ⑦: switched back on it counts as already rested (v4's 8000 ms) and keeps drawing at the ambient pace — never faster than one frame per ambient gap; the choice holds for the next universe; the flat map has no such switch",
     !seen.thrown && seen.on.pressed === "true" && seen.on.motion && seen.on.rested >= seen.on.wake - 50
