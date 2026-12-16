@@ -68,4 +68,21 @@ void main() {
     expect(Words.forLocale(const Locale('ko', 'KR'))('forget.action'), '이 PC 잊기');
     expect(const Words('ko')('missing.key'), 'missing.key');
   });
+
+  test('the words to approve the phone again name the PC settings and the link the start screen names', () {
+    const places = {
+      'ko': ('설정', '모바일 앱 연결'),
+      'en': ('Settings', 'mobile app link'),
+      'ja': ('設定', 'モバイルアプリ接続'),
+      'zh': ('设置', '移动应用连接'),
+      'es': ('Ajustes', 'enlace con la app móvil'),
+    };
+    expect(places.keys.toSet(), Words.languages.toSet());
+    for (final MapEntry(key: language, value: (settings, link)) in places.entries) {
+      final words = Words(language);
+      expect(words('start.help'), contains(link), reason: language);
+      expect(words('reapproval.help'), allOf(contains(settings), contains(link)), reason: language);
+      expect(words('reapproval.help'), contains(words('reapproval.check')), reason: language);
+    }
+  });
 }

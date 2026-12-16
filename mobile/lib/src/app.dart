@@ -74,6 +74,12 @@ class ZeroIdeApp extends StatelessWidget {
             onForget: controller.forget,
             page: (context, onReload) => page(context, (run) => controller.attachPage(session, run), onReload),
           ),
+          Reapproval(:final checking, :final check) => ReapprovalScreen(
+            checking: checking,
+            check: check,
+            onCheck: controller.checkApproval,
+            onForget: controller.forget,
+          ),
         },
       ),
     );
@@ -453,6 +459,74 @@ class _PairedScreenState extends State<PairedScreen> {
             ],
           ),
         ),
+      ),
+    );
+  }
+}
+
+/// A PC that holds this phone until the person there approves it again:
+/// nothing of the page shows here, and the phone asks the PC only when the
+/// person presses to check.
+class ReapprovalScreen extends StatelessWidget {
+  const ReapprovalScreen({super.key, this.checking = false, this.check, required this.onCheck, required this.onForget});
+
+  final bool checking;
+  final ApprovalCheck? check;
+  final Future<void> Function() onCheck;
+  final Future<void> Function() onForget;
+
+  @override
+  Widget build(BuildContext context) {
+    final words = Words.of(context);
+    final palette = Palette.of(context);
+    final check = this.check;
+    return Scaffold(
+      appBar: AppBar(title: Text(words('app.title'))),
+      body: _Sheet(
+        children: [
+          _Heading(words('reapproval.heading')),
+          const SizedBox(height: 12),
+          Text(words('reapproval.help'), style: TextStyle(color: palette.mist, fontSize: 14, height: 1.5)),
+          if (checking) ...[
+            const SizedBox(height: 16),
+            Semantics(
+              liveRegion: true,
+              child: Row(
+                children: [
+                  const SizedBox.square(dimension: 20, child: CircularProgressIndicator(strokeWidth: 2)),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Text(words('reapproval.checking'), style: const TextStyle(fontSize: 14, height: 1.4)),
+                  ),
+                ],
+              ),
+            ),
+          ] else if (check != null) ...[
+            const SizedBox(height: 16),
+            Note(
+              text: switch (check) {
+                ApprovalCheck.waiting => words('reapproval.waiting'),
+                ApprovalCheck.unreachable => unreachableWords(context, 'pair.unreachable'),
+                ApprovalCheck.untrusted => words('untrusted.help'),
+                ApprovalCheck.failed => words('reapproval.failed'),
+              },
+              problem: check != ApprovalCheck.waiting,
+            ),
+          ],
+          const SizedBox(height: 24),
+          FilledButton.icon(
+            onPressed: checking ? null : onCheck,
+            icon: const Icon(Icons.refresh),
+            label: Text(words('reapproval.check')),
+          ),
+          const SizedBox(height: 8),
+          OutlinedButton(
+            onPressed: () async {
+              if (await confirmForget(context)) await onForget();
+            },
+            child: Text(words('forget.action')),
+          ),
+        ],
       ),
     );
   }
