@@ -40191,31 +40191,6 @@ input[type="search"]::-webkit-search-cancel-button {
   }
 }
 
-/* Wide: a parent with one helper reads left to right; other teams keep their column. */
-@container graph (min-width: 760px) {
-  .agent-graph-team:is(.is-lead, .is-run):has(> .agent-graph-spine:not(.is-folded) > .agent-graph-limb:only-child):not(:has(.agent-graph-spine.is-sub)) {
-    display: grid;
-    grid-column: 1 / -1;
-    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-    align-items: center;
-  }
-  .agent-graph-team:is(.is-lead, .is-run) > .agent-graph-spine:not(.is-folded):has(> .agent-graph-limb:only-child) {
-    padding-block: var(--space-4);
-  }
-  .agent-graph-team:is(.is-lead, .is-run):has(> .agent-graph-spine:not(.is-folded) > .agent-graph-limb:only-child) > .agent-graph-team-head { box-shadow: none; }
-  .agent-graph-team:is(.is-lead, .is-run) > .agent-graph-spine:not(.is-folded):has(> .agent-graph-limb:only-child)::before {
-    top: 50%;
-    bottom: auto;
-    left: 0;
-    width: calc(var(--agent-graph-spine-gutter) / 2);
-    border-left: 0;
-    border-top: 2px solid var(--edge-rule);
-  }
-  .agent-graph-team:is(.is-lead, .is-run) > .agent-graph-spine:not(.is-folded) > .agent-graph-limb:only-child > .agent-graph-joint {
-    top: calc(50% - var(--agent-graph-joint) / 2);
-  }
-}
-
 @media (prefers-reduced-motion: reduce) {
   .agent-graph-node.is-agent {
     animation: none;

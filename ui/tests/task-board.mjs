@@ -549,16 +549,33 @@ async function testTaskBoardWide(browser, origin, ok) {
       const ask = "세션 유지 방식을 선택해 주세요.";
       const said = [...view.querySelectorAll(".agent-inspector *")].filter((node) => node.children.length === 0 && visible(node)
         && node.textContent.trim() === ask);
-      return { side: helper.left >= parent.right - 1, band: helper.top < parent.bottom && helper.bottom > parent.top,
+      // Measured, not assumed: the share of each box that lies inside the graph's own scroll viewport.
+      const port = view.querySelector(".agent-graph-scroll").getBoundingClientRect();
+      const inside = (box) => Math.max(0, Math.min(box.right, port.right) - Math.max(box.left, port.left))
+        * Math.max(0, Math.min(box.bottom, port.bottom) - Math.max(box.top, port.top)) / (box.width * box.height);
+      const group = view.querySelector(".agent-graph-team.is-selected, .agent-graph-node.is-selected")?.getBoundingClientRect();
+      return { parentSeen: inside(parent), helperSeen: inside(helper), groupSeen: group ? inside(group) : 0,
+        parentTop: Math.round(parent.top), helperTop: Math.round(helper.top),
         copy: view.querySelector(".agent-graph-scope-copy").textContent,
         said: said.length, toggle: view.querySelector(".agent-inspector .board-card-ask")?.tagName ?? null,
         expanded: view.querySelector(".agent-inspector .board-card-ask")?.getAttribute("aria-expanded") ?? null,
         fieldName: view.querySelector(".agent-inspector .board-ask-field")?.getAttribute("aria-label") ?? null };
     });
-    ok("on a wide picture a parent and its one helper stand side by side, and a board with no coordinator does not claim one column per coordinator",
-      graph.side && graph.band && !graph.copy.includes("코디마다 한 열"), JSON.stringify(graph));
+    ok("on the first 1120×680 panel the parent, its helper and the selected group are fully in the graph's view, and a board with no coordinator does not claim one column per coordinator",
+      graph.parentSeen > 0.99 && graph.helperSeen > 0.99 && graph.groupSeen > 0.99 && !graph.copy.includes("코디마다 한 열"), JSON.stringify(graph));
     ok("the relation inspector says the open question once, keeping its collapse button and the input's name",
       graph.said === 1 && graph.toggle === "BUTTON" && graph.expanded === "true" && graph.fieldName === "세션 유지 방식을 선택해 주세요.", JSON.stringify(graph));
+    const markers = await page.evaluate(() => {
+      const view = document.querySelector("#board-view");
+      setAgentGraphInspectorOpen(view, false, true);
+      const closed = view.dataset.taskClosed ?? null;
+      view.dataset.taskClosed = "1";
+      setAgentGraphInspectorOpen(view, true);
+      const kept = view.dataset.taskClosed ?? null;
+      delete view.dataset.taskClosed;
+      return { closed, kept };
+    });
+    ok("a close or open made in the relations view neither sets nor clears the task board's own close", markers.closed === null && markers.kept === "1", JSON.stringify(markers));
     await page.evaluate(() => { document.querySelector("#board-view").style.width = "700px"; });
     await boardWidth(page, 700);
     const stacked = await page.evaluate(() => {

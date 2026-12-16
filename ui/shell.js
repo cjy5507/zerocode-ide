@@ -7366,9 +7366,12 @@ function syncAgentGraphTier(view) {
  * 넓은 판에서는 이 클래스가 아무 규칙에도 걸리지 않으므로 곁판은 늘 서 있다. */
 function setAgentGraphInspectorOpen(view, open, byPerson = false) {
   view.classList.toggle("is-inspector-open", open);
-  delete view.dataset.taskAuto; // an automatic preview says so after this call; every other opener is deliberate
-  if (open) delete view.dataset.taskClosed;
-  else if (byPerson) view.dataset.taskClosed = "1";
+  // The task board's preview and close markers belong to the task board only; a relations open or close leaves them be.
+  if (view.classList.contains("is-task-board")) {
+    delete view.dataset.taskAuto; // an automatic preview says so after this call; every other opener is deliberate
+    if (open) delete view.dataset.taskClosed;
+    else if (byPerson) view.dataset.taskClosed = "1";
+  }
   const inspector = view.querySelector(".agent-inspector");
   if (inspector) writeAttribute(inspector, "aria-expanded", String(open));
   const toggle = view.querySelector(".agent-inspector-toggle");
@@ -8290,7 +8293,7 @@ function paintTaskBoardInspector(view, tasks) {
   paintAgentInspectorDestinations(view, entry);
 }
 
-function paintTaskBoard(view, model) {
+function paintTaskBoard(view, model, selectDefault = true) {
   const previous = taskBoardModels.get(view);
   if (!previous) {
     // docHost may clone populated markup. Rows and inspector actions need
@@ -8301,7 +8304,7 @@ function paintTaskBoard(view, model) {
   const tasks = taskBoardModel(model, previous, Date.now(), workbenchScopes.tasks?.path);
   taskBoardModels.set(view, tasks);
   // Wide: read the first pending question beside the list — no focus, read mark or recent place; a deliberate selection stands.
-  if (view.clientWidth >= 1100 && !view.dataset.taskClosed && !view.dataset.taskPicked && !tasks.groups.some((one) => one.members.some((e) => e.key === agentGraphSelectedKey))) {
+  if (selectDefault && view.clientWidth >= 1100 && !view.dataset.taskClosed && !view.dataset.taskPicked && !tasks.groups.some((one) => one.members.some((e) => e.key === agentGraphSelectedKey))) {
     agentGraphSelectedKey = tasks.groups.find((one) => one.bucket === "attention")?.lead.key ?? agentGraphSelectedKey;
   }
   syncTaskBoardAuto(view);
@@ -8408,6 +8411,8 @@ function paintAgentGraph(view, model) {
     }
   }
   const taskMode = agentBoardMode === "tasks";
+  // An automatic task preview is not carried into another mode; no close is recorded for it.
+  if (!taskMode && view.dataset.taskAuto === "true") setAgentGraphInspectorOpen(view, false);
   model = taskMode ? full : agentGraphScopedModel(view, full);
   view.classList.toggle("is-task-board", taskMode);
   /* 실시간 지도는 관계 그림 위의 것이다 (t-7288). 작업 목록으로 돌아간 판에서
@@ -8441,7 +8446,7 @@ function paintAgentGraph(view, model) {
     : t("board.search", "워크트리·프로젝트·에이전트 검색…"));
   if (taskMode) {
     agentGraphModels.set(view, model);
-    paintTaskBoard(view, model);
+    paintTaskBoard(view, model, arguments[2]?.selectDefault !== false);
     return;
   }
   paintAgentRelationsControls(view, full, model);
