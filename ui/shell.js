@@ -7159,9 +7159,9 @@ function wireAgentGraphCanvas(view) {
   /* 서랍·시트·오버레이 팝오버의 손. 표면의 나머지 손들과 같은 규칙으로 한
    * 번만 맨다 — 이 함수는 훅 하나마다 지나는 길이다 (t-2374). */
   const scrim = view.querySelector(".agent-graph-scrim");
-  if (scrim && !scrim.onclick) scrim.onclick = () => setAgentGraphInspectorOpen(view, false, true);
+  if (scrim && !scrim.onclick) scrim.onclick = () => setAgentGraphInspectorOpen(view, false);
   const close = view.querySelector(".agent-inspector-close");
-  if (close && !close.onclick) close.onclick = () => setAgentGraphInspectorOpen(view, false, true);
+  if (close && !close.onclick) close.onclick = () => setAgentGraphInspectorOpen(view, false);
   const overlays = view.querySelector(".agent-graph-overlay-toggle");
   if (overlays && !overlays.onclick) {
     overlays.onclick = () => {
@@ -7174,7 +7174,7 @@ function wireAgentGraphCanvas(view) {
    * 넓은 판에서는 CSS가 감추고, 열림은 `setAgentGraphInspectorOpen` 한 곳이 적는다. */
   const inspectorToggle = view.querySelector(".agent-inspector-toggle");
   if (inspectorToggle && !inspectorToggle.onclick) {
-    inspectorToggle.onclick = () => setAgentGraphInspectorOpen(view, !view.classList.contains("is-inspector-open"), true);
+    inspectorToggle.onclick = () => setAgentGraphInspectorOpen(view, !view.classList.contains("is-inspector-open"));
   }
   const layout = view.querySelector(".agent-graph-layout");
   if (layout && !layout.onkeydown) {
@@ -7192,7 +7192,7 @@ function wireAgentGraphCanvas(view) {
       }
       const drawer = view.classList.contains("is-inspector-open");
       if (drawer && (agentGraphInspectorCovers(view) || !agentGraphTraceKey)) {
-        setAgentGraphInspectorOpen(view, false, true);
+        setAgentGraphInspectorOpen(view, false);
         event.stopPropagation();
         return;
       }
@@ -7364,33 +7364,12 @@ function syncAgentGraphTier(view) {
 
 /* 서랍과 시트는 열려 있거나 닫혀 있다 — 그 둘 사이에 세 번째 상태는 없고,
  * 넓은 판에서는 이 클래스가 아무 규칙에도 걸리지 않으므로 곁판은 늘 서 있다. */
-function setAgentGraphInspectorOpen(view, open, byPerson = false) {
+function setAgentGraphInspectorOpen(view, open) {
   view.classList.toggle("is-inspector-open", open);
-  // The task board's preview and close markers belong to the task board only; a relations open or close leaves them be.
-  if (view.classList.contains("is-task-board")) {
-    delete view.dataset.taskAuto; // an automatic preview says so after this call; every other opener is deliberate
-    if (open) delete view.dataset.taskClosed;
-    else if (byPerson) view.dataset.taskClosed = "1";
-  }
   const inspector = view.querySelector(".agent-inspector");
   if (inspector) writeAttribute(inspector, "aria-expanded", String(open));
   const toggle = view.querySelector(".agent-inspector-toggle");
   if (toggle) writeAttribute(toggle, "aria-expanded", String(open));
-}
-
-/* Task board, wide only: the first pending question is read beside the list through the one open state.
- * It is a preview: a person's close or pick stands, and a narrow panel never gets it as an overlay. */
-function syncTaskBoardAuto(view) {
-  const tasks = taskBoardModels.get(view);
-  if (!tasks || !view.classList.contains("is-task-board")) return;
-  const open = view.classList.contains("is-inspector-open");
-  const auto = view.dataset.taskAuto === "true";
-  const asked = tasks.groups.some((one) => one.bucket === "attention" && one.members.some((e) => e.key === agentGraphSelectedKey));
-  const want = asked && view.clientWidth >= 1100 && !view.dataset.taskClosed && !view.dataset.taskPicked;
-  if (want && !open) {
-    setAgentGraphInspectorOpen(view, true);
-    view.dataset.taskAuto = "true";
-  } else if (!want && auto) setAgentGraphInspectorOpen(view, false);
 }
 
 /* ---- 범위 목록 접기 (t-69978, 사람 10-22) -----------------------------------
@@ -8068,7 +8047,6 @@ function noteTaskBoardPlace(view, key) {
 function selectTaskBoardMember(view, key) {
   noteTaskBoardPlace(view, key);
   agentGraphSelectedKey = key;
-  view.dataset.taskPicked = "1";
   setAgentGraphInspectorOpen(view, true);
   const model = agentGraphModels.get(view);
   if (model) paintTaskBoard(view, model);
@@ -8293,7 +8271,7 @@ function paintTaskBoardInspector(view, tasks) {
   paintAgentInspectorDestinations(view, entry);
 }
 
-function paintTaskBoard(view, model, selectDefault = true) {
+function paintTaskBoard(view, model) {
   const previous = taskBoardModels.get(view);
   if (!previous) {
     // docHost may clone populated markup. Rows and inspector actions need
@@ -8303,14 +8281,7 @@ function paintTaskBoard(view, model, selectDefault = true) {
   }
   const tasks = taskBoardModel(model, previous, Date.now(), workbenchScopes.tasks?.path);
   taskBoardModels.set(view, tasks);
-  // Wide: read the first pending question beside the list — no focus, read mark or recent place; a deliberate selection stands.
-  if (selectDefault && view.clientWidth >= 1100 && !view.dataset.taskClosed && !view.dataset.taskPicked && !tasks.groups.some((one) => one.members.some((e) => e.key === agentGraphSelectedKey))) {
-    agentGraphSelectedKey = tasks.groups.find((one) => one.bucket === "attention")?.lead.key ?? agentGraphSelectedKey;
-  }
-  syncTaskBoardAuto(view);
   const surface = view.querySelector(".task-board-surface");
-  // The one graph observer also tells the list when the panel crosses the wide line.
-  watchGraphResize(surface, (node) => syncTaskBoardAuto(node.closest(".file-view") ?? view));
   const sections = taskBoardSections();
   // The agents' tally heads the list on the 기록 tab (t-67607); the line above the
   // desk is the 지금 tab's sentence, which the desk writes.
@@ -8411,8 +8382,6 @@ function paintAgentGraph(view, model) {
     }
   }
   const taskMode = agentBoardMode === "tasks";
-  // An automatic task preview is not carried into another mode; no close is recorded for it.
-  if (!taskMode && view.dataset.taskAuto === "true") setAgentGraphInspectorOpen(view, false);
   model = taskMode ? full : agentGraphScopedModel(view, full);
   view.classList.toggle("is-task-board", taskMode);
   /* 실시간 지도는 관계 그림 위의 것이다 (t-7288). 작업 목록으로 돌아간 판에서
@@ -8446,7 +8415,7 @@ function paintAgentGraph(view, model) {
     : t("board.search", "워크트리·프로젝트·에이전트 검색…"));
   if (taskMode) {
     agentGraphModels.set(view, model);
-    paintTaskBoard(view, model, arguments[2]?.selectDefault !== false);
+    paintTaskBoard(view, model);
     return;
   }
   paintAgentRelationsControls(view, full, model);
