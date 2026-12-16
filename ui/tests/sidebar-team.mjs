@@ -722,6 +722,24 @@ export async function testSidebarTeam({ browser, origin, ok, faults }) {
         finished.pending?.chip === finished.word && finished.pending.calm && finished.pending.chipInk !== finished.haltInk,
       JSON.stringify(finished),
     );
+    // run-193020: the window's sweep never closes a pane the person took over (`release_finished_panes`), so the team
+    // says what the 「완료 N개」 line says of it — 끝남, and no 회수 중 nobody will keep.
+    const taken = await page.evaluate(async () => {
+      const moved = async (over) => {
+        window.__LEDGER__ = window.__LEDGER__.map((row) => row.worker === "w-a1" ? { ...row, ...over } : row);
+        await window.__LEDGER_MOVED__();
+      };
+      const before = window.__LEDGER__.find((row) => row.worker === "w-a1");
+      await moved({ ledger: "reclaimable", taken_over: true });
+      const read = window.__READ_WORKER__("w-a1");
+      await moved({ ledger: before.ledger, taken_over: false });
+      return { read, word: t("sidebar.team.finished", "끝남") };
+    });
+    ok(
+      "a finished worker whose pane the person took over says 끝남 alone on its chip — the window does not close that pane, so it says no 회수 중",
+      taken.read?.chip === taken.word && taken.read.calm && !taken.read.held,
+      JSON.stringify(taken),
+    );
 
     /* ⑩ — the new words in every catalogue. */
     const langs = await page.evaluate(() => {

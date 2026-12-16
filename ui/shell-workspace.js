@@ -7562,10 +7562,12 @@ function teamWorkerEntry(row, at, now) {
   const finished = TEAM_RECLAIM_LEDGER.has(row.ledger);
   const reason = finished && typeof row.release_held === "string" ? row.release_held : "";
   const held = reason !== "" || row.ledger === "release_unknown";
+  // 회수 중 only where the window closes the pane by itself (`windowClosesPane`); one the person took over says 끝남 alone.
+  const going = windowClosesPane(row.ledger, row.taken_over === true, row.run);
   const finishedWord = !finished ? "" : [
     t("sidebar.team.finished", "끝남"),
-    held ? t("sidebar.team.releaseHeld", "회수 보류") : t("agent.reclaim.going", "회수 중"),
-  ].join(" · ");
+    held ? t("sidebar.team.releaseHeld", "회수 보류") : going ? t("agent.reclaim.going", "회수 중") : "",
+  ].filter(Boolean).join(" · ");
   const reclaimedWord = row.settled === true ? t("agent.reclaim.done", "회수됨") : "";
   const chip = blocker || (hook === "needs-attention" ? bucketWord("attention") : "") || finishedWord || reclaimedWord;
   const chipTip = chip !== finishedWord || !held ? ""

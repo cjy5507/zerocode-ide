@@ -812,4 +812,84 @@ export async function testSidebarCrewReclaim({ browser, origin, ok, faults }) {
       await scene.close();
     }
   }
+
+  /* ⑫ (run-193020) 「회수 중」 is said only of a pane the window's sweep closes (`release_finished_panes`): a reclaimable
+   * pane the person did not take over, of a run whose coordinator sits in this window. A pane taken over hours earlier
+   * read 「완료 3개 · 회수 중」 while the sweep passed it by and wrote no reason. And a finished worktree's work whose
+   * conversation this window does not know is still a door: its row opens what the work handed in, as the same work's
+   * row under its coordinator does (`openSettledWork`) — it was a row no press reached. */
+  {
+    const { page: scene } = await openWindowTestPage(browser, origin, { faults });
+    try {
+      await standCrewReclaimScene(scene);
+      const words = await scene.evaluate(() => ({
+        going: t("agent.reclaim.going", "회수 중"),
+        mixed: [t("agent.reclaim.goingCount", "회수 중 {{count}}", { count: 2 }), t("agent.reclaim.openCount", "열림 {{count}}", { count: 1 })],
+        open3: t("agent.reclaim.open", "판 {{count}}개 열림", { count: 3 }),
+      }));
+      const taken = await scene.evaluate(async ({ term }) => {
+        window.__LEDGER__ = window.__LEDGER__.map((row) => (row.term === term ? { ...row, taken_over: true } : row));
+        await window.__LEDGER_MOVED__(() => paneLedger.get(term)?.takenOver === true);
+        const line = window.__HISTORY__("/r/main");
+        document.querySelector('.wt-agents[data-worktree-path="/r/main"] .wt-agent.is-history')?.click();
+        await window.__PAINTED__();
+        const row = window.__ROW__(term);
+        document.querySelector('.wt-agents[data-worktree-path="/r/main"] .wt-agent.is-history')?.click();
+        await window.__PAINTED__();
+        return { line, row };
+      }, { term: FINISHED[0] });
+      ok(
+        "⑫ a finished pane the person took over is one the window does not close: the 「완료 N개」 line says 「회수 중 2 · 열림 1」, not 회수 중 for all three, and opened, its row says no 회수 중",
+        JSON.stringify(taken.line?.parts.map((part) => part.word)) === JSON.stringify(words.mixed) &&
+          taken.line.parts[1].tone === "open" && taken.row !== null && taken.row.status !== words.going,
+        JSON.stringify(taken),
+      );
+      const seatless = await scene.evaluate(async () => {
+        // The run's coordinator sits in no pane of this window: the sweep here has no seat to close its panes from.
+        window.__SEATS__ = window.__SEATS__.map((seat) => ({ ...seat, seat: false, term: null }));
+        await window.__LEDGER_MOVED__(() => coordinatorSeats.every((seat) => seat.term === null));
+        return window.__HISTORY__("/r/main");
+      });
+      ok(
+        "⑫ the finished panes of a run whose coordinator sits in no pane of this window say 「판 3개 열림」 — no sweep here closes them — not 회수 중",
+        seatless?.parts.length === 1 && seatless.parts[0].word === words.open3 && seatless.parts[0].tone === "open" &&
+          !seatless.aria.includes(words.going),
+        JSON.stringify(seatless),
+      );
+      const door = await scene.evaluate(async () => {
+        const base = window.__ANSWER__.project_catalog;
+        window.__ANSWER__.project_catalog = () => base().map((project) => ({
+          ...project,
+          worktrees: [...project.worktrees, {
+            path: "/r/done", branch: "done", is_main: false, active: false, is_folder: false,
+            ownership: "zerocode-managed", external_hidden: false, last_activity_ms: 9,
+          }],
+        }));
+        await refreshWorktrees();
+        // A released worker's work in a checkout no pane stands in, with no conversation this window knows.
+        window.__LEDGER__ = [...window.__LEDGER__, {
+          ...window.__LEDGER__[0], term: null, checkout: "/r/done", worker: "w-d", task: "끝난 워크트리 과업", task_id: "t-9910",
+          state: "done", ledger: "released", reported: true, settled: true, session: null,
+        }];
+        const row = () => document.querySelector('.wt-agents[data-worktree-path="/r/done"] .wt-agent.is-retained');
+        await window.__LEDGER_MOVED__(() => checkoutLedger.has("/r/done") && row() !== null);
+        const opened = [];
+        const real = window.openArtifacts;
+        window.openArtifacts = (asked) => { opened.push(asked?.origin?.value ?? null); };
+        try {
+          row()?.click();
+        } finally {
+          window.openArtifacts = real;
+        }
+        return { tag: row()?.tagName ?? null, opened };
+      });
+      ok(
+        "⑫ a finished worktree's work whose conversation this window does not know is a button, and a press on it opens what the work handed in",
+        door.tag === "BUTTON" && JSON.stringify(door.opened) === JSON.stringify(["t-9910"]),
+        JSON.stringify(door),
+      );
+    } finally {
+      await scene.close();
+    }
+  }
 }

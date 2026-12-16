@@ -11314,10 +11314,19 @@ function crewMood(term, entry) {
     return { rank: 1, tone: "held", word: t("agent.crew.held", "회수 보류") };
   }
   if (hook === "working") return { rank: 2, tone: "work", word: bucketWord("working") };
-  if (entry.ledger === "reclaimable" || entry.ledger === "release_pending") {
+  if (windowClosesPane(entry.ledger, entry.takenOver, entry.run)) {
     return { rank: 3, tone: "busy", word: t("agent.crew.reclaiming", "회수 중") };
   }
   return { rank: 4, tone: "rest", word: bucketWord(hook === "done" ? "done" : "idle") };
+}
+
+/* Whether the window closes this finished pane by itself: a close already on its way, or a reclaimable pane the person
+ * did not take over, of a run whose coordinator sits in a pane of this window — the panes the window's sweep tries
+ * (`release_finished_panes`). It passes every other one by and writes no reason, so 「회수 중」 there stood for hours
+ * over a pane nothing would close (run-193020). The one reading behind every 「회수 중」 the sidebar says. */
+function windowClosesPane(ledger, takenOver, run) {
+  if (ledger === "release_pending") return true;
+  return ledger === "reclaimable" && !takenOver && coordinatorSeats.some((seat) => seat.run === run && seat.term !== null);
 }
 
 function crewSaid(crew) {
@@ -11325,8 +11334,8 @@ function crewSaid(crew) {
 }
 
 /* Where one finished pane stands with the window's reclaim (2026-11-05): a refused or unconfirmed close is 보류 with
- * the ledger's reason, a close the window is making is 회수 중, and a pane nobody will close by itself (a teammate, a
- * helper pane) is still open. The 「완료 N개」 line counts these, and an opened line says each on its own row. */
+ * the ledger's reason, a close the window is making is 회수 중 (`windowClosesPane`), and a pane nobody will close by
+ * itself (a teammate, a helper pane, one the person took over) is still open. The 「완료 N개」 line counts these, and an opened line says each on its own row. */
 function finishedPaneReclaim(fact) {
   if (fact?.release_held || fact?.ledger === "release_unknown") {
     const reason = fact.release_held || "";
@@ -11338,7 +11347,7 @@ function finishedPaneReclaim(fact) {
       tip: reason || t("agent.reclaim.unknownTip", "창이 이 판을 닫았는지 확인하지 못했습니다"),
     };
   }
-  if (fact?.ledger === "reclaimable" || fact?.ledger === "release_pending") {
+  if (windowClosesPane(fact?.ledger, fact?.takenOver, fact?.run)) {
     return { tone: "busy", word: t("agent.reclaim.going", "회수 중"), tip: t("agent.reclaim.goingTip", "창이 곧 이 판을 닫고 남은 프로세스를 끝냅니다") };
   }
   return { tone: "open", word: "", tip: t("agent.reclaim.openTip", "끝났지만 아직 열려 있는 판입니다 — 닫을 때까지 메모리를 씁니다") };
@@ -13073,7 +13082,7 @@ function makeSurvivorRow(one) {
  * 보드와 같은 `ledgerReviewWord`), 시계는 시도가 끝난 때. 그 워커의 대화를 이
  * 창이 알면 완료 기록을 여는 문이 되고, 같은 대화의 지난 소식 줄은 이 줄이 대신한다. */
 function makeFinishedWorkRow(path, work) {
-  const node = makePastRow({
+  const past = makePastRow({
     agent: work.agent,
     name: work.task || work.taskId,
     said: [ledgerReviewWord(work), ledgerClosedReason(work.closed)].filter(Boolean).join(" · "),
@@ -13081,6 +13090,21 @@ function makeFinishedWorkRow(path, work) {
     worktree: path,
     session: work.conversation ?? null,
   });
+  // Work whose conversation this window does not know still opens what it handed in, as the same work's row under its
+  // coordinator does (`openSettledWork`): the past row alone is no door, and a press on it reached nothing (run-193020,
+  // 「워크트리 열어도 열리지 않고」).
+  let node = past;
+  if (past.tagName !== "BUTTON" && work.taskId) {
+    node = document.createElement("button");
+    node.type = "button";
+    node.className = past.className;
+    node.dataset.tip = past.dataset.tip;
+    node.append(...past.childNodes);
+    node.addEventListener("click", (event) => {
+      event.stopPropagation();
+      openSettledWork(path, work.worker);
+    });
+  }
   if (ledgerVouched(work)) node.classList.add("is-verified");
   // The dot says where the work stands, in the glyph a live row's turn wears —
   // an hourglass while it waits for a coordinator, a check once one vouched. An
