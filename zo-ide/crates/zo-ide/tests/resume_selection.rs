@@ -206,3 +206,31 @@ async fn a_new_conversation_records_the_persons_own_provider_it_opens_at() {
     assert_eq!(record["model"], "acme-model", "{record}");
     assert_eq!(record["provider"], "acme-own", "{record}");
 }
+
+/// Settings that cannot be read stop the reopen as what they are. Read as no
+/// providers at all, they refused the conversation as if its provider's row
+/// were gone, and told the person to put back a row that is still there.
+#[tokio::test]
+async fn unreadable_settings_stop_a_reopen_as_a_config_load_failure() {
+    let fixture = Fixture::new();
+    fixture.session("behind-broken-settings", vec![vec![text("Continue at my provider")]], 1);
+    fixture.ran_at_the_own_provider("behind-broken-settings");
+    fs::write(fixture.root.path().join("config/settings.json"), r#"{"providers": ["#).unwrap();
+    let refused = fixture.output(&["--resume", "behind-broken-settings", "--status", "--permission-mode", "read-only"]).await;
+    assert!(!refused.status.success(), "reopened: {}", String::from_utf8_lossy(&refused.stdout));
+    let said = String::from_utf8_lossy(&refused.stderr);
+    assert!(said.contains("startup stage config-load"), "{said}");
+    assert!(!said.contains("which no longer serves it"), "{said}");
+    assert_eq!(fixture.selection("behind-broken-settings")["provider"], "acme-own");
+}
+
+/// One open reads the settings' `providers` once: a `providers` that is not
+/// a list is reported once, not once for the record and again for the client.
+#[tokio::test]
+async fn providers_that_cannot_be_read_are_reported_once_an_open() {
+    let fixture = Fixture::new();
+    fixture.declare_providers(json!({"not": "an array"}));
+    let opened = fixture.output(&["--model", "claude-sonnet-4-6", "--status", "--permission-mode", "read-only"]).await;
+    let said = String::from_utf8_lossy(&opened.stderr);
+    assert_eq!(said.matches("failed to refresh custom provider catalog from settings").count(), 1, "{said}");
+}

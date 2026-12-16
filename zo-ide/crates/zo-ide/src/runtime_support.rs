@@ -201,6 +201,50 @@ pub(crate) enum RuntimeConfigLoad {
     ReadOnly,
 }
 
+/// The settings one runtime is built from and the loader that read them,
+/// read once by [`load_and_publish_runtime_config`].
+pub(crate) struct LoadedRuntimeConfig {
+    loader: ConfigLoader,
+    runtime_config: runtime::RuntimeConfig,
+    config_load: RuntimeConfigLoad,
+}
+
+/// Read `cwd`'s settings and publish their `providers`, once for one runtime.
+///
+/// A session open asks where its recorded model is served before its runtime
+/// is built ([`crate::resume::SessionSelection::reopen_refusal`]), so it
+/// reads here first and builds from that same read
+/// ([`build_runtime_with_loaded_config`]). Read a second time for the build,
+/// settings edited in between checked the record against one provider and
+/// built the client at another.
+pub(crate) fn load_and_publish_runtime_config(
+    cwd: &Path,
+    // `--mcp-config` 로 지정된 설정 파일. `None` 이면 워크스페이스 기본 설정.
+    mcp_config: Option<&Path>,
+    config_load: RuntimeConfigLoad,
+) -> Result<LoadedRuntimeConfig, String> {
+    let loader = match mcp_config {
+        Some(path) => ConfigLoader::default_for(cwd).with_mcp_config(path),
+        None => ConfigLoader::default_for(cwd),
+    };
+    // Stage-tagged like the LiveCli constructor (see `stage_tag` there): a
+    // startup error must name the stage it escaped from or a rare failure
+    // (the 2026-08-10 `Io(EINVAL)` flake) dies unattributable.
+    let config_started = std::time::Instant::now();
+    // Normal sessions and resumes load via `load_for_session` so they first
+    // narrow any broad "always allow" rules an older zo saved (t-105662).
+    // New ephemeral `--prompt-input` diagnostics use read-only `load` instead
+    // so inspecting the prompt never writes user-state files.
+    let runtime_config = match config_load {
+        RuntimeConfigLoad::Session => loader.load_for_session(),
+        RuntimeConfigLoad::ReadOnly => loader.load(),
+    }
+    .map_err(|error| format!("startup stage config-load: {error:?}"))?;
+    log_boot_stage("config-load", config_started);
+    apply_custom_providers_env(&runtime_config);
+    Ok(LoadedRuntimeConfig { loader, runtime_config, config_load })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_runtime_with_thinking(
     cwd: &Path,
@@ -222,26 +266,46 @@ pub(crate) fn build_runtime_with_thinking(
     remote_mcp: Option<runtime::subagent_panes::McpRoute>,
     config_load: RuntimeConfigLoad,
 ) -> Result<BuiltRuntime, Box<dyn std::error::Error>> {
+    let loaded = load_and_publish_runtime_config(cwd, mcp_config, config_load)?;
+    build_runtime_with_loaded_config(
+        cwd,
+        loaded,
+        session,
+        session_id,
+        model,
+        system_prompt,
+        enable_tools,
+        allowed_tools,
+        permission_mode,
+        thinking,
+        named_effort,
+        effort_band_ceiling,
+        tasks,
+        remote_mcp,
+    )
+}
+
+/// The runtime, built from settings already read and published
+/// ([`load_and_publish_runtime_config`]): nothing here reads them again.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_runtime_with_loaded_config(
+    cwd: &Path,
+    loaded: LoadedRuntimeConfig,
+    session: Session,
+    session_id: &str,
+    model: String,
+    system_prompt: Vec<String>,
+    enable_tools: bool,
+    allowed_tools: Option<AllowedToolSet>,
+    permission_mode: PermissionMode,
+    thinking: Option<api::ThinkingConfig>,
+    named_effort: Option<api::EffortLevel>,
+    effort_band_ceiling: Option<api::EffortLevel>,
+    tasks: Option<runtime::task_registry::TaskRegistry>,
+    remote_mcp: Option<runtime::subagent_panes::McpRoute>,
+) -> Result<BuiltRuntime, Box<dyn std::error::Error>> {
     let runtime_started = std::time::Instant::now();
-    let loader = match mcp_config {
-        Some(path) => ConfigLoader::default_for(cwd).with_mcp_config(path),
-        None => ConfigLoader::default_for(cwd),
-    };
-    // Stage-tagged like the LiveCli constructor (see `stage_tag` there): a
-    // startup error must name the stage it escaped from or a rare failure
-    // (the 2026-08-10 `Io(EINVAL)` flake) dies unattributable.
-    let config_started = std::time::Instant::now();
-    // Normal sessions and resumes load via `load_for_session` so they first
-    // narrow any broad "always allow" rules an older zo saved (t-105662).
-    // New ephemeral `--prompt-input` diagnostics use read-only `load` instead
-    // so inspecting the prompt never writes user-state files.
-    let runtime_config = match config_load {
-        RuntimeConfigLoad::Session => loader.load_for_session(),
-        RuntimeConfigLoad::ReadOnly => loader.load(),
-    }
-    .map_err(|error| format!("startup stage config-load: {error:?}"))?;
-    log_boot_stage("config-load", config_started);
-    apply_custom_providers_env(&runtime_config);
+    let LoadedRuntimeConfig { loader, runtime_config, config_load } = loaded;
     apply_model_wire_env();
     // Before the memory retriever is built below: the corpus scan resolves the
     // vault from the environment, so a settings-only vault has to be published
