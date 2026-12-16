@@ -9263,11 +9263,7 @@ async function restoreWorktreeLayouts(
     }
     return held.length > 0;
   };
-  // Already on the strip — the boot put it there, and now somebody stepped
-  // in. Reading the file again would open every tab a second time; what a
-  // visit adds is the stage's seats, the eye, and the conversations that
-  // were left asleep.
-  if (paneSetsBehind.has(worktree)) {
+  const restoreBehindSet = () => {
     const owned = tabs.filter((tab) => tab.worktree === worktree && tab.kind === "term");
     if (behind) {
       wakeStoredConversations(worktree, owned.filter((tab) => tab.asleep?.awake), null);
@@ -9293,7 +9289,12 @@ async function restoreWorktreeLayouts(
     putRestoredEyeInFront(eye, road);
     wakeStoredConversations(worktree, owned, eye);
     return true;
-  }
+  };
+  // Already on the strip — the boot put it there, and now somebody stepped
+  // in. Reading the file again would open every tab a second time; what a
+  // visit adds is the stage's seats, the eye, and the conversations that
+  // were left asleep.
+  if (paneSetsBehind.has(worktree)) return restoreBehindSet();
   // Only entries that are records. The backend hands over a typed list, so
   // this costs nothing — but it runs at boot, and a file somebody edited must
   // not be able to stop the window on its way up.
@@ -9313,12 +9314,14 @@ async function restoreWorktreeLayouts(
   ).has(read.id);
   const layouts = stored ?? (await storedPaneLayouts(worktree));
   if (!layouts) return false;
-  const records = layouts
-    .filter(Boolean)
-    .filter((record) => record.id == null || !standing(record));
   // Asked again after the read: somebody may have stepped into this workspace
   // while it was in flight, and then the set is the visit's to put back.
   if (behind && restoredWorkspaces.has(worktree)) return false;
+  // Another read (e.g. a follow save) may have seeded the behind set during await.
+  if (paneSetsBehind.has(worktree)) return restoreBehindSet();
+  const records = layouts
+    .filter(Boolean)
+    .filter((record) => record.id == null || !standing(record));
   if (records.length === 0) {
     if (inactive) return seatInactive([]);
     return false;
@@ -9458,11 +9461,7 @@ async function restoreStandingWorkspaces() {
     return;
   }
   await storedWakesSettled(activeWorktreePath);
-  const worktrees = new Set([
-    ...(Array.isArray(standing) ? standing : []),
-    ...paneSetsBehind.keys(),
-  ]);
-  for (const worktree of worktrees) {
+  for (const worktree of Array.isArray(standing) ? standing : []) {
     if (worktree === activeWorktreePath || restoredWorkspaces.has(worktree)) continue;
     await restoreWorktreeLayouts(worktree, null, { behind: true });
     await storedWakesSettled(worktree);
