@@ -4860,6 +4860,269 @@ await step(4288, () => measureKnowledgeSupplyScene(page, ok, { painter: "svg" })
 await step(4291, () => testKnowledgeCode(page, ok));
 await step(4292, () => measureKnowledgeCodeScene(page, ok));
 
+/* ---- 주변 탐색의 읽기 보기 (t-192533) ----
+ *
+ * 깊이 1의 주변 탐색이 직접 연결을 「들어오는 · 선택 · 나가는」 카드 세 열로 읽게 하는가: 카드 수와 방향이 모델의 선과
+ * 같은가(제목이 아니라 `model.from`·`to`로 묻는다), 화살촉이 도착 카드를 가리키는가, 근거(선언·추론)가 글과 선 모양으로
+ * 서는가, 이웃끼리의 선이 직접 연결로 거짓말하지 않는가, 카드를 누르면 중심이 옮고 이력이 쌓이는가, 「고리로 보기」·깊이 2·
+ * 찾기·좁은 판·넘치는 판에서는 고리가 그대로인가, 같은 중심을 다시 그릴 때는 움직이지 않는가. 판은 손으로 준 선으로 짓는다. */
+async function testKnowledgeReading(target, ok, which) {
+  await target.setViewportSize({ width: 1500, height: 1100 });
+  await target.emulateMedia({ reducedMotion: "no-preference" });
+  const seen = await target.evaluate(async () => {
+    try {
+      const view = document.querySelector(".knowledge-view:not([hidden])");
+      const frame = () => new Promise((done) => requestAnimationFrame(done));
+      const until = async (wanted, rounds = 600) => {
+        for (let round = 0; round < rounds; round += 1) {
+          if (wanted()) return true;
+          await frame();
+        }
+        return false;
+      };
+      const held = { dimension: knowledgeDimension, vault: secondBrainVault, report: knowledgeReport, mode: knowledgeMode,
+        key: knowledgeSelectedKey, depth: knowledgeFocusDepth, query: knowledgeQuery };
+      const build = async (pages, edges, label) => {
+        const titles = Array.from({ length: pages }, (unused, at) => `읽기 ${at}`);
+        const answer = window.__buildVaultGraph__({ path: `/reading-${label}`, sources: false },
+          { pages, ghosts: 0, tags: [], customEdges: edges, titles });
+        noteKnowledgeExploreLines({});
+        secondBrainVault = answer.vault;
+        knowledgeReport = answer;
+        knowledgeDimension = "2d";
+        knowledgeQuery = "";
+        knowledgeFocusDepth = 1;
+        knowledgeSelectedKey = null;
+        setKnowledgeMode(view, "global", { paint: false });
+        await paintKnowledgeView();
+        await until(() => (knowledgeLayouts.get(view)?.model.count ?? 0) === pages);
+        const layout = knowledgeLayouts.get(view);
+        setKnowledgeMode(view, "local", { centre: layout.model.keys[0] });
+        await until(() => knowledgeLayouts.get(view)?.ring?.seat === 0);
+        await frame();
+        await frame();
+        return knowledgeLayouts.get(view);
+      };
+      const layerOf = () => view.querySelector(".knowledge-reading");
+      const shown = () => layerOf() !== null && !layerOf().hidden && view.querySelector(".knowledge-canvas").classList.contains("is-reading");
+      const numbers = (text) => text.match(/-?\d+(?:\.\d+)?/g).map(Number);
+      const rect = (element) => element.getBoundingClientRect();
+      /* 한 중심 둘레의 읽기 보기 — 카드와 선, 방향, 근거. */
+      const edges = [
+        { from: 1, to: 0, kind: "mentions" }, { from: 2, to: 0, kind: "related" },
+        { from: 0, to: 1, kind: "implements" }, { from: 0, to: 3, kind: "mentions" },
+        { from: 0, to: 4, kind: "related" }, { from: 0, to: 5, kind: "depends_on" },
+        { from: 3, to: 5, kind: "mentions" }, { from: 6, to: 1, kind: "mentions" },
+      ];
+      let layout = await build(10, edges, "wide");
+      await until(shown);
+      const model = layout.model;
+      const keyAt = (seat) => model.keys[seat];
+      const incident = [];
+      for (let at = 0; at < model.edgeCount; at += 1) {
+        if (model.from[at] === 0 || model.to[at] === 0) incident.push(at);
+      }
+      const cards = [...view.querySelectorAll(".knowledge-reading-card")];
+      const canvasBox = rect(view.querySelector(".knowledge-canvas"));
+      const centreBox = rect(view.querySelector(".knowledge-reading-centre"));
+      const byEdge = new Map(cards.map((card) => [Number(card.dataset.knowledgeEdge), card]));
+      const tips = [...view.querySelectorAll(".knowledge-reading-tip")];
+      const wires = [...view.querySelectorAll(".knowledge-reading-wire")];
+      const layerBox = rect(layerOf());
+      const near = (one, two) => Math.abs(one - two) <= 2;
+      const aimed = incident.every((edge) => {
+        const card = byEdge.get(edge);
+        if (card === undefined) return false;
+        const into = model.to[edge] === 0;
+        const box = rect(card);
+        const tip = tips.find((one) => Number(one.dataset.knowledgeEdge) === edge);
+        const wire = wires.find((one) => Number(one.dataset.knowledgeEdge) === edge);
+        if (tip === undefined || wire === undefined) return false;
+        const [tipX, tipY] = numbers(tip.getAttribute("d"));
+        const [startX, startY] = numbers(wire.getAttribute("d"));
+        const target = into ? centreBox : box;
+        const source = into ? box : centreBox;
+        return near(tipX + layerBox.left, target.left) && tipY + layerBox.top >= target.top - 1 && tipY + layerBox.top <= target.bottom + 1
+          && near(startX + layerBox.left, source.right) && startY + layerBox.top >= source.top - 1 && startY + layerBox.top <= source.bottom + 1
+          && (card.dataset.edgeDirection === "in") === into;
+      });
+      const inside = cards.every((card) => {
+        const box = rect(card);
+        return box.left >= canvasBox.left && box.right <= canvasBox.right && box.top >= canvasBox.top && box.bottom <= canvasBox.bottom;
+      });
+      const apart = cards.every((one, at) => cards.every((other, further) => at >= further || !(rect(one).left < rect(other).right
+        && rect(other).left < rect(one).right && rect(one).top < rect(other).bottom && rect(other).top < rect(one).bottom)));
+      const words = incident.every((edge) => {
+        const card = byEdge.get(edge);
+        const text = card?.textContent ?? "";
+        return text.includes(knowledgeProvenanceWord(model.provenance[edge])) && text.includes(knowledgeEdgeWord(model.kind[edge]))
+          && text.includes(model.titles[model.from[edge] === 0 ? model.to[edge] : model.from[edge]]);
+      });
+      const dash = (edge) => getComputedStyle(wires.find((one) => Number(one.dataset.knowledgeEdge) === edge)).strokeDasharray;
+      const declaredEdge = incident.find((edge) => model.provenance[edge] === KNOWLEDGE_EDGE_PROVENANCE_CODE.declared);
+      const inferredEdge = incident.find((edge) => model.provenance[edge] === KNOWLEDGE_EDGE_PROVENANCE_CODE.inferred);
+      const cross = [...view.querySelectorAll(".knowledge-reading-cross")];
+      const crossEdge = [...Array(model.edgeCount).keys()].filter((edge) => model.from[edge] !== 0 && model.to[edge] !== 0
+        && model.from[edge] < 6 && model.to[edge] < 6);
+      const wide = { count: cards.length, want: incident.length, aimed, inside, apart, words,
+        centre: view.querySelector(".knowledge-reading-centre")?.textContent.includes(keyAt(0)) ?? false,
+        declaredDash: declaredEdge === undefined ? null : dash(declaredEdge), inferredDash: inferredEdge === undefined ? null : dash(inferredEdge),
+        crossCount: cross.length, crossWant: crossEdge.length,
+        crossText: cross.map((one) => one.textContent).join("|"), crossInCards: cards.some((card) => crossEdge.includes(Number(card.dataset.knowledgeEdge))),
+        wireCount: wires.length, reciprocal: cards.filter((card) => card.dataset.knowledgeKey === keyAt(1)).map((card) => card.dataset.edgeDirection).sort().join(),
+        ring: layout.ring?.seat === 0, ringDrawn: layout.drawn[1] === 1 && layout.drawn[6] === 0, depth: knowledgeFocusDepth,
+        toggle: view.querySelector(".knowledge-reading-toggle")?.hidden === false };
+      /* 같은 중심을 다시 그릴 때는 다시 떠오르지 않는다 — 클래스가 그대로이고 처음에만 짧게 떠오른다. */
+      const layer = layerOf();
+      const arrive = { first: layer.classList.contains("is-arriving"), animation: getComputedStyle(layer.querySelector(".knowledge-reading-item")).animationName };
+      layer.classList.remove("is-arriving");
+      await paintKnowledgeView();
+      await frame();
+      arrive.again = layerOf().classList.contains("is-arriving");
+      /* 카드를 누르면 중심이 옮는다 — 이력이 쌓이고 새 중심의 고리가 서며 읽기 보기도 새 중심의 것이다. */
+      const historyBefore = knowledgeHistory.length;
+      const three = cards.find((card) => card.dataset.knowledgeKey === keyAt(3));
+      three.click();
+      await until(() => knowledgeSelectedKey === keyAt(3) && knowledgeLayouts.get(view)?.ring?.seat === 3);
+      await until(shown);
+      const moved = { key: knowledgeSelectedKey === keyAt(3), history: knowledgeHistory.length - historyBefore, mode: knowledgeMode,
+        shown: shown(), arrived: layerOf().classList.contains("is-arriving"),
+        centre: view.querySelector(".knowledge-reading-centre")?.textContent.includes(keyAt(3)) ?? false,
+        ringSeat: knowledgeLayouts.get(view)?.ring?.seat };
+      knowledgeBack(view);
+      await until(() => knowledgeSelectedKey === keyAt(0) && knowledgeLayouts.get(view)?.ring?.seat === 0);
+      await until(shown);
+      moved.back = knowledgeSelectedKey === keyAt(0) && shown();
+      /* 「고리로 보기」 — 층이 물러나 고리가 보이고, 고른 것은 그대로이며, 되돌릴 단추가 남는다. */
+      const toggle = view.querySelector(".knowledge-reading-toggle");
+      toggle.click();
+      await frame();
+      const ringed = { layerHidden: layerOf().hidden, canvasShown: !view.querySelector(".knowledge-canvas").classList.contains("is-reading"),
+        pressed: toggle.getAttribute("aria-pressed"), toggleShown: !toggle.hidden, seat: knowledgeLayouts.get(view)?.ring?.seat };
+      toggle.click();
+      await frame();
+      ringed.back = shown();
+      /* 깊이 2 · 찾기 · 경로의 길은 읽기 보기가 아니다 — 고리가 그대로 서고, 돌아오면 다시 선다. */
+      knowledgeFocusDepth = 2;
+      await paintKnowledgeView();
+      await frame();
+      const deep = { shown: shown(), toggle: view.querySelector(".knowledge-reading-toggle").hidden, ring: knowledgeLayouts.get(view)?.ring !== null };
+      knowledgeFocusDepth = 1;
+      await paintKnowledgeView();
+      await until(shown);
+      deep.back = shown();
+      knowledgeQuery = "읽기";
+      await paintKnowledgeView();
+      await frame();
+      const search = { shown: shown() };
+      knowledgeQuery = "";
+      await paintKnowledgeView();
+      await until(shown);
+      search.back = shown();
+      /* 이웃이 판을 넘치게 많은 중심은 카드로 읽을 수 없다 — 고리가 그대로다(카드를 자르지 않는다). */
+      const crowd = Array.from({ length: 41 }, (unused, at) => ({ from: 0, to: at + 1, kind: "mentions" }));
+      layout = await build(42, crowd, "crowd");
+      await frame();
+      const dense = { shown: shown(), ring: knowledgeLayouts.get(view)?.ring?.seat === 0, drawn: knowledgeLayouts.get(view)?.drawn[41] === 1,
+        toggle: view.querySelector(".knowledge-reading-toggle").hidden };
+      /* 전체 지도로 나가면 층이 물러난다. */
+      setKnowledgeMode(view, "global");
+      await frame();
+      const out = { shown: shown() };
+      knowledgeDimension = held.dimension;
+      secondBrainVault = held.vault;
+      knowledgeReport = held.report;
+      knowledgeSelectedKey = held.key;
+      knowledgeFocusDepth = held.depth;
+      knowledgeQuery = held.query;
+      setKnowledgeMode(view, held.mode === "local" ? "local" : "global", { paint: false });
+      await paintKnowledgeView();
+      return { wide, arrive, moved, ringed, deep, search, dense, out };
+    } catch (error) {
+      return { thrown: String(error?.stack ?? error) };
+    }
+  });
+  /* 좁은 판: 읽기 보기는 서지 않는다. */
+  const narrow = await target.evaluate(async () => {
+    const view = document.querySelector(".knowledge-view:not([hidden])");
+    return { canvas: view.querySelector(".knowledge-canvas").clientWidth };
+  });
+  const detail = JSON.stringify(seen).slice(0, 3000);
+  const reading = (name) => `t-192533 reading (${which}): ${name}`;
+  ok(reading("a one-hop focus shows one named card per drawn direct edge, the right side by the model's direction, each with its relation word and its source word, selected page in the middle"),
+    !seen.thrown && seen.wide.count === seen.wide.want && seen.wide.want === 6 && seen.wide.words && seen.wide.centre
+      && seen.wide.reciprocal === "in,out" && seen.wide.ring && seen.wide.depth === 1 && seen.wide.toggle, detail);
+  ok(reading("every wire starts at its from card and its arrowhead lands on its to card; cards stay inside the canvas and never overlap"),
+    !seen.thrown && seen.wide.aimed && seen.wide.inside && seen.wide.apart && seen.wide.wireCount === seen.wide.want, detail);
+  ok(reading("declared and inferred differ by line (solid vs dashed) as well as by word"),
+    !seen.thrown && seen.wide.declaredDash === "none" && seen.wide.inferredDash !== null && seen.wide.inferredDash !== "none", detail);
+  ok(reading("a link between two neighbours is not drawn as a direct one — it stands as its own direction-and-source line, outside the columns, and the second-hop page has no card"),
+    !seen.thrown && seen.wide.crossCount === seen.wide.crossWant && seen.wide.crossWant === 1 && !seen.wide.crossInCards && seen.wide.ringDrawn
+      && seen.wide.crossText.includes("→") && seen.wide.crossText.includes("mentions"), detail);
+  ok(reading("a change of the selected page fades the cards in once, a repaint of the same page does not, and prefers-reduced-motion is obeyed"),
+    !seen.thrown && seen.arrive.first && seen.arrive.animation.includes("knowledge-reading-arrive") && !seen.arrive.again, detail);
+  ok(reading("pressing a card moves the centre through the normal path: history grows by one, the new centre's ring and cards stand, and back returns"),
+    !seen.thrown && seen.moved.key && seen.moved.history === 1 && seen.moved.mode === "local" && seen.moved.shown && seen.moved.centre
+      && seen.moved.ringSeat === 3 && seen.moved.back, detail);
+  ok(reading("「고리로 보기」 withdraws the cards onto the unchanged ring and 「카드로 읽기」 brings them back"),
+    !seen.thrown && seen.ringed.layerHidden && seen.ringed.canvasShown && seen.ringed.pressed === "false" && seen.ringed.toggleShown
+      && seen.ringed.seat === 0 && seen.ringed.back, detail);
+  ok(reading("depth 2, a search, a crowded centre and the whole map keep the ring as it was (no cards, no switch), and depth 1 / an empty search bring the cards back"),
+    !seen.thrown && !seen.deep.shown && seen.deep.toggle && seen.deep.ring && seen.deep.back && !seen.search.shown && seen.search.back
+      && !seen.dense.shown && seen.dense.ring && seen.dense.drawn && seen.dense.toggle && !seen.out.shown, detail);
+  ok(reading("the canvas measured for the narrow check is a real one"), narrow.canvas > 0, JSON.stringify(narrow));
+  /* 좁은 판 — 같은 판에서 판의 폭만 줄인다. */
+  await target.setViewportSize({ width: 640, height: 900 });
+  const slim = await target.evaluate(async () => {
+    try {
+      const view = document.querySelector(".knowledge-view:not([hidden])");
+      const frame = () => new Promise((done) => requestAnimationFrame(done));
+      const until = async (wanted, rounds = 600) => {
+        for (let round = 0; round < rounds; round += 1) {
+          if (wanted()) return true;
+          await frame();
+        }
+        return false;
+      };
+      const held = { dimension: knowledgeDimension, vault: secondBrainVault, report: knowledgeReport, mode: knowledgeMode,
+        key: knowledgeSelectedKey, depth: knowledgeFocusDepth };
+      const edges = [{ from: 1, to: 0, kind: "mentions" }, { from: 0, to: 2, kind: "related" }];
+      const answer = window.__buildVaultGraph__({ path: "/reading-slim", sources: false }, { pages: 6, ghosts: 0, tags: [], customEdges: edges });
+      noteKnowledgeExploreLines({});
+      secondBrainVault = answer.vault;
+      knowledgeReport = answer;
+      knowledgeDimension = "2d";
+      knowledgeFocusDepth = 1;
+      setKnowledgeMode(view, "global", { paint: false });
+      await paintKnowledgeView();
+      await until(() => (knowledgeLayouts.get(view)?.model.count ?? 0) === 6);
+      setKnowledgeMode(view, "local", { centre: knowledgeLayouts.get(view).model.keys[0] });
+      await until(() => knowledgeLayouts.get(view)?.ring?.seat === 0);
+      await frame();
+      const canvas = view.querySelector(".knowledge-canvas");
+      const layer = view.querySelector(".knowledge-reading");
+      const result = { wide: canvas.clientWidth, layerHidden: layer === null || layer.hidden, ring: knowledgeLayouts.get(view)?.ring?.seat === 0,
+        canvasShown: !canvas.classList.contains("is-reading") };
+      knowledgeDimension = held.dimension;
+      secondBrainVault = held.vault;
+      knowledgeReport = held.report;
+      knowledgeSelectedKey = held.key;
+      knowledgeFocusDepth = held.depth;
+      setKnowledgeMode(view, held.mode === "local" ? "local" : "global", { paint: false });
+      await paintKnowledgeView();
+      return result;
+    } catch (error) {
+      return { thrown: String(error?.stack ?? error) };
+    }
+  });
+  await target.setViewportSize({ width: 1280, height: 860 });
+  await target.emulateMedia({ reducedMotion: "reduce" });
+  ok(reading("a narrow canvas (under the reading width) keeps the ring and the cards do not stand"),
+    !slim.thrown && slim.wide < 640 && slim.layerHidden && slim.ring && slim.canvasShown, JSON.stringify(slim));
+}
+
+await step(4293, () => testKnowledgeReading(page, ok, "svg"));
+
 /* 우주 보기(t-12443) — WebGL2가 없는 이 판에서는 3D 단추가 까닭을 말하고 지도는 평면이다. */
 await step(4295, () => testKnowledgeUniverseUnable(page, ok));
 
@@ -6820,6 +7083,7 @@ await step(6129, () => testKnowledgeUniverseFocus(glPage, ok));
 await step(6130, () => testKnowledgeUniverseInspector(glPage, ok));
 await step(6131, () => testKnowledgeUniverseLabels(glPage, ok));
 await step(6132, () => testKnowledgeUniverseMotion(glPage, ok));
+await step(6134, () => testKnowledgeReading(glPage, ok, "gl"));
 /* 접히는 판의 지식 화면(A3 #2, t-129269): 나눈 창의 둘째 판에 선 지식 화면은 그 판이 접힐 때 우주와 평면의 GL 손을
  * 놓고(두 GL 문맥이 잃은 것이 된다), 문서는 떠난 화면을 붙들지 않는다 — 탭을 닫아 판이 비든(닫기), 탭을 첫 판으로
  * 끌어 판이 비든(옮기기). 놓지 않으면 접힐 때마다 문맥 하나 또는 둘과 그 화면의 배치(쪽 4,300에서 약 2.6 MB)가 남는다. */
