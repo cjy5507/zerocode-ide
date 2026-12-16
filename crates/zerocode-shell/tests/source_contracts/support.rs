@@ -745,6 +745,10 @@ pub(crate) const WINDOW_PARTS: &[(&str, &str)] = &[
         "shell-status.js",
         include_str!("../../../../ui/shell-status.js"),
     ),
+    (
+        "shell-markdown-media.js",
+        include_str!("../../../../ui/shell-markdown-media.js"),
+    ),
     ("shell-doc.js", include_str!("../../../../ui/shell-doc.js")),
     (
         "shell-artifact-tasks.js",

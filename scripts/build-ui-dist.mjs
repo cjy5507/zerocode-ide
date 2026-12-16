@@ -50,6 +50,7 @@ const FILES = Object.freeze([
   "shell-self-act.js",
   "shell-flow.js",
   "shell-doc.js",
+  "shell-markdown-media.js",
   "shell-artifact-tasks.js",
   "shell-artifact-flow.js",
   "shell-i18n.js",

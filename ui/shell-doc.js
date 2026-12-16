@@ -1367,7 +1367,7 @@ function sayUnopened(path, error, opts) {
 function paintImageView(tab) {
   const view = docHost(tab.pane, "image");
   const shown = view.querySelector(".image-shown");
-  const source = `data:${tab.image.mime};base64,${tab.image.data}`;
+  const source = imageFileSource(tab.image);
   // Only when it differs. Every leaf repaints on every stage change, and
   // re-assigning the same URL makes the webview decode the picture again.
   if (shown.getAttribute("src") !== source) shown.src = source;
@@ -3880,7 +3880,7 @@ async function inlineDocImage(node, path) {
     node.replaceWith(stub);
     return;
   }
-  node.src = `data:${image.mime};base64,${image.data}`;
+  node.src = imageFileSource(image);
 }
 
 /* ---- the markdown reader (2026-12-06, window artifact p-a51d4eba58110837) ----
@@ -4189,79 +4189,7 @@ function paintInlineTokens(into, tokens) {
   }
 }
 
-/* ---- mermaid ----
- *
- * Orca's `MermaidViewer` / `MermaidBlock` spot
- * (MermaidViewer-dUZcjW_i.js, MermaidBlock-O_45bwHQ.js, 1.4.164).
- *
- * The diagram is laid out in Rust — `render_mermaid` answers with placed marks,
- * never markup — and this half turns each mark into an element. Which is why
- * there is no sanitising step here: Orca runs DOMPurify over the SVG string its
- * bundled engine produces, and there is no string on this path to purify. Every
- * label arrives through `textContent`.
- *
- * Orca reaches for the engine twice over: once for a `.mmd` file's rich view,
- * once for a ```mermaid fence inside a markdown file. Both go through
- * `paintDiagram` here. */
-const SVG_NS = "http://www.w3.org/2000/svg";
-
-/* Marks are drawn in the order Rust listed them, and each is one element.
- *
- * The `default` is a return rather than a throw: a mark kind added to the Rust
- * side before this one learns it should cost that one shape, not the diagram. */
-function markNode(mark) {
-  if (mark.mark === "rect") {
-    const node = document.createElementNS(SVG_NS, "rect");
-    node.setAttribute("x", mark.x);
-    node.setAttribute("y", mark.y);
-    node.setAttribute("width", mark.width);
-    node.setAttribute("height", mark.height);
-    if (mark.radius > 0) node.setAttribute("rx", mark.radius);
-    node.setAttribute("class", mark.class);
-    return node;
-  }
-  if (mark.mark === "polygon" || mark.mark === "polyline") {
-    const node = document.createElementNS(SVG_NS, mark.mark);
-    node.setAttribute("points", mark.points.map((point) => point.join(",")).join(" "));
-    node.setAttribute("class", mark.class);
-    return node;
-  }
-  if (mark.mark === "text") {
-    const node = document.createElementNS(SVG_NS, "text");
-    node.setAttribute("x", mark.x);
-    node.setAttribute("y", mark.y);
-    node.setAttribute("text-anchor", mark.anchor === "start" ? "start" : "middle");
-    node.setAttribute("class", mark.class);
-    // The one way a label enters the document.
-    node.textContent = mark.text;
-    return node;
-  }
-  return null;
-}
-
-/* One drawing as an `<svg>`.
- *
- * `viewBox` with no width or height, plus the CSS rule that gives it
- * `max-width: 100%`, is Orca's own sizing contract for these
- * (`.mermaid-block svg { max-width: 100%; height: auto }`) — the diagram
- * shrinks to the column and never forces a horizontal scroll of the page.
- * `--mmd-width` hands the stylesheet the drawing's own width as a number: in
- * markdown it stops shrinking where its smallest text reaches the caption
- * size, and scrolls inside its block past that. */
-function diagramNode(drawing) {
-  const svg = document.createElementNS(SVG_NS, "svg");
-  svg.setAttribute("viewBox", `0 0 ${drawing.width} ${drawing.height}`);
-  svg.setAttribute("width", drawing.width);
-  svg.setAttribute("height", drawing.height);
-  svg.setAttribute("role", "img");
-  svg.setAttribute("class", "mmd");
-  svg.style.setProperty("--mmd-width", drawing.width);
-  for (const mark of drawing.marks) {
-    const node = markNode(mark);
-    if (node) svg.appendChild(node);
-  }
-  return svg;
-}
+/* ---- mermaid ---- */
 
 /* What to say when there is no picture.
  *

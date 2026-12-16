@@ -1671,20 +1671,10 @@ async function checkBotsRoomUxAndCharts(page, baseUrl) {
   // 4. Charts (JSON dual-axis, Mermaid xychart/pie, Mermaid flowchart) & Markdown in room_result cards.
   await stageB2Case(page, baseUrl, "charts & diagrams: Chart.js JSON, Mermaid xychart/flowchart, and room_result markdown", async () => {
     await page.evaluate(() => {
-      window.__ANSWER__ = {
-        render_mermaid: () => ({
-          drawing: {
-            width: 220,
-            height: 80,
-            marks: [
-              { mark: "rect", x: 10, y: 10, width: 80, height: 40, radius: 6, class: "mmd-node" },
-              { mark: "text", x: 50, y: 35, anchor: "middle", class: "mmd-text", text: "Start" },
-            ],
-          },
-        }),
-      };
       const chartReply = [
         "### 지표 비교",
+        "![local](results/test%20chart.png)",
+        "![outside](../other.png) ![remote](https://example.invalid/chart.png)",
         "",
         "```chart",
         JSON.stringify({
@@ -1781,23 +1771,33 @@ async function checkBotsRoomUxAndCharts(page, baseUrl) {
       });
     });
     const chartBubble = page.locator('#transcript-items .bots-msg[data-seq="21"]');
+    const local = chartBubble.locator('img.bots-md-image[alt="local"]');
+    await local.first().waitFor({ timeout: slow(5000) });
+    expect(await local.first().evaluate((img) => img.src.startsWith("data:image/png;base64,")) &&
+      await page.evaluate(() => window.__TEST_STATE__.imageReads.every((path) => path === "results/test chart.png")),
+      "local Markdown images must use the native image reply and skip remote and parent paths");
     await chartBubble.locator(".bots-md-chart-canvas canvas").first().waitFor({ timeout: slow(5000) });
     await chartBubble.locator("svg.mmd").first().waitFor({ timeout: slow(5000) });
     await page.waitForFunction(() => {
       const canvases = [...document.querySelectorAll('#transcript-items .bots-msg[data-seq="21"] .bots-md-chart-canvas canvas')];
-      return canvases.length >= 2 && canvases.every((c) => c.width > 0 && c.height > 0);
+      return canvases.length >= 2 && canvases.every((c) => c.width > 0 && c.height > 0 && window.ZCHART?.Chart.getChart(c));
     }, null, { timeout: slow(5000) });
 
     const stats = await page.evaluate(() => {
       const bubble = document.querySelector('#transcript-items .bots-msg[data-seq="21"]');
       const canvases = [...bubble.querySelectorAll(".bots-md-chart-canvas canvas")];
       const tables = [...bubble.querySelectorAll(".bots-md-chart-table table")];
+      const axes = window.ZCHART.Chart.getChart(canvases[0]).scales;
+      const toggle = bubble.querySelector(".bots-md-chart-actions button");
+      toggle.click();
       const svgText = bubble.querySelector("svg.mmd")?.textContent ?? "";
       const resultMsg = document.querySelector('#transcript-items .bots-msg[data-seq="23"]');
       const details = resultMsg?.querySelector("details");
       const strongs = [...(resultMsg?.querySelectorAll(".bots-room-comparison .bots-md strong") ?? [])].map((n) => n.textContent);
       return {
         canvasCount: canvases.length,
+        titles: [axes.y.options.title.text, axes.y1.options.title.text],
+        tableOpen: !tables[0].parentElement.hidden && toggle.getAttribute("aria-pressed") === "true",
         tableRows: tables.map((tbl) => tbl.querySelectorAll("tbody tr").length),
         svgHasStart: svgText.includes("Start"),
         resultOpen: details?.open === true,
@@ -1805,7 +1805,8 @@ async function checkBotsRoomUxAndCharts(page, baseUrl) {
       };
     });
     expect(
-      stats.canvasCount >= 2 && stats.tableRows.every((n) => n >= 3) && stats.svgHasStart,
+      stats.canvasCount >= 2 && stats.tableRows.every((n) => n >= 3) && stats.svgHasStart &&
+        stats.tableOpen && stats.titles.join("/") === "USD k/%",
       `charts & diagrams: expected >=2 canvases, accessible table rows, and Start SVG node: ${JSON.stringify(stats)}`,
     );
     expect(
@@ -9978,6 +9979,7 @@ async function main() {
         .filter((bot) => bot.binding.provider === "zo_endpoint")
         .map((bot) => [bot.id, state.endpointKeys.has(bot.id)]),
     );
+    const pixel = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
     window.__BOTS_BRIDGE__ = {
       async listen(eventName, cb, opts) {
         if (eventName === "bots:delta") state.deltaListener = cb;
@@ -10891,9 +10893,21 @@ async function main() {
               truncated: false,
             }));
           }
+          case "render_mermaid":
+            return { drawing: {
+              width: 220, height: 80,
+              marks: [
+                { mark: "rect", x: 10, y: 10, width: 80, height: 40, radius: 6, class: "mmd-node" },
+                { mark: "text", x: 50, y: 35, anchor: "middle", class: "mmd-text", text: "Start" },
+              ],
+            } };
+          case "read_image_file": {
+            (state.imageReads ??= []).push(args.path);
+            return { mime: "image/png", data: pixel, bytes: 68 };
+          }
           case "bots_read_attachment_preview": {
             (state.previewReads ??= []).push(args);
-            return "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+            return "data:image/png;base64," + pixel;
           }
           case "bots_ide_result": {
             (state.ideReads ??= []).push(args);

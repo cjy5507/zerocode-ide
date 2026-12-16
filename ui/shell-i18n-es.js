@@ -8866,6 +8866,7 @@ registerI18nCatalog("es", {
     "bots.endpointKeyNotSaved": "El bot se guardó, pero su clave no — {{reason}}",
     "bots.mdCopy": "Copiar",
     "bots.mdCopied": "Copiado",
+    "bots.mdTable": "Tabla de datos",
     "bots.mdImage": "Imagen",
     "bots.errBusy": "Este bot sigue respondiendo a otro turno. Inténtalo de nuevo cuando termine.",
     "bots.errNeedsPerson": "Esta acción debe realizarla una persona directamente.",

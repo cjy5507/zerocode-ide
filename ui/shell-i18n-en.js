@@ -8860,6 +8860,7 @@ registerI18nCatalog("en", {
     "bots.endpointKeyNotSaved": "The bot was saved, but its key was not — {{reason}}",
     "bots.mdCopy": "Copy",
     "bots.mdCopied": "Copied",
+    "bots.mdTable": "Data table",
     "bots.mdImage": "Image",
     "bots.errBusy": "This bot is still answering another turn. Try again when it finishes.",
     "bots.errNeedsPerson": "This action has to be pressed by a person.",

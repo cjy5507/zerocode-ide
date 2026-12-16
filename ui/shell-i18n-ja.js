@@ -8860,6 +8860,7 @@ registerI18nCatalog("ja", {
     "bots.endpointKeyNotSaved": "ボットは保存しましたが、キーは保存できませんでした — {{reason}}",
     "bots.mdCopy": "コピー",
     "bots.mdCopied": "コピーしました",
+    "bots.mdTable": "データ表",
     "bots.mdImage": "画像",
     "bots.errBusy": "このボットはまだ別のターンに応答中です。終わってからもう一度お試しください。",
     "bots.errNeedsPerson": "この操作は人が直接行う必要があります。",

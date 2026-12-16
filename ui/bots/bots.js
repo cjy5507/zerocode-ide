@@ -702,6 +702,7 @@
       copy: t("bots.mdCopy", "복사"),
       copied: t("bots.mdCopied", "복사됨"),
       image: t("bots.mdImage", "이미지"),
+      table: t("bots.mdTable", "데이터 표"),
     };
   }
 
@@ -8721,7 +8722,7 @@
   }
 
   async function boot() {
-    window.BOTS_MARKDOWN.setInvoker?.(getInvoker);
+    window.BOTS_MARKDOWN.setInvoker(invokeCmd);
     populateModalPickers();
     wireEvents();
 

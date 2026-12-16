@@ -8859,6 +8859,7 @@ registerI18nCatalog("zh", {
     "bots.endpointKeyNotSaved": "机器人已保存，但密钥未能保存 — {{reason}}",
     "bots.mdCopy": "复制",
     "bots.mdCopied": "已复制",
+    "bots.mdTable": "数据表",
     "bots.mdImage": "图片",
     "bots.errBusy": "这个机器人仍在回复另一轮对话，请在它完成后重试。",
     "bots.errNeedsPerson": "此操作必须由人直接执行。",

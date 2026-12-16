@@ -15,32 +15,19 @@
  * A code block's copy button only writes to the clipboard; this window reads none. */
 window.BOTS_MARKDOWN = (function () {
   const COPIED_MS = 1500;
-  const SVG_NS = "http://www.w3.org/2000/svg";
   const CHART_TYPES = new Set(["line", "bar", "pie", "doughnut", "radar", "scatter"]);
+  // Bound both the chart and its accessible table. Larger replies stay as
+  // source so the last points never silently disappear.
+  const chartLimits = Object.freeze({ series: 12, points: 120, title: 120, label: 80, axis: 60 });
   const activeCharts = new WeakMap();
   const mountedChartHosts = new Set();
   let chartVendorPromise = null;
-  let invokerGetter = null;
+  let invokeCommand;
 
   function element(tag, className) {
     const node = document.createElement(tag);
     if (className) node.className = className;
     return node;
-  }
-
-  function resolveInvoke() {
-    if (typeof invokerGetter === "function") return invokerGetter();
-    if (typeof window.__TAURI__?.core?.invoke === "function") return window.__TAURI__.core.invoke;
-    return null;
-  }
-
-  function invokeCommand(cmd, args) {
-    if (typeof window.__ANSWER__?.[cmd] === "function") {
-      return Promise.resolve(window.__ANSWER__[cmd](args));
-    }
-    const inv = resolveInvoke();
-    if (typeof inv === "function") return Promise.resolve(inv(cmd, args));
-    return Promise.reject(new Error(`invoke unavailable for ${cmd}`));
   }
 
   /* Lazy-loads vendored tree-shaken Chart.js (`../vendor/chart.js`) once on first chart fence. */
@@ -80,7 +67,8 @@ window.BOTS_MARKDOWN = (function () {
       tok("--signal-halt-ink"),
       tok("--ink-chalk"),
     ].filter(Boolean);
-    return { ink, mist, grid, surface, palette: palette.length ? palette : [ink] };
+    const font = { size: parseFloat(tok("--text-xs")), family: tok("--font-ui") };
+    return { ink, mist, grid, surface, font, palette: palette.length ? palette : [ink] };
   }
 
   function colorAlpha(color, alpha) {
@@ -107,12 +95,16 @@ window.BOTS_MARKDOWN = (function () {
     }
   }
 
-  /* Safe local image path: rejects remote URLs, data/blob/javascript URIs, and traversal noise. */
+  /* Only a relative project path. The PC checks the resolved path and type. */
   function safeLocalImagePath(raw) {
-    const src = String(raw ?? "").trim();
-    if (!src || /^[a-z][a-z0-9+.-]*:/i.test(src) || src.startsWith("//")) return null;
-    if (!/\.(?:png|jpe?g|webp|gif|svg)$/i.test(src.split(/[?#]/, 1)[0])) return null;
-    return src.split(/[?#]/, 1)[0];
+    let path;
+    try {
+      path = decodeURIComponent(String(raw ?? "").split(/[?#]/, 1)[0]).trim();
+    } catch {
+      return null;
+    }
+    if (!path || path.startsWith("/") || /[:\\\u0000-\u001f]/.test(path) || path.split("/").includes("..")) return null;
+    return path;
   }
 
   /* A fence's language label: the first word of its info string, when that is a plain name. */
@@ -169,12 +161,14 @@ window.BOTS_MARKDOWN = (function () {
   /* Normalizes either Chart.js `{ type, data: { labels, datasets }, options }` or simplified
    * `{ type, title, labels, series: [{ name, data|values }] }` into a pure-data Chart.js spec. */
   function parseChartJson(raw) {
-    let parsed;
     try {
-      parsed = JSON.parse(raw);
+      return chartSpec(JSON.parse(raw));
     } catch {
       return null;
     }
+  }
+
+  function chartSpec(parsed) {
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
     const rawType = String(parsed.type || "line").trim().toLowerCase();
     const type = rawType === "area" ? "line" : rawType;
@@ -184,28 +178,30 @@ window.BOTS_MARKDOWN = (function () {
     const rawLabels = Array.isArray(srcData.labels) ? srcData.labels
       : Array.isArray(parsed.labels) ? parsed.labels
       : Array.isArray(parsed.x) ? parsed.x : [];
-    const labels = rawLabels.slice(0, 120).map((v) => String(v ?? ""));
+    if (rawLabels.length > chartLimits.points) return null;
+    const labels = rawLabels.map((v) => String(v ?? "").slice(0, chartLimits.label));
 
     const rawSets = Array.isArray(srcData.datasets) ? srcData.datasets
       : Array.isArray(parsed.datasets) ? parsed.datasets
       : Array.isArray(parsed.series) ? parsed.series : null;
-    if (!rawSets || !rawSets.length) return null;
+    if (!rawSets?.length || rawSets.length > chartLimits.series) return null;
 
     const datasets = [];
-    for (const ds of rawSets.slice(0, 12)) {
+    for (const ds of rawSets) {
       if (!ds || typeof ds !== "object") continue;
       const arr = Array.isArray(ds.data) ? ds.data : Array.isArray(ds.values) ? ds.values : null;
       if (!arr || !arr.length) continue;
       const dsType = typeof ds.type === "string" && CHART_TYPES.has(ds.type.toLowerCase()) ? ds.type.toLowerCase() : undefined;
-      const data = arr.slice(0, 120).map((v) => sanitizeDatum(v, dsType || type));
+      if (arr.length > chartLimits.points) return null;
+      const data = arr.map((v) => sanitizeDatum(v, dsType || type));
       if (!data.some((v) => v !== null)) continue;
       datasets.push({
-        label: String(ds.label ?? ds.name ?? `Series ${datasets.length + 1}`).slice(0, 80),
+        label: String(ds.label ?? ds.name ?? `#${datasets.length + 1}`).slice(0, chartLimits.label),
         data,
         ...(dsType ? { type: dsType } : {}),
-        ...(typeof ds.yAxisID === "string" && /^y\d*$/i.test(ds.yAxisID) ? { yAxisID: ds.yAxisID } : {}),
+        ...(ds.yAxisID === "y1" ? { yAxisID: ds.yAxisID } : {}),
         fill: Boolean(ds.fill || rawType === "area"),
-        tension: typeof ds.tension === "number" && Number.isFinite(ds.tension) ? Math.min(0.5, Math.max(0, ds.tension)) : (type === "line" ? 0.25 : 0),
+        tension: Number.isFinite(ds.tension) ? Math.min(1, Math.max(0, ds.tension)) : 0,
       });
     }
     if (!datasets.length) return null;
@@ -213,18 +209,21 @@ window.BOTS_MARKDOWN = (function () {
     const titleText = typeof parsed.title === "string" ? parsed.title.trim()
       : typeof parsed.options?.plugins?.title?.text === "string" ? parsed.options.plugins.title.text.trim()
       : "";
-    const stacked = Boolean(parsed.stacked || parsed.options?.scales?.x?.stacked || parsed.options?.scales?.y?.stacked);
-    const yAxes = new Set(datasets.map((d) => d.yAxisID).filter(Boolean));
-    const scaleMeta = parsed.options?.scales && typeof parsed.options.scales === "object" ? parsed.options.scales : {};
+    const scales = parsed.options?.scales ?? parsed.scales ?? {};
+    const axisTitle = (axis) => {
+      const title = axis?.title?.text ?? axis?.title;
+      return typeof title === "string" ? title.slice(0, chartLimits.axis) : "";
+    };
+    const count = Math.max(labels.length, ...datasets.map((ds) => ds.data.length));
     return {
       type,
-      title: titleText.slice(0, 120),
-      labels: labels.length ? labels : datasets[0].data.map((_, i) => String(i + 1)),
+      title: titleText.slice(0, chartLimits.title),
+      labels: Array.from({ length: count }, (_, i) => labels[i] ?? String(i + 1)),
       datasets,
-      stacked,
-      dualAxis: yAxes.has("y1") || Boolean(scaleMeta.y1),
-      yTitle: typeof scaleMeta.y?.title?.text === "string" ? scaleMeta.y.title.text.slice(0, 60) : "",
-      y1Title: typeof scaleMeta.y1?.title?.text === "string" ? scaleMeta.y1.title.text.slice(0, 60) : "",
+      stacked: Boolean(parsed.stacked || scales.x?.stacked || scales.y?.stacked),
+      dualAxis: datasets.some((d) => d.yAxisID === "y1") || Boolean(scales.y1),
+      yTitle: axisTitle(scales.y),
+      y1Title: axisTitle(scales.y1),
     };
   }
 
@@ -275,17 +274,7 @@ window.BOTS_MARKDOWN = (function () {
           values.push(Number(m[2]));
         }
       }
-      if (!values.length) return null;
-      return {
-        type: "pie",
-        title: title.slice(0, 120),
-        labels,
-        datasets: [{ label: title || "Value", data: values, fill: false, tension: 0 }],
-        stacked: false,
-        dualAxis: false,
-        yTitle: "",
-        y1Title: "",
-      };
+      return chartSpec({ type: "pie", title, labels, datasets: [{ label: title || undefined, data: values }] });
     }
     if (/^xychart(?:-beta)?\b/i.test(head)) {
       let title = "";
@@ -310,31 +299,11 @@ window.BOTS_MARKDOWN = (function () {
         }
         const sm = /^(bar|line)\s+(?:["']([^"']+)["']\s+)?(\[[^\]]+\])/i.exec(line);
         if (sm) {
-          const kind = sm[1].toLowerCase();
-          const nums = parseBracketList(sm[3]).map((v) => sanitizeDatum(v, kind));
-          if (nums.some((v) => v !== null)) {
-            datasets.push({
-              label: (sm[2] || `${kind.toUpperCase()} ${datasets.length + 1}`).slice(0, 80),
-              type: kind,
-              data: nums,
-              fill: false,
-              tension: kind === "line" ? 0.25 : 0,
-            });
-          }
+          datasets.push({ label: sm[2], type: sm[1].toLowerCase(), data: parseBracketList(sm[3]) });
         }
       }
-      if (!datasets.length) return null;
-      const primaryType = datasets.every((d) => d.type === "bar") ? "bar" : "line";
-      return {
-        type: primaryType,
-        title: title.slice(0, 120),
-        labels: labels.length ? labels : datasets[0].data.map((_, i) => String(i + 1)),
-        datasets,
-        stacked: false,
-        dualAxis: false,
-        yTitle: yTitle.slice(0, 60),
-        y1Title: "",
-      };
+      const type = datasets.every((d) => d.type === "bar") ? "bar" : "line";
+      return chartSpec({ type, title, labels, datasets, scales: { y: { title: yTitle } } });
     }
     return null;
   }
@@ -369,41 +338,22 @@ window.BOTS_MARKDOWN = (function () {
       };
     });
 
-    const scales = radial
-      ? undefined
-      : spec.type === "radar"
-        ? {
-            r: {
-              grid: { color: theme.grid },
-              angleLines: { color: theme.grid },
-              pointLabels: { color: theme.ink, font: { size: 11 } },
-              ticks: { color: theme.mist, backdropColor: "transparent", font: { size: 10 } },
-            },
-          }
-        : {
-            x: {
-              stacked: spec.stacked,
-              ticks: { color: theme.mist, font: { size: 11 } },
-              grid: { color: theme.grid },
-            },
-            y: {
-              stacked: spec.stacked,
-              position: "left",
-              ticks: { color: theme.mist, font: { size: 11 } },
-              grid: { color: theme.grid },
-              ...(spec.yTitle ? { title: { display: true, text: spec.yTitle, color: theme.mist, font: { size: 11 } } } : {}),
-            },
-            ...(spec.dualAxis
-              ? {
-                  y1: {
-                    position: "right",
-                    ticks: { color: theme.mist, font: { size: 11 } },
-                    grid: { drawOnChartArea: false },
-                    ...(spec.y1Title ? { title: { display: true, text: spec.y1Title, color: theme.mist, font: { size: 11 } } } : {}),
-                  },
-                }
-              : {}),
-          };
+    const { font } = theme;
+    const grid = { color: theme.grid };
+    const ticks = { color: theme.mist, font };
+    const axis = (position, text) => ({
+      position, ticks,
+      stacked: spec.stacked && position !== "right",
+      grid: position === "right" ? { drawOnChartArea: false } : grid,
+      ...(text && { title: { ...ticks, display: true, text } }),
+    });
+    const scales = radial ? undefined : spec.type === "radar"
+      ? { r: { grid, angleLines: grid, pointLabels: { color: theme.ink, font }, ticks: { ...ticks, backdropColor: "transparent" } } }
+      : {
+          x: { stacked: spec.stacked, ticks, grid },
+          y: axis("left", spec.yTitle),
+          ...(spec.dualAxis && { y1: axis("right", spec.y1Title) }),
+        };
 
     return {
       type: spec.type,
@@ -416,7 +366,7 @@ window.BOTS_MARKDOWN = (function () {
         plugins: {
           legend: {
             display: radial || datasets.length > 1,
-            labels: { color: theme.ink, boxWidth: 10, padding: 12, font: { size: 11 } },
+            labels: { color: theme.ink, boxWidth: font.size, padding: font.size, font },
           },
           title: { display: false },
           tooltip: { enabled: true },
@@ -474,7 +424,7 @@ window.BOTS_MARKDOWN = (function () {
     const tableWrap = buildDataTable(spec);
     const toggleBtn = element("button", "bots-md-copy");
     toggleBtn.type = "button";
-    toggleBtn.textContent = "CSV";
+    toggleBtn.textContent = words.table;
     toggleBtn.setAttribute("aria-pressed", "false");
     toggleBtn.addEventListener("click", () => {
       const open = tableWrap.hidden;
@@ -497,51 +447,9 @@ window.BOTS_MARKDOWN = (function () {
       .catch(() => {
         if (!box.isConnected) return;
         tableWrap.hidden = false;
+        toggleBtn.hidden = true;
         canvasWrap.hidden = true;
       });
-  }
-
-  function markNode(mark) {
-    if (mark.mark === "rect") {
-      const node = document.createElementNS(SVG_NS, "rect");
-      node.setAttribute("x", mark.x);
-      node.setAttribute("y", mark.y);
-      node.setAttribute("width", mark.width);
-      node.setAttribute("height", mark.height);
-      if (mark.radius > 0) node.setAttribute("rx", mark.radius);
-      node.setAttribute("class", mark.class);
-      return node;
-    }
-    if (mark.mark === "polygon" || mark.mark === "polyline") {
-      const node = document.createElementNS(SVG_NS, mark.mark);
-      node.setAttribute("points", mark.points.map((point) => point.join(",")).join(" "));
-      node.setAttribute("class", mark.class);
-      return node;
-    }
-    if (mark.mark === "text") {
-      const node = document.createElementNS(SVG_NS, "text");
-      node.setAttribute("x", mark.x);
-      node.setAttribute("y", mark.y);
-      node.setAttribute("text-anchor", mark.anchor === "start" ? "start" : "middle");
-      node.setAttribute("class", mark.class);
-      node.textContent = mark.text;
-      return node;
-    }
-    return null;
-  }
-
-  function diagramNode(drawing) {
-    const svg = document.createElementNS(SVG_NS, "svg");
-    svg.setAttribute("viewBox", `0 0 ${drawing.width} ${drawing.height}`);
-    svg.setAttribute("width", drawing.width);
-    svg.setAttribute("height", drawing.height);
-    svg.setAttribute("role", "img");
-    svg.setAttribute("class", "mmd");
-    for (const mark of drawing.marks) {
-      const node = markNode(mark);
-      if (node) svg.appendChild(node);
-    }
-    return svg;
   }
 
   function mermaidBlock(parent, token, words) {
@@ -656,10 +564,10 @@ window.BOTS_MARKDOWN = (function () {
           here.appendChild(fallbackText);
           if (localPath) {
             void invokeCommand("read_image_file", { path: localPath })
-              .then((dataUrl) => {
-                if (!fallbackText.isConnected || typeof dataUrl !== "string" || !dataUrl.startsWith("data:image/")) return;
+              .then((image) => {
+                if (!fallbackText.isConnected || !image?.mime?.startsWith("image/") || !image.data) return;
                 const img = element("img", "bots-md-image");
-                img.src = dataUrl;
+                img.src = imageFileSource(image);
                 img.alt = description || localPath;
                 img.loading = "lazy";
                 fallbackText.replaceWith(img);
@@ -811,8 +719,8 @@ window.BOTS_MARKDOWN = (function () {
     render,
     release,
     refreshTheme,
-    setInvoker(getter) {
-      invokerGetter = getter;
+    setInvoker(invoke) {
+      invokeCommand = invoke;
     },
   };
 })();
