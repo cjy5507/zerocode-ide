@@ -194,6 +194,61 @@ fn write_book_of(core: &Core, change: impl FnOnce(&mut Book)) {
     core.save();
 }
 
+/// What a person's change in a phone's trust answers when the Tailscale
+/// road's book could not keep it. The book on disk, which the next start
+/// reads, still holds the trust from before the change.
+const TRUST_UNSAVED: &str = "phone_link_book_unsaved: this PC could not write that change down. \
+    What it took away holds until a restart, which may give the phone its earlier access back; \
+    what it gave was not kept. Try the change again.";
+
+/// A person's change in a phone's trust, answered as the book's write went
+/// ([`Core::try_save`]); a memory book writes nothing and answers done. When
+/// the book could not be written, what the change took away stays taken
+/// while the window runs, and the answers and bot approval it gave are taken
+/// back.
+fn write_trust_of(core: &Core, change: impl FnOnce(&mut Book)) -> Result<(), String> {
+    let given = core
+        .book
+        .lock()
+        .map(|mut book| {
+            let before = book.views();
+            change(&mut book);
+            grants_given(&before, &book.views())
+        })
+        .unwrap_or_default();
+    if core.try_save().is_ok() {
+        return Ok(());
+    }
+    if let Ok(mut book) = core.book.lock() {
+        for (id, answers, approves) in given {
+            if answers {
+                book.set_can_answer(&id, false);
+            }
+            if approves {
+                book.set_can_approve_bots(&id, false);
+            }
+        }
+    }
+    Err(TRUST_UNSAVED.to_string())
+}
+
+/// The phones `after` lets answer or approve a bot where `before` did not:
+/// each phone's id, whether answers were given, whether bot approval was.
+fn grants_given(before: &[DeviceView], after: &[DeviceView]) -> Vec<(String, bool, bool)> {
+    after
+        .iter()
+        .filter_map(|now| {
+            let (answered, approved) = before
+                .iter()
+                .find(|was| was.id == now.id)
+                .map_or((false, false), |was| (was.can_answer, was.can_approve_bots));
+            let answers = now.can_answer && !answered;
+            let approves = now.can_approve_bots && !approved;
+            (answers || approves).then(|| (now.id.clone(), answers, approves))
+        })
+        .collect()
+}
+
 /// The book's half of turning off: the window's mappings taken down, the
 /// link marked off, and the pair forgotten only when they went.
 fn turn_off(core: &Core, cli: Option<&dyn Cli>, listening: Option<u16>) -> Result<(), String> {
@@ -1680,7 +1735,9 @@ impl Active {
 
     /// Change the road's book. The Tailscale road's and the phone app's are
     /// written down, the phone app's in `home`, and a change the phone app's
-    /// book cannot keep ends its pairings instead ([`app::Home::persist`]).
+    /// book cannot keep ends its pairings instead ([`app::Home::persist`]);
+    /// one the Tailscale road's book cannot keep answers [`TRUST_UNSAVED`]
+    /// ([`write_trust_of`]).
     fn write_book(
         &self,
         home: Option<&app::Home>,
@@ -1693,10 +1750,7 @@ impl Active {
                 }
                 home.map_or(Ok(()), |home| home.persist(&serving.core))
             }
-            _ => {
-                write_book_of(self.core(), change);
-                Ok(())
-            }
+            _ => write_trust_of(self.core(), change),
         }
     }
 
