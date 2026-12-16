@@ -20,11 +20,11 @@
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, AtomicU32, AtomicUsize, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde::Serialize;
 use zerocode_core::transcript::{TranscriptEdit, TranscriptTool, TranscriptTurn};
@@ -50,6 +50,37 @@ const TURN_CAP: usize = 400;
 const LIVE_NOTIFY_GAP: Duration = Duration::from_millis(33);
 /// How long a CLI gets to answer `--help` / `--version` at a wire's start.
 const PROBE_WAIT: Duration = Duration::from_secs(10);
+
+type ClaudeProbeEntry = (Vec<String>, Option<String>);
+type ClaudeProbeCacheKey = (PathBuf, Option<SystemTime>);
+type ClaudeProbeCache = HashMap<ClaudeProbeCacheKey, ClaudeProbeEntry>;
+
+fn claude_cli_probe(binary: &Path) -> ClaudeProbeEntry {
+    static CACHE: OnceLock<Mutex<ClaudeProbeCache>> = OnceLock::new();
+    let mtime = std::fs::metadata(binary).and_then(|m| m.modified()).ok();
+    let key = (binary.to_path_buf(), mtime);
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(hit) = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&key)
+        .cloned()
+    {
+        return hit;
+    }
+    let help =
+        crate::slash_catalog::captured_lines(binary, &["--help"], PROBE_WAIT).unwrap_or_default();
+    let modes = help_choices(&help, "--permission-mode");
+    let announced = crate::slash_catalog::captured_lines(binary, &["--version"], PROBE_WAIT)
+        .and_then(|lines| lines.into_iter().find(|line| !line.trim().is_empty()))
+        .and_then(|line| line.split_whitespace().next().map(str::to_string));
+    let entry = (modes, announced);
+    cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(key, entry.clone());
+    entry
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Protocol {
@@ -2500,8 +2531,13 @@ impl WireSession {
                     input.push(serde_json::json!({ "type": "localImage", "path": image.path }));
                 }
                 let mut params = serde_json::json!({ "threadId": thread, "input": input });
-                if let Some(model) = self.state.lock().ok().and_then(|state| state.model.clone()) {
-                    params["model"] = serde_json::Value::String(model);
+                if let Ok(state) = self.state.lock() {
+                    if let Some(model) = state.model.clone() {
+                        params["model"] = serde_json::Value::String(model);
+                    }
+                    if let Some(effort) = state.effort.clone() {
+                        params["effort"] = serde_json::Value::String(effort);
+                    }
                 }
                 let mut state = self
                     .state
@@ -3663,14 +3699,8 @@ fn handshake(
             // mode, the session's commands) with its first turn, not before:
             // the wire is open the moment the child is. The modes it takes
             // are read off its own `--help`, its version off `--version`,
-            // until the announcement says.
-            let help = crate::slash_catalog::captured_lines(binary, &["--help"], PROBE_WAIT)
-                .unwrap_or_default();
-            let modes = help_choices(&help, "--permission-mode");
-            let announced =
-                crate::slash_catalog::captured_lines(binary, &["--version"], PROBE_WAIT)
-                    .and_then(|lines| lines.into_iter().find(|line| !line.trim().is_empty()))
-                    .and_then(|line| line.split_whitespace().next().map(str::to_string));
+            // cached per `(binary, mtime)` so cold bot turns skip 2 blocking spawns.
+            let (modes, announced) = claude_cli_probe(binary);
             let mut state = session
                 .state
                 .lock()

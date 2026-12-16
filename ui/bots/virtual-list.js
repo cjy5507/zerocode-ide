@@ -22,6 +22,9 @@ window.createBotsVirtualList = function createBotsVirtualList({
   // A scroll event can arrive after the next reply has already grown. Compare
   // with the last position we wrote, not just the new distance to the bottom.
   let lastTop = viewport.scrollTop;
+  let lastScrollHeight = viewport.scrollHeight;
+  let lastClientHeight = viewport.clientHeight;
+  let clampingDepth = 0;
   let endSlack = 0;
   let rafPending = false;
   let topLoading = false;
@@ -60,7 +63,7 @@ window.createBotsVirtualList = function createBotsVirtualList({
             // A row wholly above the reader grew or shrank: the reader's place moves with it, so the line being read stays put.
             if (stickBottom) scrollToEnd();
             else if (aboveReader) scrollTo(viewport.scrollTop + aboveReader);
-            scheduleRender();
+            renderNow();
           }
         })
       : null;
@@ -90,11 +93,28 @@ window.createBotsVirtualList = function createBotsVirtualList({
   function scrollTo(top) {
     viewport.scrollTop = top;
     lastTop = viewport.scrollTop;
+    lastScrollHeight = viewport.scrollHeight;
+    lastClientHeight = viewport.clientHeight;
   }
 
   /* The end of everything the viewport holds: the rows and, after them, the bubble of a turn still being written. */
   function scrollToEnd() {
     scrollTo(Math.max(0, viewport.scrollHeight - viewport.clientHeight));
+  }
+
+  function withLayoutClamp(fn) {
+    clampingDepth += 1;
+    try {
+      return fn();
+    } finally {
+      clampingDepth -= 1;
+      if (stickBottom) scrollToEnd();
+      else {
+        lastTop = viewport.scrollTop;
+        lastScrollHeight = viewport.scrollHeight;
+        lastClientHeight = viewport.clientHeight;
+      }
+    }
   }
 
   function lowerBound(y) {
@@ -177,10 +197,20 @@ window.createBotsVirtualList = function createBotsVirtualList({
 
   function onScroll() {
     const top = viewport.scrollTop;
-    const gap = viewport.scrollHeight - (top + viewport.clientHeight);
-    if (gap <= endSlack) setFollowing(true);
-    else if (top < lastTop) setFollowing(false);
-    lastTop = top;
+    const scrollH = viewport.scrollHeight;
+    const clientH = viewport.clientHeight;
+    const gap = scrollH - (top + clientH);
+    const layoutShrank = scrollH < lastScrollHeight || clientH < lastClientHeight;
+    lastScrollHeight = scrollH;
+    lastClientHeight = clientH;
+    if (gap <= endSlack) {
+      setFollowing(true);
+    } else if (top < lastTop && !layoutShrank && clampingDepth === 0) {
+      setFollowing(false);
+    } else if (stickBottom && layoutShrank) {
+      scrollToEnd();
+    }
+    lastTop = viewport.scrollTop;
     scheduleRender();
     if (viewport.scrollTop < 120 && !topLoading && typeof onReachTop === "function") {
       topLoading = true;
@@ -273,6 +303,16 @@ window.createBotsVirtualList = function createBotsVirtualList({
         row.focus({ preventScroll: true });
       }
     },
+    /* Preserves measured height when an optimistic pending row receives its persisted seq. */
+    migrateKey(oldKey, newKey) {
+      if (oldKey === newKey) return;
+      const h = heights.get(oldKey);
+      if (h !== undefined) {
+        heights.delete(oldKey);
+        heights.set(newKey, h);
+      }
+    },
+    withLayoutClamp,
     /* Follows the end while the reader is at it; a reader who scrolled up is left where they are. */
     followEnd() {
       if (stickBottom) scrollToEnd();

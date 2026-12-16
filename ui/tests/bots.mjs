@@ -1518,6 +1518,303 @@ async function checkBots213bFixes(page, baseUrl) {
   });
 }
 
+async function checkBotsRoomUxAndCharts(page, baseUrl) {
+  const frames = () => page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+
+  // 1. Room modal select-all (#btn-room-pick-all) starts empty and toggles all bots in 1 click.
+  await stageB2Case(page, baseUrl, "room UX: #btn-room-pick-all toggles selecting and clearing all bots", async () => {
+    await page.click("#btn-new-room");
+    await page.locator("#room-modal").waitFor({ state: "visible" });
+    const picks = page.locator("#room-modal-picks .bots-room-chip");
+    const totalPicks = await picks.count();
+    expect(totalPicks >= 2, `room UX: expected at least 2 bot picks, got ${totalPicks}`);
+    expect(
+      await page.locator('#room-modal-picks .bots-room-chip[aria-pressed="true"]').count() === 0,
+      "room UX: room modal must still open with empty draft selection",
+    );
+    await page.click("#btn-room-pick-all");
+    await frames();
+    const afterAll = await page.locator('#room-modal-picks .bots-room-chip[aria-pressed="true"]').count();
+    expect(afterAll === totalPicks, `room UX: clicking #btn-room-pick-all must select all ${totalPicks} bots, got ${afterAll}`);
+    await page.click("#btn-room-pick-all");
+    await frames();
+    const afterClear = await page.locator('#room-modal-picks .bots-room-chip[aria-pressed="true"]').count();
+    expect(afterClear === 0, `room UX: clicking #btn-room-pick-all again must clear selection, got ${afterClear}`);
+    await page.keyboard.press("Escape");
+    await page.locator("#room-modal").waitFor({ state: "hidden" });
+  }, "&discussion");
+
+  // 2. Neutral toggleable @mention chips + non-blue #btn-reply-all.
+  await stageB2Case(page, baseUrl, "room UX: neutral toggleable mention chips and non-blue reply-all button", async () => {
+    const chips = page.locator("#mention-chips .bots-mention-chip");
+    await chips.first().waitFor();
+    const initialStates = await chips.evaluateAll((nodes) => nodes.map((n) => ({
+      pressed: n.getAttribute("aria-pressed"),
+      active: n.classList.contains("is-active"),
+    })));
+    expect(
+      initialStates.length >= 2 && initialStates.every((s) => s.pressed === "false" && !s.active),
+      `room UX: unselected mention chips must start neutral with aria-pressed="false": ${JSON.stringify(initialStates)}`,
+    );
+    const replyAllStyle = await page.evaluate(() => {
+      const btn = document.getElementById("btn-reply-all");
+      const rootStyle = getComputedStyle(document.documentElement);
+      const probe = document.createElement("span");
+      probe.style.backgroundColor = "var(--signal-you-ground)";
+      document.body.appendChild(probe);
+      const blueGround = getComputedStyle(probe).backgroundColor;
+      probe.remove();
+      return {
+        bg: btn ? getComputedStyle(btn).backgroundColor : "",
+        blueGround,
+        rootSignal: rootStyle.getPropertyValue("--signal-you-ground").trim(),
+      };
+    });
+    expect(
+      replyAllStyle.bg && replyAllStyle.bg !== replyAllStyle.blueGround,
+      `room UX: #btn-reply-all must not use active-blue --signal-you-ground styling: ${JSON.stringify(replyAllStyle)}`,
+    );
+    await chips.nth(1).click();
+    await frames();
+    expect(
+      (await chips.nth(1).getAttribute("aria-pressed")) === "true" && (await chips.nth(1).evaluate((n) => n.classList.contains("is-active"))),
+      "room UX: clicking a mention chip must mark it active and aria-pressed=true",
+    );
+    expect((await page.locator("#composer-input").inputValue()).includes("@"), "room UX: clicking a mention chip must insert @mention");
+    await chips.nth(1).click();
+    await frames();
+    expect(
+      (await chips.nth(1).getAttribute("aria-pressed")) === "false" && !(await chips.nth(1).evaluate((n) => n.classList.contains("is-active"))),
+      "room UX: clicking an active mention chip again must remove the @mention and reset aria-pressed",
+    );
+  }, "&discussion");
+
+  // 3. Zero bottom clipping when #live-stream-banner hides and #failed-turn-strip appears.
+  await stageB2Case(page, baseUrl, "room UX: failed-turn-strip after live-stream keeps stickBottom without clipping", async () => {
+    await page.setViewportSize({ width: 1280, height: 640 });
+    await page.locator('#transcript-items .bots-msg[data-seq="5"]').waitFor();
+    await page.evaluate(() => {
+      const s = window.__TEST_STATE__;
+      for (let seq = 6; seq <= 14; seq++) {
+        s.deltaListener({
+          kind: "turn_completed",
+          channel_id: "ch-main",
+          bot_id: seq % 2 === 0 ? null : "bot-research",
+          mood: seq % 2 === 0 ? undefined : "idle",
+          message: {
+            seq,
+            channel_id: "ch-main",
+            sender_id: seq % 2 === 0 ? "human" : "bot-research",
+            kind: seq % 2 === 0 ? "human" : "bot",
+            text: `대화 메시지 ${seq} — 긴 본문으로 스크롤 영역이 충분히 채워지도록 합니다.\n둘째 줄 내용입니다.`,
+            created_at_ms: Date.now() + seq,
+          },
+        });
+      }
+    });
+    await frames();
+    await page.evaluate(() => {
+      window.__TEST_STATE__.deltaListener({
+        kind: "turn_streaming",
+        channel_id: "ch-main",
+        bot_id: "bot-reviewer",
+        mood: "working",
+        live_text: "응답 생성 중...",
+      });
+    });
+    await page.locator("#live-stream-banner").waitFor({ state: "visible" });
+    await frames();
+    await page.evaluate(() => {
+      window.__TEST_STATE__.deltaListener({
+        kind: "turn_failed",
+        channel_id: "ch-main",
+        bot_id: "bot-reviewer",
+        mood: "failed",
+        error_kind: "timeout",
+        trigger_seq: 14,
+        message: {
+          seq: 15,
+          channel_id: "ch-main",
+          sender_id: "bot-reviewer",
+          kind: "turn_failed",
+          reply_to_seq: 14,
+          text: "timeout",
+          error_kind: "timeout",
+          created_at_ms: Date.now() + 20,
+        },
+      });
+    });
+    await page.locator("#failed-turn-strip").waitFor({ state: "visible" });
+    await frames();
+    const geom = await page.evaluate(() => {
+      const vp = document.getElementById("transcript-viewport");
+      const latestHidden = document.getElementById("btn-latest")?.hidden === true;
+      const bannerHidden = document.getElementById("live-stream-banner")?.hidden === true;
+      const rows = [...document.querySelectorAll("#transcript-items .bots-msg")];
+      const last = rows.at(-1);
+      const vpRect = vp.getBoundingClientRect();
+      const lastRect = last ? last.getBoundingClientRect() : null;
+      return {
+        latestHidden,
+        bannerHidden,
+        lastBottom: lastRect?.bottom ?? 0,
+        vpBottom: vpRect.bottom,
+        overflow: lastRect ? lastRect.bottom - vpRect.bottom : 0,
+      };
+    });
+    expect(
+      geom.latestHidden && geom.bannerHidden && geom.overflow <= 1.5,
+      `room UX: stickBottom must stay engaged and last message must not clip under failed-turn-strip: ${JSON.stringify(geom)}`,
+    );
+  }, "&discussion");
+
+  // 4. Charts (JSON dual-axis, Mermaid xychart/pie, Mermaid flowchart) & Markdown in room_result cards.
+  await stageB2Case(page, baseUrl, "charts & diagrams: Chart.js JSON, Mermaid xychart/flowchart, and room_result markdown", async () => {
+    await page.evaluate(() => {
+      window.__ANSWER__ = {
+        render_mermaid: () => ({
+          drawing: {
+            width: 220,
+            height: 80,
+            marks: [
+              { mark: "rect", x: 10, y: 10, width: 80, height: 40, radius: 6, class: "mmd-node" },
+              { mark: "text", x: 50, y: 35, anchor: "middle", class: "mmd-text", text: "Start" },
+            ],
+          },
+        }),
+      };
+      const chartReply = [
+        "### 지표 비교",
+        "",
+        "```chart",
+        JSON.stringify({
+          type: "line",
+          title: "BTC vs USD",
+          labels: ["2024", "2025", "2026"],
+          datasets: [
+            { label: "BTC ($k)", data: [65, 95, 120], yAxisID: "y" },
+            { label: "Dominance (%)", data: [52, 56, 58], yAxisID: "y1" },
+          ],
+          scales: {
+            y: { position: "left", title: "USD k" },
+            y1: { position: "right", title: "%" },
+          },
+        }),
+        "```",
+        "",
+        "```mermaid",
+        "xychart-beta",
+        "  title \"분기별 추이\"",
+        "  x-axis [Q1, Q2, Q3]",
+        "  bar [10, 25, 40]",
+        "```",
+        "",
+        "```mermaid",
+        "flowchart LR",
+        "  A[Start] --> B[End]",
+        "```",
+      ].join("\n");
+      const s = window.__TEST_STATE__;
+      s.deltaListener({
+        kind: "turn_completed",
+        channel_id: "ch-main",
+        message: {
+          seq: 20,
+          channel_id: "ch-main",
+          sender_id: "human",
+          kind: "human",
+          text: "비교 차트와 요약 부탁해요",
+          created_at_ms: Date.now() + 30,
+        },
+      });
+      s.deltaListener({
+        kind: "turn_completed",
+        channel_id: "ch-main",
+        bot_id: "bot-research",
+        mood: "idle",
+        message: {
+          seq: 21,
+          channel_id: "ch-main",
+          sender_id: "bot-research",
+          kind: "bot",
+          reply_to_seq: 20,
+          text: chartReply,
+          created_at_ms: Date.now() + 31,
+        },
+      });
+      s.deltaListener({
+        kind: "turn_completed",
+        channel_id: "ch-main",
+        bot_id: "bot-reviewer",
+        mood: "idle",
+        message: {
+          seq: 22,
+          channel_id: "ch-main",
+          sender_id: "bot-reviewer",
+          kind: "bot",
+          reply_to_seq: 20,
+          text: "리뷰 결과 **핵심 요약**과 `코드` 확인 완료",
+          created_at_ms: Date.now() + 32,
+        },
+      });
+      s.deltaListener({
+        kind: "turn_completed",
+        channel_id: "ch-main",
+        bot_id: "bot-research",
+        mood: "idle",
+        message: {
+          seq: 23,
+          channel_id: "ch-main",
+          sender_id: "bot-research",
+          kind: "room_result",
+          reply_to_seq: 20,
+          text: "",
+          room_result: {
+            mode: "review",
+            members: [
+              { bot_id: "bot-research", state: "answered", seq: 21 },
+              { bot_id: "bot-reviewer", state: "answered", seq: 22 },
+            ],
+          },
+          created_at_ms: Date.now() + 33,
+        },
+      });
+    });
+    const chartBubble = page.locator('#transcript-items .bots-msg[data-seq="21"]');
+    await chartBubble.locator(".bots-md-chart-canvas canvas").first().waitFor({ timeout: slow(5000) });
+    await chartBubble.locator("svg.mmd").first().waitFor({ timeout: slow(5000) });
+    await page.waitForFunction(() => {
+      const canvases = [...document.querySelectorAll('#transcript-items .bots-msg[data-seq="21"] .bots-md-chart-canvas canvas')];
+      return canvases.length >= 2 && canvases.every((c) => c.width > 0 && c.height > 0);
+    }, null, { timeout: slow(5000) });
+
+    const stats = await page.evaluate(() => {
+      const bubble = document.querySelector('#transcript-items .bots-msg[data-seq="21"]');
+      const canvases = [...bubble.querySelectorAll(".bots-md-chart-canvas canvas")];
+      const tables = [...bubble.querySelectorAll(".bots-md-chart-table table")];
+      const svgText = bubble.querySelector("svg.mmd")?.textContent ?? "";
+      const resultMsg = document.querySelector('#transcript-items .bots-msg[data-seq="23"]');
+      const details = resultMsg?.querySelector("details");
+      const strongs = [...(resultMsg?.querySelectorAll(".bots-room-comparison .bots-md strong") ?? [])].map((n) => n.textContent);
+      return {
+        canvasCount: canvases.length,
+        tableRows: tables.map((tbl) => tbl.querySelectorAll("tbody tr").length),
+        svgHasStart: svgText.includes("Start"),
+        resultOpen: details?.open === true,
+        resultStrongs: strongs,
+      };
+    });
+    expect(
+      stats.canvasCount >= 2 && stats.tableRows.every((n) => n >= 3) && stats.svgHasStart,
+      `charts & diagrams: expected >=2 canvases, accessible table rows, and Start SVG node: ${JSON.stringify(stats)}`,
+    );
+    expect(
+      stats.resultOpen && stats.resultStrongs.includes("핵심 요약"),
+      `room_result: review comparison card must open automatically and render markdown: ${JSON.stringify(stats)}`,
+    );
+  }, "&discussion");
+}
+
 async function checkRoomReturns(page, baseUrl) {
   const main = page.locator('.bots-channel-btn[data-channel-id="ch-main"]');
   const design = page.locator('.bots-channel-btn[data-channel-id="ch-design"]');
@@ -12245,6 +12542,7 @@ async function main() {
   await checkBotDraftRecovery(page, baseUrl);
   await checkRoomReturns(page, baseUrl);
   await checkBots213bFixes(page, baseUrl);
+  await checkBotsRoomUxAndCharts(page, baseUrl);
   assert(errors.length === 0, `browser errors encountered:\n${errors.join("\n")}`);
 
   await browser.close();

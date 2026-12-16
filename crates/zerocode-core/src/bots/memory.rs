@@ -205,19 +205,6 @@ impl MemoryDocument {
         evicted
     }
 
-    /// Appends a note to `open_threads` and compacts immediately to [`MAX_MEMORY_BYTES`],
-    /// truncating an individually oversized entry on a safe UTF-8 boundary so it still fits
-    /// without wiping unrelated facts.
-    pub fn push_open_thread_bounded(&mut self, note: &str, max_bytes: usize) -> usize {
-        let base_overhead = Self::default().render().len() + 3;
-        let max_single = max_bytes.saturating_sub(base_overhead);
-        let bounded_note = truncate_utf8(note.trim(), max_single);
-        if !bounded_note.is_empty() {
-            self.open_threads.push(bounded_note.to_string());
-        }
-        self.compact_to_budget(max_bytes)
-    }
-
     /// Appends `items` into the matching memory section, deduplicating case-insensitively
     /// (after trimming) against existing entries and within `items`, compacts to `max_bytes`,
     /// and returns the count of newly inserted items (`0` if all were already present).
@@ -290,7 +277,7 @@ pub struct TurnContextCursor {
     pub compaction_epoch: u64,
 }
 
-/// Output of [`compile_turn_context`] separating the cache-pinned prefix from
+/// Output of [`compile_turn_context_for_session`] separating the cache-pinned prefix from
 /// conditional working-memory updates.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CompiledTurnContext {
@@ -299,17 +286,6 @@ pub struct CompiledTurnContext {
     pub reanchored: bool,
     pub role_hash: u64,
     pub memory_hash: u64,
-}
-
-/// Compiles the prompt for a bot session that has already seen the cursor's context.
-#[must_use]
-pub fn compile_turn_context(
-    role: &RoleDocument,
-    memory: &MemoryDocument,
-    cursor: &mut TurnContextCursor,
-    force_reanchor: bool,
-) -> CompiledTurnContext {
-    compile_turn_context_for_session(role, memory, cursor, force_reanchor, false)
 }
 
 /// Compiles the 2-layer Bot turn prompt context:
@@ -433,14 +409,6 @@ mod tests {
         assert!(evicted > 0);
         assert!(doc.render().len() <= MAX_MEMORY_BYTES);
 
-        // Oversized Korean single line must truncate at a valid UTF-8 boundary.
-        let mut single = MemoryDocument::default();
-        let huge_korean = "힣".repeat(3_000);
-        single.push_open_thread_bounded(&huge_korean, 1_024);
-        assert_eq!(single.rendered_len(), single.render().len());
-        assert!(single.render().len() <= 1_024);
-        assert_eq!(single.open_threads.len(), 1);
-
         // Sole oversized existing fact directly calling compact_to_budget must truncate rather than drop.
         let mut sole = MemoryDocument::default();
         sole.confirmed_facts.push("가".repeat(500));
@@ -460,26 +428,28 @@ mod tests {
             .push("Phase 1 is pure core".to_string());
 
         let mut cursor = TurnContextCursor::default();
-        let turn1 = compile_turn_context(&role, &memory, &mut cursor, false);
+        let turn1 = compile_turn_context_for_session(&role, &memory, &mut cursor, false, false);
         assert!(turn1.dynamic_memory_delta.is_some());
         assert!(turn1.reanchored);
 
         for _ in 0..10 {
-            let warm = compile_turn_context(&role, &memory, &mut cursor, false);
+            let warm = compile_turn_context_for_session(&role, &memory, &mut cursor, false, false);
             assert_eq!(warm.static_role_prefix, turn1.static_role_prefix);
             assert_eq!(warm.dynamic_memory_delta, None);
             assert!(!warm.reanchored);
         }
 
         // Compaction triggers re-anchor with identical prefix and updated epoch.
-        let post_compact = compile_turn_context(&role, &memory, &mut cursor, true);
+        let post_compact =
+            compile_turn_context_for_session(&role, &memory, &mut cursor, true, false);
         assert_eq!(post_compact.static_role_prefix, turn1.static_role_prefix);
         assert!(post_compact.dynamic_memory_delta.is_some());
         assert!(post_compact.reanchored);
         assert_eq!(cursor.compaction_epoch, 1);
 
         // Warm turn immediately after re-anchor returns to zero delta.
-        let warm_after = compile_turn_context(&role, &memory, &mut cursor, false);
+        let warm_after =
+            compile_turn_context_for_session(&role, &memory, &mut cursor, false, false);
         assert_eq!(warm_after.dynamic_memory_delta, None);
         assert!(!warm_after.reanchored);
     }

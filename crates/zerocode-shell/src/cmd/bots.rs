@@ -306,11 +306,12 @@ pub(crate) struct BotDeltaEvent {
     pub(crate) from_account: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) to_account: Option<String>,
-    pub(crate) runtime_budget: RuntimeBudgetSnapshot,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) runtime_budget: Option<RuntimeBudgetSnapshot>,
 }
 
 impl BotDeltaEvent {
-    fn new(kind: &'static str, runtime_budget: RuntimeBudgetSnapshot) -> Self {
+    fn new(kind: &'static str) -> Self {
         Self {
             kind,
             started_at_ms: None,
@@ -333,7 +334,7 @@ impl BotDeltaEvent {
             channel_info: None,
             from_account: None,
             to_account: None,
-            runtime_budget,
+            runtime_budget: None,
         }
     }
 }
@@ -546,23 +547,23 @@ fn emit_bots_delta_keyed(
 fn emit_bots_delta(app: &AppHandle, state: &AppState, delta: BotDeltaEvent, force: bool) -> bool {
     let channel_id = delta.channel_id.as_deref().unwrap_or("");
     let bot_id = delta.bot_id.as_deref().unwrap_or("");
-    if matches!(delta.kind, "turn_streaming" | "bot_mood") && !bot_id.is_empty() {
+    let live = if matches!(delta.kind, "turn_streaming" | "bot_mood") && !bot_id.is_empty() {
         let mood = delta.mood.unwrap_or(BotMood::Working);
-        if mood == BotMood::Working || mood == BotMood::Waiting {
-            state.bots().record_live_snapshot(
-                channel_id,
-                bot_id,
+        (mood == BotMood::Working || mood == BotMood::Waiting).then(|| {
+            (
                 mood,
                 delta.activity,
                 delta.activity_target.clone(),
                 delta.live_text.clone(),
-            );
-        }
-    }
+            )
+        })
+    } else {
+        None
+    };
     let now_ms = epoch_ms_now();
     if !state
         .bots()
-        .should_emit_live_delta(channel_id, bot_id, now_ms, force)
+        .record_and_check_live_delta(channel_id, bot_id, live, now_ms, force)
     {
         return false;
     }
@@ -577,7 +578,7 @@ pub(crate) fn notify_ide_work(app: &AppHandle, state: &AppState, message: Channe
         BotDeltaEvent {
             channel_id: Some(message.channel_id.clone()),
             message: Some(message),
-            ..BotDeltaEvent::new("ide_work", state.bots().budget_snapshot())
+            ..BotDeltaEvent::new("ide_work")
         },
         true,
     );
@@ -613,7 +614,6 @@ fn emit_relay_delta(app: &AppHandle, state: &AppState, channel_id: &str, delta: 
         channel_id: &'a str,
         #[serde(flatten)]
         delta: RelayDelta<'a>,
-        runtime_budget: RuntimeBudgetSnapshot,
     }
 
     emit_bots_delta_keyed(
@@ -621,11 +621,7 @@ fn emit_relay_delta(app: &AppHandle, state: &AppState, channel_id: &str, delta: 
         state,
         channel_id,
         "",
-        Update {
-            channel_id,
-            delta,
-            runtime_budget: state.bots().budget_snapshot(),
-        },
+        Update { channel_id, delta },
         true,
     );
 }
@@ -746,9 +742,9 @@ pub(crate) fn collect_account_options(
 }
 
 fn provider_supports_effort(provider: BotProvider) -> bool {
-    !matches!(
+    matches!(
         provider,
-        BotProvider::Codex | BotProvider::ZoEndpoint | BotProvider::Acp
+        BotProvider::Claude | BotProvider::Codex | BotProvider::Antigravity
     )
 }
 
@@ -1402,7 +1398,7 @@ pub(crate) fn bots_create_room(
         &state,
         BotDeltaEvent {
             channel_id: Some(info.id.clone()),
-            ..BotDeltaEvent::new("channel_created", state.bots().budget_snapshot())
+            ..BotDeltaEvent::new("channel_created")
         },
         true,
     );
@@ -1488,7 +1484,7 @@ pub(crate) fn bots_delete_channel(
         &state,
         BotDeltaEvent {
             channel_id: Some(channel_id),
-            ..BotDeltaEvent::new("channel_deleted", state.bots().budget_snapshot())
+            ..BotDeltaEvent::new("channel_deleted")
         },
         true,
     );
@@ -1518,7 +1514,7 @@ pub(crate) fn bots_clear_channel(
         &state,
         BotDeltaEvent {
             channel_id: Some(channel_id),
-            ..BotDeltaEvent::new("channel_cleared", state.bots().budget_snapshot())
+            ..BotDeltaEvent::new("channel_cleared")
         },
         true,
     );
@@ -1598,7 +1594,7 @@ pub(crate) fn bots_fork_channel(
         BotDeltaEvent {
             channel_id: Some(info.id.clone()),
             channel_info: Some(info.clone()),
-            ..BotDeltaEvent::new("room_created", state.bots().budget_snapshot())
+            ..BotDeltaEvent::new("room_created")
         },
         true,
     );
@@ -1640,7 +1636,7 @@ pub(crate) fn bots_rewind_channel(
         BotDeltaEvent {
             channel_id: Some(channel_id),
             source_seq: Some(up_to_seq),
-            ..BotDeltaEvent::new("channel_rewound", state.bots().budget_snapshot())
+            ..BotDeltaEvent::new("channel_rewound")
         },
         true,
     );
@@ -1672,7 +1668,7 @@ pub(crate) fn bots_undo_rewind_channel(
         &state,
         BotDeltaEvent {
             channel_id: Some(channel_id),
-            ..BotDeltaEvent::new("channel_rewound", state.bots().budget_snapshot())
+            ..BotDeltaEvent::new("channel_rewound")
         },
         true,
     );
@@ -2174,7 +2170,7 @@ pub(crate) fn bots_create(
         BotDeltaEvent {
             bot_id: Some(spec.id.clone()),
             mood: Some(spec.appearance.mood),
-            ..BotDeltaEvent::new("bot_created", state.bots().budget_snapshot())
+            ..BotDeltaEvent::new("bot_created")
         },
         true,
     );
@@ -2239,7 +2235,7 @@ pub(crate) fn bots_update(
         BotDeltaEvent {
             bot_id: Some(spec.id.clone()),
             mood: Some(spec.appearance.mood),
-            ..BotDeltaEvent::new("bot_updated", state.bots().budget_snapshot())
+            ..BotDeltaEvent::new("bot_updated")
         },
         true,
     );
@@ -2285,7 +2281,7 @@ pub(crate) fn bots_set_yolo(
         BotDeltaEvent {
             bot_id: Some(spec.id.clone()),
             mood: Some(spec.appearance.mood),
-            ..BotDeltaEvent::new("bot_updated", state.bots().budget_snapshot())
+            ..BotDeltaEvent::new("bot_updated")
         },
         true,
     );
@@ -2340,7 +2336,7 @@ pub(crate) fn bots_delete(
         &state,
         BotDeltaEvent {
             bot_id: Some(bot_id),
-            ..BotDeltaEvent::new("bot_deleted", state.bots().budget_snapshot())
+            ..BotDeltaEvent::new("bot_deleted")
         },
         true,
     );
@@ -2665,7 +2661,7 @@ fn complete_bot_turn_and_notify(
             bot_id: Some(bot_id.to_string()),
             channel_id: Some(channel_id.to_string()),
             mood: Some(final_mood),
-            ..BotDeltaEvent::new("bot_mood", state.bots().budget_snapshot())
+            ..BotDeltaEvent::new("bot_mood")
         },
         true,
     );
@@ -3310,7 +3306,7 @@ pub(crate) fn pick_wire_option(ask: &wire_runtime::WireAsk, allow: bool) -> Opti
 pub(crate) const CHAT_TONE: &str = "[CHAT TONE]\n\
 This is a group chat, so reply the way a person does in one.\n\
 Keep greetings and casual remarks short: one to three sentences.\n\
-When you are asked for research, code or analysis, still give the full, structured answer.";
+For research, code or analysis, give a full, structured answer (use ```chart JSON or ```mermaid).";
 
 fn assemble_turn_prompt(
     static_role_prefix: &str,
@@ -3448,7 +3444,7 @@ fn execute_antigravity_turn(
 
     // chosen, not measured: single Antigravity CLI turn timeout; the outer process guard adds 5s
     // grace so clean CLI timeouts finish before hard tree kill
-    const ANTIGRAVITY_PRINT_TIMEOUT_SECS: u64 = 120;
+    const ANTIGRAVITY_PRINT_TIMEOUT_SECS: u64 = 300;
     const ANTIGRAVITY_TURN_TIMEOUT: Duration =
         Duration::from_secs(ANTIGRAVITY_PRINT_TIMEOUT_SECS + 5);
     let print_timeout_arg = format!("{ANTIGRAVITY_PRINT_TIMEOUT_SECS}s");
@@ -3573,7 +3569,7 @@ fn execute_antigravity_turn(
                             live_text: (!acc.live_text.is_empty()).then(|| acc.live_text.clone()),
                             activity: Some(acc.activity),
                             activity_target: acc.activity_target.clone(),
-                            ..BotDeltaEvent::new("turn_streaming", state.bots().budget_snapshot())
+                            ..BotDeltaEvent::new("turn_streaming")
                         },
                         activity_changed,
                     );
@@ -3886,12 +3882,19 @@ fn run_warm_wire_turn(
         )
     };
 
+    let effort_opt = bot
+        .binding
+        .effort
+        .as_deref()
+        .map(str::trim)
+        .filter(|e| !e.is_empty());
     if !is_warm
         && set_model_after_start
         && let Some(model) = model_opt
     {
         let _ = session.set_model(model);
     }
+    wire_runtime::remember_tuning(&session, model_opt, effort_opt);
     session.send_with_images(&prompt_text, spec.sources.images)?;
 
     let port = LiveWire {
@@ -3907,13 +3910,8 @@ fn run_warm_wire_turn(
         current_activity: Mutex::new((BotActivityKind::Thinking, None)),
         emitted_output: std::sync::atomic::AtomicBool::new(false),
     };
-    let reply_text = match drive_wire_turn(&port, cancel, WIRE_TURN_LIMIT).map_err(|stop| {
-        stop.into_turn_error(&bot.id).with_emitted_output(
-            port.emitted_output
-                .load(std::sync::atomic::Ordering::Relaxed),
-        )
-    })? {
-        WireEnd::Finished { status, turns } => {
+    let reply_text = match drive_wire_turn(&port, cancel, WIRE_TURN_LIMIT) {
+        Ok(WireEnd::Finished { status, turns }) => {
             let has_output = port
                 .emitted_output
                 .load(std::sync::atomic::Ordering::Relaxed)
@@ -3925,7 +3923,7 @@ fn run_warm_wire_turn(
                 .map_err(|err| TurnError::from(err).with_emitted_output(has_output))?
         }
         // No words of the bot's: the transcript keeps a handoff (`reply_kind`).
-        WireEnd::TakenOver => {
+        Ok(WireEnd::TakenOver) => {
             return Ok(TurnResult {
                 text: String::new(),
                 metrics: BotTurnMetrics {
@@ -3936,6 +3934,34 @@ fn run_warm_wire_turn(
                     ..BotTurnMetrics::default()
                 },
             });
+        }
+        Err(stop) => {
+            // Preserve the warm process across clean stop/timeout interrupts so Retry skips cold boot.
+            if lease_guard.parked_in_pool
+                && matches!(stop, WireStop::Cancelled | WireStop::TimedOut { .. })
+                && let Ok(after_interrupt) = wire_runtime::log_of(&session, log_after)
+                && after_interrupt.status == "idle"
+                && session.running()
+            {
+                let evicted = state.bots().park_warm_session(
+                    &pool_key,
+                    u64::from(session.id),
+                    highest_seq,
+                    memory_hash,
+                    after_interrupt.next,
+                    Instant::now(),
+                );
+                let was_evicted = evicted.contains(&u64::from(session.id));
+                stop_warm_sessions(wires, evicted);
+                if !was_evicted {
+                    lease_guard.keep_warm = true;
+                    maybe_spawn_warm_reaper(app, state);
+                }
+            }
+            return Err(stop.into_turn_error(&bot.id).with_emitted_output(
+                port.emitted_output
+                    .load(std::sync::atomic::Ordering::Relaxed),
+            ));
         }
     };
 
@@ -3977,9 +4003,12 @@ fn run_warm_wire_turn(
     })
 }
 
-/// How long a wire turn may run on its own clock, counted from its prompt.
+/// How long a wire turn may stall without observable progress, counted from its prompt or last activity.
 /// The time the person spends deciding on a card is not on that clock.
 const WIRE_TURN_LIMIT: Duration = Duration::from_secs(120);
+
+/// Hard total wall-clock ceiling for an actively progressing wire turn (excluding person approval waits).
+const WIRE_MAX_WALL_LIMIT: Duration = Duration::from_secs(600);
 
 /// How long the person has to answer a card before the turn is given up.
 const APPROVAL_LIMIT: Duration = Duration::from_secs(300);
@@ -4128,10 +4157,18 @@ pub(crate) fn drive_wire_turn(
     cancel: &TurnCancel,
     turn_time: Duration,
 ) -> Result<WireEnd, WireStop> {
-    let mut deadline = port.now() + turn_time;
+    let started = port.now();
+    let mut deadline = started + turn_time;
+    let wall_cap = if turn_time < WIRE_TURN_LIMIT {
+        turn_time
+    } else {
+        WIRE_MAX_WALL_LIMIT
+    };
+    let mut hard_deadline = started + wall_cap;
     let mut saw_active = false;
     let mut last_live_text = String::new();
     let mut last_activity: Option<(BotActivityKind, Option<String>)> = None;
+    let mut last_progress: Option<(usize, usize, usize, usize)> = None;
     let mut handled_asks: HashSet<String> = HashSet::new();
     loop {
         if cancel.is_cancelled() {
@@ -4142,6 +4179,18 @@ pub(crate) fn drive_wire_turn(
         if matches!(log.status, "working" | "starting") {
             saw_active = true;
         }
+        let progress = (
+            log.turns.len(),
+            log.turns.last().map_or(0, |t| t.text.len()),
+            log.live.len(),
+            log.live.iter().map(|s| s.text.len()).sum::<usize>(),
+        );
+        if let Some(prev) = last_progress
+            && progress != prev
+        {
+            deadline = (port.now() + turn_time).min(hard_deadline);
+        }
+        last_progress = Some(progress);
         let current_activity = if !log.asks.is_empty() {
             Some((BotActivityKind::WaitingApproval, None))
         } else if log
@@ -4198,7 +4247,9 @@ pub(crate) fn drive_wire_turn(
             let waiting_since = port.now();
             let reply = port.ask_person(ask);
             // What the person spent deciding is not time the turn ran.
+            let waited = port.now().saturating_duration_since(waiting_since);
             deadline += port.now().saturating_duration_since(waiting_since);
+            hard_deadline += waited;
             match reply {
                 PersonReply::Allowed(answers) if ask.kind == "question" => {
                     port.answer(ask, None, &answers, None)?;
@@ -4347,7 +4398,7 @@ impl WireTurnPort for LiveWire<'_> {
                 live_text: Some(live_text.to_string()),
                 activity: Some(activity),
                 activity_target,
-                ..BotDeltaEvent::new("turn_streaming", self.state.bots().budget_snapshot())
+                ..BotDeltaEvent::new("turn_streaming")
             },
             false,
         )
@@ -4376,7 +4427,7 @@ impl WireTurnPort for LiveWire<'_> {
                 mood: Some(BotMood::Working),
                 activity: Some(activity),
                 activity_target: target_owned,
-                ..BotDeltaEvent::new("turn_streaming", self.state.bots().budget_snapshot())
+                ..BotDeltaEvent::new("turn_streaming")
             },
             true,
         );
@@ -4418,7 +4469,7 @@ impl WireTurnPort for LiveWire<'_> {
                 channel_id: Some(self.channel_id.to_string()),
                 mood: Some(BotMood::Waiting),
                 approval: Some(approval.clone()),
-                ..BotDeltaEvent::new("approval_requested", self.state.bots().budget_snapshot())
+                ..BotDeltaEvent::new("approval_requested")
             },
             true,
         );
@@ -4438,7 +4489,7 @@ impl WireTurnPort for LiveWire<'_> {
                     bot_id: Some(self.bot.id.clone()),
                     channel_id: Some(self.channel_id.to_string()),
                     approval: Some(expired),
-                    ..BotDeltaEvent::new("approval_resolved", self.state.bots().budget_snapshot())
+                    ..BotDeltaEvent::new("approval_resolved")
                 },
                 true,
             );
@@ -4597,7 +4648,7 @@ fn execute_bot_turn_for_spec(
             mood: Some(BotMood::Working),
             live_text: None,
             activity: Some(BotActivityKind::Thinking),
-            ..BotDeltaEvent::new("turn_streaming", state.bots().budget_snapshot())
+            ..BotDeltaEvent::new("turn_streaming")
         },
         true,
     );
@@ -4682,10 +4733,7 @@ fn execute_bot_turn_for_spec(
                                     channel_id: Some(channel_id.to_string()),
                                     from_account: Some(primary.clone()),
                                     to_account: Some(backup.clone()),
-                                    ..BotDeltaEvent::new(
-                                        "account_failover",
-                                        state.bots().budget_snapshot(),
-                                    )
+                                    ..BotDeltaEvent::new("account_failover")
                                 },
                                 true,
                             );
@@ -4720,10 +4768,7 @@ fn execute_bot_turn_for_spec(
                                 channel_id: Some(channel_id.to_string()),
                                 from_account: Some(selected.clone()),
                                 to_account: Some(bound.clone()),
-                                ..BotDeltaEvent::new(
-                                    "account_failover",
-                                    state.bots().budget_snapshot(),
-                                )
+                                ..BotDeltaEvent::new("account_failover")
                             },
                             true,
                         );
@@ -4795,7 +4840,7 @@ fn execute_bot_turn_for_spec(
                         mood: Some(BotMood::Working),
                         live_text: Some(String::new()),
                         activity: Some(BotActivityKind::Thinking),
-                        ..BotDeltaEvent::new("turn_streaming", state.bots().budget_snapshot())
+                        ..BotDeltaEvent::new("turn_streaming")
                     },
                     true,
                 );
@@ -4807,7 +4852,7 @@ fn execute_bot_turn_for_spec(
                         channel_id: Some(channel_id.to_string()),
                         from_account: Some(failed),
                         to_account: Some(next_backup.clone()),
-                        ..BotDeltaEvent::new("account_failover", state.bots().budget_snapshot())
+                        ..BotDeltaEvent::new("account_failover")
                     },
                     true,
                 );
@@ -4866,7 +4911,7 @@ fn execute_endpoint_turn(
                 mood: Some(BotMood::Working),
                 live_text: Some(live.to_string()),
                 activity: Some(BotActivityKind::WritingReply),
-                ..BotDeltaEvent::new("turn_streaming", state.bots().budget_snapshot())
+                ..BotDeltaEvent::new("turn_streaming")
             },
             true,
         );
@@ -5053,10 +5098,7 @@ pub(crate) fn spawn_bots_routine_loop(app: AppHandle) {
                                     channel_id: Some(action.channel_id),
                                     mood: Some(BotMood::Responded),
                                     message: Some(msg),
-                                    ..BotDeltaEvent::new(
-                                        "routine_completed",
-                                        state.bots().budget_snapshot(),
-                                    )
+                                    ..BotDeltaEvent::new("routine_completed")
                                 },
                                 true,
                             );
@@ -5677,7 +5719,7 @@ fn emit_discussion_progress_with(
             discussion_completed: Some(completed),
             discussion_total: Some(total),
             active_bot_ids: Some(active_bot_ids),
-            ..BotDeltaEvent::new("discussion_progress", runtime.budget_snapshot())
+            ..BotDeltaEvent::new("discussion_progress")
         },
         true,
     );
@@ -5707,9 +5749,9 @@ fn emit_discussion_progress(
 
 /// Maximum wait for a busy room member's worker slot before skipping that member for the round.
 /// Chosen, not measured: prevents a busy peer from blocking room discussion indefinitely while letting available peers finish.
-const PARALLEL_SLOT_WAIT_LIMIT: Duration = Duration::from_secs(60);
-// chosen, not measured: fast wakeup when a sibling finishes without spinning CPU
-const PARALLEL_SLOT_POLL_INTERVAL: Duration = Duration::from_millis(50);
+const PARALLEL_SLOT_WAIT_LIMIT: Duration = Duration::from_secs(300);
+// chosen, not measured: condvar poll slice so cancellation wakes promptly without busy spinning
+const PARALLEL_SLOT_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum MemberSlotWaitError {
@@ -5733,13 +5775,14 @@ pub(crate) fn acquire_discussion_slot_with_wait(
         if disc_cancel.is_cancelled() {
             return Err(MemberSlotWaitError::Cancelled);
         }
-        match runtime.begin_discussion_member_turn(channel_id, bot, epoch_ms_now()) {
+        match runtime.begin_readonly_discussion_member_turn(channel_id, bot, epoch_ms_now()) {
             Ok(cancel) => return Ok(cancel),
             Err(TurnAdmissionError::TransientBusy(_)) => {
-                if Instant::now() >= deadline {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
                     return Err(MemberSlotWaitError::SlotTimedOut);
                 }
-                std::thread::sleep(PARALLEL_SLOT_POLL_INTERVAL);
+                runtime.wait_for_slot_change(remaining.min(PARALLEL_SLOT_POLL_INTERVAL));
             }
             Err(TurnAdmissionError::Rejected(_)) => return Err(MemberSlotWaitError::Busy),
         }
@@ -5833,7 +5876,7 @@ pub(crate) fn run_parallel_discussion_wave_turn_with(
                 message,
                 error_kind: Some(error_kind),
                 trigger_seq: Some(ctx.trigger_seq),
-                ..BotDeltaEvent::new("turn_failed", host.runtime.budget_snapshot())
+                ..BotDeltaEvent::new("turn_failed")
             },
             true,
         );
@@ -5956,7 +5999,7 @@ pub(crate) fn run_parallel_discussion_wave_turn_with(
                     channel_id: Some(ctx.channel_id.to_owned()),
                     mood: Some(BotMood::Responded),
                     message: Some(msg),
-                    ..BotDeltaEvent::new("turn_completed", host.runtime.budget_snapshot())
+                    ..BotDeltaEvent::new("turn_completed")
                 },
                 true,
             );
@@ -6152,7 +6195,7 @@ fn run_parallel_discussion_after_chair(
             BotDeltaEvent {
                 channel_id: Some(channel_id.to_owned()),
                 message: Some(row.clone()),
-                ..BotDeltaEvent::new("room_result", state.bots().budget_snapshot())
+                ..BotDeltaEvent::new("room_result")
             },
             true,
         );
@@ -6413,7 +6456,7 @@ fn run_human_message_turn(
                 channel_id: Some(channel_id.to_string()),
                 mood: Some(BotMood::Working),
                 message: Some(human_msg.clone()),
-                ..BotDeltaEvent::new("queued_turn_started", state.bots().budget_snapshot())
+                ..BotDeltaEvent::new("queued_turn_started")
             },
             true,
         );
@@ -6426,7 +6469,7 @@ fn run_human_message_turn(
                 bot_id: Some(bot.id.clone()),
                 channel_id: Some(channel_id.to_string()),
                 message: Some(human_msg.clone()),
-                ..BotDeltaEvent::new("human_message", state.bots().budget_snapshot())
+                ..BotDeltaEvent::new("human_message")
             },
             true,
         );
@@ -6502,7 +6545,7 @@ fn run_human_message_turn(
                         channel_id: Some(channel_id.to_string()),
                         mood: Some(BotMood::Idle),
                         message: Some(human_msg),
-                        ..BotDeltaEvent::new("turn_cancelled", state.bots().budget_snapshot())
+                        ..BotDeltaEvent::new("turn_cancelled")
                     },
                     true,
                 );
@@ -6519,7 +6562,7 @@ fn run_human_message_turn(
                         mood: Some(BotMood::Failed),
                         error_kind: Some(err_kind),
                         trigger_seq: Some(human_msg.seq),
-                        ..BotDeltaEvent::new("turn_failed", state.bots().budget_snapshot())
+                        ..BotDeltaEvent::new("turn_failed")
                     },
                     true,
                 );
@@ -6557,7 +6600,7 @@ fn run_human_message_turn(
                 mood: Some(BotMood::Failed),
                 error_kind: Some(error.error_kind()),
                 trigger_seq: Some(human_msg.seq),
-                ..BotDeltaEvent::new("turn_failed", state.bots().budget_snapshot())
+                ..BotDeltaEvent::new("turn_failed")
             },
             true,
         );
@@ -6610,7 +6653,7 @@ fn run_human_message_turn(
                 channel_id: Some(channel_id.to_string()),
                 mood: Some(BotMood::Idle),
                 message: Some(human_msg),
-                ..BotDeltaEvent::new("turn_cancelled", state.bots().budget_snapshot())
+                ..BotDeltaEvent::new("turn_cancelled")
             },
             true,
         );
@@ -6626,7 +6669,7 @@ fn run_human_message_turn(
             channel_id: Some(channel_id.to_string()),
             mood: Some(BotMood::Responded),
             message: Some(bot_msg.clone()),
-            ..BotDeltaEvent::new("turn_completed", state.bots().budget_snapshot())
+            ..BotDeltaEvent::new("turn_completed")
         },
         true,
     );
@@ -6654,10 +6697,16 @@ fn run_human_message_turn(
             Some(mut run),
             Some(outcome @ (ChairTriageOutcome::Each(_) | ChairTriageOutcome::Discuss)),
         ) => {
-            run.mode = if matches!(outcome, ChairTriageOutcome::Each(_)) {
+            let is_each = matches!(outcome, ChairTriageOutcome::Each(_));
+            run.mode = if is_each {
                 RoomMode::Everyone
             } else {
                 RoomMode::Discuss
+            };
+            let next_sources = if is_each {
+                sources.follow_up()
+            } else {
+                sources
             };
             return run_parallel_discussion_after_chair(
                 app,
@@ -6670,7 +6719,7 @@ fn run_human_message_turn(
                 human_msg,
                 Some(bot_msg),
                 run,
-                sources,
+                next_sources,
                 None,
             );
         }
@@ -6799,7 +6848,7 @@ fn unrun_share_line(
             message: Some(message.clone()),
             error_kind: Some(BotTurnErrorKind::ExecutionFailed),
             trigger_seq: Some(reply_to_seq),
-            ..BotDeltaEvent::new("peer_turn_failed", state.bots().budget_snapshot())
+            ..BotDeltaEvent::new("peer_turn_failed")
         },
         true,
     );
@@ -6949,14 +6998,11 @@ fn run_relay_hops(
                     message: Some(message.clone()),
                     error_kind: (!ran).then_some(err_kind).flatten(),
                     trigger_seq: (!ran).then_some(hop.reply_to_seq),
-                    ..BotDeltaEvent::new(
-                        if ran {
-                            "peer_reply"
-                        } else {
-                            "peer_turn_failed"
-                        },
-                        state.bots().budget_snapshot(),
-                    )
+                    ..BotDeltaEvent::new(if ran {
+                        "peer_reply"
+                    } else {
+                        "peer_turn_failed"
+                    })
                 },
                 true,
             );
@@ -7134,7 +7180,6 @@ fn emit_queue_updated(app: &AppHandle, state: &AppState, bot_id: Option<&str>) {
         kind: &'static str,
         bot_id: Option<&'a str>,
         queued_messages: Vec<QueuedHumanMessage>,
-        runtime_budget: RuntimeBudgetSnapshot,
     }
     emit_bots_delta_keyed(
         app,
@@ -7145,7 +7190,6 @@ fn emit_queue_updated(app: &AppHandle, state: &AppState, bot_id: Option<&str>) {
             kind: "queue_updated",
             bot_id,
             queued_messages: state.bots().queued_human_messages_snapshot(),
-            runtime_budget: state.bots().budget_snapshot(),
         },
         true,
     );
@@ -7236,7 +7280,7 @@ fn drain_human_queue(app: &AppHandle, state: &AppState, bot_id: &str) {
                 channel_id: Some(message.channel_id.clone()),
                 mood: Some(BotMood::Failed),
                 message: Some(message),
-                ..BotDeltaEvent::new("turn_completed", state.bots().budget_snapshot())
+                ..BotDeltaEvent::new("turn_completed")
             },
             true,
         );
@@ -7393,7 +7437,7 @@ pub(crate) fn bots_resolve_approval(
             bot_id: Some(resolved.bot_id.clone()),
             channel_id: Some(resolved.channel_id.clone()),
             approval: Some(resolved.clone()),
-            ..BotDeltaEvent::new("approval_resolved", state.bots().budget_snapshot())
+            ..BotDeltaEvent::new("approval_resolved")
         },
         true,
     );
@@ -7433,7 +7477,7 @@ fn cancel_bot_turn_in_channel(
                 bot_id: Some(card.bot_id.clone()),
                 channel_id: Some(channel_id.to_string()),
                 approval: Some(card),
-                ..BotDeltaEvent::new("approval_resolved", state.bots().budget_snapshot())
+                ..BotDeltaEvent::new("approval_resolved")
             },
             true,
         );
@@ -7456,7 +7500,7 @@ fn cancel_bot_turn_in_channel(
                 bot_id: Some(stopped_bot),
                 channel_id: Some(channel_id.to_string()),
                 mood: Some(BotMood::Idle),
-                ..BotDeltaEvent::new("turn_cancelled", state.bots().budget_snapshot())
+                ..BotDeltaEvent::new("turn_cancelled")
             },
             true,
         );
@@ -7497,7 +7541,7 @@ pub(crate) fn bots_take_control(
         BotDeltaEvent {
             bot_id: Some(bot_id.clone()),
             mood: Some(mood),
-            ..BotDeltaEvent::new("take_control", state.bots().budget_snapshot())
+            ..BotDeltaEvent::new("take_control")
         },
         true,
     );
@@ -7628,7 +7672,7 @@ pub(crate) fn bots_append_memory(
             channel_id: clean_channel,
             doc_kind: Some("memory"),
             source_seq,
-            ..BotDeltaEvent::new("doc_saved", state.bots().budget_snapshot())
+            ..BotDeltaEvent::new("doc_saved")
         },
         true,
     );
@@ -8069,7 +8113,7 @@ pub(crate) async fn bots_retry_turn(
                             bot_id: Some(bot.id.clone()),
                             channel_id: Some(channel_id.clone()),
                             mood: Some(BotMood::Idle),
-                            ..BotDeltaEvent::new("turn_cancelled", state.bots().budget_snapshot())
+                            ..BotDeltaEvent::new("turn_cancelled")
                         },
                         true,
                     );
@@ -8086,7 +8130,7 @@ pub(crate) async fn bots_retry_turn(
                             mood: Some(BotMood::Failed),
                             error_kind: Some(err_kind),
                             trigger_seq: Some(resolved_seq),
-                            ..BotDeltaEvent::new("turn_failed", state.bots().budget_snapshot())
+                            ..BotDeltaEvent::new("turn_failed")
                         },
                         true,
                     );
@@ -8124,7 +8168,7 @@ pub(crate) async fn bots_retry_turn(
                     bot_id: Some(bot.id.clone()),
                     channel_id: Some(channel_id.clone()),
                     mood: Some(BotMood::Idle),
-                    ..BotDeltaEvent::new("turn_cancelled", state.bots().budget_snapshot())
+                    ..BotDeltaEvent::new("turn_cancelled")
                 },
                 true,
             );
@@ -8141,7 +8185,7 @@ pub(crate) async fn bots_retry_turn(
                 channel_id: Some(channel_id.clone()),
                 mood: Some(BotMood::Responded),
                 message: Some(bot_msg.clone()),
-                ..BotDeltaEvent::new("turn_completed", state.bots().budget_snapshot())
+                ..BotDeltaEvent::new("turn_completed")
             },
             true,
         );
@@ -8253,7 +8297,7 @@ pub(crate) fn resolve_bot_approval_remote(
             bot_id: Some(resolved.bot_id.clone()),
             channel_id: Some(resolved.channel_id.clone()),
             approval: Some(resolved.clone()),
-            ..BotDeltaEvent::new("approval_resolved", state.bots().budget_snapshot())
+            ..BotDeltaEvent::new("approval_resolved")
         },
         true,
     );

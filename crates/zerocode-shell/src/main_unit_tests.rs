@@ -42649,6 +42649,132 @@ mod bot_turns {
         }
 
         #[test]
+        fn an_actively_progressing_wire_turn_slides_past_120s_while_stalls_time_out() {
+            struct AdvancingPort {
+                begun: Instant,
+                elapsed: std::cell::Cell<Duration>,
+                step: std::cell::Cell<usize>,
+                max_progress_steps: usize,
+                finish_after: Option<usize>,
+                interrupts: std::cell::Cell<usize>,
+            }
+            impl WireTurnPort for AdvancingPort {
+                fn log(&self) -> Result<WireLog, String> {
+                    let s = self.step.get();
+                    if self.finish_after == Some(s) {
+                        return Ok(WireLog {
+                            found: true,
+                            skipped: false,
+                            next: s as u64,
+                            turns: vec![said("Finished after sustained progress.")],
+                            status: "idle",
+                            asks: Vec::new(),
+                            live: Vec::new(),
+                            agent: "codex".to_string(),
+                            protocol: "app-server",
+                            model: None,
+                            models: Vec::new(),
+                            mode: None,
+                            modes: Vec::new(),
+                            commands: Vec::new(),
+                            version: None,
+                            usage: None,
+                            tasks: Vec::new(),
+                            steer: false,
+                            session: None,
+                            continued_in: None,
+                        });
+                    }
+                    let progress = s.min(self.max_progress_steps);
+                    Ok(WireLog {
+                        found: true,
+                        skipped: false,
+                        next: progress as u64,
+                        turns: Vec::new(),
+                        status: "working",
+                        asks: Vec::new(),
+                        live: vec![WireLive {
+                            role: "thinking",
+                            text: ".".repeat(progress + 1),
+                            done: false,
+                        }],
+                        agent: "codex".to_string(),
+                        protocol: "app-server",
+                        model: None,
+                        models: Vec::new(),
+                        mode: None,
+                        modes: Vec::new(),
+                        commands: Vec::new(),
+                        version: None,
+                        usage: None,
+                        tasks: Vec::new(),
+                        steer: false,
+                        session: None,
+                        continued_in: None,
+                    })
+                }
+                fn answer(
+                    &self,
+                    _: &WireAsk,
+                    _: Option<&str>,
+                    _: &[Vec<String>],
+                    _: Option<&str>,
+                ) -> Result<(), String> {
+                    Ok(())
+                }
+                fn interrupt(&self) {
+                    self.interrupts.set(self.interrupts.get() + 1);
+                }
+                fn stream(&self, _: &str) -> bool {
+                    true
+                }
+                fn ask_person(&self, _: &WireAsk) -> PersonReply {
+                    PersonReply::Unanswered
+                }
+                fn now(&self) -> Instant {
+                    self.begun + self.elapsed.get()
+                }
+                fn rest(&self) {
+                    self.step.set(self.step.get() + 1);
+                    self.elapsed
+                        .set(self.elapsed.get() + Duration::from_secs(30));
+                }
+            }
+
+            // Progress every 30s for 210s (> 120s WIRE_TURN_LIMIT) finishes cleanly.
+            let active = AdvancingPort {
+                begun: Instant::now(),
+                elapsed: std::cell::Cell::new(Duration::ZERO),
+                step: std::cell::Cell::new(0),
+                max_progress_steps: 7,
+                finish_after: Some(7),
+                interrupts: std::cell::Cell::new(0),
+            };
+            assert_eq!(
+                finished_answer(drive_wire_turn(&active, &TurnCancel::default(), LIMIT)),
+                "Finished after sustained progress."
+            );
+            assert!(active.elapsed.get() >= Duration::from_secs(210));
+            assert_eq!(active.interrupts.get(), 0);
+
+            // Progress until 90s, then complete stall: times out 120s after last progress (210s).
+            let stalled = AdvancingPort {
+                begun: Instant::now(),
+                elapsed: std::cell::Cell::new(Duration::ZERO),
+                step: std::cell::Cell::new(0),
+                max_progress_steps: 3,
+                finish_after: None,
+                interrupts: std::cell::Cell::new(0),
+            };
+            assert_eq!(
+                stopped_by(drive_wire_turn(&stalled, &TurnCancel::default(), LIMIT)),
+                WireStop::TimedOut { secs: 120 }
+            );
+            assert_eq!(stalled.elapsed.get(), Duration::from_secs(210));
+            assert_eq!(stalled.interrupts.get(), 1);
+        }
+
+        #[test]
         fn a_card_nobody_answered_and_a_takeover_end_the_turn_as_they_always_did() {
             let ask = || approval_ask(1, &[("allow", "allow_once")]);
             let mut asking = scene("working");
@@ -42962,7 +43088,7 @@ mod bots_shared_context {
         };
         assert_eq!(codex.provider, BotProvider::Codex);
         assert_eq!(codex.wire_kind, BotWireKind::AppServer);
-        assert!(!codex.supports_effort && codex.supports_multiplexing);
+        assert!(codex.supports_effort && codex.supports_multiplexing);
         assert_eq!(claude.provider, BotProvider::Claude);
         assert_eq!(claude.wire_kind, BotWireKind::ClaudeStream);
         assert!(claude.supports_effort && !claude.supports_multiplexing);
@@ -43410,7 +43536,10 @@ mod bots_autogen {
             (route.provider, route.account_id),
             (BotProvider::Codex, None)
         );
-        assert_eq!((route.model.as_str(), route.effort), ("auto", None));
+        assert_eq!(
+            (route.model.as_str(), route.effort.as_deref()),
+            ("auto", Some("medium"))
+        );
     }
 
     #[test]

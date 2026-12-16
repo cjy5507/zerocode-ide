@@ -412,8 +412,6 @@ pub enum ChannelMessageKind {
     Objection,
     Clarification,
     Addition,
-    ApprovalRequest,
-    ApprovalResolution,
     SystemHandoff,
     /// A collaboration turn that did not run: its text is why — its fixed
     /// reason's word ([`TurnFailure::word`]) — not the bot's words.

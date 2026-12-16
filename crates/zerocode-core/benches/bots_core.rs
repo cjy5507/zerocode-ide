@@ -8,7 +8,7 @@ use std::time::Instant;
 use zerocode_core::bots::{
     MAX_ACTIVE_ROUTINES, MIN_INTERVAL_MS, MemoryDocument, RelayDecision, RelayGuardState,
     ResourceKey, ResourceLockTable, RoleDocument, RoutineScheduler, RoutineSpec, TurnContextCursor,
-    TurnHand, compile_turn_context,
+    TurnHand, compile_turn_context_for_session,
 };
 
 #[cfg(unix)]
@@ -55,16 +55,17 @@ fn bench_compile_turn_context() {
         .push("Track Phase 1 pure core verification gates.".to_string());
 
     let mut cursor = TurnContextCursor::default();
-    let cold = compile_turn_context(&role, &memory, &mut cursor, false);
+    let cold = compile_turn_context_for_session(&role, &memory, &mut cursor, false, false);
     assert!(cold.dynamic_memory_delta.is_some());
 
     let warm_iters: u128 = 50_000;
     let start_warm = Instant::now();
     for _ in 0..warm_iters {
-        let out = compile_turn_context(
+        let out = compile_turn_context_for_session(
             black_box(&role),
             black_box(&memory),
             black_box(&mut cursor),
+            false,
             false,
         );
         black_box(out);
@@ -74,11 +75,12 @@ fn bench_compile_turn_context() {
     let reanchor_iters: u128 = 10_000;
     let start_reanchor = Instant::now();
     for _ in 0..reanchor_iters {
-        let out = compile_turn_context(
+        let out = compile_turn_context_for_session(
             black_box(&role),
             black_box(&memory),
             black_box(&mut cursor),
             true,
+            false,
         );
         black_box(out);
     }
@@ -96,7 +98,7 @@ fn bench_compile_turn_context() {
 fn bench_relay_and_locks() {
     let mut guard = RelayGuardState::default();
     let mut locks = ResourceLockTable::default();
-    let key = ResourceKey::BrowserProfile("profile-a1".to_string());
+    let key = ResourceKey::WorkspacePath("/Users/dev/profile-a1".to_string());
     let cycles: u128 = 100_000;
     let start = Instant::now();
 

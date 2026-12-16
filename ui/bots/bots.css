@@ -558,6 +558,32 @@ body {
   font-weight: 600;
 }
 
+.bots-app[data-stage-kind="room"] #bots-list .bots-item[aria-current="true"] {
+  background: var(--surface-well);
+  border-color: var(--edge-mark);
+}
+
+.bots-app[data-stage-kind="room"] #bots-list .bots-item[aria-current="true"]::before {
+  display: none;
+}
+
+.bots-app[data-stage-kind="room"] #bots-list .bots-item[aria-current="true"] .bots-item-name {
+  font-weight: 500;
+}
+
+.bots-room-picks-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.bots-room-pick-all {
+  min-height: var(--control-height-sm);
+  padding: 2px var(--space-2);
+  font: var(--type-label-12);
+}
+
 .bots-item-meta {
   min-width: 0;
   flex: 1;
@@ -566,9 +592,6 @@ body {
 .bots-item-name {
   font-size: 13px;
   font-weight: 500;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
 }
 
 .bots-item-sub {
@@ -680,21 +703,30 @@ body {
   padding: var(--space-1) var(--space-2);
   border-radius: 999px;
   border: 1px solid var(--edge-rule);
-  background: var(--surface-raised);
-  color: var(--bot-ink);
+  background: transparent;
+  color: var(--ink-mist);
   font: var(--type-label-12);
   /* The line macOS draws these at, set: `normal` follows each platform's fallback face, and Windows' made the
    * composer a pixel taller. */
   line-height: 14px;
   cursor: pointer;
   transition:
+    background var(--motion-fast) var(--ease-standard),
     border-color var(--motion-fast) var(--ease-standard),
     color var(--motion-fast) var(--ease-standard);
 }
 
 .bots-mention-chip:hover {
-  background: var(--bot-wash);
-  border-color: var(--bot-rule);
+  background: var(--surface-raised);
+  border-color: var(--edge-mark);
+  color: var(--ink-chalk);
+}
+
+.bots-mention-chip.is-active,
+.bots-mention-chip[aria-pressed="true"] {
+  background: var(--surface-raised);
+  border-color: var(--edge-mark);
+  color: var(--ink-chalk);
 }
 
 .bots-composer-field {
@@ -838,7 +870,7 @@ body {
   min-width: 0;
   min-height: 0;
   container-type: inline-size;
-  overflow-y: auto;
+  overflow: hidden;
   background: var(--surface-abyss);
 }
 
@@ -1062,7 +1094,7 @@ body {
   overflow-y: auto;
   overflow-x: hidden;
   overflow-anchor: none;
-  padding: var(--space-2) var(--space-5);
+  padding: var(--space-2) var(--space-5) var(--space-6);
   contain: strict;
 }
 
@@ -1363,26 +1395,6 @@ body {
 
 .bots-bubble.is-streaming {
   border-color: color-mix(in srgb, var(--ink-mist) 48%, var(--edge-mark));
-}
-
-.bots-bubble.is-streaming[data-provider="claude"] {
-  border-color: color-mix(in srgb, var(--agent-accent-claude) 48%, var(--edge-mark));
-}
-
-.bots-bubble.is-streaming[data-provider="codex"] {
-  border-color: color-mix(in srgb, var(--agent-accent-codex) 48%, var(--edge-mark));
-}
-
-.bots-bubble.is-streaming[data-provider="antigravity"] {
-  border-color: color-mix(in srgb, var(--agent-accent-antigravity) 48%, var(--edge-mark));
-}
-
-.bots-bubble.is-streaming[data-provider="zo_endpoint"] {
-  border-color: color-mix(in srgb, var(--agent-accent-zo) 48%, var(--edge-mark));
-}
-
-.bots-bubble.is-streaming[data-provider="acp"] {
-  border-color: color-mix(in srgb, var(--signal-done) 48%, var(--edge-mark));
 }
 
 .bots-typing-dot,
@@ -1714,11 +1726,115 @@ h3.bots-md-h {
   font-weight: 600;
 }
 
-.bots-md-codeblock {
+.bots-md-codeblock,
+.bots-md-chart,
+.bots-md-diagram {
+  margin: 0 0 var(--space-2);
   overflow: hidden;
   border: var(--rule-width) solid var(--edge-rule);
   border-radius: var(--radius-sm);
   background: var(--surface-well);
+}
+
+.bots-md-chart-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+}
+
+.bots-md-chart-canvas {
+  position: relative;
+  width: 100%;
+  height: 240px;
+  padding: var(--space-3);
+  background: var(--surface-deck);
+}
+
+.bots-md-chart-table {
+  margin: 0;
+  border: 0;
+  border-radius: 0;
+  border-block-start: var(--rule-width) solid var(--edge-rule);
+}
+
+.bots-md-diagram-stage {
+  overflow-x: auto;
+  padding: var(--space-3);
+  background: var(--surface-deck);
+}
+
+.bots-md-diagram-stage .mmd {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  margin-inline: auto;
+}
+
+.mmd-node {
+  fill: var(--surface-raised);
+  stroke: var(--edge-mark);
+  stroke-width: 1;
+}
+
+.mmd-node-rule {
+  fill: none;
+  stroke: var(--edge-mark);
+  stroke-width: 1;
+}
+
+.mmd-label {
+  fill: var(--ink-chalk);
+  font-family: var(--font-ui);
+  font-size: var(--text-sm);
+}
+
+.mmd-edge {
+  fill: none;
+  stroke: var(--ink-mist);
+  stroke-width: 1.5;
+}
+
+.mmd-edge--dotted {
+  stroke-dasharray: 4 3;
+}
+
+.mmd-edge--thick {
+  stroke: var(--ink-chalk);
+  stroke-width: 2.5;
+}
+
+.mmd-head {
+  fill: var(--ink-mist);
+  stroke: none;
+}
+
+.mmd-edge-plate {
+  fill: var(--surface-deck);
+  stroke: none;
+}
+
+.mmd-edge-label,
+.mmd-msg {
+  fill: var(--ink-mist);
+  font-family: var(--font-ui);
+  font-size: var(--text-xs);
+}
+
+.mmd-lifeline {
+  fill: none;
+  stroke: var(--edge-rule);
+  stroke-width: 1;
+  stroke-dasharray: 3 3;
+}
+
+.bots-md-image {
+  display: block;
+  max-width: 100%;
+  max-height: 360px;
+  height: auto;
+  margin: var(--space-2) 0;
+  border-radius: var(--radius-sm);
+  border: var(--rule-width) solid var(--edge-rule);
 }
 
 .bots-md-codebar {
@@ -1944,16 +2060,6 @@ h3.bots-md-h {
   outline: none;
   background: transparent;
   font: var(--type-label-14);
-}
-
-#btn-reply-all:not(:disabled) {
-  color: var(--signal-you-ink);
-  border-color: transparent;
-  background: var(--signal-you-ground);
-}
-
-#btn-reply-all:hover:not(:disabled) {
-  border-color: var(--signal-you);
 }
 
 #btn-send[data-mode="send"] {

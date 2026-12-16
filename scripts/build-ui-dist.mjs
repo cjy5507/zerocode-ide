@@ -97,6 +97,8 @@ const FILES = Object.freeze([
   "shell.css",
   "shell.js",
   "tokens.css",
+  "vendor/chart-LICENSE",
+  "vendor/chart.js",
   "vendor/cm6-LICENSE",
   "vendor/cm6.js",
   "vendor/markdown-LICENSE",
