@@ -16614,6 +16614,8 @@ fn terminate_says_goodbye_before_the_browser_can_stall() {
         ("fn keep_statuses(", "write_last_statuses_now("),
         ("fn shut_browser(", "chromium_browser::shutdown()"),
         ("fn mark_clean_exit(", "crash::clean_exit("),
+        ("fn end_panes(", "phone_link::shutdown();"),
+        ("fn mark_clean_exit(", "phone_link::clean_exit();"),
     ] {
         let (_, body) = steps
             .split_once(step)
@@ -16624,6 +16626,37 @@ fn terminate_says_goodbye_before_the_browser_can_stall() {
             "{step} no longer does `{does}`:\n{body}"
         );
     }
+    // The phone app's book is sealed as one its phones come back under as
+    // they were at the clean exit's mark alone, after the crash watchdog's:
+    // the panes' end only stops its road, and a quit cut short before the
+    // mark brings each phone back waiting for the person at this PC.
+    assert_eq!(
+        main.matches("phone_link::clean_exit()").count(),
+        1,
+        "the phone app's book is sealed somewhere other than the clean exit's mark"
+    );
+    let marked = block_after(main, "fn mark_clean_exit(&self) {");
+    let crash_mark = marked
+        .find("crash::clean_exit(")
+        .unwrap_or_else(|| panic!("the clean exit's mark lost its own:\n{marked}"));
+    let phone_mark = marked
+        .find("phone_link::clean_exit();")
+        .unwrap_or_else(|| panic!("the clean exit's mark seals no phone app book:\n{marked}"));
+    assert!(
+        crash_mark < phone_mark,
+        "the clean exit's mark seals the phone app's book before its own mark:\n{marked}"
+    );
+    let phone = include_str!("phone_link.rs");
+    let early = block_after(phone, "pub(crate) fn shutdown() {");
+    assert!(
+        early.contains("road::ROADS.shut_for_exit();") && !early.contains("seal"),
+        "the phone link's close seals the phone app's book:\n{early}"
+    );
+    let last = block_after(phone, "pub(crate) fn clean_exit() {");
+    assert!(
+        last.contains("road::ROADS.seal_at_clean_exit();"),
+        "the phone link's clean exit no longer seals the phone app's book:\n{last}"
+    );
     // The restart button's road has no exit event after it at all, so it
     // keeps the same list through the same steps before `app.restart()`.
     let appearance = include_str!("cmd/appearance.rs");

@@ -140,6 +140,18 @@ fn every_restart_stands_its_notice_first_and_says_its_door() {
             && at("crate::exit_runtime::leave_restart_note(&root, &note)") < at("app.restart()"),
         "the restart goes before it says its door or leaves its note:\n{road}"
     );
+    // A restart has no exit event after it, so the phone app's book is
+    // sealed as one its phones come back under as they were here: after its
+    // road stopped and the build was swapped, and before Windows' installer
+    // or the restart may end this process.
+    assert!(
+        at("crate::phone_link::shutdown();") < at("update_store::swap_in(")
+            && at("update_store::swap_in(") < at("crate::phone_link::clean_exit();")
+            && at("crate::phone_link::clean_exit();") < at("cmd::update::run_staged_installer(")
+            && at("crate::phone_link::clean_exit();") < at("app.restart()"),
+        "the restart seals the phone app's book before its road stopped, or \
+         after the process may be gone:\n{road}"
+    );
     // And every other road out says whose hand moved it, once per exit.
     for opens in [
         "tauri::RunEvent::ExitRequested { api, code, .. } => {",

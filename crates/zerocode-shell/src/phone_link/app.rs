@@ -4398,6 +4398,193 @@ mod tests {
         }
     }
 
+    /// A change in a phone's trust once the window's close has stopped the
+    /// phone app's road, while the credential store refuses every probe,
+    /// read, write and delete, so neither the seal nor the leaf can go: the
+    /// change answers [`UNSAVED`], whether it found the road closed or while
+    /// it still served. The store comes back before the window's clean exit,
+    /// which seals nothing for that book, so the book put back as it was
+    /// brings each phone back waiting for the person at this PC; the phone
+    /// the PC allows again only reads, and the other still waits.
+    #[tokio::test]
+    async fn a_change_after_the_close_with_a_locked_store_brings_every_phone_back_waiting() {
+        let locked = [
+            SecretOperation::Probe,
+            SecretOperation::Read,
+            SecretOperation::Write,
+            SecretOperation::Delete,
+        ];
+        for (what, change) in trust_changes() {
+            for (found, served) in [
+                ("that found the road closed", false),
+                ("the close overtook", true),
+            ] {
+                let case = format!("{what} {found}");
+                let dir = tempfile::tempdir().expect("tempdir");
+                let store = Arc::new(MemorySecretStore::default());
+                let pc = Arc::new(Pc::default());
+                start_with_approver(&home_in(dir.path(), &store, true, None), &pc);
+                let home = home_in(dir.path(), &store, false, None);
+                let roads = Roads::new();
+                let serving = up(&roads, &home, &pc, false).expect("a restart after a close");
+                assert_eq!(
+                    grants(&serving.core, &pc, PHONE_TOKEN),
+                    (200, true, true),
+                    "a restart after the window closed lost the phone's grants"
+                );
+                // A change that found the road while it served reaches the
+                // book only after the close.
+                let active = Active::Tls(serving);
+                assert!(matches!(roads.shut_for_exit(), road::Off::Stopped(None)));
+                let closed_on = std::fs::read(&home.path).expect("the book the window closed on");
+                let leaf = store.secret(IDENTITY_ACCOUNT).expect("the leaf");
+                for operation in locked {
+                    store.fail(operation, SecretStoreErrorKind::AccessDenied);
+                }
+                let answered = if served {
+                    active.write_book(Some(&home), change).err()
+                } else {
+                    change_trust(&roads, tailscale_road, Some(&home), change).err()
+                };
+                assert_eq!(
+                    answered.as_deref(),
+                    Some(UNSAVED),
+                    "{case}, with a locked store, answered as written or reached another road"
+                );
+                assert_eq!(
+                    store.secret(IDENTITY_ACCOUNT),
+                    Some(leaf),
+                    "the locked store deleted the leaf"
+                );
+                for operation in locked {
+                    store.allow(operation);
+                }
+                roads.seal_at_clean_exit();
+                // The book could not be removed either: it stays as it was.
+                std::fs::write(&home.path, &closed_on).expect("the book as it was");
+                let roads = Roads::new();
+                let serving =
+                    up(&roads, &home, &pc, false).expect("a restart with the book as it was");
+                for token in [PHONE_TOKEN, ANSWERER_TOKEN] {
+                    waits(
+                        &serving.core,
+                        &home,
+                        token,
+                        &format!("{case}: a phone back at the next start"),
+                    );
+                }
+                assert_eq!(serving.core.reapprove(PHONE), Ok(()));
+                assert_eq!(
+                    grants(&serving.core, &pc, PHONE_TOKEN),
+                    (200, false, false),
+                    "{case}: the phone the PC allowed again took more than reading"
+                );
+                waits(
+                    &serving.core,
+                    &home,
+                    ANSWERER_TOKEN,
+                    &format!("{case}: the other phone, once one was allowed again"),
+                );
+                roads.turn_off();
+            }
+        }
+    }
+
+    /// The window's close seals the phone app's book as one its phones come
+    /// back under as they were only at the clean exit's last step: a close
+    /// that stopped the road twice, then exited cleanly twice, brings every
+    /// grant back, while a close that stopped the road and never exited
+    /// cleanly brings each phone back waiting for the person at this PC.
+    #[tokio::test]
+    async fn only_a_clean_exit_after_the_close_brings_the_phones_back_as_they_were() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Arc::new(MemorySecretStore::default());
+        let pc = Arc::new(Pc::default());
+        start_with_approver(&home_in(dir.path(), &store, true, None), &pc);
+        let home = home_in(dir.path(), &store, false, None);
+        let roads = Roads::new();
+        up(&roads, &home, &pc, false).expect("a restart after a close");
+        assert!(matches!(roads.shut_for_exit(), road::Off::Stopped(None)));
+        assert!(matches!(roads.shut_for_exit(), road::Off::Already));
+        roads.seal_at_clean_exit();
+        let sealed = store.secret(SEAL_ACCOUNT);
+        roads.seal_at_clean_exit();
+        assert_eq!(
+            store.secret(SEAL_ACCOUNT),
+            sealed,
+            "a second clean exit changed the seal"
+        );
+        let roads = Roads::new();
+        let serving = up(&roads, &home, &pc, false).expect("a restart after a clean exit");
+        assert_eq!(
+            grants(&serving.core, &pc, PHONE_TOKEN),
+            (200, true, true),
+            "a clean exit after a second close lost the phone's grants"
+        );
+        assert_eq!(
+            grants(&serving.core, &pc, ANSWERER_TOKEN),
+            (200, true, false),
+            "a clean exit after a second close lost the other phone's answers"
+        );
+
+        // The window stops the road and goes without its clean exit.
+        assert!(matches!(roads.shut_for_exit(), road::Off::Stopped(None)));
+        let roads = Roads::new();
+        let serving = up(&roads, &home, &pc, false).expect("a restart after a close cut short");
+        for token in [PHONE_TOKEN, ANSWERER_TOKEN] {
+            waits(
+                &serving.core,
+                &home,
+                token,
+                "a phone back after a close that never exited cleanly",
+            );
+        }
+        roads.turn_off();
+    }
+
+    /// The person's off between the window's close and its clean exit: the
+    /// off takes the seal away, the clean exit seals nothing after it, and a
+    /// copy of the book from before the off brings no phone back.
+    #[tokio::test]
+    async fn an_off_between_the_close_and_its_clean_exit_leaves_nothing_to_seal() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Arc::new(MemorySecretStore::default());
+        let pc = Arc::new(Pc::default());
+        start_with_approver(&home_in(dir.path(), &store, true, None), &pc);
+        let home = home_in(dir.path(), &store, false, None);
+        let roads = Roads::new();
+        up(&roads, &home, &pc, false).expect("a restart after a close");
+        assert!(matches!(roads.shut_for_exit(), road::Off::Stopped(None)));
+        let closed_on = std::fs::read(&home.path).expect("the book the window closed on");
+        let mut disarmed = None;
+        let off = roads.turn_off_with(|| disarmed = Some(home.disarm()));
+        assert!(matches!(off, road::Off::Already));
+        assert_eq!(disarmed, Some(Ok(())));
+        assert_eq!(store.secret(SEAL_ACCOUNT), None, "the off left a seal");
+        roads.seal_at_clean_exit();
+        assert_eq!(
+            store.secret(SEAL_ACCOUNT),
+            None,
+            "the clean exit after the person's off sealed the book again"
+        );
+        std::fs::write(&home.path, &closed_on).expect("the book from before the off");
+        assert_eq!(
+            restart(dir.path(), &store, None).err(),
+            Some(road::CANCELLED),
+            "a book from before the off came back after the clean exit"
+        );
+        let window: Arc<dyn Window> = Arc::clone(&pc) as Arc<dyn Window>;
+        let opened = open(&home_in(dir.path(), &store, true, None), window, true)
+            .expect("the person's next start");
+        for token in [PHONE_TOKEN, ANSWERER_TOKEN] {
+            assert_eq!(
+                status_of(&opened.serving.core, &pc, token).0,
+                401,
+                "the person's next start trusted a phone from before the off"
+            );
+        }
+    }
+
     fn ids(book: &book::Book) -> Vec<String> {
         book.devices.iter().map(|row| row.id.clone()).collect()
     }
