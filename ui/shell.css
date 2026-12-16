@@ -41442,6 +41442,66 @@ details.task-board-section > summary {
   .is-task-board.is-inspector-open .agent-graph-layout { grid-template-columns: minmax(0, 1fr); }
 }
 
+.task-board-filter[hidden],
+.board-ask-question[hidden] { display: none; }
+.task-board-row[data-single="true"] .task-board-members { display: none; }
+.task-board-who:not(:empty) + .task-board-ago:not(:empty)::before { content: " · "; }
+
+/* Wide: calm rows — state, task, agents, last activity. The state word replaces the section captions (kept for assistive reading). */
+@container board (min-width: 700px) {
+  .task-board-row:not(.is-attention) .task-board-action,
+  .task-board-row[data-activity-dup="true"] .task-board-activity { display: none; }
+  .task-board-tally { margin-top: var(--space-2); }
+  .task-board-filters { padding-block: var(--space-2); }
+  .task-board-section { position: relative; }
+  .task-board-section + .task-board-section { margin-top: 0; }
+  .task-board-section > h3.task-board-section-head {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+  details.task-board-section > summary.task-board-section-head { margin: 0; padding: var(--space-2) var(--space-4); }
+  .task-board-list { gap: 0; }
+  .task-board-row {
+    display: grid;
+    grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr) auto auto;
+    align-items: center;
+    border-width: 0 0 var(--rule-width);
+    border-radius: 0;
+    background: none;
+    box-shadow: none;
+  }
+  .task-board-row:hover { box-shadow: none; background: var(--row-hover); }
+  .task-board-row.is-attention { background: color-mix(in srgb, var(--signal-wait) 5%, transparent); }
+  .task-board-row.is-selected { box-shadow: inset var(--rail-width) 0 0 var(--workbench-accent); }
+  .task-board-main {
+    grid-template-columns: 7.5rem minmax(0, 1fr);
+    grid-column: 1;
+    align-items: center;
+    padding: var(--space-2) var(--space-4);
+  }
+  .task-board-state { grid-column: 1; grid-row: 1 / span 2; justify-self: start; }
+  .task-board-cap { grid-column: 2; grid-row: 1; flex-wrap: nowrap; }
+  .task-board-title { flex: none; max-width: 100%; }
+  .task-board-project { flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .task-board-activity { grid-column: 2; grid-row: 2; -webkit-line-clamp: 1; color: var(--ink-label); }
+  .task-board-title { font-size: var(--text-md); -webkit-line-clamp: 1; }
+  .task-board-row[data-single] .task-board-members,
+  .task-board-members { display: flex; flex-direction: column; flex-wrap: nowrap; gap: 0; grid-column: 2; grid-row: 1; padding: 0; }
+  .task-board-members .task-board-member { border: 0; background: none; padding: 0; }
+  .task-board-foot { display: contents; }
+  .task-board-when { grid-column: 3; grid-row: 1; padding-inline: var(--space-4); color: var(--ink-label); }
+  .task-board-action { grid-column: 4; grid-row: 1; margin-inline-end: var(--space-4); }
+  .task-board-message, .task-board-cost, .task-board-writing {
+    grid-column: 1 / -1;
+    padding: 0 var(--space-4) var(--space-1) calc(7.5rem + var(--space-4) * 2);
+  }
+}
+
 @container board (max-width: 699px) {
   .is-task-board .agent-graph-head { flex-wrap: wrap; }
   .task-board-intro h2 { font-size: var(--text-lg); }
@@ -54344,7 +54404,8 @@ button.board-build-failure-part:focus-visible {
   border-radius: var(--radius-sm);
 }
 
-.knowledge-provenance-flag .knowledge-legend-edge {
+.knowledge-provenance-flag .knowledge-legend-edge,
+.knowledge-reading-note .knowledge-legend-edge {
   flex: none;
 }
 
@@ -54397,7 +54458,8 @@ button.board-build-failure-part:focus-visible {
   line-height: var(--leading-body);
 }
 
-.knowledge-inspector-head {
+.knowledge-inspector-head,
+.knowledge-reading-head {
   margin: 0;
   color: var(--ink-label);
   font-size: var(--text-xs);
@@ -54991,6 +55053,182 @@ h4.knowledge-inspector-head::after {
 
 .knowledge-crumb-count {
   white-space: nowrap;
+}
+
+/* 읽기 보기(t-192533): 직접 연결을 세 열의 카드로 읽는 층. 선·화살촉의 색은 `color` 하나(JS가 토큰을 준다). */
+.knowledge-stage.is-reading .knowledge-zoom,
+.knowledge-reading[hidden],
+.knowledge-reading-across[hidden],
+.knowledge-reading-toggle[hidden] {
+  display: none;
+}
+
+.knowledge-reading {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  padding: calc(var(--space-6) * 2 + var(--space-4)) var(--space-6) calc(var(--space-6) + var(--space-4));
+  background: var(--knowledge-ground);
+  overflow: hidden;
+}
+
+.knowledge-reading-wires {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  color: var(--knowledge-edge-mentions-ink);
+  pointer-events: none;
+  overflow: visible;
+}
+
+.knowledge-reading-wire {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: var(--knowledge-edge-typed-width);
+  stroke-linecap: round;
+}
+
+.knowledge-reading-wire.is-inferred { stroke-dasharray: var(--space-2) var(--space-1); }
+.knowledge-reading-wire.is-measured { stroke-dasharray: var(--space-1) var(--space-1); }
+.knowledge-reading-tip { fill: currentColor; }
+
+.knowledge-reading-cols {
+  position: relative;
+  display: grid;
+  flex: 1;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr) minmax(0, 1fr);
+  column-gap: clamp(var(--space-6), 9%, calc(var(--space-6) * 4));
+  min-height: 0;
+}
+
+.knowledge-reading-col,
+.knowledge-reading-list {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+
+.knowledge-reading-head {
+  margin-bottom: var(--space-3);
+  padding-bottom: var(--space-2);
+  border-bottom: var(--rule-width) solid var(--edge-rule);
+}
+
+.knowledge-reading-list {
+  flex: 1;
+  gap: var(--space-3);
+  justify-content: center;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  overflow: hidden;
+}
+
+.knowledge-reading-card,
+.knowledge-reading-centre {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  width: 100%;
+  min-width: 0;
+  padding: var(--space-2) var(--space-3);
+  border: var(--rule-width) solid var(--edge-rule);
+  border-radius: var(--radius-md);
+  background: var(--surface-deck);
+  color: var(--ink-chalk);
+  text-align: left;
+}
+
+.knowledge-reading-card {
+  cursor: pointer;
+  transition: border-color var(--motion-fast) var(--ease-standard), background var(--motion-fast) var(--ease-standard);
+}
+
+.knowledge-reading-card:hover {
+  border-color: var(--edge-glint);
+  background: var(--row-active);
+}
+
+.knowledge-reading-card:focus-visible {
+  outline: var(--accent-rule) solid var(--ink-chalk);
+  outline-offset: var(--knowledge-focus-offset);
+}
+
+.knowledge-reading-centre {
+  padding: var(--space-3) var(--space-4);
+  border-color: var(--knowledge-typed-related);
+  background: color-mix(in srgb, var(--knowledge-typed-related) var(--knowledge-centre-fill-weight), var(--surface-deck));
+}
+
+.knowledge-reading-name {
+  overflow: hidden;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.knowledge-reading-centre .knowledge-reading-name {
+  font-size: var(--text-md);
+}
+
+.knowledge-reading-path,
+.knowledge-reading-note {
+  display: flex;
+  gap: var(--space-2);
+  align-items: center;
+  overflow: hidden;
+  color: var(--ink-label);
+  font-size: var(--text-xs);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.knowledge-reading-path {
+  font-family: var(--font-mono);
+}
+
+.knowledge-reading-foot,
+.knowledge-reading-across {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1) var(--space-4);
+  align-items: baseline;
+  color: var(--ink-label);
+  font-size: var(--text-xs);
+}
+
+.knowledge-reading-foot {
+  flex: none;
+}
+
+.knowledge-reading-across {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.knowledge-reading-toggle {
+  position: absolute;
+  top: var(--space-3);
+  right: var(--space-4);
+  z-index: 2;
+  font-size: var(--text-xs);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .knowledge-reading.is-arriving .knowledge-reading-item,
+  .knowledge-reading.is-arriving .knowledge-reading-wires {
+    animation: knowledge-reading-arrive var(--motion-fast) var(--ease-standard) both;
+  }
+}
+
+@keyframes knowledge-reading-arrive {
+  from { opacity: 0; }
 }
 
 /* ---- 주변 탐색의 옷 (시안 이식) ----

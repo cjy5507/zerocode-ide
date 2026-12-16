@@ -89,6 +89,10 @@ pub(crate) const WINDOW_PARTS: &[(&str, &str)] = &[
         "shell-knowledge-universe.js",
         include_str!("../../../ui/shell-knowledge-universe.js"),
     ),
+    (
+        "shell-knowledge-reading.js",
+        include_str!("../../../ui/shell-knowledge-reading.js"),
+    ),
     ("shell-scm.js", include_str!("../../../ui/shell-scm.js")),
     (
         "shell-browser.js",

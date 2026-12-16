@@ -6437,6 +6437,18 @@ function knowledgeFoldWords(layout, seat) {
   return parts.join(" · ");
 }
 
+/* 읽기 보기(t-192533): `shell-knowledge-reading.js`, 깊이 1에서 한 번만 싣는다 */
+let knowledgeReadingAsked = false;
+function paintKnowledgeReading(view, layout) {
+  if (typeof knowledgeReadingPaint === "function") return knowledgeReadingPaint(view, layout);
+  if (knowledgeReadingAsked || knowledgeMode !== "local" || knowledgeFocusDepth !== 1) return;
+  knowledgeReadingAsked = true;
+  ensureKnowledgeReading().then(() => {
+    const held = knowledgeLayouts.get(view);
+    if (held) knowledgeReadingPaint(view, held);
+  }).catch(() => {});
+}
+
 function knowledgeFocus(view, layout) {
   const model = layout.model;
   const picture = view.querySelector(".knowledge-picture");
@@ -8741,7 +8753,10 @@ function wireKnowledgeView(view) {
     /* 숨은 판은 그리지 않고, 손이 쥔 그리기 버퍼를 돌려준다(t-80604) — 보이는 판이 되면 이
      * 관찰자가 다시 와서 그 크기로 그린다. */
     if (view.hidden) knowledgePainters.get(view)?.park?.();
-    else if (layout) paintKnowledgeFrame(view, layout);
+    else if (layout) {
+      paintKnowledgeFrame(view, layout);
+      paintKnowledgeReading(view, layout);
+    }
   });
   /* 티어를 재는 상자는 캔버스가 아니라 판이다 — 캔버스의 폭은 인스펙터가 옆에 섰는지에
    * 따라 달라지므로, 그것으로 티어를 고르면 두 티어 사이를 오가는 고리가 된다. */
@@ -9197,6 +9212,7 @@ async function paintKnowledgeView(tab = knowledgeTab()) {
   paintKnowledgeSceneList(view);
   paintKnowledgeSavedPhrases(view);
   paintKnowledgeFrame(view, layout);
+  paintKnowledgeReading(view, layout);
   layout.viewport.fresh = false;
   pulseKnowledgeFresh(view, layout);
   if (layout.left > 0) knowledgeSettle(view);

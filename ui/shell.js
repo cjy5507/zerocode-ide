@@ -752,6 +752,7 @@ function setAgentOrbitChoice(view, choice) {
 let taskBoardFilter = "all";
 const taskBoardModels = new WeakMap();
 const taskBoardHistoryOpen = new WeakSet();
+const taskBoardHistoryFolded = new WeakSet();
 /* The graph is an inventory-backed control surface. Rust still owns state
  * classification, but it must classify the complete card set: idle folding
  * and search dimming are presentation decisions made after that snapshot. */
@@ -1166,6 +1167,7 @@ function askPanelNode(card, draft) {
   field.type = "text";
   field.className = "board-ask-field";
   field.placeholder = t("board.ask.typeAnswer", "답을 입력");
+  field.setAttribute("aria-label", question.question);
   field.value = draft.other[draft.index] ?? "";
   field.disabled = draft.sending;
   field.oninput = () => {
@@ -4954,7 +4956,8 @@ function paintAgentRelationsControls(view, full, model) {
   const title = view.querySelector(".agent-graph-scope-title");
   if (title) writeTextContent(title, agentGraphScopeKey ? agentGraphScopeLabel : t("board.graph.allExecutions", "전체 실행"));
   const copy = view.querySelector(".agent-graph-scope-copy");
-  if (copy) writeTextContent(copy, agentGraphScopeKey
+  // Without a coordinator there is no column per coordinator to promise.
+  if (copy) writeTextContent(copy, agentGraphScopeKey || full.coordinatorCount === 0
     ? t("board.graph.scopeCopy", "누가 시작했고, 어떤 결과를 기다리는지 확인하세요.")
     : t("board.graph.teamsCopy", "코디마다 한 열, 그 줄기에 워커와 헬퍼가 급한 순서로 매달립니다."));
   /* 「코디 N · 에이전트 N」 (방향 E2) — 열의 수가 아니라 코디 자리에 앉은 판의 수다. */
@@ -6602,6 +6605,10 @@ function paintAgentInspectorCard(parts, subject, draft) {
     parts.stamps.card = signature;
     parts.stamps.response = question;
   }
+  // The amber summary and the open form's own title are one sentence: say it once.
+  const summary = parts.card?.querySelector(".board-card-ask-words")?.textContent;
+  const title = parts.card?.querySelector(".board-ask-question");
+  if (title) writeHidden(title, summary === title.textContent);
   parts.response.classList.toggle("is-response-only", !preview);
   parts.response.hidden = !preview && !draft;
 }
@@ -8061,7 +8068,9 @@ function taskBoardRow(group, view) {
   const message = taskBoardElement("p", "task-board-message");
   message.append(taskBoardElement("span", "task-board-message-label"), taskBoardElement("span", "task-board-message-text"));
   const foot = taskBoardElement("div", "task-board-foot");
-  foot.append(taskBoardElement("span", "task-board-when"));
+  const when = taskBoardElement("span", "task-board-when");
+  when.append(taskBoardElement("span", "task-board-who"), taskBoardElement("span", "task-board-ago"));
+  foot.append(when);
   const action = taskBoardElement("button", "task-board-action");
   action.type = "button";
   action.onclick = () => selectTaskBoardMember(view, row.__group.lead.key);
@@ -8106,7 +8115,9 @@ function updateTaskBoardRow(row, group, view) {
   });
   reconcileElementOrder(host, members);
   // One agent already speaks in the headline. A team exposes the distribution.
-  writeHidden(host, group.members.length < 2);
+  writeAttribute(row, "data-single", String(group.members.length < 2));
+  writeAttribute(row, "data-activity-dup", String(group.members.some((entry) =>
+    (entry.key === group.root.key ? taskBoardActivity(entry) : entry.label) === group.activity)));
   const message = row.querySelector(".task-board-message");
   writeHidden(message, !group.message || group.message === group.activity);
   writeTextContent(message.firstElementChild, t("board.tasks.message", "최근 메시지"));
@@ -8122,10 +8133,10 @@ function updateTaskBoardRow(row, group, view) {
   writeTextContent(writingLine, writing?.text ?? "");
   writeAttribute(writingLine, "data-tip", writing?.tip ?? "");
   writeHidden(writingLine, writing === null);
-  writeTextContent(row.querySelector(".task-board-when"), [
-    group.members.length === 1 ? group.lead.facts.model : agentGraphCountWord("agent", group.members.length),
-    group.when ? t("board.tasks.lastActivity", "마지막 활동 {{time}}", { time: group.when }) : "",
-  ].filter(Boolean).join(" · "));
+  writeTextContent(row.querySelector(".task-board-who"),
+    group.members.length === 1 ? group.lead.facts.model : agentGraphCountWord("agent", group.members.length));
+  writeTextContent(row.querySelector(".task-board-ago"),
+    group.when ? t("board.tasks.lastActivity", "마지막 활동 {{time}}", { time: group.when }) : "");
   writeTextContent(row.querySelector(".task-board-action"), group.bucket === "attention"
     ? t("board.tasks.check", "확인하기") : t("board.tasks.details", "작업 자세히 보기"));
 }
@@ -8294,6 +8305,7 @@ function paintTaskBoard(view, model) {
     };
     writeTextContent(button, `${word} ${id === "all" ? tasks.groups.length : tasks.counts.get(id)}`);
     writeAttribute(button, "aria-pressed", String(taskBoardFilter === id));
+    writeHidden(button, id !== "all" && tasks.counts.get(id) === 0 && taskBoardFilter !== id);
     return button;
   }));
   const host = surface.querySelector(".task-board-sections");
@@ -8314,15 +8326,15 @@ function paintTaskBoard(view, model) {
       section.dataset.taskSection = id;
       section.append(taskBoardElement(history ? "summary" : "h3", "task-board-section-head"),
         taskBoardElement("div", "task-board-list"));
-      if (history) section.ontoggle = () => {
-        if (section.open === section.__paintedOpen) return;
-        if (section.open) taskBoardHistoryOpen.add(view);
-        else taskBoardHistoryOpen.delete(view);
+      if (history) section.firstElementChild.onclick = () => {
+        if (section.open) { taskBoardHistoryOpen.delete(view); taskBoardHistoryFolded.add(view); }
+        else { taskBoardHistoryOpen.add(view); taskBoardHistoryFolded.delete(view); }
       };
     }
     if (history) {
-      section.__paintedOpen = taskBoardHistoryOpen.has(view) || model.searchActive || taskBoardFilter === "idle";
-      section.open = section.__paintedOpen;
+      section.__paintedOpen = taskBoardHistoryOpen.has(view) || model.searchActive || taskBoardFilter === "idle" ||
+        (groups.length <= 3 && !taskBoardHistoryFolded.has(view));
+      if (section.open !== section.__paintedOpen) section.open = section.__paintedOpen;
     }
     writeTextContent(section.firstElementChild, `${word} · ${groups.length}`);
     const rowNodes = groups.map((group) => {

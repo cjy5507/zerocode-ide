@@ -4860,6 +4860,542 @@ await step(4288, () => measureKnowledgeSupplyScene(page, ok, { painter: "svg" })
 await step(4291, () => testKnowledgeCode(page, ok));
 await step(4292, () => measureKnowledgeCodeScene(page, ok));
 
+/* ---- 주변 탐색의 읽기 보기 (t-192533) ----
+ *
+ * 깊이 1의 주변 탐색이 직접 연결을 「들어오는 · 선택 · 나가는」 카드 세 열로 읽게 하는가: 카드 수와 방향이 모델의 선과
+ * 같은가(제목이 아니라 `model.from`·`to`로 묻는다), 화살촉이 도착 카드를 가리키는가, 근거(선언·추론)가 글과 선 모양으로
+ * 서는가, 이웃끼리의 선이 직접 연결로 거짓말하지 않는가, 카드를 누르면 중심이 옮고 이력이 쌓이는가, 「고리로 보기」·깊이 2·
+ * 찾기·좁은 판·넘치는 판에서는 고리가 그대로인가, 같은 중심을 다시 그릴 때는 움직이지 않는가. 판은 손으로 준 선으로 짓는다. */
+async function testKnowledgeReading(target, ok, which) {
+  await target.setViewportSize({ width: 1500, height: 1100 });
+  await target.emulateMedia({ reducedMotion: "no-preference" });
+  const seen = await target.evaluate(async () => {
+    try {
+      const view = document.querySelector(".knowledge-view:not([hidden])");
+      const frame = () => new Promise((done) => requestAnimationFrame(done));
+      const until = async (wanted, rounds = 600) => {
+        for (let round = 0; round < rounds; round += 1) {
+          if (wanted()) return true;
+          await frame();
+        }
+        return false;
+      };
+      const held = { dimension: knowledgeDimension, vault: secondBrainVault, report: knowledgeReport, mode: knowledgeMode,
+        key: knowledgeSelectedKey, depth: knowledgeFocusDepth, query: knowledgeQuery };
+      const build = async (pages, edges, label) => {
+        const titles = Array.from({ length: pages }, (unused, at) => `읽기 ${at}`);
+        const answer = window.__buildVaultGraph__({ path: `/reading-${label}`, sources: false },
+          { pages, ghosts: 0, tags: [], customEdges: edges, titles });
+        noteKnowledgeExploreLines({});
+        secondBrainVault = answer.vault;
+        knowledgeReport = answer;
+        knowledgeDimension = "2d";
+        knowledgeQuery = "";
+        knowledgeFocusDepth = 1;
+        knowledgeSelectedKey = null;
+        setKnowledgeMode(view, "global", { paint: false });
+        await paintKnowledgeView();
+        await until(() => (knowledgeLayouts.get(view)?.model.count ?? 0) === pages);
+        const layout = knowledgeLayouts.get(view);
+        setKnowledgeMode(view, "local", { centre: layout.model.keys[0] });
+        await until(() => knowledgeLayouts.get(view)?.ring?.seat === 0);
+        await frame();
+        await frame();
+        return knowledgeLayouts.get(view);
+      };
+      const layerOf = () => view.querySelector(".knowledge-reading");
+      const shown = () => layerOf() !== null && !layerOf().hidden && view.querySelector(".knowledge-canvas").classList.contains("is-reading");
+      const numbers = (text) => text.match(/-?\d+(?:\.\d+)?/g).map(Number);
+      const rect = (element) => element.getBoundingClientRect();
+      /* 한 중심 둘레의 읽기 보기 — 카드와 선, 방향, 근거. */
+      const edges = [
+        { from: 1, to: 0, kind: "mentions" }, { from: 2, to: 0, kind: "related" },
+        { from: 0, to: 1, kind: "implements" }, { from: 0, to: 3, kind: "mentions" },
+        { from: 0, to: 4, kind: "related" }, { from: 0, to: 5, kind: "depends_on" },
+        { from: 3, to: 5, kind: "mentions" }, { from: 6, to: 1, kind: "mentions" },
+      ];
+      let layout = await build(10, edges, "wide");
+      await until(shown);
+      const model = layout.model;
+      const keyAt = (seat) => model.keys[seat];
+      const incident = [];
+      for (let at = 0; at < model.edgeCount; at += 1) {
+        if (model.from[at] === 0 || model.to[at] === 0) incident.push(at);
+      }
+      const cards = [...view.querySelectorAll(".knowledge-reading-card")];
+      const canvasBox = rect(view.querySelector(".knowledge-canvas"));
+      const centreBox = rect(view.querySelector(".knowledge-reading-centre"));
+      const byEdge = new Map(cards.map((card) => [Number(card.dataset.knowledgeEdge), card]));
+      const tips = [...view.querySelectorAll(".knowledge-reading-tip")];
+      const wires = [...view.querySelectorAll(".knowledge-reading-wire")];
+      const layerBox = rect(layerOf());
+      const near = (one, two) => Math.abs(one - two) <= 2;
+      const aimed = incident.every((edge) => {
+        const card = byEdge.get(edge);
+        if (card === undefined) return false;
+        const into = model.to[edge] === 0;
+        const box = rect(card);
+        const tip = tips.find((one) => Number(one.dataset.knowledgeEdge) === edge);
+        const wire = wires.find((one) => Number(one.dataset.knowledgeEdge) === edge);
+        if (tip === undefined || wire === undefined) return false;
+        const [tipX, tipY] = numbers(tip.getAttribute("d"));
+        const [startX, startY] = numbers(wire.getAttribute("d"));
+        const target = into ? centreBox : box;
+        const source = into ? box : centreBox;
+        return near(tipX + layerBox.left, target.left) && tipY + layerBox.top >= target.top - 1 && tipY + layerBox.top <= target.bottom + 1
+          && near(startX + layerBox.left, source.right) && startY + layerBox.top >= source.top - 1 && startY + layerBox.top <= source.bottom + 1
+          && (card.dataset.edgeDirection === "in") === into;
+      });
+      const inside = cards.every((card) => {
+        const box = rect(card);
+        return box.left >= canvasBox.left && box.right <= canvasBox.right && box.top >= canvasBox.top && box.bottom <= canvasBox.bottom;
+      });
+      const apart = cards.every((one, at) => cards.every((other, further) => at >= further || !(rect(one).left < rect(other).right
+        && rect(other).left < rect(one).right && rect(one).top < rect(other).bottom && rect(other).top < rect(one).bottom)));
+      const words = incident.every((edge) => {
+        const card = byEdge.get(edge);
+        const text = card?.textContent ?? "";
+        return text.includes(knowledgeProvenanceWord(model.provenance[edge])) && text.includes(knowledgeEdgeWord(model.kind[edge]))
+          && text.includes(model.titles[model.from[edge] === 0 ? model.to[edge] : model.from[edge]]);
+      });
+      const dash = (edge) => getComputedStyle(wires.find((one) => Number(one.dataset.knowledgeEdge) === edge)).strokeDasharray;
+      const declaredEdge = incident.find((edge) => model.provenance[edge] === KNOWLEDGE_EDGE_PROVENANCE_CODE.declared);
+      const inferredEdge = incident.find((edge) => model.provenance[edge] === KNOWLEDGE_EDGE_PROVENANCE_CODE.inferred);
+      const cross = [...view.querySelectorAll(".knowledge-reading-cross")];
+      const crossEdge = [...Array(model.edgeCount).keys()].filter((edge) => model.from[edge] !== 0 && model.to[edge] !== 0
+        && model.from[edge] < 6 && model.to[edge] < 6);
+      const wide = { count: cards.length, want: incident.length, aimed, inside, apart, words,
+        centre: view.querySelector(".knowledge-reading-centre")?.textContent.includes(keyAt(0)) ?? false,
+        declaredDash: declaredEdge === undefined ? null : dash(declaredEdge), inferredDash: inferredEdge === undefined ? null : dash(inferredEdge),
+        crossCount: cross.length, crossWant: crossEdge.length,
+        crossText: cross.map((one) => one.textContent).join("|"), crossInCards: cards.some((card) => crossEdge.includes(Number(card.dataset.knowledgeEdge))),
+        wireCount: wires.length, reciprocal: cards.filter((card) => card.dataset.knowledgeKey === keyAt(1)).map((card) => card.dataset.edgeDirection).sort().join(),
+        ring: layout.ring?.seat === 0, ringDrawn: layout.drawn[1] === 1 && layout.drawn[6] === 0, depth: knowledgeFocusDepth,
+        toggle: view.querySelector(".knowledge-reading-toggle")?.hidden === false };
+      /* 같은 중심을 다시 그릴 때는 다시 떠오르지 않는다 — 클래스가 그대로이고 처음에만 짧게 떠오른다. */
+      const layer = layerOf();
+      const arrive = { first: layer.classList.contains("is-arriving"), animation: getComputedStyle(layer.querySelector(".knowledge-reading-item")).animationName };
+      layer.classList.remove("is-arriving");
+      await paintKnowledgeView();
+      await frame();
+      arrive.again = layerOf().classList.contains("is-arriving");
+      /* 카드를 누르면 중심이 옮는다 — 이력이 쌓이고 새 중심의 고리가 서며 읽기 보기도 새 중심의 것이다. */
+      const historyBefore = knowledgeHistory.length;
+      const three = cards.find((card) => card.dataset.knowledgeKey === keyAt(3));
+      three.click();
+      await until(() => knowledgeSelectedKey === keyAt(3) && knowledgeLayouts.get(view)?.ring?.seat === 3);
+      await until(shown);
+      const moved = { key: knowledgeSelectedKey === keyAt(3), history: knowledgeHistory.length - historyBefore, mode: knowledgeMode,
+        shown: shown(), arrived: layerOf().classList.contains("is-arriving"),
+        centre: view.querySelector(".knowledge-reading-centre")?.textContent.includes(keyAt(3)) ?? false,
+        ringSeat: knowledgeLayouts.get(view)?.ring?.seat };
+      knowledgeBack(view);
+      await until(() => knowledgeSelectedKey === keyAt(0) && knowledgeLayouts.get(view)?.ring?.seat === 0);
+      await until(shown);
+      moved.back = knowledgeSelectedKey === keyAt(0) && shown();
+      /* 「고리로 보기」 — 층이 물러나 고리가 보이고, 고른 것은 그대로이며, 되돌릴 단추가 남는다. */
+      const toggle = view.querySelector(".knowledge-reading-toggle");
+      toggle.click();
+      await frame();
+      const ringed = { layerHidden: layerOf().hidden, canvasShown: !view.querySelector(".knowledge-canvas").classList.contains("is-reading"),
+        pressed: toggle.getAttribute("aria-pressed"), toggleShown: !toggle.hidden, seat: knowledgeLayouts.get(view)?.ring?.seat };
+      toggle.click();
+      await frame();
+      ringed.back = shown();
+      /* 깊이 2 · 찾기 · 경로의 길은 읽기 보기가 아니다 — 고리가 그대로 서고, 돌아오면 다시 선다. */
+      knowledgeFocusDepth = 2;
+      await paintKnowledgeView();
+      await frame();
+      const deep = { shown: shown(), toggle: view.querySelector(".knowledge-reading-toggle").hidden, ring: knowledgeLayouts.get(view)?.ring !== null };
+      knowledgeFocusDepth = 1;
+      await paintKnowledgeView();
+      await until(shown);
+      deep.back = shown();
+      knowledgeQuery = "읽기";
+      await paintKnowledgeView();
+      await frame();
+      const search = { shown: shown() };
+      knowledgeQuery = "";
+      await paintKnowledgeView();
+      await until(shown);
+      search.back = shown();
+      /* 이웃이 판을 넘치게 많은 중심은 카드로 읽을 수 없다 — 고리가 그대로다(카드를 자르지 않는다). */
+      const crowd = Array.from({ length: 41 }, (unused, at) => ({ from: 0, to: at + 1, kind: "mentions" }));
+      layout = await build(42, crowd, "crowd");
+      await frame();
+      const dense = { shown: shown(), ring: knowledgeLayouts.get(view)?.ring?.seat === 0, drawn: knowledgeLayouts.get(view)?.drawn[41] === 1,
+        toggle: view.querySelector(".knowledge-reading-toggle").hidden };
+      /* 전체 지도로 나가면 층이 물러난다. */
+      setKnowledgeMode(view, "global");
+      await frame();
+      const out = { shown: shown() };
+      knowledgeDimension = held.dimension;
+      secondBrainVault = held.vault;
+      knowledgeReport = held.report;
+      knowledgeSelectedKey = held.key;
+      knowledgeFocusDepth = held.depth;
+      knowledgeQuery = held.query;
+      setKnowledgeMode(view, held.mode === "local" ? "local" : "global", { paint: false });
+      await paintKnowledgeView();
+      return { wide, arrive, moved, ringed, deep, search, dense, out };
+    } catch (error) {
+      return { thrown: String(error?.stack ?? error) };
+    }
+  });
+  /* 좁은 판: 읽기 보기는 서지 않는다. */
+  const narrow = await target.evaluate(async () => {
+    const view = document.querySelector(".knowledge-view:not([hidden])");
+    return { canvas: view.querySelector(".knowledge-canvas").clientWidth };
+  });
+  const detail = JSON.stringify(seen).slice(0, 3000);
+  const reading = (name) => `t-192533 reading (${which}): ${name}`;
+  ok(reading("a one-hop focus shows one named card per drawn direct edge, the right side by the model's direction, each with its relation word and its source word, selected page in the middle"),
+    !seen.thrown && seen.wide.count === seen.wide.want && seen.wide.want === 6 && seen.wide.words && seen.wide.centre
+      && seen.wide.reciprocal === "in,out" && seen.wide.ring && seen.wide.depth === 1 && seen.wide.toggle, detail);
+  ok(reading("every wire starts at its from card and its arrowhead lands on its to card; cards stay inside the canvas and never overlap"),
+    !seen.thrown && seen.wide.aimed && seen.wide.inside && seen.wide.apart && seen.wide.wireCount === seen.wide.want, detail);
+  ok(reading("declared and inferred differ by line (solid vs dashed) as well as by word"),
+    !seen.thrown && seen.wide.declaredDash === "none" && seen.wide.inferredDash !== null && seen.wide.inferredDash !== "none", detail);
+  ok(reading("a link between two neighbours is not drawn as a direct one — it stands as its own direction-and-source line, outside the columns, and the second-hop page has no card"),
+    !seen.thrown && seen.wide.crossCount === seen.wide.crossWant && seen.wide.crossWant === 1 && !seen.wide.crossInCards && seen.wide.ringDrawn
+      && seen.wide.crossText.includes("→") && seen.wide.crossText.includes("mentions"), detail);
+  ok(reading("a change of the selected page fades the cards in once, a repaint of the same page does not, and prefers-reduced-motion is obeyed"),
+    !seen.thrown && seen.arrive.first && seen.arrive.animation.includes("knowledge-reading-arrive") && !seen.arrive.again, detail);
+  ok(reading("pressing a card moves the centre through the normal path: history grows by one, the new centre's ring and cards stand, and back returns"),
+    !seen.thrown && seen.moved.key && seen.moved.history === 1 && seen.moved.mode === "local" && seen.moved.shown && seen.moved.centre
+      && seen.moved.ringSeat === 3 && seen.moved.back, detail);
+  ok(reading("「고리로 보기」 withdraws the cards onto the unchanged ring and 「카드로 읽기」 brings them back"),
+    !seen.thrown && seen.ringed.layerHidden && seen.ringed.canvasShown && seen.ringed.pressed === "false" && seen.ringed.toggleShown
+      && seen.ringed.seat === 0 && seen.ringed.back, detail);
+  ok(reading("depth 2, a search, a crowded centre and the whole map keep the ring as it was (no cards, no switch), and depth 1 / an empty search bring the cards back"),
+    !seen.thrown && !seen.deep.shown && seen.deep.toggle && seen.deep.ring && seen.deep.back && !seen.search.shown && seen.search.back
+      && !seen.dense.shown && seen.dense.ring && seen.dense.drawn && seen.dense.toggle && !seen.out.shown, detail);
+  ok(reading("the canvas measured for the narrow check is a real one"), narrow.canvas > 0, JSON.stringify(narrow));
+  /* 사람의 「고리로 보기」는 찾기·깊이를 지나도 남고, 설 수 없는 판은 손을 돌려주며, 수백 이웃의 허브는 카드를 짓지 않고,
+   * 카드로 옮겨도 초점이 남고, 층을 못 실은 판은 고리가 그대로이며 다시 청하지 않는다(t-192579). */
+  let loadRequests = 0;
+  await target.route("**/shell-knowledge-reading.js", (route) => {
+    loadRequests += 1;
+    return route.abort();
+  });
+  const kept = await target.evaluate(async () => {
+    try {
+      const view = document.querySelector(".knowledge-view:not([hidden])");
+      const frame = () => new Promise((done) => requestAnimationFrame(done));
+      const until = async (wanted, rounds = 600) => {
+        for (let round = 0; round < rounds; round += 1) {
+          if (wanted()) return true;
+          await frame();
+        }
+        return false;
+      };
+      const held = { dimension: knowledgeDimension, vault: secondBrainVault, report: knowledgeReport, mode: knowledgeMode,
+        key: knowledgeSelectedKey, depth: knowledgeFocusDepth, query: knowledgeQuery };
+      const build = async (pages, edges, label) => {
+        const answer = window.__buildVaultGraph__({ path: `/reading-kept-${label}`, sources: false },
+          { pages, ghosts: 0, tags: [], customEdges: edges, titles: Array.from({ length: pages }, (unused, at) => `읽기 ${at}`) });
+        noteKnowledgeExploreLines({});
+        secondBrainVault = answer.vault;
+        knowledgeReport = answer;
+        knowledgeDimension = "2d";
+        knowledgeQuery = "";
+        knowledgeFocusDepth = 1;
+        knowledgeSelectedKey = null;
+        setKnowledgeMode(view, "global", { paint: false });
+        await paintKnowledgeView();
+        await until(() => (knowledgeLayouts.get(view)?.model.count ?? 0) === pages);
+        setKnowledgeMode(view, "local", { centre: knowledgeLayouts.get(view).model.keys[0] });
+        await until(() => knowledgeLayouts.get(view)?.ring?.seat === 0);
+        await frame();
+        await frame();
+        return knowledgeLayouts.get(view);
+      };
+      const layerOf = () => view.querySelector(".knowledge-reading");
+      const canvas = () => view.querySelector(".knowledge-canvas");
+      const shown = () => layerOf() !== null && !layerOf().hidden && canvas().classList.contains("is-reading");
+      const toggleOf = () => view.querySelector(".knowledge-reading-toggle");
+      const edges = [{ from: 1, to: 0, kind: "mentions" }, { from: 0, to: 2, kind: "related" }, { from: 0, to: 3, kind: "implements" }];
+      await build(8, edges, "persist");
+      await until(shown);
+      const standing = shown();
+      toggleOf().click();
+      await frame();
+      const ring = { chosen: view.dataset.knowledgeReading, shown: shown(), inert: canvas().inert };
+      /* 찾기·깊이·전체 지도를 지나도 사람의 고름은 남는다. */
+      knowledgeQuery = "읽기";
+      await paintKnowledgeView();
+      await frame();
+      const found = { chosen: view.dataset.knowledgeReading, inert: canvas().inert, reading: canvas().classList.contains("is-reading") };
+      knowledgeQuery = "";
+      knowledgeFocusDepth = 2;
+      await paintKnowledgeView();
+      await frame();
+      knowledgeFocusDepth = 1;
+      await paintKnowledgeView();
+      await frame();
+      await frame();
+      const back = { chosen: view.dataset.knowledgeReading, shown: shown(), pressed: toggleOf().getAttribute("aria-pressed"),
+        inert: canvas().inert };
+      toggleOf().click();
+      await until(shown);
+      const cards = { chosen: view.dataset.knowledgeReading, shown: shown(), inert: canvas().inert };
+      /* 카드로 중심을 옮겨도 초점은 층 안에 남는다. */
+      const card = layerOf().querySelector(".knowledge-reading-card");
+      const wires = layerOf().querySelector(".knowledge-reading-wires");
+      const wireFirst = wires.firstChild;
+      await paintKnowledgeView();
+      await frame();
+      const wiresKept = layerOf().querySelector(".knowledge-reading-wires").firstChild === wireFirst;
+      card.focus();
+      card.click();
+      await until(() => knowledgeSelectedKey === card.dataset.knowledgeKey && shown());
+      await frame();
+      const focus = { inside: layerOf().contains(document.activeElement), shown: shown() };
+      /* 수백 이웃의 허브: 카드도 짓지 않고 고리가 손을 받는다. */
+      const crowd = Array.from({ length: 400 }, (unused, at) => ({ from: 0, to: at + 1, kind: "mentions" }));
+      await build(401, crowd, "crowd");
+      await frame();
+      const many = { cards: view.querySelectorAll(".knowledge-reading-card").length, shown: shown(), inert: canvas().inert,
+        items: view.querySelectorAll(".knowledge-reading-item").length, ring: knowledgeLayouts.get(view)?.ring?.seat === 0,
+        stage: view.querySelector(".knowledge-stage").classList.contains("is-reading") };
+      /* 층을 못 싣는 판: 실어 둔 것을 잊게 하고 다시 짓는다 — 고리는 그대로 손을 받고 청은 한 번뿐이다. */
+      const real = knowledgeReadingPaint;
+      view.querySelectorAll(".knowledge-reading, .knowledge-reading-toggle").forEach((node) => node.remove());
+      knowledgeReadingPaint = undefined;
+      knowledgeReadingAsked = false;
+      dynamicScriptLoads.delete("./shell-knowledge-reading.js");
+      await build(8, edges, "failed");
+      await until(() => knowledgeReadingAsked);
+      for (let round = 0; round < 30; round += 1) await frame();
+      await paintKnowledgeView();
+      await frame();
+      const failed = { layer: layerOf() !== null, inert: canvas().inert, reading: canvas().classList.contains("is-reading"),
+        ring: knowledgeLayouts.get(view)?.ring?.seat === 0, asked: knowledgeReadingAsked };
+      knowledgeReadingPaint = real;
+      knowledgeDimension = held.dimension;
+      secondBrainVault = held.vault;
+      knowledgeReport = held.report;
+      knowledgeSelectedKey = held.key;
+      knowledgeFocusDepth = held.depth;
+      knowledgeQuery = held.query;
+      setKnowledgeMode(view, held.mode === "local" ? "local" : "global", { paint: false });
+      await paintKnowledgeView();
+      return { standing, ring, found, back, cards, wiresKept, focus, many, failed };
+    } catch (error) {
+      return { thrown: String(error?.stack ?? error) };
+    }
+  });
+  await target.unroute("**/shell-knowledge-reading.js");
+  const keptNote = JSON.stringify({ ...kept, loadRequests }).slice(0, 3000);
+  ok(reading("「고리로 보기」 is the person's choice: it survives a search, depth 2 and coming back, and 「카드로 읽기」 ends it"),
+    !kept.thrown && kept.standing && kept.ring.chosen === "ring" && !kept.ring.shown && !kept.ring.inert
+      && kept.found.chosen === "ring" && !kept.found.inert && !kept.found.reading
+      && kept.back.chosen === "ring" && !kept.back.shown && kept.back.pressed === "false" && !kept.back.inert
+      && kept.cards.chosen === "cards" && kept.cards.shown && kept.cards.inert, keptNote);
+  ok(reading("a centre with hundreds of neighbours builds no cards at all, and the ring takes hands and focus again"),
+    !kept.thrown && kept.many.cards === 0 && kept.many.items === 0 && !kept.many.shown && !kept.many.inert && kept.many.ring && !kept.many.stage, keptNote);
+  ok(reading("a repaint of the same centre keeps its wires, and pressing a card keeps the keyboard focus inside the reading layer"),
+    !kept.thrown && kept.wiresKept && kept.focus.inside && kept.focus.shown, keptNote);
+  ok(reading("when the reading layer cannot be loaded the ring stays interactive, no layer is built and the load is asked for only once"),
+    !kept.thrown && !kept.failed.layer && !kept.failed.inert && !kept.failed.reading && kept.failed.ring && kept.failed.asked && loadRequests === 1, keptNote);
+  /* 진짜 키보드(t-192611): 문서 포착 처리기(`rearmKeySink`)가 층의 단추에서 초점을 빼앗지 않는다 — Enter·Space로 「고리로 보기」와
+   * 카드를 눌러도 초점은 누른 곳(또는 층 안)에 남고 `.key-sink`로 가지 않는다. `dispatchEvent`·`.click()`이 아니라 `keyboard.press`다. */
+  const keyed = { thrown: null };
+  try {
+    const flow = () => target.evaluate(() => {
+      const view = document.querySelector(".knowledge-view:not([hidden])");
+      const layer = view.querySelector(".knowledge-reading");
+      const on = document.activeElement;
+      return { chosen: view.dataset.knowledgeReading ?? "", shown: layer !== null && !layer.hidden,
+        sink: on?.classList.contains("key-sink") ?? false, toggle: on?.classList.contains("knowledge-reading-toggle") ?? false,
+        card: on?.classList.contains("knowledge-reading-card") ?? false, inside: layer?.contains(on) ?? false,
+        centre: knowledgeSelectedKey };
+    });
+    const settle = (wanted, arg) => target.waitForFunction(wanted, arg, { timeout: 5000 });
+    const held = await target.evaluate(async () => {
+      const view = document.querySelector(".knowledge-view:not([hidden])");
+      const frame = () => new Promise((done) => requestAnimationFrame(done));
+      const until = async (wanted, rounds = 600) => {
+        for (let round = 0; round < rounds; round += 1) {
+          if (wanted()) return true;
+          await frame();
+        }
+        return false;
+      };
+      const kept = { dimension: knowledgeDimension, vault: secondBrainVault, report: knowledgeReport, mode: knowledgeMode,
+        key: knowledgeSelectedKey, depth: knowledgeFocusDepth, query: knowledgeQuery };
+      const answer = window.__buildVaultGraph__({ path: "/reading-keys", sources: false }, { pages: 8, ghosts: 0, tags: [],
+        customEdges: [{ from: 1, to: 0, kind: "mentions" }, { from: 0, to: 2, kind: "related" }, { from: 0, to: 3, kind: "implements" }],
+        titles: Array.from({ length: 8 }, (unused, at) => `읽기 ${at}`) });
+      noteKnowledgeExploreLines({});
+      secondBrainVault = answer.vault;
+      knowledgeReport = answer;
+      knowledgeDimension = "2d";
+      knowledgeQuery = "";
+      knowledgeFocusDepth = 1;
+      knowledgeSelectedKey = null;
+      delete view.dataset.knowledgeReading;
+      setKnowledgeMode(view, "global", { paint: false });
+      await paintKnowledgeView();
+      await until(() => (knowledgeLayouts.get(view)?.model.count ?? 0) === 8);
+      setKnowledgeMode(view, "local", { centre: knowledgeLayouts.get(view).model.keys[0] });
+      await until(() => knowledgeLayouts.get(view)?.ring?.seat === 0 && view.querySelector(".knowledge-reading-card") !== null);
+      await frame();
+      await frame();
+      window.__readingKeysHeld__ = kept;
+      return true;
+    });
+    const toggle = target.locator(".knowledge-view:not([hidden]) .knowledge-reading-toggle");
+    const card = target.locator(".knowledge-view:not([hidden]) .knowledge-reading-card");
+    await toggle.focus();
+    await target.keyboard.press("Enter");
+    await settle(() => document.querySelector(".knowledge-view:not([hidden])")?.dataset.knowledgeReading === "ring");
+    keyed.enterToggle = await flow();
+    await target.keyboard.press("Space");
+    await settle(() => document.querySelector(".knowledge-view:not([hidden])")?.dataset.knowledgeReading === "cards");
+    keyed.spaceToggle = await flow();
+    keyed.first = await card.first().getAttribute("data-knowledge-key");
+    await card.first().focus();
+    await target.keyboard.press("Enter");
+    await settle((key) => knowledgeSelectedKey === key, keyed.first).catch(() => {});
+    keyed.enterCard = await flow();
+    keyed.second = await card.first().getAttribute("data-knowledge-key");
+    await card.first().focus();
+    await target.keyboard.press("Space");
+    await settle((key) => knowledgeSelectedKey === key, keyed.second).catch(() => {});
+    keyed.spaceCard = await flow();
+    keyed.held = held;
+    /* 진짜 손과 Esc(t-192726): 눌러서 고른 가운데는 글자를 삼키지 않고, Esc는 카드·가운데·토글에서도 판의 Esc(주변 → 전체, 탭과 고른 것은 그대로)이며,
+     * Tab은 가운데에서 다음 진짜 단추로 간다. */
+    const probe = () => target.evaluate(() => {
+      const view = document.querySelector(".knowledge-view:not([hidden])");
+      const on = document.activeElement;
+      return { mode: knowledgeMode, key: knowledgeSelectedKey, open: view?.isConnected === true && !view.hidden,
+        sink: on?.classList.contains("key-sink") ?? false, centre: on?.classList.contains("knowledge-reading-centre") ?? false,
+        control: on?.matches(".knowledge-reading-card, .knowledge-reading-toggle") ?? false };
+    });
+    const local = (key) => target.evaluate(async (centre) => {
+      const view = document.querySelector(".knowledge-view:not([hidden])");
+      setKnowledgeMode(view, "local", { centre });
+      for (let round = 0; round < 600 && view.querySelector(".knowledge-reading-card") === null; round += 1) {
+        await new Promise((done) => requestAnimationFrame(done));
+      }
+    }, key);
+    const pointed = async () => {
+      await card.first().click();
+      await settle(() => document.activeElement?.classList.contains("knowledge-reading-centre"));
+    };
+    await pointed();
+    keyed.clicked = await probe();
+    keyed.centre = keyed.clicked;
+    await target.keyboard.press("x");
+    keyed.xCard = await probe();
+    await toggle.click();
+    await settle(() => document.querySelector(".knowledge-view:not([hidden])")?.dataset.knowledgeReading === "ring");
+    await target.keyboard.press("x");
+    keyed.xToggle = await probe();
+    await toggle.click();
+    await settle(() => document.querySelector(".knowledge-view:not([hidden])")?.dataset.knowledgeReading === "cards");
+    await pointed();
+    keyed.tabFrom = await probe();
+    await target.keyboard.press("Tab");
+    keyed.tab = await probe();
+    for (const from of ["centre", "card", "toggle"]) {
+      await local(keyed.centre.key);
+      if (from === "centre") await pointed();
+      else await (from === "card" ? card.first() : toggle).focus();
+      const before = await probe();
+      await target.keyboard.press("Escape");
+      await settle(() => knowledgeMode === "global");
+      keyed[`esc_${from}`] = { before, after: await probe() };
+    }
+    await local(keyed.centre.key);
+  } catch (error) {
+    keyed.thrown = String(error?.stack ?? error);
+  }
+  await target.evaluate(async () => {
+    const kept = window.__readingKeysHeld__;
+    if (!kept) return;
+    const view = document.querySelector(".knowledge-view:not([hidden])");
+    knowledgeDimension = kept.dimension;
+    secondBrainVault = kept.vault;
+    knowledgeReport = kept.report;
+    knowledgeSelectedKey = kept.key;
+    knowledgeFocusDepth = kept.depth;
+    knowledgeQuery = kept.query;
+    delete view.dataset.knowledgeReading;
+    setKnowledgeMode(view, kept.mode === "local" ? "local" : "global", { paint: false });
+    await paintKnowledgeView();
+    delete window.__readingKeysHeld__;
+  });
+  const keyedNote = JSON.stringify(keyed).slice(0, 3000);
+  ok(reading("a real Enter and a real Space on 「고리로 보기」 switch the view each time and the focus stays on that button, never on the key sink"),
+    !keyed.thrown && keyed.enterToggle.chosen === "ring" && !keyed.enterToggle.shown && keyed.enterToggle.toggle && !keyed.enterToggle.sink
+      && keyed.spaceToggle.chosen === "cards" && keyed.spaceToggle.shown && keyed.spaceToggle.toggle && !keyed.spaceToggle.sink, keyedNote);
+  ok(reading("a real Enter and a real Space on a reading card move the centre to that page and the focus stays inside the reading layer, never on the key sink"),
+    !keyed.thrown && keyed.enterCard.centre === keyed.first && keyed.enterCard.inside && !keyed.enterCard.sink
+      && keyed.spaceCard.centre === keyed.second && keyed.spaceCard.inside && !keyed.spaceCard.sink && keyed.second !== keyed.first, keyedNote);
+  ok(reading("a real pointer click on a card leaves a centre that does not swallow typing: x reaches the key sink, also after a click on the toggle"),
+    !keyed.thrown && keyed.clicked.centre && keyed.xCard.sink && keyed.xToggle.sink, keyedNote);
+  ok(reading("a real Escape on the centre, a card and the toggle steps from the local map to the global one with the tab open and the selection kept"),
+    !keyed.thrown && ["centre", "card", "toggle"].every((from) => {
+      const seen = keyed[`esc_${from}`];
+      return seen.before.mode === "local" && seen.after.mode === "global" && seen.after.open && seen.after.key === seen.before.key && seen.before.key !== null;
+    }), keyedNote);
+  ok(reading("a real Tab from the centre goes to the next real control, not to the key sink"),
+    !keyed.thrown && keyed.tabFrom.centre && keyed.tab.control && !keyed.tab.sink, keyedNote);
+  /* 좁은 판 — 같은 판에서 판의 폭만 줄인다. */
+  await target.setViewportSize({ width: 640, height: 900 });
+  const slim = await target.evaluate(async () => {
+    try {
+      const view = document.querySelector(".knowledge-view:not([hidden])");
+      const frame = () => new Promise((done) => requestAnimationFrame(done));
+      const until = async (wanted, rounds = 600) => {
+        for (let round = 0; round < rounds; round += 1) {
+          if (wanted()) return true;
+          await frame();
+        }
+        return false;
+      };
+      const held = { dimension: knowledgeDimension, vault: secondBrainVault, report: knowledgeReport, mode: knowledgeMode,
+        key: knowledgeSelectedKey, depth: knowledgeFocusDepth };
+      const edges = [{ from: 1, to: 0, kind: "mentions" }, { from: 0, to: 2, kind: "related" }];
+      const answer = window.__buildVaultGraph__({ path: "/reading-slim", sources: false }, { pages: 6, ghosts: 0, tags: [], customEdges: edges });
+      noteKnowledgeExploreLines({});
+      secondBrainVault = answer.vault;
+      knowledgeReport = answer;
+      knowledgeDimension = "2d";
+      knowledgeFocusDepth = 1;
+      setKnowledgeMode(view, "global", { paint: false });
+      await paintKnowledgeView();
+      await until(() => (knowledgeLayouts.get(view)?.model.count ?? 0) === 6);
+      setKnowledgeMode(view, "local", { centre: knowledgeLayouts.get(view).model.keys[0] });
+      await until(() => knowledgeLayouts.get(view)?.ring?.seat === 0);
+      await frame();
+      const canvas = view.querySelector(".knowledge-canvas");
+      const layer = view.querySelector(".knowledge-reading");
+      const result = { wide: canvas.clientWidth, layerHidden: layer === null || layer.hidden, ring: knowledgeLayouts.get(view)?.ring?.seat === 0,
+        canvasShown: !canvas.classList.contains("is-reading") };
+      knowledgeDimension = held.dimension;
+      secondBrainVault = held.vault;
+      knowledgeReport = held.report;
+      knowledgeSelectedKey = held.key;
+      knowledgeFocusDepth = held.depth;
+      setKnowledgeMode(view, held.mode === "local" ? "local" : "global", { paint: false });
+      await paintKnowledgeView();
+      return result;
+    } catch (error) {
+      return { thrown: String(error?.stack ?? error) };
+    }
+  });
+  await target.setViewportSize({ width: 1280, height: 860 });
+  await target.emulateMedia({ reducedMotion: "reduce" });
+  ok(reading("a narrow canvas (under the reading width) keeps the ring and the cards do not stand"),
+    !slim.thrown && slim.wide < 640 && slim.layerHidden && slim.ring && slim.canvasShown, JSON.stringify(slim));
+}
+
+await step(4293, () => testKnowledgeReading(page, ok, "svg"));
+
 /* 우주 보기(t-12443) — WebGL2가 없는 이 판에서는 3D 단추가 까닭을 말하고 지도는 평면이다. */
 await step(4295, () => testKnowledgeUniverseUnable(page, ok));
 
@@ -6820,6 +7356,7 @@ await step(6129, () => testKnowledgeUniverseFocus(glPage, ok));
 await step(6130, () => testKnowledgeUniverseInspector(glPage, ok));
 await step(6131, () => testKnowledgeUniverseLabels(glPage, ok));
 await step(6132, () => testKnowledgeUniverseMotion(glPage, ok));
+await step(6134, () => testKnowledgeReading(glPage, ok, "gl"));
 /* 접히는 판의 지식 화면(A3 #2, t-129269): 나눈 창의 둘째 판에 선 지식 화면은 그 판이 접힐 때 우주와 평면의 GL 손을
  * 놓고(두 GL 문맥이 잃은 것이 된다), 문서는 떠난 화면을 붙들지 않는다 — 탭을 닫아 판이 비든(닫기), 탭을 첫 판으로
  * 끌어 판이 비든(옮기기). 놓지 않으면 접힐 때마다 문맥 하나 또는 둘과 그 화면의 배치(쪽 4,300에서 약 2.6 MB)가 남는다. */
