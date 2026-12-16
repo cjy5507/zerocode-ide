@@ -346,7 +346,9 @@ impl SessionSelection {
             return None;
         }
         match runtime::model_home::ModelHome::of(model) {
-            runtime::model_home::ModelHome::Own(now) if now == provider => None,
+            // One name however it is cased, as the settings and the
+            // catalog read it: a row recased in `providers` is the same row.
+            runtime::model_home::ModelHome::Own(now) if now.eq_ignore_ascii_case(provider) => None,
             _ => Some(format!(
                 "This conversation ran on `{model}` at your provider `{provider}`, which no longer serves it \
                  (its row is gone from `providers`, or another of your providers now lists the model first). \
@@ -573,5 +575,37 @@ mod tests {
             serde_json::from_str(r#"{"model":"gpt-zq-oss","effort":"high"}"#).expect("an older record");
         assert_eq!(older.reopen_refusal("gpt-zq-oss"), None);
         declare("[]");
+    }
+
+    /// A provider's name is one name however it is cased, as the settings
+    /// and the catalog read it: recased in `providers`, it is still the
+    /// provider the conversation ran at. Any other name is not.
+    #[test]
+    fn a_provider_whose_name_is_recased_is_still_the_one_the_conversation_ran_at() {
+        let _env_lock = crate::test_env_lock();
+        let config_home = crate::support::temp_dir("reopen-recased-provider");
+        let _config_home = crate::support::EnvVarGuard::set(
+            "ZO_CONFIG_HOME",
+            Some(config_home.to_str().expect("utf8 config home")),
+        );
+        let _zo_home = crate::support::EnvVarGuard::set("ZO_HOME", None);
+        let _custom = crate::support::EnvVarGuard::set(api::CUSTOM_PROVIDERS_ENV, None);
+        let declare = |name: &str| {
+            api::refresh_custom_providers_from_json(&format!(
+                r#"[{{"name":"{name}","base_url":"https://zqcase.invalid/v1","requires_auth":false,"models":["zq-case-model"]}}]"#
+            ))
+            .expect("custom providers");
+        };
+        let record = SessionSelection {
+            model: Some("zq-case-model".to_string()),
+            provider: Some("zqcase".to_string()),
+            ..SessionSelection::default()
+        };
+
+        declare("ZqCase");
+        assert_eq!(record.reopen_refusal("zq-case-model"), None, "the same provider, recased");
+        declare("zqcase-other");
+        assert!(record.reopen_refusal("zq-case-model").is_some(), "another provider's name");
+        api::refresh_custom_providers_from_json("[]").expect("clear");
     }
 }

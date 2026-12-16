@@ -89,8 +89,26 @@ pub(crate) fn publish(settings_json: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// [`publish`] where a session is opened.
+///
+/// An operator's export that is not a list has nothing for the settings to be
+/// laid under. `api` reads the variable itself, as every open under an export
+/// did before the settings were laid under one: it says so in its own words
+/// and notes the providers unread, and nothing is said of the settings.
+/// [`publish`] itself is asked at every request ([`refresh_for_turn`]), where
+/// reading the variable again would say so again at each one.
+pub(crate) fn publish_at_open(settings_json: &str) -> Result<(), String> {
+    let exported = env_value().filter(|_| operator_override_active());
+    if exported.is_some_and(|exported| parse_array(api::CUSTOM_PROVIDERS_ENV, &exported).is_err()) {
+        api::refresh_custom_providers_from_env();
+        return Ok(());
+    }
+    publish(settings_json)
+}
+
 /// Layer settings entries under an operator override: the override wins every
-/// name it declares, settings contribute the rest.
+/// name it declares, settings contribute the rest. A name is one name however
+/// it is cased, as the settings and the catalog read it.
 fn merge_operator_override(env_json: &str, settings_json: &str) -> Result<String, String> {
     let mut entries = parse_array(api::CUSTOM_PROVIDERS_ENV, env_json)?;
     for entry in parse_array("settings.providers", settings_json)? {
@@ -98,10 +116,9 @@ fn merge_operator_override(env_json: &str, settings_json: &str) -> Result<String
             entries.push(entry);
             continue;
         };
-        if !entries
-            .iter()
-            .any(|existing| existing.get("name").and_then(Value::as_str) == Some(name))
-        {
+        if !entries.iter().any(|existing| {
+            existing.get("name").and_then(Value::as_str).is_some_and(|existing| existing.eq_ignore_ascii_case(name))
+        }) {
             entries.push(entry);
         }
     }
@@ -141,10 +158,46 @@ mod tests {
         assert_eq!(entries[0]["base_url"], "http://pinned/v1");
     }
 
+    /// A provider's name is one name however it is cased, as the settings
+    /// read it: the override's `DeepSeek` is the settings' `deepseek`, and
+    /// wins it rather than standing beside it.
+    #[test]
+    fn the_override_wins_a_name_that_differs_only_in_its_case() {
+        let env_json = r#"[{"name":"DeepSeek","base_url":"http://pinned/v1","models":["pinned"]}]"#;
+        let merged = merge_operator_override(env_json, SETTINGS).expect("merge");
+        let entries: Vec<serde_json::Value> = serde_json::from_str(&merged).expect("array");
+        assert_eq!(entries.len(), 1, "{merged}");
+        assert_eq!(entries[0]["base_url"], "http://pinned/v1");
+    }
+
     #[test]
     fn a_non_array_override_is_reported_rather_than_silently_dropped() {
         let error = merge_operator_override("{}", SETTINGS).expect_err("rejected");
         assert!(error.contains("must be a JSON array"), "{error}");
+    }
+
+    /// An operator's export that is not a list. Where a session is opened
+    /// `api` reads it and notes the providers unread, and nothing is reported
+    /// of the settings, which are not laid under it. At a request it stays
+    /// the refusal it was: shown once there, with nothing read again.
+    #[test]
+    fn an_export_that_is_not_a_list_is_read_by_api_at_an_open_and_refused_at_a_request() {
+        let _lock = crate::test_env_lock();
+        let export = crate::support::EnvVarGuard::set(api::CUSTOM_PROVIDERS_ENV, Some(r#"{"name":"zqobject"}"#));
+        assert!(super::operator_override_active(), "premise: the export is the operator's, not zo's copy");
+        let settings = r#"[{"name":"zqopen","base_url":"https://zqopen.invalid/v1","models":["zq-open-model"],"requires_auth":false}]"#;
+
+        let refused = super::publish(settings).expect_err("a request's refresh is refused");
+        assert!(refused.contains("must be a JSON array"), "{refused}");
+
+        super::publish_at_open(settings).expect("nothing is reported of the settings");
+        assert!(api::custom_providers_unreadable().is_some(), "the export was not said to be unread");
+        assert!(api::custom_provider_for_model("zq-open-model").is_none(), "settings were laid under an export that is no list");
+
+        drop(export);
+        api::refresh_custom_providers_from_env();
+        api::refresh_custom_providers_from_json("[]").expect("clear");
+        assert_eq!(api::custom_providers_unreadable(), None);
     }
 
     /// Under an operator's export, settings whose `providers` is not a list

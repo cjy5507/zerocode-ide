@@ -77,6 +77,12 @@ impl Fixture {
     /// `zo` in a fresh process: nothing of this one's environment reaches it
     /// but the path, so no provider is exported to it.
     async fn output(&self, args: &[&str]) -> std::process::Output {
+        self.output_under(None, args).await
+    }
+
+    /// [`Self::output`] under an operator's `ZO_CUSTOM_PROVIDERS`, when one
+    /// is given.
+    async fn output_under(&self, exported: Option<&Value>, args: &[&str]) -> std::process::Output {
         let mut command = Command::new(env!("CARGO_BIN_EXE_zo"));
         command.env_clear();
         for key in ["PATH", "SystemRoot", "WINDIR", "COMSPEC", "PATHEXT"] {
@@ -93,6 +99,7 @@ impl Fixture {
             .env("ANTHROPIC_BASE_URL", "http://127.0.0.1:9")
             .env("ANTHROPIC_API_KEY", "test-dummy-key")
             .kill_on_drop(true);
+        if let Some(exported) = exported { command.env("ZO_CUSTOM_PROVIDERS", exported.to_string()); }
         tokio::time::timeout(Duration::from_secs(30), command.output())
             .await.expect("resume diagnostic did not finish").unwrap()
     }
@@ -105,8 +112,11 @@ fn image() -> Value {
 }
 
 /// A provider of the person's own that serves `acme-model`.
-fn provider(name: &str) -> Value {
-    json!({"name":name, "base_url":"http://127.0.0.1:9/v1", "requires_auth":false, "models":["acme-model"]})
+fn provider(name: &str) -> Value { provider_serving(name, "acme-model") }
+
+/// A provider of the person's own that serves `model` alone.
+fn provider_serving(name: &str, model: &str) -> Value {
+    json!({"name":name, "base_url":"http://127.0.0.1:9/v1", "requires_auth":false, "models":[model]})
 }
 
 #[tokio::test]
@@ -194,6 +204,59 @@ async fn a_conversation_is_not_reopened_once_its_provider_no_longer_serves_its_m
     }
 }
 
+/// A provider's name is one name however it is cased, as the settings and
+/// the catalog read it. Recased in the settings, it is still the provider
+/// the conversation ran at.
+#[tokio::test]
+async fn a_conversation_reopens_at_its_provider_once_the_settings_recase_the_name() {
+    let fixture = Fixture::new();
+    fixture.declare_providers(json!([provider("Acme-Own")]));
+    fixture.session("recased-provider", vec![vec![text("Continue at my provider")]], 1);
+    fixture.ran_at_the_own_provider("recased-provider");
+    let output = fixture.run(&["--resume", "recased-provider", "--status", "--permission-mode", "read-only"]).await;
+    assert!(output.starts_with("acme-model "), "{output}");
+    assert!(output.contains("session recased-provider"), "{output}");
+}
+
+/// An operator's `ZO_CUSTOM_PROVIDERS` is laid over the settings' `providers`
+/// at the open, not put in their place: a conversation at a provider only the
+/// settings declare reopens under an export that declares another.
+#[tokio::test]
+async fn a_conversation_at_a_settings_provider_reopens_under_an_operators_export_of_another() {
+    let fixture = Fixture::new();
+    fixture.declare_providers(json!([provider("acme-own")]));
+    fixture.session("under-an-export", vec![vec![text("Continue at my provider")]], 1);
+    fixture.ran_at_the_own_provider("under-an-export");
+    let exported = json!([provider_serving("pinned-own", "pinned-model")]);
+    let opened = fixture.output_under(Some(&exported), &["--resume", "under-an-export", "--status", "--permission-mode", "read-only"]).await;
+    assert!(opened.status.success(), "{}", String::from_utf8_lossy(&opened.stderr));
+    let output = String::from_utf8_lossy(&opened.stdout);
+    assert!(output.starts_with("acme-model "), "{output}");
+    assert!(output.contains("session under-an-export"), "{output}");
+}
+
+/// The export still decides every name it declares, and its providers come
+/// first. Where it redeclares the conversation's provider without the model,
+/// or gives the model to a provider of its own, the settings do not send the
+/// conversation back there: the reopen is refused.
+#[tokio::test]
+async fn an_operators_export_that_takes_the_model_from_the_settings_provider_refuses_the_reopen() {
+    let fixture = Fixture::new();
+    fixture.declare_providers(json!([provider("acme-own")]));
+    fixture.session("export-decides", vec![vec![text("Continue at my provider")]], 1);
+    fixture.ran_at_the_own_provider("export-decides");
+    for exported in [
+        json!([provider_serving("acme-own", "pinned-model")]),
+        json!([provider_serving("pinned-own", "acme-model")]),
+    ] {
+        let refused = fixture.output_under(Some(&exported), &["--resume", "export-decides", "--status", "--permission-mode", "read-only"]).await;
+        assert!(!refused.status.success(), "reopened under {exported}: {}", String::from_utf8_lossy(&refused.stdout));
+        let said = String::from_utf8_lossy(&refused.stderr);
+        assert!(said.contains("which no longer serves it"), "{exported}: {said}");
+        assert_eq!(fixture.selection("export-decides")["provider"], "acme-own");
+    }
+}
+
 /// A new conversation opened on such a model in a fresh process records the
 /// provider it runs at: the record a later reopen is held to.
 #[tokio::test]
@@ -233,4 +296,37 @@ async fn providers_that_cannot_be_read_are_reported_once_an_open() {
     let opened = fixture.output(&["--model", "claude-sonnet-4-6", "--status", "--permission-mode", "read-only"]).await;
     let said = String::from_utf8_lossy(&opened.stderr);
     assert_eq!(said.matches("failed to refresh custom provider catalog from settings").count(), 1, "{said}");
+}
+
+/// Under an operator's `ZO_CUSTOM_PROVIDERS` the settings are read at the
+/// open as well, so a `providers` that is not a list is reported there too,
+/// once. The export's own provider still serves its model.
+#[tokio::test]
+async fn providers_that_cannot_be_read_are_reported_once_under_an_operators_export_which_still_serves_its_model() {
+    let fixture = Fixture::new();
+    fixture.declare_providers(json!({"not": "an array"}));
+    let exported = json!([provider_serving("pinned-own", "pinned-model")]);
+    let opened = fixture.output_under(Some(&exported), &["--model", "pinned-model", "--status", "--permission-mode", "read-only"]).await;
+    let said = String::from_utf8_lossy(&opened.stderr);
+    assert!(opened.status.success(), "{said}");
+    assert_eq!(said.matches("failed to refresh custom provider catalog from settings").count(), 1, "{said}");
+    let output = String::from_utf8_lossy(&opened.stdout);
+    assert!(output.starts_with("pinned-model "), "{output}");
+    let id = output.split(" · ").find_map(|part| part.strip_prefix("session ")).expect("a session id in the status line");
+    assert_eq!(fixture.selection(id)["provider"], "pinned-own");
+}
+
+/// An export that is not a list is reported as the export, by the reader of
+/// the variable. The settings are not what failed, and nothing is said of
+/// them.
+#[tokio::test]
+async fn an_operators_export_that_is_not_a_list_is_reported_as_the_export_not_as_the_settings() {
+    let fixture = Fixture::new();
+    fixture.declare_providers(json!([provider("acme-own")]));
+    let exported = json!({"not": "an array"});
+    let opened = fixture.output_under(Some(&exported), &["--model", "claude-sonnet-4-6", "--status", "--permission-mode", "read-only"]).await;
+    let said = String::from_utf8_lossy(&opened.stderr);
+    assert!(opened.status.success(), "{said}");
+    assert!(said.contains("ZO_CUSTOM_PROVIDERS is not a valid provider JSON array"), "{said}");
+    assert!(!said.contains("failed to refresh custom provider catalog from settings"), "{said}");
 }

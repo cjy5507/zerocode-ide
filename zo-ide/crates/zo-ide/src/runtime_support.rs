@@ -1416,18 +1416,17 @@ pub(crate) fn publish_custom_providers_from_settings(cwd: &Path) {
 /// snapshot, and honoring that would revert a `/connect` merge or a
 /// `/providers` delete made since. [`custom_provider_env`] draws the line
 /// between zo's own seed and a genuine operator export, which is still never
-/// rewritten.
+/// rewritten: the settings are laid under it, for the names it does not
+/// declare. Read by itself here, the export left a conversation at a
+/// provider only the settings declare refused at its reopen, as if that
+/// provider's row were gone.
 fn apply_custom_providers_env(config: &runtime::RuntimeConfig) {
-    if crate::custom_provider_env::operator_override_active() {
-        api::refresh_custom_providers_from_env();
-        return;
-    }
     // `None` means "no providers configured" — publish the empty array anyway
     // so removing the last provider is reflected on the next rebuild.
     let json = config
         .custom_providers_json()
         .unwrap_or_else(|| "[]".to_string());
-    if let Err(error) = crate::custom_provider_env::publish(&json) {
+    if let Err(error) = crate::custom_provider_env::publish_at_open(&json) {
         eprintln!("[zo] failed to refresh custom provider catalog from settings: {error}");
     }
 }
