@@ -5265,6 +5265,51 @@ async function testKnowledgeReading(target, ok, which) {
     await settle((key) => knowledgeSelectedKey === key, keyed.second).catch(() => {});
     keyed.spaceCard = await flow();
     keyed.held = held;
+    /* 진짜 손과 Esc(t-192726): 눌러서 고른 가운데는 글자를 삼키지 않고, Esc는 카드·가운데·토글에서도 판의 Esc(주변 → 전체, 탭과 고른 것은 그대로)이며,
+     * Tab은 가운데에서 다음 진짜 단추로 간다. */
+    const probe = () => target.evaluate(() => {
+      const view = document.querySelector(".knowledge-view:not([hidden])");
+      const on = document.activeElement;
+      return { mode: knowledgeMode, key: knowledgeSelectedKey, open: view?.isConnected === true && !view.hidden,
+        sink: on?.classList.contains("key-sink") ?? false, centre: on?.classList.contains("knowledge-reading-centre") ?? false,
+        control: on?.matches(".knowledge-reading-card, .knowledge-reading-toggle") ?? false };
+    });
+    const local = (key) => target.evaluate(async (centre) => {
+      const view = document.querySelector(".knowledge-view:not([hidden])");
+      setKnowledgeMode(view, "local", { centre });
+      for (let round = 0; round < 600 && view.querySelector(".knowledge-reading-card") === null; round += 1) {
+        await new Promise((done) => requestAnimationFrame(done));
+      }
+    }, key);
+    const pointed = async () => {
+      await card.first().click();
+      await settle(() => document.activeElement?.classList.contains("knowledge-reading-centre"));
+    };
+    await pointed();
+    keyed.clicked = await probe();
+    keyed.centre = keyed.clicked;
+    await target.keyboard.press("x");
+    keyed.xCard = await probe();
+    await toggle.click();
+    await settle(() => document.querySelector(".knowledge-view:not([hidden])")?.dataset.knowledgeReading === "ring");
+    await target.keyboard.press("x");
+    keyed.xToggle = await probe();
+    await toggle.click();
+    await settle(() => document.querySelector(".knowledge-view:not([hidden])")?.dataset.knowledgeReading === "cards");
+    await pointed();
+    keyed.tabFrom = await probe();
+    await target.keyboard.press("Tab");
+    keyed.tab = await probe();
+    for (const from of ["centre", "card", "toggle"]) {
+      await local(keyed.centre.key);
+      if (from === "centre") await pointed();
+      else await (from === "card" ? card.first() : toggle).focus();
+      const before = await probe();
+      await target.keyboard.press("Escape");
+      await settle(() => knowledgeMode === "global");
+      keyed[`esc_${from}`] = { before, after: await probe() };
+    }
+    await local(keyed.centre.key);
   } catch (error) {
     keyed.thrown = String(error?.stack ?? error);
   }
@@ -5290,6 +5335,15 @@ async function testKnowledgeReading(target, ok, which) {
   ok(reading("a real Enter and a real Space on a reading card move the centre to that page and the focus stays inside the reading layer, never on the key sink"),
     !keyed.thrown && keyed.enterCard.centre === keyed.first && keyed.enterCard.inside && !keyed.enterCard.sink
       && keyed.spaceCard.centre === keyed.second && keyed.spaceCard.inside && !keyed.spaceCard.sink && keyed.second !== keyed.first, keyedNote);
+  ok(reading("a real pointer click on a card leaves a centre that does not swallow typing: x reaches the key sink, also after a click on the toggle"),
+    !keyed.thrown && keyed.clicked.centre && keyed.xCard.sink && keyed.xToggle.sink, keyedNote);
+  ok(reading("a real Escape on the centre, a card and the toggle steps from the local map to the global one with the tab open and the selection kept"),
+    !keyed.thrown && ["centre", "card", "toggle"].every((from) => {
+      const seen = keyed[`esc_${from}`];
+      return seen.before.mode === "local" && seen.after.mode === "global" && seen.after.open && seen.after.key === seen.before.key && seen.before.key !== null;
+    }), keyedNote);
+  ok(reading("a real Tab from the centre goes to the next real control, not to the key sink"),
+    !keyed.thrown && keyed.tabFrom.centre && keyed.tab.control && !keyed.tab.sink, keyedNote);
   /* 좁은 판 — 같은 판에서 판의 폭만 줄인다. */
   await target.setViewportSize({ width: 640, height: 900 });
   const slim = await target.evaluate(async () => {

@@ -75,7 +75,6 @@ function buildKnowledgeReading() {
   layer.className = "knowledge-reading";
   layer.hidden = true;
   layer.setAttribute("role", "group");
-  layer.dataset.keyboardOwner = "true";
   layer.dataset.i18nAria = "knowledge.readingLabel";
   layer.setAttribute("aria-label", t("knowledge.readingLabel", "주변 연결 읽기"));
   const wires = document.createElementNS("http://www.w3.org/2000/svg", "svg");
@@ -136,11 +135,22 @@ function knowledgeReadingPaint(view, layout) {
     layer = built.layer;
     toggle = built.toggle;
     stage.append(layer, toggle);
+    /* Esc는 판의 Esc 하나다 — 층과 토글은 캔버스의 바깥이라 그 처리기가 못 듣는다. 그리로 넘길 뿐, 새 사다리를 세우지 않는다. */
+    const handOnEscape = (event) => {
+      if (event.key === "Escape") canvas.onkeydown?.(event);
+    };
+    layer.onkeydown = handOnEscape;
+    toggle.onkeydown = handOnEscape;
     layer.onclick = (event) => {
       const card = event.target.closest("[data-knowledge-key]");
-      if (card !== null) selectKnowledgeNode(view, card.dataset.knowledgeKey);
+      if (card === null) return;
+      setKnowledgeSuggesting(view, false);
+      selectKnowledgeNode(view, card.dataset.knowledgeKey);
     };
-    toggle.onclick = () => {
+    toggle.onclick = (event) => {
+      setKnowledgeSuggesting(view, false);
+      /* 포인터로 누른 토글은 초점을 쥐지 않는다 — 단추는 글자를 삼키는 자리라, 다음 글자가 키 싱크로 가게 놓는다(키보드 누름은 그대로). */
+      if (event.detail > 0) toggle.blur();
       view.dataset.knowledgeReading = view.dataset.knowledgeReading === "ring" ? "cards" : "ring";
       const held = knowledgeLayouts.get(view);
       if (held) knowledgeReadingPaint(view, held);
@@ -179,6 +189,7 @@ function knowledgeReadingPaint(view, layout) {
       item.className = "knowledge-reading-item";
       const press = document.createElement("button");
       press.type = "button";
+      press.dataset.keyboardOwner = "true";
       press.className = "knowledge-reading-card";
       press.dataset.knowledgeKey = model.keys[row.other];
       press.dataset.knowledgeEdge = String(row.edge);
@@ -210,6 +221,8 @@ function knowledgeReadingPaint(view, layout) {
     const centre = document.createElement("li");
     centre.className = "knowledge-reading-item knowledge-reading-centre";
     centre.dataset.centreKey = key;
+    /* 가운데는 단추가 아니다 — 글자는 키 싱크로 가고(`data-keyboard-owner`가 없다), Tab만 이 자리의 것이다. */
+    centre.dataset.treeKeys = "Tab";
     const title = document.createElement("span");
     title.className = "knowledge-reading-name";
     title.textContent = model.titles[seat];
