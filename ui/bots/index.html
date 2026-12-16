@@ -68,7 +68,7 @@
             <div id="active-bot-avatar"></div>
             <div>
               <div class="bots-stage-title-row">
-                <strong id="active-bot-name">봇을 선택하세요</strong>
+                <strong id="active-bot-name" data-i18n="bots.selectBotPrompt">봇을 선택하세요</strong>
                 <span class="bots-pill" id="active-bot-wire" hidden></span>
                 <span class="bots-stage-sub" id="active-bot-status" hidden></span>
               </div>
@@ -196,7 +196,7 @@
           </div>
         </aside>
 
-        <main class="bots-stage" aria-label="봇 대화 무대">
+        <main class="bots-stage" aria-label="봇 대화 무대" data-i18n-aria="bots.stageAria">
           <div class="bots-room-bar" id="room-bar" hidden>
             <h2 class="bots-room-topic"><span id="room-label"></span><span id="room-topic"></span></h2>
             <button
@@ -360,7 +360,7 @@
           <form class="bots-composer" id="composer-form">
             <p class="bots-cost-line" id="discussion-cost" role="status" hidden></p>
             <div class="bots-composer-top">
-              <div class="bots-mention-bar" id="mention-chips" aria-label="@봇 빠른 멘션"></div>
+              <div class="bots-mention-bar" id="mention-chips" aria-label="@봇 빠른 멘션" data-i18n-aria="bots.quickMentionAria"></div>
               <div class="bots-composer-attach-actions">
                 <button
                   type="button"
@@ -405,6 +405,7 @@
                   aria-label="파일 첨부"
                   title="작업 공간 파일을 맥락으로 첨부합니다"
                   data-i18n-aria="bots.attachFiles"
+                  data-i18n-title="bots.attachFilesTitleNoCap"
                 >
                   <svg class="bots-attach-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
                     <path d="M11.5 4.75 6.4 9.85a1.75 1.75 0 1 1-2.48-2.48l5.66-5.65a2.92 2.92 0 1 1 4.13 4.13L7.5 12.06a4.08 4.08 0 0 1-5.77-5.77l5.3-5.3" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" />
@@ -624,7 +625,10 @@
           </div>
 
           <div class="bots-field" role="group" aria-labelledby="room-modal-picks-label">
-            <span class="bots-label" id="room-modal-picks-label"></span>
+            <div class="bots-room-picks-head">
+              <span class="bots-label" id="room-modal-picks-label"></span>
+              <button type="button" class="bots-btn bots-btn-ghost bots-room-pick-all" id="btn-room-pick-all" data-i18n="bots.roomPickAll">전체 선택</button>
+            </div>
             <div class="bots-room-picks" id="room-modal-picks"></div>
           </div>
 

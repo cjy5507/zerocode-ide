@@ -16,7 +16,7 @@ pub mod zo_isolation;
 pub use memory::{
     CompiledTurnContext, MAX_MEMORY_BYTES, MAX_ROLE_BYTES, MemoryDocument, RoleDocument,
     SECTION_DECISIONS, SECTION_FACTS, SECTION_OPEN_THREADS, TurnContextCursor,
-    compile_turn_context, compile_turn_context_for_session,
+    compile_turn_context_for_session,
 };
 pub use model::{
     BotActivityKind, BotAppearance, BotCustomEndpoint, BotMessageAttachmentMeta, BotMood,

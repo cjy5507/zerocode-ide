@@ -1,7 +1,7 @@
 //! Crash-safe on-disk persistence for ZeroCode Bots:
 //! - `<config_root>/bots/registry.json` via `atomic_file::write_atomically`
 //! - `<config_root>/bots/bots/<bot_id>/ROLE.md` sealed `0600` (`write_atomically_sealed`)
-//! - `<config_root>/bots/bots/<bot_id>/MEMORY.md` & `cursor.json`
+//! - `<config_root>/bots/bots/<bot_id>/MEMORY.md`
 //! - `<config_root>/bots/pending_queue.json` sealed `0600`
 //! - `<config_root>/bots/channels_meta.json` sealed `0600`: the names people gave
 //!   their rooms; a room's id stays the ASCII file name it is kept under
@@ -21,7 +21,7 @@ use zerocode_core::bots::{
     BotRegistry, BotSpec, ChannelMessage, MAX_MEMORY_BYTES, MAX_ROOM_MEMBERS, MAX_ROOM_TOPIC_CHARS,
     MemoryDocument, QueuedHumanMessage, QueuedMessageStatus, RoleDocument, RoomPreferences,
     RoutineScheduler, SECTION_DECISIONS, SECTION_FACTS, SECTION_OPEN_THREADS, TurnContextCursor,
-    TurnHand, delegation_turns, extra_round_max_turns, parallel_discussion_max_turns,
+    TurnHand, delegation_turns, extra_round_max_turns, fnv1a_bytes, parallel_discussion_max_turns,
 };
 #[cfg(test)]
 use zerocode_core::bots::{RosterMember, build_member_roster};
@@ -37,7 +37,6 @@ const ROLE_FILE: &str = "ROLE.md";
 const MEMORY_FILE: &str = "MEMORY.md";
 pub(crate) const MEMORY_HEADINGS: [&str; 3] =
     [SECTION_FACTS, SECTION_DECISIONS, SECTION_OPEN_THREADS];
-const CURSOR_FILE: &str = "cursor.json";
 const WORKSPACE_SUBDIR: &str = "workspace";
 const REVERSE_CHUNK_BYTES: u64 = 8_192;
 pub(crate) const MAX_SINGLE_LINE_BYTES: usize = 16 * 1024 * 1024;
@@ -313,12 +312,11 @@ pub(crate) fn remove_bot_dir(config_root: &Path, bot_id: &str) -> Result<(), Str
     Ok(())
 }
 
-/// Reads `ROLE.md`, `MEMORY.md`, and `cursor.json` for `bot_id`.
+/// Reads `ROLE.md` and `MEMORY.md` for `bot_id`.
 pub(crate) fn read_bot_docs(config_root: &Path, bot_id: &str) -> Result<BotDocsPayload, String> {
     let dir = bot_dir(config_root, bot_id)?;
     let role_path = dir.join(ROLE_FILE);
     let mem_path = dir.join(MEMORY_FILE);
-    let cursor_path = dir.join(CURSOR_FILE);
 
     let role_md = if role_path.exists() {
         fs::read_to_string(&role_path)
@@ -332,13 +330,6 @@ pub(crate) fn read_bot_docs(config_root: &Path, bot_id: &str) -> Result<BotDocsP
     } else {
         MemoryDocument::default().render()
     };
-    let cursor = if cursor_path.exists() {
-        let raw = fs::read_to_string(&cursor_path)
-            .map_err(|err| format!("failed reading {}: {err}", cursor_path.display()))?;
-        serde_json::from_str(&raw).unwrap_or_default()
-    } else {
-        TurnContextCursor::default()
-    };
 
     Ok(BotDocsPayload {
         bot_id: bot_id.to_string(),
@@ -346,7 +337,7 @@ pub(crate) fn read_bot_docs(config_root: &Path, bot_id: &str) -> Result<BotDocsP
         memory_bytes: memory_md.len(),
         role_md,
         memory_md,
-        cursor,
+        cursor: TurnContextCursor::default(),
     })
 }
 
@@ -393,23 +384,13 @@ pub(crate) fn save_bot_docs(
             .map_err(|err| format!("failed writing MEMORY.md: {err}"))?;
     }
 
-    let cursor_path = dir.join(CURSOR_FILE);
-    let cursor = if cursor_path.exists() {
-        fs::read_to_string(&cursor_path)
-            .ok()
-            .and_then(|raw| serde_json::from_str(&raw).ok())
-            .unwrap_or_default()
-    } else {
-        TurnContextCursor::default()
-    };
-
     Ok(BotDocsPayload {
         bot_id: bot_id.to_string(),
         role_bytes: validated_role.as_str().len(),
         memory_bytes: rendered_mem.len(),
         role_md: validated_role.as_str().to_string(),
         memory_md: rendered_mem,
-        cursor,
+        cursor: TurnContextCursor::default(),
     })
 }
 
@@ -741,12 +722,6 @@ pub(crate) fn list_channel_infos(config_root: &Path) -> Vec<BotChannelInfo> {
     list_channel_infos_for_registry(config_root, &BotRegistry::default())
 }
 
-fn fnv1a(bytes: impl IntoIterator<Item = u8>) -> u64 {
-    bytes.into_iter().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
-        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
-    })
-}
-
 /// The id a new room is kept under, chosen here and never from the name's own
 /// characters: `ch-` and the name's ASCII letters and digits when it has any,
 /// else a short number made of the name and the moment — numbered further when
@@ -768,7 +743,10 @@ fn new_channel_id(name: &str, now_ms: i64, taken: &BTreeSet<String>) -> String {
     slug.truncate(MAX_ID_SLUG_CHARS);
     let slug = slug.trim_end_matches('-').to_string();
     let base = if slug.is_empty() {
-        let hash = fnv1a(name.bytes().chain(now_ms.to_le_bytes()));
+        let mut seed = Vec::with_capacity(name.len() + 8);
+        seed.extend_from_slice(name.as_bytes());
+        seed.extend_from_slice(&now_ms.to_le_bytes());
+        let hash = fnv1a_bytes(&seed);
         format!("ch-{:08x}", hash as u32)
     } else {
         format!("ch-{slug}")

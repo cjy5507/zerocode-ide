@@ -9,7 +9,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
@@ -32,9 +32,9 @@ use crate::bots_store::{
 
 pub(crate) const MAX_PENDING_APPROVALS: usize = 64;
 pub(crate) const LIVE_NOTIFY_GAP_MS: i64 = 33;
-pub(crate) const DEFAULT_CHAIN_BUDGET_MS: i64 = 120_000;
-// chosen, not measured: keeps warm wire processes alive briefly across back-to-back turns while reaping idle RAM quickly
-pub(crate) const WARM_WIRE_IDLE_TTL: Duration = Duration::from_secs(120);
+pub(crate) const DEFAULT_CHAIN_BUDGET_MS: i64 = 300_000;
+// chosen, not measured: keeps warm wire processes alive across realistic room conversation pauses before reaping idle RAM
+pub(crate) const WARM_WIRE_IDLE_TTL: Duration = Duration::from_secs(600);
 // chosen, not measured: avoids repeated `git status` subprocess spawns during rapid composer updates while staying fresh
 pub(crate) const WORKSPACE_BRIEF_CACHE_TTL: Duration = Duration::from_secs(10);
 // chosen, not measured: bounds picked external file allowlist memory across long sessions
@@ -791,6 +791,7 @@ impl TurnAdmissionError {
 /// Shared host runtime state for ZeroCode Bots.
 pub(crate) struct BotsRuntime {
     state: Mutex<BotsRuntimeState>,
+    slot_signal: Condvar,
     pub(crate) ide_drafts: crate::bots_bridge::DraftOffers,
     warm_pool: Mutex<WarmWirePoolState<Arc<crate::wire_runtime::WireSession>>>,
     warm_reaper_running: AtomicBool,
@@ -803,6 +804,7 @@ impl Default for BotsRuntime {
     fn default() -> Self {
         Self {
             state: Mutex::new(BotsRuntimeState::default()),
+            slot_signal: Condvar::new(),
             ide_drafts: crate::bots_bridge::DraftOffers::default(),
             warm_pool: Mutex::new(WarmWirePoolState::default()),
             warm_reaper_running: AtomicBool::new(false),
@@ -851,7 +853,11 @@ impl BotsRuntime {
     }
 
     pub(crate) fn warm_pool_cap() -> usize {
-        worker_process_budget()
+        if crate::low_memory::boot_conversation_budget().is_some_and(|n| n < 4) {
+            4
+        } else {
+            zerocode_core::bots::MAX_ROOM_MEMBERS
+        }
     }
 
     pub(crate) fn acquire_warm_session(
@@ -1080,51 +1086,6 @@ impl BotsRuntime {
         })
     }
 
-    pub(crate) fn record_live_snapshot(
-        &self,
-        channel_id: &str,
-        bot_id: &str,
-        mood: BotMood,
-        activity: Option<BotActivityKind>,
-        activity_target: Option<String>,
-        live_text: Option<String>,
-    ) {
-        if channel_id.is_empty() || bot_id.is_empty() {
-            return;
-        }
-        let mut state = self.lock_state();
-        let Some(started_at_ms) = state
-            .active_turns
-            .get(bot_id)
-            .filter(|turn| turn.channel_id == channel_id)
-            .map(|turn| turn.started_at_ms)
-        else {
-            return;
-        };
-        let key = (channel_id.to_string(), bot_id.to_string());
-        let entry = state
-            .live_snapshots
-            .entry(key)
-            .or_insert_with(|| BotActiveTurnSnapshot {
-                started_at_ms,
-                bot_id: bot_id.to_string(),
-                channel_id: channel_id.to_string(),
-                mood,
-                stopping: false,
-                activity: None,
-                activity_target: None,
-                live_text: None,
-            });
-        entry.mood = mood;
-        if activity.is_some() {
-            entry.activity = activity;
-            entry.activity_target = activity_target;
-        }
-        if let Some(text) = live_text {
-            entry.live_text = if text.is_empty() { None } else { Some(text) };
-        }
-    }
-
     pub(crate) fn record_discussion_progress(
         &self,
         channel_id: &str,
@@ -1299,19 +1260,30 @@ impl BotsRuntime {
         }
     }
 
-    pub(crate) fn begin_discussion_member_turn(
+    /// Read-only parallel room waves (`Discuss`, `Everyone`, `Free`, `Review`) share workspace
+    /// reads across room members without taking an exclusive write lease on `workspace_path`.
+    pub(crate) fn begin_readonly_discussion_member_turn(
         &self,
         channel_id: &str,
         bot: &BotSpec,
         now_ms: i64,
     ) -> Result<TurnCancel, TurnAdmissionError> {
         let mut state = self.lock_state();
-        begin_system_turn_locked(&mut state, channel_id, bot, now_ms)?;
+        let mux_key = acquire_turn_slot_locked(&mut state, bot, now_ms, false)?;
+        record_active_turn_locked(&mut state, channel_id, bot, mux_key, now_ms);
         Ok(state
             .turn_cancels
             .get(&(channel_id.to_string(), bot.id.clone()))
             .cloned()
             .unwrap_or_default())
+    }
+
+    pub(crate) fn wait_for_slot_change(&self, timeout: Duration) {
+        let guard = self.lock_state();
+        let _ = self
+            .slot_signal
+            .wait_timeout(guard, timeout)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
     }
 
     pub(crate) fn get_cached_workspace_brief(
@@ -1401,6 +1373,65 @@ impl BotsRuntime {
         };
         snap.idle_processes = self.idle_warm_count();
         snap
+    }
+
+    pub(crate) fn record_and_check_live_delta(
+        &self,
+        channel_id: &str,
+        bot_id: &str,
+        live: Option<LiveDeltaUpdate>,
+        now_ms: i64,
+        force: bool,
+    ) -> bool {
+        let mut state = self.lock_state();
+        if let Some((mood, activity, activity_target, live_text)) = live
+            && !channel_id.is_empty()
+            && !bot_id.is_empty()
+            && let Some(started_at_ms) = state
+                .active_turns
+                .get(bot_id)
+                .filter(|turn| turn.channel_id == channel_id)
+                .map(|turn| turn.started_at_ms)
+        {
+            let key = (channel_id.to_string(), bot_id.to_string());
+            let entry = state
+                .live_snapshots
+                .entry(key)
+                .or_insert_with(|| BotActiveTurnSnapshot {
+                    started_at_ms,
+                    bot_id: bot_id.to_string(),
+                    channel_id: channel_id.to_string(),
+                    mood,
+                    stopping: false,
+                    activity: None,
+                    activity_target: None,
+                    live_text: None,
+                });
+            entry.mood = mood;
+            if activity.is_some() {
+                entry.activity = activity;
+                entry.activity_target = activity_target;
+            }
+            if let Some(text) = live_text {
+                entry.live_text = if text.is_empty() { None } else { Some(text) };
+            }
+        }
+        let key = (channel_id.to_string(), bot_id.to_string());
+        if force {
+            if !channel_id.is_empty() || !bot_id.is_empty() {
+                state.last_emit_ms.insert(key, now_ms);
+            }
+            return true;
+        }
+        let elapsed = state
+            .last_emit_ms
+            .get(&key)
+            .is_none_or(|&prev| now_ms.saturating_sub(prev) >= LIVE_NOTIFY_GAP_MS);
+        if elapsed {
+            state.last_emit_ms.insert(key, now_ms);
+            return true;
+        }
+        false
     }
 
     pub(crate) fn should_emit_live_delta(
@@ -1946,8 +1977,11 @@ impl BotsRuntime {
         }
         state.locks.release_all_for_bot(bot_id);
         state.moods.insert(bot_id.to_string(), final_mood);
-        final_mood == BotMood::Failed
-            && state.pause_queue_for_bot(bot_id, QueuedMessageStatus::PausedTurnFailed)
+        let paused = final_mood == BotMood::Failed
+            && state.pause_queue_for_bot(bot_id, QueuedMessageStatus::PausedTurnFailed);
+        drop(state);
+        self.slot_signal.notify_all();
+        paused
     }
 
     /// The stop signal of the turn `bot_id` runs in `channel_id`. A turn that
@@ -2069,6 +2103,8 @@ impl BotsRuntime {
             }
             emitted_stopped.push(bot);
         }
+        drop(state);
+        self.slot_signal.notify_all();
         Ok(Some(StoppedTurn {
             approvals,
             queue_changed,
@@ -2272,7 +2308,7 @@ impl BotsRuntime {
         {
             return Ok(None);
         }
-        let Ok(mux_key) = acquire_turn_slot_locked(&mut state, target_bot, now_ms) else {
+        let Ok(mux_key) = acquire_turn_slot_locked(&mut state, target_bot, now_ms, true) else {
             return Ok(None);
         };
         let item = state
@@ -2768,7 +2804,7 @@ fn begin_system_turn_locked(
     bot: &BotSpec,
     now_ms: i64,
 ) -> Result<(), TurnAdmissionError> {
-    let mux_key = acquire_turn_slot_locked(state, bot, now_ms)?;
+    let mux_key = acquire_turn_slot_locked(state, bot, now_ms, true)?;
     record_active_turn_locked(state, channel_id, bot, mux_key, now_ms);
     Ok(())
 }
@@ -2777,6 +2813,7 @@ fn acquire_turn_slot_locked(
     state: &mut BotsRuntimeState,
     bot: &BotSpec,
     now_ms: i64,
+    lock_workspace: bool,
 ) -> Result<Option<String>, TurnAdmissionError> {
     if state.active_turns.contains_key(&bot.id) {
         return Err(TurnAdmissionError::TransientBusy(format!(
@@ -2799,11 +2836,12 @@ fn acquire_turn_slot_locked(
         )));
     }
 
-    if let Some(ws) = bot
-        .workspace_path
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+    if lock_workspace
+        && let Some(ws) = bot
+            .workspace_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
     {
         state
             .locks
@@ -3227,12 +3265,79 @@ pub(crate) async fn pick_context_file_paths(
     pick(app, request).await
 }
 
+pub(crate) type LiveDeltaUpdate = (
+    BotMood,
+    Option<BotActivityKind>,
+    Option<String>,
+    Option<String>,
+);
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use zerocode_core::bots::{BotAppearance, DelegationPlan, RoutineSpec};
 
     impl BotsRuntime {
+        pub(crate) fn record_live_snapshot(
+            &self,
+            channel_id: &str,
+            bot_id: &str,
+            mood: BotMood,
+            activity: Option<BotActivityKind>,
+            activity_target: Option<String>,
+            live_text: Option<String>,
+        ) {
+            if channel_id.is_empty() || bot_id.is_empty() {
+                return;
+            }
+            let mut state = self.lock_state();
+            let Some(started_at_ms) = state
+                .active_turns
+                .get(bot_id)
+                .filter(|turn| turn.channel_id == channel_id)
+                .map(|turn| turn.started_at_ms)
+            else {
+                return;
+            };
+            let key = (channel_id.to_string(), bot_id.to_string());
+            let entry = state
+                .live_snapshots
+                .entry(key)
+                .or_insert_with(|| BotActiveTurnSnapshot {
+                    started_at_ms,
+                    bot_id: bot_id.to_string(),
+                    channel_id: channel_id.to_string(),
+                    mood,
+                    stopping: false,
+                    activity: None,
+                    activity_target: None,
+                    live_text: None,
+                });
+            entry.mood = mood;
+            if activity.is_some() {
+                entry.activity = activity;
+                entry.activity_target = activity_target;
+            }
+            if let Some(text) = live_text {
+                entry.live_text = if text.is_empty() { None } else { Some(text) };
+            }
+        }
+
+        pub(crate) fn begin_discussion_member_turn(
+            &self,
+            channel_id: &str,
+            bot: &BotSpec,
+            now_ms: i64,
+        ) -> Result<TurnCancel, TurnAdmissionError> {
+            let mut state = self.lock_state();
+            begin_system_turn_locked(&mut state, channel_id, bot, now_ms)?;
+            Ok(state
+                .turn_cancels
+                .get(&(channel_id.to_string(), bot.id.clone()))
+                .cloned()
+                .unwrap_or_default())
+        }
+
         pub(crate) fn take_next_pending_human_message(
             &self,
             bot: &BotSpec,
@@ -3714,16 +3819,26 @@ mod tests {
         );
 
         assert_eq!(
-            rt.peek_peer_reply("ch-review", "bot-b", "Review", completed_ms + 119_999),
+            rt.peek_peer_reply(
+                "ch-review",
+                "bot-b",
+                "Review",
+                completed_ms + DEFAULT_CHAIN_BUDGET_MS - 1
+            ),
             RelayDecision::Allow {
                 reply_index: 1,
                 is_winding_down: false,
-                deadline_ms: completed_ms + 120_000,
+                deadline_ms: completed_ms + DEFAULT_CHAIN_BUDGET_MS,
                 system_hint: None,
             }
         );
         assert_eq!(
-            rt.peek_peer_reply("ch-review", "bot-b", "Review", completed_ms + 120_000),
+            rt.peek_peer_reply(
+                "ch-review",
+                "bot-b",
+                "Review",
+                completed_ms + DEFAULT_CHAIN_BUDGET_MS
+            ),
             RelayDecision::Deny(RelayDenyReason::DeadlineExpired)
         );
     }
@@ -3865,14 +3980,19 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(
-            rt.peek_peer_reply(RELAY_CHANNEL, "bot-d", "Decide", clicked_ms + 120_000),
+            rt.peek_peer_reply(
+                RELAY_CHANNEL,
+                "bot-d",
+                "Decide",
+                clicked_ms + DEFAULT_CHAIN_BUDGET_MS
+            ),
             RelayDecision::Deny(RelayDenyReason::DeadlineExpired)
         );
         let response = run_fake_relay(
             &rt,
             &registry,
             window,
-            clicked_ms + 119_999,
+            clicked_ms + DEFAULT_CHAIN_BUDGET_MS - 1,
             &[
                 ("bot-d", "bot-a", "@bot-a confirm"),
                 ("bot-e", "bot-a", "@bot-c finish"),
@@ -4307,10 +4427,12 @@ mod tests {
         rt.finish_relay_window(RELAY_CHANNEL, generation);
         let deadline_ms = granted.expect("the hop ran");
         assert_eq!(deadline_ms, 151_000 + DEFAULT_CHAIN_BUDGET_MS);
-        // 119 s of the chain's 120 s are left: the turn gets that, not five minutes.
+        // 1 s elapsed of the chain's budget: the turn gets the remainder, not an unbounded timeout.
         assert_eq!(
             crate::bots_zo_endpoint::turn_timeout(Some(deadline_ms), 152_000),
-            std::time::Duration::from_secs(119)
+            std::time::Duration::from_millis(
+                u64::try_from(DEFAULT_CHAIN_BUDGET_MS - 1_000).unwrap()
+            )
         );
         // A turn that no relay runs gets the whole five minutes.
         assert_eq!(
@@ -5645,7 +5767,7 @@ mod tests {
                     ),
                 });
                 let said = reply(&bot.id, role);
-                clock.set(clock.get() + 100_000);
+                clock.set(clock.get() + DEFAULT_CHAIN_BUDGET_MS / 2 + 10_000);
                 let Some(said) = said else {
                     rt.finish_turn(&bot.id, BotMood::Idle);
                     return None;
@@ -6699,7 +6821,7 @@ mod tests {
                     rt.lock_state()
                         .locks
                         .acquire(
-                            ResourceKey::BrowserProfile("default".to_string()),
+                            ResourceKey::WorkspacePath("/Users/dev/locked".to_string()),
                             "other",
                             1_000,
                             DEFAULT_RESOURCE_LEASE_MS,
@@ -8119,7 +8241,10 @@ mod tests {
             let state = self.lock_state();
             state.relays.get(channel_id).map_or(
                 RelayDecision::Deny(RelayDenyReason::ChainNotStarted),
-                |relay| relay.peek_peer_reply(speaker_bot_id, TurnHand::Bot, text, now_ms),
+                |relay| {
+                    let mut probe = relay.clone();
+                    probe.request_peer_reply(speaker_bot_id, TurnHand::Bot, text, now_ms)
+                },
             )
         }
     }
