@@ -341,7 +341,8 @@ export async function testArtifactFlow(browser, origin, ok) {
     /* ---- the first read draws the flow before the second brain answers (t-192857) ------------------ */
     // The citations come from the vault's index (its first read of 3,873 synthetic pages took 97 ms at the median) and
     // no line of the flow reads them. Held, the flow still stands; the tab row and the task count it shows are the ones
-    // the whole answer settles; and a chip opened meanwhile keeps its reading when the citations come — here refused.
+    // the whole answer settles; and a chip opened meanwhile keeps its reading when the citations come — here refused. The
+    // chip is t-504's page, a row only that task's bundle carries; t-501's bundle asks are counted further down.
     await holdAnswer(page, "artifact_citations", {});
     const early = await page.evaluate(async ({ report, wait }) => {
       dropTab("artifacts");
@@ -356,7 +357,7 @@ export async function testArtifactFlow(browser, origin, ok) {
         .filter((one) => !one.hidden).map((one) => one.dataset.artifactTab).join(",");
       const seen = { asking: artifactAsking, chip: chip() !== null, tab: artifactFilter.tab, tabs: tabs(), tasks: artifactTabCounts.get("tasks") ?? 0 };
       chip()?.click();
-      await window.__UNTIL__(() => artifactSelectedId === "r-final", "the report chip's reading", wait).catch(() => {});
+      await window.__UNTIL__(() => artifactSelectedId === "p-demo", "the page chip's reading", wait).catch(() => {});
       window.__HELD__.artifact_citations.refuse();
       await window.__UNTIL__(() => !artifactAsking, "the refused citations", wait).catch(() => {});
       await window.__PAINTED__();
@@ -366,15 +367,15 @@ export async function testArtifactFlow(browser, origin, ok) {
         drawer: artifactsView()?.querySelector(".artifacts-detail")?.dataset.artifactId ?? null,
       };
       return seen;
-    }, { report: '.artifact-flow-item[data-task="t-501"] > .artifact-flow-meta [data-flow-chip="report"]', wait: HELD_DRAW_MS });
+    }, { report: '.artifact-flow-item[data-task="t-504"] > .artifact-flow-meta [data-flow-chip="page"]', wait: HELD_DRAW_MS });
     ok("the first read draws the flow while the second brain's citations are still out — its lines and chips stand before the load is done",
       early.asking === true && early.chip && early.tab === "flow", JSON.stringify(early));
     ok("the tab row and the task count drawn before the citations are the ones the whole answer settles",
       early.tabs.split(",").length > 2 && early.tabs === early.after.tabs && early.tasks > 0 && early.tasks === early.after.tasks,
       JSON.stringify(early));
-    ok("a chip opened while the citations are out keeps its reading when they are refused, and no error stands",
-      early.after.asking === false && early.after.error === null && early.after.tab === "flow" && early.after.reading === "t-501"
-        && early.after.picked === "r-final" && early.after.drawer === "r-final",
+    ok("a chip opened while the citations are out keeps its reading — a row only its task's bundle carries — when they are refused, and no error stands",
+      early.after.asking === false && early.after.error === null && early.after.tab === "flow" && early.after.reading === "t-504"
+        && early.after.picked === "p-demo" && early.after.drawer === "p-demo",
       JSON.stringify(early));
 
     await openFlow(page);
