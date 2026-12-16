@@ -25,14 +25,6 @@ let remoteLinkAsk = null;
 /* What `phone_link_enable_tls` refuses with (phone_link.rs); a closed file
  * panel is the person's own no and says nothing. */
 const REMOTE_LINK_TLS_REFUSALS = new Set(["tls-address", "tls-certificate", "tls-listen", "tls-busy", "tls-cancelled"]);
-/* The person's changes in one phone's trust — a grant, letting it back in, a
- * revoke — which the native side answers `phone_link_book_unsaved:` when it
- * could not confirm writing one down (app.rs `UNSAVED`), on any road. */
-const REMOTE_LINK_TRUST_COMMANDS = new Set([
-  "phone_link_set_device_can_answer",
-  "phone_link_set_device_can_instruct",
-  "phone_link_revoke",
-]);
 
 function remoteLinkAgo(epochMs) {
   if (!epochMs) return "";
@@ -287,10 +279,11 @@ function remoteLinkWaitingNode(row, device) {
       cancel: false,
       initial: null,
     }) !== true) return;
+    const hand = flowHand(started);
     void remoteLinkPress(
       "phone_link_set_device_can_answer",
       { id: device.id, canAnswer: false, reapprove: true },
-      flowHand(started),
+      hand,
     );
   }), remoteLinkRevokeButton(device));
   row.append(summary, why, actions);
@@ -550,7 +543,7 @@ async function remoteLinkPress(command, args, hand, turningOff = false) {
     const code = typeof error === "string" ? error : error?.message;
     const words = args?.mode === "app" ? remoteLinkAppProblemWords : remoteLinkProblemWords;
     const unsaved = typeof code === "string" && code.startsWith("phone_link_book_unsaved:");
-    if (unsaved && (turningOff || REMOTE_LINK_TRUST_COMMANDS.has(command))) {
+    if (unsaved) {
       // The off, or a change in a phone's trust, was not confirmed written
       // down (app.rs `UNSAVED`): the pane reads the link as it stands now,
       // never sends the press twice, and says what to check in its own words.
