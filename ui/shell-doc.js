@@ -8222,13 +8222,38 @@ async function refreshArtifacts() {
   artifactAsking = true;
   // 도착의 답은 그 도착을 싣고 물은 답뿐이다 — 이미 날아가던 답이 정하지 않는다.
   const landing = artifactLanding;
+  // 선 탭에 아직 설 것이 없으면(처음 읽기) 그 탭이 설 답 — 행과 작업의 줄, 흐름의 탭이면 흐름 — 이 오는 대로 그린다.
+  // 그 탭이 읽지 않는 인용과 흐름은 기다리지 않고, 그림 뒤에 오면 제가 그리는 자리만 다시 그린다. 이미 선 화면은
+  // 답을 다 모아 한 번 그린다.
+  const early = !landing && artifactTabIsEmpty();
+  let painted = false;
+  const standing = () => {
+    const tab = painted ? artifactsTab() : null;
+    const view = tab && stillShowing(tab) ? docHost(tab.pane, ARTIFACTS_TAB.kind) : null;
+    return view?._artifactsWired ? view : null;
+  };
+  let flowAsked = null;
+  let citedAsked = null;
   try {
     let filter = artifactQuery();
     // 작업의 줄과 흐름은 행과 함께 묻는다 — 어느 탭으로 설지는 셋의 답이 정한다.
     const tasksAsked = askArtifactTasks();
-    const flowAsked = askArtifactFlow();
+    // 묻는 사이 사람이 다른 프로젝트를 골라 그 흐름이 먼저 적혔으면 이 답은 옛 물음의 것이다.
+    const flowBefore = artifactFlowAskedFor;
+    flowAsked = askArtifactFlow().then((flow) => {
+      if (artifactFlowAskedFor !== flowBefore && JSON.stringify(flow.ask) !== JSON.stringify(artifactFlowAsk())) return;
+      const view = noteArtifactFlow(flow) ? standing() : null;
+      if (view) paintArtifactFlowAll(view);
+    });
     // 볼트의 인용은 카탈로그와 함께 읽는다 — 못 읽으면 칩과 목록이 서지 않을 뿐이다.
-    const citedAsked = invoke("artifact_citations").catch(() => null);
+    citedAsked = invoke("artifact_citations").catch(() => null).then((cited) => {
+      artifactCitations = new Map(Object.entries(cited && typeof cited === "object" ? cited : {})
+        .filter(([, pages]) => Array.isArray(pages) && pages.length > 0));
+      const view = standing();
+      if (!view) return;
+      paintArtifactCards(view);
+      paintArtifactDrawer(view);
+    });
     let answer = await invoke("artifacts_list", { filter });
     // 잘렸다는 것을 처음 안 답은 전부의 답이었다 — 거르개를 실어 한 번 더 묻고,
     // 이 창은 그 뒤로 거르개가 바뀔 때마다 묻는다.
@@ -8279,18 +8304,14 @@ async function refreshArtifacts() {
       unlinkedByKind: filtered ? answer?.unlinked_by_kind ?? {} : null,
     };
     artifactPlaces = filtered && Array.isArray(answer?.by_place) ? answer.by_place : null;
-    const cited = await citedAsked;
-    artifactCitations = new Map(Object.entries(cited && typeof cited === "object" ? cited : {})
-      .filter(([, pages]) => Array.isArray(pages) && pages.length > 0));
     indexArtifactTasks();
     forgetArtifactBundles();
     noteArtifactTasks(await tasksAsked);
-    noteArtifactFlow(await flowAsked);
+    if (!early || artifactFilter.tab === ARTIFACT_FLOW_TAB) await flowAsked;
+    if (!early) await citedAsked;
     artifactError = null;
   } catch (error) {
     artifactError = String(error);
-  } finally {
-    artifactAsking = false;
   }
   artifactBodyMatches = null;
   if (artifactSelectedId && !artifactRows.has(artifactSelectedId)
@@ -8319,7 +8340,17 @@ async function refreshArtifacts() {
       if (artifactListing.filtered) artifactAskAgain = true;
     }
   }
-  void paintArtifactsView();
+  // 선 탭이 아직 비었으면 남은 답까지 모은 뒤에 그린다 — 빈 화면을 먼저 한 번 그리지 않는다. 묻는 동안은 남은 답이
+  // 다 올 때까지다: 그 사이의 다시 읽기 청은 그 뒤에 한 번 묻는다.
+  const late = Promise.all([flowAsked, citedAsked]);
+  try {
+    if (artifactError === null && artifactTabIsEmpty()) await late;
+    void paintArtifactsView();
+    painted = true;
+    await late;
+  } finally {
+    artifactAsking = false;
+  }
   if (artifactAskAgain) {
     artifactAskAgain = false;
     void refreshArtifacts();
