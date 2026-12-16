@@ -458,6 +458,23 @@ async function testTaskBoardWide(browser, origin, ok) {
       wide.titles.length === 5 && wide.titles.every((one) => one.top >= wide.surfaceTop && one.bottom <= 680 && !one.clipped)
         && wide.rowHeights.every((height) => height < 140) && wide.single && wide.members.right && wide.idleOpen && wide.sectionHeadsHidden && wide.scroll,
       JSON.stringify(wide));
+    // The model on a single-agent row and the head count on a team row stay on the row, not behind a tooltip.
+    await page.evaluate(async () => {
+      paneModels.set(101, "sonnet-test");
+      paneModels.set(103, "model-card-test");
+      await paintBoardView(boardTab(), { force: true });
+    });
+    const who = await page.evaluate(() => Object.fromEntries([...document.querySelectorAll("#board-view .task-board-row")].map((node) => {
+      const word = node.querySelector(".task-board-who");
+      const box = word.getBoundingClientRect();
+      return [node.querySelector(".task-board-title").textContent,
+        { text: word.textContent, shown: word.checkVisibility() && box.width > 0, inside: box.right <= node.getBoundingClientRect().right + 1 }];
+    })));
+    ok("a single row shows its own model and a team row its participant count",
+      who["로그인 개선"].text === "sonnet-test" && who["로그인 개선"].shown && who["로그인 개선"].inside
+        && who["에이전트 보드 개선"].text === "model-card-test" && who["에이전트 보드 개선"].shown
+        && /2/.test(who["SQL 응답 속도 개선"].text) && who["SQL 응답 속도 개선"].shown && who["SQL 응답 속도 개선"].inside,
+      JSON.stringify(who));
     ok("empty inactive state chips are not drawn",
       wide.chips.length === 5 && !wide.chips.some((text) => text.startsWith("일시 정지")), JSON.stringify(wide.chips));
     ok("a wide board starts with the inspector closed: nothing open, no panel, no read mark, no question drawn",

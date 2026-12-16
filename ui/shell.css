@@ -41422,12 +41422,10 @@ details.task-board-section > summary {
 
 /* Wide: calm rows — state, task, agents, last activity. The state word replaces the section captions (kept for assistive reading). */
 @container board (min-width: 700px) {
-  .task-board-who,
   .task-board-row:not(.is-attention) .task-board-action,
   .task-board-row[data-activity-dup="true"] .task-board-activity { display: none; }
   .task-board-tally { margin-top: var(--space-2); }
   .task-board-filters { padding-block: var(--space-2); }
-  .task-board-who:not(:empty) + .task-board-ago:not(:empty)::before { content: none; }
   .task-board-section { position: relative; }
   .task-board-section + .task-board-section { margin-top: 0; }
   .task-board-section > h3.task-board-section-head {
