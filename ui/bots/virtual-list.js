@@ -165,6 +165,7 @@ window.createBotsVirtualList = function createBotsVirtualList({
         }
       }
       itemsHost.replaceChildren(frag);
+      if (stickBottom) scrollToEnd();
     }
   }
 

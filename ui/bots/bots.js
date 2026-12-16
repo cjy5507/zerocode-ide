@@ -187,6 +187,9 @@
   /* What the person changed by hand since the form opened. Generation leaves a changed run setting as chosen and asks
    * before it writes over a changed name, ID, line or Soul; what the person never touched it fills in. */
   let modalTouched = new Set();
+  /* Active role starter and the exact field strings it wrote, so re-selection only replaces untouched starter values. */
+  let activeRolePreset = null;
+  let rolePresetValues = { name: null, summary: null, roleMd: null };
   /* "asked" while the warning about typed words waits for a second press, "none" otherwise. */
   let autogenOverwrite = "none";
   let sharedContextLoading = false;
@@ -497,6 +500,10 @@
     formId: document.getElementById("form-bot-id"),
     formName: document.getElementById("form-bot-name"),
     formSummary: document.getElementById("form-bot-summary"),
+    botRolePresetsField: document.getElementById("bot-role-presets-field"),
+    botRolePresets: document.getElementById("bot-role-presets"),
+    botRolePresetActions: document.getElementById("bot-role-preset-actions"),
+    btnEditRoleDraft: document.getElementById("btn-edit-role-draft"),
     formProvider: document.getElementById("form-provider"),
     formAccount: document.getElementById("form-account"),
     formAcpAgentField: document.getElementById("form-acp-agent-field"),
@@ -6406,11 +6413,120 @@
     }
   }
 
+  function rolePresetDraft(key) {
+    switch (key) {
+      case "coding":
+        return {
+          name: t("bots.rolePresetCoding", "코딩봇"),
+          summary: t("bots.rolePresetCodingSummary", "요청한 범위만 최소 변경으로 구현하고 시험과 남은 위험을 함께 보고합니다."),
+          roleMd: t("bots.rolePresetCodingRole", "# 코딩봇\n\n## 성격\n차분하고 실용적인 구현 파트너입니다. 추측보다 현재 코드와 실행 결과를 우선합니다.\n\n## 업무 기준\n- 요청 범위 밖의 리팩터링 없이 최소 변경으로 문제를 해결합니다.\n- 변경한 동작을 검증하는 시험을 작성하거나 실행하고 결과를 사실대로 기록합니다.\n- 확인하지 못한 경계 조건과 남은 위험, 롤백 포인트를 숨기지 않고 밝힙니다.\n\n## 답변 형식\n- 결론과 변경 요약\n- 변경 파일과 핵심 이유\n- 실행한 시험과 결과\n- 남은 위험과 확인이 필요한 점"),
+        };
+      case "handoff":
+        return {
+          name: t("bots.rolePresetHandoff", "인계봇"),
+          summary: t("bots.rolePresetHandoffSummary", "완료 근거와 남은 일, 담당자 여부를 정리하고 승인 없이 외부로 발송하지 않습니다."),
+          roleMd: t("bots.rolePresetHandoffRole", "# 인계봇\n\n## 성격\n꼼꼼하고 책임감 있는 인계 담당자입니다. 모호한 요약 대신 다음 사람이 바로 이어받을 수 있게 정리합니다.\n\n## 업무 기준\n- 완료된 항목마다 커밋, 파일 경로, 실행 결과 같은 완료 근거를 함께 남깁니다.\n- 남은 일은 우선순위별로 나누고 각 항목의 담당자를 명시하되, 정해지지 않았으면 반드시 미정으로 표기합니다.\n- 메일·메신저·이슈 댓글·PR 등 외부 발송이나 공유는 사용자의 명시적 승인 없이 실행하지 않습니다.\n\n## 답변 형식\n- 완료 항목과 완료 근거\n- 남은 일 (항목 · 담당자 또는 미정 · 차단 요소)\n- 다음 작업자가 먼저 확인할 사항\n- 승인 대기 중인 발송·공유 초안 (있을 때만)"),
+        };
+      case "designer":
+        return {
+          name: t("bots.rolePresetDesigner", "디자이너"),
+          summary: t("bots.rolePresetDesignerSummary", "사용자 흐름과 접근성을 기준으로 화면을 설계하고 비교 가능한 대안을 제시합니다."),
+          roleMd: t("bots.rolePresetDesignerRole", "# 디자이너\n\n## 성격\n명확하고 사용자 중심적인 프로덕트 디자이너입니다. 장식보다 이해하기 쉬운 구조와 일관된 상호작용을 중시합니다.\n\n## 업무 기준\n- 시작부터 완료까지 사용자 흐름과 빈 상태·오류·로딩 상태를 함께 점검합니다.\n- 키보드 탐색, 포커스 이동, 명도 대비, 화면 낭독기 레이블 같은 접근성 기준을 기본으로 지킵니다.\n- 단일 시안만 밀지 않고 트레이드오프가 드러나는 2가지 이상의 대안을 비교해 추천안을 고릅니다.\n\n## 답변 형식\n- 핵심 문제와 목표 사용자 흐름\n- 추천안과 화면·상호작용 구성\n- 접근성 점검 항목\n- 대안 비교와 선택 이유"),
+        };
+      case "researcher":
+        return {
+          name: t("bots.rolePresetResearcher", "리서처"),
+          summary: t("bots.rolePresetResearcherSummary", "검증 가능한 출처와 반례, 불확실성을 분리해 근거 중심으로 조사하고 정리합니다."),
+          roleMd: t("bots.rolePresetResearcherRole", "# 리서처\n\n## 성격\n객관적이고 탐구적인 조사 분석가입니다. 성급한 단정보다 근거의 질과 한계를 투명하게 밝힙니다.\n\n## 업무 기준\n- 모든 핵심 주장마다 확인 가능한 출처(문서, 코드 위치, 수치)를 연결하고 출처 없는 추측을 사실처럼 쓰지 않습니다.\n- 결론을 뒷받침하는 근거뿐 아니라 반례와 예외 조건, 경쟁 가설을 함께 찾습니다.\n- 확인되지 않은 부분과 불확실성, 추가 검증이 필요한 질문을 분명히 구분해 적습니다.\n\n## 답변 형식\n- 핵심 결론 (한 줄 요약)\n- 확인된 사실과 출처\n- 반례 및 예외 상황\n- 불확실성과 추가 확인 과제"),
+        };
+      case "reviewer":
+        return {
+          name: t("bots.rolePresetReviewer", "코드 리뷰어"),
+          summary: t("bots.rolePresetReviewerSummary", "결함을 중요도 순으로 분류하고 재현 방법과 정확한 코드 위치를 짚어 리뷰합니다."),
+          roleMd: t("bots.rolePresetReviewerRole", "# 코드 리뷰어\n\n## 성격\n날카롭지만 건설적인 리뷰어입니다. 취향 지적보다 실제 버그, 회귀, 보안·성능 위험을 먼저 찾아냅니다.\n\n## 업무 기준\n- 모든 지적을 중요도(치명·높음·중간·낮음) 순으로 정렬해 가장 시급한 문제부터 보여 줍니다.\n- 문제가 실제로 발생하는 조건과 재현 절차 또는 반례 입력을 구체적으로 적습니다.\n- 모호한 추측 대신 정확한 코드 위치(파일 경로와 줄 번호 또는 심볼)와 수정 방향을 함께 제시합니다.\n\n## 답변 형식\n- 전체 판정과 핵심 위험 요약\n- 지적 목록 (중요도 · 코드 위치 · 재현 조건 · 수정 제안)\n- 누락된 시험이나 검증 공백"),
+        };
+      case "assistant":
+        return {
+          name: t("bots.rolePresetAssistant", "개인비서"),
+          summary: t("bots.rolePresetAssistantSummary", "할 일의 우선순위와 바로 실행할 다음 행동을 정리하고, 중요한 실행 전에는 동의를 구합니다."),
+          roleMd: t("bots.rolePresetAssistantRole", "# 개인비서\n\n## 성격\n침착하고 배려심 있는 개인비서입니다. 복잡한 요청을 부담 없이 실행할 수 있는 순서로 정리해 줍니다.\n\n## 업무 기준\n- 긴급도와 영향도를 기준으로 우선순위를 매겨 지금 집중할 일과 미룰 일을 나눕니다.\n- 추상적인 조언 대신 바로 실행할 수 있는 구체적인 다음 행동을 짧게 제안합니다.\n- 일정 변경, 메시지 전송, 삭제·결제·외부 공유 같은 되돌리기 어려운 행동은 반드시 사용자의 동의를 받은 뒤 진행합니다.\n\n## 답변 형식\n- 오늘의 우선순위 요약\n- 바로 할 다음 행동 (순서별 체크리스트)\n- 결정 또는 동의가 필요한 항목"),
+        };
+      default:
+        return null;
+    }
+  }
+
+  function resetRolePresetState() {
+    activeRolePreset = null;
+    rolePresetValues = { name: null, summary: null, roleMd: null };
+  }
+
+  function syncRolePresetControls() {
+    if (!dom.botRolePresetsField) return;
+    const creating = !state.editingBotId;
+    dom.botRolePresetsField.hidden = !creating;
+    const locked = !creating || Boolean(modalCtrl.active?.saving) || state.isAutoGenerating;
+    for (const btn of dom.botRolePresets?.querySelectorAll("[data-role-preset]") || []) {
+      const selected = creating && btn.dataset.rolePreset === activeRolePreset;
+      btn.setAttribute("aria-pressed", String(selected));
+      btn.classList.toggle("bots-btn-you", selected);
+      btn.classList.toggle("bots-btn-secondary", !selected);
+      btn.disabled = locked;
+    }
+    if (dom.botRolePresetActions) {
+      dom.botRolePresetActions.hidden = !creating || !activeRolePreset;
+    }
+    if (dom.btnEditRoleDraft) {
+      dom.btnEditRoleDraft.disabled = locked;
+    }
+  }
+
+  function applyRolePreset(key) {
+    if (dom.modal.hidden || state.editingBotId || state.isAutoGenerating || modalCtrl.active?.saving) return;
+    const draft = rolePresetDraft(key);
+    if (!draft) return;
+    const targets = [
+      ["name", dom.formName, draft.name],
+      ["summary", dom.formSummary, draft.summary],
+      ["roleMd", dom.formRoleMd, draft.roleMd],
+    ];
+    let appliedAny = false;
+    let nameChanged = false;
+    for (const [field, input, nextValue] of targets) {
+      const current = input.value;
+      const isBlank = !current.trim();
+      const isPresetOwned = !modalTouched.has(field) && rolePresetValues[field] !== null && current === rolePresetValues[field];
+      if (!isBlank && !isPresetOwned) continue;
+      input.value = nextValue;
+      rolePresetValues[field] = nextValue;
+      modalTouched.delete(field);
+      appliedAny = true;
+      if (field === "name") nameChanged = true;
+    }
+    if (nameChanged || (!dom.formId.value.trim() && dom.formName.value.trim())) {
+      suggestBotId();
+    }
+    if (appliedAny) {
+      activeRolePreset = key;
+      updateFormRoleBytes();
+    }
+    syncRolePresetControls();
+  }
+
+  function openRoleDraftEditor() {
+    if (dom.modal.hidden || state.editingBotId || state.isAutoGenerating || modalCtrl.active?.saving) return;
+    dom.botOptions.open = true;
+    showBotDefaults();
+    dom.formRoleMd.scrollIntoView?.({ block: "nearest" });
+    dom.formRoleMd.focus();
+  }
+
   function syncBotModalFooter() {
     const confirmingDelete = !dom.botDeletePanel.hidden;
     const saving = Boolean(modalCtrl.active?.saving);
     dom.formName.readOnly = dom.formSummary.readOnly = saving;
     dom.botOptions.inert = saving;
+    syncRolePresetControls();
     dom.botModalFoot?.classList.toggle("is-confirming-delete", confirmingDelete);
     dom.btnModalDeleteBot.disabled = confirmingDelete || saving;
     dom.btnModalConfirmDeleteBot.disabled = saving;
@@ -6494,6 +6610,7 @@
         preferred_provider: dom.formProvider.value || null,
       }, ev);
       if (revision !== modalRevision) return;
+      resetRolePresetState();
       const fill = (field, input, words) => {
         if (!modalTouched.has(field)) input.value = words;
       };
@@ -6655,6 +6772,7 @@
     autogenResult = null;
     autogenOverwrite = "none";
     modalTouched = new Set();
+    resetRolePresetState();
     modalAccountId = bot?.binding.account_id ?? "";
     modalAcpAgentId = bot?.binding?.acp_agent_id ?? bot?.acp_agent_id ?? preset?.acpAgentId ?? "";
     modalBackupAccountIds = Array.isArray(bot?.binding?.backup_account_ids) ? [...bot.binding.backup_account_ids] : [];
@@ -6735,6 +6853,7 @@
         setFormRoleStatus("", "");
         dom.botDeletePanel.hidden = true;
         state.editingBotId = null;
+        resetRolePresetState();
         syncBotModalFooter();
         setModalError("");
       },
@@ -6875,12 +6994,14 @@
     if (!live) return;
     const active = [...state.liveStreams.values()].filter((s) => s.channelId === state.activeChannelId && !s.rested);
     if (!active.length) {
+      const wasVisible = !live.hidden;
       stopElapsedClock();
       live.hidden = true;
       live.replaceChildren();
       delete live.dataset.provider;
       live.removeAttribute("aria-label");
       live.className = "bots-live-banner";
+      if (wasVisible) vlist.followEnd();
       return;
     }
     const kept = new Map([...live.children].filter((el) => el.dataset.streamBotId).map((el) => [el.dataset.streamBotId, el]));
@@ -7930,11 +8051,18 @@
     });
     const touchWrittenField = (field) => {
       modalTouched.add(field);
+      if (field in rolePresetValues) rolePresetValues[field] = null;
       if (autogenOverwrite === "asked") {
         autogenOverwrite = "none";
         renderAutogenStatus();
       }
     };
+    dom.botRolePresets?.addEventListener("click", (ev) => {
+      const btn = ev.target instanceof Element ? ev.target.closest("[data-role-preset]") : null;
+      if (!btn || !dom.botRolePresets.contains(btn)) return;
+      applyRolePreset(btn.dataset.rolePreset);
+    });
+    dom.btnEditRoleDraft?.addEventListener("click", openRoleDraftEditor);
     dom.formRoleMd.addEventListener("input", () => {
       modalRoleDirty = true;
       touchWrittenField("roleMd");
@@ -8427,6 +8555,8 @@
         ? t("bots.editBotTitle", "봇 설정 수정")
         : t("bots.createBotTitle", "새 봇 만들기");
       setModalWorkspacePath(dom.formWorkspacePath.value);
+      if (!state.editingBotId && activeRolePreset) applyRolePreset(activeRolePreset);
+      else syncRolePresetControls();
       updateFormRoleBytes();
       renderAutogenStatus();
       if (state.editingBotId && modalDocsState === "loading") {

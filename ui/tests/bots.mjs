@@ -2711,6 +2711,22 @@ async function checkBubbles(page, baseUrl) {
     const growing = await measure();
     expect(growing.overlap <= 1 && growing.gap <= 2, `a long stream follows a pending send: ${JSON.stringify(growing)}`);
     await page.evaluate(() => window.__TEST_STATE__.pendingSend.resolve());
+    await frames(5);
+    const settled = await page.evaluate(() => {
+      const viewport = window.__BOTS_DEBUG__.getScrollViewport();
+      return {
+        gap: viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight,
+        latestHidden: document.getElementById("btn-latest").hidden,
+      };
+    });
+    expect(settled.gap <= 2 && settled.latestHidden && await streamIsGone(live),
+      `a resolved pending send stays at the bottom with latest hidden: ${JSON.stringify(settled)}`);
+    await tell(writing("확정 뒤 이어지는 답변\n\n" + "다음 본문\n\n".repeat(24)));
+    await live.waitFor();
+    await frames(4);
+    const following = await measure();
+    expect(following.overlap <= 1 && following.gap <= 2 && await page.locator("#btn-latest").isHidden(),
+      `a stream after send settlement keeps following the bottom: ${JSON.stringify(following)}`);
   }, scene);
 
   await stageB2Case(page, baseUrl, "bubbles: a reader who scrolled up is left where they are, one at the end is carried", async () => {
@@ -5136,6 +5152,213 @@ async function checkAutogenChoices(page, baseUrl) {
     await page.click("#btn-submit-bot");
     await page.locator("#modal-error").waitFor();
     assert((await page.locator("#modal-error").textContent()) === "모델이 45초 안에 답하지 않았습니다. 다시 시도하세요.", "a timeout told through the plain-error door has the same one sentence");
+  });
+}
+
+async function checkRolePresets(page, baseUrl) {
+  const presets = [
+    { key: "coding", name: "코딩봇", mustHave: ["최소 변경", "시험", "위험", "## 성격", "## 업무 기준", "## 답변 형식"] },
+    { key: "handoff", name: "인계봇", mustHave: ["완료 근거", "남은 일", "담당자", "미정", "승인 없이", "## 성격", "## 업무 기준", "## 답변 형식"] },
+    { key: "designer", name: "디자이너", mustHave: ["흐름", "접근성", "대안", "## 성격", "## 업무 기준", "## 답변 형식"] },
+    { key: "researcher", name: "리서처", mustHave: ["출처", "반례", "불확실성", "## 성격", "## 업무 기준", "## 답변 형식"] },
+    { key: "reviewer", name: "코드 리뷰어", mustHave: ["중요도", "재현", "코드 위치", "## 성격", "## 업무 기준", "## 답변 형식"] },
+    { key: "assistant", name: "개인비서", mustHave: ["우선순위", "다음 행동", "동의", "## 성격", "## 업무 기준", "## 답변 형식"] },
+  ];
+  const presetBtn = (key) => page.locator(`#bot-role-presets button[type="button"][data-role-preset="${key}"]`);
+  const ipcSnapshot = () => page.evaluate(() => {
+    const c = window.__TEST_STATE__.counts || {};
+    return {
+      create: c.bots_create || 0,
+      update: c.bots_update || 0,
+      saveDocs: c.bots_save_docs || 0,
+      autogen: c.bots_auto_generate_draft || 0,
+      send: c.bots_send_message || 0,
+    };
+  });
+  const runSnapshot = () => page.evaluate(() => ({
+    shape: document.getElementById("form-shape").value,
+    palette: document.getElementById("form-palette").value,
+    yolo: document.getElementById("form-yolo").checked,
+    provider: document.getElementById("form-provider").value,
+    account: document.getElementById("form-account").value,
+    model: document.getElementById("form-model").value,
+    effort: document.getElementById("form-effort").value,
+    workspace: document.getElementById("form-workspace-path").value,
+  }));
+
+  await stageB2Case(page, baseUrl, "role presets: 6 roles, re-selection, detail edit, dirty-close, save, and zero IPC on click", async () => {
+    await page.click("#btn-first-bot");
+    await page.locator("#bot-role-presets-field").waitFor({ state: "visible" });
+    expect(await page.locator('#bot-role-presets button[type="button"][data-role-preset]').count() === 6,
+      "role presets render 6 keyboard-accessible type=button choices");
+    expect(await page.locator("#bot-options").evaluate((el) => el.open) === false,
+      "first-bot creation starts with #bot-options collapsed");
+    expect(await page.locator("#bot-role-preset-actions").isHidden(),
+      "detail edit action stays hidden until a role is picked");
+
+    const beforeIpc = await ipcSnapshot();
+    const beforeRun = await runSnapshot();
+
+    for (const [idx, role] of presets.entries()) {
+      const btn = presetBtn(role.key);
+      if (idx === 0) {
+        await btn.focus();
+        await page.keyboard.press("Enter");
+      } else {
+        await btn.click();
+      }
+      expect(await btn.getAttribute("aria-pressed") === "true", `role preset ${role.key} marks aria-pressed=true`);
+      expect(await page.locator('#bot-role-presets button[aria-pressed="true"]').count() === 1,
+        `only ${role.key} is pressed at once`);
+      const name = await page.inputValue("#form-bot-name");
+      const summary = await page.inputValue("#form-bot-summary");
+      const roleMd = await page.inputValue("#form-role-md");
+      const botId = await page.inputValue("#form-bot-id");
+      expect(name === role.name && summary.trim().length > 0 && /^bot-/.test(botId),
+        `role preset ${role.key} fills name/summary/id immediately: ${JSON.stringify({ name, botId, summary })}`);
+      for (const token of role.mustHave) {
+        expect(roleMd.includes(token), `role preset ${role.key} roleMd includes "${token}"`);
+      }
+      const expectedBytes = `${new TextEncoder().encode(roleMd.trim()).length.toLocaleString("ko")} / ${(16384).toLocaleString("ko")} B`;
+      expect((await page.locator("#form-role-bytes").textContent()) === expectedBytes,
+        `role preset ${role.key} updates #form-role-bytes`);
+      expect(await page.locator("#btn-edit-role-draft").isVisible(),
+        `role preset ${role.key} exposes detail role editor button`);
+    }
+
+    expect(JSON.stringify(await ipcSnapshot()) === JSON.stringify(beforeIpc),
+      `clicking all 6 role presets invokes zero IPC/save/model calls: ${JSON.stringify(await ipcSnapshot())}`);
+    expect(JSON.stringify(await runSnapshot()) === JSON.stringify(beforeRun),
+      "clicking role presets leaves character, permissions, model, account, and workspace untouched");
+
+    // Open #bot-options and focus #form-role-md from the role edit button, edit, verify dirty-close, and save.
+    await page.click("#btn-edit-role-draft");
+    expect(await page.locator("#bot-options").evaluate((el) => el.open) === true,
+      "clicking detail role edit opens #bot-options");
+    expect(await page.evaluate(() => document.activeElement?.id === "form-role-md"),
+      "clicking detail role edit focuses #form-role-md");
+    const editedRole = `${await page.inputValue("#form-role-md")}\n- 사용자 맞춤 세부 기준`;
+    await page.fill("#form-role-md", editedRole);
+    await page.keyboard.press("Escape");
+    await page.locator("#bot-dirty-confirm").waitFor({ state: "visible" });
+    await page.click("#btn-bot-keep-editing");
+    expect(await page.locator("#bot-dirty-confirm").isHidden(), "keep editing keeps the role preset edits");
+    await page.click("#btn-submit-bot");
+    await page.locator("#bot-modal").waitFor({ state: "hidden" });
+    const created = await page.evaluate(() => window.__TEST_STATE__.createdPayloads.at(-1));
+    expect(created.name === "개인비서" && created.role_md === editedRole
+      && created.appearance.shape === beforeRun.shape && created.appearance.palette === beforeRun.palette
+      && created.binding.provider === beforeRun.provider && !created.binding.yolo,
+      `saving a role preset persists edited role_md and untouched run settings: ${JSON.stringify(created)}`);
+
+    // Reopening resets preset selection; editing an existing bot hides presets completely.
+    await page.click("#btn-new-bot");
+    expect(await page.locator("#bot-role-presets-field").isVisible(), "reopened new-bot modal shows role presets");
+    expect(await page.locator('#bot-role-presets button[aria-pressed="true"]').count() === 0
+      && await page.locator("#bot-role-preset-actions").isHidden()
+      && (await page.inputValue("#form-bot-name")) === ""
+      && (await page.inputValue("#form-bot-summary")) === ""
+      && (await page.inputValue("#form-role-md")) === "",
+      "reopening new-bot modal resets role preset selection and fields");
+    await page.keyboard.press("Escape");
+    await page.locator("#bot-modal").waitFor({ state: "hidden" });
+
+    await page.click("#btn-toggle-inspector");
+    await page.click("#btn-edit-bot");
+    expect(await page.locator("#bot-role-presets-field").isHidden(),
+      "editing an existing bot never shows role starter presets");
+  }, "&empty");
+
+  await stageB2Case(page, baseUrl, "role presets: preserve person input and AI draft, lock during autogen, and translate", async () => {
+    // 1. Typed name/ID stay intact while empty summary/role fill; re-selection keeps edited fields only.
+    await page.click("#btn-new-bot");
+    await page.fill("#form-bot-name", "직접 지은 이름");
+    await page.fill("#form-bot-id", "my-custom-id");
+    await presetBtn("coding").click();
+    expect(await page.inputValue("#form-bot-name") === "직접 지은 이름"
+      && await page.inputValue("#form-bot-id") === "my-custom-id"
+      && (await page.inputValue("#form-bot-summary")).includes("최소 변경")
+      && (await page.inputValue("#form-role-md")).includes("# 코딩봇"),
+      "preset preserves custom name and ID while filling blank summary and role");
+
+    await presetBtn("reviewer").click();
+    expect(await page.inputValue("#form-bot-name") === "직접 지은 이름"
+      && await page.inputValue("#form-bot-id") === "my-custom-id"
+      && (await page.inputValue("#form-bot-summary")).includes("중요도")
+      && (await page.inputValue("#form-role-md")).includes("# 코드 리뷰어"),
+      "re-selection replaces only previous starter values, never custom name/ID");
+
+    await page.fill("#form-role-md", "직접 작성한 역할 규칙");
+    await presetBtn("designer").click();
+    expect(await page.inputValue("#form-bot-name") === "직접 지은 이름"
+      && await page.inputValue("#form-bot-id") === "my-custom-id"
+      && (await page.inputValue("#form-bot-summary")).includes("접근성")
+      && await page.inputValue("#form-role-md") === "직접 작성한 역할 규칙",
+      "re-selection keeps manually edited roleMd while updating untouched starter summary");
+
+    // 2. When all 4 fields are manually filled, clicking a preset overwrites nothing.
+    await page.fill("#form-bot-summary", "직접 적은 한 줄");
+    await presetBtn("assistant").click();
+    expect(await page.inputValue("#form-bot-name") === "직접 지은 이름"
+      && await page.inputValue("#form-bot-id") === "my-custom-id"
+      && await page.inputValue("#form-bot-summary") === "직접 적은 한 줄"
+      && await page.inputValue("#form-role-md") === "직접 작성한 역할 규칙",
+      "preset never overwrites manually written name, ID, summary, or roleMd");
+
+    // 3. AI autogen locks preset controls in flight and its finished draft is never overwritten by presets.
+    await page.keyboard.press("Escape");
+    await page.click("#btn-bot-discard-close");
+    await page.click("#btn-new-bot");
+    await presetBtn("coding").click();
+    await page.fill("#form-autogen-idea", "Review security regressions");
+    await page.click("#btn-autogen-bot");
+    await page.waitForFunction(() => Boolean(window.__TEST_STATE__.finishAutogen));
+    expect(await presetBtn("coding").isDisabled() && await page.locator("#btn-edit-role-draft").isDisabled(),
+      "preset controls are disabled while AI autogen is running");
+    await page.evaluate(() => {
+      const done = window.__TEST_STATE__.finishAutogen;
+      window.__TEST_STATE__.finishAutogen = null;
+      done();
+    });
+    await page.locator('#autogen-status[data-state="ready"]').waitFor();
+    expect(await page.locator('#bot-role-presets button[aria-pressed="true"]').count() === 0
+      && await page.locator("#bot-role-preset-actions").isHidden(),
+      "AI draft clears role starter selection");
+    const aiBefore = {
+      name: await page.inputValue("#form-bot-name"),
+      id: await page.inputValue("#form-bot-id"),
+      summary: await page.inputValue("#form-bot-summary"),
+      roleMd: await page.inputValue("#form-role-md"),
+    };
+    await presetBtn("handoff").click();
+    expect(await page.inputValue("#form-bot-name") === aiBefore.name
+      && await page.inputValue("#form-bot-id") === aiBefore.id
+      && await page.inputValue("#form-bot-summary") === aiBefore.summary
+      && await page.inputValue("#form-role-md") === aiBefore.roleMd,
+      "clicking a role preset never overwrites an existing AI draft");
+
+    // 4. Switching locale translates preset buttons and untouched preset draft across en/ja/zh/es.
+    await page.keyboard.press("Escape");
+    await page.click("#btn-bot-discard-close");
+    await page.click("#btn-new-bot");
+    await presetBtn("handoff").click();
+    const expectedByLocale = {
+      en: { name: "Handoff Bot", token: "TBD" },
+      ja: { name: "引き継ぎボット", token: "未定" },
+      zh: { name: "交接机器人", token: "待定" },
+      es: { name: "Bot de relevo", token: "Por definir" },
+    };
+    for (const [locale, want] of Object.entries(expectedByLocale)) {
+      await page.evaluate((code) => {
+        window.__TEST_STATE__.settings.locale = code;
+        window.__TEST_STATE__.settingsListener({ payload: { keys: ["locale"] } });
+      }, locale);
+      await page.locator(`html[lang="${locale}"]`).waitFor();
+      expect((await presetBtn("handoff").textContent()).trim() === want.name
+        && await page.inputValue("#form-bot-name") === want.name
+        && (await page.inputValue("#form-role-md")).includes(want.token),
+        `role preset translates to ${locale}: got name=${await page.inputValue("#form-bot-name")}`);
+    }
   });
 }
 
@@ -12008,6 +12231,7 @@ async function main() {
   await shootDelegation(page, baseUrl, "bots-delegation");
   await checkStageC2Endpoint(page, baseUrl);
   await checkAutogenChoices(page, baseUrl);
+  await checkRolePresets(page, baseUrl);
   await checkIdeTools(page, baseUrl);
   await checkMobileQueue(page, baseUrl);
   await checkCrudModals(page, baseUrl);

@@ -705,6 +705,25 @@
               <label class="bots-label" for="form-bot-summary" data-i18n="bots.botSummaryLabel">맡길 일 한 줄</label>
               <input id="form-bot-summary" class="bots-input" required />
             </div>
+            <div class="bots-field" id="bot-role-presets-field" hidden>
+              <span class="bots-label" id="bot-role-presets-label" data-i18n="bots.rolePresetsLabel">역할 · 성격 초안 (선택)</span>
+              <div class="bots-inline-actions" id="bot-role-presets" role="group" aria-labelledby="bot-role-presets-label">
+                <button type="button" class="bots-btn bots-btn-secondary" data-role-preset="coding" aria-pressed="false" data-i18n="bots.rolePresetCoding">코딩봇</button>
+                <button type="button" class="bots-btn bots-btn-secondary" data-role-preset="handoff" aria-pressed="false" data-i18n="bots.rolePresetHandoff">인계봇</button>
+                <button type="button" class="bots-btn bots-btn-secondary" data-role-preset="designer" aria-pressed="false" data-i18n="bots.rolePresetDesigner">디자이너</button>
+                <button type="button" class="bots-btn bots-btn-secondary" data-role-preset="researcher" aria-pressed="false" data-i18n="bots.rolePresetResearcher">리서처</button>
+                <button type="button" class="bots-btn bots-btn-secondary" data-role-preset="reviewer" aria-pressed="false" data-i18n="bots.rolePresetReviewer">코드 리뷰어</button>
+                <button type="button" class="bots-btn bots-btn-secondary" data-role-preset="assistant" aria-pressed="false" data-i18n="bots.rolePresetAssistant">개인비서</button>
+              </div>
+              <p class="bots-field-hint" id="bot-role-preset-hint" data-i18n="bots.rolePresetsHint">
+                역할을 고르면 이름·맡길 일·성격 초안이 바로 채워지며, 직접 입력한 칸은 덮어쓰지 않습니다.
+              </p>
+              <div class="bots-inline-actions" id="bot-role-preset-actions" hidden>
+                <button type="button" class="bots-btn bots-btn-ghost" id="btn-edit-role-draft" data-i18n="bots.rolePresetEditRole">
+                  세부 역할·성격 편집
+                </button>
+              </div>
+            </div>
           </section>
 
           <details class="bots-disclosure" id="bot-options">
