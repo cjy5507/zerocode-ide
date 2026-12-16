@@ -1110,6 +1110,13 @@ class StatefulBackend {
     /* While set, `phone_link_disable` turns the link off and then answers that
      * the phone app's book could not record it (app.rs `UNSAVED`). */
     this.phoneLinkOffUnsaved = false;
+    /* The trust changes (`phone_link_set_device_can_answer`, `phone_link_revoke`)
+     * that next answer, once made, that the book could not keep them, with
+     * what a raw error may carry beside the seal: a path and a secret's name,
+     * which no screen shows. */
+    this.phoneLinkTrustUnsaved = new Set();
+    this.phoneLinkUnsavedRaw = "phone_link_book_unsaved: this PC could not write that down, so its phone app pairings ended "
+      + "(/Users/dev/Library/Application Support/ZeroCode/phone-link-app.json, app-book-seal canary-4f1e)";
     /* The modules a side of the app road's QR, its quiet zone included: 105
      * is a real invitation's, 157 the longest code's. */
     this.phoneLinkQrModules = 105;
@@ -2709,15 +2716,22 @@ class StatefulBackend {
           ...this.phoneLink,
           devices: this.phoneLink.devices.filter((device) => device.id !== args.id),
         };
+        if (this.phoneLinkTrustUnsaved.delete(command)) throw new Error(this.phoneLinkUnsavedRaw);
         return clone(this.phoneLink);
       case "phone_link_set_device_can_answer":
+        if (this.rejectNext.delete(command)) throw new Error(`refused: ${command}`);
         // As the book keeps it: bot approval is granted only to a phone that
         // already answers, is never implied by answers, and does not come
-        // back when answers do.
+        // back when answers do. A phone let back in after a close the PC
+        // could not confirm comes back read-only, with no grant at all.
         this.phoneLink = {
           ...this.phoneLink,
           devices: this.phoneLink.devices.map((device) => {
             if (device.id !== args.id) return device;
+            if (args.reapprove === true) {
+              const { needsReapproval: _waits, ...back } = device;
+              return { ...back, canAnswer: false, canApproveBots: false, canInstruct: false };
+            }
             let canApproveBots = device.canApproveBots === true;
             if ("canApproveBots" in args && (device.canAnswer || !args.canApproveBots)) {
               canApproveBots = Boolean(args.canApproveBots);
@@ -2727,6 +2741,7 @@ class StatefulBackend {
             return { ...device, canAnswer, canApproveBots };
           }),
         };
+        if (this.phoneLinkTrustUnsaved.delete(command)) throw new Error(this.phoneLinkUnsavedRaw);
         return clone(this.phoneLink);
       case "phone_link_enable_tls": {
         // The app road takes no address: one written is refused, as the native side does.
@@ -12591,6 +12606,10 @@ await test("Remote link's app road reads in all five languages, passes axe in bo
     devices: [{
       id: "app-phone", name: "App phone", pairedMs: 1, lastSeenMs: 1, push: false,
       canAnswer: true, canApproveBots: false, canInstruct: true,
+    }, {
+      // A phone the PC could not vouch for after its last close, waiting to be let back in.
+      id: "app-waiting", name: "Waiting phone", pairedMs: 1, lastSeenMs: 1, push: false,
+      canAnswer: false, canApproveBots: false, canInstruct: false, needsReapproval: true,
     }],
   };
   const shots = process.env.REMOTE_LINK_SHOTS;
@@ -12617,6 +12636,10 @@ await test("Remote link's app road reads in all five languages, passes axe in bo
       const text = await pageA.evaluate((list) => list.map((one) => document.querySelector(one).innerText).join("\n"), sections);
       const korean = text.split("\n").filter((line) => /[\uac00-\ud7a3]/.test(line));
       if (locale !== "ko" && korean.length) findings.push({ locale, theme: document.documentElement.dataset.theme, korean });
+      // The waiting phone is offered its way back and its revoke, nothing else.
+      const waiting = await pageA.evaluate(() => [...document.querySelectorAll("#remote-link-devices [data-device-id='app-waiting'] button")]
+        .map((button) => [...button.classList].find((name) => name.startsWith("remote-link-")) ?? ""));
+      if (!same(waiting, ["remote-link-reapprove", "remote-link-revoke"])) findings.push({ locale, waiting });
     };
     for (const theme of SETTINGS_QUALITY_SPEC.themes) {
       await setQualityTheme(pageA, theme);
@@ -12626,6 +12649,29 @@ await test("Remote link's app road reads in all five languages, passes axe in bo
           const violations = await axeViolations(pageA, AxeBuilder, scope);
           if (violations.length) findings.push({ locale, theme, scope, violations });
         }
+      }
+    }
+    // The question asked before the waiting phone comes back, in each
+    // language, reached and left by the keyboard alone.
+    for (const locale of SETTINGS_QUALITY_SPEC.locales) {
+      await speak(locale);
+      const reapprove = pageA.locator("#remote-link-devices [data-device-id='app-waiting'] .remote-link-reapprove");
+      if (await reapprove.count() === 0) continue;
+      await reapprove.focus();
+      await pageA.keyboard.press("Enter");
+      await pageA.waitForFunction(() => !document.getElementById("ask-scrim")?.hidden);
+      const question = await pageA.evaluate(() => [
+        document.getElementById("ask-title").textContent,
+        document.getElementById("ask-body").textContent,
+        document.querySelector(".ask-detail:not([hidden])")?.textContent ?? "",
+        document.getElementById("ask-yes").textContent,
+        document.getElementById("ask-no").textContent,
+      ]);
+      await pageA.locator("#ask-no").focus();
+      await pageA.keyboard.press("Enter");
+      await pageA.waitForFunction(() => document.getElementById("ask-scrim")?.hidden);
+      if (question.some((line) => !line.trim()) || (locale !== "ko" && question.some((line) => /[\uac00-\ud7a3]/.test(line)))) {
+        findings.push({ locale, question });
       }
     }
     const fits = [];
@@ -12683,17 +12729,18 @@ await test("Remote link's app road reads in all five languages, passes axe in bo
         }
       }
     }
-    assertEqual(findings, [], "the app road, its QR or its pairing request left its language or failed axe");
+    assertEqual(findings, [], "the app road, its QR, its pairing request or its waiting phone left its language, lost its way back or failed axe");
     assertEqual(fits, [], "the app road overflows a narrow pane, or its QR lost its square or its room, in some language or width");
   } finally {
     await pageA.evaluate(() => window.__SETTINGS_TEST_EMIT__("phone-link:pair-closed", { id: "ask-app-q" }));
+    await pageA.evaluate(() => { if (!document.getElementById("ask-scrim").hidden) document.getElementById("ask-no").click(); });
     await pageA.setViewportSize({ width: 1280, height: 860 });
     await setQualityTheme(pageA, "dark");
     await setQualityLocale(pageA, "ko");
     backend.phoneLink = before;
     await pageA.evaluate(() => { remoteLinkCode = null; paintRemoteLink(); });
   }
-  return "ko/en/ja/zh/es × dark/light axe + no Korean left + 320/768/1280 fit with a square QR filling its row up to 2.5 legacy tiles";
+  return "ko/en/ja/zh/es × dark/light axe + no Korean left + a waiting phone offered only its way back and revoke, its question in each language by keyboard + 320/768/1280 fit with a square QR filling its row up to 2.5 legacy tiles";
 });
 
 await test("Remote link draws a road this version does not know as no road of its own, and lets an app code run out", async () => {
@@ -12982,6 +13029,387 @@ await test("Remote link reads the link again after an off it could not write dow
     await pageA.evaluate(() => { remoteLinkMode = null; remoteLinkCode = null; remoteLinkError = null; paintRemoteLink(); });
   }
   return "unsaved off: one off, one read, off as read, code gone, its own words + unreadable status after it: not checked, no old controls, English words + another failure as before";
+});
+
+/* What a phone row says and offers, by device id: its name, its summary
+ * lines, and its buttons as `hook-class:label`. */
+const remoteLinkRows = (page) => page.evaluate(() => Object.fromEntries(
+  [...document.querySelectorAll("#remote-link-devices [data-device-id]")].map((row) => [row.dataset.deviceId, {
+    name: row.querySelector(".integration-site-pick").textContent,
+    lines: [...row.querySelectorAll(".integration-site-summary")].map((line) => line.textContent),
+    buttons: [...row.querySelectorAll("button")].map((button) =>
+      `${[...button.classList].find((name) => name.startsWith("remote-link-")) ?? ""}:${button.textContent}`),
+  }]),
+));
+
+await test("Remote link lets a phone the PC could not vouch for back in read-only, told apart from its namesake, and offers it nothing else while it waits", async () => {
+  const before = backend.phoneLink;
+  const morning = new Date(2026, 11, 14, 9, 5).getTime();
+  const evening = new Date(2026, 11, 14, 21, 40).getTime();
+  const kept = "5d1c0f3e-0b6a-4c2e-9a51-6f0e2b7da1b2";
+  const held = "9e4a7c21-3f58-4d0b-8c66-1a2b3c4dc3d4";
+  const other = "0b7e5a93-2c4d-4e1f-8a6b-7c8d9e0fe5f6";
+  backend.phoneLink = {
+    mode: "app",
+    enabled: true,
+    listening: true,
+    url: "zeroide:mobile",
+    appDirect: true,
+    appRelay: false,
+    tailscale: { installed: false, running: false, dnsName: "", httpsReady: false },
+    exposure: "absent",
+    pushReady: false,
+    devices: [
+      { id: kept, name: "iPhone", pairedMs: morning, lastSeenMs: morning, push: false, canAnswer: true, canApproveBots: true, canInstruct: true },
+      // What the book held before the close the PC could not confirm: none of it stands while the phone waits.
+      {
+        id: held, name: "iPhone", pairedMs: evening, lastSeenMs: evening, push: false,
+        canAnswer: true, canApproveBots: true, canInstruct: false, needsReapproval: true,
+      },
+      {
+        id: other, name: "iPad", pairedMs: evening, lastSeenMs: evening, push: false,
+        canAnswer: false, canApproveBots: false, canInstruct: false, needsReapproval: true,
+      },
+    ],
+  };
+  const settled = () => pageA.waitForFunction(() => !document.getElementById("remote-link-refresh").disabled);
+  const asked = () => pageA.waitForFunction(() => !document.getElementById("ask-scrim")?.hidden);
+  const changes = (from) => backend.calls.slice(from)
+    .filter((call) => call.command.startsWith("phone_link_set_device_") || call.command === "phone_link_revoke");
+  const reapprove = (id) => pageA.locator(`#remote-link-devices [data-device-id='${id}'] .remote-link-reapprove`);
+  const WAITING = ["remote-link-reapprove:다시 승인", "remote-link-revoke:철회"];
+  // A waiting row: told apart by when it paired and its id's end, its wait
+  // said where the grants stand on other rows, why it waits and how it comes
+  // back on a line of its own, and only the way back and the revoke offered.
+  const waits = (row, stamp, tail) => Boolean(row) && row.lines.length === 2
+    && row.lines[0].startsWith(`${stamp} 등록 · ID 끝 ${tail}`) && row.lines[0].endsWith(" · 다시 승인 대기")
+    && !["질문 답", "봇", "작업 지시", "읽기 전용"].some((word) => row.lines[0].includes(word))
+    && row.lines[1].includes("정상적으로 종료됐는지 확인하지 못해") && row.lines[1].includes("읽기 전용으로만")
+    && same(row.buttons, WAITING);
+  let gate = null;
+  try {
+    const openedAt = backend.calls.length;
+    await openSettings(pageA, "remote-link");
+    await backend.waitForCall("A", "phone_link_status", openedAt);
+    await settled();
+    const stamp = (ms) => pageA.evaluate((at) => new Date(at).toLocaleString([], {
+      month: "short", day: "numeric", hour: "2-digit", minute: "2-digit",
+    }), ms);
+    const [keptStamp, heldStamp] = [await stamp(morning), await stamp(evening)];
+    const first = await remoteLinkRows(pageA);
+    assert(first[held]?.name === "iPhone" && waits(first[held], heldStamp, "c3d4") && first[other]?.name === "iPad"
+      && waits(first[other], heldStamp, "e5f6"),
+    "a waiting phone was offered or said a grant, or was not told apart, or did not say why it waits and that it comes back read-only", first);
+    assert(first[kept]?.name === "iPhone" && first[kept].lines.length === 1
+      && first[kept].lines[0].startsWith(`${keptStamp} 등록 · ID 끝 a1b2`) && first[kept].lines[0].includes("질문 답 허용")
+      && first[kept].lines[0].includes("봇 1회 승인 허용") && first[kept].lines[0].includes("작업 지시 허용(이번 실행만)")
+      && !first[kept].lines[0].includes("다시 승인")
+      && same(first[kept].buttons, [
+        "remote-link-can-answer:읽기 전용으로",
+        "remote-link-can-approve-bots:봇 승인 끄기",
+        "remote-link-can-instruct:작업 지시 끄기",
+        "remote-link-revoke:철회",
+      ]),
+    "the approved phone of the same name was not drawn as before", first[kept]);
+
+    // The question names the phone apart from its namesake and says it comes
+    // back read-only; Enter cannot answer it, and a no changes nothing.
+    const askedAt = backend.calls.length;
+    await reapprove(held).click();
+    await asked();
+    const question = await pageA.evaluate(() => ({
+      title: document.getElementById("ask-title").textContent,
+      body: document.getElementById("ask-body").textContent,
+      detail: document.querySelector(".ask-detail:not([hidden])")?.textContent ?? "",
+      yes: document.getElementById("ask-yes").textContent,
+      onYes: document.activeElement === document.getElementById("ask-yes"),
+    }));
+    assert(question.title.includes("iPhone") && question.title.includes("읽기 전용") && !question.title.includes("c3d4")
+      && question.body.includes("읽기 전용으로만") && question.detail.includes(`${heldStamp} 등록`)
+      && question.detail.includes("ID 끝 c3d4") && !question.detail.includes("a1b2") && question.yes === "다시 승인"
+      && !question.onYes,
+    "the question did not say which phone comes back and that it comes back read-only, or Enter could answer it", question);
+    await pageA.click("#ask-no");
+    await renderSettled(pageA);
+    assertEqual(changes(askedAt).length, 0, "a refused question still let the phone back in");
+    assertEqual(await remoteLinkRows(pageA), first, "a refused question changed a phone's row");
+
+    // By the keyboard: the press and the yes are the person's, the command
+    // names this phone alone, and nothing is drawn as back before the
+    // native side answers.
+    gate = backend.holdBeforeNext("phone_link_set_device_can_answer");
+    const sentAt = backend.calls.length;
+    await reapprove(held).focus();
+    await pageA.keyboard.press("Enter");
+    await asked();
+    await pageA.locator("#ask-yes").focus();
+    await pageA.keyboard.press("Enter");
+    const sent = await backend.waitForCall("A", "phone_link_set_device_can_answer", sentAt);
+    assertEqual(sent.args, { id: held, canAnswer: false, reapprove: true }, "letting the phone back in did not name it alone, read-only");
+    assertEqual(sent.hand, "person", "letting the phone back in did not say the person pressed it");
+    const unanswered = await remoteLinkRows(pageA);
+    assert(waits(unanswered[held], heldStamp, "c3d4") && same(unanswered[kept], first[kept]) && same(unanswered[other], first[other]),
+      "a row was drawn as changed before the native side answered", unanswered);
+    gate.release();
+    gate = null;
+    await settled();
+    const after = await remoteLinkRows(pageA);
+    assert(after[held]?.lines.length === 1 && after[held].lines[0].startsWith(`${heldStamp} 등록 · ID 끝 c3d4`)
+      && after[held].lines[0].includes("읽기 전용") && after[held].lines[0].includes("작업 지시 안 함")
+      && !after[held].lines[0].includes("다시 승인") && !after[held].lines[0].includes("봇")
+      && same(after[held].buttons, [
+        "remote-link-can-answer:질문 답 허용",
+        "remote-link-can-instruct:작업 지시 허용",
+        "remote-link-revoke:철회",
+      ]),
+    "the phone let back in was not drawn read-only, with its grants offered as any read-only phone's", after[held]);
+    assert(same(after[kept], first[kept]) && same(after[other], first[other]),
+      "letting one phone back in changed its namesake or the other waiting phone", after);
+    assertEqual(changes(sentAt).length, 1, "letting one phone back in sent another change too");
+
+    // Back, it is a read-only phone like any other; the approved phone's own
+    // changes keep their arguments.
+    const answerAt = backend.calls.length;
+    await pageA.locator(`#remote-link-devices [data-device-id='${held}'] .remote-link-can-answer`).click();
+    const answered = await backend.waitForCall("A", "phone_link_set_device_can_answer", answerAt);
+    assertEqual(answered.args, { id: held, canAnswer: true }, "allowing answers on the phone let back in carried the reapproval");
+    assertEqual(answered.hand, "person", "allowing answers did not say the person pressed it");
+    await settled();
+    const botsAt = backend.calls.length;
+    await pageA.locator(`#remote-link-devices [data-device-id='${kept}'] .remote-link-can-approve-bots`).click();
+    const bots = await backend.waitForCall("A", "phone_link_set_device_can_answer", botsAt);
+    assertEqual(bots.args, { id: kept, canAnswer: true, canApproveBots: false }, "the approved phone's bot approval changed its arguments");
+    await settled();
+
+    // A refusal leaves the phone waiting and says the refusal as before: it
+    // is no unsaved change, and the link is not read again for it.
+    backend.rejectOnce("phone_link_set_device_can_answer");
+    const failAt = backend.calls.length;
+    await reapprove(other).click();
+    await asked();
+    await pageA.click("#ask-yes");
+    const failed = await backend.waitForCall("A", "phone_link_set_device_can_answer", failAt);
+    assertEqual(failed.args, { id: other, canAnswer: false, reapprove: true }, "the other waiting phone was not named alone");
+    await settled();
+    const refused = await remoteLinkRows(pageA);
+    const error = await pageA.evaluate(() => {
+      const node = document.getElementById("remote-link-error");
+      return node.hidden ? "" : node.textContent;
+    });
+    assert(waits(refused[other], heldStamp, "e5f6") && error.includes("refused: phone_link_set_device_can_answer"),
+      "a refused reapproval drew the phone as back, or did not say the refusal", { row: refused[other], error });
+    assertEqual(backend.calls.slice(failAt).filter((call) => call.command === "phone_link_status").length, 0,
+      "a refused reapproval read the link again as an unsaved one");
+  } finally {
+    gate?.release();
+    backend.beforeHolds.delete("phone_link_set_device_can_answer");
+    backend.rejectNext.delete("phone_link_set_device_can_answer");
+    backend.phoneLink = before;
+    await pageA.evaluate(() => {
+      if (!document.getElementById("ask-scrim").hidden) document.getElementById("ask-no").click();
+      remoteLinkError = null;
+      paintRemoteLink();
+    });
+  }
+  return "waiting rows: tag + wait + why, only reapprove and revoke + a question naming the phone apart, Enter-proof, a no sends nothing + keyboard yes sends {id, canAnswer:false, reapprove:true} as the person's + nothing drawn before the answer + back read-only, namesake and other waiting phone unchanged + other changes keep their arguments + a refusal leaves it waiting";
+});
+
+await test("Remote link says a phone's trust change it could not confirm saving in its own words, reads the link once more, and keeps the raw error off the screen", async () => {
+  const before = backend.phoneLink;
+  const appOn = () => ({
+    mode: "app",
+    enabled: true,
+    listening: true,
+    url: "zeroide:mobile",
+    appDirect: true,
+    appRelay: false,
+    tailscale: { installed: false, running: false, dnsName: "", httpsReady: false },
+    exposure: "absent",
+    pushReady: false,
+    devices: [
+      {
+        id: "app-waiting", name: "Waiting phone", pairedMs: 1, lastSeenMs: 1, push: false,
+        canAnswer: false, canApproveBots: false, canInstruct: false, needsReapproval: true,
+      },
+      { id: "app-phone", name: "App phone", pairedMs: 1, lastSeenMs: 1, push: false, canAnswer: true, canApproveBots: false, canInstruct: false },
+    ],
+  });
+  const view = () => pageA.evaluate(() => {
+    const error = document.getElementById("remote-link-error");
+    return {
+      state: document.getElementById("remote-link-summary").dataset.state,
+      error: error.hidden ? "" : error.textContent,
+      devices: [...document.querySelectorAll("#remote-link-devices [data-device-id]")].map((row) => row.dataset.deviceId),
+      page: document.documentElement.outerHTML,
+    };
+  });
+  const settled = () => pageA.waitForFunction(() => !document.getElementById("remote-link-refresh").disabled);
+  const asked = () => pageA.waitForFunction(() => !document.getElementById("ask-scrim")?.hidden);
+  const since = (from, command) => backend.calls.slice(from).filter((call) => call.command === command);
+  const row = (id, hook) => pageA.locator(`#remote-link-devices [data-device-id='${id}'] .${hook}`);
+  const fresh = async () => {
+    backend.phoneLink = appOn();
+    const at = backend.calls.length;
+    await pageA.locator("#remote-link-refresh").click();
+    await backend.waitForCall("A", "phone_link_status", at);
+    await settled();
+  };
+  // One press whose change the book could not confirm keeping: the change
+  // sent once, and the link read once after it before the pane settles.
+  const unsaved = async (command, press) => {
+    backend.phoneLinkTrustUnsaved.add(command);
+    const at = backend.calls.length;
+    await press();
+    await backend.waitForCall("A", command, at);
+    await settled();
+    return { seen: await view(), sent: since(at, command), reads: since(at, "phone_link_status").length };
+  };
+  // Neither the native side's words nor what its error carried beside them.
+  const raw = ["phone_link_book_unsaved", "pairings ended", "phone-link-app.json", "app-book-seal", "canary-4f1e"];
+  const kept = (seen) => !raw.some((part) => seen.error.includes(part) || seen.page.includes(part));
+  const KO = ["이 변경을 저장했는지 확인하지 못했습니다", "이전 권한이 남을 수 있으니", "다시 적용하세요"];
+  const warns = (seen) => KO.every((part) => seen.error.includes(part)) && kept(seen);
+  try {
+    const openedAt = backend.calls.length;
+    await openSettings(pageA, "remote-link");
+    await backend.waitForCall("A", "phone_link_status", openedAt);
+    await settled();
+
+    await fresh();
+    const gone = await unsaved("phone_link_revoke", () => row("app-phone", "remote-link-revoke").click());
+    assert(warns(gone.seen) && !gone.seen.devices.includes("app-phone"),
+      "an unconfirmed revoke was not said as one, showed the raw error, or did not draw the link as read", gone.seen.error);
+    assertEqual([gone.sent.map((call) => call.args), gone.reads], [[{ id: "app-phone" }], 1],
+      "an unconfirmed revoke was sent again, or the link was not read once after it");
+
+    await fresh();
+    const answers = await unsaved("phone_link_set_device_can_answer", () => row("app-phone", "remote-link-can-answer").click());
+    assert(warns(answers.seen), "an unconfirmed grant change was not said as one, or showed the raw error", answers.seen.error);
+    assertEqual([answers.sent.map((call) => call.args), answers.reads], [[{ id: "app-phone", canAnswer: false }], 1],
+      "an unconfirmed grant change changed its arguments, was sent again, or the link was not read once after it");
+
+    await fresh();
+    const back = await unsaved("phone_link_set_device_can_answer", async () => {
+      await row("app-waiting", "remote-link-reapprove").click();
+      await asked();
+      await pageA.click("#ask-yes");
+    });
+    assert(warns(back.seen), "an unconfirmed reapproval was not said as one, or showed the raw error", back.seen.error);
+    assertEqual([back.sent.map((call) => call.args), back.reads], [[{ id: "app-waiting", canAnswer: false, reapprove: true }], 1],
+      "an unconfirmed reapproval was sent again or otherwise, or the link was not read once after it");
+
+    // In another language, with a status that cannot be read after it: its
+    // own words, and neither on nor off nor any phone drawn as it was.
+    await setQualityLocale(pageA, "en");
+    await fresh();
+    backend.rejectOnce("phone_link_status");
+    const blind = await unsaved("phone_link_revoke", () => row("app-phone", "remote-link-revoke").click());
+    assert(blind.seen.state === "unchecked" && blind.seen.devices.length === 0
+      && blind.seen.error.includes("could not confirm that the change was saved") && blind.seen.error.includes("apply the change again")
+      && !/[\uac00-\ud7a3]/.test(blind.seen.error) && kept(blind.seen),
+    "an unconfirmed revoke whose status could not be read after it drew phones, left its language or showed the raw error",
+    { state: blind.seen.state, devices: blind.seen.devices, error: blind.seen.error });
+
+    // Any other failure of a trust change reads as before: its own words, no second read.
+    await setQualityLocale(pageA, "ko");
+    await fresh();
+    backend.rejectOnce("phone_link_set_device_can_answer");
+    const refusedAt = backend.calls.length;
+    await row("app-phone", "remote-link-can-answer").click();
+    await backend.waitForCall("A", "phone_link_set_device_can_answer", refusedAt);
+    await settled();
+    const refused = await view();
+    assert(refused.error.includes("refused: phone_link_set_device_can_answer") && !KO.some((part) => refused.error.includes(part)),
+      "another failure of a trust change was said as an unsaved one", refused.error);
+    assertEqual(since(refusedAt, "phone_link_status").length, 0, "another failure of a trust change read the link again");
+  } finally {
+    backend.phoneLinkTrustUnsaved.clear();
+    backend.rejectNext.delete("phone_link_status");
+    backend.rejectNext.delete("phone_link_set_device_can_answer");
+    backend.phoneLink = before;
+    await setQualityLocale(pageA, "ko");
+    await pageA.evaluate(() => {
+      if (!document.getElementById("ask-scrim").hidden) document.getElementById("ask-no").click();
+      remoteLinkError = null;
+      paintRemoteLink();
+    });
+  }
+  return "unsaved reapproval, revoke and grant change: one press, one read, its own words, no raw error or what it carried + unreadable status after it: not checked, no phones, English words + another failure as before";
+});
+
+await test("Remote link keeps the web roads' phones as they were: no reapproval off the installed app's road, and an unconfirmed trust change in the same words", async () => {
+  const before = backend.phoneLink;
+  const tailnetOn = () => ({
+    enabled: true,
+    listening: true,
+    exposure: "ours",
+    pushReady: true,
+    url: "https://host.example.test:10443/",
+    tailscale: { installed: true, running: true, dnsName: "host.example.test", httpsReady: true },
+    devices: [
+      // A web phone never waits for the PC: a flag on one changes nothing here.
+      {
+        id: "web-phone", name: "Web phone", pairedMs: 1, lastSeenMs: 1, push: true,
+        canAnswer: false, canApproveBots: false, canInstruct: false, needsReapproval: true,
+      },
+      { id: "web-other", name: "Other web phone", pairedMs: 1, lastSeenMs: 1, push: false, canAnswer: true, canApproveBots: false, canInstruct: false },
+    ],
+  });
+  const settled = () => pageA.waitForFunction(() => !document.getElementById("remote-link-refresh").disabled);
+  const since = (from, command) => backend.calls.slice(from).filter((call) => call.command === command);
+  const read = async (status) => {
+    backend.phoneLink = status;
+    const at = backend.calls.length;
+    await pageA.locator("#remote-link-refresh").click();
+    await backend.waitForCall("A", "phone_link_status", at);
+    await settled();
+    return remoteLinkRows(pageA);
+  };
+  const asBefore = (row) => Boolean(row) && row.lines.length === 1 && row.lines[0].includes("알림 켜짐")
+    && row.lines[0].includes("읽기 전용") && row.lines[0].includes("작업 지시 안 함") && !row.lines[0].includes("다시 승인")
+    && same(row.buttons, [
+      "remote-link-can-answer:질문 답 허용",
+      "remote-link-can-instruct:작업 지시 허용",
+      "remote-link-revoke:철회",
+    ]);
+  try {
+    const openedAt = backend.calls.length;
+    await openSettings(pageA, "remote-link");
+    await backend.waitForCall("A", "phone_link_status", openedAt);
+    await settled();
+    const tailnet = await read(tailnetOn());
+    assert(asBefore(tailnet["web-phone"]), "a Tailscale phone was drawn as waiting for the PC", tailnet["web-phone"]);
+    const lan = await read({ ...tailnetOn(), mode: "lan", exposure: "absent", url: "https://192.0.2.10:8443" });
+    assert(asBefore(lan["web-phone"]), "a same-Wi-Fi phone was drawn as waiting for the PC", lan["web-phone"]);
+
+    await read(tailnetOn());
+    const answerAt = backend.calls.length;
+    await pageA.locator("#remote-link-devices [data-device-id='web-phone'] .remote-link-can-answer").click();
+    const answered = await backend.waitForCall("A", "phone_link_set_device_can_answer", answerAt);
+    assertEqual(answered.args, { id: "web-phone", canAnswer: true }, "allowing a web phone's answers changed its arguments");
+    await settled();
+
+    // The web's book answers the same seal when it cannot keep a change.
+    backend.phoneLinkTrustUnsaved.add("phone_link_revoke");
+    const goneAt = backend.calls.length;
+    await pageA.locator("#remote-link-devices [data-device-id='web-other'] .remote-link-revoke").click();
+    await backend.waitForCall("A", "phone_link_revoke", goneAt);
+    await settled();
+    const gone = await pageA.evaluate(() => {
+      const error = document.getElementById("remote-link-error");
+      return { error: error.hidden ? "" : error.textContent, page: document.documentElement.outerHTML };
+    });
+    assert(gone.error.includes("이 변경을 저장했는지 확인하지 못했습니다") && gone.error.includes("다시 적용하세요")
+      && !["phone_link_book_unsaved", "pairings ended", "phone-link-app.json", "canary-4f1e"].some((part) => gone.page.includes(part)),
+    "an unconfirmed revoke on the Tailscale road was not said in the same words, or showed the raw error", gone.error);
+    assertEqual([since(goneAt, "phone_link_revoke").length, since(goneAt, "phone_link_status").length], [1, 1],
+      "an unconfirmed revoke on the Tailscale road was sent again, or the link was not read once after it");
+  } finally {
+    backend.phoneLinkTrustUnsaved.clear();
+    backend.phoneLink = before;
+    await pageA.evaluate(() => { remoteLinkError = null; paintRemoteLink(); });
+  }
+  return "Tailscale and same-Wi-Fi phones drawn as before whatever they say + their changes keep their arguments + the web's unconfirmed revoke said in the same words, read once";
 });
 
 await test("Remote link pairing help on the phone names the window's own settings path", async () => {
