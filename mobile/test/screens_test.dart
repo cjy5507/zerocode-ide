@@ -466,4 +466,77 @@ void main() {
     await tester.pump();
     expect(calls.last, 'openSettings null');
   });
+
+  testWidgets('a PC that asks to approve the phone again hides the work, says where to approve it, '
+      'and only a new status 200 opens a new page', (tester) async {
+    const held = (status: 403, value: {'error': 'reapproval-required'});
+    final rig = Rig(saved: {PairingStore.key: savedRecord()});
+    await rig.controller.start();
+    await pumpApp(tester, rig);
+    final first = pageBridge(tester);
+    final link = rig.links.single;
+    first.receive('{"id":1,"method":"GET","path":"/api/status"}');
+    link.calls.last.answer.complete((status: 200, value: status()));
+    await tester.pump();
+    first.receive('{"id":2,"method":"GET","path":"/api/panes"}');
+    first.receive('{"id":3,"method":"POST","path":"/api/cu/stop","body":{}}');
+    link.calls.last.answer.complete(held);
+    await tester.pump();
+    await tester.pump();
+    expect(find.byKey(const Key('fake-page')), findsNothing, reason: 'nothing of the work stays on screen');
+    expect(first.isClosed, isTrue);
+    expect(find.text('Approve this phone again on your PC'), findsOneWidget);
+    expect(find.textContaining('mobile app link'), findsOneWidget);
+    expect(rig.vault.data[PairingStore.key], savedRecord());
+
+    link.calls[1].answer.complete((
+      status: 200,
+      value: {
+        'panes': [
+          {'id': 'old'},
+        ],
+      },
+    ));
+    await tester.pump();
+    await tester.pump();
+    expect(find.byKey(const Key('fake-page')), findsNothing, reason: 'a late answer opens nothing');
+    expect(link.calls, hasLength(3), reason: 'nothing is asked by itself');
+
+    await tester.tap(find.text('Check again'));
+    await tester.pump();
+    expect(link.calls, hasLength(4));
+    final asked = link.calls.last;
+    expect((asked.method, asked.path, asked.token, asked.body), ('GET', '/api/status', token, null));
+    await tester.tap(find.text('Check again'));
+    await tester.pump();
+    expect(link.calls, hasLength(4), reason: 'one status at a time');
+    asked.answer.complete(held);
+    await tester.pump();
+    await tester.pump();
+    expect(find.text('The PC has not approved this phone again yet.'), findsOneWidget);
+    expect(find.byKey(const Key('fake-page')), findsNothing);
+
+    await tester.tap(find.text('Check again'));
+    await tester.pump();
+    link.route = 'direct';
+    link.calls.last.answer.complete((status: 200, value: status()));
+    await tester.pump();
+    await tester.pump();
+    expect(find.byKey(const Key('fake-page')), findsOneWidget);
+    final second = pageBridge(tester);
+    expect(second, isNot(same(first)));
+    expect(second.isClosed, isFalse);
+    expect(find.text('Direct'), findsOneWidget);
+    expect(replies(rig.scripts), [
+      [1, 200, status()],
+    ], reason: 'the page before heard nothing more');
+    expect(
+      link.calls.where((call) => call.method == 'POST'),
+      hasLength(1),
+      reason: 'the refused write is not sent again',
+    );
+    second.receive('{"id":1,"method":"POST","path":"/api/cu/stop","body":{}}');
+    expect(link.calls.last.method, 'POST', reason: 'the new status opened writes');
+    expect(rig.vault.data[PairingStore.key], savedRecord(), reason: 'the same token, and no new QR code');
+  });
 }

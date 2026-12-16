@@ -35,6 +35,27 @@ Future<(Rig, PhoneBridge, FakeLink)> justPaired() async {
 
 const refused = (status: 401, value: {'error': 'token'});
 
+/// The PC's answer to a phone it still knows but holds until the person
+/// there approves the phone again.
+const held = (status: 403, value: {'error': 'reapproval-required'});
+
+/// A phone paired before, reopened onto its PC with its page.
+Future<(Rig, PhoneBridge, FakeLink)> opened() async {
+  final rig = await paired();
+  final bridge = rig.controller.attachPage((rig.controller.phase as Paired).session, rig.run);
+  return (rig, bridge, rig.links.single);
+}
+
+/// Neither the page of a pairing nor a phone without one: the PC holds it.
+final heldByPc = isNot(anyOf(isA<Paired>(), isA<Start>(), isA<Loading>()));
+
+/// The token the phone was paired with is still the one saved.
+void expectKept(Rig rig, String reason) {
+  final saved = rig.vault.data[PairingStore.key];
+  expect(saved, isNotNull, reason: reason);
+  expect((jsonDecode(saved!) as Map)['token'], token, reason: reason);
+}
+
 void main() {
   test('a phone with nothing saved starts at the scan button', () async {
     final rig = Rig();
@@ -794,5 +815,125 @@ void main() {
     rig.vault.failDelete = true;
     await rig.controller.forget();
     expect(rig.controller.phase, isA<Start>().having((start) => start.notice, 'notice', Notice.eraseFailed));
+  });
+
+  test('a PC that asks to approve the phone again closes its page and keeps its token, '
+      'whichever request heard it, and nothing more goes', () async {
+    for (final way in ['status', 'first list', 'list', 'write', 'own status']) {
+      final (rig, bridge, link) = way == 'first list' ? await justPaired() : await opened();
+      final session = (rig.controller.phase as Paired).session;
+      switch (way) {
+        case 'status':
+          bridge.receive('{"id":1,"method":"GET","path":"/api/status"}');
+        case 'first list':
+          bridge.receive('{"id":1,"method":"GET","path":"/api/panes"}');
+        case 'list' || 'write':
+          bridge.receive('{"id":1,"method":"GET","path":"/api/status"}');
+          link.calls.last.answer.complete((status: 200, value: status()));
+          await settle();
+          bridge.receive(
+            way == 'list'
+                ? '{"id":2,"method":"GET","path":"/api/panes"}'
+                : '{"id":2,"method":"POST","path":"/api/cu/stop","body":{}}',
+          );
+        default:
+          bridge.receive('{"id":1,"method":"GET","path":"/api/status"}');
+          link.calls.last.answer.completeError(StateError('PC offline'));
+          await settle();
+          bridge.receive('{"id":2,"method":"GET","path":"/api/panes"}');
+          link.calls.last.answer.complete((status: 200, value: {'panes': []}));
+          await settle();
+          expect(link.calls.last.path, '/api/status', reason: "the app's own status");
+      }
+      link.calls.last.answer.complete(held);
+      await settle();
+      expect(rig.controller.phase, heldByPc, reason: way);
+      expect(bridge.isClosed, isTrue, reason: way);
+      expect(rig.controller.attachPage(session, rig.run).isClosed, isTrue, reason: '$way: no page of it opens again');
+      expectKept(rig, way);
+      expect(rig.scripts.join(), isNot(contains('reapproval')), reason: '$way: the page hears no reason');
+
+      final sent = link.calls.length;
+      bridge.receive('{"id":7,"method":"POST","path":"/api/cu/stop","body":{}}');
+      bridge.receive('{"id":8,"method":"GET","path":"/api/panes"}');
+      await settle();
+      expect(link.calls, hasLength(sent), reason: '$way: nothing more goes, and nothing by itself');
+      expect(link.calls.where((call) => call.method == 'POST'), hasLength(way == 'write' ? 1 : 0), reason: way);
+    }
+  });
+
+  test('only the exact refusal holds the pairing: any other 403 reaches the page as before, '
+      'and a 401 still forgets the PC', () async {
+    final (rig, bridge, link) = await opened();
+    bridge.receive('{"id":1,"method":"GET","path":"/api/status"}');
+    link.calls.last.answer.complete((status: 200, value: status()));
+    await settle();
+    var id = 1;
+    for (final (method, path, reply) in <(String, String, Reply)>[
+      ('POST', '/api/panes/answer', (status: 403, value: {'error': 'read-only'})),
+      ('POST', '/api/cu/instruct', (status: 403, value: {'error': 'instruct-not-allowed'})),
+      ('GET', '/api/panes', (status: 403, value: {'error': 'origin'})),
+      ('GET', '/api/status', (status: 403, value: {'error': 'reapproval'})),
+      ('GET', '/api/panes', (status: 403, value: {'error': 'Reapproval-Required'})),
+      ('GET', '/api/bots/approvals', (status: 403, value: null)),
+      ('GET', '/api/panes', (status: 403, value: 'reapproval-required')),
+      ('GET', '/api/panes', (status: 409, value: {'error': 'reapproval-required'})),
+    ]) {
+      id++;
+      bridge.receive(jsonEncode({'id': id, 'method': method, 'path': path, if (method == 'POST') 'body': {}}));
+      link.calls.last.answer.complete(reply);
+      await settle();
+      expect(decode(rig.scripts.last), [id, reply.status, reply.value], reason: '$reply');
+      expect(rig.controller.phase, isA<Paired>(), reason: '$reply');
+      expect(bridge.isClosed, isFalse, reason: '$reply');
+    }
+    expectKept(rig, 'ordinary refusals');
+
+    bridge.receive('{"id":20,"method":"GET","path":"/api/panes"}');
+    link.calls.last.answer.complete(held);
+    await settle();
+    expect(rig.controller.phase, heldByPc);
+    expect(decode(rig.scripts.last)[0], id, reason: 'the page hears nothing of it');
+    expectKept(rig, 'held');
+
+    final (lost, lostPage, lostLink) = await opened();
+    lostPage.receive('{"id":1,"method":"GET","path":"/api/status"}');
+    lostLink.calls.last.answer.complete((status: 401, value: {'error': 'reapproval-required'}));
+    await settle();
+    expect(lost.controller.phase, isA<Start>().having((start) => start.notice, 'notice', Notice.removed));
+    expect(lost.vault.data, isEmpty);
+    expect(lostPage.isClosed, isTrue);
+  });
+
+  test('answers the page still waited for when the PC held the pairing change nothing: '
+      'a late 200 opens nothing and a late 401 erases nothing', () async {
+    for (final confirmed in [false, true]) {
+      final (rig, bridge, link) = await opened();
+      final session = (rig.controller.phase as Paired).session;
+      var id = 0;
+      if (confirmed) {
+        bridge.receive('{"id":${++id},"method":"GET","path":"/api/status"}');
+        link.calls.last.answer.complete((status: 200, value: status()));
+        await settle();
+      }
+      final heard = rig.scripts.length;
+      bridge.receive('{"id":${++id},"method":"GET","path":"/api/status"}');
+      bridge.receive('{"id":${++id},"method":"GET","path":"/api/panes"}');
+      bridge.receive('{"id":${++id},"method":"GET","path":"/api/bots/approvals"}');
+      final [lateStatus, lateList, refusal] = link.calls.sublist(link.calls.length - 3);
+      refusal.answer.complete(held);
+      await settle();
+      expect(rig.controller.phase, heldByPc, reason: 'confirmed: $confirmed');
+
+      lateStatus.answer.complete((status: 200, value: status()));
+      lateList.answer.complete(refused);
+      await settle();
+      await settle();
+      expect(rig.controller.phase, heldByPc, reason: 'a late answer of the page before opens nothing: $confirmed');
+      expect(rig.controller.attachPage(session, rig.run).isClosed, isTrue, reason: 'confirmed: $confirmed');
+      expectKept(rig, 'a late 401 erases nothing: $confirmed');
+      expect(rig.scripts, hasLength(heard), reason: 'the closed page hears nothing: $confirmed');
+      expect(link.calls, hasLength(id), reason: 'nothing asked by itself: $confirmed');
+    }
   });
 }
