@@ -1033,6 +1033,22 @@ impl PlainSession {
             });
         }
 
+        // The settings, read once for this open, and the person's own
+        // providers published from them before anything below asks where a
+        // model is served: a fresh process holds none until then — every
+        // conversation at one of them was refused as if its row were gone,
+        // and a new one recorded no provider. The runtime below is built
+        // from this same read, so the record is checked against the
+        // providers the client is built from.
+        let loaded_config = crate::runtime_support::load_and_publish_runtime_config(
+            &cwd,
+            options.mcp_config.as_deref(),
+            if ephemeral {
+                RuntimeConfigLoad::ReadOnly
+            } else {
+                RuntimeConfigLoad::Session
+            },
+        )?;
         let recorded_selection = resumed
             .then(|| crate::resume::load_session_selection(&handle.path))
             .flatten();
@@ -1176,27 +1192,29 @@ impl PlainSession {
         } else {
             session.with_persistence_path(handle.path.clone())
         };
-        let mut runtime = build_runtime_with_config_load(
+        let mut runtime = crate::runtime_support::build_runtime_with_loaded_config(
             &cwd,
-            options.mcp_config.as_ref(),
+            loaded_config,
             session_for_runtime,
             &handle.id,
             model.clone(),
             system_prompt.clone(),
+            ENABLE_TOOLS,
             allowed_tools.clone(),
             options.permission_mode,
             thinking_config_for(effort),
             effort.and_then(Effort::level),
             effort.and_then(Effort::band_ceiling),
-            tasks.as_ref().clone(),
+            Some(tasks.as_ref().clone()),
             options.remote_mcp.clone(),
-            if ephemeral {
-                RuntimeConfigLoad::ReadOnly
-            } else {
-                RuntimeConfigLoad::Session
-            },
         )?;
         crate::runtime_support::log_boot_stage("open/runtime", runtime_started);
+        // Asked again now that the client is built. The model catalog is a
+        // file, read for the check above and again for the client: a row
+        // written for the model in between sends the conversation elsewhere.
+        if let Some(why) = recorded_selection.as_ref().and_then(|recorded| recorded.reopen_refusal(&model)) {
+            return Err(why.into());
+        }
         if let Some(inner) = runtime.try_runtime_mut() {
             inner.set_hook_session_context(
                 handle.id.clone(),
@@ -3830,6 +3848,8 @@ fn install_fork_source(runtime: &BuiltRuntime, allowed_tools: Option<&AllowedToo
         });
 }
 
+const ENABLE_TOOLS: bool = true;
+
 /// 핵심: 레거시 stdout 직배출을 끄고 모든 출력을 `RenderBlock` 으로 통일한다.
 #[allow(clippy::too_many_arguments)]
 fn build_runtime(
@@ -3882,7 +3902,6 @@ fn build_runtime_with_config_load(
     remote_mcp: Option<runtime::subagent_panes::McpRoute>,
     config_load: RuntimeConfigLoad,
 ) -> Result<BuiltRuntime, Box<dyn std::error::Error>> {
-    const ENABLE_TOOLS: bool = true;
     // 한 길만 있다. `--mcp-config` 도 정본 빌더가 받는다 — 예전에는 이 자리에서
     // 빌더 앞부분을 복사해 분기했고, 그 복사본이 커스텀 프로바이더 env·모델
     // 와이어 env·세션 보존 청소·고아 수거와 단계 태그 에러를 빠뜨렸다.
