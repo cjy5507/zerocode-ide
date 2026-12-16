@@ -2856,8 +2856,24 @@ fn is_publication(artifact: &Artifact) -> bool {
     artifact.kind == ArtifactKind::Page && artifact.version.is_some()
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How often this thread asked whether a row's file is gone ([`is_gone`])
+    /// — what a test reads to show that a reading of the catalog looks only
+    /// for the files its answer uses (t-192658).
+    static FILES_LOOKED_FOR: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// [`FILES_LOOKED_FOR`] on the calling thread.
+#[cfg(test)]
+fn files_looked_for_on_this_thread() -> usize {
+    FILES_LOOKED_FOR.with(std::cell::Cell::get)
+}
+
 /// 파일을 이름 붙인 행만 존재를 묻는다. claude.ai 행에는 파일이 없다.
 fn is_gone(artifact: &Artifact) -> bool {
+    #[cfg(test)]
+    FILES_LOOKED_FOR.with(|count| count.set(count.get() + 1));
     !artifact.path.as_os_str().is_empty() && !artifact.path.is_file()
 }
 
