@@ -284,6 +284,7 @@ function remoteLinkWaitingNode(row, device) {
       detail: t("settings.remoteLink.reapproveWhich", "이 기기: {{tag}}", { tag: remoteLinkDeviceTag(device) }),
       confirm: label,
       deny: t("app.cancel", "취소"),
+      cancel: false,
       initial: null,
     }) !== true) return;
     void remoteLinkPress(
@@ -368,6 +369,7 @@ function remoteLinkDeviceNode(device) {
       detail: t("settings.remoteLink.instructWhich", "이 기기: {{tag}}", { tag: remoteLinkDeviceTag(device) }),
       confirm: grant,
       deny: t("app.cancel", "취소"),
+      cancel: false,
       initial: null,
     }) !== true) return;
     const hand = instructs ? started : flowHand(started);
