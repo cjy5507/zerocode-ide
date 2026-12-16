@@ -415,8 +415,14 @@ async function openBoardPanel(browser, origin, width = 1120) {
   }, width);
   // The board sizes itself at its next paint, as it does when the window is resized.
   await page.evaluate(() => paintBoardView(boardTab(), { force: true }));
-  await page.waitForTimeout(300);
+  await boardWidth(page, width);
   return { page, faults };
+}
+
+// Wait for the panel to have its width and two animation frames, so the container rules have run.
+async function boardWidth(page, width) {
+  await page.waitForFunction((box) => document.querySelector("#board-view").clientWidth === box, width);
+  await page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
 }
 
 async function testTaskBoardWide(browser, origin, ok) {
@@ -435,6 +441,7 @@ async function testTaskBoardWide(browser, origin, ok) {
       return { titles, surfaceTop: surface.top, rowHeights: [...view.querySelectorAll(".task-board-row")].map((node) => node.getBoundingClientRect().height),
         chips: [...view.querySelectorAll(".task-board-filter")].filter(visible).map((node) => node.textContent),
         auto: view.dataset.taskAuto, open: view.classList.contains("is-inspector-open"),
+        aria: inspector.getAttribute("aria-expanded"),
         inspector: visible(inspector) ? inspector.getBoundingClientRect().width : 0,
         questions: [...view.querySelectorAll(".agent-inspector .board-ask-question")].filter(visible).length,
         selected: view.querySelector(".task-board-row.is-selected")?.querySelector(".task-board-title").textContent ?? null,
@@ -454,8 +461,8 @@ async function testTaskBoardWide(browser, origin, ok) {
       JSON.stringify(wide));
     ok("empty inactive state chips are not drawn",
       wide.chips.length === 5 && !wide.chips.some((text) => text.startsWith("일시 정지")), JSON.stringify(wide.chips));
-    ok("a wide board reads the first pending question in the side panel without a click, focus, read mark or open state",
-      wide.auto === "true" && !wide.open && wide.inspector > 200 && wide.selected === "로그인 개선" && wide.focus && !wide.acked
+    ok("a wide board reads the first pending question in the side panel without a click, focus or read mark, and reports it open",
+      wide.auto === "true" && wide.open && wide.aria === "true" && wide.inspector > 200 && wide.selected === "로그인 개선" && wide.focus && !wide.acked
         && wide.questions === 1, JSON.stringify(wide));
 
     const typed = await (async () => {
@@ -474,32 +481,66 @@ async function testTaskBoardWide(browser, origin, ok) {
     ok("the auto-opened answer form keeps its node, draft and focus through a repaint, and the input keeps its question as its name",
       typed.same && typed.value === "작성 중인 답" && typed.focused && typed.name === "세션 유지 방식을 선택해 주세요.", JSON.stringify(typed));
 
-    // A narrow panel never opens the drawer by itself.
-    await page.evaluate(() => { document.querySelector("#board-view").style.width = "560px"; });
-    await page.waitForTimeout(150);
-    const narrow = await page.evaluate(() => {
+    // Escape from a non-edit control inside the panel closes it, and the toggle agrees with the one open state.
+    const state = () => page.evaluate(() => {
       const view = document.querySelector("#board-view");
-      return { open: view.classList.contains("is-inspector-open"), shown: view.querySelector(".agent-inspector").checkVisibility() };
+      const inspector = view.querySelector(".agent-inspector");
+      return { open: view.classList.contains("is-inspector-open"), aria: inspector.getAttribute("aria-expanded"),
+        toggle: view.querySelector(".agent-inspector-toggle").getAttribute("aria-expanded"), shown: inspector.checkVisibility() };
     });
-    ok("a narrow board does not open the inspector drawer on its own", !narrow.open && !narrow.shown, JSON.stringify(narrow));
-    await page.evaluate(() => { document.querySelector("#board-view").style.width = "1120px"; });
-    await page.waitForTimeout(150);
-
-    // The person's close stands through repaints; picking a row opens it again.
-    await page.click(".agent-inspector-close");
+    await page.focus(".agent-inspector-close");
+    await page.keyboard.press("Escape");
+    await page.waitForFunction(() => !document.querySelector("#board-view").classList.contains("is-inspector-open"));
+    const escaped = await state();
+    ok("Escape inside the automatic side panel closes it, with aria and the toggle in step",
+      !escaped.open && escaped.aria === "false" && escaped.toggle === "false" && !escaped.shown, JSON.stringify(escaped));
     await page.evaluate(async () => { await paintBoardView(); });
-    const closed = await page.evaluate(() => {
-      const view = document.querySelector("#board-view");
-      return { auto: view.dataset.taskAuto, closed: view.dataset.taskClosed ?? null, cls: view.className, shown: view.querySelector(".agent-inspector").checkVisibility() };
-    });
+    const stays = await state();
+    await boardWidth(page, 1120);
+    await page.evaluate(() => { document.querySelector("#board-view").style.width = "560px"; });
+    await boardWidth(page, 560);
+    await page.evaluate(() => { document.querySelector("#board-view").style.width = "1120px"; });
+    await boardWidth(page, 1120);
+    const restored = await state();
+    ok("a close the person made stands through a repaint and a narrow-and-back resize",
+      !stays.open && !stays.shown && !restored.open && !restored.shown, JSON.stringify({ stays, restored }));
+
+    // Picking a row opens it on purpose; that pick and the history fold are then the person's.
     await page.click(".task-board-action");
-    const reopened = await page.evaluate(() => document.querySelector("#board-view .agent-inspector").checkVisibility());
-    ok("a close the person made stays closed until they choose a row", closed.auto === "false" && !closed.shown && reopened, JSON.stringify({ closed, reopened }));
+    const reopened = await state();
+    ok("choosing a row opens the panel again, in every state", reopened.open && reopened.aria === "true" && reopened.toggle === "true" && reopened.shown, JSON.stringify(reopened));
+    await page.evaluate(async () => { await paintBoardView(); });
+    const picked = await page.evaluate(() => document.querySelector("#board-view .task-board-row.is-selected .task-board-title").textContent);
+    ok("a row the person picked stays selected through a repaint", picked === "로그인 개선" && await page.evaluate(() => document.querySelector("#board-view").dataset.taskAuto === undefined), picked);
+    await page.click('details[data-task-section="idle"] > summary');
+    await page.evaluate(async () => { await paintBoardView(); });
+    ok("a history fold the person made stays folded", await page.evaluate(() => !document.querySelector('details[data-task-section="idle"]').open));
+
+    // A fresh automatic panel never overlays a narrow board.
+    const second = await openBoardPanel(browser, origin, 560);
+    try {
+      const narrow = await second.page.evaluate(() => {
+        const view = document.querySelector("#board-view");
+        return { open: view.classList.contains("is-inspector-open"), shown: view.querySelector(".agent-inspector").checkVisibility(), auto: view.dataset.taskAuto ?? null };
+      });
+      ok("a narrow board does not open the inspector drawer on its own", !narrow.open && !narrow.shown && narrow.auto === null, JSON.stringify(narrow));
+      await second.page.evaluate(() => { document.querySelector("#board-view").style.width = "1120px"; });
+      await boardWidth(second.page, 1120);
+      await second.page.waitForFunction(() => document.querySelector("#board-view").classList.contains("is-inspector-open"));
+      const widened = await second.page.evaluate(() => document.querySelector("#board-view").classList.contains("is-inspector-open"));
+      await second.page.evaluate(() => { document.querySelector("#board-view").style.width = "560px"; });
+      await boardWidth(second.page, 560);
+      const shrunk = await second.page.evaluate(() => ({ open: document.querySelector("#board-view").classList.contains("is-inspector-open"), shown: document.querySelector("#board-view .agent-inspector").checkVisibility() }));
+      ok("widening opens the preview and narrowing again takes it back, never leaving an overlay", widened && !shrunk.open && !shrunk.shown, JSON.stringify({ widened, shrunk }));
+    } finally {
+      await second.page.close();
+    }
 
     // Relations: a parent with one helper reads left to right; the question is said once.
     await page.evaluate(() => { document.querySelector('[data-board-mode="graph"]').click(); });
     await page.waitForSelector(".agent-graph-team");
-    await page.waitForTimeout(400);
+    await page.waitForFunction(() => document.querySelector('#board-view .agent-graph-team.is-lead .agent-graph-limb'));
+    await boardWidth(page, 1120);
     const graph = await page.evaluate(() => {
       const view = document.querySelector("#board-view");
       const lead = view.querySelector(".agent-graph-team.is-lead");
@@ -519,7 +560,7 @@ async function testTaskBoardWide(browser, origin, ok) {
     ok("the relation inspector says the open question once, keeping its collapse button and the input's name",
       graph.said === 1 && graph.toggle === "BUTTON" && graph.expanded === "true" && graph.fieldName === "세션 유지 방식을 선택해 주세요.", JSON.stringify(graph));
     await page.evaluate(() => { document.querySelector("#board-view").style.width = "700px"; });
-    await page.waitForTimeout(300);
+    await boardWidth(page, 700);
     const stacked = await page.evaluate(() => {
       const lead = document.querySelector("#board-view .agent-graph-team.is-lead");
       const parent = lead.firstElementChild.getBoundingClientRect(), helper = lead.querySelector(".agent-graph-limb").getBoundingClientRect();

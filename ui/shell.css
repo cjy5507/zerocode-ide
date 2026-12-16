@@ -41440,14 +41440,6 @@ details.task-board-section > summary {
   .is-task-board.is-inspector-open .agent-graph-layout { grid-template-columns: minmax(0, 1fr); }
 }
 
-/* Wide: the first pending question opens beside the list (`data-task-auto`). */
-@container board (min-width: 1100px) {
-  .is-task-board[data-task-auto="true"]:not(.is-inspector-open) .agent-graph-layout {
-    grid-template-columns: minmax(0, 1fr) minmax(0, var(--agent-graph-inspector-width));
-  }
-  .is-task-board[data-task-auto="true"]:not(.is-inspector-open) .agent-inspector { display: flex; }
-}
-
 .task-board-filter[hidden],
 .board-ask-question[hidden] { display: none; }
 .task-board-row[data-single="true"] .task-board-members { display: none; }

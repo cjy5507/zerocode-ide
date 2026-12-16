@@ -7366,15 +7366,28 @@ function syncAgentGraphTier(view) {
  * 넓은 판에서는 이 클래스가 아무 규칙에도 걸리지 않으므로 곁판은 늘 서 있다. */
 function setAgentGraphInspectorOpen(view, open, byPerson = false) {
   view.classList.toggle("is-inspector-open", open);
+  delete view.dataset.taskAuto; // an automatic preview says so after this call; every other opener is deliberate
   if (open) delete view.dataset.taskClosed;
-  else if (byPerson) {
-    view.dataset.taskClosed = "1";
-    writeAttribute(view, "data-task-auto", "false");
-  }
+  else if (byPerson) view.dataset.taskClosed = "1";
   const inspector = view.querySelector(".agent-inspector");
   if (inspector) writeAttribute(inspector, "aria-expanded", String(open));
   const toggle = view.querySelector(".agent-inspector-toggle");
   if (toggle) writeAttribute(toggle, "aria-expanded", String(open));
+}
+
+/* Task board, wide only: the first pending question is read beside the list through the one open state.
+ * It is a preview: a person's close or pick stands, and a narrow panel never gets it as an overlay. */
+function syncTaskBoardAuto(view) {
+  const tasks = taskBoardModels.get(view);
+  if (!tasks || !view.classList.contains("is-task-board")) return;
+  const open = view.classList.contains("is-inspector-open");
+  const auto = view.dataset.taskAuto === "true";
+  const asked = tasks.groups.some((one) => one.bucket === "attention" && one.members.some((e) => e.key === agentGraphSelectedKey));
+  const want = asked && view.clientWidth >= 1100 && !view.dataset.taskClosed && !view.dataset.taskPicked;
+  if (want && !open) {
+    setAgentGraphInspectorOpen(view, true);
+    view.dataset.taskAuto = "true";
+  } else if (!want && auto) setAgentGraphInspectorOpen(view, false);
 }
 
 /* ---- 범위 목록 접기 (t-69978, 사람 10-22) -----------------------------------
@@ -8052,6 +8065,7 @@ function noteTaskBoardPlace(view, key) {
 function selectTaskBoardMember(view, key) {
   noteTaskBoardPlace(view, key);
   agentGraphSelectedKey = key;
+  view.dataset.taskPicked = "1";
   setAgentGraphInspectorOpen(view, true);
   const model = agentGraphModels.get(view);
   if (model) paintTaskBoard(view, model);
@@ -8286,14 +8300,14 @@ function paintTaskBoard(view, model) {
   }
   const tasks = taskBoardModel(model, previous, Date.now(), workbenchScopes.tasks?.path);
   taskBoardModels.set(view, tasks);
-  // Wide: read the first pending question beside the list — no focus, read mark or recent place; a person's close stands.
-  const sideBySide = view.clientWidth >= 1100 && !view.dataset.taskClosed;
-  if (sideBySide && !tasks.groups.some((one) => one.members.some((e) => e.key === agentGraphSelectedKey))) {
+  // Wide: read the first pending question beside the list — no focus, read mark or recent place; a deliberate selection stands.
+  if (view.clientWidth >= 1100 && !view.dataset.taskClosed && !view.dataset.taskPicked && !tasks.groups.some((one) => one.members.some((e) => e.key === agentGraphSelectedKey))) {
     agentGraphSelectedKey = tasks.groups.find((one) => one.bucket === "attention")?.lead.key ?? agentGraphSelectedKey;
   }
-  writeAttribute(view, "data-task-auto", String(sideBySide &&
-    tasks.groups.some((one) => one.members.some((e) => e.key === agentGraphSelectedKey))));
+  syncTaskBoardAuto(view);
   const surface = view.querySelector(".task-board-surface");
+  // The one graph observer also tells the list when the panel crosses the wide line.
+  watchGraphResize(surface, (node) => syncTaskBoardAuto(node.closest(".file-view") ?? view));
   const sections = taskBoardSections();
   // The agents' tally heads the list on the 기록 tab (t-67607); the line above the
   // desk is the 지금 tab's sentence, which the desk writes.
