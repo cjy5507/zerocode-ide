@@ -539,4 +539,70 @@ void main() {
     expect(link.calls.last.method, 'POST', reason: 'the new status opened writes');
     expect(rig.vault.data[PairingStore.key], savedRecord(), reason: 'the same token, and no new QR code');
   });
+
+  testWidgets('waiting for the PC to approve the phone again fits 320 by 480 with large text, '
+      'in every language and theme, says what each check found, and forgetting asks first', (tester) async {
+    const held = (status: 403, value: {'error': 'reapproval-required'});
+    for (final language in Words.languages) {
+      for (final theme in [ThemeMode.dark, ThemeMode.light]) {
+        final words = Words(language);
+        final reason = '$language $theme';
+        final rig = Rig(saved: {PairingStore.key: savedRecord()});
+        await rig.controller.start();
+        await pumpApp(tester, rig, locale: Locale(language), theme: theme, size: const Size(320, 480), textScale: 1.3);
+        final link = rig.links.single;
+        pageBridge(tester).receive('{"id":1,"method":"GET","path":"/api/status"}');
+        link.calls.last.answer.complete(held);
+        await tester.pump();
+        await tester.pump();
+        expect(tester.takeException(), isNull, reason: reason);
+        expect(find.byKey(const Key('fake-page')), findsNothing, reason: reason);
+        expect(find.text(words('reapproval.heading')), findsOneWidget, reason: reason);
+        expect(find.text(words('reapproval.help')), findsOneWidget, reason: reason);
+        final background = Theme.of(tester.element(find.byType(Scaffold))).scaffoldBackgroundColor;
+        expect(background, theme == ThemeMode.dark ? Palette.dark.abyss : Palette.light.abyss, reason: reason);
+
+        final check = find.text(words('reapproval.check'));
+        for (final (answer, shown) in <(Object, String)>[
+          (held, words('reapproval.waiting')),
+          (StateError('down'), words('pair.unreachable')),
+          (const PhoneException('untrusted'), words('untrusted.help')),
+          ((status: 500, value: {'error': 'book'}), words('reapproval.failed')),
+        ]) {
+          await tester.ensureVisible(check);
+          await tester.pump();
+          await tester.tap(check);
+          await tester.pump();
+          expect(find.text(words('reapproval.checking')), findsOneWidget, reason: '$reason $answer');
+          expect(tester.takeException(), isNull, reason: '$reason $answer');
+          if (answer is Reply) {
+            link.calls.last.answer.complete(answer);
+          } else {
+            link.calls.last.answer.completeError(answer);
+          }
+          await tester.pump();
+          await tester.pump();
+          expect(tester.takeException(), isNull, reason: '$reason $answer');
+          expect(find.textContaining(shown), findsOneWidget, reason: '$reason $answer');
+          expect(find.text(words('reapproval.checking')), findsNothing, reason: '$reason $answer');
+          expect(find.byKey(const Key('fake-page')), findsNothing, reason: '$reason $answer');
+        }
+        expect(link.calls, hasLength(5), reason: 'one status a press: $reason');
+        expect(rig.vault.data[PairingStore.key], savedRecord(), reason: reason);
+
+        final forget = find.widgetWithText(OutlinedButton, words('forget.action'));
+        await tester.ensureVisible(forget);
+        await tester.pumpAndSettle();
+        await tester.tap(forget);
+        await tester.pumpAndSettle();
+        expect(find.text(words('forget.title')), findsOneWidget, reason: reason);
+        await tester.tap(find.widgetWithText(FilledButton, words('forget.confirm')));
+        await tester.pumpAndSettle();
+        expect(rig.vault.data, isEmpty, reason: reason);
+        expect(link.closed, isTrue, reason: reason);
+        expect(find.text(words('start.heading')), findsOneWidget, reason: reason);
+        await tester.pumpWidget(const SizedBox.shrink());
+      }
+    }
+  });
 }

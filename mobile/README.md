@@ -20,7 +20,8 @@ flowchart LR
 - `lib/connection.dart` reads the QR code and talks to the PC. Another
   developer owns that file; this app imports it as it is.
 - `lib/src/controller.dart` holds the app's state: start, scanning, pairing,
-  paired. It saves, restores and forgets the pairing.
+  paired, and held until the PC approves the phone again. It saves, restores
+  and forgets the pairing.
 - `lib/src/bridge.dart` is the only way from the page to the PC. It allows
   `GET /api/status`, `GET /api/panes`, `GET /api/bots/approvals`,
   `POST /api/panes/answer`, `POST /api/bots/approvals/resolve`,
@@ -75,6 +76,39 @@ answer, the app asks for the status itself after the next list read that the
 PC answers or refuses with that early 401. It asks one at a time, and the
 page never gets that answer. A write refused before then is not sent later:
 the person presses again.
+
+### Approval again on the PC
+
+A 403 with the body `{"error":"reapproval-required"}` does not erase the
+pairing. The PC still knows this phone and its token, but the person at the
+PC must approve the phone again. Only this exact answer counts. Any other
+403 reaches the page as before, and a 401 erases the pairing as before.
+
+The answer can come to any request of the pairing: the page's status, list
+reads and writes, or the app's own status. The app then closes the page and
+its bridge, so nothing of the page stays on screen. Replies that arrive
+later for that page go nowhere: a late 200 opens nothing, and a late 401
+erases nothing. The token stays saved, so the phone needs no new QR code.
+
+The app shows "Approve this phone again on your PC" and names the place:
+the mobile app link in ZeroIDE Settings on the PC. While it waits, the app
+sends nothing by itself and runs no timer. "Check again" sends one
+`GET /api/status` with the saved token, and the button waits for its
+answer:
+
+- 200: a new page opens, with nothing of the old one. That status decides
+  writes and routes as any status does, so writes open only for
+  `appProtocol: 1`. A write the PC refused is never sent again.
+- 403 `reapproval-required`: the app says that the PC has not approved the
+  phone yet.
+- 401: the app erases the pairing, as for any 401.
+- No answer, or a certificate that is not the paired PC's: the app says so
+  and keeps waiting.
+- Any other answer: the app says that the PC did not confirm the phone.
+
+"Forget this PC" stays on that screen. Approving the phone again on the PC
+gives back reading only. A write that the PC has not allowed again gets the
+PC's usual 403, which reaches the page.
 
 ## Routes
 

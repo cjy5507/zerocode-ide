@@ -50,10 +50,23 @@ enum PairProblem {
 /// time, or a PC that did not prove it is the paired one.
 enum PcRoute { connecting, direct, tailnet, relay, offline, untrusted }
 
+/// What a status asked while the PC holds the pairing found: the PC still
+/// waits for the person there, no answer, a route that is not the paired
+/// PC's, or another answer.
+enum ApprovalCheck { waiting, unreachable, untrusted, failed }
+
 /// The connection stopped before sending anything: a route showed a
 /// certificate that is not the paired PC's, or one outside its dates, and
 /// no other route was tried.
 bool _untrusted(Object? failure) => failure is PhoneException && failure.reason == 'untrusted';
+
+/// The PC knows this token and holds the phone until the person there
+/// approves it again. Only this exact refusal: any other 403 means what it
+/// always did.
+bool _reapproval(Reply reply) {
+  final value = reply.value;
+  return reply.status == 403 && value is Map && value['error'] == 'reapproval-required';
+}
 
 sealed class Phase {
   const Phase();
@@ -95,6 +108,24 @@ final class Paired extends Phase {
   final bool incompatible;
 }
 
+/// The PC still knows this phone but holds it until the person there
+/// approves it again (403 `reapproval-required`). The pairing and its token
+/// stay saved; its page is gone, and only a status the person asks for here
+/// goes to the PC.
+final class Reapproval extends Phase {
+  const Reapproval(this.session, {this.checking = false, this.check});
+
+  /// Counted with [Paired.session]: an answer to a request of an earlier
+  /// page or an earlier wait changes nothing here.
+  final int session;
+
+  /// A status asked here waits for the PC.
+  final bool checking;
+
+  /// What the last status asked here found; null before one was answered.
+  final ApprovalCheck? check;
+}
+
 /// What a PC's answer to `/api/pair` means, or null when it paired.
 PairProblem? pairProblem(int status, Object? value) {
   final error = value is Map ? value['error'] : null;
@@ -133,7 +164,8 @@ class _Line {
   }
 }
 
-/// The app's one state: no PC, scanning, pairing, or paired. A new QR code is
+/// The app's one state: no PC, scanning, pairing, paired, or held by the PC
+/// until the person there approves the phone again. A new QR code is
 /// read only with no PC saved: a paired phone forgets its PC first, so a
 /// scanned code never replaces a trusted PC on its own.
 class AppController extends ChangeNotifier {
@@ -380,6 +412,10 @@ class AppController extends ChangeNotifier {
     // answered cannot tell the two apart.
     final unconfirmed = method == 'GET' && path != '/api/status' && _compatible == null;
     final reply = await _request(session, line, pairing, method, path, body);
+    if (_reapproval(reply)) {
+      _hold(session);
+      return (status: 0, value: null);
+    }
     if (unconfirmed && reply.status == 401) {
       // A status decides, the one in flight or one asked now; the page
       // hears that this read got no answer.
@@ -429,6 +465,10 @@ class AppController extends ChangeNotifier {
     if (!_isSession(session)) return;
     if (reply.status == 401) {
       await _lost(session);
+      return;
+    }
+    if (_reapproval(reply)) {
+      _hold(session);
       return;
     }
     _outcome(session, null);
@@ -486,21 +526,79 @@ class AppController extends ChangeNotifier {
   /// answered, else what the connection threw.
   void _outcome(int session, Object? failure) {
     if (!_isSession(session)) return;
-    final route = failure != null
-        ? (_untrusted(failure) ? PcRoute.untrusted : PcRoute.offline)
-        : switch (_line?.link.route) {
-            'direct' => PcRoute.direct,
-            'tailnet' => PcRoute.tailnet,
-            'relay' => PcRoute.relay,
-            _ => PcRoute.connecting,
-          };
+    final route = _routeAfter(failure);
     final phase = _phase as Paired;
     if (phase.route != route) _enter(Paired(session, route, incompatible: phase.incompatible));
   }
 
+  PcRoute _routeAfter(Object? failure) => failure != null
+      ? (_untrusted(failure) ? PcRoute.untrusted : PcRoute.offline)
+      : switch (_line?.link.route) {
+          'direct' => PcRoute.direct,
+          'tailnet' => PcRoute.tailnet,
+          'relay' => PcRoute.relay,
+          _ => PcRoute.connecting,
+        };
+
+  bool _isHeld(int session) {
+    final phase = _phase;
+    return phase is Reapproval && phase.session == session && !_disposed;
+  }
+
+  /// The PC holds pairing [session] until the person there approves the
+  /// phone again: its page and bridge close, and the token and the
+  /// connection stay for a status the person asks for.
+  void _hold(int session) {
+    if (!_isSession(session)) return;
+    _bridge?.close();
+    _bridge = null;
+    _compatible = null;
+    _statusAsks = 0;
+    _enter(Reapproval(++_session));
+  }
+
+  /// One status of the pairing the PC holds, when the person asks: a 200
+  /// opens a new page of it, a 401 forgets the PC as any 401 does, and any
+  /// other end keeps it held and says why. One at a time.
+  Future<void> checkApproval() async {
+    final phase = _phase;
+    final line = _line;
+    final pairing = _paired;
+    if (phase is! Reapproval || phase.checking || line == null || pairing == null) return;
+    final session = phase.session;
+    _enter(Reapproval(session, checking: true, check: phase.check));
+    Reply? reply;
+    Object? failure;
+    try {
+      reply = await _request(session, line, pairing, 'GET', '/api/status', null);
+    } catch (error) {
+      failure = error;
+    }
+    if (!_isHeld(session)) return;
+    if (reply == null) {
+      _enter(Reapproval(session, check: _untrusted(failure) ? ApprovalCheck.untrusted : ApprovalCheck.unreachable));
+    } else if (reply.status == 200) {
+      _resume(pairing, reply.value);
+    } else if (reply.status == 401) {
+      await _lost(session);
+    } else {
+      _enter(Reapproval(session, check: _reapproval(reply) ? ApprovalCheck.waiting : ApprovalCheck.failed));
+    }
+  }
+
+  /// The PC answered a status asked while it held the pairing: a new page of
+  /// the pairing opens with nothing of the one before, and that status
+  /// decides its writes and routes as any status does.
+  void _resume(SavedPairing pairing, Object? value) {
+    _statusAsks = 0;
+    final session = ++_session;
+    _enter(Paired(session, _routeAfter(null)));
+    _readStatus(session, pairing, value);
+  }
+
   /// The PC answered 401: it removed this phone.
   Future<void> _lost(int session) async {
-    if (!_isSession(session)) return;
+    if (!_isSession(session) && !_isHeld(session)) return;
     final token = _paired?.token;
     _closeSession();
     _enter(const Loading());
@@ -509,7 +607,7 @@ class AppController extends ChangeNotifier {
 
   /// The person forgets the PC on this phone.
   Future<void> forget() async {
-    if (_phase is! Paired) return;
+    if (_phase is! Paired && _phase is! Reapproval) return;
     final token = _paired?.token;
     _closeSession();
     _enter(const Loading());

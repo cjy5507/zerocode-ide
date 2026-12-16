@@ -936,4 +936,144 @@ void main() {
       expect(link.calls, hasLength(id), reason: 'nothing asked by itself: $confirmed');
     }
   });
+
+  test('the status the person asks while the PC holds the pairing goes once a press, '
+      'and an end other than 200 or 401 keeps it held and says why', () async {
+    final (rig, bridge, link) = await opened();
+    bridge.receive('{"id":1,"method":"GET","path":"/api/status"}');
+    link.calls.last.answer.complete(held);
+    await settle();
+    final hold = rig.controller.phase as Reapproval;
+    expect((hold.checking, hold.check), (false, null));
+    var asked = link.calls.length;
+    for (final (answer, check) in <(Object, ApprovalCheck)>[
+      (held, ApprovalCheck.waiting),
+      (StateError('PC offline'), ApprovalCheck.unreachable),
+      (const PhoneException('untrusted'), ApprovalCheck.untrusted),
+      ((status: 403, value: {'error': 'read-only'}), ApprovalCheck.failed),
+      ((status: 409, value: {'error': 'reapproval-required'}), ApprovalCheck.failed),
+      ((status: 500, value: {'error': 'book'}), ApprovalCheck.failed),
+    ]) {
+      final checking = rig.controller.checkApproval();
+      final again = rig.controller.checkApproval();
+      expect(rig.controller.phase, isA<Reapproval>().having((phase) => phase.checking, 'checking', isTrue));
+      expect(link.calls, hasLength(++asked), reason: 'one status a press, one at a time: $answer');
+      final call = link.calls.last;
+      expect((call.method, call.path, call.token, call.body), ('GET', '/api/status', token, null));
+      if (answer is Reply) {
+        call.answer.complete(answer);
+      } else {
+        call.answer.completeError(answer);
+      }
+      await Future.wait([checking, again]);
+      expect(
+        rig.controller.phase,
+        isA<Reapproval>()
+            .having((phase) => phase.session, 'session', hold.session)
+            .having((phase) => phase.checking, 'checking', isFalse)
+            .having((phase) => phase.check, 'check', check),
+        reason: '$answer',
+      );
+      expectKept(rig, '$answer');
+    }
+    await settle();
+    expect(link.calls, hasLength(asked), reason: 'nothing asked by itself');
+    expect(link.calls.where((call) => call.method == 'POST'), isEmpty);
+    expect(rig.scripts, isEmpty, reason: 'no page hears any of it');
+    expect(bridge.isClosed, isTrue);
+  });
+
+  test('a 200 to the status asked while held opens a new page of the same pairing, with writes and routes '
+      'as that status says, and nothing of the page before', () async {
+    for (final protocol in [appProtocol, 2]) {
+      final (rig, bridge, link) = await opened();
+      final first = (rig.controller.phase as Paired).session;
+      bridge.receive('{"id":1,"method":"GET","path":"/api/status"}');
+      link.calls.last.answer.complete((status: 200, value: status()));
+      await settle();
+      bridge.receive('{"id":2,"method":"GET","path":"/api/panes"}');
+      bridge.receive('{"id":3,"method":"POST","path":"/api/cu/stop","body":{}}');
+      link.calls.last.answer.complete(held);
+      await settle();
+      final hold = (rig.controller.phase as Reapproval).session;
+
+      link.route = 'tailnet';
+      final checking = rig.controller.checkApproval();
+      link.calls.last.answer.complete((
+        status: 200,
+        value: {
+          ...status(routes: {'tailnet': '100.101.102.103:47100'}),
+          'appProtocol': protocol,
+        },
+      ));
+      await checking;
+      final phase = rig.controller.phase as Paired;
+      expect(phase.session, allOf(greaterThan(first), greaterThan(hold)), reason: '$protocol');
+      expect((phase.route, phase.incompatible), (PcRoute.tailnet, protocol != appProtocol), reason: '$protocol');
+      expect(rig.controller.attachPage(first, rig.run).isClosed, isTrue, reason: '$protocol');
+
+      link.calls[1].answer.complete((status: 200, value: {'panes': []}));
+      await settle();
+      expect(replies(rig.scripts), [
+        [1, 200, status()],
+      ], reason: 'the page before hears nothing more: $protocol');
+      final fresh = rig.controller.attachPage(phase.session, rig.run);
+      fresh.receive('{"id":1,"method":"POST","path":"/api/cu/stop","body":{}}');
+      await settle();
+      final writes = [for (final each in rig.links) ...each.calls.where((call) => call.method == 'POST')];
+      expect(
+        writes,
+        hasLength(protocol == appProtocol ? 2 : 1),
+        reason: 'the refused write is not sent again, and a new one waits for protocol 1: $protocol',
+      );
+      final record = jsonDecode(rig.vault.data[PairingStore.key]!) as Map<String, dynamic>;
+      expect(record['token'], token, reason: '$protocol');
+      expect(
+        record['pc'],
+        protocol == appProtocol ? {...pc, 'tailnet': '100.101.102.103:47100'} : pc,
+        reason: 'routes move only by a status of protocol 1: $protocol',
+      );
+    }
+  });
+
+  test('a 401 to the status asked while held forgets the PC as ever, and a forget while held erases it; '
+      'an answer after either changes nothing', () async {
+    final (lost, lostPage, lostLink) = await opened();
+    lostPage.receive('{"id":1,"method":"GET","path":"/api/status"}');
+    lostLink.calls.last.answer.complete(held);
+    await settle();
+    final losing = lost.controller.checkApproval();
+    lostLink.calls.last.answer.complete(refused);
+    await losing;
+    expect(lost.controller.phase, isA<Start>().having((start) => start.notice, 'notice', Notice.removed));
+    expect(lost.vault.data, isEmpty);
+    expect(lostLink.closed, isTrue);
+
+    for (final late in <Reply>[(status: 200, value: status()), refused, held]) {
+      final (rig, bridge, link) = await opened();
+      bridge.receive('{"id":1,"method":"GET","path":"/api/status"}');
+      link.calls.last.answer.complete(held);
+      await settle();
+      final asking = rig.controller.checkApproval();
+      final asked = link.calls.last;
+      await rig.controller.forget();
+      expect(rig.controller.phase, isA<Start>().having((start) => start.notice, 'notice', isNull), reason: '$late');
+      expect(rig.vault.data, isEmpty, reason: '$late');
+      expect(link.closed, isTrue, reason: '$late');
+
+      rig.controller.scan();
+      rig.controller.scanned('{"v":1}');
+      rig.links.last.calls.single.answer.complete((status: 200, value: {'token': token}));
+      await settle();
+      final session = (rig.controller.phase as Paired).session;
+      final fresh = rig.controller.attachPage(session, rig.run);
+      asked.answer.complete(late);
+      await asking;
+      await settle();
+      expect(rig.controller.phase, isA<Paired>().having((phase) => phase.session, 'session', session), reason: '$late');
+      expect(rig.vault.data, isNotEmpty, reason: '$late');
+      fresh.receive('{"id":1,"method":"POST","path":"/api/cu/stop","body":{}}');
+      expect(rig.links.last.calls, isEmpty, reason: "the forgotten pairing's status opens no write here: $late");
+    }
+  });
 }
