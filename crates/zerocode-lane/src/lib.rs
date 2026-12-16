@@ -496,6 +496,11 @@ fn await_pane_channel_addr(
                 waited: patience,
             });
         }
+        // Nobody else reads this pty until the pane is handed over. Left
+        // unread, a pane that writes more than the pty's queue holds before
+        // it publishes or exits waits in its own `write` for the whole
+        // patience.
+        let _ = pty.pump();
         std::thread::sleep(Duration::from_millis(20));
     }
 }
@@ -511,20 +516,34 @@ const MAX_LAST_WORDS_CHARS: usize = 768;
 /// exit learned as the patience ran out is read as long as any other.
 const LAST_WORDS_DRAIN: Duration = Duration::from_millis(200);
 
+/// How much of an ended pane's output is read for its last words: three full
+/// pumps. It is the bound for an output that never stops — something the
+/// pane started still writes to the pty it inherited — which would otherwise
+/// be read at full speed for the whole of [`LAST_WORDS_DRAIN`].
+///
+/// Three, because a pane that wrote until it exited leaves more than the two
+/// pump budgets its pty's queue holds (`LOCAL_OUTPUT_QUEUE_BUDGETS` in
+/// `zerocode-pty`): the chunk in the reader's hand and what the kernel still
+/// held come after them, and the last line is at the very end. The third
+/// budget is the room for those.
+const LAST_WORDS_BYTE_CAP: usize = 3 * zerocode_pty::PTY_OUTPUT_BYTE_BUDGET;
+
 /// The last non-empty logical line an ended pane left on its terminal, as the
 /// clause a refusal carries (` — resume failed: …`), or nothing when it said
 /// nothing. Rejoins soft-wrapped visual rows via `GridRow::wrap` (the same
 /// ledger `TerminalGrid::flatten_logical` uses for search) so multi-row
 /// refusals never lose their start/end or split words with artificial spaces.
-/// The output is pumped here because nobody else has read this pty yet, and
-/// pumped until it ends: the exit can be learned before the pty's reader has
-/// handed over the last chunk, and one pump then read a one-line refusal as
-/// nothing said (#45).
+/// The wait for the pane's address has pumped its output so far, and what is
+/// left is pumped here until it ends: the exit can be learned before the
+/// pty's reader has handed over the last chunk, and one pump then read a
+/// one-line refusal as nothing said (#45).
 fn last_words_of(pty: &mut PtyHandle) -> String {
     let deadline = Instant::now() + LAST_WORDS_DRAIN;
+    let mut read = 0usize;
     loop {
         let pumped = pty.pump();
-        if pumped.ended || Instant::now() >= deadline {
+        read = read.saturating_add(pumped.bytes);
+        if pumped.ended || read >= LAST_WORDS_BYTE_CAP || Instant::now() >= deadline {
             break;
         }
         if pumped.bytes == 0 {
@@ -718,13 +737,15 @@ fn detach(_command: &mut Command) {}
 #[cfg(test)]
 mod tests {
     use super::{
-        LaneError, PtyHandle, PtyTransport, PtyTransportError, await_pane_channel_addr,
-        last_logical_line_of,
+        LAST_WORDS_BYTE_CAP, LaneError, PtyHandle, PtyTransport, PtyTransportError,
+        await_pane_channel_addr, last_logical_line_of, last_words_of,
     };
     #[cfg(unix)]
     use super::{LocalPty, PtySpawner, PtySpec};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
-    use zerocode_pty::{Pumped, Terminal};
+    use zerocode_pty::{PTY_OUTPUT_BYTE_BUDGET, Pumped, Terminal};
 
     /// What a `zo` that cannot start leaves on its terminal before it exits.
     const REFUSAL: &str = "zo could not start in /Users/dev/project: fixture refusal";
@@ -844,6 +865,130 @@ mod tests {
                 other => panic!("round {round}: expected PaneExited, got {other:?}"),
             }
         }
+    }
+
+    /// A pane that writes more than the pty's queue holds before it exits is
+    /// read while it is waited for. Left unread it waits in its own write
+    /// until the patience runs out, and is refused for a channel that never
+    /// came instead of in its own words. Its last line comes straight after
+    /// the flood, so the read after the exit has a full queue and what stood
+    /// behind it to get through before that line.
+    #[cfg(unix)]
+    #[test]
+    fn a_real_child_that_floods_its_terminal_before_its_last_line_is_refused_with_that_line() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let addr_file = dir.path().join("pane.addr");
+        let flood = 8 * PTY_OUTPUT_BYTE_BUDGET;
+        let spec = PtySpec::new(
+            "/bin/sh",
+            &[
+                "-c".to_string(),
+                format!("head -c {flood} /dev/zero | tr '\\0' x; printf '\\n{REFUSAL}\\n'; exit 1"),
+            ],
+            None,
+            &[],
+            10,
+            120,
+        );
+        for round in 0..5 {
+            let mut pty = Box::new(LocalPty).spawn(&spec).expect("spawn");
+            match await_pane_channel_addr(&mut pty, &addr_file, Duration::from_secs(20)) {
+                Err(LaneError::PaneExited { code, said }) => {
+                    assert_eq!(code, 1, "round {round}");
+                    assert_eq!(
+                        said,
+                        format!(" — {REFUSAL}"),
+                        "round {round} lost the child's last line"
+                    );
+                }
+                other => panic!("round {round}: expected PaneExited, got {other:?}"),
+            }
+        }
+    }
+
+    /// An exited pane whose every pump reports `bytes_a_pump` bytes of output
+    /// (reported, not fed to the terminal) and counts itself into `pumps`.
+    /// Its output reports its end on the `ends_on`th pump, or never.
+    struct ScriptedPane {
+        terminal: Terminal,
+        pumps: Arc<AtomicUsize>,
+        bytes_a_pump: usize,
+        ends_on: Option<usize>,
+    }
+
+    impl ScriptedPane {
+        fn handle(bytes_a_pump: usize, ends_on: Option<usize>) -> (PtyHandle, Arc<AtomicUsize>) {
+            let pumps = Arc::new(AtomicUsize::new(0));
+            let pane = Self {
+                terminal: Terminal::new(10, 120),
+                pumps: Arc::clone(&pumps),
+                bytes_a_pump,
+                ends_on,
+            };
+            (PtyHandle::new(pane), pumps)
+        }
+    }
+
+    impl PtyTransport for ScriptedPane {
+        fn pump(&mut self) -> Pumped {
+            let pump = self.pumps.fetch_add(1, Ordering::SeqCst) + 1;
+            Pumped {
+                bytes: self.bytes_a_pump,
+                ended: self.ends_on.is_some_and(|ends_on| pump >= ends_on),
+                answered: false,
+                unanswered_since: None,
+            }
+        }
+
+        fn terminal(&self) -> &Terminal {
+            &self.terminal
+        }
+
+        fn terminal_mut(&mut self) -> &mut Terminal {
+            &mut self.terminal
+        }
+
+        fn write_input(&mut self, _bytes: &[u8]) -> Result<(), PtyTransportError> {
+            Ok(())
+        }
+
+        fn resize(&mut self, _rows: u16, _cols: u16) -> Result<(), PtyTransportError> {
+            Ok(())
+        }
+
+        fn try_wait(&mut self) -> Result<Option<u32>, PtyTransportError> {
+            Ok(Some(1))
+        }
+
+        fn kill(&mut self) -> Result<(), PtyTransportError> {
+            Ok(())
+        }
+    }
+
+    /// An output that has ended is read no further: the pump that reports
+    /// the end is the last one, with no wait and no pump after it.
+    #[test]
+    fn the_last_words_are_read_up_to_the_pump_that_reports_the_end_and_no_further() {
+        const ENDS_ON: usize = 3;
+        let (mut pty, pumps) = ScriptedPane::handle(1, Some(ENDS_ON));
+
+        assert_eq!(last_words_of(&mut pty), "");
+        assert_eq!(pumps.load(Ordering::SeqCst), ENDS_ON);
+    }
+
+    /// Something the pane started can outlive it and keep writing to the pty
+    /// it inherited. Its output never ends, and it is given up at the byte
+    /// cap — three full pumps — not read at full speed until the time runs
+    /// out.
+    #[test]
+    fn an_output_that_never_stops_is_given_up_at_the_byte_cap() {
+        let (mut pty, pumps) = ScriptedPane::handle(PTY_OUTPUT_BYTE_BUDGET, None);
+
+        assert_eq!(last_words_of(&mut pty), "");
+        assert_eq!(
+            pumps.load(Ordering::SeqCst),
+            LAST_WORDS_BYTE_CAP / PTY_OUTPUT_BYTE_BUDGET
+        );
     }
 
     #[test]

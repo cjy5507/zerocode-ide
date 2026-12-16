@@ -711,8 +711,9 @@ impl PtySpawner for EndingPaneSpawner {
 }
 
 /// A pane that says "still running" until its [`EXITS_ON_POLL`]th question,
-/// then exits with [`EXIT_CODE`]; its last words reach the terminal on the next
-/// pump, as a child's output does.
+/// then exits with [`EXIT_CODE`]; its last words reach the terminal on the
+/// first pump, as a child's output does, and its output has ended once they
+/// have been read and the process has exited.
 struct EndingPane {
     terminal: Terminal,
     last_words: Option<Vec<u8>>,
@@ -725,7 +726,7 @@ impl PtyTransport for EndingPane {
         self.terminal.feed(&output);
         Pumped {
             bytes: output.len(),
-            ended: false,
+            ended: self.last_words.is_none() && self.polls.load(Ordering::SeqCst) >= EXITS_ON_POLL,
             answered: false,
             unanswered_since: None,
         }
