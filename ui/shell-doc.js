@@ -8232,21 +8232,17 @@ async function refreshArtifacts() {
     const view = tab && stillShowing(tab) ? docHost(tab.pane, ARTIFACTS_TAB.kind) : null;
     return view?._artifactsWired ? view : null;
   };
-  let flowAsked = null;
-  let citedAsked = null;
+  let late = null;
   try {
     let filter = artifactQuery();
     // 작업의 줄과 흐름은 행과 함께 묻는다 — 어느 탭으로 설지는 셋의 답이 정한다.
     const tasksAsked = askArtifactTasks();
-    // 묻는 사이 사람이 다른 프로젝트를 골라 그 흐름이 먼저 적혔으면 이 답은 옛 물음의 것이다.
-    const flowBefore = artifactFlowAskedFor;
-    flowAsked = askArtifactFlow().then((flow) => {
-      if (artifactFlowAskedFor !== flowBefore && JSON.stringify(flow.ask) !== JSON.stringify(artifactFlowAsk())) return;
+    const flowAsked = askArtifactFlow().then((flow) => {
       const view = noteArtifactFlow(flow) ? standing() : null;
       if (view) paintArtifactFlowAll(view);
     });
     // 볼트의 인용은 카탈로그와 함께 읽는다 — 못 읽으면 칩과 목록이 서지 않을 뿐이다.
-    citedAsked = invoke("artifact_citations").catch(() => null).then((cited) => {
+    const citedAsked = invoke("artifact_citations").catch(() => null).then((cited) => {
       artifactCitations = new Map(Object.entries(cited && typeof cited === "object" ? cited : {})
         .filter(([, pages]) => Array.isArray(pages) && pages.length > 0));
       const view = standing();
@@ -8254,6 +8250,8 @@ async function refreshArtifacts() {
       paintArtifactCards(view);
       paintArtifactDrawer(view);
     });
+    // 남은 둘을 적다 실패하면 그 말 — 목록의 실패처럼 화면의 오류가 된다.
+    late = Promise.all([flowAsked, citedAsked]).then(() => null, (error) => String(error));
     let answer = await invoke("artifacts_list", { filter });
     // 잘렸다는 것을 처음 안 답은 전부의 답이었다 — 거르개를 실어 한 번 더 묻고,
     // 이 창은 그 뒤로 거르개가 바뀔 때마다 묻는다.
@@ -8307,9 +8305,9 @@ async function refreshArtifacts() {
     indexArtifactTasks();
     forgetArtifactBundles();
     noteArtifactTasks(await tasksAsked);
-    if (!early || artifactFilter.tab === ARTIFACT_FLOW_TAB) await flowAsked;
-    if (!early) await citedAsked;
-    artifactError = null;
+    // 흐름의 탭은 흐름이 설 답이다. 이미 선 화면은 남은 답까지 다 모은 뒤에 그린다.
+    if (early && artifactFilter.tab === ARTIFACT_FLOW_TAB) await flowAsked;
+    artifactError = early ? null : await late;
   } catch (error) {
     artifactError = String(error);
   }
@@ -8341,13 +8339,16 @@ async function refreshArtifacts() {
     }
   }
   // 선 탭이 아직 비었으면 남은 답까지 모은 뒤에 그린다 — 빈 화면을 먼저 한 번 그리지 않는다. 묻는 동안은 남은 답이
-  // 다 올 때까지다: 그 사이의 다시 읽기 청은 그 뒤에 한 번 묻는다.
-  const late = Promise.all([flowAsked, citedAsked]);
+  // 다 올 때까지다: 그 사이의 다시 읽기 청은 그 뒤에 한 번 묻는다. 그림 뒤에 남은 답을 적다 실패했으면 그 말을 그린다.
   try {
-    if (artifactError === null && artifactTabIsEmpty()) await late;
+    if (artifactError === null && artifactTabIsEmpty()) artifactError = await late;
     void paintArtifactsView();
     painted = true;
-    await late;
+    const failed = await late;
+    if (failed !== null && artifactError === null) {
+      artifactError = failed;
+      void paintArtifactsView();
+    }
   } finally {
     artifactAsking = false;
   }
