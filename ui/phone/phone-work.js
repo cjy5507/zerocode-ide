@@ -317,10 +317,9 @@ self.phoneWork = function phoneWork(context) {
     const list = node("div", "work-items");
     list.tabIndex = 0;
     list.setAttribute("aria-label", t("work.title"));
-    const send = button("work-resume", t("instruct.open"), chooseTask, "edit");
     const create = button("work-primary", t("task.new"), newTask, "plus");
     const content = node("section", "work-list", heading, search, filters, list,
-      node("div", "work-line work-actions", send, create));
+      node("div", "work-line work-actions", create));
     root.replaceChildren(content, nav());
     paintList();
     list.scrollTop = scrollTop;
@@ -341,16 +340,6 @@ self.phoneWork = function phoneWork(context) {
         void context.refresh();
       },
     });
-  }
-
-  function chooseTask() {
-    const available = visiblePanes().filter(keyOf);
-    const items = available.map((p) => button("work-choice", node("span", "work-line",
-      agentMark(p.agent), `${p.name} · ${label(p)}`), () => {
-      go("detail", p);
-      root.querySelector(".work-compose input")?.focus();
-    }));
-    sheet(t("instruct.open"), ...(items.length ? items : [empty(t("work.wait"))]));
   }
 
   function stateMark(pane) {
@@ -425,10 +414,7 @@ self.phoneWork = function phoneWork(context) {
       buttons.push(select);
     }
     controls.replaceChildren(...buttons);
-    const send = root.querySelector(".work-resume");
     root.querySelector(".work-actions .work-primary").disabled = isOffline();
-    send.disabled = isOffline() || !board.canInstruct;
-    send.hidden = !board.canInstruct || !rows.some((p) => !p.review?.readOnly);
     const q = query.trim().toLocaleLowerCase();
     const sorted = [...rows].sort((a, b) => Number(b.group === "attention") - Number(a.group === "attention")
       || updateTime(b) - updateTime(a));
@@ -549,7 +535,7 @@ self.phoneWork = function phoneWork(context) {
     flow = {
       log, newest, tabs, tab: "all", positions: {}, anchor, rows: [], live: [], controls: node("div", "work-controls"),
       heading: node("h2", "work-subheading"), meta: node("div", "work-meta"),
-      start: 0, next: null, more: false, folded: false, skipped: false, waiting: !!pane.review,
+      start: 0, base: 0, next: null, more: false, folded: false, skipped: false, waiting: !!pane.review, opened: {}, drawn: "",
       failed: false, unread: 0, composer: null, links: node("div", "work-links"),
     };
     tabs.hidden = !pane.review;
@@ -692,21 +678,36 @@ self.phoneWork = function phoneWork(context) {
 
   function drawLog() {
     const { log, tab, anchor } = flow;
-    const open = new Set([...log.querySelectorAll("details[open][data-index]")].map((one) => one.dataset.index));
+    // A redraw leaves each disclosure of a tab as the person left it. A row
+    // keeps its key when earlier rows arrive in front of it.
+    if (flow.drawn) {
+      flow.opened[flow.drawn] = new Map([...log.querySelectorAll("details[data-key]")].map((one) => [one.dataset.key, one.open]));
+    }
+    flow.drawn = tab;
+    const kept = flow.opened[tab] ?? new Map();
+    const keep = (one, key) => {
+      one.dataset.key = key;
+      if (kept.has(key)) one.open = kept.get(key);
+      return one;
+    };
     const all = [...flow.rows, ...flow.live];
     const children = [];
     if (flow.folded) children.push(button("work-link", t("work.older"), () => readLog(true), "clock"));
     if (flow.skipped) children.push(node("p", "work-sub", t("work.skipped")));
     let target;
     for (const [i, row] of all.entries()) {
+      const key = String(flow.base + i);
       if (tab === "changes") {
-        if (row.edits) children.push(...row.edits.map(change));
+        if (row.edits) children.push(...row.edits.map((edit, j) => keep(change(edit), `${key}:${j}`)));
         continue;
       }
       if (tab === "tools" && !row.role.startsWith("tool")) continue;
       const item = record(row);
-      item.dataset.index = String(i);
-      if (item.tagName === "DETAILS" && (tab === "tools" || open.has(item.dataset.index))) item.open = true;
+      if (item.tagName === "DETAILS") {
+        item.open = tab === "tools";
+        keep(item, key);
+        [...item.querySelectorAll("details")].forEach((card, j) => keep(card, `${key}:${j}`));
+      }
       if (anchor && anchor.role === row.role && anchor.at === row.at && anchor.tool === row.tool &&
           anchor.text === preview(row).text) {
         target = item;
@@ -774,7 +775,10 @@ self.phoneWork = function phoneWork(context) {
           flow.start = page.start;
           flow.folded = page.folded && page.start > 0;
         }
-        if (older) flow.rows.unshift(...page.events);
+        if (older) {
+          flow.rows.unshift(...page.events);
+          flow.base -= page.events.length;
+        }
         else {
           if (replace) flow.rows = [];
           flow.rows.push(...page.events);

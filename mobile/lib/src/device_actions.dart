@@ -89,6 +89,7 @@ class _Dictation {
 /// separate action through the paired bridge.
 class DeviceActions {
   FlutterTts? _speaker;
+  String? _voice;
   String? _number;
   bool _disposed = false;
   bool _busy = false;
@@ -99,6 +100,28 @@ class DeviceActions {
   static const _ok = (status: 200, value: null);
   static const _photoEdge = 1024.0;
   static const _locationSettings = LocationSettings(accuracy: LocationAccuracy.low, timeLimit: Duration(seconds: 20));
+
+  /// Readies the system voice before the first reply, so it starts at once.
+  /// A failure here leaves the first reply to try again.
+  Future<void> warmUpSpeech() async {
+    if (_disposed) return;
+    try {
+      await _speech();
+    } catch (_) {}
+  }
+
+  /// One system voice, set up once and again only when the phone's language
+  /// changes, never before each piece of a reply.
+  Future<FlutterTts> _speech() async {
+    final speaker = _speaker ??= FlutterTts();
+    final language = PlatformDispatcher.instance.locale.toLanguageTag();
+    if (_voice != language) {
+      await speaker.awaitSpeakCompletion(true);
+      await speaker.setLanguage(language);
+      _voice = language;
+    }
+    return speaker;
+  }
 
   Future<void> stopAudio() async {
     await _Dictation.cancel();
@@ -148,9 +171,7 @@ class DeviceActions {
       case DeviceAction.speak:
         final text = body['text'];
         if (text is! String || text.trim().isEmpty) return _unavailable;
-        final speaker = _speaker ??= FlutterTts();
-        await speaker.setLanguage(PlatformDispatcher.instance.locale.toLanguageTag());
-        await speaker.awaitSpeakCompletion(true);
+        final speaker = await _speech();
         if (issued != _generation) return _cancelled;
         return await speaker.speak(text) == 1 ? _ok : _unavailable;
       case DeviceAction.contact:

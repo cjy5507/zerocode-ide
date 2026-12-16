@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -56,6 +58,7 @@ class _PhonePageState extends State<PhonePage> {
     _bridge = widget.attach(_web.runJavaScript)..onDevice = _device.run;
     // A native contact picker can temporarily background the WebView.
     _lifecycle = AppLifecycleListener(onPause: _device.stopAudio);
+    unawaited(_device.warmUpSpeech());
   }
 
   @override

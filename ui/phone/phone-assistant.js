@@ -8,6 +8,13 @@ self.phoneAssistant = function phoneAssistant(context) {
   // A spoken chunk fits well under the native bridge's byte limit and
   // finishes before its reply timeout, including on slow system voices.
   const SPOKEN_CHARS = 140;
+  // While a reply is read aloud as it arrives, it is read this often.
+  const VOICE_MS = 250;
+  // A reply is read aloud in pieces: the first ends at the first clause past
+  // a few words, later ones at whole sentences. A stop needs a space after
+  // it, so 1.1.217 is never cut.
+  const CLAUSE = /[.!?,;:](?=\s)|[。？！，、；：\n]/g;
+  const SENTENCE = /[.!?](?=\s)|[。？！\n]/g;
   const endpoint = "/api/assistant";
   const CALL_REFRESH_MS = 5000; // OpenClaw batches final utterances at this cadence.
   const actions = {
@@ -30,6 +37,7 @@ self.phoneAssistant = function phoneAssistant(context) {
   let note;
   let send;
   let mic;
+  let talk;
   let cursor = 0;
   let timer;
   let callTimer;
@@ -42,7 +50,10 @@ self.phoneAssistant = function phoneAssistant(context) {
   let reading = false;
   let pending = false;
   let listening = false;
+  let liveVoice = false;
   let spoken = false;
+  let queue = [];
+  let reply = null;
   let generation = 0;
   let audio = 0;
   let text = "";
@@ -51,6 +62,7 @@ self.phoneAssistant = function phoneAssistant(context) {
   let failure = "";
   const chosen = () => binding?.providers?.find((agent) => agent.id === binding.agent);
   const ready = () => !!chosen() && !!binding.key && !isOffline();
+  const canTalk = () => visible && ready() && !photo && !binding.inCall && checking !== "call" && !document.hidden;
   const say = (key) => {
     if (note) {
       note.textContent = key ? t(key) : "";
@@ -71,11 +83,14 @@ self.phoneAssistant = function phoneAssistant(context) {
     return mark;
   }
 
+  // Every stop ends live voice too: only its own steps keep it going.
   function stopAudio(clearDevice = false) {
     audio++;
     if (device && (clearDevice || listening || spoken === "speaking")) void device("cancel");
-    listening = false;
+    listening = liveVoice = false;
     spoken = false;
+    queue = [];
+    reply = null;
   }
 
   function pause(leaving = false) {
@@ -93,7 +108,7 @@ self.phoneAssistant = function phoneAssistant(context) {
   function hide() {
     pause(true);
     visible = false;
-    root = log = note = editor = send = mic = callView = null;
+    root = log = note = editor = send = mic = talk = callView = null;
   }
 
   function clear() {
@@ -133,6 +148,7 @@ self.phoneAssistant = function phoneAssistant(context) {
       if (moved && visible) void read();
     }
     if (visible) {
+      if (liveVoice && !canTalk()) stopAudio();
       paintInput();
       if (ready() && waiting && !reading && !timer) void read();
       if (ready() && binding.inCall && !checking && !callTimer) void callAction("callStatus");
@@ -184,8 +200,13 @@ self.phoneAssistant = function phoneAssistant(context) {
     if (chosen()) pick.prepend(context.agentMark(chosen().id));
     pick.append(icon("down"));
     const controls = device && chosen() ? ["device.settings", access] : ["work.permissions", permissions];
+    talk = device && chosen() ? button("work-live-voice", t("assistant.liveVoice"), () => {
+      if (!liveVoice) return use("listen", startLive);
+      stopAudio();
+      paintInput();
+    }, "voice", true) : null;
     root.append(node("header", "work-line", node("h2", "work-subheading", t("work.assistant")), pick,
-      button("work-icon", t(controls[0]), controls[1], "settings", true)));
+      ...(talk ? [talk] : []), button("work-icon", t(controls[0]), controls[1], "settings", true)));
     callView = node("section", "work-call");
     callView.hidden = true;
     log = node("div", "work-log");
@@ -208,13 +229,14 @@ self.phoneAssistant = function phoneAssistant(context) {
     editor = entry(t("assistant.placeholder", { name: chosen().name }), submit);
     editor.value = text;
     editor.addEventListener("input", () => {
+      if (liveVoice) stopAudio();
       text = editor.value;
       failure = "";
       paintInput();
     });
     send = button("work-send", t("instruct.send"), submit, "up", true);
-    mic = button("work-icon", t("assistant.voice"), () => use("listen"), "mic", true);
-    const options = button("work-icon", t("assistant.actions"), deviceMenu, "settings", true);
+    mic = button("work-icon", t("assistant.voice"), voice, "mic", true);
+    const options = button("work-icon", t("assistant.actions"), deviceMenu, "plus", true);
     const compose = node("div", "work-editor", options, editor);
     if (device) compose.append(mic);
     compose.append(send);
@@ -229,7 +251,7 @@ self.phoneAssistant = function phoneAssistant(context) {
   function deviceMenu() {
     const items = device ? [...numbers(), ...["today", "addEvent", "photo", "camera", "location"].map(choice)]
       : [empty(t("assistant.appOnly"))];
-    sheet(t("assistant.actions"), ...items, button("work-choice", t("assistant.work"), seeWork, "work"));
+    sheet(t("assistant.actions"), ...items);
   }
 
   function choice(name) {
@@ -257,15 +279,27 @@ self.phoneAssistant = function phoneAssistant(context) {
       ...rows, button("work-choice", t("work.permissions"), permissions, "settings"));
   }
 
-  function use(name) {
+  // The microphone stops whatever is heard or read aloud, live voice too;
+  // otherwise it dictates an editable draft.
+  function voice() {
+    if (!liveVoice && spoken !== "speaking") return use("listen");
+    stopAudio();
+    paintInput();
+  }
+
+  function use(name, run = actions[name][2]) {
+    if (liveVoice) {
+      stopAudio();
+      paintInput();
+    }
     if (!device || !ready() || picking || pending) return;
-    const [label, symbol, run] = actions[name];
+    const [label, symbol] = actions[name];
     const start = generation;
     const proceed = () => {
       dismiss();
       if (start === generation && ready()) void run(name);
     };
-    if (approved.has(name) || name === "listen" && (listening || spoken === "speaking")) return proceed();
+    if (approved.has(name) || name === "listen" && listening) return proceed();
     sheet(t(label), node("p", "work-sub", t(`device.${name === "camera" ? "photo" : name}`)),
       button("work-primary", t("device.once"), proceed, symbol),
       button("work-choice", t("device.settings"), access, "settings"));
@@ -277,7 +311,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     if (!turns.length && !live && !waiting) {
       const hero = node("div", "work-greeting", voiceMark(),
         node("h3", "", t("assistant.hello")), node("p", "work-sub", t("assistant.separate")));
-      if (device) hero.append(button("work-voice", t("assistant.voice"), () => use("listen"), "voice"));
+      if (device) hero.append(button("work-voice", t("assistant.voice"), voice, "voice"));
       const shortcuts = node("div", "work-choices");
       if (device) shortcuts.append(button("work-choice", t("call.choose"), () => sheet(t("call.choose"), ...numbers()), "call"),
         choice("today"));
@@ -301,26 +335,33 @@ self.phoneAssistant = function phoneAssistant(context) {
   function paintInput() {
     if (!editor) return;
     const problem = issue(text.trim());
-    editor.readOnly = pending || listening || binding?.inCall || checking === "call";
+    const busy = pending || binding?.inCall || checking === "call";
+    // Live voice listens with the field open: typing there ends it.
+    editor.readOnly = busy || listening && !liveVoice;
     send.disabled = editor.readOnly || waiting || !ready() || !!problem || !text.trim();
     if (device) {
-      mic.disabled = !ready() || pending || waiting || binding?.inCall || checking === "call";
-      const active = listening || spoken === "speaking";
+      const active = listening || spoken === "speaking" || liveVoice;
+      mic.disabled = !active && (!ready() || busy || waiting);
       mic.setAttribute("aria-label", t(active ? "assistant.stop" : "assistant.voice"));
       mic.replaceChildren(icon(active ? "stop" : "mic"));
+      talk.hidden = !!binding?.inCall;
+      talk.setAttribute("aria-pressed", String(liveVoice));
+      talk.disabled = !liveVoice && (!ready() || busy || waiting || active || !!photo || !!text.trim());
     }
     if (problem) {
       note.textContent = problem;
       note.hidden = false;
-    } else say(failure || (listening ? "assistant.listening" : pending ? "instruct.sending"
+    } else say(failure || (liveVoice ? "assistant.liveOn" : listening ? "assistant.listening" : pending ? "instruct.sending"
       : checking === "call" ? "call.starting" : ""));
   }
 
-  async function submit() {
-    if (!send || send.disabled || pending || waiting || !ready()) return;
+  function submit() {
+    if (send && !send.disabled) void post(text.trim());
+  }
+
+  async function post(words) {
+    if (pending || waiting || !ready() || !words || issue(words)) return;
     const start = generation;
-    const words = text.trim();
-    if (!words || issue(words)) return;
     pending = true;
     clearTimeout(timer);
     failure = "";
@@ -333,6 +374,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     if (status === 200 && value.scope === binding.scope) {
       binding.key = value.key;
       waiting = true;
+      if (spoken === "reply") reply = { from: turns.length, said: 0, spoke: false, fenced: false, code: false };
       text = editor.value = "";
       removePhoto();
       draw();
@@ -343,6 +385,11 @@ self.phoneAssistant = function phoneAssistant(context) {
         : value?.error === "assistant-unavailable" ? "assistant.unavailable"
         : value?.error === "assistant-busy" ? "assistant.busy"
           : value?.error === "real-device-in-use" ? "instruct.busy" : "assistant.unknown";
+      // A heard request that did not go stays on screen to send again.
+      if (liveVoice) {
+        stopAudio();
+        text = editor.value = words;
+      }
       void refresh();
     }
     paintInput();
@@ -369,7 +416,10 @@ self.phoneAssistant = function phoneAssistant(context) {
     if (status === 200 && value?.page) {
       const page = value.page;
       const changed = page.next !== cursor || live !== (page.live || "") || waiting !== (page.status === "working");
-      if (page.next < cursor) turns = [];
+      if (page.next < cursor) {
+        turns = [];
+        if (reply) stopAudio();
+      }
       cursor = page.next;
       turns.push(...page.events);
       live = page.live || "";
@@ -380,47 +430,159 @@ self.phoneAssistant = function phoneAssistant(context) {
       else if (failure === "assistant.unknown") failure = "";
       if (changed) draw();
       paintInput();
-      if (page.status === "idle" && spoken === "reply") {
-        const last = turns.at(-1);
-        spoken = false;
-        if (last?.role === "assistant") void speak(last.text);
-      }
+      if (reply) follow(page.status);
     } else if (status !== 200) {
       failure = "assistant.unknown";
       paintInput();
     }
-    if (waiting && visible) timer = setTimeout(() => { timer = null; void read(); }, liveMs);
+    if (waiting && visible) timer = setTimeout(() => { timer = null; void read(); }, reply ? Math.min(liveMs, VOICE_MS) : liveMs);
   }
 
-  async function speak(words) {
-    if (!device || !words || !visible || listening) return;
-    stopAudio();
-    const run = audio;
-    spoken = "speaking";
-    paintInput();
-    const chars = [...words];
-    for (let at = 0; at < chars.length && run === audio; at += SPOKEN_CHARS) {
-      const result = await device("speak", { text: chars.slice(at, at + SPOKEN_CHARS).join("") });
-      if (result.status !== 200) {
-        if (run === audio) failure = "assistant.noAudio";
-        break;
+  // Reads a reply aloud as it arrives, and what is left once the turn ends.
+  function follow(status) {
+    const said = turns.slice(reply.from).filter((turn) => turn.role === "assistant").map((turn) => turn.text);
+    if (live) said.push(live);
+    const idle = status === "idle";
+    const next = pieces(said.join("\n"), reply, idle);
+    const ok = reply.spoke;
+    if (status !== "working") {
+      reply = null;
+      // A turn that ends asking for something or failing ends live voice.
+      if (liveVoice && !idle) {
+        stopAudio();
+        return paintInput();
       }
     }
-    if (run === audio) {
-      spoken = false;
-      paintInput();
+    queue.push(...next);
+    if (queue.length) void drain();
+    else if (!reply && spoken !== "speaking") over(ok);
+  }
+
+  // Splits text for the phone's voice. Unless the text is final, it holds
+  // back what may still be the middle of a sentence.
+  function pieces(text, state, final) {
+    const out = [];
+    let rest = text.slice(state.said);
+    while (rest) {
+      let end = cut(rest, !state.spoke && !out.length);
+      if (!end && final) end = rest.length > SPOKEN_CHARS ? space(rest, SPOKEN_CHARS) : rest.length;
+      if (!end) break;
+      const words = speakable(rest.slice(0, end), state);
+      state.said += end;
+      rest = rest.slice(end);
+      if (words) out.push(words);
     }
+    state.spoke ||= out.length > 0;
+    if (final && !state.spoke && state.code) out.push(t("assistant.codeShown"));
+    return out;
+  }
+
+  function cut(text, first) {
+    const stops = first ? CLAUSE : SENTENCE;
+    const least = first ? 20 : 15;
+    stops.lastIndex = 0;
+    for (let found; (found = stops.exec(text)) && found.index < SPOKEN_CHARS;) {
+      if (found.index + 1 >= least) return found.index + 1;
+    }
+    // With no stop in sight, a long run is cut at a space rather than waited on.
+    const limit = first ? 45 : SPOKEN_CHARS;
+    return text.length > limit ? space(text, limit) : 0;
+  }
+
+  function space(text, limit) {
+    const at = text.lastIndexOf(" ", limit);
+    return at > 0 ? at + 1 : limit;
+  }
+
+  // Only words are read aloud: no code, tables, addresses or markdown
+  // marks. The conversation on screen keeps every character.
+  function speakable(text, state) {
+    const lines = [];
+    for (const line of text.split("\n")) {
+      if (/^\s*(```|~~~)/.test(line)) state.fenced = !state.fenced;
+      else if (state.fenced) state.code = true;
+      else if (!/^\s*\|.*\|\s*$/.test(line)) lines.push(line.replace(/^\s*(?:#{1,6}|[-*+•>]|\d+[.)])\s+/, ""));
+    }
+    return lines.join(" ")
+      .replace(/!?\[([^\]]*)\]\([^)]*\)/g, "$1")
+      .replace(/https?:\/\/\S+/g, "")
+      .replace(/[*`~]+|_{2,}|\p{Extended_Pictographic}/gu, "")
+      .replace(/\s+/g, " ")
+      .trim();
+  }
+
+  // One reader speaks the queue in order; a stop empties it at once.
+  async function drain() {
+    if (spoken === "speaking") return;
+    const run = audio;
+    let ok = true;
+    spoken = "speaking";
+    paintInput();
+    while (queue.length && run === audio) {
+      const result = await device("speak", { text: queue.shift() });
+      if (run === audio && result.status !== 200) {
+        failure = "assistant.noAudio";
+        ok = false;
+        queue = [];
+        reply = null;
+      }
+    }
+    if (run !== audio) return;
+    if (reply) {
+      spoken = "reply";
+      paintInput();
+    } else over(ok);
+  }
+
+  // A reply is over. Live voice listens again only after one it read out.
+  function over(ok) {
+    spoken = false;
+    if (liveVoice && (!ok || failure || !canTalk())) stopAudio();
+    paintInput();
+    if (liveVoice) void hear();
+  }
+
+  function speak(words) {
+    if (!device || !words || !visible || listening) return;
+    stopAudio();
+    queue = pieces(words, { said: 0, spoke: false, fenced: false, code: false }, true);
+    void drain();
+  }
+
+  function startLive() {
+    if (liveVoice || !canTalk() || pending || waiting || listening || spoken === "speaking" || text.trim()) return;
+    liveVoice = true;
+    void hear();
+  }
+
+  // Live voice: listen, send what was heard to this conversation, read the
+  // reply aloud, listen again. Anything else the person does, and any change
+  // of screen, assistant, call or PC, stops it.
+  async function hear() {
+    const start = generation;
+    const run = ++audio;
+    listening = true;
+    failure = "";
+    paintInput();
+    const { status, value } = await device("listen");
+    if (run !== audio || start !== generation || !visible) return;
+    listening = false;
+    const words = status === 200 ? value?.text?.trim() : "";
+    if (!words || issue(words) || !canTalk() || pending || waiting) {
+      stopAudio();
+      if (words) text = editor.value = words;
+      else if (status === 503) failure = "assistant.noAudio";
+      paintInput();
+      return;
+    }
+    spoken = "reply";
+    void post(words);
   }
 
   async function dictate() {
     if (!device || !ready() || waiting || pending || binding.inCall || checking === "call") return;
     if (listening) {
       await device("finish");
-      return;
-    }
-    if (spoken === "speaking") {
-      stopAudio();
-      paintInput();
       return;
     }
     const run = ++audio;
@@ -472,6 +634,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     if (status !== 200 || !value) return say("assistant.noPhoto");
     photo = { source, data: value };
     paintPhoto();
+    paintInput();
     editor.focus();
   }
 

@@ -672,7 +672,7 @@ body {
   min-width: 0;
 }
 .work-line { justify-content: space-between; }
-.work-icon, .work-send {
+.work-icon, .work-send, .work-live-voice {
   flex: none;
   width: var(--work-hit);
   height: var(--work-hit);
@@ -801,13 +801,6 @@ body {
 }
 .work-actions { flex: none; }
 .work-actions button { flex: 1; width: auto; border-radius: var(--radius-pill); }
-.work-actions .work-primary { flex-grow: 2; }
-.work-resume {
-  background: var(--work-panel);
-  font: var(--type-heading-16);
-  padding: var(--space-3);
-  margin: var(--space-2) 0 var(--space-3);
-}
 .work-task :is(.work-choice, .work-entry) { margin-top: var(--space-2); }
 .work-task .work-choice > svg:last-child { margin-left: auto; color: var(--ink-mist); }
 .work-task .work-body { overflow-wrap: anywhere; }
@@ -910,6 +903,7 @@ body {
 .work-sub[data-error="true"], .work-tool .work-failure { color: var(--signal-halt-ink); }
 .work-target { background: var(--surface-abyss); max-width: 65%; border: 0; }
 .work-picker { margin-left: auto; font: var(--type-heading-14); --work-icon: var(--space-4); }
+.work-live-voice[aria-pressed="true"] { background: var(--signal-you-ground); color: var(--signal-you-ink); }
 .work-private .work-editor { margin-block: var(--space-2); }
 .work-attachment img { max-width: 40%; max-height: 12vh; object-fit: contain; border-radius: var(--radius); }
 .work-choice[role="switch"]::after {
