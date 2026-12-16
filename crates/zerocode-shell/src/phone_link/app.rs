@@ -318,16 +318,20 @@ impl Home {
 
     /// The book could not be written: it is removed and its seal with it, so
     /// the next start finds nothing to resume and no copy of the book put
-    /// back trusts a phone. A seal the store will not delete is written over
-    /// with one no book matches. When the store keeps the seal, or the book
-    /// stays, the leaf leaves the credential store, and no later start serves
-    /// the road until the person turns it on again. Only when nothing can be
-    /// deleted and nothing written may a later start find the book and its
-    /// seal as they were: unless the window closed on that book, its phones
-    /// come back waiting for the person at this PC ([`open`]).
+    /// back trusts a phone. The seal is gone only when the store answers its
+    /// delete as done and then answers that it holds no seal: the macOS
+    /// keychain store answers as done a delete the keychain refused, and a
+    /// store that cannot answer tells nothing. A seal that may stay is
+    /// written over with one no book matches. When the seal may stay, or the
+    /// book stays, the leaf leaves the credential store, and no later start
+    /// serves the road until the person turns it on again. Only when nothing
+    /// can be deleted and nothing written may a later start find the book
+    /// and its seal as they were: unless the window closed on that book, its
+    /// phones come back waiting for the person at this PC ([`open`]).
     pub(super) fn end_trust(&self) {
         let secrets = (self.secrets)();
-        let unsealed = secrets.delete(SEAL_ACCOUNT).is_ok();
+        let unsealed = secrets.delete(SEAL_ACCOUNT).is_ok()
+            && secrets.standing(SEAL_ACCOUNT) == SecretStanding::Missing;
         if !unsealed {
             let _ = secrets.write(SEAL_ACCOUNT, Zeroizing::new(VOID_SEAL.to_string()));
         }
