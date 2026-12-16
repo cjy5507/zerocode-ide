@@ -465,7 +465,8 @@ body {
   min-width: 0;
 }
 
-.bots-row-edit {
+.bots-row-edit,
+.bots-row-delete {
   flex: none;
   display: inline-flex;
   align-items: center;
@@ -473,7 +474,7 @@ body {
   width: 26px;
   height: 26px;
   padding: 0;
-  border: 1px solid transparent;
+  border: var(--rule-width) solid transparent;
   border-radius: var(--radius-sm);
   background: transparent;
   color: var(--ink-glyph);
@@ -497,35 +498,6 @@ body {
   height: 13px;
 }
 
-.bots-row-delete {
-  flex: none;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 26px;
-  height: 26px;
-  padding: 0;
-  border: var(--rule-width) solid transparent;
-  border-radius: var(--radius-sm);
-  background: transparent;
-  color: var(--ink-glyph);
-  cursor: pointer;
-  opacity: 0.55;
-  transition:
-    opacity var(--motion-fast) var(--ease-standard),
-    color var(--motion-fast) var(--ease-standard),
-    background-color var(--motion-fast) var(--ease-standard),
-    border-color var(--motion-fast) var(--ease-standard);
-}
-
-.bots-rail-row:hover .bots-row-delete,
-.bots-rail-row:focus-within .bots-row-delete,
-.bots-rail-row:has(.bots-channel-btn[aria-current="true"]) .bots-row-delete,
-.bots-row-delete:hover,
-.bots-row-delete:focus-visible {
-  opacity: 1;
-}
-
 .bots-row-delete:hover,
 .bots-row-delete:focus-visible {
   color: var(--signal-halt-ink);
@@ -533,14 +505,14 @@ body {
   border-color: var(--signal-halt);
 }
 
-.bots-item {
+.bots-item,
+.bots-channel-btn {
+  position: relative;
   display: flex;
   align-items: center;
-  gap: 10px;
   width: 100%;
-  padding: 8px;
-  border-radius: 6px;
-  border: 1px solid transparent;
+  border-radius: var(--radius-edge);
+  border: var(--rule-width) solid transparent;
   background: transparent;
   color: var(--ink-chalk);
   text-align: left;
@@ -550,13 +522,40 @@ body {
     border-color var(--motion-fast) var(--ease-standard);
 }
 
-.bots-item:hover {
+.bots-item {
+  gap: 10px;
+  padding: var(--space-2);
+}
+
+.bots-item:hover,
+.bots-channel-btn:hover {
   background: var(--row-hover);
 }
 
-.bots-item[aria-current="true"] {
-  background: var(--bot-wash);
-  border-color: var(--bot-rule);
+.bots-item[aria-current="true"],
+.bots-channel-btn[aria-current="true"] {
+  background: var(--row-selected);
+  border-color: var(--edge-rule);
+  color: var(--ink-chalk);
+}
+
+.bots-item[aria-current="true"]::before,
+.bots-channel-btn[aria-current="true"]::before {
+  content: "";
+  position: absolute;
+  inset-inline-start: var(--rule-width);
+  inset-block-start: 50%;
+  inline-size: var(--accent-rule);
+  block-size: var(--space-4);
+  transform: translateY(-50%);
+  border-radius: var(--radius-pill);
+  background: var(--ink-chalk);
+  pointer-events: none;
+}
+
+.bots-item[aria-current="true"] .bots-item-name,
+.bots-channel-btn[aria-current="true"] .bots-channel-name {
+  font-weight: 600;
 }
 
 .bots-item-meta {
@@ -597,27 +596,11 @@ body {
 }
 
 .bots-channel-btn {
-  display: flex;
-  align-items: center;
   justify-content: space-between;
   gap: var(--space-1);
-  width: 100%;
   min-block-size: var(--control-height-md);
   padding: var(--space-1) var(--space-2);
-  border-radius: var(--radius-edge);
-  border: var(--rule-width) solid transparent;
-  background: transparent;
-  color: var(--ink-chalk);
   font: var(--type-label-13-mono);
-  text-align: left;
-  cursor: pointer;
-  transition:
-    background-color var(--motion-fast) var(--ease-standard),
-    border-color var(--motion-fast) var(--ease-standard);
-}
-
-.bots-channel-btn:hover {
-  background: var(--row-hover);
 }
 
 .bots-channel-copy {
@@ -657,12 +640,6 @@ body {
   font: var(--type-label-12);
   line-height: 18px;
   text-align: center;
-}
-
-.bots-channel-btn[aria-current="true"] {
-  background: var(--signal-you-ground);
-  color: var(--signal-you-ink);
-  font-weight: 600;
 }
 
 .bots-room-faces {
@@ -942,12 +919,13 @@ body {
   overflow-wrap: break-word;
   align-items: center;
   justify-content: space-between;
-  gap: var(--space-2);
+  gap: var(--space-2) var(--space-3);
   padding: var(--space-2) var(--space-3);
   border-radius: var(--radius-edge);
   border: var(--rule-width) solid var(--signal-you);
+  box-shadow: inset var(--accent-rule) 0 0 var(--signal-you);
   background: var(--signal-you-ground);
-  color: var(--signal-you-ink);
+  color: var(--ink-chalk);
   flex-wrap: wrap;
   /* A focused decision scrolls its card in (bots.js, focusin) to a whole pixel; a card whose top falls between two
    * would lose that fraction of its edge. */
@@ -957,17 +935,21 @@ body {
 .bots-approval-actions {
   display: flex;
   flex-wrap: wrap;
-  gap: var(--space-1);
+  align-items: center;
+  gap: var(--space-2);
 }
 
 .bots-approval-card > span {
+  flex: 1 1 14rem;
   min-inline-size: 0;
+  font: var(--type-copy-13);
 }
 
 .bots-request-share {
   display: block;
   margin-block: var(--space-1);
-  font: var(--type-copy-13);
+  color: var(--ink-mist);
+  font: var(--type-label-12);
 }
 
 .bots-question-card {
@@ -977,10 +959,20 @@ body {
   gap: var(--space-2);
 }
 
+.bots-question-card .bots-approval-actions {
+  padding-block-start: var(--space-2);
+  border-block-start: var(--rule-width) solid var(--edge-rule);
+}
+
 .bots-request-title {
   margin: 0;
+  color: var(--signal-you-ink);
   font: var(--type-label-13);
   font-weight: 600;
+}
+
+.bots-approval-card > span > .bots-request-title {
+  margin-inline-end: var(--space-1);
 }
 
 .bots-question {
@@ -1004,6 +996,7 @@ body {
   padding: 0 var(--space-1);
   border: 1px solid var(--signal-you);
   border-radius: var(--radius-xs);
+  color: var(--signal-you-ink);
   font: var(--type-label-12);
 }
 
@@ -1054,6 +1047,7 @@ body {
 
 .bots-question-hint {
   align-self: center;
+  color: var(--ink-mist);
 }
 
 .bots-transcript-wrap {
@@ -2859,13 +2853,17 @@ h3.bots-md-h {
 /* The recipient stays by the draft; the full cost breakdown lives in room details. */
 .bots-cost-line {
   margin: 0;
+  padding-block-end: var(--space-1);
+  border-block-end: var(--rule-width) solid var(--edge-rule);
   overflow-wrap: break-word;
-  color: var(--ink-mist);
-  font: var(--type-label-12);
+  color: var(--ink-figure);
+  font: var(--type-copy-13);
+  transition: color var(--motion-fast) var(--ease-standard);
 }
 
 .bots-cost-line[data-tagged="true"] {
   color: var(--ink-chalk);
+  font-weight: 600;
 }
 
 /* The chair's conclusion: a card of two cells — what the room concluded (with one line of what is still disputed, only
@@ -3846,6 +3844,7 @@ h3.bots-md-h {
   .bots-attach-btn,
   .bots-attachment-remove,
   .bots-composer,
+  .bots-cost-line,
   .bots-backup-option,
   .bots-vault-result,
   .bots-room-bg-indicator {
@@ -3987,6 +3986,9 @@ h3.bots-md-h {
   .bots-approvals,
   .bots-approval-card {
     padding: var(--space-1) var(--space-2);
+    gap: var(--space-1);
+  }
+  .bots-approval-actions {
     gap: var(--space-1);
   }
 }
