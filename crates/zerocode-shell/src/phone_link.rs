@@ -2664,6 +2664,191 @@ mod tests {
         assert_eq!(open.reached.load(SeqCst), 2);
     }
 
+    /// The person's revoke, or a phone's answers or bot approval turned on or
+    /// off, on the Tailscale road while its book cannot be written: the
+    /// change answers `phone_link_book_unsaved:`, never done, and names no
+    /// path. What it took away stays taken while the window runs — the book
+    /// on disk, which a restart reads, still holds it — and what it gave is
+    /// taken back. The other phones, the grant to send work that lives in
+    /// memory alone and the Serve mapping stay as they were, and the next
+    /// change the disk takes writes the whole book. The Tailscale road's
+    /// `Active` holds the window's link, which no test can make, so the
+    /// changes go through the same `Active::write_book` on a road whose book
+    /// is written down and serves no phone app, as the Tailscale road's is.
+    #[test]
+    fn a_trust_change_the_tailscale_book_cannot_keep_answers_unsaved() {
+        fn ids(book: &Book) -> Vec<String> {
+            book.devices
+                .iter()
+                .map(|device| device.id.clone())
+                .collect()
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = super::book::book_path(dir.path());
+        let mut held = Book {
+            enabled: true,
+            port: Some(5000),
+            https_port: Some(10443),
+            ..Book::default()
+        };
+        for (id, answers, approves) in [
+            ("d-1", true, true),
+            ("d-2", true, false),
+            ("d-3", false, false),
+            ("d-4", true, true),
+        ] {
+            held.pair(
+                "Fixture phone",
+                &format!("fixture-token-{id}"),
+                id.into(),
+                NOW,
+            );
+            assert!(held.set_can_answer(id, answers));
+            assert!(held.set_can_approve_bots(id, approves));
+        }
+        super::book::save(&path, &held).expect("a book");
+        let core = std::sync::Arc::new(Core::new(Some(path.clone()), held.clone()));
+        assert!(
+            core.book
+                .lock()
+                .expect("book")
+                .set_can_instruct("d-1", true)
+        );
+        let road = super::Active::Tls(super::road::Serving {
+            mode: "tailscale",
+            origin: format!("https://{HOST}:10443"),
+            core: std::sync::Arc::clone(&core),
+            app: None,
+        });
+
+        // Its staging file cannot be cleared: every write fails, and the
+        // book on disk stays as it was.
+        let staging = path.with_extension("json.tmp");
+        std::fs::create_dir(&staging).expect("a blocking dir");
+        let shown = dir.path().display().to_string();
+        let unsaved = |what: &str, outcome: Result<(), String>| {
+            let Err(error) = outcome else {
+                panic!("{what} the book could not keep answered as done");
+            };
+            assert!(
+                error.starts_with("phone_link_book_unsaved:"),
+                "{what}: {error}"
+            );
+            assert!(
+                !error.contains(&shown) && !error.contains(super::book::BOOK_FILE),
+                "{what} named the book: {error}"
+            );
+        };
+        unsaved(
+            "a revoke",
+            road.write_book(None, |book| {
+                book.revoke("d-4");
+            }),
+        );
+        assert_eq!(
+            ids(&core.book.lock().expect("book")),
+            ["d-1", "d-2", "d-3"],
+            "a revoke came undone in this run"
+        );
+        unsaved(
+            "bot approval given",
+            road.write_book(None, |book| book.set_grants("d-2", true, Some(true))),
+        );
+        {
+            let book = core.book.lock().expect("book");
+            assert!(
+                book.can_answer("d-2"),
+                "a bot approval the book could not keep took answers away"
+            );
+            assert!(
+                !book.can_approve_bots("d-2"),
+                "bot approval the book could not keep was given"
+            );
+        }
+        unsaved(
+            "answers given",
+            road.write_book(None, |book| book.set_grants("d-3", true, None)),
+        );
+        assert!(
+            !core.book.lock().expect("book").can_answer("d-3"),
+            "answers the book could not keep were given"
+        );
+        unsaved(
+            "a phone made read-only",
+            road.write_book(None, |book| book.set_grants("d-2", false, None)),
+        );
+        {
+            let book = core.book.lock().expect("book");
+            assert!(
+                !book.can_answer("d-2") && !book.can_approve_bots("d-2"),
+                "a phone made read-only answers again in this run"
+            );
+            assert!(
+                book.can_answer("d-1") && book.can_approve_bots("d-1"),
+                "another phone's grants changed"
+            );
+            assert!(book.can_instruct("d-1"), "the grant to send work went");
+            assert_eq!(
+                (book.enabled, book.port, book.https_port),
+                (true, Some(5000), Some(10443)),
+                "the Serve mapping changed"
+            );
+        }
+        assert_eq!(
+            super::book::load(&path),
+            held,
+            "a book that could not be written changed on disk"
+        );
+
+        // The staging file clears: the next change is written, and with it
+        // the whole book this run holds.
+        std::fs::remove_dir(&staging).expect("the blocking dir");
+        assert_eq!(
+            road.write_book(None, |book| book.set_grants("d-3", true, None)),
+            Ok(()),
+            "a change the book kept"
+        );
+        let read = super::book::load(&path);
+        assert_eq!(
+            ids(&read),
+            ["d-1", "d-2", "d-3"],
+            "the revoke was not written"
+        );
+        assert!(read.can_answer("d-3") && !read.can_approve_bots("d-3"));
+        assert!(!read.can_answer("d-2") && !read.can_approve_bots("d-2"));
+        assert!(read.can_answer("d-1") && read.can_approve_bots("d-1"));
+        assert!(
+            !read.can_instruct("d-1"),
+            "the grant to send work was written down"
+        );
+        assert!(core.book.lock().expect("book").can_instruct("d-1"));
+        assert_eq!(
+            (read.enabled, read.port, read.https_port),
+            (true, Some(5000), Some(10443)),
+            "the Serve mapping was not written"
+        );
+
+        // A road whose book lives in memory alone writes nothing and answers
+        // done, as before.
+        let memory = super::Active::Tls(super::road::Serving {
+            mode: super::tls::LAN,
+            origin: "https://192.0.2.10:8443".into(),
+            core: std::sync::Arc::new(Core::new(None, held)),
+            app: None,
+        });
+        assert_eq!(
+            memory.write_book(None, |book| {
+                book.revoke("d-4");
+            }),
+            Ok(())
+        );
+        assert_eq!(
+            ids(&memory.core().book.lock().expect("book")),
+            ["d-1", "d-2", "d-3"]
+        );
+    }
+
     /// What queued at a held port while nothing accepted there is closed
     /// unread, and nothing of it is left for the turn-on to serve.
     #[test]
