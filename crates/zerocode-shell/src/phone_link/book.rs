@@ -3,7 +3,9 @@
 //!
 //! A device token is shown once — to the phone that paired — and never kept:
 //! the book holds its SHA-256, so a copy of this file opens nothing. Revoking
-//! a phone removes its row, and the next request it makes is a 401.
+//! a phone removes its row, and the next request it makes is a 401. A phone
+//! that waits to be allowed again keeps its row and its token, and each
+//! request it makes is a 403 until the person at the PC allows it.
 
 use std::path::{Path, PathBuf};
 
@@ -66,6 +68,14 @@ pub(crate) struct Device {
     /// it existed approves nothing.
     #[serde(default)]
     pub(crate) can_approve_bots: bool,
+    /// The phone app's road brought this phone back without the window's
+    /// close on its book — after a crash, or a change in trust the PC could
+    /// not write down — so it waits for the person at the PC to allow it
+    /// again ([`Book::reapprove`]): its token opens nothing meanwhile, and
+    /// it takes no grant. Written only while it stands, so a book from
+    /// before it reads and seals as it did.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) needs_reapproval: bool,
     /// This phone's grant to send work to an agent. Held while the window
     /// runs and never written or read with the file: every start asks the
     /// person again, a value typed into the file grants nothing, and a token
@@ -96,6 +106,7 @@ impl Device {
             push: None,
             can_answer: false,
             can_approve_bots: false,
+            needs_reapproval: false,
             instruct_grant: None,
         }
     }
@@ -130,6 +141,9 @@ pub(crate) struct DeviceView {
     pub(crate) can_answer: bool,
     pub(crate) can_approve_bots: bool,
     pub(crate) can_instruct: bool,
+    /// The phone waits for the person at the PC to allow it again, and so
+    /// holds none of the grants above.
+    pub(crate) needs_reapproval: bool,
 }
 
 pub(crate) fn token_hash(token: &str) -> String {
@@ -183,11 +197,15 @@ impl Book {
     }
 
     /// Bot approval rides on answering: it does not outlive a phone made
-    /// read-only, and answers turned back on do not bring it back.
+    /// read-only, and answers turned back on do not bring it back. A phone
+    /// that waits to be allowed again is refused answers.
     pub(crate) fn set_can_answer(&mut self, id: &str, can_answer: bool) -> bool {
         let Some(device) = self.devices.iter_mut().find(|device| device.id == id) else {
             return false;
         };
+        if can_answer && device.needs_reapproval {
+            return false;
+        }
         if !(device.can_answer && can_answer) {
             device.can_approve_bots = false;
         }
@@ -202,13 +220,14 @@ impl Book {
             .is_some_and(|device| device.can_answer)
     }
 
-    /// Grant or take back bot approval. A phone that may not answer is
-    /// refused the grant, and `false` says nothing changed.
+    /// Grant or take back bot approval. A phone that may not answer, or that
+    /// waits to be allowed again, is refused the grant, and `false` says
+    /// nothing changed.
     pub(crate) fn set_can_approve_bots(&mut self, id: &str, allowed: bool) -> bool {
         let Some(device) = self.devices.iter_mut().find(|device| device.id == id) else {
             return false;
         };
-        if allowed && !device.can_answer {
+        if allowed && (!device.can_answer || device.needs_reapproval) {
             return false;
         }
         device.can_approve_bots = allowed;
@@ -239,7 +258,8 @@ impl Book {
 
     /// Grant or take back sending work to an agent, for this phone under the
     /// token it holds now. A grant of its own: answers and bot approval
-    /// neither give it nor take it. `false` when no such phone is paired.
+    /// neither give it nor take it. `false` when no such phone is paired, or
+    /// when the grant is asked for a phone that waits to be allowed again.
     pub(crate) fn set_can_instruct(&mut self, id: &str, allowed: bool) -> bool {
         let Some(device) = self.devices.iter_mut().find(|device| device.id == id) else {
             return false;
@@ -247,6 +267,9 @@ impl Book {
         if !allowed {
             device.instruct_grant = None;
             return true;
+        }
+        if device.needs_reapproval {
+            return false;
         }
         let Some(drawn) = super::random_bytes::<16>() else {
             return false;
@@ -278,6 +301,36 @@ impl Book {
         }
     }
 
+    /// Hold every phone until the person at the PC allows it again: each
+    /// loses every grant, and its token opens nothing meanwhile. The phone
+    /// app's road does this to a book the window did not close on.
+    pub(crate) fn hold_for_reapproval(&mut self) {
+        for device in &mut self.devices {
+            device.needs_reapproval = true;
+            device.can_answer = false;
+            device.can_approve_bots = false;
+            device.instruct_grant = None;
+        }
+    }
+
+    /// The person at the PC allows a waiting phone again: it reads under the
+    /// token it holds, granted nothing more. `false` when no phone of that
+    /// id waits.
+    pub(crate) fn reapprove(&mut self, id: &str) -> bool {
+        let Some(device) = self
+            .devices
+            .iter_mut()
+            .find(|device| device.id == id && device.needs_reapproval)
+        else {
+            return false;
+        };
+        device.needs_reapproval = false;
+        device.can_answer = false;
+        device.can_approve_bots = false;
+        device.instruct_grant = None;
+        true
+    }
+
     pub(crate) fn revoke(&mut self, id: &str) -> bool {
         let before = self.devices.len();
         self.devices.retain(|device| device.id != id);
@@ -303,15 +356,19 @@ impl Book {
     pub(crate) fn views(&self) -> Vec<DeviceView> {
         self.devices
             .iter()
-            .map(|device| DeviceView {
-                id: device.id.clone(),
-                name: device.name.clone(),
-                paired_ms: device.paired_ms,
-                last_seen_ms: device.last_seen_ms,
-                push: device.push.is_some(),
-                can_answer: device.can_answer,
-                can_approve_bots: device.can_answer && device.can_approve_bots,
-                can_instruct: device.instruct_binding().is_some(),
+            .map(|device| {
+                let waits = device.needs_reapproval;
+                DeviceView {
+                    id: device.id.clone(),
+                    name: device.name.clone(),
+                    paired_ms: device.paired_ms,
+                    last_seen_ms: device.last_seen_ms,
+                    push: device.push.is_some(),
+                    can_answer: !waits && device.can_answer,
+                    can_approve_bots: !waits && device.can_answer && device.can_approve_bots,
+                    can_instruct: !waits && device.instruct_binding().is_some(),
+                    needs_reapproval: waits,
+                }
             })
             .collect()
     }
@@ -970,5 +1027,108 @@ mod tests {
         assert!(!book.can_instruct("d1"), "turning the link off kept it");
         assert!(book.revoke("d1"));
         assert!(!book.can_instruct("d1"));
+    }
+
+    #[test]
+    fn a_waiting_phone_takes_no_grant_and_once_allowed_again_only_reads() {
+        let mut book = Book::default();
+        book.pair("a", "fixture-a", "d1".into(), 10);
+        book.pair("b", "fixture-b", "d2".into(), 11);
+        assert!(book.set_can_answer("d1", true));
+        assert!(book.set_can_approve_bots("d1", true));
+        assert!(book.set_can_instruct("d1", true));
+        let token = book.devices[0].token_hash.clone();
+
+        book.hold_for_reapproval();
+        let held = book.views();
+        assert!(
+            held.iter().all(|view| view.needs_reapproval
+                && !view.can_answer
+                && !view.can_approve_bots
+                && !view.can_instruct),
+            "{held:?}"
+        );
+        assert_eq!(
+            serde_json::to_value(&held[0]).expect("json")["needsReapproval"],
+            true
+        );
+        assert!(!book.can_answer("d1") && !book.can_approve_bots("d1") && !book.can_instruct("d1"));
+
+        assert!(
+            !book.set_can_answer("d1", true),
+            "a waiting phone was given answers"
+        );
+        assert!(
+            !book.set_can_approve_bots("d1", true),
+            "a waiting phone was given bot approval"
+        );
+        assert!(
+            !book.set_can_instruct("d1", true),
+            "a waiting phone was given sending work"
+        );
+        book.set_grants("d1", true, Some(true));
+        assert!(
+            book.set_can_answer("d1", false) && book.set_can_instruct("d1", false),
+            "taking back what a waiting phone does not hold failed"
+        );
+        assert_eq!(
+            book.views(),
+            held,
+            "a press on a waiting phone's row changed it"
+        );
+
+        assert!(!book.reapprove("missing"));
+        assert!(book.reapprove("d1"));
+        assert!(
+            !book.reapprove("d1"),
+            "a phone allowed again was allowed twice"
+        );
+        let allowed = &book.views()[0];
+        assert!(
+            !allowed.needs_reapproval
+                && !allowed.can_answer
+                && !allowed.can_approve_bots
+                && !allowed.can_instruct,
+            "allowing again gave more than reading: {allowed:?}"
+        );
+        assert_eq!(
+            book.devices[0].token_hash, token,
+            "allowing again changed the phone's token"
+        );
+        assert!(
+            book.views()[1].needs_reapproval,
+            "allowing one phone again allowed another"
+        );
+        assert!(
+            book.set_can_answer("d1", true),
+            "a phone allowed again could not be given answers"
+        );
+        assert!(!book.set_can_answer("d2", true));
+    }
+
+    #[test]
+    fn a_wait_is_written_only_while_it_stands_and_a_book_from_before_it_waits_for_nothing() {
+        let mut book = Book::default();
+        book.pair("a", "fixture-a", "d1".into(), 10);
+        let before = serde_json::to_string(&book).expect("json");
+        assert!(
+            !before.contains("needsReapproval"),
+            "a phone that waits for nothing wrote a wait: {before}"
+        );
+        let older: Book = serde_json::from_str(&before).expect("a book from before the wait");
+        assert!(!older.devices[0].needs_reapproval);
+
+        book.hold_for_reapproval();
+        let held = serde_json::to_string(&book).expect("json");
+        assert!(held.contains(r#""needsReapproval":true"#), "{held}");
+        let read: Book = serde_json::from_str(&held).expect("a book with a wait");
+        assert_eq!(read, book, "the wait did not read back");
+
+        assert!(book.reapprove("d1"));
+        assert_eq!(
+            serde_json::to_string(&book).expect("json"),
+            before,
+            "a phone allowed again left its wait in the file"
+        );
     }
 }

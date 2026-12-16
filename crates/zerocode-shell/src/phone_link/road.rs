@@ -246,8 +246,8 @@ impl Roads {
 
     /// The window is closing: the road goes off and stays off, and a phone
     /// app road's book is sealed as the window left it
-    /// ([`Core::seal_closed`]) — the one seal its phones' bot approvals come
-    /// back under, which the person's off never leaves. A phone app road it
+    /// ([`Core::seal_closed`]) — the one seal its phones come back under as
+    /// they were, which the person's off never leaves. A phone app road it
     /// ends is remembered as ended ([`Self::serving_unless_app_closed`]).
     pub(super) fn shut(&self) -> Off {
         self.closing.store(true, Ordering::SeqCst);

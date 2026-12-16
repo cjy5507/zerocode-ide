@@ -16,10 +16,13 @@
 //! (`phone-link-app.json`, this user's alone): an ordinary restart brings the
 //! road back with its phones, its port and the same leaf. The book is held
 //! to a seal in the credential store ([`Seal`]), so a book changed by hand
-//! or put back from before a revoke starts nothing and trusts nobody. The
-//! person's off ends all of it — nothing resumes, and no phone it paired
-//! opens anything again — and a change in trust the book cannot record ends
-//! the trust rather than leave the old book to restore it.
+//! or put back from before a revoke starts nothing and trusts nobody. A
+//! start that finds no sign the window closed on the book — a crash, or a
+//! change in trust the book could not record — brings each phone back
+//! waiting for the person to allow it again at this PC. The person's off
+//! ends all of it — nothing resumes, and no phone it paired opens anything
+//! again — and a change in trust the book cannot record ends the trust
+//! rather than leave the old book to restore it.
 
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, SocketAddrV4};
@@ -54,8 +57,17 @@ pub(super) const URL: &str = "zeroide:mobile";
 /// bundled screens know another level can tell before it acts.
 pub(super) const PROTOCOL: u8 = 1;
 /// What a person's change in trust answers when the book could not keep it.
-pub(super) const UNSAVED: &str =
-    "phone_link_book_unsaved: this PC could not write that down, so its phone app pairings ended";
+/// The road stops trusting its phones, but a disk and a store that took no
+/// write cannot promise that no later start finds them again.
+pub(super) const UNSAVED: &str = "phone_link_book_unsaved: this PC could not write that down, so its phone app pairings stopped for now; a later start may find them again";
+/// What allowing a waiting phone again answers when the book could not keep
+/// it: the phone still waits.
+pub(super) const STILL_WAITING: &str = "phone_link_book_unsaved: this PC could not write that down, so the phone still waits to be allowed again";
+/// What allowing a phone again answers for any phone the phone app's road
+/// does not hold waiting: no such phone, one allowed already, or another
+/// road's.
+pub(super) const NOT_WAITING: &str =
+    "phone_link_device_not_waiting: that phone does not wait to be allowed again";
 
 const BOOK_FILE: &str = "phone-link-app.json";
 /// The leaf and its key, in the credential store under the link's service.
@@ -244,8 +256,9 @@ impl Home {
 
     /// A change in trust the person made — a phone revoked, a grant given or
     /// taken back — written down. When the book cannot be written the trust
-    /// ends instead, in this run and on disk ([`Self::end_trust`]), and the
-    /// change answers [`UNSAVED`].
+    /// ends instead — in this run, and on disk as far as the disk and the
+    /// store let it ([`Self::end_trust`]) — and the change answers
+    /// [`UNSAVED`].
     pub(super) fn persist(&self, core: &Core) -> Result<(), String> {
         if core.try_save().is_ok() {
             return Ok(());
@@ -292,7 +305,10 @@ impl Home {
     /// the next start finds nothing to resume and no copy of the book put
     /// back trusts a phone. When either stays, the leaf leaves the
     /// credential store, and no later start serves the road until the
-    /// person turns it on again.
+    /// person turns it on again. When none of them can go, a later start
+    /// may find the book and its seal as they were: unless the window closed
+    /// on that book, its phones come back waiting for the person at this PC
+    /// ([`open`]).
     pub(super) fn end_trust(&self) {
         let secrets = (self.secrets)();
         let unsealed = secrets.delete(SEAL_ACCOUNT).is_ok();
@@ -441,10 +457,12 @@ fn identity(home: &Home, asked: bool) -> Result<(Identity, bool), &'static str> 
 /// grant, an "on" or a relay set by hand, a leaf it was not sealed with, or
 /// a copy from before a revoke or an off. A phone's last-seen time is no
 /// part of it, so a phone that only reads never reaches the store. A write
-/// while the road serves seals the book as one a start brings back without
-/// its phones' bot approvals; only the window's close seals it with them
-/// ([`Self::close`]), so a book a crash left, or one a change in trust the
-/// store refused left behind, gives no bot approval back.
+/// while the road serves seals the book as one a start brings back with
+/// every phone waiting for the person to allow it again at this PC; only
+/// the window's close seals a book that names a phone as one whose phones
+/// come back as they were ([`Self::close`]), so a book a crash left, or one
+/// a change in trust the store refused left behind, lets no phone read or
+/// act until the person allows it.
 pub(super) struct Seal {
     secrets: Arc<dyn Fn() -> VerifiedSecretStore + Send + Sync>,
     /// The leaf, base64 DER.
@@ -482,17 +500,21 @@ impl Seal {
     }
 
     /// The seal of `book`; `None` when it cannot be written out, which no
-    /// seal matches. A book whose phones may approve bots is sealed apart
-    /// when the window closes on it (`closed`).
+    /// seal matches. A book that names a phone is sealed apart when the
+    /// window closes on it (`closed`); a phone's wait to be allowed again is
+    /// part of its book.
     fn digest(&self, book: &book::Book, closed: bool) -> Option<String> {
         let mut trust = book.clone();
         trust.https_port = None;
         for device in &mut trust.devices {
             device.last_seen_ms = 0;
         }
-        let approves = trust.devices.iter().any(|device| device.can_approve_bots);
         let text = serde_json::to_string(&Sealed {
-            v: if closed && approves { 2 } else { 1 },
+            v: if closed && !trust.devices.is_empty() {
+                2
+            } else {
+                1
+            },
             leaf: &self.leaf,
             book: &trust,
         })
@@ -542,10 +564,10 @@ impl Seal {
 
     /// The window closes the road on `book`: the seal its road wrote for
     /// `book` while it served gives way to the one a start brings its
-    /// phones' bot approvals back under. No other seal is sealed again —
+    /// phones back under as they were. No other seal is sealed again —
     /// none, a failed one, or one of a book changed since — and a seal the
-    /// store does not take stays as it was: the next start brings no bot
-    /// approval back.
+    /// store does not take stays as it was: the next start brings each
+    /// phone back waiting for the person at this PC.
     pub(super) fn close(&self, book: &book::Book) {
         let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
         let (Some(serving), Some(closed)) = (self.digest(book, false), self.digest(book, true))
@@ -841,10 +863,12 @@ pub(super) struct Opened {
 /// restart serves even with none — the direct seat binds once a private
 /// address comes, the tailnet seat once Tailscale runs — but never a book
 /// its seal does not vouch for, nor through a relay the person did not turn
-/// it on with (`tls-cancelled`). A phone's bot approval comes back only with
-/// a book the window closed on ([`Seal::close`]). Tailscale is read only
-/// past those checks, and a Tailscale that cannot be read or bound leaves
-/// the other roads as they are.
+/// it on with (`tls-cancelled`). A phone comes back with its grants only
+/// with a book the window closed on ([`Seal::close`]); with any other, each
+/// phone waits for the person to allow it again at this PC
+/// ([`Core::reapprove`]), and its token opens nothing until then. Tailscale
+/// is read only past those checks, and a Tailscale that cannot be read or
+/// bound leaves the other roads as they are.
 pub(super) fn open(
     home: &Home,
     window: Arc<dyn Window>,
@@ -877,13 +901,12 @@ pub(super) fn open(
     if !book.enabled || fresh || !vouched {
         book.devices.clear();
     }
-    // A phone's bot approval comes back only from a book the window closed
-    // on: after a crash, or a change in trust the store refused, the person
-    // gives it again.
+    // A phone comes back with its grants only from a book the window closed
+    // on: after a crash, or a change in trust the store refused, each phone
+    // waits for the person at this PC, and the wait is sealed with the book
+    // before the road serves.
     if !seal.holds(&book, true) {
-        for device in &mut book.devices {
-            device.can_approve_bots = false;
-        }
+        book.hold_for_reapproval();
     }
     book.https_port = None;
     book.relay = relay_at;
@@ -940,9 +963,10 @@ pub(super) fn open(
 impl Opened {
     /// Serve on `start`. A person's start writes the road down as it begins,
     /// and so does a restart whose store holds another seal than the one its
-    /// book is served under — the window's close, or a book whose bot
-    /// approvals did not come back — so no seal it began from outlives the
-    /// start. One whose book cannot be written does not begin (`tls-listen`).
+    /// book is served under — the window's close, or a book whose phones
+    /// came back waiting — so no seal it began from outlives the start, and
+    /// a crash of this run leaves no sign that the window closed. One whose
+    /// book cannot be written does not begin (`tls-listen`).
     pub(super) fn finish(self, roads: &Roads, start: u64) -> Result<(), &'static str> {
         let Self {
             serving,
@@ -1195,7 +1219,7 @@ mod tests {
         SecretStore, SecretStoreError, SecretStoreErrorKind, UnavailableSecretStore,
     };
 
-    use super::super::server::{PaneView, Request, StatusView, UNCONFIRMED_MS};
+    use super::super::server::{AnswerOutcome, PaneView, Request, StatusView, UNCONFIRMED_MS};
     use super::super::{Active, Link, change_trust};
     use super::*;
 
@@ -1542,6 +1566,169 @@ mod tests {
             serde_json::from_slice(&answer.body).unwrap_or(serde_json::Value::Null);
         let word = json["error"].as_str().unwrap_or_default().to_string();
         (answer.status, word)
+    }
+
+    /// This PC as a phone's request finds it, an hour after the phones were
+    /// last seen: an answer and a stop go through, and every read or act a
+    /// request reaches here is counted.
+    #[derive(Default)]
+    struct Asked {
+        reached: AtomicU64,
+    }
+
+    impl Asked {
+        fn reach(&self) {
+            self.reached.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    impl Window for Asked {
+        fn now_ms(&self) -> i64 {
+            1_000 + 60 * 60 * 1000
+        }
+        fn status(&self) -> StatusView {
+            self.reach();
+            StatusView {
+                version: "9.9.9".into(),
+                name: "Fixture".into(),
+            }
+        }
+        fn panes(&self) -> Vec<PaneView> {
+            self.reach();
+            Vec::new()
+        }
+        fn answer_question(
+            &self,
+            _pane_id: &str,
+            _question_id: &str,
+            _selections: Vec<zerocode_core::ask::AskSelection>,
+        ) -> AnswerOutcome {
+            self.reach();
+            AnswerOutcome::Answered
+        }
+        fn bot_approvals(&self) -> Vec<crate::bots_runtime::BotApproval> {
+            self.reach();
+            Vec::new()
+        }
+        fn real_device_in_use(&self) -> bool {
+            self.reach();
+            false
+        }
+        fn stop_computer_use(&self) -> bool {
+            self.reach();
+            true
+        }
+    }
+
+    /// Every request the phone app makes with its token, each with a body
+    /// its route takes.
+    const EVERY_REQUEST: [(&str, &str, &str); 9] = [
+        ("GET", "/api/status", ""),
+        ("GET", "/api/panes", ""),
+        (
+            "POST",
+            "/api/panes/answer",
+            r#"{"paneId":"term-1","questionId":"0123456789abcdef","selections":[{"indices":[0],"other":""}]}"#,
+        ),
+        ("GET", "/api/bots/approvals", ""),
+        (
+            "POST",
+            "/api/bots/approvals/resolve",
+            r#"{"approvalId":"approval-1","decision":"allow_once"}"#,
+        ),
+        (
+            "POST",
+            "/api/push/subscribe",
+            r#"{"endpoint":"https://push.example.test/send/1","keys":{"p256dh":"fixture-p256dh","auth":"fixture-auth"}}"#,
+        ),
+        ("POST", "/api/push/unsubscribe", "{}"),
+        (
+            "POST",
+            "/api/cu/instruct",
+            r#"{"pane":"term-1","instructKey":"fixture-key","target":"pc","text":"hello","requestId":"request-1"}"#,
+        ),
+        ("POST", "/api/cu/stop", "{}"),
+    ];
+
+    /// What `token`'s phone is answered for each of [`EVERY_REQUEST`]: the
+    /// request, its status and its body.
+    fn answers(core: &Core, window: &dyn Window, token: &str) -> Vec<(String, u16, String)> {
+        EVERY_REQUEST
+            .iter()
+            .map(|(method, path, body)| {
+                let mut request = api(method, path, token);
+                request.body = body.as_bytes().to_vec();
+                let answer = core.handle(window, &request);
+                (
+                    format!("{method} {path}"),
+                    answer.status,
+                    String::from_utf8_lossy(&answer.body).into_owned(),
+                )
+            })
+            .collect()
+    }
+
+    /// `token`'s phone waits for the person at this PC to allow it again:
+    /// every request it makes is refused with that one word and nothing
+    /// more, nothing is read for it or done in its name, and none of it
+    /// moves its last-seen time or writes the book.
+    fn waits(core: &Core, home: &Home, token: &str, what: &str) {
+        let window = Asked::default();
+        let book = core.book.lock().unwrap().clone();
+        let written = std::fs::read(&home.path).ok();
+        let refused: Vec<(String, u16, String)> = EVERY_REQUEST
+            .iter()
+            .map(|(method, path, _)| {
+                (
+                    format!("{method} {path}"),
+                    403,
+                    r#"{"error":"reapproval-required"}"#.to_string(),
+                )
+            })
+            .collect();
+        assert_eq!(answers(core, &window, token), refused, "{what}");
+        assert_eq!(
+            window.reached.load(Ordering::SeqCst),
+            0,
+            "{what}: a request reached the window"
+        );
+        assert_eq!(
+            *core.book.lock().unwrap(),
+            book,
+            "{what}: a request changed the book"
+        );
+        assert_eq!(
+            std::fs::read(&home.path).ok(),
+            written,
+            "{what}: a request wrote the book"
+        );
+    }
+
+    /// What a phone that only reads is answered for each of
+    /// [`EVERY_REQUEST`], by status and error word.
+    const READ_ONLY: [(&str, u16, &str); 9] = [
+        ("GET /api/status", 200, ""),
+        ("GET /api/panes", 200, ""),
+        ("POST /api/panes/answer", 403, "read-only"),
+        ("GET /api/bots/approvals", 200, ""),
+        ("POST /api/bots/approvals/resolve", 403, "read-only"),
+        ("POST /api/push/subscribe", 409, "push-unsupported"),
+        ("POST /api/push/unsubscribe", 409, "push-unsupported"),
+        ("POST /api/cu/instruct", 403, "instruct-not-allowed"),
+        ("POST /api/cu/stop", 403, "instruct-not-allowed"),
+    ];
+
+    /// What `token`'s phone is answered for each of [`EVERY_REQUEST`], by
+    /// status and error word, as [`READ_ONLY`] reads them.
+    fn words(core: &Core, token: &str) -> Vec<(String, u16, String)> {
+        answers(core, &Asked::default(), token)
+            .into_iter()
+            .map(|(asked, status, body)| {
+                let json: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+                let word = json["error"].as_str().unwrap_or_default().to_string();
+                (asked, status, word)
+            })
+            .collect()
     }
 
     /// A restart's open of the book in `dir`, binding nothing: its core, or
@@ -2755,15 +2942,19 @@ mod tests {
     }
 
     /// A phone that only reads, its last-seen time written down as it goes,
-    /// never reaches the credential store. A change in trust does, and
-    /// without the store it ends the trust instead.
+    /// never reaches the credential store once the road serves: the start
+    /// wrote the seal of a running road before it served. A change in trust
+    /// does, and without the store it ends the trust instead.
     #[tokio::test]
     async fn a_phone_that_only_reads_never_reaches_the_credential_store() {
         let dir = tempfile::tempdir().expect("tempdir");
         let store = Arc::new(MemorySecretStore::default());
         let pc = Arc::new(Pc::default());
         start_with_phone(&home_in(dir.path(), &store, true, None), &pc);
-        let core = restart(dir.path(), &store, None).expect("an ordinary restart");
+        let home = home_in(dir.path(), &store, false, None);
+        let roads = Roads::new();
+        let serving = up(&roads, &home, &pc, false).expect("an ordinary restart");
+        let core = Arc::clone(&serving.core);
         store.fail(SecretOperation::Read, SecretStoreErrorKind::Unavailable);
         store.fail(SecretOperation::Write, SecretStoreErrorKind::Unavailable);
         let hour = 60 * 60 * 1000;
@@ -2782,7 +2973,6 @@ mod tests {
             "the phone's last seen was not written down"
         );
 
-        let home = home_in(dir.path(), &store, false, None);
         assert!(core.book.lock().unwrap().set_can_instruct(PHONE, true));
         home.persist(&core)
             .expect("a grant to send work needs no store");
@@ -2807,6 +2997,7 @@ mod tests {
             restart(dir.path(), &store, None).err(),
             Some(road::CANCELLED)
         );
+        roads.shut();
     }
 
     /// A phone's bot approval taken back — the phone revoked, its bot
@@ -2814,7 +3005,9 @@ mod tests {
     /// neither change nor delete the book's seal or the leaf, and the book
     /// stays on disk as it was: the running road ends every pairing and
     /// answers so, and the next start, which finds that book and that seal,
-    /// brings the bot approval back for no phone, though the window closed
+    /// brings every phone back waiting for the person at this PC — the one
+    /// the change was for and the other alike, neither reading nor
+    /// answering, let alone approving a bot — though the window closed
     /// after the failure with the store working again.
     #[tokio::test]
     async fn a_bot_approval_the_pc_could_not_take_back_never_comes_back_at_the_next_start() {
@@ -2892,18 +3085,14 @@ mod tests {
 
             let roads = Roads::new();
             let serving = up(&roads, &home, &pc, false).expect("the next start");
-            let word = approve(&serving.core, &pc, PHONE_TOKEN);
-            assert!(
-                matches!(
-                    (word.0, word.1.as_str()),
-                    (401, "token") | (403, "bot-approval-not-allowed")
-                ),
-                "{what} not written down, the next start let the phone approve a bot: {word:?}"
-            );
-            assert!(
-                !grants(&serving.core, &pc, PHONE_TOKEN).2,
-                "after {what} the phone was told it may approve bots at the next start"
-            );
+            for token in [PHONE_TOKEN, ANSWERER_TOKEN] {
+                waits(
+                    &serving.core,
+                    &home,
+                    token,
+                    &format!("{what} not written down, a phone back at the next start"),
+                );
+            }
             roads.shut();
         }
     }
@@ -2911,10 +3100,12 @@ mod tests {
     /// A phone's bot approval comes back with a start only from a book the
     /// window closed on, as often as it closes; a road that stopped without
     /// the window's close, as a crash leaves it, brings its phones back
-    /// without it. The approval given again comes back after the next close;
-    /// a book the window closed on, put back after a later change, brings
-    /// nothing back; a book that grants no bot approval comes back with no
-    /// write to the store; and after the person's off nothing comes back.
+    /// waiting for the person at this PC, neither reading nor answering.
+    /// Allowed again, a phone reads and nothing more; the grants the person
+    /// then gives again come back after the next close. A book the window
+    /// closed on, put back after a later change, brings nothing back; a book
+    /// whose bot approval was taken back comes back with its answers; and
+    /// after the person's off nothing comes back.
     #[tokio::test]
     async fn a_bot_approval_comes_back_only_from_a_book_the_window_closed_on() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -2943,31 +3134,31 @@ mod tests {
         roads.turn_off();
         let roads = Roads::new();
         let serving = up(&roads, &home, &pc, false).expect("a restart after a crash");
-        assert_eq!(
-            approve(&serving.core, &pc, PHONE_TOKEN),
-            (403, "bot-approval-not-allowed".to_string()),
-            "a bot approval came back after a road stopped without the close"
-        );
-        assert_eq!(
-            grants(&serving.core, &pc, PHONE_TOKEN),
-            (200, true, false),
-            "a crash cost the phone more than its bot approval"
-        );
-        assert_eq!(
-            grants(&serving.core, &pc, ANSWERER_TOKEN),
-            (200, true, false)
-        );
+        for token in [PHONE_TOKEN, ANSWERER_TOKEN] {
+            waits(
+                &serving.core,
+                &home,
+                token,
+                "a phone back after a road stopped without the close",
+            );
+        }
 
-        assert!(
-            serving
-                .core
-                .book
-                .lock()
-                .unwrap()
-                .set_can_approve_bots(PHONE, true)
-        );
+        for (id, token) in [(PHONE, PHONE_TOKEN), (ANSWERER, ANSWERER_TOKEN)] {
+            assert_eq!(serving.core.reapprove(id), Ok(()));
+            assert_eq!(
+                grants(&serving.core, &pc, token),
+                (200, false, false),
+                "a phone the PC allowed again took more than reading"
+            );
+        }
+        {
+            let mut book = serving.core.book.lock().unwrap();
+            assert!(book.set_can_answer(PHONE, true));
+            assert!(book.set_can_approve_bots(PHONE, true));
+            assert!(book.set_can_answer(ANSWERER, true));
+        }
         home.persist(&serving.core)
-            .expect("the bot approval given again is written");
+            .expect("the grants given again are written");
         roads.shut();
         let closed_on = std::fs::read(&home.path).expect("the book the window closed on");
         let roads = Roads::new();
@@ -2998,10 +3189,8 @@ mod tests {
         );
 
         std::fs::write(&home.path, &taken_back).expect("the book as written");
-        store.fail(SecretOperation::Write, SecretStoreErrorKind::Unavailable);
         let roads = Roads::new();
-        let serving = up(&roads, &home, &pc, false).expect("a restart with no store write");
-        store.allow(SecretOperation::Write);
+        let serving = up(&roads, &home, &pc, false).expect("a restart after a close");
         assert_eq!(
             approve(&serving.core, &pc, PHONE_TOKEN),
             (403, "bot-approval-not-allowed".to_string())
@@ -3017,6 +3206,547 @@ mod tests {
             Some(road::CANCELLED),
             "a restart after the person's off brought the road back"
         );
+    }
+
+    /// A road that stopped without the window's close, as a crash leaves it,
+    /// brings back a book whose phones approve no bot as it brings back one
+    /// whose phones do: each phone waits for the person at this PC, the one
+    /// that only read and the one that answered alike. The same book the
+    /// window closed on comes back with its phones as they were, and a token
+    /// no phone holds is still one nobody knows.
+    #[tokio::test]
+    async fn after_a_crash_a_phone_that_reads_or_answers_waits_for_this_pc() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Arc::new(MemorySecretStore::default());
+        let pc = Arc::new(Pc::default());
+        let first = home_in(dir.path(), &store, true, None);
+        let roads = Roads::new();
+        let serving = up(&roads, &first, &pc, true).expect("the person's start");
+        {
+            let mut book = serving.core.book.lock().unwrap();
+            book.pair("Reader", PHONE_TOKEN, PHONE.into(), 1_000);
+            book.pair("Answerer", ANSWERER_TOKEN, ANSWERER.into(), 1_000);
+            assert!(book.set_can_answer(ANSWERER, true));
+        }
+        first.persist(&serving.core).expect("two phones written");
+        roads.shut();
+
+        let home = home_in(dir.path(), &store, false, None);
+        let roads = Roads::new();
+        let serving = up(&roads, &home, &pc, false).expect("a restart after a close");
+        assert_eq!(
+            grants(&serving.core, &pc, PHONE_TOKEN),
+            (200, false, false),
+            "a restart after the window closed lost the phone that reads"
+        );
+        assert_eq!(
+            grants(&serving.core, &pc, ANSWERER_TOKEN),
+            (200, true, false),
+            "a restart after the window closed lost the phone's answers"
+        );
+        // The road stops without the window's close, as a crash leaves it.
+        roads.turn_off();
+
+        let roads = Roads::new();
+        let serving = up(&roads, &home, &pc, false).expect("a restart after a crash");
+        for (token, what) in [
+            (PHONE_TOKEN, "a phone that only read"),
+            (ANSWERER_TOKEN, "a phone that answered"),
+        ] {
+            waits(
+                &serving.core,
+                &home,
+                token,
+                &format!("{what}, back after a crash"),
+            );
+        }
+        let unknown = serving.core.handle(
+            pc.as_ref(),
+            &api("GET", "/api/status", "fixture-token-unknown"),
+        );
+        assert_eq!(
+            (
+                unknown.status,
+                String::from_utf8_lossy(&unknown.body).into_owned()
+            ),
+            (401, r#"{"error":"token"}"#.to_string()),
+            "a token no phone holds was answered as a waiting phone's"
+        );
+        roads.shut();
+    }
+
+    /// After a crash each phone waits, and the person at this PC allows one
+    /// again: that phone reads under the token it already holds and is
+    /// granted nothing more, while the other still waits. A press on a
+    /// waiting phone's row gives it nothing; once allowed, the phone takes
+    /// grants as any phone does. The wait is written down: after the
+    /// window's close the phone allowed again comes back as it was left and
+    /// the other still waits, another crash makes both wait again, and a
+    /// waiting phone revoked is a phone nobody knows.
+    #[tokio::test]
+    async fn the_pc_allows_one_waiting_phone_again_to_read_under_the_token_it_holds() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Arc::new(MemorySecretStore::default());
+        let pc = Arc::new(Pc::default());
+        start_with_approver(&home_in(dir.path(), &store, true, None), &pc);
+        let home = home_in(dir.path(), &store, false, None);
+        let roads = Roads::new();
+        up(&roads, &home, &pc, false).expect("a restart after a close");
+        // The road stops without the window's close, as a crash leaves it.
+        roads.turn_off();
+        let roads = Roads::new();
+        let serving = up(&roads, &home, &pc, false).expect("a restart after a crash");
+        let core = Arc::clone(&serving.core);
+        let views = || core.book.lock().unwrap().views();
+        assert!(
+            views().iter().all(|view| view.needs_reapproval
+                && !view.can_answer
+                && !view.can_approve_bots
+                && !view.can_instruct),
+            "{:?}",
+            views()
+        );
+
+        {
+            let mut book = core.book.lock().unwrap();
+            book.set_grants(PHONE, true, Some(true));
+            assert!(
+                !book.set_can_instruct(PHONE, true),
+                "a waiting phone was given sending work"
+            );
+        }
+        home.persist(&core)
+            .expect("a press that changed nothing is written");
+        waits(
+            &core,
+            &home,
+            PHONE_TOKEN,
+            "a phone pressed on before the PC allowed it again",
+        );
+
+        assert_eq!(core.reapprove(PHONE), Ok(()));
+        let read_only: Vec<(String, u16, String)> = READ_ONLY
+            .iter()
+            .map(|(asked, status, word)| (asked.to_string(), *status, word.to_string()))
+            .collect();
+        assert_eq!(
+            words(&core, PHONE_TOKEN),
+            read_only,
+            "a phone the PC allowed again, under the token it held"
+        );
+        waits(
+            &core,
+            &home,
+            ANSWERER_TOKEN,
+            "the other phone, after the PC allowed one again",
+        );
+        let shown = views();
+        assert!(
+            !shown[0].needs_reapproval
+                && !shown[0].can_answer
+                && !shown[0].can_approve_bots
+                && !shown[0].can_instruct
+                && shown[1].needs_reapproval,
+            "{shown:?}"
+        );
+        let written = book::load(&home.path);
+        assert!(
+            !written.devices[0].needs_reapproval && written.devices[1].needs_reapproval,
+            "the PC's allowing was not written down as it stands"
+        );
+        assert_eq!(
+            core.reapprove(PHONE),
+            Err(NOT_WAITING.to_string()),
+            "a phone allowed again was allowed twice"
+        );
+
+        {
+            let mut book = core.book.lock().unwrap();
+            assert!(
+                book.set_can_answer(PHONE, true),
+                "a phone allowed again took no answers"
+            );
+            assert!(
+                !book.set_can_answer(ANSWERER, true),
+                "a waiting phone took answers"
+            );
+        }
+        home.persist(&core).expect("the answers given are written");
+        assert_eq!(grants(&core, &pc, PHONE_TOKEN), (200, true, false));
+        roads.shut();
+
+        let roads = Roads::new();
+        let serving = up(&roads, &home, &pc, false).expect("a restart after a close");
+        assert_eq!(
+            grants(&serving.core, &pc, PHONE_TOKEN),
+            (200, true, false),
+            "a phone allowed again lost at the close what it was given"
+        );
+        waits(
+            &serving.core,
+            &home,
+            ANSWERER_TOKEN,
+            "a phone not allowed again, after a close",
+        );
+        // The road stops without the window's close again.
+        roads.turn_off();
+
+        let roads = Roads::new();
+        let serving = up(&roads, &home, &pc, false).expect("a restart after another crash");
+        for token in [PHONE_TOKEN, ANSWERER_TOKEN] {
+            waits(&serving.core, &home, token, "a phone after another crash");
+        }
+        assert!(serving.core.book.lock().unwrap().revoke(ANSWERER));
+        home.persist(&serving.core).expect("the revoke is written");
+        assert_eq!(
+            status_of(&serving.core, &pc, ANSWERER_TOKEN).0,
+            401,
+            "a waiting phone revoked kept its row"
+        );
+        assert_eq!(
+            serving.core.reapprove(ANSWERER),
+            Err(NOT_WAITING.to_string()),
+            "a revoked phone was allowed again"
+        );
+        roads.shut();
+    }
+
+    /// Allowing a phone again is written down before the phone reads. While
+    /// the store takes the seal of the book that allows it, no other save
+    /// runs, the road's book — what any later save writes — still holds the
+    /// phone waiting, and the phone's own request is still refused. A seal
+    /// the store refuses, or a book the disk refuses, leaves the phone
+    /// waiting, on disk and in this run, and says so. Once a write lands, a
+    /// later request under the same token reads, through its own
+    /// authorization.
+    #[tokio::test]
+    async fn allowing_a_phone_again_is_written_before_it_reads_and_a_failed_write_leaves_it_waiting()
+     {
+        type Watch = Option<(Arc<Core>, &'static str, &'static str)>;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Arc::new(MemorySecretStore::default());
+        let pc = Arc::new(Pc::default());
+        start_with_approver(&home_in(dir.path(), &store, true, None), &pc);
+        let saving = Arc::new(Mutex::new(()));
+        // The store as the road reaches it for a write: armed with a core, a
+        // phone's token and its id, it first notes what that core answers
+        // the phone, whether its book holds the phone waiting, and whether
+        // another save could run.
+        let watch: Arc<Mutex<Watch>> = Arc::default();
+        let noted: Arc<Mutex<Vec<(u16, bool, bool)>>> = Arc::default();
+        let (watched, noting, kept, window, writing) = (
+            Arc::clone(&watch),
+            Arc::clone(&noted),
+            Arc::clone(&store),
+            Arc::clone(&pc),
+            Arc::clone(&saving),
+        );
+        let home = Home {
+            secrets: Arc::new(move || {
+                let armed = watched.lock().unwrap().take();
+                if let Some((core, token, id)) = armed {
+                    let waiting = core
+                        .book
+                        .try_lock()
+                        .expect("the road's book is free while the seal is written")
+                        .devices
+                        .iter()
+                        .any(|row| row.id == id && row.needs_reapproval);
+                    let other_save = writing.try_lock().is_ok();
+                    let status = status_of(&core, &window, token).0;
+                    noting.lock().unwrap().push((status, waiting, !other_save));
+                }
+                VerifiedSecretStore::with_store(Arc::clone(&kept) as Arc<dyn SecretStore>)
+            }),
+            saving: Arc::clone(&saving),
+            ..home_in(dir.path(), &store, false, None)
+        };
+        let roads = Roads::new();
+        up(&roads, &home, &pc, false).expect("a restart after a close");
+        // The road stops without the window's close, as a crash leaves it.
+        roads.turn_off();
+        let roads = Roads::new();
+        let serving = up(&roads, &home, &pc, false).expect("a restart after a crash");
+        let core = Arc::clone(&serving.core);
+        let arm = |token, id| *watch.lock().unwrap() = Some((Arc::clone(&core), token, id));
+        let waits_on_disk = |id: &str| {
+            book::load(&home.path)
+                .devices
+                .iter()
+                .any(|row| row.id == id && row.needs_reapproval)
+        };
+
+        store.fail(SecretOperation::Write, SecretStoreErrorKind::Unavailable);
+        arm(PHONE_TOKEN, PHONE);
+        assert_eq!(
+            core.reapprove(PHONE),
+            Err(STILL_WAITING.to_string()),
+            "a seal the store refused allowed the phone again"
+        );
+        store.allow(SecretOperation::Write);
+        assert!(
+            waits_on_disk(PHONE),
+            "a seal the store refused wrote the phone allowed"
+        );
+        waits(
+            &core,
+            &home,
+            PHONE_TOKEN,
+            "a phone whose seal the store refused",
+        );
+
+        let staging = home.path.with_extension("json.tmp");
+        std::fs::create_dir(&staging).expect("a blocking dir");
+        arm(ANSWERER_TOKEN, ANSWERER);
+        assert_eq!(
+            core.reapprove(ANSWERER),
+            Err(STILL_WAITING.to_string()),
+            "a book the disk refused allowed the phone again"
+        );
+        std::fs::remove_dir(&staging).expect("the blocking dir goes");
+        assert!(
+            waits_on_disk(ANSWERER),
+            "a book the disk refused was written"
+        );
+        waits(
+            &core,
+            &home,
+            ANSWERER_TOKEN,
+            "a phone whose book the disk refused",
+        );
+
+        arm(PHONE_TOKEN, PHONE);
+        assert_eq!(core.reapprove(PHONE), Ok(()));
+        assert_eq!(
+            *noted.lock().unwrap(),
+            [(403, true, true); 3],
+            "while a phone's allowing was written, another save ran, the road's book let it read, or it read"
+        );
+        assert!(
+            !waits_on_disk(PHONE),
+            "the phone allowed again was not written down"
+        );
+        assert_eq!(
+            status_of(&core, &pc, PHONE_TOKEN).0,
+            200,
+            "a later request under the same token could not read"
+        );
+        waits(
+            &core,
+            &home,
+            ANSWERER_TOKEN,
+            "the other phone, after the PC allowed one again",
+        );
+        roads.shut();
+    }
+
+    /// Allowing a phone again reaches only a phone the phone app's open road
+    /// holds waiting: another road's phone, a phone that does not wait or no
+    /// such phone, and any phone of a road turned off are refused, and
+    /// nothing changes.
+    #[tokio::test]
+    async fn allowing_again_refuses_another_road_a_closed_road_and_a_phone_that_does_not_wait() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut waiting = book::Book::default();
+        waiting.pair("Phone", PHONE_TOKEN, PHONE.into(), 1_000);
+        waiting.hold_for_reapproval();
+        let tailscale_book = dir.path().join(book::BOOK_FILE);
+        let tailscale = Core::new(Some(tailscale_book.clone()), waiting.clone());
+        let browser = Core::tls(
+            tls::LAN,
+            "https://phone.example.test".into(),
+            "phone.example.test".into(),
+            Duration::from_secs(5),
+        );
+        *browser.book.lock().unwrap() = waiting.clone();
+        for (road, core) in [
+            ("the Tailscale road", &tailscale),
+            ("a browser's road", &browser),
+        ] {
+            assert_eq!(
+                core.reapprove(PHONE),
+                Err(NOT_WAITING.to_string()),
+                "{road} allowed a phone again"
+            );
+            assert_eq!(*core.book.lock().unwrap(), waiting, "{road} changed");
+        }
+        assert!(
+            !tailscale_book.exists(),
+            "the Tailscale road's book was written"
+        );
+
+        let store = Arc::new(MemorySecretStore::default());
+        let pc = Arc::new(Pc::default());
+        start_with_approver(&home_in(dir.path(), &store, true, None), &pc);
+        let home = home_in(dir.path(), &store, false, None);
+        let roads = Roads::new();
+        up(&roads, &home, &pc, false).expect("a restart after a close");
+        // The road stops without the window's close, as a crash leaves it.
+        roads.turn_off();
+        let roads = Roads::new();
+        let serving = up(&roads, &home, &pc, false).expect("a restart after a crash");
+        assert_eq!(
+            serving.core.reapprove("d-missing"),
+            Err(NOT_WAITING.to_string())
+        );
+        assert_eq!(serving.core.reapprove(PHONE), Ok(()));
+        assert_eq!(
+            serving.core.reapprove(PHONE),
+            Err(NOT_WAITING.to_string()),
+            "a phone that reads was allowed again"
+        );
+        roads.turn_off();
+        let written = std::fs::read(&home.path).expect("the book");
+        assert_eq!(
+            serving.core.reapprove(ANSWERER),
+            Err(road::CANCELLED.to_string()),
+            "a road turned off allowed a phone again"
+        );
+        assert_eq!(
+            std::fs::read(&home.path).expect("the book"),
+            written,
+            "a road turned off wrote its book"
+        );
+        assert!(
+            serving
+                .core
+                .book
+                .lock()
+                .unwrap()
+                .devices
+                .iter()
+                .any(|row| row.id == ANSWERER && row.needs_reapproval),
+            "a road turned off let a phone stop waiting"
+        );
+    }
+
+    /// A phone's wait is sealed with its book, and the window's close keeps
+    /// it: the next start finds the phone still waiting. A book whose wait
+    /// was taken out by hand, or whose waiting phone was given a grant by
+    /// hand, brings no road back, nor does a copy of the book from before
+    /// the crash.
+    #[tokio::test]
+    async fn a_phones_wait_is_sealed_with_its_book() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Arc::new(MemorySecretStore::default());
+        let pc = Arc::new(Pc::default());
+        start_with_phone(&home_in(dir.path(), &store, true, None), &pc);
+        let home = home_in(dir.path(), &store, false, None);
+        let roads = Roads::new();
+        up(&roads, &home, &pc, false).expect("a restart after a close");
+        let before = std::fs::read(&home.path).expect("the book before the crash");
+        // The road stops without the window's close, as a crash leaves it.
+        roads.turn_off();
+        let roads = Roads::new();
+        up(&roads, &home, &pc, false).expect("a restart after a crash");
+        roads.shut();
+        let waiting = std::fs::read(&home.path).expect("the book the window closed on");
+        assert!(book::load(&home.path).devices[0].needs_reapproval);
+
+        let mut unheld = book::load(&home.path);
+        unheld.devices[0].needs_reapproval = false;
+        book::save(&home.path, &unheld).expect("a wait taken out by hand");
+        assert_eq!(
+            restart(dir.path(), &store, None).err(),
+            Some(road::CANCELLED),
+            "a wait taken out by hand brought the road back"
+        );
+        let mut granted: book::Book = serde_json::from_slice(&waiting).expect("the book");
+        granted.devices[0].can_answer = true;
+        book::save(&home.path, &granted).expect("a grant set by hand");
+        assert_eq!(
+            restart(dir.path(), &store, None).err(),
+            Some(road::CANCELLED),
+            "a grant set by hand on a waiting phone brought the road back"
+        );
+        std::fs::write(&home.path, &before).expect("the copy from before the crash");
+        assert_eq!(
+            restart(dir.path(), &store, None).err(),
+            Some(road::CANCELLED),
+            "a copy from before the crash brought the road back"
+        );
+
+        std::fs::write(&home.path, &waiting).expect("the book as the PC wrote it");
+        let core = restart(dir.path(), &store, None).expect("the book as the PC wrote it");
+        waits(
+            &core,
+            &home,
+            PHONE_TOKEN,
+            "a phone still waiting when the window closed",
+        );
+    }
+
+    /// A restart serves only once the store holds the seal of a running road
+    /// for its book: the window's close left another, and a store that
+    /// cannot take the new one keeps the road off, so no crash of a road it
+    /// served is taken for the window's close.
+    #[tokio::test]
+    async fn a_restart_serves_only_once_the_store_holds_the_seal_of_a_running_road() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Arc::new(MemorySecretStore::default());
+        let pc = Arc::new(Pc::default());
+        start_with_phone(&home_in(dir.path(), &store, true, None), &pc);
+        let home = home_in(dir.path(), &store, false, None);
+        store.fail(SecretOperation::Write, SecretStoreErrorKind::Unavailable);
+        let roads = Roads::new();
+        assert_eq!(
+            up(&roads, &home, &pc, false).err(),
+            Some(road::LISTEN),
+            "a restart served under the seal of the window's close"
+        );
+        assert!(
+            roads.serving().is_none(),
+            "a restart that could not seal its road served it"
+        );
+        store.allow(SecretOperation::Write);
+    }
+
+    /// While a phone waits for the PC, a new phone pairs as any phone does:
+    /// the person allows it at this PC, its first status writes it down, and
+    /// it reads. The waiting phone stays refused over the same connection
+    /// a phone dials.
+    #[tokio::test]
+    async fn a_new_phone_pairs_and_reads_while_another_waits() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Arc::new(MemorySecretStore::default());
+        let pc = Arc::new(Pc::default());
+        start_with_phone(&home_in(dir.path(), &store, true, None), &pc);
+        let quiet = home_in(dir.path(), &store, false, None);
+        let roads = Roads::new();
+        up(&roads, &quiet, &pc, false).expect("a restart after a close");
+        // The road stops without the window's close, as a crash leaves it.
+        roads.turn_off();
+        let port = book::load(&quiet.path).port.expect("the kept port");
+        free(SocketAddr::from((Ipv4Addr::LOCALHOST, port))).await;
+        let home = home_in(dir.path(), &store, true, None);
+        let roads = Roads::new();
+        let serving = up(&roads, &home, &pc, false).expect("a restart after a crash");
+        let qr = scan(&serving);
+        let (pinned, at) = (pinned_of(&qr), dialled(&qr));
+
+        let (token, device) = pair(&serving, &pc, at, &pinned).await;
+        let status = ask(at, &pinned, &head("GET", "/api/status", Some(&token)), "").await;
+        assert_eq!(status.0, 200, "a new phone's first status: {}", status.1);
+        assert!(
+            book::load(&home.path)
+                .devices
+                .iter()
+                .any(|row| row.id == device && !row.needs_reapproval),
+            "the new phone was not written down as one that reads"
+        );
+        let waiting = ask(
+            at,
+            &pinned,
+            &head("GET", "/api/status", Some(PHONE_TOKEN)),
+            "",
+        )
+        .await;
+        assert_eq!(
+            waiting,
+            (403, serde_json::json!({ "error": "reapproval-required" })),
+            "the waiting phone read once a new one paired"
+        );
+        roads.shut();
     }
 
     /// The Tailscale road as a test's change in trust reaches it: a word of
@@ -3055,7 +3785,8 @@ mod tests {
     /// off, or at a close with no app road serving, the change is the
     /// Tailscale road's and the app's book stays as it was; a revoke while
     /// the road serves, on again after the off, is written and stays past
-    /// the close.
+    /// the close, while the phone it left, back without a close, still
+    /// waits for the PC.
     #[tokio::test]
     async fn a_change_after_the_window_closed_the_app_road_never_reaches_the_tailscale_road() {
         let revoke = trust_changes()[0].1;
@@ -3120,9 +3851,13 @@ mod tests {
             (401, "token".to_string()),
             "a revoke written before the window closed came undone"
         );
-        assert_eq!(
-            grants(&serving.core, &pc, ANSWERER_TOKEN),
-            (200, true, false)
+        // The road came on again without the window's close since the start
+        // before, so the phone the revoke left still waits for the PC.
+        waits(
+            &serving.core,
+            &home,
+            ANSWERER_TOKEN,
+            "the other phone, after a road that came on again without the close",
         );
         roads.shut();
 
