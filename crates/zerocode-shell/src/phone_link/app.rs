@@ -74,6 +74,9 @@ const BOOK_FILE: &str = "phone-link-app.json";
 const IDENTITY_ACCOUNT: &str = "app-tls-p256";
 /// The book's seal, beside the leaf.
 const SEAL_ACCOUNT: &str = "app-book-seal";
+/// What a seal the store will not delete is written over with: every
+/// book's seal is 64 hex characters, so no book matches this one.
+const VOID_SEAL: &str = "void";
 /// The most a QR's text may hold.
 const QR_MAX_BYTES: usize = 1600;
 /// What a QR that could not be made answers.
@@ -315,15 +318,19 @@ impl Home {
 
     /// The book could not be written: it is removed and its seal with it, so
     /// the next start finds nothing to resume and no copy of the book put
-    /// back trusts a phone. When either stays, the leaf leaves the
-    /// credential store, and no later start serves the road until the
-    /// person turns it on again. When none of them can go, a later start
-    /// may find the book and its seal as they were: unless the window closed
-    /// on that book, its phones come back waiting for the person at this PC
-    /// ([`open`]).
+    /// back trusts a phone. A seal the store will not delete is written over
+    /// with one no book matches. When the store keeps the seal, or the book
+    /// stays, the leaf leaves the credential store, and no later start serves
+    /// the road until the person turns it on again. Only when nothing can be
+    /// deleted and nothing written may a later start find the book and its
+    /// seal as they were: unless the window closed on that book, its phones
+    /// come back waiting for the person at this PC ([`open`]).
     pub(super) fn end_trust(&self) {
         let secrets = (self.secrets)();
         let unsealed = secrets.delete(SEAL_ACCOUNT).is_ok();
+        if !unsealed {
+            let _ = secrets.write(SEAL_ACCOUNT, Zeroizing::new(VOID_SEAL.to_string()));
+        }
         let removed = match std::fs::remove_file(&self.path) {
             Ok(()) => true,
             Err(error) => error.kind() == std::io::ErrorKind::NotFound,
