@@ -84,7 +84,7 @@ export async function testTaskBoard(browser, origin, ok) {
         head: view.querySelector(".board-title").textContent,
         graphHidden: view.querySelector(".agent-graph-surface").hidden,
         sections: [...view.querySelectorAll("[data-task-section]")].map((node) => node.dataset.taskSection),
-        historyClosed: !view.querySelector('details[data-task-section="idle"]').open,
+        historyOpen: view.querySelector('details[data-task-section="idle"]').open,
         current: sql.activity,
         noInventedCompletion: !view.querySelector('[data-task-section="done"]').textContent.includes("검증 완료"),
         noPreview: !view.querySelector(".board-card-screen"),
@@ -92,7 +92,7 @@ export async function testTaskBoard(browser, origin, ok) {
     });
     ok("task view is the default, groups helpers, and separates attention, work, endings and history",
       read.count === 5 && read.members === 2 && read.head === "작업 상황판" && read.graphHidden &&
-      read.sections.join() === "attention,working,done,idle" && read.historyClosed &&
+      read.sections.join() === "attention,working,done,idle" && read.historyOpen &&
       read.current.includes("queries.sql") && read.noInventedCompletion && read.noPreview, JSON.stringify(read));
 
     const grouping = await page.evaluate(() => {
@@ -270,6 +270,9 @@ export async function testTaskBoard(browser, origin, ok) {
     ok("searching a helper keeps its complete task context", await page.locator(".task-board-title").textContent() === "SQL 응답 속도 개선");
     await page.fill(".board-query", "");
     await page.waitForFunction(() => document.querySelectorAll(".task-board-row").length === 5);
+    // A short history stands open until the person folds it; a fold is theirs to keep.
+    await page.click('details[data-task-section="idle"] > summary');
+    await page.waitForFunction(() => !document.querySelector('details[data-task-section="idle"]').open);
     await page.fill(".board-query", "이전 작업");
     await page.waitForFunction(() => document.querySelector('details[data-task-section="idle"]')?.open);
     await page.fill(".board-query", "");
@@ -393,6 +396,137 @@ export async function testTaskBoard(browser, origin, ok) {
     await page.click('[data-board-mode="tasks"]');
     ok("returning to tasks preserves the task list", await page.locator(".task-board-row").count() === 5);
     ok("task board raises no browser errors", faults.length === 0, faults.join("\n"));
+  } finally {
+    await page.close();
+  }
+  await testTaskBoardWide(browser, origin, ok);
+}
+
+/* The board as the person sees it in a 1120×680 panel: the view fills that box, so its own
+ * container (not the window) is what the narrow and wide rules ask. */
+async function openBoardPanel(browser, origin, width = 1120) {
+  const { page, faults } = await openWindowTestPage(browser, origin);
+  await page.setViewportSize({ width, height: 680 });
+  await page.evaluate(taskBoardFixture);
+  await page.waitForSelector(".task-board-row");
+  await page.evaluate((box) => {
+    const view = document.querySelector("#board-view");
+    Object.assign(view.style, { position: "fixed", inset: "0", width: `${box}px`, height: "680px", zIndex: "100" });
+  }, width);
+  // The board sizes itself at its next paint, as it does when the window is resized.
+  await page.evaluate(() => paintBoardView(boardTab(), { force: true }));
+  await page.waitForTimeout(300);
+  return { page, faults };
+}
+
+async function testTaskBoardWide(browser, origin, ok) {
+  const { page, faults } = await openBoardPanel(browser, origin);
+  try {
+    const wide = await page.evaluate(() => {
+      const view = document.querySelector("#board-view");
+      const surface = view.querySelector(".task-board-surface").getBoundingClientRect();
+      const titles = [...view.querySelectorAll(".task-board-title")].map((node) => {
+        const box = node.getBoundingClientRect();
+        return { text: node.textContent, top: box.top, bottom: box.bottom, clipped: node.scrollHeight > node.clientHeight + 1 };
+      });
+      const row = view.querySelector('[data-task-key] ');
+      const inspector = view.querySelector(".agent-inspector");
+      const visible = (node) => node.checkVisibility() && node.getBoundingClientRect().width > 0;
+      return { titles, surfaceTop: surface.top, rowHeights: [...view.querySelectorAll(".task-board-row")].map((node) => node.getBoundingClientRect().height),
+        chips: [...view.querySelectorAll(".task-board-filter")].filter(visible).map((node) => node.textContent),
+        auto: view.dataset.taskAuto, open: view.classList.contains("is-inspector-open"),
+        inspector: visible(inspector) ? inspector.getBoundingClientRect().width : 0,
+        questions: [...view.querySelectorAll(".agent-inspector .board-ask-question")].filter(visible).length,
+        selected: view.querySelector(".task-board-row.is-selected")?.querySelector(".task-board-title").textContent ?? null,
+        focus: !inspector.contains(document.activeElement), acked: acknowledgedPanes.has("term:101"),
+        members: (() => { const sql = [...view.querySelectorAll(".task-board-row")].find((node) => node.querySelector(".task-board-title").textContent.startsWith("SQL"));
+          const a = sql.querySelector(".task-board-title").getBoundingClientRect(), b = sql.querySelector(".task-board-members").getBoundingClientRect();
+          return { right: b.left >= a.right - 1, sameBand: b.top < a.bottom }; })(),
+        single: (() => { const one = [...view.querySelectorAll(".task-board-row")].find((node) => node.querySelector(".task-board-title").textContent.startsWith("에이전트 보드"));
+          return one.querySelector(".task-board-members").checkVisibility() && one.querySelector(".task-board-members").textContent.includes("Codex"); })(),
+        idleOpen: view.querySelector('details[data-task-section="idle"]').open,
+        sectionHeadsHidden: [...view.querySelectorAll("h3.task-board-section-head")].every((node) => node.getBoundingClientRect().width <= 1),
+        scroll: view.querySelector(".task-board-surface").scrollWidth <= view.querySelector(".task-board-surface").clientWidth + 1 };
+    });
+    ok("a 1120×680 board lists all five task titles whole, one calm row each, beside the opened inspector",
+      wide.titles.length === 5 && wide.titles.every((one) => one.top >= wide.surfaceTop && one.bottom <= 680 && !one.clipped)
+        && wide.rowHeights.every((height) => height < 140) && wide.single && wide.members.right && wide.idleOpen && wide.sectionHeadsHidden && wide.scroll,
+      JSON.stringify(wide));
+    ok("empty inactive state chips are not drawn",
+      wide.chips.length === 5 && !wide.chips.some((text) => text.startsWith("일시 정지")), JSON.stringify(wide.chips));
+    ok("a wide board reads the first pending question in the side panel without a click, focus, read mark or open state",
+      wide.auto === "true" && !wide.open && wide.inspector > 200 && wide.selected === "로그인 개선" && wide.focus && !wide.acked
+        && wide.questions === 1, JSON.stringify(wide));
+
+    const typed = await (async () => {
+      await page.fill(".agent-inspector .board-ask-field", "작성 중인 답");
+      return page.evaluate(async () => {
+        const view = document.querySelector("#board-view");
+        const input = view.querySelector(".agent-inspector .board-ask-field");
+        window.__COLUMNS__[1].cards[0].said = "다른 활동이 갱신됐어요.";
+        window.__COLUMNS__[0].cards[0].at -= 120_000;
+        await paintBoardView();
+        const again = view.querySelector(".agent-inspector .board-ask-field");
+        return { same: input === again, value: again.value, focused: document.activeElement === again,
+          name: again.getAttribute("aria-label"), hidden: view.querySelector(".agent-inspector .board-ask-question")?.checkVisibility() };
+      });
+    })();
+    ok("the auto-opened answer form keeps its node, draft and focus through a repaint, and the input keeps its question as its name",
+      typed.same && typed.value === "작성 중인 답" && typed.focused && typed.name === "세션 유지 방식을 선택해 주세요.", JSON.stringify(typed));
+
+    // A narrow panel never opens the drawer by itself.
+    await page.evaluate(() => { document.querySelector("#board-view").style.width = "560px"; });
+    await page.waitForTimeout(150);
+    const narrow = await page.evaluate(() => {
+      const view = document.querySelector("#board-view");
+      return { open: view.classList.contains("is-inspector-open"), shown: view.querySelector(".agent-inspector").checkVisibility() };
+    });
+    ok("a narrow board does not open the inspector drawer on its own", !narrow.open && !narrow.shown, JSON.stringify(narrow));
+    await page.evaluate(() => { document.querySelector("#board-view").style.width = "1120px"; });
+    await page.waitForTimeout(150);
+
+    // The person's close stands through repaints; picking a row opens it again.
+    await page.click(".agent-inspector-close");
+    await page.evaluate(async () => { await paintBoardView(); });
+    const closed = await page.evaluate(() => {
+      const view = document.querySelector("#board-view");
+      return { auto: view.dataset.taskAuto, closed: view.dataset.taskClosed ?? null, cls: view.className, shown: view.querySelector(".agent-inspector").checkVisibility() };
+    });
+    await page.click(".task-board-action");
+    const reopened = await page.evaluate(() => document.querySelector("#board-view .agent-inspector").checkVisibility());
+    ok("a close the person made stays closed until they choose a row", closed.auto === "false" && !closed.shown && reopened, JSON.stringify({ closed, reopened }));
+
+    // Relations: a parent with one helper reads left to right; the question is said once.
+    await page.evaluate(() => { document.querySelector('[data-board-mode="graph"]').click(); });
+    await page.waitForSelector(".agent-graph-team");
+    await page.waitForTimeout(400);
+    const graph = await page.evaluate(() => {
+      const view = document.querySelector("#board-view");
+      const lead = view.querySelector(".agent-graph-team.is-lead");
+      const parent = lead.firstElementChild.getBoundingClientRect(), helper = lead.querySelector(".agent-graph-limb").getBoundingClientRect();
+      const visible = (node) => node.checkVisibility();
+      const ask = "세션 유지 방식을 선택해 주세요.";
+      const said = [...view.querySelectorAll(".agent-inspector *")].filter((node) => node.children.length === 0 && visible(node)
+        && node.textContent.trim() === ask);
+      return { side: helper.left >= parent.right - 1, band: helper.top < parent.bottom && helper.bottom > parent.top,
+        copy: view.querySelector(".agent-graph-scope-copy").textContent,
+        said: said.length, toggle: view.querySelector(".agent-inspector .board-card-ask")?.tagName ?? null,
+        expanded: view.querySelector(".agent-inspector .board-card-ask")?.getAttribute("aria-expanded") ?? null,
+        fieldName: view.querySelector(".agent-inspector .board-ask-field")?.getAttribute("aria-label") ?? null };
+    });
+    ok("on a wide picture a parent and its one helper stand side by side, and a board with no coordinator does not claim one column per coordinator",
+      graph.side && graph.band && !graph.copy.includes("코디마다 한 열"), JSON.stringify(graph));
+    ok("the relation inspector says the open question once, keeping its collapse button and the input's name",
+      graph.said === 1 && graph.toggle === "BUTTON" && graph.expanded === "true" && graph.fieldName === "세션 유지 방식을 선택해 주세요.", JSON.stringify(graph));
+    await page.evaluate(() => { document.querySelector("#board-view").style.width = "700px"; });
+    await page.waitForTimeout(300);
+    const stacked = await page.evaluate(() => {
+      const lead = document.querySelector("#board-view .agent-graph-team.is-lead");
+      const parent = lead.firstElementChild.getBoundingClientRect(), helper = lead.querySelector(".agent-graph-limb").getBoundingClientRect();
+      return { below: helper.top >= parent.bottom - 1 };
+    });
+    ok("a narrow picture keeps the helper under its parent", stacked.below, JSON.stringify(stacked));
+    ok("the wide board raises no browser errors", faults.length === 0, faults.join("\n"));
   } finally {
     await page.close();
   }
