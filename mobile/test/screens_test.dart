@@ -1,0 +1,608 @@
+import 'package:flutter/material.dart';
+import 'package:flutter_localizations/flutter_localizations.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:zeroide_mobile/connection.dart' show PhoneException;
+import 'package:zeroide_mobile/src/app.dart';
+import 'package:zeroide_mobile/src/bridge.dart';
+import 'package:zeroide_mobile/src/controller.dart';
+import 'package:zeroide_mobile/src/phone_page.dart';
+import 'package:zeroide_mobile/src/scanner.dart';
+import 'package:zeroide_mobile/src/store.dart';
+import 'package:zeroide_mobile/src/system.dart';
+import 'package:zeroide_mobile/src/theme.dart';
+import 'package:zeroide_mobile/src/words.dart';
+
+import 'fakes.dart';
+
+/// The app over [rig], with stand-ins for the camera and the web page.
+Future<void> pumpApp(
+  WidgetTester tester,
+  Rig rig, {
+  Locale locale = const Locale('en'),
+  ThemeMode theme = ThemeMode.dark,
+  Size size = const Size(390, 844),
+  double textScale = 1,
+}) async {
+  tester.view.physicalSize = size;
+  tester.view.devicePixelRatio = 1;
+  tester.platformDispatcher.textScaleFactorTestValue = textScale;
+  addTearDown(tester.view.reset);
+  addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+  await tester.pumpWidget(
+    ZeroIdeApp(
+      controller: rig.controller,
+      locale: locale,
+      themeMode: theme,
+      scanner: (context, onCode) =>
+          TextButton(key: const Key('fake-camera'), onPressed: () => onCode('{"v":1}'), child: const Text('camera')),
+      page: (context, attach, onReload) => _FakePage(attach: attach, run: rig.run),
+    ),
+  );
+  await tester.pump();
+}
+
+/// The web page's stand-in. Like PhonePage it attaches once, as it is first
+/// built, and closes its bridge as it goes, so a status that rebuilds the
+/// screen around it keeps the one bridge.
+class _FakePage extends StatefulWidget {
+  const _FakePage({required this.attach, required this.run});
+
+  final AttachPage attach;
+  final RunScript run;
+
+  @override
+  State<_FakePage> createState() => _FakePageState();
+}
+
+class _FakePageState extends State<_FakePage> {
+  late final PhoneBridge bridge;
+
+  @override
+  void initState() {
+    super.initState();
+    bridge = widget.attach(widget.run);
+  }
+
+  @override
+  void dispose() {
+    bridge.close();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => const ColoredBox(key: Key('fake-page'), color: Color(0xFF123456));
+}
+
+/// The bridge the page on screen attached.
+PhoneBridge pageBridge(WidgetTester tester) => tester.state<_FakePageState>(find.byType(_FakePage)).bridge;
+
+/// The page still holds the [bridge] it attached first, and it is open.
+void expectSameBridge(WidgetTester tester, PhoneBridge bridge, String reason) {
+  expect(pageBridge(tester), same(bridge), reason: reason);
+  expect(bridge.isClosed, isFalse, reason: reason);
+}
+
+/// The route badge and the forget button sit inside the screen, side by side.
+void expectBarFits(WidgetTester tester, String reason) {
+  final screen = tester.view.physicalSize / tester.view.devicePixelRatio;
+  final badge = tester.getRect(find.byKey(const Key('route-badge')));
+  final forget = tester.getRect(find.byIcon(Icons.link_off));
+  expect(badge.left, greaterThanOrEqualTo(0), reason: reason);
+  expect(badge.right, lessThanOrEqualTo(forget.left), reason: reason);
+  expect(forget.right, lessThanOrEqualTo(screen.width), reason: reason);
+}
+
+void main() {
+  testWidgets('a new phone goes from the scan button through the PC approval to its page', (tester) async {
+    final rig = Rig();
+    await rig.controller.start();
+    await pumpApp(tester, rig, locale: const Locale('ko'));
+    expect(find.text('PC와 연결하기'), findsOneWidget);
+    await tester.tap(find.text('QR 코드 스캔'));
+    await tester.pump();
+    expect(find.text('PC 화면의 QR 코드를 비추세요.'), findsOneWidget);
+    await tester.tap(find.byKey(const Key('fake-camera')));
+    await tester.pump();
+    final digits = (rig.controller.phase as Pairing).digits;
+    expect(find.text(digits), findsOneWidget);
+    expect(find.text('확인 번호'), findsOneWidget);
+    expect(find.bySemanticsLabel('확인 번호 ${digits.split('').join(' ')}'), findsOneWidget);
+    rig.links.single.calls.single.answer.complete((status: 200, value: {'token': token}));
+    await tester.pump();
+    await tester.pump();
+    expect(find.byKey(const Key('fake-page')), findsOneWidget);
+    expect(find.text('연결 중'), findsOneWidget);
+    expect(find.byTooltip('이 PC 잊기'), findsOneWidget);
+  });
+
+  testWidgets('a refused pairing offers a new scan, and back from the camera returns to the start', (tester) async {
+    final rig = Rig();
+    await rig.controller.start();
+    await pumpApp(tester, rig);
+    await tester.tap(find.text('Scan QR code'));
+    await tester.pump();
+    await tester.tap(find.byKey(const Key('fake-camera')));
+    await tester.pump();
+    rig.links.single.calls.single.answer.complete((status: 410, value: {'error': 'pair-expired'}));
+    await tester.pump();
+    expect(find.textContaining('within 60 seconds'), findsOneWidget);
+    await tester.tap(find.text('Scan again'));
+    await tester.pump();
+    expect(find.byKey(const Key('fake-camera')), findsOneWidget);
+    await tester.tap(find.byTooltip('Cancel'));
+    await tester.pump();
+    expect(find.text('Connect to your PC'), findsOneWidget);
+  });
+
+  testWidgets('offline, the page keeps a visible way to forget the PC, and forgetting asks first', (tester) async {
+    final rig = Rig(saved: {PairingStore.key: savedRecord()});
+    await rig.controller.start();
+    await pumpApp(tester, rig, theme: ThemeMode.light);
+    final bridge = pageBridge(tester);
+    bridge.receive('{"id":1,"method":"GET","path":"/api/panes"}');
+    rig.links.single.calls.single.answer.completeError(StateError('network down'));
+    await tester.pump();
+    await tester.pump();
+    expect(find.text('Offline'), findsOneWidget);
+    expect(find.textContaining('forget it and scan a new QR code'), findsOneWidget);
+    await tester.tap(find.widgetWithText(TextButton, 'Forget this PC'));
+    await tester.pumpAndSettle();
+    expect(find.text('Forget this PC?'), findsOneWidget);
+    await tester.tap(find.text('Cancel'));
+    await tester.pumpAndSettle();
+    expect(rig.vault.data, isNotEmpty);
+    await tester.tap(find.byTooltip('Forget this PC'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(FilledButton, 'Forget'));
+    await tester.pumpAndSettle();
+    expect(rig.vault.data, isEmpty);
+    expect(rig.links.single.closed, isTrue);
+    expect(find.text('Connect to your PC'), findsOneWidget);
+  });
+
+  testWidgets('a PC that does not prove itself says what to check, apart from offline, and keeps forget at hand', (
+    tester,
+  ) async {
+    final rig = Rig(saved: {PairingStore.key: savedRecord()});
+    await rig.controller.start();
+    await pumpApp(tester, rig);
+    final bridge = pageBridge(tester);
+    bridge.receive('{"id":1,"method":"GET","path":"/api/status"}');
+    expect(rig.links.single.calls.map((call) => call.path), ['/api/status']);
+    rig.links.single.calls.single.answer.completeError(const PhoneException('untrusted'));
+    await tester.pump();
+    await tester.pump();
+    expect(find.text('Not verified'), findsOneWidget);
+    expect(find.textContaining("phone's date and time"), findsOneWidget);
+    expect(find.text('Offline'), findsNothing);
+    expect(find.textContaining('keeps trying'), findsNothing);
+    expect(find.widgetWithText(TextButton, 'Forget this PC'), findsOneWidget);
+    expect(rig.vault.data, isNotEmpty, reason: 'nothing erased by itself');
+    expectSameBridge(tester, bridge, 'untrusted');
+
+    bridge.receive('{"id":2,"method":"GET","path":"/api/panes"}');
+    expect(rig.links.single.calls.map((call) => call.path), ['/api/status', '/api/panes']);
+    rig.links.single.calls.last.answer.completeError(const PhoneException('unreachable'));
+    await tester.pump();
+    await tester.pump();
+    expect(find.text('Offline'), findsOneWidget);
+    expect(find.textContaining("phone's date and time"), findsNothing);
+    expectSameBridge(tester, bridge, 'offline');
+  });
+
+  testWidgets('a pairing refused by its certificate says what to check and offers a new scan', (tester) async {
+    final rig = Rig();
+    await rig.controller.start();
+    await pumpApp(tester, rig, locale: const Locale('ko'));
+    await tester.tap(find.text('QR 코드 스캔'));
+    await tester.pump();
+    await tester.tap(find.byKey(const Key('fake-camera')));
+    await tester.pump();
+    rig.links.single.calls.single.answer.completeError(const PhoneException('untrusted'));
+    await tester.pump();
+    await tester.pump();
+    expect(find.textContaining('날짜와 시간'), findsOneWidget);
+    expect(find.textContaining('PC에 닿지 못했습니다'), findsNothing);
+    expect(find.text('다시 스캔'), findsOneWidget);
+  });
+
+  testWidgets('a Tailscale refusal says what to check, or to wait, at 320px in every language', (tester) async {
+    for (final language in Words.languages) {
+      final words = Words(language);
+      for (final (status, error, key) in [(403, 'owner', 'pair.tailnetOwner'), (429, 'busy', 'pair.tailnetBusy')]) {
+        final rig = Rig();
+        await rig.controller.start();
+        await pumpApp(tester, rig, locale: Locale(language), size: const Size(320, 480), textScale: 1.3);
+        rig.controller.scan();
+        rig.controller.scanned('{"v":1}');
+        await tester.pump();
+        rig.links.single.calls.single.answer.complete((status: status, value: {'error': error}));
+        await tester.pump();
+        await tester.pump();
+        expect(tester.takeException(), isNull, reason: '$language $error');
+        expect(find.text(words(key)), findsOneWidget, reason: '$language $error');
+        for (final other in ['pair.failed', 'pair.busy']) {
+          expect(find.text(words(other)), findsNothing, reason: '$language $error $other');
+        }
+        expect(find.text(words('pair.again')), findsOneWidget, reason: '$language $error');
+      }
+    }
+  });
+
+  testWidgets('a PC that removed this phone shows why on the start screen', (tester) async {
+    final rig = Rig(saved: {PairingStore.key: savedRecord()});
+    await rig.controller.start();
+    await pumpApp(tester, rig, locale: const Locale('ja'));
+    final bridge = pageBridge(tester);
+    bridge.receive('{"id":1,"method":"GET","path":"/api/status"}');
+    rig.links.single.calls.single.answer.complete((status: 401, value: {'error': 'token'}));
+    await tester.pump();
+    await tester.pump();
+    expect(find.textContaining('PCがこの端末の接続を解除しました'), findsOneWidget);
+  });
+
+  testWidgets('every screen fits a 320 by 480 phone with large text, in every language and theme', (tester) async {
+    for (final language in ['ko', 'en', 'ja', 'zh', 'es']) {
+      for (final theme in [ThemeMode.dark, ThemeMode.light]) {
+        final rig = Rig();
+        await rig.controller.start();
+        await pumpApp(tester, rig, locale: Locale(language), theme: theme, size: const Size(320, 480), textScale: 1.3);
+        rig.controller.scan();
+        await tester.pump();
+        rig.controller.scanned('{"v":1}');
+        await tester.pump();
+        rig.links.single.calls.single.answer.complete((status: 409, value: {'error': 'pair-pending'}));
+        await tester.pump();
+        await tester.pump();
+        rig.controller.scan();
+        rig.controller.scanned('{"v":1}');
+        rig.links[1].calls.single.answer.completeError(const PhoneException('untrusted'));
+        await tester.pump();
+        await tester.pump();
+        expect(tester.takeException(), isNull, reason: '$language $theme pairing untrusted');
+        rig.controller.scan();
+        rig.controller.scanned('{"v":1}');
+        rig.links[2].calls.single.answer.complete((status: 200, value: {'token': token}));
+        await tester.pump();
+        await tester.pump();
+        final bridge = pageBridge(tester);
+        final link = rig.links[3];
+        bridge.receive('{"id":1,"method":"GET","path":"/api/panes"}');
+        expect(link.calls.map((call) => call.path), List.filled(1, '/api/panes'), reason: '$language $theme');
+        link.calls.single.answer.completeError(StateError('down'));
+        await tester.pump();
+        await tester.pump();
+        await tester.pump(const Duration(seconds: 1));
+        expect(tester.takeException(), isNull, reason: '$language $theme');
+        expectBarFits(tester, '$language $theme offline');
+        expectSameBridge(tester, bridge, '$language $theme offline');
+        bridge.receive('{"id":2,"method":"GET","path":"/api/panes"}');
+        expect(link.calls.map((call) => call.path), List.filled(2, '/api/panes'), reason: '$language $theme');
+        link.calls.last.answer.completeError(const PhoneException('untrusted'));
+        await tester.pump();
+        await tester.pump();
+        expect(tester.takeException(), isNull, reason: '$language $theme untrusted');
+        expectBarFits(tester, '$language $theme untrusted');
+        expectSameBridge(tester, bridge, '$language $theme untrusted');
+        bridge.receive('{"id":3,"method":"GET","path":"/api/panes"}');
+        expect(link.calls.map((call) => call.path), List.filled(3, '/api/panes'), reason: '$language $theme');
+        link.route = 'tailnet';
+        link.calls.last.answer.complete((status: 200, value: {'panes': []}));
+        await tester.pump();
+        await tester.pump();
+        expect(find.text(Words(language)('route.tailnet')), findsOneWidget, reason: '$language $theme tailnet');
+        expect(tester.takeException(), isNull, reason: '$language $theme tailnet');
+        expectBarFits(tester, '$language $theme tailnet');
+        expectSameBridge(tester, bridge, '$language $theme tailnet');
+        final background = Theme.of(tester.element(find.byType(Scaffold))).scaffoldBackgroundColor;
+        expect(background, theme == ThemeMode.dark ? Palette.dark.abyss : Palette.light.abyss);
+      }
+    }
+  });
+
+  testWidgets('a long warning at 320 by 480 scrolls to its forget button, and the page keeps its room and bridge', (
+    tester,
+  ) async {
+    for (final language in Words.languages) {
+      final words = Words(language);
+      final rig = Rig(saved: {PairingStore.key: savedRecord()});
+      await rig.controller.start();
+      await pumpApp(tester, rig, locale: Locale(language), size: const Size(320, 480), textScale: 1.3);
+      final bridge = pageBridge(tester);
+      final link = rig.links.single;
+      final page = find.byKey(const Key('fake-page'));
+      final warnings = find.descendant(of: find.byType(PairedScreen), matching: find.byType(Scrollable));
+      final forget = find.widgetWithText(TextButton, words('forget.action'));
+      final whole = tester.getRect(page);
+      var id = 0;
+      Future<void> ask(String path, void Function(Call call) reply) async {
+        final asked = link.calls.length;
+        bridge.receive('{"id":${++id},"method":"GET","path":"$path"}');
+        expect(link.calls, hasLength(asked + 1), reason: '$language $path');
+        reply(link.calls.last);
+        await tester.pump();
+        await tester.pump();
+      }
+
+      // A PC on another protocol that does not prove itself: both warnings.
+      Future<void> warn(String state) async {
+        await ask('/api/status', (call) => call.answer.complete((status: 200, value: {...status(), 'appProtocol': 0})));
+        await ask('/api/panes', (call) => call.answer.completeError(const PhoneException('untrusted')));
+        expect(tester.takeException(), isNull, reason: '$language $state');
+        expect(find.text(words('paired.incompatible')), findsOneWidget, reason: '$language $state');
+        expect(find.text(words('untrusted.help')), findsOneWidget, reason: '$language $state');
+        expectBarFits(tester, '$language $state');
+        expectSameBridge(tester, bridge, '$language $state');
+      }
+
+      // The page starts where the warnings end and reaches [bottom], at least
+      // as tall as they are.
+      void expectRoom(double bottom, String state) {
+        final area = tester.getRect(warnings);
+        final shown = tester.getRect(page);
+        expect(shown.top, moreOrLessEquals(area.bottom), reason: '$language $state');
+        expect(shown.bottom, moreOrLessEquals(bottom), reason: '$language $state');
+        expect(shown.height, greaterThan(0), reason: '$language $state');
+        expect(shown.height, greaterThanOrEqualTo(area.height), reason: '$language $state');
+      }
+
+      await warn('warned');
+      var position = tester.state<ScrollableState>(warnings).position;
+      expect(position.pixels, 0, reason: '$language warned');
+      expect(position.maxScrollExtent, greaterThan(0), reason: '$language warned');
+      expect(forget, findsOneWidget, reason: '$language warned');
+      expect(forget.hitTestable(), findsNothing, reason: '$language warned');
+      expectRoom(whole.bottom, 'warned');
+
+      tester.view.viewInsets = const FakeViewPadding(bottom: 200);
+      await tester.pump();
+      expect(tester.takeException(), isNull, reason: '$language keyboard');
+      expectRoom(whole.bottom - 200, 'keyboard');
+      expectSameBridge(tester, bridge, '$language keyboard');
+      tester.view.resetViewInsets();
+      await tester.pump();
+
+      link.route = 'tailnet';
+      await ask('/api/status', (call) => call.answer.complete((status: 200, value: status())));
+      expect(tester.takeException(), isNull, reason: '$language tailnet');
+      expect(find.text(words('route.tailnet')), findsOneWidget, reason: '$language tailnet');
+      expect(warnings, findsNothing, reason: '$language tailnet');
+      expect(tester.getRect(page), rectMoreOrLessEquals(whole), reason: '$language tailnet');
+      expectSameBridge(tester, bridge, '$language tailnet');
+
+      await warn('warned again');
+      position = tester.state<ScrollableState>(warnings).position;
+      await tester.drag(warnings, Offset(0, -(position.maxScrollExtent + 100)));
+      await tester.pumpAndSettle();
+      expect(position.pixels, moreOrLessEquals(position.maxScrollExtent), reason: '$language scrolled');
+      expect(forget.hitTestable(), findsOneWidget, reason: '$language scrolled');
+      expect(
+        tester.getRect(forget).bottom,
+        moreOrLessEquals(tester.getRect(warnings).bottom),
+        reason: '$language scrolled',
+      );
+      expectRoom(whole.bottom, 'scrolled');
+      await tester.tap(forget);
+      await tester.pumpAndSettle();
+      expect(find.text(words('forget.title')), findsOneWidget, reason: '$language forget');
+      await tester.tap(find.widgetWithText(FilledButton, words('forget.confirm')));
+      await tester.pumpAndSettle();
+      expect(rig.vault.data, isEmpty, reason: '$language forget');
+      expect(link.closed, isTrue, reason: '$language forget');
+      expect(bridge.isClosed, isTrue, reason: '$language forget');
+      expect(find.text(words('start.heading')), findsOneWidget, reason: '$language forget');
+    }
+  });
+
+  testWidgets('a short warning takes only its own height, and the page fills the rest', (tester) async {
+    for (final language in Words.languages) {
+      final words = Words(language);
+      final rig = Rig(saved: {PairingStore.key: savedRecord()});
+      await rig.controller.start();
+      await pumpApp(tester, rig, locale: Locale(language));
+      final bridge = pageBridge(tester);
+      final page = find.byKey(const Key('fake-page'));
+      final whole = tester.getRect(page);
+      bridge.receive('{"id":1,"method":"GET","path":"/api/panes"}');
+      expect(rig.links.single.calls.map((call) => call.path), ['/api/panes'], reason: language);
+      rig.links.single.calls.single.answer.completeError(StateError('down'));
+      await tester.pump();
+      await tester.pump();
+      expect(tester.takeException(), isNull, reason: language);
+      expect(find.text(words('route.offline')), findsOneWidget, reason: language);
+      final forget = tester.getRect(find.widgetWithText(TextButton, words('forget.action')));
+      final shown = tester.getRect(page);
+      expect(shown.top, moreOrLessEquals(forget.bottom), reason: language);
+      expect(shown.bottom, moreOrLessEquals(whole.bottom), reason: language);
+      expectSameBridge(tester, bridge, language);
+      // The next language's app is at session 1 too, and would keep this page and its bridge.
+      await tester.pumpWidget(const SizedBox.shrink());
+      expect(bridge.isClosed, isTrue, reason: language);
+    }
+  });
+
+  testWidgets('a denied camera says how to allow it and can try again', (tester) async {
+    var retried = 0;
+    await tester.pumpWidget(
+      MaterialApp(
+        locale: const Locale('es'),
+        supportedLocales: const [Locale('es')],
+        localizationsDelegates: GlobalMaterialLocalizations.delegates,
+        home: Scaffold(body: CameraProblem(denied: true, onRetry: () => retried++)),
+      ),
+    );
+    expect(find.textContaining('Ajustes'), findsWidgets);
+    expect(find.text('Abrir Ajustes'), findsOneWidget);
+    await tester.tap(find.text('Reintentar'));
+    expect(retried, 1);
+  });
+
+  testWidgets('the screen stays on only while the PC decides, and Settings opens from a denied camera', (tester) async {
+    final calls = <String>[];
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(systemChannel, (call) async {
+      calls.add('${call.method} ${call.arguments}');
+      return null;
+    });
+    addTearDown(() => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(systemChannel, null));
+    final rig = Rig();
+    await rig.controller.start();
+    await pumpApp(tester, rig);
+    rig.controller.scan();
+    rig.controller.scanned('{"v":1}');
+    await tester.pump();
+    expect(calls, ['keepAwake true']);
+    rig.links.single.calls.single.answer.complete((status: 403, value: {'error': 'pair-denied'}));
+    await tester.pump();
+    await tester.pump();
+    expect(calls, ['keepAwake true', 'keepAwake false']);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        localizationsDelegates: GlobalMaterialLocalizations.delegates,
+        home: Scaffold(body: CameraProblem(denied: true, onRetry: () {})),
+      ),
+    );
+    await tester.tap(find.text('Open Settings'));
+    await tester.pump();
+    expect(calls.last, 'openSettings null');
+  });
+
+  testWidgets('a PC that asks to approve the phone again hides the work, says where to approve it, '
+      'and only a new status 200 opens a new page', (tester) async {
+    const held = (status: 403, value: {'error': 'reapproval-required'});
+    final rig = Rig(saved: {PairingStore.key: savedRecord()});
+    await rig.controller.start();
+    await pumpApp(tester, rig);
+    final first = pageBridge(tester);
+    final link = rig.links.single;
+    first.receive('{"id":1,"method":"GET","path":"/api/status"}');
+    link.calls.last.answer.complete((status: 200, value: status()));
+    await tester.pump();
+    first.receive('{"id":2,"method":"GET","path":"/api/panes"}');
+    first.receive('{"id":3,"method":"POST","path":"/api/cu/stop","body":{}}');
+    link.calls.last.answer.complete(held);
+    await tester.pump();
+    await tester.pump();
+    expect(find.byKey(const Key('fake-page')), findsNothing, reason: 'nothing of the work stays on screen');
+    expect(first.isClosed, isTrue);
+    expect(find.text('Approve this phone again on your PC'), findsOneWidget);
+    expect(find.textContaining('mobile app link'), findsOneWidget);
+    expect(rig.vault.data[PairingStore.key], savedRecord());
+
+    link.calls[1].answer.complete((
+      status: 200,
+      value: {
+        'panes': [
+          {'id': 'old'},
+        ],
+      },
+    ));
+    await tester.pump();
+    await tester.pump();
+    expect(find.byKey(const Key('fake-page')), findsNothing, reason: 'a late answer opens nothing');
+    expect(link.calls, hasLength(3), reason: 'nothing is asked by itself');
+
+    await tester.tap(find.text('Check again'));
+    await tester.pump();
+    expect(link.calls, hasLength(4));
+    final asked = link.calls.last;
+    expect((asked.method, asked.path, asked.token, asked.body), ('GET', '/api/status', token, null));
+    await tester.tap(find.text('Check again'));
+    await tester.pump();
+    expect(link.calls, hasLength(4), reason: 'one status at a time');
+    asked.answer.complete(held);
+    await tester.pump();
+    await tester.pump();
+    expect(find.text('The PC has not approved this phone again yet.'), findsOneWidget);
+    expect(find.byKey(const Key('fake-page')), findsNothing);
+
+    await tester.tap(find.text('Check again'));
+    await tester.pump();
+    link.route = 'direct';
+    link.calls.last.answer.complete((status: 200, value: status()));
+    await tester.pump();
+    await tester.pump();
+    expect(find.byKey(const Key('fake-page')), findsOneWidget);
+    final second = pageBridge(tester);
+    expect(second, isNot(same(first)));
+    expect(second.isClosed, isFalse);
+    expect(find.text('Direct'), findsOneWidget);
+    expect(replies(rig.scripts), [
+      [1, 200, status()],
+    ], reason: 'the page before heard nothing more');
+    expect(
+      link.calls.where((call) => call.method == 'POST'),
+      hasLength(1),
+      reason: 'the refused write is not sent again',
+    );
+    second.receive('{"id":1,"method":"POST","path":"/api/cu/stop","body":{}}');
+    expect(link.calls.last.method, 'POST', reason: 'the new status opened writes');
+    expect(rig.vault.data[PairingStore.key], savedRecord(), reason: 'the same token, and no new QR code');
+  });
+
+  testWidgets('waiting for the PC to approve the phone again fits 320 by 480 with large text, '
+      'in every language and theme, says what each check found, and forgetting asks first', (tester) async {
+    const held = (status: 403, value: {'error': 'reapproval-required'});
+    for (final language in Words.languages) {
+      for (final theme in [ThemeMode.dark, ThemeMode.light]) {
+        final words = Words(language);
+        final reason = '$language $theme';
+        final rig = Rig(saved: {PairingStore.key: savedRecord()});
+        await rig.controller.start();
+        await pumpApp(tester, rig, locale: Locale(language), theme: theme, size: const Size(320, 480), textScale: 1.3);
+        final link = rig.links.single;
+        pageBridge(tester).receive('{"id":1,"method":"GET","path":"/api/status"}');
+        link.calls.last.answer.complete(held);
+        await tester.pump();
+        await tester.pump();
+        expect(tester.takeException(), isNull, reason: reason);
+        expect(find.byKey(const Key('fake-page')), findsNothing, reason: reason);
+        expect(find.text(words('reapproval.heading')), findsOneWidget, reason: reason);
+        expect(find.text(words('reapproval.help')), findsOneWidget, reason: reason);
+        final background = Theme.of(tester.element(find.byType(Scaffold))).scaffoldBackgroundColor;
+        expect(background, theme == ThemeMode.dark ? Palette.dark.abyss : Palette.light.abyss, reason: reason);
+
+        final check = find.text(words('reapproval.check'));
+        for (final (answer, shown) in <(Object, String)>[
+          (held, words('reapproval.waiting')),
+          (StateError('down'), words('pair.unreachable')),
+          (const PhoneException('untrusted'), words('untrusted.help')),
+          ((status: 500, value: {'error': 'book'}), words('reapproval.failed')),
+        ]) {
+          await tester.ensureVisible(check);
+          await tester.pump();
+          await tester.tap(check);
+          await tester.pump();
+          expect(find.text(words('reapproval.checking')), findsOneWidget, reason: '$reason $answer');
+          expect(tester.takeException(), isNull, reason: '$reason $answer');
+          if (answer is Reply) {
+            link.calls.last.answer.complete(answer);
+          } else {
+            link.calls.last.answer.completeError(answer);
+          }
+          await tester.pump();
+          await tester.pump();
+          expect(tester.takeException(), isNull, reason: '$reason $answer');
+          expect(find.textContaining(shown), findsOneWidget, reason: '$reason $answer');
+          expect(find.text(words('reapproval.checking')), findsNothing, reason: '$reason $answer');
+          expect(find.byKey(const Key('fake-page')), findsNothing, reason: '$reason $answer');
+        }
+        expect(link.calls, hasLength(5), reason: 'one status a press: $reason');
+        expect(rig.vault.data[PairingStore.key], savedRecord(), reason: reason);
+
+        final forget = find.widgetWithText(OutlinedButton, words('forget.action'));
+        await tester.ensureVisible(forget);
+        await tester.pumpAndSettle();
+        await tester.tap(forget);
+        await tester.pumpAndSettle();
+        expect(find.text(words('forget.title')), findsOneWidget, reason: reason);
+        await tester.tap(find.widgetWithText(FilledButton, words('forget.confirm')));
+        await tester.pumpAndSettle();
+        expect(rig.vault.data, isEmpty, reason: reason);
+        expect(link.closed, isTrue, reason: reason);
+        expect(find.text(words('start.heading')), findsOneWidget, reason: reason);
+        await tester.pumpWidget(const SizedBox.shrink());
+      }
+    }
+  });
+}

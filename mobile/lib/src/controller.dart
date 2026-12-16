@@ -1,0 +1,640 @@
+import 'dart:async';
+import 'dart:math';
+
+import 'package:flutter/foundation.dart';
+
+import '../connection.dart' show PhoneException;
+import 'bridge.dart';
+import 'store.dart';
+
+/// The connection to one paired PC, as lib/connection.dart provides it.
+abstract interface class Link {
+  /// 'direct', 'tailnet' or 'relay' once a request went through, else null.
+  String? get route;
+
+  /// Throws when no answer came; a [PhoneException] says why.
+  Future<Reply> request(String method, String path, {String? token, Map<String, dynamic>? body});
+
+  void close();
+}
+
+/// What a scanned QR code says, as lib/connection.dart reads it. Throws when
+/// the text is not a ZeroIDE app code.
+typedef ReadInvite = ({String code, Map<String, dynamic> pc}) Function(String text);
+
+/// A connection to the PC a saved identity names. Throws when the identity
+/// or its routes are not valid (`PairedPc.fromJson`).
+typedef OpenLink = Link Function(Map<String, dynamic> pc);
+
+/// The PC protocol level the bundled page and this app speak (`appProtocol`
+/// in the PC's `/api/status`).
+const appProtocol = 1;
+
+enum Notice { removed, unreadable, eraseFailed, storeBusy }
+
+enum PairProblem {
+  codeWrong,
+  codeGone,
+  denied,
+  timedOut,
+  busy,
+  tailnetOwner,
+  tailnetBusy,
+  closed,
+  unreachable,
+  untrusted,
+  failed,
+}
+
+/// How the last request ended: the route that answered it, no route in
+/// time, or a PC that did not prove it is the paired one.
+enum PcRoute { connecting, direct, tailnet, relay, offline, untrusted }
+
+/// What a status asked while the PC holds the pairing found: the PC still
+/// waits for the person there, no answer, a route that is not the paired
+/// PC's, or another answer.
+enum ApprovalCheck { waiting, unreachable, untrusted, failed }
+
+/// The connection stopped before sending anything: a route showed a
+/// certificate that is not the paired PC's, or one outside its dates, and
+/// no other route was tried.
+bool _untrusted(Object? failure) => failure is PhoneException && failure.reason == 'untrusted';
+
+/// The PC knows this token and holds the phone until the person there
+/// approves it again. Only this exact refusal: any other 403 means what it
+/// always did.
+bool _reapproval(Reply reply) {
+  final value = reply.value;
+  return reply.status == 403 && value is Map && value['error'] == 'reapproval-required';
+}
+
+sealed class Phase {
+  const Phase();
+}
+
+final class Loading extends Phase {
+  const Loading();
+}
+
+final class Start extends Phase {
+  const Start([this.notice]);
+  final Notice? notice;
+}
+
+final class Scanning extends Phase {
+  const Scanning({this.notOurs = false});
+
+  /// The last code the camera read was some other QR code.
+  final bool notOurs;
+}
+
+final class Pairing extends Phase {
+  const Pairing(this.digits, [this.problem]);
+
+  /// The match number the PC's request shows too.
+  final String digits;
+  final PairProblem? problem;
+}
+
+final class Paired extends Phase {
+  const Paired(this.session, this.route, {this.incompatible = false});
+
+  /// Counts pairings opened in this run: a page and its bridge belong to one.
+  final int session;
+  final PcRoute route;
+
+  /// The PC said it speaks another protocol level: the page reads, and
+  /// sends nothing.
+  final bool incompatible;
+}
+
+/// The PC still knows this phone but holds it until the person there
+/// approves it again (403 `reapproval-required`). The pairing and its token
+/// stay saved; its page is gone, and only a status the person asks for here
+/// goes to the PC.
+final class Reapproval extends Phase {
+  const Reapproval(this.session, {this.checking = false, this.check});
+
+  /// Counted with [Paired.session]: an answer to a request of an earlier
+  /// page or an earlier wait changes nothing here.
+  final int session;
+
+  /// A status asked here waits for the PC.
+  final bool checking;
+
+  /// What the last status asked here found; null before one was answered.
+  final ApprovalCheck? check;
+}
+
+/// What a PC's answer to `/api/pair` means, or null when it paired.
+PairProblem? pairProblem(int status, Object? value) {
+  final error = value is Map ? value['error'] : null;
+  if (status == 200) return value is Map && isToken(value['token']) ? null : PairProblem.failed;
+  return switch ((status, error)) {
+    (403, 'code') => PairProblem.codeWrong,
+    (403, 'burned') || (410, 'expired') || (410, 'no code') => PairProblem.codeGone,
+    (403, 'pair-denied') => PairProblem.denied,
+    (410, 'pair-expired') => PairProblem.timedOut,
+    (409, 'pair-pending') => PairProblem.busy,
+    (403, 'owner') => PairProblem.tailnetOwner,
+    (429, 'busy') => PairProblem.tailnetBusy,
+    (503, 'closed') => PairProblem.closed,
+    _ => PairProblem.failed,
+  };
+}
+
+/// One connection and the requests it still carries: a connection replaced
+/// by newer routes closes once its last request is answered.
+class _Line {
+  _Line(this.link);
+
+  final Link link;
+  int busy = 0;
+  bool retired = false;
+  bool _closed = false;
+
+  void close() {
+    if (_closed) return;
+    _closed = true;
+    link.close();
+  }
+
+  void closeIfIdle() {
+    if (retired && busy == 0) close();
+  }
+}
+
+/// The app's one state: no PC, scanning, pairing, paired, or held by the PC
+/// until the person there approves the phone again. A new QR code is
+/// read only with no PC saved: a paired phone forgets its PC first, so a
+/// scanned code never replaces a trusted PC on its own.
+class AppController extends ChangeNotifier {
+  AppController({
+    required PairingStore store,
+    required ReadInvite readInvite,
+    required OpenLink openLink,
+    required String deviceName,
+    Random? random,
+  }) : _store = store,
+       _readInvite = readInvite,
+       _openLink = openLink,
+       _deviceName = deviceName,
+       _random = random ?? Random.secure();
+
+  final PairingStore _store;
+  final ReadInvite _readInvite;
+  final OpenLink _openLink;
+  final String _deviceName;
+  final Random _random;
+
+  Phase _phase = const Loading();
+  Phase get phase => _phase;
+
+  int _session = 0;
+  int _attempt = 0;
+  Link? _pairingLink;
+  _Line? _line;
+  final List<_Line> _retired = [];
+  SavedPairing? _paired;
+  PhoneBridge? _bridge;
+
+  /// Whether the PC of this pairing said it speaks [appProtocol]; null until
+  /// an authorized `/api/status` of it is read. Writes wait for true.
+  bool? _compatible;
+
+  /// Status requests of this pairing waiting for the PC, the page's and the
+  /// app's own.
+  int _statusAsks = 0;
+
+  /// Every read and write of the store, one after another: a save or an
+  /// erase that started earlier finishes before a later one looks.
+  Future<void> _storeTurn = Future.value();
+  bool _started = false;
+  bool _disposed = false;
+
+  void _enter(Phase phase) {
+    if (_disposed) return;
+    _phase = phase;
+    notifyListeners();
+  }
+
+  Future<T> _locked<T>(Future<T> Function() step) {
+    final done = _storeTurn.then((_) => step());
+    _storeTurn = done.then((_) {}, onError: (Object _) {});
+    return done;
+  }
+
+  /// Erases the pairing holding [token] (any, when null). False when the
+  /// store could not.
+  Future<bool> _erase(String? token) async {
+    try {
+      await _locked(() => token == null ? _store.clear() : _store.clearIf(token));
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Reads the saved pairing: a phone paired before opens straight onto its PC.
+  Future<void> start() async {
+    if (_started) return;
+    _started = true;
+    await _load();
+  }
+
+  Future<void> _load() async {
+    final SavedPairing? saved;
+    try {
+      saved = await _locked(_store.load);
+    } on FormatException {
+      _enter(Start(await _erase(null) ? Notice.unreadable : Notice.eraseFailed));
+      return;
+    } catch (_) {
+      // The store could not answer now (a locked keychain, a busy keystore):
+      // the pairing may be fine, so it stays.
+      _enter(const Start(Notice.storeBusy));
+      return;
+    }
+    if (saved == null) {
+      _enter(const Start());
+    } else {
+      _open(saved);
+    }
+  }
+
+  /// Reads the store again after it could not answer.
+  Future<void> retryLoad() async {
+    final phase = _phase;
+    if (phase is! Start || phase.notice != Notice.storeBusy) return;
+    _enter(const Loading());
+    await _load();
+  }
+
+  /// Erases whatever pairing is saved, when the person asks after the store
+  /// failed to read or to erase it.
+  Future<void> eraseSaved() async {
+    final phase = _phase;
+    if (phase is! Start || (phase.notice != Notice.storeBusy && phase.notice != Notice.eraseFailed)) return;
+    _enter(const Loading());
+    _enter(await _erase(null) ? const Start() : const Start(Notice.eraseFailed));
+  }
+
+  void scan() {
+    final phase = _phase;
+    if (phase is Start || (phase is Pairing && phase.problem != null)) _enter(const Scanning());
+  }
+
+  /// Back to the start from the camera or from a pairing; a pairing still
+  /// waiting for the PC is dropped, and its answer changes nothing.
+  void cancel() {
+    if (_phase is! Scanning && _phase is! Pairing) return;
+    _endAttempt();
+    _enter(const Start());
+  }
+
+  /// A QR code the camera read.
+  void scanned(String text) {
+    final phase = _phase;
+    if (phase is! Scanning) return;
+    final ({String code, Map<String, dynamic> pc}) invite;
+    try {
+      invite = _readInvite(text);
+    } catch (_) {
+      if (!phase.notOurs) _enter(const Scanning(notOurs: true));
+      return;
+    }
+    unawaited(_pair(invite.code, SavedPairing.publicPart(invite.pc)));
+  }
+
+  Future<void> _pair(String code, Map<String, dynamic> pc) async {
+    final attempt = ++_attempt;
+    final digits = _random.nextInt(1000000).toString().padLeft(6, '0');
+    final Link link;
+    try {
+      link = _openLink(pc);
+    } catch (_) {
+      _enter(Pairing(digits, PairProblem.failed));
+      return;
+    }
+    _pairingLink = link;
+    _enter(Pairing(digits));
+    Reply? reply;
+    Object? failure;
+    try {
+      // The PC holds this request until the person there answers, for 60
+      // seconds at most; it goes once.
+      reply = await link.request('POST', '/api/pair', body: {'code': code, 'name': _deviceName, 'matchCode': digits});
+    } catch (error) {
+      failure = error;
+    }
+    if (attempt != _attempt || _disposed) return;
+    _pairingLink = null;
+    link.close();
+    final problem = reply == null
+        ? (_untrusted(failure) ? PairProblem.untrusted : PairProblem.unreachable)
+        : pairProblem(reply.status, reply.value);
+    if (problem != null) {
+      _enter(Pairing(digits, problem));
+      return;
+    }
+    final pairing = SavedPairing(pc, (reply!.value as Map)['token'] as String);
+    final bool saved;
+    try {
+      saved = await _locked(() async {
+        if (attempt != _attempt) return false;
+        await _store.save(pairing);
+        return true;
+      });
+    } catch (_) {
+      if (attempt == _attempt) _enter(Pairing(digits, PairProblem.failed));
+      return;
+    }
+    if (attempt != _attempt) {
+      // Cancelled while it was being saved: no later launch opens it.
+      if (saved) await _erase(pairing.token);
+      return;
+    }
+    _open(pairing);
+  }
+
+  void _endAttempt() {
+    _attempt++;
+    _pairingLink?.close();
+    _pairingLink = null;
+  }
+
+  void _open(SavedPairing pairing) {
+    final Link link;
+    try {
+      link = _openLink(pairing.pc);
+    } catch (_) {
+      _enter(const Loading());
+      unawaited(_erase(pairing.token).then((erased) => _enter(Start(erased ? Notice.unreadable : Notice.eraseFailed))));
+      return;
+    }
+    _paired = pairing;
+    _line = _Line(link);
+    _compatible = null;
+    _enter(Paired(++_session, PcRoute.connecting));
+  }
+
+  /// The bridge for the page of pairing [session]: it sends with this phone's
+  /// token, which stays here. A page of an earlier pairing gets a closed one.
+  PhoneBridge attachPage(int session, RunScript run) {
+    final bridge = PhoneBridge(
+      send: (method, path, body) => _sendFor(session, method, path, body),
+      run: run,
+      onUnauthorized: () => unawaited(_lost(session)),
+      onOutcome: (failure) => _outcome(session, failure),
+      canWrite: () => _isSession(session) && _compatible == true,
+    );
+    if (!_isSession(session)) {
+      bridge.close();
+      return bridge;
+    }
+    _bridge?.close();
+    _bridge = bridge;
+    return bridge;
+  }
+
+  bool _isSession(int session) {
+    final phase = _phase;
+    return phase is Paired && phase.session == session && !_disposed;
+  }
+
+  Future<Reply> _sendFor(int session, String method, String path, Map<String, dynamic>? body) async {
+    final line = _line;
+    final pairing = _paired;
+    if (!_isSession(session) || line == null || pairing == null) throw StateError('not paired');
+    // The PC keeps a pairing it just allowed in memory until its first
+    // authorized status, and refuses any other request of it with the 401 a
+    // removed phone gets. A read sent before a status of this pairing was
+    // answered cannot tell the two apart.
+    final unconfirmed = method == 'GET' && path != '/api/status' && _compatible == null;
+    final reply = await _request(session, line, pairing, method, path, body);
+    if (_reapproval(reply)) {
+      _hold(session);
+      return (status: 0, value: null);
+    }
+    if (unconfirmed && reply.status == 401) {
+      // A status decides, the one in flight or one asked now; the page
+      // hears that this read got no answer.
+      if (_isSession(session) && _statusAsks == 0) unawaited(_askStatus(session));
+      return (status: 0, value: null);
+    }
+    if (method != 'GET' || reply.status != 200 || !_isSession(session)) return reply;
+    if (path == '/api/status') return (status: reply.status, value: _readStatus(session, pairing, reply.value));
+    // The page asks for the status once, as it opens: when that went
+    // unanswered, a read the PC answers is the moment to ask again.
+    if (_compatible == null && _statusAsks == 0) unawaited(_askStatus(session));
+    return reply;
+  }
+
+  Future<Reply> _request(
+    int session,
+    _Line line,
+    SavedPairing pairing,
+    String method,
+    String path,
+    Map<String, dynamic>? body,
+  ) async {
+    final status = method == 'GET' && path == '/api/status';
+    line.busy++;
+    if (status) _statusAsks++;
+    try {
+      return await line.link.request(method, path, token: pairing.token, body: body);
+    } finally {
+      line.busy--;
+      line.closeIfIdle();
+      if (status && _isSession(session)) _statusAsks--;
+    }
+  }
+
+  /// The app's own status request of pairing [session]. Its answer counts as
+  /// the page's would, a 401 included, and reaches no page; with no answer,
+  /// the next read the PC answers, or refuses before any status, asks again.
+  Future<void> _askStatus(int session) async {
+    final pairing = _paired!;
+    final Reply reply;
+    try {
+      reply = await _request(session, _line!, pairing, 'GET', '/api/status', null);
+    } catch (error) {
+      _outcome(session, error);
+      return;
+    }
+    if (!_isSession(session)) return;
+    if (reply.status == 401) {
+      await _lost(session);
+      return;
+    }
+    if (_reapproval(reply)) {
+      _hold(session);
+      return;
+    }
+    _outcome(session, null);
+    if (reply.status == 200) _readStatus(session, pairing, reply.value);
+  }
+
+  /// An authorized status of this pairing, read over its pinned connection:
+  /// the protocol level it speaks and the routes it is reachable by now. The
+  /// page gets the status without the routes.
+  Object? _readStatus(int session, SavedPairing pairing, Object? value) {
+    final compatible = value is Map<String, dynamic> && value['appProtocol'] == appProtocol;
+    if (_compatible != compatible) {
+      _compatible = compatible;
+      final phase = _phase as Paired;
+      _enter(Paired(session, phase.route, incompatible: !compatible));
+    }
+    if (value is! Map<String, dynamic>) return value;
+    if (compatible) _adoptRoutes(session, pairing, value['appRoutes']);
+    return Map.of(value)..remove('appRoutes');
+  }
+
+  /// New addresses for the same PC: the identity (`v`, `cert`) never changes
+  /// here, a route that is missing or malformed keeps the one saved, and
+  /// requests already on the old connection finish there.
+  void _adoptRoutes(int session, SavedPairing pairing, Object? routes) {
+    if (routes is! Map || _paired != pairing) return;
+    final merged = Map<String, dynamic>.of(pairing.pc);
+    for (final key in const ['direct', 'tailnet', 'relay']) {
+      final route = routes[key];
+      if (route is String && route.isNotEmpty && route.length <= 255 && !route.contains(RegExp(r'\s'))) {
+        merged[key] = route;
+      }
+    }
+    if (mapEquals(merged, pairing.pc)) return;
+    final Link link;
+    try {
+      link = _openLink(merged);
+    } catch (_) {
+      return;
+    }
+    final updated = SavedPairing(merged, pairing.token);
+    final old = _line!..retired = true;
+    _retired.add(old);
+    old.closeIfIdle();
+    _line = _Line(link);
+    _paired = updated;
+    unawaited(
+      _locked(() async {
+        if (_isSession(session) && _paired == updated) await _store.save(updated);
+      }).catchError((Object _) {}),
+    );
+  }
+
+  /// How a request of pairing [session] ended: [failure] is null when the PC
+  /// answered, else what the connection threw.
+  void _outcome(int session, Object? failure) {
+    if (!_isSession(session)) return;
+    final route = _routeAfter(failure);
+    final phase = _phase as Paired;
+    if (phase.route != route) _enter(Paired(session, route, incompatible: phase.incompatible));
+  }
+
+  PcRoute _routeAfter(Object? failure) => failure != null
+      ? (_untrusted(failure) ? PcRoute.untrusted : PcRoute.offline)
+      : switch (_line?.link.route) {
+          'direct' => PcRoute.direct,
+          'tailnet' => PcRoute.tailnet,
+          'relay' => PcRoute.relay,
+          _ => PcRoute.connecting,
+        };
+
+  bool _isHeld(int session) {
+    final phase = _phase;
+    return phase is Reapproval && phase.session == session && !_disposed;
+  }
+
+  /// The PC holds pairing [session] until the person there approves the
+  /// phone again: its page and bridge close, and the token and the
+  /// connection stay for a status the person asks for.
+  void _hold(int session) {
+    if (!_isSession(session)) return;
+    _bridge?.close();
+    _bridge = null;
+    _compatible = null;
+    _statusAsks = 0;
+    _enter(Reapproval(++_session));
+  }
+
+  /// One status of the pairing the PC holds, when the person asks: a 200
+  /// opens a new page of it, a 401 forgets the PC as any 401 does, and any
+  /// other end keeps it held and says why. One at a time.
+  Future<void> checkApproval() async {
+    final phase = _phase;
+    final line = _line;
+    final pairing = _paired;
+    if (phase is! Reapproval || phase.checking || line == null || pairing == null) return;
+    final session = phase.session;
+    _enter(Reapproval(session, checking: true, check: phase.check));
+    Reply? reply;
+    Object? failure;
+    try {
+      reply = await _request(session, line, pairing, 'GET', '/api/status', null);
+    } catch (error) {
+      failure = error;
+    }
+    if (!_isHeld(session)) return;
+    if (reply == null) {
+      _enter(Reapproval(session, check: _untrusted(failure) ? ApprovalCheck.untrusted : ApprovalCheck.unreachable));
+    } else if (reply.status == 200) {
+      _resume(pairing, reply.value);
+    } else if (reply.status == 401) {
+      await _lost(session);
+    } else {
+      _enter(Reapproval(session, check: _reapproval(reply) ? ApprovalCheck.waiting : ApprovalCheck.failed));
+    }
+  }
+
+  /// The PC answered a status asked while it held the pairing: a new page of
+  /// the pairing opens with nothing of the one before, and that status
+  /// decides its writes and routes as any status does.
+  void _resume(SavedPairing pairing, Object? value) {
+    _statusAsks = 0;
+    final session = ++_session;
+    _enter(Paired(session, _routeAfter(null)));
+    _readStatus(session, pairing, value);
+  }
+
+  /// The PC answered 401: it removed this phone.
+  Future<void> _lost(int session) async {
+    if (!_isSession(session) && !_isHeld(session)) return;
+    final token = _paired?.token;
+    _closeSession();
+    _enter(const Loading());
+    _enter(Start(await _erase(token) ? Notice.removed : Notice.eraseFailed));
+  }
+
+  /// The person forgets the PC on this phone.
+  Future<void> forget() async {
+    if (_phase is! Paired && _phase is! Reapproval) return;
+    final token = _paired?.token;
+    _closeSession();
+    _enter(const Loading());
+    _enter(await _erase(token) ? const Start() : const Start(Notice.eraseFailed));
+  }
+
+  void _closeSession() {
+    _session++;
+    _bridge?.close();
+    _bridge = null;
+    _line?.close();
+    _line = null;
+    for (final line in _retired) {
+      line.close();
+    }
+    _retired.clear();
+    _paired = null;
+    _compatible = null;
+    _statusAsks = 0;
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    _pairingLink?.close();
+    _pairingLink = null;
+    _closeSession();
+    super.dispose();
+  }
+}

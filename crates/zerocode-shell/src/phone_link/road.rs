@@ -29,7 +29,7 @@ pub(super) const CANCELLED: &str = "tls-cancelled";
 pub(super) const BUSY: &str = "tls-busy";
 
 /// How long a connection has to finish its TLS handshake.
-const HANDSHAKE_WAIT: Duration = Duration::from_secs(10);
+pub(super) const HANDSHAKE_WAIT: Duration = Duration::from_secs(10);
 
 /// One of [`tls::open`]'s codes, as one of the pane's five words. Nothing of
 /// the path, the key or the error underneath goes further.
@@ -52,14 +52,29 @@ pub(super) struct Serving {
     /// `https://host[:port]`.
     pub(super) origin: String,
     pub(super) core: Arc<Core>,
+    /// The phone app's road: what its status and QR read while it serves.
+    pub(super) app: Option<Arc<super::app::Live>>,
 }
+
+/// A phone app road's whole work: its direct seat and its relay, ended
+/// together when dropped.
+pub(super) type Task = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
 
 enum State {
     Off,
     /// A start is picking its certificate; the number names that start.
     Opening(u64),
     On(Serving, tauri::async_runtime::JoinHandle<()>),
+    /// The window's close ended the phone app's road: nothing serves, and
+    /// nothing will. Its core, closed, waits here for the window's clean
+    /// exit to seal its book ([`Roads::seal_at_clean_exit`]), until a change
+    /// in its phones' trust or the person's off takes it.
+    AppClosed(Option<Arc<Core>>),
 }
+
+/// The window's close ended the phone app's road, so a change in its
+/// phones' trust has no book left to take it ([`Roads::serving_unless_app_closed`]).
+pub(super) struct AppClosed;
 
 /// What turning the TLS road off found.
 pub(super) enum Off {
@@ -152,7 +167,43 @@ impl Roads {
             Arc::clone(&core),
             window,
         ));
-        *state = State::On(Serving { mode, origin, core }, task);
+        *state = State::On(
+            Serving {
+                mode,
+                origin,
+                core,
+                app: None,
+            },
+            task,
+        );
+        Ok(())
+    }
+
+    /// A phone app start's last step: `arm` writes the road down and `task`
+    /// serves — unless the road was turned off meanwhile, or the window began
+    /// to close. Then nothing is armed and `task` is dropped unstarted. An
+    /// arm that fails leaves the road off.
+    pub(super) fn finish_app(
+        &self,
+        start: u64,
+        serving: Serving,
+        task: Task,
+        arm: impl FnOnce() -> Result<(), &'static str>,
+    ) -> Result<(), &'static str> {
+        let mut state = self.state();
+        let ours = matches!(*state, State::Opening(standing) if standing == start);
+        if !ours || self.closing.load(Ordering::SeqCst) {
+            if ours {
+                *state = State::Off;
+            }
+            return Err(CANCELLED);
+        }
+        if let Err(word) = arm() {
+            *state = State::Off;
+            return Err(word);
+        }
+        let task = tauri::async_runtime::spawn(task);
+        *state = State::On(serving, task);
         Ok(())
     }
 
@@ -164,30 +215,102 @@ impl Roads {
         }
     }
 
+    /// [`Self::serving`], read for a change in a phone's trust: once the
+    /// window's close has ended the phone app's road, that and not "none",
+    /// so the change is never taken for the Tailscale road's. The change
+    /// takes that road's closed core with it, under the road's own lock, so
+    /// the window's clean exit seals no book whose trust it ends.
+    pub(super) fn serving_unless_app_closed(&self) -> Result<Option<Serving>, AppClosed> {
+        match &mut *self.state() {
+            State::On(serving, _) => Ok(Some(serving.clone())),
+            State::AppClosed(closed) => {
+                *closed = None;
+                Err(AppClosed)
+            }
+            _ => Ok(None),
+        }
+    }
+
     /// A TLS road serves or opens.
     pub(super) fn engaged(&self) -> bool {
-        !matches!(*self.state(), State::Off)
+        !matches!(*self.state(), State::Off | State::AppClosed(_))
+    }
+
+    /// [`Self::turn_off_with`], with nothing after.
+    #[cfg(test)]
+    pub(super) fn turn_off(&self) -> Off {
+        self.turn_off_with(|| {})
     }
 
     /// Turn the TLS road off: a start still picking is cancelled; a road
     /// that serves stops accepting, drops every connection and closes its
-    /// book, so no token or grant of it opens anything again.
-    pub(super) fn turn_off(&self) -> Off {
-        let was = std::mem::replace(&mut *self.state(), State::Off);
-        match was {
-            State::Off => Off::Already,
-            State::Opening(_) => Off::Stopped(None),
-            State::On(serving, task) => {
-                task.abort();
-                Off::Stopped(serving.core.close())
-            }
+    /// book, so no token or grant of it opens anything again. Then `after`
+    /// runs before any start may arm again: the person's off is written
+    /// down where no new start lands in between.
+    pub(super) fn turn_off_with(&self, after: impl FnOnce()) -> Off {
+        self.stop(false, after)
+    }
+
+    /// The window is closing: the road goes off and stays off. A phone app
+    /// road it ends is remembered as ended
+    /// ([`Self::serving_unless_app_closed`]), and its core, closed, is kept
+    /// for the window's clean exit to seal ([`Self::seal_at_clean_exit`]);
+    /// a second close keeps it as the first left it.
+    pub(super) fn shut_for_exit(&self) -> Off {
+        self.closing.store(true, Ordering::SeqCst);
+        self.stop(true, || {})
+    }
+
+    /// The window's clean exit, its last step: the phone app road its close
+    /// ended has its book sealed as the window left it
+    /// ([`Core::seal_closed`]) — the one seal its phones come back under as
+    /// they were, which a close that never gets here, the person's off and
+    /// a change in their trust never leave. Once, and under the road's own
+    /// lock, so an off or a change after it takes that seal away again.
+    pub(super) fn seal_at_clean_exit(&self) {
+        let mut state = self.state();
+        if let State::AppClosed(closed) = &mut *state
+            && let Some(core) = closed.take()
+        {
+            core.seal_closed();
         }
     }
 
-    /// The window is closing: the road goes off and stays off.
+    /// The window's whole close, as a clean exit runs it:
+    /// [`Self::shut_for_exit`], then [`Self::seal_at_clean_exit`].
+    #[cfg(test)]
     pub(super) fn shut(&self) -> Off {
-        self.closing.store(true, Ordering::SeqCst);
-        self.turn_off()
+        let off = self.shut_for_exit();
+        self.seal_at_clean_exit();
+        off
+    }
+
+    /// Turn the road off, then `after`, under the road's own lock. The
+    /// window's close (`shut_for_exit`) keeps the core of the phone app road
+    /// it ends for the clean exit to seal, and a second close keeps it
+    /// still; the person's off takes it before `after`, so nothing seals the
+    /// book after the off.
+    fn stop(&self, shut: bool, after: impl FnOnce()) -> Off {
+        let mut state = self.state();
+        let was = std::mem::replace(&mut *state, State::Off);
+        let off = match was {
+            State::Off => Off::Already,
+            State::AppClosed(closed) => {
+                *state = State::AppClosed(closed.filter(|_| shut));
+                Off::Already
+            }
+            State::Opening(_) => Off::Stopped(None),
+            State::On(serving, task) => {
+                task.abort();
+                let waited = serving.core.close();
+                if shut && serving.app.is_some() {
+                    *state = State::AppClosed(Some(serving.core));
+                }
+                Off::Stopped(waited)
+            }
+        };
+        after();
+        off
     }
 }
 
@@ -226,7 +349,7 @@ pub(super) async fn serve_tls(
                 connections.spawn(async move {
                     let handshake = tokio::time::timeout(HANDSHAKE_WAIT, acceptor.accept(stream));
                     if let Ok(Ok(stream)) = handshake.await {
-                        server::serve_connection(stream, core, window).await;
+                        server::serve_seat(stream, core, window).await;
                     }
                     drop(permit);
                 });
@@ -752,6 +875,77 @@ mod tests {
             1,
             "work after the road closed"
         );
+    }
+
+    /// A listener that restarts while a pairing waits for the person drops
+    /// that pairing's connection, and the pairing stops waiting with it: its
+    /// card closes, its code stays spent and its id answers nothing. The
+    /// next phone reaches the person on the listener that serves next,
+    /// rather than being told another pairing waits.
+    #[tokio::test]
+    async fn a_pairing_dropped_with_its_listener_stops_waiting_and_lets_the_next_one_in() {
+        let cert = tls::TestCert::new(&[NAME]);
+        let (core, pc, port, task) = serve(tls::LAN, &cert, Duration::from_secs(60));
+        let pair = format!(
+            "POST /api/pair HTTP/1.1\r\nHost: {NAME}:{port}\r\nOrigin: https://{NAME}:{port}\r\n\
+             Content-Type: application/json"
+        );
+        core.pairing.lock().unwrap().issue_exact("ABCD2345", 1_000);
+        let code = r#"{"code":"ABCD2345","name":"Fixture phone","matchCode":"042917"}"#.to_string();
+        let dropped = tokio::spawn(ask(
+            local(port),
+            cert.ca.clone(),
+            pair.clone(),
+            code.clone(),
+        ));
+        let shown = card(&pc, 0).await;
+
+        // The listener restarts: its task ends, and every connection it
+        // held ends with it.
+        task.abort();
+        let _ = task.await;
+        assert_eq!(dropped.await.unwrap().0, 0, "a dropped pairing answered");
+        for _ in 0..500 {
+            if pc.closed.lock().unwrap().contains(&shown.id) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            pc.closed.lock().unwrap().contains(&shown.id),
+            "the dropped pairing's card stayed open"
+        );
+
+        // The same road on a new listener, as a seat binds again at a new
+        // address: a phone still names the road's own origin.
+        let (endpoint, again) = seat(tls::LAN, &cert);
+        let window: Arc<dyn Window> = pc.clone();
+        let task = tokio::spawn(serve_tls(
+            endpoint.listener,
+            endpoint.acceptor,
+            tls::LAN,
+            Arc::clone(&core),
+            window,
+        ));
+        assert_eq!(
+            word(&ask(local(again), cert.ca.clone(), pair.clone(), code).await),
+            (410, "no code"),
+            "the dropped pairing's code was not spent once and for all"
+        );
+        core.pairing.lock().unwrap().issue_exact("WXYZ6789", 1_000);
+        let next = r#"{"code":"WXYZ6789","name":"Next phone","matchCode":"135790"}"#.to_string();
+        let waiting = tokio::spawn(ask(local(again), cert.ca.clone(), pair, next));
+        let second = card(&pc, 1).await;
+        assert_ne!(second.id, shown.id, "a card id was used twice");
+        assert!(
+            !core.answer_pairing(&shown.id, true),
+            "the dropped pairing's id still answered"
+        );
+        assert!(core.answer_pairing(&second.id, true));
+        let (status, paired) = waiting.await.unwrap();
+        assert_eq!(status, 200, "{paired}");
+        assert_eq!(core.book.lock().unwrap().devices.len(), 1);
+        task.abort();
     }
 
     /// The relay road over a real TCP passthrough: the relay carries only

@@ -4386,6 +4386,9 @@ impl exit_runtime::Terminating for ExitSteps<'_> {
                 &format!("crash clean-exit: {error}"),
             );
         }
+        // Last: the phone app's phones come back as they were only after an
+        // exit that got this far, and wait for this PC after any other.
+        phone_link::clean_exit();
     }
 }
 

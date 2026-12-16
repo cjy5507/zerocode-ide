@@ -1,0 +1,35 @@
+name: zeroide_mobile
+description: "ZeroIDE Mobile, the installed phone app for the ZeroIDE window."
+publish_to: 'none'
+
+version: 0.1.0+1
+
+environment:
+  sdk: ^3.11.5
+  flutter: ">=3.41.7"
+
+dependencies:
+  flutter:
+    sdk: flutter
+  flutter_localizations:
+    sdk: flutter
+  # Hashes the page's inline blocks for its CSP; only bin/bundle_web.dart uses it.
+  crypto: ^3.0.6
+  flutter_secure_storage: ^11.2.0
+  mobile_scanner: ^7.5.1
+  webview_flutter: ^4.13.1
+  webview_flutter_android: ^4.11.0
+  webview_flutter_wkwebview: ^3.24.5
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0
+
+flutter:
+  uses-material-design: true
+  assets:
+    # Replaced at every build by ui/phone from this checkout; see bin/bundle_web.dart.
+    - path: assets/phone_page.html
+      transformers:
+        - package: zeroide_mobile:bundle_web

@@ -12,7 +12,8 @@
 // that did not change; a row changing while another is typed in; and a tapped
 // notice, in a window already open and in a new one. The service worker's half
 // of that tap runs in a page with stand-ins for its clients.
-import { readFile } from "node:fs/promises";
+import { cp, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { runInNewContext } from "node:vm";
@@ -148,7 +149,7 @@ function planDraws(values) {
 
 async function heldPhone(browser, {
   token = "fixture-token", path = "/", worker = false, viewport = { width: 390, height: 844 }, colorScheme,
-  locale = "ko-KR", draws = null,
+  locale = "ko-KR", draws = null, app = false,
 } = {}) {
   const context = await browser.newContext({ viewport, locale, ...(colorScheme ? { colorScheme } : {}) });
   const page = await context.newPage();
@@ -159,6 +160,13 @@ async function heldPhone(browser, {
   if (token) await page.addInitScript((value) => localStorage.setItem("zerocode.phone.token", value), token);
   await page.addInitScript(holdFetch, worker);
   if (draws) await page.addInitScript(planDraws, draws);
+  // The app's channel, set on a page the app did not open.
+  if (app) {
+    await page.addInitScript(() => {
+      window.__throughApp = [];
+      window.ZeroIDEApp = { postMessage: (text) => window.__throughApp.push(text) };
+    });
+  }
   await page.route(`${ORIGIN}/**`, async (route) => {
     const file = FILES[new URL(route.request().url()).pathname];
     if (!file) return route.fulfill({ status: 404, body: "" });
@@ -336,6 +344,102 @@ const stopView = (page) => page.evaluate(() => {
     revoked: document.getElementById("phone-instruct-note").hidden ? "" : document.getElementById("phone-instruct-note").textContent,
   };
 });
+
+/* ---- the installed app's page ---------------------------------------------
+ *
+ * The app (mobile/) opens these files from its own bundle — a local file, or
+ * a string loaded as about:blank — with one channel, `ZeroIDEApp`, set before
+ * the page's scripts run, as webview_flutter's JavaScriptChannel sets it. A
+ * stand-in channel here keeps each message the page posts, and the check
+ * answers through `zeroideReply` as the native side would. The page also
+ * meets no fetch, no storage, no service worker and no `randomUUID`: each one
+ * it touches is counted. */
+function appChannel() {
+  window.__sent = [];
+  window.__posted = [];
+  window.__touched = { fetch: 0, storage: 0, worker: 0 };
+  window.ZeroIDEApp = {
+    postMessage(text) {
+      window.__posted.push(typeof text);
+      window.__sent.push(JSON.parse(text));
+    },
+  };
+  window.fetch = () => {
+    window.__touched.fetch += 1;
+    return Promise.reject(new TypeError("the app's page fetches nothing"));
+  };
+  for (const name of ["getItem", "setItem", "removeItem", "clear", "key"]) {
+    const real = Storage.prototype[name];
+    Storage.prototype[name] = function (...args) {
+      window.__touched.storage += 1;
+      return real.apply(this, args);
+    };
+  }
+  const container = new EventTarget();
+  container.register = () => {
+    window.__touched.worker += 1;
+    return Promise.resolve({});
+  };
+  Object.defineProperty(navigator, "serviceWorker", { value: container, configurable: true });
+  Object.defineProperty(Crypto.prototype, "randomUUID", { value: undefined, configurable: true });
+}
+
+/* The bundle as the app carries it: the page's files side by side, the
+ * page's root-absolute addresses made relative so a file:// page finds them. */
+async function appBundle() {
+  const dir = await mkdtemp(join(tmpdir(), "phone-app-"));
+  for (const [path, [file]] of Object.entries(FILES)) {
+    if (path === "/") continue;
+    await cp(join(UI, file), join(dir, path.slice(1)));
+  }
+  const page = await readFile(join(UI, "phone/index.html"), "utf8");
+  await writeFile(join(dir, "index.html"), page.replace(/(href|src)="\//g, '$1="./'));
+  return dir;
+}
+
+/* The same page as one string, as `loadHtmlString` opens it at about:blank:
+ * styles and scripts inline, the channel first. */
+async function appString() {
+  const read = (file) => readFile(join(UI, file), "utf8");
+  const [page, tokens, styles, words, code] = await Promise.all(
+    ["phone/index.html", "tokens.css", "phone/phone.css", "phone/phone-i18n.js", "phone/phone.js"].map(read),
+  );
+  return page
+    .replace(/<link rel="stylesheet" href="\/tokens.css" \/>/, () => `<style>${tokens}</style>`)
+    .replace(/<link rel="stylesheet" href="\/phone.css" \/>/, () => `<style>${styles}</style>`)
+    .replace(/<link rel="(manifest|icon)"[^>]*>/g, "")
+    .replace(/<script src="\/phone(-i18n)?.js" defer><\/script>/g, "")
+    .replace("</body>", () => `<script>(${appChannel})();</script><script>${words}</script><script>${code}</script></body>`);
+}
+
+async function appPhone(browser, {
+  bundle, string = null, viewport = { width: 390, height: 844 }, colorScheme, channel = true,
+} = {}) {
+  const context = await browser.newContext({ viewport, locale: "ko-KR", ...(colorScheme ? { colorScheme } : {}) });
+  const page = await context.newPage();
+  const faults = [];
+  page.on("pageerror", (error) => faults.push(String(error)));
+  if (channel && !string) await page.addInitScript(appChannel);
+  await page.clock.install({ time: new Date(NOW - 1000) });
+  await page.clock.pauseAt(new Date(NOW));
+  if (string) await page.setContent(string);
+  else await page.goto(pathToFileURL(join(bundle, "index.html")).href);
+  // Answers the oldest message on `path` not yet answered, once one is there.
+  const answer = async (path, status, value) => {
+    await page.waitForFunction((want) => window.__sent.some((one) => one.path === want && !one.answered), path, { timeout: 3000 });
+    await page.evaluate(([want, code, body]) => {
+      const one = window.__sent.find((message) => message.path === want && !message.answered);
+      one.answered = true;
+      window.zeroideReply(one.id, code, body);
+    }, [path, status, value]);
+    await page.clock.runFor(1);
+  };
+  const sent = () => page.evaluate(() => window.__sent.map(({ answered: _, ...message }) => message));
+  const touched = () => page.evaluate(() => window.__touched);
+  return { context, page, faults, answer, sent, touched, close: () => context.close() };
+}
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 
 export async function testPhonePage(browser, ok) {
   {
@@ -1839,6 +1943,218 @@ export async function testPhonePage(browser, ok) {
       } finally { await phone.close(); }
     }
   });
+
+  const bundle = await appBundle();
+  try {
+    await scene(ok, "the installed app's page reads, instructs and stops through its channel alone", async () => {
+      const phone = await appPhone(browser, { bundle });
+      const { page } = phone;
+      try {
+        await phone.answer("/api/status", 200, { version: "test", name: "desk", vapidPublicKey: "BAAA" });
+        await phone.answer("/api/panes", 200, instructList(NOW, [keyed(running(12)), asking(11, "qa")], { canAnswer: true }));
+        const first = await phone.sent();
+        const seen = await shown(page);
+        const opened = await page.evaluate(() => {
+          const reply = Object.getOwnPropertyDescriptor(window, "zeroideReply");
+          return {
+            protocol: location.protocol,
+            machine: document.getElementById("phone-machine").textContent,
+            rows: document.querySelectorAll("#phone-groups .phone-row").length,
+            posted: window.__posted,
+            reply: { writable: reply?.writable, configurable: reply?.configurable },
+          };
+        });
+        ok("a page the app opens from its bundle posts its first reads as JSON text — GET status, then GET panes, ids 1 and 2 and a null body",
+          opened.protocol === "file:" && opened.posted.every((kind) => kind === "string") && JSON.stringify(first) === JSON.stringify([
+            { id: 1, method: "GET", path: "/api/status", body: null },
+            { id: 2, method: "GET", path: "/api/panes", body: null },
+          ]), JSON.stringify({ first, opened }));
+        ok("the app's page shows the PC's list and name, never the pairing, notification or install card, and its reply door cannot be replaced",
+          seen["phone-list"] && !seen["phone-pair"] && !seen["phone-notify"] && !seen["phone-install"]
+            && opened.machine === "desk" && opened.rows === 2 && opened.reply.writable === false && opened.reply.configurable === false,
+          JSON.stringify({ seen, opened }));
+
+        await openOrder(page, "term-12");
+        await page.locator(`${order("term-12")} input[value="pc"]`).check();
+        const box = page.locator(`${order("term-12")} .phone-order-text`);
+        await box.fill("빌드를 다시 돌려 줘");
+        await box.evaluate((node) => node.dispatchEvent(new KeyboardEvent("keydown", {
+          key: "Enter", isComposing: true, bubbles: true, cancelable: true,
+        })));
+        const composing = (await phone.sent()).filter((one) => one.path === "/api/cu/instruct").length;
+        await page.locator(`${order("term-12")} .phone-order-send`).click();
+        await page.waitForFunction(() => window.__sent.some((one) => one.path === "/api/cu/instruct"));
+        const posted = (await phone.sent()).filter((one) => one.path === "/api/cu/instruct");
+        ok("an instruction through the app goes once with its row's key, the place chosen and its words, under a UUID drawn without randomUUID — and the Enter that closes a syllable sends nothing",
+          composing === 0 && posted.length === 1 && posted[0].method === "POST" && posted[0].id > 2
+            && posted[0].body.pane === "term-12" && posted[0].body.instructKey === "key-term-12"
+            && posted[0].body.target === "pc" && posted[0].body.text === "빌드를 다시 돌려 줘" && UUID.test(posted[0].body.requestId),
+          JSON.stringify({ composing, posted }));
+
+        await phone.answer("/api/cu/instruct", 0, null);
+        const unsure = await orderView(page, "term-12");
+        const unsureWords = await said(page, "instruct.unsure");
+        await page.clock.runFor(5000);
+        const ticked = await phone.sent();
+        await phone.answer("/api/panes", 200, instructList(NOW + 5000, [keyed(running(12)), asking(11, "qa")], { canAnswer: true }));
+        await page.locator(`${order("term-12")} .phone-order-send`).click();
+        const again = (await phone.sent()).filter((one) => one.path === "/api/cu/instruct");
+        ok("a send the app could not deliver says its fate is unknown; only the timer's read goes after it, and the person's next press carries the same request id",
+          unsure.note === unsureWords && ticked.filter((one) => one.path === "/api/cu/instruct").length === 1
+            && ticked.filter((one) => one.path === "/api/panes").length === 2 && again.length === 2
+            && again[1].body.requestId === again[0].body.requestId,
+          JSON.stringify({ note: unsure.note, ticked: ticked.map((one) => one.path), again: again.map((one) => one.body.requestId) }));
+        await phone.answer("/api/cu/instruct", 200, { accepted: true });
+        const accepted = await orderView(page, "term-12");
+        ok("the PC's receipt through the app empties the box and says it was handed to the agent",
+          accepted.note === await said(page, "instruct.accepted") && accepted.text === "", JSON.stringify(accepted));
+
+        await page.locator("#phone-cu-stop").click();
+        await page.waitForFunction(() => window.__sent.some((one) => one.path === "/api/cu/stop"));
+        const stopSent = (await phone.sent()).filter((one) => one.path === "/api/cu/stop");
+        await page.clock.runFor(60_000);
+        const unheard = await stopView(page);
+        await page.evaluate(() => {
+          const stop = window.__sent.find((one) => one.path === "/api/cu/stop");
+          window.zeroideReply(stop.id, 200, { stopped: true });
+        });
+        const late = await stopView(page);
+        ok("a request the app never answers ends after a minute as one unheard, and its late reply changes nothing",
+          stopSent.length === 1 && JSON.stringify(stopSent[0].body) === "{}" && unheard.state === await said(page, "cu.failed")
+            && unheard.blocked === "false" && late.state === unheard.state,
+          JSON.stringify({ stopSent, unheard, late }));
+
+        const stray = await page.evaluate(() => {
+          const before = document.getElementById("phone-groups").innerHTML;
+          let replaced = "kept";
+          try { window.zeroideReply = () => {}; } catch { replaced = "refused"; }
+          for (const args of [[99_999, 200, { panes: [] }], ["3", 200, {}], [-1, 200, {}], [1.5, 200, {}], []]) window.zeroideReply(...args);
+          return { same: document.getElementById("phone-groups").innerHTML === before, replaced, own: window.zeroideReply.length === 3 };
+        });
+        ok("replies for no request waiting, or with no whole positive id, change nothing", stray.same && stray.own, JSON.stringify(stray));
+
+        await phone.answer("/api/panes", 200, instructList(NOW + 70_000, [keyed(running(12))], { canInstruct: false }));
+        const withdrawn = await stopView(page);
+        ok("a list through the app that withdraws instructions says so and drops the stop",
+          withdrawn.revoked === await said(page, "instruct.revoked") && !withdrawn.shown, JSON.stringify(withdrawn));
+
+        await phone.answer("/api/panes", 401, { error: "unauthorized" });
+        const cleared = await page.evaluate(() => ({
+          rows: document.querySelectorAll("#phone-groups .phone-row").length,
+          machine: document.getElementById("phone-machine").textContent,
+          updated: document.getElementById("phone-updated").textContent,
+        }));
+        const afterGone = await shown(page);
+        const count = (await phone.sent()).length;
+        await phone.answer("/api/panes", 200, instructList(NOW + 75_000, [keyed(running(12)), asking(11, "qa")], { canAnswer: true }));
+        await page.clock.runFor(15_000);
+        await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+        const later = await page.evaluate(() => document.querySelectorAll("#phone-groups .phone-row").length);
+        const finalCount = (await phone.sent()).length;
+        ok("a 401 through the app clears the list and shows no pairing card; nothing is read again — not by the timer, a late reply or the page shown again",
+          cleared.rows === 0 && cleared.machine === "" && cleared.updated === "" && !afterGone["phone-list"] && !afterGone["phone-pair"]
+            && later === 0 && finalCount === count,
+          JSON.stringify({ cleared, afterGone, count, finalCount, later }));
+        const touched = await phone.touched();
+        ok("the app's page fetched nothing, touched no storage and registered no service worker",
+          touched.fetch === 0 && touched.storage === 0 && touched.worker === 0, JSON.stringify(touched));
+        ok("the app's page raised no page errors", phone.faults.length === 0, phone.faults.join("\n"));
+      } finally { await phone.close(); }
+    });
+
+    await scene(ok, "the app's page loaded as a string takes the channel at about:blank too", async () => {
+      const phone = await appPhone(browser, { string: await appString() });
+      try {
+        await phone.answer("/api/status", 200, { version: "test", name: "desk" });
+        await phone.answer("/api/panes", 200, listOf(NOW, false, [running(12)]));
+        const blank = await phone.page.evaluate(() => ({
+          href: location.href,
+          rows: document.querySelectorAll("#phone-groups .phone-row").length,
+          pair: getComputedStyle(document.getElementById("phone-pair")).display,
+        }));
+        const touched = await phone.touched();
+        ok("a page the app loads as a string at about:blank reads through the channel and shows no pairing card",
+          blank.href === "about:blank" && blank.rows === 1 && blank.pair === "none"
+            && touched.fetch === 0 && touched.storage === 0 && touched.worker === 0 && phone.faults.length === 0,
+          JSON.stringify({ blank, touched, faults: phone.faults }));
+      } finally { await phone.close(); }
+    });
+
+    await scene(ok, "a page the app did not open never takes its channel", async () => {
+      const served = await heldPhone(browser, { app: true });
+      try {
+        await paired(served, listOf(NOW, false, [running(12)]));
+        const browserSide = await served.page.evaluate(() => ({
+          throughApp: window.__throughApp.length,
+          reply: typeof window.zeroideReply,
+          status: window.__asked.find((call) => call.url === "/api/status")?.auth ?? "",
+          rows: document.querySelectorAll("#phone-groups .phone-row").length,
+        }));
+        ok("a page served over http with a channel set still reads with its own token by fetch and opens no reply door",
+          browserSide.throughApp === 0 && browserSide.reply === "undefined" && browserSide.status === "Bearer fixture-token" && browserSide.rows === 1,
+          JSON.stringify(browserSide));
+      } finally { await served.close(); }
+      const bare = await appPhone(browser, { bundle, channel: false });
+      try {
+        await bare.page.waitForFunction(() => !document.getElementById("phone-pair").hidden);
+        const local = await bare.page.evaluate(() => ({ reply: typeof window.zeroideReply, pair: getComputedStyle(document.getElementById("phone-pair")).display }));
+        ok("a local page with no channel stays the browser's: the pairing card, and no reply door",
+          local.reply === "undefined" && local.pair !== "none" && bare.faults.length === 0, JSON.stringify({ local, faults: bare.faults }));
+      } finally { await bare.close(); }
+    });
+
+    await scene(ok, "the app's page at 320px, dark and light, and after a 401", async () => {
+      const shots = process.env.PHONE_SHOTS;
+      for (const colorScheme of ["dark", "light"]) {
+        const phone = await appPhone(browser, { bundle, viewport: { width: 320, height: 640 }, colorScheme });
+        const { page } = phone;
+        try {
+          const long = { ...running(12), name: "a-very-long-worktree-folder-name-without-any-space" };
+          await phone.answer("/api/status", 200, { version: "test", name: "desk" });
+          await phone.answer("/api/panes", 200, instructList(NOW, [keyed(long), asking(11, "qa")], {
+            canAnswer: true,
+            cuTargets: [{ id: "dev-ios", label: "iPhone 15 Pro Max · 작업용 시험 기기" }, DEVICES[1]],
+          }));
+          await openOrder(page, "term-12");
+          await page.locator(`${order("term-12")} input[value="dev-ios"]`).check();
+          await page.locator(`${order("term-12")} .phone-order-text`).fill("사진 앱을 열고 가장 최근 사진을 확인해 줘");
+          const fit = await page.evaluate(() => {
+            const controls = [...document.querySelectorAll(
+              "#phone-cu-stop, #phone-groups .phone-order button, #phone-groups .phone-order-target, #phone-groups .phone-order-text",
+            )].filter((node) => node.getClientRects().length);
+            const boxes = controls.map((node) => node.getBoundingClientRect());
+            return {
+              theme: document.documentElement.dataset.theme,
+              wide: document.scrollingElement.scrollWidth,
+              inside: boxes.every((box) => box.left >= 0 && box.right <= innerWidth),
+              tall: boxes.every((box) => box.height >= 44),
+              count: boxes.length,
+            };
+          });
+          const cards = await shown(page);
+          ok(`the app's page at 320px (${colorScheme}) scrolls nowhere sideways, keeps every instruction control a 44px target and shows no browser card`,
+            fit.theme === colorScheme && fit.wide <= 320 && fit.inside && fit.tall && fit.count >= 7
+              && !cards["phone-pair"] && !cards["phone-notify"] && !cards["phone-install"], JSON.stringify({ fit, cards }));
+          await page.evaluate(() => scrollTo(0, 0));
+          if (shots) await page.screenshot({ path: join(shots, `phone-app-${colorScheme}-320.png`), fullPage: true });
+          await page.clock.runFor(5000);
+          await phone.answer("/api/panes", 401, { error: "unauthorized" });
+          const gone = await page.evaluate(() => ({
+            wide: document.scrollingElement.scrollWidth,
+            rows: document.querySelectorAll("#phone-groups .phone-row").length,
+            pair: getComputedStyle(document.getElementById("phone-pair")).display,
+            stop: getComputedStyle(document.getElementById("phone-cu")).display,
+          }));
+          if (shots) await page.screenshot({ path: join(shots, `phone-app-401-${colorScheme}-320.png`), fullPage: true });
+          ok(`after a 401 the app's page at 320px (${colorScheme}) stands empty: no rows, no stop, no pairing card, nothing sideways`,
+            gone.wide <= 320 && gone.rows === 0 && gone.pair === "none" && gone.stop === "none", JSON.stringify(gone));
+          ok(`the app's page at 320px (${colorScheme}) raises no page errors`, phone.faults.length === 0, phone.faults.join("\n"));
+        } finally { await phone.close(); }
+      }
+    });
+  } finally {
+    await rm(bundle, { recursive: true, force: true });
+  }
 }
 
 if (import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {

@@ -78,6 +78,20 @@ function remoteLinkProblemWords(problem, status) {
   }
 }
 
+/* The same refusals for the app road, which has no address, file or
+ * certificate of the person's to check. */
+function remoteLinkAppProblemWords(problem) {
+  switch (problem) {
+    case "tls-listen":
+      return t("settings.remoteLink.appListen", "이 PC에서 앱 연결을 받을 수 없습니다. 다른 프로그램이 포트를 쓰고 있는지 확인하세요.");
+    case "tls-address":
+    case "tls-certificate":
+      return t("settings.remoteLink.appFailed", "모바일 앱 연결을 켜지 못했습니다. 다시 켜 보세요.");
+    default:
+      return remoteLinkProblemWords(problem);
+  }
+}
+
 function remoteLinkRoad(status) {
   const tailscale = status?.tailscale ?? {};
   if (!tailscale.installed) {
@@ -113,16 +127,82 @@ function remoteLinkRoad(status) {
 }
 
 /* The road the pane shows: the one the link is on, or the one picked while it
- * is off. A status that names none is Tailscale's. */
+ * is off. A status that names none is Tailscale's. One that names a road this
+ * pane does not know is no road it can draw: nothing is picked or started for
+ * it, and a link on it can still be turned off. */
 function remoteLinkModeOf(status) {
-  const listed = status?.mode === "lan" || status?.mode === "relay" ? status.mode : "tailscale";
+  const named = status?.mode;
+  const listed = named === undefined || named === null || named === ""
+    ? "tailscale"
+    : ["tailscale", "lan", "relay", "app"].includes(named) ? named : "unknown";
   return status?.enabled ? listed : remoteLinkMode ?? listed;
 }
 
 function remoteLinkModeName(mode) {
   if (mode === "lan") return t("settings.remoteLink.modeLan", "같은 Wi-Fi");
   if (mode === "relay") return t("settings.remoteLink.modeRelay", "암호화 중계");
-  return "Tailscale";
+  if (mode === "app") return t("settings.remoteLink.modeApp", "모바일 앱");
+  if (mode === "tailscale" || mode === undefined || mode === null || mode === "") return "Tailscale";
+  return t("settings.remoteLink.modeUnknown", "알 수 없는 연결");
+}
+
+function remoteLinkUnknownRoad(status) {
+  if (status.enabled) {
+    return {
+      state: "unavailable",
+      summary: t("settings.remoteLink.on", "켜짐"),
+      words: t("settings.remoteLink.modeUnknownOn", "이 판이 모르는 연결 방식으로 켜져 있습니다. 끌 수는 있습니다. ZeroCode를 업데이트하세요."),
+      can: true,
+    };
+  }
+  return {
+    state: "disconnected",
+    summary: t("settings.remoteLink.off", "꺼짐"),
+    words: t("settings.remoteLink.modeUnknownOff", "이 PC가 마지막에 쓴 연결 방식을 이 판은 모릅니다. 켜려면 위에서 방식을 고르세요."),
+    can: false,
+  };
+}
+
+/* The app road says what this PC holds open for the installed app — an
+ * address on its private network, its own Tailscale address while
+ * Tailscale already runs here, a connection to a relay server someone set
+ * up — and never that a phone gets through, or that a relay is there to be
+ * had. A Tailscale address held open is no permission: only the devices of
+ * this PC's own Tailscale user pair through it. A status that does not
+ * name the Tailscale address reads as before. Its address is the native
+ * side's sentinel, never shown. */
+function remoteLinkAppRoad(status) {
+  if (!(status.enabled && status.listening)) {
+    return {
+      state: "disconnected",
+      summary: t("settings.remoteLink.off", "꺼짐"),
+      words: status.enabled ? "" : t("settings.remoteLink.appOffWords", "켜면 이 PC가 스스로 만든 인증서로 같은 네트워크에서 앱을 받고, 설정된 중계 서버가 있으면 그쪽으로도 연결합니다. 이 PC에서 Tailscale이 이미 실행 중이면 이 PC의 Tailscale 주소에서도 받으며, Tailscale 설정은 바꾸지 않습니다. 주소나 인증서를 고를 필요가 없습니다."),
+      can: true,
+    };
+  }
+  const direct = status.appDirect === true;
+  const relay = status.appRelay === true;
+  const tailnet = status.appTailnet === true;
+  const facts = [
+    direct
+      ? t("settings.remoteLink.appDirectOn", "같은 네트워크에서 받는 중")
+      : t("settings.remoteLink.appDirectOff", "같은 네트워크 주소 없음"),
+    relay
+      ? t("settings.remoteLink.appRelayOn", "중계 서버에 연결됨")
+      : t("settings.remoteLink.appRelayOff", "중계 서버 연결 없음"),
+  ];
+  if (tailnet) {
+    facts.push(t("settings.remoteLink.appTailnetOn", "이 PC의 Tailscale 주소에서 받는 중(이 PC와 같은 Tailscale 사용자의 기기만 등록)"));
+  }
+  if (!direct && !relay && !tailnet) {
+    facts.push(t("settings.remoteLink.appNoRoad", "지금은 앱이 이 PC에 닿을 길이 없습니다. 이 PC를 폰과 같은 Wi-Fi에 연결하세요."));
+  }
+  return {
+    state: direct || relay || tailnet ? "connected" : "unavailable",
+    summary: t("settings.remoteLink.on", "켜짐"),
+    words: facts.join(" · "),
+    can: true,
+  };
 }
 
 /* A TLS road needs no Tailscale. The relay's says what this PC can see —
@@ -155,6 +235,61 @@ function remoteLinkDeviceTag(device) {
   return [paired, tail].filter(Boolean).join(" · ");
 }
 
+/* A phone of the installed app's book that waits to be let back in here
+ * (`needsReapproval`): the PC could not confirm ZeroCode's last close. The
+ * web's phones never wait so, and a flag on one draws nothing. */
+function remoteLinkWaits(device) {
+  return remoteLinkStatus?.mode === "app" && device.needsReapproval === true;
+}
+
+function remoteLinkRevokeButton(device) {
+  return integrationActionButton(
+    "btn--halt remote-link-revoke",
+    t("settings.remoteLink.revoke", "철회"),
+    remoteLinkBusy,
+    () => void remoteLinkPress("phone_link_revoke", { id: device.id }, handNow()),
+  );
+}
+
+/* While it waits no grant of its is said or offered: it comes back read-only,
+ * that phone alone, by the person's press here after a question that tells
+ * it apart from a phone of the same name — or it is revoked. */
+function remoteLinkWaitingNode(row, device) {
+  const summary = document.createElement("span");
+  summary.className = "integration-site-summary";
+  say(summary, () => [
+    remoteLinkDeviceTag(device),
+    t("settings.remoteLink.lastSeen", "{{when}} 접속", { when: remoteLinkAgo(device.lastSeenMs) }),
+    t("settings.remoteLink.waiting", "다시 승인 대기"),
+  ].join(" · "));
+  const why = document.createElement("span");
+  why.className = "integration-site-summary";
+  say(why, () => t("settings.remoteLink.waitingWhy", "ZeroCode가 정상적으로 종료됐는지 확인하지 못해 이 폰의 연결을 멈췄습니다. 다시 승인하면 읽기 전용으로만 돌아옵니다."));
+  const actions = document.createElement("div");
+  actions.className = "integration-site-actions";
+  const label = t("settings.remoteLink.reapprove", "다시 승인");
+  actions.append(integrationActionButton("remote-link-reapprove", label, remoteLinkBusy, async () => {
+    const started = handNow();
+    if (await askConfirm({
+      title: t("settings.remoteLink.reapproveTitle", "{{name}}의 연결을 읽기 전용으로 다시 승인할까요?", { name: device.name }),
+      body: t("settings.remoteLink.reapproveBody", "이 폰은 읽기 전용으로만 다시 연결됩니다. 질문 답, 봇 승인, 작업 지시는 돌아오지 않으니 필요하면 따로 허용하세요. 내 폰이 맞을 때만 승인하세요."),
+      detail: t("settings.remoteLink.reapproveWhich", "이 기기: {{tag}}", { tag: remoteLinkDeviceTag(device) }),
+      confirm: label,
+      deny: t("app.cancel", "취소"),
+      cancel: false,
+      initial: null,
+    }) !== true) return;
+    const hand = flowHand(started);
+    void remoteLinkPress(
+      "phone_link_set_device_can_answer",
+      { id: device.id, canAnswer: false, reapprove: true },
+      hand,
+    );
+  }), remoteLinkRevokeButton(device));
+  row.append(summary, why, actions);
+  return row;
+}
+
 function remoteLinkDeviceNode(device) {
   const instructs = device.canInstruct === true;
   const row = document.createElement("div");
@@ -165,6 +300,7 @@ function remoteLinkDeviceNode(device) {
   name.className = "integration-site-pick";
   say(name, () => device.name);
   row.appendChild(name);
+  if (remoteLinkWaits(device)) return remoteLinkWaitingNode(row, device);
   const summary = document.createElement("span");
   summary.className = "integration-site-summary";
   say(summary, () => [
@@ -226,17 +362,13 @@ function remoteLinkDeviceNode(device) {
       detail: t("settings.remoteLink.instructWhich", "이 기기: {{tag}}", { tag: remoteLinkDeviceTag(device) }),
       confirm: grant,
       deny: t("app.cancel", "취소"),
+      cancel: false,
       initial: null,
     }) !== true) return;
     const hand = instructs ? started : flowHand(started);
     void remoteLinkPress("phone_link_set_device_can_instruct", { id: device.id, canInstruct: !instructs }, hand);
   }));
-  actions.appendChild(integrationActionButton(
-    "btn--halt remote-link-revoke",
-    t("settings.remoteLink.revoke", "철회"),
-    remoteLinkBusy,
-    () => void remoteLinkPress("phone_link_revoke", { id: device.id }, handNow()),
-  ));
+  actions.appendChild(remoteLinkRevokeButton(device));
   row.appendChild(actions);
   return row;
 }
@@ -249,8 +381,16 @@ function paintRemoteLinkCode() {
   const live = remoteLinkCode && remoteLinkStatus?.listening;
   pair.hidden = !live;
   const qr = el("remote-link-qr");
+  // The app reads its code from the QR alone: the tile is drawn large enough
+  // for a camera to take a long one, and the code is never written beside it.
+  const app = remoteLinkStatus?.mode === "app";
+  pair.classList.toggle("remote-link-pair--app", app);
+  say(el("remote-link-qr-label"), () => (app
+    ? t("settings.remoteLink.scanApp", "폰에서 모바일 앱을 열고 앱의 스캐너로 이 QR을 찍으세요. 폰의 기본 카메라 앱으로는 연결되지 않습니다.")
+    : t("settings.remoteLink.scan", "폰 카메라로 QR을 찍으세요")));
   if (!live) {
     qr.replaceChildren();
+    qr.style.removeProperty("--qr-side");
     say(el("remote-link-code"), () => "");
     say(el("remote-link-expires"), () => "");
     return;
@@ -261,15 +401,43 @@ function paintRemoteLinkCode() {
     drawn.setAttribute("focusable", "false");
     qr.replaceChildren(document.importNode(drawn, true));
   }
+  fitRemoteLinkQr();
   // Held here, not read back later: a language change re-asks these words
   // after the code may have gone.
   const { code, expiresMs } = remoteLinkCode;
-  say(el("remote-link-code"), () => code);
+  say(el("remote-link-code"), () => (app ? "" : code));
   say(el("remote-link-expires"), () => t("settings.remoteLink.expires", "{{time}}까지", {
     time: new Date(expiresMs).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
   }));
   // The code goes when its own clock runs out, whether or not anything is read.
   remoteLinkCodeTimer = setTimeout(paintRemoteLinkCode, Math.max(0, expiresMs - Date.now()));
+}
+
+/* The native side draws a QR as the qrcode crate does: one square path a dark
+ * module, the first at the corner of a quiet zone four modules wide. Its side
+ * gives the modules across; a drawing of another shape gives none. */
+function remoteLinkQrModules(svg) {
+  const side = svg.viewBox.baseVal?.width ?? 0;
+  const first = /^M(\d+) (\d+)h(\d+)v\3(?!\d)/.exec(svg.querySelector("path[fill='currentColor']")?.getAttribute("d") ?? "");
+  if (!first) return 0;
+  const [left, top, unit] = first.slice(1).map(Number);
+  return unit > 0 && left === 4 * unit && top === 4 * unit && side % unit === 0 ? side / unit : 0;
+}
+
+/* A camera reads the app's long QR when its modules share one width: it is
+ * drawn at the most whole device pixels a module its tile holds. Stretched
+ * to fill the tile, rounding gives its modules two widths, and some sizes
+ * then read as no code at all. */
+function fitRemoteLinkQr() {
+  const qr = el("remote-link-qr");
+  const svg = qr.querySelector("svg");
+  const modules = svg && el("remote-link-pair").classList.contains("remote-link-pair--app") ? remoteLinkQrModules(svg) : 0;
+  const style = getComputedStyle(qr);
+  const room = qr.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
+  const scale = window.devicePixelRatio || 1;
+  const perModule = modules ? Math.floor((room * scale) / modules) : 0;
+  if (perModule > 0) qr.style.setProperty("--qr-side", `${(perModule * modules) / scale}px`);
+  else qr.style.removeProperty("--qr-side");
 }
 
 /* What a status read says of the code on screen: the native side names the
@@ -288,9 +456,16 @@ function paintRemoteLink() {
   const summary = el("remote-link-summary");
   const mode = remoteLinkModeOf(status);
   const tls = mode !== "tailscale";
-  const road = status ? (tls ? remoteLinkTlsRoad(status, mode) : remoteLinkRoad(status)) : null;
+  // The app road is a TLS road the person writes nothing for.
+  const app = mode === "app";
+  const typed = mode === "lan" || mode === "relay";
+  const unknown = mode === "unknown";
+  const road = !status ? null
+    : unknown ? remoteLinkUnknownRoad(status)
+      : app ? remoteLinkAppRoad(status)
+        : tls ? remoteLinkTlsRoad(status, mode) : remoteLinkRoad(status);
   const on = status?.enabled === true;
-  el("remote-link-mark").textContent = tls ? (mode === "lan" ? "LAN" : "TLS") : "TS";
+  el("remote-link-mark").textContent = unknown ? "?" : app ? "APP" : tls ? (mode === "lan" ? "LAN" : "TLS") : "TS";
   say(el("remote-link-road-title"), () => (tls ? remoteLinkModeName(mode) : "Tailscale Serve"));
   // One road at a time: picked while the link is off, held while it is on.
   for (const radio of document.querySelectorAll("input[name='remote-link-mode']")) {
@@ -298,24 +473,29 @@ function paintRemoteLink() {
     radio.disabled = remoteLinkBusy || !status || on;
   }
   el("remote-link-mode-locked").hidden = !on;
-  el("remote-link-tls").hidden = !tls || on;
+  el("remote-link-tls").hidden = !typed || on;
   say(el("remote-link-fields-hint"), () => (mode === "relay"
     ? t("settings.remoteLink.relayFields", "HTTPS 주소는 중계가 쓰는 https://이름[:포트], 받을 주소는 127.0.0.1:포트(1024 이상)입니다. 그 이름의 DNS와 이 포트로 넘겨주는 TCP 중계(frpc 등)는 직접 준비해 둡니다.")
     : t("settings.remoteLink.lanFields", "HTTPS 주소는 https://이름:포트 또는 https://사설 IPv4:포트, 받을 주소는 이 PC의 사설 IPv4와 같은 포트(1024 이상)입니다.")));
   el("remote-link-cert-hint").hidden = tls;
   el("remote-link-phones-hint").hidden = tls;
-  el("remote-link-phones-hint-tls").hidden = !tls;
+  el("remote-link-phones-hint-tls").hidden = !typed;
+  el("remote-link-phones-hint-app").hidden = !app;
   if (remoteLinkBusy && !status) {
     summary.dataset.state = "checking";
     say(summary, () => t("settings.integrations.checking", "확인 중…"));
   } else if (road) {
     summary.dataset.state = road.state;
     say(summary, () => road.summary);
+  } else {
+    // No status in hand says neither on nor off.
+    summary.dataset.state = "unchecked";
+    say(summary, () => t("settings.integrations.unchecked", "확인 전"));
   }
   say(el("remote-link-road-desc"), () => road?.words ?? "");
   // A TLS road says its own problems, never Tailscale's.
   const listed = tls && !REMOTE_LINK_TLS_REFUSALS.has(status?.problem) ? null : status?.problem;
-  const problem = remoteLinkError ?? remoteLinkProblemWords(listed, status);
+  const problem = remoteLinkError ?? (app ? remoteLinkAppProblemWords(listed) : remoteLinkProblemWords(listed, status));
   const error = el("remote-link-error");
   error.hidden = !problem;
   if (problem) say(error, () => problem);
@@ -326,17 +506,20 @@ function paintRemoteLink() {
   toggle.classList.toggle("btn--primary", !on);
   // A TLS road turns on with both addresses written; the native side judges them.
   const written = ["remote-link-origin", "remote-link-bind"].every((id) => el(id).value.trim() !== "");
-  toggle.disabled = remoteLinkBusy || !road?.can || (tls && !on && !written);
+  toggle.disabled = remoteLinkBusy || !road?.can || (typed && !on && !written);
   el("remote-link-refresh").disabled = remoteLinkBusy;
   const devices = status?.devices ?? [];
   el("remote-link-devices").replaceChildren(...devices.map(remoteLinkDeviceNode));
   el("remote-link-empty").hidden = devices.length > 0;
-  el("remote-link-new-code").disabled = remoteLinkBusy || !(status?.listening && status?.url);
+  // A road this pane does not know offers no code: it could not say how to use one.
+  el("remote-link-new-code").disabled = remoteLinkBusy || unknown || !(status?.listening && status?.url);
+  // The app takes no web notification.
+  el("remote-link-test").hidden = app;
   el("remote-link-test").disabled = remoteLinkBusy || !status?.pushReady
     || !devices.some((device) => device.push);
   const tested = el("remote-link-test-result");
   const counts = remoteLinkTested;
-  tested.hidden = !counts;
+  tested.hidden = !counts || app;
   if (counts) {
     say(tested, () => t("settings.remoteLink.testResult", "보냄 {{sent}} · 실패 {{failed}}", counts));
   }
@@ -347,7 +530,7 @@ function paintRemoteLink() {
 
 /* `hand` is the press's own (shell-boot.js `handNow`), taken where the press
  * is answered: these five commands are the person's alone. */
-async function remoteLinkPress(command, args, hand) {
+async function remoteLinkPress(command, args, hand, turningOff = false) {
   if (remoteLinkBusy) return;
   remoteLinkBusy = true;
   remoteLinkError = null;
@@ -358,7 +541,26 @@ async function remoteLinkPress(command, args, hand) {
     settleRemoteLinkCode(remoteLinkStatus, read);
   } catch (error) {
     const code = typeof error === "string" ? error : error?.message;
-    remoteLinkError = REMOTE_LINK_TLS_REFUSALS.has(code) ? remoteLinkProblemWords(code) : String(error);
+    const words = args?.mode === "app" ? remoteLinkAppProblemWords : remoteLinkProblemWords;
+    const unsaved = typeof code === "string" && code.startsWith("phone_link_book_unsaved:");
+    if (unsaved) {
+      // The off, or a change in a phone's trust, was not confirmed written
+      // down (app.rs `UNSAVED`): the pane reads the link as it stands now,
+      // never sends the press twice, and says what to check in its own words.
+      // A status it cannot read says neither on nor off.
+      const after = ++remoteLinkReads;
+      try {
+        remoteLinkStatus = await invoke("phone_link_status");
+      } catch {
+        remoteLinkStatus = null;
+      }
+      settleRemoteLinkCode(remoteLinkStatus, after);
+      remoteLinkError = turningOff
+        ? t("settings.remoteLink.offUnsaved", "이 PC가 모바일 앱 연결을 끈 것을 기록하지 못했습니다. 디스크와 OS 자격증명 저장소에 쓸 수 있는지 확인한 뒤, 연결을 다시 켰다가 끄세요.")
+        : t("settings.remoteLink.trustUnsaved", "이 변경을 저장했는지 확인하지 못했습니다. ZeroCode를 다시 시작하면 이전 권한이 남을 수 있으니, 디스크와 OS 자격증명 저장소에 쓸 수 있는지 확인한 뒤 다시 적용하세요.");
+    } else {
+      remoteLinkError = REMOTE_LINK_TLS_REFUSALS.has(code) ? words(code) : String(error);
+    }
   }
   remoteLinkBusy = false;
   paintRemoteLink();
@@ -407,17 +609,23 @@ function remoteLinkPaired(payload) {
   });
   if (settingsPane === "ssh" && !settingsView.hidden) void remoteLinkRead();
 }
+// The tile's width follows the pane's, and its QR is fitted again to each.
+new ResizeObserver(fitRemoteLinkQr).observe(el("remote-link-qr"));
 el("remote-link-toggle").addEventListener("click", () => {
   const mode = remoteLinkModeOf(remoteLinkStatus);
   if (remoteLinkStatus?.enabled || mode === "tailscale") {
-    void remoteLinkPress(remoteLinkStatus?.enabled ? "phone_link_disable" : "phone_link_enable", {}, handNow());
+    const turningOff = Boolean(remoteLinkStatus?.enabled);
+    void remoteLinkPress(turningOff ? "phone_link_disable" : "phone_link_enable", {}, handNow(), turningOff);
     return;
   }
-  // The certificate is picked in the native panel this opens, never typed here.
+  if (mode === "unknown") return;
+  // The certificate is picked in the native panel this opens, never typed
+  // here; the app road's is this PC's own, and it takes no address at all.
+  const app = mode === "app";
   void remoteLinkPress("phone_link_enable_tls", {
     mode,
-    origin: el("remote-link-origin").value.trim(),
-    bind: el("remote-link-bind").value.trim(),
+    origin: app ? "" : el("remote-link-origin").value.trim(),
+    bind: app ? "" : el("remote-link-bind").value.trim(),
   }, handNow());
 });
 el("remote-link-mode").addEventListener("change", (event) => {
@@ -434,7 +642,10 @@ el("remote-link-new-code").addEventListener("click", async () => {
   paintRemoteLink();
   try {
     const made = await invoke("phone_link_new_code", {}, { hand: handNow() });
-    remoteLinkCode = { ...made, read: remoteLinkReads };
+    // The app's code rides its QR alone, so the pane keeps no copy of it.
+    remoteLinkCode = remoteLinkStatus?.mode === "app"
+      ? { expiresMs: made.expiresMs, qrSvg: made.qrSvg, read: remoteLinkReads }
+      : { ...made, read: remoteLinkReads };
   } catch (error) {
     remoteLinkCode = null;
     remoteLinkError = String(error);
@@ -471,6 +682,9 @@ el("remote-link-test").addEventListener("click", async () => {
  * card sets them apart from the name the phone chose, and a request without
  * them can only be refused. */
 function remoteLinkAskWords(ask) {
+  if (ask.mode === "app") {
+    return t("settings.remoteLink.askWordsApp", "{{name}} 폰이 모바일 앱으로 연결하려고 합니다. 내 폰이 맞을 때만 허용하세요.", { name: ask.name });
+  }
   return t("settings.remoteLink.askWords", "{{name}} 폰이 {{road}}로 연결하려고 합니다. 내 폰이 맞을 때만 허용하세요.", {
     name: ask.name,
     road: remoteLinkModeName(ask.mode),

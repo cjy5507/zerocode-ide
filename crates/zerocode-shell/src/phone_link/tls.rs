@@ -31,6 +31,10 @@ use zeroize::Zeroizing;
 pub(super) const LAN: &str = "lan";
 /// The relay seat: 127.0.0.1, behind a passthrough the person runs.
 pub(super) const RELAY: &str = "relay";
+/// The phone app's road (`app.rs`): this PC's own leaf, on one private LAN
+/// address, on this PC's own Tailscale address and through the operator's
+/// relay.
+pub(super) const APP: &str = "app";
 
 /// A chain and one key are a few kilobytes; a file past this is not a bundle.
 const MAX_BUNDLE_BYTES: usize = 64 * 1024;
@@ -122,15 +126,16 @@ pub(super) async fn open(
 }
 
 /// Whether a connection from `ip` may reach the seat of `mode` at all — the
-/// first check on accept, before any TLS. The LAN seat takes private IPv4
-/// peers only; the relay seat takes this machine only, where the person's
-/// passthrough connects from. Tests run the LAN seat on loopback.
+/// first check on accept, before any TLS. The LAN seat and the phone app's
+/// direct seat take private IPv4 peers only; the relay seat takes this
+/// machine only, where the person's passthrough connects from. Tests run the
+/// LAN and direct seats on loopback.
 pub(super) fn peer_allowed(mode: &str, ip: IpAddr) -> bool {
     let IpAddr::V4(ip) = ip.to_canonical() else {
         return false;
     };
     match mode {
-        LAN => ip.is_private() || (cfg!(test) && ip.is_loopback()),
+        LAN | APP => ip.is_private() || (cfg!(test) && ip.is_loopback()),
         RELAY => ip.is_loopback(),
         _ => false,
     }
@@ -190,7 +195,7 @@ fn parse_origin(origin: &str) -> Option<(String, u16)> {
     (host.parse::<Ipv4Addr>().is_ok() || is_dns_name(&host)).then_some((host, port))
 }
 
-fn parse_port(port: &str) -> Option<u16> {
+pub(super) fn parse_port(port: &str) -> Option<u16> {
     if port.starts_with('0') || !port.bytes().all(|byte| byte.is_ascii_digit()) {
         return None;
     }
@@ -199,7 +204,7 @@ fn parse_port(port: &str) -> Option<u16> {
 
 /// Two or more letter-digit-hyphen labels, the last one not a number, and
 /// not `localhost` or a name under it.
-fn is_dns_name(host: &str) -> bool {
+pub(super) fn is_dns_name(host: &str) -> bool {
     let labels: Vec<&str> = host.split('.').collect();
     let Some(last) = labels.last() else {
         return false;

@@ -1274,6 +1274,10 @@ pub(crate) fn relaunch_window(app: AppHandle, door: Option<String>) {
         let _ = update_store::swap_in(&bundle, &staged);
     }
     let _ = crash::clean_exit(app.state::<AppState>().local_data_root());
+    // The phone app's phones come back as they were only after a restart
+    // that got this far: after the swap, and before Windows' installer or
+    // the restart ends this process.
+    crate::phone_link::clean_exit();
     // Windows hands a staged update to its installer here, which ends this
     // process and starts the new version itself (t-113717); it comes back
     // only when nothing was staged or the installer could not start.

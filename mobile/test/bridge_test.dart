@@ -1,0 +1,286 @@
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:zeroide_mobile/src/bridge.dart';
+
+import 'fakes.dart';
+
+class BridgeRig {
+  BridgeRig({this.fail = false, this.writes = true}) {
+    bridge = PhoneBridge(
+      send: (method, path, body) {
+        final call = Call(method, path, null, body);
+        sent.add(call);
+        if (fail) return Future.error(StateError('no route'));
+        return call.answer.future;
+      },
+      run: (script) async => scripts.add(script),
+      onUnauthorized: () => unauthorized++,
+      onOutcome: (failure) => outcomes.add(failure == null),
+      canWrite: () => writes,
+    );
+  }
+
+  final bool fail;
+  bool writes;
+  late final PhoneBridge bridge;
+  final sent = <Call>[];
+  final scripts = <String>[];
+  final outcomes = <bool>[];
+  int unauthorized = 0;
+
+  void post(Map<String, Object?> message) => bridge.receive(jsonEncode(message));
+}
+
+void main() {
+  test('the page reaches exactly the seven requests the PC lists for a phone, and not pairing', () {
+    expect(allowedRequests, {
+      ('GET', '/api/status'),
+      ('GET', '/api/panes'),
+      ('GET', '/api/bots/approvals'),
+      ('POST', '/api/panes/answer'),
+      ('POST', '/api/bots/approvals/resolve'),
+      ('POST', '/api/cu/instruct'),
+      ('POST', '/api/cu/stop'),
+    });
+  });
+
+  test('an allowed request goes once and its answer comes back under its id', () async {
+    final rig = BridgeRig();
+    rig.post({'id': 3, 'method': 'GET', 'path': '/api/panes'});
+    rig.post({
+      'id': 4,
+      'method': 'POST',
+      'path': '/api/cu/instruct',
+      'body': {'text': 'go', 'requestId': 'r1'},
+    });
+    rig.post({'id': 5, 'method': 'POST', 'path': '/api/cu/stop', 'body': null});
+    expect(rig.sent.map((call) => [call.method, call.path, call.body]), [
+      ['GET', '/api/panes', null],
+      [
+        'POST',
+        '/api/cu/instruct',
+        {'text': 'go', 'requestId': 'r1'},
+      ],
+      ['POST', '/api/cu/stop', <String, dynamic>{}],
+    ]);
+    rig.sent[1].answer.complete((status: 200, value: {'accepted': true}));
+    rig.sent[0].answer.complete((status: 409, value: {'error': 'changed'}));
+    await settle();
+    expect(replies(rig.scripts), [
+      [
+        4,
+        200,
+        {'accepted': true},
+      ],
+      [
+        3,
+        409,
+        {'error': 'changed'},
+      ],
+    ]);
+    expect(rig.outcomes, [true, true]);
+  });
+
+  test('a request off the list, or malformed, is never sent and is answered 0/null', () async {
+    final rig = BridgeRig();
+    final refused = <Map<String, Object?>>[
+      {
+        'id': 1,
+        'method': 'POST',
+        'path': '/api/pair',
+        'body': {'code': 'X'},
+      },
+      {'id': 2, 'method': 'POST', 'path': '/api/push/subscribe', 'body': {}},
+      {'id': 3, 'method': 'DELETE', 'path': '/api/status'},
+      {'id': 4, 'method': 'POST', 'path': '/api/panes'},
+      {'id': 5, 'method': 'GET', 'path': '/api/panes?all=1'},
+      {'id': 6, 'method': 'GET', 'path': 'https://example.invalid/api/panes'},
+      {'id': 7, 'method': 'GET', 'path': '/api/status', 'body': {}},
+      {'id': 8, 'method': 'POST', 'path': '/api/cu/stop', 'body': 'stop'},
+      {
+        'id': 9,
+        'method': 'POST',
+        'path': '/api/cu/stop',
+        'body': [1],
+      },
+      {'id': 10, 'method': 'GET', 'path': '/api/status', 'token': 'mine'},
+      {'id': 11, 'method': 'get', 'path': '/api/status'},
+      {
+        'id': 12,
+        'method': 'POST',
+        'path': '/api/panes/answer',
+        'body': {'text': 'x' * PhoneBridge.maxBody},
+      },
+    ];
+    for (final message in refused) {
+      rig.post(message);
+    }
+    await settle();
+    expect(rig.sent, isEmpty);
+    expect(replies(rig.scripts), [
+      for (var id = 1; id <= 12; id++) [id, 0, null],
+    ]);
+  });
+
+  test('a message without a usable id is dropped without an answer', () async {
+    final rig = BridgeRig();
+    for (final id in [0, -1, 1.5, '2', null, 9007199254740992]) {
+      rig.post({'id': id, 'method': 'GET', 'path': '/api/status'});
+    }
+    rig.bridge.receive('not json');
+    rig.bridge.receive('[1,2]');
+    rig.bridge.receive(
+      jsonEncode({'id': 1, 'method': 'GET', 'path': '/api/status', 'pad': 'x' * PhoneBridge.maxMessage}),
+    );
+    await settle();
+    expect(rig.sent, isEmpty);
+    expect(rig.scripts, isEmpty);
+  });
+
+  test('an id still waiting is not sent twice, and at most eight wait at once', () async {
+    final rig = BridgeRig();
+    rig.post({'id': 1, 'method': 'GET', 'path': '/api/status'});
+    rig.post({'id': 1, 'method': 'GET', 'path': '/api/status'});
+    for (var id = 2; id <= PhoneBridge.maxInFlight + 1; id++) {
+      rig.post({'id': id, 'method': 'GET', 'path': '/api/panes'});
+    }
+    await settle();
+    expect(rig.sent, hasLength(PhoneBridge.maxInFlight));
+    expect(replies(rig.scripts), [
+      [PhoneBridge.maxInFlight + 1, 0, null],
+    ]);
+  });
+
+  test('no answer is 0/null, and a write that failed is not sent again', () async {
+    final rig = BridgeRig(fail: true);
+    rig.post({
+      'id': 7,
+      'method': 'POST',
+      'path': '/api/panes/answer',
+      'body': {'pane': 'term-1'},
+    });
+    await settle();
+    expect(rig.sent, hasLength(1));
+    expect(replies(rig.scripts), [
+      [7, 0, null],
+    ]);
+    expect(rig.outcomes, [false]);
+  });
+
+  test('the app hears why a request got no answer, and the page hears only 0/null', () async {
+    final failure = StateError('untrusted: certificate at 198.51.100.7');
+    final failures = <Object?>[];
+    final scripts = <String>[];
+    final bridge = PhoneBridge(
+      send: (method, path, body) => Future.error(failure),
+      run: (script) async => scripts.add(script),
+      onUnauthorized: () {},
+      onOutcome: failures.add,
+    );
+    bridge.receive('{"id":1,"method":"GET","path":"/api/status"}');
+    await settle();
+    expect(failures.single, same(failure));
+    expect(replies(scripts), [
+      [1, 0, null],
+    ]);
+    expect(scripts.join(), allOf(isNot(contains('untrusted')), isNot(contains('198.51.100.7'))));
+  });
+
+  test('a 401 closes the bridge, tells the app once and answers nothing more', () async {
+    final rig = BridgeRig();
+    rig.post({'id': 1, 'method': 'GET', 'path': '/api/status'});
+    rig.post({'id': 2, 'method': 'GET', 'path': '/api/panes'});
+    rig.sent[0].answer.complete((status: 401, value: {'error': 'token'}));
+    await settle();
+    expect(rig.unauthorized, 1);
+    expect(rig.bridge.isClosed, isTrue);
+    rig.sent[1].answer.complete((status: 200, value: {'panes': []}));
+    rig.post({'id': 3, 'method': 'GET', 'path': '/api/status'});
+    await settle();
+    expect(rig.scripts, isEmpty);
+    expect(rig.sent, hasLength(2));
+  });
+
+  test('a reply that lands after the bridge closed reaches no page', () async {
+    final rig = BridgeRig();
+    rig.post({'id': 1, 'method': 'GET', 'path': '/api/panes'});
+    rig.bridge.close();
+    rig.sent.single.answer.complete((status: 200, value: {'panes': []}));
+    await settle();
+    expect(rig.scripts, isEmpty);
+    expect(rig.outcomes, isEmpty);
+  });
+
+  test('a write waits until the app allows writes, and a read does not', () async {
+    final rig = BridgeRig(writes: false);
+    rig.post({'id': 1, 'method': 'POST', 'path': '/api/cu/stop', 'body': {}});
+    rig.post({'id': 2, 'method': 'GET', 'path': '/api/status'});
+    await settle();
+    expect(rig.sent.map((call) => call.path), ['/api/status']);
+    expect(replies(rig.scripts), [
+      [1, 0, null],
+    ]);
+    rig.writes = true;
+    rig.post({'id': 3, 'method': 'POST', 'path': '/api/cu/stop', 'body': {}});
+    expect(rig.sent.map((call) => call.path), ['/api/status', '/api/cu/stop']);
+  });
+
+  const hostile = <String, Object?>{
+    '__proto__': {'polluted': true},
+    'quote': 'say "hi" and \'bye\'',
+    'html': '</script><script>alert(1)</script><!--',
+    'lines': 'a\u2028b\u2029c\nd',
+    'slash': r'C:\path\to\"x"\\',
+    'nested': [
+      null,
+      1.5,
+      true,
+      {'k': 'v'},
+    ],
+  };
+
+  test('a reply reaches the page as data: one string that JSON.parse reads', () {
+    final script = replyScript(12, 200, hostile);
+    expect(decode(script), [12, 200, hostile]);
+    expect(script, isNot(contains('<')), reason: 'no markup in the call');
+    expect(script, isNot(contains('\u2028')));
+    expect(script, isNot(contains('\u2029')));
+    expect(decode(replyScript(1, 0, null)), [1, 0, null]);
+  });
+
+  test('JavaScript reads the reply as plain data, with __proto__ as an own key', () async {
+    final probe = await Process.run('node', ['--version']).then((_) => true, onError: (Object _) => false);
+    if (!probe) {
+      markTestSkipped('node is not installed');
+      return;
+    }
+    final script = replyScript(5, 200, hostile);
+    final program =
+        '''
+let got;
+globalThis.window = { zeroideReply: (id, status, value) => { got = { id, status, value }; } };
+$script
+const value = got.value;
+console.log(JSON.stringify({
+  id: got.id,
+  status: got.status,
+  ownProto: Object.prototype.hasOwnProperty.call(value, "__proto__"),
+  protoIsObject: Object.getPrototypeOf(value) === Object.prototype,
+  polluted: ({}).polluted === true || value.polluted === true,
+  same: JSON.stringify(value) === ${jsonEncode(jsonEncode(hostile))},
+}));
+''';
+    final run = await Process.run('node', ['-e', program]);
+    expect(run.exitCode, 0, reason: '${run.stderr}');
+    expect(jsonDecode(run.stdout as String), {
+      'id': 5,
+      'status': 200,
+      'ownProto': true,
+      'protoIsObject': true,
+      'polluted': false,
+      'same': true,
+    });
+  });
+}

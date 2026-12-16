@@ -14,6 +14,9 @@
 //! steps, and nothing else happens. Read-only — answering from the phone is
 //! stage 2.
 
+mod app;
+mod app_relay;
+mod app_tailnet;
 mod book;
 mod instruction;
 mod road;
@@ -191,6 +194,24 @@ fn write_book_of(core: &Core, change: impl FnOnce(&mut Book)) {
     core.save();
 }
 
+/// What a person's change in a phone's trust answers when the Tailscale
+/// road's book could not keep it. The book on disk, which the next start
+/// reads, still holds the trust from before the change.
+const TRUST_UNSAVED: &str = "phone_link_book_unsaved: this PC could not write that change down. \
+    What it took away holds until a restart, which may give the phone its earlier access back; \
+    what it gave was not kept. Try the change again.";
+
+/// A person's change in a phone's trust, answered as the book's write went
+/// ([`Core::try_save_change`]); a memory book writes nothing and answers
+/// done. What the change takes away goes at once and stays taken while the
+/// window runs, written or not; the answers and bot approval it gives reach
+/// the phone only once the book that gives them is written, so a change the
+/// book could not keep never gave them.
+fn write_trust_of(core: &Core, change: impl Fn(&mut Book)) -> Result<(), String> {
+    core.try_save_change(change)
+        .map_err(|_| TRUST_UNSAVED.to_string())
+}
+
 /// The book's half of turning off: the window's mappings taken down, the
 /// link marked off, and the pair forgotten only when they went.
 fn turn_off(core: &Core, cli: Option<&dyn Cli>, listening: Option<u16>) -> Result<(), String> {
@@ -267,9 +288,11 @@ fn sweep_off(core: &Core, cli: Option<&dyn Cli>, held: Option<u16>) -> Option<Re
 /// next start. The book keeps the link on and its port, and the next start
 /// maps it again. The whole close waits [`tailscale::EXIT_CLI_TIMEOUT`] at
 /// most: the CLI runs on a thread of its own, and a close that outlives it
-/// is finished by the next start.
+/// is finished by the next start. A TLS road stops here too, and the phone
+/// app's book is sealed for its phones to come back as they were only at
+/// the window's clean exit ([`clean_exit`]).
 pub(crate) fn shutdown() {
-    let _ = road::ROADS.shut();
+    let _ = road::ROADS.shut_for_exit();
     let Some(link) = link() else {
         return;
     };
@@ -284,6 +307,14 @@ pub(crate) fn shutdown() {
     let _ = finished.recv_timeout(tailscale::EXIT_CLI_TIMEOUT);
 }
 
+/// The window's clean exit, its very last step: the phone app's book the
+/// close left ([`shutdown`]) is sealed as one its phones come back under as
+/// they were. An exit cut short before this brings each of them back
+/// waiting for the person at this PC.
+pub(crate) fn clean_exit() {
+    road::ROADS.seal_at_clean_exit();
+}
+
 /// Read the book and, when a person had turned the link on, bring it back up
 /// off the boot path; when they had turned it off and the book still names a
 /// mapping, take that down.
@@ -291,6 +322,9 @@ pub(crate) fn boot(app: &AppHandle, local_data_root: &std::path::Path) {
     let path = book::book_path(local_data_root);
     let held = book::load(&path);
     let start = start_of(&held);
+    // The phone app's road comes back only while the Tailscale road stays
+    // off: one road serves at a time.
+    let resume_app = app::boot(local_data_root) && start != Start::BringUp;
     // The loopback port the book's mapping points at is bound first, before
     // the hook bridge binds, so nothing this process starts is handed it.
     let reserved = held
@@ -309,6 +343,12 @@ pub(crate) fn boot(app: &AppHandle, local_data_root: &std::path::Path) {
         turn: Mutex::new(()),
         closing: AtomicBool::new(false),
     });
+    if made.is_ok() && resume_app {
+        let window: Arc<dyn Window> = Arc::new(AppWindow { app: app.clone() });
+        std::thread::spawn(move || {
+            let _ = app_start(window, false);
+        });
+    }
     if made.is_err() || start == Start::Nothing {
         return;
     }
@@ -449,7 +489,8 @@ impl Socket {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct LinkStatus {
-    /// Which road serves: `tailscale`, or a TLS road's `lan` or `relay`.
+    /// Which road serves: `tailscale`, a TLS road's `lan` or `relay`, or the
+    /// phone app's `app`.
     mode: &'static str,
     enabled: bool,
     listening: bool,
@@ -466,6 +507,19 @@ pub(crate) struct LinkStatus {
     phone_ports: [u16; 2],
     #[serde(skip_serializing_if = "Option::is_none")]
     code_expires_ms: Option<i64>,
+    /// The phone app's road only: its relay reaches the relay server now.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    app_relay: Option<bool>,
+    /// The phone app's road only: its direct seat is bound on a private
+    /// address now.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    app_direct: Option<bool>,
+    /// The phone app's road only: its tailnet seat is bound on this
+    /// machine's own Tailscale address now. That it is there says nothing of
+    /// who gets through: a pairing through it still waits on Tailscale
+    /// naming the phone this PC's owner's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    app_tailnet: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -545,6 +599,9 @@ impl Link {
                 .lock()
                 .ok()
                 .and_then(|pairing| pairing.standing_until(now)),
+            app_relay: None,
+            app_direct: None,
+            app_tailnet: None,
         }
     }
 
@@ -860,7 +917,7 @@ impl Link {
                 let core = Arc::clone(&core);
                 let window = Arc::clone(&window);
                 tauri::async_runtime::spawn(async move {
-                    server::serve_connection(stream, core, window).await;
+                    server::serve_seat(stream, core, window).await;
                     drop(permit);
                 });
             }
@@ -1649,9 +1706,23 @@ impl Active {
         }
     }
 
-    /// Change the road's book; only the Tailscale road's is written down.
-    fn write_book(&self, change: impl FnOnce(&mut Book)) {
-        write_book_of(self.core(), change);
+    /// Change the road's book. The Tailscale road's and the phone app's are
+    /// written down, the phone app's in `home`, and what a change gives
+    /// reaches a phone only once written. A change the phone app's book
+    /// cannot keep ends its pairings instead
+    /// ([`app::Home::persist_change`]); one the Tailscale road's book cannot
+    /// keep answers [`TRUST_UNSAVED`] ([`write_trust_of`]).
+    fn write_book(
+        &self,
+        home: Option<&app::Home>,
+        change: impl Fn(&mut Book),
+    ) -> Result<(), String> {
+        match (self, home) {
+            (Self::Tls(serving), Some(home)) if serving.app.is_some() => {
+                home.persist_change(&serving.core, change)
+            }
+            _ => write_trust_of(self.core(), change),
+        }
     }
 
     fn status(&self) -> LinkStatus {
@@ -1663,17 +1734,33 @@ impl Active {
 }
 
 /// A TLS road's picture, read from its own book alone: no Tailscale CLI and
-/// no watch.
+/// no watch. The phone app's road names no address, and listens while its
+/// direct or tailnet seat is bound or its relay is online.
 fn tls_status(serving: &road::Serving) -> LinkStatus {
     let now = crate::usage_runtime::epoch_ms_now();
+    let (url, listening, app_direct, app_relay, app_tailnet) = match &serving.app {
+        Some(live) => {
+            let direct = live.direct().is_some();
+            let relay = live.relay_online();
+            let tailnet = live.tailnet().is_some();
+            (
+                app::URL.to_string(),
+                direct || relay || tailnet,
+                Some(direct),
+                Some(relay),
+                Some(tailnet),
+            )
+        }
+        None => (format!("{}/", serving.origin), true, None, None, None),
+    };
     LinkStatus {
         mode: serving.mode,
         enabled: true,
-        listening: true,
+        listening,
         tailscale: Tailnet::default(),
         exposure: None,
         problem: None,
-        url: Some(format!("{}/", serving.origin)),
+        url: Some(url),
         push_ready: false,
         devices: book_of(&serving.core).views(),
         phone_ports: tailscale::HTTPS_PORTS,
@@ -1683,6 +1770,9 @@ fn tls_status(serving: &road::Serving) -> LinkStatus {
             .lock()
             .ok()
             .and_then(|pairing| pairing.standing_until(now)),
+        app_relay,
+        app_direct,
+        app_tailnet,
     }
 }
 
@@ -1700,6 +1790,57 @@ fn tls_begin() -> Result<u64, String> {
         return Err(road::BUSY.to_string());
     }
     road::ROADS.begin().map_err(str::to_string)
+}
+
+/// Bring the phone app's road up: a person's start (`asked`) or a restart's.
+/// Its leaf and book are read before the Tailscale road's turn is taken, and
+/// it serves only while that road is off.
+fn app_start(window: Arc<dyn Window>, asked: bool) -> Result<(), String> {
+    let start = tls_begin()?;
+    let Some(home) = app::home() else {
+        road::ROADS.abandon(start);
+        return Err(road::CANCELLED.to_string());
+    };
+    let opened = match app::open(home, window, asked) {
+        Ok(opened) => opened,
+        Err(word) => {
+            road::ROADS.abandon(start);
+            return Err(word.to_string());
+        }
+    };
+    let link = link();
+    let _turn = link.map(Link::turn);
+    if link.is_some_and(tailscale_on) {
+        road::ROADS.abandon(start);
+        return Err(road::BUSY.to_string());
+    }
+    opened.finish(&road::ROADS, start).map_err(str::to_string)
+}
+
+/// A pairing code for the phone app, and the QR of the app's own JSON. The
+/// JSON goes no further than the QR; a code that no QR could carry is
+/// withdrawn.
+fn app_code(core: &Core, live: &app::Live) -> Result<PairingCode, String> {
+    let now = crate::usage_runtime::epoch_ms_now();
+    let mut pairing = core.pairing.lock().map_err(|error| error.to_string())?;
+    let (code, expires_ms) = pairing
+        .issue(now)
+        .ok_or_else(|| "no random bytes".to_string())?;
+    match live
+        .payload(&code)
+        .and_then(|text| qr_svg(&text).ok_or("qr"))
+    {
+        Ok(svg) => Ok(PairingCode {
+            code,
+            url: app::URL.to_string(),
+            expires_ms,
+            qr_svg: svg,
+        }),
+        Err(word) => {
+            pairing.clear();
+            Err(word.to_string())
+        }
+    }
 }
 
 async fn blocking<T: Send + 'static>(
@@ -1744,19 +1885,27 @@ pub(crate) async fn phone_link_enable() -> Result<LinkStatus, String> {
 pub(crate) async fn phone_link_disable(app: AppHandle) -> Result<LinkStatus, String> {
     let _crumb = crate::crumbs::Command::enter("phone_link_disable");
     blocking(move || {
+        // Every off reaches the phone app's book as well, so nothing it
+        // paired resumes at the next start, whichever road served.
+        let mut unsaved = Ok(());
+        let off = road::ROADS.turn_off_with(|| unsaved = app::disarm());
         // A TLS road, or a start still picking, is all this press turns off.
-        if let road::Off::Stopped(waited) = road::ROADS.turn_off() {
+        if let road::Off::Stopped(waited) = off {
             if let Some(id) = waited {
                 pair_closed(&app, &id);
             }
+            unsaved?;
             return Ok(the_link()?.status());
         }
+        // The Tailscale road goes down whatever the phone app's book said:
+        // an off that could not be written down still turns off.
         let link = the_link()?;
         if let Err(word) = link.bring_down()
             && let Ok(mut look) = link.last.lock()
         {
             look.problem = Some(word);
         }
+        unsaved?;
         Ok(link.status())
     })
     .await
@@ -1767,6 +1916,11 @@ pub(crate) async fn phone_link_new_code() -> Result<PairingCode, String> {
     let _crumb = crate::crumbs::Command::enter("phone_link_new_code");
     blocking(|| {
         let active = active()?;
+        if let Active::Tls(serving) = &active
+            && let Some(live) = &serving.app
+        {
+            return app_code(&serving.core, live);
+        }
         let url = active
             .status()
             .url
@@ -1791,14 +1945,43 @@ pub(crate) async fn phone_link_new_code() -> Result<PairingCode, String> {
     .await
 }
 
+/// A person's change in a phone's trust — a revoke, or its answers or bot
+/// approval turned on or off — written on the road the person's commands act
+/// on ([`active`]), as `roads` and `link` name it, with `home` for the phone
+/// app's book ([`Active::write_book`]). Answers that road. After the window's
+/// close ended the phone app's road, its book takes no write, and the change
+/// ends that road's trust as one its book cannot keep does
+/// ([`app::Home::persist_change`]); the window's clean exit then seals that
+/// book no more.
+fn change_trust(
+    roads: &road::Roads,
+    link: impl FnOnce() -> Result<&'static Link, String>,
+    home: Option<&app::Home>,
+    change: impl Fn(&mut Book),
+) -> Result<Active, String> {
+    let active = match roads.serving_unless_app_closed() {
+        Ok(Some(serving)) => Active::Tls(serving),
+        Ok(None) => Active::Tailscale(link()?),
+        // The Tailscale road's book holds none of the app's phones and would
+        // answer the change as done, while the app's book brings them back.
+        Err(road::AppClosed) => {
+            if let Some(home) = home {
+                home.end_trust();
+            }
+            return Err(app::UNSAVED.to_string());
+        }
+    };
+    active.write_book(home, change)?;
+    Ok(active)
+}
+
 #[tauri::command]
 pub(crate) async fn phone_link_revoke(id: String) -> Result<LinkStatus, String> {
     let _crumb = crate::crumbs::Command::enter("phone_link_revoke");
     blocking(move || {
-        let active = active()?;
-        active.write_book(|book| {
+        let active = change_trust(&road::ROADS, the_link, app::home(), |book| {
             book.revoke(&id);
-        });
+        })?;
         Ok(active.status())
     })
     .await
@@ -1809,14 +1992,50 @@ pub(crate) async fn phone_link_set_device_can_answer(
     id: String,
     can_answer: bool,
     can_approve_bots: Option<bool>,
+    reapprove: Option<bool>,
 ) -> Result<LinkStatus, String> {
     let _crumb = crate::crumbs::Command::enter("phone_link_set_device_can_answer");
     blocking(move || {
-        let active = active()?;
-        active.write_book(|book| book.set_grants(&id, can_answer, can_approve_bots));
+        if reapprove == Some(true) {
+            return reapprove_on_app(&id, can_answer, can_approve_bots);
+        }
+        let active = change_trust(&road::ROADS, the_link, app::home(), |book| {
+            book.set_grants(&id, can_answer, can_approve_bots);
+        })?;
         Ok(active.status())
     })
     .await
+}
+
+/// The person's re-approval at this PC of one phone app phone: asked with
+/// the phone left read-only and no bot approval named, and taken only by the
+/// phone app's road while it serves ([`Core::reapprove`] checks the rest).
+/// Any other press or road, a closed app road among them, is refused and
+/// never becomes a change in trust on any road.
+fn reapprove_on_app(
+    id: &str,
+    can_answer: bool,
+    can_approve_bots: Option<bool>,
+) -> Result<LinkStatus, String> {
+    if can_answer || can_approve_bots.is_some() {
+        return Err(
+            "phone_link_reapprove_invalid: a re-approval leaves the phone read-only \
+            and names no bot approval"
+                .to_string(),
+        );
+    }
+    let active = active()?;
+    match &active {
+        Active::Tls(serving) if serving.app.is_some() => serving.core.reapprove(id)?,
+        _ => {
+            return Err(
+                "phone_link_reapprove_unavailable: only the phone app's road, \
+                while it serves, re-approves a phone"
+                    .to_string(),
+            );
+        }
+    }
+    Ok(active.status())
 }
 
 /// The person's grant to one phone to send work to an agent here, and to
@@ -1866,9 +2085,10 @@ pub(crate) async fn phone_link_test_push() -> Result<TestPush, String> {
 /// The person turns a TLS road on: `mode` is `lan` or `relay`, `origin` the
 /// `https://` address the phone opens, `bind` the one address of this
 /// machine to listen on. The certificate is picked in the native panel and
-/// held in memory only. A refusal is one of `tls-address`,
-/// `tls-certificate`, `tls-listen`, `tls-cancelled` or `tls-busy`, and
-/// nothing else of it leaves this call.
+/// held in memory only. `mode` `app` is the phone app's road, which brings
+/// its own leaf and address and takes an empty `origin` and `bind`. A
+/// refusal is one of `tls-address`, `tls-certificate`, `tls-listen`,
+/// `tls-cancelled` or `tls-busy`, and nothing else of it leaves this call.
 #[tauri::command]
 pub(crate) async fn phone_link_enable_tls(
     app: AppHandle,
@@ -1877,6 +2097,12 @@ pub(crate) async fn phone_link_enable_tls(
     bind: String,
 ) -> Result<LinkStatus, String> {
     let _crumb = crate::crumbs::Command::enter("phone_link_enable_tls");
+    if mode == tls::APP {
+        app::words_ok(&origin, &bind).map_err(str::to_string)?;
+        let window: Arc<dyn Window> = Arc::new(AppWindow { app: app.clone() });
+        blocking(move || app_start(window, true)).await?;
+        return active().map(|active| active.status());
+    }
     let start = blocking(tls_begin).await?;
     let endpoint = match tls::open(&app, &mode, &origin, &bind).await {
         Ok(endpoint) => endpoint,
@@ -2499,6 +2725,191 @@ mod tests {
         assert_eq!(open.reached.load(SeqCst), 2);
     }
 
+    /// The person's revoke, or a phone's answers or bot approval turned on or
+    /// off, on the Tailscale road while its book cannot be written: the
+    /// change answers `phone_link_book_unsaved:`, never done, and names no
+    /// path. What it took away stays taken while the window runs — the book
+    /// on disk, which a restart reads, still holds it — and what it gave is
+    /// taken back. The other phones, the grant to send work that lives in
+    /// memory alone and the Serve mapping stay as they were, and the next
+    /// change the disk takes writes the whole book. The Tailscale road's
+    /// `Active` holds the window's link, which no test can make, so the
+    /// changes go through the same `Active::write_book` on a road whose book
+    /// is written down and serves no phone app, as the Tailscale road's is.
+    #[test]
+    fn a_trust_change_the_tailscale_book_cannot_keep_answers_unsaved() {
+        fn ids(book: &Book) -> Vec<String> {
+            book.devices
+                .iter()
+                .map(|device| device.id.clone())
+                .collect()
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = super::book::book_path(dir.path());
+        let mut held = Book {
+            enabled: true,
+            port: Some(5000),
+            https_port: Some(10443),
+            ..Book::default()
+        };
+        for (id, answers, approves) in [
+            ("d-1", true, true),
+            ("d-2", true, false),
+            ("d-3", false, false),
+            ("d-4", true, true),
+        ] {
+            held.pair(
+                "Fixture phone",
+                &format!("fixture-token-{id}"),
+                id.into(),
+                NOW,
+            );
+            assert!(held.set_can_answer(id, answers));
+            assert!(held.set_can_approve_bots(id, approves));
+        }
+        super::book::save(&path, &held).expect("a book");
+        let core = std::sync::Arc::new(Core::new(Some(path.clone()), held.clone()));
+        assert!(
+            core.book
+                .lock()
+                .expect("book")
+                .set_can_instruct("d-1", true)
+        );
+        let road = super::Active::Tls(super::road::Serving {
+            mode: "tailscale",
+            origin: format!("https://{HOST}:10443"),
+            core: std::sync::Arc::clone(&core),
+            app: None,
+        });
+
+        // Its staging file cannot be cleared: every write fails, and the
+        // book on disk stays as it was.
+        let staging = path.with_extension("json.tmp");
+        std::fs::create_dir(&staging).expect("a blocking dir");
+        let shown = dir.path().display().to_string();
+        let unsaved = |what: &str, outcome: Result<(), String>| {
+            let Err(error) = outcome else {
+                panic!("{what} the book could not keep answered as done");
+            };
+            assert!(
+                error.starts_with("phone_link_book_unsaved:"),
+                "{what}: {error}"
+            );
+            assert!(
+                !error.contains(&shown) && !error.contains(super::book::BOOK_FILE),
+                "{what} named the book: {error}"
+            );
+        };
+        unsaved(
+            "a revoke",
+            road.write_book(None, |book| {
+                book.revoke("d-4");
+            }),
+        );
+        assert_eq!(
+            ids(&core.book.lock().expect("book")),
+            ["d-1", "d-2", "d-3"],
+            "a revoke came undone in this run"
+        );
+        unsaved(
+            "bot approval given",
+            road.write_book(None, |book| book.set_grants("d-2", true, Some(true))),
+        );
+        {
+            let book = core.book.lock().expect("book");
+            assert!(
+                book.can_answer("d-2"),
+                "a bot approval the book could not keep took answers away"
+            );
+            assert!(
+                !book.can_approve_bots("d-2"),
+                "bot approval the book could not keep was given"
+            );
+        }
+        unsaved(
+            "answers given",
+            road.write_book(None, |book| book.set_grants("d-3", true, None)),
+        );
+        assert!(
+            !core.book.lock().expect("book").can_answer("d-3"),
+            "answers the book could not keep were given"
+        );
+        unsaved(
+            "a phone made read-only",
+            road.write_book(None, |book| book.set_grants("d-2", false, None)),
+        );
+        {
+            let book = core.book.lock().expect("book");
+            assert!(
+                !book.can_answer("d-2") && !book.can_approve_bots("d-2"),
+                "a phone made read-only answers again in this run"
+            );
+            assert!(
+                book.can_answer("d-1") && book.can_approve_bots("d-1"),
+                "another phone's grants changed"
+            );
+            assert!(book.can_instruct("d-1"), "the grant to send work went");
+            assert_eq!(
+                (book.enabled, book.port, book.https_port),
+                (true, Some(5000), Some(10443)),
+                "the Serve mapping changed"
+            );
+        }
+        assert_eq!(
+            super::book::load(&path),
+            held,
+            "a book that could not be written changed on disk"
+        );
+
+        // The staging file clears: the next change is written, and with it
+        // the whole book this run holds.
+        std::fs::remove_dir(&staging).expect("the blocking dir");
+        assert_eq!(
+            road.write_book(None, |book| book.set_grants("d-3", true, None)),
+            Ok(()),
+            "a change the book kept"
+        );
+        let read = super::book::load(&path);
+        assert_eq!(
+            ids(&read),
+            ["d-1", "d-2", "d-3"],
+            "the revoke was not written"
+        );
+        assert!(read.can_answer("d-3") && !read.can_approve_bots("d-3"));
+        assert!(!read.can_answer("d-2") && !read.can_approve_bots("d-2"));
+        assert!(read.can_answer("d-1") && read.can_approve_bots("d-1"));
+        assert!(
+            !read.can_instruct("d-1"),
+            "the grant to send work was written down"
+        );
+        assert!(core.book.lock().expect("book").can_instruct("d-1"));
+        assert_eq!(
+            (read.enabled, read.port, read.https_port),
+            (true, Some(5000), Some(10443)),
+            "the Serve mapping was not written"
+        );
+
+        // A road whose book lives in memory alone writes nothing and answers
+        // done, as before.
+        let memory = super::Active::Tls(super::road::Serving {
+            mode: super::tls::LAN,
+            origin: "https://192.0.2.10:8443".into(),
+            core: std::sync::Arc::new(Core::new(None, held)),
+            app: None,
+        });
+        assert_eq!(
+            memory.write_book(None, |book| {
+                book.revoke("d-4");
+            }),
+            Ok(())
+        );
+        assert_eq!(
+            ids(&memory.core().book.lock().expect("book")),
+            ["d-1", "d-2", "d-3"]
+        );
+    }
+
     /// What queued at a held port while nothing accepted there is closed
     /// unread, and nothing of it is left for the turn-on to serve.
     #[test]
@@ -2698,7 +3109,7 @@ mod tests {
                 while let Ok((stream, _)) = listener.accept().await {
                     let core = Arc::clone(&core);
                     let window = Arc::clone(&window);
-                    tokio::spawn(super::server::serve_connection(stream, core, window));
+                    tokio::spawn(super::server::serve_seat(stream, core, window));
                 }
             });
         }
