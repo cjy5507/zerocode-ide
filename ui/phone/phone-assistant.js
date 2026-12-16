@@ -195,9 +195,10 @@ self.phoneAssistant = function phoneAssistant(context) {
     if (!chosen()) {
       editor = send = mic = null;
       const available = !!binding?.providers?.length;
-      const explanation = !binding ? "assistant.grant" : available ? "assistant.separate" : "assistant.none";
+      const explanation = binding ? t(available ? "assistant.separate" : "assistant.none")
+        : context.accessHint("assistant.grant");
       log.append(node("div", "work-greeting", voiceMark(),
-        node("h3", "", t("assistant.pick")), empty(t(explanation)),
+        node("h3", "", t("assistant.pick")), empty(explanation),
         button("work-primary", t(available ? "assistant.pick" : "work.permissions"), picker, "assistant")));
       say("");
       return;

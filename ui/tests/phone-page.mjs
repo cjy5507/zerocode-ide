@@ -2208,6 +2208,39 @@ export async function testPhonePage(browser, ok) {
       } finally { await phone.close(); }
     });
 
+    await scene(ok, "the installed layout survives a PC upgrade without claiming unavailable features", async () => {
+      const phone = await appPhone(browser, { string: await appString(), colorScheme: "dark" });
+      const { page, sent, answer } = phone;
+      const pane = running(12);
+      try {
+        await answer("/api/status", 200, { name: "desk", appProtocol: 1 });
+        await answer("/api/panes", 200, instructList(NOW, [pane, finished(13)]));
+        const warning = await said(page, "work.updatePc");
+        if (process.env.PHONE_SHOTS) await page.screenshot({ path: join(process.env.PHONE_SHOTS, "phone-old-pc-work.png") });
+        ok("the installed UI always shows the two main tabs and the compact stop on a status-only PC",
+          await page.locator(".work-nav button").count() === 2 && await page.locator(".work-card").count() === 1 &&
+          await page.locator("#phone-cu-stop").innerText() === await said(page, "work.stop") &&
+          await page.locator(".work-info").innerText() === warning);
+        ok("a PC without work titles still distinguishes the agent and task inside its project",
+          await page.locator(".work-card strong").innerText() === [pane.agent, pane.task].join(" · ") &&
+          !!(await page.locator(".work-card time").innerText()));
+        await page.locator(".work-tabs button").last().click();
+        await page.locator(".work-card").click();
+        ok("a status-only task explains the required PC upgrade", (await page.locator(".work-log").innerText()).includes(warning));
+        await page.locator(".work-back").click();
+        await page.locator(".work-nav button").last().click();
+        if (process.env.PHONE_SHOTS) await page.screenshot({ path: join(process.env.PHONE_SHOTS, "phone-old-pc-assistant.png") });
+        ok("the assistant explains the update and never probes a missing PC endpoint",
+          (await page.locator(".work-private").innerText()).includes(warning) &&
+          !(await sent()).some((m) => ["/api/assistant", "/api/panes/history"].includes(m.path)));
+        await page.clock.runFor(5000);
+        await answer("/api/panes", 200, { ...instructList(NOW, [pane]), workVersion: 2, canReview: false });
+        ok("after a PC upgrade the same pairing distinguishes a missing grant from a missing feature",
+          await page.locator(".work-info").innerText() === await said(page, "work.statusOnly") &&
+          await page.locator(".work-nav button").count() === 2 && !phone.faults.length, phone.faults.join("\n"));
+      } finally { await phone.close(); }
+    });
+
     await scene(ok, "the installed app's page reads, instructs and stops through its channel alone", async () => {
       const phone = await appPhone(browser, { bundle });
       const { page } = phone;
@@ -2221,7 +2254,7 @@ export async function testPhonePage(browser, ok) {
           return {
             protocol: location.protocol,
             machine: document.getElementById("phone-machine").textContent,
-            rows: document.querySelectorAll("#phone-groups .phone-row").length,
+            rows: document.querySelectorAll("#phone-groups .work-card").length,
             posted: window.__posted,
             reply: { writable: reply?.writable, configurable: reply?.configurable },
           };
@@ -2236,15 +2269,15 @@ export async function testPhonePage(browser, ok) {
             && opened.machine === "desk" && opened.rows === 2 && opened.reply.writable === false && opened.reply.configurable === false,
           JSON.stringify({ seen, opened }));
 
-        await openOrder(page, "term-12");
-        await page.locator(`${order("term-12")} input[value="pc"]`).check();
-        const box = page.locator(`${order("term-12")} .phone-order-text`);
+        await page.locator(".work-card").filter({ hasText: "t-12" }).click();
+        await page.locator(".work-target").selectOption("pc");
+        const box = page.locator(".work-compose input");
         await box.fill("빌드를 다시 돌려 줘");
         await box.evaluate((node) => node.dispatchEvent(new KeyboardEvent("keydown", {
           key: "Enter", isComposing: true, bubbles: true, cancelable: true,
         })));
         const composing = (await phone.sent()).filter((one) => one.path === "/api/cu/instruct").length;
-        await page.locator(`${order("term-12")} .phone-order-send`).click();
+        await page.locator(".work-compose .work-send").click();
         await page.waitForFunction(() => window.__sent.some((one) => one.path === "/api/cu/instruct"));
         const posted = (await phone.sent()).filter((one) => one.path === "/api/cu/instruct");
         ok("an instruction through the app goes once with its row's key, the place chosen and its words, under a UUID drawn without randomUUID — and the Enter that closes a syllable sends nothing",
@@ -2254,20 +2287,21 @@ export async function testPhonePage(browser, ok) {
           JSON.stringify({ composing, posted }));
 
         await phone.answer("/api/cu/instruct", 0, null);
-        const unsure = await orderView(page, "term-12");
+        const receipt = page.locator('.work-compose [role="status"]');
+        const unsure = await receipt.innerText();
         const unsureWords = await said(page, "instruct.unsure");
         await page.clock.runFor(5000);
         const ticked = await phone.sent();
         await phone.answer("/api/panes", 200, instructList(NOW + 5000, [keyed(running(12)), asking(11, "qa")], { canAnswer: true }));
-        await page.locator(`${order("term-12")} .phone-order-send`).click();
+        await page.locator(".work-compose .work-send").click();
         const again = (await phone.sent()).filter((one) => one.path === "/api/cu/instruct");
         ok("a send the app could not deliver says its fate is unknown; only the timer's read goes after it, and the person's next press carries the same request id",
-          unsure.note === unsureWords && ticked.filter((one) => one.path === "/api/cu/instruct").length === 1
+          unsure === unsureWords && ticked.filter((one) => one.path === "/api/cu/instruct").length === 1
             && ticked.filter((one) => one.path === "/api/panes").length === 2 && again.length === 2
             && again[1].body.requestId === again[0].body.requestId,
-          JSON.stringify({ note: unsure.note, ticked: ticked.map((one) => one.path), again: again.map((one) => one.body.requestId) }));
+          JSON.stringify({ note: unsure, ticked: ticked.map((one) => one.path), again: again.map((one) => one.body.requestId) }));
         await phone.answer("/api/cu/instruct", 200, { accepted: true });
-        const accepted = await orderView(page, "term-12");
+        const accepted = { note: await receipt.innerText(), text: await box.inputValue() };
         ok("the PC's receipt through the app empties the box and says it was handed to the agent",
           accepted.note === await said(page, "instruct.accepted") && accepted.text === "", JSON.stringify(accepted));
 
@@ -2302,7 +2336,7 @@ export async function testPhonePage(browser, ok) {
 
         await phone.answer("/api/panes", 401, { error: "unauthorized" });
         const cleared = await page.evaluate(() => ({
-          rows: document.querySelectorAll("#phone-groups .phone-row").length,
+          rows: document.querySelectorAll("#phone-groups .work-card").length,
           machine: document.getElementById("phone-machine").textContent,
           updated: document.getElementById("phone-updated").textContent,
         }));
@@ -2311,7 +2345,7 @@ export async function testPhonePage(browser, ok) {
         await phone.answer("/api/panes", 200, instructList(NOW + 75_000, [keyed(running(12)), asking(11, "qa")], { canAnswer: true }));
         await page.clock.runFor(15_000);
         await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
-        const later = await page.evaluate(() => document.querySelectorAll("#phone-groups .phone-row").length);
+        const later = await page.evaluate(() => document.querySelectorAll("#phone-groups .work-card").length);
         const finalCount = (await phone.sent()).length;
         ok("a 401 through the app clears the list and shows no pairing card; nothing is read again — not by the timer, a late reply or the page shown again",
           cleared.rows === 0 && cleared.machine === "" && cleared.updated === "" && !afterGone["phone-list"] && !afterGone["phone-pair"]
@@ -2331,7 +2365,7 @@ export async function testPhonePage(browser, ok) {
         await phone.answer("/api/panes", 200, listOf(NOW, false, [running(12)]));
         const blank = await phone.page.evaluate(() => ({
           href: location.href,
-          rows: document.querySelectorAll("#phone-groups .phone-row").length,
+          rows: document.querySelectorAll("#phone-groups .work-card").length,
           pair: getComputedStyle(document.getElementById("phone-pair")).display,
         }));
         const touched = await phone.touched();
@@ -2377,25 +2411,26 @@ export async function testPhonePage(browser, ok) {
             canAnswer: true,
             cuTargets: [{ id: "dev-ios", label: "iPhone 15 Pro Max · 작업용 시험 기기" }, DEVICES[1]],
           }));
-          await openOrder(page, "term-12");
-          await page.locator(`${order("term-12")} input[value="dev-ios"]`).check();
-          await page.locator(`${order("term-12")} .phone-order-text`).fill("사진 앱을 열고 가장 최근 사진을 확인해 줘");
+          await page.locator(".work-card").filter({ hasText: "t-12" }).click();
+          await page.locator(".work-target").selectOption("dev-ios");
+          await page.locator(".work-compose input").fill("사진 앱을 열고 가장 최근 사진을 확인해 줘");
           const fit = await page.evaluate(() => {
-            const controls = [...document.querySelectorAll(
-              "#phone-cu-stop, #phone-groups .phone-order button, #phone-groups .phone-order-target, #phone-groups .phone-order-text",
-            )].filter((node) => node.getClientRects().length);
+            const required = ["#phone-cu-stop", ".work-back", ".work-detail .work-icon",
+              ".work-target", ".work-compose input", ".work-compose .work-send"];
+            const controls = required.map((selector) => document.querySelector(selector))
+              .filter((node) => node?.getClientRects().length);
             const boxes = controls.map((node) => node.getBoundingClientRect());
             return {
               theme: document.documentElement.dataset.theme,
               wide: document.scrollingElement.scrollWidth,
               inside: boxes.every((box) => box.left >= 0 && box.right <= innerWidth),
               tall: boxes.every((box) => box.height >= 44),
-              count: boxes.length,
+              complete: boxes.length === required.length,
             };
           });
           const cards = await shown(page);
           ok(`the app's page at 320px (${colorScheme}) scrolls nowhere sideways, keeps every instruction control a 44px target and shows no browser card`,
-            fit.theme === colorScheme && fit.wide <= 320 && fit.inside && fit.tall && fit.count >= 7
+            fit.theme === colorScheme && fit.wide <= 320 && fit.inside && fit.tall && fit.complete
               && !cards["phone-pair"] && !cards["phone-notify"] && !cards["phone-install"], JSON.stringify({ fit, cards }));
           await page.evaluate(() => scrollTo(0, 0));
           if (shots) await page.screenshot({ path: join(shots, `phone-app-${colorScheme}-320.png`), fullPage: true });
@@ -2403,7 +2438,7 @@ export async function testPhonePage(browser, ok) {
           await phone.answer("/api/panes", 401, { error: "unauthorized" });
           const gone = await page.evaluate(() => ({
             wide: document.scrollingElement.scrollWidth,
-            rows: document.querySelectorAll("#phone-groups .phone-row").length,
+            rows: document.querySelectorAll("#phone-groups .work-card").length,
             pair: getComputedStyle(document.getElementById("phone-pair")).display,
             stop: getComputedStyle(document.getElementById("phone-cu")).display,
           }));

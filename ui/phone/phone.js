@@ -33,6 +33,7 @@
     return local && self === self.top && typeof channel?.postMessage === "function" ? channel : null;
   }
   const bridge = appBridge();
+  const supportsWork = (board) => board?.workVersion === 2;
 
   let vapidKey = null;
   let pollTimer = null;
@@ -1029,7 +1030,9 @@
   function paintList(answer, fresh) {
     syncDrafts(answer);
     syncOrders(answer);
-    if (answer.workVersion === 2) {
+    // The installed page owns its layout. The PC advertises capabilities
+    // independently, including while an update is waiting for a restart.
+    if (bridge || supportsWork(answer)) {
       work.update(answer, fresh && wanted);
       if (fresh) wanted = null;
       paintStop(answer.canInstruct === true);
@@ -1227,7 +1230,7 @@
 
   const work = self.phoneWork({
     root: el("phone-groups"), t, lang, ago, clock, drafts, orders, keyOf, pollMs: POLL_MS,
-    questionCard, sendOrder, orderFault, cuTargets, refresh,
+    questionCard, sendOrder, orderFault, cuTargets, refresh, supportsWork,
     isOffline: () => !el("phone-list-error").hidden,
     device: bridge ? (action, body) => appApi("DEVICE", action, body) : null,
     invalidate: (pane, revoked) => {

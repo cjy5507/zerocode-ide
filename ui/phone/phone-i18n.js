@@ -8,6 +8,7 @@
 
   const CATALOG = {
     ko: {
+      "work.updatePc": "작업 내역과 개인 비서를 쓰려면 PC에서 ZeroCode를 업데이트한 뒤 다시 열어 주세요.",
       "device.settings": "휴대폰 접근 관리",
       "device.policy": "{{name}}와 대화하는 동안 켠 기능은 매번 묻지 않습니다. 휴대폰 권한과 전송·발신 확인은 별도입니다.",
       "device.once": "이번만 사용",
@@ -219,6 +220,7 @@
       "instruct.revoked": "이 폰의 작업 지시 권한이 꺼졌습니다. 다시 쓰려면 PC의 설정에서 허용하세요.",
     },
     en: {
+      "work.updatePc": "Update and reopen ZeroCode on your PC to use work history and the assistant.",
       "device.settings": "Phone access",
       "device.policy": "Skip repeated prompts for enabled actions during this chat with {{name}}. Device permissions and confirmation to send or call still apply.",
       "device.once": "Use once",
@@ -430,6 +432,7 @@
       "instruct.revoked": "This phone can no longer send instructions. To use them again, allow it in the PC's settings.",
     },
     ja: {
+      "work.updatePc": "作業履歴とアシスタントを使うには、PC の ZeroCode を更新して開き直してください。",
       "device.settings": "端末へのアクセス",
       "device.policy": "{{name}} との会話中、オンにした機能は毎回確認しません。端末の許可や送信・発信の確認は別です。",
       "device.once": "今回だけ使う",
@@ -641,6 +644,7 @@
       "instruct.revoked": "このスマートフォンの作業指示の権限がオフになりました。もう一度使うには、PCの設定で許可してください。",
     },
     zh: {
+      "work.updatePc": "请在电脑上更新并重新打开 ZeroCode，以使用工作记录和个人助理。",
       "device.settings": "手机访问权限",
       "device.policy": "和 {{name}} 聊天时，启用的功能不再反复询问。手机权限和发送或拨号确认仍然适用。",
       "device.once": "仅使用一次",
@@ -852,6 +856,7 @@
       "instruct.revoked": "这台手机的指令权限已关闭。如需再次使用，请在 PC 的设置中允许。",
     },
     es: {
+      "work.updatePc": "Actualiza y vuelve a abrir ZeroCode en el PC para usar el historial y el asistente.",
       "device.settings": "Acceso al teléfono",
       "device.policy": "Evita avisos repetidos durante el chat con {{name}}. Los permisos del dispositivo y la confirmación al enviar o llamar siguen siendo necesarios.",
       "device.once": "Usar una vez",

@@ -121,14 +121,18 @@ self.phoneWork = function phoneWork(context) {
   let generation = 0;
   const activity = new Map();
   const group = (pane) => t(`group.${pane.group}`);
-  const label = (pane) => pane.review?.title || [pane.name, pane.task || pane.id].join(" · ");
+  const label = (pane) => pane.review?.title || [pane.agent, pane.task || pane.id].join(" · ");
+  const details = (pane, ...extra) => [
+    ...extra, ...(pane.review?.title ? [pane.agent, pane.task] : []),
+  ].filter(Boolean).join(" · ");
   const updateTime = (pane) => pane.review?.at || pane.sinceMs;
   const identity = (pane) => pane.review?.seat || JSON.stringify([pane.id, pane.task, pane.agent, pane.name]);
   const panes = () => Array.isArray(board?.panes) ? board.panes : [];
   const sourceOf = (p) => p.review?.source || t("work.ide");
   const visiblePanes = () => panes().filter((p) => !source || sourceOf(p) === source);
   const current = () => panes().find((p) => identity(p) === selected);
-  const canRead = () => board?.canReview === true;
+  const canRead = () => context.supportsWork(board) && board.canReview === true;
+  const accessHint = (key) => t(context.supportsWork(board) ? key : "work.updatePc");
   const empty = (s) => node("p", "work-empty", s);
 
   function clearTimer() {
@@ -164,7 +168,7 @@ self.phoneWork = function phoneWork(context) {
       permission("work.history", canRead()), permission("instruct.open", board.canInstruct),
       permission("work.answer", board.canAnswer), permission("work.assistant", board.assistant),
       ...(device && board.assistant ? [permission("call.delegate", board.assistant.voice)] : []),
-      node("p", "work-sub", t("work.pcGrant")), node("p", "work-sub", t("cu.help")),
+      node("p", "work-sub", accessHint("work.pcGrant")), node("p", "work-sub", t("cu.help")),
       node("p", "work-sub", t("list.updated", { time: clock(board.now) })));
   }
 
@@ -205,6 +209,7 @@ self.phoneWork = function phoneWork(context) {
   }
 
   function update(answer, wanted) {
+    if (board && context.supportsWork(board) !== context.supportsWork(answer)) reset();
     const first = !board;
     const lost = board && ((board.canReview && !answer.canReview) ||
       (board.canInstruct && !answer.canInstruct) || (board.canAnswer && !answer.canAnswer));
@@ -278,7 +283,7 @@ self.phoneWork = function phoneWork(context) {
 
   function chooseTask() {
     const available = visiblePanes().filter(keyOf);
-    const items = available.map((p) => button("work-choice", `${p.agent} · ${label(p)}`, () => {
+    const items = available.map((p) => button("work-choice", `${p.name} · ${label(p)}`, () => {
       go("detail", p);
       root.querySelector(".work-compose input")?.focus();
     }, "terminal"));
@@ -296,9 +301,7 @@ self.phoneWork = function phoneWork(context) {
       const open = button("work-card", "", () => go("detail", pane));
       const status = node("span", "work-state", group(pane));
       status.dataset.state = pane.group;
-      const meta = node("span", "work-meta", status, pane.agent);
-      if (pane.review?.source) meta.append(pane.review.source);
-      if (pane.task) meta.append(pane.task);
+      const meta = node("span", "work-meta", status, details(pane, pane.review?.source));
       const time = node("time", "", ago(updateTime(pane), board.now));
       const body = node("span", "work-body", node("strong", "", label(pane)));
       const recent = pane.waiting ? t(`wait.${pane.waiting}`) : pane.review?.latest;
@@ -367,7 +370,7 @@ self.phoneWork = function phoneWork(context) {
       ? [label(p), p.agent, p.name, p.task, p.review?.latest].join(" ").toLocaleLowerCase().includes(q)
       : (filter === "done") === (p.group === "done"));
     const content = visible.length ? paneList(visible) : [empty(t(q ? "work.noMatch" : "list.empty"))];
-    if (!canRead()) content.unshift(button("work-info", t("work.statusOnly"), permissions, "settings"));
+    if (!canRead()) content.unshift(button("work-info", accessHint("work.statusOnly"), permissions, "settings"));
     scroll.replaceChildren(...content);
   }
 
@@ -500,7 +503,7 @@ self.phoneWork = function phoneWork(context) {
       detail.heading.textContent = label(pane);
       const status = node("span", "work-state", group(pane));
       status.dataset.state = pane.group;
-      detail.meta.replaceChildren(status, [sourceOf(pane), pane.agent, pane.name, pane.task].filter(Boolean).join(" · "));
+      detail.meta.replaceChildren(status, details(pane, sourceOf(pane), pane.name));
       detail.links.replaceChildren(...links.map((p) =>
         button("work-link", t(p.id === pane.review?.parent ? "work.parent" : "work.child") + " · " + label(p),
           () => go("detail", p), "next")));
@@ -646,7 +649,7 @@ self.phoneWork = function phoneWork(context) {
     if (!all.length && !flow.waiting && !flow.failed && tab === "all") {
       const last = current()?.review?.latest;
       if (last) children.push(node("p", "work-preview", last));
-      children.push(empty(t(canRead() ? "work.noLog" : "work.statusOnly")));
+      children.push(empty(canRead() ? t("work.noLog") : accessHint("work.statusOnly")));
     } else if (flow.waiting || flow.failed || !children.length) {
       children.push(empty(t(flow.waiting ? "work.loading" : flow.failed ? "work.readError" : "work.empty")));
     }
@@ -726,7 +729,7 @@ self.phoneWork = function phoneWork(context) {
   }
 
   const assistant = self.phoneAssistant({
-    ...context, node, icon, button, entry, issue, sheet, dismiss, empty, permissions, liveMs: LIVE_MS,
+    ...context, node, icon, button, entry, issue, sheet, dismiss, empty, permissions, accessHint, liveMs: LIVE_MS,
     seeWork: () => go("list"),
   });
   document.addEventListener("visibilitychange", () => {

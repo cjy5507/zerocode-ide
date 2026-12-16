@@ -130,9 +130,11 @@ flowchart LR
   paired, and held until the PC approves the phone again. It saves, restores
   and forgets the pairing.
 - `lib/src/protocol.dart` holds the request allowlist shared by the bridge
-  and transport. The PC marks the new work view with `workVersion: 2` in
+  and transport. The PC advertises history and assistant support with `workVersion: 2` in
   `GET /api/panes`. History and the assistant use `POST /api/panes/history`
-  and `POST /api/assistant`. Older PCs retain the original list.
+  and `POST /api/assistant`. The installed app keeps its current layout
+  with older PCs. It shows status and previously allowed actions while the
+  PC waits for an update or restart.
 - `lib/src/bridge.dart` dispatches local `DEVICE` actions only to
   `lib/src/device_actions.dart`. They cannot choose a PC endpoint.
 - `bin/bundle_web.dart` builds the page from `ui/phone` and `ui/tokens.css` of
