@@ -1,3 +1,10 @@
 "CFBundleDisplayName" = "ZeroIDE Mobile";
-"NSCameraUsageDescription" = "The camera scans the QR code your PC shows, to pair this phone.";
+"NSCameraUsageDescription" = "Scan a pairing code or take a photo to review before sharing it with your assistant.";
+"NSPhotoLibraryUsageDescription" = "Choose one photo to preview before sharing it with your assistant.";
+"NSLocationWhenInUseUsageDescription" = "Add your approximate location to a draft when you ask for it.";
 "NSLocalNetworkUsageDescription" = "ZeroIDE Mobile connects to your PC directly on the same network.";
+"NSMicrophoneUsageDescription" = "Dictate a request and review it before sending it to your selected AI.";
+"NSSpeechRecognitionUsageDescription" = "Turn your speech into editable text for the selected AI.";
+"NSCalendarsUsageDescription" = "Show today's schedule or open an event for your review.";
+"NSCalendarsFullAccessUsageDescription" = "Show today's schedule or open an event for your review.";
+"NSCalendarsWriteOnlyAccessUsageDescription" = "Open a calendar entry for you to review and save.";

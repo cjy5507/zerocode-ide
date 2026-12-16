@@ -435,6 +435,13 @@ pub(crate) enum Outgoing {
 }
 
 impl WireState {
+    /// Only conversations opened by the window's chat UI opt in to account
+    /// switches. A warm bot, helper or private assistant is never a work tab.
+    pub(crate) fn work_turns(&self) -> Option<(&[SeqTurn], u64)> {
+        (self.follow_account_switch && !self.switching && self.continued_in.is_none())
+            .then_some((&self.turns, self.next_seq))
+    }
+
     /// Move the session to `status` — never out of `ended` (152), and never
     /// once its CLI's output closed ([`WireState::cli_gone`]): the `failed`
     /// a CLI left its session in is as final as `ended` (review 1.1.200,
@@ -3341,7 +3348,7 @@ impl WireRuntime {
     /// Every session the window holds, let go of the map's lock: what is asked
     /// of each one takes its own locks, and a stop holds its child's for up
     /// to [`WIRE_END_GRACE`].
-    fn held(&self) -> Vec<Arc<WireSession>> {
+    pub(crate) fn held(&self) -> Vec<Arc<WireSession>> {
         self.sessions
             .lock()
             .map(|sessions| sessions.values().cloned().collect())

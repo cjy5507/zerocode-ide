@@ -1,0 +1,6 @@
+{
+  "directory": ".zeroide-mobile",
+  "file": "orca-v1.json",
+  "heartbeatMs": 10000,
+  "maxBytes": 262144
+}

@@ -290,6 +290,26 @@ function remoteLinkWaitingNode(row, device) {
   return row;
 }
 
+// These grants last only for this device and this run. Older PCs that
+// supplied neither field keep their original controls.
+function remoteLinkAccessButton(device, access, on, enable, disable, description) {
+  const label = on ? disable : enable;
+  return integrationActionButton(`remote-link-${access}`, label, remoteLinkBusy, async () => {
+    const started = handNow();
+    if (!on && await askConfirm({
+      title: label,
+      body: description,
+      detail: t("settings.remoteLink.instructWhich", "이 기기: {{tag}}", { tag: remoteLinkDeviceTag(device) }),
+      confirm: label,
+      deny: t("app.cancel", "취소"),
+      cancel: false,
+      initial: null,
+    }) !== true) return;
+    const hand = on ? started : flowHand(started);
+    void remoteLinkPress("phone_link_set_device_access", { id: device.id, access, allowed: !on }, hand);
+  });
+}
+
 function remoteLinkDeviceNode(device) {
   const instructs = device.canInstruct === true;
   const row = document.createElement("div");
@@ -311,7 +331,7 @@ function remoteLinkDeviceNode(device) {
       : t("settings.remoteLink.pushOff", "알림 꺼짐"),
     device.canAnswer
       ? t("settings.remoteLink.canAnswerOn", "질문 답 허용")
-      : t("settings.remoteLink.canAnswerOff", "읽기 전용"),
+      : t("settings.remoteLink.canAnswerOff", "질문 답 안 함"),
     // A bot's approval is a grant only an answering phone can hold.
     ...(device.canAnswer
       ? [device.canApproveBots
@@ -325,10 +345,28 @@ function remoteLinkDeviceNode(device) {
   row.appendChild(summary);
   const actions = document.createElement("div");
   actions.className = "integration-site-actions";
+  if (typeof device.canReview === "boolean") {
+    actions.appendChild(remoteLinkAccessButton(device, "review", device.canReview,
+      t("settings.remoteLink.allowReview", "작업 내역 허용"),
+      t("settings.remoteLink.stopReview", "작업 내역 끄기"),
+      t("settings.remoteLink.reviewBody", "이번 실행 동안 이 창과 공유를 켠 Orca의 작업 제목, 대화, 도구 실행 결과와 코드 변경을 이 폰에 보여 줍니다. 민감한 프로젝트 내용이 포함될 수 있습니다. 작업 지시는 별도로 허용합니다.")));
+  }
+  if (typeof device.canAssist === "boolean") {
+    actions.appendChild(remoteLinkAccessButton(device, "assistant", device.canAssist,
+      t("settings.remoteLink.allowAssistant", "개인 비서 허용"),
+      t("settings.remoteLink.stopAssistant", "개인 비서 끄기"),
+      t("settings.remoteLink.assistantBody", "이번 실행 동안 이 폰이 PC의 AI 계정으로 별도 대화를 열 수 있습니다. 확인해서 보낸 음성 인식문과 요청이 선택한 AI에 전달되며 사용량이 차감될 수 있습니다. 폰의 기기 권한은 따로 확인합니다.")));
+  }
+  if (typeof device.canCall === "boolean") {
+    actions.appendChild(remoteLinkAccessButton(device, "call", device.canCall,
+      t("settings.remoteLink.allowCall", "AI 전화 1회 허용"),
+      t("settings.remoteLink.stopCall", "AI 전화 허용 취소"),
+      t("settings.remoteLink.callBody", "이 폰에서 확인한 번호와 용건을 OpenClaw 통화 서비스에 전달합니다. 설정한 실시간 AI가 상대방과 대화합니다. 통신사 요금과 AI 사용료가 발생할 수 있습니다. 발신 시도 한 번에만 적용됩니다.")));
+  }
   actions.appendChild(integrationActionButton(
     "remote-link-can-answer",
     device.canAnswer
-      ? t("settings.remoteLink.disallowAnswer", "읽기 전용으로")
+      ? t("settings.remoteLink.disallowAnswer", "질문 답 끄기")
       : t("settings.remoteLink.allowAnswer", "질문 답 허용"),
     remoteLinkBusy,
     () => void remoteLinkPress(
@@ -635,13 +673,36 @@ el("remote-link-mode").addEventListener("change", (event) => {
   paintRemoteLink();
 });
 for (const id of ["remote-link-origin", "remote-link-bind"]) el(id).addEventListener("input", paintRemoteLink);
-el("remote-link-new-code").addEventListener("click", async () => {
+// The sidebar opens the same pairing controls. Never replace another
+// window's active code or turn on a listener as a side effect of navigation.
+async function remoteLinkShortcut(hand) {
+  const here = () => !settingsView.hidden && settingsPane === "ssh" && settingsSection === "remote-link";
+  if (!here() || remoteLinkBusy) return;
+  const status = remoteLinkStatus;
+  if (status && !status.enabled) {
+    remoteLinkMode = "app";
+    paintRemoteLink();
+  }
+  const next = el("remote-link-new-code");
+  if (hand === "person" && status?.mode === "app" && !next.disabled &&
+      !remoteLinkCode && !remoteLinkAsk && !remoteLinkError && !(status.codeExpiresMs > Date.now())) {
+    await makeRemoteLinkCode(hand);
+  }
+  if (!here()) return;
+  const target = !next.disabled ? next : el("remote-link-toggle");
+  const tile = el("remote-link-pair");
+  (tile.hidden ? target : tile).scrollIntoView({ block: "center" });
+  (target.disabled ? el("remote-link-refresh") : target).focus({ preventScroll: true });
+}
+
+el("remote-link-new-code").addEventListener("click", () => void makeRemoteLinkCode(handNow()));
+async function makeRemoteLinkCode(hand) {
   if (remoteLinkBusy) return;
   remoteLinkBusy = true;
   remoteLinkError = null;
   paintRemoteLink();
   try {
-    const made = await invoke("phone_link_new_code", {}, { hand: handNow() });
+    const made = await invoke("phone_link_new_code", {}, { hand });
     // The app's code rides its QR alone, so the pane keeps no copy of it.
     remoteLinkCode = remoteLinkStatus?.mode === "app"
       ? { expiresMs: made.expiresMs, qrSvg: made.qrSvg, read: remoteLinkReads }
@@ -652,7 +713,7 @@ el("remote-link-new-code").addEventListener("click", async () => {
   }
   remoteLinkBusy = false;
   paintRemoteLink();
-});
+}
 el("remote-link-test").addEventListener("click", async () => {
   if (remoteLinkBusy) return;
   remoteLinkBusy = true;

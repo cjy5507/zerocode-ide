@@ -432,9 +432,10 @@ class _PairedScreenState extends State<PairedScreen> {
     ];
     return Scaffold(
       appBar: AppBar(
-        title: Text(words('app.title')),
+        centerTitle: false,
+        toolbarHeight: kMinInteractiveDimension,
+        title: RouteBadge(route: widget.route),
         actions: [
-          RouteBadge(route: widget.route),
           IconButton(onPressed: _confirmForget, tooltip: words('forget.action'), icon: const Icon(Icons.link_off)),
         ],
       ),

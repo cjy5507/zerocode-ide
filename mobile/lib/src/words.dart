@@ -24,7 +24,7 @@ class Words {
     'ko': {
       'app.title': 'ZeroIDE Mobile',
       'start.heading': 'PC와 연결하기',
-      'start.help': 'PC의 ZeroIDE에서 모바일 앱 연결을 켜고 QR 코드를 띄우세요. 그 코드를 이 앱으로 스캔합니다.',
+      'start.help': 'PC의 ZeroIDE 사이드바에서 QR 아이콘을 누르고 모바일 앱 연결을 켜세요. 표시된 QR 코드를 이 앱으로 스캔하세요.',
       'start.scan': 'QR 코드 스캔',
       'scan.hint': 'PC 화면의 QR 코드를 비추세요.',
       'scan.notOurs': 'ZeroIDE Mobile용 QR 코드가 아닙니다. PC에 뜬 코드를 비추세요.',
@@ -84,7 +84,7 @@ class Words {
       'app.title': 'ZeroIDE Mobile',
       'start.heading': 'Connect to your PC',
       'start.help':
-          'Turn on the mobile app link in ZeroIDE on your PC and show its QR code. Then scan it with this app.',
+          'Click the QR icon in the ZeroIDE sidebar on your PC, turn on the mobile app link and scan the code here.',
       'start.scan': 'Scan QR code',
       'scan.hint': 'Point the camera at the QR code on your PC.',
       'scan.notOurs': 'This is not a ZeroIDE Mobile QR code. Scan the one your PC shows.',
@@ -148,7 +148,7 @@ class Words {
     'ja': {
       'app.title': 'ZeroIDE Mobile',
       'start.heading': 'PCと接続',
-      'start.help': 'PCのZeroIDEでモバイルアプリ接続をオンにして、QRコードを表示してください。そのコードをこのアプリで読み取ります。',
+      'start.help': 'PC の ZeroIDE のサイドバーで QR アイコンを押し、モバイルアプリ接続をオンにします。表示された QR コードをこのアプリで読み取ってください。',
       'start.scan': 'QRコードを読み取る',
       'scan.hint': 'PCの画面のQRコードにカメラを向けてください。',
       'scan.notOurs': 'ZeroIDE Mobile用のQRコードではありません。PCに表示されたコードを読み取ってください。',
@@ -207,7 +207,7 @@ class Words {
     'zh': {
       'app.title': 'ZeroIDE Mobile',
       'start.heading': '连接电脑',
-      'start.help': '在电脑上的 ZeroIDE 中打开移动应用连接，并显示二维码。然后用本应用扫描。',
+      'start.help': '点击电脑上 ZeroIDE 侧栏的二维码图标，打开移动应用连接，再用本应用扫描二维码。',
       'start.scan': '扫描二维码',
       'scan.hint': '将相机对准电脑屏幕上的二维码。',
       'scan.notOurs': '这不是 ZeroIDE Mobile 的二维码。请扫描电脑上显示的二维码。',
@@ -264,7 +264,7 @@ class Words {
       'app.title': 'ZeroIDE Mobile',
       'start.heading': 'Conectar con tu PC',
       'start.help':
-          'Activa el enlace con la app móvil en ZeroIDE en tu PC y muestra su código QR. Luego escanéalo con esta app.',
+          'Pulsa el icono QR de la barra lateral de ZeroIDE en tu PC, activa el enlace con la app móvil y escanea el código aquí.',
       'start.scan': 'Escanear código QR',
       'scan.hint': 'Apunta la cámara al código QR de tu PC.',
       'scan.notOurs': 'Este no es un código QR de ZeroIDE Mobile. Escanea el que muestra tu PC.',

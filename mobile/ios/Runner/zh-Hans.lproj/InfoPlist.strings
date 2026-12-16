@@ -1,3 +1,10 @@
 "CFBundleDisplayName" = "ZeroIDE Mobile";
-"NSCameraUsageDescription" = "用相机扫描电脑上显示的二维码，以连接这台手机。";
+"NSCameraUsageDescription" = "扫描配对二维码，或拍摄照片并在发给助手前进行确认。";
+"NSPhotoLibraryUsageDescription" = "选择一张照片，在发给助手前预览。";
+"NSLocationWhenInUseUsageDescription" = "仅在你请求时将大致位置添加到草稿中。";
 "NSLocalNetworkUsageDescription" = "在同一网络中直接连接你的电脑。";
+"NSMicrophoneUsageDescription" = "听写请求并在发送给所选 AI 之前进行确认。";
+"NSSpeechRecognitionUsageDescription" = "将语音转换为可编辑的请求。";
+"NSCalendarsUsageDescription" = "显示今天的日程或打开待确认的日历事项。";
+"NSCalendarsFullAccessUsageDescription" = "显示今天的日程或打开待确认的日历事项。";
+"NSCalendarsWriteOnlyAccessUsageDescription" = "打开日历事项供你确认并保存。";

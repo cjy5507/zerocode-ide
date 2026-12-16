@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart';
 
 import '../connection.dart' show PhoneException;
 import 'bridge.dart';
+import 'protocol.dart';
 import 'store.dart';
 
 /// The connection to one paired PC, as lib/connection.dart provides it.
@@ -202,9 +203,10 @@ class AppController extends ChangeNotifier {
   /// an authorized `/api/status` of it is read. Writes wait for true.
   bool? _compatible;
 
-  /// Status requests of this pairing waiting for the PC, the page's and the
-  /// app's own.
-  int _statusAsks = 0;
+  /// A reconnect and a page reload can ask at the same time. Only one
+  /// status can decide the protocol and routes of this pairing at a time.
+  Future<Reply>? _pendingStatus;
+  bool _recheck = false;
 
   /// Every read and write of the store, one after another: a save or an
   /// erase that started earlier finishes before a later one looks.
@@ -406,12 +408,21 @@ class AppController extends ChangeNotifier {
     final line = _line;
     final pairing = _paired;
     if (!_isSession(session) || line == null || pairing == null) throw StateError('not paired');
+    final call = (method, path);
+    if (call == statusRequest) {
+      return _pendingStatus ??= _status(session, line, pairing).whenComplete(() {
+        if (_isSession(session)) _pendingStatus = null;
+      });
+    }
+    // A lost connection does not undo the initial 401 decision. Recheck
+    // before new work, but keep emergency stop available on the pinned link.
+    if (_recheck && method == 'POST' && !isStop(call, body)) return (status: 0, value: null);
     // The PC keeps a pairing it just allowed in memory until its first
     // authorized status, and refuses any other request of it with the 401 a
     // removed phone gets. A read sent before a status of this pairing was
     // answered cannot tell the two apart.
-    final unconfirmed = method == 'GET' && path != '/api/status' && _compatible == null;
-    final reply = await _request(session, line, pairing, method, path, body);
+    final unconfirmed = method == 'GET' && _compatible == null;
+    final reply = await _request(line, pairing, method, path, body);
     if (_reapproval(reply)) {
       _hold(session);
       return (status: 0, value: null);
@@ -419,45 +430,50 @@ class AppController extends ChangeNotifier {
     if (unconfirmed && reply.status == 401) {
       // A status decides, the one in flight or one asked now; the page
       // hears that this read got no answer.
-      if (_isSession(session) && _statusAsks == 0) unawaited(_askStatus(session));
+      if (_isSession(session) && _pendingStatus == null) unawaited(_askStatus(session));
       return (status: 0, value: null);
     }
     if (method != 'GET' || reply.status != 200 || !_isSession(session)) return reply;
-    if (path == '/api/status') return (status: reply.status, value: _readStatus(session, pairing, reply.value));
     // The page asks for the status once, as it opens: when that went
     // unanswered, a read the PC answers is the moment to ask again.
-    if (_compatible == null && _statusAsks == 0) unawaited(_askStatus(session));
+    if ((_compatible == null || _recheck) && _pendingStatus == null) unawaited(_askStatus(session));
     return reply;
   }
 
   Future<Reply> _request(
-    int session,
     _Line line,
     SavedPairing pairing,
     String method,
     String path,
     Map<String, dynamic>? body,
   ) async {
-    final status = method == 'GET' && path == '/api/status';
     line.busy++;
-    if (status) _statusAsks++;
     try {
       return await line.link.request(method, path, token: pairing.token, body: body);
     } finally {
       line.busy--;
       line.closeIfIdle();
-      if (status && _isSession(session)) _statusAsks--;
     }
+  }
+
+  Future<Reply> _status(int session, _Line line, SavedPairing pairing) async {
+    final reply = await _request(line, pairing, statusRequest.$1, statusRequest.$2, null);
+    if (!_isSession(session)) return (status: 0, value: null);
+    if (_reapproval(reply)) {
+      _hold(session);
+      return (status: 0, value: null);
+    }
+    if (reply.status != 200) return reply;
+    return (status: reply.status, value: _readStatus(session, pairing, reply.value));
   }
 
   /// The app's own status request of pairing [session]. Its answer counts as
   /// the page's would, a 401 included, and reaches no page; with no answer,
   /// the next read the PC answers, or refuses before any status, asks again.
   Future<void> _askStatus(int session) async {
-    final pairing = _paired!;
     final Reply reply;
     try {
-      reply = await _request(session, _line!, pairing, 'GET', '/api/status', null);
+      reply = await _sendFor(session, statusRequest.$1, statusRequest.$2, null);
     } catch (error) {
       _outcome(session, error);
       return;
@@ -467,18 +483,14 @@ class AppController extends ChangeNotifier {
       await _lost(session);
       return;
     }
-    if (_reapproval(reply)) {
-      _hold(session);
-      return;
-    }
     _outcome(session, null);
-    if (reply.status == 200) _readStatus(session, pairing, reply.value);
   }
 
   /// An authorized status of this pairing, read over its pinned connection:
   /// the protocol level it speaks and the routes it is reachable by now. The
   /// page gets the status without the routes.
   Object? _readStatus(int session, SavedPairing pairing, Object? value) {
+    _recheck = false;
     final compatible = value is Map<String, dynamic> && value['appProtocol'] == appProtocol;
     if (_compatible != compatible) {
       _compatible = compatible;
@@ -526,6 +538,7 @@ class AppController extends ChangeNotifier {
   /// answered, else what the connection threw.
   void _outcome(int session, Object? failure) {
     if (!_isSession(session)) return;
+    if (failure != null) _recheck = true;
     final route = _routeAfter(failure);
     final phase = _phase as Paired;
     if (phase.route != route) _enter(Paired(session, route, incompatible: phase.incompatible));
@@ -553,7 +566,7 @@ class AppController extends ChangeNotifier {
     _bridge?.close();
     _bridge = null;
     _compatible = null;
-    _statusAsks = 0;
+    _pendingStatus = null;
     _enter(Reapproval(++_session));
   }
 
@@ -570,7 +583,7 @@ class AppController extends ChangeNotifier {
     Reply? reply;
     Object? failure;
     try {
-      reply = await _request(session, line, pairing, 'GET', '/api/status', null);
+      reply = await _request(line, pairing, statusRequest.$1, statusRequest.$2, null);
     } catch (error) {
       failure = error;
     }
@@ -590,7 +603,7 @@ class AppController extends ChangeNotifier {
   /// the pairing opens with nothing of the one before, and that status
   /// decides its writes and routes as any status does.
   void _resume(SavedPairing pairing, Object? value) {
-    _statusAsks = 0;
+    _pendingStatus = null;
     final session = ++_session;
     _enter(Paired(session, _routeAfter(null)));
     _readStatus(session, pairing, value);
@@ -626,7 +639,8 @@ class AppController extends ChangeNotifier {
     _retired.clear();
     _paired = null;
     _compatible = null;
-    _statusAsks = 0;
+    _pendingStatus = null;
+    _recheck = false;
   }
 
   @override

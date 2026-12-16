@@ -20,6 +20,15 @@ dependencies:
   webview_flutter: ^4.13.1
   webview_flutter_android: ^4.11.0
   webview_flutter_wkwebview: ^3.24.5
+  speech_to_text: ^7.4.0
+  flutter_tts: ^4.2.5
+  flutter_native_contact_picker: ^0.0.12
+  url_launcher: ^6.3.3
+  device_calendar_plus: ^0.8.1
+  phone_numbers_parser: ^9.2.6
+  image_picker: ^1.2.4
+  geolocator: ^14.1.2
+  flutter_image_compress: ^2.5.1
 
 dev_dependencies:
   flutter_test:

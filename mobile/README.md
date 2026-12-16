@@ -6,6 +6,114 @@ page (`ui/phone`) inside the app. The PC's device token stays in the phone's
 Keychain or Keystore. The page never sees the token and cannot reach the
 network.
 
+## Pair and review work
+
+1. Click the QR icon below today's completed work in the PC sidebar. Turn on
+   the mobile app link and scan the app QR. A valid code stays valid when
+   you reopen this view. Only approve if both screens show the same digits.
+2. In the PC's list of phones, allow **Work history** for this device. The
+   phone lists tasks by project and shows the latest activity. Open one to
+   read its conversation, tools, edits and related tasks. The timeline
+   follows active sessions while open. A task without a readable structured
+   log still shows its status. The phone never receives a terminal screen.
+3. Allow **Instructions** separately to continue a conversation. A running
+   session that supports steering can take a follow-up right away. Other
+   sessions keep a draft until you press Send when ready. Sending to an
+   approved device requires choosing it. Stopping PC Computer Use leaves
+   agents running. Questions and bot approvals have their own controls.
+
+Work history can contain private project information even after masking.
+Only enable it for a trusted phone. History, instructions and personal
+assistant access end when the link stops or the PC app exits. A device
+waiting for reapproval receives no work details.
+
+### Optional local Orca sessions
+
+In Orca, load the [orca](orca/) folder as a trusted worker plugin on the
+same computer (host API 1.10 or later). Review the two read capabilities,
+then run **ZeroIDE Mobile: Share local sessions** in Orca. The phone's
+source selector appears when more than one IDE has work to show.
+
+The worker writes the local workspace name, task title, agent, state,
+timestamp and provider session ID to a private, short-lived local file.
+The PC reads a conversation only if its local reader can identify the
+session in the matching agent store. Remote hosts, closed sessions and
+terminal input are outside this connection. **ZeroIDE Mobile: Stop
+sharing** removes the file. If Orca exits unexpectedly, the PC ignores
+the file after two missed updates.
+
+## Personal assistant
+
+Allow **Personal assistant** for the phone on the PC, then pick an AI in
+the phone's Assistant tab. Choices come from installed IDE chat and ACP
+adapters. An installed CLI may still need sign-in on the PC. Each choice
+opens its own session on the first message and can use the selected
+account's quota. Switching closes this conversation and clears the draft
+and phone context. Other IDE sessions retain their original agents.
+Provider-side logs and retention follow the provider's settings.
+
+In the installed app, the microphone prepares editable text. Review it
+and press Send to ask the chosen AI. The phone can read the reply aloud.
+Speech recognition and playback use the OS services, which may use a
+network. Choose a single contact number or calendar entry on the phone.
+Only a selected event's title and time enter the draft. A new event opens
+the system editor to choose the time, set a reminder and save it. A direct
+call opens the system dialer for confirmation.
+The WebView never receives a microphone stream or address book.
+
+Phone access settings apply to the current assistant conversation. A switch
+skips the extra prompt for the selected feature. It never grants OS access.
+Use approximate location once to add coordinates to an editable draft.
+Select one photo or take a picture to preview it. Sending the message
+attaches a resized JPEG without the source metadata. A provider without
+image support refuses the request. Remove the photo to send text alone.
+An assistant switch clears these settings and any unsent photo.
+
+### Optional delegated calls
+
+An external phone call uses an existing
+[OpenClaw voice-call gateway](https://docs.openclaw.ai/plugins/voice-call)
+on the PC. The chat assistant can help draft the question. The gateway's
+realtime voice speaks to the recipient. A coding CLI or a mobile voice
+subscription alone supplies no phone line.
+
+1. Use a dedicated private gateway with an outbound Twilio or Telnyx number,
+   a supported [realtime voice provider](https://docs.openclaw.ai/plugins/voice-call/realtime-and-streaming)
+   and a verified carrier webhook. Keep the operator gateway on loopback.
+   Only the carrier webhook and media route need public reachability.
+2. In the gateway's JSON config, specify `gateway.port` and enable
+   `plugins.entries.voice-call`. In that entry's `config`, set
+   `enabled: true`, `provider`, `sessionScope: "per-call"`,
+   `inboundPolicy: "allowlist"`, `realtime.enabled: true` and an explicit
+   `realtime.provider`. Leave streaming and automatic callbacks off.
+   For captions and summaries enable `live.transcript` and `reports.enabled`.
+   Keep other personal data and tools out of the voice session.
+3. Create a dedicated private WebChat session with no external delivery
+   route. The [gateway tool policy](https://docs.openclaw.ai/gateway/tools-invoke-http-api)
+   must permit `voice_call` and, for captions and summaries, `sessions_history`.
+   Set these in the PC app's environment only. Never commit them or put
+   them in the phone app, QR, screenshots or logs.
+
+   | Variable | Value |
+   | --- | --- |
+   | `ZEROCODE_PHONE_VOICE_CONFIG` | Absolute path to the gateway's strict JSON configuration |
+   | `ZEROCODE_PHONE_VOICE_GATEWAY_TOKEN` | The gateway's private operator token |
+   | `ZEROCODE_PHONE_VOICE_SESSION` | The dedicated session key, separate from main and global chats |
+
+4. With a phone assistant selected, refresh the PC device list and allow
+   one AI call. On the phone, pick or enter a number. Review the
+   international number, voice provider, request and possible charges.
+   Confirm once. The opening identifies the AI and asks for permission
+   to continue. The brief requests information only, with a two-minute
+   limit. Stay available to hang up. Carrier, voice and report fees can
+   apply. Check applicable consent and transcription rules before use.
+
+The PC spends the grant before sending the request. A timeout does not
+trigger redial. If the outcome is unclear, check the gateway or carrier
+before authorizing another attempt. The phone can show only the current
+call's returned notes. A late report can be retrieved with **Check
+status**. Closing the app alone does not confirm a hang-up.
+
 ## How it fits together
 
 ```mermaid
@@ -17,16 +125,16 @@ flowchart LR
   Native -->|lib/connection.dart: pinned TLS, direct, tailnet or relay| PC[PC phone listener]
 ```
 
-- `lib/connection.dart` reads the QR code and talks to the PC. Another
-  developer owns that file; this app imports it as it is.
+- `lib/connection.dart` reads the QR code and talks to the PC.
 - `lib/src/controller.dart` holds the app's state: start, scanning, pairing,
   paired, and held until the PC approves the phone again. It saves, restores
   and forgets the pairing.
-- `lib/src/bridge.dart` is the only way from the page to the PC. It allows
-  `GET /api/status`, `GET /api/panes`, `GET /api/bots/approvals`,
-  `POST /api/panes/answer`, `POST /api/bots/approvals/resolve`,
-  `POST /api/cu/instruct` and `POST /api/cu/stop`, and nothing else. It sends
-  each request once.
+- `lib/src/protocol.dart` holds the request allowlist shared by the bridge
+  and transport. The PC marks the new work view with `workVersion: 2` in
+  `GET /api/panes`. History and the assistant use `POST /api/panes/history`
+  and `POST /api/assistant`. Older PCs retain the original list.
+- `lib/src/bridge.dart` dispatches local `DEVICE` actions only to
+  `lib/src/device_actions.dart`. They cannot choose a PC endpoint.
 - `bin/bundle_web.dart` builds the page from `ui/phone` and `ui/tokens.css` of
   this checkout at every build. No copy of the page is committed.
 
@@ -44,11 +152,10 @@ page as `JSON.parse` of a string, never as an object literal. Status 0 with
 value null means that no answer came, or that the app did not send the
 request (a path off the list, a write before the PC confirmed
 `appProtocol: 1`, more than 8 requests waiting, or a body over 8 KiB).
+Only an authenticated app with an assistant grant can include up to
+512 KiB of additional base64 data for one JPEG in an assistant send.
 
-A 401 from the PC erases the pairing and closes the page. A reply that
-arrives after the page closed goes nowhere.
-
-One 401 does not erase it. The PC confirms a new pairing at its first
+A reply that arrives after the page closed goes nowhere. The PC confirms a new pairing at its first
 authorized status, and until then it answers 401 to every other request of
 that pairing. A 401 to a read that the page sent before any status of this
 pairing was answered therefore reaches the page as status 0. The app then
@@ -71,11 +178,11 @@ The app reads two fields from an authorized `GET /api/status`:
   the same certificate and uses them for the next requests. The page gets
   the status without this field.
 
-The page asks for the status once, when it opens. If that request gets no
-answer, the app asks for the status itself after the next list read that the
-PC answers or refuses with that early 401. It asks one at a time, and the
-page never gets that answer. A write refused before then is not sent later:
-the person presses again.
+The page asks for the status when it opens. After a lost connection the
+app checks the status on the next successful list read or early 401.
+Overlapping requests share one check. While it waits, an already verified
+pairing can still request PC stop or hang-up. Blocked requests are never
+replayed.
 
 ### Approval again on the PC
 
@@ -186,10 +293,14 @@ Run these from `mobile/`:
 flutter pub get
 flutter analyze
 flutter test
+node --test test/orca.test.mjs
+node ../ui/tests/phone-page.mjs
 ```
 
 `flutter test` also builds the page asset, so it checks the bundle of this
-checkout. One test runs JavaScript through `node` and skips itself when
+checkout. If Flutter cached an older asset after an edit in `ui/phone`,
+run `flutter clean`, `flutter pub get` and repeat the tests before packaging.
+One test runs JavaScript through `node` and skips itself when
 `node` is missing.
 
 To see the page alone:

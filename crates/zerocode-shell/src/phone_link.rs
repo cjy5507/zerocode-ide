@@ -1,6 +1,6 @@
-//! The phone link, stage 1: a phone sees this window's panes and is told when
-//! one needs the person — over the person's own tailnet, with no server of
-//! ours anywhere.
+//! The paired phone shares the window's work over a private browser or app
+//! connection. Conversation access, answers, instructions and the assistant
+//! are separate decisions made on this PC.
 //!
 //! ```text
 //! phone ──https──▶ Tailscale Serve (tailnet only, :10443)
@@ -10,20 +10,21 @@
 //! ```
 //!
 //! Off until a person turns it on in Settings › Remote link; while off no port
-//! is open. It needs Tailscale: without it the pane shows the state and the
-//! steps, and nothing else happens. Read-only — answering from the phone is
-//! stage 2.
+//! is open. The installed app also supports direct and relayed TLS.
 
 mod app;
 mod app_relay;
 mod app_tailnet;
+mod assistant;
 mod book;
 mod instruction;
+mod review;
 mod road;
 mod server;
 mod tailscale;
 mod tls;
 mod view;
+mod voice;
 mod web_push;
 
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
@@ -1138,6 +1139,36 @@ impl Window for AppWindow {
         panes_of(&self.app)
     }
 
+    fn work(&self) -> Vec<review::Work> {
+        review::list(&self.app)
+    }
+
+    fn work_identity(&self, pane: &str) -> Option<String> {
+        review::identity_of(&self.app, pane)
+    }
+
+    fn assistants(&self) -> Vec<assistant::Provider> {
+        assistant::available()
+    }
+
+    fn start_assistant(&self, agent: &str) -> Option<Box<dyn assistant::Conversation>> {
+        let state = self.app.state::<AppState>();
+        assistant::start(state.config_root(), agent).ok()
+    }
+
+    fn voice(&self, action: voice::Action<'_>) -> Option<serde_json::Value> {
+        voice::invoke(action)
+    }
+
+    fn history(
+        &self,
+        pane: &str,
+        identity: &str,
+        read: crate::cmd::terminal::LogRead,
+    ) -> Option<review::Page> {
+        review::history(&self.app, pane, identity, read)
+    }
+
     fn paired(&self, name: &str, at_ms: i64) {
         use tauri::Emitter as _;
         let _ = self.app.emit_to(
@@ -1250,19 +1281,51 @@ impl Window for AppWindow {
     }
 
     fn instruct_seat(&self, pane_id: &str) -> Result<String, instruction::Unready> {
+        if pane_id.starts_with("wire-") {
+            return review::wire_seat(&self.app, pane_id);
+        }
         let state = self.app.state::<AppState>();
         let row = agent_row_of(&self.app, pane_id)?;
+        if let Some(steer) = review::current_steer(&state, &row) {
+            return Ok(steer.now);
+        }
         let heard = heard_of(&state, row.agent.term);
         seat_now(&state, &row.agent, row.task.as_deref(), heard).map(|seat| seat.now)
     }
 
     fn instruct(&self, pane_id: &str, seat: &str, prompt: String) -> server::InstructOutcome {
+        if pane_id.starts_with("wire-") {
+            return review::send_wire(&self.app, pane_id, seat, &prompt);
+        }
         use instruction::Unready;
         use server::InstructOutcome;
         let state = self.app.state::<AppState>();
         let Ok(row) = agent_row_of(&self.app, pane_id) else {
             return InstructOutcome::NotFound;
         };
+        if let Some(steer) = review::current_steer(&state, &row) {
+            if steer.now != seat {
+                return InstructOutcome::Changed;
+            }
+            return match crate::cmd::terminal::pane_steer(
+                self.app.clone(),
+                state,
+                row.agent.term,
+                prompt,
+            ) {
+                Ok(()) => InstructOutcome::Accepted,
+                Err(error)
+                    if matches!(
+                        error.as_str(),
+                        zerocode_core::agent::turn_refusal::LANDED
+                            | zerocode_core::agent::turn_refusal::UNKNOWN
+                    ) =>
+                {
+                    InstructOutcome::Unknown
+                }
+                Err(_) => InstructOutcome::Refused,
+            };
+        }
         let heard = heard_of(&state, row.agent.term);
         match seat_now(&state, &row.agent, row.task.as_deref(), heard) {
             Ok(standing) if standing.now == seat => {}
@@ -2038,10 +2101,29 @@ fn reapprove_on_app(
     Ok(active.status())
 }
 
-/// The person's grant to one phone to send work to an agent here, and to
-/// stop Computer Use. Held in memory only, bound to the phone's token, so a
-/// restart or the link turned off asks again; a phone it did not reach is
-/// an error, never a quiet success.
+/// Temporary access is separate from giving this phone a prompt door.
+#[tauri::command]
+pub(crate) async fn phone_link_set_device_access(
+    id: String,
+    access: book::Access,
+    allowed: bool,
+) -> Result<LinkStatus, String> {
+    let _crumb = crate::crumbs::Command::enter("phone_link_set_device_access");
+    blocking(move || {
+        let active = active()?;
+        let set = active.core().book.lock().is_ok_and(|mut book| {
+            access != book::Access::Instruct && book.set_access(&id, access, allowed)
+        });
+        if !set {
+            return Err("phone_link_access_unavailable".to_string());
+        }
+        Ok(active.status())
+    })
+    .await
+}
+
+/// Sending work and stopping Computer Use share the original grant. A
+/// restart or turning the link off always ends it.
 #[tauri::command]
 pub(crate) async fn phone_link_set_device_can_instruct(
     id: String,

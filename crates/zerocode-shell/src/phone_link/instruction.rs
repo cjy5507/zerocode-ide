@@ -254,6 +254,22 @@ pub(crate) struct Seat {
     pub(crate) identity: String,
 }
 
+pub(crate) fn identity(
+    term: u32,
+    agent: &str,
+    launch: Option<u64>,
+    session: Option<&str>,
+    task: Option<&str>,
+) -> serde_json::Value {
+    serde_json::json!([
+        term,
+        agent,
+        launch,
+        session.unwrap_or_default(),
+        task.unwrap_or_default()
+    ])
+}
+
 /// The seat a pane's key is made of, or why it takes no work now. Only an
 /// agent the window launched as the pane's own program, heard at rest, with
 /// nothing on its line or waiting for it, takes work: when that program
@@ -282,13 +298,7 @@ pub(crate) fn seat_of(pane: &Pane<'_>) -> Result<Seat, Unready> {
     if pane.draft {
         return Err(Unready::Composing);
     }
-    let identity = serde_json::json!([
-        pane.term,
-        pane.agent,
-        launch,
-        pane.session.unwrap_or_default(),
-        pane.task.unwrap_or_default(),
-    ]);
+    let identity = identity(pane.term, pane.agent, Some(launch), pane.session, pane.task);
     Ok(Seat {
         now: serde_json::json!([identity, since]).to_string(),
         identity: identity.to_string(),

@@ -991,15 +991,25 @@ kbd {
  * in each button for a screen reader, clipped and not removed, and the tooltip
  * says them. Folded, never erased: every destination is one press away. */
 :root[data-chat-list="on"] .nav-rows {
-  /* As many columns as marks stand (`fitNavMarks`), 24px a mark with its gap
-   * at least — the pitch WCAG 2.5.8 asks of a target smaller than 24px — not
-   * the narrow fold's 28: all eleven destinations stand on one line in the
-   * default 280px column and split evenly over two only narrower. Tracks for
-   * every width that fits left those past the last mark empty. */
+  /* fitNavMarks reserves one track per destination on the widest row. */
   grid-template-columns: repeat(
     var(--nav-mark-columns, auto-fill),
     minmax(calc(var(--space-5) - var(--nav-mark-gap)), 1fr)
   );
+}
+
+/* Keep the search and chat list in place. Trim both sides of each
+ * outside target equally where its track and the inset are too small. */
+:root[data-chat-list="on"] .nav-rows.use-nav-insets {
+  --trim: max(0px, var(--space-5) - var(--space-2) - 100%);
+  column-gap: 0;
+  grid-template-columns: minmax(0, 1fr) repeat(calc(var(--nav-mark-columns) - 2), var(--space-5)) minmax(0, 1fr);
+}
+:root[data-chat-list="on"] .use-nav-insets > :nth-child(1 of .nav-row:not([hidden])) {
+  margin-inline: calc(-1 * var(--space-2)) var(--trim);
+}
+:root[data-chat-list="on"] .use-nav-insets > :nth-last-child(1 of .nav-row:not([hidden])) {
+  margin-inline: var(--trim) calc(-1 * var(--space-2));
 }
 
 :root[data-chat-list="on"] .nav-rows > .nav-search,

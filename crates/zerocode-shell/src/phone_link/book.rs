@@ -81,16 +81,30 @@ pub(crate) struct Device {
     /// person again, a value typed into the file grants nothing, and a token
     /// that changes under the row ends the grant.
     #[serde(skip)]
-    pub(crate) instruct_grant: Option<InstructGrant>,
+    instruct_grant: Option<Grant>,
+    #[serde(skip)]
+    review_grant: Option<Grant>,
+    #[serde(skip)]
+    assistant_grant: Option<Grant>,
 }
 
-/// A phone's grant to send work: the token it was given under, and a value
+/// A run-only grant: the token it was given under, and a value
 /// drawn for this grant alone, so what was made under a grant taken back
 /// opens nothing once the grant is given again.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct InstructGrant {
+struct Grant {
     token_hash: String,
     drawn: String,
+    assistant: Option<std::sync::Arc<super::assistant::Slot>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum Access {
+    Instruct,
+    Review,
+    Assistant,
+    Call,
 }
 
 impl Device {
@@ -108,15 +122,29 @@ impl Device {
             can_approve_bots: false,
             needs_reapproval: false,
             instruct_grant: None,
+            review_grant: None,
+            assistant_grant: None,
         }
     }
 
     /// What the phone's keys are made under while its grant stands.
-    fn instruct_binding(&self) -> Option<String> {
-        self.instruct_grant
+    fn binding(&self, access: Access) -> Option<String> {
+        let grant = match access {
+            Access::Instruct => &self.instruct_grant,
+            Access::Review => &self.review_grant,
+            Access::Assistant => &self.assistant_grant,
+            Access::Call => return None, // Single use, owned by the current assistant.
+        };
+        grant
             .as_ref()
-            .filter(|grant| grant.token_hash == self.token_hash)
+            .filter(|grant| !self.needs_reapproval && grant.token_hash == self.token_hash)
             .map(|grant| format!("{}.{}", grant.token_hash, grant.drawn))
+    }
+
+    fn forget_runtime_grants(&mut self) {
+        self.instruct_grant = None;
+        self.review_grant = None;
+        self.assistant_grant = None;
     }
 }
 
@@ -141,6 +169,10 @@ pub(crate) struct DeviceView {
     pub(crate) can_answer: bool,
     pub(crate) can_approve_bots: bool,
     pub(crate) can_instruct: bool,
+    pub(crate) can_review: bool,
+    pub(crate) can_assist: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) can_call: Option<bool>,
     /// The phone waits for the person at the PC to allow it again, and so
     /// holds none of the grants above.
     pub(crate) needs_reapproval: bool,
@@ -333,11 +365,32 @@ impl Book {
     /// neither give it nor take it. `false` when no such phone is paired, or
     /// when the grant is asked for a phone that waits to be allowed again.
     pub(crate) fn set_can_instruct(&mut self, id: &str, allowed: bool) -> bool {
+        self.set_access(id, Access::Instruct, allowed)
+    }
+
+    pub(crate) fn set_access(&mut self, id: &str, access: Access, allowed: bool) -> bool {
         let Some(device) = self.devices.iter_mut().find(|device| device.id == id) else {
             return false;
         };
+        let grant = match access {
+            Access::Instruct => &mut device.instruct_grant,
+            Access::Review => &mut device.review_grant,
+            Access::Assistant => &mut device.assistant_grant,
+            Access::Call => {
+                let provider = allowed.then(super::voice::provider).flatten();
+                if allowed && provider.is_none() {
+                    return false;
+                }
+                return device.binding(Access::Assistant).is_some()
+                    && device
+                        .assistant_grant
+                        .as_ref()
+                        .and_then(|g| g.assistant.as_deref())
+                        .is_some_and(|slot| slot.set_call_provider(provider));
+            }
+        };
         if !allowed {
-            device.instruct_grant = None;
+            *grant = None;
             return true;
         }
         if device.needs_reapproval {
@@ -346,9 +399,10 @@ impl Book {
         let Some(drawn) = super::random_bytes::<16>() else {
             return false;
         };
-        device.instruct_grant = Some(InstructGrant {
+        *grant = Some(Grant {
             token_hash: device.token_hash.clone(),
             drawn: drawn.iter().map(|byte| format!("{byte:02x}")).collect(),
+            assistant: (access == Access::Assistant).then(Default::default),
         });
         true
     }
@@ -356,20 +410,36 @@ impl Book {
     /// What a phone's standing grant to send work is bound to: its token and
     /// this grant.
     pub(crate) fn instruct_grant(&self, id: &str) -> Option<String> {
+        self.grant(id, Access::Instruct)
+    }
+
+    pub(crate) fn grant(&self, id: &str, access: Access) -> Option<String> {
         self.devices
             .iter()
             .find(|device| device.id == id)
-            .and_then(Device::instruct_binding)
+            .and_then(|device| device.binding(access))
+    }
+
+    pub(super) fn assistant(&self, id: &str) -> Option<std::sync::Arc<super::assistant::Slot>> {
+        let device = self
+            .devices
+            .iter()
+            .find(|d| d.id == id && !d.needs_reapproval)?;
+        let grant = device.assistant_grant.as_ref()?;
+        if grant.token_hash != device.token_hash {
+            return None;
+        }
+        grant.assistant.clone()
     }
 
     pub(crate) fn can_instruct(&self, id: &str) -> bool {
         self.instruct_grant(id).is_some()
     }
 
-    /// Take back every phone's grant to send work: the link was turned off.
-    pub(crate) fn forget_instruct_grants(&mut self) {
+    /// Turning the link off ends every grant held only for this run.
+    pub(crate) fn forget_runtime_grants(&mut self) {
         for device in &mut self.devices {
-            device.instruct_grant = None;
+            device.forget_runtime_grants();
         }
     }
 
@@ -381,7 +451,7 @@ impl Book {
             device.needs_reapproval = true;
             device.can_answer = false;
             device.can_approve_bots = false;
-            device.instruct_grant = None;
+            device.forget_runtime_grants();
         }
     }
 
@@ -399,7 +469,7 @@ impl Book {
         device.needs_reapproval = false;
         device.can_answer = false;
         device.can_approve_bots = false;
-        device.instruct_grant = None;
+        device.forget_runtime_grants();
         true
     }
 
@@ -438,7 +508,12 @@ impl Book {
                     push: device.push.is_some(),
                     can_answer: !waits && device.can_answer,
                     can_approve_bots: !waits && device.can_answer && device.can_approve_bots,
-                    can_instruct: !waits && device.instruct_binding().is_some(),
+                    can_instruct: device.binding(Access::Instruct).is_some(),
+                    can_review: device.binding(Access::Review).is_some(),
+                    can_assist: device.binding(Access::Assistant).is_some(),
+                    can_call: self
+                        .assistant(&device.id)
+                        .and_then(|slot| slot.call_permission()),
                     needs_reapproval: waits,
                 }
             })
@@ -637,6 +712,33 @@ impl Pairing {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn work_and_private_chat_are_distinct_run_only_grants_bound_to_one_token() {
+        let mut book = Book::default();
+        book.pair("phone", "device-token", "phone".into(), 10);
+        for access in [Access::Review, Access::Assistant] {
+            assert!(book.set_access("phone", access, true));
+            assert!(book.grant("phone", access).is_some());
+            assert!(!book.can_instruct("phone"));
+            assert!(!book.can_answer("phone"));
+        }
+        assert!(book.assistant("phone").is_some());
+        let saved = serde_json::to_string(&book).unwrap();
+        let again: Book = serde_json::from_str(&saved).unwrap();
+        assert_eq!(again.assistant("phone"), None);
+        assert!(!again.views()[0].can_review);
+        let mut edited = book.clone();
+        edited.devices[0].token_hash = token_hash("different");
+        assert!(edited.assistant("phone").is_none());
+        assert!(edited.grant("phone", Access::Review).is_none());
+        book.hold_for_reapproval();
+        assert!(!book.set_access("phone", Access::Review, true));
+        assert!(!book.set_access("phone", Access::Assistant, true));
+        assert!(book.reapprove("phone"));
+        assert!(book.assistant("phone").is_none());
+        assert!(!book.views()[0].can_review);
+    }
 
     #[test]
     fn a_paired_phone_is_found_by_its_token_and_the_book_keeps_only_the_hash() {
@@ -1095,7 +1197,7 @@ mod tests {
         assert!(!book.views()[0].can_instruct);
 
         assert!(book.set_can_instruct("d1", true));
-        book.forget_instruct_grants();
+        book.forget_runtime_grants();
         assert!(!book.can_instruct("d1"), "turning the link off kept it");
         assert!(book.revoke("d1"));
         assert!(!book.can_instruct("d1"));

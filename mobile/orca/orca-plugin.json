@@ -1,0 +1,19 @@
+{
+  "manifestVersion": 2,
+  "id": "zeroide-mobile",
+  "name": "ZeroIDE Mobile",
+  "version": "1.0.0",
+  "description": "Opt in to showing this computer’s open agent sessions on your ZeroIDE phone. No terminal access or network listener.",
+  "execution": "trusted-worker",
+  "engines": { "orca": ">=1.4.260" },
+  "pluginApi": 1,
+  "main": "main.mjs",
+  "contributes": {
+    "commands": [
+      { "id": "start", "title": "ZeroIDE Mobile: Share local sessions" },
+      { "id": "stop", "title": "ZeroIDE Mobile: Stop sharing" }
+    ],
+    "events": [{ "on": "agent.status.changed" }, { "on": "workspace.removed" }]
+  },
+  "capabilities": [{ "kind": "workspace:read" }, { "kind": "agent:read" }]
+}

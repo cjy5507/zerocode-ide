@@ -133,6 +133,24 @@ pub(crate) fn pane_transcript(
     .map(|(path, _)| path)
 }
 
+/// A local editor can identify a session, never supply the path to open.
+/// Require a unique match in this agent's own store, including after
+/// resolving links. There is no process or screen fallback.
+pub(crate) fn local_session_file(slug: &str, id: &str) -> Option<(PathBuf, vault::Format)> {
+    let facts = PaneFacts {
+        home: dirs::home_dir(),
+        pane: None,
+        read_env: true,
+    };
+    let (path, _) = zerocode_core::pane_transcript::bind(slug, None, Some(id), &facts).ok()?;
+    let resolved = path.canonicalize().ok()?;
+    if resolved != path {
+        return None;
+    }
+    let format = zerocode_core::pane_transcript::format_of(slug, &resolved, &facts)?;
+    Some((resolved, format))
+}
+
 /// Whether the file [`pane_transcript`] named for `term` is one document its
 /// CLI writes whole ([`vault::Format::written_whole`]) — asked of the store
 /// row that keeps it ([`zerocode_core::pane_transcript::format_of`]), never

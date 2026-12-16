@@ -1,6 +1,10 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'protocol.dart';
+
+export 'protocol.dart' show allowedRequests;
+
 /// A PC's answer as the bridge passes it on: the HTTP status and the decoded
 /// JSON body.
 typedef Reply = ({int status, Object? value});
@@ -11,17 +15,23 @@ typedef Send = Future<Reply> Function(String method, String path, Map<String, dy
 
 typedef RunScript = Future<void> Function(String script);
 
-/// The whole surface the bundled page may reach on the PC. Pairing is not on
-/// it: only native code pairs, and the token never reaches the page.
-const allowedRequests = <(String, String)>{
-  ('GET', '/api/status'),
-  ('GET', '/api/panes'),
-  ('GET', '/api/bots/approvals'),
-  ('POST', '/api/panes/answer'),
-  ('POST', '/api/bots/approvals/resolve'),
-  ('POST', '/api/cu/instruct'),
-  ('POST', '/api/cu/stop'),
-};
+/// Local actions never reach the network or update the PC connection state.
+enum DeviceAction {
+  listen,
+  finish,
+  cancel,
+  speak,
+  contact,
+  international,
+  dial,
+  today,
+  addEvent,
+  photo,
+  camera,
+  location,
+}
+
+typedef OnDevice = Future<Reply> Function(DeviceAction action, Map<String, dynamic> body);
 
 /// The page's side of the app: `ZeroIDEApp.postMessage` hands this one JSON
 /// request `{id, method, path, body}`, and the answer goes back as
@@ -49,10 +59,10 @@ class PhoneBridge {
   static const maxInFlight = 8;
 
   /// The largest request message, in UTF-16 code units.
-  static const maxMessage = 32 * 1024;
+  static const maxMessage = 32 * 1024 + maxPhotoBase64;
 
-  /// The largest body, in UTF-8 bytes of its JSON: the PC takes no more.
-  static const maxBody = 8 * 1024;
+  /// The largest body excluding an optional photo, in UTF-8 bytes.
+  static const maxBody = maxRequestBody;
 
   static const _maxId = 9007199254740991;
 
@@ -66,11 +76,13 @@ class PhoneBridge {
   final bool Function()? _canWrite;
   final Set<int> _inFlight = {};
   bool _closed = false;
+  OnDevice? onDevice;
 
   bool get isClosed => _closed;
 
   void close() {
     _closed = true;
+    onDevice = null;
     _inFlight.clear();
   }
 
@@ -90,14 +102,17 @@ class PhoneBridge {
     final method = request['method'];
     final path = request['path'];
     final body = request['body'];
+    final action = method == 'DEVICE' && onDevice != null
+        ? DeviceAction.values.where((one) => one.name == path).firstOrNull
+        : null;
     final known = request.keys.every(const {'id', 'method', 'path', 'body'}.contains);
     if (!known ||
         method is! String ||
         path is! String ||
-        !allowedRequests.contains((method, path)) ||
+        (action == null && !allowedRequests.contains((method, path))) ||
         (method == 'GET' && body != null) ||
         (body != null && body is! Map<String, dynamic>) ||
-        (body != null && utf8.encode(jsonEncode(body)).length > maxBody) ||
+        (body != null && !bodyFits((method, path), body, utf8.encode(jsonEncode(body)).length)) ||
         (method == 'POST' && !(_canWrite?.call() ?? true)) ||
         _inFlight.length >= maxInFlight) {
       _answer(id, 0, null);
@@ -106,19 +121,23 @@ class PhoneBridge {
     _inFlight.add(id);
     // The PC refuses a write that is not JSON; the page sends `{}` for a
     // write with nothing to say.
-    final sent = method == 'POST' ? (body as Map<String, dynamic>?) ?? <String, dynamic>{} : null;
-    unawaited(_forward(id, method, path, sent));
+    final sent = method == 'GET' ? null : (body as Map<String, dynamic>?) ?? <String, dynamic>{};
+    unawaited(_forward(id, method, path, sent, action));
   }
 
-  Future<void> _forward(int id, String method, String path, Map<String, dynamic>? body) async {
+  Future<void> _forward(int id, String method, String path, Map<String, dynamic>? body, DeviceAction? action) async {
     Reply? reply;
     Object? failure;
     try {
-      reply = await _send(method, path, body);
+      reply = action == null ? await _send(method, path, body) : await onDevice!(action, body!);
     } catch (error) {
       failure = error;
     }
     if (_closed || !_inFlight.remove(id)) return;
+    if (action != null) {
+      _answer(id, reply?.status ?? 0, reply?.value);
+      return;
+    }
     _onOutcome?.call(failure);
     if (reply == null) {
       _answer(id, 0, null);

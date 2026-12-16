@@ -280,6 +280,7 @@
   /* A list belongs to the pairing it was read under: the next pairing starts
    * from nothing, not from this one's rows, drafts or update time. */
   function clearList() {
+    work.reset();
     lastPanes = null;
     drawn = "";
     drafts.clear();
@@ -632,6 +633,9 @@
    * (`instructSeat`), which outlives the key the PC turns over every few
    * minutes. A PC that names no seat has the key stand for one. */
   function seatOf(pane) {
+    // A review seat stays available while the agent is busy. It identifies
+    // a draft only. Sending still requires the latest instruction key.
+    if (pane?.review?.seat) return pane.instructSeat || pane.review.seat;
     const key = keyOf(pane);
     return key && typeof pane.instructSeat === "string" && pane.instructSeat ? pane.instructSeat : key;
   }
@@ -691,6 +695,7 @@
     const targets = cuTargets(answer);
     const live = new Set();
     for (const pane of Array.isArray(answer.panes) ? answer.panes : []) {
+      if (pane.review?.readOnly) continue;
       const seat = seatOf(pane);
       if (!seat) continue;
       live.add(pane.id);
@@ -701,7 +706,7 @@
         orders.set(pane.id, {
           seat,
           open: held?.open ?? false,
-          target: "",
+          target: pane.review ? "follow" : "",
           text: "",
           sending: false,
           note: dropped ? "reset" : "",
@@ -721,7 +726,7 @@
       if (kept) paused.set(id, draft);
     }
     for (const draft of [...orders.values(), ...paused.values()]) {
-      if (draft.target && draft.target !== "pc" && !targets.some((one) => one.id === draft.target)) {
+      if (draft.target && !["pc", "follow"].includes(draft.target) && !targets.some((one) => one.id === draft.target)) {
         draft.target = "";
         draft.note = "gone";
       }
@@ -897,7 +902,8 @@
     const key = keyOf(pane);
     const text = draft.text.trim();
     const { target } = draft;
-    const listed = target === "pc" || cuTargets(lastPanes).some((one) => one.id === target);
+    const followUp = target === "follow" && !!pane?.review;
+    const listed = followUp || target === "pc" || cuTargets(lastPanes).some((one) => one.id === target);
     if (!key || seatOf(pane) !== seat || !listed || !text || orderFault(text)) return;
     const asked = session;
     const again = draft.retry?.target === target && draft.retry.text === text;
@@ -911,7 +917,7 @@
       ({ status, value } = await api("POST", "/api/cu/instruct", {
         pane: paneId,
         instructKey: key,
-        target,
+        ...(followUp ? { target: "pc", followUp: true } : { target }),
         text,
         requestId: draft.retry.requestId,
       }));
@@ -966,7 +972,7 @@
   function paintStop(allowed) {
     show("phone-cu", allowed);
     const button = el("phone-cu-stop");
-    const words = stop.sending ? t("cu.stopping") : t("cu.stop");
+    const words = stop.sending ? t("cu.stopping") : t(work.active() ? "work.stop" : "cu.stop");
     if (button.textContent !== words) button.textContent = words;
     button.setAttribute("aria-disabled", String(stop.sending));
     say("phone-cu-state", stop.note ? t(`cu.${stop.note}`, { time: clock(stop.at) }) : "");
@@ -1023,6 +1029,16 @@
   function paintList(answer, fresh) {
     syncDrafts(answer);
     syncOrders(answer);
+    if (answer.workVersion === 2) {
+      work.update(answer, fresh && wanted);
+      if (fresh) wanted = null;
+      paintStop(answer.canInstruct === true);
+      return;
+    }
+    if (work.active()) {
+      work.reset();
+      drawn = "";
+    }
     const nowMs = answer.now || Date.now();
     const view = { canAnswer: answer.canAnswer === true, targets: cuTargets(answer) };
     const panes = Array.isArray(answer.panes) ? answer.panes : [];
@@ -1155,6 +1171,12 @@
         showPairing();
         return;
       }
+      if (status === 403 && work.active()) {
+        clearList();
+        listShown = mine;
+        say("phone-list-error", t("work.revoked"));
+        return;
+      }
       if (status !== 200 || !value) throw new Error(String(status));
       listShown = mine;
       lastPanes = value;
@@ -1202,6 +1224,36 @@
   }
 
   /* ---- boot ------------------------------------------------------------- */
+
+  const work = self.phoneWork({
+    root: el("phone-groups"), t, lang, ago, clock, drafts, orders, keyOf, pollMs: POLL_MS,
+    questionCard, sendOrder, orderFault, cuTargets, refresh,
+    isOffline: () => !el("phone-list-error").hidden,
+    device: bridge ? (action, body) => appApi("DEVICE", action, body) : null,
+    invalidate: (pane, revoked) => {
+      // An in-flight list must not restore a withdrawn grant. Discard the
+      // visible preview even if the subsequent refresh goes offline.
+      listShown = ++listsAsked;
+      if (revoked) {
+        clearList();
+        say("phone-list-error", t("work.revoked"));
+      } else if (lastPanes) {
+        lastPanes = { ...lastPanes, panes: lastPanes.panes.filter((row) => row.id !== pane.id) };
+        paintList(lastPanes);
+      }
+      void refresh();
+    },
+    request: async (path, body) => {
+      const asked = session;
+      const reply = await api("POST", path, body).catch(() => ({ status: 0 }));
+      if (asked !== session) return { status: 0 };
+      if (reply.status === 401) {
+        writeToken(null);
+        showPairing();
+      }
+      return reply;
+    },
+  });
 
   applyTheme();
   matchMedia("(prefers-color-scheme: light)").addEventListener("change", applyTheme);

@@ -750,6 +750,44 @@ void main() {
     expect(rig.controller.phase, isA<Start>().having((start) => start.notice, 'notice', isNull));
   });
 
+  test('a returning PC is checked once before a new turn, without losing the emergency stop', () async {
+    final rig = await paired();
+    final page = rig.controller.attachPage((rig.controller.phase as Paired).session, rig.run);
+    final link = rig.links.single;
+    void ask(int id, String method, String path) {
+      page.receive(jsonEncode({'id': id, 'method': method, 'path': path}));
+    }
+
+    ask(1, 'GET', '/api/status');
+    link.calls.last.answer.complete((status: 200, value: status()));
+    await settle();
+    ask(2, 'GET', '/api/panes');
+    link.calls.last.answer.completeError(StateError('offline'));
+    await settle();
+    ask(3, 'POST', '/api/assistant');
+    page.receive('{"id":8,"method":"POST","path":"/api/assistant","body":{"action":"call"}}');
+    expect(link.calls, hasLength(2));
+    page.receive('{"id":9,"method":"POST","path":"/api/assistant","body":{"action":"hangUp"}}');
+    expect(link.calls.last.path, '/api/assistant');
+    link.calls.last.answer.complete((status: 200, value: {}));
+    ask(4, 'POST', '/api/cu/stop');
+    expect(link.calls.last.path, '/api/cu/stop');
+    link.calls.last.answer.complete((status: 200, value: {'stopped': true}));
+    ask(5, 'GET', '/api/panes');
+    link.calls.last.answer.complete((status: 200, value: {'panes': []}));
+    await settle();
+    expect(link.calls.last.path, '/api/status');
+    ask(6, 'GET', '/api/status');
+    expect(link.calls, hasLength(6), reason: 'the page shares the reconnect status');
+    link.calls.last.answer.complete((status: 200, value: status()));
+    await settle();
+    expect(link.calls, hasLength(6), reason: 'nothing retries the blocked turn');
+    ask(7, 'POST', '/api/assistant');
+    expect(link.calls.last.path, '/api/assistant');
+    link.calls.last.answer.complete((status: 200, value: {}));
+    await settle();
+  });
+
   test('the route reads offline while the PC is out of reach and comes back on its own', () async {
     final rig = await paired();
     final session = (rig.controller.phase as Paired).session;

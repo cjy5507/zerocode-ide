@@ -1,0 +1,561 @@
+//! One private conversation per phone grant. Use the IDE's agent catalog,
+//! account selection and structured chat adapters. No project, existing
+//! thread, desktop chat buffer or permission replies enter this session.
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use zerocode_core::agent;
+
+use super::instruction;
+use super::review::{MESSAGE_CHARS, clean};
+use super::server::Window;
+use super::voice;
+use crate::bots_attachments as images;
+use crate::cmd::wire;
+use crate::wire_runtime::{WireNews, WireRuntime, WireSession};
+
+#[derive(Serialize)]
+pub(crate) struct Provider {
+    pub id: &'static str,
+    pub name: &'static str,
+}
+
+pub(super) fn available() -> Vec<Provider> {
+    let mut providers: Vec<_> = crate::scm_runtime::detected_agents(false)
+        .into_iter()
+        .filter(|row| row.installed && agent::wire_road(row.id).is_some())
+        .map(|row| Provider {
+            id: row.id,
+            name: row.name,
+        })
+        .collect();
+    for id in agent::acp_bot_ids() {
+        if !providers.iter().any(|p| p.id == id) && wire::acp_binary(id).is_ok() {
+            providers.push(Provider {
+                id,
+                name: agent::agent_spec(id).map_or(id, |s| s.name),
+            });
+        }
+    }
+    providers
+}
+
+/// Extra space only for a single, user-selected JPEG. The text limit stands.
+pub(super) const MAX_PHOTO_BASE64: usize = 512 * 1024;
+
+pub(crate) struct Photo {
+    _dir: tempfile::TempDir,
+    path: PathBuf,
+}
+
+impl Photo {
+    fn from_phone(encoded: &str) -> Result<Self, &'static str> {
+        use base64::Engine as _;
+        const BAD: &str = "photo-invalid";
+        if encoded.len() > MAX_PHOTO_BASE64 {
+            return Err(BAD);
+        }
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(encoded)
+            .map_err(|_| BAD)?;
+        if images::sniff_image_format(&bytes) != Some(images::ImageFormat::Jpeg)
+            || images::image_dimensions(&bytes)
+                .is_none_or(|(w, h)| w.max(h) > images::MAX_IMAGE_EDGE_PX)
+        {
+            return Err(BAD);
+        }
+        // Use the existing validator and private file writer. No phone
+        // filename, account storage or project folder participates.
+        let dir = tempfile::tempdir().map_err(|_| BAD)?;
+        let staged =
+            images::stage_image_bytes(dir.path(), "phone", &bytes, "photo.jpg").map_err(|_| BAD)?;
+        Ok(Self {
+            _dir: dir,
+            path: staged.path.into(),
+        })
+    }
+}
+
+pub(crate) trait Conversation: Send {
+    fn send(&mut self, text: &str, photo: Option<Photo>) -> Result<(), &'static str>;
+    fn read(&mut self, after: u64) -> Option<Value>;
+}
+
+struct Chat {
+    // A separate runtime keeps the session out of work listings, global
+    // account switches and the webview's ordinary wire command surface.
+    runtime: WireRuntime,
+    session: std::sync::Arc<WireSession>,
+    _workspace: tempfile::TempDir,
+    photo: Option<Photo>,
+}
+
+impl Drop for Chat {
+    fn drop(&mut self) {
+        let _ = self.runtime.stop(self.session.id);
+    }
+}
+
+pub(super) fn start(root: &Path, id: &str) -> Result<Box<dyn Conversation>, String> {
+    let (road, binary) = if let Some(road) = agent::wire_road(id) {
+        (road, wire::wire_binary(id)?)
+    } else {
+        let road = agent::acp_bot_wire_road(id).ok_or("assistant-unavailable")?;
+        (road, wire::acp_binary(id)?)
+    };
+    let env = crate::usage_runtime::account_env_for(root, id)?;
+    let workspace = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let runtime = WireRuntime::default();
+    let session = runtime.start_with_road(
+        id,
+        &road,
+        &binary,
+        workspace.path(),
+        env!("CARGO_PKG_VERSION"),
+        None,
+        None,
+        &[],
+        &env,
+        WireNews {
+            changed: Box::new(|_| {}),
+            acted: Box::new(|_, _| {}),
+        },
+    )?;
+    Ok(Box::new(Chat {
+        runtime,
+        session,
+        _workspace: workspace,
+        photo: None,
+    }))
+}
+
+impl Conversation for Chat {
+    fn send(&mut self, text: &str, photo: Option<Photo>) -> Result<(), &'static str> {
+        {
+            let state = self
+                .session
+                .state
+                .lock()
+                .map_err(|_| "assistant-unavailable")?;
+            if state.status != "idle" || !state.asks.is_empty() {
+                return Err("assistant-busy");
+            }
+        }
+        if photo.is_some() && !self.session.accepts_image_content() {
+            return Err("photo-unsupported");
+        }
+        self.photo = photo;
+        let paths = self
+            .photo
+            .as_ref()
+            .map_or(&[][..], |p| std::slice::from_ref(&p.path));
+        self.session
+            .send_with_images(text, paths)
+            .map_err(|_| "delivery-unknown")
+    }
+
+    fn read(&mut self, after: u64) -> Option<Value> {
+        let state = self.session.state.lock().ok()?;
+        if matches!(state.status, "idle" | "failed" | "ended") {
+            self.photo = None;
+        }
+        let (rows, next, skipped) = state.log_from(after);
+        // Even a long conversation stays inside the phone's response budget.
+        let mut left = super::review::PAGE_BYTES;
+        let mut messages = Vec::new();
+        let mut cut = skipped;
+        for row in rows
+            .iter()
+            .rev()
+            .filter(|row| matches!(row.role.as_str(), "user" | "assistant"))
+        {
+            let message =
+                json!({"role":row.role, "text":clean(&row.text, MESSAGE_CHARS), "at":row.at_ms});
+            let Some(rest) = left.checked_sub(message.to_string().len()) else {
+                cut = true;
+                break;
+            };
+            left = rest;
+            messages.push(message);
+        }
+        messages.reverse();
+        let live = state
+            .live
+            .iter()
+            .find(|t| t.role == "assistant")
+            .map(|t| clean(&t.text, MESSAGE_CHARS));
+        let status = if state.asks.is_empty() {
+            state.status
+        } else {
+            "asking"
+        };
+        Some(json!({"status":status, "events":messages, "live":live, "next":next, "skipped":cut}))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "camelCase", deny_unknown_fields)]
+pub(super) enum Request {
+    Read {
+        key: String,
+        #[serde(default)]
+        after: u64,
+    },
+    Select {
+        key: String,
+        agent: Option<String>,
+    },
+    Send {
+        key: String,
+        text: String,
+        photo: Option<String>,
+    },
+    Call {
+        key: String,
+        number: String,
+        task: String,
+        language: String,
+    },
+    CallStatus {
+        key: String,
+    },
+    HangUp {
+        key: String,
+    },
+}
+
+impl Request {
+    pub(super) fn body_fits(&self, size: usize, app: bool) -> bool {
+        let allowance = match self {
+            Self::Send {
+                photo: Some(encoded),
+                ..
+            } if app && encoded.len() <= MAX_PHOTO_BASE64 => encoded.len(),
+            Self::Send { photo: Some(_), .. } => return false,
+            _ => 0,
+        };
+        size <= super::server::MAX_BODY + allowance
+    }
+
+    fn key(&self) -> &str {
+        match self {
+            Self::Read { key, .. }
+            | Self::Select { key, .. }
+            | Self::Send { key, .. }
+            | Self::Call { key, .. }
+            | Self::CallStatus { key }
+            | Self::HangUp { key } => key,
+        }
+    }
+}
+
+struct Call {
+    id: String,
+    provider: String,
+    active: bool,
+}
+
+struct Selection {
+    scope: String,
+    key: String,
+    agent: Option<String>,
+    chat: Option<Box<dyn Conversation>>,
+    call_provider: Option<String>,
+    call: Option<Call>,
+}
+
+impl Selection {
+    fn in_call(&self) -> bool {
+        self.call.as_ref().is_some_and(|call| call.active)
+    }
+}
+
+impl Default for Selection {
+    fn default() -> Self {
+        let scope = uuid::Uuid::new_v4().to_string();
+        Self {
+            key: scope.clone(),
+            scope,
+            agent: None,
+            chat: None,
+            call_provider: None,
+            call: None,
+        }
+    }
+}
+
+/// The book's transient grant owns this slot. Copies made for saving the
+/// book are references to the same slot, never copies of the conversation.
+#[derive(Default)]
+pub(super) struct Slot {
+    providers: OnceLock<Vec<Provider>>,
+    selected: Mutex<Selection>,
+}
+
+// Forgetting a phone or revoking its assistant also withdraws permission
+// for an active call. Never wait for the gateway under the pairing lock.
+impl Drop for Slot {
+    fn drop(&mut self) {
+        let selected = self
+            .selected
+            .get_mut()
+            .unwrap_or_else(|err| err.into_inner());
+        if let Some(call) = selected.call.take().filter(|c| c.active) {
+            let _ = std::thread::Builder::new()
+                .name("phone-hang-up".into())
+                .spawn(move || {
+                    let _ = voice::invoke(voice::Action::End(&call.id));
+                });
+        }
+    }
+}
+
+impl PartialEq for Slot {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self, other)
+    }
+}
+impl Eq for Slot {}
+impl std::fmt::Debug for Slot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("private assistant")
+    }
+}
+
+impl Slot {
+    pub fn call_permission(&self) -> Option<bool> {
+        let selected = self.selected.try_lock().ok()?;
+        selected.agent.as_ref()?;
+        if selected.in_call() {
+            return None;
+        }
+        if selected.call_provider.is_none() {
+            voice::provider()?;
+        }
+        Some(selected.call_provider.is_some())
+    }
+
+    pub fn set_call_provider(&self, provider: Option<String>) -> bool {
+        let Ok(mut selected) = self.selected.try_lock() else {
+            return false;
+        };
+        if selected.agent.is_none() || selected.in_call() {
+            return false;
+        }
+        selected.call_provider = provider;
+        // Revocation and regrant each invalidate a pending confirmation.
+        selected.key = uuid::Uuid::new_v4().to_string();
+        true
+    }
+
+    pub fn describe(&self, window: &dyn Window) -> Value {
+        let providers = self.providers.get_or_init(|| window.assistants());
+        // A CLI handshake in progress must not stall the work list or stop.
+        let mut value = json!({"providers": providers});
+        if let Ok(selection) = self.selected.try_lock() {
+            value["scope"] = json!(selection.scope);
+            value["key"] = json!(selection.key);
+            value["agent"] = json!(selection.agent);
+            value["voice"] = json!(selection.call_provider);
+            value["inCall"] = json!(selection.in_call());
+            value["hasCall"] = json!(selection.call.is_some());
+        }
+        value
+    }
+
+    pub fn apply(
+        &self,
+        window: &dyn Window,
+        request: Request,
+        current: impl Fn() -> bool,
+    ) -> Result<Value, &'static str> {
+        let mut selected = self.selected.try_lock().map_err(|_| "assistant-busy")?;
+        if request.key() != selected.key {
+            return Err("assistant-changed");
+        }
+        if !matches!(
+            request,
+            Request::Read { .. } | Request::CallStatus { .. } | Request::HangUp { .. }
+        ) && window.real_device_in_use()
+        {
+            return Err("real-device-in-use");
+        }
+        let page = match request {
+            Request::Select { agent, .. } => {
+                if selected.in_call() {
+                    return Err("call-active");
+                }
+                if let Some(id) = &agent
+                    && !self
+                        .providers
+                        .get_or_init(|| window.assistants())
+                        .iter()
+                        .any(|p| p.id == id)
+                {
+                    return Err("assistant-unavailable");
+                }
+                *selected = Selection {
+                    agent,
+                    ..Selection::default()
+                };
+                Value::Null
+            }
+            Request::Read { after, .. } => match &mut selected.chat {
+                Some(chat) => chat.read(after).ok_or("assistant-unavailable")?,
+                None => Value::Null,
+            },
+            Request::Call {
+                number,
+                task,
+                language,
+                ..
+            } => {
+                if selected.agent.is_none()
+                    || selected.in_call()
+                    || !current()
+                    || !voice::international(&number)
+                    || instruction::text_refusal(&task).is_some()
+                {
+                    return Err(voice::UNAVAILABLE);
+                }
+                // One explicit PC grant is spent even if the gateway's reply
+                // is lost. The caller cannot repeat the operation after a timeout.
+                let provider = selected.call_provider.take().ok_or(voice::UNAVAILABLE)?;
+                selected.call = None;
+                selected.key = uuid::Uuid::new_v4().to_string();
+                let receipt = window
+                    .voice(voice::Action::Dial {
+                        number: &number,
+                        task: &task,
+                        language: &language,
+                        provider: &provider,
+                    })
+                    .ok_or(voice::UNCERTAIN)?;
+                let call_id = receipt["callId"]
+                    .as_str()
+                    .filter(|id| !id.is_empty() && receipt["initiated"] == true)
+                    .ok_or(voice::UNCERTAIN)?;
+                if !current() {
+                    let _ = window.voice(voice::Action::End(call_id));
+                    return Err("assistant-changed");
+                }
+                let page = json!({"inCall":true,"state":"initiated","provider":provider});
+                selected.call = Some(Call {
+                    id: call_id.to_owned(),
+                    provider,
+                    active: true,
+                });
+                page
+            }
+            Request::CallStatus { .. } => {
+                // The person must be able to hang up during a slow transcript
+                // read. Do not hold the session lock across that network trip.
+                let id = selected.call.as_ref().ok_or(voice::UNAVAILABLE)?.id.clone();
+                drop(selected);
+                let receipt = window
+                    .voice(voice::Action::Status(&id))
+                    .ok_or(voice::UNCERTAIN)?;
+                selected = self.selected.try_lock().map_err(|_| "assistant-busy")?;
+                let active = selected
+                    .call
+                    .as_mut()
+                    .filter(|call| call.id == id)
+                    .ok_or("assistant-changed")?;
+                let call = &receipt["call"];
+                if receipt["found"] != true || call["callId"] != id {
+                    return Err(voice::UNCERTAIN);
+                }
+                let state = call["state"].as_str().ok_or(voice::UNCERTAIN)?;
+                if call["endedAt"].is_number() || call["endReason"].is_string() {
+                    active.active = false;
+                }
+                json!({"inCall":active.active,"provider":active.provider,"state":clean(state,32),"notes":receipt["notes"]})
+            }
+            Request::HangUp { .. } => {
+                let call = selected
+                    .call
+                    .as_mut()
+                    .filter(|call| call.active)
+                    .ok_or(voice::UNAVAILABLE)?;
+                let receipt = window
+                    .voice(voice::Action::End(&call.id))
+                    .ok_or(voice::UNCERTAIN)?;
+                if receipt["success"] != true {
+                    return Err(voice::UNCERTAIN);
+                }
+                call.active = false;
+                json!({"inCall":false,"state":"ended","provider":call.provider})
+            }
+            Request::Send { text, photo, .. } => {
+                if selected.in_call() {
+                    return Err("call-active");
+                }
+                if let Some(reason) = instruction::text_refusal(&text) {
+                    return Err(reason);
+                }
+                let photo = photo.as_deref().map(Photo::from_phone).transpose()?;
+                if selected.chat.is_none() {
+                    let id = selected.agent.as_deref().ok_or("assistant-unavailable")?;
+                    let chat = window.start_assistant(id).ok_or("assistant-unavailable")?;
+                    selected.chat = Some(chat);
+                }
+                if !current() || window.real_device_in_use() {
+                    return Err("assistant-changed");
+                }
+                // Consume the key before the write. A lost reply can only be
+                // resolved by reading; replaying this message is impossible.
+                selected.key = uuid::Uuid::new_v4().to_string();
+                selected
+                    .chat
+                    .as_mut()
+                    .ok_or("assistant-unavailable")?
+                    .send(text.trim(), photo)?;
+                Value::Null
+            }
+        };
+        if !current() {
+            return Err("assistant-changed");
+        }
+        Ok(json!({"key":selected.key, "scope":selected.scope, "agent":selected.agent, "page":page}))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use base64::Engine as _;
+
+    #[test]
+    fn a_photo_is_one_bounded_jpeg_in_a_temporary_folder() {
+        assert!(Photo::from_phone("/files/image.jpg").is_err());
+        assert!(Photo::from_phone(&"A".repeat(MAX_PHOTO_BASE64 + 1)).is_err());
+        let mut bytes = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new(&mut bytes)
+            .encode_image(&image::RgbImage::new(2, 1))
+            .unwrap();
+        let data = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        let photo = Photo::from_phone(&data).unwrap();
+        let path = photo.path.clone();
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        drop(photo);
+        assert!(!path.exists());
+        let length = super::super::server::MAX_BODY + data.len();
+        let send = Request::Send {
+            key: "selected".into(),
+            text: "Read".into(),
+            photo: Some(data),
+        };
+        assert!(send.body_fits(length, true));
+        assert!(!send.body_fits(length + 1, true));
+        assert!(!send.body_fits(length, false));
+        assert!(
+            !Request::Read {
+                key: "selected".into(),
+                after: 0
+            }
+            .body_fits(length, true)
+        );
+    }
+}

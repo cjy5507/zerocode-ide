@@ -14,12 +14,14 @@
   <link rel="stylesheet" href="/phone.css" />
   <title>ZeroCode</title>
   <script src="/phone-i18n.js" defer></script>
+  <script src="/phone-assistant.js" defer></script>
+  <script src="/phone-work.js" defer></script>
   <script src="/phone.js" defer></script>
 </head>
 <body>
   <header class="phone-bar">
     <h1 class="phone-title">ZeroCode</h1>
-    <span class="phone-machine" id="phone-machine"></span>
+    <button class="phone-machine" id="phone-machine" type="button" disabled></button>
     <div class="phone-cu" id="phone-cu" hidden>
       <button class="phone-button phone-button--halt" id="phone-cu-stop" type="button"
               aria-describedby="phone-cu-help"></button>

@@ -2741,6 +2741,12 @@ pub fn acp_bot_binary(agent_id: &str) -> Option<&'static str> {
     )
 }
 
+/// Some ACP clients have no terminal adapter. Keep those candidates in the
+/// same allowlist as their binary and transport.
+pub fn acp_bot_ids() -> impl Iterator<Item = &'static str> {
+    ACP_BOT_ALLOWLIST.iter().map(|entry| entry.id)
+}
+
 /// How far `mode` lets `agent` act on its own — [`PermissionReach::Ask`] for
 /// a mode the console does not name, or no mode at all. A mode is known by
 /// its reported spelling or any other the CLI gives it.

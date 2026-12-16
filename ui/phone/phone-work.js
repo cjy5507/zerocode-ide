@@ -1,0 +1,742 @@
+/* Paired work view. PC data only ever becomes text. The same pairing,
+ * drafts, answer cards, delivery receipts and stop button serve both clients. */
+self.phoneWork = function phoneWork(context) {
+  "use strict";
+
+  const { root, t, ago, clock, drafts, orders, keyOf, questionCard, sendOrder, orderFault,
+    cuTargets, request, device, isOffline } = context;
+  // Keep a single read in flight while the selected pane is visible.
+  const LIVE_MS = 1200;
+  // This overview holds short previews. Opening one reads the full session.
+  const RECENT_PER_PANE = 24;
+  const PREVIEW_CHARS = 192;
+  const FOLLOW_GAP = 32;
+  const MINUTE = 60_000;
+  const SVG = "http://www.w3.org/2000/svg";
+  const paths = {
+    work: "m12 3 10 5-10 5L2 8zM2 12l10 5 10-5M2 16l10 5 10-5",
+    assistant: "M10 4q1.5 7.5 9 9-7.5 1.5-9 9-1.5-7.5-9-9 7.5-1.5 9-9ZM19 2v6M16 5h6",
+    voice: "M2 10v4m4-8v12m4-16v20m4-15v10m4-12v14m4-9v4",
+    mic: "M9 5a3 3 0 0 1 6 0v7a3 3 0 0 1-6 0ZM5 11v1a7 7 0 0 0 14 0v-1M12 19v3",
+    call: "M6 3H4Q2 3 2 5c0 8 9 17 17 17q2 0 2-2v-3q0-1-1-2l-4-1-3 2-5-5 2-3-1-4q-1-1-3-1Z",
+    calendar: "M5 5h14q2 0 2 2v12q0 2-2 2H5q-2 0-2-2V7q0-2 2-2ZM7 2v6m10-6v6M3 11h18M7 15h3",
+    photo: "M4 3h16q1 0 1 1v16q0 1-1 1H4q-1 0-1-1V4q0-1 1-1ZM3 18l6-6 4 4 3-3 5 5M16 8a1 1 0 1 1-2 0 1 1 0 1 1 2 0",
+    camera: "M3 7h4l2-3h6l2 3h4v13H3ZM16 13a4 4 0 1 1-8 0 4 4 0 1 1 8 0",
+    pin: "M12 22S4 15 4 10a8 8 0 1 1 16 0c0 5-8 12-8 12ZM15 10a3 3 0 1 1-6 0 3 3 0 1 1 6 0",
+    search: "M18 10.5A7.5 7.5 0 1 1 3 10.5a7.5 7.5 0 0 1 15 0Zm-2 5.5 5 5",
+    settings: "M3 7h6m4 0h8M3 17h10m4 0h4M13 7a2 2 0 1 1-4 0 2 2 0 1 1 4 0ZM17 17a2 2 0 1 1-4 0 2 2 0 1 1 4 0Z",
+    next: "m9 5 7 7-7 7", back: "m15 5-7 7 7 7", down: "m5 9 7 7 7-7",
+    up: "M12 20V4m-7 7 7-7 7 7", close: "m6 6 12 12M18 6 6 18",
+    stop: "M5 5h14v14H5z", ok: "m4 12 5 5L20 6",
+    folder: "M2 6q0-2 2-2h5l2 2h9q2 0 2 2v10q0 2-2 2H4q-2 0-2-2ZM2 10h20",
+    edit: "m14 5 5 5M4 20l5-1L21 7q1-1 0-2l-2-2q-1-1-2 0L5 15ZM12 20h9",
+    terminal: "M4 4h16q2 0 2 2v12q0 2-2 2H4q-2 0-2-2V6q0-2 2-2Zm3 5 3 3-3 3m6 0h4",
+    clock: "M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0ZM12 6v6l4 2",
+  };
+
+  function icon(name) {
+    const svg = document.createElementNS(SVG, "svg");
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.setAttribute("aria-hidden", "true");
+    const path = document.createElementNS(SVG, "path");
+    path.setAttribute("d", paths[name]);
+    svg.append(path);
+    return svg;
+  }
+
+  function node(tag, cls, ...children) {
+    const element = document.createElement(tag);
+    if (cls) element.className = cls;
+    element.append(...children);
+    return element;
+  }
+
+  function button(cls, label, run, glyph, iconOnly = false) {
+    const item = node("button", cls);
+    item.type = "button";
+    if (glyph) item.append(icon(glyph));
+    if (iconOnly) {
+      item.setAttribute("aria-label", label);
+      item.title = label;
+    } else item.append(label);
+    item.addEventListener("click", run);
+    return item;
+  }
+
+  function sheet(label, ...children) {
+    const previous = document.activeElement;
+    const close = button("work-icon", t("work.close"), dismiss, "close", true);
+    const dialog = node("dialog", "work-sheet",
+      node("header", "work-line", node("h2", "", label), close), ...children);
+    dialog.setAttribute("aria-label", label);
+    dialog.addEventListener("close", () => {
+      dialog.remove();
+      if (previous?.isConnected && !document.querySelector("dialog.work-sheet[open]")) previous.focus({ preventScroll: true });
+    });
+    dismiss();
+    document.body.append(dialog);
+    dialog.showModal();
+  }
+
+  function dismiss() {
+    const dialog = document.querySelector("dialog.work-sheet[open]");
+    dialog?.close();
+    // The close event comes later. Drop any number or draft immediately,
+    // including when replacing this sheet or withdrawing access.
+    dialog?.remove();
+  }
+
+  function entry(placeholder, send, rows = 1) {
+    const box = node(rows > 1 ? "textarea" : "input", "work-entry");
+    if (rows > 1) box.rows = rows;
+    else box.type = "text";
+    box.placeholder = placeholder;
+    box.setAttribute("aria-label", placeholder);
+    box.autocomplete = "off";
+    box.addEventListener("keydown", (event) => {
+      if (event.key === "Enter" && !event.isComposing && !event.repeat) {
+        event.preventDefault();
+        send();
+      }
+    });
+    return box;
+  }
+
+  function issue(text) {
+    const fault = orderFault(text);
+    return fault ? t(`instruct.${fault}`, { n: new TextEncoder().encode(text).length }) : "";
+  }
+
+  let board = null;
+  let mode = "list";
+  let filter = "active";
+  let source = "";
+  let query = "";
+  let scrollTop = 0;
+  let selected = null;
+  let flow;
+  let stamp = "";
+  let timer;
+  let reading = false;
+  let generation = 0;
+  const activity = new Map();
+  const group = (pane) => t(`group.${pane.group}`);
+  const label = (pane) => pane.review?.title || [pane.name, pane.task || pane.id].join(" · ");
+  const updateTime = (pane) => pane.review?.at || pane.sinceMs;
+  const identity = (pane) => pane.review?.seat || JSON.stringify([pane.id, pane.task, pane.agent, pane.name]);
+  const panes = () => Array.isArray(board?.panes) ? board.panes : [];
+  const sourceOf = (p) => p.review?.source || t("work.ide");
+  const visiblePanes = () => panes().filter((p) => !source || sourceOf(p) === source);
+  const current = () => panes().find((p) => identity(p) === selected);
+  const canRead = () => board?.canReview === true;
+  const empty = (s) => node("p", "work-empty", s);
+
+  function clearTimer() {
+    clearTimeout(timer);
+    timer = null;
+    reading = false;
+    generation++;
+  }
+
+  function reset() {
+    clearTimer();
+    dismiss();
+    assistant.reset();
+    board = null;
+    mode = "list";
+    selected = flow = null;
+    filter = "active";
+    source = "";
+    stamp = query = "";
+    scrollTop = 0;
+    activity.clear();
+    root.replaceChildren();
+    document.body.classList.remove("work-mode");
+    document.getElementById("phone-machine").disabled = true;
+    document.getElementById("phone-machine").onclick = null;
+  }
+
+  function permissions() {
+    const permission = (what, allowed) => node("div", "work-line work-permission",
+      node("span", "", t(what)), node("strong", allowed ? "work-ready" : "", t(allowed ? "work.on" : "work.off")));
+    sheet(t("work.permissions"),
+      node("p", "work-sub", document.getElementById("phone-machine").textContent),
+      permission("work.history", canRead()), permission("instruct.open", board.canInstruct),
+      permission("work.answer", board.canAnswer), permission("work.assistant", board.assistant),
+      ...(device && board.assistant ? [permission("call.delegate", board.assistant.voice)] : []),
+      node("p", "work-sub", t("work.pcGrant")), node("p", "work-sub", t("cu.help")),
+      node("p", "work-sub", t("list.updated", { time: clock(board.now) })));
+  }
+
+  function nav() {
+    const tabs = node("nav", "work-nav");
+    for (const [id, text, glyph] of [["list", "work.title", "work"], ["assistant", "work.assistant", "assistant"]]) {
+      const tab = button("", t(text), () => { if (mode !== id) go(id); }, glyph);
+      if (mode === id) tab.setAttribute("aria-current", "page");
+      tabs.append(tab);
+    }
+    return tabs;
+  }
+
+  function callShortcut() {
+    const current = root.querySelector(".work-return");
+    if (mode === "assistant" || !assistant.inCall()) current?.remove();
+    else if (!current) root.prepend(button("work-return", t("call.active"), () => go("assistant"), "call"));
+  }
+
+  function go(next, pane, anchor) {
+    if (!board) return;
+    clearTimer();
+    dismiss();
+    if (mode === "list") scrollTop = root.querySelector(".work-items")?.scrollTop ?? scrollTop;
+    if (mode === "assistant" && next !== mode) assistant.hide();
+    mode = next;
+    selected = pane ? identity(pane) : null;
+    flow = null;
+    stamp = "";
+    if (next === "detail") {
+      showDetail(pane, anchor);
+    } else if (next === "assistant") {
+      root.replaceChildren(assistant.open(board), nav());
+    } else {
+      showList();
+    }
+    callShortcut();
+  }
+
+  function update(answer, wanted) {
+    const first = !board;
+    const lost = board && ((board.canReview && !answer.canReview) ||
+      (board.canInstruct && !answer.canInstruct) || (board.canAnswer && !answer.canAnswer));
+    board = answer;
+    if (source && !panes().some((p) => sourceOf(p) === source)) source = "";
+    assistant.sync(answer);
+    callShortcut();
+    if (first) {
+      document.body.classList.add("work-mode");
+      document.getElementById("phone-list-empty").hidden = true;
+      const machine = document.getElementById("phone-machine");
+      machine.disabled = false;
+      if (!machine.textContent) machine.textContent = t("work.permissions");
+      machine.onclick = permissions;
+      go("list");
+    }
+    if (lost) {
+      activity.clear();
+      query = "";
+      if (!canRead()) filter = "active";
+      if (mode !== "assistant") go("list");
+    }
+    if (wanted) {
+      const matches = panes().filter((p) => wanted.task ? p.task === wanted.task : p.id === wanted.pane);
+      const found = matches.find((p) => p.id === wanted.pane) ?? matches[0];
+      if (found) return go("detail", found);
+    }
+    if (mode === "list") {
+      paintList();
+      // A streamed answer need not change the state or time of its pane.
+      if (filter === "timeline" && !query.trim()) void readActivity();
+    }
+    if (mode === "detail") {
+      const pane = current();
+      if (!pane) {
+        go("list");
+        root.querySelector(".work-items")?.prepend(empty(t("work.changed")));
+        return;
+      }
+      updateDetail(pane);
+    }
+  }
+
+  function showList() {
+    const heading = node("div", "work-line", node("h2", "work-heading", t("work.title")));
+    const search = entry(t("work.search"), () => search.blur());
+    search.type = "search";
+    search.value = query;
+    search.hidden = !query;
+    search.addEventListener("input", () => {
+      query = search.value;
+      paintList();
+    });
+    heading.append(button("work-icon", t("work.search"), () => {
+      search.hidden = !search.hidden;
+      if (search.hidden) {
+        query = search.value = "";
+        paintList();
+      } else search.focus();
+    }, "search", true));
+    const filters = node("div", "work-tabs");
+    const list = node("div", "work-items");
+    list.tabIndex = 0;
+    list.setAttribute("aria-label", t("work.title"));
+    const send = button("work-primary", t("instruct.open"), chooseTask, "edit");
+    const content = node("section", "work-list", heading, search, filters, list, send);
+    root.replaceChildren(content, nav());
+    paintList();
+    list.scrollTop = scrollTop;
+  }
+
+  function chooseTask() {
+    const available = visiblePanes().filter(keyOf);
+    const items = available.map((p) => button("work-choice", `${p.agent} · ${label(p)}`, () => {
+      go("detail", p);
+      root.querySelector(".work-compose input")?.focus();
+    }, "terminal"));
+    sheet(t("instruct.open"), ...(items.length ? items : [empty(t("work.wait"))]));
+  }
+
+  function paneList(rows) {
+    const nodes = [];
+    let folder;
+    for (const pane of rows) {
+      if (pane.name !== folder) {
+        folder = pane.name;
+        nodes.push(node("div", "work-folder", icon("folder"), folder));
+      }
+      const open = button("work-card", "", () => go("detail", pane));
+      const status = node("span", "work-state", group(pane));
+      status.dataset.state = pane.group;
+      const meta = node("span", "work-meta", status, pane.agent);
+      if (pane.review?.source) meta.append(pane.review.source);
+      if (pane.task) meta.append(pane.task);
+      const time = node("time", "", ago(updateTime(pane), board.now));
+      const body = node("span", "work-body", node("strong", "", label(pane)));
+      const recent = pane.waiting ? t(`wait.${pane.waiting}`) : pane.review?.latest;
+      if (recent) body.append(node("span", "work-summary", recent));
+      meta.append(time);
+      body.append(meta);
+      const glyph = pane.group === "done" ? "ok" : pane.group === "attention" ? "clock" : "terminal";
+      open.append(node("span", "work-symbol", icon(glyph)), body, icon("next"));
+      nodes.push(open);
+    }
+    return nodes;
+  }
+
+  function paintList() {
+    const rows = visiblePanes();
+    const live = new Set(rows.map(identity));
+    for (const key of activity.keys()) if (!live.has(key)) activity.delete(key);
+    const sources = [...new Set(panes().map(sourceOf))];
+    const mark = JSON.stringify([filter, query, rows, sources, board.canReview, board.canInstruct,
+      Math.floor(board.now / MINUTE), isOffline()], (key, value) => key === "instructKey" ? !!value : value);
+    if (stamp === mark) return;
+    stamp = mark;
+    const scroll = root.querySelector(".work-items");
+    const controls = root.querySelector(".work-tabs");
+    const count = rows.filter((p) => p.group === "done").length;
+    const filters = [["active", t("work.active"), rows.length - count], ["done", t("group.done"), count]];
+    if (canRead()) filters.push(["timeline", t("work.timeline")]);
+    const buttons = filters.map(([id, text, size]) => {
+      const tab = button("", text, () => {
+        if (filter === id) return;
+        filter = id;
+        scroll.scrollTop = 0;
+        clearTimer();
+        paintList();
+      });
+      if (size != null) tab.append(node("span", "", String(size)));
+      tab.setAttribute("aria-pressed", String(id === filter));
+      return tab;
+    });
+    if (sources.length > 1) {
+      const select = node("select", "work-source");
+      select.setAttribute("aria-label", t("work.source"));
+      select.append(new Option(t("work.source"), ""), ...sources.map((name) => new Option(name, name)));
+      select.value = source;
+      select.addEventListener("change", () => {
+        source = select.value;
+        clearTimer();
+        scroll.scrollTop = 0;
+        paintList();
+      });
+      buttons.push(select);
+    }
+    controls.replaceChildren(...buttons);
+    const send = root.querySelector(".work-primary");
+    send.disabled = isOffline() || !board.canInstruct;
+    send.hidden = !board.canInstruct || !rows.some((p) => !p.review?.readOnly);
+    const q = query.trim().toLocaleLowerCase();
+    const sorted = [...rows].sort((a, b) => Number(b.group === "attention") - Number(a.group === "attention")
+      || updateTime(b) - updateTime(a));
+    if (filter === "timeline" && !q) {
+      paintTimeline();
+      void readActivity();
+      return;
+    }
+    const visible = sorted.filter((p) => q
+      ? [label(p), p.agent, p.name, p.task, p.review?.latest].join(" ").toLocaleLowerCase().includes(q)
+      : (filter === "done") === (p.group === "done"));
+    const content = visible.length ? paneList(visible) : [empty(t(q ? "work.noMatch" : "list.empty"))];
+    if (!canRead()) content.unshift(button("work-info", t("work.statusOnly"), permissions, "settings"));
+    scroll.replaceChildren(...content);
+  }
+
+  function paintTimeline() {
+    const items = [];
+    for (const pane of visiblePanes()) {
+      const recent = activity.get(identity(pane));
+      const events = recent && [...recent.rows, ...recent.live];
+      if (events?.length) {
+        for (const event of events) items.push({ pane, event });
+      } else {
+        items.push({ pane, event: { text: pane.review?.latest || label(pane), at: updateTime(pane) } });
+      }
+    }
+    items.sort((a, b) => (b.event.at || 0) - (a.event.at || 0));
+    const list = root.querySelector(".work-items");
+    const height = list.scrollHeight;
+    const y = list.scrollTop;
+    list.replaceChildren(...items.map(({ pane, event }) => {
+      const line = button("work-activity", "", () => go("detail", pane, event));
+      line.append(node("time", "", event.at ? clock(event.at) : "—"),
+        node("span", "work-body", node("span", "work-sub", [sourceOf(pane), pane.agent, label(pane)].join(" · ")),
+          node("span", "work-summary", event.tool || event.text || group(pane))), icon("next"));
+      return line;
+    }));
+    if (!items.length) list.append(empty(t("list.empty")));
+    if (y > FOLLOW_GAP) list.scrollTop = y + list.scrollHeight - height;
+  }
+
+  // A visible timeline follows active sessions from their own cursors.
+  // Fetch serially to leave room on the bridge for answers and stop.
+  function preview({ at, role, text = "", tool }) {
+    return { at, role, text: [...text].slice(0, PREVIEW_CHARS).join(""), tool };
+  }
+
+  async function readActivity() {
+    if (reading || isOffline() || document.hidden || !canRead()) return;
+    const start = generation;
+    reading = true;
+    let changed = false;
+    for (const pane of visiblePanes()) {
+      const key = identity(pane);
+      const previous = activity.get(key);
+      if (!pane.review || (previous && pane.group !== "working" && previous.group === pane.group &&
+          previous.at === updateTime(pane) && !previous.more)) continue;
+      const page = await historyPage(pane, previous ? { after: previous.next } : {});
+      if (generation !== start || query.trim() || !panes().some((p) => identity(p) === key)) break;
+      if (!page) continue;
+      const rows = previous && page.next >= previous.next ? previous.rows : [];
+      const live = page.live.slice(-RECENT_PER_PANE).map(preview);
+      const next = {
+        group: pane.group, at: updateTime(pane), next: page.next, more: page.more, live,
+        rows: [...rows, ...page.events.slice(-RECENT_PER_PANE).map(preview)].slice(-RECENT_PER_PANE),
+      };
+      activity.set(key, next);
+      changed ||= !previous || page.events.length || previous.next !== page.next ||
+        JSON.stringify(previous.live) !== JSON.stringify(live);
+    }
+    if (generation === start) {
+      reading = false;
+      if (changed && !query.trim()) paintTimeline();
+    }
+  }
+
+  async function historyPage(pane, cursor = {}) {
+    const { status, value } = await request("/api/panes/history", { pane: pane.id, seat: pane.review.seat, ...cursor });
+    if (status === 403 || (status === 409 && value?.error === "pane-changed")) {
+      if (board && panes().some((p) => identity(p) === identity(pane))) {
+        activity.delete(identity(pane));
+        clearTimer();
+        context.invalidate(pane, status === 403);
+      }
+      return null;
+    }
+    if (status !== 200 || value?.seat !== pane.review.seat) return null;
+    return value.page;
+  }
+
+  function showDetail(pane, anchor) {
+    const back = button("work-back", t("work.title"), () => go("list"), "back");
+    const tabs = node("div", "work-tabs");
+    const paneTabs = ["all", "changes", "tools"];
+    for (const tab of paneTabs) {
+      const choice = button("", t(`work.${tab}`), () => {
+        if (flow.tab === tab) return;
+        flow.positions[flow.tab] = flow.log.scrollTop;
+        flow.tab = tab;
+        drawLog();
+        flow.log.scrollTop = flow.positions[tab] ?? (tab === "all" ? flow.log.scrollHeight : 0);
+      });
+      choice.dataset.tab = tab;
+      tabs.append(choice);
+    }
+    const log = node("div", "work-log");
+    log.tabIndex = 0;
+    log.setAttribute("aria-label", t("work.history"));
+    const newest = button("work-new", t("work.new"), toBottom, "down");
+    newest.hidden = true;
+    log.addEventListener("scroll", () => {
+      if (flow?.log === log && follows(log)) {
+        newest.hidden = true;
+        flow.unread = 0;
+      }
+    });
+    flow = {
+      log, newest, tabs, tab: "all", positions: {}, anchor, rows: [], live: [], controls: node("div", "work-controls"),
+      heading: node("h2", "work-subheading"), meta: node("div", "work-meta"),
+      start: 0, next: null, more: false, folded: false, skipped: false, waiting: !!pane.review,
+      failed: false, unread: 0, composer: null, links: node("div", "work-links"),
+    };
+    tabs.hidden = !pane.review;
+    const screen = node("section", "work-detail",
+      node("div", "work-line", back, button("work-icon", t("work.permissions"), permissions, "settings", true)),
+      flow.heading, flow.meta, flow.links, tabs, node("div", "work-log-wrap", log, newest), flow.controls);
+    root.replaceChildren(screen);
+    updateDetail(pane);
+    drawLog();
+    back.focus({ preventScroll: true });
+  }
+
+  function updateDetail(pane) {
+    const detail = flow;
+    const links = panes().filter((p) => p.id === pane.review?.parent || p.review?.parent === pane.id);
+    const draft = drafts.get(pane.id);
+    const order = orders.get(pane.id);
+    const mark = JSON.stringify([pane.group, pane.waiting, pane.question?.questionId, draft?.error,
+      draft?.submitting, label(pane), links.map((p) => [p.id, label(p)]), order?.seat, board.canInstruct]);
+    if (stamp !== mark) {
+      stamp = mark;
+      detail.heading.textContent = label(pane);
+      const status = node("span", "work-state", group(pane));
+      status.dataset.state = pane.group;
+      detail.meta.replaceChildren(status, [sourceOf(pane), pane.agent, pane.name, pane.task].filter(Boolean).join(" · "));
+      detail.links.replaceChildren(...links.map((p) =>
+        button("work-link", t(p.id === pane.review?.parent ? "work.parent" : "work.child") + " · " + label(p),
+          () => go("detail", p), "next")));
+      if (pane.question && draft) {
+        detail.controls.replaceChildren(questionCard(pane));
+        detail.composer = null;
+      } else if (!order || pane.waiting) {
+        detail.controls.replaceChildren(node("p", "work-sub", pane.waiting ? t("work.onPc") : t("work.readOnly")));
+        detail.composer = null;
+      } else if (!detail.composer || detail.order !== order) {
+        detail.order = order;
+        detail.composer = composer(pane, order);
+      }
+    }
+    if (detail.composer) detail.composer(pane);
+    detail.controls.inert = isOffline();
+    if (!reading && !timer && !isOffline() && pane.review) void readLog();
+  }
+
+  function composer(pane, draft) {
+    const destination = node("select", "work-target");
+    destination.setAttribute("aria-label", t("instruct.target"));
+    const box = entry(t("work.continue"), deliver);
+    const send = button("work-send", t("instruct.send"), deliver, "up", true);
+    const help = node("span", "work-sub");
+    const note = node("p", "work-sub");
+    note.setAttribute("role", "status");
+    const editor = node("div", "work-editor", box, send);
+    const suggestions = node("div", "work-suggestions");
+    for (const key of ["work.test", "work.summarize"]) {
+      suggestions.append(button("work-suggestion", t(key), () => {
+        box.value = t(key);
+        sync();
+        box.focus();
+      }));
+    }
+    flow.controls.replaceChildren(node("div", "work-compose",
+      node("div", "work-line", destination, help), editor, note, suggestions));
+
+    function deliver() {
+      if (draft.sending || send.disabled || isOffline()) return;
+      void sendOrder(pane.id, draft.seat);
+    }
+
+    function sync() {
+      draft.text = box.value;
+      draft.target = destination.value;
+      draft.note = "";
+      paint(current());
+    }
+
+    function paint(active) {
+      if (!active || draft !== orders.get(active.id)) return;
+      const ready = !!keyOf(active);
+      const devices = cuTargets(board);
+      const mark = JSON.stringify([active.review?.seat, active.review?.steer, devices]);
+      if (destination.dataset.options !== mark) {
+        destination.dataset.options = mark;
+        const opts = active.review ? [new Option(`${active.agent} · ${t("work.thread")}`, "follow")] : [];
+        if (!active.review?.steer) {
+          opts.push(new Option(t("instruct.pc"), "pc"));
+          for (const target of devices) opts.push(new Option(target.label, target.id));
+        }
+        destination.replaceChildren(new Option(t("instruct.pick"), ""), ...opts);
+        if (active.review?.steer && draft.target !== "follow") draft.target = "";
+      }
+      destination.value = draft.target;
+      destination.disabled = draft.sending;
+      if (box.value !== draft.text) box.value = draft.text;
+      box.readOnly = draft.sending;
+      const error = issue(draft.text.trim());
+      suggestions.hidden = !!draft.text || draft.target !== "follow" || !!draft.note;
+      const state = active.review?.steer ? "work.steer" : "work.ready";
+      help.textContent = ready ? t(state) : t("work.draft");
+      send.disabled = draft.sending || !draft.target || !draft.text.trim() || !!error || !ready || isOffline();
+      note.textContent = error || (draft.note ? t(`instruct.${draft.note}`, { time: clock(draft.at) })
+        : !ready ? t("work.saved") : draft.target && draft.target !== "follow" ? t("instruct.targetHelp") : "");
+      note.hidden = !note.textContent;
+      note.dataset.error = String(!!error || !!draft.note && draft.note !== "accepted");
+    }
+    box.addEventListener("input", sync);
+    destination.addEventListener("change", sync);
+    return paint;
+  }
+
+  function record(row) {
+    const who = row.role === "user" ? t("work.me") : current()?.agent;
+    const time = row.at ? clock(row.at) : "";
+    if (!row.role.startsWith("tool")) {
+      const message = node("article", "work-message",
+        node("div", "work-sub", [who, time].filter(Boolean).join(" · ")), node("p", "", row.text));
+      message.dataset.role = row.role;
+      return message;
+    }
+    const head = node("summary", "", icon("terminal"),
+      node("span", "", row.tool || t(row.role === "tool" ? "work.tools" : "work.result")), time, icon("down"));
+    const block = node("details", "work-tool", head);
+    if (row.failed) head.classList.add("work-failure");
+    if (row.text) block.append(node("pre", "", row.text));
+    if (row.edits?.length) block.append(...row.edits.map(change));
+    return block;
+  }
+
+  function change(edit) {
+    const card = node("details", "work-file", node("summary", "", icon("edit"), edit.file, icon("down")));
+    card.open = true;
+    for (const line of edit.lines) {
+      const prefix = line.kind === "del" ? "−" : line.kind === "add" ? "+" : " ";
+      const row = node("div", "work-diff", node("span", "", String(line.new ?? line.old ?? "")),
+        node("code", "", prefix + " " + line.text));
+      row.dataset.kind = line.kind;
+      card.append(row);
+    }
+    if (edit.omitted) card.append(node("p", "work-sub", t("work.omitted", { n: edit.omitted })));
+    return card;
+  }
+
+  function drawLog() {
+    const { log, tab, anchor } = flow;
+    const open = new Set([...log.querySelectorAll("details[open][data-index]")].map((one) => one.dataset.index));
+    const all = [...flow.rows, ...flow.live];
+    const children = [];
+    if (flow.folded) children.push(button("work-link", t("work.older"), () => readLog(true), "clock"));
+    if (flow.skipped) children.push(node("p", "work-sub", t("work.skipped")));
+    let target;
+    for (const [i, row] of all.entries()) {
+      if (tab === "changes") {
+        if (row.edits) children.push(...row.edits.map(change));
+        continue;
+      }
+      if (tab === "tools" && !row.role.startsWith("tool")) continue;
+      const item = record(row);
+      item.dataset.index = String(i);
+      if (item.tagName === "DETAILS" && (tab === "tools" || open.has(item.dataset.index))) item.open = true;
+      if (anchor && anchor.role === row.role && anchor.at === row.at && anchor.tool === row.tool &&
+          anchor.text === preview(row).text) {
+        target = item;
+        item.classList.add("work-match");
+        if (item.tagName === "DETAILS") item.open = true;
+      }
+      children.push(item);
+    }
+    if (!all.length && !flow.waiting && !flow.failed && tab === "all") {
+      const last = current()?.review?.latest;
+      if (last) children.push(node("p", "work-preview", last));
+      children.push(empty(t(canRead() ? "work.noLog" : "work.statusOnly")));
+    } else if (flow.waiting || flow.failed || !children.length) {
+      children.push(empty(t(flow.waiting ? "work.loading" : flow.failed ? "work.readError" : "work.empty")));
+    }
+    if (flow.more) children.push(button("work-link", t("work.later"), () => readLog()));
+    log.replaceChildren(...children);
+    for (const choice of flow.tabs.children) choice.setAttribute("aria-pressed", String(choice.dataset.tab === tab));
+    if (target) {
+      flow.anchor = null;
+      log.scrollTop += target.getBoundingClientRect().top - log.getBoundingClientRect().top;
+      return true;
+    }
+    return false;
+  }
+
+  function follows(log) {
+    return log.scrollHeight - log.clientHeight - log.scrollTop < FOLLOW_GAP;
+  }
+
+  function toBottom() {
+    flow.log.scrollTop = flow.log.scrollHeight;
+    flow.newest.hidden = true;
+    flow.unread = 0;
+  }
+
+  async function readLog(older = false) {
+    const pane = current();
+    if (reading || !flow || !pane?.review || document.hidden || isOffline()) return;
+    clearTimeout(timer);
+    timer = null;
+    const start = generation;
+    reading = true;
+    const cursor = older ? { before: flow.start } : flow.next == null ? {} : { after: flow.next };
+    const page = await historyPage(pane, cursor);
+    if (start !== generation) return;
+    reading = false;
+    const replace = !older && page && page.next < flow.next;
+    const changed = flow.waiting || flow.failed !== !page || replace ||
+      page && (page.events.length || older || flow.more !== page.more ||
+        JSON.stringify(page.live) !== JSON.stringify(flow.live));
+    flow.failed = !page;
+    if (changed) {
+      const { log } = flow;
+      const top = log.scrollTop;
+      const height = log.scrollHeight;
+      const follow = follows(log) || flow.waiting;
+      flow.waiting = false;
+      if (page) {
+        if (older || replace || flow.next == null) {
+          flow.start = page.start;
+          flow.folded = page.folded && page.start > 0;
+        }
+        if (older) flow.rows.unshift(...page.events);
+        else {
+          if (replace) flow.rows = [];
+          flow.rows.push(...page.events);
+          flow.live = page.live;
+          flow.more = page.more;
+        }
+        flow.skipped ||= page.skipped;
+      }
+      if (!drawLog()) {
+        if (older) log.scrollTop = top + log.scrollHeight - height;
+        else if (follow) toBottom();
+        else {
+          log.scrollTop = top;
+          if (page?.events.length) {
+            flow.unread += page.events.length;
+            flow.newest.textContent = t("work.unread", { n: flow.unread });
+            flow.newest.hidden = false;
+          }
+        }
+      }
+    }
+    if (page && !older) flow.next = page.next;
+    const fast = pane.group === "working" || !page;
+    timer = setTimeout(() => { timer = null; void readLog(); }, page?.more && !older ? 0 : fast ? LIVE_MS : context.pollMs);
+  }
+
+  const assistant = self.phoneAssistant({
+    ...context, node, icon, button, entry, issue, sheet, dismiss, empty, permissions, liveMs: LIVE_MS,
+    seeWork: () => go("list"),
+  });
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) {
+      clearTimer();
+      assistant.pause();
+    } else if (mode === "detail") void readLog();
+    else if (mode === "assistant") assistant.resume();
+    else if (filter === "timeline" && !query) void readActivity();
+  });
+
+  return { update, reset, active: () => !!board };
+};

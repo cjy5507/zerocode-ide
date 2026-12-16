@@ -1,3 +1,10 @@
 "CFBundleDisplayName" = "ZeroIDE Mobile";
-"NSCameraUsageDescription" = "PCに表示されたQRコードをカメラで読み取り、この端末を接続します。";
+"NSCameraUsageDescription" = "接続用 QR の読み取りや、アシスタントに送る写真の撮影と確認に使います。";
+"NSPhotoLibraryUsageDescription" = "アシスタントに送る写真を1枚選んで確認します。";
+"NSLocationWhenInUseUsageDescription" = "要求したときだけ、おおよその現在地を下書きに追加します。";
 "NSLocalNetworkUsageDescription" = "同じネットワーク上のPCに直接接続します。";
+"NSMicrophoneUsageDescription" = "音声で依頼を入力し、内容を確認してから選択した AI に送信します。";
+"NSSpeechRecognitionUsageDescription" = "音声を編集可能なテキストに変換します。";
+"NSCalendarsUsageDescription" = "今日の予定を表示し、新しい予定を確認できます。";
+"NSCalendarsFullAccessUsageDescription" = "今日の予定を表示し、新しい予定を確認できます。";
+"NSCalendarsWriteOnlyAccessUsageDescription" = "内容を確認して保存できるように予定を開きます。";

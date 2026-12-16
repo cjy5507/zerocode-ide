@@ -1,0 +1,704 @@
+/* One conversation on the PC, selected by its paired phone. Recognition,
+ * speech, contact selection and the dialer run only in the installed app. */
+self.phoneAssistant = function phoneAssistant(context) {
+  "use strict";
+
+  const { t, lang, node, button, entry, issue, sheet, dismiss, empty, device, request,
+    isOffline, liveMs, seeWork, permissions, clock, refresh, icon } = context;
+  // A spoken chunk fits well under the native bridge's byte limit and
+  // finishes before its reply timeout, including on slow system voices.
+  const SPOKEN_CHARS = 140;
+  const endpoint = "/api/assistant";
+  const CALL_REFRESH_MS = 5000; // OpenClaw batches final utterances at this cadence.
+  const actions = {
+    listen: ["assistant.voice", "mic", dictate],
+    contact: ["assistant.dial", "call", pickContact],
+    today: ["assistant.today", "calendar", today],
+    addEvent: ["assistant.addEvent", "edit", addEvent],
+    photo: ["assistant.photo", "photo", addPhoto],
+    camera: ["assistant.camera", "camera", addPhoto],
+    location: ["assistant.location", "pin", addLocation],
+  };
+  const approved = new Set();
+  let photo;
+  let attachment;
+  let binding;
+  let visible = false;
+  let root;
+  let editor;
+  let log;
+  let note;
+  let send;
+  let mic;
+  let cursor = 0;
+  let timer;
+  let callTimer;
+  let call;
+  let callView;
+  let checking = "";
+  let callRead = 0;
+  let picking = false;
+  let waiting = false;
+  let reading = false;
+  let pending = false;
+  let listening = false;
+  let spoken = false;
+  let generation = 0;
+  let audio = 0;
+  let text = "";
+  let turns = [];
+  let live = "";
+  let failure = "";
+  const chosen = () => binding?.providers?.find((agent) => agent.id === binding.agent);
+  const ready = () => !!chosen() && !!binding.key && !isOffline();
+  const say = (key) => {
+    if (note) {
+      note.textContent = key ? t(key) : "";
+      note.hidden = !key;
+    }
+  };
+
+  // One static voice mark, drawn in the same palette as the work view.
+  function voiceMark() {
+    const mark = node("div", "work-orb", icon("voice"));
+    const rings = 24;
+    for (let i = 0; i < rings; i++) {
+      const band = document.createElementNS(mark.firstChild.namespaceURI, "path");
+      band.setAttribute("d", "M2 11C1 5 9 1 15 4S24 16 17 18 5 24 2 11Z");
+      band.setAttribute("transform", `rotate(${i * 90 / rings} 12 12)`);
+      mark.firstChild.append(band);
+    }
+    return mark;
+  }
+
+  function stopAudio(clearDevice = false) {
+    audio++;
+    if (device && (clearDevice || listening || spoken === "speaking")) void device("cancel");
+    listening = false;
+    spoken = false;
+  }
+
+  function pause(leaving = false) {
+    clearTimeout(timer);
+    clearTimeout(callTimer);
+    timer = callTimer = null;
+    if (picking && !leaving) return;
+    generation++;
+    reading = false;
+    checking = "";
+    pending = false;
+    stopAudio(leaving && visible);
+  }
+
+  function hide() {
+    pause(true);
+    visible = false;
+    root = log = note = editor = send = mic = callView = null;
+  }
+
+  function clear() {
+    pause(true);
+    call = null;
+    approved.clear();
+    photo = attachment = null;
+    cursor = 0;
+    turns = [];
+    live = text = failure = "";
+    waiting = false;
+    dismiss();
+  }
+
+  function reset() {
+    clear();
+    hide();
+    binding = null;
+  }
+
+  function sync(board) {
+    const next = board.assistant;
+    // A busy handshake deliberately withholds the key; it does not select
+    // another assistant or empty the conversation.
+    if (next && !next.key) return;
+    if (next?.scope !== binding?.scope || next?.agent !== binding?.agent) {
+      clear();
+      binding = next;
+      if (visible) {
+        render();
+        void read();
+        if (binding?.hasCall) void callAction("callStatus");
+      }
+    } else if (!pending && !checking && next?.key) {
+      const moved = next.key !== binding?.key;
+      binding = next;
+      if (moved && visible) void read();
+    }
+    if (visible) {
+      paintInput();
+      if (ready() && waiting && !reading && !timer) void read();
+      if (ready() && binding.inCall && !checking && !callTimer) void callAction("callStatus");
+    }
+  }
+
+  function picker() {
+    if (binding?.inCall || checking === "call") return say("call.active");
+    if (!binding?.providers?.length) return permissions();
+    sheet(t("assistant.pick"), node("p", "work-sub", t("assistant.separate")),
+      ...binding.providers.map((provider) => button("work-choice", provider.name, () => {
+        if (provider.id === binding.agent) dismiss();
+        else if (!chosen()) void select(provider.id);
+        else confirmSwitch(provider);
+      }, provider.id === binding.agent ? "ok" : "assistant")),
+      ...(chosen() ? [button("work-choice", t("assistant.end"), () => confirmSwitch(null), "close")] : []));
+  }
+
+  function confirmSwitch(provider) {
+    sheet(t("assistant.switch"), node("p", "work-sub", t("assistant.switchNote")),
+      button("work-primary", provider?.name || t("assistant.end"), () => select(provider?.id ?? null)),
+      button("work-choice", t("work.cancel"), dismiss));
+  }
+
+  async function select(agent) {
+    if (pending || !binding || isOffline()) return;
+    dismiss();
+    const start = generation;
+    pending = true;
+    paintInput();
+    const { status, value } = await request(endpoint, { action: "select", key: binding.key, agent });
+    if (start !== generation) return;
+    pending = false;
+    if (status === 200 && value.agent === agent) {
+      clear();
+      binding = { providers: binding.providers, ...value };
+      render();
+    } else {
+      say("assistant.changed");
+      paintInput();
+    }
+    void refresh();
+  }
+
+  function render() {
+    root.replaceChildren();
+    const pick = button("work-picker", chosen()?.name || t("assistant.pick"), picker);
+    pick.append(icon("down"));
+    const controls = device && chosen() ? ["device.settings", access] : ["work.permissions", permissions];
+    root.append(node("header", "work-line", node("h2", "work-subheading", t("work.assistant")), pick,
+      button("work-icon", t(controls[0]), controls[1], "settings", true)));
+    callView = node("section", "work-call");
+    callView.hidden = true;
+    log = node("div", "work-log");
+    log.tabIndex = 0;
+    log.setAttribute("aria-label", t("work.assistant"));
+    note = node("p", "work-sub");
+    note.setAttribute("role", "status");
+    root.append(callView, log, note);
+    if (!chosen()) {
+      editor = send = mic = null;
+      const available = !!binding?.providers?.length;
+      const explanation = !binding ? "assistant.grant" : available ? "assistant.separate" : "assistant.none";
+      log.append(node("div", "work-greeting", voiceMark(),
+        node("h3", "", t("assistant.pick")), empty(t(explanation)),
+        button("work-primary", t(available ? "assistant.pick" : "work.permissions"), picker, "assistant")));
+      say("");
+      return;
+    }
+    editor = entry(t("assistant.placeholder", { name: chosen().name }), submit);
+    editor.value = text;
+    editor.addEventListener("input", () => {
+      text = editor.value;
+      failure = "";
+      paintInput();
+    });
+    send = button("work-send", t("instruct.send"), submit, "up", true);
+    mic = button("work-icon", t("assistant.voice"), () => use("listen"), "mic", true);
+    const options = button("work-icon", t("assistant.actions"), deviceMenu, "settings", true);
+    const compose = node("div", "work-editor", options, editor);
+    if (device) compose.append(mic);
+    compose.append(send);
+    attachment = node("div", "work-line work-attachment");
+    root.append(attachment, compose);
+    paintPhoto();
+    paintCall();
+    draw();
+    paintInput();
+  }
+
+  function deviceMenu() {
+    const items = device ? [...numbers(), ...["today", "addEvent", "photo", "camera", "location"].map(choice)]
+      : [empty(t("assistant.appOnly"))];
+    sheet(t("assistant.actions"), ...items, button("work-choice", t("assistant.work"), seeWork, "work"));
+  }
+
+  function choice(name) {
+    const [label, symbol] = actions[name];
+    return button("work-choice", t(label), () => use(name), symbol);
+  }
+
+  // These switches skip the local explanation only for this conversation.
+  // The OS and the person still own actual permission and each selection.
+  function access() {
+    const rows = Object.entries(actions).map(([name, [label, symbol]]) => {
+      const toggle = button("work-choice", t(label), () => {
+        if (approved.delete(name)) {
+          if (name === "listen" || name === "contact") stopAudio(true);
+          if (photo?.source === name) removePhoto();
+          paintInput();
+        } else approved.add(name);
+        toggle.setAttribute("aria-checked", String(approved.has(name)));
+      }, symbol);
+      toggle.setAttribute("role", "switch");
+      toggle.setAttribute("aria-checked", String(approved.has(name)));
+      return toggle;
+    });
+    sheet(t("device.settings"), node("p", "work-sub", t("device.policy", { name: chosen().name })),
+      ...rows, button("work-choice", t("work.permissions"), permissions, "settings"));
+  }
+
+  function use(name) {
+    if (!device || !ready() || picking || pending) return;
+    const [label, symbol, run] = actions[name];
+    const start = generation;
+    const proceed = () => {
+      dismiss();
+      if (start === generation && ready()) void run(name);
+    };
+    if (approved.has(name) || name === "listen" && (listening || spoken === "speaking")) return proceed();
+    sheet(t(label), node("p", "work-sub", t(`device.${name === "camera" ? "photo" : name}`)),
+      button("work-primary", t("device.once"), proceed, symbol),
+      button("work-choice", t("device.settings"), access, "settings"));
+  }
+
+  function draw() {
+    if (!log || !chosen()) return;
+    const follow = log.scrollHeight - log.scrollTop - log.clientHeight < 32;
+    if (!turns.length && !live && !waiting) {
+      const hero = node("div", "work-greeting", voiceMark(),
+        node("h3", "", t("assistant.hello")), node("p", "work-sub", t("assistant.separate")));
+      if (device) hero.append(button("work-voice", t("assistant.voice"), () => use("listen"), "voice"));
+      const shortcuts = node("div", "work-choices");
+      if (device) shortcuts.append(button("work-choice", t("call.choose"), () => sheet(t("call.choose"), ...numbers()), "call"),
+        choice("today"));
+      shortcuts.append(button("work-choice", t("assistant.work"), seeWork, "work"));
+      log.replaceChildren(hero, shortcuts);
+      return;
+    }
+    const parts = turns.map((item) => {
+      const mine = item.role === "user";
+      const head = node("div", "work-sub", mine ? t("work.me") : chosen().name);
+      if (!mine && device) head.append(button("work-link", t("assistant.play"), () => speak(item.text), "voice"));
+      const message = node("article", "work-message", head, node("p", "", item.text));
+      message.dataset.role = item.role;
+      return message;
+    });
+    if (live || waiting) parts.push(node("p", "work-stream", live || t("assistant.thinking")));
+    log.replaceChildren(...parts);
+    if (follow) log.scrollTop = log.scrollHeight;
+  }
+
+  function paintInput() {
+    if (!editor) return;
+    const problem = issue(text.trim());
+    editor.readOnly = pending || listening || binding?.inCall || checking === "call";
+    send.disabled = editor.readOnly || waiting || !ready() || !!problem || !text.trim();
+    if (device) {
+      mic.disabled = !ready() || pending || waiting || binding?.inCall || checking === "call";
+      const active = listening || spoken === "speaking";
+      mic.setAttribute("aria-label", t(active ? "assistant.stop" : "assistant.voice"));
+      mic.replaceChildren(icon(active ? "stop" : "mic"));
+    }
+    if (problem) {
+      note.textContent = problem;
+      note.hidden = false;
+    } else say(failure || (listening ? "assistant.listening" : pending ? "instruct.sending"
+      : checking === "call" ? "call.starting" : ""));
+  }
+
+  async function submit() {
+    if (!send || send.disabled || pending || waiting || !ready()) return;
+    const start = generation;
+    const words = text.trim();
+    if (!words || issue(words)) return;
+    pending = true;
+    clearTimeout(timer);
+    failure = "";
+    paintInput();
+    const { status, value } = await request(endpoint, {
+      action: "send", key: binding.key, text: words, ...(photo ? { photo: photo.data } : {}),
+    });
+    if (start !== generation) return;
+    pending = false;
+    if (status === 200 && value.scope === binding.scope) {
+      binding.key = value.key;
+      waiting = true;
+      text = editor.value = "";
+      removePhoto();
+      draw();
+      void read();
+    } else {
+      failure = value?.error === "photo-unsupported" ? "assistant.photoUnsupported"
+        : value?.error === "photo-invalid" ? "assistant.noPhoto"
+        : value?.error === "assistant-unavailable" ? "assistant.unavailable"
+        : value?.error === "assistant-busy" ? "assistant.busy"
+          : value?.error === "real-device-in-use" ? "instruct.busy" : "assistant.unknown";
+      void refresh();
+    }
+    paintInput();
+  }
+
+  async function read() {
+    if (!visible || !ready() || reading || pending || document.hidden) return;
+    clearTimeout(timer);
+    timer = null;
+    const start = generation;
+    const key = binding.key;
+    reading = true;
+    const { status, value } = await request(endpoint, { action: "read", key, after: cursor });
+    if (start !== generation) return;
+    reading = false;
+    if (binding?.key !== key || pending) return;
+    if (status === 403 || value?.error === "assistant-changed") {
+      clear();
+      binding = null;
+      render();
+      void refresh();
+      return;
+    }
+    if (status === 200 && value?.page) {
+      const page = value.page;
+      const changed = page.next !== cursor || live !== (page.live || "") || waiting !== (page.status === "working");
+      if (page.next < cursor) turns = [];
+      cursor = page.next;
+      turns.push(...page.events);
+      live = page.live || "";
+      waiting = page.status === "working";
+      if (page.status === "asking") failure = "assistant.blocked";
+      else if (["failed", "ended"].includes(page.status)) failure = "assistant.unavailable";
+      else if (page.skipped) failure = "work.skipped";
+      else if (failure === "assistant.unknown") failure = "";
+      if (changed) draw();
+      paintInput();
+      if (page.status === "idle" && spoken === "reply") {
+        const last = turns.at(-1);
+        spoken = false;
+        if (last?.role === "assistant") void speak(last.text);
+      }
+    } else if (status !== 200) {
+      failure = "assistant.unknown";
+      paintInput();
+    }
+    if (waiting && visible) timer = setTimeout(() => { timer = null; void read(); }, liveMs);
+  }
+
+  async function speak(words) {
+    if (!device || !words || !visible || listening) return;
+    stopAudio();
+    const run = audio;
+    spoken = "speaking";
+    paintInput();
+    const chars = [...words];
+    for (let at = 0; at < chars.length && run === audio; at += SPOKEN_CHARS) {
+      const result = await device("speak", { text: chars.slice(at, at + SPOKEN_CHARS).join("") });
+      if (result.status !== 200) {
+        if (run === audio) failure = "assistant.noAudio";
+        break;
+      }
+    }
+    if (run === audio) {
+      spoken = false;
+      paintInput();
+    }
+  }
+
+  async function dictate() {
+    if (!device || !ready() || waiting || pending || binding.inCall || checking === "call") return;
+    if (listening) {
+      await device("finish");
+      return;
+    }
+    if (spoken === "speaking") {
+      stopAudio();
+      paintInput();
+      return;
+    }
+    const run = ++audio;
+    listening = true;
+    failure = "";
+    paintInput();
+    const { status, value } = await device("listen");
+    if (run !== audio || !visible) return;
+    listening = false;
+    if (status === 200 && value?.text) {
+      text = editor.value = [text, value.text].filter(Boolean).join(" ");
+      spoken = "reply";
+      failure = "assistant.review";
+      editor.focus();
+    } else failure = "assistant.noAudio";
+    paintInput();
+  }
+
+  function preview(words) {
+    dismiss();
+    text = editor.value = [text, words].filter(Boolean).join(" ");
+    paintInput();
+    editor.focus();
+  }
+
+  function removePhoto() {
+    photo = null;
+    paintPhoto();
+  }
+
+  function paintPhoto() {
+    if (!attachment) return;
+    attachment.hidden = !photo;
+    attachment.replaceChildren();
+    editor.placeholder = photo ? t("assistant.photoRequest") : t("assistant.placeholder", { name: chosen().name });
+    if (!photo) return;
+    const preview = node("img", "");
+    preview.alt = t(actions[photo.source][0]);
+    preview.src = "data:image/jpeg;base64," + photo.data;
+    attachment.append(preview, button("work-link", t("assistant.removePhoto"), removePhoto, "close"));
+  }
+
+  async function addPhoto(source) {
+    const start = generation;
+    picking = true;
+    const { status, value } = await device(source);
+    picking = false;
+    if (start !== generation || status === 204) return;
+    if (status !== 200 || !value) return say("assistant.noPhoto");
+    photo = { source, data: value };
+    paintPhoto();
+    editor.focus();
+  }
+
+  async function addLocation() {
+    const start = generation;
+    const { status, value } = await device("location");
+    if (start !== generation) return;
+    if (status !== 200 || !value) return say("assistant.noLocation");
+    preview(t("assistant.approx", { where: value }));
+  }
+
+  async function today() {
+    if (!device || !ready()) return;
+    dismiss();
+    const start = generation;
+    const { status, value } = await device("today");
+    if (start !== generation) return;
+    if (status !== 200) return say("assistant.noCalendar");
+    const list = value.map((event) => {
+      const summary = [event.at ? clock(event.at) : t("assistant.allDay"), event.title].join(" · ");
+      return button("work-choice", summary, () => preview(summary), "calendar");
+    });
+    sheet(t("assistant.today"), list.length ? node("p", "work-sub", t("assistant.calendarHint"))
+      : empty(t("assistant.noEvents")), ...list, choice("addEvent"));
+  }
+
+  async function addEvent() {
+    dismiss();
+    const start = generation;
+    const reply = await device("addEvent", { title: text });
+    if (start === generation && reply.status !== 200) say("assistant.noCalendar");
+  }
+
+  function numbers() {
+    return [
+      choice("contact"),
+      button("work-choice", t("call.type"), typeNumber, "edit"),
+    ];
+  }
+
+  function typeNumber() {
+    if (!binding?.voice || binding.inCall) return callUnavailable();
+    const start = generation;
+    const field = entry(t("call.phone"), () => next.click());
+    field.type = "tel";
+    const problem = node("p", "work-sub");
+    problem.setAttribute("role", "status");
+    const next = button("work-primary", t("call.review"), async () => {
+      next.disabled = true;
+      const result = await device("international", { number: field.value });
+      if (start !== generation || !field.closest("dialog[open]")) return;
+      next.disabled = false;
+      if (result.status === 200 && result.value) confirmCall("", result.value);
+      else problem.textContent = t("call.number");
+    });
+    sheet(t("call.type"), field, problem, next);
+    field.focus();
+  }
+
+  async function pickContact() {
+    if (!device || !ready() || picking) return;
+    dismiss();
+    const start = generation;
+    picking = true;
+    const { status, value } = await device("contact");
+    picking = false;
+    if (start !== generation || status === 204) return;
+    if (status !== 200) return say("assistant.noContact");
+    const { name, number, international } = value;
+    sheet(name || t("assistant.dial"), node("p", "work-number", number),
+      node("p", "work-sub", t("assistant.phoneHint")),
+      button("work-primary", t("assistant.phoneApp"), async () => {
+        dismiss();
+        if (start !== generation || !ready()) return;
+        const reply = await device("dial", { number });
+        if (start === generation && reply.status !== 200) say("assistant.noDial");
+      }, "call"),
+      button("work-choice", t("call.delegate"), () => confirmCall(name, international), "voice"),
+      button("work-choice", t("assistant.planCall"), () => preview(t("assistant.callDraft")), "assistant"));
+  }
+
+  function callUnavailable() {
+    sheet(t("call.delegate"), empty(t(binding?.inCall ? "call.active" : "call.grant")),
+      button("work-choice", t("work.close"), dismiss));
+  }
+
+  // Selecting a contact never transmits it. The number, service and exact
+  // purpose must all be visible at the press that spends a single PC grant.
+  function confirmCall(name, number) {
+    if (!binding?.voice || binding.inCall) return callUnavailable();
+    if (!number) return typeNumber();
+    const key = binding.key;
+    const field = entry(t("call.purpose"), () => field.blur(), 3);
+    field.value = text;
+    const problem = node("p", "work-sub");
+    const dial = button("work-primary", t("call.confirm"), () => {
+      const task = field.value.trim();
+      if (dial.disabled || !task || issue(task) || !ready()) return;
+      if (key !== binding.key) {
+        dismiss();
+        say("assistant.changed");
+        return;
+      }
+      dial.disabled = true;
+      dismiss();
+      void callAction("call", { number, task, language: lang });
+    }, "call");
+    const validate = () => {
+      problem.textContent = issue(field.value.trim());
+      dial.disabled = !field.value.trim() || !!problem.textContent;
+    };
+    field.addEventListener("input", validate);
+    validate();
+    const last = turns.at(-1);
+    const draft = !field.value && last?.role === "assistant" ? [
+      button("work-link", t("call.lastReply"), () => {
+        field.value = last.text.replace(/\s+/gu, " ").trim();
+        validate();
+        field.focus();
+      }),
+    ] : [];
+    sheet(t("call.delegate"), node("h3", "", name || ""), node("p", "work-number", number),
+      node("p", "work-sub", t("call.provider", { name: binding.voice })),
+      node("p", "work-sub", t("call.disclosure")), ...draft, field, problem, dial,
+      button("work-choice", t("work.cancel"), dismiss));
+  }
+
+  function callState(state) {
+    if (["initiated", "ringing"].includes(state)) return "call.pending";
+    if (["answered", "active", "speaking", "listening"].includes(state)) return "call.talking";
+    if (["error", "failed", "busy", "no-answer", "timeout"].includes(state)) return "call.unanswered";
+    if (state === "voicemail") return "call.voicemail";
+    return "";
+  }
+
+  function paintCall() {
+    if (!visible || !callView) return;
+    callView.hidden = !call;
+    if (!call) return;
+    const title = call.error ? "call.unknown" : call.inCall ? "call.active" : "call.finished";
+    callView.classList.toggle("work-ongoing", !!call.inCall);
+    const row = node("div", "work-line", node("strong", "", t(title)));
+    const details = node("div", "work-call-log");
+    const previous = callView.querySelector(".work-call-log");
+    const follow = !previous || previous.scrollHeight - previous.scrollTop - previous.clientHeight < 32;
+    const state = callState(call.state);
+    if (state) details.append(node("p", "work-sub", t(state)));
+    const notes = call.notes;
+    if (notes?.report) details.append(node("p", "", notes.report));
+    if (notes?.live?.length) {
+      for (const line of notes.live.join("\n").split("\n")) {
+        const match = /^(Assistant|Callee): (.*)/.exec(line);
+        if (match) details.append(node("p", "", node("strong", "work-sub",
+          t(match[1] === "Assistant" ? "call.robot" : "call.other")), "\n", match[2]));
+        else details.append(node("p", "", line));
+      }
+    } else if (!notes?.report) details.append(node("p", "work-sub", t("call.noReport")));
+    if (binding?.inCall || call.inCall) {
+      row.append(button("work-end", t("call.end"), () => callAction("hangUp"), "stop"));
+    }
+    if (binding?.hasCall) row.append(button("work-link", t("call.check"), () => callAction("callStatus")));
+    else row.append(button("work-icon", t("work.close"), () => { call = null; paintCall(); }, "close", true));
+    const meta = [call.destination, call.provider && t("call.provider", { name: call.provider })]
+      .filter(Boolean).join(" · ");
+    callView.replaceChildren(row, ...(meta ? [node("p", "work-sub", meta)] : []), details);
+    if (call.inCall) details.scrollTop = follow ? details.scrollHeight : previous.scrollTop;
+  }
+
+  async function callAction(action, data = {}) {
+    const ending = action === "hangUp" && binding?.inCall;
+    if ((!ready() && !ending) || (checking && !(ending && checking === "callStatus")) || pending || !visible) return;
+    const start = generation;
+    const seq = ++callRead;
+    clearTimeout(callTimer);
+    callTimer = null;
+    checking = action;
+    if (action === "call") {
+      stopAudio();
+      call = null;
+      paintCall();
+      failure = "";
+      paintInput();
+    }
+    const { status, value } = await request(endpoint, { ...data, action, key: binding.key });
+    if (start !== generation || seq !== callRead) return;
+    checking = "";
+    if (status === 200 && value?.scope === binding.scope) {
+      binding.key = value.key;
+      binding.hasCall = true;
+      binding.inCall = value.page.inCall;
+      if (action === "call") {
+        binding.voice = null;
+        editor.value = text = "";
+      }
+      // Keep the approved destination only on this page. The PC does not
+      // echo a number or contact from gateway messages.
+      call = { ...value.page, notes: value.page.notes ?? call?.notes, destination: data.number || call?.destination };
+      paintInput();
+    } else {
+      // An uncertain initiation is never repeated. Only ask for the PC's
+      // current state, which may already have an active call.
+      call = { ...call, error: true };
+      say("call.unknown");
+      void refresh();
+    }
+    paintCall();
+    if (binding.inCall || action === "hangUp" && status === 200) {
+      callTimer = setTimeout(() => {
+        callTimer = null;
+        void callAction("callStatus");
+      }, CALL_REFRESH_MS);
+    }
+  }
+
+  function open() {
+    visible = true;
+    root = node("section", "work-private");
+    render();
+    void read();
+    if (binding?.hasCall) void callAction("callStatus");
+    return root;
+  }
+
+  function resume() {
+    if (visible) {
+      paintInput();
+      void read();
+      if (binding?.inCall) void callAction("callStatus");
+    }
+  }
+
+  return { open, hide, sync, pause, resume, reset, inCall: () => !!binding?.inCall };
+};

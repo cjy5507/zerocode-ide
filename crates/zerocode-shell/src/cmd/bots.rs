@@ -3674,56 +3674,42 @@ fn execute_bot_turn_on_wire(
         cwd,
         bot.binding.account_id.clone(),
         || {
-            let (agent, road, binary, tuning, set_model_after_start) = if bot.binding.provider
-                == BotProvider::Acp
-            {
-                let acp_id = bot
-                    .binding
-                    .acp_agent_id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| "acp_agent_not_allowed".to_string())?;
-                let road = zerocode_core::agent::acp_bot_wire_road(acp_id)
-                    .ok_or_else(|| "acp_agent_not_allowed".to_string())?;
-                let binary_name = zerocode_core::agent::acp_bot_binary(acp_id)
-                    .ok_or_else(|| "acp_agent_not_allowed".to_string())?;
-                let path = shell_path::launch_path();
-                let binary = zerocode_core::agent::resolve_on_path(path.as_deref(), binary_name)
-                    .ok_or_else(|| format!("{acp_id} CLI is not installed on PATH"))?;
-                (acp_id.to_string(), road, binary, Vec::new(), true)
-            } else {
-                let agent = wire_agent_for_provider(bot.binding.provider)?;
-                let road = zerocode_core::agent::wire_road(agent)
-                    .ok_or_else(|| format!("{agent} has no wire"))?;
-                let found = scm_runtime::detected_agents(false)
-                    .into_iter()
-                    .find(|row| row.id == agent)
-                    .ok_or_else(|| format!("{agent} is not in the ZeroCode agent catalog"))?;
-                let name = found.found_as.ok_or_else(|| {
-                    format!("{} CLI is not installed on this machine", found.name)
-                })?;
-                let path = shell_path::launch_path();
-                let binary = zerocode_core::agent::resolve_on_path(path.as_deref(), &name)
-                    .ok_or_else(|| format!("{name} was not found on PATH"))?;
-                let effort_opt = bot
-                    .binding
-                    .effort
-                    .as_deref()
-                    .filter(|e| !e.trim().is_empty());
-                let tuning = if road.protocol == "claude-stream" {
-                    zerocode_core::orchestration::tuning_words(agent, model_opt, effort_opt)?
+            let (agent, road, binary, tuning, set_model_after_start) =
+                if bot.binding.provider == BotProvider::Acp {
+                    let acp_id = bot
+                        .binding
+                        .acp_agent_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| "acp_agent_not_allowed".to_string())?;
+                    let road = zerocode_core::agent::acp_bot_wire_road(acp_id)
+                        .ok_or_else(|| "acp_agent_not_allowed".to_string())?;
+                    let binary = crate::cmd::wire::acp_binary(acp_id)?;
+                    (acp_id.to_string(), road, binary, Vec::new(), true)
                 } else {
-                    Vec::new()
+                    let agent = wire_agent_for_provider(bot.binding.provider)?;
+                    let road = zerocode_core::agent::wire_road(agent)
+                        .ok_or_else(|| format!("{agent} has no wire"))?;
+                    let binary = crate::cmd::wire::wire_binary(agent)?;
+                    let effort_opt = bot
+                        .binding
+                        .effort
+                        .as_deref()
+                        .filter(|e| !e.trim().is_empty());
+                    let tuning = if road.protocol == "claude-stream" {
+                        zerocode_core::orchestration::tuning_words(agent, model_opt, effort_opt)?
+                    } else {
+                        Vec::new()
+                    };
+                    (
+                        agent.to_string(),
+                        road,
+                        binary,
+                        tuning,
+                        matches!(bot.binding.provider, BotProvider::Codex),
+                    )
                 };
-                (
-                    agent.to_string(),
-                    road,
-                    binary,
-                    tuning,
-                    matches!(bot.binding.provider, BotProvider::Codex),
-                )
-            };
             let launch_env =
                 bot_launch_env(state.config_root(), bot, &agent).map_err(TurnError::account)?;
             let launch_env = with_second_brain(

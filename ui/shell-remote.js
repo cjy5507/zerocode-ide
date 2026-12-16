@@ -1820,9 +1820,21 @@ function withRemoteLink(run) {
   return ensureRemoteLink().then(run).catch(() => {});
 }
 
+let remoteLinkOpening;
 function refreshRemoteLink() {
-  return withRemoteLink(() => remoteLinkRead());
+  remoteLinkOpening = withRemoteLink(() => remoteLinkRead());
+  return remoteLinkOpening;
 }
+
+el("nav-mobile").addEventListener("click", async () => {
+  const hand = handNow();
+  setSettingsOpen(true, "remote-link");
+  const opening = remoteLinkOpening;
+  await opening;
+  if (opening === remoteLinkOpening && typeof remoteLinkShortcut === "function") {
+    await remoteLinkShortcut(flowHand(hand));
+  }
+});
 
 listen("phone-link:paired", (event) => void withRemoteLink(() => remoteLinkPaired(event.payload)));
 listen("phone-link:pair-request", (event) => void withRemoteLink(() => remoteLinkAsked(event.payload)));

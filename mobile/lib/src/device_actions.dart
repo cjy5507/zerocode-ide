@@ -1,0 +1,240 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:ui' show PlatformDispatcher;
+
+import 'package:device_calendar_plus/device_calendar_plus.dart';
+import 'package:flutter_image_compress/flutter_image_compress.dart';
+import 'package:flutter_native_contact_picker/flutter_native_contact_picker.dart';
+import 'package:flutter_tts/flutter_tts.dart';
+import 'package:geolocator/geolocator.dart';
+import 'package:image_picker/image_picker.dart';
+import 'package:phone_numbers_parser/phone_numbers_parser.dart';
+import 'package:speech_to_text/speech_to_text.dart';
+import 'package:url_launcher/url_launcher.dart';
+
+import 'bridge.dart';
+import 'protocol.dart';
+
+/// Only a selected phone number may reach the system dialer. In particular,
+/// never interpret a contact as a URL, a service code or a post-dial sequence.
+String? dialNumber(String? raw) {
+  final number = raw?.replaceAll(RegExp(r'[\s().-]'), '');
+  return number != null && RegExp(r'^\+?[0-9]{1,15}$').hasMatch(number) ? number : null;
+}
+
+/// Keep the local spelling for the dialer. For a carrier outside this phone,
+/// require a complete international number and show it before confirmation.
+String? internationalNumber(String number, String? region) {
+  if (!number.startsWith('+') && region == null) return null;
+  try {
+    final parsed = PhoneNumber.parse(number, callerCountry: region == null ? null : IsoCode.fromJson(region));
+    return parsed.isValid() ? parsed.international : null;
+  } on PhoneNumberException {
+    return null;
+  }
+}
+
+/// The recognizer is a process singleton. It installs status listeners only
+/// on its first initialize(). A page loses its pending result on disposal.
+class _Dictation {
+  static final speech = SpeechToText();
+  static Completer<String?>? pending;
+  static const maxUtterance = Duration(seconds: 30);
+
+  static void finish(String? words) {
+    final request = pending;
+    if (request != null && !request.isCompleted) request.complete(words);
+  }
+
+  static Future<String?> listen() async {
+    if (pending != null) return null;
+    final request = pending = Completer<String?>();
+    try {
+      final ok = await speech.initialize(
+        onError: (_) => finish(null),
+        onStatus: (status) {
+          if (status == SpeechToText.doneStatus) finish(speech.lastRecognizedWords);
+        },
+        options: [SpeechToText.androidNoBluetooth],
+      );
+      if (!ok || request.isCompleted) return null;
+      await speech.listen(
+        onResult: (result) {
+          if (result.finalResult && !request.isCompleted) request.complete(result.recognizedWords);
+        },
+        listenOptions: SpeechListenOptions(
+          listenMode: ListenMode.dictation,
+          cancelOnError: true,
+          listenFor: maxUtterance,
+        ),
+      );
+      return await request.future.timeout(
+        maxUtterance + SpeechToText.defaultFinalTimeout,
+        onTimeout: () => speech.lastRecognizedWords,
+      );
+    } finally {
+      if (speech.isListening) await speech.cancel();
+      pending = null;
+    }
+  }
+
+  static Future<void> cancel() async {
+    finish(null);
+    if (speech.isListening) await speech.cancel();
+  }
+}
+
+/// Native-only actions for the current local page. Never forwards a recording,
+/// the contact list or calendar metadata to the PC. Sending text is a
+/// separate action through the paired bridge.
+class DeviceActions {
+  FlutterTts? _speaker;
+  String? _number;
+  bool _disposed = false;
+  bool _busy = false;
+  int _generation = 0;
+
+  static const _unavailable = (status: 503, value: null);
+  static const _cancelled = (status: 204, value: null);
+  static const _ok = (status: 200, value: null);
+  static const _photoEdge = 1024.0;
+  static const _locationSettings = LocationSettings(accuracy: LocationAccuracy.low, timeLimit: Duration(seconds: 20));
+
+  Future<void> stopAudio() async {
+    await _Dictation.cancel();
+    await _speaker?.stop();
+  }
+
+  Future<void> cancel() async {
+    _generation++;
+    _number = null;
+    await stopAudio();
+  }
+
+  Future<void> dispose() async {
+    _disposed = true;
+    await cancel();
+  }
+
+  Future<Reply> run(DeviceAction action, Map<String, dynamic> body) async {
+    if (_disposed) return _unavailable;
+    if (action == DeviceAction.cancel) {
+      await cancel();
+      return _ok;
+    }
+    if (action == DeviceAction.finish) {
+      await _Dictation.speech.stop();
+      return _ok;
+    }
+    if (_busy) return (status: 409, value: null);
+    _busy = true;
+    final issued = _generation;
+    try {
+      final reply = await _handle(action, body, issued);
+      return issued == _generation ? reply : _cancelled;
+    } finally {
+      _busy = false;
+    }
+  }
+
+  Future<Reply> _handle(DeviceAction action, Map<String, dynamic> body, int issued) async {
+    switch (action) {
+      case DeviceAction.listen:
+        await _speaker?.stop();
+        if (issued != _generation) return _cancelled;
+        final words = (await _Dictation.listen())?.trim();
+        if (words == null || words.isEmpty) return _unavailable;
+        return (status: 200, value: {'text': words});
+      case DeviceAction.speak:
+        final text = body['text'];
+        if (text is! String || text.trim().isEmpty) return _unavailable;
+        final speaker = _speaker ??= FlutterTts();
+        await speaker.setLanguage(PlatformDispatcher.instance.locale.toLanguageTag());
+        await speaker.awaitSpeakCompletion(true);
+        if (issued != _generation) return _cancelled;
+        return await speaker.speak(text) == 1 ? _ok : _unavailable;
+      case DeviceAction.contact:
+        _number = null;
+        final contact = await FlutterNativeContactPicker().selectPhoneNumber();
+        if (contact == null || issued != _generation) return _cancelled;
+        final number = _number = dialNumber(contact.selectedPhoneNumber);
+        if (number == null) return _unavailable;
+        return (
+          status: 200,
+          value: {
+            'name': contact.fullName,
+            'number': number,
+            'international': internationalNumber(number, PlatformDispatcher.instance.locale.countryCode),
+          },
+        );
+      case DeviceAction.international:
+        // Editing a number for a delegated call cannot authorize the dialer.
+        final raw = body['number'];
+        final number = raw is String ? dialNumber(raw) : null;
+        if (number == null) return _unavailable;
+        final value = internationalNumber(number, PlatformDispatcher.instance.locale.countryCode);
+        return value == null ? _unavailable : (status: 200, value: value);
+      case DeviceAction.dial:
+        final number = _number;
+        _number = null;
+        if (number == null || number != body['number']) return (status: 409, value: null);
+        final opened = await launchUrl(
+          Uri(scheme: 'tel', path: number),
+          mode: LaunchMode.externalApplication,
+        );
+        return opened ? _ok : _unavailable;
+      case DeviceAction.today:
+        final calendar = DeviceCalendar.instance;
+        final access = await calendar.requestPermissions();
+        if (access != CalendarPermissionStatus.granted || issued != _generation) return _unavailable;
+        final now = DateTime.now();
+        final start = DateTime(now.year, now.month, now.day);
+        final end = DateTime(now.year, now.month, now.day + 1);
+        final events = await calendar.listEvents(start, end);
+        return (
+          status: 200,
+          value: [
+            for (final event in events)
+              {'title': event.title, 'at': event.isAllDay ? null : event.startDate.millisecondsSinceEpoch},
+          ],
+        );
+      case DeviceAction.addEvent:
+        await DeviceCalendar.instance.showCreateEventModal(title: body['title'] as String?);
+        return _ok;
+      case DeviceAction.photo:
+      case DeviceAction.camera:
+        final picked = await ImagePicker().pickImage(
+          source: action == DeviceAction.camera ? ImageSource.camera : ImageSource.gallery,
+          requestFullMetadata: false,
+          maxWidth: _photoEdge,
+          maxHeight: _photoEdge,
+        );
+        if (picked == null || issued != _generation) return _cancelled;
+        // Re-encode even small files. Never share the original file, its
+        // name, or its camera and location metadata.
+        final bytes = await FlutterImageCompress.compressWithFile(
+          picked.path,
+          format: CompressFormat.jpeg,
+          quality: 80,
+          keepExif: false,
+        );
+        if (bytes == null || bytes.isEmpty || bytes.length > maxPhotoBase64 ~/ 4 * 3) return _unavailable;
+        return (status: 200, value: base64Encode(bytes));
+      case DeviceAction.location:
+        var permission = await Geolocator.checkPermission();
+        if (permission == LocationPermission.denied) permission = await Geolocator.requestPermission();
+        if (issued != _generation ||
+            (permission != LocationPermission.whileInUse && permission != LocationPermission.always)) {
+          return _unavailable;
+        }
+        final position = await Geolocator.getCurrentPosition(locationSettings: _locationSettings);
+        return (
+          status: 200,
+          value: '${position.latitude.toStringAsFixed(3)}, ${position.longitude.toStringAsFixed(3)}',
+        );
+      case DeviceAction.cancel:
+      case DeviceAction.finish:
+        return _cancelled;
+    }
+  }
+}

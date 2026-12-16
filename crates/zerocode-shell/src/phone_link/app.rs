@@ -1645,9 +1645,19 @@ mod tests {
 
     /// Every request the phone app makes with its token, each with a body
     /// its route takes.
-    const EVERY_REQUEST: [(&str, &str, &str); 9] = [
+    const EVERY_REQUEST: [(&str, &str, &str); 11] = [
         ("GET", "/api/status", ""),
         ("GET", "/api/panes", ""),
+        (
+            "POST",
+            "/api/panes/history",
+            r#"{"pane":"term-1","seat":"test"}"#,
+        ),
+        (
+            "POST",
+            "/api/assistant",
+            r#"{"action":"read","key":"test"}"#,
+        ),
         (
             "POST",
             "/api/panes/answer",
@@ -1729,9 +1739,11 @@ mod tests {
 
     /// What a phone that only reads is answered for each of
     /// [`EVERY_REQUEST`], by status and error word.
-    const READ_ONLY: [(&str, u16, &str); 9] = [
+    const READ_ONLY: [(&str, u16, &str); EVERY_REQUEST.len()] = [
         ("GET /api/status", 200, ""),
         ("GET /api/panes", 200, ""),
+        ("POST /api/panes/history", 403, "review-not-allowed"),
+        ("POST /api/assistant", 403, "assistant-not-allowed"),
         ("POST /api/panes/answer", 403, "read-only"),
         ("GET /api/bots/approvals", 200, ""),
         ("POST /api/bots/approvals/resolve", 403, "read-only"),

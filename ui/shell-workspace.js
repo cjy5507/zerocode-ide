@@ -17896,12 +17896,8 @@ new ResizeObserver(() => {
 
 el("nav-skills").addEventListener("click", openSkillsView);
 
-/* In the conversation list's mode the destinations fold to one line of marks
- * under it (`:root[data-chat-list="on"] .nav-rows`). A grid that fills its
- * width with every track that fits leaves the ones past the last mark empty,
- * so the strip takes as many columns as marks stand — split evenly over two
- * lines where one line cannot give each mark its least pitch, `--space-5`
- * with the gap inside it (eleven marks, one line at 280px: review 1.1.200, 8). */
+/* Count visible destinations. Keep icon centres at least --space-5 apart,
+ * borrowing only the outer insets before splitting into even rows. */
 const navRows = document.querySelector(".nav-rows");
 const navMarks = [...navRows.children].filter((child) => child.classList.contains("nav-row"));
 function fitNavMarks() {
@@ -17909,11 +17905,14 @@ function fitNavMarks() {
   const style = getComputedStyle(navRows);
   const width = navRows.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
   if (!shown || width <= 0) return;
-  const gap = parseFloat(style.columnGap) || 0;
+  const gap = parseFloat(style.getPropertyValue("--nav-mark-gap"));
   const least = parseFloat(style.getPropertyValue("--space-5"));
-  const perLine = Math.max(1, Math.floor((width + gap) / least));
+  const glyph = parseFloat(style.getPropertyValue("--nav-icon-size"));
+  const perLine = Math.max(1, Math.floor((navRows.clientWidth - glyph) / least) + 1);
   const lines = Math.ceil(shown / perLine);
-  navRows.style.setProperty("--nav-mark-columns", String(Math.ceil(shown / lines)));
+  const columns = Math.ceil(shown / lines);
+  navRows.style.setProperty("--nav-mark-columns", String(columns));
+  navRows.classList.toggle("use-nav-insets", lines === 1 && columns > 2 && columns * least > width + gap);
 }
 /* The column is watched, not the strip: the column's width is its grid
  * track's, so a strip that takes a second line inside the observation does

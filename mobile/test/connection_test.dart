@@ -639,6 +639,8 @@ void main() {
         ('GET', '/api/panes'),
         ('GET', '/api/bots/approvals'),
         ('POST', '/api/pair'),
+        ('POST', '/api/panes/history'),
+        ('POST', '/api/assistant'),
         ('POST', '/api/panes/answer'),
         ('POST', '/api/bots/approvals/resolve'),
         ('POST', '/api/cu/instruct'),
@@ -1052,11 +1054,17 @@ void main() {
       expect(net.dials.skip(3), [relay], reason: 'a stop waits on no route back from its rest');
 
       net.routes[direct] = directPc.port;
+      final hangUp = await phone.request('POST', '/api/assistant', token: token, body: {'action': 'hangUp'});
+      expect(hangUp.status, 200);
+      expect(net.dials.skip(4), [relay], reason: 'hang-up uses the same urgent route as PC stop');
       expect((await phone.request('GET', '/api/panes', token: token)).status, 200);
       expect(phone.route, 'direct');
-      expect(net.dials.skip(4), [direct], reason: 'a read tries direct again in its turn');
+      expect(net.dials.skip(5), [direct], reason: 'a read tries direct again in its turn');
 
-      expect([for (final seen in relayPc.seen) seen.line], ['GET /api/status HTTP/1.1', 'POST /api/cu/stop HTTP/1.1']);
+      expect(
+        [for (final seen in relayPc.seen) seen.line],
+        ['GET /api/status HTTP/1.1', 'POST /api/cu/stop HTTP/1.1', 'POST /api/assistant HTTP/1.1'],
+      );
       expect(directPc.seen.single.line, 'GET /api/panes HTTP/1.1');
       for (final seen in [...relayPc.seen, ...directPc.seen]) {
         expect(seen.header('authorization'), 'Bearer $token', reason: seen.line);

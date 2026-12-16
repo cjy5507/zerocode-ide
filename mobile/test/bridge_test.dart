@@ -1,8 +1,10 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:zeroide_mobile/src/bridge.dart';
+import 'package:zeroide_mobile/src/protocol.dart' show maxPhotoBase64;
 
 import 'fakes.dart';
 
@@ -34,10 +36,55 @@ class BridgeRig {
 }
 
 void main() {
-  test('the page reaches exactly the seven requests the PC lists for a phone, and not pairing', () {
+  test('device actions are local, allowlisted, and cannot reply after a pairing closes', () async {
+    final rig = BridgeRig();
+    final held = Completer<Reply>();
+    final actions = <DeviceAction>[];
+    rig.bridge.onDevice = (action, body) {
+      actions.add(action);
+      return held.future;
+    };
+    rig.post({'id': 1, 'method': 'DEVICE', 'path': 'listen'});
+    rig.post({'id': 2, 'method': 'DEVICE', 'path': '/api/panes'});
+    rig.post({'id': 3, 'method': 'POST', 'path': 'dial'});
+    expect(actions, [DeviceAction.listen]);
+    expect(rig.sent, isEmpty);
+    expect(rig.scripts, hasLength(2));
+    rig.bridge.close();
+    held.complete((status: 200, value: {'text': 'private'}));
+    await settle();
+    expect(rig.scripts, hasLength(2));
+    expect(rig.outcomes, isEmpty);
+  });
+
+  test('only one bounded photo may exceed the text budget on an assistant send', () {
+    final rig = BridgeRig();
+    final image = 'a' * maxPhotoBase64;
+    void ask(int id, String path, String action, String photo, {String text = 'Describe'}) {
+      rig.post({
+        'id': id,
+        'method': 'POST',
+        'path': path,
+        'body': {'action': action, 'text': text, 'photo': photo},
+      });
+    }
+
+    ask(1, '/api/assistant', 'send', image);
+    ask(2, '/api/assistant', 'send', '${image}data');
+    ask(3, '/api/assistant', 'call', image);
+    ask(4, '/api/cu/instruct', 'send', image);
+    ask(5, '/api/assistant', 'send', image, text: 'a' * PhoneBridge.maxBody);
+    expect(rig.sent, hasLength(1));
+    expect(rig.sent.single.body?['photo'], image);
+    expect(rig.scripts, hasLength(4));
+  });
+
+  test('the page reaches only phone requests and never pairs on its own', () {
     expect(allowedRequests, {
       ('GET', '/api/status'),
       ('GET', '/api/panes'),
+      ('POST', '/api/panes/history'),
+      ('POST', '/api/assistant'),
       ('GET', '/api/bots/approvals'),
       ('POST', '/api/panes/answer'),
       ('POST', '/api/bots/approvals/resolve'),

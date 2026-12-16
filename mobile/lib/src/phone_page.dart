@@ -6,6 +6,7 @@ import 'package:webview_flutter_android/webview_flutter_android.dart';
 import 'package:webview_flutter_wkwebview/webview_flutter_wkwebview.dart';
 
 import 'bridge.dart';
+import 'device_actions.dart';
 import 'words.dart';
 
 /// The asset bin/bundle_web.dart builds from ui/phone at every build.
@@ -36,6 +37,8 @@ bool isPageUrl(String? url) => url == null || url.isEmpty || url == 'about:blank
 class _PhonePageState extends State<PhonePage> {
   late final WebViewController _web;
   late final PhoneBridge _bridge;
+  final _device = DeviceActions();
+  late final AppLifecycleListener _lifecycle;
   int _starts = 0;
   bool _loading = false;
   bool _shown = false;
@@ -50,7 +53,9 @@ class _PhonePageState extends State<PhonePage> {
           )
         : const PlatformWebViewControllerCreationParams();
     _web = WebViewController.fromPlatformCreationParams(params, onPermissionRequest: (request) => request.deny());
-    _bridge = widget.attach(_web.runJavaScript);
+    _bridge = widget.attach(_web.runJavaScript)..onDevice = _device.run;
+    // A native contact picker can temporarily background the WebView.
+    _lifecycle = AppLifecycleListener(onPause: _device.stopAudio);
   }
 
   @override
@@ -116,6 +121,7 @@ class _PhonePageState extends State<PhonePage> {
 
   void _stop() {
     _bridge.close();
+    _device.cancel();
     if (mounted && !_stopped) setState(() => _stopped = true);
     _stopped = true;
   }
@@ -123,6 +129,8 @@ class _PhonePageState extends State<PhonePage> {
   @override
   void dispose() {
     _bridge.close();
+    _lifecycle.dispose();
+    _device.dispose();
     super.dispose();
   }
 

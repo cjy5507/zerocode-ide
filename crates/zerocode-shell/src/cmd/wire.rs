@@ -498,6 +498,13 @@ pub(crate) fn wire_binary(agent: &str) -> Result<std::path::PathBuf, String> {
         .ok_or_else(|| format!("{name} is not on the shell's PATH"))
 }
 
+pub(crate) fn acp_binary(id: &str) -> Result<std::path::PathBuf, String> {
+    let name = zerocode_core::agent::acp_bot_binary(id)
+        .ok_or_else(|| "acp_agent_not_allowed".to_string())?;
+    zerocode_core::agent::resolve_on_path(shell_path::launch_path().as_deref(), name)
+        .ok_or_else(|| format!("{id} CLI is not installed on PATH"))
+}
+
 pub(crate) fn wire_news(app: &AppHandle) -> wire_runtime::WireNews {
     let page = app.clone();
     let app = app.clone();

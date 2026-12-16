@@ -21,6 +21,8 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'src/protocol.dart';
+
 /// The TLS name, Host and Origin of every PC on the app road. `.invalid`
 /// never resolves, so no address can come from it.
 const _name = 'phone.zeroide.invalid';
@@ -31,7 +33,6 @@ const _maxInvite = 1600;
 /// The PC refuses a bigger head or body (`MAX_HEAD` and `MAX_BODY` in
 /// `phone_link/server.rs`); its own answer heads are far smaller.
 const _maxHead = 16 * 1024;
-const _maxBody = 8 * 1024;
 const _maxAnswer = 1024 * 1024;
 
 /// TCP, TLS and the certificate check together, per route. The tailnet may
@@ -49,19 +50,6 @@ const _pairWait = Duration(seconds: 75);
 /// How long a direct or tailnet route that failed is tried after the
 /// others, not in its turn.
 const _rest = Duration(seconds: 30);
-
-/// The calls the app makes, each with its one method (`API` and `PAIR` in
-/// `phone_link/server.rs`). Push is the browser's and the TLS road refuses it.
-const _calls = {
-  'GET /api/status',
-  'GET /api/panes',
-  'GET /api/bots/approvals',
-  'POST /api/pair',
-  'POST /api/panes/answer',
-  'POST /api/bots/approvals/resolve',
-  'POST /api/cu/instruct',
-  'POST /api/cu/stop',
-};
 
 const _bad = FormatException('Not a ZeroIDE PC');
 final _codeShape = RegExp(r'^[ABCDEFGHJKMNPQRSTUVWXYZ23456789]{8}$');
@@ -217,13 +205,13 @@ class PhoneConnection {
     }
   }
 
-  /// One call from [_calls]. Throws [ArgumentError] for any other call, a
+  /// One call from [allowedRequests] or [pairingRequest]. Throws [ArgumentError] for any other call, a
   /// malformed token or a body over 8 KiB, before any connection; throws
   /// [PhoneException] when no answer came. A POST without a body sends `{}`.
   /// A stop tries the route of the last answer first, then the others in
   /// their order: it must not wait on a route that may still be offline.
   Future<PhoneReply> request(String method, String path, {String? token, Map<String, dynamic>? body}) async {
-    if (!_calls.contains('$method $path')) {
+    if ((method, path) != pairingRequest && !allowedRequests.contains((method, path))) {
       throw ArgumentError.value('$method $path', 'call');
     }
     if (token != null && !_tokenShape.hasMatch(token)) {
@@ -233,13 +221,13 @@ class PhoneConnection {
       throw ArgumentError('A read has no body', 'body');
     }
     final payload = method == 'POST' ? utf8.encode(jsonEncode(body ?? const <String, dynamic>{})) : null;
-    if (payload != null && payload.length > _maxBody) {
-      throw ArgumentError('Body over $_maxBody bytes', 'body');
+    if (payload != null && !bodyFits((method, path), body, payload.length)) {
+      throw ArgumentError('Body over the request limit', 'body');
     }
     if (_closed) throw const PhoneException('closed');
     final out = _requestBytes(method, path, token, payload);
-    final wait = path == '/api/pair' ? _pairWait : _answerWait;
-    final last = path == '/api/cu/stop' ? _route : null;
+    final wait = (method, path) == pairingRequest ? _pairWait : _answerWait;
+    final last = isStop((method, path), body) ? _route : null;
     var reason = 'unreachable';
     var lost = false;
     for (final route in [?last, ..._order().where((route) => route != last)]) {

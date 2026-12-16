@@ -139,6 +139,9 @@
         <rect width="14" height="20" x="5" y="2" rx="2" ry="2" />
         <path d="M12 18h.01" />
       </symbol>
+      <symbol id="i-qr" viewBox="0 0 24 24">
+        <path d="M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h3v3h4m-7 1v3h3m4-7v.1m0 6.9v.1" />
+      </symbol>
       <symbol id="i-external" viewBox="0 0 24 24"><!-- lucide external-link -->
         <path d="M15 3h6v6" />
         <path d="M10 14 21 3" />
@@ -1273,13 +1276,7 @@
             <svg class="icon" aria-hidden="true"><use href="#i-nav-knowledge"></use></svg>
             <span data-i18n="sidebar.knowledge">지식 그래프</span>
           </button>
-          <!-- The three doors that used to stand in the footer as bare icons
-               (2026-11-05, the familiar-frame draft): an icon with no word is
-               a door only its regulars find, so they end the grid with their
-               names. The live-agent dashboard keeps the stuck-agent badge;
-               the Jev dashboard (t-5807) and the workspace board follow it.
-               The board keeps the door's old name — fourteen tests knock on
-               `nav-board` and the id is the door, not the seat. -->
+          <!-- Task status, Jev, workspace board and mobile pairing. -->
           <button class="nav-row" id="nav-agents" type="button" aria-pressed="false" data-i18n-title="board.tasks.heading" data-tip="작업 상황판">
             <svg class="icon" aria-hidden="true"><use href="#i-nav-agents"></use></svg>
             <span data-i18n="board.tasks.heading">작업 상황판</span>
@@ -1292,6 +1289,10 @@
           <button class="nav-row" id="nav-board" type="button" aria-pressed="false" data-i18n-title="workspaceBoard.label" data-tip="워크스페이스 보드">
             <svg class="icon" aria-hidden="true"><use href="#i-folder-kanban"></use></svg>
             <span data-i18n="sidebar.workspaceBoard">워크스페이스 보드</span>
+          </button>
+          <button class="nav-row" id="nav-mobile" type="button" data-i18n-title="sidebar.mobileQr" data-tip="모바일 연결 · QR 코드">
+            <svg class="icon" aria-hidden="true"><use href="#i-qr"></use></svg>
+            <span data-i18n="sidebar.mobile">모바일 연결</span>
           </button>
         </nav>
 

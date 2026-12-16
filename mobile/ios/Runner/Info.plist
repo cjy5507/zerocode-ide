@@ -35,7 +35,21 @@
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
 	<key>NSCameraUsageDescription</key>
-	<string>The camera scans the QR code your PC shows, to pair this phone.</string>
+	<string>Scan a pairing code or take a photo to review before sharing it with your assistant.</string>
+	<key>NSPhotoLibraryUsageDescription</key>
+	<string>Choose one photo to preview before sharing it with your assistant.</string>
+	<key>NSLocationWhenInUseUsageDescription</key>
+	<string>Add your approximate location to a draft when you ask for it.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Dictate a request and review it before sending it to your selected AI.</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>Turn your speech into editable text for the selected AI.</string>
+	<key>NSCalendarsUsageDescription</key>
+	<string>Show today's schedule or open an event for your review.</string>
+	<key>NSCalendarsFullAccessUsageDescription</key>
+	<string>Show today's schedule or open an event for your review.</string>
+	<key>NSCalendarsWriteOnlyAccessUsageDescription</key>
+	<string>Open a calendar entry for you to review and save.</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>ZeroIDE Mobile connects to your PC directly on the same network.</string>
 	<key>UIApplicationSceneManifest</key>

@@ -41,6 +41,10 @@ post_install do |installer|
     # Xcode builds no iOS target below 15.0. A pod that names less inherits
     # the 15.0 above from the project; one that needs more keeps its own.
     target.build_configurations.each do |config|
+      if target.name == 'geolocator_apple'
+        config.build_settings['GCC_PREPROCESSOR_DEFINITIONS'] ||= ['$(inherited)']
+        config.build_settings['GCC_PREPROCESSOR_DEFINITIONS'] << 'BYPASS_PERMISSION_LOCATION_ALWAYS=1'
+      end
       version = config.build_settings['IPHONEOS_DEPLOYMENT_TARGET'].to_s
       next unless Gem::Version.correct?(version) && Gem::Version.new(version) < Gem::Version.new('15.0')
 

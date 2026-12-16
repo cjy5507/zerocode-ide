@@ -149,28 +149,34 @@ export async function testChatList(browser, origin, ok) {
         fill[280].length === 1 && fill[400].length === 1 && fill[200].length <= 2,
       JSON.stringify(fill));
 
-    // Review item 8 (12-08): every destination shown — the knowledge graph's and the Bots window's among them,
-    // eleven marks — still stands on one line at the default width and at the person's, 280 and 282.
-    const eleven = await page.evaluate(async () => {
+    // All destinations, including the mobile link, share the default strip.
+    const fullStrip = await page.evaluate(async () => {
       const settle = () => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)));
       const root = document.documentElement;
       const was = root.style.getPropertyValue("--sidebar-width");
       const marks = [...document.querySelectorAll(".nav-rows > .nav-row")];
       const hidden = marks.filter((mark) => mark.hidden);
       for (const mark of hidden) mark.hidden = false;
-      const out = { marks: marks.length };
+      const out = { marks: marks.map((mark) => mark.id), fits: true };
       for (const width of [280, 282]) {
         root.style.setProperty("--sidebar-width", `${width}px`);
         await settle();
-        out[width] = new Set(marks.map((mark) => Math.round(mark.getBoundingClientRect().top))).size;
+        const boxes = marks.map((mark) => mark.getBoundingClientRect());
+        const centres = boxes.map((box) => box.left + box.width / 2);
+        const pitch = parseFloat(getComputedStyle(root).getPropertyValue("--space-5"));
+        out[width] = new Set(boxes.map((box) => Math.round(box.top))).size;
+        const rail = document.querySelector(".nav-rows").getBoundingClientRect();
+        out.fits &&= boxes.every((box, i) => box.left >= rail.left && box.right <= rail.right &&
+          (!i || (boxes[i - 1].right <= box.left && centres[i] - centres[i - 1] >= pitch)));
       }
       for (const mark of hidden) mark.hidden = true;
       root.style.setProperty("--sidebar-width", was);
       await settle();
       return out;
     });
-    ok("chat-list: eleven marks — the knowledge graph's and the Bots window's among them — stand on one line at 280 and 282",
-      eleven.marks === 11 && eleven[280] === 1 && eleven[282] === 1, JSON.stringify(eleven));
+    ok("chat-list: every destination including the mobile link fits one row without overlap at 280 and 282",
+      fullStrip.marks.length === 12 && fullStrip.marks.includes("nav-mobile") && fullStrip.fits &&
+        fullStrip[280] === 1 && fullStrip[282] === 1, JSON.stringify(fullStrip));
 
     const pinned = await page.evaluate(async () => {
       const row = document.querySelector('.chat-group[data-group="working"] .chat-row');
