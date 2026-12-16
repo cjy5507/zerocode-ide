@@ -516,17 +516,11 @@ const MAX_LAST_WORDS_CHARS: usize = 768;
 /// exit learned as the patience ran out is read as long as any other.
 const LAST_WORDS_DRAIN: Duration = Duration::from_millis(200);
 
-/// How much of an ended pane's output is read for its last words: three full
-/// pumps. It is the bound for an output that never stops — something the
-/// pane started still writes to the pty it inherited — which would otherwise
-/// be read at full speed for the whole of [`LAST_WORDS_DRAIN`].
-///
-/// Three, because a pane that wrote until it exited leaves more than the two
-/// pump budgets its pty's queue holds (`LOCAL_OUTPUT_QUEUE_BUDGETS` in
-/// `zerocode-pty`): the chunk in the reader's hand and what the kernel still
-/// held come after them, and the last line is at the very end. The third
-/// budget is the room for those.
-const LAST_WORDS_BYTE_CAP: usize = 3 * zerocode_pty::PTY_OUTPUT_BYTE_BUDGET;
+/// Drain the local queue plus one pump for the reader's pending chunk and
+/// kernel buffer. A descendant still writing to its inherited PTY cannot
+/// keep the reader busy for all of [`LAST_WORDS_DRAIN`].
+const LAST_WORDS_BYTE_CAP: usize =
+    (zerocode_pty::lane::LOCAL_OUTPUT_QUEUE_BUDGETS + 1) * zerocode_pty::PTY_OUTPUT_BYTE_BUDGET;
 
 /// The last non-empty logical line an ended pane left on its terminal, as the
 /// clause a refusal carries (` — resume failed: …`), or nothing when it said
@@ -969,17 +963,16 @@ mod tests {
     /// the end is the last one, with no wait and no pump after it.
     #[test]
     fn the_last_words_are_read_up_to_the_pump_that_reports_the_end_and_no_further() {
-        const ENDS_ON: usize = 3;
-        let (mut pty, pumps) = ScriptedPane::handle(1, Some(ENDS_ON));
-
-        assert_eq!(last_words_of(&mut pty), "");
-        assert_eq!(pumps.load(Ordering::SeqCst), ENDS_ON);
+        // The reader can still hold the last chunk behind a completely full queue.
+        let end = zerocode_pty::lane::LOCAL_OUTPUT_QUEUE_BUDGETS + 1;
+        for bytes in [1, PTY_OUTPUT_BYTE_BUDGET] {
+            let (mut pty, pumps) = ScriptedPane::handle(bytes, Some(end));
+            assert_eq!(last_words_of(&mut pty), "");
+            assert_eq!(pumps.load(Ordering::SeqCst), end);
+        }
     }
 
-    /// Something the pane started can outlive it and keep writing to the pty
-    /// it inherited. Its output never ends, and it is given up at the byte
-    /// cap — three full pumps — not read at full speed until the time runs
-    /// out.
+    /// A descendant can outlive the pane and write indefinitely.
     #[test]
     fn an_output_that_never_stops_is_given_up_at_the_byte_cap() {
         let (mut pty, pumps) = ScriptedPane::handle(PTY_OUTPUT_BYTE_BUDGET, None);

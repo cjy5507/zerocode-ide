@@ -186,7 +186,7 @@ impl WaitingOutput {
 /// to refill while the grid parses the first — double buffering, and nothing
 /// past it. More would only let a flooding child own more of this process's
 /// memory for output nobody has looked at.
-const LOCAL_OUTPUT_QUEUE_BUDGETS: usize = 2;
+pub const LOCAL_OUTPUT_QUEUE_BUDGETS: usize = 2;
 
 /// Capacity of the local output queue, in chunks.
 ///
