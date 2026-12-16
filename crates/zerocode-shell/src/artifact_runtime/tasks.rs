@@ -674,8 +674,11 @@ impl Store {
         let mut gathered: BTreeMap<&str, (Gathering<'_>, Vec<&Artifact>)> = BTreeMap::new();
         for row in index.rows.values() {
             let artifact = &row.artifact;
-            let gone = is_gone(artifact);
+            // The disk is asked once, and only about a row an asked task names:
+            // the flow asks on every ledger change, and most rows are not its.
+            let mut asked = None;
             for task in tasks_of(artifact).filter(|task| tasks.contains(*task)) {
+                let gone = *asked.get_or_insert_with(|| is_gone(artifact));
                 let (gathering, pictures) = gathered.entry(task).or_default();
                 gathering.take(artifact, gone);
                 if !gone && part_of(artifact) == Part::Picture {
@@ -723,7 +726,6 @@ impl Store {
             .filter(|artifact| {
                 artifact.modified_ms >= since_ms
                     && tasks_of(artifact).next().is_none()
-                    && !is_gone(artifact)
                     && (artifact.origin.automation.as_deref()
                         != Some(crate::agent_tools_runtime::EVIDENCE_AUTOMATION_ID)
                         || is_step_log(&artifact.path, artifact.source))
@@ -734,6 +736,8 @@ impl Store {
                     .into_iter()
                     .flatten()
                     .any(|path| roots.iter().any(|root| path.starts_with(root)))
+                    // The disk last, about a row the tests above kept.
+                    && !is_gone(artifact)
             })
             .collect();
         rows.sort_by(|a, b| {
