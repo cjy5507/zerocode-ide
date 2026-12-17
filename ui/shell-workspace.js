@@ -6585,7 +6585,7 @@ function crewHeldCheckouts(eligible, homes = sidebarAgentHomes(new Set(eligible.
   }
   for (const [term, worktree] of detachedAgents) (homes.get(term) === worktree ? stays : left).add(worktree);
   for (const worktree of eligible) {
-    if (worktree.ownership === "zerocode-managed" && !worktree.is_main && !worktree.is_folder && !worktree.active
+    if (worktree.ownership === "zerocode-managed" && !worktree.is_folder && !worktree.is_main && !worktree.active
       && left.has(worktree.path) && !stays.has(worktree.path) && !taskFoldsUnder.has(worktree.path)
       && worktreeAgentRows(worktree.path).length > 0) held.set(worktree.path, worktree);
   }

@@ -556,13 +556,9 @@ fn gemini_prepare_keeps_text_only_input_as_plain_string() {
             .expect("prepare");
         let sent: Value = serde_json::from_slice(&prepared.body).expect("sent json");
         assert_eq!(sent["input"], input);
-        assert_eq!(
-            sent.as_object()
-                .expect("an object")
-                .keys()
-                .collect::<Vec<_>>(),
-            ["input", "model", "questions"]
-        );
+        let mut keys: Vec<_> = sent.as_object().expect("an object").keys().collect();
+        keys.sort();
+        assert_eq!(keys, ["input", "model", "questions"]);
     }
 }
 
