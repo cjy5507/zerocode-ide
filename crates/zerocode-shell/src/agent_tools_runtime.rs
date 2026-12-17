@@ -9165,7 +9165,7 @@ pub(super) fn call_with_confirmation_asker(
 ) -> Result<serde_json::Value, computer_use::ComputerUseError> {
     use computer_use::confirm::{self, Asking, Decision};
     use zerocode_core::computer_use::{ConfirmKind, parse_confirmation_required};
-    use zerocode_core::computer_use_protocol::error_code;
+    use zerocode_core::computer_use_protocol::{NOT_DELIVERED, delivery_of_refusal, error_code};
 
     // Models often send a chord to press-key. Use the hotkey provider path,
     // including its accessibility shortcuts and keyboard safety checks.
@@ -9182,6 +9182,7 @@ pub(super) fn call_with_confirmation_asker(
     };
     let verb = command.method;
     let mut params = command.params.clone();
+    computer_use::guarded_submit::apply_outbound_key(method, &mut params);
     // The person's settings say which kinds are guarded — except on a walk
     // nobody is watching, where every kind is (`Asking::guards`).
     let policy = asking.guards(confirm::policy());
@@ -9252,7 +9253,13 @@ pub(super) fn call_with_confirmation_asker(
     }
     match call(method, params.clone()) {
         Err(error)
-            if error.code == error_code::CONFIRMATION_REQUIRED && asking == Asking::Person =>
+            if error.code == error_code::CONFIRMATION_REQUIRED
+                && asking == Asking::Person
+                && error
+                    .delivery
+                    .as_deref()
+                    .unwrap_or_else(|| delivery_of_refusal(&error.code))
+                    == NOT_DELIVERED =>
         {
             let Some((kind, label)) = parse_confirmation_required(&error.message) else {
                 return Err(error);
