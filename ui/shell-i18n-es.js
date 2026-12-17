@@ -8577,7 +8577,7 @@ registerI18nCatalog("es", {
     "jev.connection.systemOne": "Cómo se pregunta — System One: un modelo solo para decisiones devuelve probabilidades calibradas",
     "settings.apiRouters.preset": "Servicio · Preajuste",
     "settings.judgment.geminiDecisionsProtocol": "Gemini Decisions · solo decisiones",
-    "settings.models.keyHelp.geminiDecisions": "Crea una clave API en Google AI Studio (aistudio.google.com/apikey) y cópiala. Se usa solo para decisiones (gemini-decision-1).",
+    "settings.models.keyHelp.geminiDecisions": "Crea una clave API en Google AI Studio (aistudio.google.com/apikey) y cópiala. Se usa solo para decisiones (gemini-decision-2).",
     "settings.models.recoJudgmentKey": "El servicio solo para decisiones cuya conexión acabas de comprobar.",
     "jev.way.geminiDecisions": "Gemini Decisions · solo decisiones",
     "jev.connection.geminiDecisions": "Cómo se pregunta — Gemini Decisions: un modelo solo para decisiones devuelve probabilidades calibradas",

@@ -8570,7 +8570,7 @@ registerI18nCatalog("zh", {
     "jev.connection.systemOne": "询问方式 — System One：专用判断模型返回经过校准的概率",
     "settings.apiRouters.preset": "服务 · 预设",
     "settings.judgment.geminiDecisionsProtocol": "Gemini Decisions · 判断专用",
-    "settings.models.keyHelp.geminiDecisions": "在 Google AI Studio（aistudio.google.com/apikey）创建并复制 API 密钥。仅用于判断（gemini-decision-1）。",
+    "settings.models.keyHelp.geminiDecisions": "在 Google AI Studio（aistudio.google.com/apikey）创建并复制 API 密钥。仅用于判断（gemini-decision-2）。",
     "settings.models.recoJudgmentKey": "刚刚确认连接的判断专用服务。",
     "jev.way.geminiDecisions": "Gemini Decisions · 判断专用",
     "jev.connection.geminiDecisions": "询问方式 — Gemini Decisions：专用判断模型返回经过校准的概率",

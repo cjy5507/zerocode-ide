@@ -8571,7 +8571,7 @@ registerI18nCatalog("en", {
     "jev.connection.systemOne": "How it is asked — System One: a model made only for decisions returns calibrated probabilities",
     "settings.apiRouters.preset": "Service · Preset",
     "settings.judgment.geminiDecisionsProtocol": "Gemini Decisions · decision-only",
-    "settings.models.keyHelp.geminiDecisions": "Create an API key in Google AI Studio (aistudio.google.com/apikey) and copy it. Used only for decisions (gemini-decision-1).",
+    "settings.models.keyHelp.geminiDecisions": "Create an API key in Google AI Studio (aistudio.google.com/apikey) and copy it. Used only for decisions (gemini-decision-2).",
     "settings.models.recoJudgmentKey": "The decision-only service whose connection you just checked.",
     "jev.way.geminiDecisions": "Gemini Decisions · decision-only",
     "jev.connection.geminiDecisions": "How it is asked — Gemini Decisions: a model made only for decisions returns calibrated probabilities",
