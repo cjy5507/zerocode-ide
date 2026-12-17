@@ -1,5 +1,33 @@
 # Changelog
 
+## [1.1.219] — 2026-12-17
+
+_since v1.1.218 (16 commits)_
+
+### feat
+- feat(phone): 16 KiB assistant messages; pick the PC assistant's model, effort and name; start over or stop a reply
+- feat(mobile): the phone's own assistant takes 16 KiB, and a PC conversation gets the same name and new chat
+- feat(phone): the Mobile tab: a named assistant, kept conversations, access by section, and sheets that move like iOS
+- feat(mobile): one ToolSpec table for the phone's own assistant, with cards, notes, threads and native reach
+- feat(mobile): pick the phone assistant's model and effort; ease replies in
+- feat(mobile): sign in to ChatGPT and Google the way ZeroCode does
+
+### fix
+- fix(mobile): the v1.1.219 review's findings, and a PC's own answers read as they come
+- fix(phone): the PC assistant keeps a phone's name, shows a model, renames, and takes a 16 KiB escaped message
+- fix(mobile): one name for the text's wire size, and the kept list trimmed as storage is
+- fix(phone): a double tap on send, delete, run or a switch acts once, even when the first one's answer is already in
+- fix(mobile): offer only models that take an effort; open the picker at once
+- fix(mobile): keep the PC's Google grant and ask Code Assist for a served model
+- fix(phone): fix mobile composer pill clipping, diff scroll, warm palette, and scroll button
+
+### test
+- test(phone): the Mobile tab as a three-axis matrix — taps, streaming, slow and late answers
+
+### other
+- Merge commit 'fd4d7a4a7e5bb6cc895280d8c5beb0a970ba43de' into HEAD
+- Merge commit '913d7ea2a59b0bcad759325c516ae834eca701f9' into HEAD
+
 ## [1.1.218] — 2026-12-17
 
 _since v1.1.217 (48 commits)_
