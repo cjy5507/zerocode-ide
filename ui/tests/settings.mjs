@@ -13630,6 +13630,15 @@ await test("권한 탭의 수준 하나는 사람의 손으로 스위치들을 �
       if (shots) await pageA.locator(pane).screenshot({ path: resolve(shots, `permissions-${theme}.png`), animations: "disabled" });
     }
     if (shots) await pageA.setViewportSize({ width: 1280, height: 900 });
+    for (const moved of shots ? ["agents", "provider-accounts", "general", "computer-use"] : []) {
+      await pageA.evaluate((p) => showSettingsPane(p), moved);
+      const line = pageA.locator(`.settings-pane[data-pane="${moved}"] .permission-moved`).first();
+      await line.scrollIntoViewIfNeeded();
+      const box = await line.boundingBox();
+      await pageA.screenshot({ path: resolve(shots, `moved-${moved}.png`), animations: "disabled",
+        clip: { x: 0, y: Math.max(0, box.y - 120), width: 1280, height: box.height + 240 } });
+    }
+    if (shots) await pageA.evaluate(() => showSettingsPane("permissions"));
     await setQualityTheme(pageA, "dark");
     await pageA.evaluate(() => { document.getElementById("permission-details").open = false; });
     // A search whose words stand only in the closed fold lands there and opens it.

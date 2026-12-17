@@ -2967,10 +2967,8 @@ async function setAgentPermissionMode(mode) {
   if (failure !== null) showError(String(failure));
 }
 
-/* The Permissions tab's one level (t-193518). It keeps no key of its own: the
- * level is read back from the switches `apply_permission_preset` writes, and a
- * switch moved by hand reads as 「사용자 지정」. A custom launch line is the
- * person's own contract, which no level rewrites, so it does not count. */
+/* The Permissions tab's level (t-193518): no key of its own, read back from the
+ * switches it writes; a custom launch line, which no level rewrites, does not count. */
 const PERMISSION_PRESETS = Object.freeze({
   safe: { agents: "asks", input: "background", share: true, refuse: false, peers: false, skip: false },
   standard: { agents: "unattended", input: "background", share: false, refuse: false, peers: true, skip: false },
@@ -3011,8 +3009,6 @@ function paintPermissionPreset() {
   el("permission-preset-custom").hidden = current !== "custom";
 }
 
-/* One press, one command: the settings document in one commit, then the
- * agents' launch lines, which are re-read whatever the answer was. */
 async function applyPermissionPreset(preset, hand) {
   if (permissionPresetInFlight || derivePermissionPreset() === preset) return;
   permissionPresetInFlight = true;
