@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use bytes::Bytes;
 use core_types::{
     OAuthConfig, OAuthRefreshRequest, RateLimitSnapshot,
     RateLimitWindow, RateLimitWindowKind, format_usd,
@@ -388,16 +389,16 @@ impl From<OAuthTokenSet> for AuthSource {
 /// Whether this failed attempt is resent at once, because the error taught the
 /// client something the retry will carry: the Claude Code version the API
 /// wants, or that the per-message effort this attempt sent is not served.
-fn retries_at_once(error: &ApiError, sent: SentOptIns) -> bool {
+fn retries_at_once(client: &AnthropicClient, error: &ApiError, sent: SentOptIns) -> bool {
     if learned_newer_client_version(error) {
         return true;
     }
     if sent.effort_marks && is_per_message_effort_unsupported(error) {
         if !PER_MESSAGE_EFFORT_REFUSED.swap(true, Ordering::Relaxed) {
-            eprintln!(
+            client.diagnose(format_args!(
                 "[zo] Anthropic surface refused per-message effort; an effort change \
                  moves the top-level effort for the rest of this process"
-            );
+            ));
         }
         return true;
     }
@@ -409,6 +410,28 @@ fn retries_at_once(error: &ApiError, sent: SentOptIns) -> bool {
 #[derive(Debug, Clone, Copy, Default)]
 struct SentOptIns {
     effort_marks: bool,
+}
+
+/// A request's body as the wire carries it, built once for every attempt of
+/// the retry ladder: a ladder of 429s and 529s sends the bytes it built again
+/// — a cheap [`Bytes`] clone — rather than rendering a multi-megabyte
+/// conversation into a JSON tree and serializing it on each rung. Only a retry
+/// that changes the request ([`retries_at_once`]) builds it anew.
+struct WireBody {
+    gateway: Option<&'static super::cloud_gateway::CloudGateway>,
+    url: String,
+    bind_thinking: bool,
+    effort_marked: bool,
+    /// `output_config.effort` as the body carries it, for the request ledger.
+    effort: Option<String>,
+    payload: Bytes,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many wire bodies this thread built, for the tests that a retry
+    /// sends the body it built rather than building it again.
+    static WIRE_BODIES_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Set for the rest of the process once a surface refused per-message effort.
@@ -546,6 +569,10 @@ pub struct AnthropicClient {
     prompt_cache: Option<PromptCache>,
     last_prompt_cache_record: Arc<Mutex<Option<PromptCacheRecord>>>,
     retry_notice: Option<RetryNoticeCallback>,
+    /// Whether a retry-notice callback was attached: a screen shows this
+    /// client's retries ([`Self::diagnose`]). Kept by [`Self::for_refresh`],
+    /// which drops the callback itself.
+    serves_screen: bool,
     /// Set on the foreground conversation's client only
     /// ([`Self::with_idle_refresh`]); see [`IdleRefresh`].
     idle_refresh: Option<Arc<IdleRefresh>>,
@@ -765,7 +792,12 @@ impl RefreshFailure {
             {
                 Self::ThisPause
             }
-            ApiError::Api { status, .. } if status.is_client_error() => Self::Refused,
+            // A 408 or 409 the server said not to retry still refuses only
+            // this refresh, not every refresh: the status, not the header,
+            // says the provider refuses them.
+            ApiError::Api { status, .. } if status.is_client_error() && !is_retryable_status(*status) => {
+                Self::Refused
+            }
             _ => Self::ThisPause,
         }
     }
@@ -910,6 +942,7 @@ impl AnthropicClient {
             prompt_cache: None,
             last_prompt_cache_record: Arc::new(Mutex::new(None)),
             retry_notice: None,
+            serves_screen: false,
             idle_refresh: None,
             effort_marks: Arc::default(),
         }
@@ -930,6 +963,7 @@ impl AnthropicClient {
             prompt_cache: None,
             last_prompt_cache_record: Arc::new(Mutex::new(None)),
             retry_notice: None,
+            serves_screen: false,
             idle_refresh: None,
             effort_marks: Arc::default(),
         }
@@ -1043,6 +1077,7 @@ impl AnthropicClient {
         callback: impl Fn(AnthropicRetryNotice) + Send + Sync + 'static,
     ) -> Self {
         self.retry_notice = Some(Arc::new(callback));
+        self.serves_screen = true;
         self
     }
 
@@ -1367,11 +1402,15 @@ impl AnthropicClient {
             match RefreshFailure::of(&error) {
                 RefreshFailure::Passing => {}
                 RefreshFailure::ThisPause => {
-                    eprintln!("[zo] prompt cache: a refresh failed ({error}); this pause's refreshes end");
+                    self.diagnose(format_args!(
+                        "[zo] prompt cache: a refresh failed ({error}); this pause's refreshes end"
+                    ));
                     return None;
                 }
                 RefreshFailure::Refused => {
-                    eprintln!("[zo] prompt cache: the provider refused a refresh ({error}); refreshes stop for this process");
+                    self.diagnose(format_args!(
+                        "[zo] prompt cache: the provider refused a refresh ({error}); refreshes stop for this process"
+                    ));
                     crate::cache_policy::note_refresh_refused();
                     return None;
                 }
@@ -1390,9 +1429,23 @@ impl AnthropicClient {
         // Only foreground clients own the sender. Retiring the last one
         // (e.g. on a model switch) must also wake this timer.
         client.idle_refresh = None;
+        // `serves_screen` stays: the screen this copy's diagnostics must not
+        // draw over is still there.
         client.retry_notice = None;
         client.session_tracer = None;
         client
+    }
+
+    /// Write a diagnostic line to stderr, unless it would land on a screen:
+    /// while a TUI holds the alt-screen, a raw stderr write stair-steps it
+    /// (see `expect_success`). There the line is left out — a retry still
+    /// reaches the person as the retry notice, the other lines do not. A
+    /// stderr already sent to a log file (the pane's own redirect), or a
+    /// client no screen shows, still gets every line.
+    fn diagnose(&self, line: fmt::Arguments<'_>) {
+        if !(self.serves_screen && std::io::IsTerminal::is_terminal(&std::io::stderr())) {
+            eprintln!("{line}");
+        }
     }
 
     /// Send one refresh and record it. What a failure says about the next
@@ -1401,7 +1454,7 @@ impl AnthropicClient {
         if let Some(parked) = Self::parked_window_refusal() {
             return Err(parked);
         }
-        let response = match self.send_raw_request(refresh, None).await {
+        let response = match self.send_raw_request(refresh, &mut None, None).await {
             Ok((response, _)) => expect_success(response).await,
             Err(error) => Err(error),
         }?;
@@ -1518,12 +1571,12 @@ impl AnthropicClient {
         // ladders and the underlying 429/529/network cause is undiagnosable
         // (the OTLP tracer that records it is env-gated and normally off).
         let reason = last_error.map_or_else(|| "unknown error".to_owned(), single_line_reason);
-        eprintln!(
+        self.diagnose(format_args!(
             "[zo] retrying in {:.1}s (attempt {}/{}): {reason}",
             capped.as_secs_f64(),
             attempts,
             self.max_retries + 1,
-        );
+        ));
         tokio::time::sleep(capped).await;
         Ok(())
     }
@@ -1539,6 +1592,7 @@ impl AnthropicClient {
         let mut last_error: Option<ApiError>;
         let mut transport_streak: u32 = 0;
         let mut escape_http: Option<reqwest::Client> = None;
+        let mut body = None;
 
         loop {
             attempts += 1;
@@ -1550,7 +1604,7 @@ impl AnthropicClient {
                     Map::new(),
                 );
             }
-            match self.send_raw_request(request, escape_http.as_ref()).await {
+            match self.send_raw_request(request, &mut body, escape_http.as_ref()).await {
                 Ok((response, sent)) => match expect_success(response).await {
                     Ok(response) => {
                         if let Some(session_tracer) = &self.session_tracer {
@@ -1565,12 +1619,14 @@ impl AnthropicClient {
                         }
                         return Ok(response);
                     }
-                    Err(error) if retries_at_once(&error, sent) => {
+                    Err(error) if retries_at_once(self, &error, sent) => {
                         // A 400 that taught the client something — the version
                         // the API wants, or that per-message effort is not
                         // served here — is answered by the same request again,
-                        // at once, without spending retry budget.
+                        // at once, without spending retry budget. What it
+                        // taught can change the body, so the body is built again.
                         self.record_request_failure(attempts, &error);
+                        body = None;
                         attempts -= 1;
                         continue;
                     }
@@ -1605,7 +1661,7 @@ impl AnthropicClient {
                 break;
             }
 
-            Self::escape_pool_on_transport_streak(
+            self.escape_pool_on_transport_streak(
                 last_error.as_ref(),
                 &mut transport_streak,
                 &mut escape_http,
@@ -1629,6 +1685,7 @@ impl AnthropicClient {
     /// dead while claude-code succeeded alongside). An HTTP-status error
     /// resets the streak: a response proves the transport works.
     fn escape_pool_on_transport_streak(
+        &self,
         last_error: Option<&ApiError>,
         transport_streak: &mut u32,
         escape_http: &mut Option<reqwest::Client>,
@@ -1640,9 +1697,9 @@ impl AnthropicClient {
         }
         if *transport_streak >= 2 && escape_http.is_none() {
             *escape_http = Some(super::poison_escape_http_client());
-            eprintln!(
+            self.diagnose(format_args!(
                 "[zo] transport failures persist on the pooled connection — retrying on a fresh connection pool"
-            );
+            ));
         }
     }
 
@@ -1720,11 +1777,13 @@ impl AnthropicClient {
         request_builder
     }
 
-    async fn send_raw_request(
-        &self,
-        request: &MessageRequest,
-        http_override: Option<&reqwest::Client>,
-    ) -> Result<(reqwest::Response, SentOptIns), ApiError> {
+    /// Build `request`'s body as the wire carries it: thinking and tool
+    /// choice normalized for the model, the served model id, an effort change
+    /// marked, a gateway's rewrite — then serialized. The JSON tree goes with
+    /// this function; only the bytes are kept, for every attempt to send.
+    fn wire_body(&self, request: &MessageRequest) -> Result<WireBody, ApiError> {
+        #[cfg(test)]
+        WIRE_BODIES_BUILT.with(|built| built.set(built.get() + 1));
         // Cloud-gateway routing (Bedrock/Vertex): every Anthropic request —
         // foreground, sub-agent, mid-stream restart — flows through this one
         // chokepoint, so the URL/auth/body rewrite here covers them all. A
@@ -1735,14 +1794,10 @@ impl AnthropicClient {
             Some(Err(message)) => return Err(ApiError::Auth(message.clone())),
             None => None,
         };
-        let request_url = gateway.map_or_else(
+        let url = gateway.map_or_else(
             || format!("{}/v1/messages", self.base_url.trim_end_matches('/')),
             |gateway| gateway.request_url(&request.model, request.stream),
         );
-        let request_builder = http_override
-            .unwrap_or(&self.http)
-            .post(&request_url)
-            .header("content-type", "application/json");
 
         // Normalize the thinking/effort shape for this model before rendering:
         // adaptive-thinking models (Opus 4.6+/Fable) must receive
@@ -1787,17 +1842,58 @@ impl AnthropicClient {
             gateway.adapt_body(&mut request_body);
         }
         let payload = serde_json::to_vec(&request_body).map_err(ApiError::Json)?;
-        let sent_bytes = payload.len();
+        Ok(WireBody {
+            gateway,
+            url,
+            bind_thinking,
+            effort_marked,
+            effort: sent_effort(&request_body).map(str::to_owned),
+            payload: payload.into(),
+        })
+    }
+
+    /// Send one attempt of `request` on `body`, building the body first when
+    /// there is none yet — the first attempt, or the retry after one that
+    /// changed the request ([`retries_at_once`]). The body stays in
+    /// `body` for the next attempt, which sends the same bytes again.
+    async fn send_raw_request(
+        &self,
+        request: &MessageRequest,
+        body: &mut Option<WireBody>,
+        http_override: Option<&reqwest::Client>,
+    ) -> Result<(reqwest::Response, SentOptIns), ApiError> {
+        let wire = match body.take() {
+            Some(wire) => wire,
+            None => self.wire_body(request)?,
+        };
+        let sent = self.send_wire_body(request, &wire, http_override).await;
+        *body = Some(wire);
+        sent
+    }
+
+    async fn send_wire_body(
+        &self,
+        request: &MessageRequest,
+        body: &WireBody,
+        http_override: Option<&reqwest::Client>,
+    ) -> Result<(reqwest::Response, SentOptIns), ApiError> {
+        let request_builder = http_override
+            .unwrap_or(&self.http)
+            .post(&body.url)
+            .header("content-type", "application/json");
+        let sent_bytes = body.payload.len();
         // The prefix each marker closes, hashed off these exact bytes for the
-        // request ledger: every rewrite above (thinking stripped, the served
-        // model id, a gateway's body) comes after the fingerprints the ledger
+        // request ledger: every rewrite `wire_body` made (thinking stripped, the
+        // served model id, a gateway's body) comes after the fingerprints the ledger
         // otherwise judges a break by were taken from `request`. The effort
         // goes with them for the same reason: a Smart band picks its level in
-        // `normalize_thinking_for_wire`, after `request` was built.
+        // `normalize_thinking_for_wire`, after `request` was built. Noted on
+        // every attempt, as before: a retry's deposit keeps its place among
+        // the few the ledger holds.
         if let Some(prompt_cache) = &self.prompt_cache {
-            prompt_cache.note_sent_payload(request, &payload, sent_effort(&request_body));
+            prompt_cache.note_sent_payload(request, &body.payload, body.effort.as_deref());
         }
-        let refused = self.refused_bodies(&request.model, gateway.is_some());
+        let refused = self.refused_bodies(&request.model, body.gateway.is_some());
         // Preflight the body against the endpoint's declared byte ceiling. This
         // is the only point where the EXACT wire size is known, and uploading a
         // body the endpoint will reject costs the whole transfer before the 413
@@ -1805,26 +1901,26 @@ impl AnthropicClient {
         // slowest possible way to learn nothing. The synthesized error is
         // byte-identical in class to a real 413, so it lands in the same
         // `ContextOverflow` recovery (compact, then re-send) one layer up.
-        if let Some(error) = request_too_large_preflight(&request.model, payload.len(), refused) {
+        if let Some(error) = request_too_large_preflight(&request.model, sent_bytes, refused) {
             return Err(error);
         }
 
-        let mut request_builder = match gateway {
+        let mut request_builder = match body.gateway {
             // The gateway's credential replaces the first-party auth chain.
             Some(gateway) => {
                 gateway
-                    .apply_auth(request_builder, &request_url, &payload)
+                    .apply_auth(request_builder, &body.url, &body.payload)
                     .await?
             }
             None => self.auth.apply(request_builder),
         };
         request_builder = self
-            .with_profile_headers(request_builder, bind_thinking, effort_marked)
-            .body(payload);
+            .with_profile_headers(request_builder, body.bind_thinking, body.effort_marked)
+            .body(body.payload.clone());
 
         // Debug: log request details on first attempt
         if std::env::var("ZO_DEBUG_AUTH").is_ok() {
-            eprintln!("\x1b[36m[debug] POST {request_url}");
+            eprintln!("\x1b[36m[debug] POST {}", body.url);
             eprintln!("[debug] auth: {}", self.auth.masked_authorization_header());
             eprintln!("[debug] has x-api-key: {}", self.auth.api_key().is_some());
             eprintln!("[debug] has bearer: {}", self.auth.bearer_token().is_some());
@@ -1832,21 +1928,18 @@ impl AnthropicClient {
                 eprintln!("[debug] {k}: {v}");
             }
             eprintln!("[debug] model: {}", request.model);
-            eprintln!(
-                "[debug] body: {}\x1b[0m",
-                serde_json::to_string(&request_body).unwrap_or_default()
-            );
+            eprintln!("[debug] body: {}\x1b[0m", String::from_utf8_lossy(&body.payload));
         }
 
         request_builder
             .send()
             .await
             .map(|response| {
-                self.note_body_answer(&request.model, gateway.is_some(), response.status(), sent_bytes, refused);
+                self.note_body_answer(&request.model, body.gateway.is_some(), response.status(), sent_bytes, refused);
                 (
                     response,
                     SentOptIns {
-                        effort_marks: effort_marked,
+                        effort_marks: body.effort_marked,
                     },
                 )
             })
@@ -2909,12 +3002,11 @@ async fn expect_success(response: reqwest::Response) -> Result<reqwest::Response
         return Ok(response);
     }
 
-    let retry_after = response
-        .headers()
-        .get("retry-after")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.parse::<u64>().ok())
-        .map(Duration::from_secs);
+    // Read as the official SDK reads them: `retry-after-ms`, else
+    // `retry-after` in seconds or as a date; and the server's
+    // `x-should-retry`, when it sent one, over the status code's verdict.
+    let retry_after = super::retry_headers::retry_after(response.headers(), SystemTime::now());
+    let should_retry = super::retry_headers::should_retry(response.headers());
 
     // NOTE: 429 diagnostic `eprintln!` blocks were removed here.
     // Writing to stderr while the TUI holds an alt-screen + raw-mode
@@ -2926,7 +3018,7 @@ async fn expect_success(response: reqwest::Response) -> Result<reqwest::Response
 
     let body = response.text().await.unwrap_or_else(|_| String::new());
     let parsed_error = serde_json::from_str::<AnthropicErrorEnvelope>(&body).ok();
-    let retryable = is_retryable_status(status);
+    let retryable = should_retry.unwrap_or_else(|| is_retryable_status(status));
 
     Err(ApiError::Api {
         status,

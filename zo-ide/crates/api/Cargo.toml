@@ -19,6 +19,8 @@ core-types = { path = "../core-types" }
 # only its config/data/home roots.
 dirs = "6"
 memchr = "2"
+# The serialized request body, sent again by each retry without a copy.
+bytes = "1"
 # Which connection a Jev question rides — kept while its questions are
 # answered, let go after one the server never answered (t-13199): the rule
 # the window's wire follows, in a crate both cargo workspaces compile.
@@ -48,10 +50,8 @@ nix = { version = "0.29", features = ["fs"] }
 
 [dev-dependencies]
 # A loopback System One that speaks HTTP/2 as well as HTTP/1.1, for the tests
-# of which connection a request rides (t-13199). All three are in the lock
-# already, beneath reqwest's `http2` feature; named here because the tests use
-# them.
-bytes = "1"
+# of which connection a request rides (t-13199). Both are in the lock already,
+# beneath reqwest's `http2` feature; named here because the tests use them.
 h2 = "0.4"
 http = "1"
 # Panic-safe temp dirs for credential-store test isolation; auto-removed on drop,
