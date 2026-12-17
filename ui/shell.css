@@ -26177,8 +26177,7 @@ button.integration-context-action:hover {
   margin: var(--space-4);
 }
 
-.settings-jev-features > .settings-jev-standings,
-.settings-jev-features > .settings-jev-dashboard {
+.settings-jev-features > .settings-jev-standings {
   max-width: none;
 }
 
@@ -26911,7 +26910,16 @@ progress:indeterminate::-webkit-progress-bar {
  * the way there is a link in it rather than a second button above the card's
  * own. */
 .settings-jev-dashboard {
-  margin: var(--space-3) var(--space-4) 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2) var(--space-3);
+  margin-block-start: var(--space-3);
+}
+
+.settings-jev-dashboard .settings-row-desc {
+  flex: 1 1 16em;
+  min-width: 0;
 }
 
 .settings-jev-link {
@@ -55755,7 +55763,7 @@ h4.knowledge-inspector-head::after {
   margin: var(--space-1) 0;
 }
 
-.jev-eyebrow, .jev-about, .jev-freshness, .jev-bound,
+.jev-about, .jev-freshness, .jev-bound,
 .jev-decision-when, .jev-decision-marks, .jev-recent-empty {
   color: var(--ink-mist);
   font-size: var(--jev-meta-size);
@@ -55977,7 +55985,7 @@ h4.knowledge-inspector-head::after {
   margin: 0;
 }
 
-/* A person's own decisions (t-62170 stage 3, DESIGN 3): 「새 결정」 on the
+/* A person's own decisions (t-62170 stage 3, DESIGN 3): 「새 판단」 on the
    switch line takes no height of its own, so a person with none sees no new
    line; the part between the charts and the table lists each decision with
    its mode as radios; the editor stands near the centre with room to write,
@@ -56394,6 +56402,97 @@ h4.knowledge-inspector-head::after {
   overflow: auto;
 }
 
+#jev-custom-form {
+  container: jev-editor / inline-size;
+  gap: var(--space-3);
+  scroll-padding-block: var(--space-4);
+}
+
+.jev-custom-context {
+  display: grid;
+  gap: var(--space-1);
+  min-width: 0;
+}
+
+.jev-custom-model,
+.jev-custom-invocation {
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+
+.jev-custom-invocation {
+  font-family: var(--font-mono);
+  user-select: text;
+}
+
+.jev-custom-fold:not([open]) > .jev-custom-options-body {
+  display: none;
+}
+
+.jev-custom-start {
+  margin: 0;
+  font: var(--type-copy-13);
+  color: var(--ink-mist);
+}
+
+.jev-custom-naming {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.jev-custom-naming input {
+  flex: 1 1 12em;
+  min-width: 0;
+}
+
+.jev-custom-pair,
+.jev-custom-options-body {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-3);
+}
+
+@container jev-editor (width >= 28em) {
+  .jev-custom-pair {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.jev-custom-fold {
+  min-width: 0;
+  border-block: var(--jev-line) solid var(--edge-rule);
+}
+
+.jev-custom-fold > summary {
+  cursor: pointer;
+  padding-block: var(--space-3);
+  font: var(--type-label-13);
+}
+
+.jev-custom-limits {
+  display: block;
+  margin-block-start: var(--space-1);
+  overflow-wrap: anywhere;
+  font: var(--type-copy-13);
+  color: var(--ink-mist);
+}
+
+.jev-custom-options-body {
+  padding-block-end: var(--space-3);
+}
+
+.jev-custom-figure dd .jev-custom-about-line {
+  display: block;
+  font-weight: var(--jev-weight-plain);
+}
+
+.jev-custom-refusal .settings-jev-link {
+  color: inherit;
+  text-align: start;
+}
+
 .jev-custom-field {
   display: grid;
   gap: var(--space-2);
@@ -56406,6 +56505,27 @@ h4.knowledge-inspector-head::after {
 .jev-custom-field legend {
   padding: 0;
   font-weight: var(--jev-weight-strong);
+}
+
+.jev-custom-field:is([data-jev-custom-field="kind"], [data-jev-custom-field="at"]) {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1) var(--space-4);
+}
+
+.jev-custom-field:is([data-jev-custom-field="kind"], [data-jev-custom-field="at"]) .jev-custom-choice {
+  padding-block: var(--space-1);
+  align-items: center;
+}
+
+.jev-custom-field[data-jev-custom-field="at"] + .jev-custom-act {
+  margin-block-start: calc(-1 * var(--space-2));
+}
+
+.jev-custom-field :is(input, textarea):focus-visible,
+.jev-custom-form summary:focus-visible {
+  outline: var(--focus-ring);
+  outline-offset: var(--focus-ring-offset);
 }
 
 .jev-builtin-questions, .jev-builtin-legacy[open] {

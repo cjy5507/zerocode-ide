@@ -897,18 +897,70 @@ fn heard(endpoint: &Endpoint, many: usize) -> Vec<String> {
     endpoint.asked()
 }
 
+fn walk_settings() -> tempfile::NamedTempFile {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let settings = json!({"smart":{"jev":{"enabled":true, "workspaces":["*"]}}});
+    std::fs::write(file.path(), settings.to_string()).unwrap();
+    file
+}
+
+#[test]
+fn inactive_walks_do_not_open_a_connection_or_use_the_next_warm_up() {
+    use zerocode_core::jev::{
+        BRANCHING, BROWSER, COVER, DESKTOP, EMULATOR, JevMode, NOTIFY, REFLEX_DECIDE,
+    };
+
+    let file = walk_settings();
+    let endpoint = Endpoint::serving("HTTP/1.1 404 Not Found", String::new(), 0);
+    let wire = Wire::at(
+        &endpoint.base(),
+        "test-key",
+        Some(file.path().to_path_buf()),
+    );
+    let mut settings = json!({"smart":{"jev":{"enabled":true, "workspaces":["*"]}}});
+    for seat in [BROWSER, DESKTOP, EMULATOR, COVER, BRANCHING, REFLEX_DECIDE] {
+        settings["smart"][seat.setting] = json!(JevMode::Off.key());
+    }
+    settings["smart"][NOTIFY.setting] = json!(JevMode::On.key());
+    for root in [
+        json!({"smart":{"jev":{"enabled":false, "workspaces":["*"]}}}),
+        json!({"smart":{"jev":{"enabled":true, "workspaces":[]}}}),
+        json!({"smart":{"jev":{"enabled":true, "workspaces":["*"], "dailyRequests":0}}}),
+        settings.clone(),
+    ] {
+        std::fs::write(file.path(), root.to_string()).unwrap();
+        wire.warm();
+    }
+    thread::sleep(Duration::from_millis(300));
+    assert!(
+        endpoint.asked().is_empty(),
+        "an inactive screen caused a preconnect"
+    );
+
+    settings["smart"][BROWSER.setting] = json!(JevMode::Shadow.key());
+    std::fs::write(file.path(), settings.to_string()).unwrap();
+    wire.warm();
+    assert_eq!(heard(&endpoint, 1).len(), 1);
+}
+
 /// A warm-up is one bare GET of the base — no key, no words — whose only
 /// product is the pooled socket the first question rides; and a wire with
 /// no key sends none, as it would ask nothing (the same "no key, no socket"
 /// the question keeps).
 #[test]
 fn a_warm_up_sends_one_bare_get_and_a_keyless_wire_sends_none() {
+    let settings = walk_settings();
     let endpoint = Endpoint::serving("HTTP/1.1 404 Not Found", String::new(), 0);
-    Wire::at(&endpoint.base(), "", None).warm();
+    Wire::at(&endpoint.base(), "", Some(settings.path().to_path_buf())).warm();
     thread::sleep(Duration::from_millis(300));
     assert!(endpoint.asked().is_empty(), "no key, no socket");
 
-    Wire::at(&endpoint.base(), "test-key", None).warm();
+    Wire::at(
+        &endpoint.base(),
+        "test-key",
+        Some(settings.path().to_path_buf()),
+    )
+    .warm();
     let asked = heard(&endpoint, 1);
     assert_eq!(asked.len(), 1, "{asked:?}");
     assert!(asked[0].starts_with("GET / HTTP/1.1"), "{}", asked[0]);
@@ -930,12 +982,21 @@ fn a_warm_up_sends_one_bare_get_and_a_keyless_wire_sends_none() {
 /// question could not.
 #[test]
 fn the_doors_warm_up_opens_one_socket_and_none_without_a_key() {
+    let settings = walk_settings();
     let endpoint = Endpoint::serving("HTTP/1.1 404 Not Found", String::new(), 0);
-    warm_off_thread(Wire::at(&endpoint.base(), "", None));
+    warm_off_thread(Wire::at(
+        &endpoint.base(),
+        "",
+        Some(settings.path().to_path_buf()),
+    ));
     thread::sleep(Duration::from_millis(300));
     assert!(endpoint.asked().is_empty(), "no key, no socket");
 
-    warm_off_thread(Wire::at(&endpoint.base(), "test-key", None));
+    warm_off_thread(Wire::at(
+        &endpoint.base(),
+        "test-key",
+        Some(settings.path().to_path_buf()),
+    ));
     let asked = heard(&endpoint, 1);
     assert_eq!(asked.len(), 1, "{asked:?}");
     assert!(asked[0].starts_with("GET / HTTP/1.1"), "{}", asked[0]);
@@ -947,8 +1008,14 @@ fn the_doors_warm_up_opens_one_socket_and_none_without_a_key() {
 /// socket cannot disagree.
 #[test]
 fn a_second_warm_up_inside_the_pools_idle_window_opens_no_socket() {
+    let settings = walk_settings();
     let endpoint = Endpoint::serving("HTTP/1.1 404 Not Found", String::new(), 0);
-    Wire::at(&endpoint.base(), "test-key", None).warm();
+    Wire::at(
+        &endpoint.base(),
+        "test-key",
+        Some(settings.path().to_path_buf()),
+    )
+    .warm();
     assert_eq!(
         heard(&endpoint, 1).len(),
         1,
@@ -957,7 +1024,12 @@ fn a_second_warm_up_inside_the_pools_idle_window_opens_no_socket() {
 
     // A second door, with a wire of its own — what is remembered is the
     // origin's socket, not one wire's idea of it.
-    Wire::at(&endpoint.base(), "test-key", None).warm();
+    Wire::at(
+        &endpoint.base(),
+        "test-key",
+        Some(settings.path().to_path_buf()),
+    )
+    .warm();
     thread::sleep(Duration::from_millis(300));
     let asked = endpoint.asked();
     assert_eq!(asked.len(), 1, "a live socket was warmed twice: {asked:?}");

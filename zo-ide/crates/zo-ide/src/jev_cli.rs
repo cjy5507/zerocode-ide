@@ -398,19 +398,15 @@ fn run_summary(request: &SummaryRequest, cwd: &Path, now_ms: i64, offset_s: i64)
     let cwd = request.cwd.clone().unwrap_or_else(|| cwd.to_path_buf());
     let settings = tools::merged_settings_root(&cwd);
     let roots = jev_summary::ledger_roots(&cwd);
-    let seats = jev_summary::report_with_recent(
-        &roots,
-        request.sessions.as_deref(),
-        settings.as_ref(),
-        now_ms,
-        offset_s,
-        request.recent,
-    );
+    let (seats, decisions) = if request.json {
+        jev_summary::dashboard(&roots, request.sessions.as_deref(), settings.as_ref(), now_ms, offset_s, request.recent)
+    } else {
+        (jev_summary::report_with_recent(&roots, request.sessions.as_deref(), settings.as_ref(), now_ms, offset_s, request.recent), Vec::new())
+    };
     let seats = jev_summary::with_rests(seats, &cwd);
     Report {
         text: if request.json {
             let mut said = render_json(&seats, request.act_lines);
-            let decisions = jev_summary::custom_decisions(&roots, request.sessions.as_deref(), now_ms, offset_s);
             said["customDecisions"] = custom_decisions_json(&decisions);
             said.to_string()
         } else {

@@ -4736,20 +4736,23 @@
                   <input type="checkbox" role="switch" id="jev-enabled" data-jev-switch />
                   <span>
                     <span class="settings-label" data-i18n="settings.judgment.use">판단 사용</span>
-                    <!-- Said in full where the dashboard wears this row; the
-                         card's head keeps the switch to its two words. -->
-                    <span class="settings-row-desc model-switch-about" data-i18n="settings.judgment.useAbout">켜면 동의한 프로젝트의 요청과 화면의 글로 선택한 모델에 판단을 요청합니다. 끄면 판단 요청을 보내지 않습니다.</span>
+                    <span class="settings-row-desc model-switch-about" data-i18n="settings.judgment.useAbout">켜면 모든 폴더에서 선택한 모델로 요청과 화면 글을 보낼 수 있습니다. 끄면 판단 요청을 보내지 않습니다.</span>
                   </span>
                 </label>
               </div>
             </div>
-            <p class="settings-row-desc model-judgment-about" data-i18n="settings.models.judgmentAbout">판단 모델이란? ZeroCode가 작은 결정을 빠르게 내릴 때 쓰는 모델입니다. 예를 들어 「이 명령이 위험한가」, 「어느 파일부터 볼까」 같은 것입니다. 이 컴퓨터의 모델, 사내 서버, 외부 서비스(Jev 등) 중 무엇이든 고를 수 있고, 고른 모델에 맞는 방식으로 묻습니다. 잘 이어지지 않으면 의사결정 모델 화면이 까닭을 보여 줍니다.</p>
+            <p class="settings-row-desc model-judgment-about" data-i18n="settings.models.judgmentAbout">판단 사용을 켜면 모든 폴더에서 선택한 모델로 요청과 화면 글을 보낼 수 있습니다. 새 판단은 저장한 뒤 기록만 합니다. 결과를 확인하고 개별 판단을 켜세요.</p>
             <div class="settings-notice settings-notice--row settings-jev-partial" data-jev-partial hidden>
               <span class="settings-jev-partial-said" data-jev-partial-said></span>
               <button class="btn" type="button" data-jev-everywhere data-i18n="settings.typesafe.everyFolder">모든 폴더에서 사용</button>
             </div>
             <!-- What the switch's press did, beside the switch. -->
             <div class="settings-status" id="model-judgment-status" role="status" aria-live="polite"></div>
+            <div class="settings-jev-dashboard">
+              <button type="button" class="btn" id="jev-new-decision" data-i18n="jev.custom.new" disabled>＋ 새 판단</button>
+              <button class="settings-jev-link" type="button" id="jev-open-dashboard" data-i18n="settings.typesafe.openDashboard">대시보드 열기</button>
+              <span class="settings-row-desc" data-i18n="settings.typesafe.dashboardLine">기능별 사용 현황과 정확도는 의사결정 모델에서 봅니다.</span>
+            </div>
             <div class="model-role-body" data-model-role="judgment"></div>
           </section>
           <!-- Every word a beginner does not need — provider, endpoint, the
@@ -4763,9 +4766,6 @@
             <section class="model-advanced-item" aria-labelledby="model-advanced-format-title">
               <h4 id="model-advanced-format-title" data-i18n="settings.models.formatTitle">판단 응답 형식</h4>
               <p class="settings-row-desc" data-i18n="settings.models.formatAbout">판단 확인은 세 유형(Choice · Score · Noul) 질문에 정해진 모양으로 답하는지 봅니다. 판단 정확도 검증은 아닙니다. 판단 문항과 기준은 의사결정 대시보드에서 고칩니다.</p>
-              <div class="settings-action-row">
-                <button type="button" class="btn" id="connections-decisions" data-i18n="settings.connections.decisions">판단 문항 수정 · 삭제</button>
-              </div>
             </section>
             <section class="model-advanced-item" aria-labelledby="model-advanced-jev-title">
               <h4 id="model-advanced-jev-title" data-i18n="settings.models.jevTitle">Jev 키</h4>
@@ -4807,12 +4807,6 @@
                 <ul class="settings-jev-standings-list" data-jev-standings-list></ul>
               </section>
 
-              <!-- Each feature's numbers, accuracy and last judgments live on the
-                   dashboard; the card says where, in one line. -->
-              <p class="settings-jev-dashboard settings-row-desc">
-                <span data-i18n="settings.typesafe.dashboardLine">기능별 사용 현황과 정확도는 의사결정 모델에서 봅니다.</span>
-                <button class="settings-jev-link" type="button" id="jev-open-dashboard" data-i18n="settings.typesafe.openDashboard">대시보드 열기</button>
-              </p>
               </details>
             </section>
           </details>
@@ -5235,9 +5229,9 @@
             <p data-jev-hint data-i18n="settings.typesafe.project_rulesHint">원문과 해시가 확인된 규칙만 점검하며, 지침이 바뀌면 정의를 다시 준비할 때까지 적용하지 않습니다. 확정적으로 검사할 항목은 코드로 확인하고, 해석이 필요한 규칙만 Jev에 묻습니다. 보내는 것은 해당 규칙, 요청·작업 근거·최종 응답의 제한된 부분입니다. 기록만 하는 모드에서는 알림을 전달하지 않으며, 판단이 오지 않거나 근거가 부족하면 위반으로 단정하지 않습니다.</p>
           </div>
           <div data-jev-feature="custom">
-            <span data-jev-name data-i18n="settings.typesafe.custom">내가 만든 결정</span>
-            <span data-jev-summary data-i18n="settings.typesafe.customSummary">직접 적은 질문을 zo의 네 지점(요청을 받은 직후, 턴이 끝난 뒤, 셸 명령 직전, 에이전트가 이름으로 물을 때) 중 고른 곳에서 Jev에 묻습니다. 켜면 답을 그 지점에 한 줄로 전하거나, 묻는 에이전트에게 돌려줍니다.</span>
-            <p data-jev-hint data-i18n="settings.typesafe.customHint">결정마다 고른 지점의 입력만 보냅니다. 요청을 받은 직후에는 요청 앞 2,000자, 턴이 끝난 뒤에는 요청(2,000자)과 에이전트의 마지막 답(4,000자)·도구 결과 16 KiB·고친 파일 경로 32개까지, 셸 명령 직전에는 명령 1,000자·실행 폴더·요청 첫 줄 400자, 에이전트가 물을 때는 넘긴 맥락과 항목(각 2,000자, 50개까지)입니다. 질문과 각 답의 뜻도 함께 보냅니다. 비밀처럼 보이는 줄은 저장할 때 그 줄을 짚어 거절하고, 보낼 때 한 번 더 지웁니다. 결정 하나는 한 시간에 20회(1~120회로 바꿀 수 있음), 모든 결정을 합쳐 한 시간에 60회까지 묻고, 하루 한도도 그대로 걸립니다. 답을 견줄 기준이 없어 자동으로 적용되지 않고, 켠 결정만 답을 씁니다. 결정은 이 컴퓨터의 zo 홈에만 두며, 저장소 안의 파일로는 만들 수 없습니다.</p>
+            <span data-jev-name data-i18n="settings.typesafe.custom">내가 만든 판단</span>
+            <span data-jev-summary data-i18n="settings.typesafe.customSummary">질문, 시점, 모델에 보낼 입력을 직접 정합니다. 저장하면 결과만 기록하고, 개별 판단을 켜면 기준을 통과한 답을 에이전트에 전달할 수 있습니다.</span>
+            <p data-jev-hint data-i18n="settings.typesafe.customHint">선택한 입력만 질문과 기준에 더해 보냅니다. 요청은 2,000자, 마지막 답은 4,000자, 도구 결과는 16 KiB, 수정 경로는 32개까지입니다. 명령 직전에는 명령 1,000자, 실행 폴더, 요청 첫 줄 400자까지 보냅니다. 직접 호출은 맥락과 항목 최대 50개를 각각 2,000자까지 보냅니다. 비밀로 보이는 줄은 저장할 때 거절하고 보내기 전에도 가립니다. 시간당 한도는 개별·전체에 모두 적용됩니다. 판단을 켜도 명령을 실행하거나 승인하지 않습니다.</p>
           </div>
           <div data-jev-feature="notify">
             <span data-jev-name data-i18n="settings.typesafe.notify">알림 보낼지 판단</span>
@@ -5299,18 +5293,18 @@
           <span data-jev-kind="yes_no" data-i18n="jev.custom.kind.yesNo">예/아니오</span>
           <span data-jev-kind="choice" data-i18n="jev.custom.kind.choice">하나 고르기</span>
           <span data-jev-kind="score" data-i18n="jev.custom.kind.score">점수</span>
-          <span data-jev-point="turn_start" data-i18n="jev.custom.point.turnStart">턴 시작</span>
-          <span data-jev-point="turn_end" data-i18n="jev.custom.point.turnEnd">턴 끝</span>
-          <span data-jev-point="before_command" data-i18n="jev.custom.point.beforeCommand">셸 명령 직전</span>
-          <span data-jev-point="agent_asks" data-i18n="jev.custom.point.agentAsks">에이전트가 이름으로 물을 때</span>
-          <span data-jev-point-about="turn_start" data-i18n="jev.custom.pointAbout.turnStart">사람이 요청을 보낸 직후에 묻습니다.</span>
-          <span data-jev-point-about="turn_end" data-i18n="jev.custom.pointAbout.turnEnd">에이전트가 답을 마친 뒤에 묻습니다.</span>
-          <span data-jev-point-about="before_command" data-i18n="jev.custom.pointAbout.beforeCommand">zo가 셸 명령을 실행하기 직전에 묻습니다. 명령은 막지 않습니다.</span>
-          <span data-jev-point-about="agent_asks" data-i18n="jev.custom.pointAbout.agentAsks">에이전트가 zo jev decide &lt;이름&gt;으로 물을 때 답합니다.</span>
-          <span data-jev-point-act="turn_start" data-i18n="jev.custom.pointAct.turnStart">에이전트에게 그 턴에 한 줄</span>
-          <span data-jev-point-act="turn_end" data-i18n="jev.custom.pointAct.turnEnd">에이전트에게 다음 턴에 한 줄</span>
-          <span data-jev-point-act="before_command" data-i18n="jev.custom.pointAct.beforeCommand">모델이 읽는 명령 결과에 한 줄 (막지 않음)</span>
-          <span data-jev-point-act="agent_asks" data-i18n="jev.custom.pointAct.agentAsks">묻는 에이전트에게 답을 돌려줌</span>
+          <span data-jev-point="turn_start" data-i18n="jev.custom.point.turnStart">요청 직후 · zo</span>
+          <span data-jev-point="turn_end" data-i18n="jev.custom.point.turnEnd">답변 후</span>
+          <span data-jev-point="before_command" data-i18n="jev.custom.point.beforeCommand">명령 실행 전</span>
+          <span data-jev-point="agent_asks" data-i18n="jev.custom.point.agentAsks">직접 호출</span>
+          <span data-jev-point-about="turn_start" data-i18n="jev.custom.pointAbout.turnStart">zo에서만 요청을 받자마자 묻습니다.</span>
+          <span data-jev-point-about="turn_end" data-i18n="jev.custom.pointAbout.turnEnd">zo와 지원하는 에이전트가 답을 마치면 묻습니다.</span>
+          <span data-jev-point-about="before_command" data-i18n="jev.custom.pointAbout.beforeCommand">명령 실행을 막지 않습니다.</span>
+          <span data-jev-point-about="agent_asks" data-i18n="jev.custom.pointAbout.agentAsks">zo jev decide "이름"으로 직접 부를 때만 묻습니다.</span>
+          <span data-jev-point-act="turn_start" data-i18n="jev.custom.pointAct.turnStart">해당 턴에 한 줄을 전달합니다.</span>
+          <span data-jev-point-act="turn_end" data-i18n="jev.custom.pointAct.turnEnd">다음 턴에 한 줄을 전달합니다.</span>
+          <span data-jev-point-act="before_command" data-i18n="jev.custom.pointAct.beforeCommand">zo의 명령 결과나 지원하는 에이전트의 다음 입력에 한 줄을 전달합니다.</span>
+          <span data-jev-point-act="agent_asks" data-i18n="jev.custom.pointAct.agentAsks">호출한 에이전트에게 답을 돌려줍니다.</span>
           <span data-jev-input="task" data-i18n="jev.custom.input.task">사람의 요청</span>
           <span data-jev-input="final_text" data-i18n="jev.custom.input.finalText">에이전트의 마지막 답</span>
           <span data-jev-input="evidence" data-i18n="jev.custom.input.evidence">이번 턴의 도구 결과</span>
@@ -5339,8 +5333,8 @@
           <span data-jev-refusal="folders" data-jev-refusal-at="folders" data-i18n="jev.custom.refusal.folders">묻는 폴더를 하나 이상 고릅니다.</span>
           <span data-jev-refusal="act_from" data-jev-refusal-at="actFrom" data-i18n="jev.custom.refusal.actFrom">확신도 기준은 {{actLeast}}~{{actMost}} 사이에서 고릅니다.</span>
           <span data-jev-refusal="max_per_hour" data-jev-refusal-at="maxPerHour" data-i18n="jev.custom.refusal.maxPerHour">한 시간 상한은 {{hourlyLeast}}~{{hourlyMost}}회 사이로 정합니다.</span>
-          <span data-jev-refusal="mode" data-i18n="jev.custom.refusal.mode">내가 만든 결정이 쓸 수 없는 모드입니다.</span>
-          <span data-jev-refusal="too_many" data-i18n="jev.custom.refusal.tooMany">내가 만든 결정은 {{decisionsMax}}개까지입니다. 하나를 지우면 새로 만들 수 있습니다.</span>
+          <span data-jev-refusal="mode" data-i18n="jev.custom.refusal.mode">내가 만든 판단이 쓸 수 없는 모드입니다.</span>
+          <span data-jev-refusal="too_many" data-i18n="jev.custom.refusal.tooMany">내가 만든 판단은 {{decisionsMax}}개까지입니다. 하나를 지우면 새로 만들 수 있습니다.</span>
           <span data-jev-refusal="too_large" data-jev-refusal-at="folders" data-i18n="jev.custom.refusal.tooLarge">고른 폴더가 너무 많아 저장할 수 없습니다. 폴더를 줄여 주세요.</span>
           <span data-jev-refusal="asked_by_an_agent" data-jev-refusal-at="askWhen" data-i18n="jev.custom.refusal.askedByAnAgent">에이전트가 이름으로 묻는 결정에는 말을 넣지 않습니다. 에이전트가 고른 물음은 거르지 않습니다.</span>
           <span data-jev-refusal="edited_outside_a_turns_end" data-jev-refusal-at="askWhen" data-i18n="jev.custom.refusal.editedOutsideATurnsEnd">「고친 파일이 있을 때만 묻기」는 턴 끝 결정에만 씁니다.</span>
@@ -10397,8 +10391,9 @@
         <footer class="jev-custom-foot">
           <p class="jev-custom-unsaved" id="jev-custom-unsaved" role="status" hidden data-i18n="jev.custom.unsaved">저장하지 않은 내용이 있습니다. 한 번 더 닫으면 버립니다.</p>
           <button class="btn btn--halt-quiet jev-custom-foot-delete" id="jev-custom-delete" type="button" hidden data-i18n="app.delete">삭제</button>
+          <button class="settings-jev-link" id="jev-custom-fix" type="button" hidden></button>
           <button class="btn" id="jev-custom-cancel" type="button" data-i18n="app.cancel">취소</button>
-          <button class="btn btn--primary" id="jev-custom-save" type="button" data-i18n="app.save">저장</button>
+          <button class="btn btn--primary" id="jev-custom-save" type="button">저장</button>
         </footer>
       </section>
     </div>

@@ -1,15 +1,4 @@
-/* ---- Jev: the one switch, and the ledgers' numbers on the dashboard ----
- *
- * The switch a person turns Jev on and off with (2026-09-23,
- * docs/design/jev-settings-20260917.md §6.1) stands on the settings card and
- * over the dashboard's table: one command, one state, painted here for both.
- *
- * What zo last said each feature's ledger holds (`zo jev summary --json`,
- * §5) is the dashboard's (docs/design/jev-dashboard-and-perfection-20260921.md
- * §2): the table, each feature's recent judgments and the week's trend. It
- * does not count the files: the judge that promotes a feature reads them the
- * same way zo does, and a screen free to disagree with the feature it is
- * drawing is worse than a screen with no numbers. */
+/* Settings and the dashboard share a switch. Use zo's summary so the dashboard and the promotion rules count the same rows. */
 
 /* The tab the dashboard lives in — a document surface like the skills view,
  * built here rather than declared in index.html (`DOC_VIEWS.jev`). */
@@ -18,16 +7,7 @@ const JEV_TAB = Object.freeze({ id: "jev", kind: "jev" });
 /* How many of each seat's last requests the dashboard lists. */
 const JEV_RECENT_ROWS = 12;
 
-/* The dashboard's slow beat while it is on stage. Chosen from the cost of
- * one refresh, which is one zo process, measured (10 runs each, 2026-09-22,
- * t-5807 report): 101 ms p50 / 124 ms p95 over this machine's live ledgers
- * (1,132 rows in the week, the largest file 1,005 rows and 1.47 MB), 68 ms
- * p50 / 98 ms p95 over a synthetic 3,000-row ledger (1.03 MB), against a
- * 13 ms p50 floor for the process itself. Every thirty seconds that is a
- * third of a percent of one core, and the seats zo writes (routing, recall)
- * are what the beat is for — the seats this window writes announce
- * themselves through the ledger event below and never wait for it. Not the
- * 1 s ledger poll: that beat is a SQLite read, this one is a process. */
+/* A poll starts zo. Poll only while visible, and let ledger events wake the view sooner. */
 const JEV_POLL_MS = 30_000;
 
 /* After the ledger moved, how long the dashboard lets the seat's row land
@@ -35,47 +15,7 @@ const JEV_POLL_MS = 30_000;
  * event, not before it. One ask per burst, however many events. */
 const JEV_EVENT_SETTLE_MS = 1_500;
 
-/* The pictures' one table (t-9633): every number a picture is drawn with —
- * each box in its own units, the room kept inside it, the days a trend needs
- * and the sample a day's share is read from — while every colour a mark
- * wears is the stylesheet's (`--jev-chart-*`, in both treatments) and how
- * large a box draws is the stylesheet's too (`--jev-plot-*`).
- *
- *   trendDays    the fewest days with a value a day-by-day picture is drawn
- *                from: two points are a line with no shape, three the fewest
- *                that can show a turn (t-6243 D4). Fewer, and the cell says
- *                how many days there are instead.
- *   sampleFloor  under this many rows a share is the width of its interval
- *                rather than a measurement — one answer in one bounds at 21%,
- *                which a person reads as a failing feature — so a cell says
- *                the sample instead of a share (t-6243 D3, the plan's "하한은
- *                n≥5부터"), and a day graded on fewer marks is drawn faint.
- *   trend        a row's accuracy picture (b) and, under it on the same days,
- *                its strip of days (a), `strip` tall with `gap` between its
- *                cells: the days fill `width` less the `now` slot at the
- *                right end, where the strip marks where the feature stands;
- *                `pad` keeps a line's stroke inside the box.
- *   trendWide    the drawer's accuracy picture: the same days, larger, with
- *                the days' comparisons as columns `column` of their day's
- *                width in the `samples` under the lines.
- *   latency      a row's latency picture (d).
- *   tokens       the week's input tokens (e); past `dense` days its columns
- *                draw thinner, so a month still stands apart day by day.
- *   judgment     one feature's bar toward its next judgment (c), and in its
- *                drawer each reason's share of the rows that compared nothing.
- *   reasonsShown how many of the reasons its week's rows compared nothing a
- *                row names under its state's chip, the most frequent first
- *                (t-9935): two stand on one line in the state column's
- *                width, where the cell keeps to its fourteen words and a
- *                1080p screen to its seven rows (t-6243 D2, t-9633); the
- *                drawer lists every one.
- *
- * A share is said in whole percents (`jevPercent`) and a rate the core keeps
- * per thousand in the whole per-thousands it sends (`jevPermille`), so no
- * picture or sentence rounds a number of its own. And a 1080p screen holds
- * seven rows under the charts before any scroll (t-9633, the harness's
- * `FIRST_SCREEN_ROWS`): t-6243 D1's nine, less the two rows' room the charts
- * took — a decision kept, not a room to win back. */
+/* Geometry is in SVG units. CSS controls size and color. Three days show a change of direction. Below the sample floor, show the count instead of a misleading confidence bound. Rows show two reasons and the drawer lists the rest. */
 const JEV_CHART = Object.freeze({
   trendDays: 3,
   sampleFloor: 5,
@@ -288,6 +228,8 @@ function jevEnabledSaid(state) {
  * many. */
 function paintJevSwitches(root = document) {
   const jev = typesafeState?.jev ?? null;
+  const create = root.querySelector("#jev-new-decision");
+  if (create) create.disabled = typesafeBusy || !jevCustomRules() || jevOpeningDecision;
   for (const input of root.querySelectorAll("[data-jev-switch]")) {
     input.checked = Boolean(jev?.on);
     input.disabled = typesafeBusy || !jev;
@@ -480,7 +422,7 @@ function jevCutWords(held) {
 
 function openJevView() {
   leavePagesForStage();
-  openTab({ ...JEV_TAB });
+  return openTab({ ...JEV_TAB });
 }
 
 /* An element whose words are a catalog key's, re-read by `applyLocale` when
@@ -577,7 +519,7 @@ const JEV_UNDER = Object.freeze({ stat: "under", key: "jev.status.under", word: 
 /* The strip's sums over every feature, before the states' counts. */
 const JEV_TOTALS = Object.freeze([
   { stat: "week", key: "jev.stat.week", word: "7일 요청" },
-  { stat: "cost", key: "jev.stat.cost", word: "7일 비용" },
+  { stat: "cost", key: "jev.stat.cost", word: "7일 추정 비용" },
 ]);
 
 /* The outcome tokens a feature's week can carry — zo's wire failures
@@ -669,8 +611,7 @@ function jevWaitsFor(held) {
 function jevSeatStatus(held, choice) {
   if (choice && !choice.asks) return "dormant";
   if (jevWaitsFor(held) || jevUnanswered(held) !== null) return "blocked";
-  if (!held) return choice?.applies ? "applying" : "recording";
-  if (held.week.rows === 0) return "rest";
+  if (!held || held.week.rows === 0) return "rest";
   return held.applies && (held.week.applied ?? 0) > 0 ? "applying" : "recording";
 }
 
@@ -812,9 +753,7 @@ function buildJevView() {
   // top of the page while the page scrolls under it.
   root.append(jevNode("div", "jev-drawer-dock", jevBuildDrawer()));
 
-  // The eyebrow is a name, the same in every language, so it takes no key.
   const heading = jevNode("div", "jev-heading",
-    jevNode("p", "jev-eyebrow", document.createTextNode("TYPESAFE · JEV")),
     jevText("jev.title", "의사결정 모델", "h1", "jev-title"),
     jevText("jev.about", "기능별로 AI에게 판단을 몇 번 맡겼고, 얼마나 정확했고, 자동 적용까지 무엇이 남았는지 보여 줍니다.", "p", "jev-about"));
   const freshness = jevNode("span", "jev-freshness");
@@ -1079,7 +1018,7 @@ function jevConnectionItems(state, check, registered) {
   // itself first: nothing below it was asked.
   const unnamed = failure !== null && jevTokenRow(failure) === null;
   if (!done) {
-    items.push(item("wait", t("jev.connection.checking", "확인 중…")));
+    if (check?.pending || state.jev?.on) items.push(item("wait", t("jev.connection.checking", "확인 중…")));
   } else if (family === "reach") {
     items.push(item("no", t("jev.connection.unreached", "서버에 닿지 못했습니다 — {{why}}. 주소와 사내망·VPN 연결을 확인하세요.", { why: jevFailureSaid(failure) })));
   } else if (family === "key") {
@@ -1200,7 +1139,9 @@ function paintJevConnection(view, registered, heldOf) {
       : misses.length ? "wait" : "ready";
   section.dataset.tone = tone;
   stateLine.dataset.tone = tone;
-  jevSay(stateLine, !check || check.pending
+  jevSay(stateLine, !check && !state.jev?.on
+    ? t("settings.standing.unchecked", "확인 안 됨")
+    : !check || check.pending
     ? t("jev.connection.stateChecking", "확인 중")
     : misses.length
       ? t("jev.connection.stateMisses", "제대로 이어지지 않음 · {{count}}가지", { count: jevCount(misses.length) })
@@ -1221,10 +1162,11 @@ function paintJevConnection(view, registered, heldOf) {
   jevSay(facts, said.join(" · "));
   const note = section.querySelector(".jev-connection-note");
   note.hidden = state.calibrated !== false;
-  jevSay(note, note.hidden ? "" : t("jev.connection.recordsOnly", "이 판단 모델로는 어떤 기능도 적용하지 않고 기록만 합니다."));
+  jevSay(note, note.hidden ? "" : t("jev.connection.recordsOnly", "이 모델의 확률로는 기능을 자동 적용으로 전환할 수 없습니다. 개별 판단의 사용 방식도 확인하세요."));
   section.querySelector("[data-jev-connection-check]").disabled = Boolean(check?.pending);
-  // A model never checked this session is checked once, quietly.
-  if (!check && !jevConnection?.pending && jevViewsShowing()) void jevCheckConnection();
+  // Opening an editor with decisions off is local. A manual connection
+  // check remains available before enabling the model.
+  if (state.jev?.on && !check && !jevConnection?.pending && jevViewsShowing()) void jevCheckConnection();
 }
 
 /* Open settings where the selected connection's judgment protocol is edited. */
@@ -3408,11 +3350,14 @@ function paintJevSummary(view, registered, heldOf) {
   // A provider with a price says the week's cost; one with none — a model
   // on this computer or on the person's own server — its input tokens.
   const cost = jevTotalCost(counted);
-  const priced = cost !== null && typesafeState?.provider?.kind === "jev";
-  const costStat = said("cost", priced || !counted.length ? jevCost(cost)
-    : jevCount(jevTokenDays(counted).reduce((total, day) => total + day.tokens, 0)));
+  const priced = cost !== null && counted.some((row) => Number.isFinite(row.costUsd));
+  const tokens = jevCount(jevTokenDays(counted).reduce((total, day) => total + day.tokens, 0));
+  const tokenLabel = t("jev.stat.tokens", "7일 입력 토큰");
+  const costStat = said("cost", priced || !counted.length ? jevCost(cost) : tokens);
   jevSay(costStat.querySelector("dt"), priced || !counted.length
-    ? t("jev.stat.cost", "7일 비용") : t("jev.stat.tokens", "7일 입력 토큰"));
+    ? t("jev.stat.cost", "7일 추정 비용") : tokenLabel);
+  if (priced) costStat.dataset.tip = `${tokenLabel} · ${tokens}`;
+  else delete costStat.dataset.tip;
   // Every registered feature stands in one state: a feature nothing asked
   // all week rests, and is no longer left out of the count (2026-11-08).
   // A feature counts where its chip says it stands: one left to act whose
@@ -3488,25 +3433,13 @@ function jevDecisionNode(decision, now) {
   return item;
 }
 
-/* ---- A person's own decisions (t-62170 stage 3, DESIGN 3) ----
- *
- * The part between the charts and the built-in table that lists the
- * decisions a person wrote, the drawer they are written in, and the question
- * before one is deleted. Every bound and mode is the settings answer's
- * (`customDecisions`, read from core); the words for a point, an input, a
- * kind of answer, a field and a refusal are the markup's under core's own
- * word (`#jev-custom-words`); and what may be kept is core's to say — the
- * drawer asks the check, and the store checks again under its lock. With no
- * decision the part does not stand and 「새 결정」 waits on the switch line,
- * so the first screen keeps its rows (`FIRST_SCREEN_ROWS`). */
+/* Custom decisions. Settings supply bounds and modes. Core validates the draft and rechecks it under the store lock. */
 
 /* The pause after the last change in the drawer before core's check is
  * asked: one ask per pause in typing, not one per key. */
 const JEV_CUSTOM_CHECK_MS = 250;
 
-/* What each mode a decision offers is called, by what it does: the settings
- * answer names a mode with its flags (`ModeChoice`), and its word is never
- * matched here. */
+/* Match mode flags so the UI never has to parse a settings value. */
 const JEV_CUSTOM_MODE_WORDS = Object.freeze([
   Object.freeze({ asks: false, applies: false, key: "jev.custom.mode.off", word: "끔" }),
   Object.freeze({ asks: true, applies: false, key: "jev.custom.mode.shadow", word: "기록만" }),
@@ -3517,14 +3450,10 @@ const JEV_CUSTOM_MODE_WORDS = Object.freeze([
  * folders, everywhere }` — or `null` before it has. */
 let jevCustom = null;
 let jevCustomAsking = null;
-/* The words of the last failure to read the store, said once: the poll asks
- * again, and the same failure is not said again each time. */
+let jevOpeningDecision = false;
+/* Report each persistent read failure once. */
 let jevCustomListFailed = "";
-/* The drawer while it stands: the decision it edits (`null` for a new one),
- * the draft as it opened, the check owed and the last one answered, and
- * whether a close already found words unsaved. */
 let jevCustomDrawer = null;
-/* The decision the delete question is about. */
 let jevCustomDeleting = null;
 const jevCustomWordsHeld = new Map();
 
@@ -3532,9 +3461,7 @@ function jevCustomRules() {
   return typesafeState?.customDecisions ?? null;
 }
 
-/* The markup's node for core's `word` of `kind` — a point, what a point does
- * when on, an input, a kind of answer, a field or a refusal — or `null` for
- * one it does not word. */
+/* Translate core's enum values through #jev-custom-words. */
 function jevCustomWordNode(kind, word) {
   const at = `${kind}:${word}`;
   if (!jevCustomWordsHeld.has(at)) {
@@ -3543,8 +3470,6 @@ function jevCustomWordNode(kind, word) {
   return jevCustomWordsHeld.get(at);
 }
 
-/* Core's `word` of `kind` in the language in force, the markup's Korean when
- * no catalog says it, and the word itself when the markup does not either. */
 function jevCustomSay(kind, word, vars) {
   const node = jevCustomWordNode(kind, word);
   return node ? t(node.dataset.i18n, node.textContent.replace(/\s+/g, " ").trim(), vars) : String(word);
@@ -3555,7 +3480,21 @@ function jevCustomModeWords(choice) {
   return words ? t(words.key, words.word) : choice.mode;
 }
 
-/* The bounds a sentence may name, each the settings answer's. */
+/* The shared switch can override a saved preference. Neither proves delivery. */
+function jevCustomGuidance(kept) {
+  const rules = jevCustomRules();
+  const own = rules?.modes.find((choice) => choice.mode === kept?.mode);
+  const shared = typesafeState?.switches?.find((seat) => seat.id === rules?.feature);
+  const gate = shared?.modes?.find((choice) => choice.mode === shared.mode);
+  if (own && !own.asks) return t("jev.custom.inactive", "꺼져 있어 요청을 보내지 않습니다.");
+  if (!typesafeState?.jev?.on) return t("jev.custom.switchOff", "판단 사용이 꺼져 있습니다. 저장할 수 있지만 요청은 보내지 않습니다.");
+  if (gate && !gate.asks) return t("jev.custom.gateOff", "사용자 판단이 꺼져 있습니다. 설정에서 판단 사용 범위를 확인하세요.");
+  if (gate && !gate.applies) return t("jev.custom.gateRecords", "공통 설정이 기록만 허용합니다. 결과를 에이전트에 전달하지 않습니다.");
+  if (!kept) return t("jev.custom.start", "저장하면 조건에 맞을 때 모델에 묻고 결과만 기록합니다. 목록에서 켜면 에이전트에 전달할 수 있습니다.");
+  if (!own?.applies) return t("jev.custom.howToApply", "기록만 합니다. 결과를 확인한 뒤 ‘켜짐’을 선택하면 기준을 통과한 답을 전달합니다.");
+  return "";
+}
+
 function jevCustomBounds(rules) {
   return {
     nameMax: jevCount(rules.nameMaxChars), questionMax: jevCount(rules.questionMaxChars),
@@ -3569,8 +3508,6 @@ function jevCustomBounds(rules) {
   };
 }
 
-/* What a refusal says: the markup's sentence for core's word, with the field
- * it names, the line, the option or level, and the bounds. */
 function jevCustomRefusalWords(refusal, rules) {
   const level = refusal.level === null || refusal.level === undefined ? "" : jevCount(refusal.level + 1);
   const named = { option: refusal.option ?? "", level };
@@ -3580,26 +3517,26 @@ function jevCustomRefusalWords(refusal, rules) {
   });
 }
 
-/* What a store's refusal or failure says: core's refusals by their words,
- * a decision the store no longer keeps, else the failure as it came back. */
 function jevCustomFailure(failure) {
   const rules = jevCustomRules();
   if (rules && Array.isArray(failure?.refusals) && failure.refusals.length > 0) {
     return failure.refusals.map((refusal) => jevCustomRefusalWords(refusal, rules)).join(" ");
   }
-  if (failure?.missing) return t("jev.custom.missing", "그 결정을 찾지 못했습니다. 목록을 다시 읽습니다.");
-  return t("jev.custom.failed", "내가 만든 결정을 읽거나 쓰지 못했습니다 — {{error}}",
+  if (failure?.missing) return t("jev.custom.missing", "그 판단을 찾지 못했습니다. 목록을 다시 읽습니다.");
+  return t("jev.custom.failed", "내 판단을 읽거나 쓰지 못했습니다. {{error}}",
     { error: failure?.message ?? String(failure ?? "") });
 }
 
-/* Ask the store what it keeps, one ask at a time, and paint the answer. A
- * window whose settings name no editor (`customDecisions`) asks nothing. */
 function loadJevCustom() {
   if (!jevCustomRules()) return Promise.resolve();
+  const previous = jevCustom;
   jevCustomAsking ??= invoke("list_custom_decisions").then((store) => {
+    // A save or a mode change can finish while an older poll is in flight.
+    if (jevCustom !== previous) return;
     jevCustom = store;
     jevCustomListFailed = "";
   }, (failure) => {
+    if (jevCustom !== previous) return;
     const words = jevCustomFailure(failure);
     if (words !== jevCustomListFailed) toast(words, "halt");
     jevCustomListFailed = words;
@@ -3610,10 +3547,29 @@ function loadJevCustom() {
   return jevCustomAsking;
 }
 
-/* Hand a change to the store (`asking`, the door's own ask) and keep the
- * list it answers with; a refusal or a failure is said and the list in hand
- * stands — asked again when the store no longer keeps the decision. Whether
- * it took. */
+/* A delayed read must not open the editor over a different tab. */
+async function newJevDecisionFromSettings() {
+  if (jevOpeningDecision || !jevCustomRules()) return;
+  jevOpeningDecision = true;
+  try {
+    setSettingsOpen(false);
+    const tab = openJevView();
+    if (jevCustomAsking || !jevCustom || jevCustomListFailed) await loadJevCustom();
+    if (!tab || !stillShowing(tab) || !settingsView.hidden || !jevCustom || jevCustomListFailed) return;
+    const view = docHost(tab.pane, "jev");
+    const opener = view.querySelector(jevCustom.decisions.length ? "[data-jev-custom-new]" : "[data-jev-custom-guide]");
+    if (!opener) return;
+    if (opener.disabled) {
+      jevSayStatus(opener.dataset.tip);
+      return;
+    }
+    openJevCustomDrawer(null, opener);
+  } finally {
+    jevOpeningDecision = false;
+    paintJevSwitches();
+  }
+}
+
 async function jevCustomChange(asking) {
   try {
     jevCustom = await asking();
@@ -3627,21 +3583,17 @@ async function jevCustomChange(asking) {
   }
 }
 
-/* 「새 결정」 on the switch line: all a person with no decisions sees of
- * them, on a line that already stands (DESIGN 3). */
 function jevCustomGuide() {
-  const guide = jevText("jev.custom.new", "＋ 새 결정", "button", "btn jev-custom-guide");
+  const guide = jevText("jev.custom.new", "＋ 새 판단", "button", "btn jev-custom-guide");
   guide.type = "button";
   guide.hidden = true;
   guide.dataset.jevCustomGuide = "";
   guide.dataset.keyboardOwner = "jev-custom";
-  return jevHint("jev.custom.guideTip", "질문 하나를 직접 적어 Jev에 묻습니다. 새 결정은 기록만으로 시작합니다.", guide);
+  return jevHint("jev.custom.guideTip", "질문과 기준을 정합니다. 저장 후 결과를 확인하고 켤 수 있습니다.", guide);
 }
 
-/* The part a person's decisions stand in: its head with the count and
- * 「새 결정」, and the list (`paintJevCustom`). */
 function jevCustomPart() {
-  const add = jevText("jev.custom.new", "＋ 새 결정", "button", "btn jev-custom-new");
+  const add = jevText("jev.custom.new", "＋ 새 판단", "button", "btn jev-custom-new");
   add.type = "button";
   add.dataset.jevCustomNew = "";
   const count = jevNode("p", "jev-custom-count");
@@ -3650,19 +3602,17 @@ function jevCustomPart() {
   list.dataset.jevCustomList = "";
   const part = jevNode("section", "jev-custom",
     jevNode("header", "jev-custom-head",
-      jevNode("div", "jev-custom-heading", jevText("settings.typesafe.custom", "내가 만든 결정", "h2", "jev-custom-title"), count,
+      jevNode("div", "jev-custom-heading", jevText("settings.typesafe.custom", "내가 만든 판단", "h2", "jev-custom-title"), count,
         jevCustomEveryLine()), add),
     list);
   part.dataset.jevCustom = "";
   part.dataset.keyboardOwner = "jev-custom";
   part.dataset.i18nAria = "settings.typesafe.custom";
-  part.setAttribute("aria-label", t("settings.typesafe.custom", "내가 만든 결정"));
+  part.setAttribute("aria-label", t("settings.typesafe.custom", "내가 만든 판단"));
   part.hidden = true;
   return part;
 }
 
-/* The part's hands on one view: 「새 결정」, a row's mode, 「편집」 and
- * 「삭제」 — and the arrow keys that move a mode. */
 function wireJevCustom(host) {
   host.querySelector("[data-jev-custom-guide]")?.addEventListener("click", (event) => {
     openJevCustomDrawer(null, event.currentTarget);
@@ -3725,9 +3675,7 @@ function wireJevCustom(host) {
   });
 }
 
-/* The part and the switch line's 「새 결정」 from the store in hand: the part
- * stands while the store keeps a decision; with none only the switch line's
- * 「새 결정」 does. */
+/* With no decisions, the switch row owns the only add button. */
 function paintJevCustom(view) {
   const rules = jevCustomRules();
   const store = rules ? jevCustom : null;
@@ -3740,14 +3688,14 @@ function paintJevCustom(view) {
   // Drawn again when the store, the rules, zo's counts or the language moved
   // — or a minute passed, which moves how long ago each last answer was.
   if (part.hidden || !jevMoved(part, JSON.stringify(store), JSON.stringify(rules), JSON.stringify(jevDecisionNumbers),
-    jevLanguage(), String(Math.floor(Date.now() / 60_000)))) return;
+    jevCustomGuidance(null), jevLanguage(), String(Math.floor(Date.now() / 60_000)))) return;
   const bounds = jevCustomBounds(rules);
   jevSay(part.querySelector("[data-jev-custom-count]"), t("jev.custom.count",
     "{{count}}/{{decisionsMax}}개", { ...bounds, count: jevCount(decisions.length) }));
   paintJevCustomEvery(part, store, rules);
   const add = part.querySelector("[data-jev-custom-new]");
   add.disabled = decisions.length >= rules.decisionsMax;
-  if (add.disabled) add.dataset.tip = t("jev.custom.full", "내가 만든 결정은 {{decisionsMax}}개까지입니다. 하나를 지우면 새로 만들 수 있습니다.", bounds);
+  if (add.disabled) add.dataset.tip = t("jev.custom.full", "내가 만든 판단은 {{decisionsMax}}개까지입니다. 하나를 지우면 새로 만들 수 있습니다.", bounds);
   else delete add.dataset.tip;
   const list = part.querySelector("[data-jev-custom-list]");
   const rows = decisions.map((kept) => jevCustomRow(list, kept, rules));
@@ -3761,8 +3709,7 @@ function paintJevCustom(view) {
   }
 }
 
-/* One decision's line, built once and kept: its name, what it is and when
- * it asks, its mode as radios — never a select — and 「편집」 and 「삭제」. */
+/* Reuse each row to preserve keyboard focus during refreshes. */
 function jevCustomRow(list, kept, rules) {
   const id = kept.draft.id;
   let row = [...list.children].find((one) => one.dataset.jevCustomRow === id);
@@ -3790,13 +3737,18 @@ function jevCustomRow(list, kept, rules) {
     const asks = jevNode("p", "jev-custom-asks");
     asks.dataset.jevCustomAsks = "";
     row = jevNode("li", "jev-custom-row",
-      jevNode("div", "jev-custom-about", jevNode("strong", "jev-custom-name"), jevNode("p", "jev-custom-facts"), asks),
+      jevNode("div", "jev-custom-about", jevNode("strong", "jev-custom-name"), jevNode("p", "jev-custom-facts"), asks,
+        jevNode("p", "jev-custom-next jev-custom-about-line")),
       modes, jevNode("div", "jev-custom-actions", edit, remove), figures);
     row.dataset.jevCustomRow = id;
     list.append(row);
   }
-  const counted = jevDecisionNumbers?.find((one) => one.id === id) ?? null;
-  if (!jevMoved(row, JSON.stringify(kept), JSON.stringify(counted), jevLanguage(), String(Math.floor(Date.now() / 60_000)))) return row;
+  const counted = jevDecisionNumbers?.find((one) => one.id === id && one.definition === kept.version) ?? null;
+  const guidance = jevCustomGuidance(kept);
+  if (!jevMoved(row, JSON.stringify(kept), JSON.stringify(counted), guidance, jevLanguage(), String(Math.floor(Date.now() / 60_000)))) return row;
+  const next = row.querySelector(".jev-custom-next");
+  jevSay(next, guidance);
+  next.hidden = !guidance;
   paintJevCustomFigures(row, counted);
   paintJevCustomHour(row, kept);
   jevSay(row.querySelector(".jev-custom-name"), kept.draft.name);
@@ -3816,11 +3768,6 @@ function jevCustomRow(list, kept, rules) {
   return row;
 }
 
-/* What a decision did, in the figures and words the built-in table below
- * reads (2026-11-13, 「jev는 언제 개선돼 된건가?」): its asks today and over
- * the week, the ones that handed its line, the ones its hourly bound
- * refused, and its last answer with how long ago — each figure under its
- * name, as the table's own rows wear their column's name on a narrow page. */
 const JEV_CUSTOM_FIGURES = Object.freeze([
   Object.freeze({ figure: "hour", key: "jev.custom.hourFigure", word: "이번 시간" }),
   Object.freeze({ figure: "rows", key: "jev.col.rows", word: "요청 (오늘 · 7일)" }),
@@ -3834,15 +3781,11 @@ const JEV_CUSTOM_FIGURES = Object.freeze([
  * (`Refused::HourlyBudget`): the key `JEV_TOKENS` words it under. */
 const JEV_HOUR_FULL = "hourly_budget";
 
-/* A yes-or-no decision's answer, by the word the core keeps it under. A
- * choice's answer is the person's own option; a score's is its level. */
 const JEV_CUSTOM_ANSWERS = Object.freeze({
   yes: Object.freeze({ key: "jev.custom.answer.yes", word: "예" }),
   no: Object.freeze({ key: "jev.custom.answer.no", word: "아니오" }),
 });
 
-/* A decision's last ask in words: what it answered, or the token's own word
- * for an ask that was not answered (`JEV_TOKENS`). */
 function jevCustomAnswerWords(latest) {
   if (latest.outcome !== "answered") {
     const token = jevTokenRow(latest.outcome);
@@ -3857,10 +3800,7 @@ function jevCustomAnswerWords(latest) {
   return answer === null || answer === undefined ? "—" : String(answer);
 }
 
-/* One decision's figures from zo's count of it (`counted`, null while zo has
- * not counted it): today's figure strong and the week's beside it, as the
- * table's request cell; the other unanswered asks as the table's token
- * words under the asks; and a decision nothing ever asked says so. */
+/* Missing counts are unknown. A zero means the decision had no matching requests. */
 function paintJevCustomFigures(row, counted) {
   const figure = (name) => row.querySelector(`[data-jev-custom-figure="${name}"] dd`);
   const known = Boolean(counted?.today && counted?.week);
@@ -3881,6 +3821,7 @@ function paintJevCustomFigures(row, counted) {
     ? [jevFact("today", jevCount(leftOut.today), "jev-fact-strong"), document.createTextNode(" · "), jevFact("week", jevCount(leftOut.week))]
     : [document.createTextNode("—")]));
   const latest = figure("latest");
+  delete latest.dataset.tip;
   const last = counted?.latest ?? null;
   if (!known) latest.textContent = "—";
   else if (!last) latest.textContent = t("jev.custom.neverAsked", "아직 한 번도 묻지 않았습니다");
@@ -3890,15 +3831,18 @@ function paintJevCustomFigures(row, counted) {
     latest.textContent = ago === t("board.justNow", "방금")
       ? t("jev.custom.latestNow", "{{answer}} · 방금", { answer })
       : t("jev.custom.latestAgo", "{{answer}} · {{ago}} 전", { answer, ago });
+    if (last.outcome === "answered") {
+      const marks = [];
+      if (Number.isFinite(last.confidence)) marks.push(t("jev.confidence", "확신도 {{pct}}", { pct: jevPercent(last.confidence) }));
+      if (last.applied === true) marks.push(t("jev.applied", "적용됨"));
+      if (last.applied === false) marks.push(t("jev.recorded", "기록만 (미적용)"));
+      if (marks.length) latest.append(jevNode("span", "jev-custom-about-line", document.createTextNode(marks.join(" · "))));
+    }
     latest.dataset.tip = new Date(last.at).toLocaleString();
   }
   row.classList.toggle("is-quiet", known && counted.week.rows === 0);
 }
 
-/* What a decision is, fact by fact: its kind of answer, when it asks and
- * what it does there when on, the confidence it acts from — with the whole
- * rule as its tip — and where it asks. Its hourly bound stands in its hour's
- * meter and what it leaves out in its asks line (t-108071). */
 function jevCustomFacts(draft) {
   const fact = (text) => jevNode("span", "jev-custom-fact", document.createTextNode(text));
   const share = { share: jevPercent(draft.actFrom) };
@@ -3918,12 +3862,9 @@ function jevCustomFacts(draft) {
  * spent: the last fifth, where a busy hour runs out within minutes. */
 const JEV_CUSTOM_NEAR = 0.8;
 
-/* The words a row shows before it counts the rest: one line at the width
- * the decisions part usually has (the draft p-9f4f9ae7db3104bb, t-108071). */
+/* Only the first few filters fit the row. The tooltip lists the rest. */
 const JEV_CUSTOM_WORDS_SHOWN = 6;
 
-/* A meter of an hour's requests against its bound, its fill read off the
- * share the painter sets (`--jev-meter-share`). */
 function jevCustomMeter() {
   const meter = jevNode("span", "jev-custom-meter", jevNode("span", "jev-custom-meter-fill"));
   meter.setAttribute("role", "meter");
@@ -3931,9 +3872,6 @@ function jevCustomMeter() {
   return meter;
 }
 
-/* Fill `meter` with `sent` of `most` under the words `label`; the tone a
- * nearly spent or spent hour takes, or none — said in words beside it too,
- * never by its colour alone. */
 function paintJevCustomMeter(meter, sent, most, label) {
   const share = most > 0 ? Math.min(1, sent / most) : 0;
   meter.setAttribute("aria-valuenow", String(sent));
@@ -3946,7 +3884,6 @@ function paintJevCustomMeter(meter, sent, most, label) {
   return tone;
 }
 
-/* The word a tone says beside its meter. */
 function jevCustomToneWord(tone) {
   const word = tone === "spent"
     ? jevText("jev.custom.hourSpent", "다 씀", "span", "jev-custom-tone")
@@ -3955,8 +3892,6 @@ function jevCustomToneWord(tone) {
   return word;
 }
 
-/* A decision's hour: what it sent this hour against its own bound, as the
- * door counts it (`hourSent`, the store's hour file), on a meter. */
 function paintJevCustomHour(row, kept) {
   const holder = row.querySelector('[data-jev-custom-figure="hour"] dd');
   if (!holder.querySelector(".jev-custom-meter")) holder.replaceChildren(jevNode("span", "jev-custom-hour"), jevCustomMeter());
@@ -3969,10 +3904,6 @@ function paintJevCustomHour(row, kept) {
     ...(tone ? [jevCustomToneWord(tone)] : []));
 }
 
-/* When a decision asks, under its facts (t-108071): the words it asks on as
- * chips — the first few, then how many more — or every time, or whenever an
- * agent asks it by name; and the road to change them in its drawer. The
- * line wraps between chips, never under the row's buttons (t-108080). */
 function paintJevCustomAsks(row, kept) {
   const said = kept.askWhen ?? {};
   const words = said.words ?? [];
@@ -3985,8 +3916,13 @@ function paintJevCustomAsks(row, kept) {
   let parts;
   let change = null;
   if (kept.draft.at === "agent_asks") {
-    parts = [jevText("jev.custom.asksWhenLabel", "묻는 때", "span", "jev-custom-asks-label"),
-      chip(t("jev.custom.asksAgent", "에이전트가 부를 때마다"), "always")];
+    // A syntax example, never a command to execute. Leave shell punctuation
+    // out of the example even when the decision's display name contains it.
+    const name = /^[\p{L}\p{N}_][\p{L}\p{N} ._-]*$/u.test(kept.draft.name) ? kept.draft.name
+      : t("jev.custom.nameLegend", "이름");
+    const input = kept.draft.reads.includes("context") ? "--context" : "--item";
+    const example = jevNode("code", "jev-custom-invocation", document.createTextNode(`zo jev decide "${name}" ${input} "…" --json`));
+    parts = [chip(t("jev.custom.asksAgent", "에이전트가 부를 때마다"), "always"), example];
   } else if (words.length > 0) {
     const rest = words.slice(JEV_CUSTOM_WORDS_SHOWN);
     const more = rest.length > 0 ? [chip(`+${jevCount(rest.length)}`, "more")] : [];
@@ -4020,10 +3956,6 @@ function paintJevCustomAsks(row, kept) {
   }
 }
 
-/* The head's hour every decision shares: what they sent together this hour
- * against the bound they share, on a meter, and 「상한 고치기」 — which opens
- * the bound's own field in place (t-108071). Built once; painted from the
- * store and the rules in hand. */
 function jevCustomEveryLine() {
   const words = jevNode("span", "jev-custom-every-words");
   const tone = jevNode("span", "jev-custom-every-tone");
@@ -4052,12 +3984,9 @@ function jevCustomEveryLine() {
   return line;
 }
 
-/* Where a translated sentence holds a figure drawn strong, the sentence is
- * cut in two at this mark: the figure stands between its halves. */
+/* Separate the emphasized count from the translated sentence. */
 const JEV_CUSTOM_MARK = "\u0000";
 
-/* Paint the head's shared hour from the store's count and the rules' bound:
- * the hour's figure strong inside its sentence, as the draft drew it. */
 function paintJevCustomEvery(part, store, rules) {
   const sent = store.everyHourSent ?? 0;
   const most = rules.hourlyAll;
@@ -4070,8 +3999,6 @@ function paintJevCustomEvery(part, store, rules) {
   part.querySelector(".jev-custom-every-tone").replaceChildren(...(tone ? [jevCustomToneWord(tone)] : []));
 }
 
-/* Open the shared bound's field in place, its value the rules', the
- * keyboard in it. */
 function openJevCustomEvery(part) {
   const rules = jevCustomRules();
   if (!rules) return;
@@ -4086,8 +4013,6 @@ function openJevCustomEvery(part) {
   input.select();
 }
 
-/* Fold the shared bound's field away; the keyboard goes back to the press
- * that opened it. */
 function closeJevCustomEvery(part) {
   part.querySelector("[data-jev-custom-every-editor]").hidden = true;
   const edit = part.querySelector("[data-jev-custom-every-edit]");
@@ -4095,9 +4020,7 @@ function closeJevCustomEvery(part) {
   edit.focus();
 }
 
-/* Keep the shared bound through the settings writer every Jev switch takes
- * (`set_custom_hourly_all`): a number out of its range is said at the field
- * and nothing is asked; the settings answer stands in for the card's. */
+/* The shared limit lives in settings, not in the decisions store. */
 async function saveJevCustomEvery(part) {
   const rules = jevCustomRules();
   const input = part.querySelector("[data-jev-custom-every-editor] input");
@@ -4119,25 +4042,25 @@ async function saveJevCustomEvery(part) {
   closeJevCustomEvery(part);
 }
 
-/* Move `kept` to `mode` through the store; the radios stand where the
- * store's answer puts them. */
 function setJevCustomMode(kept, mode) {
   if (!mode || kept.mode === mode) return Promise.resolve(false);
   return jevCustomChange(() => invoke("set_custom_decision_mode", { id: kept.draft.id, mode }));
 }
 
-/* A new decision's draft: the first kind, point and its every input, every
- * consented folder, and the settings answer's defaults. */
+/* Blanket consent provides no folder list. Offer the current checkout without changing an existing rule's scope. */
+function jevCustomWorkspace() {
+  return jevCustom?.everywhere ? activeWorktreePath ?? activeProjectPath : null;
+}
+
 function jevCustomBlank(rules) {
   const point = rules.points[0];
+  const folder = jevCustomWorkspace();
   return {
     id: null, name: "", question: "", answer: jevCustomBlankAnswer(rules.kinds[0], rules), at: point.at,
-    reads: [...point.inputs], folders: null, actFrom: rules.actFromDefault, maxPerHour: rules.hourlyDefault,
+    reads: [...point.inputs], folders: folder ? [folder] : null, actFrom: rules.actFromDefault, maxPerHour: rules.hourlyDefault,
   };
 }
 
-/* An empty answer of `kind` in the window's draft (`AnswerDraft`): a yes
- * and a no, or as many options or levels as a decision needs at least. */
 function jevCustomBlankAnswer(kind, rules) {
   const empty = Array.from({ length: rules.options.least }, () => "");
   if (kind === "choice") return { kind, options: empty.map(() => ({ name: "", means: "" })) };
@@ -4145,21 +4068,25 @@ function jevCustomBlankAnswer(kind, rules) {
   return { kind, yes: "", no: "" };
 }
 
-/* The draft the drawer's fields hold now, in the window's shape
- * (`DecisionDraft`): the point's inputs in the point's own order, and no
- * folders for every consented one. */
+/* An input event sees the new radio selection but the old answer fields. */
+function jevCustomAnswerOf(form) {
+  const kind = form.querySelector("[data-jev-custom-field='answer']").dataset.kind;
+  const rows = [...form.querySelectorAll("[data-jev-custom-option]")];
+  if (kind === "choice") return { kind, options: rows.map((row) => ({
+    name: row.querySelector("[name='option_name']").value, means: row.querySelector("[name='meaning']").value,
+  })) };
+  if (kind === "score") return { kind, levels: rows.map((row) => row.querySelector("[name='level']").value) };
+  return { kind, yes: form.elements.namedItem("yes").value, no: form.elements.namedItem("no").value };
+}
+
+/* Only the selected kind and point are sent to the store. */
 function jevCustomDraftOf(form) {
   const rules = jevCustomRules();
   const value = (name) => form.querySelector(`[name="${name}"]`)?.value ?? "";
   const chosen = (name) => form.querySelector(`[name="${name}"]:checked`)?.value ?? null;
-  const kind = chosen("kind") ?? rules.kinds[0];
   const point = rules.points.find((one) => one.at === chosen("at")) ?? rules.points[0];
   const ticked = new Set([...form.querySelectorAll("[name='reads']:checked")].map((one) => one.value));
-  const rows = [...form.querySelectorAll("[data-jev-custom-option]")];
-  const answer = kind === "choice"
-    ? { kind, options: rows.map((row) => ({ name: row.querySelector("[name='option_name']").value, means: row.querySelector("[name='meaning']").value })) }
-    : kind === "score" ? { kind, levels: rows.map((row) => row.querySelector("[name='level']").value) }
-      : { kind, yes: value("yes"), no: value("no") };
+  const answer = jevCustomAnswerOf(form);
   return {
     id: jevCustomDrawer?.kept?.draft.id ?? null, name: value("name"), question: value("question"), answer, at: point.at,
     reads: point.inputs.filter((input) => ticked.has(input)),
@@ -4168,22 +4095,28 @@ function jevCustomDraftOf(form) {
   };
 }
 
-/* One group of the drawer — its words, a line about it, and its controls —
- * under the name a refusal finds it by. */
 function jevCustomGroup(part, legend, about, ...controls) {
   const group = jevNode("fieldset", "jev-custom-field", legend, ...(about ? [about] : []), ...controls);
+  // A legend alone names a group, not its text field.
+  const field = group.querySelector(`[name="${part}"]:not([type="radio"]):not([type="checkbox"])`);
+  if (field && !field.hasAttribute("aria-label")) {
+    legend.id = `jev-custom-${part}-label`;
+    field.setAttribute("aria-labelledby", legend.id);
+    if (about) {
+      about.id = `jev-custom-${part}-about`;
+      field.setAttribute("aria-describedby", about.id);
+    }
+  }
   group.dataset.jevCustomField = part;
   return group;
 }
 
-/* A sentence that names a bound, said again in the language in force. */
 function jevCustomAbout(key, word) {
   const about = jevNode("p", "jev-custom-about-line");
   say(about, () => t(key, word, jevCustomBounds(jevCustomRules())));
   return about;
 }
 
-/* A radio or a checkbox with its words beside it, and a line under them. */
 function jevCustomTick(type, name, value, checked, words, under = null) {
   const box = document.createElement("input");
   box.type = type;
@@ -4193,29 +4126,25 @@ function jevCustomTick(type, name, value, checked, words, under = null) {
   return jevNode("label", "jev-custom-choice", box, jevNode("span", "jev-custom-choice-words", words, ...(under ? [under] : [])));
 }
 
-/* The judgment model that answers every decision, as the settings card
- * names it: a decision has no model of its own. */
+/* The provider belongs to the settings, never to an individual rule. */
 function jevCustomModelLine() {
-  const line = jevNode("p", "jev-custom-about-line");
+  const line = jevNode("p", "jev-custom-model jev-custom-about-line");
   say(line, () => {
-    const provider = typesafeState?.provider;
-    return provider
-      ? t("jev.custom.model", "{{provider}} · {{model}} — 설정의 「모델 사용」을 따릅니다.",
-        { provider: judgmentProviderController.providerName(provider), model: provider.model })
+    const model = judgmentProviderWords();
+    return model ? `${t("jev.custom.modelLegend", "선택한 모델")} · ${model}`
       : t("jev.custom.modelAbout", "설정에서 고른 판단 모델이 답합니다.");
   });
   return line;
 }
 
-/* The drawer's fields for `draft`, built afresh each time it opens: the
- * kinds, points and inputs are the settings answer's of the moment. */
 function jevCustomFormOf(form, draft, rules, askWhen = {}) {
-  const notice = jevText("jev.custom.version", "저장하면 새 판으로 기록이 나뉩니다. 지금까지의 기록은 이전 판으로 따로 남습니다.", "p", "jev-custom-version");
+  const notice = jevText("jev.custom.version", "저장하면 새 버전이 생깁니다. 이전 기록은 유지됩니다.", "p", "jev-custom-version");
   notice.dataset.jevCustomVersion = "";
   notice.hidden = true;
   const refusals = jevNode("ul", "jev-custom-refusals");
   refusals.dataset.jevCustomRefusals = "";
   refusals.setAttribute("role", "alert");
+  refusals.tabIndex = -1;
   refusals.hidden = true;
   const text = (tag, name, value) => {
     const node = document.createElement(tag);
@@ -4229,17 +4158,18 @@ function jevCustomFormOf(form, draft, rules, askWhen = {}) {
   const name = text("input", "name", draft.name);
   name.id = "jev-custom-name";
   const question = text("textarea", "question", draft.question);
-  question.rows = 4;
+  question.rows = 2;
   const kinds = jevCustomGroup("kind", jevText("jev.custom.kindLegend", "답의 종류", "legend"), null,
-    ...rules.kinds.map((kind) => jevCustomTick("radio", "kind", kind, kind === draft.answer.kind, jevQuestionType(kind))));
-  const answer = jevCustomGroup("answer", jevText("jev.custom.answerLegend", "보기", "legend"), null);
-  const points = jevCustomGroup("at", jevText("jev.custom.atLegend", "언제 묻나", "legend"), null,
-    ...rules.points.map((point) => jevCustomTick("radio", "at", point.at, point.at === draft.at, jevCustomSay("point", point.at),
-      jevNode("small", "", document.createTextNode(jevCustomSay("point-about", point.at))))));
+    ...rules.kinds.map((kind) => jevCustomTick("radio", "kind", kind, kind === draft.answer.kind, jevCustomSay("kind", kind))));
+  const answer = jevCustomGroup("answer", jevText("jev.custom.answerLegend", "답변 기준", "legend"), null);
+  const points = jevCustomGroup("at", jevText("jev.custom.atLegend", "언제 물을까요?", "legend"), null,
+    ...rules.points.map((point) => jevCustomTick("radio", "at", point.at, point.at === draft.at, jevCustomSay("point", point.at))));
   const acts = jevNode("p", "jev-custom-act");
   acts.dataset.jevCustomAct = "";
+  const hint = jevFeature(rules.feature)?.hint;
   const reads = jevCustomGroup("reads", jevText("jev.custom.readsLegend", "읽는 입력", "legend"),
-    jevText("jev.custom.readsAbout", "질문이 읽을 자료입니다. 보내기 전에 정해진 길이로 자르고, 비밀처럼 보이는 줄은 지웁니다.", "p", "jev-custom-about-line"));
+    jevNode("details", "jev-custom-preview", jevText("jev.custom.readsAbout", "어떤 내용을 보내나요?", "summary"),
+      hint ? jevText(hint.key, hint.source, "p", "jev-custom-about-line") : jevCustomModelLine()));
   const actFrom = document.createElement("input");
   actFrom.type = "range";
   actFrom.name = "actFrom";
@@ -4256,7 +4186,7 @@ function jevCustomFormOf(form, draft, rules, askWhen = {}) {
   hourly.min = String(rules.hourly.least);
   hourly.max = String(rules.hourly.most);
   hourly.value = String(draft.maxPerHour);
-  const candidates = [...new Set([...(jevCustom?.folders ?? []), ...(draft.folders ?? [])])];
+  const candidates = [...new Set([jevCustomWorkspace(), ...(jevCustom?.folders ?? []), ...(draft.folders ?? [])].filter(Boolean))];
   const picks = jevNode("div", "jev-custom-folders", ...candidates.map((folder) =>
     jevCustomTick("checkbox", "folder", folder, draft.folders?.includes(folder) ?? false, folder)));
   const chosen = jevCustomTick("radio", "folders", "chosen", draft.folders !== null,
@@ -4266,27 +4196,40 @@ function jevCustomFormOf(form, draft, rules, askWhen = {}) {
   line.dataset.jevCustomLine = "";
   const questions = jevNode("pre", "jev-custom-questions");
   questions.dataset.jevCustomQuestions = "";
-  form.replaceChildren(notice, refusals,
+  const sample = jevText("jev.custom.fillExample", "예시로 채우기", "button", "settings-jev-link");
+  sample.type = "button";
+  sample.dataset.jevCustomSample = "";
+  const when = jevCustomAskWhenGroup(askWhen, rules);
+  const limits = jevNode("details", "jev-custom-fold",
+    jevNode("summary", "", jevText("jev.custom.limits", "입력·폴더·호출 조건"), jevNode("span", "jev-custom-limits")),
+    jevNode("div", "jev-custom-options-body",
+      reads,
+      jevCustomGroup("folders", jevText("jev.custom.foldersLegend", "묻는 폴더", "legend"), null,
+        jevCustomTick("radio", "folders", "consented", draft.folders === null, jevText("jev.custom.everyFolder", "동의한 모든 폴더"),
+          jevText("jev.custom.everyFolderAbout", "설정의 폴더 동의를 그대로 따릅니다.", "small")),
+        chosen, picks),
+      when,
+      jevCustomGroup("actFrom", jevText("jev.custom.actFromLegend", "확신도 기준", "legend"),
+        jevCustomAbout("jev.custom.actFromAbout", "확신도가 낮거나 공동 1위이면 기록만 합니다. {{actLeast}}~{{actMost}} 사이에서 고르세요."),
+        jevNode("div", "jev-custom-range", actFrom, shown)),
+      jevCustomGroup("maxPerHour", jevText("jev.custom.hourlyLegend", "한 시간 상한", "legend"),
+        jevCustomAbout("jev.custom.hourlyAbout", "시간당 {{hourlyLeast}}~{{hourlyMost}}회까지 정할 수 있습니다. 전체 판단의 시간당 한도 {{hourlyAll}}회와 일일 한도도 적용됩니다."), hourly)));
+  // Existing restrictions must be visible when a decision is edited.
+  limits.open = Boolean(askWhen.edited || askWhen.words?.length);
+  const help = jevNode("p", "jev-custom-start");
+  const kept = jevCustomDrawer?.kept;
+  say(help, () => jevCustomGuidance(kept) || t("jev.custom.keepsMode", "저장하면 켜진 상태로 수정한 기준을 사용합니다."));
+  form.replaceChildren(jevNode("div", "jev-custom-context", jevCustomModelLine(), help), notice, refusals,
     jevCustomGroup("name", jevText("jev.custom.nameLegend", "이름", "legend"),
-      jevCustomAbout("jev.custom.nameAbout", "화면과 기록에 보이는 이름입니다. {{nameMax}}자까지 적습니다."), name),
-    kinds,
+      jevCustomAbout("jev.custom.nameAbout", "목록에 표시할 이름 · 최대 {{nameMax}}자"),
+      jevNode("div", "jev-custom-naming", name, sample)),
+    points, acts,
     jevCustomGroup("question", jevText("jev.custom.questionLegend", "질문", "legend"),
-      jevCustomAbout("jev.custom.questionAbout", "Jev에 묻는 글입니다. {{questionMax}}자까지 적습니다. 비밀번호나 키는 적지 마세요."), question),
-    answer, points, acts, jevCustomAskWhenGroup(askWhen, rules), reads,
-    jevCustomGroup("actFrom", jevText("jev.custom.actFromLegend", "확신도 기준", "legend"),
-      jevCustomAbout("jev.custom.actFromAbout", "확신이 이보다 낮은 답은 기록만 하고 넘기지 않습니다. 동률인 답도 기준과 상관없이 넘기지 않습니다. 동률은 가장 높은 확률을 보기 둘 이상이 나눠 가진 답입니다. {{actLeast}}~{{actMost}} 사이에서 고릅니다."),
-      jevNode("div", "jev-custom-range", actFrom, shown)),
-    jevCustomGroup("folders", jevText("jev.custom.foldersLegend", "묻는 폴더", "legend"), null,
-      jevCustomTick("radio", "folders", "consented", draft.folders === null, jevText("jev.custom.everyFolder", "동의한 모든 폴더"),
-        jevText("jev.custom.everyFolderAbout", "설정의 폴더 동의를 그대로 따릅니다.", "small")),
-      chosen, picks),
-    jevCustomGroup("maxPerHour", jevText("jev.custom.hourlyLegend", "한 시간 상한", "legend"),
-      jevCustomAbout("jev.custom.hourlyAbout", "이 결정이 한 시간에 보내는 요청 수입니다. {{hourlyLeast}}~{{hourlyMost}}회까지 정하고, 모든 결정을 합쳐 한 시간에 {{hourlyAll}}회, 하루 한도는 그 위에 그대로 걸립니다."),
-      hourly),
-    jevCustomGroup("model", jevText("jev.custom.modelLegend", "답하는 모델", "legend"), jevCustomModelLine()),
-    jevCustomGroup("line", jevText("jev.custom.lineLegend", "에이전트가 읽는 줄", "legend"),
-      jevText("jev.custom.lineAbout", "켠 결정의 답이 기준을 넘으면 에이전트가 이 줄을 읽습니다. 예/아니오 결정은 「예」의 뜻이 실립니다.", "p", "jev-custom-about-line"), line),
-    jevNode("details", "jev-custom-preview", jevText("jev.custom.preview", "보내는 내용 미리보기", "summary"), questions));
+      jevCustomAbout("jev.custom.questionAbout", "비밀번호나 키를 빼고 적으세요. 최대 {{questionMax}}자입니다."), question),
+    kinds, answer, limits,
+    jevCustomGroup("line", jevText("jev.custom.lineLegend", "전달 예시", "legend"),
+      jevText("jev.custom.lineAbout", "첫 번째 답이 기준을 통과했을 때의 예시입니다. 실제 모델 응답은 저장 후 확인하세요.", "p", "jev-custom-about-line"), line),
+    jevNode("details", "jev-custom-preview", jevText("jev.custom.preview", "질문 데이터 보기", "summary"), questions));
   jevCustomAnswerFields(form, draft.answer, rules);
   const preview = jevInputPreview(form, () => {
     const draft = jevCustomDraftOf(form);
@@ -4296,16 +4239,14 @@ function jevCustomFormOf(form, draft, rules, askWhen = {}) {
         : [[t("jev.custom.yesMeans", "「예」의 뜻"), answer.yes], [t("jev.custom.noMeans", "「아니오」의 뜻"), answer.no]];
     return [{ type: answer.kind, instructions: draft.question, criteria }];
   });
-  answer.after(preview);
+  limits.after(preview);
   jevCustomPointFields(form, draft.at, draft.reads, rules);
   jevCustomFieldsShown(form);
 }
 
-/* The answer's fields for `answer`: a meaning for a yes and for a no, or a
- * list of options each named with its meaning, or levels lowest first — with
- * a press to add one up to the most and to take one away down to the least. */
 function jevCustomAnswerFields(form, answer, rules) {
   const holder = form.querySelector("[data-jev-custom-field='answer']");
+  holder.dataset.kind = answer.kind;
   const legend = holder.querySelector("legend");
   const area = (name, value) => {
     const node = document.createElement("textarea");
@@ -4317,9 +4258,10 @@ function jevCustomAnswerFields(form, answer, rules) {
   };
   if (answer.kind !== "choice" && answer.kind !== "score") {
     holder.replaceChildren(legend,
-      jevCustomAbout("jev.custom.yesNoAbout", "예와 아니오가 각각 무엇을 뜻하는지 적습니다. 각 {{meaningMax}}자까지입니다. 켜 둔 결정이 스스로 물을 때는 답이 「예」일 때만 그 뜻을 에이전트에게 한 줄로 건넵니다. 에이전트가 알아야 할 쪽을 「예」로 적으세요. 에이전트가 이름으로 물을 때는 두 답 모두 건넵니다."),
-      jevNode("label", "jev-custom-label", jevText("jev.custom.yesMeans", "「예」의 뜻"), area("yes", answer.yes)),
-      jevNode("label", "jev-custom-label", jevText("jev.custom.noMeans", "「아니오」의 뜻"), area("no", answer.no)));
+      jevCustomAbout("jev.custom.yesNoAbout", "자동으로 물으면 ‘예’만, 이름으로 물으면 두 답 모두 전달할 수 있습니다. 각 {{meaningMax}}자까지입니다."),
+      jevNode("div", "jev-custom-pair",
+        jevNode("label", "jev-custom-label", jevText("jev.custom.yesMeans", "「예」의 뜻"), area("yes", answer.yes)),
+        jevNode("label", "jev-custom-label", jevText("jev.custom.noMeans", "「아니오」의 뜻"), area("no", answer.no))));
     jevCustomExamples(form, answer.kind);
     return;
   }
@@ -4366,44 +4308,38 @@ function jevCustomAnswerFields(form, answer, rules) {
   jevCustomExamples(form, answer.kind);
 }
 
-/* Examples describe the chosen answer shape without becoming draft values.
- * Keep the source beside each placeholder so a locale change translates it
- * without replacing anything the person has written. */
 function jevCustomExamples(form, kind) {
-  const hint = (node, { key, source }) => {
-    if (!node) return;
-    node.dataset.i18nPlaceholder = key;
-    node.dataset.i18nSourceplaceholder = source;
-    node.placeholder = t(key, source);
+  const hints = kind === "choice" ? {
+    name: [{ key: "jev.custom.example.choice", source: "요청 분류" }],
+    question: [{ key: "jev.custom.example.choiceQuestion", source: "이 요청에서 먼저 할 일은 무엇인가요?" }],
+    option_name: [{ key: "jev.custom.example.optionName", source: "코드 수정" }, { key: "jev.custom.example.inspect", source: "원인 조사" }],
+    meaning: [{ key: "jev.custom.example.optionMeaning", source: "기능을 추가하거나 바꾸는 요청" }, { key: "jev.custom.example.inspectMeaning", source: "문제의 원인을 찾는 요청" }],
+  } : kind === "score" ? {
+    name: [{ key: "jev.custom.example.score", source: "수정 난이도" }],
+    question: [{ key: "jev.custom.example.scoreQuestion", source: "요청을 구현하는 난이도는 어느 정도인가요?" }],
+    level: [{ key: "jev.custom.example.level", source: "한 파일의 작은 수정" }, { key: "jev.custom.example.complex", source: "여러 파일의 동작이나 구조 변경" }],
+  } : {
+    name: [{ key: "jev.custom.example.name", source: "추가 확인 필요" }],
+    question: [{ key: "jev.custom.example.yesNoQuestion", source: "작업 전에 사용자에게 더 물어볼 정보가 있나요?" }],
+    yes: [{ key: "jev.custom.example.yes", source: "목표나 필수 조건이 빠져 있어 확인이 필요함" }],
+    no: [{ key: "jev.custom.example.no", source: "목표와 조건이 분명해 바로 진행할 수 있음" }],
   };
-  const field = (name, words) => hint(form.querySelector(`[name="${name}"]`), words);
-  field("name", { key: "jev.custom.example.name", source: "예: 추가 확인 필요, 요청 분류, 난이도 판단" });
-  let example;
-  if (kind === "choice") {
-    field("question", { key: "jev.custom.example.choiceQuestion", source: "예: 이 요청에서 가장 먼저 할 일은 무엇인가요?" });
-    example = jevText("jev.custom.example.choice", "예시 · 요청 분류: ‘코드 수정’은 기능을 추가하거나 바꾸는 요청, ‘원인 조사’는 오류의 이유를 찾는 요청입니다. 보기마다 구별되는 기준을 적어 주세요.", "p", "jev-custom-example");
-    form.querySelectorAll("[data-jev-custom-option]").forEach((row) => {
-      hint(row.querySelector("[name='option_name']"), { key: "jev.custom.example.optionName", source: "예: 코드 수정 / 원인 조사" });
-      hint(row.querySelector("[name='meaning']"), { key: "jev.custom.example.optionMeaning", source: "예: ‘코드 수정’ — 기능을 추가하거나 기존 동작을 바꾸는 요청" });
+  for (const [name, examples] of Object.entries(hints)) {
+    form.querySelectorAll(`[name="${name}"]`).forEach((node, index) => {
+      if (!examples[index]) return;
+      const { key, source } = examples[index];
+      node.dataset.i18nPlaceholder = key;
+      node.dataset.i18nSourceplaceholder = source;
+      node.placeholder = t(key, source);
     });
-  } else if (kind === "score") {
-    field("question", { key: "jev.custom.example.scoreQuestion", source: "예: 이 요청을 구현하는 난이도는 어느 정도인가요?" });
-    example = jevText("jev.custom.example.score", "예시 · 난이도 판단: 1단계는 한 파일의 작은 수정, 2단계는 여러 파일의 동작 변경, 3단계는 구조를 바꾸는 작업입니다. 낮은 단계부터 기준을 적어 주세요.", "p", "jev-custom-example");
-    form.querySelectorAll("[name='level']").forEach((node) => {
-      hint(node, { key: "jev.custom.example.level", source: "예: 한 파일의 작은 수정 / 여러 파일의 동작 변경 / 구조 변경" });
-    });
-  } else {
-    field("question", { key: "jev.custom.example.yesNoQuestion", source: "예: 이 요청을 진행하려면 사용자에게 정보를 더 물어봐야 하나요?" });
-    field("yes", { key: "jev.custom.example.yes", source: "예: 목표나 조건이 빠져 있어 추가 확인이 필요하다" });
-    field("no", { key: "jev.custom.example.no", source: "예: 목표와 조건이 충분해서 바로 진행할 수 있다" });
-    example = jevText("jev.custom.example.yesNo", "예시 · 추가 확인 필요: 요청에 정보가 빠졌으면 ‘예’, 바로 진행할 수 있으면 ‘아니오’입니다. 두 답을 가르는 기준을 적어 주세요.", "p", "jev-custom-example");
   }
-  const holder = form.querySelector("[data-jev-custom-field='answer']");
-  holder.insertBefore(example, holder.children[2]);
 }
 
-/* The options' labels and presses after one was added or taken away: each
- * level named by its place, and no press past the bounds. */
+function jevCustomCanFill(form) {
+  return !jevCustomDrawer?.kept && form.elements.namedItem("at").value === "turn_start"
+    && [...form.querySelectorAll("[name='name'], textarea, [name='option_name']")].every((field) => !field.value && field.placeholder);
+}
+
 function jevCustomOptionsCounted(form, rules) {
   const holder = form.querySelector("[data-jev-custom-field='answer']");
   const rows = [...holder.querySelectorAll("[data-jev-custom-option]")];
@@ -4422,29 +4358,25 @@ function jevCustomOptionsCounted(form, rules) {
   if (add) add.disabled = rows.length >= rules.options.most;
 }
 
-/* The inputs a point offers, ticked where the draft reads them, and what
- * the point does with an answer when the decision is on. */
 function jevCustomPointFields(form, at, reads, rules) {
   const point = rules.points.find((one) => one.at === at) ?? rules.points[0];
   const holder = form.querySelector("[data-jev-custom-field='reads']");
   for (const tick of holder.querySelectorAll(".jev-custom-choice")) tick.remove();
   holder.append(...point.inputs.map((input) => jevCustomTick("checkbox", "reads", input, reads.includes(input), jevCustomSay("input", input))));
-  say(form.querySelector("[data-jev-custom-act]"), () => t("jev.custom.act", "켜면 하는 일: {{act}}", { act: jevCustomSay("point-act", point.at) }));
+  holder.dataset.point = point.at;
+  say(form.querySelector("[data-jev-custom-act]"), () => [
+    jevCustomSay("point-about", point.at),
+    t("jev.custom.act", "켜면 {{act}}", { act: jevCustomSay("point-act", point.at) }),
+  ].join(" "));
   jevCustomAskWhenShown(form, point.at, rules);
 }
 
-/* Where a point looks for a decision's words, said over its part of the
- * drawer; a decision an agent asks by name has none. */
 const JEV_CUSTOM_ASK_ABOUT = Object.freeze({
   before_command: Object.freeze({ key: "jev.custom.askWhenAboutCommand", word: "명령에 이 말이 하나라도 있으면 묻습니다." }),
   turn_end: Object.freeze({ key: "jev.custom.askWhenAboutTurnEnd", word: "에이전트의 마지막 답에 이 말이 하나라도 있으면 묻습니다." }),
   turn_start: Object.freeze({ key: "jev.custom.askWhenAboutTurnStart", word: "사람의 요청에 이 말이 하나라도 있으면 묻습니다." }),
 });
 
-/* The drawer's part for when the decision asks (t-108071): its words, each
- * a chip a press takes away, a field and 「넣기」 to add one, how many of the
- * most, and — at a turn's end — 「고친 파일이 있을 때만」. A decision an agent
- * asks by name says it is never filtered instead. */
 function jevCustomAskWhenGroup(said, rules) {
   const chips = jevNode("div", "jev-custom-words-edit", ...(said.words ?? []).map(jevCustomWordChip));
   chips.dataset.jevCustomWords = "";
@@ -4470,13 +4402,12 @@ function jevCustomAskWhenGroup(said, rules) {
   edited.dataset.jevCustomEdited = "";
   const about = jevNode("p", "jev-custom-about-line");
   about.dataset.jevCustomAskWhenAbout = "";
-  const agent = jevText("jev.custom.askWhenAgent", "에이전트가 이름으로 묻는 결정은 거르지 않습니다.", "p", "jev-custom-about-line");
+  const agent = jevText("jev.custom.askWhenAgent", "에이전트가 이름으로 묻는 판단은 거르지 않습니다.", "p", "jev-custom-about-line");
   agent.dataset.jevCustomAskWhenAgent = "";
   return jevCustomGroup("askWhen", jevText("jev.custom.asksWhenWords", "이 말이 있을 때만 묻기", "legend"),
     about, chips, adding, edited, agent);
 }
 
-/* One word in the drawer, with the press that takes it away. */
 function jevCustomWordChip(word) {
   const remove = document.createElement("button");
   remove.type = "button";
@@ -4489,9 +4420,6 @@ function jevCustomWordChip(word) {
   return chip;
 }
 
-/* Show the part for the point chosen: no words where an agent asks by name,
- * 「고친 파일이 있을 때만」 only at a turn's end, and the sentence of where its
- * words are looked for. */
 function jevCustomAskWhenShown(form, at, rules) {
   const group = form.querySelector("[data-jev-custom-field='askWhen']");
   if (!group) return;
@@ -4510,12 +4438,10 @@ function jevCustomAskWhenShown(form, at, rules) {
   jevCustomWordsCounted(form, rules);
 }
 
-/* The words the drawer holds, in the order they were put in. */
 function jevCustomWordsOf(form) {
   return [...form.querySelectorAll("[data-jev-custom-words] .jev-custom-word")].map((chip) => chip.dataset.word);
 }
 
-/* How many words of the most, and 「넣기」 off at the most. */
 function jevCustomWordsCounted(form, rules) {
   const most = rules.askWhen?.wordsMost ?? 0;
   const held = jevCustomWordsOf(form).length;
@@ -4523,8 +4449,7 @@ function jevCustomWordsCounted(form, rules) {
   form.querySelector("[data-jev-custom-word-add]").disabled = most > 0 && held >= most;
 }
 
-/* When the drawer says the decision asks, as the store keeps it: nothing
- * where an agent asks by name, 「고친 파일이 있을 때만」 only at a turn's end. */
+/* Ignore hidden filters. Agent requests are explicit and only turn end has an edit signal. */
 function jevCustomAskWhenOf(form) {
   const at = form.querySelector("[name='at']:checked")?.value ?? "";
   if (at === "agent_asks") return { words: [], edited: false };
@@ -4538,9 +4463,6 @@ function jevCustomDrawerState(form) {
   return JSON.stringify({ draft: jevCustomDraftOf(form), askWhen: jevCustomAskWhenOf(form), typed });
 }
 
-/* Put the field's word in as core keeps one — trimmed, its inner spaces one
- * — once; one too long or holding a control character is said at the field
- * and not put in. */
 function jevCustomAddWord(form) {
   const rules = jevCustomRules();
   const input = form.querySelector("[name='askWhen']");
@@ -4563,8 +4485,6 @@ function jevCustomAddWord(form) {
   jevCustomWordsMoved(form, rules);
 }
 
-/* The words moved: how many are held, and an unsaved notice said before is
- * said again only at the next close. */
 function jevCustomWordsMoved(form, rules) {
   jevCustomWordsCounted(form, rules);
   if (!jevCustomDrawer) return;
@@ -4573,15 +4493,12 @@ function jevCustomWordsMoved(form, rules) {
   jevCustomAskWhenRetold();
 }
 
-/* A save the store refused for what was said of when it asks keeps 「저장」
- * off until core's check is asked again: once the words or the box move,
- * it is, and 「저장」 is judged anew. */
+/* Filters bypass draft validation unless a previous save rejected one. */
 function jevCustomAskWhenRetold() {
+  jevCustomFieldsShown(el("jev-custom-form"));
   if (jevCustomDrawer?.check?.refusals?.some((one) => one.field === "askWhen")) jevCustomCheckSoon(0);
 }
 
-/* 「넣기」 puts the field's word in; a chip's × takes its word away and hands
- * the keyboard to the field. */
 function jevCustomWordPressed(button) {
   const form = el("jev-custom-form");
   const rules = jevCustomRules();
@@ -4595,49 +4512,64 @@ function jevCustomWordPressed(button) {
   jevCustomWordsMoved(form, rules);
 }
 
-/* What stands in the drawer for the choices made: the act-from line in
- * words, the folders to pick from only when the person picks, and each
- * count of what was written against its bound. */
 function jevCustomFieldsShown(form) {
   const share = form.querySelector("[name='actFrom']");
   form.querySelector(".jev-custom-share").textContent = t("jev.custom.actsFrom", "확신 {{share}} 이상", { share: jevPercent(Number(share.value)) });
   form.querySelector(".jev-custom-folders").hidden = form.querySelector("[name='folders']:checked")?.value !== "chosen";
+  const draft = jevCustomDraftOf(form);
+  const limit = form.querySelector(".jev-custom-limits");
+  say(limit, () => {
+    const filters = jevCustomAskWhenOf(form);
+    const when = draft.at === "agent_asks" ? t("jev.custom.asksAgent", "에이전트가 부를 때마다")
+      : filters.words.length || filters.edited ? t("jev.custom.filtered", "조건 일치 시") : t("jev.custom.asksAlways", "매번 묻기");
+    const scope = draft.folders === null ? t("jev.custom.everyFolder", "동의한 모든 폴더")
+      : draft.folders.length === 1 ? draft.folders[0] : t("jev.custom.someFolders", "고른 폴더 {{count}}곳", { count: jevCount(draft.folders.length) });
+    return [draft.reads.map((input) => jevCustomSay("input", input)).join(", "), scope, when,
+      t("jev.custom.limitSummary", "확신 {{share}} 이상 · 시간당 {{count}}회", { share: jevPercent(draft.actFrom), count: jevCount(draft.maxPerHour) })].join(" · ");
+  });
 }
 
-/* Open the drawer on `kept` — a decision the store keeps — or on a new one,
- * with the keyboard in its name; `opener` takes the keyboard back, and the
- * part's own 「새 결정」 does when the opener is gone. */
 function openJevCustomDrawer(kept, opener, { at = "" } = {}) {
   const rules = jevCustomRules();
   if (!rules || jevCustomDrawer) return;
   const form = el("jev-custom-form");
   const view = opener?.closest(".jev-view") ?? null;
-  jevCustomDrawer = { kept, view, opened: "", check: null, timer: null, wanted: 0, warned: false, saving: false };
-  say(el("jev-custom-title"), () => (kept ? t("jev.custom.editTitle", "결정 고치기") : t("jev.custom.newTitle", "새 결정")));
+  jevCustomDrawer = { kept, view, opened: "", check: null, timer: null, wanted: 0, warned: false, saving: false,
+    answers: new Map(), inputs: new Map() };
+  say(el("jev-custom-title"), () => (kept ? t("jev.custom.editTitle", "판단 편집") : t("jev.custom.newTitle", "새 판단")));
+  say(el("jev-custom-save"), () => kept ? t("app.save", "저장") : t("jev.custom.saveRecording", "기록만으로 저장"));
+  el("jev-custom-fix").hidden = true;
   el("jev-custom-delete").hidden = !kept;
   el("jev-custom-unsaved").hidden = true;
   jevCustomFormOf(form, kept?.draft ?? jevCustomBlank(rules), rules, kept?.askWhen ?? {});
+  form.scrollTop = 0;
   jevCustomDrawer.opened = jevCustomDrawerState(form);
   showModal(el("jev-custom-scrim"), {
     opener,
     fallback: () => view?.querySelector("[data-jev-custom-new]") ?? null,
   });
-  // A row's 「말 고치기」 opens the drawer at its words, the keyboard in the field.
+  // Open a folded group before putting focus inside it.
   if (at === "askWhen") {
+    form.querySelector(".jev-custom-fold").open = true;
     requestAnimationFrame(() => {
       form.querySelector("[data-jev-custom-field='askWhen']")?.scrollIntoView({ block: "start" });
       form.querySelector("[name='askWhen']")?.focus();
     });
   }
-  jevCustomCheckSoon(0);
+  if (kept) jevCustomCheckSoon(0);
+  else {
+    // Opening an empty form must not ask core to reject every blank.
+    form.setAttribute("aria-busy", "false");
+    form.querySelector("[data-jev-custom-field='line']").hidden = true;
+    form.querySelector("[data-jev-custom-questions]").closest("details").hidden = true;
+    el("jev-custom-save").disabled = true;
+  }
 }
 
-/* Close the drawer — 「닫기」's road, 「취소」's and Esc's (`MODAL_SPECS`):
- * words not saved hold it open once and say so, and a second close lets them
- * go. */
+/* Closing a dirty editor takes a second press. Any edit clears that warning. */
 function closeJevCustomDrawer({ saved = false } = {}) {
   const drawer = jevCustomDrawer;
-  if (!drawer) return;
+  if (!drawer || drawer.saving) return;
   const unsaved = !saved && jevCustomDrawerState(el("jev-custom-form")) !== drawer.opened;
   if (unsaved && !drawer.warned) {
     drawer.warned = true;
@@ -4645,18 +4577,18 @@ function closeJevCustomDrawer({ saved = false } = {}) {
     return;
   }
   window.clearTimeout(drawer.timer);
+  el("jev-custom-fix").onclick = null;
   jevCustomDrawer = null;
   hideModal(el("jev-custom-scrim"));
 }
 
-/* A change in the drawer: a kind or a point chosen anew redraws the fields
- * it decides, and core's check is asked again after a pause. */
 function jevCustomEdited(event) {
   const drawer = jevCustomDrawer;
   if (!drawer) return;
   const form = el("jev-custom-form");
   const rules = jevCustomRules();
   const target = event.target;
+  target.dataset.visited = "true";
   drawer.warned = false;
   el("jev-custom-unsaved").hidden = true;
   // When it asks is not in the draft core checks: a word typed or the box
@@ -4666,18 +4598,31 @@ function jevCustomEdited(event) {
     jevCustomAskWhenRetold();
     return;
   }
-  if (target.name === "kind") jevCustomAnswerFields(form, jevCustomBlankAnswer(target.value, rules), rules);
+  if (target.name === "kind") {
+    const old = jevCustomAnswerOf(form);
+    drawer.answers.set(old.kind, old);
+    jevCustomAnswerFields(form, drawer.answers.get(target.value) ?? jevCustomBlankAnswer(target.value, rules), rules);
+  }
   if (target.name === "at") {
+    const holder = form.querySelector("[data-jev-custom-field='reads']");
+    drawer.inputs.set(holder.dataset.point, [...holder.querySelectorAll("input:checked")].map((box) => box.value));
     const point = rules.points.find((one) => one.at === target.value);
-    jevCustomPointFields(form, target.value, point ? [...point.inputs] : [], rules);
+    jevCustomPointFields(form, target.value, drawer.inputs.get(target.value) ?? point.inputs, rules);
   }
   if (target.name === "actFrom") target.value = String(Math.round(Number(target.value) * 100) / 100);
-  jevCustomFieldsShown(form);
+  if (["at", "actFrom", "maxPerHour", "reads", "folder", "folders"].includes(target.name)) jevCustomFieldsShown(form);
   jevCustomCheckSoon();
 }
 
-/* Add an option or a level, or take one away. */
 function jevCustomOptionPressed(event) {
+  if (event.target.closest("[data-jev-custom-sample]") && jevCustomDrawer) {
+    const form = el("jev-custom-form");
+    if (!jevCustomCanFill(form)) return;
+    for (const node of form.querySelectorAll("[data-i18n-placeholder]:not([name='askWhen'])")) node.value = node.placeholder;
+    form.elements.namedItem("question").focus();
+    jevCustomEdited({ target: form.elements.namedItem("question") });
+    return;
+  }
   const word = event.target.closest("[data-jev-custom-word-add], [data-jev-custom-word-remove]");
   if (word && jevCustomDrawer) {
     jevCustomWordPressed(word);
@@ -4706,12 +4651,17 @@ function jevCustomOptionPressed(event) {
   jevCustomCheckSoon();
 }
 
-/* Ask core's check after `after` ms; the drawer is busy, and its save off,
- * until the answer to the newest change is painted. */
+/* Only the latest check can enable saving. */
 function jevCustomCheckSoon(after = JEV_CUSTOM_CHECK_MS) {
   const drawer = jevCustomDrawer;
   if (!drawer) return;
-  paintJevInputPreview(el("jev-custom-form"));
+  const form = el("jev-custom-form");
+  // Keep an outdated example out of sight while the latest check is pending.
+  form.querySelector("[data-jev-custom-field='line']").hidden = true;
+  form.querySelector("[data-jev-custom-questions]").closest("details").hidden = true;
+  el("jev-custom-fix").hidden = true;
+  form.querySelector("[data-jev-custom-sample]").hidden = !jevCustomCanFill(form);
+  paintJevInputPreview(form);
   drawer.wanted += 1;
   const wanted = drawer.wanted;
   el("jev-custom-form").setAttribute("aria-busy", "true");
@@ -4734,37 +4684,63 @@ async function jevCustomCheck(drawer, wanted) {
   form.setAttribute("aria-busy", "false");
 }
 
-/* Core's check, said in the drawer: each refusal in words with the control
- * it points at marked, the new-version notice while an edit is a new
- * version, the line an agent reads and the question as core would send it —
- * and 「저장」 on only when nothing is refused. */
 function paintJevCustomCheck(form, check) {
   const drawer = jevCustomDrawer;
   const rules = jevCustomRules();
-  for (const marked of form.querySelectorAll("[aria-invalid]")) marked.removeAttribute("aria-invalid");
+  for (const marked of form.querySelectorAll("[aria-invalid]:not([name='askWhen'])")) marked.removeAttribute("aria-invalid");
   for (const marked of form.querySelectorAll("[data-refused]")) delete marked.dataset.refused;
   const said = form.querySelector("[data-jev-custom-refusals]");
-  said.replaceChildren(...check.refusals.map((refusal) => {
+  said.replaceChildren();
+  let firstMissing;
+  let firstError;
+  for (const refusal of check.refusals) {
+    const field = jevCustomMark(form, refusal);
+    // Core decides validity. Guide someone through untouched blanks without
+    // painting them all red when they type the first letter of their name.
+    if (!drawer.kept && field?.matches("textarea, input[type='text']") && !field.value && !field.dataset.visited) {
+      firstMissing ??= field;
+      continue;
+    }
+    firstError ??= field;
     const item = jevNode("li", "jev-custom-refusal");
     item.dataset.jevCustomRefusal = refusal.word;
-    say(item, () => jevCustomRefusalWords(refusal, jevCustomRules() ?? rules));
-    jevCustomMark(form, refusal);
-    return item;
-  }));
+    const message = field ? jevNode("button", "settings-jev-link") : item;
+    if (field) {
+      message.type = "button";
+      message.addEventListener("click", () => {
+        const fold = field.closest("details");
+        if (fold) fold.open = true;
+        field.focus();
+      });
+      item.append(message);
+    }
+    say(message, () => jevCustomRefusalWords(refusal, jevCustomRules() ?? rules));
+    said.append(item);
+  }
   if (check.failure) said.append(jevNode("li", "jev-custom-refusal", document.createTextNode(check.failure)));
   said.hidden = said.childElementCount === 0;
+  const fix = el("jev-custom-fix");
+  fix.hidden = said.hidden && !firstMissing;
+  fix.onclick = () => {
+    const field = firstError ?? firstMissing ?? said;
+    const fold = field.closest("details");
+    if (fold) fold.open = true;
+    field.scrollIntoView({ block: "nearest" });
+    field.focus();
+  };
+  say(fix, () => !said.hidden ? t("jev.custom.fix", "오류 확인") : t("jev.custom.missingField", "빈 항목으로 이동"));
   form.querySelector("[data-jev-custom-version]").hidden = !drawer.kept || !check.version || check.version === drawer.kept.version;
   const line = form.querySelector("[data-jev-custom-line]");
-  line.textContent = check.line ?? "";
-  line.closest("[data-jev-custom-field]").hidden = !check.line;
-  form.querySelector("[data-jev-custom-questions]").textContent = check.questions ? JSON.stringify(check.questions, null, 2) : "";
-  el("jev-custom-save").disabled = check.refusals.length > 0 || Boolean(check.failure) || drawer.saving;
+  const valid = !check.failure && !check.refusals.length;
+  line.textContent = valid && check.line ? check.line : "";
+  line.closest("[data-jev-custom-field]").hidden = !line.textContent;
+  const raw = form.querySelector("[data-jev-custom-questions]");
+  raw.textContent = valid && check.questions ? JSON.stringify(check.questions, null, 2) : "";
+  raw.closest("details").hidden = !raw.textContent;
+  el("jev-custom-save").disabled = !valid || drawer.saving;
 }
 
-/* Mark the control a refusal points at — the field core names (its
- * `Field::word`, which the drawer's controls are named by), in the option or
- * level it names, else the control or the part of the drawer the markup puts
- * its rule under (`data-jev-refusal-at`). */
+/* Resolve core's field name within the matching option or level. */
 function jevCustomMark(form, refusal) {
   const rows = [...form.querySelectorAll("[data-jev-custom-option]")];
   const option = rows.find((row) => row.querySelector("[name='option_name']")?.value === refusal.option);
@@ -4774,18 +4750,21 @@ function jevCustomMark(form, refusal) {
   if (!at) return;
   const control = (within ?? form).querySelector(
     `textarea[name="${at}"], input[name="${at}"]:not([type="checkbox"]):not([type="radio"])`);
+  if (control && !control.value && !jevCustomDrawer?.kept && !control.dataset.visited) return control;
   control?.setAttribute("aria-invalid", "true");
   const part = control?.closest("[data-jev-custom-field]") ?? form.querySelector(`[data-jev-custom-field="${at}"]`);
-  if (part) part.dataset.refused = "";
+  if (!part) return null;
+  part.dataset.refused = "";
+  const fold = part.closest("details");
+  if (fold) fold.open = true;
+  return control ?? part.querySelector("input:not(:disabled), textarea");
 }
 
-/* Keep the drawer's draft: a new decision recording before anything acts on
- * it, an edit as its next version with its mode kept — both core's store's
- * doing. A refusal the store finds is said where the check's are. */
+/* The store starts a new decision in recording mode and preserves the mode of an edit. */
 async function saveJevCustomDrawer() {
   const drawer = jevCustomDrawer;
   const save = el("jev-custom-save");
-  if (!drawer || save.disabled) return;
+  if (!drawer || drawer.saving || save.disabled) return;
   // A word typed and not yet put in is put in first, as 「넣기」 would; one
   // refused stays in its field, said there, and nothing is saved.
   const typed = el("jev-custom-form").querySelector("[name='askWhen']");
@@ -4795,13 +4774,16 @@ async function saveJevCustomDrawer() {
   }
   drawer.saving = true;
   save.disabled = true;
-  const draft = jevCustomDraftOf(el("jev-custom-form"));
-  const askWhen = jevCustomAskWhenOf(el("jev-custom-form"));
+  const form = el("jev-custom-form");
+  const draft = jevCustomDraftOf(form);
+  const askWhen = jevCustomAskWhenOf(form);
+  form.inert = true;
+  el("jev-custom-delete").disabled = true;
   try {
     jevCustom = await invoke("save_custom_decision", { draft, askWhen });
   } catch (failure) {
-    drawer.saving = false;
     if (jevCustomDrawer !== drawer) return;
+    drawer.saving = false;
     if (Array.isArray(failure?.refusals) && failure.refusals.length > 0) {
       drawer.check = { ...(drawer.check ?? { version: null, questions: null, line: null }), refusals: failure.refusals };
       paintJevCustomCheck(el("jev-custom-form"), drawer.check);
@@ -4810,32 +4792,40 @@ async function saveJevCustomDrawer() {
       save.disabled = false;
     }
     return;
+  } finally {
+    drawer.saving = false;
+    form.inert = false;
+    el("jev-custom-delete").disabled = false;
   }
-  drawer.saving = false;
   paintJevViews();
-  if (jevCustomDrawer === drawer) closeJevCustomDrawer({ saved: true });
+  if (jevCustomDrawer === drawer) {
+    closeJevCustomDrawer({ saved: true });
+    // Bring the newly saved row's mode and next step into view.
+    const saved = jevCustom.decisions.find((item) => draft.id ? item.draft.id === draft.id : item.draft.name === draft.name.trim());
+    if (saved && !draft.id) {
+      const row = [...(drawer.view?.querySelectorAll("[data-jev-custom-row]") ?? [])]
+        .find((item) => item.dataset.jevCustomRow === saved.draft.id);
+      row?.scrollIntoView({ block: "nearest" });
+    }
+    if (jevViewsShowing()) void loadJevNumbers({ recent: true });
+  }
   toast(draft.id
-    ? t("jev.custom.saved", "결정을 저장했습니다: 「{{name}}」", { name: draft.name })
-    : t("jev.custom.made", "새 결정을 만들었습니다: 「{{name}}」. 기록만으로 시작합니다.", { name: draft.name }));
+    ? t("jev.custom.saved", "‘{{name}}’ 판단을 저장했습니다.", { name: draft.name })
+    : t("jev.custom.made", "‘{{name}}’ 판단을 기록만으로 저장했습니다.", { name: draft.name }));
 }
 
-/* Ask once before `kept` is deleted: it cannot be undone. `opener` — the row's 「삭제」 or the
- * drawer's — takes the keyboard back if the person keeps it. */
 function openJevCustomDelete(kept, opener) {
   jevCustomDeleting = { kept, view: opener?.closest(".jev-view") ?? jevCustomDrawer?.view ?? null };
-  say(el("jev-custom-delete-title"), () => t("jev.custom.deleteTitle", "「{{name}}」 결정을 지울까요?", { name: kept.draft.name }));
+  say(el("jev-custom-delete-title"), () => t("jev.custom.deleteTitle", "‘{{name}}’ 판단을 지울까요?", { name: kept.draft.name }));
   say(el("jev-custom-delete-body"), () => t("jev.custom.deleteBody", "지우면 되돌릴 수 없습니다."));
   showModal(el("jev-custom-delete-scrim"), { opener, animated: true });
 }
 
-/* Close the delete question and only it — the drawer under it stays. */
 function closeJevCustomDelete() {
   jevCustomDeleting = null;
   hideModal(el("jev-custom-delete-scrim"));
 }
 
-/* 「지우기」: the drawer on the decision closes and the store deletes it for
- * good, with one line to say so. */
 async function confirmJevCustomDelete() {
   const asked = jevCustomDeleting;
   if (!asked) return;
@@ -4851,12 +4841,12 @@ async function confirmJevCustomDelete() {
   if (jevCustomDrawer?.kept?.draft.id === asked.kept.draft.id) closeJevCustomDrawer({ saved: true });
   if (!(await jevCustomChange(() => invoke("delete_custom_decision", { id: asked.kept.draft.id })))) return;
   if (document.activeElement === null || document.activeElement === document.body) {
-    // The row that left took the focus with it: the part's 「새 결정」, or the switch line's when the list is empty.
+    // The row that left took the focus with it: the part's 「새 판단」, or the switch line's when the list is empty.
     const next = [...(asked.view?.querySelectorAll("[data-jev-custom-new], [data-jev-custom-guide]") ?? [])]
       .find((one) => !one.hidden && !one.closest("[hidden]"));
     next?.focus({ preventScroll: true });
   }
-  toast(t("jev.custom.deleted", "결정을 지웠습니다: 「{{name}}」", { name: asked.kept.draft.name }));
+  toast(t("jev.custom.deleted", "‘{{name}}’ 판단을 지웠습니다.", { name: asked.kept.draft.name }));
 }
 
 el("jev-custom-close").addEventListener("click", () => closeJevCustomDrawer());
@@ -5251,8 +5241,8 @@ async function saveJevBuiltinEditor() {
 function openJevBuiltinDelete(id, opener) {
   const name = jevSeatName(id);
   jevCustomDeleting = { kind: "builtin", id, name, expected: structuredClone(jevBuiltinSaved(id)), view: opener.closest(".jev-view") };
-  say(el("jev-custom-delete-title"), () => t("jev.custom.deleteTitle", "「{{name}}」 결정을 지울까요?", { name }));
-  say(el("jev-custom-delete-body"), () => t("jev.builtin.deleteBody", "삭제하면 이 결정의 판단 요청이 중지됩니다. 되돌릴 수 없습니다. 전체 기능을 다시 켜도 이 결정은 돌아오지 않습니다."));
+  say(el("jev-custom-delete-title"), () => t("jev.custom.deleteTitle", "‘{{name}}’ 판단을 지울까요?", { name }));
+  say(el("jev-custom-delete-body"), () => t("jev.builtin.deleteBody", "삭제하면 이 결정의 판단 요청이 중지됩니다. 되돌릴 수 없습니다. 전체 기능을 다시 켜도 이 판단은 돌아오지 않습니다."));
   showModal(el("jev-custom-delete-scrim"), { opener, animated: true });
 }
 
@@ -5274,7 +5264,7 @@ async function deleteJevBuiltin(asked) {
       if (!next.matches("button, a, [tabindex]")) next.tabIndex = -1;
       next.focus({ preventScroll: true });
     }
-    toast(t("jev.custom.deleted", "결정을 지웠습니다: 「{{name}}」", { name: asked.name }));
+    toast(t("jev.custom.deleted", "‘{{name}}’ 판단을 지웠습니다.", { name: asked.name }));
   } catch (error) { toast(jevBuiltinFailure(error), "halt"); }
 }
 

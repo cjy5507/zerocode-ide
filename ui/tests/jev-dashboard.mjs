@@ -415,6 +415,12 @@ export function jevDashboardFixture(real = null) {
   };
   const refusal = (word, extra = {}) => ({ word, field: null, line: null, option: null, level: null, ...extra });
   const refusalsOf = (draft) => [
+    ...(!draft.name.trim() ? [refusal("name_length")] : []),
+    ...(!draft.question.trim() ? [refusal("question_length")] : []),
+    ...(!draft.reads.length ? [refusal("reads")] : []),
+    ...(draft.folders?.length === 0 ? [refusal("folders")] : []),
+    ...(draft.answer.kind === "yes_no" ? ["yes", "no"].filter((field) => !draft.answer[field].trim())
+      .map((field) => refusal("meaning_length", { field })) : []),
     ...String(draft.question ?? "").split("\n").flatMap((line, at) => (/^authorization:\s*bearer\s/i.test(line.trim())
       ? [refusal("secret_line", { field: "question", line: at + 1 })] : [])),
     ...(store.decisions.some((kept) => kept.draft.name.trim() === draft.name.trim() && kept.draft.id !== draft.id)
@@ -2000,6 +2006,25 @@ export async function testJevConnection(browser, origin, ok) {
     await page.evaluate(() => el("nav-jev").click());
     await page.waitForFunction(() => document.querySelector('#jev-view [data-jev-dash-row] [data-jev-fact="week"]')?.textContent === "50");
     await settlePaint(page);
+    const off = await page.evaluate(async () => {
+      const on = typesafeState.jev;
+      const before = window.__COUNTS__.preflight_judgment_provider ?? 0;
+      typesafeState.jev = { ...on, on: false };
+      jevConnection = null;
+      paintJevViews();
+      await window.__PAINTED__();
+      const result = {
+        idle: (window.__COUNTS__.preflight_judgment_provider ?? 0) - before,
+        state: document.querySelector("#jev-view .jev-connection-state").textContent,
+      };
+      document.querySelector("#jev-view [data-jev-connection-check]").click();
+      await window.__PAINTED__();
+      result.manual = (window.__COUNTS__.preflight_judgment_provider ?? 0) - before;
+      typesafeState.jev = on;
+      return result;
+    });
+    ok("a disabled decision model waits for an explicit connection check", off.idle === 0
+      && off.state === "확인 안 됨" && off.manual === 1, JSON.stringify(off));
     const company = { id: "c-acme", generation: 1, model: "acme-router" };
     const connect = (provider, answer, extra = {}) => page.evaluate(async ({ provider, answer, extra }) => {
       window.__ANSWER__.preflight_judgment_provider = () => answer;
@@ -2042,7 +2067,7 @@ export async function testJevConnection(browser, origin, ok) {
           calibration,
         ].join("|")
         && written.fix === "답 토큰 확률로 바꾸기" && written.state === "제대로 이어지지 않음 · 2가지" && written.tone === "wait"
-        && written.note === "이 판단 모델로는 어떤 기능도 적용하지 않고 기록만 합니다.",
+        && written.note === "이 모델의 확률로는 기능을 자동 적용으로 전환할 수 없습니다. 개별 판단의 사용 방식도 확인하세요.",
       JSON.stringify(written));
     const opened = await page.evaluate(async () => {
       const prevState = modelConnectionsController.state;
@@ -3167,11 +3192,41 @@ async function testJevReview(page, ok) {
     !keyboard.error && keyboard.focused && keyboard.scrolled && keyboard.terminalKeys === 0, JSON.stringify(keyboard));
 }
 
+/* Exercise the actual form. Changing a radio is not permission to forget
+ * criteria or re-select inputs a person excluded at another point. */
+export function jevDraftRoundTrip() {
+  const form = document.getElementById("jev-custom-form");
+  const get = (name) => form.elements.namedItem(name);
+  const select = (value) => form.querySelector('input[value="' + value + '"]').click();
+  const visible = () => ["name", "question", "yes", "no"].map((name) => get(name).value);
+  const sample = visible();
+  const original = get("at").value;
+  select("choice");
+  const option = form.querySelector('[name="option_name"]');
+  option.value = "Investigation";
+  option.dispatchEvent(new Event("input", { bubbles: true }));
+  select("score");
+  select("choice");
+  const kept = form.querySelector('[name="option_name"]').value === "Investigation";
+  select("yes_no");
+  select("turn_end");
+  select("evidence");
+  select("before_command");
+  select("turn_end");
+  const narrowed = !form.querySelector('[name="reads"][value="evidence"]').checked;
+  select(original);
+  return {
+    filled: sample.every(Boolean), kept, narrowed,
+    back: JSON.stringify(sample) === JSON.stringify(visible()) && get("at").value === original,
+    writes: window.__JEV__.custom.saves.length + window.__JEV__.custom.modes.length,
+  };
+}
+
 /* A person's own decisions on the dashboard (t-62170 stage 3, DESIGN 3):
- * with none, no new line — only 「새 결정」 on the switch line; with some, a
+ * with none, no new line — only 「새 판단」 on the switch line; with some, a
  * part between the charts and the built-in table. A decision is made, refused
  * at a secret line, edited into a new version with its mode kept, deleted
- * behind one question with an undo and a trash, switched between modes, held
+ * after one confirmation, switched between modes, held
  * to the store's limit, and reached from the keyboard. Every number the page
  * says is the fixture's (`customDecisions`, none of them core's) and every
  * refusal the check's. With `JEV_CUSTOM_SHOTS` naming a folder, each state is
@@ -3269,8 +3324,8 @@ export async function testJevCustomDecisions(browser, origin, ok) {
       guide.style.display = "";
       return seen;
     });
-    ok("a person with no decisions sees no new line: 「새 결정」 stands on the switch line, and the first built-in row stands where it would without it",
-      empty.asked > 0 && empty.guide && !empty.part && empty.onSwitchLine && empty.level && empty.words.includes("새 결정")
+    ok("a person with no decisions sees no new line: 「새 판단」 stands on the switch line, and the first built-in row stands where it would without it",
+      empty.asked > 0 && empty.guide && !empty.part && empty.onSwitchLine && empty.level && empty.words.includes("새 판단")
         && empty.withGuide.top === empty.withoutGuide.top && empty.withGuide.tall === empty.withoutGuide.tall,
       JSON.stringify(empty));
     await picture("empty", true);
@@ -3293,14 +3348,34 @@ export async function testJevCustomDecisions(browser, origin, ok) {
         lastLine: window.__JEV__.custom.lines.at(-1) ?? "",
       };
     });
-    ok("「새 결정」 opens the drawer as the window's top modal, the keyboard in its name and every default the settings answer's",
-      opened.open && opened.top === "jev-custom-scrim" && opened.focus && opened.title === "새 결정"
+    ok("「새 판단」 opens the drawer as the window's top modal, the keyboard in its name and every default the settings answer's",
+      opened.open && opened.top === "jev-custom-scrim" && opened.focus && opened.title === "새 판단"
         && opened.kind.join() === rules.kinds[0] && opened.at.join() === rules.points[0].at
         && opened.reads.join() === rules.points[0].inputs.join() && opened.folders.join() === "consented"
         && opened.actFrom.join() === [rules.actFromDefault, rules.actFrom.least, rules.actFrom.most].join()
         && opened.hourly.join() === [rules.hourlyDefault, rules.hourly.least, rules.hourly.most].join(),
       JSON.stringify(opened));
 
+    const initial = await page.evaluate(() => {
+      const form = el("jev-custom-form");
+      return {
+        checked: window.__JEV__.custom.checks, disabled: el("jev-custom-save").disabled,
+        invalid: form.querySelectorAll("[aria-invalid]").length,
+        details: form.querySelector(".jev-custom-fold")?.open,
+        scope: form.querySelector(".jev-custom-limits")?.textContent,
+        settings: !!el("jev-new-decision") && !el("jev-new-decision").closest("details"),
+      };
+    });
+    ok("a blank decision opens without a validation request or red fields and exposes the scope before expanding",
+      initial.checked === 0 && initial.disabled && !initial.invalid && initial.details === false && initial.settings
+        && initial.scope?.includes(String(rules.hourlyDefault)) && initial.scope.includes("동의한 모든 폴더"),
+      JSON.stringify(initial));
+    await press("#jev-custom-form [data-jev-custom-sample]");
+    await checked();
+    const example = await page.evaluate(jevDraftRoundTrip);
+    ok("the example fills just the question and criteria, answer edits and input restrictions survive a round trip",
+      example.filled && example.kept && example.narrowed && example.back && !example.writes,
+      JSON.stringify(example));
     const first = { name: "릴리스 노트가 필요한가", question: "이번 턴의 변경이 사용자에게 보이는 동작을 바꿨나요?", yes: "보이는 동작이 바뀌었다", no: "바뀌지 않았다" };
     const firstChecked = await fill(first);
     const previewed = await page.evaluate(() => ({
@@ -3327,18 +3402,20 @@ export async function testJevCustomDecisions(browser, origin, ok) {
         selects: row?.querySelectorAll("select").length ?? null,
         group: row?.querySelector("[data-jev-custom-mode]")?.getAttribute("role") ?? null,
         focus: document.activeElement?.matches?.("#jev-view [data-jev-custom-new]") ?? false,
+        next: row?.querySelector(".jev-custom-next")?.textContent ?? "",
       };
     });
     const sent = made.sent ?? {};
     ok("saving a new decision asks the store once with the draft as written, and its line stands at 「기록만」 on radios, not a select",
       madeClosed && made.saves === 1 && made.checks > 0 && made.name === first.name
-        && made.mode === made.recording && made.modeWords === "기록만" && made.selects === 0 && made.group === "radiogroup"
+        && made.mode === made.recording && made.modeWords === "기록만" && made.next.includes("켜짐")
+        && made.selects === 0 && made.group === "radiogroup"
         && (sent.id ?? null) === null && sent.name === first.name && sent.question === first.question
         && sent.answer?.kind === rules.kinds[0] && sent.answer?.yes === first.yes && sent.answer?.no === first.no
         && sent.at === rules.points[0].at && sent.reads?.join() === rules.points[0].inputs.join()
         && sent.folders === null && sent.actFrom === rules.actFromDefault && sent.maxPerHour === rules.hourlyDefault,
       JSON.stringify({ madeClosed, ...made }));
-    ok("closing the drawer after the first save hands the keyboard to the part's own 「새 결정」", made.focus, JSON.stringify({ focus: made.focus }));
+    ok("closing the drawer after the first save hands the keyboard to the part's own 「새 판단」", made.focus, JSON.stringify({ focus: made.focus }));
 
     const placed = await page.evaluate(async () => {
       await window.__PAINTED__();
@@ -3363,7 +3440,7 @@ export async function testJevCustomDecisions(browser, origin, ok) {
         every: part?.querySelector("[data-jev-custom-every]")?.textContent.trim() ?? "",
       };
     });
-    ok("with a decision the part stands between the strip and the built-in table, starting on the first screen, and no second 「새 결정」 on the switch line",
+    ok("with a decision the part stands between the strip and the built-in table, starting on the first screen, and no second 「새 판단」 on the switch line",
       placed.part && !placed.guide && placed.afterStrip && placed.beforeTable && placed.firstScreen
         && placed.count.includes(String(rules.decisionsMax)) && placed.every.includes(String(rules.hourlyAll)),
       JSON.stringify(placed));
@@ -3450,7 +3527,7 @@ export async function testJevCustomDecisions(browser, origin, ok) {
     ok("each decision says what it did today and this week — asked, handed its line, refused by its hour — and its last answer and when",
       figureSaid("first", "rows").startsWith("3 · 12") && figureSaid("first", "rows").includes("시간 초과 1")
         && figureSaid("first", "applied") === "1 · 5" && figureSaid("first", "hourFull") === "1 · 4"
-        && /^예 · \d+분 전$/.test(figureSaid("first", "latest")),
+        && /^예 · \d+분 전/.test(figureSaid("first", "latest")) && figureSaid("first", "latest").includes("확신도 82% · 적용됨"),
       JSON.stringify(did));
     ok("a decision never asked says so in words, its figures zero rather than blank",
       figureSaid("second", "rows") === "0 · 0" && figureSaid("second", "applied") === "0 · 0" && figureSaid("second", "hourFull") === "0 · 0"
@@ -3755,6 +3832,7 @@ export async function testJevCustomDecisions(browser, origin, ok) {
     await drawerOpen();
     await checked();
     await page.locator('#jev-custom-form [name="at"][value="turn_end"]').check();
+    await page.evaluate(() => { el("jev-custom-form").querySelector(".jev-custom-fold").open = true; });
     await checked();
     const atEnd = await groupSeen();
     await page.locator('#jev-custom-form [name="askEdited"]').check();
@@ -3792,7 +3870,8 @@ export async function testJevCustomDecisions(browser, origin, ok) {
     }), secondId);
     ok("a decision an agent asks by name has no words part — the drawer says it is never filtered — and saves none",
       !atAgent.field && !atAgent.edited && atAgent.agent && JSON.stringify(agentSaved.sent) === JSON.stringify({ words: [], edited: false })
-        && JSON.stringify(agentSaved.kept) === "{}" && agentSaved.line.includes("에이전트가 부를 때마다") && !agentSaved.press,
+        && JSON.stringify(agentSaved.kept) === "{}" && agentSaved.line.includes("에이전트가 부를 때마다")
+        && agentSaved.line.includes("zo jev decide") && agentSaved.line.includes("--context") && !agentSaved.press,
       JSON.stringify({ atAgent, agentSaved }));
 
     // With a feature's drawer open the decisions' buttons stay in reach
@@ -3850,8 +3929,8 @@ export async function testJevCustomDecisions(browser, origin, ok) {
       return { shown: Boolean(node) && node.getClientRects().length > 0, text: node?.textContent.trim() ?? "" };
     });
     ok("「편집」 opens the decision as written, and a change says saving makes a new version with earlier records kept apart",
-      editing.title === "결정 고치기" && editing.name === first.name && editing.question === first.question && !editing.notice
-        && editing.remove && versioned && notice.shown && notice.text.includes("새 판"),
+      editing.title === "판단 편집" && editing.name === first.name && editing.question === first.question && !editing.notice
+        && editing.remove && versioned && notice.shown && notice.text.includes("새 버전"),
       JSON.stringify({ editing, versioned, notice }));
     await picture("drawer-version");
     const savedBefore = await page.evaluate(() => window.__JEV__.custom.saves.length);
@@ -3964,7 +4043,7 @@ export async function testJevCustomDecisions(browser, origin, ok) {
       };
     }, secondName);
     ok("「지우기」 deletes it through the store; the toast is one line with no button, and no fold, restore button or undo mark is left",
-      deleted.deletes.join() === secondId && !deleted.confirm && deleted.said.some((line) => line.includes("결정을 지웠습니다"))
+      deleted.deletes.join() === secondId && !deleted.confirm && deleted.said.some((line) => line.includes("판단을 지웠습니다"))
         && deleted.actions === 0 && deleted.undo === 0 && deleted.fold === 0 && deleted.restore === 0 && !deleted.restoreWord,
       JSON.stringify(deleted));
     ok("the deleted decision's name is on no part of the screen once its toast is gone", !deleted.onScreen, JSON.stringify(deleted));
@@ -3974,7 +4053,7 @@ export async function testJevCustomDecisions(browser, origin, ok) {
       return { tag: now?.tagName ?? null, id: now?.id ?? "", inView: !!now?.closest("#jev-view"),
         onNewDecision: !!now?.matches("[data-jev-custom-new], [data-jev-custom-guide]") };
     });
-    ok("focus lands on the part's 「새 결정」 or its guide, not on the page body and not on the row that left", moved.inView && moved.onNewDecision, JSON.stringify(moved));
+    ok("focus lands on the part's 「새 판단」 or its guide, not on the page body and not on the row that left", moved.inView && moved.onNewDecision, JSON.stringify(moved));
 
     const full = await page.evaluate(async () => {
       const custom = window.__JEV__.custom;
@@ -4002,7 +4081,7 @@ export async function testJevCustomDecisions(browser, origin, ok) {
       seen.after = view.querySelector("[data-jev-custom-new]")?.disabled ?? null;
       return seen;
     });
-    ok("at the store's limit 「새 결정」 turns off and says the limit, the settings answer's own",
+    ok("at the store's limit 「새 판단」 turns off and says the limit, the settings answer's own",
       full.disabled === true && full.tip.includes(String(rules.decisionsMax)) && full.count.includes(String(rules.decisionsMax))
         && !full.guide && full.rows === rules.decisionsMax && full.after === false,
       JSON.stringify(full));
@@ -4287,7 +4366,7 @@ export async function testJevBuiltinDecisions(browser, origin, ok) {
       };
     }, { id: gone, name: goneName });
     ok("deleting a built-in decision removes its row with a one-line toast and no restore, undo or fold",
-      after.row === 0 && after.fold === 0 && after.actions === 0 && !after.wording && after.said.some((line) => line.includes("결정을 지웠습니다")) && after.calls.join() === "delete",
+      after.row === 0 && after.fold === 0 && after.actions === 0 && !after.wording && after.said.some((line) => line.includes("판단을 지웠습니다")) && after.calls.join() === "delete",
       JSON.stringify(after));
     ok("a deleted built-in decision's name is on no part of the screen once its toast is gone", !after.onScreen, JSON.stringify(after));
     ok("focus lands on a kept row's edit button or the head of the view, not on the page body", after.focus.inView && (after.focus.onKeptRow || after.focus.onHead), JSON.stringify(after.focus));

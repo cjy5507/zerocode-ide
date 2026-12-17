@@ -537,6 +537,9 @@ pub async fn judge_plan(
     min_output_bytes: usize,
     attempt: &str,
 ) -> (CompactionPlan, Judged) {
+    if super::unavailable_vault(session).is_some() {
+        return (plan, Judged::default());
+    }
     let Some(ask) = ask_for(session, &plan, min_output_bytes, attempt) else {
         return (plan, Judged::default());
     };
