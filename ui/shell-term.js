@@ -6441,7 +6441,8 @@ const termPull = {
   // pulled for a notice.
   answered: 0,
 };
-const TERM_PULL_DECODER = new TextDecoder();
+// `ignoreBOM`: a U+FEFF that opens a compact string is text, not a mark to drop.
+const TERM_PULL_DECODER = new TextDecoder("utf-8", { ignoreBOM: true });
 
 /* The pull's answer as `JSON.parse` would make it, from `zerocode_pty::wire`
  * bytes or from JSON. Anything else throws, and the pull resyncs. */
