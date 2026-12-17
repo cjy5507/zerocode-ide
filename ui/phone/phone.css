@@ -93,6 +93,7 @@ body {
 
 /* In the assistant's view the stop note is one quiet line that can be put
    away, so the conversation keeps its height. */
+body[data-view="assistant"] .phone-cu { min-width: 0; flex-wrap: nowrap; }
 body[data-view="assistant"] .phone-cu-state:not([hidden]) {
   flex: 1 1 0;
   min-width: 0;
