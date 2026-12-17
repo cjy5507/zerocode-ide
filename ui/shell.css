@@ -16400,9 +16400,12 @@ body.is-dragging-pane {
   font-feature-settings: "liga" 1, "calt" 1;
 }
 
+/* A row's runs are laid out and styled inside it (t-193402). Not `paint`:
+ * that would clip ink a glyph or an underline draws past the row box. */
 .term-row {
   height: calc(var(--term-font-size) * var(--term-leading));
   white-space: pre;
+  contain: layout style;
 }
 
 /* Collapsed body rows leave layout and text selection together. */

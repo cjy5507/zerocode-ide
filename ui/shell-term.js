@@ -1381,6 +1381,25 @@ function finiteColorClass(color, fallback, role, ground = null) {
   return { cls: "", inline: "" };
 }
 
+/* Paints by palette index, forgotten with the palette (t-193402). An ink on
+ * the screen's own ground depends on its index alone; `256` is the default. */
+let inkOnScreen = [];
+let groundByIndex = [];
+
+function fgPaintOf(spec, fall, ground) {
+  const index = spec == null || spec === "default" ? 256 : spec.indexed;
+  if (ground !== null || fall !== "var(--term-fg)" || index === undefined) {
+    return finiteColorClass(spec, fall, "fg", ground);
+  }
+  return (inkOnScreen[index] ??= finiteColorClass(spec, fall, "fg", null));
+}
+
+function bgPaintOf(spec, fall) {
+  const index = spec?.indexed;
+  if (index === undefined) return finiteColorClass(spec, fall, "bg");
+  return (groundByIndex[index] ??= finiteColorClass(spec, fall, "bg"));
+}
+
 /* Every view's painted colours, forgotten together.
  *
  * A treatment change rebinds `--term-*` (tokens.css binds a light block for
@@ -1397,6 +1416,8 @@ function forgetPalette() {
   contrastLift.clear();
   indexedContrastLift.clear();
   resolvedTokens.clear();
+  inkOnScreen = [];
+  groundByIndex = [];
   for (const again of paintedViews) again();
 }
 
@@ -1473,6 +1494,10 @@ const PITCH_SLACK_PX = 0.01;
  * out in 1/64px units, so a finer value would name classes the layout cannot
  * tell apart. */
 const PITCH_QUANTUM_PX = 1 / 64;
+
+/* Box drawing, blocks, the braille spinner, `⎿` and `✻`: their pitch rules
+ * are written with the cell (`measure`), not mid-frame. */
+const PITCH_PRIMED = String.fromCharCode(...Array.from({ length: 160 }, (u, at) => 0x2500 + at)) + "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⎿✻";
 
 /* One 2D context for every view's glyph advances. `measureText` shapes a
  * string through the same font cascade a run's text takes — including the
@@ -1608,8 +1633,8 @@ function wideClass(dress) {
  * Both the full terminal renderer and the card preview use this one reading,
  * so a new grapheme form cannot be taught to one surface and forgotten by the
  * other. */
-function cellGlyph(cell) {
-  return cell.ch === CONTINUATION ? "" : cell.ch + (cell.zw ?? "");
+function cellGlyph(ch, zw) {
+  return ch === CONTINUATION ? "" : ch + (zw ?? "");
 }
 
 /* What a cell with no style at all means.
@@ -1992,16 +2017,11 @@ if (document.fonts) {
   }).observe(document.documentElement, { attributes: true, attributeFilter: ["style"] });
 }
 
-/* A packed wire row, back into cells.
- *
- * The backend sends `{index, text, runs, zw}` — the row's text once, style
- * runs only where ink was set (grid.rs `WireRow`) — because one JSON object
- * per cell was thousands of allocations per tick on the very thread that
- * owes the next keystroke. `[...text]` walks CODE POINTS, which is exactly
- * one per column: the continuation NUL included, surrogate pairs whole, so
- * no width logic lives here. The cell spelling still passes through
- * untouched (`row.cells ??` at the one consumer) — the harness's fixtures
- * and any older sender keep meaning what they meant. */
+/* A packed wire row, back into cells — for the readers that walk cells and
+ * not every frame (`cellsOf`, the cards). The backend sends `{index, text,
+ * runs, zw}`: the text once, style runs only where ink was set (grid.rs
+ * `WireRow`). `[...text]` walks CODE POINTS, one per column: the
+ * continuation NUL included, surrogate pairs whole. */
 function expandPackedRow(row) {
   const cells = [];
   for (const ch of row.text) cells.push({ ch });
@@ -2017,6 +2037,40 @@ function expandPackedRow(row) {
     }
   }
   return cells;
+}
+
+/* A row as a screen holds it: the packed spelling read in place, `chars` a
+ * glyph a column — not a cell object a column, 13,200 a 60×220 frame
+ * (t-193402). A `{cells}` row (the harness's fixtures) keeps its cells. */
+function termLine(row) {
+  if (row.cells) {
+    const runs = [];
+    const zw = [];
+    row.cells.forEach((cell, col) => {
+      if (cell.style) runs.push([col, 1, cell.style]);
+      if (cell.zw) zw.push([col, cell.zw]);
+    });
+    const chars = row.cells.map((cell) => cell.ch);
+    return { text: chars.join(""), chars, runs, zw, cells: row.cells };
+  }
+  const chars = /[\uD800-\uDFFF]/.test(row.text) ? Array.from(row.text) : row.text;
+  return { text: row.text, chars, runs: row.runs ?? [], zw: row.zw ?? [] };
+}
+
+const BLANK_LINE = Object.freeze({ ...termLine({ text: "" }), cells: [] });
+
+/* One column of a line as a cell, or undefined past its end. */
+function cellAt(line, col) {
+  const ch = line?.chars[col];
+  if (ch === undefined) return undefined;
+  const ink = line.runs.find(([at, len]) => at <= col && col < at + len);
+  const zw = line.zw.find(([at]) => at === col);
+  return { ch, style: ink?.[2], zw: zw?.[1] };
+}
+
+/* A line's cells, made once for the readers that walk them. */
+function cellsOf(line) {
+  return line === undefined ? [] : (line.cells ??= expandPackedRow(line));
 }
 
 /* A person's answer for one terminal's fold. Marker metadata is only the
@@ -2330,6 +2384,7 @@ function makeTermView(host, pre, caret, owner = { address: () => null }) {
         glyphSpreads.clear();
         wideDresses.clear();
         if (wideWidth > 0) fitWide(wideWidth / PROBE_RUN_GLYPHS, probe, band, line, wide, wideLine);
+        for (const glyph of PITCH_PRIMED) glyphPitch(glyph, false);
       }
     } finally {
       stack.remove();
@@ -2516,7 +2571,7 @@ function makeTermView(host, pre, caret, owner = { address: () => null }) {
    * the next paint (`followRowCount`). */
   function setSize(rowCount) {
     while (rows.length > rowCount) rows.pop();
-    while (rows.length < rowCount) rows.push([]);
+    while (rows.length < rowCount) rows.push(BLANK_LINE);
   }
 
   function followRowCount() {
@@ -2537,7 +2592,7 @@ function makeTermView(host, pre, caret, owner = { address: () => null }) {
     }
   }
 
-  /* The runs a row's cells make, as plain data — no DOM.
+  /* The runs a row's columns make, as plain data — no DOM.
    *
    * Split out from the painting so the two questions can be asked separately:
    * "what should this row look like" is cheap and allocation-only, and "what
@@ -2548,10 +2603,15 @@ function makeTermView(host, pre, caret, owner = { address: () => null }) {
    * `JSON.stringify` whether a cell matches the run (a serialisation per
    * cell), and `append` each character (a Text node per character). A busy TUI
    * repaints continuously, so per-cell costs are the whole budget. */
-  function runsOf(cells, marks, selected = null) {
+  function runsOf(line, marks, selected = null) {
     const runs = [];
     let run = null;
     let runStyle = null;
+    // The columns as the wire packed them (`termLine`): the style runs and the
+    // riders are walked beside the glyphs, like the marks below.
+    const { chars, runs: inks, zw } = line;
+    let inkAt = 0;
+    let zwAt = 0;
     // Marks are sorted and never overlap, so the scan walks them with the
     // cells rather than searching for each cell's mark — the row is the hot
     // path and a lookup per cell is a lookup per cell.
@@ -2562,34 +2622,34 @@ function makeTermView(host, pre, caret, owner = { address: () => null }) {
     const selFrom = selected === null ? -1 : selected.from;
     const selTo = selected === null ? -1 : selected.to;
 
-    for (let i = 0; i < cells.length; i += 1) {
+    for (let i = 0; i < chars.length; i += 1) {
       while (markAt < marks.length && marks[markAt].to <= i) markAt += 1;
       const mark = markAt < marks.length && marks[markAt].from <= i ? marks[markAt] : null;
       const sel = i >= selFrom && i < selTo;
-      const c = cells[i];
+      while (inkAt < inks.length && inks[inkAt][0] + inks[inkAt][1] <= i) inkAt += 1;
+      while (zwAt < zw.length && zw[zwAt][0] < i) zwAt += 1;
+      const ch = chars[i];
       // Painting this would draw the glyph in front of it a second time, and
       // the row would overrun its right edge by one column per CJK character
       // on it — the same clipping the grid's own column count just stopped,
       // arriving from the other side.
-      if (c.ch === CONTINUATION) continue;
-      // A combining accent or an emoji joiner rides in the cell it modifies
+      if (ch === CONTINUATION) continue;
+      // A combining accent or an emoji joiner rides in the column it modifies
       // rather than taking a column of its own, so it is drawn with it — an
       // `e` whose accent was left behind is just an `e`, and nothing says so.
-      // `cellGlyph` is the shared form of `c.zw ? c.ch + c.zw : c.ch`;
-      // keeping the full-cell reading here makes the renderer's contract
-      // explicit while the preview reuses the same implementation.
-      const glyph = cellGlyph(c);
-      const s = c.style ?? PLAIN_STYLE;
+      // `cellGlyph` is the one reading of `ch + zw` the preview shares.
+      const glyph = cellGlyph(ch, zwAt < zw.length && zw[zwAt][0] === i ? zw[zwAt][1] : undefined);
+      const s = (inkAt < inks.length && inks[inkAt][0] <= i ? inks[inkAt][2] : null) ?? PLAIN_STYLE;
       // The grid already claimed the column behind a wide glyph, so its own
       // mark answers this — the view keeps no width table of its own.
-      const wide = cells[i + 1] !== undefined && cells[i + 1].ch === CONTINUATION;
+      const wide = chars[i + 1] === CONTINUATION;
       // A blank between two dressed double-width glyphs rides in their run
       // (its dress gives the blank one cell): Korean prose is words with one
       // blank between them, and a run a word is a box a word — each one a
       // layer of its own to paint (`.term .term-wide` is transformed). Only
       // BETWEEN two: a blank before a narrow glyph, or the blank rest of a
       // row, stays the narrow run it is.
-      const nextWide = cells[i + 2] !== undefined && cells[i + 2].ch === CONTINUATION;
+      const nextWide = chars[i + 2] === CONTINUATION;
       if (glyph === " " && nextWide && run !== null && run.wide && run.pitch !== "" && run.mark === mark && run.sel === sel && sameStyle(s, runStyle)) {
         run.text += glyph;
         run.to = i + 1;
@@ -2627,11 +2687,11 @@ function makeTermView(host, pre, caret, owner = { address: () => null }) {
         fgSpec = { indexed: fgSpec.indexed + 8 };
       }
       const bgAsked = cssColor(bgSpec, bgFall);
-      const bgPaint = finiteColorClass(bgSpec, bgFall, "bg");
+      const bgPaint = bgPaintOf(bgSpec, bgFall);
       // Legibility is decided on the pair, after reverse has had its say —
       // reverse video changes which colour is the ground, so asking before it
       // would be asking about a pairing that never reaches the screen.
-      const fgPaint = finiteColorClass(fgSpec, fgFall, "fg", bgAsked);
+      const fgPaint = fgPaintOf(fgSpec, fgFall, bgAsked);
       let classes = "";
       if (s.bold) classes += "bold ";
       // Dim ink — and under reverse video the ink is the cell's ground, which
@@ -2817,16 +2877,16 @@ function makeTermView(host, pre, caret, owner = { address: () => null }) {
    * 것이라 행을 그릴 때마다 새로 묻는다. */
   const logicalLines = new Map();
 
-  function logicalLineAt(index, cells) {
+  function logicalLineAt(index, line) {
     // 넘겨받은 배열이 장부의 그 행이 아닐 때는 기억을 지나친다 — 밑줄의 열이
     // 그려지는 그 배열을 가리켜야 한다는 계약이 기억보다 앞서며, 그런 배열을
     // 기억해 둘 법은 없다.
-    if (cells !== rows[index]) return assembleLogicalLine(index, cells);
+    if (line !== rows[index]) return assembleLogicalLine(index, line);
     let first = index;
     while (first > 0 && rows[first]?.wrap != null) first -= 1;
     const held = logicalLines.get(first);
     if (held !== undefined && stillTheSameLine(held, first)) return held;
-    const made = assembleLogicalLine(index, cells);
+    const made = assembleLogicalLine(index, line);
     logicalLines.set(first, made);
     return made;
   }
@@ -2840,7 +2900,7 @@ function makeTermView(host, pre, caret, owner = { address: () => null }) {
     return after >= rows.length || rows[after]?.wrap == null;
   }
 
-  function assembleLogicalLine(index, cells) {
+  function assembleLogicalLine(index, painted) {
     let first = index;
     while (first > 0 && rows[first]?.wrap != null) first -= 1;
     let last = index;
@@ -2848,21 +2908,25 @@ function makeTermView(host, pre, caret, owner = { address: () => null }) {
     let text = "";
     const rowAt = [];
     const colAt = [];
-    const lines = [];
+    const lines = rows.slice(first, last + 1);
+    // 지금 그리는 행만은 넘겨받은 줄로 읽는다. 밑줄의 열은 **그려지는 그
+    // 줄**을 가리켜야 하고, 한 행에 닿는 길을 둘 두면 언젠가 갈라진다.
+    const read = (at) => (at === index ? painted : rows[at]);
+    // `TERM_LINK_PATTERN` 의 모든 갈래에는 `/` 가 있다: 줄 어디에도 없으면 링크도
+    // 없으니 잇지도 훑지도 않는다 (t-193402).
+    if (!lines.some((u, at) => read(first + at)?.text.includes("/"))) return { text, rowAt, colAt, lines, links: [] };
     for (let at = first; at <= last; at += 1) {
-      // 지금 그리는 행만은 넘겨받은 배열로 읽는다. 밑줄의 열은 **그려지는 그
-      // 배열**을 가리켜야 하고, 한 행에 닿는 길을 둘 두면 언젠가 갈라진다.
-      const line = at === index ? cells : rows[at];
-      lines.push(rows[at]);
+      const line = read(at);
       if (!line) continue;
       // 앞 행에서 셈에 든 칸까지만 붙인다. 넓은 글자가 오른쪽 끝에서 한 칸을
       // 남기고 넘어갔다면 그 칸은 공백이 아니라 아예 쓰이지 않은 자리이므로,
       // 공백으로 읽으면 경로가 거기서 끊긴다 — Rust 쪽 장부가 세는 수가 바로
       // 그 구분이다.
-      const upTo = at === last ? line.length : (rows[at + 1]?.wrap ?? line.length);
-      for (let col = 0; col < Math.min(upTo, line.length); col += 1) {
-        if (line[col].ch === CONTINUATION) continue;
-        text += line[col].ch;
+      const { chars } = line;
+      const upTo = at === last ? chars.length : (rows[at + 1]?.wrap ?? chars.length);
+      for (let col = 0; col < Math.min(upTo, chars.length); col += 1) {
+        if (chars[col] === CONTINUATION) continue;
+        text += chars[col];
         rowAt.push(at);
         colAt.push(col);
       }
@@ -2905,7 +2969,7 @@ function makeTermView(host, pre, caret, owner = { address: () => null }) {
     return { text, rowAt, colAt, lines, links };
   }
 
-  function marksOf(index, cells) {
+  function marksOf(index, row) {
     const marks = [];
     const line = absoluteLine(index);
     for (const hit of hitsOn(line)) {
@@ -2920,7 +2984,7 @@ function makeTermView(host, pre, caret, owner = { address: () => null }) {
       // Built from the cells rather than from the painted DOM, because the
       // mapping back to columns has to survive wide glyphs — the same reason
       // the selection's word rule reads cells (`termWordSpan`).
-      const { rowAt, colAt, links } = logicalLineAt(index, cells);
+      const { rowAt, colAt, links } = logicalLineAt(index, row);
       for (const link of links) {
         const { head, tail, href } = link;
         // 개발 서버 주소는 줄 하나에 하나다. 이어 붙인 줄은 그 줄에 속한 행마다
@@ -2952,11 +3016,11 @@ function makeTermView(host, pre, caret, owner = { address: () => null }) {
   }
 
   function paintRow(index) {
-    const cells = rows[index];
+    const line = rows[index];
     const node = nodes[index];
     if (!node) return;
     const selected = selectionOn(index);
-    const runs = runsOf(cells, marksOf(index, cells), selected);
+    const runs = runsOf(line, marksOf(index, line), selected);
     paintedSelection[index] = selectionKey(selected);
     const was = painted[index];
     const kids = node.childNodes;
@@ -3213,7 +3277,7 @@ function makeTermView(host, pre, caret, owner = { address: () => null }) {
      * screen owes every row instead, which is also what a whole page scrolled
      * in one frame costs (one drained round carries thousands of lines). */
     if (delta.full) {
-      for (const index of rows.keys()) rows[index] = [];
+      for (const index of rows.keys()) rows[index] = BLANK_LINE;
       // Every row was just replaced, so naming rows would be a lie.
       behindAll = true;
       behindShift = 0;
@@ -3221,7 +3285,7 @@ function makeTermView(host, pre, caret, owner = { address: () => null }) {
     } else if (delta.scrolled_lines > 0) {
       // The shift: rows moved up; only the exposed bottom is resent.
       rows.splice(0, delta.scrolled_lines);
-      while (rows.length < rowCount) rows.push([]);
+      while (rows.length < rowCount) rows.push(BLANK_LINE);
       oweShift(Math.min(delta.scrolled_lines, rowCount));
     } else if (delta.view_shift) {
       // The view moved over unchanged history (grid.rs, the view shift): the
@@ -3234,17 +3298,17 @@ function makeTermView(host, pre, caret, owner = { address: () => null }) {
       const count = Math.min(Math.abs(delta.view_shift), rows.length);
       if (delta.view_shift > 0) {
         rows.splice(0, count);
-        while (rows.length < rowCount) rows.push([]);
+        while (rows.length < rowCount) rows.push(BLANK_LINE);
         oweShift(count);
       } else {
         rows.splice(rows.length - count, count);
-        while (rows.length < rowCount) rows.unshift([]);
+        while (rows.length < rowCount) rows.unshift(BLANK_LINE);
         oweShift(-count);
       }
     }
 
     for (const row of delta.rows) {
-      rows[row.index] = row.cells ?? expandPackedRow(row);
+      rows[row.index] = termLine(row);
       /* 「앞 행에서 몇 칸이 셈에 들었나」를 셀 배열 자신에 얹는다.
        *
        * 나란한 두 번째 배열이 아니라 배열의 속성인 이유: `rows.splice`가 행을
@@ -3319,11 +3383,11 @@ function makeTermView(host, pre, caret, owner = { address: () => null }) {
     // the copy the caret draws wears the fit its run wears (`glyphPitch`):
     // a one-cell box that clipped an unfitted copy showed half a smaller
     // syllable wherever the cursor stood on Korean (t-103682's review, 3).
-    const cursorCell = rows[cursorRow]?.[cursorCol];
+    const cursorCell = cellAt(rows[cursorRow], cursorCol);
     const cursorGlyph = cursorCell?.ch === CONTINUATION
       ? ""
       : `${cursorCell?.ch ?? " "}${cursorCell?.zw ?? ""}`;
-    const cursorWide = cursorGlyph !== "" && rows[cursorRow]?.[cursorCol + 1]?.ch === CONTINUATION;
+    const cursorWide = cursorGlyph !== "" && rows[cursorRow]?.chars[cursorCol + 1] === CONTINUATION;
     caret.style.width = `${(cursorWide ? 2 : 1) * cell.width}px`;
     paintCaretGlyph(cursorGlyph, cursorGlyph === "" ? "" : glyphPitch(cursorGlyph, cursorWide));
     const cursorStyle = cursorCell?.style ?? PLAIN_STYLE;
@@ -4357,11 +4421,11 @@ function makeTermView(host, pre, caret, owner = { address: () => null }) {
    * fell on its second column — half a syllable is not a thing a person can
    * have meant, and the backend copies by the same rule (`text_between`). */
   function selectionOn(index) {
-    const cells = rows[index];
-    if (cells === undefined) return null;
-    const held = selection.columnsOn(absoluteLine(index), cells.length);
+    const line = rows[index];
+    if (line === undefined) return null;
+    const held = selection.columnsOn(absoluteLine(index), line.chars.length);
     if (held === null) return null;
-    if (held.from > 0 && cells[held.from]?.ch === CONTINUATION) {
+    if (held.from > 0 && line.chars[held.from] === CONTINUATION) {
       return { from: held.from - 1, to: held.to };
     }
     return held;
@@ -4440,7 +4504,7 @@ function makeTermView(host, pre, caret, owner = { address: () => null }) {
   function spanAt(point, mode) {
     const at = { line: point.line, col: point.col };
     if (mode === "cell") return { from: at, to: at };
-    const cells = rows[point.row] ?? [];
+    const cells = cellsOf(rows[point.row]);
     if (mode === "line") {
       return {
         from: { line: point.line, col: 0 },
@@ -6379,6 +6443,92 @@ const termPull = {
 };
 const TERM_PULL_DECODER = new TextDecoder();
 
+/* The pull's answer as `JSON.parse` would make it, from `zerocode_pty::wire`
+ * bytes or from JSON. Anything else throws, and the pull resyncs. */
+const TERM_WIRE_MAGIC = 0x5442435a;
+const TERM_WIRE_FLAGS = ["bold", "dim", "italic", "underline", "reverse", "strike", "blink"];
+const TERM_WIRE_MOUSE = ["off", "click", "drag", "motion"];
+const TERM_WIRE_ROLES = ["header", "teaser", "body"];
+
+function decodePulledFrames(bytes) {
+  const data = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  if (data[0] === 0x7b) return JSON.parse(TERM_PULL_DECODER.decode(data));
+  const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  let at = 0;
+  const take = (size, read) => {
+    const value = read.call(view, at, true);
+    at += size;
+    return value;
+  };
+  const u8 = () => take(1, view.getUint8);
+  const u16 = () => take(2, view.getUint16);
+  const u32 = () => take(4, view.getUint32);
+  const str = () => {
+    const end = u32() + at;
+    if (end > data.length) throw new Error("term_pull: a string past the answer");
+    const text = TERM_PULL_DECODER.decode(data.subarray(at, end));
+    at = end;
+    return text;
+  };
+  const list = (read) => {
+    const out = [];
+    for (let left = u32(); left > 0; left -= 1) out.push(read());
+    return out;
+  };
+  // Only what the frame holds, as serde leaves the rest off.
+  const some = (out, key, value) => {
+    if (value.length > 0) out[key] = value;
+  };
+  const color = (kind) => (kind === 1 ? { indexed: u8() } : { rgb: [u8(), u8(), u8()] });
+  const style = () => {
+    const flags = u16();
+    const out = {};
+    if (flags & 0x300) out.fg = color((flags >> 8) & 3);
+    if (flags & 0xc00) out.bg = color((flags >> 10) & 3);
+    TERM_WIRE_FLAGS.forEach((name, bit) => {
+      if (flags & (1 << bit)) out[name] = true;
+    });
+    if (flags & 0x80) out.link = u32();
+    return out;
+  };
+  const row = () => {
+    const out = { index: u16() };
+    const flags = u8();
+    if (flags & 1) out.wrap = u16();
+    if (flags & 2) out.fold = { id: u32(), role: TERM_WIRE_ROLES[u8()] };
+    out.text = str();
+    some(out, "runs", list(() => [u16(), u16(), style()]));
+    some(out, "zw", list(() => [u16(), str()]));
+    return out;
+  };
+  const frame = () => {
+    const flags = u16();
+    const out = { mouse_tracking: TERM_WIRE_MOUSE[u8()], scrolled_lines: u32() };
+    const shift = take(4, view.getInt32);
+    if (shift !== 0) out.view_shift = shift;
+    Object.assign(out, {
+      cursor: [u32(), u32()],
+      size: [u32(), u32()],
+      view_offset: u32(),
+      scrollback_len: u32(),
+      scrollback_trimmed: u32(),
+      title: flags & 0x40 ? str() : null,
+    });
+    some(out, "row_lines", list(u32));
+    some(out, "links", list(() => [u32(), str()]));
+    some(out, "folds", list(() => ({ id: u32(), collapsed: u8() === 1, summary: str() })));
+    out.rows = list(row);
+    ["full", "alt_screen", "cursor_visible", "mouse_sgr", "focus_reporting", "bell"].forEach((name, bit) => {
+      out[name] = (flags & (1 << bit)) !== 0;
+    });
+    return out;
+  };
+  if (u32() !== TERM_WIRE_MAGIC || u8() !== 1) throw new Error("term_pull: an answer of no known wire");
+  const answer = { screens: list(() => ({ term: u32(), frames: list(frame) })), missing: list(u32) };
+  if (at !== data.length) throw new Error("term_pull: bytes after the answer");
+  return answer;
+}
+
 /* Whether a key has gone to a pty since this window last pulled for a notice —
  * so a notice now is the pump telling it that key's answer is there. */
 function termEchoOwed() {
@@ -6435,7 +6585,7 @@ async function pullTermFrames() {
   let answer = null;
   try {
     const bytes = await invoke("term_pull", { resync: termPull.resync });
-    answer = JSON.parse(TERM_PULL_DECODER.decode(bytes));
+    answer = decodePulledFrames(bytes);
     termPull.resync = false;
   } catch {
     termPull.resync = true;
@@ -6661,7 +6811,7 @@ function previewLineText(row) {
   // both. The card is low-rate, so paying for the small cell array buys one
   // source of truth instead of a second byte/column interpretation.
   const cells = row.cells ?? expandPackedRow(row);
-  const said = cells.map(cellGlyph).join("");
+  const said = cells.map((cell) => cellGlyph(cell.ch, cell.zw)).join("");
   return said.trimEnd();
 }
 

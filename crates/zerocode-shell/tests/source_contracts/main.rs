@@ -3409,7 +3409,7 @@ mod tests {
         let body = block_after(source, "function runsOf(");
 
         assert!(
-            body.contains("if (c.ch === CONTINUATION) continue;"),
+            body.contains("if (ch === CONTINUATION) continue;"),
             "the paint path draws the marked column again:\n{body}"
         );
         // Otherwise a renamed constant would leave the check comparing to
@@ -3421,8 +3421,12 @@ mod tests {
         // The other half of the same contract: a zero-width mark rides in the
         // cell it modifies instead of taking a column, so a renderer that
         // reads only `ch` silently drops every accent and every emoji join.
+        // The row is read as the wire packed it (t-193402): the riders are a
+        // list walked beside the glyphs, and the glyph is the two together.
         assert!(
-            body.contains("c.zw ? c.ch + c.zw : c.ch"),
+            body.contains(
+                "const glyph = cellGlyph(ch, zwAt < zw.length && zw[zwAt][0] === i ? zw[zwAt][1] : undefined);"
+            ) && block_after(source, "function cellGlyph(ch, zw) {").contains("ch + (zw ?? \"\")"),
             "the paint path drops what rides along with a cell:\n{body}"
         );
     }
@@ -3464,7 +3468,7 @@ mod tests {
         // narrow glyph and a wide one alike, and the run breaks where the
         // width or the fit does — or one span mixes glyphs that need a dress
         // with glyphs that must not have it.
-        let body = nested_block(source, "  function runsOf(cells, marks, selected = null) {");
+        let body = nested_block(source, "  function runsOf(line, marks, selected = null) {");
         assert!(
             body.contains("const pitch = glyphPitch(glyph, wide);")
                 && body.contains("if (pitch) classes += `${pitch} `;")
@@ -3520,10 +3524,10 @@ mod tests {
         // a box a word, and each box is a layer of its own to paint. The
         // dress gives the blank back to one cell, measured as the face shapes
         // it between two of its glyphs — not assumed from the mono face.
-        let runs = nested_block(source, "  function runsOf(cells, marks, selected = null) {");
+        let runs = nested_block(source, "  function runsOf(line, marks, selected = null) {");
         assert!(
             runs.contains(
-                "const nextWide = cells[i + 2] !== undefined && cells[i + 2].ch === CONTINUATION;"
+                "const nextWide = chars[i + 2] === CONTINUATION;"
             ) && runs.contains(
                 "if (glyph === \" \" && nextWide && run !== null && run.wide && run.pitch !== \"\""
             ),
@@ -4864,7 +4868,10 @@ mod tests {
         let pulling = block_after(window, "async function pullTermFrames() {");
         assert!(
             pulling.contains(r#"await invoke("term_pull", { resync: termPull.resync })"#)
-                && pulling.contains("JSON.parse(TERM_PULL_DECODER.decode(bytes))")
+                && pulling.contains("answer = decodePulledFrames(bytes);")
+                && block_after(window, "function decodePulledFrames(bytes) {").contains(
+                    "if (data[0] === 0x7b) return JSON.parse(TERM_PULL_DECODER.decode(data));"
+                )
                 && pulling.contains("termPull.frame = requestAnimationFrame(")
                 && pulling.contains("termPull.resync = true;"),
             "the pull does not read bytes, does not follow the display frame \
@@ -16622,11 +16629,11 @@ mod tests {
         // for a row being painted.
         let painting = nested_block(window, "  function paintRow(index) {");
         assert!(
-            painting.contains("marksOf(index, cells)"),
+            painting.contains("marksOf(index, line)"),
             "the link scan left the painted-row road, so it now costs rows \
              nobody drew:\n{painting}"
         );
-        let marking = nested_block(window, "  function marksOf(index, cells) {");
+        let marking = nested_block(window, "  function marksOf(index, row) {");
         assert!(
             !marking.contains("altScreen") && !marking.contains("programHasMouse()"),
             "the link scan judges the screen again, so a URL inside an agent \
@@ -16767,9 +16774,9 @@ mod tests {
             ("paintRow", "  function paintRow(index) {"),
             (
                 "runsOf",
-                "  function runsOf(cells, marks, selected = null) {",
+                "  function runsOf(line, marks, selected = null) {",
             ),
-            ("marksOf", "  function marksOf(index, cells) {"),
+            ("marksOf", "  function marksOf(index, row) {"),
             ("glyphPitch", "  function glyphPitch(glyph, wide) {"),
             ("narrowPitch", "  function narrowPitch(glyph) {"),
             ("widePitch", "  function widePitch(glyph) {"),
