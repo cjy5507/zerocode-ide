@@ -172,14 +172,17 @@ public enum DesktopBorrow {
     }
 
     /// Where the pointer goes when the act ends, or nil to leave it alone: one
-    /// that moved nothing, or left it where it found it, has nothing to put back.
-    /// What the person moved since our last event stays theirs, added to where
-    /// they had it.
+    /// that moved nothing, left it where it found it, or explicitly keeps the
+    /// pointer at its destination (`keepAtDestination`, e.g. `--drive`) has
+    /// nothing to put back. What the person moved since our last event stays
+    /// theirs, added to where they had it.
     public static func pointerAfter(
         saved: SmoothPointerPath.Point,
         lastPosted: SmoothPointerPath.Point?,
-        now: SmoothPointerPath.Point
+        now: SmoothPointerPath.Point,
+        keepAtDestination: Bool = false
     ) -> SmoothPointerPath.Point? {
+        if keepAtDestination { return nil }
         guard let lastPosted, lastPosted != saved else { return nil }
         return SmoothPointerPath.Point(
             x: saved.x + (now.x - lastPosted.x),

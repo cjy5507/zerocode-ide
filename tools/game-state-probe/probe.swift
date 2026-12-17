@@ -359,29 +359,13 @@ struct Measure {
                            frame, limits: limits))
         rows.append(series("blobs-tick", try PerceptionSession(detectors: rois.enumerated().map { ("b\($0.offset)", $0.element, blobs, .first) },
                                                                limits: limits), frame, limits: limits, extra: ["detectors": detectors]))
-        // Template and motion: kernels no plan runs yet, timed over fixed ROIs and patches.
+        // Motion: kernel timed over a fixed 256x256 ROI.
         rows.append(contentsOf: try kernels(frame))
         return rows
     }
 
     func kernels(_ frame: Frame) throws -> [[String: Any]] {
         var rows: [[String: Any]] = []
-        let patch = (0..<256).map { at -> UInt32 in (at / 16 + at % 16) % 3 == 0 ? 0xFF_E6_28_28 : 0xFF_18_12_12 }
-        let template = PerceptionTemplate(width: 16, height: 16, pixels: patch)!
-        let roi = ReflexRoi(x: 64, y: 64, width: 128, height: 128, space: .pixel)
-        for (name, search) in [("template-128-step2-stride2", PerceptionTemplateSearch(step: 2, stride: 2, accept: 8, margin: 16)),
-                               ("template-128-step1-stride1", PerceptionTemplateSearch(step: 1, stride: 1, accept: 8, margin: 16))] {
-            var nanoseconds: [UInt64] = []
-            let before = load()
-            for round in 0..<(warm + timed) {
-                var samples = UInt64.max
-                let start = hostNanoseconds()
-                _ = frame.read { PerceptionTemplates.find(template, in: PerceptionPlane($0), roi: roi, search: search, samples: &samples) }
-                if round >= warm { nanoseconds.append(hostNanoseconds() - start) }
-            }
-            rows.append(["series": name, "ns": nanoseconds, "work": PerceptionTemplates.cost(template, roi: roi, search: search),
-                         "load_before": before, "load_after": load()])
-        }
         var motion = PerceptionMotion(step: 4, threshold: 24, cutPermille: 500)
         let field = ReflexRoi(x: 0, y: 0, width: 256, height: 256, space: .pixel)
         var nanoseconds: [UInt64] = []

@@ -363,20 +363,18 @@ pub(super) fn scroll(
     send(&[mouse_input(0, 0, delta, flags)]).map_err(InputRefusal::into_error)
 }
 
-/// `drag`: press at the start, ten interpolated moves, release at the end.
+/// `drag`: press at the start, ten smoothly curved moves, release at the end.
 /// A refusal after the press releases the button before it is reported.
 pub(super) fn drag(from: (f64, f64), to: (f64, f64)) -> Result<(), ProviderError> {
     move_to(from.0, from.1)?;
     button(MouseButton::Left, true)?;
-    let moved = (1..=10).try_for_each(|step| {
-        let progress = f64::from(step) / 10.0;
-        move_to(
-            from.0 + (to.0 - from.0) * progress,
-            from.1 + (to.1 - from.1) * progress,
-        )?;
-        std::thread::sleep(std::time::Duration::from_millis(15));
-        Ok::<(), ProviderError>(())
-    });
+    let moved = zerocode_core::computer_use_protocol::pointer::hand_points(from, to, 10)
+        .into_iter()
+        .try_for_each(|(px, py)| {
+            move_to(px, py)?;
+            std::thread::sleep(std::time::Duration::from_millis(15));
+            Ok::<(), ProviderError>(())
+        });
     let released = button(MouseButton::Left, false);
     moved.and(released)
 }

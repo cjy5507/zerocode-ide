@@ -61,3 +61,52 @@ fn every_example_of_the_shared_table_is_answered_as_the_table_says() {
         );
     }
 }
+
+#[test]
+fn glide_duration_bounds_short_and_long_reaches() {
+    assert_eq!(glide_duration_ms((10.0, 20.0), (10.0, 20.0)), 0);
+    assert_eq!(glide_duration_ms((10.0, 20.0), (10.49, 20.0)), 0);
+    assert_eq!(glide_duration_ms((0.0, 0.0), (0.5, 0.0)), GLIDE_MIN_MS);
+    let mid = glide_duration_ms((0.0, 0.0), (600.0, 0.0));
+    assert!((GLIDE_MIN_MS..=GLIDE_MAX_MS).contains(&mid));
+    assert!(mid > GLIDE_MIN_MS && mid < GLIDE_MAX_MS);
+    assert_eq!(
+        glide_duration_ms((0.0, 0.0), (GLIDE_REFERENCE_DISTANCE_PT, 0.0)),
+        GLIDE_MAX_MS
+    );
+    assert_eq!(glide_duration_ms((0.0, 0.0), (4000.0, 0.0)), GLIDE_MAX_MS);
+}
+
+#[test]
+fn hand_points_bows_sideways_lands_on_target_and_follows_minimum_jerk_speed() {
+    assert!(hand_points((0.0, 0.0), (100.0, 0.0), 0).is_empty());
+    assert_eq!(
+        hand_points((0.0, 0.0), (100.0, 50.0), 1),
+        vec![(100.0, 50.0)]
+    );
+    assert_eq!(
+        hand_points((10.0, 20.0), (10.5, 20.0), 10),
+        vec![(10.5, 20.0)]
+    );
+
+    let from = (0.0, 0.0);
+    let to = (500.0, 0.0);
+    let points = hand_points(from, to, 20);
+    assert_eq!(points.len(), 20);
+    assert_eq!(*points.last().unwrap(), to);
+
+    // At the midpoint (`step = 10` of `20`, `s = 0.5`), the asymmetric Bezier
+    // bows sideways by `min(dist * HAND_ARC_SHARE, HAND_ARC_MAX_PT)` = 40 pt.
+    let mid = points[9];
+    assert!((mid.0 - 250.0).abs() < 1e-9, "mid.x = {}", mid.0);
+    assert!((mid.1 - 40.0).abs() < 1e-9, "mid.y = {}", mid.1);
+
+    let step_distance = |a: (f64, f64), b: (f64, f64)| (b.0 - a.0).hypot(b.1 - a.1);
+    let first_step = step_distance(from, points[0]);
+    let middle_step = step_distance(points[9], points[10]);
+    let last_step = step_distance(points[18], points[19]);
+    assert!(
+        middle_step > first_step && middle_step > last_step,
+        "expected bell-shaped speed: first={first_step}, middle={middle_step}, last={last_step}"
+    );
+}

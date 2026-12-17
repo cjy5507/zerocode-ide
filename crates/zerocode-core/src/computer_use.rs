@@ -4508,6 +4508,7 @@ fn parse_flags(
             crate::computer_use_protocol::identity::ALLOW_SELF_KEY,
         ),
         ("instant", "instant"),
+        ("drive", "drive"),
         ("pass", "pass"),
         ("fail", "fail"),
         ("diff", "diff"),
@@ -4694,6 +4695,7 @@ fn takes_no_value(name: &str) -> bool {
             | "allow-self"
             | "browser-chrome"
             | "instant"
+            | "drive"
             | "pass"
             | "fail"
             | "diff"
@@ -4887,7 +4889,7 @@ pub(crate) fn allowed(method: ComputerMethod) -> &'static [&'static str] {
         ],
         ComputerMethod::Screenshot => &["json", "display", "region", "full-res", "viewer"],
         ComputerMethod::Zoom => &["json", "display", "region"],
-        ComputerMethod::MouseMove => &["json", "x", "y", "steps", "instant"],
+        ComputerMethod::MouseMove => &["json", "x", "y", "steps", "instant", "drive"],
         ComputerMethod::MouseClick => &[
             "json",
             "x",
@@ -4896,6 +4898,7 @@ pub(crate) fn allowed(method: ComputerMethod) -> &'static [&'static str] {
             "click-count",
             "modifiers",
             "instant",
+            "drive",
             "allow-self",
             "confirming",
         ],
@@ -4907,6 +4910,7 @@ pub(crate) fn allowed(method: ComputerMethod) -> &'static [&'static str] {
             "to-y",
             "steps",
             "instant",
+            "drive",
             "allow-self",
             "confirming",
         ],
@@ -6060,9 +6064,9 @@ pub fn usage() -> String {
         "  the desktop, no app named — screen points, the mouse and the keys where a person has them:",
         "  zerocode-computer screenshot [--display N] [--region x,y,w,h] [--full-res] [--viewer <id>] [--json]",
         "  zerocode-computer zoom --region x,y,w,h [--display N] [--json]",
-        "  zerocode-computer mouse-move --x X --y Y [--steps N] [--instant] [--json]",
-        "  zerocode-computer mouse-click --x X --y Y [--mouse-button left|right|middle] [--click-count N] [--modifiers chord] [--instant] [--json]",
-        "  zerocode-computer mouse-drag --from-x X --from-y Y --to-x X --to-y Y [--steps N] [--instant] [--json]",
+        "  zerocode-computer mouse-move --x X --y Y [--steps N] [--instant] [--drive] [--json]",
+        "  zerocode-computer mouse-click --x X --y Y [--mouse-button left|right|middle] [--click-count N] [--modifiers chord] [--instant] [--drive] [--json]",
+        "  zerocode-computer mouse-drag --from-x X --from-y Y --to-x X --to-y Y [--steps N] [--instant] [--drive] [--json]",
         "  zerocode-computer mouse-scroll --x X --y Y [--dx N] [--dy N] [--json]",
         "  zerocode-computer cursor-position [--json]",
         "  zerocode-computer key --key <key|modifier+key> [--json]",
@@ -11487,6 +11491,46 @@ mod tests {
             );
         }
         assert!(parse_command(&words(&["key", "--key", "a", "--instant"])).is_err());
+    }
+
+    #[test]
+    fn mouse_drive_flag_is_accepted_on_mouse_verbs_and_omitted_by_default() {
+        let move_default = parse_command(&words(&["mouse-move", "--x", "10", "--y", "20"]))
+            .expect("default mouse-move parses");
+        assert!(move_default.params.get("drive").is_none());
+
+        let move_drive =
+            parse_command(&words(&["mouse-move", "--x", "10", "--y", "20", "--drive"]))
+                .expect("drive mouse-move parses");
+        assert_eq!(move_drive.params.get("drive"), Some(&Value::Bool(true)));
+
+        let click_drive = parse_command(&words(&[
+            "mouse-click",
+            "--x",
+            "10",
+            "--y",
+            "20",
+            "--drive",
+        ]))
+        .expect("drive mouse-click parses");
+        assert_eq!(click_drive.params.get("drive"), Some(&Value::Bool(true)));
+
+        let drag_drive = parse_command(&words(&[
+            "mouse-drag",
+            "--from-x",
+            "1",
+            "--from-y",
+            "2",
+            "--to-x",
+            "30",
+            "--to-y",
+            "40",
+            "--drive",
+        ]))
+        .expect("drive mouse-drag parses");
+        assert_eq!(drag_drive.params.get("drive"), Some(&Value::Bool(true)));
+
+        assert!(parse_command(&words(&["key", "--key", "a", "--drive"])).is_err());
     }
 
     /// t-37883: a control on a window with no tree is named by the words its

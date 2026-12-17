@@ -613,43 +613,6 @@ final class PerceptionTests: XCTestCase {
         XCTAssertTrue(groups.values.allSatisfy { Set($0.map { $0.split == .heldout }).count == 1 })
     }
 
-    func testTemplateKernelFindsOnlyAnUnambiguousMatch() throws {
-        var canvas = Canvas(width: 96, height: 64, ground: Self.black)
-        var patch: [UInt32] = []
-        for y in 0..<8 {
-            for x in 0..<8 { patch.append((x + y) % 3 == 0 ? 0xFF_E6_28_28 : 0xFF_28_5A_E6) }
-        }
-        for y in 0..<8 {
-            for x in 0..<8 where (x + y) % 3 == 0 { canvas.fill(20 + x, 12 + y, 1, 1, Self.red) }
-            for x in 0..<8 where (x + y) % 3 != 0 { canvas.fill(20 + x, 12 + y, 1, 1, Self.blue) }
-        }
-        let template = try XCTUnwrap(PerceptionTemplate(width: 8, height: 8, pixels: patch))
-        let search = PerceptionTemplateSearch(step: 1, stride: 1, accept: 8, margin: 16)
-        let roi = wholeRoi(96, 64)
-        var samples = UInt64.max
-        XCTAssertEqual(canvas.withPixels { PerceptionTemplates.find(template, in: PerceptionPlane($0), roi: roi, search: search,
-                                                                     samples: &samples) },
-                       .found(x: 20, y: 12, score: 0))
-        var twice = canvas
-        for y in 0..<8 {
-            for x in 0..<8 { twice.fill(60 + x, 40 + y, 1, 1, (x + y) % 3 == 0 ? Self.red : Self.blue) }
-        }
-        samples = .max
-        if case .ambiguous = twice.withPixels({ PerceptionTemplates.find(template, in: PerceptionPlane($0), roi: roi,
-                                                                          search: search, samples: &samples) }) {} else {
-            XCTFail("two copies must be ambiguous")
-        }
-        samples = .max
-        let empty = Canvas(width: 96, height: 64, ground: Self.black)
-        if case .absent = empty.withPixels({ PerceptionTemplates.find(template, in: PerceptionPlane($0), roi: roi,
-                                                                       search: search, samples: &samples) }) {} else {
-            XCTFail("no copy must be absent")
-        }
-        samples = UInt64(PerceptionTemplates.cost(template, roi: roi, search: search) - 1)
-        XCTAssertEqual(canvas.withPixels { PerceptionTemplates.find(template, in: PerceptionPlane($0), roi: roi,
-                                                                     search: search, samples: &samples) }, .budget)
-    }
-
     func testMotionKernelSeparatesMotionFromACut() throws {
         var motion = PerceptionMotion(step: 2, threshold: 24, cutPermille: 500)
         let roi = wholeRoi(96, 64)

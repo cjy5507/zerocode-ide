@@ -175,6 +175,8 @@ final class RequestContext {
     var borrowed = false
     /// Where this request last put the desktop's pointer; nil when it never moved it.
     var pointerPosted: SmoothPointerPath.Point?
+    /// When true (`--drive`), leave the cursor where the act arrived instead of snapping back.
+    var keepPointerAtDestination = false
     /// Whether this request goes through the input the person is using, so that
     /// what it sends first asks them first.
     var asksThePerson = false
@@ -813,6 +815,7 @@ final class Provider {
                     // Refused with nothing sent: a window raised on the way leaves too.
                     giveFrontBack(before: before, raised: params["app"]?.string.flatMap { try? resolveApp($0) }?.pid)
                 } else if method != "mouseMove",
+                          !RequestContext.current.keepPointerAtDestination,
                           RequestContext.current.pointerPosted.map({ $0.x != pointer.x || $0.y != pointer.y }) == true {
                     Thread.sleep(forTimeInterval: Self.borrowSettleSeconds)
                     givePointerBack(pointer)
@@ -914,7 +917,8 @@ final class Provider {
         guard let back = DesktopBorrow.pointerAfter(
             saved: .init(x: pointer.x, y: pointer.y),
             lastPosted: RequestContext.current.pointerPosted,
-            now: .init(x: here.x, y: here.y)
+            now: .init(x: here.x, y: here.y),
+            keepAtDestination: RequestContext.current.keepPointerAtDestination
         ) else { return }
         let wanted = CGPoint(x: back.x, y: back.y)
         var displays: UInt32 = 0
@@ -1141,12 +1145,22 @@ final class Provider {
             return ["x": point.x, "y": point.y]
         case "mouseMove":
             let target = try desktopPoint(params, "x", "y")
-            let steps = try optionalInteger(params, "steps") ?? 1
-            if steps > 1 {
+            let drive = params["drive"]?.bool == true
+            if drive { context.keepPointerAtDestination = true }
+            let explicitSteps = try optionalInteger(params, "steps")
+            if let explicitSteps, explicitSteps > 1 {
+                if drive {
+                    let count = try Input.desktopDriveMove(to: target, steps: explicitSteps)
+                    return ["path": "synthetic", "steps": count, "drive": true]
+                }
                 // One round trip, many events: the helper glides at its own cadence
                 // so a human-paced move costs the caller one call, not one per step.
-                try Input.desktopMove(to: target, steps: steps)
-                return ["path": "synthetic", "steps": steps]
+                try Input.desktopMove(to: target, steps: explicitSteps)
+                return ["path": "synthetic", "steps": explicitSteps]
+            }
+            if drive && explicitSteps == nil {
+                let count = try Input.desktopDriveMove(to: target, steps: nil)
+                return ["path": "synthetic", "steps": count, "drive": true]
             }
             try Input.desktopMove(to: target)
             return ["path": "synthetic"]
@@ -1155,8 +1169,14 @@ final class Provider {
             guard count <= SyntheticMouseClickDelivery.maxClickCount else {
                 throw ProviderError.coded("invalid_argument", "clickCount must be at most \(SyntheticMouseClickDelivery.maxClickCount)")
             }
+            let targetPoint = try desktopPoint(params, "x", "y")
+            let drive = params["drive"]?.bool == true
+            if drive {
+                context.keepPointerAtDestination = true
+                _ = try Input.desktopDriveMove(to: targetPoint, steps: nil)
+            }
             try deliverDesktopClick(
-                at: try desktopPoint(params, "x", "y"),
+                at: targetPoint,
                 button: try mouseButton(params["mouseButton"]?.string),
                 count: count,
                 flags: try KeyMap.parseModifiers(params["modifiers"]?.string).flags.rawValue,
@@ -1168,10 +1188,20 @@ final class Provider {
                     try DesktopBorrowHost.refuseIfThePersonIsBusy()
                 }
             }
-            return ["path": "synthetic", "clickCount": count]
+            return drive
+                ? ["path": "synthetic", "clickCount": count, "drive": true]
+                : ["path": "synthetic", "clickCount": count]
         case "mouseDrag":
+            let fromPoint = try desktopPoint(params, "fromX", "fromY")
+            let toPoint = try desktopPoint(params, "toX", "toY")
             let steps = try optionalInteger(params, "steps") ?? Input.desktopDragSteps
-            try Input.desktopDrag(from: try desktopPoint(params, "fromX", "fromY"), to: try desktopPoint(params, "toX", "toY"), steps: steps)
+            let drive = params["drive"]?.bool == true
+            if drive {
+                context.keepPointerAtDestination = true
+                try Input.desktopDriveDrag(from: fromPoint, to: toPoint, steps: steps)
+                return ["path": "synthetic", "steps": steps, "drive": true]
+            }
+            try Input.desktopDrag(from: fromPoint, to: toPoint, steps: steps)
             return ["path": "synthetic", "steps": steps]
         case "mouseScroll":
             let dx = Int32(params["dx"]?.number ?? 0)
@@ -8846,6 +8876,58 @@ extension Input {
         try OperatorHandHost.walk(path) { HandEvent(.pointerMove, x: $0.x, y: $0.y) }
     }
 
+    /// Smooth minimum-jerk cubic-Bezier foreground glide for `--drive` mode,
+    /// yielding with `person_pointing` if physical human pointer movement occurs.
+    @discardableResult
+    static func desktopDriveMove(to point: CGPoint, steps: Int?) throws -> Int {
+        let start = desktopCursorPosition()
+        let origin = SmoothPointerPath.Point(x: start.x, y: start.y)
+        let target = SmoothPointerPath.Point(x: point.x, y: point.y)
+        let points = if let steps {
+            SmoothPointerPath.handPoints(from: origin, to: target, steps: max(1, steps), bow: SmoothPointerPath.defaultDriveBow)
+        } else {
+            SmoothPointerPath.waypoints(from: origin, to: target)
+        }
+        let startNs = OperatorHandHost.hand.nowNs()
+        let path = points.enumerated().map { index, pt in
+            PointerWaypoint(x: pt.x, y: pt.y, dueNs: startNs &+ UInt64(index) &* desktopStepNs)
+        }
+        try OperatorHandHost.walk(path, beforePost: {
+            if RequestContext.current.asksThePerson {
+                try DesktopBorrowHost.refuseIfThePersonIsBusy()
+            }
+        }) { HandEvent(.pointerMove, x: $0.x, y: $0.y) }
+        return points.count
+    }
+
+    /// Smooth `--drive` drag: glides to `start`, presses down, drags smoothly
+    /// along cubic-Bezier waypoints to `end`, releases, and leaves the cursor there.
+    static func desktopDriveDrag(from start: CGPoint, to end: CGPoint, steps: Int) throws {
+        _ = try desktopDriveMove(to: start, steps: nil)
+        if RequestContext.current.asksThePerson {
+            try DesktopBorrowHost.refuseIfThePersonIsBusy()
+        }
+        try desktopPost(.buttonDown(.left, clickState: 1), at: start)
+        let dragPoints = SmoothPointerPath.handPoints(
+            from: .init(x: start.x, y: start.y),
+            to: .init(x: end.x, y: end.y),
+            steps: max(1, steps),
+            bow: SmoothPointerPath.defaultDriveBow * 0.5
+        )
+        let startNs = OperatorHandHost.hand.nowNs()
+        let path = dragPoints.enumerated().map { index, pt in
+            PointerWaypoint(x: pt.x, y: pt.y, dueNs: startNs &+ UInt64(index) &* desktopStepNs)
+        }
+        do {
+            try OperatorHandHost.walk(path) { HandEvent(.buttonDrag(.left, clickState: 1), x: $0.x, y: $0.y) }
+            try OperatorHandHost.sleep(nanoseconds: desktopStepNs)
+        } catch {
+            try? desktopPost(.buttonUp(.left, clickState: 1), at: desktopCursorPosition())
+            throw error
+        }
+        try desktopPost(.buttonUp(.left, clickState: 1), at: end)
+    }
+
     static func desktopDrag(from start: CGPoint, to end: CGPoint, steps: Int) throws {
         try desktopPost(.pointerMove, at: start)
         try desktopPost(.buttonDown(.left, clickState: 1), at: start)
@@ -9682,7 +9764,11 @@ enum OperatorHandHost {
 
     /// Post a path's waypoints as they come due — the newest one due each
     /// time, so a hand woken late skips to where it should be.
-    static func walk(_ path: [PointerWaypoint], _ make: (PointerWaypoint) -> HandEvent) throws {
+    static func walk(
+        _ path: [PointerWaypoint],
+        beforePost: (() throws -> Void)? = nil,
+        _ make: (PointerWaypoint) -> HandEvent
+    ) throws {
         let token = try current()
         var posted = -1
         while posted + 1 < path.count {
@@ -9692,6 +9778,7 @@ enum OperatorHandHost {
                 throw providerError(refusal, acquiring: false)
             }
             guard let index = PointerSchedule.due(path, after: posted, nowNs: hand.nowNs()) else { continue }
+            try beforePost?()
             try post(make(path[index]))
             posted = index
         }

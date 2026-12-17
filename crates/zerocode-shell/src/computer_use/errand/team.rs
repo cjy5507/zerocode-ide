@@ -38,7 +38,6 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -53,9 +52,6 @@ use crate::systemone::{SCHEMA, TIMEOUT, TRANSPORT};
 /// what the coordinator set (m-6143) and what a walk's own budget can spare
 /// before the person would be asked anyway.
 pub const TEAM_DEADLINE: Duration = Duration::from_secs(20);
-
-/// How often a running reader is looked at for its exit.
-const POLL: Duration = Duration::from_millis(20);
 
 /// The effort the reader is asked at — the cheapest zo offers.
 pub const EFFORT: &str = "low";
@@ -81,6 +77,16 @@ fn answer_file() -> PathBuf {
         std::process::id(),
         ANSWERS_NAMED.fetch_add(1, Ordering::Relaxed)
     ))
+}
+
+/// Removes the per-question answer file on every exit path, including early
+/// return, timeout, and unwind.
+struct AnswerFileGuard(PathBuf);
+
+impl Drop for AnswerFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
 }
 
 /// The second reader over zo, headless.
@@ -215,11 +221,11 @@ impl TeamJudge {
     /// reader's stdin, the answer read from the file it was told to write, the reader
     /// killed if it outlives the wall.
     fn run(&self, stdin: &str, deadline: Duration) -> Result<String, String> {
-        let last_message = answer_file();
-        let _ = std::fs::remove_file(&last_message);
+        let guard = AnswerFileGuard(answer_file());
+        let _ = std::fs::remove_file(&guard.0);
         let mut command = crate::proc::quiet_command_with_env(&self.program, &self.env);
         command
-            .args(self.argv(&last_message))
+            .args(self.argv(&guard.0))
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
@@ -232,17 +238,24 @@ impl TeamJudge {
         // a prompt larger than its pipe holds would otherwise hold the walk
         // past any deadline. Killing the reader ends the write in a broken
         // pipe.
-        let writer = child.stdin.take().map(|mut pipe| {
+        if let Some(mut pipe) = child.stdin.take() {
             let bytes = stdin.as_bytes().to_vec();
             std::thread::spawn(move || {
                 let _ = pipe.write_all(&bytes);
-            })
-        });
+            });
+        }
+        let mut wait = Duration::from_millis(1);
         let ended = loop {
             match child.try_wait() {
                 Ok(Some(status)) => break Ok(status.success()),
-                Ok(None) if began.elapsed() < deadline => std::thread::sleep(POLL),
-                Ok(None) => break Err(TIMEOUT),
+                Ok(None) => {
+                    let slice = wait.min(deadline.saturating_sub(began.elapsed()));
+                    if slice.is_zero() {
+                        break Err(TIMEOUT);
+                    }
+                    std::thread::sleep(slice);
+                    wait = (wait * 2).min(Duration::from_millis(8));
+                }
                 Err(_) => break Err(TRANSPORT),
             }
         };
@@ -250,33 +263,12 @@ impl TeamJudge {
             let _ = child.kill();
             let _ = child.wait();
         }
-        reap(writer);
-        let text = std::fs::read_to_string(&last_message);
-        let _ = std::fs::remove_file(&last_message);
+        let text = std::fs::read_to_string(&guard.0);
         match (ended, text) {
             (Err(token), _) => Err(token.to_string()),
             (Ok(true), Ok(text)) => Ok(text),
             _ => Err(TRANSPORT.to_string()),
         }
-    }
-}
-
-/// How long a stdin writer is given to end once its reader is gone. A broken
-/// pipe ends it at once; a pipe that something the reader started still
-/// holds open is not waited out, and that thread ends when the pipe closes.
-const WRITER_GRACE: Duration = Duration::from_millis(500);
-
-/// Join the stdin writer once its reader has exited or been killed.
-fn reap(writer: Option<JoinHandle<()>>) {
-    let Some(writer) = writer else {
-        return;
-    };
-    let began = Instant::now();
-    while !writer.is_finished() && began.elapsed() < WRITER_GRACE {
-        std::thread::sleep(POLL);
-    }
-    if writer.is_finished() {
-        let _ = writer.join();
     }
 }
 

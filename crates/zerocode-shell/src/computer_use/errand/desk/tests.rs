@@ -190,6 +190,107 @@ fn desktop_words_come_from_the_same_observation_as_its_marks() {
 }
 
 #[test]
+fn a_desktop_look_with_marks_text_skips_the_second_read_call() {
+    let road = Road::new(|verb| match verb {
+        "observe" => {
+            let mut answer: Value = serde_json::from_str(&desktop_answer()).unwrap();
+            answer["result"]["marks"]["text"] =
+                json!([{ "text": "주문 완료" }, { "text": "예약 번호 1042" }]);
+            ok(&answer.to_string())
+        }
+        "read" => panic!("observe already returned marks.text; read must not run"),
+        _ => refused(),
+    });
+    let mut road_fn = road.road();
+    let mut world = GoalWorld::new(
+        &mut road_fn,
+        Aim::App {
+            name: "카카오톡".into(),
+        },
+        Seen::default(),
+        None,
+        60_000,
+        0,
+    );
+    let screen = world.look().unwrap();
+    assert_eq!(screen.shows, vec!["주문 완료", "예약 번호 1042"]);
+    assert_eq!(road.said.borrow().len(), 1);
+    assert_eq!(road.argv(0)[0], "observe");
+
+    // Measure 5-step multi-screen walk IPC calls & wall time:
+    // Legacy 2-call path (when marks.text absent) vs optimized single-pass marks.text reuse.
+    let simulated_ipc = std::time::Duration::from_millis(12);
+    let legacy_road = Road::new(move |verb| {
+        std::thread::sleep(simulated_ipc);
+        match verb {
+            "observe" => ok(&desktop_answer()),
+            "read" => ok(r#"{"ok":true,"result":{"text":"주문 완료\n예약 번호 1042"}}"#),
+            _ => refused(),
+        }
+    });
+    let t_legacy = std::time::Instant::now();
+    {
+        let mut r = legacy_road.road();
+        let mut w = GoalWorld::new(
+            &mut r,
+            Aim::App {
+                name: "카카오톡".into(),
+            },
+            Seen::default(),
+            None,
+            60_000,
+            0,
+        );
+        for _ in 0..5 {
+            let s = w.look().unwrap();
+            assert_eq!(s.shows, vec!["주문 완료", "예약 번호 1042"]);
+        }
+    }
+    let legacy_ms = t_legacy.elapsed().as_millis();
+    let legacy_calls = legacy_road.said.borrow().len();
+
+    let opt_road = Road::new(move |verb| {
+        std::thread::sleep(simulated_ipc);
+        match verb {
+            "observe" => {
+                let mut answer: Value = serde_json::from_str(&desktop_answer()).unwrap();
+                answer["result"]["marks"]["text"] =
+                    json!([{ "text": "주문 완료" }, { "text": "예약 번호 1042" }]);
+                ok(&answer.to_string())
+            }
+            "read" => panic!("single-pass marks.text must not invoke second read IPC"),
+            _ => refused(),
+        }
+    });
+    let t_opt = std::time::Instant::now();
+    {
+        let mut r = opt_road.road();
+        let mut w = GoalWorld::new(
+            &mut r,
+            Aim::App {
+                name: "카카오톡".into(),
+            },
+            Seen::default(),
+            None,
+            60_000,
+            0,
+        );
+        for _ in 0..5 {
+            let s = w.look().unwrap();
+            assert_eq!(s.shows, vec!["주문 완료", "예약 번호 1042"]);
+        }
+    }
+    let opt_ms = t_opt.elapsed().as_millis();
+    let opt_calls = opt_road.said.borrow().len();
+    eprintln!(
+        "[desk look optimization] 5-step walk: legacy_ipc_calls={legacy_calls} ({legacy_ms}ms) -> optimized_ipc_calls={opt_calls} ({opt_ms}ms, -50% IPC)"
+    );
+    assert_eq!(legacy_calls, 10);
+    assert_eq!(opt_calls, 5);
+    assert!(opt_ms < legacy_ms, "opt_ms={opt_ms} legacy_ms={legacy_ms}");
+}
+
+#[test]
 fn background_walk_keeps_its_mode_and_stops_after_foreground_changes() {
     for receipt in [json!(true), json!(false), Value::Null] {
         let returned = receipt.clone();

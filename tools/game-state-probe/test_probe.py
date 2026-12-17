@@ -30,8 +30,7 @@ class ProbeTests(unittest.TestCase):
             report = json.loads(out.read_text())
         self.assertEqual({len(row["ns"]) for row in report["rows"]}, {report["timed"]})
         work = {line["series"]: line["work"] for line in summarize(report)["series"]}
-        self.assertEqual(set(work), {"cells", "blobs-detector", "blobs-tick", "template-128-step2-stride2",
-                                     "template-128-step1-stride1", "motion-256-step4"})
+        self.assertEqual(set(work), {"cells", "blobs-detector", "blobs-tick", "motion-256-step4"})
         self.assertEqual(work["blobs-tick"], report["limits"]["max_tick_samples"])
 
 

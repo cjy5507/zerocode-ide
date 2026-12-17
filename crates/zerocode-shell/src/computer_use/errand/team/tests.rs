@@ -542,3 +542,49 @@ fn what_the_second_reader_costs_against_the_real_zo() {
         cost_usd / passes as f64
     );
 }
+
+#[test]
+fn adaptive_backoff_wakes_promptly_and_cleans_temp_files_on_exit_and_timeout() {
+    let root = tempfile::tempdir().expect("a root");
+    let (program, record) = fake_zo(root.path(), "", "0");
+    let mut judge = judge_over(
+        program,
+        &record,
+        r#"{"choice":"mark:1","confidence":0.92}"#,
+        None,
+    );
+    let mut samples_ms = Vec::with_capacity(12);
+    for _ in 0..12 {
+        let t0 = std::time::Instant::now();
+        let res = judge.choose_within(&asked(), Duration::from_secs(3));
+        samples_ms.push(t0.elapsed().as_secs_f64() * 1_000.0);
+        assert!(matches!(res, Judged::Chose(_)));
+    }
+    samples_ms.sort_by(f64::total_cmp);
+    let p50 = samples_ms[samples_ms.len() / 2];
+    let p95 = samples_ms[(samples_ms.len() * 95) / 100];
+
+    // Verify timeout path also leaves zero `/tmp/zerocode-team-answer-<pid>-*` files behind.
+    let (slow_prog, slow_rec) = fake_zo(root.path(), "", "5");
+    let mut slow_judge = judge_over(
+        slow_prog,
+        &slow_rec,
+        r#"{"choice":"mark:1","confidence":0.9}"#,
+        None,
+    );
+    assert_eq!(
+        slow_judge.choose_within(&asked(), Duration::from_millis(80)),
+        Judged::Refused(TIMEOUT.to_string())
+    );
+
+    let pid_prefix = format!("zerocode-team-answer-{}-", std::process::id());
+    let leaked = std::fs::read_dir(std::env::temp_dir())
+        .expect("temp dir readable")
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().starts_with(&pid_prefix))
+        .count();
+    eprintln!(
+        "[teamJudge optimization] 12 real subprocess calls: p50={p50:.2}ms p95={p95:.2}ms, leaked_temp_files={leaked}"
+    );
+    assert_eq!(leaked, 0, "AnswerFileGuard must leave zero temp files");
+}

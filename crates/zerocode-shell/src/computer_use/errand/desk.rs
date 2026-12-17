@@ -889,6 +889,7 @@ where
             screen.at = self.page.clone();
         }
         if said.pointer("/tree/text").and_then(Value::as_str).is_none()
+            && screen.shows.is_empty()
             && let Some(mut argv) = self.aim.shows_argv()
         {
             self.background_argv(&mut argv);

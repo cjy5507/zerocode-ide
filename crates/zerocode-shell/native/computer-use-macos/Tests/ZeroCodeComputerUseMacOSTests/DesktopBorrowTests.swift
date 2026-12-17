@@ -306,6 +306,24 @@ final class DesktopBorrowTests: XCTestCase {
                        point(10, 20))
     }
 
+    func testADriveMoveKeepsPointerAtDestinationWithoutSnappingBack() {
+        XCTAssertNil(DesktopBorrow.pointerAfter(
+            saved: point(10, 20),
+            lastPosted: point(500, 600),
+            now: point(500, 600),
+            keepAtDestination: true
+        ))
+        XCTAssertEqual(
+            DesktopBorrow.pointerAfter(
+                saved: point(10, 20),
+                lastPosted: point(500, 600),
+                now: point(500, 600),
+                keepAtDestination: false
+            ),
+            point(10, 20)
+        )
+    }
+
     func testAPointerClickedWhereItRestedIsLeftAlone() {
         XCTAssertNil(DesktopBorrow.pointerAfter(saved: point(10, 20), lastPosted: point(10, 20), now: point(14, 20)))
     }

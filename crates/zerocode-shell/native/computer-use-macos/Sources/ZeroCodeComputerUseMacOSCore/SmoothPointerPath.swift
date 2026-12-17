@@ -25,36 +25,72 @@ public enum SmoothPointerPath {
         }
     }
 
+    /// Asymmetric cubic-Bezier chord fractions and perpendicular weights whose
+    /// midpoint at `t = 0.5` lands exactly on `(0.5 * chord, offset)` while
+    /// producing a natural asymmetric human reach.
+    public static let bezierFirstChordShare = 0.30
+    public static let bezierSecondChordShare = 0.70
+    public static let bezierFirstArcMultiplier = 1.6
+    public static let bezierSecondArcMultiplier = 8.0 / 3.0 - 1.6
+    public static let defaultDriveStepSeconds = 0.008
+    public static let defaultDriveBow = 0.08
+
     /// A hand's reach to `end`: the minimum-jerk pace (fast off the mark,
     /// settling smoothly on the point, the standard model of a person's arm)
-    /// along a gentle arc. `bow` is how far the arc's middle stands off the
-    /// straight line, as a share of the distance (its sign picks the side),
-    /// never more than `maxBowPoints`. The last point is exactly `end`.
+    /// along a deterministic asymmetric cubic-Bezier arc. `bow` is how far the
+    /// arc's middle stands off the straight line, as a share of the distance
+    /// (its sign picks the side), never more than `maxBowPoints`. The last
+    /// point is exactly `end`.
     public static func handPoints(from start: Point, to end: Point, steps: Int, bow: Double) -> [Point] {
         let count = max(1, steps)
         let dx = end.x - start.x
         let dy = end.y - start.y
         let distance = (dx * dx + dy * dy).squareRoot()
         let offset = distance > 0 ? max(-maxBowPoints, min(maxBowPoints, bow * distance)) : 0
-        // The quadratic's control point: the midpoint pushed off along the
-        // normal, twice as far as the arc's own middle stands.
-        let control = distance > 0
-            ? Point(x: (start.x + end.x) / 2 - dy / distance * offset * 2,
-                    y: (start.y + end.y) / 2 + dx / distance * offset * 2)
-            : start
+        let nx = distance > 0 ? -dy / distance : 0
+        let ny = distance > 0 ? dx / distance : 0
+        let c1 = Point(
+            x: start.x + dx * bezierFirstChordShare + nx * offset * bezierFirstArcMultiplier,
+            y: start.y + dy * bezierFirstChordShare + ny * offset * bezierFirstArcMultiplier
+        )
+        let c2 = Point(
+            x: start.x + dx * bezierSecondChordShare + nx * offset * bezierSecondArcMultiplier,
+            y: start.y + dy * bezierSecondChordShare + ny * offset * bezierSecondArcMultiplier
+        )
         return (1...count).map { step in
             if step == count { return end }
             let t = handShare(Double(step) / Double(count))
             let u = 1 - t
-            return Point(x: u * u * start.x + 2 * u * t * control.x + t * t * end.x,
-                         y: u * u * start.y + 2 * u * t * control.y + t * t * end.y)
+            let u2 = u * u
+            let t2 = t * t
+            return Point(
+                x: u2 * u * start.x + 3 * u2 * t * c1.x + 3 * u * t2 * c2.x + t2 * t * end.x,
+                y: u2 * u * start.y + 3 * u2 * t * c1.y + 3 * u * t2 * c2.y + t2 * t * end.y
+            )
         }
+    }
+
+    /// Waypoints for a continuous foreground `--drive` glide sized by
+    /// `glideSeconds(distance:)`.
+    public static func waypoints(
+        from start: Point,
+        to end: Point,
+        stepIntervalSeconds: Double = defaultDriveStepSeconds,
+        bow: Double = defaultDriveBow
+    ) -> [Point] {
+        let dx = end.x - start.x
+        let dy = end.y - start.y
+        let distance = (dx * dx + dy * dy).squareRoot()
+        if distance < arrivedPoints { return [end] }
+        let duration = glideSeconds(distance: distance)
+        let stepCount = max(1, Int(ceil(duration / max(0.001, stepIntervalSeconds))))
+        return handPoints(from: start, to: end, steps: stepCount, bow: bow)
     }
 
     /// The minimum-jerk share of the way at `fraction` of the time.
     public static func handShare(_ fraction: Double) -> Double {
         let t = min(max(fraction, 0), 1)
-        return t * t * t * (10 - 15 * t + 6 * t * t)
+        return t * t * t * (10 + t * (-15 + 6 * t))
     }
 
     /// The farthest an arc's middle stands off its straight line, in points.
