@@ -10795,15 +10795,14 @@ function agentParentOf(term) {
  * that changed cards with a restart is the 「될때도있고 안될때도있고」 of t-139200 — and only to a card on the list
  * (`worktreeOrder`): a coordinator in a closed project or behind a filter leaves its worker in its own card. The
  * branch list's cards alone read this (`paintWorktreeAgents`); a checkout's title, the board and every other reader
- * of a checkout's rows read `worktreeAgentRows(path)`, the panes that are in it. */
-function sidebarAgentHomes() {
+ * of a checkout's rows read `worktreeAgentRows(path)`, the panes that are in it. `listed`: the list asked about. */
+function sidebarAgentHomes(listed = new Set(worktreeOrder)) {
   const cardOf = new Map();
   for (const tab of tabs) {
     if (tab.kind !== "term") continue;
     for (const term of paneLeaves(tab.layout)) cardOf.set(term, tab.worktree);
   }
   for (const [term, worktree] of detachedAgents) cardOf.set(term, worktree);
-  const listed = new Set(worktreeOrder);
   const homes = new Map();
   const homeOf = (term, walked = new Set()) => {
     if (homes.has(term)) return homes.get(term);
@@ -11123,7 +11122,7 @@ function agentRowsSaid(rows) {
         // task and its coordinator: none of it is this row's own state.
         `:${crewSaid(row.crew)}:${reclaimSaid(row.reclaim)}:${reclaimSaid(row.reclaimOf)}:${JSON.stringify(agentRowCrewOf(row))}` +
         // The files its last answer changed that nobody opened in review (t-95969 G2).
-        `:${agentRowReviewWaiting(row)}`,
+        `:${agentRowReviewWaiting(row)}:${agentRowCheckoutWords(row)}`,
     )
     .join(",");
 }
@@ -11272,7 +11271,16 @@ function agentRowTipTail(row) {
   const account = agentRowAccount(row);
   if (account?.ordinary) parts.push(account.words);
   if (row.reclaimOf?.tip) parts.push(row.reclaimOf.tip);
+  const checkout = agentRowCheckoutWords(row);
+  if (checkout) parts.push(checkout);
   return parts.join(" · ");
+}
+
+// A folded worker checkout's card words, in its row's tip (t-193299).
+function agentRowCheckoutWords(row) {
+  if (row.sub || row.work || row.crew || typeof row.term !== "number" || !crewHeldPaths.has(row.worktree)) return "";
+  return [worktreeAt(row.worktree)?.branch ?? "", landingStageWord(worktreeStageOf(row.worktree)), worktreeBlockerWord(row.worktree)]
+    .filter(Boolean).join(" · ");
 }
 
 /* A coordinator's crew: the workers its run has seated at panes elsewhere, a line each under its row — the worker's
@@ -11314,10 +11322,19 @@ function crewMood(term, entry) {
     return { rank: 1, tone: "held", word: t("agent.crew.held", "회수 보류") };
   }
   if (hook === "working") return { rank: 2, tone: "work", word: bucketWord("working") };
-  if (entry.ledger === "reclaimable" || entry.ledger === "release_pending") {
+  if (windowClosesPane(entry.ledger, entry.takenOver, entry.run)) {
     return { rank: 3, tone: "busy", word: t("agent.crew.reclaiming", "회수 중") };
   }
   return { rank: 4, tone: "rest", word: bucketWord(hook === "done" ? "done" : "idle") };
+}
+
+/* Whether the window closes this finished pane by itself: a close already on its way, or a reclaimable pane the person
+ * did not take over, of a run whose coordinator sits in a pane of this window — the panes the window's sweep tries
+ * (`release_finished_panes`). It passes every other one by and writes no reason, so 「회수 중」 there stood for hours
+ * over a pane nothing would close (run-193020). The one reading behind every 「회수 중」 the sidebar says. */
+function windowClosesPane(ledger, takenOver, run) {
+  if (ledger === "release_pending") return true;
+  return ledger === "reclaimable" && !takenOver && coordinatorSeats.some((seat) => seat.run === run && seat.term !== null);
 }
 
 function crewSaid(crew) {
@@ -11325,8 +11342,8 @@ function crewSaid(crew) {
 }
 
 /* Where one finished pane stands with the window's reclaim (2026-11-05): a refused or unconfirmed close is 보류 with
- * the ledger's reason, a close the window is making is 회수 중, and a pane nobody will close by itself (a teammate, a
- * helper pane) is still open. The 「완료 N개」 line counts these, and an opened line says each on its own row. */
+ * the ledger's reason, a close the window is making is 회수 중 (`windowClosesPane`), and a pane nobody will close by
+ * itself (a teammate, a helper pane, one the person took over) is still open. The 「완료 N개」 line counts these, and an opened line says each on its own row. */
 function finishedPaneReclaim(fact) {
   if (fact?.release_held || fact?.ledger === "release_unknown") {
     const reason = fact.release_held || "";
@@ -11338,7 +11355,7 @@ function finishedPaneReclaim(fact) {
       tip: reason || t("agent.reclaim.unknownTip", "창이 이 판을 닫았는지 확인하지 못했습니다"),
     };
   }
-  if (fact?.ledger === "reclaimable" || fact?.ledger === "release_pending") {
+  if (windowClosesPane(fact?.ledger, fact?.takenOver, fact?.run)) {
     return { tone: "busy", word: t("agent.reclaim.going", "회수 중"), tip: t("agent.reclaim.goingTip", "창이 곧 이 판을 닫고 남은 프로세스를 끝냅니다") };
   }
   return { tone: "open", word: "", tip: t("agent.reclaim.openTip", "끝났지만 아직 열려 있는 판입니다 — 닫을 때까지 메모리를 씁니다") };
@@ -13073,7 +13090,7 @@ function makeSurvivorRow(one) {
  * 보드와 같은 `ledgerReviewWord`), 시계는 시도가 끝난 때. 그 워커의 대화를 이
  * 창이 알면 완료 기록을 여는 문이 되고, 같은 대화의 지난 소식 줄은 이 줄이 대신한다. */
 function makeFinishedWorkRow(path, work) {
-  const node = makePastRow({
+  const past = makePastRow({
     agent: work.agent,
     name: work.task || work.taskId,
     said: [ledgerReviewWord(work), ledgerClosedReason(work.closed)].filter(Boolean).join(" · "),
@@ -13081,6 +13098,21 @@ function makeFinishedWorkRow(path, work) {
     worktree: path,
     session: work.conversation ?? null,
   });
+  // Work whose conversation this window does not know still opens what it handed in, as the same work's row under its
+  // coordinator does (`openSettledWork`): the past row alone is no door, and a press on it reached nothing (run-193020,
+  // 「워크트리 열어도 열리지 않고」).
+  let node = past;
+  if (past.tagName !== "BUTTON" && work.taskId) {
+    node = document.createElement("button");
+    node.type = "button";
+    node.className = past.className;
+    node.dataset.tip = past.dataset.tip;
+    node.append(...past.childNodes);
+    node.addEventListener("click", (event) => {
+      event.stopPropagation();
+      openSettledWork(path, work.worker);
+    });
+  }
   if (ledgerVouched(work)) node.classList.add("is-verified");
   // The dot says where the work stands, in the glyph a live row's turn wears —
   // an hourglass while it waits for a coordinator, a check once one vouched. An
@@ -13427,6 +13459,7 @@ function paintWorktreeAgents() {
   // Which card each pane's row stands in: a worker under its coordinator, once (t-165510).
   const homes = sidebarAgentHomes();
   sidebarAgentHomesDrawn = homes;
+  askCrewFold(homes);
   // The checkouts with a working row that stands in another card, under its coordinator (`markWorkingAway` below).
   const workingAway = new Set();
   for (const host of hosts) {

@@ -675,18 +675,19 @@ export async function testSidebarCrewReclaim({ browser, origin, ok, faults }) {
               !(key in over) || JSON.stringify(fact[key] ?? "") === JSON.stringify(over[key] ?? ""));
           });
         };
-        // The worker's row under the coordinator, what its own checkout's branch line says of the work's stage, and the
-        // words this scene reads.
+        // The worker's row under the coordinator, and what its own checkout's branch line says of the work's stage — null
+        // while that checkout's card is off the list, the worker standing here (t-193299): the row's tip says it then.
         window.__STANDS__ = (term, own) => {
           const node = document.querySelector(
             `.wt-agents[data-worktree-path="/r/main"] .wt-agent[data-term="${term}"]:not(.is-crew):not(.is-history):not([data-sub])`,
           );
-          const stage = document.querySelector(`.wt-row[data-worktree-path="${own}"] .wt-stage`);
+          const card = document.querySelector(`.wt-row[data-worktree-path="${own}"]`);
+          const stage = card?.querySelector(".wt-stage");
           return {
             ...window.__ROW__(term),
             shown: node !== null && node.getClientRects().length > 0,
             label: node?.getAttribute("aria-label") ?? "",
-            stage: stage && !stage.hidden ? stage.textContent : "",
+            stage: card ? (stage && !stage.hidden ? stage.textContent : "") : null,
           };
         };
       });
@@ -707,10 +708,10 @@ export async function testSidebarCrewReclaim({ browser, origin, ok, faults }) {
         return window.__STANDS__(worker, "/r/w-a");
       }, { worker: WORKER, reason: HELD_REASON });
       ok(
-        "㉠ a worker in a checkout of its own whose work waits on the coordinator, its pane held open by words in its line, says 「회수 보류」 on its row in the caution's ink, the reason in its tip and its name — and its checkout's line still says it waits for review",
+        "㉠ a worker in a checkout of its own whose work waits on the coordinator, its pane held open by words in its line, says 「회수 보류」 on its row in the caution's ink, the reason in its tip and its name — and, its checkout's card off the list, its tip says it waits for review",
         held.shown && held.status === words.held && held.statusInk === words.inks.wait && held.classes.includes("is-reclaim-held")
           && held.tip.includes(HELD_REASON) && held.label.includes(words.held) && held.label.includes(HELD_REASON)
-          && held.classes.includes("is-review") && held.stage === words.handedIn,
+          && held.classes.includes("is-review") && held.stage === null && held.tip.includes(words.handedIn),
         JSON.stringify(held),
       );
       // The person clears the line: the window closes the pane.
@@ -719,9 +720,9 @@ export async function testSidebarCrewReclaim({ browser, origin, ok, faults }) {
         return window.__STANDS__(worker, "/r/w-a");
       }, { worker: WORKER });
       ok(
-        "and once nothing holds the pane, the row says 「회수 중」 — what the window is about to do in its tip — while its checkout's line still says it waits for review",
+        "and once nothing holds the pane, the row says 「회수 중」 — what the window is about to do in its tip — while its tip still says it waits for review",
         going.shown && going.status === words.going && going.classes.includes("is-reclaim-busy") && going.tip.includes(words.goingTip)
-          && going.label.includes(words.going) && going.stage === words.handedIn,
+          && going.label.includes(words.going) && going.stage === null && going.tip.includes(words.handedIn),
         JSON.stringify(going),
       );
       // ㉡ its work is merged, and the person stands on its tab.
@@ -738,11 +739,11 @@ export async function testSidebarCrewReclaim({ browser, origin, ok, faults }) {
         return { closing, kept: window.__STANDS__(worker, "/r/w-a") };
       }, { worker: WORKER, reason: HELD_REASON });
       ok(
-        "㉡ merged, the person on its tab: the row still stands and says 「회수 중」, then 「회수 보류」 in the caution's ink once its line holds words — and its checkout's line says 「착지됨」",
+        "㉡ merged, the person on its tab: the row still stands and says 「회수 중」, then 「회수 보류」 in the caution's ink once its line holds words — and its tip says 「착지됨」",
         here.closing.shown && here.closing.classes.includes("is-here") && here.closing.status === words.going
-          && here.closing.stage === words.landed
+          && here.closing.stage === null && here.closing.tip.includes(words.landed)
           && here.kept.shown && here.kept.status === words.held && here.kept.statusInk === words.inks.wait && here.kept.tip.includes(HELD_REASON)
-          && here.kept.stage === words.landed,
+          && here.kept.stage === null && here.kept.tip.includes(words.landed),
         JSON.stringify(here),
       );
       // A worker in the coordinator's own checkout says where its work stands on its own row, as in 1.1.200: no other
@@ -807,6 +808,86 @@ export async function testSidebarCrewReclaim({ browser, origin, ok, faults }) {
         !folded.opened.folded && folded.opened.line?.expanded === "true" && folded.opened.row.length === 1
           && folded.opened.row[0].includes(HELD_REASON),
         JSON.stringify(folded.opened),
+      );
+    } finally {
+      await scene.close();
+    }
+  }
+
+  /* ⑫ (run-193020) 「회수 중」 is said only of a pane the window's sweep closes (`release_finished_panes`): a reclaimable
+   * pane the person did not take over, of a run whose coordinator sits in this window. A pane taken over hours earlier
+   * read 「완료 3개 · 회수 중」 while the sweep passed it by and wrote no reason. And a finished worktree's work whose
+   * conversation this window does not know is still a door: its row opens what the work handed in, as the same work's
+   * row under its coordinator does (`openSettledWork`) — it was a row no press reached. */
+  {
+    const { page: scene } = await openWindowTestPage(browser, origin, { faults });
+    try {
+      await standCrewReclaimScene(scene);
+      const words = await scene.evaluate(() => ({
+        going: t("agent.reclaim.going", "회수 중"),
+        mixed: [t("agent.reclaim.goingCount", "회수 중 {{count}}", { count: 2 }), t("agent.reclaim.openCount", "열림 {{count}}", { count: 1 })],
+        open3: t("agent.reclaim.open", "판 {{count}}개 열림", { count: 3 }),
+      }));
+      const taken = await scene.evaluate(async ({ term }) => {
+        window.__LEDGER__ = window.__LEDGER__.map((row) => (row.term === term ? { ...row, taken_over: true } : row));
+        await window.__LEDGER_MOVED__(() => paneLedger.get(term)?.takenOver === true);
+        const line = window.__HISTORY__("/r/main");
+        document.querySelector('.wt-agents[data-worktree-path="/r/main"] .wt-agent.is-history')?.click();
+        await window.__PAINTED__();
+        const row = window.__ROW__(term);
+        document.querySelector('.wt-agents[data-worktree-path="/r/main"] .wt-agent.is-history')?.click();
+        await window.__PAINTED__();
+        return { line, row };
+      }, { term: FINISHED[0] });
+      ok(
+        "⑫ a finished pane the person took over is one the window does not close: the 「완료 N개」 line says 「회수 중 2 · 열림 1」, not 회수 중 for all three, and opened, its row says no 회수 중",
+        JSON.stringify(taken.line?.parts.map((part) => part.word)) === JSON.stringify(words.mixed) &&
+          taken.line.parts[1].tone === "open" && taken.row !== null && taken.row.status !== words.going,
+        JSON.stringify(taken),
+      );
+      const seatless = await scene.evaluate(async () => {
+        // The run's coordinator sits in no pane of this window: the sweep here has no seat to close its panes from.
+        window.__SEATS__ = window.__SEATS__.map((seat) => ({ ...seat, seat: false, term: null }));
+        await window.__LEDGER_MOVED__(() => coordinatorSeats.every((seat) => seat.term === null));
+        return window.__HISTORY__("/r/main");
+      });
+      ok(
+        "⑫ the finished panes of a run whose coordinator sits in no pane of this window say 「판 3개 열림」 — no sweep here closes them — not 회수 중",
+        seatless?.parts.length === 1 && seatless.parts[0].word === words.open3 && seatless.parts[0].tone === "open" &&
+          !seatless.aria.includes(words.going),
+        JSON.stringify(seatless),
+      );
+      const door = await scene.evaluate(async () => {
+        const base = window.__ANSWER__.project_catalog;
+        window.__ANSWER__.project_catalog = () => base().map((project) => ({
+          ...project,
+          worktrees: [...project.worktrees, {
+            path: "/r/done", branch: "done", is_main: false, active: false, is_folder: false,
+            ownership: "zerocode-managed", external_hidden: false, last_activity_ms: 9,
+          }],
+        }));
+        await refreshWorktrees();
+        // A released worker's work in a checkout no pane stands in, with no conversation this window knows.
+        window.__LEDGER__ = [...window.__LEDGER__, {
+          ...window.__LEDGER__[0], term: null, checkout: "/r/done", worker: "w-d", task: "끝난 워크트리 과업", task_id: "t-9910",
+          state: "done", ledger: "released", reported: true, settled: true, session: null,
+        }];
+        const row = () => document.querySelector('.wt-agents[data-worktree-path="/r/done"] .wt-agent.is-retained');
+        await window.__LEDGER_MOVED__(() => checkoutLedger.has("/r/done") && row() !== null);
+        const opened = [];
+        const real = window.openArtifacts;
+        window.openArtifacts = (asked) => { opened.push(asked?.origin?.value ?? null); };
+        try {
+          row()?.click();
+        } finally {
+          window.openArtifacts = real;
+        }
+        return { tag: row()?.tagName ?? null, opened };
+      });
+      ok(
+        "⑫ a finished worktree's work whose conversation this window does not know is a button, and a press on it opens what the work handed in",
+        door.tag === "BUTTON" && JSON.stringify(door.opened) === JSON.stringify(["t-9910"]),
+        JSON.stringify(door),
       );
     } finally {
       await scene.close();

@@ -100,6 +100,7 @@ export async function standTeamScene(page, { layout = null, seated = true, now =
         coordinators: [...document.querySelectorAll("#sidebar-team > .team-coordinator")].filter(shown).length,
         workers: [...document.querySelectorAll("#sidebar-team > .team-worker")].filter(shown).length,
         branches: [...document.querySelectorAll("#worktrees .wt-row")].filter(shown).length,
+        cards: [...document.querySelectorAll("#worktrees .wt-row")].filter(shown).map((node) => node.dataset.worktreePath),
         agents: [...document.querySelectorAll("#worktrees .wt-agent")].filter(shown).length,
         elements: document.querySelectorAll("#sidebar-scroll *").length,
       };
@@ -623,19 +624,24 @@ export async function testSidebarTeam({ browser, origin, ok, faults }) {
       await window.__TEAM_SETTLED__();
       return { branches, team, restored };
     });
+    // The branch list's cards: the coordinators' checkouts, the worker whose red copy folds under its row, and the
+    // finished work nobody cleaned yet. The other four workers stand under their coordinators, their checkouts no
+    // second card (t-193299).
+    const branchCards = JSON.stringify(["/r/main", "/r/zo", "/r/codex", "/r/wt-a1", "/r/old-1", "/r/old-2", "/r/old-3", "/r/old-4"]);
     ok(
-      "「브랜치 보기」 brings the branch list back — twelve rows, the worker's red copy folded under its row — and stores the choice; the list's switch brings the team back the same way; a restart's snapshot restores it",
+      "「브랜치 보기」 brings the branch list back — eight cards, the worker's red copy folded under its row, the other workers under their coordinators — and stores the choice; the list's switch brings the team back the same way; a restart's snapshot restores it",
       toggled.branches.layout === "branches" && toggled.branches.written?.layout === "branches" &&
-        toggled.branches.written?.groupBy === "repo" && toggled.branches.rows.branches === 12 &&
+        toggled.branches.written?.groupBy === "repo" && JSON.stringify(toggled.branches.rows.cards) === branchCards &&
+        toggled.branches.rows.agents === 8 &&
         toggled.branches.teamHidden && toggled.branches.switchShown && toggled.branches.teamNodes === 0 &&
         toggled.team.layout === "team" && toggled.team.written?.layout === "team" && toggled.team.rows.team === 9 &&
-        toggled.restored.layout === "branches" && toggled.restored.rows.branches === 12,
+        toggled.restored.layout === "branches" && JSON.stringify(toggled.restored.rows.cards) === branchCards,
       JSON.stringify(toggled),
     );
     /* The numbers the report quotes: the same scene, read as the branch list and as the team. */
     ok(
       "the numbers: rows a person reads, team against branches, and the sidebar's elements",
-      toggled.team.rows.coordinators + toggled.team.rows.workers === 8 && toggled.branches.rows.branches === 12,
+      toggled.team.rows.coordinators + toggled.team.rows.workers === 8 && toggled.branches.rows.branches === 8,
       JSON.stringify({ team: toggled.team.rows, branches: toggled.branches.rows }),
     );
 
@@ -721,6 +727,24 @@ export async function testSidebarTeam({ browser, origin, ok, faults }) {
         finished.unknown?.chip === finished.heldWord && finished.unknown.held && finished.unknown.chipTip === finished.unknownTip &&
         finished.pending?.chip === finished.word && finished.pending.calm && finished.pending.chipInk !== finished.haltInk,
       JSON.stringify(finished),
+    );
+    // run-193020: the window's sweep never closes a pane the person took over (`release_finished_panes`), so the team
+    // says what the 「완료 N개」 line says of it — 끝남, and no 회수 중 nobody will keep.
+    const taken = await page.evaluate(async () => {
+      const moved = async (over) => {
+        window.__LEDGER__ = window.__LEDGER__.map((row) => row.worker === "w-a1" ? { ...row, ...over } : row);
+        await window.__LEDGER_MOVED__();
+      };
+      const before = window.__LEDGER__.find((row) => row.worker === "w-a1");
+      await moved({ ledger: "reclaimable", taken_over: true });
+      const read = window.__READ_WORKER__("w-a1");
+      await moved({ ledger: before.ledger, taken_over: false });
+      return { read, word: t("sidebar.team.finished", "끝남") };
+    });
+    ok(
+      "a finished worker whose pane the person took over says 끝남 alone on its chip — the window does not close that pane, so it says no 회수 중",
+      taken.read?.chip === taken.word && taken.read.calm && !taken.read.held,
+      JSON.stringify(taken),
     );
 
     /* ⑩ — the new words in every catalogue. */

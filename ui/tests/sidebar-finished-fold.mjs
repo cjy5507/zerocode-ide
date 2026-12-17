@@ -14,13 +14,26 @@ export async function testSidebarFinishedFold({ browser, origin, ok, faults }) {
     await page.evaluate(async () => {
       setLocale("ko", { persist: false });
       setEveryProjectClosed(false);
-      const names = ["finished-1", "finished-2", "finished-3", "finished-4", "failed", "active", "busy", "unreported", "shell", "asking"];
+      // Three more finished checkouts fold beside the verified ones until they are reclaimed (t-193299): one whose work
+      // landed, one with nothing to land, and one whose task was closed into another — with no report of its own, the
+      // ledger's closure is enough.
+      // Work the ledger calls merged while git has its commits outside main asks for a look (확인 필요), and stays.
+      const names = ["finished-1", "finished-2", "finished-3", "finished-4", "finished-landed", "finished-closed",
+        "finished-nothing", "failed", "active", "busy", "unreported", "shell", "asking", "merged-unlanded"];
+      const merged = { review: { verified: true, merged: true, written: true, author: "coordinator" }, progress: { stage: "merged" } };
+      const ends = {
+        "finished-landed": merged,
+        "finished-closed": { reported: false, review: null, progress: { stage: "closed" }, closed: { kind: "folded", into: "t-0" } },
+        "finished-nothing": { progress: { stage: "nothing_to_land" } },
+        "merged-unlanded": merged,
+      };
       window.__LEDGER__ = names.map((name, index) => ({
         run: "run-1", worker: `w-${index}`, agent: "claude", state: "released", ledger: "released",
         checkout: `/r/${name}`, task: name, task_id: `t-${index}`, settled: true,
         reported: name !== "unreported", failed: name === "failed", asking: name === "asking", at: 1,
         review: { verified: true, merged: false, written: true, author: "coordinator" },
         progress: { stage: "verified", source: "a".repeat(40) },
+        ...ends[name],
       }));
       window.__FINISHED_ACTIVE__ = "/r/active";
       window.__ANSWER__.project_catalog = () => [{
@@ -28,7 +41,9 @@ export async function testSidebarFinishedFold({ browser, origin, ok, faults }) {
           path: `/r/${name}`, branch: `wt/t-${index}`, task_id: `t-${index}`, is_main: false,
           active: `/r/${name}` === window.__FINISHED_ACTIVE__, is_folder: false,
           ownership: "zerocode-managed", external_hidden: false,
-          landing: { state: "unlanded", ahead: 1, dirty: false, compare_ref: "origin/main" },
+          landing: name === "finished-landed"
+            ? { state: "landed", ahead: 0, dirty: false, compare_ref: "origin/main" }
+            : { state: "unlanded", ahead: 1, dirty: false, compare_ref: "origin/main" },
         })),
       }];
       tabs.push({ kind: "term", worktree: "/r/busy", id: "tab-98650", layout: { type: "leaf", term: 98650 } });
@@ -51,12 +66,12 @@ export async function testSidebarFinishedFold({ browser, origin, ok, faults }) {
       shown: window.__FINISHED_SHOWN__(),
       folds: [...document.querySelectorAll(".wt-landing-fold")].map((node) => ({ text: node.textContent, expanded: node.getAttribute("aria-expanded") })),
     }));
-    const folded = before.folds.length === 1 && before.folds[0].text.includes("4")
+    const folded = before.folds.length === 1 && before.folds[0].text.includes("7")
       && before.folds[0].expanded === "false"
       && !before.shown.some((path) => path.startsWith("/r/finished-"));
-    ok("finished unlanded cards fold into one accessible pending-landing row", folded, JSON.stringify(before));
+    ok("finished cards — verified and unlanded, landed, with nothing to land, and closed into another task — fold into one accessible row", folded, JSON.stringify(before));
     if (!folded) return;
-    ok("failed, active, live, unreported, shell and asking work stays visible", ["failed", "active", "busy", "unreported", "shell", "asking"].every((name) => before.shown.includes(`/r/${name}`)), JSON.stringify(before.shown));
+    ok("failed, active, live, unreported, shell and asking work stays visible, and so does merged work git has not landed", ["failed", "active", "busy", "unreported", "shell", "asking", "merged-unlanded"].every((name) => before.shown.includes(`/r/${name}`)), JSON.stringify(before.shown));
     const awaiting = await page.evaluate(async () => {
       for (const [name, claimed] of [["finished-2", false], ["finished-3", true]]) {
         const row = window.__LEDGER__.find((one) => one.checkout === `/r/${name}`);
@@ -82,7 +97,7 @@ export async function testSidebarFinishedFold({ browser, origin, ok, faults }) {
       await window.__PAINTED__();
     });
     await page.locator(".wt-landing-fold").click();
-    await page.waitForFunction(() => window.__FINISHED_SHOWN__().filter((path) => path.startsWith("/r/finished-")).length === 4);
+    await page.waitForFunction(() => window.__FINISHED_SHOWN__().filter((path) => path.startsWith("/r/finished-")).length === 7);
     const expanded = await page.locator(".wt-landing-fold").getAttribute("aria-expanded");
     ok("the pending-landing row reveals every preserved checkout", expanded === "true", expanded);
     await page.locator(".wt-landing-fold").click();
@@ -90,7 +105,7 @@ export async function testSidebarFinishedFold({ browser, origin, ok, faults }) {
     await page.evaluate(async () => { window.__FINISHED_ACTIVE__ = "/r/finished-1"; await refreshWorktrees(); });
     ok("selecting a folded checkout immediately makes it visible", await page.evaluate(() => window.__FINISHED_SHOWN__().includes("/r/finished-1")));
     await page.evaluate(async () => { setSidebarView({ groupBy: "none" }); await refreshWorktrees(); });
-    ok("flat lists keep all checkouts reachable without a project fold", await page.evaluate(() => window.__FINISHED_SHOWN__().length === 10));
+    ok("flat lists keep all checkouts reachable without a project fold", await page.evaluate(() => window.__FINISHED_SHOWN__().length === 14));
     await page.evaluate(async () => { window.__FINISHED_ACTIVE__ = "/r/active"; setSidebarView({ groupBy: "repo" }); await refreshWorktrees(); });
     const shots = process.env.WORKER_FINISH_SHOTS;
     if (shots) await mkdir(shots, { recursive: true });
