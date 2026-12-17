@@ -11829,7 +11829,7 @@ await test("Remote link turns the phone link on, shows a one-time QR, and revoke
   await notice.waitFor({ state: "visible" });
   const clickAt = backend.calls.length;
   await notice.locator(".toast-action").click();
-  await pageA.waitForFunction(() => settingsPane === "ssh" && !settingsView.hidden);
+  await pageA.waitForFunction(() => settingsPane === "permissions" && !settingsView.hidden);
   await backend.waitForCall("A", "phone_link_status", pairedAt);
   await notice.waitFor({ state: "detached" });
   assert(
@@ -13561,7 +13561,7 @@ await test("Remote link pairing help on the phone names the window's own setting
     const words = (selector) => document.querySelector(selector)?.textContent.trim();
     return {
       "app.settings": words('#foot-settings [data-i18n="app.settings"]'),
-      "settings.ssh.title": words("#ssh-target-list-title"),
+      "settings.permissions.title": words('.settings-pane[data-pane="permissions"] .settings-section-title'),
       "settings.remoteLink.phones": words("#remote-link-phones-title"),
       "settings.remoteLink.newCode": words("#remote-link-new-code"),
     };
@@ -13570,7 +13570,7 @@ await test("Remote link pairing help on the phone names the window's own setting
     const words = catalogs[language];
     const path = [
       words["app.settings"],
-      words["settings.ssh.title"],
+      words["settings.permissions.title"],
       words["settings.remoteLink.phones"],
     ].join(" › ");
     const help = phone[language]["pair.help"];
@@ -13581,7 +13581,7 @@ await test("Remote link pairing help on the phone names the window's own setting
       { button: words["settings.remoteLink.newCode"], help },
     );
   }
-  return "ko/en/ja/zh/es: Settings › SSH Hosts › Phones › New code";
+  return "ko/en/ja/zh/es: Settings › Permissions › Phones › New code";
 });
 
 // The Permissions tab's one level (t-193518): no key of its own, read back
@@ -13606,6 +13606,7 @@ await test("권한 탭의 수준 하나는 사람의 손으로 스위치들을 �
   try {
     // Agents all asking is no standard level, even before this page read their lines.
     backend.applyAgentPermissionMode("manual");
+    await pageA.evaluate(() => setSettingsOpen(false));
     await openSettings(pageA, "permissions");
     await settles("custom");
     backend.applyAgentPermissionMode("yolo");
@@ -13633,7 +13634,7 @@ await test("권한 탭의 수준 하나는 사람의 손으로 스위치들을 �
       if (shots) await pageA.locator(pane).screenshot({ path: resolve(shots, `permissions-${theme}.png`), animations: "disabled" });
     }
     if (shots) await pageA.setViewportSize({ width: 1280, height: 900 });
-    for (const moved of shots ? ["agents", "provider-accounts", "general", "computer-use"] : []) {
+    for (const moved of shots ? ["agents", "provider-accounts", "general", "computer-use", "ssh"] : []) {
       await pageA.evaluate((p) => showSettingsPane(p), moved);
       const line = pageA.locator(`.settings-pane[data-pane="${moved}"] .permission-moved`).first();
       await line.scrollIntoViewIfNeeded();

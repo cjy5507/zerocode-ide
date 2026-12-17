@@ -3823,6 +3823,7 @@ registerI18nCatalog("es", {
     "settings.permissions.details": "Ajuste fino",
     "settings.permissions.moved": "Estos permisos se cambian en Ajuste fino, en la pestaña Permisos.",
     "settings.permissions.movedTab": "Los accesos y las protecciones de seguridad se cambian en la pestaña Permisos.",
+    "settings.permissions.movedPhones": "La conexión de los teléfonos y los permisos de cada uno se cambian en la pestaña Permisos.",
     "settings.permissions.open": "Abrir Permisos",
     "settings.permissions.access": "Acceso de herramientas de desarrollo",
     "settings.permissions.accessHint": "Esta ventana (ZeroCode) es el proceso responsable de las herramientas que lanzan sus terminales, así que estos son los estados de la ventana y las herramientas los heredan. Denegado significa que este proceso no puede usarlo hoy; Desconocido significa que macOS no responde aquí.",

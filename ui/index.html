@@ -6049,113 +6049,8 @@
               </button>
             </div>
           </section>
-          <section class="integration-provider" aria-labelledby="remote-link-road-title">
-            <header class="integration-provider-head">
-              <div class="integration-provider-identity">
-                <span class="integration-mark" id="remote-link-mark" aria-hidden="true">TS</span>
-                <div>
-                  <h3 class="integration-provider-title" id="remote-link-road-title">Tailscale Serve</h3>
-                  <p class="integration-provider-desc" id="remote-link-road-desc"></p>
-                </div>
-              </div>
-              <span class="settings-state" id="remote-link-summary" role="status" aria-live="polite"
-                    data-state="unchecked" data-i18n="settings.integrations.unchecked">확인 전</span>
-            </header>
-            <fieldset class="update-policy remote-link-mode" id="remote-link-mode" role="radiogroup">
-              <legend class="settings-label" data-i18n="settings.remoteLink.mode">연결 방식</legend>
-              <label class="update-policy-option">
-                <input type="radio" name="remote-link-mode" value="tailscale" />
-                <span>Tailscale</span>
-              </label>
-              <label class="update-policy-option">
-                <input type="radio" name="remote-link-mode" value="lan" />
-                <span data-i18n="settings.remoteLink.modeLan">같은 Wi-Fi</span>
-              </label>
-              <label class="update-policy-option">
-                <input type="radio" name="remote-link-mode" value="relay" />
-                <span data-i18n="settings.remoteLink.modeRelay">암호화 중계</span>
-              </label>
-              <label class="update-policy-option">
-                <input type="radio" name="remote-link-mode" value="app" />
-                <span data-i18n="settings.remoteLink.modeApp">모바일 앱</span>
-              </label>
-            </fieldset>
-            <p class="settings-hint" id="remote-link-mode-locked" data-i18n="settings.remoteLink.modeLocked" hidden>
-              켜져 있는 동안은 바꿀 수 없습니다. 먼저 끄세요.
-            </p>
-            <div class="remote-link-tls" id="remote-link-tls" hidden>
-              <label class="settings-field" for="remote-link-origin">
-                <span class="settings-label" data-i18n="settings.remoteLink.origin">HTTPS 주소</span>
-                <input class="settings-input" id="remote-link-origin" type="text" inputmode="url"
-                       autocomplete="off" spellcheck="false" aria-describedby="remote-link-fields-hint" />
-              </label>
-              <label class="settings-field" for="remote-link-bind">
-                <span class="settings-label" data-i18n="settings.remoteLink.bind">받을 주소</span>
-                <input class="settings-input" id="remote-link-bind" type="text" inputmode="url"
-                       autocomplete="off" spellcheck="false" aria-describedby="remote-link-fields-hint" />
-              </label>
-              <p class="settings-hint" id="remote-link-fields-hint"></p>
-              <p class="settings-hint" data-i18n="settings.remoteLink.tlsHint">
-                켜면 인증서와 개인 키가 함께 든 PEM 파일 하나를 고르는 창이 열립니다. 키는 저장하지 않습니다. 폰이 이 인증서를 믿어야 하고, 폰을 등록할 때마다 이 PC에서 허용해야 합니다.
-              </p>
-            </div>
-            <p class="integration-error" id="remote-link-error" role="alert" hidden></p>
-            <p class="settings-hint" id="remote-link-cert-hint" data-i18n="settings.remoteLink.certHint">
-              HTTPS를 켜면 이 기기 이름과 tailnet 이름이 공개 인증서 기록에 남습니다.
-            </p>
-            <div class="integration-actions integration-actions--end">
-              <button class="btn" id="remote-link-refresh" type="button">
-                <svg class="icon" aria-hidden="true"><use href="#i-refresh"></use></svg>
-                <span data-i18n="settings.integrations.recheck">다시 확인</span>
-              </button>
-              <button class="btn btn--primary" id="remote-link-toggle" type="button"
-                      data-i18n="settings.remoteLink.turnOn">켜기</button>
-            </div>
-          </section>
-          <section class="integration-provider" aria-labelledby="remote-link-phones-title">
-            <header class="integration-provider-head">
-              <div class="integration-provider-identity">
-                <span class="integration-mark" aria-hidden="true">
-                  <svg class="icon"><use href="#i-phone"></use></svg>
-                </span>
-                <div>
-                  <h3 class="integration-provider-title" id="remote-link-phones-title"
-                      data-i18n="settings.remoteLink.phones">폰</h3>
-                  <p class="integration-provider-desc" id="remote-link-phones-hint" data-i18n="settings.remoteLink.phonesHint">
-                    「새 코드」는 10분 안에 만료되고 한 번만 쓰입니다. 폰은 이 기기의 Tailscale 계정으로만 연결됩니다.
-                  </p>
-                  <p class="integration-provider-desc" id="remote-link-phones-hint-tls" data-i18n="settings.remoteLink.phonesHintTls" hidden>
-                    「새 코드」는 한 번만 쓰입니다. 이 방식의 폰은 등록할 때 이 PC에서 허용해야 하고, 끄거나 ZeroCode를 닫으면 다시 연결해야 합니다. Tailscale로 등록한 폰은 그쪽에 그대로 남습니다.
-                  </p>
-                  <p class="integration-provider-desc" id="remote-link-phones-hint-app" data-i18n="settings.remoteLink.phonesHintApp" hidden>
-                    「새 코드」는 한 번만 쓰이고 모바일 앱의 스캐너만 읽습니다. 폰을 등록할 때마다 이 PC에서 확인 번호를 맞춰 보고 허용해야 합니다. 등록한 앱은 ZeroCode를 다시 시작해도 철회할 때까지 남고, 작업 지시 권한은 다시 시작하면 꺼집니다.
-                  </p>
-                </div>
-              </div>
-            </header>
-            <div class="integration-site-list" id="remote-link-asks" role="list" aria-live="assertive" hidden></div>
-            <div class="remote-link-pair" id="remote-link-pair" hidden>
-              <div class="remote-link-qr" id="remote-link-qr" role="img"
-                   aria-labelledby="remote-link-qr-label"></div>
-              <div class="remote-link-pair-text">
-                <p class="remote-link-pair-label" id="remote-link-qr-label"
-                   data-i18n="settings.remoteLink.scan">폰 카메라로 QR을 찍으세요</p>
-                <p class="settings-hint">
-                  <code class="remote-link-code" id="remote-link-code"></code>
-                  <span id="remote-link-expires"></span>
-                </p>
-              </div>
-            </div>
-            <div class="integration-site-list" id="remote-link-devices" role="list" aria-live="polite"></div>
-            <p class="integration-empty" id="remote-link-empty"
-               data-i18n="settings.remoteLink.noDevices">연결된 폰이 없습니다.</p>
-            <p class="settings-hint" id="remote-link-test-result" role="status" hidden></p>
-            <div class="integration-actions integration-actions--end">
-              <button class="btn" id="remote-link-test" type="button"
-                      data-i18n="settings.remoteLink.testPush">시험 알림 보내기</button>
-              <button class="btn btn--primary" id="remote-link-new-code" type="button"
-                      data-i18n="settings.remoteLink.newCode">새 코드</button>
-            </div>
+          <section class="integration-provider">
+            <p class="settings-hint permission-moved"><span data-i18n="settings.permissions.movedPhones">폰 연결과 폰마다의 권한은 권한 탭에서 바꿉니다.</span> <button class="btn" type="button" data-permissions-open="remote-link" data-i18n="settings.permissions.open">권한 열기</button></p>
           </section>
         </div>
         </section>
@@ -6322,6 +6217,116 @@
           </div>
           <button class="computer-use-reset" id="computer-use-reset" type="button"
                   data-i18n="computerUse.reset">접근 권한 초기화</button>
+        </div>
+        <div class="settings-card settings-card--providers" id="permission-phones-card">
+          <section class="integration-provider" aria-labelledby="remote-link-road-title">
+            <header class="integration-provider-head">
+              <div class="integration-provider-identity">
+                <span class="integration-mark" id="remote-link-mark" aria-hidden="true">TS</span>
+                <div>
+                  <h3 class="integration-provider-title" id="remote-link-road-title">Tailscale Serve</h3>
+                  <p class="integration-provider-desc" id="remote-link-road-desc"></p>
+                </div>
+              </div>
+              <span class="settings-state" id="remote-link-summary" role="status" aria-live="polite"
+                    data-state="unchecked" data-i18n="settings.integrations.unchecked">확인 전</span>
+            </header>
+            <fieldset class="update-policy remote-link-mode" id="remote-link-mode" role="radiogroup">
+              <legend class="settings-label" data-i18n="settings.remoteLink.mode">연결 방식</legend>
+              <label class="update-policy-option">
+                <input type="radio" name="remote-link-mode" value="tailscale" />
+                <span>Tailscale</span>
+              </label>
+              <label class="update-policy-option">
+                <input type="radio" name="remote-link-mode" value="lan" />
+                <span data-i18n="settings.remoteLink.modeLan">같은 Wi-Fi</span>
+              </label>
+              <label class="update-policy-option">
+                <input type="radio" name="remote-link-mode" value="relay" />
+                <span data-i18n="settings.remoteLink.modeRelay">암호화 중계</span>
+              </label>
+              <label class="update-policy-option">
+                <input type="radio" name="remote-link-mode" value="app" />
+                <span data-i18n="settings.remoteLink.modeApp">모바일 앱</span>
+              </label>
+            </fieldset>
+            <p class="settings-hint" id="remote-link-mode-locked" data-i18n="settings.remoteLink.modeLocked" hidden>
+              켜져 있는 동안은 바꿀 수 없습니다. 먼저 끄세요.
+            </p>
+            <div class="remote-link-tls" id="remote-link-tls" hidden>
+              <label class="settings-field" for="remote-link-origin">
+                <span class="settings-label" data-i18n="settings.remoteLink.origin">HTTPS 주소</span>
+                <input class="settings-input" id="remote-link-origin" type="text" inputmode="url"
+                       autocomplete="off" spellcheck="false" aria-describedby="remote-link-fields-hint" />
+              </label>
+              <label class="settings-field" for="remote-link-bind">
+                <span class="settings-label" data-i18n="settings.remoteLink.bind">받을 주소</span>
+                <input class="settings-input" id="remote-link-bind" type="text" inputmode="url"
+                       autocomplete="off" spellcheck="false" aria-describedby="remote-link-fields-hint" />
+              </label>
+              <p class="settings-hint" id="remote-link-fields-hint"></p>
+              <p class="settings-hint" data-i18n="settings.remoteLink.tlsHint">
+                켜면 인증서와 개인 키가 함께 든 PEM 파일 하나를 고르는 창이 열립니다. 키는 저장하지 않습니다. 폰이 이 인증서를 믿어야 하고, 폰을 등록할 때마다 이 PC에서 허용해야 합니다.
+              </p>
+            </div>
+            <p class="integration-error" id="remote-link-error" role="alert" hidden></p>
+            <p class="settings-hint" id="remote-link-cert-hint" data-i18n="settings.remoteLink.certHint">
+              HTTPS를 켜면 이 기기 이름과 tailnet 이름이 공개 인증서 기록에 남습니다.
+            </p>
+            <div class="integration-actions integration-actions--end">
+              <button class="btn" id="remote-link-refresh" type="button">
+                <svg class="icon" aria-hidden="true"><use href="#i-refresh"></use></svg>
+                <span data-i18n="settings.integrations.recheck">다시 확인</span>
+              </button>
+              <button class="btn btn--primary" id="remote-link-toggle" type="button"
+                      data-i18n="settings.remoteLink.turnOn">켜기</button>
+            </div>
+          </section>
+          <section class="integration-provider" aria-labelledby="remote-link-phones-title">
+            <header class="integration-provider-head">
+              <div class="integration-provider-identity">
+                <span class="integration-mark" aria-hidden="true">
+                  <svg class="icon"><use href="#i-phone"></use></svg>
+                </span>
+                <div>
+                  <h3 class="integration-provider-title" id="remote-link-phones-title"
+                      data-i18n="settings.remoteLink.phones">폰</h3>
+                  <p class="integration-provider-desc" id="remote-link-phones-hint" data-i18n="settings.remoteLink.phonesHint">
+                    「새 코드」는 10분 안에 만료되고 한 번만 쓰입니다. 폰은 이 기기의 Tailscale 계정으로만 연결됩니다.
+                  </p>
+                  <p class="integration-provider-desc" id="remote-link-phones-hint-tls" data-i18n="settings.remoteLink.phonesHintTls" hidden>
+                    「새 코드」는 한 번만 쓰입니다. 이 방식의 폰은 등록할 때 이 PC에서 허용해야 하고, 끄거나 ZeroCode를 닫으면 다시 연결해야 합니다. Tailscale로 등록한 폰은 그쪽에 그대로 남습니다.
+                  </p>
+                  <p class="integration-provider-desc" id="remote-link-phones-hint-app" data-i18n="settings.remoteLink.phonesHintApp" hidden>
+                    「새 코드」는 한 번만 쓰이고 모바일 앱의 스캐너만 읽습니다. 폰을 등록할 때마다 이 PC에서 확인 번호를 맞춰 보고 허용해야 합니다. 등록한 앱은 ZeroCode를 다시 시작해도 철회할 때까지 남고, 작업 지시 권한은 다시 시작하면 꺼집니다.
+                  </p>
+                </div>
+              </div>
+            </header>
+            <div class="integration-site-list" id="remote-link-asks" role="list" aria-live="assertive" hidden></div>
+            <div class="remote-link-pair" id="remote-link-pair" hidden>
+              <div class="remote-link-qr" id="remote-link-qr" role="img"
+                   aria-labelledby="remote-link-qr-label"></div>
+              <div class="remote-link-pair-text">
+                <p class="remote-link-pair-label" id="remote-link-qr-label"
+                   data-i18n="settings.remoteLink.scan">폰 카메라로 QR을 찍으세요</p>
+                <p class="settings-hint">
+                  <code class="remote-link-code" id="remote-link-code"></code>
+                  <span id="remote-link-expires"></span>
+                </p>
+              </div>
+            </div>
+            <div class="integration-site-list" id="remote-link-devices" role="list" aria-live="polite"></div>
+            <p class="integration-empty" id="remote-link-empty"
+               data-i18n="settings.remoteLink.noDevices">연결된 폰이 없습니다.</p>
+            <p class="settings-hint" id="remote-link-test-result" role="status" hidden></p>
+            <div class="integration-actions integration-actions--end">
+              <button class="btn" id="remote-link-test" type="button"
+                      data-i18n="settings.remoteLink.testPush">시험 알림 보내기</button>
+              <button class="btn btn--primary" id="remote-link-new-code" type="button"
+                      data-i18n="settings.remoteLink.newCode">새 코드</button>
+            </div>
+          </section>
         </div>
         <details class="permission-details" id="permission-details">
           <summary data-i18n="settings.permissions.details">세부 조정</summary>

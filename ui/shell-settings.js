@@ -1148,7 +1148,8 @@ function showSettingsPane(pane) {
   if (pane === "api-routers") pane = "judgment-models";
   if (pane === "onboarding") pane = "general";
   if (pane === "hooks") pane = "agents";
-  if (pane === "ssh-hosts" || pane === "remote-servers" || pane === "remote-link") pane = "ssh";
+  if (pane === "ssh-hosts" || pane === "remote-servers") pane = "ssh";
+  if (pane === "remote-link") pane = "permissions";
   if (pane === "macos-permissions") pane = "permissions";
   const arriving = settingsView.hidden || pane !== settingsPane;
   if (pane !== settingsPane) settingsFrame.scrollTop = 0;
@@ -1271,7 +1272,6 @@ function showSettingsPane(pane) {
       void refreshRemoteWorkspaces();
     }
     if (arriving || requested === "remote-servers") void refreshRemoteServers();
-    if (arriving || requested === "remote-link") void refreshRemoteLink();
   }
   if (pane === "permissions" && arriving) {
     // The level reads the agents' launch lines too, which nothing else may have read yet.
@@ -1281,6 +1281,7 @@ function showSettingsPane(pane) {
     void refreshDeskGuard();
     if (usesCommandModifier) void refreshDeveloperPermissions();
   }
+  if (pane === "permissions" && (arriving || requested === "remote-link")) void refreshRemoteLink();
 }
 
 settingsRailItems.forEach((item) => {

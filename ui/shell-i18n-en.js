@@ -4088,6 +4088,7 @@ registerI18nCatalog("en", {
     "settings.permissions.details": "Fine-tune",
     "settings.permissions.moved": "These permissions are changed under Fine-tune on the Permissions tab.",
     "settings.permissions.movedTab": "Access and safety guards are changed on the Permissions tab.",
+    "settings.permissions.movedPhones": "Phone links and each phone's permissions are changed on the Permissions tab.",
     "settings.permissions.open": "Open Permissions",
     "settings.permissions.access": "Developer tool access",
     "settings.permissions.accessHint": "This window (ZeroCode) is the responsible process for the tools its terminals launch, so these are the window's own statuses and the tools inherit them. Denied means this process cannot use it today; Unknown means macOS answers nothing here.",
