@@ -1348,21 +1348,54 @@ where
             Aim::App { name } => Some(name.clone()),
             _ => None,
         };
+        let said = answer_value(&answer);
+        let observed_window_id = self.scroll_window.map(|(id, _, _)| id);
+        let same_window = observed_window_id.is_none_or(|expected_wid| {
+            [
+                "/action/targetWindowId",
+                "/action/actedWindow/id",
+                "/snapshot/window/id",
+            ]
+            .into_iter()
+            .filter_map(|ptr| said.as_ref()?.pointer(ptr)?.as_u64())
+            .all(|actual_wid| actual_wid == expected_wid)
+        });
+        let readback_matches = said.as_ref().is_some_and(|said| {
+            let ver = said.pointer("/action/verification");
+            let actual = ver.and_then(|v| v.get("actualPreview"));
+            let has_expected = ver
+                .and_then(|v| v.get("expected"))
+                .is_some_and(|v| !v.is_null());
+            match actual.and_then(Value::as_str) {
+                Some(preview) => {
+                    if written.chars().count() <= 120 {
+                        preview == written
+                    } else {
+                        let prefix = preview.trim_end_matches('…');
+                        !prefix.is_empty() && written.starts_with(prefix)
+                    }
+                }
+                None => !has_expected,
+            }
+        });
         if let Some(name) = app_name
             && written != entry.now
+            && same_window
+            && readback_matches
             && target_item
                 .as_ref()
                 .is_some_and(|item| is_safe_search_autosubmit(item, goal, &written))
         {
-            let mut submit = vec![
-                "press-key".into(),
-                "--app".into(),
-                name,
+            let mut submit = vec!["press-key".into(), "--app".into(), name];
+            if let Some(wid) = observed_window_id {
+                submit.extend(["--window-id".into(), wid.to_string()]);
+            }
+            submit.extend([
                 "--key".into(),
                 "Return".into(),
                 NO_PICTURE_FLAG.into(),
                 JSON_FLAG.into(),
-            ];
+            ]);
             self.background_argv(&mut submit);
             self.drive_argv(&mut submit, false);
             let holds = recipe_line_holds_ms(RecipeTool::Computer, &submit);
@@ -1498,7 +1531,14 @@ where
 /// Whether a desktop `set-value` into `item` can safely chain an immediate
 /// `Return` press in the same walk step to submit a search query.
 fn is_safe_search_autosubmit(item: &Value, goal: &str, written: &str) -> bool {
-    if written.trim().is_empty() || written.contains('\n') {
+    if written.trim().is_empty()
+        || written.contains('\n')
+        || written.contains('\r')
+        || written.chars().any(char::is_control)
+    {
+        return false;
+    }
+    if item.get("secret").and_then(Value::as_bool) == Some(true) {
         return false;
     }
     let str_field = |key: &str| item.get(key).and_then(Value::as_str).unwrap_or_default();
@@ -1509,35 +1549,64 @@ fn is_safe_search_autosubmit(item: &Value, goal: &str, written: &str) -> bool {
     let description = str_field("description");
     let has_confirm_word =
         |text: &str| zerocode_core::computer_use::confirm_kind_of(text).is_some();
-    if has_confirm_word(goal)
-        || has_confirm_word(written)
-        || has_confirm_word(label)
-        || has_confirm_word(placeholder)
-        || has_confirm_word(description)
+    let has_sensitive_word = |text: &str| {
+        let lower = text.to_ascii_lowercase();
+        const SENSITIVE_ASCII: &[&str] = &[
+            "password", "passcode", "secret", "token", "otp", "cvv", "cvc", "card", "ssn", "login",
+            "sign in", "signin", "email", "e-mail", "phone", "address", "comment", "message",
+            "checkout",
+        ];
+        const SENSITIVE_KO: &[&str] = &[
+            "비밀번호",
+            "암호",
+            "인증번호",
+            "보안코드",
+            "로그인",
+            "이메일",
+            "전화번호",
+            "주소",
+            "댓글",
+        ];
+        SENSITIVE_ASCII.iter().any(|word| lower.contains(word))
+            || SENSITIVE_KO.iter().any(|word| text.contains(word))
+            || lower
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .any(|tok| tok == "pin")
+    };
+    if [goal, written, label, placeholder, description]
+        .iter()
+        .any(|text| has_confirm_word(text) || has_sensitive_word(text))
     {
         return false;
     }
-    if matches!(
-        role.to_ascii_lowercase().as_str(),
-        "axsearchfield" | "searchbox" | "search"
-    ) || matches!(
-        subrole.to_ascii_lowercase().as_str(),
-        "axsearchfield" | "searchbox" | "search"
-    ) {
+    let goal_lower = goal.to_ascii_lowercase();
+    let goal_is_search = goal.contains("검색")
+        || goal.contains('찾')
+        || goal_lower.contains("search")
+        || goal_lower.contains("find");
+    if !goal_is_search {
+        return false;
+    }
+    let canon_role = zerocode_core::computer_use_protocol::render::canonical_role(role);
+    let canon_subrole = zerocode_core::computer_use_protocol::render::canonical_role(subrole);
+    if canon_role == "axsearchfield"
+        || matches!(
+            role.trim().to_ascii_lowercase().as_str(),
+            "searchbox" | "search"
+        )
+        || canon_subrole == "axsearchfield"
+        || matches!(
+            subrole.trim().to_ascii_lowercase().as_str(),
+            "searchbox" | "search"
+        )
+    {
         return true;
     }
-    let is_text_field = matches!(
-        role.to_ascii_lowercase().as_str(),
-        "axtextfield" | "textbox"
-    );
+    let is_text_field = canon_role == "axtextfield" || role.trim().eq_ignore_ascii_case("textbox");
     let field_is_search = [label, placeholder, description]
         .iter()
         .any(|text| text.contains("검색") || text.to_ascii_lowercase().contains("search"));
-    let goal_is_search = goal.contains("검색")
-        || goal.contains('찾')
-        || goal.to_ascii_lowercase().contains("search")
-        || goal.to_ascii_lowercase().contains("find");
-    is_text_field && field_is_search && goal_is_search
+    is_text_field && field_is_search
 }
 
 #[cfg(test)]

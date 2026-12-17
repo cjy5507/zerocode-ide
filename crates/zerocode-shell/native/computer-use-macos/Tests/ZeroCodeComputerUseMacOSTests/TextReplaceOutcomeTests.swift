@@ -51,4 +51,62 @@ final class TextReplaceOutcomeTests: XCTestCase {
             XCTAssertEqual(outcome.unverifiedReason ?? "verified", row[3], "\(row)")
         }
     }
+
+    func testSettleReadbackHandlesDelayedSuccessFocusLossToSameTextWindowChangeAndCancellation() {
+        // 1) Delayed success: converges on poll 3 without extra sleep after match.
+        var reads = ["he", "hel", "hello"]
+        var slept = 0
+        let delayed = TextReplaceOutcome.settleReadback(
+            expected: "hello",
+            settleMs: 300,
+            pollMs: 50,
+            readback: { reads.removeFirst() },
+            sleepMs: { slept += $0 }
+        )
+        XCTAssertEqual(delayed, .init(value: "hello", focusLost: false, windowChanged: false, cancelled: false))
+        XCTAssertEqual(slept, 100)
+
+        // 2) Focus change to another field holding the exact same text must NOT pass as verified.
+        var focusPoll = 0
+        let focusMoved = TextReplaceOutcome.settleReadback(
+            expected: "hello",
+            settleMs: 300,
+            pollMs: 50,
+            readback: { "hello" },
+            isSameFocus: {
+                focusPoll += 1
+                return focusPoll == 1
+            },
+            sleepMs: { _ in }
+        )
+        XCTAssertTrue(focusMoved.focusLost)
+
+        // 3) Window change aborts immediately.
+        let winChanged = TextReplaceOutcome.settleReadback(
+            expected: "hello",
+            settleMs: 300,
+            pollMs: 50,
+            readback: { "he" },
+            isWindowValid: { false },
+            sleepMs: { _ in XCTFail("must not sleep after window changed") }
+        )
+        XCTAssertTrue(winChanged.windowChanged)
+
+        // 4) Stop/cancellation aborts immediately before sleeping.
+        var stopped = false
+        var cancelSleeps = 0
+        let cancelled = TextReplaceOutcome.settleReadback(
+            expected: "hello",
+            settleMs: 300,
+            pollMs: 50,
+            readback: { "he" },
+            isCancelled: { stopped },
+            sleepMs: {
+                cancelSleeps += $0
+                stopped = true
+            }
+        )
+        XCTAssertTrue(cancelled.cancelled)
+        XCTAssertEqual(cancelSleeps, 50)
+    }
 }

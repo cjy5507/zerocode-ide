@@ -818,6 +818,10 @@ fn structured_look(
     ask.insert("noScreenshot".into(), true.into());
     if params.get("marks") == Some(&Value::Bool(true)) {
         ask.insert(ELEMENT_FRAMES_KEY.into(), true.into());
+        ask.insert(
+            "session".into(),
+            zerocode_core::computer_use::MARK_SNAPSHOT_SESSION.into(),
+        );
         if cfg!(target_os = "macos") {
             ask.insert("captureIfEmpty".into(), true.into());
         }
@@ -854,7 +858,8 @@ fn tree_look(
 ) -> Result<Option<Value>, ComputerUseError> {
     let key = resolved_key(params, frame).unwrap_or_else(|| frame_key(params));
     let marked = if params.get("marks") == Some(&Value::Bool(true)) {
-        let Some(marked) = super::marks::structured_marks(frame, &key, epoch)? else {
+        let Some(marked) = super::marks::structured_marks_for(Some(params), frame, &key, epoch)?
+        else {
             return Ok(None);
         };
         Some(marked.answer)
@@ -961,6 +966,15 @@ fn look(
             ask.insert(key.to_string(), value.clone());
         }
     }
+    if !marks {
+        for key in ["session", "worktree"] {
+            if let Some(value) = params.get(key)
+                && value.as_str() != Some(zerocode_core::computer_use::MARK_SNAPSHOT_SESSION)
+            {
+                ask.insert(key.to_string(), value.clone());
+            }
+        }
+    }
     let captured = if app
         && params.get("noScreenshot") == Some(&Value::Bool(true))
         && !diffing
@@ -991,6 +1005,10 @@ fn look(
         let mut look = ask.clone();
         if marks {
             look.insert(ELEMENT_FRAMES_KEY.into(), Value::Bool(true));
+            look.insert(
+                "session".into(),
+                zerocode_core::computer_use::MARK_SNAPSHOT_SESSION.into(),
+            );
         }
         (call("getAppState", Value::Object(look))?, Road::App)
     } else if let Some(seen) = whole_display

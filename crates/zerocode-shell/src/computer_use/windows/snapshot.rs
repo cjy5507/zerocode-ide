@@ -293,6 +293,7 @@ impl UiaTree<'_> {
                     | "AXComboBox"
                     | "AXRadioButton"
                     | "AXSlider"
+                    | "AXSearchField"
                     | "AXTextArea"
                     | "AXTextField"
                     | "AXIncrementor"

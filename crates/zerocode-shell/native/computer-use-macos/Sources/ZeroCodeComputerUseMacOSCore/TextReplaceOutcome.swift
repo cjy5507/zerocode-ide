@@ -1,3 +1,5 @@
+import Foundation
+
 /// What an Accessibility text replacement actually did, judged from the two
 /// facts the caller has: whether the `AXValue` set call succeeded, and what the
 /// field holds afterwards.
@@ -71,5 +73,85 @@ public enum TextReplaceOutcome: Equatable {
         case .readbackUnsupported: return "readback_unsupported"
         case .unchanged: return "value_unchanged"
         }
+    }
+
+    public struct SettledReadback: Equatable {
+        public let value: String?
+        public let focusLost: Bool
+        public let windowChanged: Bool
+        public let cancelled: Bool
+
+        public init(value: String?, focusLost: Bool, windowChanged: Bool, cancelled: Bool) {
+            self.value = value
+            self.focusLost = focusLost
+            self.windowChanged = windowChanged
+            self.cancelled = cancelled
+        }
+    }
+
+    /// Poll `readback` for up to `settleMs` on the very same AX element and
+    /// pinned window, halting if focus moves (even to another field with the
+    /// same text), the window changes, or the request is cancelled/stopped.
+    public static func settleReadback(
+        expected: String,
+        settleMs: Int,
+        pollMs: Int,
+        readback: () -> String?,
+        isSameFocus: () -> Bool = { true },
+        isWindowValid: () -> Bool = { true },
+        isCancelled: () -> Bool = { false },
+        sleepMs: (Int) -> Void = { ms in
+            if ms > 0 { usleep(useconds_t(ms * 1_000)) }
+        }
+    ) -> SettledReadback {
+        if isCancelled() {
+            return SettledReadback(value: nil, focusLost: false, windowChanged: false, cancelled: true)
+        }
+        if !isWindowValid() {
+            return SettledReadback(value: nil, focusLost: false, windowChanged: true, cancelled: false)
+        }
+        if !isSameFocus() {
+            return SettledReadback(value: nil, focusLost: true, windowChanged: false, cancelled: false)
+        }
+        var current = readback()
+        if current == expected || settleMs <= 0 || pollMs <= 0 {
+            return SettledReadback(
+                value: current,
+                focusLost: !isSameFocus(),
+                windowChanged: !isWindowValid(),
+                cancelled: isCancelled()
+            )
+        }
+        var waited = 0
+        while current != expected && waited < settleMs {
+            if isCancelled() {
+                return SettledReadback(value: current, focusLost: false, windowChanged: false, cancelled: true)
+            }
+            if !isWindowValid() {
+                return SettledReadback(value: current, focusLost: false, windowChanged: true, cancelled: false)
+            }
+            if !isSameFocus() {
+                return SettledReadback(value: current, focusLost: true, windowChanged: false, cancelled: false)
+            }
+            let step = min(pollMs, settleMs - waited)
+            sleepMs(step)
+            waited += step
+            if isCancelled() {
+                return SettledReadback(value: current, focusLost: false, windowChanged: false, cancelled: true)
+            }
+            if !isWindowValid() {
+                return SettledReadback(value: current, focusLost: false, windowChanged: true, cancelled: false)
+            }
+            if !isSameFocus() {
+                return SettledReadback(value: current, focusLost: true, windowChanged: false, cancelled: false)
+            }
+            current = readback()
+        }
+        return SettledReadback(
+            value: current,
+            focusLost: !isSameFocus(),
+            windowChanged: !isWindowValid(),
+            cancelled: isCancelled()
+        )
     }
 }

@@ -529,6 +529,46 @@ pub fn role_text(node: &RenderNode) -> String {
     node.role.clone()
 }
 
+/// Normalize known AX and presentation role aliases (such as `AXTextField` vs
+/// `"text field"`, `AXSearchField` vs `"search field"`, case, and extra spaces)
+/// to a canonical lowercase token without broadening unknown roles.
+#[must_use]
+pub fn canonical_role(role: &str) -> String {
+    let collapsed = role
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+    match collapsed.as_str() {
+        "axtextfield" | "text field" | "textfield" => "axtextfield".to_string(),
+        "axsearchfield" | "search field" | "searchfield" => "axsearchfield".to_string(),
+        "axtextarea" | "text area" | "textarea" => "axtextarea".to_string(),
+        "axcombobox" | "combo box" | "combobox" => "axcombobox".to_string(),
+        "axbutton" | "button" => "axbutton".to_string(),
+        "axcheckbox" | "check box" | "checkbox" => "axcheckbox".to_string(),
+        "axradiobutton" | "radio button" | "radiobutton" => "axradiobutton".to_string(),
+        "axpopupbutton" | "pop up button" | "popupbutton" | "pop-up button" => {
+            "axpopupbutton".to_string()
+        }
+        "axmenubutton" | "menu button" | "menubutton" => "axmenubutton".to_string(),
+        "axmenuitem" | "menu item" | "menuitem" => "axmenuitem".to_string(),
+        "axtab" | "tab" => "axtab".to_string(),
+        "axslider" | "slider" => "axslider".to_string(),
+        "axswitch" | "switch" => "axswitch".to_string(),
+        "axlink" | "link" => "axlink".to_string(),
+        "axstatictext" | "static text" | "statictext" => "axstatictext".to_string(),
+        "axdisclosuretriangle" | "disclosure triangle" | "disclosuretriangle" => {
+            "axdisclosuretriangle".to_string()
+        }
+        "axincrementor" | "incrementor" => "axincrementor".to_string(),
+        "axrow" | "row" => "axrow".to_string(),
+        "axcell" | "cell" => "axcell".to_string(),
+        "axoutlinerow" | "outline row" | "outlinerow" => "axoutlinerow".to_string(),
+        "aximage" | "image" => "aximage".to_string(),
+        _ => collapsed,
+    }
+}
+
 /// `AXZoomWindow` → "zoom the window", `AXScrollDownByPage` → "scroll down",
 /// `Invoke` → "invoke".
 #[must_use]
@@ -1564,5 +1604,20 @@ mod tests {
         assert!(a.mostly_covers(&Rect::new(10.0, 10.0, 80.0, 80.0)));
         assert!(!a.mostly_covers(&b));
         assert_eq!(a.mid_x(), 50.0);
+    }
+
+    #[test]
+    fn canonical_role_maps_known_presentation_aliases_without_broadening_unknown_roles() {
+        assert_eq!(canonical_role("AXTextField"), "axtextfield");
+        assert_eq!(canonical_role("  Text  Field "), "axtextfield");
+        assert_eq!(canonical_role("AXSearchField"), "axsearchfield");
+        assert_eq!(canonical_role("search field"), "axsearchfield");
+        assert_ne!(canonical_role("text field"), canonical_role("search field"));
+        assert_ne!(canonical_role("text field"), canonical_role("text area"));
+        assert_ne!(
+            canonical_role("custom widget"),
+            canonical_role("customwidget")
+        );
+        assert_ne!(canonical_role("AXCustom"), canonical_role("custom"));
     }
 }

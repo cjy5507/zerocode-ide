@@ -95,10 +95,60 @@ public struct ElementQuery {
         return true
     }
 
-    /// "button", "Button" and "AXButton" name the same role.
+    /// Known AX and presentation role names (`"button"`, `"AXButton"`;
+    /// `"text field"`, `"AXTextField"`; `"search field"`, `"AXSearchField"`)
+    /// normalize together without broadening unknown roles.
     func normalizedRole(_ role: String) -> String {
-        let lowered = role.lowercased()
-        return lowered.hasPrefix("ax") ? String(lowered.dropFirst(2)) : lowered
+        let collapsed = role
+            .split(whereSeparator: \.isWhitespace)
+            .map { $0.lowercased() }
+            .joined(separator: " ")
+        switch collapsed {
+        case "axtextfield", "text field", "textfield":
+            return "axtextfield"
+        case "axsearchfield", "search field", "searchfield":
+            return "axsearchfield"
+        case "axtextarea", "text area", "textarea":
+            return "axtextarea"
+        case "axcombobox", "combo box", "combobox":
+            return "axcombobox"
+        case "axbutton", "button":
+            return "axbutton"
+        case "axcheckbox", "check box", "checkbox":
+            return "axcheckbox"
+        case "axradiobutton", "radio button", "radiobutton":
+            return "axradiobutton"
+        case "axpopupbutton", "pop up button", "popupbutton", "pop-up button":
+            return "axpopupbutton"
+        case "axmenubutton", "menu button", "menubutton":
+            return "axmenubutton"
+        case "axmenuitem", "menu item", "menuitem":
+            return "axmenuitem"
+        case "axtab", "tab":
+            return "axtab"
+        case "axslider", "slider":
+            return "axslider"
+        case "axswitch", "switch":
+            return "axswitch"
+        case "axlink", "link":
+            return "axlink"
+        case "axstatictext", "static text", "statictext":
+            return "axstatictext"
+        case "axdisclosuretriangle", "disclosure triangle", "disclosuretriangle":
+            return "axdisclosuretriangle"
+        case "axincrementor", "incrementor":
+            return "axincrementor"
+        case "axrow", "row":
+            return "axrow"
+        case "axcell", "cell":
+            return "axcell"
+        case "axoutlinerow", "outline row", "outlinerow":
+            return "axoutlinerow"
+        case "aximage", "image":
+            return "aximage"
+        default:
+            return collapsed
+        }
     }
 
     /// The query as it was asked, for an answer that names it.

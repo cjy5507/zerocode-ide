@@ -4869,6 +4869,7 @@ pub(super) fn run_batch(
         Refused,
     }
     let started = std::time::Instant::now();
+    let mut pending_edit: Option<PendingUnverifiedEdit> = None;
     let walked = walk(
         &commands,
         &WalkBudget {
@@ -4879,16 +4880,45 @@ pub(super) fn run_batch(
         |_, argv| walk_step_holds_ms(argv, true),
         |_, argv: &Vec<String>| Next::Run(argv.clone()),
         |n, _, argv| {
+            if let Some(edit) = pending_edit.as_ref()
+                && is_dependent_return_step(argv, edit)
+            {
+                let detail = match edit.reason.as_str() {
+                    "value_unchanged" => {
+                        "field value stayed unchanged on readback (value_unchanged)"
+                    }
+                    _ => "field value remained mismatched on readback (value_mismatch)",
+                };
+                let body = serde_json::json!({
+                    "ok": false,
+                    "error": {
+                        "code": zerocode_core::computer_use_protocol::error_code::UNFINISHED,
+                        "message": format!(
+                            "preceding text edit was delivered but remained unverified ({detail}); Return was not sent and input was not retried"
+                        ),
+                    },
+                    "result": { "action": { "delivery": "not_delivered" } },
+                });
+                let report = walk_step_report(n, argv, false, Some(&body), "");
+                return (report, Some(Halt::Refused));
+            }
             let answer = step(argv);
             after(n);
-            let report = walk_step_report(
-                n,
-                argv,
-                answer.exit_code == 0,
-                evidence_runtime::envelope(&answer).as_ref(),
-                &answer.stderr,
-            );
+            let env = evidence_runtime::envelope(&answer);
+            let report =
+                walk_step_report(n, argv, answer.exit_code == 0, env.as_ref(), &answer.stderr);
             let halt = (report["ok"] != serde_json::Value::Bool(true)).then_some(Halt::Refused);
+            if halt.is_none() {
+                if let Some(next_pending) = pending_edit_from_report(argv, &report) {
+                    pending_edit = Some(next_pending);
+                } else if parse_command(argv).is_ok_and(|cmd| cmd.method.waits()) {
+                    // Keep any preceding unverified edit across pure waits before Return.
+                } else {
+                    pending_edit = None;
+                }
+            } else {
+                pending_edit = None;
+            }
             (report, halt)
         },
         caller_waits,
@@ -4906,6 +4936,121 @@ pub(super) fn run_batch(
     } else {
         computer_refused(text)
     }
+}
+
+struct PendingUnverifiedEdit {
+    app: Option<String>,
+    window_id: Option<u64>,
+    reason: String,
+}
+
+fn pending_edit_from_report(
+    argv: &[String],
+    report: &serde_json::Value,
+) -> Option<PendingUnverifiedEdit> {
+    let cmd = zerocode_core::computer_use::parse_command(argv).ok()?;
+    if !matches!(
+        cmd.method,
+        zerocode_core::computer_use::ComputerMethod::TypeText
+            | zerocode_core::computer_use::ComputerMethod::Type
+            | zerocode_core::computer_use::ComputerMethod::SetValue
+            | zerocode_core::computer_use::ComputerMethod::PasteText
+    ) {
+        return None;
+    }
+    let result = report.get("result")?;
+    let verification = result.pointer("/action/verification")?;
+    let state = verification
+        .get("state")
+        .and_then(serde_json::Value::as_str)?;
+    let reason = verification
+        .get("reason")
+        .and_then(serde_json::Value::as_str)?;
+    if !matches!(state, "unverified" | "delivered_unverified")
+        || !matches!(
+            reason,
+            zerocode_core::computer_use_protocol::unverified_reason::VALUE_MISMATCH
+                | zerocode_core::computer_use_protocol::unverified_reason::VALUE_UNCHANGED
+        )
+    {
+        return None;
+    }
+    let app = cmd
+        .params
+        .get("app")
+        .and_then(serde_json::Value::as_str)
+        .or_else(|| {
+            result
+                .pointer("/mark/app")
+                .and_then(serde_json::Value::as_str)
+        })
+        .or_else(|| {
+            result
+                .pointer("/snapshot/app/name")
+                .and_then(serde_json::Value::as_str)
+        })
+        .map(str::to_string);
+    let window_id = cmd
+        .params
+        .get("windowId")
+        .and_then(serde_json::Value::as_u64)
+        .or_else(|| {
+            result
+                .pointer("/action/targetWindowId")
+                .and_then(serde_json::Value::as_u64)
+        })
+        .or_else(|| {
+            result
+                .pointer("/action/actedWindow/id")
+                .and_then(serde_json::Value::as_u64)
+        })
+        .or_else(|| {
+            result
+                .pointer("/snapshot/window/id")
+                .and_then(serde_json::Value::as_u64)
+        });
+    Some(PendingUnverifiedEdit {
+        app,
+        window_id,
+        reason: reason.to_string(),
+    })
+}
+
+fn is_dependent_return_step(argv: &[String], edit: &PendingUnverifiedEdit) -> bool {
+    let Ok(cmd) = zerocode_core::computer_use::parse_command(argv) else {
+        return false;
+    };
+    if !matches!(
+        cmd.method,
+        zerocode_core::computer_use::ComputerMethod::PressKey
+            | zerocode_core::computer_use::ComputerMethod::Key
+    ) {
+        return false;
+    }
+    let Some(key) = cmd.params.get("key").and_then(serde_json::Value::as_str) else {
+        return false;
+    };
+    let normalized_key = key.trim().to_ascii_lowercase();
+    if !matches!(normalized_key.as_str(), "return" | "enter" | "kp_enter") {
+        return false;
+    }
+    if let (Some(next_app), Some(edit_app)) = (
+        cmd.params.get("app").and_then(serde_json::Value::as_str),
+        edit.app.as_deref(),
+    ) && !next_app.eq_ignore_ascii_case(edit_app)
+    {
+        return false;
+    }
+    if let (Some(next_wid), Some(edit_wid)) = (
+        cmd.params
+            .get("windowId")
+            .and_then(serde_json::Value::as_u64),
+        edit.window_id,
+    ) && next_wid != edit_wid
+    {
+        return false;
+    }
+    true
 }
 
 /// What a recipe walk is handed from the loop (§1.4): the road each door's

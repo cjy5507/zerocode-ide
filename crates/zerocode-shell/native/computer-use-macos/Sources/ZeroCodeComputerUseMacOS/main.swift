@@ -442,6 +442,7 @@ struct Snapshot {
     let elements: [Int: ElementRecord]
     let truncated: Bool
     let maxDepthReached: Bool
+    var namespace: String = "default"
     /// The elements' numbers in reading order. A number no longer says where an
     /// element stands, so nothing reads the order off the numbers.
     var order: [Int] = []
@@ -475,6 +476,7 @@ struct Snapshot {
         kept.order = order
         kept.rootIndex = rootIndex
         kept.cutShort = cutShort
+        kept.namespace = namespace
         return kept
     }
 
@@ -502,6 +504,7 @@ struct Snapshot {
         fresh.order = order
         fresh.rootIndex = rootIndex
         fresh.cutShort = cutShort
+        fresh.namespace = namespace
         return fresh
     }
 }
@@ -590,19 +593,28 @@ final class Provider {
     /// Guards everything here that lanes share. Held only to read or write the
     /// tables, never across a call into an app.
     private let cacheLock = NSLock()
-    /// Each app's element numbers, and every element it last showed by number.
+    private static let markSnapshotSession = "zerocode-marks"
+    private static let markNamespace = "session:\(markSnapshotSession)"
+
+    /// Each app's monotonic element numbers, and every element it last showed by number.
     private var books: [pid_t: ElementIdentityBook<AXUIElement>] = [:]
-    private var tables: [pid_t: [Int: ElementRecord]] = [:]
-    /// The numbers each app draws from, kept past any one of its processes.
+    private var tables: [pid_t: [Int: (record: ElementRecord, namespace: String)]] = [:]
+    private var markTables: [pid_t: [Int: ElementRecord]] = [:]
+    /// The numbers each app draws from, kept monotonic across namespaces and launches.
     private var numberSources: [String: ElementNumbers] = [:]
     /// The agents each process has shown numbers to since it or this helper started.
     private var shownTo: [pid_t: Set<String>] = [:]
+    private var markShownTo: [pid_t: Set<String>] = [:]
     /// The apps whose web accessibility was switched on this session.
     private var webAccessibilityAsked: Set<pid_t> = []
     /// When each app's web accessibility was switched on.
     private var webAccessibilityOnAt: [pid_t: Date] = [:]
 
-    private func book(for pid: pid_t) -> ElementIdentityBook<AXUIElement> {
+    private func isMarkNamespace(_ namespace: String) -> Bool {
+        namespace == Self.markNamespace
+    }
+
+    private func book(for pid: pid_t, namespace _: String) -> ElementIdentityBook<AXUIElement> {
         cacheLock.lock()
         defer { cacheLock.unlock() }
         if let book = books[pid] { return book }
@@ -618,17 +630,31 @@ final class Provider {
         return book
     }
 
-    private func knownRecord(pid: pid_t, index: Int) -> ElementRecord? {
+    private func knownRecord(pid: pid_t, namespace: String, index: Int) -> ElementRecord? {
         cacheLock.lock()
         defer { cacheLock.unlock() }
-        return tables[pid]?[index]
+        if isMarkNamespace(namespace) {
+            return markTables[pid]?[index]
+        }
+        guard let entry = tables[pid]?[index], entry.namespace == namespace else { return nil }
+        return entry.record
+    }
+
+    private func indexExistsInAnotherSession(pid: pid_t, namespace: String, index: Int) -> Bool {
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        if isMarkNamespace(namespace) {
+            return tables[pid]?[index] != nil
+        }
+        if markTables[pid]?[index] != nil { return true }
+        return tables[pid]?[index].map { $0.namespace != namespace } ?? false
     }
 
     /// The process table also contains the app's other windows. A partial
     /// walk may borrow a record only from the window that still holds it.
     private func knownRecord(in snapshot: Snapshot, index: Int) throws -> ElementRecord? {
         if let record = snapshot.elements[index] { return record }
-        guard let record = knownRecord(pid: snapshot.app.pid, index: index) else { return nil }
+        guard let record = knownRecord(pid: snapshot.app.pid, namespace: snapshot.namespace, index: index) else { return nil }
         try requireRecordWindow(record, window: snapshot.axWindow, pid: snapshot.app.pid)
         return record
     }
@@ -650,14 +676,22 @@ final class Provider {
     }
 
     /// File what a walk showed under its numbers. `gone` left the screen.
-    private func fileRecords(pid: pid_t, records: [Int: ElementRecord], gone: [Int]) {
+    private func fileRecords(pid: pid_t, namespace: String, records: [Int: ElementRecord], gone: [Int]) {
         cacheLock.lock()
         defer { cacheLock.unlock() }
-        var table = tables[pid] ?? [:]
-        for number in gone { table[number] = nil }
-        table.merge(records) { _, new in new }
-        tables[pid] = table
-        if let agent = RequestContext.current.agent { shownTo[pid, default: []].insert(agent) }
+        if isMarkNamespace(namespace) {
+            var table = markTables[pid] ?? [:]
+            for number in gone { table[number] = nil }
+            table.merge(records) { _, new in new }
+            markTables[pid] = table
+            if let agent = RequestContext.current.agent { markShownTo[pid, default: []].insert(agent) }
+        } else {
+            var table = tables[pid] ?? [:]
+            for number in gone { table[number] = nil }
+            for (number, record) in records { table[number] = (record, namespace) }
+            tables[pid] = table
+            if let agent = RequestContext.current.agent { shownTo[pid, default: []].insert(agent) }
+        }
         // A process that ended takes its elements with it.
         for known in Array(launches.keys) where known != pid && !pidIsLive(known) {
             forgetProcess(known)
@@ -669,8 +703,10 @@ final class Provider {
     private func forgetProcess(_ pid: pid_t) {
         launches[pid] = nil
         tables[pid] = nil
+        markTables[pid] = nil
         books[pid] = nil
         shownTo[pid] = nil
+        markShownTo[pid] = nil
         webAccessibilityAsked.remove(pid)
         webAccessibilityOnAt[pid] = nil
     }
@@ -749,6 +785,26 @@ final class Provider {
         }
         if params["background"] != nil && params["background"]?.bool == nil {
             throw ProviderError.coded("invalid_argument", "background must be a boolean")
+        }
+        if params["drive"] != nil && params["drive"]?.bool == nil {
+            throw ProviderError.coded("invalid_argument", "drive must be a boolean")
+        }
+        if params["background"]?.bool == true && params["drive"]?.bool == true {
+            throw ProviderError.coded("invalid_argument", "--drive and --background cannot go together")
+        }
+        if let speed = params["speed"] {
+            guard let speedStr = speed.string, speedStr == "human" || speedStr == "fast" else {
+                throw ProviderError.coded("invalid_argument", "--speed must be human or fast")
+            }
+        }
+        if Self.actingMethods.contains(method),
+           params["session"]?.string == Self.markSnapshotSession,
+           try markPin(params) == nil,
+           params["ocrPin"] == nil {
+            throw ProviderError.coded(
+                "element_not_found",
+                "session '\(Self.markSnapshotSession)' is reserved for pinned mark looks; look again with --marks and use --mark --look"
+            )
         }
         if method == "mouseClick" {
             RequestContext.current.ocrWindow = try OCRWindowTarget.requested(params)
@@ -1147,7 +1203,11 @@ final class Provider {
             let target = try desktopPoint(params, "x", "y")
             let drive = params["drive"]?.bool == true
             let fast = params["speed"]?.string == "fast"
-            if drive { context.keepPointerAtDestination = true }
+            if drive {
+                try context.askThePersonIfFirst()
+                context.sent = true
+                context.keepPointerAtDestination = true
+            }
             let explicitSteps = try optionalInteger(params, "steps")
             if let explicitSteps, explicitSteps > 1 {
                 if drive {
@@ -1174,6 +1234,7 @@ final class Provider {
             let drive = params["drive"]?.bool == true
             let fast = params["speed"]?.string == "fast"
             if drive {
+                try context.askThePersonIfFirst()
                 context.keepPointerAtDestination = true
                 _ = try Input.desktopDriveMove(to: targetPoint, steps: nil, fast: fast)
             }
@@ -1200,6 +1261,8 @@ final class Provider {
             let drive = params["drive"]?.bool == true
             let fast = params["speed"]?.string == "fast"
             if drive {
+                try context.askThePersonIfFirst()
+                context.sent = true
                 context.keepPointerAtDestination = true
                 try Input.desktopDriveDrag(from: fromPoint, to: toPoint, steps: steps, fast: fast)
                 return ["path": "synthetic", "steps": steps, "drive": true]
@@ -1459,9 +1522,11 @@ final class Provider {
             }
             try recoverWindow(app)
         }
+        let namespace = snapshotNamespace(params)
         let shape = try LookShape(params)
         let snapshot = try buildSnapshot(
             app: app,
+            namespace: namespace,
             includeScreenshot: params["noScreenshot"]?.bool != true,
             windowId: windowId,
             windowIndex: windowIndex,
@@ -1474,7 +1539,7 @@ final class Provider {
         }
         // A partial look leaves the full window's observation standing.
         if shape.complete && shape.surface == nil && snapshot.windowId != 0 {
-            let key = WindowSnapshotKey(namespace: snapshotNamespace(params), owner: owner, windowId: snapshot.windowId)
+            let key = WindowSnapshotKey(namespace: namespace, owner: owner, windowId: snapshot.windowId)
             let kept = snapshot.keptBetweenRequests()
             cacheLock.withLock { snapshots.remember(kept, for: key) }
         }
@@ -1522,21 +1587,25 @@ final class Provider {
         // A look at a process that has ended says nothing about the one running now.
         let app = try cached?.app ?? resolveApp(requiredString(params, "app"))
         let pid = try windowOwner(app).pid
-        try requireShownToThisAgent(requested, pid: pid)
-        for index in requested where knownRecord(pid: pid, index: index) == nil {
-            throw staleElement(index)
+        let namespace = cached?.namespace ?? snapshotNamespace(params)
+        try requireShownToThisAgent(requested, pid: pid, namespace: namespace)
+        for index in requested where knownRecord(pid: pid, namespace: namespace, index: index) == nil {
+            throw staleElement(index, namespace: namespace, pid: pid)
         }
     }
 
     /// Another agent's look can give out a number again after a restart. The agent
     /// asking must have been shown this process's numbers itself. A request the
     /// window names no agent for is judged by the numbers alone.
-    private func requireShownToThisAgent(_ requested: [Int], pid: pid_t) throws {
+    private func requireShownToThisAgent(_ requested: [Int], pid: pid_t, namespace: String) throws {
         guard let agent = RequestContext.current.agent, let first = requested.first else { return }
         cacheLock.lock()
-        let shown = shownTo[pid]?.contains(agent) == true
+        let shown = (isMarkNamespace(namespace) ? markShownTo[pid] : shownTo[pid])?.contains(agent) == true
         cacheLock.unlock()
         guard shown else {
+            if indexExistsInAnotherSession(pid: pid, namespace: namespace, index: first) {
+                throw staleElement(first, namespace: namespace, pid: pid)
+            }
             throw ProviderError.coded(
                 "element_not_found",
                 "element \(first) is from before this app or the helper restarted; look again and use a current number"
@@ -1558,18 +1627,26 @@ final class Provider {
     private func standingSnapshot(params: [String: JSONValue], cached: Snapshot, bounds: CGRect) throws -> Snapshot? {
         guard readingQuery(params).isEmpty, params["restoreWindow"]?.bool != true else { return nil }
         let requested = try requestedNumbers(params)
-        if try markPin(params) == nil { try requireShownToThisAgent(requested, pid: cached.app.pid) }
+        let isMarkPin = try markPin(params) != nil
+        if !isMarkPin { try requireShownToThisAgent(requested, pid: cached.app.pid, namespace: cached.namespace) }
         var live: [Int: ElementRecord] = [:]
         for index in requested {
             guard let record = try knownRecord(in: cached, index: index) else { return nil }
-            live[index] = try liveRecord(record, windowBounds: bounds)
+            do {
+                live[index] = try liveRecord(record, windowBounds: bounds)
+            } catch let error as ProviderError where isMarkPin && error.code == "element_not_found" {
+                throw ProviderError.coded(
+                    "element_not_found",
+                    "element \(index) is no longer the control its mark was drawn on (it moved or changed since that look); look again with --marks"
+                )
+            }
         }
         let focus = appFocusedElement(cached.app.pid)
-        let focused = focus.flatMap { book(for: cached.app.pid).existingNumber(for: $0) }
+        let focused = focus.flatMap { book(for: cached.app.pid, namespace: cached.namespace).existingNumber(for: $0) }
         // Keys go where the focus is. A field the last look did not see needs a look.
         if focus != nil, focused == nil, Self.keyboardMethods.contains(params["method"]?.string ?? "") { return nil }
         let standing = cached.standing(windowBounds: bounds, focusedElementId: focused, elements: live)
-        if try markPin(params) != nil {
+        if isMarkPin {
             try validateRequestedElements(cached: cached, current: standing, params: params)
         }
         return standing
@@ -1625,8 +1702,14 @@ final class Provider {
         return record.standing(actions: rawActions, frame: reader.frame(record.element, windowBounds: windowBounds))
     }
 
-    private func staleElement(_ index: Int) -> ProviderError {
-        .coded("element_not_found", "element \(index) is gone: the app removed it since the last look; look again and use a current number")
+    private func staleElement(_ index: Int, namespace: String? = nil, pid: pid_t? = nil) -> ProviderError {
+        if let namespace, let pid, indexExistsInAnotherSession(pid: pid, namespace: namespace, index: index) {
+            return .coded(
+                "element_not_found",
+                "element \(index) is not in this session (it is stale or came from a marked look or another session); look again in this session, target by --label and --role, or use --mark <N> --look <lookId> after observe --marks"
+            )
+        }
+        return .coded("element_not_found", "element \(index) is gone: the app removed it since the last look; look again and use a current number, or target by --label and --role")
     }
 
     /// Hold the press until its control can take it: it may be turning on, or
@@ -1788,7 +1871,7 @@ final class Provider {
         for index in requestedIndexes {
             // A number names one object, so the walk just made has it or it is gone.
             guard let actual = try knownRecord(in: current, index: index) else {
-                throw staleElement(index)
+                throw staleElement(index, namespace: current.namespace, pid: current.app.pid)
             }
             if let expected = cached?.elements[index], expected.signature != actual.signature {
                 throw ProviderError.coded("element_not_found", "element \(index) changed since the last look; look again")
@@ -2172,6 +2255,7 @@ final class Provider {
 
     private func buildSnapshot(
         app: AppDescriptor,
+        namespace: String,
         includeScreenshot: Bool,
         windowId: CGWindowID?,
         windowIndex: Int?,
@@ -2222,7 +2306,7 @@ final class Provider {
             throw ProviderError.coded("window_not_found", "could not match accessibility window to requested window; run get-app-state again or retry without a window selector")
         }
         let title = stringAttribute(window, kAXTitleAttribute as String) ?? capture.title ?? app.name
-        let book = book(for: app.pid)
+        let book = book(for: app.pid, namespace: namespace)
         let startsAt: AXUIElement
         let rootKey: String
         // What a look below a surface reads stands on that surface too: a
@@ -2236,7 +2320,7 @@ final class Provider {
             rootKey = LookRoot.surface(surface, window: capture.windowId)
             onSurface = true
         } else if let rootIndex = shape.root {
-            guard let record = knownRecord(pid: app.pid, index: rootIndex) else {
+            guard let record = knownRecord(pid: app.pid, namespace: namespace, index: rootIndex) else {
                 throw ProviderError.coded("element_not_found", "element \(rootIndex) is gone; look at the window again")
             }
             try requireRecordWindow(record, window: window, pid: app.pid)
@@ -2273,7 +2357,7 @@ final class Provider {
                 )
                 renderer.render(startsAt)
                 let wholeWalk = shape.complete && !renderer.truncated
-                fileRecords(pid: app.pid, records: renderer.records, gone: wholeWalk ? book.endCompleteWalk(root: rootKey) : book.endCutWalk())
+                fileRecords(pid: app.pid, namespace: namespace, records: renderer.records, gone: wholeWalk ? book.endCompleteWalk(root: rootKey) : book.endCutWalk())
                 return renderer
             },
             frameOnly: { self.showsOnlyItsFrame($0) },
@@ -2325,6 +2409,7 @@ final class Provider {
         built.order = renderer.order
         built.rootIndex = renderer.order.first
         built.cutShort = settled.building ? WebTreeSettling.buildingCode : renderer.cutShort
+        built.namespace = namespace
         return built
     }
 
@@ -2443,6 +2528,7 @@ final class Provider {
     /// Visibly glide the physical desktop cursor to `point` in `--drive` mode
     /// and leave it at the arrived target without snapping back.
     private func driveCursorTo(_ point: CGPoint, fast: Bool) throws {
+        try RequestContext.current.askThePersonIfFirst()
         RequestContext.current.keepPointerAtDestination = true
         _ = try Input.desktopDriveMove(to: point, steps: nil, fast: fast)
     }
@@ -2455,11 +2541,16 @@ final class Provider {
     ) throws {
         guard params["background"]?.bool != true, params["drive"]?.bool == true else { return }
         try beforeSend()
+        try RequestContext.current.askThePersonIfFirst()
         try recoverWindow(snapshot.app, windowId: snapshot.windowId, windowBounds: snapshot.windowBounds)
         if let targetPoint = center(record.visible ?? record.localFrame, in: snapshot.windowBounds) {
             try driveCursorTo(targetPoint, fast: params["speed"]?.string == "fast")
         }
-        _ = AXUIElementSetAttributeValue(record.element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+        let alreadyFocused = snapshot.focusedElementId == record.index
+            && appFocusedElement(snapshot.app.pid).map { CFEqual($0, record.element) } == true
+        if !alreadyFocused {
+            _ = AXUIElementSetAttributeValue(record.element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+        }
     }
 
     private func click(params: [String: JSONValue], snapshot: Snapshot) throws -> [String: Any] {
@@ -2560,14 +2651,17 @@ final class Provider {
             BackgroundPointerOverlay.pressed(shown, agent: RequestContext.current.agent)
             return actionMetadata(path: "window", verification: unverifiedAction(reason: "synthetic_input"))
         }
+        let drive = params["drive"]?.bool == true
+        let fast = params["speed"]?.string == "fast"
+        if drive {
+            try RequestContext.current.askThePersonIfFirst()
+        }
         // Why: agents expect a click into a target app to make the next
         // keyboard action safe, even when the click uses an AX action path.
         try recoverWindow(snapshot.app, windowId: snapshot.windowId, windowBounds: snapshot.windowBounds)
         if let requested = params["ocrPin"] {
             try validatePixelTarget(requested, snapshot: snapshot)
         }
-        let drive = params["drive"]?.bool == true
-        let fast = params["speed"]?.string == "fast"
         // A control named by what it reads is chosen on this dispatch's fresh
         // tree — after the steps before it in a batch changed that tree.
         var named = try optionalInteger(params, "elementIndex")
@@ -3381,8 +3475,30 @@ final class Provider {
         if isSecretField(record.element) {
             return actionMetadata(path: "accessibility", actionName: "AXSetValue", verification: unverifiedAction(reason: "secret_field"))
         }
+        var readback = rawAttributeValue(record.element, kAXValueAttribute as String)
+        if case .mismatch = coercion.compare(readback: readback),
+           let config = keyboardGuardConfig(params),
+           let leftMs = try? deadline.remainingMs(),
+           leftMs > 0 {
+            let settleBudget = min(config.settleMs, Int(clamping: leftMs))
+            var settledOutcome = coercion.compare(readback: readback)
+            var waited = 0
+            while case .mismatch = settledOutcome, waited < settleBudget {
+                if OperatorGuardHost.isStopped() || (try? requireWindow()) == nil {
+                    break
+                }
+                let step = min(config.pollMs, settleBudget - waited)
+                usleep(useconds_t(step * 1_000))
+                waited += step
+                if OperatorGuardHost.isStopped() || (try? requireWindow()) == nil {
+                    break
+                }
+                readback = rawAttributeValue(record.element, kAXValueAttribute as String)
+                settledOutcome = coercion.compare(readback: readback)
+            }
+        }
         let verification: [String: Any]
-        switch coercion.compare(readback: rawAttributeValue(record.element, kAXValueAttribute as String)) {
+        switch coercion.compare(readback: readback) {
         case let .match(actualPreview):
             verification = verifiedAction(property: "value", expected: expected, actualPreview: actualPreview)
         case let .mismatch(actualPreview):
@@ -3402,13 +3518,26 @@ final class Provider {
         if params["background"]?.bool == true {
             return try backgroundTypeText(text, snapshot: snapshot, config: keyboardGuardConfig(params))
         }
-        let focused = focusedRecord(snapshot)?.element
+        let focusedRecord = focusedRecord(snapshot)
+        let focused = focusedRecord?.element
+        let config = keyboardGuardConfig(params)
         let secureInput = try gateSecretEntry(writesText: true, pastes: false, focused: keyTargets(snapshot), receiver: snapshot.app.pid)
-        if let focused, case .applied(let verification) = try TextInput.replaceSelection(focused, with: text) {
+        if let focused, let focusedRecord, case .applied(let verification) = try TextInput.replaceSelection(
+            focused,
+            with: text,
+            config: config,
+            isSameFocus: {
+                guard let currentFocus = appFocusedElement(snapshot.app.pid) ?? systemWideFocusedElement() else {
+                    return false
+                }
+                return CFEqual(currentFocus, focused)
+            },
+            isWindowValid: { (try? self.requireValueWindow(focusedRecord, in: snapshot)) != nil }
+        ) {
             return withSecureInput(actionMetadata(path: "accessibility", actionName: "AXReplaceSelection", verification: verification), secureInput)
         }
         try requireTargetWindowFocused(snapshot, restoreWindowRequested: params["restoreWindow"]?.bool == true)
-        let (verification, typedSecureInput) = try typeWatched(text, pid: snapshot.app.pid, receiver: snapshot.app.pid, config: keyboardGuardConfig(params))
+        let (verification, typedSecureInput) = try typeWatched(text, pid: snapshot.app.pid, receiver: snapshot.app.pid, config: config)
         return withSecureInput(actionMetadata(path: "synthetic", actionName: "typeText", verification: verification), typedSecureInput)
     }
 
@@ -3610,7 +3739,7 @@ final class Provider {
         guard let config, let landing else {
             return (unverifiedAction(reason: "synthetic_input"), state)
         }
-        let (outcome, shows) = TextInput.landingFinish(landing, config: config)
+        let (outcome, shows) = TextInput.landingFinish(landing, config: config, readFocus: readFocus)
         return (TextInput.verification(outcome, expected: text, shows: shows, hidden: looksLikeSecret(landing.element)), state)
     }
 
@@ -3880,7 +4009,10 @@ final class Provider {
             end = try coordinatePoint(params: params, xKey: "toX", yKey: "toY", snapshot: snapshot)
         }
         if params["background"]?.bool != true && params["drive"]?.bool == true {
+            try RequestContext.current.askThePersonIfFirst()
             try recoverWindow(snapshot.app, windowId: snapshot.windowId, windowBounds: snapshot.windowBounds)
+            try RequestContext.current.askThePersonIfFirst()
+            RequestContext.current.sent = true
             RequestContext.current.keepPointerAtDestination = true
             let steps = try optionalInteger(params, "steps") ?? Input.desktopDragSteps
             let fast = params["speed"]?.string == "fast"
@@ -3892,7 +4024,9 @@ final class Provider {
     }
 
     private func element(_ snapshot: Snapshot, _ index: Int) throws -> ElementRecord {
-        guard let known = try knownRecord(in: snapshot, index: index) else { throw staleElement(index) }
+        guard let known = try knownRecord(in: snapshot, index: index) else {
+            throw staleElement(index, namespace: snapshot.namespace, pid: snapshot.app.pid)
+        }
         if snapshot.elements[index] != nil { return known }
         // The table's frame is from an older look. Read the element again.
         return try liveRecord(known, windowBounds: snapshot.windowBounds)
@@ -6570,7 +6704,13 @@ private enum ReplaceSelection {
 private enum TextInput {
     /// Throws when the field did not answer and the text may have landed: typing
     /// it again down another road could enter it twice.
-    static func replaceSelection(_ element: AXUIElement, with text: String) throws -> ReplaceSelection {
+    static func replaceSelection(
+        _ element: AXUIElement,
+        with text: String,
+        config: KeyboardGuardConfig? = nil,
+        isSameFocus: () -> Bool = { true },
+        isWindowValid: () -> Bool = { true }
+    ) throws -> ReplaceSelection {
         guard isSettable(element, kAXValueAttribute as String),
               let current = rawStringAttribute(element, kAXValueAttribute as String)
         else {
@@ -6602,7 +6742,33 @@ private enum TextInput {
         if setSucceeded {
             setSelectedTextRange(element, CFRange(location: startOffset + text.utf16.count, length: 0))
         }
-        let readback = setSucceeded ? rawStringAttribute(element, kAXValueAttribute as String) : nil
+        var readback = setSucceeded ? rawStringAttribute(element, kAXValueAttribute as String) : nil
+        if setSucceeded, readback != next, let config {
+            let settled = TextReplaceOutcome.settleReadback(
+                expected: next,
+                settleMs: config.settleMs,
+                pollMs: config.pollMs,
+                readback: { rawStringAttribute(element, kAXValueAttribute as String) },
+                isSameFocus: isSameFocus,
+                isWindowValid: {
+                    var probe: CFTypeRef?
+                    return isWindowValid()
+                        && AXUIElementCopyAttributeValue(element, kAXRoleAttribute as CFString, &probe) != .invalidUIElement
+                },
+                isCancelled: {
+                    OperatorGuardHost.isStopped() || (try? RequestContext.current.requireInput()) == nil
+                }
+            )
+            if settled.focusLost || settled.windowChanged {
+                return .applied(verification: verification(
+                    .valueMismatch(readback: settled.value ?? ""),
+                    expected: text,
+                    shows: settled.value,
+                    hidden: looksLikeSecret(element)
+                ))
+            }
+            readback = settled.value
+        }
         let outcome = TextReplaceOutcome.judge(setSucceeded: setSucceeded, expected: next, readback: readback)
         // A terminal's key sink drains the insert to the pty and clears
         // itself; an autocomplete rewrites. Anything but unavailable landed once.
@@ -6643,15 +6809,32 @@ private enum TextInput {
 
     /// The field read until it shows the typed keys or the settle passes; the
     /// judgement and what it showed last.
-    static func landingFinish(_ landing: Landing, config: KeyboardGuardConfig) -> (TextReplaceOutcome, String?) {
-        var waited = 0
-        var shows = rawStringAttribute(landing.element, kAXValueAttribute as String)
-        while shows != landing.expected && waited < config.settleMs {
-            usleep(useconds_t(config.pollMs * 1_000))
-            waited += config.pollMs
-            shows = rawStringAttribute(landing.element, kAXValueAttribute as String)
+    static func landingFinish(
+        _ landing: Landing,
+        config: KeyboardGuardConfig,
+        readFocus: () -> AXUIElement? = { nil }
+    ) -> (TextReplaceOutcome, String?) {
+        let settled = TextReplaceOutcome.settleReadback(
+            expected: landing.expected,
+            settleMs: config.settleMs,
+            pollMs: config.pollMs,
+            readback: { rawStringAttribute(landing.element, kAXValueAttribute as String) },
+            isSameFocus: {
+                guard let currentFocus = readFocus() else { return false }
+                return CFEqual(currentFocus, landing.element)
+            },
+            isWindowValid: {
+                var probe: CFTypeRef?
+                return AXUIElementCopyAttributeValue(landing.element, kAXRoleAttribute as CFString, &probe) != .invalidUIElement
+            },
+            isCancelled: {
+                OperatorGuardHost.isStopped() || (try? RequestContext.current.requireInput()) == nil
+            }
+        )
+        if settled.focusLost || settled.windowChanged {
+            return (.valueMismatch(readback: settled.value ?? landing.before), settled.value)
         }
-        return (TextReplaceOutcome.judgeTyped(before: landing.before, expected: landing.expected, after: shows), shows)
+        return (TextReplaceOutcome.judgeTyped(before: landing.before, expected: landing.expected, after: settled.value), settled.value)
     }
 
     static func selectAll(_ element: AXUIElement) -> Bool {

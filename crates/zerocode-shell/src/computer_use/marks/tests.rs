@@ -997,6 +997,7 @@ fn pinned_click_preserves_drive_and_speed_for_ax_ocr_and_set_value_and_rejects_c
             text: Some(&ocr_text),
         },
         true,
+        None,
         &mut |_, _| Ok(Value::Null),
     )
     .expect("ocr mark look")
@@ -1016,4 +1017,50 @@ fn pinned_click_preserves_drive_and_speed_for_ax_ocr_and_set_value_and_rejects_c
     assert_eq!(ocr_pin.params["drive"], true);
     assert_eq!(ocr_pin.params["speed"], "human");
     assert!(ocr_pin.params.get("ocrPin").is_some());
+
+    // Session scoping: a marked look created for session A rejects cross-session use from session B.
+    let mut sess_a_field = face(9, "AXButton", (20.0, 90.0, 100.0, 28.0), "Submit");
+    sess_a_field.actions = vec!["AXPress".into()];
+    let scoped_table = app_marks(
+        &json!({
+            "snapshot": {
+                "app": {"name": "Chrome", "bundleId": "com.google.Chrome", "pid": 42},
+                "window": {"id": 11, "title": "Browser", "x": 0.0, "y": 0.0, "width": 600.0, "height": 400.0},
+                "elements": [{
+                    "index": 9, "role": "AXButton", "label": "Submit",
+                    "localFrame": {"x": 20.0, "y": 90.0, "width": 100.0, "height": 28.0},
+                    "actions": ["AXPress"], "signature": "sig-9", "context": "Form"
+                }],
+            }
+        }),
+        &Picture {
+            clean: &shot,
+            placed: ShotFrame {
+                origin_x: 0.0,
+                origin_y: 0.0,
+                scale: 1.0,
+            },
+            text: None,
+        },
+        false,
+        Some("sess-a".into()),
+        &mut |_, _| Ok(Value::Null),
+    )
+    .expect("scoped look")
+    .expect("scoped table");
+    let scoped_marked = draw_answer(scoped_table, None, false);
+    let scoped_look_id = scoped_marked.answer["lookId"].as_str().unwrap().to_string();
+    let cross_session = pinned_click_at(
+        &json!({
+            "mark": 1,
+            "look": scoped_look_id,
+            "session": "sess-b",
+        }),
+        0,
+    )
+    .expect_err("cross-session mark click must fail");
+    assert_eq!(
+        cross_session.code,
+        zerocode_core::computer_use_protocol::error_code::ELEMENT_NOT_FOUND
+    );
 }

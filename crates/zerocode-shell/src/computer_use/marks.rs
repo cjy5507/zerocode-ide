@@ -43,6 +43,7 @@ pub(super) struct MarkTable {
     /// picture's fingerprint: a later look there with the very same pixels
     /// keeps these numbers.
     place: String,
+    session: Option<String>,
     picture: Option<u64>,
     window: MarkedWindow,
     marks: Vec<PlacedMark>,
@@ -56,6 +57,16 @@ pub(super) struct MarkTable {
     made: Instant,
     /// The stop the look began under (`guard::stop_generation`).
     epoch: u64,
+}
+
+fn caller_session(params: &Map<String, Value>) -> Option<String> {
+    params
+        .get("session")
+        .or_else(|| params.get("worktree"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != MARK_SNAPSHOT_SESSION)
+        .map(str::to_string)
 }
 
 impl MarkTable {
@@ -160,6 +171,15 @@ pub(super) fn structured_marks(
     place: &str,
     epoch: u64,
 ) -> Result<Option<Marked>, ComputerUseError> {
+    structured_marks_for(None, frame_answer, place, epoch)
+}
+
+pub(super) fn structured_marks_for(
+    params: Option<&Map<String, Value>>,
+    frame_answer: &Value,
+    place: &str,
+    epoch: u64,
+) -> Result<Option<Marked>, ComputerUseError> {
     let snapshot = frame_answer.get("snapshot").ok_or_else(|| {
         ComputerUseError::new(
             error_code::PROVIDER_INCOMPATIBLE,
@@ -187,7 +207,8 @@ pub(super) fn structured_marks(
         place,
         epoch,
     };
-    let table = table(snapshot, window, &layout, Vec::new(), None)?;
+    let session = params.and_then(caller_session);
+    let table = table(snapshot, window, &layout, Vec::new(), None, session)?;
     if !table.has_readable_controls() {
         return Ok(None);
     }
@@ -212,8 +233,9 @@ pub(super) fn mark_look(
     // A caller that does not want the picture is not drawn one: the numbers
     // are the answer, and the badges are for a person's eyes.
     let draws = !zerocode_core::computer_use_protocol::params::flag(params, "noScreenshot");
+    let session = caller_session(params);
     if !params.contains_key("app")
-        && let Some(kept) = latest_at(picture)
+        && let Some(kept) = latest_at(picture, session.as_deref())
     {
         return draw_answer(kept, draws.then_some(picture.clean), true);
     }
@@ -222,11 +244,12 @@ pub(super) fn mark_look(
             frame_answer,
             picture,
             params.get("ocr") == Some(&Value::Bool(true)),
+            session.clone(),
             call,
         )
     } else {
         match before {
-            Some(Ok(before)) => desktop_marks(&before, picture, call),
+            Some(Ok(before)) => desktop_marks(&before, picture, session.clone(), call),
             Some(Err(why)) => Err(why),
             None => Err(ComputerUseError::new(
                 error_code::WINDOW_NOT_FOUND,
@@ -237,7 +260,7 @@ pub(super) fn mark_look(
     match made {
         Ok(Some(table)) => {
             if params.contains_key("app")
-                && let Some(kept) = latest_at(picture)
+                && let Some(kept) = latest_at(picture, session.as_deref())
                 && kept.window.pid == table.window.pid
                 && kept.window.window_id == table.window.window_id
                 && kept.window_frame == table.window_frame
@@ -262,13 +285,14 @@ pub(super) fn mark_look(
 /// stop this look began under; its clock starts again, since this look saw
 /// the same screen. A table from before a stop is never served again: the
 /// look after it is walked anew.
-fn latest_at(picture: &Picture<'_>) -> Option<MarkTable> {
+fn latest_at(picture: &Picture<'_>, session: Option<&str>) -> Option<MarkTable> {
     let mut held = tables();
     let key = held
         .iter()
         .rev()
         .find(|(_, table)| {
             table.place == picture.place
+                && table.session.as_deref() == session
                 && table.picture == Some(picture.fingerprint)
                 && table.frame == picture.placed
                 && table.epoch == picture.epoch
@@ -332,6 +356,7 @@ fn table(
     picture: &Layout<'_>,
     occluders: Vec<Rect>,
     text: Option<&Value>,
+    session: Option<String>,
 ) -> Result<MarkTable, ComputerUseError> {
     let mut faces = faces_of(snapshot)?;
     let mut pixels = text
@@ -350,6 +375,7 @@ fn table(
             .iter()
             .any(|mark| mark.element_index == *index)
     });
+    let marked_win = marked_window(snapshot);
     let fields = planned
         .marks
         .iter()
@@ -360,13 +386,15 @@ fn table(
                 "mark": mark.mark, "kind": "text", "secret": false,
                 "value": value, "label": face.name, "placeholder": face.placeholder,
                 "near": face.context, "identity": [face.index, face.signature, face.context],
+                "next": format!("set-value --mark {} --look {} --value <text>", mark.mark, marked_win.look_id),
             }))
         })
         .collect();
     Ok(MarkTable {
         place: picture.place.to_string(),
+        session,
         picture: picture.fingerprint,
-        window: marked_window(snapshot),
+        window: marked_win,
         candidates: planned.candidates,
         omitted: planned.omitted,
         marks: planned.marks,
@@ -385,6 +413,7 @@ fn app_marks(
     frame_answer: &Value,
     picture: &Picture<'_>,
     read_pixels: bool,
+    session: Option<String>,
     call: &mut dyn FnMut(&str, Value) -> Result<Value, ComputerUseError>,
 ) -> Result<Option<MarkTable>, ComputerUseError> {
     let snapshot = frame_answer.get("snapshot").ok_or_else(|| {
@@ -397,7 +426,7 @@ fn app_marks(
         return Ok(None);
     };
     let layout = picture.layout();
-    let accessible = table(snapshot, window, &layout, Vec::new(), None)?;
+    let accessible = table(snapshot, window, &layout, Vec::new(), None, session.clone())?;
     if !read_pixels && accessible.has_readable_controls() {
         return Ok(Some(accessible));
     }
@@ -423,7 +452,7 @@ fn app_marks(
             if text.get("capturedFrame") == Some(&Value::Bool(true))
                 && text.get("pixelTextPins") == Some(&Value::Bool(true)) =>
         {
-            table(snapshot, window, &layout, Vec::new(), Some(text)).map(Some)
+            table(snapshot, window, &layout, Vec::new(), Some(text), session).map(Some)
         }
         _ => Ok(Some(accessible)),
     }
@@ -438,6 +467,7 @@ fn app_marks(
 fn desktop_marks(
     before: &[DesktopWindow],
     picture: &Picture<'_>,
+    session: Option<String>,
     call: &mut dyn FnMut(&str, Value) -> Result<Value, ComputerUseError>,
 ) -> Result<Option<MarkTable>, ComputerUseError> {
     let placed = picture.placed;
@@ -486,6 +516,7 @@ fn desktop_marks(
         &picture.layout(),
         plan::occluders(before, target),
         None,
+        session,
     )
     .map(Some)
 }
@@ -671,6 +702,34 @@ pub(super) fn app_of_look(look: &str) -> Option<String> {
 /// [`pinned_click`] under the stop `epoch` stands at now: the only door a
 /// mark is pressed through.
 pub(super) fn pinned_click_at(params: &Value, epoch: u64) -> Result<PinnedClick, ComputerUseError> {
+    if params.get("drive").is_some_and(|v| !v.is_boolean()) {
+        return Err(ComputerUseError::invalid_argument(
+            "--drive must be a boolean",
+        ));
+    }
+    if params.get("drive") == Some(&Value::Bool(true))
+        && params.get("background") == Some(&Value::Bool(true))
+    {
+        return Err(ComputerUseError::invalid_argument(
+            "--drive and --background cannot go together",
+        ));
+    }
+    if params.get("foreground") == Some(&Value::Bool(true))
+        && params.get("background") == Some(&Value::Bool(true))
+    {
+        return Err(ComputerUseError::invalid_argument(
+            "--background cannot be combined with --foreground",
+        ));
+    }
+    if let Some(speed) = params.get("speed")
+        && speed
+            .as_str()
+            .is_none_or(|s| !zerocode_core::computer_use::DRIVE_SPEED_VALUES.contains(&s))
+    {
+        return Err(ComputerUseError::invalid_argument(
+            "--speed must be human or fast",
+        ));
+    }
     let look = params
         .get("look")
         .and_then(Value::as_str)
@@ -687,6 +746,14 @@ pub(super) fn pinned_click_at(params: &Value, epoch: u64) -> Result<PinnedClick,
             format!("no marked look {look} (a newer look replaced it, or the window restarted); look again with --marks"),
         )
     })?;
+    if let Some(caller_session) = params.as_object().and_then(caller_session)
+        && table.session.as_deref() != Some(caller_session.as_str())
+    {
+        return Err(ComputerUseError::new(
+            error_code::ELEMENT_NOT_FOUND,
+            format!("marked look {look} belongs to another session; look again with --marks"),
+        ));
+    }
     if cache::is_expired(table.made, Instant::now()) {
         return Err(ComputerUseError::new(
             error_code::ELEMENT_NOT_FOUND,
@@ -767,6 +834,8 @@ pub(super) fn pinned_click_at(params: &Value, epoch: u64) -> Result<PinnedClick,
         "modifiers",
         "confirming",
         "background",
+        "drive",
+        "speed",
     ] {
         if let Some(value) = params.get(key) {
             helper.insert(key.into(), value.clone());
@@ -793,6 +862,13 @@ pub fn click_answer(mut answer: Value, mark: &PinnedClick) -> Value {
     if let Some(snapshot) = answer.get_mut("snapshot").and_then(Value::as_object_mut) {
         snapshot.remove("treeText");
     }
+    let plain_field = !mark.params.contains_key("ocrPin")
+        && !mark.params.contains_key("value")
+        && tables().get(&mark.look).is_some_and(|table| {
+            table.fields.iter().any(|field| {
+                field.get("mark").and_then(Value::as_u64) == u64::try_from(mark.mark).ok()
+            })
+        });
     if let Some(object) = answer.as_object_mut() {
         object.remove("screenshot");
         object.insert(
@@ -807,6 +883,16 @@ pub fn click_answer(mut answer: Value, mark: &PinnedClick) -> Value {
         {
             metadata.remove("elementIndex");
             metadata.insert("source".into(), "ocr".into());
+        }
+        if plain_field {
+            object.insert(
+                "next".into(),
+                format!(
+                    "this mark is a non-secret text field; write directly with set-value --mark {} --look {} --value <text> (no second click needed)",
+                    mark.mark, mark.look
+                )
+                .into(),
+            );
         }
     }
     answer

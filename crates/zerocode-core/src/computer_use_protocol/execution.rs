@@ -184,6 +184,11 @@ fn prepare_shared(
         .as_object()
         .ok_or_else(|| ProviderError::invalid_argument("command parameters must be an object"))?;
     let says_so = |key: &str| params.get(key) == Some(&Value::Bool(true));
+    if says_so(BACKGROUND) && (says_so(FOREGROUND) || says_so(DRIVE) || says_so("restoreWindow")) {
+        return Err(ProviderError::invalid_argument(
+            "--background cannot be combined with --foreground, --drive, or --restore-window",
+        ));
+    }
     if says_so(FOREGROUND)
         || says_so(DRIVE)
         || says_so("restoreWindow")

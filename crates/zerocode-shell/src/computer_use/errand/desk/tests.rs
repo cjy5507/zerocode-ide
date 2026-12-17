@@ -2823,6 +2823,8 @@ fn search_field_type_into_chains_return_in_same_step_and_never_on_confirm_words(
             "press-key",
             "--app",
             "Browser",
+            "--window-id",
+            "7",
             "--key",
             "Return",
             "--no-screenshot",
@@ -3003,7 +3005,45 @@ fn search_autosubmit_normalizes_chrome_marks_roles_and_enforces_intent_window_re
         changed_calls.borrow()
     );
 
-    // 2) Same window + matching readback -> press-key carries observed --window-id 77.
+    // 2) Readback mismatch -> no Return.
+    let mismatch_calls = RefCell::new(Vec::<Vec<String>>::new());
+    let mut send_mismatch = |_: RecipeTool, argv: &[String], _: &[String]| {
+        mismatch_calls.borrow_mut().push(argv.to_vec());
+        match argv[0].as_str() {
+            "observe" => ok(&look_json),
+            "set-value" => ok(
+                r#"{"action":{"targetWindowId":77,"verification":{"state":"verified","expected":"여성 반지갑","actualPreview":"여성"}}}"#,
+            ),
+            "activate" | "press-key" => ok("{}"),
+            _ => refused(),
+        }
+    };
+    let (pen_mismatch, _, _) = Pen::writing("여성 반지갑");
+    let mut world_mismatch = GoalWorld::new(
+        &mut send_mismatch,
+        Aim::App {
+            name: "Google Chrome".into(),
+        },
+        Seen::default(),
+        None,
+        60_000,
+        0,
+    )
+    .writing(Box::new(pen_mismatch))
+    .remembering(memory());
+    world_mismatch.look().unwrap();
+    let _ = world_mismatch.type_into(1, "여성 반지갑 검색");
+    drop(world_mismatch);
+    assert!(
+        !mismatch_calls
+            .borrow()
+            .iter()
+            .any(|argv| argv[0] == "press-key"),
+        "readback mismatch must block search auto-submit: {:?}",
+        mismatch_calls.borrow()
+    );
+
+    // 3) Same window + matching readback -> press-key carries observed --window-id 77.
     let ok_calls = RefCell::new(Vec::<Vec<String>>::new());
     let mut send_ok = |_: RecipeTool, argv: &[String], _: &[String]| {
         ok_calls.borrow_mut().push(argv.to_vec());

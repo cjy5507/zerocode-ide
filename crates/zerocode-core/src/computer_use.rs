@@ -1259,7 +1259,7 @@ fn checked_parallel(raw: &str, background: bool) -> Result<Vec<Vec<Vec<String>>>
             if let Some(look) = parallel_look(&steps, background) {
                 return look.map_err(|why| format!("batch {batch}: {why}"));
             }
-            let steps = normalise_steps(steps, background)
+            let steps = normalise_steps(steps, background, false)
                 .map_err(|why| format!("batch {batch}: {why}"))?;
             match steps
                 .iter()
@@ -1382,7 +1382,7 @@ fn deadline_for_steps(mut methods: impl Iterator<Item = ComputerMethod>) -> u64 
 /// the first step runs, and normalised: every step answers an envelope, and
 /// an app step's picture is not taken.
 pub fn batch_commands(raw: &str) -> Result<Vec<Vec<String>>, String> {
-    checked_batch(raw, false)
+    checked_batch(raw, false, false)
 }
 
 /// Check the whole request before any step runs. The policy is applied
@@ -1450,9 +1450,9 @@ fn background_clipboard_chord(key: &str) -> bool {
         || (chord.key == "delete" && shift)
 }
 
-fn checked_batch(raw: &str, background: bool) -> Result<Vec<Vec<String>>, String> {
+fn checked_batch(raw: &str, background: bool, drive: bool) -> Result<Vec<Vec<String>>, String> {
     let steps = serde_json::from_str(raw).map_err(|_| batch_usage())?;
-    normalise_steps(steps, background)
+    normalise_steps(steps, background, drive)
 }
 
 fn batch_usage() -> String {
@@ -1461,7 +1461,11 @@ fn batch_usage() -> String {
     )
 }
 
-fn normalise_steps(steps: Vec<Vec<String>>, background: bool) -> Result<Vec<Vec<String>>, String> {
+fn normalise_steps(
+    steps: Vec<Vec<String>>,
+    background: bool,
+    drive: bool,
+) -> Result<Vec<Vec<String>>, String> {
     let most = COMPUTER_BATCH_MAX_STEPS;
     if steps.is_empty() || steps.len() > most {
         return Err(format!(
@@ -1511,7 +1515,7 @@ fn normalise_steps(steps: Vec<Vec<String>>, background: bool) -> Result<Vec<Vec<
                 .any(|flag| ELEMENT_INDEX_FLAGS.contains(&flag))
         {
             return Err(format!(
-                "step {n}: element indexes change after every action and every element wait-for — use coordinates, or batch from a fresh get-app-state"
+                "step {n}: element indexes change after every action and every element wait-for — target by --label and --role, use coordinates, or batch from a fresh get-app-state"
             ));
         }
         // A batch is looked at once, after: no frame of its steps, and no look
@@ -1520,6 +1524,16 @@ fn normalise_steps(steps: Vec<Vec<String>>, background: bool) -> Result<Vec<Vec<
         step.retain(|word| word != "--full-state");
         if method.is_app_act() && !step.iter().any(|word| word == "--no-state") {
             step.push("--no-state".to_owned());
+        }
+        if drive {
+            if step.iter().any(|word| word == "--background") {
+                return Err(format!(
+                    "step {n} ({verb}): --drive and --background cannot go together"
+                ));
+            }
+            if allowed(method).contains(&"drive") && !step.iter().any(|word| word == "--drive") {
+                step.push("--drive".to_owned());
+            }
         }
         let command = checked_step(&step, background)
             .map_err(|error| format!("step {n} ({verb}): {error}"))?;
@@ -4603,7 +4617,11 @@ fn parse_flags(
     {
         params.insert(
             BATCH_COMMANDS_FLAG.into(),
-            json!(checked_batch(&raw, background)?),
+            json!(checked_batch(
+                &raw,
+                background,
+                flags.contains_key("drive")
+            )?),
         );
     }
     if method == ComputerMethod::Parallel
@@ -5142,6 +5160,11 @@ fn validate(
         && !DRIVE_SPEED_VALUES.contains(&speed)
     {
         return Err("--speed must be human or fast".into());
+    }
+    if params.get("session").and_then(Value::as_str) == Some(MARK_SNAPSHOT_SESSION) {
+        return Err(format!(
+            "--session '{MARK_SNAPSHOT_SESSION}' is reserved for --mark looks; use observe --marks and target with --mark --look"
+        ));
     }
     if has("windowId") && has("windowIndex") {
         return Err("use either --window-id or --window-index, not both".into());

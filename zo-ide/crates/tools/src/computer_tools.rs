@@ -1188,10 +1188,6 @@ pub(crate) fn argv_for(input: &ComputerInput) -> Result<Vec<String>, ToolError> 
                 | "walk"
         ) {
             argv.push("--drive".into());
-        } else if !on_the_desktop
-            && matches!(verb.as_str(), "type" | "key" | "hold-key" | "mouse-scroll" | "activate" | "window-focus")
-        {
-            argv.push(foreground_flag());
         }
     }
     if let Some(speed) = input.speed.as_deref().map(str::trim).filter(|speed| !speed.is_empty()) {
@@ -2319,7 +2315,7 @@ fn batch_argv(steps: &[ComputerInput], frame: ShotFrame, look: Option<PointLook>
             }
             if step.mark.is_some() || step.element_index.is_some() {
                 return Err(ToolError::InvalidInput(format!(
-                    "step {}: a click by `mark` or `element_index` goes one at a time — the look or tree it names can change between steps",
+                    "step {}: a click by `mark` or `element_index` goes one at a time — the look or tree it names can change between steps; inside a batch, target by `label` plus `role` (or run the `mark` click as its own call)",
                     at + 1
                 )));
             }
@@ -2420,12 +2416,84 @@ fn apply_batch_step_defaults(
             if step.drive.is_none() && acts(step.action.trim()) {
                 step.drive = Some(true);
             }
-            if step.speed.is_none() && acts(step.action.trim()) {
+            if step.drive == Some(true) && step.speed.is_none() && acts(step.action.trim()) {
                 step.speed.clone_from(&input.speed);
             }
         }
     }
     Ok(())
+}
+
+fn batch_already_settled(
+    steps: &[ComputerInput],
+    reports: &[Value],
+    ran: usize,
+    refused: Option<&Value>,
+    after_target: Option<&ComputerTarget>,
+) -> bool {
+    if refused.is_some() || ran != steps.len() || steps.is_empty() {
+        return false;
+    }
+    let Some(last_step) = steps.last() else {
+        return false;
+    };
+    let Some(last_report) = reports.last() else {
+        return false;
+    };
+    if last_report.get("ok") != Some(&Value::Bool(true)) {
+        return false;
+    }
+    let Some(result) = last_report.get("result") else {
+        return false;
+    };
+    if result.get("satisfied") != Some(&Value::Bool(true)) {
+        return false;
+    }
+    match last_step.action.trim() {
+        "watch" => {
+            last_step.until.as_deref().map(str::trim) == Some("quiet")
+                && result.get("until").and_then(Value::as_str) == Some("quiet")
+        }
+        "wait_for" => {
+            if last_step.absent == Some(true) || result.get("absent") == Some(&Value::Bool(true)) {
+                return false;
+            }
+            let Some(step_app) = last_step.app.as_deref().map(str::trim).filter(|a| !a.is_empty()) else {
+                return false;
+            };
+            let matches_nonempty = result
+                .get("matches")
+                .and_then(Value::as_array)
+                .map_or(true, |arr| !arr.is_empty());
+            if !matches_nonempty {
+                return false;
+            }
+            let result_wid = result.pointer("/window/id").and_then(Value::as_u64);
+            if let Some(target) = after_target {
+                if !step_app.eq_ignore_ascii_case(target.app.trim()) {
+                    return false;
+                }
+                if let Some(target_wid) = target.window_id {
+                    if let Some(step_wid) = last_step.window_id {
+                        if step_wid != target_wid {
+                            return false;
+                        }
+                    } else if result_wid != Some(target_wid) {
+                        return false;
+                    }
+                    if let Some(actual_wid) = result_wid {
+                        if actual_wid != target_wid {
+                            return false;
+                        }
+                    }
+                }
+            } else if last_step.window_id.is_none() && result_wid.is_none() {
+                return false;
+            }
+            true
+        }
+        _ => false,
+    }
 }
 
 /// down the shim, one look after — and each step answered under the model's
@@ -2448,13 +2516,14 @@ fn run_computer_batch(mut input: ComputerInput, ctx: &ToolContext, road: &Comput
         }
         (app, window_id) => return Err(ToolError::InvalidInput(batch_defaults_need_both(app, window_id, ctx))),
     };
-    let settle = input.settle.unwrap_or(SETTLE_AFTER_ACT);
+    let explicit_settle = input.settle;
     apply_batch_step_defaults(&input, default_target.as_ref(), &mut steps)?;
     // Points in an app ride on the last look at their window (CU speed 163, A1).
     let look = point_look(&steps, ctx)?;
     let drive = input.drive == Some(true);
+    let all_acts_driven = drive && !steps.iter().any(|step| step.drive == Some(false));
     let with_drive = |mut argv: Vec<String>| {
-        if drive {
+        if all_acts_driven {
             let json = argv.iter().rposition(|word| word == "--json").unwrap_or(argv.len());
             argv.insert(json, "--drive".to_string());
         }
@@ -2494,7 +2563,6 @@ fn run_computer_batch(mut input: ComputerInput, ctx: &ToolContext, road: &Comput
             *message = json!(refusal_words(&code, message.as_str().unwrap_or_default()));
         }
     }
-    let reports = shown(Value::Array(reports), ctx.computer_frame());
     let refused = refusal(&answer).map(|refused| {
         let at = answer.pointer("/result/refusedAt").cloned().unwrap_or(Value::Null);
         let action = at
@@ -2507,7 +2575,13 @@ fn run_computer_batch(mut input: ComputerInput, ctx: &ToolContext, road: &Comput
     });
     let ran_steps: Vec<&ComputerInput> = steps.iter().take(ran).collect();
     let acted = ran_steps.iter().any(|step| acts(step.action.trim()));
-    let looked_after = (LOOK_AFTER_ACT && acted).then(|| look_after(road, ctx, settle, acted_in(&ran_steps, ctx).as_ref()));
+    let after_target = acted_in(&ran_steps, ctx);
+    let settle = explicit_settle.unwrap_or_else(|| {
+        SETTLE_AFTER_ACT
+            && !batch_already_settled(&steps, &reports, ran, refused.as_ref(), after_target.as_ref())
+    });
+    let reports = shown(Value::Array(reports), ctx.computer_frame());
+    let looked_after = (LOOK_AFTER_ACT && acted).then(|| look_after(road, ctx, settle, after_target.as_ref()));
     to_pretty_json(with_stood_by(json!({
         "ok": refused.is_none(),
         "action": BATCH_ACTION,
@@ -7237,6 +7311,7 @@ printf '%s
                     "action": "batch",
                     "app": "Fixture",
                     "window_id": 41,
+                    "drive": true,
                     "steps": [
                         {"action": "left_click", "label": "Go"},
                         {"action": "watch", "until": "quiet", "timeout_ms": 1500}
@@ -7260,6 +7335,7 @@ printf '%s
                     "action": "batch",
                     "app": "Fixture",
                     "window_id": 41,
+                    "drive": true,
                     "settle": true,
                     "steps": [
                         {"action": "left_click", "label": "Go"},
@@ -7346,6 +7422,7 @@ printf '%s
                     "action": "batch",
                     "app": "Fixture",
                     "window_id": 41,
+                    "drive": true,
                     "steps": [{"action": "left_click", "label": "Go"}, step]
                 }),
                 &ctx,
@@ -7373,6 +7450,7 @@ printf '%s
                 "steps": [
                     {"action": "left_click", "app": "Fixture", "window_id": 41, "label": "Search", "drive": false},
                     {"action": "type", "app": "Fixture", "window_id": 41, "text": "hello"},
+                    {"action": "key", "app": "Fixture", "window_id": 41, "text": "Return"},
                     {"action": "key", "text": "Return"},
                     {"action": "activate", "app": "Fixture"},
                     {"action": "wait", "duration": 0.1}
@@ -7386,11 +7464,74 @@ printf '%s
             serde_json::from_str(&std::fs::read_to_string(dir.path().join("batch-commands")).unwrap()).unwrap();
         assert!(!commands[0].iter().any(|w| w == "--drive" || w == "--speed"), "per-step drive:false preserved: {:?}", commands[0]);
         assert!(commands[1].iter().any(|w| w == "--drive"), "scoped type gets --drive: {:?}", commands[1]);
-        assert!(!commands[2].iter().any(|w| w == "--foreground"), "unscoped key gets no implicit foreground: {:?}", commands[2]);
-        assert!(!commands[3].iter().any(|w| w == "--foreground"), "activate gets no implicit foreground: {:?}", commands[3]);
-        assert!(!commands[4].iter().any(|w| w == "--drive" || w == "--foreground"), "wait gets neither: {:?}", commands[4]);
+        assert!(commands[2].iter().any(|w| w == "--drive"), "scoped press-key gets --drive: {:?}", commands[2]);
+        assert!(!commands[3].iter().any(|w| w == "--foreground"), "unscoped key gets no implicit foreground: {:?}", commands[3]);
+        assert!(!commands[4].iter().any(|w| w == "--foreground"), "activate gets no implicit foreground: {:?}", commands[4]);
+        assert!(!commands[5].iter().any(|w| w == "--drive" || w == "--foreground"), "wait gets neither: {:?}", commands[5]);
         let batch_argv = std::fs::read_to_string(dir.path().join("argv-batch.1")).unwrap();
         assert!(!batch_argv.lines().any(|w| w == "--drive"), "outer batch must not override per-step drive:false: {batch_argv}");
+
+        // CLI vs IDE plan parity through actual parsed commands:
+        let ide_batch = json!({
+            "action": "batch",
+            "app": "Fixture",
+            "window_id": 41,
+            "drive": true,
+            "steps": [
+                {"action": "left_click", "label": "Search"},
+                {"action": "key", "text": "Return"},
+                {"action": "wait", "duration": 0.1},
+                {"action": "watch", "until": "quiet", "timeout_ms": 1500}
+            ]
+        });
+        run_computer(&ide_batch, &ctx, &road).unwrap();
+        let ide_raw = std::fs::read_to_string(dir.path().join("batch-commands")).unwrap();
+        let ide_parsed = zerocode_core::computer_use::parse_command(&[
+            "batch".into(),
+            "--drive".into(),
+            "--commands".into(),
+            ide_raw,
+            "--json".into(),
+        ])
+        .unwrap();
+        let cli_parsed = zerocode_core::computer_use::parse_command(&[
+            "batch".into(),
+            "--drive".into(),
+            "--commands".into(),
+            json!([
+                ["click", "--app", "Fixture", "--window-id", "41", "--label", "Search"],
+                ["press-key", "--app", "Fixture", "--window-id", "41", "--key", "Return"],
+                ["wait", "--ms", "100"],
+                ["watch", "--until", "quiet", "--timeout-ms", "1500"]
+            ])
+            .to_string(),
+            "--json".into(),
+        ])
+        .unwrap();
+        assert_eq!(
+            zerocode_core::computer_use::batch_steps(&ide_parsed)
+                .into_iter()
+                .map(|argv| zerocode_core::computer_use::parse_command(&argv).unwrap().params)
+                .collect::<Vec<_>>(),
+            zerocode_core::computer_use::batch_steps(&cli_parsed)
+                .into_iter()
+                .map(|argv| zerocode_core::computer_use::parse_command(&argv).unwrap().params)
+                .collect::<Vec<_>>(),
+        );
+
+        for bad_step in [
+            json!({"action": "left_click", "mark": 2}),
+            json!({"action": "left_click", "element_index": 5}),
+        ] {
+            let err = run_computer(
+                &json!({"action": "batch", "app": "Fixture", "window_id": 41, "steps": [bad_step]}),
+                &ctx,
+                &road,
+            )
+            .expect_err("mark/element_index in batch must be refused");
+            let msg = err.to_string();
+            assert!(msg.contains("label") && msg.contains("role"), "refusal should suggest label plus role: {msg}");
+        }
     }
 
     /// An act the core takes no `--foreground` on is told here, by the core's
