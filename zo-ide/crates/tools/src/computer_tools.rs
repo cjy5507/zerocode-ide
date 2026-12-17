@@ -7307,28 +7307,94 @@ printf '%s
     }
 
     #[cfg(unix)]
-    fn write_two_step_batch_receipt(
-        dir: &std::path::Path,
-        step_two_verb: &str,
-        step_two_ok: bool,
-        step_two_result: Value,
-    ) {
+    fn write_batch_receipt(dir: &Path, ok: bool, ran: usize, of: usize, steps: &Value) {
         std::fs::write(
             dir.join("batch"),
             json!({
-                "ok": step_two_ok,
+                "ok": ok,
                 "result": {
-                    "ran": if step_two_ok { 2 } else { 1 },
-                    "of": 2,
-                    "steps": [
-                        {"n": 1, "verb": "click", "ok": true, "result": {"action": {"targetWindowId": 41}}},
-                        {"n": 2, "verb": step_two_verb, "ok": step_two_ok, "result": step_two_result}
-                    ]
+                    "ran": ran,
+                    "of": of,
+                    "steps": steps
                 }
             })
             .to_string(),
         )
         .unwrap();
+    }
+
+    #[cfg(unix)]
+    fn write_two_step_batch_receipt(
+        dir: &Path,
+        step_two_verb: &str,
+        step_two_ok: bool,
+        step_two_result: &Value,
+    ) {
+        write_batch_receipt(
+            dir,
+            step_two_ok,
+            if step_two_ok { 2 } else { 1 },
+            2,
+            &json!([
+                {"n": 1, "verb": "click", "ok": true, "result": {"action": {"targetWindowId": 41}}},
+                {"n": 2, "verb": step_two_verb, "ok": step_two_ok, "result": step_two_result}
+            ]),
+        );
+    }
+
+    #[cfg(unix)]
+    fn run_batch_json(input: &Value, ctx: &ToolContext, road: &ComputerRoad) -> Value {
+        serde_json::from_str(&run_computer(input, ctx, road).unwrap()).unwrap()
+    }
+
+    #[cfg(unix)]
+    fn assert_post_batch_observe(
+        dir: &Path,
+        out: &Value,
+        expected_settle: bool,
+        expected_app: Option<&str>,
+        expected_window_id: Option<&str>,
+    ) -> Vec<String> {
+        let recorded = calls(dir);
+        let latest_batch = recorded
+            .iter()
+            .rposition(|verb| verb == "batch")
+            .unwrap_or_else(|| panic!("expected a batch call in {recorded:?}"));
+        assert!(
+            recorded[latest_batch + 1..] == ["observe"],
+            "expected exactly one post-batch observe after latest batch in {recorded:?}"
+        );
+        let observe_occurrence = recorded.iter().filter(|verb| verb.as_str() == "observe").count();
+        let obs_words = shim_words(dir, "observe", observe_occurrence);
+        let has_settle = obs_words.iter().any(|w| w == "--settle");
+        assert_eq!(
+            has_settle,
+            expected_settle,
+            "unexpected post-batch --settle (expected {expected_settle}): {obs_words:?}"
+        );
+        assert!(
+            out["looked_after"].is_object(),
+            "expected looked_after observation object in batch output: {out}"
+        );
+        if expected_settle {
+            assert!(
+                out["looked_after"].get("waited_for_settle").is_none(),
+                "settled post-batch observe must not set waited_for_settle: {out}"
+            );
+        } else {
+            assert_eq!(
+                out["looked_after"]["waited_for_settle"],
+                false,
+                "unsettled post-batch observe must set waited_for_settle=false: {out}"
+            );
+        }
+        if let Some(app) = expected_app {
+            assert!(names(&obs_words, "--app", app), "expected --app {app} in {obs_words:?}");
+        }
+        if let Some(window_id) = expected_window_id {
+            assert!(names(&obs_words, "--window-id", window_id), "expected --window-id {window_id} in {obs_words:?}");
+        }
+        obs_words
     }
 
     #[cfg(unix)]
@@ -7341,76 +7407,56 @@ printf '%s
             dir.path(),
             "watch",
             true,
-            json!({"satisfied": true, "until": "quiet"}),
+            &json!({"satisfied": true, "until": "quiet"}),
         );
 
-        let out: Value = serde_json::from_str(
-            &run_computer(
-                &json!({
-                    "action": "batch",
-                    "app": "Fixture",
-                    "window_id": 41,
-                    "drive": true,
-                    "steps": [
-                        {"action": "left_click", "label": "Go"},
-                        {"action": "watch", "until": "quiet", "timeout_ms": 1500}
-                    ]
-                }),
-                &ctx,
-                &road,
-            )
-            .unwrap(),
-        )
-        .unwrap();
-        assert_eq!(out["looked_after"]["waited_for_settle"], false);
-        let obs_argv = std::fs::read_to_string(dir.path().join("argv-observe.1")).unwrap();
-        assert!(!obs_argv.lines().any(|w| w == "--settle"), "{obs_argv}");
-        assert!(obs_argv.lines().collect::<Vec<_>>().windows(2).any(|w| w == ["--window-id", "41"]), "{obs_argv}");
+        let out = run_batch_json(
+            &json!({
+                "action": "batch",
+                "app": "Fixture",
+                "window_id": 41,
+                "drive": true,
+                "steps": [
+                    {"action": "left_click", "label": "Go"},
+                    {"action": "watch", "until": "quiet", "timeout_ms": 1500}
+                ]
+            }),
+            &ctx,
+            &road,
+        );
+        assert_post_batch_observe(dir.path(), &out, false, Some("Fixture"), Some("41"));
 
         // Explicit settle: true overrides and forces --settle even when final watch quiet satisfied.
-        let out_override: Value = serde_json::from_str(
-            &run_computer(
-                &json!({
-                    "action": "batch",
-                    "app": "Fixture",
-                    "window_id": 41,
-                    "drive": true,
-                    "settle": true,
-                    "steps": [
-                        {"action": "left_click", "label": "Go"},
-                        {"action": "watch", "until": "quiet", "timeout_ms": 1500}
-                    ]
-                }),
-                &ctx,
-                &road,
-            )
-            .unwrap(),
-        )
-        .unwrap();
-        assert!(out_override["looked_after"].get("waited_for_settle").is_none());
-        let obs_argv2 = std::fs::read_to_string(dir.path().join("argv-observe.2")).unwrap();
-        assert!(obs_argv2.lines().any(|w| w == "--settle"), "{obs_argv2}");
+        let out_override = run_batch_json(
+            &json!({
+                "action": "batch",
+                "app": "Fixture",
+                "window_id": 41,
+                "drive": true,
+                "settle": true,
+                "steps": [
+                    {"action": "left_click", "label": "Go"},
+                    {"action": "watch", "until": "quiet", "timeout_ms": 1500}
+                ]
+            }),
+            &ctx,
+            &road,
+        );
+        assert_post_batch_observe(dir.path(), &out_override, true, Some("Fixture"), Some("41"));
 
         // Scoped left_click on Fixture:41 + global watch quiet skips --settle while still observing Fixture:41.
-        let out_global: Value = serde_json::from_str(
-            &run_computer(
-                &json!({
-                    "action": "batch",
-                    "steps": [
-                        {"action": "left_click", "app": "Fixture", "window_id": 41, "label": "Go"},
-                        {"action": "watch", "until": "quiet", "timeout_ms": 1500}
-                    ]
-                }),
-                &ctx,
-                &road,
-            )
-            .unwrap(),
-        )
-        .unwrap();
-        assert_eq!(out_global["looked_after"]["waited_for_settle"], false);
-        let obs_global = std::fs::read_to_string(dir.path().join("argv-observe.3")).unwrap();
-        assert!(!obs_global.lines().any(|w| w == "--settle"), "{obs_global}");
-        assert!(obs_global.lines().collect::<Vec<_>>().windows(2).any(|w| w == ["--window-id", "41"]), "{obs_global}");
+        let out_global = run_batch_json(
+            &json!({
+                "action": "batch",
+                "steps": [
+                    {"action": "left_click", "app": "Fixture", "window_id": 41, "label": "Go"},
+                    {"action": "watch", "until": "quiet", "timeout_ms": 1500}
+                ]
+            }),
+            &ctx,
+            &road,
+        );
+        assert_post_batch_observe(dir.path(), &out_global, false, Some("Fixture"), Some("41"));
     }
 
     #[cfg(unix)]
@@ -7425,28 +7471,22 @@ printf '%s
             dir.path(),
             "wait-for",
             true,
-            json!({"satisfied": true, "absent": false, "window": {"id": 41}, "matches": [{"index": 5}]}),
+            &json!({"satisfied": true, "absent": false, "window": {"id": 41}, "matches": [{"index": 5}]}),
         );
-        let out_wf: Value = serde_json::from_str(
-            &run_computer(
-                &json!({
-                    "action": "batch",
-                    "app": "Fixture",
-                    "window_id": 41,
-                    "steps": [
-                        {"action": "left_click", "label": "Go"},
-                        {"action": "wait_for", "text": "Done", "timeout_ms": 1500}
-                    ]
-                }),
-                &ctx,
-                &road,
-            )
-            .unwrap(),
-        )
-        .unwrap();
-        assert_eq!(out_wf["looked_after"]["waited_for_settle"], false);
-        let obs_argv1 = std::fs::read_to_string(dir.path().join("argv-observe.1")).unwrap();
-        assert!(!obs_argv1.lines().any(|w| w == "--settle"), "{obs_argv1}");
+        let out_wf = run_batch_json(
+            &json!({
+                "action": "batch",
+                "app": "Fixture",
+                "window_id": 41,
+                "steps": [
+                    {"action": "left_click", "label": "Go"},
+                    {"action": "wait_for", "text": "Done", "timeout_ms": 1500}
+                ]
+            }),
+            &ctx,
+            &road,
+        );
+        assert_post_batch_observe(dir.path(), &out_wf, false, Some("Fixture"), Some("41"));
 
         // watch until change, sound_wait, wait timer, wrong raw verb for watch quiet, and failed watch must still settle.
         for (idx, (step, raw_verb, result)) in [
@@ -7459,8 +7499,8 @@ printf '%s
         .into_iter()
         .enumerate()
         {
-            write_two_step_batch_receipt(dir.path(), raw_verb, idx < 4, result);
-            let _ = run_computer(
+            write_two_step_batch_receipt(dir.path(), raw_verb, idx < 4, &result);
+            let out = run_batch_json(
                 &json!({
                     "action": "batch",
                     "app": "Fixture",
@@ -7470,11 +7510,8 @@ printf '%s
                 }),
                 &ctx,
                 &road,
-            )
-            .unwrap();
-            let obs_path = dir.path().join(format!("argv-observe.{}", 2 + idx));
-            let obs_argv = std::fs::read_to_string(obs_path).unwrap();
-            assert!(obs_argv.lines().any(|w| w == "--settle"), "case {idx} must still settle: {obs_argv}");
+            );
+            assert_post_batch_observe(dir.path(), &out, true, Some("Fixture"), Some("41"));
         }
     }
 
@@ -7486,44 +7523,26 @@ printf '%s
         let ctx = crate::tests::tool_context_outside_cwd_windows();
 
         // 1) left_click on Fixture:41 followed by wait_for on OtherApp:99 -> looked_after must target Fixture:41 and keep --settle.
-        std::fs::write(
-            dir.path().join("batch"),
-            json!({
-                "ok": true,
-                "result": {
-                    "ran": 2,
-                    "of": 2,
-                    "steps": [
-                        {"n": 1, "verb": "click", "ok": true, "result": {"action": {"targetWindowId": 41}}},
-                        {"n": 2, "verb": "wait-for", "ok": true, "result": {"satisfied": true, "absent": false, "app": "OtherApp", "window": {"id": 99}, "matches": [{"index": 2}]}}
-                    ]
-                }
-            })
-            .to_string(),
-        )
-        .unwrap();
-        let out: Value = serde_json::from_str(
-            &run_computer(
-                &json!({
-                    "action": "batch",
-                    "steps": [
-                        {"action": "left_click", "app": "Fixture", "window_id": 41, "label": "Go"},
-                        {"action": "wait_for", "app": "OtherApp", "window_id": 99, "text": "Toast", "timeout_ms": 1500}
-                    ]
-                }),
-                &ctx,
-                &road,
-            )
-            .unwrap(),
-        )
-        .unwrap();
-        assert!(out["looked_after"].get("waited_for_settle").is_none());
-        let obs_argv = std::fs::read_to_string(dir.path().join("argv-observe.1")).unwrap();
-        let obs_lines: Vec<&str> = obs_argv.lines().collect();
-        assert!(obs_lines.contains(&"--settle"), "{obs_argv}");
-        assert!(obs_lines.windows(2).any(|w| w == ["--app", "Fixture"]), "{obs_argv}");
-        assert!(obs_lines.windows(2).any(|w| w == ["--window-id", "41"]), "{obs_argv}");
-        assert!(!obs_lines.windows(2).any(|w| w == ["--app", "OtherApp"]), "{obs_argv}");
+        write_two_step_batch_receipt(
+            dir.path(),
+            "wait-for",
+            true,
+            &json!({"satisfied": true, "absent": false, "app": "OtherApp", "window": {"id": 99}, "matches": [{"index": 2}]}),
+        );
+        let out = run_batch_json(
+            &json!({
+                "action": "batch",
+                "steps": [
+                    {"action": "left_click", "app": "Fixture", "window_id": 41, "label": "Go"},
+                    {"action": "wait_for", "app": "OtherApp", "window_id": 99, "text": "Toast", "timeout_ms": 1500}
+                ]
+            }),
+            &ctx,
+            &road,
+        );
+        let obs_words = assert_post_batch_observe(dir.path(), &out, true, Some("Fixture"), Some("41"));
+        assert!(!names(&obs_words, "--app", "OtherApp"), "post-batch observe must not target OtherApp: {obs_words:?}");
+        assert!(!names(&obs_words, "--window-id", "99"), "post-batch observe must not target window 99: {obs_words:?}");
     }
 
     #[cfg(unix)]
@@ -7533,82 +7552,65 @@ printf '%s
         let (road, _) = fake_shim(dir.path());
         let ctx = crate::tests::tool_context_outside_cwd_windows();
 
-        for (case_idx, bad_steps) in [
-            json!([
-                {"n": 1, "verb": "click", "ok": true, "result": {"action": {"targetWindowId": 41}}},
-                {"n": 2, "verb": "wait-for", "ok": true, "result": {"satisfied": true, "absent": false, "window": {"id": 41}}}
-            ]),
-            json!([
-                {"n": 1, "verb": "click", "ok": true, "result": {"action": {"targetWindowId": 41}}},
-                {"n": 2, "verb": "wait-for", "ok": true, "result": {"satisfied": true, "absent": false, "window": {"id": 41}, "matches": []}}
-            ]),
-            json!([
-                {"n": 1, "verb": "click", "ok": true, "result": {"action": {"targetWindowId": 41}}},
-                {"n": 2, "verb": "wait-for", "ok": true, "result": {"satisfied": true, "absent": false, "matches": [{"index": 5}]}}
-            ]),
-            json!([
-                {"n": 1, "verb": "click", "ok": true, "result": {"action": {"targetWindowId": 41}}},
-                {"n": 2, "verb": "wait-for", "ok": true, "result": {"satisfied": true, "absent": false, "app": "WrongApp", "window": {"id": 41}, "matches": [{"index": 5}]}}
-            ]),
-            json!([
-                {"n": 1, "verb": "click", "ok": true, "result": {"action": {"targetWindowId": 41}}},
-                {"n": 2, "verb": "wait-for", "ok": true, "result": {"satisfied": true, "window": {"id": 41}, "matches": [{"index": 5}]}}
-            ]),
-            json!([
+        let scoped_batch = json!({
+            "action": "batch",
+            "app": "Fixture",
+            "window_id": 41,
+            "steps": [{"action": "left_click", "label": "Go"}, {"action": "wait_for", "text": "Done", "timeout_ms": 1500}]
+        });
+        let unscoped_wait_for_batch = json!({
+            "action": "batch",
+            "steps": [
+                {"action": "left_click", "app": "Fixture", "window_id": 41, "label": "Go"},
+                {"action": "wait_for", "app": "Fixture", "text": "Done", "timeout_ms": 1500}
+            ]
+        });
+
+        for (batch_input, bad_result) in [
+            (&scoped_batch, json!({"satisfied": true, "absent": false, "window": {"id": 41}})),
+            (&scoped_batch, json!({"satisfied": true, "absent": false, "window": {"id": 41}, "matches": []})),
+            (&unscoped_wait_for_batch, json!({"satisfied": true, "absent": false, "matches": [{"index": 5}]})),
+            (&scoped_batch, json!({"satisfied": true, "absent": false, "app": "WrongApp", "window": {"id": 41}, "matches": [{"index": 5}]})),
+            (&scoped_batch, json!({"satisfied": true, "window": {"id": 41}, "matches": [{"index": 5}]})),
+        ] {
+            write_two_step_batch_receipt(dir.path(), "wait-for", true, &bad_result);
+            let out = run_batch_json(batch_input, &ctx, &road);
+            assert_post_batch_observe(dir.path(), &out, true, Some("Fixture"), Some("41"));
+        }
+
+        // Out-of-order step receipts (n=2 before n=1) must also keep --settle.
+        write_batch_receipt(
+            dir.path(),
+            true,
+            2,
+            2,
+            &json!([
                 {"n": 2, "verb": "wait-for", "ok": true, "result": {"satisfied": true, "absent": false, "window": {"id": 41}, "matches": [{"index": 5}]}},
                 {"n": 1, "verb": "click", "ok": true, "result": {"action": {"targetWindowId": 41}}}
             ]),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            std::fs::write(
-                dir.path().join("batch"),
-                json!({ "ok": true, "result": { "ran": 2, "of": 2, "steps": bad_steps } }).to_string(),
-            )
-            .unwrap();
-            let _ = run_computer(
-                &json!({
-                    "action": "batch",
-                    "app": "Fixture",
-                    "window_id": 41,
-                    "steps": [{"action": "left_click", "label": "Go"}, {"action": "wait_for", "text": "Done", "timeout_ms": 1500}]
-                }),
-                &ctx,
-                &road,
-            )
-            .unwrap();
-            let obs = std::fs::read_to_string(dir.path().join(format!("argv-observe.{}", 1 + case_idx))).unwrap();
-            assert!(obs.lines().any(|w| w == "--settle"), "negative case {case_idx} must still settle: {obs}");
-        }
+        );
+        let out_unordered = run_batch_json(&scoped_batch, &ctx, &road);
+        assert_post_batch_observe(dir.path(), &out_unordered, true, Some("Fixture"), Some("41"));
 
-        std::fs::write(
-            dir.path().join("batch"),
-            json!({
-                "ok": true,
-                "result": { "ran": 1, "of": 1, "steps": [{"n": 1, "verb": "click", "ok": true, "result": {"action": {"targetWindowId": 41}}}] }
-            })
-            .to_string(),
-        )
-        .unwrap();
-        let explicit_false: Value = serde_json::from_str(
-            &run_computer(
-                &json!({
-                    "action": "batch",
-                    "app": "Fixture",
-                    "window_id": 41,
-                    "settle": false,
-                    "steps": [{"action": "left_click", "label": "Go"}]
-                }),
-                &ctx,
-                &road,
-            )
-            .unwrap(),
-        )
-        .unwrap();
-        assert_eq!(explicit_false["looked_after"]["waited_for_settle"], false);
-        let obs_last = std::fs::read_to_string(dir.path().join("argv-observe.7")).unwrap();
-        assert!(!obs_last.lines().any(|w| w == "--settle"), "{obs_last}");
+        write_batch_receipt(
+            dir.path(),
+            true,
+            1,
+            1,
+            &json!([{"n": 1, "verb": "click", "ok": true, "result": {"action": {"targetWindowId": 41}}}]),
+        );
+        let explicit_false = run_batch_json(
+            &json!({
+                "action": "batch",
+                "app": "Fixture",
+                "window_id": 41,
+                "settle": false,
+                "steps": [{"action": "left_click", "label": "Go"}]
+            }),
+            &ctx,
+            &road,
+        );
+        assert_post_batch_observe(dir.path(), &explicit_false, false, Some("Fixture"), Some("41"));
     }
 
     #[cfg(unix)]
