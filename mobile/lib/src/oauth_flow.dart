@@ -694,7 +694,11 @@ class OAuthFlows {
     );
     // A login that cannot be renewed is refused, as ZeroCode refuses it.
     if (signedIn.refreshToken == null) throw OAuthError('http', status);
-    return signedIn.copyWith(project: await codeAssistProject(signedIn.accessToken));
+    final project = await codeAssistProject(signedIn.accessToken);
+    return signedIn.copyWith(
+      project: project,
+      model: await codeAssistModel(signedIn.accessToken, project, signedIn.modelOrDefault),
+    );
   }
 
   Future<OAuthCredential> refreshGoogle(OAuthCredential current) async {
@@ -770,6 +774,31 @@ class OAuthFlows {
     final id = project is Map ? project['id'] : null;
     if (id is String && id.isNotEmpty) return id;
     throw const OAuthError('ineligible');
+  }
+
+  /// The id Code Assist serves [model] under, from its registry
+  /// (`model_discovery.rs` antigravity_rows): a release is published as its
+  /// tiers (`-low`, `-medium`, `-high`) or one `-tiered` id, seldom bare. The
+  /// phone asks at the high rung; a registry it cannot read leaves [model].
+  Future<String> codeAssistModel(String accessToken, String project, String model) async {
+    try {
+      final (status, listed) = await _send(
+        Uri.parse('${endpoints.codeAssist}:fetchAvailableModels'),
+        json: {'project': project},
+        headers: codeAssistHeaders(accessToken),
+      );
+      final models = status == 200 && listed is Map ? listed['models'] : null;
+      if (models is! Map) return model;
+      return [
+        model,
+        '$model-high',
+        '$model-tiered',
+        '$model-medium',
+        '$model-low',
+      ].firstWhere(models.containsKey, orElse: () => model);
+    } on OAuthError {
+      return model;
+    }
   }
 
   /// Renews [current] with the provider that issued it.
@@ -850,10 +879,12 @@ class OAuthFlows {
     return OAuthCredential(provider: DirectProvider.openAiApi, accessToken: apiKey);
   }
 
-  /// Best effort: Google forgets the grant too. Other providers' keys are
+  /// Best effort: Google forgets the grant of the person's own client too.
+  /// The built-in client's grant is shared with ZeroCode on the PC, which
+  /// never revokes it either, so only the key goes. Other providers' keys are
   /// revoked by the person in their own dashboard.
   Future<void> revoke(OAuthCredential credential) async {
-    if (credential.provider != DirectProvider.googleGemini) return;
+    if (credential.provider != DirectProvider.googleGemini || credential.clientId == googleClientId) return;
     try {
       await _send(Uri.parse(endpoints.googleRevoke), form: {'token': credential.refreshToken ?? credential.accessToken});
     } catch (_) {}

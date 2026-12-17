@@ -286,14 +286,24 @@ void main() {
   group('Google', () {
     const fakeSecret = 'fake-build-secret-for-test';
     const own = '1234-abcd.apps.googleusercontent.com';
+    final flash = DirectProvider.googleGemini.defaultModel;
     late TokenServer server;
     late Map<String, Object?> load;
+    late (int, Object?) registry;
 
     setUp(() async {
       load = {
         'currentTier': {'id': 'standard-tier'},
         'cloudaicompanionProject': 'proj-test-1',
       };
+      registry = (
+        200,
+        {
+          'models': {
+            for (final tier in ['low', 'medium', 'high']) '$flash-$tier': {'modelProvider': 'MODEL_PROVIDER_GOOGLE'},
+          },
+        },
+      );
       server = await TokenServer.start(
         (body) async => switch (server.paths.last) {
           '/token' =>
@@ -309,6 +319,7 @@ void main() {
                     },
                   ),
           '/v1internal:loadCodeAssist' => (200, load),
+          '/v1internal:fetchAvailableModels' => registry,
           '/v1internal:onboardUser' => (200, {'name': 'operations/op-1', 'done': false}),
           '/v1internal/operations/op-1' => (
             200,
@@ -355,7 +366,7 @@ void main() {
       );
       expect('$auth', isNot(contains(fakeSecret)), reason: 'the secret goes only to the token endpoint');
 
-      expect(server.paths, ['/token', '/v1internal:loadCodeAssist']);
+      expect(server.paths, ['/token', '/v1internal:loadCodeAssist', '/v1internal:fetchAvailableModels']);
       final form = Uri.splitQueryString(server.bodies.first);
       expect(form, {
         'grant_type': 'authorization_code',
@@ -370,10 +381,13 @@ void main() {
       expect(server.heads[1]['authorization'], 'Bearer ya-test-first');
       expect(server.heads[1]['user-agent'], 'antigravity/cli/1.4.12 darwin/arm64');
       expect(jsonDecode(server.heads[1]['client-metadata']!), codeAssistMetadata);
+      expect(jsonDecode(server.bodies[2]), {'project': 'proj-test-1'});
+      expect(server.heads[2]['authorization'], 'Bearer ya-test-first');
 
       expect(
-        [credential.accessToken, credential.refreshToken, credential.project],
-        ['ya-test-first', 'rt-test', 'proj-test-1'],
+        [credential.accessToken, credential.refreshToken, credential.project, credential.model],
+        ['ya-test-first', 'rt-test', 'proj-test-1', '$flash-high'],
+        reason: 'Code Assist publishes the release as its tiers, and the phone asks at the high one',
       );
       expect(credential.expiresAtMs, 1000 + 3599 * 1000);
       expect(credential.isCodeAssist, isTrue);
@@ -391,7 +405,29 @@ void main() {
         'refresh_token': 'rt-test',
         'grant_type': 'refresh_token',
       });
-      expect([fresh.accessToken, fresh.refreshToken, fresh.project], ['ya-test-second', 'rt-test', 'proj-test-1']);
+      expect(
+        [fresh.accessToken, fresh.refreshToken, fresh.project, fresh.model],
+        ['ya-test-second', 'rt-test', 'proj-test-1', '$flash-high'],
+      );
+    });
+
+    test('a release published as one -tiered id is asked for under it; an unread registry keeps the model', () async {
+      registry = (
+        200,
+        {
+          'models': {'$flash-tiered': {}, 'gemini-other-high': {}},
+        },
+      );
+      expect((await flows(browser()).google()).model, '$flash-tiered');
+      registry = (
+        200,
+        {
+          'models': {flash: {}, '$flash-high': {}},
+        },
+      );
+      expect((await flows(browser()).google()).model, flash, reason: 'a bare id that is served is asked for as it is');
+      registry = (503, null);
+      expect((await flows(browser()).google()).model, flash);
     });
 
     test('an account with no tier yet is onboarded onto the free tier, polled until it is done', () async {
@@ -408,6 +444,7 @@ void main() {
         '/v1internal:loadCodeAssist',
         '/v1internal:onboardUser',
         '/v1internal/operations/op-1',
+        '/v1internal:fetchAvailableModels',
       ]);
       expect(jsonDecode(server.bodies[2]), {
         'tierId': 'free-tier',
@@ -476,6 +513,28 @@ void main() {
       expect(public.clientSecret, isNull);
       await flows(browser()).refresh(public);
       expect(Uri.splitQueryString(server.bodies.last).containsKey('client_secret'), isFalse);
+    });
+
+    test('signing out revokes only the person\'s own client; the built-in grant is shared with the PC', () async {
+      final out = OAuthFlows(endpoints: OAuthEndpoints(googleRevoke: '${server.origin}/revoke'));
+      const signedIn = OAuthCredential(
+        provider: DirectProvider.googleGemini,
+        accessToken: 'ya-test',
+        refreshToken: 'rt-test-shared',
+        clientId: googleClientId,
+      );
+      await out.revoke(signedIn);
+      expect(server.paths, isEmpty);
+      await out.revoke(
+        const OAuthCredential(
+          provider: DirectProvider.googleGemini,
+          accessToken: 'ya-test',
+          refreshToken: 'rt-test-own',
+          clientId: own,
+        ),
+      );
+      expect(server.paths, ['/revoke']);
+      expect(Uri.splitQueryString(server.bodies.single), {'token': 'rt-test-own'});
     });
 
     test('a redirect carrying another state is refused before any token request', () async {

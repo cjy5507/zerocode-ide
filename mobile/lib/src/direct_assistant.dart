@@ -284,7 +284,7 @@ class DirectLlmClient {
           'model': model,
           'userAgent': 'antigravity',
           'requestId': 'zo-${DateTime.now().microsecondsSinceEpoch}',
-          'request': _geminiRequest(system, turns, tools),
+          'request': _geminiRequest(system, turns, tools, codeAssist: true),
           'project': ?credential.project,
         },
         _GeminiReader(onText),
@@ -404,12 +404,26 @@ class DirectLlmClient {
       },
   ];
 
-  static Map<String, dynamic> _geminiRequest(String system, List<ChatTurn> turns, List<AssistantTool> tools) => {
+  /// Code Assist ([codeAssist]) takes the system text as a user part and
+  /// always a thinking level, as `gemini_code_assist.rs` sends them: the high
+  /// rung its model was resolved at ([OAuthFlows.codeAssistModel]). The phone
+  /// shows no thoughts, so it asks for none.
+  static Map<String, dynamic> _geminiRequest(
+    String system,
+    List<ChatTurn> turns,
+    List<AssistantTool> tools, {
+    bool codeAssist = false,
+  }) => {
     'systemInstruction': {
+      if (codeAssist) 'role': 'user',
       'parts': [
         {'text': system},
       ],
     },
+    if (codeAssist)
+      'generationConfig': {
+        'thinkingConfig': {'thinkingLevel': 'high'},
+      },
     'contents': geminiContents(turns),
     'tools': [
       {

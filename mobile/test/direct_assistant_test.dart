@@ -434,9 +434,13 @@ void main() {
       },
     ]);
     expect(request['systemInstruction'], {
+      'role': 'user',
       'parts': [
         {'text': 'be brief'},
       ],
+    });
+    expect(request['generationConfig'], {
+      'thinkingConfig': {'thinkingLevel': 'high'},
     });
 
     await ask(
@@ -450,6 +454,8 @@ void main() {
       [],
     );
     expect(provider.asked.last.path, startsWith('/v1beta/models/'));
+    expect(provider.asked.last.body.containsKey('generationConfig'), isFalse);
+    expect((provider.asked.last.body['systemInstruction'] as Map).containsKey('role'), isFalse);
   });
 
   test(
