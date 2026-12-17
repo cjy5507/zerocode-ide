@@ -197,6 +197,8 @@ class AppController extends ChangeNotifier {
     // time with the page's, and a dial only to the number a pick returned.
     direct?.device = (action, body) =>
         _bridge?.onDevice?.call(action, body) ?? Future.value((status: 503, value: null));
+    // A page that closed, or a session that ended, leaves no bridge open.
+    direct?.pageOpen = () => _bridge?.isClosed == false;
     // Its PC tools reach the paired PC only on the page's own routes.
     direct?.pc = _pcForTools;
     direct?.pcPaired = () => _phase is Paired && !_disposed;

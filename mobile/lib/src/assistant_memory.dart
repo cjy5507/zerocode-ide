@@ -5,6 +5,17 @@ import 'dart:math';
 import 'protocol.dart' show maxAssistantTextBytes;
 import 'store.dart';
 
+/// A kept record as JSON; null when it is not JSON at all, so a damaged
+/// entry reads as an empty one.
+Object? _decode(String? text) {
+  if (text == null) return null;
+  try {
+    return jsonDecode(text);
+  } on FormatException {
+    return null;
+  }
+}
+
 final _control = RegExp(r'[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]');
 
 /// Words that could pose as a prompt's own markup in a name or a note.
@@ -84,8 +95,7 @@ class AssistantMemoryStore {
   int count = 0;
 
   Future<List<MemoryNote>> load() async {
-    final text = await _vault.read(key);
-    final record = text == null ? null : jsonDecode(text);
+    final record = _decode(await _vault.read(key));
     final notes = record is Map && record['v'] == 1 && record['notes'] is List
         ? [for (final one in record['notes'] as List) ?MemoryNote.fromJson(one)]
         : <MemoryNote>[];
@@ -147,7 +157,9 @@ class AssistantThread {
 
   String get title {
     final first = log.where((entry) => entry['role'] == 'user').firstOrNull?['text'];
-    return first is String ? (first.length > 60 ? '${first.substring(0, 60)}…' : first) : '';
+    if (first is! String) return '';
+    final runes = first.runes;
+    return runes.length > 60 ? '${String.fromCharCodes(runes.take(60))}…' : first;
   }
 
   /// As it is kept: its text entries only, the newest of them up to
@@ -231,7 +243,7 @@ class AssistantThreadStore {
     } catch (_) {
       return ThreadBook();
     }
-    final record = text == null ? null : jsonDecode(text);
+    final record = _decode(text);
     if (record is! Map || record['v'] != 1) return ThreadBook();
     final tools = record['tools'] is Map ? record['tools'] as Map : const {};
     return ThreadBook(

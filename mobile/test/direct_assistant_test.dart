@@ -1013,6 +1013,16 @@ void main() {
       return answer(rig, id)[2]! as Map<String, dynamic>;
     }
 
+    test('the phone\'s tools run only while its page is open: none before it opens or after it closes', () async {
+      final rig = await paired();
+      final direct = rig.controller.direct!;
+      expect(direct.pageOpen(), isFalse, reason: 'no page yet');
+      final bridge = rig.controller.attachPage((rig.controller.phase as Paired).session, rig.run);
+      expect(direct.pageOpen(), isTrue);
+      bridge.close();
+      expect(direct.pageOpen(), isFalse, reason: 'the page closed its own bridge');
+    });
+
     test('the PC providers and the phone ones sit side by side, and the phone ones work with the PC gone', () async {
       final rig = await paired();
       final session = (rig.controller.phase as Paired).session;

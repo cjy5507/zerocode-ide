@@ -76,8 +76,11 @@ self.phoneAssistant = function phoneAssistant(context) {
   let card = null;
   let standalone = false;
   let title = null;
-  let toast = null;
+  // The undo bar on screen goes with its timer and its sheet's listener.
+  let dismissToast = null;
   const chosen = () => binding?.providers?.find((agent) => agent.id === binding.agent);
+  // The name is the phone's: a reply with no name for it (a PC's null) keeps it.
+  const named = (value) => typeof value?.name === "string" ? value.name : binding?.name;
   // The phone's own assistant answers with the PC out of reach.
   const ready = () => !!chosen() && !!binding.key && (!isOffline() || !!binding.direct);
   const canTalk = () => visible && ready() && !photo && !binding.inCall && checking !== "call" && !document.hidden;
@@ -126,12 +129,14 @@ self.phoneAssistant = function phoneAssistant(context) {
 
   function hide() {
     pause(true);
+    dismissToast?.();
     visible = false;
-    root = log = sticky = note = editor = send = mic = talk = callView = optionsPill = title = toast = null;
+    root = log = sticky = note = editor = send = mic = talk = callView = optionsPill = title = null;
   }
 
   function clear() {
     pause(true);
+    dismissToast?.();
     call = null;
     approved.clear();
     photo = attachment = null;
@@ -211,7 +216,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     if (status === 200 && value.agent === agent) {
       clear();
       // The name is the phone's: it stays across a switch of provider.
-      binding = { providers: binding.providers, name: binding.name, nameMax: binding.nameMax, ...value };
+      binding = { providers: binding.providers, nameMax: binding.nameMax, ...value, name: named(value) };
       render();
     } else {
       say("assistant.changed");
@@ -220,15 +225,28 @@ self.phoneAssistant = function phoneAssistant(context) {
     void refresh();
   }
 
-  // The phone's own assistant answers with the model and effort the person
-  // picks here; a road that takes no effort shows only its model.
+  // Whether the assistant names any model or effort to pick from.
+  const some = (values) => Array.isArray(values) && values.length > 0;
+  const offersOptions = () => some(binding?.models) || some(binding?.efforts);
+
+  // An effort in words; a rung this page has no word for shows as it is named.
+  function effortLabel(effort) {
+    const key = `effort.${effort || "auto"}`;
+    const word = t(key);
+    return word === key ? String(effort) : word;
+  }
+
+  // The assistant answers with the model and effort the person picks here;
+  // with none picked the provider's own default answers, and a road that
+  // takes no effort shows only its model.
   function optionsLabel() {
-    return binding.efforts?.length ? `${binding.model} · ${t(`effort.${binding.effort}`)}` : binding.model;
+    const model = typeof binding.model === "string" && binding.model ? binding.model : t("effort.auto");
+    return some(binding.efforts) ? `${model} · ${effortLabel(binding.effort)}` : model;
   }
 
   // What the phone says it offers now: a list it read live replaces its own.
   function adopt(value) {
-    if (!Array.isArray(value?.models) || value.key !== binding?.key) return false;
+    if (!Array.isArray(value?.models) && !Array.isArray(value?.efforts) || value.key !== binding?.key) return false;
     const { model, models, effort, efforts } = value;
     Object.assign(binding, { model, models, effort, efforts });
     return true;
@@ -242,9 +260,10 @@ self.phoneAssistant = function phoneAssistant(context) {
     const fill = () => {
       const choices = (field, values, label) => values.map((one) => button("work-choice", label(one),
         () => setOptions({ [field]: one }), one === binding[field] ? "ok" : null));
-      list.replaceChildren(node("p", "work-sub", t("assistant.model")), ...choices("model", binding.models, (model) => model),
-        ...(binding.efforts?.length ? [node("p", "work-sub", t("assistant.effort")),
-          ...choices("effort", ["auto", ...binding.efforts], (effort) => t(`effort.${effort}`))] : []));
+      list.replaceChildren(...(some(binding.models) ? [node("p", "work-sub", t("assistant.model")),
+        ...choices("model", binding.models, (model) => model)] : []),
+        ...(some(binding.efforts) ? [node("p", "work-sub", t("assistant.effort")),
+          ...choices("effort", ["auto", ...binding.efforts], effortLabel)] : []));
     };
     fill();
     sheet(t("assistant.options"), list);
@@ -360,9 +379,8 @@ self.phoneAssistant = function phoneAssistant(context) {
   // phone's one table of tools, in its sections, each with its tier.
   const toolRows = () => Array.isArray(binding?.tools) ? binding.tools.flatMap((group) => group.tools) : [];
 
-  function toolSections() {
-    if (!binding?.direct || !Array.isArray(binding.tools)) return [];
-    const sections = binding.tools.map((group) => {
+  function toolGroups() {
+    return binding.tools.map((group) => {
       const rows = group.tools.filter((row) => row.available).map((row) => {
         const toggle = button("work-choice work-tool-row", node("span", "work-body", t(row.label)), once(() => setTool(row, toggle)));
         toggle.append(node("span", "work-tier", t(`tool.tier.${row.tier}`)));
@@ -373,7 +391,11 @@ self.phoneAssistant = function phoneAssistant(context) {
       });
       return rows.length ? node("section", "work-access-group", node("h3", "work-group", t(`tool.group.${group.group}`)), ...rows) : null;
     }).filter(Boolean);
-    const shown = [node("p", "work-sub", t("device.toolsNote")), ...sections];
+  }
+
+  function toolSections() {
+    if (!binding?.direct || !Array.isArray(binding.tools)) return [];
+    const shown = [node("p", "work-sub", t("device.toolsNote")), ...toolGroups()];
     if (binding.memories > 0) {
       const forget = button("work-choice", node("span", "work-body", t("memory.clear"),
         node("span", "work-sub", t("memory.count", { n: binding.memories }))), () => void forgetAll(forget), "close");
@@ -383,27 +405,42 @@ self.phoneAssistant = function phoneAssistant(context) {
   }
 
   // One press turns one tool; a second press while it lands does nothing.
+  // A tool another one needs shows or goes in the open sheet at once.
   async function setTool(row, toggle) {
-    if (toggle.getAttribute("aria-busy") === "true") return;
+    if (toggle.getAttribute("aria-busy") === "true" || !binding) return;
     haptic?.();
     const on = !row.on;
+    const start = generation;
     toggle.setAttribute("aria-busy", "true");
     toggle.setAttribute("aria-checked", String(on));
     const { status, value } = await request(endpoint, { action: "setTool", key: binding.key, wire: row.wire, on });
     toggle.removeAttribute("aria-busy");
+    if (start !== generation || !binding) return;
     if (status === 200 && Array.isArray(value?.tools)) {
       binding.key = value.key ?? binding.key;
       binding.tools = value.tools;
       row.on = on;
+      repaintTools(toggle);
     } else toggle.setAttribute("aria-checked", String(row.on));
   }
 
+  function repaintTools(toggle) {
+    const sheet = toggle.isConnected ? toggle.closest("dialog") : null;
+    const shown = sheet ? [...sheet.querySelectorAll(".work-access-group")] : [];
+    if (!shown.length) return;
+    const focused = document.activeElement === toggle;
+    shown[0].before(...toolGroups());
+    for (const group of shown) group.remove();
+    if (focused) sheet.querySelector(`[data-tool="${toggle.dataset.tool}"]`)?.focus();
+  }
+
   async function forgetAll(forget) {
-    if (forget.disabled) return;
+    if (forget.disabled || !binding) return;
     forget.disabled = true;
+    const start = generation;
     const { status, value } = await request(endpoint, { action: "forgetAll", key: binding.key });
     forget.disabled = false;
-    if (status !== 200) return;
+    if (start !== generation || !binding || status !== 200) return;
     binding.key = value.key ?? binding.key;
     binding.memories = value.memories ?? 0;
     forget.replaceWith(node("p", "work-sub", t("memory.cleared")));
@@ -436,7 +473,7 @@ self.phoneAssistant = function phoneAssistant(context) {
   function adoptThread(value) {
     const { page: _, threads: __, ...rest } = value;
     clear();
-    binding = { ...binding, ...rest };
+    binding = { ...binding, ...rest, name: named(value) };
     render();
     void read();
   }
@@ -460,17 +497,18 @@ self.phoneAssistant = function phoneAssistant(context) {
     if (value.scope !== binding.scope) adoptThread(value);
     else {
       binding.key = value.key;
-      if ("name" in value) binding.name = value.name;
+      binding.name = named(value);
       paintInput();
     }
     return value;
   }
 
-  // On a PC, a new conversation is the PC's own select of the same agent.
+  // On a PC, a new conversation is the PC's own reset: the agent and its
+  // voice-call grant stay.
   async function newChat() {
     if (pending) return;
     haptic?.("light");
-    await threadAction(binding.direct ? { action: "newThread" } : { action: "select", agent: binding.agent });
+    await threadAction(binding.direct ? { action: "newThread" } : { action: "reset" });
   }
 
   async function threads() {
@@ -513,15 +551,17 @@ self.phoneAssistant = function phoneAssistant(context) {
   // Over an open sheet the bar lives in it, where a press reaches it; when
   // the sheet goes first, the bar moves back to the page for its seconds.
   function undoBar(row) {
-    toast?.remove();
+    dismissToast?.();
     if (!root) return;
     const bar = node("div", "work-toast", node("span", "", t("assistant.deleted")));
     bar.setAttribute("role", "status");
-    let live = true;
+    const open = document.querySelector("dialog.work-sheet[open]");
+    const move = () => { if (root) root.append(bar); };
     const end = () => {
-      live = false;
       clearTimeout(timer);
+      open?.removeEventListener("close", move);
       bar.remove();
+      if (dismissToast === end) dismissToast = null;
     };
     const timer = setTimeout(end, UNDO_MS);
     bar.append(button("work-link", t("assistant.undo"), async () => {
@@ -530,10 +570,9 @@ self.phoneAssistant = function phoneAssistant(context) {
       const list = document.querySelector(".work-threads");
       if (value && list) fillThreads(list, value.threads ?? []);
     }));
-    const open = document.querySelector("dialog.work-sheet[open]");
     (open ?? root).append(bar);
-    open?.addEventListener("close", () => { if (live && root) root.append(bar); });
-    toast = bar;
+    open?.addEventListener("close", move, { once: true });
+    dismissToast = end;
   }
 
   async function clearChat() {
@@ -657,7 +696,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     if (!editor) return;
     // Only the phone's own assistant offers a model and an effort.
     // Any provider that names its models and efforts offers the same pill.
-    optionsPill.hidden = !Array.isArray(binding?.models);
+    optionsPill.hidden = !offersOptions();
     if (!optionsPill.hidden) {
       const label = optionsLabel();
       if (optionsPill.firstChild?.textContent !== label) {
@@ -668,8 +707,8 @@ self.phoneAssistant = function phoneAssistant(context) {
     }
     const problem = issue(text.trim(), binding?.maxTextBytes);
     const busy = pending || binding?.inCall || checking === "call";
-    // While the phone's own assistant writes, its send button stops it.
-    const stoppable = !!binding?.direct && waiting && !liveVoice;
+    // While the assistant writes, on the phone or on a PC, the send button stops it.
+    const stoppable = !!binding && waiting && !liveVoice;
     // Live voice listens with the field open: typing there ends it.
     editor.readOnly = busy || listening && !liveVoice;
     send.disabled = stoppable ? pending : editor.readOnly || waiting || !ready() || !!problem || !text.trim();
@@ -703,10 +742,10 @@ self.phoneAssistant = function phoneAssistant(context) {
     else void post(text.trim());
   }
 
-  // The phone's own assistant stops its reply: what it wrote so far stays,
-  // and a piece already on its way to the page is dropped.
+  // The assistant stops its reply: what it wrote so far stays, and a piece
+  // already on its way to the page is dropped.
   async function stopReply() {
-    if (pending || !binding?.direct || !waiting) return;
+    if (pending || !binding || !waiting) return;
     const start = ++generation;
     clearTimeout(timer);
     timer = null;

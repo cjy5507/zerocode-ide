@@ -159,20 +159,27 @@ final class AssistantNative {
     }
   }
 
+  /// The store is touched on the main queue only, as createReminder does:
+  /// EKEventStore is not safe across queues.
   private func listReminders(result: @escaping FlutterResult) {
     access { granted in
-      guard granted else { return DispatchQueue.main.async { result(nil) } }
-      let open = self.reminders.predicateForIncompleteReminders(
-        withDueDateStarting: nil, ending: nil, calendars: nil)
-      self.reminders.fetchReminders(matching: open) { found in
-        let list: [[String: Any]] = (found ?? []).prefix(50).map { one in
-          var row: [String: Any] = ["title": one.title ?? ""]
-          if let due = one.dueDateComponents?.date {
-            row["due"] = Int(due.timeIntervalSince1970 * 1000)
+      DispatchQueue.main.async {
+        guard granted else { return result(nil) }
+        let open = self.reminders.predicateForIncompleteReminders(
+          withDueDateStarting: nil, ending: nil, calendars: nil)
+        self.reminders.fetchReminders(matching: open) { found in
+          DispatchQueue.main.async {
+            let list: [[String: Any]] = (found ?? []).prefix(50).map { one in
+              var row: [String: Any] = ["title": one.title ?? ""]
+              // Components with no calendar of their own have no `date`.
+              if let due = one.dueDateComponents.flatMap({ Calendar.current.date(from: $0) }) {
+                row["due"] = Int(due.timeIntervalSince1970 * 1000)
+              }
+              return row
+            }
+            result(list)
           }
-          return row
         }
-        DispatchQueue.main.async { result(list) }
       }
     }
   }
@@ -188,7 +195,7 @@ final class AssistantNative {
         if let due = args["due"] as? Int {
           let date = Date(timeIntervalSince1970: Double(due) / 1000)
           reminder.dueDateComponents = Calendar.current.dateComponents(
-            [.year, .month, .day, .hour, .minute], from: date)
+            [.calendar, .year, .month, .day, .hour, .minute], from: date)
         }
         do {
           try self.reminders.save(reminder, commit: true)
@@ -200,10 +207,12 @@ final class AssistantNative {
     }
   }
 
-  /// The system share sheet over the app's key window, with one text.
+  /// The system share sheet over the app's key window, or its first window
+  /// when none is key, with one text.
   private func share(_ args: [String: Any], result: @escaping FlutterResult) {
     let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
-    let window = scenes.flatMap { $0.windows }.first { $0.isKeyWindow }
+    let windows = scenes.flatMap { $0.windows }
+    let window = windows.first { $0.isKeyWindow } ?? windows.first
     guard let text = args["text"] as? String, var top = window?.rootViewController else { return result(false) }
     while let shown = top.presentedViewController { top = shown }
     let sheet = UIActivityViewController(activityItems: [text], applicationActivities: nil)

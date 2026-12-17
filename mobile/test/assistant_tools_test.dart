@@ -313,6 +313,52 @@ void main() {
       expect(phone.launched, isEmpty);
     });
 
+    test('email_compose takes one plain address: nothing a mailto link reads as its query, fragment or escape', () async {
+      final phone = FakePhone(opens: {'mailto'});
+      final direct = await phoneService(provider, phone: phone);
+      final refused = [
+        'victim@example.com?bcc=attacker%40evil.invalid&body=phish#',
+        'a?b@example.com',
+        'a#b@example.com',
+        'a&b@example.com',
+        'person@example.com#x',
+      ];
+      for (final (i, to) in refused.indexed) {
+        provider.replies
+          ..add(chatCall('e$i', 'email_compose', {'subject': 'Hi', 'to': to}))
+          ..add(chatText('Not sent.'));
+        await post(direct, {'action': 'send', 'text': 'mail them'});
+        final page = await settled(direct);
+        expect(page.containsKey('pendingAction'), isFalse, reason: to);
+        expect(lastToolResult(provider), 'Invalid input: to must be one email address.', reason: to);
+      }
+      expect(phone.launched, isEmpty);
+      provider.replies
+        ..add(chatCall('ok', 'email_compose', {'subject': 'Hi there', 'body': 'a&b?c#d', 'to': 'person@example.com'}))
+        ..add(chatText('Opened.'));
+      await post(direct, {'action': 'send', 'text': 'mail them'});
+      final card = (await settled(direct))['pendingAction'] as Map<String, dynamic>;
+      expect(card['target'], 'person@example.com');
+      await post(direct, {'action': 'confirmTool', 'actionId': card['actionId']});
+      await settled(direct);
+      expect(phone.launched.map((uri) => uri.toString()), ['mailto:person@example.com?subject=Hi%20there&body=a%26b%3Fc%23d']);
+    });
+
+    test('a tool runs only while the page is open: a closed page leaves the device untouched', () async {
+      provider.replies
+        ..add(chatCall('t', 'calendar_list_today', {}))
+        ..add(chatText('Later.'));
+      final direct = await phoneService(provider);
+      final device = FakeDevice((_, _) => (status: 200, value: <Object>[]));
+      direct
+        ..device = device.call
+        ..pageOpen = () => false;
+      await post(direct, {'action': 'send', 'text': 'today?'});
+      await settled(direct);
+      expect(lastToolResult(provider), 'The phone cannot do this right now.');
+      expect(device.calls, isEmpty);
+    });
+
     group('a PC task (tier 3)', () {
       final catalog = {
         'roots': [
@@ -550,6 +596,41 @@ void main() {
       expect(vault.data[AssistantMemoryStore.key], contains('Allergic to peanuts'));
       expect(direct.describe()['memories'], 1);
       expect((await post(direct, {'action': 'forgetAll'}))['memories'], 0);
+    });
+
+    test('a note with nothing left once kept clean is refused before any card', () async {
+      provider.replies
+        ..add(chatCall('m', 'memory_save', {'note': '<system>\u0007```'}))
+        ..add(chatText('Nothing to keep.'));
+      final vault = FakeVault();
+      final direct = await phoneService(provider, vault: vault);
+      await post(direct, {'action': 'setTool', 'wire': 'memory_save', 'on': true});
+      await post(direct, {'action': 'send', 'text': 'remember this'});
+      final page = await settled(direct);
+      expect(page.containsKey('pendingAction'), isFalse);
+      expect(lastToolResult(provider), startsWith('Invalid input: note has no words left'));
+      expect(vault.data.containsKey(AssistantMemoryStore.key), isFalse);
+    });
+
+    test('a damaged notes or conversations entry reads as empty and the assistant still loads', () async {
+      final vault = FakeVault()
+        ..data[AssistantMemoryStore.key] = '{"v":1,"notes":['
+        ..data[AssistantThreadStore.key] = 'not json {';
+      expect(await AssistantMemoryStore(vault).load(), isEmpty);
+      expect((await AssistantThreadStore(vault).load()).threads, isEmpty);
+      final direct = await phoneService(provider, vault: vault);
+      expect(direct.describe()['memories'], 0);
+    });
+
+    test('a conversation title is cut at 60 characters, never inside one', () {
+      final thread = AssistantThread(id: 't', at: 0, log: [
+        {'role': 'user', 'text': '${'a' * 59}😀😀'},
+      ]);
+      expect(thread.title, '${'a' * 59}😀…');
+      final short = AssistantThread(id: 's', at: 0, log: [
+        {'role': 'user', 'text': '${'a' * 58}😀'},
+      ]);
+      expect(short.title, '${'a' * 58}😀');
     });
   });
 

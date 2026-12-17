@@ -985,6 +985,10 @@ class DirectAssistantService extends ChangeNotifier {
   /// one at a time, with its single-use dial number; null with no page.
   OnDevice? device;
 
+  /// Whether that page is still open: [device] may stay set after its page
+  /// closed, and no tool runs then.
+  bool Function() pageOpen = () => true;
+
   /// One allowed request to the paired PC; status 0 when none answered or
   /// no PC is paired.
   Future<Reply> Function(String method, String path, Map<String, dynamic>? body)? pc;
@@ -1653,7 +1657,7 @@ class DirectAssistantService extends ChangeNotifier {
   /// Runs one checked call while the page is on screen: never in the
   /// background.
   Future<ToolResult> _execute(int run, ToolCall call, ToolSpec spec, Map<String, dynamic> args, ToolCard? card) async {
-    if (device == null) return ToolResult(call, 'The phone cannot do this right now.', error: true);
+    if (device == null || !pageOpen()) return ToolResult(call, 'The phone cannot do this right now.', error: true);
     _tool = spec.wire;
     _bump();
     ToolOutput? output;

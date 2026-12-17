@@ -456,7 +456,9 @@ Future<ToolCard> _smsCard(Map<String, dynamic> args, ToolRuntime rt) async {
   return ToolCard(to, detail: args['body'] as String, data: AppLaunch(uri));
 }
 
-final _address = RegExp(r'^[^\s@<>,;:"]+@[^\s@<>,;:"]+\.[^\s@<>,;:"]+$');
+/// One plain address: nothing a `mailto:` link would read as its own query,
+/// fragment, escape or path, and no control character.
+final _address = RegExp(r'^[^\s@<>,;:"?#&%/\\\u0000-\u001f\u007f]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$');
 
 Future<ToolCard> _emailCard(Map<String, dynamic> args, ToolRuntime rt) async {
   final to = (args['to'] as String?) ?? '';
@@ -465,7 +467,7 @@ Future<ToolCard> _emailCard(Map<String, dynamic> args, ToolRuntime rt) async {
     'subject=${Uri.encodeComponent(args['subject'] as String)}',
     if (args['body'] != null) 'body=${Uri.encodeComponent(args['body'] as String)}',
   ].join('&');
-  return ToolCard(to, detail: args['subject'] as String, data: AppLaunch(Uri.parse('mailto:$to?$query')));
+  return ToolCard(to, detail: args['subject'] as String, data: AppLaunch(Uri(scheme: 'mailto', path: to, query: query)));
 }
 
 Future<ToolOutput> _share(Map<String, dynamic> args, ToolRuntime rt, ToolCard? _) async {
@@ -530,7 +532,12 @@ Future<ToolCard> _shortcutCard(Map<String, dynamic> args, ToolRuntime rt) async 
   return ToolCard(name, detail: input ?? '', data: shortcutLaunch(name, input));
 }
 
-Future<ToolCard> _noteCard(Map<String, dynamic> args, ToolRuntime _) async => ToolCard(sanitizeNote(args['note'] as String));
+/// A note with nothing left once kept clean is refused before its card.
+Future<ToolCard> _noteCard(Map<String, dynamic> args, ToolRuntime _) async {
+  final note = sanitizeNote(args['note'] as String);
+  if (note.isEmpty) throw const ToolInputError('note has no words left once markup and control characters are removed.');
+  return ToolCard(note);
+}
 
 AssistantMemoryStore _memoryOf(ToolRuntime rt) => rt.memory ?? (throw const ToolUnavailableError());
 

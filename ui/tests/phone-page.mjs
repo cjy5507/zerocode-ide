@@ -4239,6 +4239,88 @@ export async function testPhonePage(browser, ok) {
       } finally { await phone.close(); }
     });
 
+    /* An undo bar belongs to the last delete: a second delete, a sheet that
+     * closes or a conversation that moves never brings an older one back. */
+    await scene(ok, "v1.1.219 Mobile: only the last delete's undo bar stands; closing the sheet, clearing or opening a conversation brings no older one back", async () => {
+      const phone = await appPhone(browser, { bundle });
+      const { page, answer, sent } = phone;
+      const endpoint = "/api/assistant";
+      const role = async (key) => page.getByRole("button", { name: await said(page, key), exact: true });
+      const restores = async () => (await sent()).filter((m) => m.path === endpoint && m.body.action === "restoreThread").map((m) => m.body.id);
+      const bound = (key, scope, extra = {}) => ({ direct: true, key, scope, agent: "direct:openrouter", name: "", page: null, ...extra });
+      const rows = ["t1", "t2", "t3", "t4", "t5", "t6"].map((id, i) => ({ id, title: `대화 ${i + 1}`, at: NOW - (i + 1) * 3_600_000, count: 2, current: false }));
+      const pick = (...ids) => rows.filter((row) => ids.includes(row.id));
+      const list = page.locator(".work-sheet .work-threads");
+      const bars = () => page.locator(".work-toast").count();
+      // A dialog's close event comes a task after it closes: let it come.
+      const tasks = () => page.evaluate(async () => {
+        for (let i = 0; i < 2; i++) {
+          await new Promise((done) => {
+            const channel = new MessageChannel();
+            channel.port1.onmessage = () => done();
+            channel.port2.postMessage(0);
+          });
+        }
+      });
+      const history = async (key, scope, shown) => {
+        await (await role("assistant.threads")).click();
+        await answer(endpoint, 200, bound(key, scope, { threads: shown }));
+        await list.locator(".work-thread").first().waitFor();
+        // Where it rests: a sheet still rising would put two rows' taps on one spot.
+        await page.evaluate(() => Promise.all((document.querySelector("dialog.work-sheet")?.getAnimations() ?? []).map((one) => one.finished)));
+      };
+      const remove = async (key, scope, id, left) => {
+        await list.locator(`[data-thread="${id}"] .work-icon`).click();
+        await answer(endpoint, 200, bound(key, scope, { threads: left }));
+      };
+      try {
+        await answer("/api/status", 200, { name: "PC" });
+        await answer("/api/panes", 200, { ...listOf(NOW, false, []), workVersion: 2, assistant: mobile });
+        await page.locator(".work-nav button").last().click();
+        await answer(endpoint, 200, { ...mobile, page: quiet() });
+
+        await history("m1", "s1", rows);
+        // Top down: the sheet sits on the bottom edge, so a row above a deleted
+        // one drops into its place, where a second tap that quick is a double tap.
+        await remove("m1", "s1", "t1", pick("t2", "t3", "t4"));
+        await remove("m1", "s1", "t2", pick("t3", "t4"));
+        const inSheet = await page.locator(".work-sheet .work-toast").count();
+        await page.keyboard.press("Escape");
+        await page.locator("dialog.work-sheet").waitFor({ state: "detached" });
+        await tasks();
+        const afterClose = await bars();
+        await page.locator(".work-toast").getByRole("button").click();
+        await answer(endpoint, 200, bound("m1", "s1", { threads: pick("t2", "t3", "t4") }));
+        ok("deleting A then B leaves one undo bar, and closing the sheet brings back B's alone",
+          inSheet === 1 && afterClose === 1 && JSON.stringify(await restores()) === '["t2"]',
+          JSON.stringify({ inSheet, afterClose, restores: await restores() }));
+
+        await history("m1", "s1", pick("t2", "t3", "t4"));
+        await remove("m1", "s1", "t3", pick("t2", "t4"));
+        const beforeClear = await bars();
+        await (await role("assistant.clearChat")).click();
+        await answer(endpoint, 200, bound("m2", "s2"));
+        await answer(endpoint, 200, { ...mobile, key: "m2", scope: "s2", page: quiet() });
+        await page.locator("dialog.work-sheet").waitFor({ state: "detached" });
+        await tasks();
+        ok("a delete, then clearing the chat: no undo bar comes back on the new conversation",
+          beforeClear === 1 && (await bars()) === 0, JSON.stringify({ beforeClear, after: await bars() }));
+
+        // The bar stands over the sheet's last row: the one opened is the top one.
+        await history("m2", "s2", pick("t4", "t5", "t6"));
+        await remove("m2", "s2", "t6", pick("t4", "t5"));
+        const beforeOpen = await bars();
+        await list.locator('[data-thread="t4"] .work-choice').click();
+        await answer(endpoint, 200, bound("m3", "s4"));
+        await answer(endpoint, 200, { ...mobile, key: "m3", scope: "s4", page: quiet() });
+        await page.locator("dialog.work-sheet").waitFor({ state: "detached" });
+        await tasks();
+        ok("a delete, then opening another conversation: no undo bar comes back on it",
+          beforeOpen === 1 && (await bars()) === 0, JSON.stringify({ beforeOpen, after: await bars() }));
+        ok("C: the undo scenes raised no page errors", !phone.faults.length, JSON.stringify(phone.faults));
+      } finally { await phone.close(); }
+    });
+
     /* One Mobile tab for every provider: a PC's assistant gets the same name,
      * new chat, composer and options pill as the phone's own, within what the
      * PC takes; each side's byte limit comes from its binding. */
@@ -4249,7 +4331,7 @@ export async function testPhonePage(browser, ok) {
       const providers = [{ id: "claude", name: "Claude Code" }, { id: "direct:openrouter", name: "OpenRouter" }];
       // As the app hands a PC binding on: the name is the phone's.
       const pc = { providers, key: "pc1", scope: "pc-chat", agent: "claude", voice: null, inCall: false, name: "", nameMax: 32 };
-      const pcActions = new Set(["read", "select", "send", "call", "callStatus", "hangUp"]);
+      const pcActions = new Set(["read", "select", "reset", "cancel", "send", "call", "callStatus", "hangUp"]);
       const note = page.locator(".work-private p.work-sub[role='status']");
       const input = page.locator(".work-private .work-editor input");
       const sendButton = page.locator(".work-private .work-send");
@@ -4285,11 +4367,14 @@ export async function testPhonePage(browser, ok) {
           await page.locator(".work-sheet").count() === 0, JSON.stringify(rename));
 
         await (await role("assistant.newChat")).click();
-        const fresh = (await sent()).filter((m) => m.path === endpoint && m.body.action === "select").at(-1)?.body;
-        await answer(endpoint, 200, { key: "pc2", scope: "pc-chat-2", agent: "claude", page: null });
-        await answer(endpoint, 200, { ...pc, key: "pc2", scope: "pc-chat-2", name: "자비스", page: quiet() });
-        ok("a new chat on a PC is the PC's own select of the same agent, and the name stays",
-          fresh?.key === "pc1" && fresh?.agent === "claude" && (await title.innerText()).trim() === "자비스", JSON.stringify(fresh));
+        const fresh = (await sent()).filter((m) => m.path === endpoint && m.body.action === "reset").at(-1)?.body;
+        // As the PC answers (fc4374a0a): a new scope and key, and no name of its own.
+        await answer(endpoint, 200, { key: "pc2", scope: "pc-chat-2", agent: "claude", name: null, page: null });
+        const kept = (await title.innerText()).trim();
+        await answer(endpoint, 200, { ...pc, key: "pc2", scope: "pc-chat-2", name: null, page: quiet() });
+        ok("a new chat on a PC is the PC's own reset (its key alone, so the agent and its call grant stay), and a null name from the PC keeps the phone's",
+          JSON.stringify(fresh) === '{"action":"reset","key":"pc1"}' && kept === "자비스" &&
+          (await title.innerText()).trim() === "자비스", JSON.stringify({ fresh, kept }));
 
         const pcSent = (await sent()).filter((m) => m.path === endpoint).map((m) => m.body.action);
         ok("on a PC conversation the page asks the PC only what it takes; the name is the phone's to answer",
@@ -4328,7 +4413,7 @@ export async function testPhonePage(browser, ok) {
         await page.locator(".work-picker").click();
         await page.locator(".work-sheet .work-choice").first().click();
         await page.locator(".work-sheet .work-primary").click();
-        await answer(endpoint, 200, { key: "pc3", scope: "pc-chat-3", agent: "claude", page: null });
+        await answer(endpoint, 200, { key: "pc3", scope: "pc-chat-3", agent: "claude", name: null, page: null });
         await input.fill(overPc);
         ok("back on the PC the name stays and the PC's 1000 bytes hold again",
           (await title.innerText()).trim() === "자비스" &&
@@ -4352,6 +4437,86 @@ export async function testPhonePage(browser, ok) {
         ok("a PC binding with models shows the pill as the phone's own does, and asks nothing until tapped",
           await pill.isVisible() && (await pill.innerText()).includes("opus") && asked.every((action) => action === "read"),
           JSON.stringify(asked));
+      } finally { await phone.close(); }
+    });
+
+    /* A PC's own answers, as its assistant.rs (fc4374a0a) gives them: no
+     * model before one is picked, a name of null, Claude's `max` effort, and
+     * a stop the PC takes. */
+    await scene(ok, "v1.1.219 Mobile, a PC's own answers: a null model or name, the max effort and an unknown one, an empty list, and a stop", async () => {
+      const phone = await appPhone(browser, { bundle });
+      const { page, answer, sent } = phone;
+      const endpoint = "/api/assistant";
+      const providers = [{ id: "claude", name: "Claude Code" }, { id: "codex", name: "Codex" }];
+      const pc = { providers, key: "pc1", scope: "pc-chat", agent: "claude", voice: null, inCall: false, name: "자비스", nameMax: 32,
+        maxTextBytes: 1000, models: ["opus", "sonnet"], model: null, efforts: ["low", "medium", "high", "xhigh", "max"], effort: "auto" };
+      const reply = (key, scope, extra = {}) => ({ key, scope, agent: "claude", maxTextBytes: 1000, models: pc.models, model: null,
+        efforts: pc.efforts, effort: "auto", name: null, page: null, ...extra });
+      const pill = page.locator(".work-private .work-options");
+      const title = page.locator(".work-private .work-chat-name");
+      const input = page.locator(".work-private .work-editor input");
+      const send = page.locator(".work-private .work-send");
+      const bodies = async (action) => (await sent()).filter((m) => m.path === endpoint && m.body.action === action).map((m) => m.body);
+      const label = async () => (await pill.innerText()).trim();
+      try {
+        await answer("/api/status", 200, { name: "PC" });
+        await answer("/api/panes", 200, { ...listOf(NOW, false, []), workVersion: 2, assistant: pc });
+        await page.locator(".work-nav button").last().click();
+        await answer(endpoint, 200, { ...pc, page: quiet() });
+        const auto = await said(page, "effort.auto");
+        ok("with no model picked on the PC the pill names the provider's default, never null",
+          await pill.isVisible() && await label() === `${auto} · ${auto}`, await label());
+
+        await pill.click();
+        await answer(endpoint, 200, reply("pc1", "pc-chat"));
+        const sheet = page.locator(".work-sheet");
+        const words = await sheet.locator(".work-choice").allInnerTexts();
+        const max = await said(page, "effort.max");
+        ok("the PC's max effort has words of its own in the sheet, apart from xhigh, and no key shows raw",
+          max !== "effort.max" && words.map((one) => one.trim()).includes(max) && max !== await said(page, "effort.xhigh") &&
+          !words.some((one) => one.includes("effort.") || one.includes("null")), JSON.stringify(words));
+        await sheet.locator(".work-choice").filter({ hasText: new RegExp(`^${max}$`) }).click();
+        const set = (await bodies("setOptions")).at(-1);
+        await answer(endpoint, 200, reply("pc1", "pc-chat", { effort: "max" }));
+        ok("picking max sends it, and the pill says it with the default model, and the name stays",
+          set?.effort === "max" && await label() === `${auto} · ${max}` && (await title.innerText()).trim() === "자비스",
+          JSON.stringify({ set, label: await label() }));
+
+        // A rung this page has no word for yet shows as the PC names it.
+        await pill.click();
+        await answer(endpoint, 200, reply("pc1", "pc-chat", { efforts: [...pc.efforts, "ultra"], effort: "ultra" }));
+        const later = await sheet.locator(".work-choice").allInnerTexts();
+        await page.keyboard.press("Escape");
+        await page.locator("dialog.work-sheet").waitFor({ state: "detached" });
+        ok("an effort the page has no word for reads as its own name, never as a key",
+          later.map((one) => one.trim()).includes("ultra") && await label() === `${auto} · ultra`, JSON.stringify({ later, label: await label() }));
+
+        // A provider that names no model and no effort shows no pill; a
+        // select answered with a null name keeps the phone's.
+        await page.locator(".work-picker").click();
+        await page.locator(".work-sheet .work-choice").nth(1).click();
+        await page.locator(".work-sheet .work-primary").click();
+        await answer(endpoint, 200, reply("pc2", "pc-chat-2", { agent: "codex", models: [], efforts: [] }));
+        ok("a PC provider with empty lists shows no pill, and the select's null name keeps the phone's",
+          await pill.isHidden() && (await title.innerText()).trim() === "자비스", await title.innerText());
+
+        // A stop on a PC: the send button stops the reply, with the PC's key alone.
+        await input.fill("긴 답을 써 줘");
+        await send.click();
+        await answer(endpoint, 200, reply("pc3", "pc-chat-2", { agent: "codex", models: [], efforts: [] }));
+        await answer(endpoint, 200, reply("pc3", "pc-chat-2", { agent: "codex", models: [], efforts: [],
+          page: { next: 1, events: [{ role: "user", text: "긴 답을 써 줘" }], status: "working", skipped: false, live: "첫 줄" } }));
+        const stop = { label: await send.getAttribute("aria-label"), on: await send.isEnabled() };
+        await send.click();
+        const cancel = (await bodies("cancel")).at(-1);
+        await answer(endpoint, 200, reply("pc3", "pc-chat-2", { agent: "codex", models: [], efforts: [] }));
+        await answer(endpoint, 200, reply("pc3", "pc-chat-2", { agent: "codex", models: [], efforts: [],
+          page: { next: 2, events: [{ role: "assistant", text: "첫 줄" }], status: "idle", skipped: false, live: "" } }));
+        ok("while a PC writes, the send button is its stop, and a press sends the PC's cancel with its key alone",
+          stop.label === await said(page, "assistant.stopReply") && stop.on && JSON.stringify(cancel) === '{"action":"cancel","key":"pc3"}' &&
+          await send.getAttribute("aria-label") === await said(page, "instruct.send") &&
+          (await page.locator(".work-private .work-log").innerText()).includes("첫 줄"), JSON.stringify({ stop, cancel }));
+        ok("C: the PC's answers raised no page errors", !phone.faults.length, JSON.stringify(phone.faults));
       } finally { await phone.close(); }
     });
   } finally {
