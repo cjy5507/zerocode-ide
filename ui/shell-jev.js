@@ -643,13 +643,15 @@ function jevUnanswered(held) {
   return misses * 2 > week.rows ? misses : null;
 }
 
-/* Whether the mode zo names for a feature, for the folder it counted, asks:
- * for a person's own decisions it is the lower of their switch and their own
- * modes, which the settings answer cannot say. Read among the modes the
- * feature offers; a zo that names none leaves the switch to say it. */
+/* Whether zo names an eligible, asking mode for a feature in the folder it
+ * counted: custom decisions require an explicit asking mode in the summary
+ * (the card does not load their store), while built-ins require registration
+ * and preserve older summaries that name no mode. */
 function jevZoAsks(seat, held) {
   const named = held?.mode ? seat.modes?.find((choice) => choice.mode === held.mode) : null;
-  return named?.asks !== false;
+  return seat.id === jevCustomRules()?.feature
+    ? named?.asks === true
+    : Boolean(seat.registered) && named?.asks !== false;
 }
 
 /* Whether a recording feature was measured and held under a line of its own
@@ -680,7 +682,6 @@ function paintJevStandings(root = document) {
   const heldOf = new Map((jevNumbers ?? []).map((held) => [held.id, held]));
   const rows = [];
   for (const seat of typesafeState.switches ?? []) {
-    if (!seat.registered && !(seat.id === jevCustomRules()?.feature && jevCustom?.decisions?.length)) continue;
     const choice = jevSeatChoice(typesafeState, seat.id);
     const held = heldOf.get(seat.id);
     if (!choice?.asks || !held || !jevZoAsks(seat, held)) continue;
