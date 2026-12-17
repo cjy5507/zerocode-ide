@@ -782,7 +782,7 @@ function buildJevView() {
   // The settings card's switch, worn over the table (§6.1).
   const mirror = jevSwitchMirror();
   if (mirror) {
-    mirror.querySelector("[data-jev-switch-row]")?.append(jevCustomGuide(), jevLinkPicker());
+    mirror.querySelector("[data-jev-switch-row]")?.append(jevCustomGuide());
     root.append(mirror);
   }
 
@@ -1192,7 +1192,6 @@ function jevOption(label, value) {
 function jevLinkPicker() {
   const select = jevNode("select", "btn jev-link-picker");
   select.dataset.jevRegister = "";
-  select.hidden = true;
   select.addEventListener("change", () => {
     const id = select.value;
     select.value = "";
@@ -1202,11 +1201,17 @@ function jevLinkPicker() {
 }
 
 function paintJevLinks(view, registered) {
-  const select = view.querySelector("[data-jev-register]");
-  if (!select) return;
+  const existing = view.querySelector("[data-jev-register]");
   const available = (typesafeState?.switches ?? []).filter((row) => row.registerable && !registered.includes(row.id));
-  select.hidden = !available.length;
-  if (select.hidden || !jevMoved(select, jevLanguage(), ...available.map((row) => row.id))) return;
+  if (!available.length) {
+    existing?.remove();
+    return;
+  }
+  const row = view.querySelector("[data-jev-switch-row]");
+  if (!row) return;
+  const select = existing ?? jevLinkPicker();
+  if (select.parentElement !== row) row.append(select);
+  if (!jevMoved(select, jevLanguage(), ...available.map((row) => row.id))) return;
   const label = t("jev.link.select", "IDE 이벤트 연결");
   select.setAttribute("aria-label", label);
   select.replaceChildren(jevOption(label, ""), ...available.map((row) => jevOption(jevBuiltinDefaultName(row.id), row.id)));
@@ -5156,7 +5161,19 @@ async function openJevBuiltinEditor(id, opener, creating = false) {
   el("jev-builtin-status").classList.remove("is-error");
   el("jev-builtin-unsaved").hidden = true;
   paintJevBuiltinEditor();
-  showModal(el("jev-builtin-scrim"), { opener, animated: true });
+  const view = opener?.closest?.(".jev-view") ?? null;
+  showModal(el("jev-builtin-scrim"), {
+    opener,
+    animated: true,
+    fallback: creating && view
+      ? () => [
+        view.querySelector(`[data-jev-dash-row="${id}"] [data-jev-builtin-edit]`),
+        view.querySelector("[data-jev-switch]"),
+        view.querySelector("[data-jev-connection-check]"),
+        view.querySelector(".jev-refresh"),
+      ].find(modalFocusReady) ?? null
+      : null,
+  });
   try {
     const definition = await invoke("builtin_decision_definition", { id });
     if (jevBuiltinEditor !== editor) return;
