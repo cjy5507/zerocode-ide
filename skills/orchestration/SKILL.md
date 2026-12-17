@@ -44,9 +44,8 @@ product.
 
 ## Reference files — open one when its row says so
 
-They sit in this folder. Each holds text moved word for word from the former
-single-file guide; nothing was cut. They are not read at boot, only when the
-moment calls for them.
+They sit in this folder. They are not read at boot, only when the moment
+calls for them.
 
 | File | Read it when |
 | --- | --- |
@@ -193,8 +192,8 @@ file and reads it as UTF-8 text, with no shell in between: a leading byte-order 
 is dropped, CRLF line ends become LF, and a NUL byte, a link, a pipe or more than
 the verb's text bound is refused. Do not write a
 backtick, `$(…)` or `$VAR` inside an inline double-quoted text: the shell runs
-or replaces it before `zerocode-orc` sees a word. Twice (2026-10-28) a `pkill`
-inside a briefing ran that way and took the window's panes down. Write the
+or replaces it before `zerocode-orc` sees a word, so a `pkill` quoted in a
+briefing runs in your own shell and can take the window's panes down. Write the
 text with a quoted heredoc and name the file:
 
 ```sh
@@ -260,10 +259,9 @@ These are the ones that cost you a run when you get them wrong.
   it with `task-update`.
 - **Say whether you succeeded — you must, in so many words.** A `worker_done`
   carries a body (`--body-file`) of `{"ok":true,"summary":"…"}` or `{"ok":false}`, and
-  a body with no readable verdict is REFUSED rather than read as a success. It
-  used to be read as one, and that was the last road by which a failure got
-  written down as a completion. A refusal costs you one more command and
-  nothing else: your dispatch stays open, so answer again and say which it was.
+  a body with no readable verdict is REFUSED rather than read as a success. A
+  refusal costs you one more command and nothing else: your dispatch stays
+  open, so answer again and say which it was.
   `"ok":false` is a failed attempt — the task goes back to ready and can be
   tried again, and three failures on one task ends it rather than spending a
   fourth agent on the same wall.
