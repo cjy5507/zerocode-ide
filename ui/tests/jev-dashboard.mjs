@@ -3257,10 +3257,7 @@ export async function testJevCustomDecisions(browser, origin, ok) {
       for (const theme of ["light", "dark"]) {
         await setQualityTheme(page, theme);
         if (width !== null && shown !== null) {
-          await page.evaluate((selector) => {
-            const view = document.querySelector("#jev-view");
-            view.scrollTop += view.querySelector(selector).getBoundingClientRect().top - view.getBoundingClientRect().top;
-          }, shown);
+          await page.locator(shown).evaluate((node) => node.scrollIntoView({ block: "start" }));
         }
         const path = join(folder, `jev-custom-${name}-${theme}${width === null ? "" : `-${width}`}.png`);
         await page.screenshot({ path });
@@ -3503,7 +3500,7 @@ export async function testJevCustomDecisions(browser, origin, ok) {
     ok("a press on 「켜짐」 switches that one decision through the store, and its line says so",
       switched.calls.length === 1 && switched.calls[0].id === firstId && switched.calls[0].mode === applying && switched.checked === "켜짐",
       JSON.stringify(switched));
-    await picture("list", true, "[data-jev-custom]");
+    await picture("list", true, "#jev-view [data-jev-custom]");
 
     // What each decision did (2026-11-13, 「jev는 언제 개선돼 된건가?」): its
     // asks, the ones that handed its line and the ones its hour refused,
