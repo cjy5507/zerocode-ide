@@ -278,6 +278,126 @@ class TallyTest(unittest.TestCase):
             self.assertEqual(tally.stages(bare)["step"], [])
             self.assertEqual(tally.summarize_stages([tally.measure(bare)], tally.table())["step"]["n"], 0)
 
+    def test_distributions_and_wire_model_breakdown(self):
+        base = {"scenario": "s", "lane": "live", "config": "c1", "wire_model": "m1",
+                "first_act_ms": 400, "run_wall_ms": 2000, "act_gaps_ms": [200, 500], "success": True}
+        rows = [
+            base,
+            dict(base, first_act_ms=900, run_wall_ms=6000, act_gaps_ms=[800], success=False),
+            dict(base, first_act_ms=None, run_wall_ms=None, act_gaps_ms=[]),
+        ]
+        single = tally.summarize(rows)["s|live|c1"]
+        self.assertNotIn("by_wire_model", single)
+        self.assertEqual(single["distributions"]["first_act_ms"], {"n": 2, "p50": 650, "p95": 900})
+        self.assertEqual(single["distributions"]["run_wall_ms"], {"n": 2, "p50": 4000, "p95": 6000})
+        self.assertEqual(single["distributions"]["act_gap_ms"], {"n": 3, "p50": 500, "p95": 800})
+        self.assertEqual((single["p95_first_act_ms"], single["p95_run_wall_ms"]), (900, 6000))
+
+        mixed = tally.summarize(rows + [dict(base, wire_model="m2", first_act_ms=1200, run_wall_ms=8000),
+                                        dict(base, wire_model=None, success=None, invalid=1)])
+        entry = mixed["s|live|c1"]
+        self.assertEqual(sorted(entry["by_wire_model"]), ["(missing)", "m1", "m2"])
+        self.assertIsNone(entry["by_wire_model"]["(missing)"]["wire_model"])
+        self.assertEqual(tally.compare(mixed, tally.summarize(rows))["s|live|c1"]["rate"], "mixed models")
+        rendered = tally.render(mixed)
+        self.assertIn("| s | live | c1 | - | 1 | — |", rendered)
+
+    def test_ineligible_runs_excluded_from_timing_but_counted_and_failures_kept(self):
+        valid_fail = {
+            "scenario": "probe", "lane": "live", "config": "a", "wire_model": "m1",
+            "success": False, "first_act_ms": 40, "run_wall_ms": 100, "act_gaps_ms": [60],
+            "tool_calls": 6, "tokens_total": 300, "interventions": 0, "steps": 4,
+            "off_road": 0, "claim_mismatch": 1, "codes": {"stopped": 1},
+        }
+        rows = [
+            valid_fail,
+            {"scenario": "probe", "lane": "live", "config": "a", "wire_model": "m1",
+             "success": None, "invalid": 1, "first_act_ms": 3, "run_wall_ms": 3, "act_gaps_ms": [3],
+             "tool_calls": 1, "tokens_total": 10, "interventions": 0, "steps": 1},
+            {"scenario": "probe", "lane": "live", "config": "a", "wire_model": "m1",
+             "success": None, "aborted": True, "first_act_ms": 3, "run_wall_ms": 3, "act_gaps_ms": [3],
+             "tool_calls": 1, "tokens_total": 10, "interventions": 1, "steps": 1},
+            {"scenario": "probe", "lane": "live", "config": "a", "wire_model": "m2",
+             "success": None, "setup_failed": True, "first_act_ms": 3, "run_wall_ms": 3, "act_gaps_ms": [3],
+             "tool_calls": 0, "tokens_total": None, "interventions": 0, "steps": 0},
+        ]
+        entry = tally.summarize(rows)["probe|live|a"]
+        self.assertEqual((entry["runs"], entry["judged"], entry["passed"], entry["success_rate"]), (4, 1, 0, 0.0))
+        self.assertEqual((entry["aborted"], entry["setup_failed"], entry["invalid"]), (1, 1, 1))
+        self.assertEqual((entry["off_road"], entry["claim_mismatch"], entry["codes"]), (0, 1, {"stopped": 1}))
+        self.assertEqual((entry["median_first_act_ms"], entry["n_first_act_ms"], entry["p95_first_act_ms"]), (40, 1, 40))
+        self.assertEqual((entry["median_run_wall_ms"], entry["n_run_wall_ms"], entry["p95_run_wall_ms"]), (100, 1, 100))
+        self.assertEqual(entry["distributions"]["first_act_ms"], {"n": 1, "p50": 40, "p95": 40})
+        self.assertEqual(entry["distributions"]["run_wall_ms"], {"n": 1, "p50": 100, "p95": 100})
+        self.assertEqual(entry["distributions"]["act_gap_ms"], {"n": 1, "p50": 60, "p95": 60})
+        self.assertEqual(entry["n_tool_calls"], 4)
+        self.assertEqual(entry["by_wire_model"]["m1"]["distributions"]["run_wall_ms"], {"n": 1, "p50": 100, "p95": 100})
+        self.assertEqual(entry["by_wire_model"]["m2"]["distributions"]["run_wall_ms"], {"n": 0, "p50": None, "p95": None})
+        self.assertEqual(entry["by_wire_model"]["m2"]["setup_failed"], 1)
+
+    def test_wire_model_unknown_string_and_missing_do_not_collide_and_render_honestly(self):
+        rows = [
+            {"scenario": "probe", "lane": "live", "config": "a", "wire_model": "unknown",
+             "success": True, "first_act_ms": 400, "run_wall_ms": 2000, "act_gaps_ms": [200],
+             "tool_calls": 4, "tokens_total": 500, "interventions": 0, "steps": 4},
+            {"scenario": "probe", "lane": "live", "config": "a", "wire_model": None,
+             "success": True, "first_act_ms": 900, "run_wall_ms": 5000, "act_gaps_ms": [600],
+             "tool_calls": 8, "tokens_total": 900, "interventions": 0, "steps": 8},
+        ]
+        entry = tally.summarize(rows)["probe|live|a"]
+        self.assertEqual(entry["wire_models"], ["unknown"])
+        self.assertEqual(sorted(entry["by_wire_model"]), ["(missing)", "unknown"])
+        self.assertEqual(entry["by_wire_model"]["unknown"]["wire_model"], "unknown")
+        self.assertEqual(entry["by_wire_model"]["unknown"]["distributions"]["run_wall_ms"], {"n": 1, "p50": 2000, "p95": 2000})
+        self.assertIsNone(entry["by_wire_model"]["(missing)"]["wire_model"])
+        self.assertEqual(entry["by_wire_model"]["(missing)"]["distributions"]["run_wall_ms"], {"n": 1, "p50": 5000, "p95": 5000})
+        rendered = tally.render(tally.summarize(rows))
+        self.assertIn("| probe | live | a | mixed (unknown, (missing)) |", rendered)
+        self.assertIn("| probe | live | a | unknown | 1 | 1/1 |", rendered)
+        self.assertIn("| probe | live | a | - | 1 | 1/1 |", rendered)
+
+        known_plus_missing = tally.summarize([
+            dict(rows[0], wire_model="m1"),
+            rows[1],
+        ])
+        rendered_km = tally.render(known_plus_missing)
+        self.assertNotIn("| probe | live | a | m1 | 2 |", rendered_km)
+        self.assertIn("| probe | live | a | mixed (m1, (missing)) | 2 |", rendered_km)
+
+        all_missing = tally.summarize([rows[1], dict(rows[1], success=False, run_wall_ms=7000)])["probe|live|a"]
+        self.assertNotIn("by_wire_model", all_missing)
+        self.assertEqual((all_missing["judged"], all_missing["passed"]), (2, 1))
+        self.assertEqual(all_missing["distributions"]["run_wall_ms"], {"n": 2, "p50": 6000.0, "p95": 7000})
+
+    def test_compare_blocks_known_vs_unknown_and_mixed_while_keeping_unlabeled_compat(self):
+        known = tally.summarize([
+            {"scenario": "probe", "lane": "live", "config": "a", "wire_model": "m1", "success": True, "tool_calls": 10}
+            for _ in range(8)
+        ])
+        missing = tally.summarize([
+            {"scenario": "probe", "lane": "live", "config": "a", "wire_model": None, "success": True, "tool_calls": 20}
+            for _ in range(8)
+        ])
+        real_unknown = tally.summarize([
+            {"scenario": "probe", "lane": "live", "config": "a", "wire_model": "unknown", "success": True, "tool_calls": 10}
+            for _ in range(8)
+        ])
+        mixed_km = tally.summarize([
+            {"scenario": "probe", "lane": "live", "config": "a", "wire_model": "m1", "success": True, "tool_calls": 10},
+            {"scenario": "probe", "lane": "live", "config": "a", "wire_model": None, "success": True, "tool_calls": 20},
+        ] * 4)
+        self.assertEqual(tally.compare(known, missing)["probe|live|a"], {"rate": "model changed", "moved": {}})
+        self.assertEqual(tally.compare(missing, known)["probe|live|a"], {"rate": "model changed", "moved": {}})
+        self.assertEqual(tally.compare(real_unknown, missing)["probe|live|a"], {"rate": "model changed", "moved": {}})
+        self.assertEqual(tally.compare(mixed_km, known)["probe|live|a"], {"rate": "mixed models", "moved": {}})
+        # Entirely unlabeled vs unlabeled (including legacy baselines lacking wire_models) remains comparable.
+        old_missing = {"probe|live|a": {k: v for k, v in missing["probe|live|a"].items() if k != "wire_models"}}
+        unlabeled_faster = tally.summarize([
+            {"scenario": "probe", "lane": "live", "config": "a", "wire_model": None, "success": True, "tool_calls": 10}
+            for _ in range(8)
+        ])
+        self.assertEqual(tally.compare(unlabeled_faster, old_missing)["probe|live|a"], {"rate": "within noise", "moved": {"tool_calls": -50.0}})
+
 
 if __name__ == "__main__":
     unittest.main()
