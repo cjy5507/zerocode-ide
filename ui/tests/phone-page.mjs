@@ -2359,6 +2359,90 @@ export async function testPhonePage(browser, ok) {
       } finally { await phone.close(); }
     });
 
+    await scene(ok, "on an iPhone the screen holds still sideways, lines up on one rail, and makes room for the keyboard", async () => {
+      const long = `https://example.com/${"a".repeat(120)}`;
+      const say = (text) => ({ role: "assistant", text, at: NOW });
+      const wide = say(`주소: ${long}\n\n코드 \`${"x".repeat(90)}\` 를 보세요.\n\n\`\`\`sh\n${"echo wide ".repeat(30)}\n\`\`\``);
+      for (const viewport of [{ width: 390, height: 844 }, { width: 320, height: 568 }]) {
+        const phone = await appPhone(browser, { bundle, viewport });
+        const { page, answer } = phone;
+        const at = `${viewport.width}px`;
+        const pane = { ...running(12), instructKey: "ik-12",
+          review: { title: "You have 2 orchestration messages. Run `zerocode-orc check`.", latest: "", seat: "work-term-12", at: NOW } };
+        const fits = () => page.evaluate(() => ({ doc: document.documentElement.scrollWidth, body: document.body.scrollWidth, wide: innerWidth }));
+        try {
+          await answer("/api/status", 200, { name: "PC" });
+          await answer("/api/panes", 200, { ...listOf(NOW, false, [pane]), workVersion: 2, canReview: true, canInstruct: true });
+          const title = await page.locator(".work-card strong").first().textContent();
+          ok(`an orchestration notice is no title: the row reads its agent and task (${at})`, title === "codex · t-12", title);
+          let fit = await fits();
+          ok(`the work list stays inside the screen (${at})`, fit.doc <= fit.wide && fit.body <= fit.wide, JSON.stringify(fit));
+          await page.locator(".work-card").first().click();
+          await answer("/api/panes/history", 200, { seat: pane.review.seat, page: { events: [
+            { role: "user", text: "보여 줘", at: NOW }, wide, { role: "tool", tool: "Read", text: "read", at: NOW },
+            { role: "tool", tool: "Grep", text: "grep", at: NOW }, say("끝"),
+          ], live: [], start: 0, next: 5, more: false, folded: false } });
+          const log = page.locator(".work-detail .work-log");
+          const shot = async (name) => {
+            if (process.env.PHONE_SHOTS) await page.screenshot({ path: join(process.env.PHONE_SHOTS, `phone-detail-${name}-${viewport.width}.png`) });
+          };
+          await shot("rest");
+          const sideways = await log.evaluate((el) => {
+            const edge = el.getBoundingClientRect().right;
+            const over = [...el.querySelectorAll("*")].filter((one) => one.getBoundingClientRect().right > edge + 0.5 && !one.closest("pre"))
+              .map((one) => `${one.tagName.toLowerCase()}.${[...one.classList].join(".")}`);
+            el.scrollLeft = 80;
+            return { wide: el.scrollWidth, inner: el.clientWidth, left: el.scrollLeft, over: [...new Set(over)] };
+          });
+          fit = await fits();
+          ok(`a long address, a long code pill and a wide block never make the log scroll sideways (${at})`,
+            sideways.wide <= sideways.inner && sideways.left === 0 && fit.doc <= fit.wide && fit.body <= fit.wide,
+            JSON.stringify({ sideways, fit }));
+          const pre = await log.locator(".work-code-block pre").evaluate((el) => ({ wide: el.scrollWidth, inner: el.clientWidth }));
+          ok(`only the fenced block scrolls sideways, inside itself (${at})`, pre.wide > pre.inner, JSON.stringify(pre));
+          const rails = await page.evaluate(() => [".work-detail .work-head", ".work-detail .work-tabs", ".work-detail .work-compose"]
+            .map((one) => {
+              const box = document.querySelector(one).getBoundingClientRect();
+              return [box.left, box.right];
+            }));
+          const icons = await page.evaluate(() => {
+            const head = document.querySelector(".work-detail .work-head").getBoundingClientRect();
+            const last = document.querySelector(".work-detail .work-head > .work-icon:last-child").getBoundingClientRect();
+            return { head: head.right, icon: last.right };
+          });
+          ok(`the header, the tabs and the composer share one left and one right edge, the settings inside it (${at})`,
+            rails.every(([left, right]) => Math.abs(left - rails[0][0]) <= 1 && Math.abs(right - rails[0][1]) <= 1) &&
+            icons.icon <= icons.head + 0.5, JSON.stringify({ rails, icons }));
+          const input = page.locator(".work-detail .work-editor input");
+          await input.focus();
+          const unmoved = await page.evaluate(() => document.body.classList.contains("kb-open"));
+          await page.setViewportSize({ width: viewport.width, height: Math.round(viewport.height * 0.55) });
+          await page.waitForFunction(() => document.body.classList.contains("kb-open"));
+          await shot("keyboard");
+          const open = await page.evaluate(() => {
+            const scroller = document.querySelector(".work-detail .work-log");
+            return {
+              kb: document.body.classList.contains("kb-open"),
+              tabs: getComputedStyle(document.querySelector(".work-detail .work-tabs")).display,
+              hints: getComputedStyle(document.querySelector(".work-detail .work-suggestions")).display,
+              gap: scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop,
+              key: document.querySelector(".work-detail .work-editor input").getAttribute("enterkeyhint"),
+              ring: getComputedStyle(document.querySelector(".work-detail .work-editor input")).outlineStyle,
+            };
+          });
+          ok(`the keyboard rising under the composer folds the tabs and hints away, keeps the last line in view, offers Send, and rings the pill alone (${at})`,
+            !unmoved && open.kb && open.tabs === "none" && open.hints === "none" && open.gap <= 1 && open.key === "send" && open.ring === "none",
+            JSON.stringify({ unmoved, ...open }));
+          await input.blur();
+          const held = await page.evaluate(() => document.body.classList.contains("kb-open"));
+          await page.setViewportSize(viewport);
+          await page.waitForFunction(() => !document.body.classList.contains("kb-open"));
+          ok(`the tabs come back once the keyboard has gone, not at the tap that closes it (${at})`, held);
+          ok(`the page raised no errors (${at})`, !phone.faults.length, phone.faults.join("\n"));
+        } finally { await phone.close(); }
+      }
+    });
+
     await scene(ok, "with Computer Use on, the stop stays above a task whose log still takes over half the phone", async () => {
       const phone = await appPhone(browser, { bundle });
       const { page, answer } = phone;

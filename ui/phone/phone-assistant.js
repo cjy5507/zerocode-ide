@@ -248,6 +248,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     }
     editor = entry(t("assistant.placeholder", { name: chosen().name }), submit);
     editor.value = text;
+    editor.enterKeyHint = "send";
     editor.addEventListener("input", () => {
       if (liveVoice) stopAudio();
       text = editor.value;

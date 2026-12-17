@@ -268,11 +268,17 @@ self.phoneWork = function phoneWork(context) {
       down.replaceChildren(icon("down"), words);
       down.setAttribute("aria-label", words || t("work.new"));
     };
+    let held = true;
     log.addEventListener("scroll", () => {
       const bottom = atBottom(log);
+      held = bottom;
       if (bottom) unread = 0;
       paint(bottom);
     }, { passive: true });
+    // The keyboard or a folded bar shrinks the log: a reader at its end stays there.
+    new ResizeObserver(() => {
+      if (held) log.scrollTop = log.scrollHeight;
+    }).observe(log);
     return {
       down,
       pinned: () => atBottom(log),
@@ -288,7 +294,7 @@ self.phoneWork = function phoneWork(context) {
 
   // A worker's briefing is no title: the task it carries, or what it was
   // asked, is. These are the openings the PC's orchestration writes.
-  const BRIEFING = /^(?:This Zo pane reports turn\/start|You are a worker (?:in this window|borrowed by another))/i;
+  const BRIEFING = /^(?:This Zo pane reports turn\/start|You are a worker (?:in this window|borrowed by another)|You have \d+ orchestration message)/i;
   function cleanTitle(raw) {
     const title = String(raw ?? "").trim();
     if (!BRIEFING.test(title)) return title;
@@ -505,6 +511,23 @@ self.phoneWork = function phoneWork(context) {
   self.zeroideShow = (tab) => {
     if (board && mode !== tab && (tab === "assistant" || (tab === "list" && !board.standalone))) go(tab);
   };
+
+  // The keyboard is up while a field has focus and the screen has shrunk: the
+  // page folds what it can spare. It unfolds only once the screen grows back,
+  // so a tap that closes the keyboard still lands where it was aimed.
+  const typing = (target) => target instanceof HTMLTextAreaElement ||
+    (target instanceof HTMLInputElement && !["checkbox", "radio", "button"].includes(target.type));
+  let width = 0;
+  let full = 0;
+  const keyboard = () => {
+    const height = self.visualViewport?.height ?? innerHeight;
+    if (innerWidth !== width || height > full) [width, full] = [innerWidth, height];
+    document.body.classList.toggle("kb-open", typing(document.activeElement) && height < full * 0.85);
+  };
+  self.visualViewport?.addEventListener("resize", keyboard);
+  addEventListener("resize", keyboard);
+  document.addEventListener("focusin", keyboard);
+  keyboard();
 
   function update(answer, wanted) {
     if (board && context.supportsWork(board) !== context.supportsWork(answer)) reset();
@@ -858,6 +881,7 @@ self.phoneWork = function phoneWork(context) {
     const destination = node("select", "work-target");
     destination.setAttribute("aria-label", t("instruct.target"));
     const box = entry(t("work.continue"), deliver);
+    box.enterKeyHint = "send";
     const send = button("work-send", t("instruct.send"), deliver, "up", true);
     const help = node("span", "work-sub");
     const note = node("p", "work-sub");
