@@ -34,6 +34,9 @@ pub(super) trait ProviderSession: Sized + Send + Sync {
     fn supports_background(&self) -> bool {
         false
     }
+    fn supports_guarded_key_delivery(&self) -> bool {
+        false
+    }
     /// The helper process, when the platform runs one the window can signal.
     fn helper_pid(&self) -> Option<i32> {
         None

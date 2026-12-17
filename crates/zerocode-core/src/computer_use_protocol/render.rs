@@ -17,7 +17,7 @@
 use std::collections::BTreeMap;
 
 use super::{AppIdentity, MAX_TREE_DEPTH, MAX_TREE_NODES};
-use crate::computer_use::MARK_CLIP_ROLES;
+use crate::computer_use::{MARK_CLIP_ROLES, MARK_NEVER_ROLES, MARK_ROLES, TEXT_ENTRY_ROLES};
 
 pub const MAX_PLAIN_INPUT_BYTES: usize = 4096;
 
@@ -1020,6 +1020,128 @@ fn rendered_element_index(line: &str, indent: &str) -> Option<usize> {
     digits.parse().ok()
 }
 
+/// Query parameters for resolving a single semantic click target against a
+/// rendered accessibility snapshot without guessing.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SemanticClickQuery<'a> {
+    pub label: Option<&'a str>,
+    pub role: Option<&'a str>,
+}
+
+/// Reason a semantic click could not safely resolve to one control.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SemanticClickError {
+    InvalidQuery(&'static str),
+    Truncated,
+    NotFound,
+    Ambiguous(usize),
+    NotActionable(usize),
+    Disabled(usize),
+    Hidden(usize),
+}
+
+fn has_positive_area(rect: Option<Rect>) -> bool {
+    rect.is_some_and(|r| {
+        r.width.is_finite() && r.height.is_finite() && r.width > 0.0 && r.height > 0.0
+    })
+}
+
+/// Resolve a semantic `--label`/`--role` click on `records` via
+/// [`canonical_role`] and exact full `name`/`placeholder`.
+///
+/// Requires a non-truncated tree, at least one non-empty query field, a known
+/// non-container role when `--role` is passed, and exactly one known,
+/// actionable, enabled, visible matching record.
+pub fn resolve_semantic_click<H>(
+    records: &BTreeMap<usize, RenderedRecord<H>>,
+    truncated: bool,
+    query: SemanticClickQuery<'_>,
+) -> Result<usize, SemanticClickError> {
+    if truncated {
+        return Err(SemanticClickError::Truncated);
+    }
+    let label = match query.label {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(SemanticClickError::InvalidQuery("label must not be empty"));
+            }
+            Some(trimmed)
+        }
+        None => None,
+    };
+    let wanted_role = match query.role {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(SemanticClickError::InvalidQuery("role must not be empty"));
+            }
+            let canon = canonical_role(trimmed);
+            if !canon.starts_with("ax")
+                || canon == "axunknown"
+                || MARK_NEVER_ROLES
+                    .iter()
+                    .any(|never| canonical_role(never) == canon)
+            {
+                return Err(SemanticClickError::InvalidQuery(
+                    "unsupported role for click",
+                ));
+            }
+            Some(canon)
+        }
+        None => None,
+    };
+    if label.is_none() && wanted_role.is_none() {
+        return Err(SemanticClickError::InvalidQuery(
+            "click requires --label or --role",
+        ));
+    }
+    let matches: Vec<&RenderedRecord<H>> = records
+        .values()
+        .filter(|record| {
+            if let Some(ref wanted) = wanted_role
+                && canonical_role(&record.role) != *wanted
+            {
+                return false;
+            }
+            if let Some(wanted) = label {
+                let name_matches = record.name.as_deref().map(str::trim) == Some(wanted);
+                let placeholder_matches =
+                    record.placeholder.as_deref().map(str::trim) == Some(wanted);
+                if !name_matches && !placeholder_matches {
+                    return false;
+                }
+            }
+            true
+        })
+        .collect();
+    if matches.is_empty() {
+        return Err(SemanticClickError::NotFound);
+    }
+    if matches.len() > 1 {
+        return Err(SemanticClickError::Ambiguous(matches.len()));
+    }
+    let record = matches[0];
+    let canon = canonical_role(&record.role);
+    let known_actionable = canon != "axunknown"
+        && !MARK_NEVER_ROLES
+            .iter()
+            .any(|never| canonical_role(never) == canon)
+        && (!record.actions.is_empty()
+            || MARK_ROLES.contains(&record.role.as_str())
+            || TEXT_ENTRY_ROLES.contains(&record.role.as_str()));
+    if !known_actionable {
+        return Err(SemanticClickError::NotActionable(record.index));
+    }
+    if record.traits.iter().any(|trait_| trait_ == "disabled") {
+        return Err(SemanticClickError::Disabled(record.index));
+    }
+    if !has_positive_area(record.local_frame) || !has_positive_area(record.visible) {
+        return Err(SemanticClickError::Hidden(record.index));
+    }
+    Ok(record.index)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1619,5 +1741,245 @@ mod tests {
             canonical_role("customwidget")
         );
         assert_ne!(canonical_role("AXCustom"), canonical_role("custom"));
+    }
+
+    #[test]
+    fn resolve_semantic_click_requires_one_exact_known_actionable_visible_enabled_match() {
+        let mut records = BTreeMap::new();
+        let make = |index: usize,
+                    role: &str,
+                    name: Option<&str>,
+                    placeholder: Option<&str>,
+                    actions: &[&str],
+                    traits: &[&str],
+                    frame: Option<Rect>,
+                    visible: Option<Rect>| RenderedRecord {
+            index,
+            handle: index,
+            local_frame: frame,
+            actions: actions.iter().map(|s| (*s).to_string()).collect(),
+            signature: format!("{role}:{index}"),
+            role: role.to_string(),
+            name: name.map(str::to_string),
+            placeholder: placeholder.map(str::to_string),
+            plain_input: None,
+            traits: traits.iter().map(|s| (*s).to_string()).collect(),
+            visible,
+            context: None,
+        };
+        let box_rect = Some(Rect::new(10.0, 20.0, 80.0, 30.0));
+        records.insert(
+            1,
+            make(
+                1,
+                "AXButton",
+                Some("Pay now"),
+                None,
+                &["Invoke"],
+                &[],
+                box_rect,
+                box_rect,
+            ),
+        );
+        records.insert(
+            2,
+            make(
+                2,
+                "AXTextField",
+                None,
+                Some("Search docs"),
+                &[],
+                &[],
+                box_rect,
+                box_rect,
+            ),
+        );
+        records.insert(
+            3,
+            make(
+                3,
+                "AXButton",
+                Some("Disabled"),
+                None,
+                &["Invoke"],
+                &["disabled"],
+                box_rect,
+                box_rect,
+            ),
+        );
+        records.insert(
+            4,
+            make(
+                4,
+                "AXButton",
+                Some("Hidden"),
+                None,
+                &["Invoke"],
+                &[],
+                box_rect,
+                Some(Rect::new(0.0, 0.0, 0.0, 0.0)),
+            ),
+        );
+        records.insert(
+            5,
+            make(
+                5,
+                "AXStaticText",
+                Some("Banner"),
+                None,
+                &[],
+                &[],
+                box_rect,
+                box_rect,
+            ),
+        );
+        records.insert(
+            6,
+            make(
+                6,
+                "AXButton",
+                Some("Duplicate"),
+                None,
+                &["Invoke"],
+                &[],
+                box_rect,
+                box_rect,
+            ),
+        );
+        records.insert(
+            7,
+            make(
+                7,
+                "AXButton",
+                Some("Duplicate"),
+                None,
+                &["Invoke"],
+                &[],
+                box_rect,
+                box_rect,
+            ),
+        );
+
+        assert_eq!(
+            resolve_semantic_click(
+                &records,
+                false,
+                SemanticClickQuery {
+                    label: Some("Pay now"),
+                    role: Some("button")
+                }
+            ),
+            Ok(1)
+        );
+        assert_eq!(
+            resolve_semantic_click(
+                &records,
+                false,
+                SemanticClickQuery {
+                    label: Some("Search docs"),
+                    role: Some("text field")
+                }
+            ),
+            Ok(2)
+        );
+        assert_eq!(
+            resolve_semantic_click(
+                &records,
+                false,
+                SemanticClickQuery {
+                    label: Some("Pay"),
+                    role: Some("button")
+                }
+            ),
+            Err(SemanticClickError::NotFound)
+        );
+        assert_eq!(
+            resolve_semantic_click(
+                &records,
+                true,
+                SemanticClickQuery {
+                    label: Some("Pay now"),
+                    role: Some("button")
+                }
+            ),
+            Err(SemanticClickError::Truncated)
+        );
+        assert_eq!(
+            resolve_semantic_click(
+                &records,
+                false,
+                SemanticClickQuery {
+                    label: Some("Disabled"),
+                    role: Some("button")
+                }
+            ),
+            Err(SemanticClickError::Disabled(3))
+        );
+        assert_eq!(
+            resolve_semantic_click(
+                &records,
+                false,
+                SemanticClickQuery {
+                    label: Some("Hidden"),
+                    role: Some("button")
+                }
+            ),
+            Err(SemanticClickError::Hidden(4))
+        );
+        assert_eq!(
+            resolve_semantic_click(
+                &records,
+                false,
+                SemanticClickQuery {
+                    label: Some("Banner"),
+                    role: None
+                }
+            ),
+            Err(SemanticClickError::NotActionable(5))
+        );
+        assert_eq!(
+            resolve_semantic_click(
+                &records,
+                false,
+                SemanticClickQuery {
+                    label: Some("Duplicate"),
+                    role: Some("button")
+                }
+            ),
+            Err(SemanticClickError::Ambiguous(2))
+        );
+        assert_eq!(
+            resolve_semantic_click(
+                &records,
+                false,
+                SemanticClickQuery {
+                    label: Some("Banner"),
+                    role: Some("static text")
+                }
+            ),
+            Err(SemanticClickError::NotActionable(5))
+        );
+        assert!(matches!(
+            resolve_semantic_click(
+                &records,
+                false,
+                SemanticClickQuery {
+                    label: Some("Banner"),
+                    role: Some("custom widget")
+                }
+            ),
+            Err(SemanticClickError::InvalidQuery(_))
+        ));
+        assert!(matches!(
+            resolve_semantic_click(
+                &records,
+                false,
+                SemanticClickQuery {
+                    label: Some("Main"),
+                    role: Some("window")
+                }
+            ),
+            Err(SemanticClickError::InvalidQuery(_))
+        ));
     }
 }

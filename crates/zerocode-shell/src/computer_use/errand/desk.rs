@@ -1356,39 +1356,38 @@ where
         {
             return Typed::Unverified { source, chars };
         }
-        let app_name = match &self.aim {
-            Aim::App { name } => Some(name.clone()),
-            _ => None,
-        };
-        let said = answer_value(&answer);
-        if let Some(name) = app_name
+        if matches!(self.aim, Aim::App { .. })
             && written != entry.now
             && target_field_non_secret
-            && let Some(said) = said.as_ref()
-            && let Some(wid) = self.verified_autosubmit_window(said, &written)
+            && let Some(said) = answer_value(&answer).as_ref()
+            && self.verified_autosubmit_window(said).is_some()
             && target_item
                 .as_ref()
                 .is_some_and(|item| is_safe_search_autosubmit(item, goal, &written))
         {
             let mut submit = vec![
                 "press-key".into(),
-                "--app".into(),
-                name,
-                "--window-id".into(),
-                wid.to_string(),
+                "--mark".into(),
+                mark.to_string(),
+                "--look".into(),
+                self.look.clone(),
                 "--key".into(),
                 "Return".into(),
+                "--expected-sha256".into(),
+                expected_sha256_hex(&written),
                 NO_PICTURE_FLAG.into(),
                 JSON_FLAG.into(),
             ];
             self.background_argv(&mut submit);
             self.drive_argv(&mut submit, false);
+            self.workspace_argv(RecipeTool::Computer, &mut submit);
+            let logged = crate::run_evidence::redacted(RecipeTool::Computer.as_str(), &submit);
             let holds = recipe_line_holds_ms(RecipeTool::Computer, &submit);
             let left = self.left_ms();
             if left == 0 || left < holds {
                 return Typed::Unverified { source, chars };
             }
-            let submit_answer = (self.road)(RecipeTool::Computer, &submit, &submit);
+            let submit_answer = (self.road)(RecipeTool::Computer, &submit, &logged);
             let submit_said = answer_value(&submit_answer);
             self.note_background(submit_said.as_ref());
             if self.background_interrupted || submit_answer.exit_code != 0 || submit_said.is_none()
@@ -1399,7 +1398,10 @@ where
         Typed::Entered { source, chars }
     }
 
-    fn verified_autosubmit_window(&self, said: &Value, written: &str) -> Option<u64> {
+    fn verified_autosubmit_window(&self, said: &Value) -> Option<u64> {
+        if self.look.trim().is_empty() {
+            return None;
+        }
         let observed_window_id = self
             .scroll_window
             .map(|(id, _, _)| id)
@@ -1426,40 +1428,6 @@ where
         }
         let ver = said.pointer("/action/verification")?;
         if ver.get("state").and_then(Value::as_str) != Some("verified") {
-            return None;
-        }
-        if let Some(expected_val) = ver.get("expected").filter(|v| !v.is_null())
-            && expected_val.as_str() != Some(written)
-        {
-            return None;
-        }
-        if let Some(actual_val) = ver.get("actualPreview").filter(|v| !v.is_null())
-            && actual_val.as_str() != Some(written)
-        {
-            return None;
-        }
-        let att = said.pointer("/action/attestation")?;
-        if att.get("windowId").and_then(Value::as_u64) != Some(observed_window_id)
-            || att.get("completeValueMatch").and_then(Value::as_bool) != Some(true)
-            || att.get("sameFieldFocused").and_then(Value::as_bool) != Some(true)
-            || att.get("nonSecret").and_then(Value::as_bool) != Some(true)
-        {
-            return None;
-        }
-        if let Some(role) = att.get("role").and_then(Value::as_str) {
-            let canon = zerocode_core::computer_use_protocol::render::canonical_role(role);
-            if !matches!(canon.as_str(), "axsearchfield" | "axtextfield")
-                && !matches!(
-                    role.trim().to_ascii_lowercase().as_str(),
-                    "searchbox" | "search" | "textbox"
-                )
-            {
-                return None;
-            }
-        }
-        if let Some(subrole) = att.get("subrole").and_then(Value::as_str)
-            && zerocode_core::computer_use_protocol::render::looks_like_secure_text(subrole)
-        {
             return None;
         }
         Some(observed_window_id)
@@ -1582,8 +1550,19 @@ where
     }
 }
 
-/// Whether a desktop `set-value` into `item` can safely chain an immediate
-/// `Return` press in the same walk step to submit a search query.
+fn expected_sha256_hex(value: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(value.as_bytes());
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        use std::fmt::Write;
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
+}
+
+/// Whether a desktop `set-value` into `item` can safely chain a guarded
+/// `Return` press in the same walk step to submit an explicit search request.
 fn is_safe_search_autosubmit(item: &Value, goal: &str, written: &str) -> bool {
     if written.trim().is_empty()
         || written.contains('\n')
@@ -1615,17 +1594,7 @@ fn is_safe_search_autosubmit(item: &Value, goal: &str, written: &str) -> bool {
     if field_looks_secret {
         return false;
     }
-    if has_negative_draft_or_ambiguous_intent(goal) {
-        return false;
-    }
-    let has_ascii_word = |text: &str, words: &[&str]| {
-        text.to_ascii_lowercase()
-            .split(|c: char| !c.is_ascii_alphanumeric())
-            .any(|tok| words.contains(&tok))
-    };
-    let goal_is_search =
-        goal.contains("검색") || goal.contains('찾') || has_ascii_word(goal, &["search", "find"]);
-    if !goal_is_search {
+    if !is_explicit_search_submit_goal(goal) {
         return false;
     }
     let canon_role = zerocode_core::computer_use_protocol::render::canonical_role(role);
@@ -1644,59 +1613,104 @@ fn is_safe_search_autosubmit(item: &Value, goal: &str, written: &str) -> bool {
         return true;
     }
     let is_text_field = canon_role == "axtextfield" || role.trim().eq_ignore_ascii_case("textbox");
+    let has_ascii_word = |text: &str, words: &[&str]| {
+        text.to_ascii_lowercase()
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|tok| words.contains(&tok))
+    };
     let field_is_search = [label, placeholder, description]
         .iter()
         .any(|text| text.contains("검색") || has_ascii_word(text, &["search"]));
     is_text_field && field_is_search
 }
 
-fn has_negative_draft_or_ambiguous_intent(goal: &str) -> bool {
-    if goal.contains('?') {
+fn has_english_search_intent(tokens: &[&str]) -> bool {
+    let Some(first) = tokens.first().copied() else {
+        return false;
+    };
+    let rest = &tokens[1..];
+    let non_query_head = |word: &str| {
+        matches!(
+            word,
+            "out"
+                | "if"
+                | "whether"
+                | "the"
+                | "a"
+                | "an"
+                | "my"
+                | "your"
+                | "this"
+                | "that"
+                | "box"
+                | "bar"
+                | "field"
+                | "input"
+                | "page"
+                | "tab"
+                | "button"
+                | "form"
+                | "results"
+                | "window"
+                | "menu"
+                | "link"
+                | "icon"
+                | "draft"
+        )
+    };
+    if first == "search" && rest.first().is_none_or(|w| !non_query_head(w)) {
         return true;
     }
-    let lower = goal.to_ascii_lowercase();
-    const EN_PHRASES: &[&str] = &[
-        "don't",
-        "don’t",
-        "do not",
-        "never ",
-        "not submit",
-        "not search",
-        "not press",
-        "without submit",
-        "without enter",
-        "without return",
-        "without press",
-        "without search",
-        "no submit",
-        "no enter",
-        "no return",
-        "skip submit",
-        "skip pressing",
-        "only type",
-        "type only",
-        "just type",
-        "only fill",
-        "fill only",
-        "only enter",
-        "enter only",
-        "input only",
-        "only input",
-        "draft only",
-        "only draft",
-        "should i",
-        "or not",
-    ];
-    if EN_PHRASES.iter().any(|phrase| lower.contains(phrase)) {
-        return true;
+    first == "find"
+        && rest
+            .first()
+            .copied()
+            .is_some_and(|next| !non_query_head(next))
+}
+
+/// Narrow positive search action grammar: only explicit unambiguous search
+/// submission requests match, rejecting questions, negations, input-only/draft
+/// requests, and substring accidents (`'찾'`, `'검색창'`, `'find'`).
+fn is_explicit_search_submit_goal(goal: &str) -> bool {
+    let trimmed = goal.trim();
+    if trimmed.is_empty() || trimmed.contains('?') {
+        return false;
     }
-    if lower
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .any(|tok| matches!(tok, "draft" | "maybe" | "perhaps" | "whether"))
+    let normalized: String = trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
+    let stripped = normalized.trim_end_matches(['.', '!', '。']).trim();
+    if stripped.is_empty() {
+        return false;
+    }
+    let lower = stripped.to_ascii_lowercase();
+    let en_tokens: Vec<&str> = lower
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '\'' && c != '’')
+        .filter(|t| !t.is_empty())
+        .collect();
+    if en_tokens.iter().any(|tok| {
+        matches!(
+            *tok,
+            "not"
+                | "don't"
+                | "don’t"
+                | "never"
+                | "without"
+                | "skip"
+                | "no"
+                | "only"
+                | "just"
+                | "draft"
+                | "maybe"
+                | "perhaps"
+                | "whether"
+                | "fill"
+                | "type"
+                | "focus"
+        )
+    }) || lower.contains("or not")
     {
-        return true;
+        return false;
     }
-    const KO_PHRASES: &[&str] = &[
+    const KO_BLOCKS: &[&str] = &[
         "하지 마",
         "하지마",
         "치지 마",
@@ -1705,38 +1719,62 @@ fn has_negative_draft_or_ambiguous_intent(goal: &str) -> bool {
         "보내지",
         "말고",
         "않고",
-        "엔터 없이",
-        "엔터없이",
-        "제출 없이",
-        "제출없이",
-        "전송 없이",
-        "전송없이",
-        "검색 없이",
+        "없이",
         "안 함",
         "안함",
         "금지",
-        "입력만",
-        "작성만",
-        "검색어만",
-        "텍스트만",
-        "내용만",
-        "채우기만",
-        "적기만",
-        "기입만",
-        "만 입력",
-        "만 작성",
-        "만 적",
-        "만 기입",
         "초안",
-        "임시저장",
-        "임시 저장",
+        "임시",
         "할까",
         "말지",
         "인지",
         "혹시",
         "아마",
+        "입력",
+        "작성",
+        "기입",
+        "적기",
+        "적어",
+        "채우",
     ];
-    KO_PHRASES.iter().any(|phrase| goal.contains(phrase))
+    if KO_BLOCKS.iter().any(|marker| stripped.contains(marker))
+        || stripped.split_whitespace().any(|tok| {
+            matches!(tok, "검색만" | "검색어만" | "텍스트만" | "내용만") || tok.ends_with("기만")
+        })
+    {
+        return false;
+    }
+    if has_english_search_intent(&en_tokens) {
+        return true;
+    }
+    const KO_SEARCH_ENDINGS: &[&str] = &[
+        "검색",
+        "검색해",
+        "검색해줘",
+        "검색해 줘",
+        "검색해주세요",
+        "검색해 주세요",
+        "검색해요",
+        "검색하세요",
+        "검색하기",
+        "검색하자",
+        "검색함",
+        "검색 실행",
+        "검색 제출",
+        "찾기",
+        "찾아줘",
+        "찾아 줘",
+        "찾아주세요",
+        "찾아 주세요",
+        "찾아봐",
+        "찾아봐줘",
+    ];
+    KO_SEARCH_ENDINGS.iter().any(|ending| {
+        stripped == *ending
+            || stripped
+                .strip_suffix(ending)
+                .is_some_and(|prefix| prefix.ends_with(' '))
+    })
 }
 
 #[cfg(test)]

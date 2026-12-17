@@ -551,10 +551,7 @@ pub(super) fn describe(element: &IUIAutomationElement, browser: bool) -> Element
                         <= zerocode_core::computer_use_protocol::render::MAX_PLAIN_INPUT_BYTES
                 })
                 && cached_bool(element.CachedIsEnabled()) == Some(true)
-                && matches!(
-                    role,
-                    "AXTextField" | "AXTextArea" | "AXComboBox" | "AXSearchField"
-                ))
+                && matches!(role, "AXTextField" | "AXTextArea" | "AXComboBox"))
             .then(|| value.clone())
             .flatten(),
             role,

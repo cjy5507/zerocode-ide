@@ -136,6 +136,7 @@ pub(super) struct Session {
     helper_pid: Option<libc::pid_t>,
     directory: PathBuf,
     supports_background: bool,
+    supports_guarded_key_delivery: bool,
     granted_at_start: Option<Vec<(ComputerPermissionId, ComputerPermissionStatus)>>,
 }
 
@@ -417,6 +418,9 @@ impl ProviderSession for Session {
     fn supports_background(&self) -> bool {
         self.supports_background
     }
+    fn supports_guarded_key_delivery(&self) -> bool {
+        self.supports_guarded_key_delivery
+    }
     fn helper_pid(&self) -> Option<i32> {
         self.helper_pid
     }
@@ -694,6 +698,7 @@ impl Session {
             helper_pid,
             directory,
             supports_background: false,
+            supports_guarded_key_delivery: false,
             granted_at_start: None,
         };
         let handshake = client
@@ -714,6 +719,8 @@ impl Session {
         validate_guard_budget(&handshake)?;
         client.supports_background =
             handshake.pointer("/supports/actions/background") == Some(&Value::Bool(true));
+        client.supports_guarded_key_delivery =
+            handshake.pointer("/supports/actions/guardedKeyDelivery") == Some(&Value::Bool(true));
         client.granted_at_start = parse_handshake_granted_at_start(&handshake);
         if handshake.pointer("/supports/windows/shareControlPanel") == Some(&Value::Bool(true)) {
             remember_panel(&socket, &client.token);

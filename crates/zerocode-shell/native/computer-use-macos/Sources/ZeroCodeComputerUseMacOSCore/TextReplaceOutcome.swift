@@ -127,13 +127,15 @@ public enum TextReplaceOutcome: Equatable {
     }
 
     /// Bounded, monotonic, cancellation-aware polling shared by value readback
-    /// paths. Time spent inside `read` and checks counts toward `settleMs`.
-    /// Whenever focus moves, the window changes, or the request is cancelled,
-    /// `value` is cleared to `nil` so verification cannot pass even if the
-    /// final read happened to match.
+    /// paths. Time spent inside `read` and checks counts toward `settleMs` and
+    /// `deadlineMs`. Whenever focus moves, the window changes, or the request
+    /// is cancelled, `value` is cleared to `nil` so verification cannot pass
+    /// even if the final read happened to match. A read that finishes out of
+    /// budget never marks verified.
     public static func settlePoll<Value>(
         settleMs: Int,
         pollMs: Int,
+        deadlineMs: Int? = nil,
         read: () -> Value?,
         matches: (Value?) -> Bool,
         isSameFocus: () -> Bool = { true },
@@ -141,7 +143,9 @@ public enum TextReplaceOutcome: Equatable {
         isCancelled: () -> Bool = { false },
         nowMs: () -> Int = { Int(HostUptimeClock().nowNs() / 1_000_000) },
         sleepMs: (Int) -> Void = { ms in
-            if ms > 0 { usleep(useconds_t(ms * 1_000)) }
+            if ms > 0 {
+                SemaphoreSleeper().sleep(untilNs: HostUptimeClock().nowNs() &+ UInt64(ms) * 1_000_000)
+            }
         }
     ) -> SettledPoll<Value> {
         func abortIfNeeded() -> SettledPoll<Value>? {
@@ -158,21 +162,47 @@ public enum TextReplaceOutcome: Equatable {
         }
 
         let startMs = nowMs()
+        let budgetEndMs = settleMs > 0 ? startMs + settleMs : nil
+        func outOfBudget(at now: Int = nowMs()) -> Bool {
+            if let deadlineMs, now >= deadlineMs {
+                return true
+            }
+            if let budgetEndMs, now > budgetEndMs {
+                return true
+            }
+            return false
+        }
+
         if let aborted = abortIfNeeded() {
             return aborted
+        }
+        if let deadlineMs, nowMs() >= deadlineMs {
+            return SettledPoll(value: nil, focusLost: false, windowChanged: false, cancelled: false)
         }
         var current = read()
         if let aborted = abortIfNeeded() {
             return aborted
+        }
+        if outOfBudget() {
+            return SettledPoll(
+                value: matches(current) ? nil : current,
+                focusLost: false,
+                windowChanged: false,
+                cancelled: false
+            )
         }
         if matches(current) || settleMs <= 0 || pollMs <= 0 {
             return SettledPoll(value: current, focusLost: false, windowChanged: false, cancelled: false)
         }
         var sleptMs = 0
         while !matches(current) {
-            let elapsedMs = max(0, nowMs() - startMs)
+            let now = nowMs()
+            let elapsedMs = max(0, now - startMs)
             let spentMs = max(sleptMs, elapsedMs)
-            let remainingMs = settleMs - spentMs
+            var remainingMs = settleMs - spentMs
+            if let deadlineMs {
+                remainingMs = min(remainingMs, deadlineMs - now)
+            }
             guard remainingMs > 0 else { break }
             if let aborted = abortIfNeeded() {
                 return aborted
@@ -183,9 +213,20 @@ public enum TextReplaceOutcome: Equatable {
             if let aborted = abortIfNeeded() {
                 return aborted
             }
+            if let deadlineMs, nowMs() >= deadlineMs {
+                return SettledPoll(value: nil, focusLost: false, windowChanged: false, cancelled: false)
+            }
             current = read()
             if let aborted = abortIfNeeded() {
                 return aborted
+            }
+            if outOfBudget() {
+                return SettledPoll(
+                    value: matches(current) ? nil : current,
+                    focusLost: false,
+                    windowChanged: false,
+                    cancelled: false
+                )
             }
         }
         return SettledPoll(value: current, focusLost: false, windowChanged: false, cancelled: false)
@@ -198,18 +239,22 @@ public enum TextReplaceOutcome: Equatable {
         expected: String,
         settleMs: Int,
         pollMs: Int,
+        deadlineMs: Int? = nil,
         readback: () -> String?,
         isSameFocus: () -> Bool = { true },
         isWindowValid: () -> Bool = { true },
         isCancelled: () -> Bool = { false },
         nowMs: () -> Int = { Int(HostUptimeClock().nowNs() / 1_000_000) },
         sleepMs: (Int) -> Void = { ms in
-            if ms > 0 { usleep(useconds_t(ms * 1_000)) }
+            if ms > 0 {
+                SemaphoreSleeper().sleep(untilNs: HostUptimeClock().nowNs() &+ UInt64(ms) * 1_000_000)
+            }
         }
     ) -> SettledReadback {
         let settled = settlePoll(
             settleMs: settleMs,
             pollMs: pollMs,
+            deadlineMs: deadlineMs,
             read: readback,
             matches: { $0 == expected },
             isSameFocus: isSameFocus,

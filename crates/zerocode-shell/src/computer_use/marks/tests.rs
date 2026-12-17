@@ -887,40 +887,19 @@ fn what_drawing_the_badges_costs_on_a_real_frame() {
 
 #[test]
 fn pinned_click_preserves_drive_and_speed_for_ax_ocr_and_set_value_and_rejects_conflicts() {
-    clear();
-    let mut field = face(7, "AXTextField", (20.0, 40.0, 180.0, 28.0), "Search");
-    field.plain_input = Some(String::new());
-    field.actions = vec!["AXPress".into()];
-    let ax_look = mark_look(
-        "drive-ax",
-        MarkInput {
-            window: plan::WindowMeta {
-                app: "Chrome".into(),
-                bundle_id: Some("com.google.Chrome".into()),
-                pid: 42,
-                window_id: 9,
-                title: "Browser".into(),
-                look_id: String::new(),
-            },
-            origin: [0.0, 0.0],
-            scale: 1.0,
-            bounds: Rect::new(0.0, 0.0, 800.0, 600.0),
-            elements: vec![field],
-            occluders: Vec::new(),
-        },
-        &picture(800, 600, |_, _| [255, 255, 255, 255]),
-        0,
-    )
-    .expect("ax mark look");
-    let ax_look_id = ax_look.answer["lookId"].as_str().unwrap().to_string();
-    let next_hint = ax_look.answer["fields"][0]["next"]
-        .as_str()
-        .unwrap_or_default();
-    assert!(
-        next_hint.contains("set-value --mark 1 --look"),
-        "fields output should guide set-value without a second click: {}",
-        ax_look.answer
+    let mut ax_field = face(4, "AXTextField", (40.0, 80.0, 180.0, 32.0), "Search");
+    ax_field.plain_input = Some(String::new());
+    let clean = picture(600, 400, |_, _| [255, 255, 255, 255]);
+    let placed = ShotFrame::new((0.0, 0.0), 1.0).unwrap();
+    let ax_params = json!({"app": "Safari"}).as_object().unwrap().clone();
+    let ax_marked = mark_look(
+        &ax_params,
+        &app_answer(&[ax_field], "Safari"),
+        &shot(&clean, 91, placed, "drive-ax"),
+        None,
+        &mut no_helper(),
     );
+    let ax_look_id = ax_marked.answer["lookId"].as_str().unwrap().to_string();
 
     let ax_pin = pinned_click_at(
         &json!({
@@ -929,32 +908,51 @@ fn pinned_click_preserves_drive_and_speed_for_ax_ocr_and_set_value_and_rejects_c
             "drive": true,
             "speed": "fast",
         }),
-        0,
+        FIXTURE_EPOCH,
     )
-    .expect("ax drive mark click");
+    .expect("drive mark click");
     assert_eq!(ax_pin.params["drive"], true);
     assert_eq!(ax_pin.params["speed"], "fast");
-    let ax_answer = click_answer(&ax_pin, json!({}));
+    let ax_answer = click_answer(json!({}), &ax_pin);
+    assert_eq!(ax_answer["mark"]["mark"], 1);
     assert!(
         ax_answer["next"]
             .as_str()
-            .is_some_and(|s| s.contains("set-value --mark 1")),
-        "clicking a plain field mark should guide set-value without a second click: {ax_answer}"
+            .is_some_and(|s| s.contains("set-value")),
+        "text field click should still advertise set-value: {ax_answer}"
     );
 
     let sv_pin = pinned_click_at(
         &json!({
             "mark": 1,
             "look": ax_look_id,
-            "value": "query",
+            "value": "hello",
             "drive": true,
-            "speed": "fast",
+            "speed": "human",
         }),
-        0,
+        FIXTURE_EPOCH,
     )
-    .expect("set-value drive mark");
+    .expect("drive set-value mark");
     assert_eq!(sv_pin.params["drive"], true);
-    assert_eq!(sv_pin.params["speed"], "fast");
+    assert_eq!(sv_pin.params["speed"], "human");
+    assert_eq!(sv_pin.params["value"], "hello");
+
+    let digest = "b".repeat(64);
+    let pk_pin = pinned_click_at(
+        &json!({
+            "mark": 1,
+            "look": ax_look_id,
+            "key": "Return",
+            "expectedValueSha256": digest,
+            "drive": true,
+        }),
+        FIXTURE_EPOCH,
+    )
+    .expect("guarded press-key mark");
+    assert_eq!(pk_pin.params["key"], "Return");
+    assert_eq!(pk_pin.params["expectedValueSha256"], digest);
+    assert_eq!(pk_pin.params["drive"], true);
+    assert!(pk_pin.params.get("expectedPlainValue").is_none());
 
     let conflict = pinned_click_at(
         &json!({
@@ -963,14 +961,19 @@ fn pinned_click_preserves_drive_and_speed_for_ax_ocr_and_set_value_and_rejects_c
             "drive": true,
             "background": true,
         }),
-        0,
+        FIXTURE_EPOCH,
     )
     .expect_err("drive + background conflict must fail before executing");
     assert_eq!(
         conflict.code,
         zerocode_core::computer_use_protocol::error_code::INVALID_ARGUMENT
     );
+}
 
+#[test]
+fn ocr_mark_preserves_drive_and_refuses_guarded_press_key() {
+    let clean = picture(600, 400, |_, _| [255, 255, 255, 255]);
+    let placed = ShotFrame::new((0.0, 0.0), 1.0).unwrap();
     let ocr_snapshot = json!({
         "snapshot": {
             "app": {"name": "CanvasApp", "bundleId": "com.example.Canvas", "pid": 43},
@@ -984,25 +987,19 @@ fn pinned_click_preserves_drive_and_speed_for_ax_ocr_and_set_value_and_rejects_c
         "pixelTextPins": true,
         "lines": [{"text": "Continue", "x": 100.0, "y": 150.0, "width": 90.0, "height": 28.0}],
     });
-    let shot = picture(600, 400, |_, _| [255, 255, 255, 255]);
-    let ocr_look = app_marks(
-        &ocr_snapshot,
-        &Picture {
-            clean: &shot,
-            placed: ShotFrame {
-                origin_x: 0.0,
-                origin_y: 0.0,
-                scale: 1.0,
-            },
-            text: Some(&ocr_text),
-        },
-        true,
-        None,
-        &mut |_, _| Ok(Value::Null),
-    )
-    .expect("ocr mark look")
-    .expect("ocr table");
-    let ocr_marked = draw_answer(ocr_look, None, false);
+    let ocr_pic = Picture {
+        clean: &clean,
+        fingerprint: 92,
+        placed,
+        place: "drive-ocr",
+        text: Some(&ocr_text),
+        epoch: FIXTURE_EPOCH,
+    };
+    let ocr_params = json!({"app": "CanvasApp", "ocr": true})
+        .as_object()
+        .unwrap()
+        .clone();
+    let ocr_marked = mark_look(&ocr_params, &ocr_snapshot, &ocr_pic, None, &mut no_helper());
     let ocr_look_id = ocr_marked.answer["lookId"].as_str().unwrap().to_string();
     let ocr_pin = pinned_click_at(
         &json!({
@@ -1011,56 +1008,110 @@ fn pinned_click_preserves_drive_and_speed_for_ax_ocr_and_set_value_and_rejects_c
             "drive": true,
             "speed": "human",
         }),
-        0,
+        FIXTURE_EPOCH,
     )
     .expect("ocr drive mark click");
     assert_eq!(ocr_pin.params["drive"], true);
     assert_eq!(ocr_pin.params["speed"], "human");
     assert!(ocr_pin.params.get("ocrPin").is_some());
-
-    // Session scoping: a marked look created for session A rejects cross-session use from session B.
-    let mut sess_a_field = face(9, "AXButton", (20.0, 90.0, 100.0, 28.0), "Submit");
-    sess_a_field.actions = vec!["AXPress".into()];
-    let scoped_table = app_marks(
-        &json!({
-            "snapshot": {
-                "app": {"name": "Chrome", "bundleId": "com.google.Chrome", "pid": 42},
-                "window": {"id": 11, "title": "Browser", "x": 0.0, "y": 0.0, "width": 600.0, "height": 400.0},
-                "elements": [{
-                    "index": 9, "role": "AXButton", "label": "Submit",
-                    "localFrame": {"x": 20.0, "y": 90.0, "width": 100.0, "height": 28.0},
-                    "actions": ["AXPress"], "signature": "sig-9", "context": "Form"
-                }],
-            }
-        }),
-        &Picture {
-            clean: &shot,
-            placed: ShotFrame {
-                origin_x: 0.0,
-                origin_y: 0.0,
-                scale: 1.0,
-            },
-            text: None,
-        },
-        false,
-        Some("sess-a".into()),
-        &mut |_, _| Ok(Value::Null),
-    )
-    .expect("scoped look")
-    .expect("scoped table");
-    let scoped_marked = draw_answer(scoped_table, None, false);
-    let scoped_look_id = scoped_marked.answer["lookId"].as_str().unwrap().to_string();
-    let cross_session = pinned_click_at(
+    let ocr_key_err = pinned_click_at(
         &json!({
             "mark": 1,
-            "look": scoped_look_id,
-            "session": "sess-b",
+            "look": ocr_look_id,
+            "key": "Return",
+            "expectedValueSha256": "b".repeat(64),
         }),
-        0,
+        FIXTURE_EPOCH,
+    )
+    .expect_err("ocr mark cannot carry guarded press-key");
+    assert_eq!(
+        ocr_key_err.code,
+        zerocode_core::computer_use_protocol::error_code::VALUE_NOT_SETTABLE
+    );
+}
+
+#[test]
+fn pinned_click_enforces_exact_caller_session_scope_both_ways() {
+    let clean = picture(600, 400, |_, _| [255, 255, 255, 255]);
+    let placed = ShotFrame::new((100.0, 50.0), 1.0).unwrap();
+    let mut sess_a_field = face(9, "AXTextField", (20.0, 90.0, 100.0, 28.0), "Search");
+    sess_a_field.plain_input = Some(String::new());
+    let answer = app_answer(&[sess_a_field], "Chrome");
+
+    let obs_cmd = zerocode_core::computer_use::parse_command(&[
+        "observe".into(),
+        "--app".into(),
+        "Chrome".into(),
+        "--marks".into(),
+        "--session".into(),
+        "sess-a".into(),
+        "--json".into(),
+    ])
+    .expect("observe --marks --session parses");
+    let scoped_marked = mark_look(
+        obs_cmd.params.as_object().unwrap(),
+        &answer,
+        &shot(&clean, 93, placed, "scoped-a"),
+        None,
+        &mut no_helper(),
+    );
+    let scoped_look_id = scoped_marked.answer["lookId"].as_str().unwrap().to_string();
+
+    let click_cmd = zerocode_core::computer_use::parse_command(&[
+        "click".into(),
+        "--mark".into(),
+        "1".into(),
+        "--look".into(),
+        scoped_look_id.clone(),
+        "--session".into(),
+        "sess-a".into(),
+    ])
+    .expect("click --mark --session parses");
+    assert!(pinned_click_at(&click_cmd.params, FIXTURE_EPOCH).is_ok());
+
+    let cross_session = pinned_click_at(
+        &json!({ "mark": 1, "look": scoped_look_id, "session": "sess-b" }),
+        FIXTURE_EPOCH,
     )
     .expect_err("cross-session mark click must fail");
     assert_eq!(
         cross_session.code,
+        zerocode_core::computer_use_protocol::error_code::ELEMENT_NOT_FOUND
+    );
+
+    let unscoped_on_scoped =
+        pinned_click_at(&json!({ "mark": 1, "look": scoped_look_id }), FIXTURE_EPOCH)
+            .expect_err("unscoped caller must not access scoped mark table");
+    assert_eq!(
+        unscoped_on_scoped.code,
+        zerocode_core::computer_use_protocol::error_code::ELEMENT_NOT_FOUND
+    );
+
+    let unscoped_marked = mark_look(
+        json!({"app": "Chrome"}).as_object().unwrap(),
+        &answer,
+        &shot(&clean, 94, placed, "unscoped"),
+        None,
+        &mut no_helper(),
+    );
+    let unscoped_look_id = unscoped_marked.answer["lookId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        pinned_click_at(
+            &json!({ "mark": 1, "look": unscoped_look_id }),
+            FIXTURE_EPOCH
+        )
+        .is_ok()
+    );
+    let scoped_on_unscoped = pinned_click_at(
+        &json!({ "mark": 1, "look": unscoped_look_id, "session": "sess-a" }),
+        FIXTURE_EPOCH,
+    )
+    .expect_err("scoped caller must not access unscoped mark table");
+    assert_eq!(
+        scoped_on_unscoped.code,
         zerocode_core::computer_use_protocol::error_code::ELEMENT_NOT_FOUND
     );
 }

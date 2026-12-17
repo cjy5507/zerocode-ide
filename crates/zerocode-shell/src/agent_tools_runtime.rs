@@ -8430,7 +8430,7 @@ pub(super) fn answer_computer_command_with(
         })
     } else if matches!(
         command.method,
-        ComputerMethod::Click | ComputerMethod::SetValue
+        ComputerMethod::Click | ComputerMethod::SetValue | ComputerMethod::PressKey
     ) && command.params.get("mark").is_some()
     {
         click_by_mark(&command, asking, workspace)
@@ -8572,7 +8572,11 @@ fn click_by_mark(
     let mark = computer_use::marks::pinned_click(&command.params)?;
     let resolved = command_for_mark(command, serde_json::Value::Object(mark.params.clone()));
     let mut press = || call_with_the_persons_last_step(&resolved, asking, &mut computer_use::call);
-    if command.method == zerocode_core::computer_use::ComputerMethod::SetValue {
+    if matches!(
+        command.method,
+        zerocode_core::computer_use::ComputerMethod::SetValue
+            | zerocode_core::computer_use::ComputerMethod::PressKey
+    ) {
         return press()
             .map(|answer| computer_use::marks::click_answer(answer, &mark))
             .map_err(|error| computer_use::marks::click_refusal(error, &mark));

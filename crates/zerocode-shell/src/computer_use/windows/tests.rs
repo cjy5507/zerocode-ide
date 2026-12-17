@@ -1288,3 +1288,32 @@ fn perf_baseline() {
         std::fs::write(path, json).expect("write the perf report");
     }
 }
+
+#[test]
+fn semantic_click_resolves_unique_button_and_blocks_unsupported_or_guarded_before_motion() {
+    with_fixture(|provider, fixture| {
+        let unsupported = provider
+            .handle("click", json!({ "app": fixture.app_query(), "text": "OK" }))
+            .expect_err("Windows click must reject --text");
+        assert_eq!(
+            unsupported.code,
+            zerocode_core::computer_use_protocol::error_code::ACTION_NOT_SUPPORTED
+        );
+
+        let guarded = provider
+            .handle(
+                "click",
+                json!({
+                    "app": fixture.app_query(),
+                    "label": "OK",
+                    "role": "button",
+                    "confirmGuard": { "payment": ["ok"] },
+                }),
+            )
+            .expect_err("confirmGuard on matching actual label must fail closed before click");
+        assert_eq!(
+            guarded.code,
+            zerocode_core::computer_use_protocol::error_code::CONFIRMATION_REQUIRED
+        );
+    });
+}

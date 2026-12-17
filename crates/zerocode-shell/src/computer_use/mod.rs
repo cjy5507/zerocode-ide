@@ -235,6 +235,11 @@ pub fn call(method: &str, params: Value) -> Result<Value, ComputerUseError> {
             session.supports_background(),
             params,
         )?;
+        zerocode_core::computer_use_protocol::execution::require_guarded_key_support(
+            session.supports_guarded_key_delivery(),
+            method,
+            params,
+        )?;
     }
     surface_execution::record_provider(session_epoch());
     // ZeroCode's own window under a point the request presses at — or a

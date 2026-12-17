@@ -397,6 +397,26 @@ pub fn require_support(supported: bool, params: &Map<String, Value>) -> Result<(
     Ok(())
 }
 
+/// Guarded search key delivery binds `pressKey` to a pinned element, live focus,
+/// and exact non-secret text digest at keystroke delivery. An older helper that
+/// does not advertise `guardedKeyDelivery` must fail closed rather than sending
+/// an ordinary Return.
+pub fn require_guarded_key_support(
+    supported: bool,
+    method: &str,
+    params: &Map<String, Value>,
+) -> Result<(), ProviderError> {
+    let guarded = method == "pressKey"
+        && (params.contains_key("expectedValueSha256") || params.contains_key("elementIndex"));
+    if guarded && !supported {
+        return Err(ProviderError::new(
+            error_code::UNSUPPORTED_CAPABILITY,
+            "the provider has not advertised guarded key delivery; no key was sent",
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -946,6 +966,44 @@ mod tests {
         assert!(require_support(true, params.as_object().unwrap()).is_ok());
         assert!(validate("mouseClick", &Map::new()).is_ok());
         assert!(require_support(false, &Map::new()).is_ok());
+        assert!(
+            require_guarded_key_support(
+                false,
+                "pressKey",
+                json!({"key": "Return", "expectedValueSha256": "a".repeat(64)})
+                    .as_object()
+                    .unwrap()
+            )
+            .is_err()
+        );
+        assert!(
+            require_guarded_key_support(
+                false,
+                "pressKey",
+                json!({"key": "Return", "elementIndex": 2})
+                    .as_object()
+                    .unwrap()
+            )
+            .is_err()
+        );
+        assert!(
+            require_guarded_key_support(
+                true,
+                "pressKey",
+                json!({"key": "Return", "expectedValueSha256": "a".repeat(64)})
+                    .as_object()
+                    .unwrap()
+            )
+            .is_ok()
+        );
+        assert!(
+            require_guarded_key_support(
+                false,
+                "pressKey",
+                json!({"key": "Return"}).as_object().unwrap()
+            )
+            .is_ok()
+        );
     }
 
     #[test]

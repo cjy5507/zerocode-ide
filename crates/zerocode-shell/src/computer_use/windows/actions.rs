@@ -17,6 +17,8 @@
 //! through over a window the target owns, and the focus check lets keys go
 //! with the target in front, but neither says the target took them.
 
+use std::collections::BTreeMap;
+
 use serde_json::{Map, Value};
 use windows::Win32::UI::Accessibility::IUIAutomationElement;
 use zerocode_core::computer_use_protocol::click_plan::MAX_CLICK_COUNT;
@@ -28,7 +30,10 @@ use zerocode_core::computer_use_protocol::keys::{
 };
 use zerocode_core::computer_use_protocol::marks::Pin;
 use zerocode_core::computer_use_protocol::params;
-use zerocode_core::computer_use_protocol::render::{pretty_action, preview};
+use zerocode_core::computer_use_protocol::render::{
+    RenderedRecord, SemanticClickError, SemanticClickQuery, pretty_action, preview,
+    resolve_semantic_click,
+};
 use zerocode_core::computer_use_protocol::text_field::{ReplaceOutcome, replace_selection};
 use zerocode_core::computer_use_protocol::validate::{
     MouseButton, ScrollDirection, SecretEntryFacts, SecretEntryVerdict, positive_integer,
@@ -196,16 +201,42 @@ impl Provider {
         // Refused before anything moves: a modifier the platform will not
         // hold must not cost a window its foreground.
         input::click_modifier_keys(&modifiers)?;
+        let semantic_index = prepare_semantic_click(params, &snapshot.records, snapshot.truncated)?;
+        let target_index = if let Some(index) = semantic_index {
+            let (record, element) = snapshot.element(index)?;
+            let centre = snapshot.center_of(record).ok_or_else(|| {
+                ProviderError::new(
+                    error_code::ELEMENT_NOT_CLICKABLE,
+                    format!("element {index} has no clickable frame"),
+                )
+            })?;
+            if !self.client.on_top(element, centre)? {
+                return Err(ProviderError::new(
+                    error_code::ELEMENT_NOT_FOUND,
+                    format!("element {index} is covered at its centre; run get-app-state again"),
+                ));
+            }
+            let actual_label = record.name.as_deref().or(record.placeholder.as_deref());
+            check_confirm_guard(params, actual_label)?;
+            Some(index)
+        } else if let Some(index) = params::optional_index(params, "elementIndex")? {
+            let (record, _) = snapshot.element(index)?;
+            let actual_label = record.name.as_deref().or(record.placeholder.as_deref());
+            check_confirm_guard(params, actual_label)?;
+            Some(index)
+        } else {
+            None
+        };
         // A click into the target makes the next keyboard action safe, on
         // either road.
         let (drive, fast) = drive_flags(params);
         self.sent_by(Road::Raise);
         desktop_windows::bring_to_front(&snapshot.window);
-        if let Some(index) = params::optional_index(params, "elementIndex")? {
+        if let Some(index) = target_index {
             let (record, element) = snapshot.element(index)?;
             // A click by a mark's number presses only what a person would hit
             // there: the control, on top at its centre, its window in front.
-            if Pin::from_params(params)?.is_some() {
+            if semantic_index.is_none() && Pin::from_params(params)?.is_some() {
                 let centre = snapshot.center_of(record).ok_or_else(|| {
                     ProviderError::new(
                         error_code::ELEMENT_NOT_CLICKABLE,
@@ -650,5 +681,245 @@ impl Provider {
         input::drag(start, end, drive, fast)?;
         self.sent_by(Road::Drag);
         Ok(ActionMetadata::new(ActionPath::Synthetic))
+    }
+}
+
+fn prepare_semantic_click<H>(
+    params: &Map<String, Value>,
+    records: &BTreeMap<usize, RenderedRecord<H>>,
+    truncated: bool,
+) -> Result<Option<usize>, ProviderError> {
+    let has_text = params.contains_key("text");
+    let has_ocr = params.get("ocr").and_then(Value::as_bool) == Some(true);
+    let has_label = params.contains_key("label");
+    let has_role = params.contains_key("role");
+    if !has_text && !has_ocr && !has_label && !has_role {
+        return Ok(None);
+    }
+    if params.contains_key("elementIndex") || params.contains_key("x") || params.contains_key("y") {
+        return Err(ProviderError::invalid_argument(
+            "semantic click cannot be combined with elementIndex or coordinates",
+        ));
+    }
+    if has_text || has_ocr {
+        return Err(ProviderError::new(
+            error_code::ACTION_NOT_SUPPORTED,
+            "Windows click does not support --text or --ocr; target a control by --label and/or --role, --mark --look, or --element-index",
+        ));
+    }
+    let label = match params.get("label") {
+        Some(value) => Some(
+            value
+                .as_str()
+                .ok_or_else(|| ProviderError::invalid_argument("label must be a string"))?,
+        ),
+        None => None,
+    };
+    let role = match params.get("role") {
+        Some(value) => Some(
+            value
+                .as_str()
+                .ok_or_else(|| ProviderError::invalid_argument("role must be a string"))?,
+        ),
+        None => None,
+    };
+    resolve_semantic_click(records, truncated, SemanticClickQuery { label, role }).map(Some).map_err(
+        |err| match err {
+            SemanticClickError::InvalidQuery(msg) => ProviderError::invalid_argument(msg),
+            SemanticClickError::Truncated => ProviderError::new(
+                error_code::ELEMENT_NOT_FOUND,
+                "the snapshot tree was truncated; observe a narrower target or click by --element-index",
+            ),
+            SemanticClickError::NotFound => ProviderError::new(
+                error_code::ELEMENT_NOT_FOUND,
+                "no control in the current window matched the requested label/role",
+            ),
+            SemanticClickError::Ambiguous(count) => ProviderError::new(
+                error_code::AMBIGUOUS_TARGET,
+                format!(
+                    "{count} controls matched the requested label/role; refine the query or click by --element-index"
+                ),
+            ),
+            SemanticClickError::NotActionable(idx) => ProviderError::new(
+                error_code::ELEMENT_NOT_CLICKABLE,
+                format!("matching element {idx} is not an actionable control"),
+            ),
+            SemanticClickError::Disabled(idx) => ProviderError::new(
+                error_code::ELEMENT_NOT_CLICKABLE,
+                format!("matching element {idx} is disabled"),
+            ),
+            SemanticClickError::Hidden(idx) => ProviderError::new(
+                error_code::ELEMENT_NOT_CLICKABLE,
+                format!("matching element {idx} is hidden or off-screen"),
+            ),
+        },
+    )
+}
+
+fn match_guard_words(
+    lower: &str,
+    kind: &str,
+    words_val: &Value,
+    label: &str,
+) -> Result<(), ProviderError> {
+    let Some(words) = words_val.as_array() else {
+        return Err(ProviderError::new(
+            error_code::CONFIRMATION_REQUIRED,
+            "invalid confirmation guard list; press cancelled",
+        ));
+    };
+    for word in words {
+        let Some(w) = word.as_str() else {
+            return Err(ProviderError::new(
+                error_code::CONFIRMATION_REQUIRED,
+                "invalid confirmation guard entry; press cancelled",
+            ));
+        };
+        if !w.is_empty() && lower.contains(&w.to_lowercase()) {
+            return Err(ProviderError::new(
+                error_code::CONFIRMATION_REQUIRED,
+                format!("{kind}: {label}"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn check_confirm_guard(
+    params: &Map<String, Value>,
+    actual_label: Option<&str>,
+) -> Result<(), ProviderError> {
+    if params.get("confirmed").and_then(Value::as_bool) == Some(true) {
+        if let Some(expected) = params.get("confirmedTarget").and_then(Value::as_str)
+            && actual_label.map(str::trim).filter(|s| !s.is_empty()) != Some(expected.trim())
+        {
+            return Err(ProviderError::new(
+                error_code::ELEMENT_NOT_FOUND,
+                "the control label changed after confirmation; press cancelled",
+            ));
+        }
+        return Ok(());
+    }
+    if let Some(confirming) = params.get("confirming").and_then(Value::as_str) {
+        return Err(ProviderError::new(
+            error_code::CONFIRMATION_REQUIRED,
+            format!("{confirming}: {}", actual_label.unwrap_or("control")),
+        ));
+    }
+    if let Some(guard_val) = params.get("confirmGuard") {
+        let Some(guard) = guard_val.as_object() else {
+            return Err(ProviderError::new(
+                error_code::CONFIRMATION_REQUIRED,
+                "invalid confirmation guard; press cancelled",
+            ));
+        };
+        let Some(label) = actual_label.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Err(ProviderError::new(
+                error_code::CONFIRMATION_REQUIRED,
+                "cannot verify confirmation safety on an unlabeled control",
+            ));
+        };
+        let lower = label.to_lowercase();
+        let ordered_kinds = ["payment", "transfer", "delete"];
+        for kind in ordered_kinds {
+            if let Some(words_val) = guard.get(kind) {
+                match_guard_words(&lower, kind, words_val, label)?;
+            }
+        }
+        for (kind, words_val) in guard {
+            if !ordered_kinds.contains(&kind.as_str()) {
+                match_guard_words(&lower, kind, words_val, label)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use zerocode_core::computer_use_protocol::render::Rect;
+
+    #[test]
+    fn semantic_click_and_confirm_guard_fail_closed_before_motion() {
+        let mut records = BTreeMap::new();
+        let rect = Some(Rect::new(10.0, 20.0, 100.0, 32.0));
+        records.insert(
+            1,
+            RenderedRecord {
+                index: 1,
+                handle: 1,
+                local_frame: rect,
+                actions: vec!["Invoke".into()],
+                signature: "AXButton:1".into(),
+                role: "AXButton".into(),
+                name: Some("Pay now".into()),
+                placeholder: None,
+                plain_input: None,
+                traits: Vec::new(),
+                visible: rect,
+                context: None,
+            },
+        );
+
+        let params = json!({ "label": "Pay now", "role": "button" })
+            .as_object()
+            .unwrap()
+            .clone();
+        assert_eq!(
+            prepare_semantic_click(&params, &records, false).unwrap(),
+            Some(1)
+        );
+
+        let text_params = json!({ "text": "Pay now" }).as_object().unwrap().clone();
+        assert_eq!(
+            prepare_semantic_click(&text_params, &records, false)
+                .unwrap_err()
+                .code,
+            error_code::ACTION_NOT_SUPPORTED
+        );
+
+        let guard = json!({
+            "confirmGuard": { "payment": ["pay"], "delete": ["delete"] }
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        assert_eq!(
+            check_confirm_guard(&guard, Some("Pay now"))
+                .unwrap_err()
+                .code,
+            error_code::CONFIRMATION_REQUIRED
+        );
+        assert_eq!(
+            check_confirm_guard(&guard, None).unwrap_err().code,
+            error_code::CONFIRMATION_REQUIRED
+        );
+
+        let confirmed_ok = json!({
+            "confirmed": true,
+            "confirmedTarget": "Pay now",
+            "confirmGuard": { "payment": ["pay"] }
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        assert!(check_confirm_guard(&confirmed_ok, Some("Pay now")).is_ok());
+
+        let confirmed_changed = json!({
+            "confirmed": true,
+            "confirmedTarget": "Save draft",
+            "confirmGuard": { "payment": ["pay"] }
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        assert_eq!(
+            check_confirm_guard(&confirmed_changed, Some("Pay now"))
+                .unwrap_err()
+                .code,
+            error_code::ELEMENT_NOT_FOUND
+        );
     }
 }

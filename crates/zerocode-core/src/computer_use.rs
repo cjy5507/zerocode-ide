@@ -4490,6 +4490,7 @@ fn parse_flags(
         ("l1", "l1"),
         ("after-text", "afterText"),
         ("flow-check", "flowCheck"),
+        ("expected-sha256", "expectedValueSha256"),
         (FLOW_SHA256_FLAG, FLOW_SHA256_PARAM),
         ("every", "every"),
         ("at", "at"),
@@ -4886,7 +4887,24 @@ pub(crate) fn allowed(method: ComputerMethod) -> &'static [&'static str] {
             "no-screenshot",
             "text",
         ],
-        ComputerMethod::PressKey | ComputerMethod::Hotkey => &[
+        ComputerMethod::PressKey => &[
+            "background",
+            "drive",
+            "json",
+            "app",
+            "worktree",
+            "session",
+            "window-id",
+            "window-index",
+            "restore-window",
+            "no-screenshot",
+            "key",
+            "confirming",
+            "mark",
+            "look",
+            "expected-sha256",
+        ],
+        ComputerMethod::Hotkey => &[
             "background",
             "drive",
             "json",
@@ -5170,7 +5188,10 @@ fn validate(
         return Err("use either --window-id or --window-index, not both".into());
     }
     // A mark names its own app and window: the look it was drawn on.
-    let by_mark = matches!(method, ComputerMethod::Click | ComputerMethod::SetValue) && has("mark");
+    let by_mark = matches!(
+        method,
+        ComputerMethod::Click | ComputerMethod::SetValue | ComputerMethod::PressKey
+    ) && has("mark");
     // A control named by what it reads is found on a fresh tree at the press.
     let by_query = method == ComputerMethod::Click && QUERY_CLICK_KEYS.iter().any(|key| has(key));
     // A method that offers `--pane` names its place that way instead of by an
@@ -5289,12 +5310,33 @@ fn validate(
                 return Err("--text may not be empty".into());
             }
         }
-        ComputerMethod::PressKey => validate_press_key(
-            params
+        ComputerMethod::PressKey => {
+            let key = params
                 .get("key")
                 .and_then(Value::as_str)
-                .ok_or("missing required --key")?,
-        )?,
+                .ok_or("missing required --key")?;
+            validate_press_key(key)?;
+            if by_mark {
+                validate_mark_click(params)?;
+                if !key.trim().eq_ignore_ascii_case("Return") {
+                    return Err("press-key --mark only supports --key Return".into());
+                }
+                let sha = params
+                    .get("expectedValueSha256")
+                    .and_then(Value::as_str)
+                    .ok_or("press-key --mark requires --expected-sha256")?;
+                if sha.len() != 64 || !sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+                    return Err("--expected-sha256 must be 64 lowercase hex characters".into());
+                }
+            } else {
+                if has("look") {
+                    return Err("--look requires --mark".into());
+                }
+                if has("expectedValueSha256") {
+                    return Err("--expected-sha256 requires --mark and --look".into());
+                }
+            }
+        }
         ComputerMethod::Hotkey => validate_hotkey(
             params
                 .get("key")
@@ -5737,8 +5779,6 @@ const MARK_CLICK_REFUSES: &[(&str, &str)] = &[
     ("elementIndex", "--element-index"),
     ("x", "--x"),
     ("y", "--y"),
-    ("session", "--session"),
-    ("worktree", "--worktree"),
     ("restoreWindow", "--restore-window"),
     ("text", "--text"),
     ("label", "--label"),
@@ -7833,8 +7873,16 @@ mod tests {
                 "--window-id",
             ),
             (
-                &["click", "--mark", "3", "--look", "L", "--session", "s"][..],
-                "--session",
+                &[
+                    "click",
+                    "--mark",
+                    "3",
+                    "--look",
+                    "L",
+                    "--session",
+                    MARK_SNAPSHOT_SESSION,
+                ][..],
+                MARK_SNAPSHOT_SESSION,
             ),
             (
                 &["click", "--app", "X", "--element-index", "2", "--look", "L"][..],
@@ -7844,6 +7892,17 @@ mod tests {
             let refused = parse_command(&words(argv)).unwrap_err();
             assert!(refused.contains(words_), "{argv:?}: {refused}");
         }
+        let scoped_mark = parse_command(&words(&[
+            "click",
+            "--mark",
+            "3",
+            "--look",
+            "L",
+            "--session",
+            "sess-1",
+        ]))
+        .unwrap();
+        assert_eq!(scoped_mark.params["session"], "sess-1");
         let marked =
             parse_command(&words(&["observe", "--app", "Mail", "--marks", "--diff"])).unwrap();
         assert_eq!(marked.params["marks"], true);
@@ -12815,12 +12874,12 @@ mod tests {
             "--drive".into(),
             "--commands".into(),
             json!([
+                ["key", "--key", "Return"],
+                ["wait", "--ms", "500"],
+                ["watch", "--until", "quiet", "--timeout-ms", "1500"],
+                ["activate", "--app", "Safari"],
                 ["click", "--app", "Safari", "--label", "Search"],
                 ["press-key", "--app", "Safari", "--key", "Return"],
-                ["wait", "--ms", "500"],
-                ["watch", "--until", "quiet"],
-                ["activate", "--app", "Safari"],
-                ["key", "--key", "Return"],
             ])
             .to_string(),
             "--json".into(),
@@ -12828,16 +12887,16 @@ mod tests {
         .expect("batch --drive parses");
         let steps = batch_steps(&parsed);
         assert!(
-            steps[0].iter().any(|w| w == "--drive"),
+            steps[4].iter().any(|w| w == "--drive"),
             "click gets --drive: {:?}",
-            steps[0]
+            steps[4]
         );
         assert!(
-            steps[1].iter().any(|w| w == "--drive"),
+            steps[5].iter().any(|w| w == "--drive"),
             "press-key gets --drive: {:?}",
-            steps[1]
+            steps[5]
         );
-        for (idx, step) in steps.iter().enumerate().skip(2) {
+        for (idx, step) in steps.iter().enumerate().take(4) {
             assert!(
                 !step.iter().any(|w| w == "--drive"),
                 "step {idx} must not receive --drive: {step:?}"
@@ -12894,5 +12953,179 @@ mod tests {
                 "explicit mark session must be rejected: {argv:?}"
             );
         }
+    }
+
+    #[test]
+    fn press_key_mark_requires_return_look_and_sha256_and_scoped_session_works() {
+        let digest = "a".repeat(64);
+        let ok = parse_command(&words(&[
+            "press-key",
+            "--mark",
+            "1",
+            "--look",
+            "77.1",
+            "--key",
+            "Return",
+            "--expected-sha256",
+            &digest,
+            "--session",
+            "sess-a",
+        ]))
+        .expect("guarded press-key parses");
+        assert_eq!(ok.method, ComputerMethod::PressKey);
+        assert_eq!(ok.params["mark"], 1);
+        assert_eq!(ok.params["look"], "77.1");
+        assert_eq!(ok.params["expectedValueSha256"], digest);
+        assert_eq!(ok.params["session"], "sess-a");
+        assert!(ok.params.get("value").is_none());
+
+        for bad in [
+            &[
+                "press-key",
+                "--mark",
+                "1",
+                "--look",
+                "77.1",
+                "--key",
+                "Return",
+            ][..],
+            &[
+                "press-key",
+                "--mark",
+                "1",
+                "--look",
+                "77.1",
+                "--key",
+                "Escape",
+                "--expected-sha256",
+                &digest,
+            ][..],
+            &[
+                "press-key",
+                "--mark",
+                "1",
+                "--look",
+                "77.1",
+                "--key",
+                "Return",
+                "--expected-sha256",
+                "not-hex",
+            ][..],
+            &[
+                "press-key",
+                "--app",
+                "Safari",
+                "--key",
+                "Return",
+                "--expected-sha256",
+                &digest,
+            ][..],
+        ] {
+            assert!(parse_command(&words(bad)).is_err(), "must reject: {bad:?}");
+        }
+    }
+
+    #[test]
+    fn walk_step_report_and_batch_answer_preserve_ide_wait_for_and_watch_receipts() {
+        let click_argv = words(&[
+            "click",
+            "--app",
+            "Fixture",
+            "--window-id",
+            "41",
+            "--x",
+            "10",
+            "--y",
+            "10",
+        ]);
+        let click_step = walk_step_report(
+            1,
+            &click_argv,
+            true,
+            Some(&json!({
+                "ok": true,
+                "result": {
+                    "action": { "targetWindowId": 41, "actedWindow": { "id": 41, "pid": 42 } },
+                    "snapshot": { "id": "snap-1", "window": { "id": 41 } }
+                }
+            })),
+            "",
+        );
+        let wait_for_argv = words(&[
+            "wait-for",
+            "--app",
+            "Fixture",
+            "--window-id",
+            "41",
+            "--text",
+            "Done",
+        ]);
+        let wait_for_step = |result: Value| {
+            walk_step_report(
+                2,
+                &wait_for_argv,
+                true,
+                Some(&json!({ "ok": true, "result": result })),
+                "",
+            )
+        };
+        let pos_answer = batch_answer(
+            vec![
+                click_step.clone(),
+                wait_for_step(json!({
+                    "satisfied": true, "absent": false, "looks": 1, "reads": 1,
+                    "elapsedMs": 15, "budgetMs": 5000, "budgetCapped": false,
+                    "matches": [{ "index": 3, "role": "AXStaticText", "label": "Done" }],
+                    "app": "Fixture", "window": { "id": 41, "title": "Main" }, "snapshotId": "snap-2"
+                })),
+            ],
+            2,
+            20,
+            false,
+        );
+        let steps = pos_answer["result"]["steps"].as_array().unwrap();
+        assert_eq!(steps[0]["result"]["snapshot"]["window"]["id"], 41);
+        assert_eq!(steps[1]["verb"], "wait-for");
+        assert_eq!(steps[1]["result"]["absent"], false);
+        assert_eq!(steps[1]["result"]["matches"].as_array().unwrap().len(), 1);
+        assert_eq!(steps[1]["result"]["app"], "Fixture");
+        assert_eq!(steps[1]["result"]["window"]["id"], 41);
+        assert_eq!(steps[1]["result"]["snapshotId"], "snap-2");
+
+        let neg_answer = batch_answer(
+            vec![
+                click_step.clone(),
+                wait_for_step(json!({
+                    "satisfied": true, "absent": true, "looks": 1, "reads": 1,
+                    "elapsedMs": 12, "budgetMs": 5000, "budgetCapped": false,
+                    "matches": [], "app": "OtherApp", "window": { "id": 99 }, "snapshotId": "snap-other"
+                })),
+            ],
+            2,
+            20,
+            false,
+        );
+        let neg_step = &neg_answer["result"]["steps"][1];
+        assert_eq!(neg_step["result"]["absent"], true);
+        assert_eq!(neg_step["result"]["matches"], json!([]));
+        assert_eq!(neg_step["result"]["app"], "OtherApp");
+        assert_eq!(neg_step["result"]["window"]["id"], 99);
+
+        let watch_argv = words(&["watch", "--until", "quiet", "--timeout-ms", "1500"]);
+        let watch_ok = walk_step_report(
+            2,
+            &watch_argv,
+            true,
+            Some(
+                &json!({ "ok": true, "result": { "satisfied": true, "until": "quiet", "elapsedMs": 45 } }),
+            ),
+            "",
+        );
+        let watch_answer = batch_answer(vec![click_step, watch_ok], 2, 50, false);
+        assert_eq!(watch_answer["result"]["steps"][1]["verb"], "watch");
+        assert_eq!(
+            watch_answer["result"]["steps"][1]["result"]["until"],
+            "quiet"
+        );
     }
 }

@@ -747,9 +747,8 @@ pub(super) fn pinned_click_at(params: &Value, epoch: u64) -> Result<PinnedClick,
             format!("no marked look {look} (a newer look replaced it, or the window restarted); look again with --marks"),
         )
     })?;
-    if let Some(caller_session) = params.as_object().and_then(caller_session)
-        && table.session.as_deref() != Some(caller_session.as_str())
-    {
+    let caller_session = params.as_object().and_then(caller_session);
+    if table.session.as_deref() != caller_session.as_deref() {
         return Err(ComputerUseError::new(
             error_code::ELEMENT_NOT_FOUND,
             format!("marked look {look} belongs to another session; look again with --marks"),
@@ -781,7 +780,8 @@ pub(super) fn pinned_click_at(params: &Value, epoch: u64) -> Result<PinnedClick,
                 table.marks.len()
             ))
         })?;
-    if params.get("value").is_some()
+    let is_guarded_key = params.get("expectedValueSha256").is_some() || params.get("key").is_some();
+    if (params.get("value").is_some() || is_guarded_key)
         && !table
             .fields
             .iter()
@@ -791,6 +791,40 @@ pub(super) fn pinned_click_at(params: &Value, epoch: u64) -> Result<PinnedClick,
             error_code::VALUE_NOT_SETTABLE,
             "the marked look did not read this control as a non-secret text field",
         ));
+    }
+    if is_guarded_key {
+        if table.pixels.contains_key(&placed.element_index) {
+            return Err(ComputerUseError::new(
+                error_code::UNSUPPORTED_CAPABILITY,
+                "guarded key delivery requires an accessibility-pinned field; no key was sent",
+            ));
+        }
+        if table.window.window_id == 0 {
+            return Err(ComputerUseError::new(
+                error_code::WINDOW_NOT_FOUND,
+                "guarded key delivery requires a positive pinned window id; no key was sent",
+            ));
+        }
+        let Some(key) = params.get("key").and_then(Value::as_str) else {
+            return Err(ComputerUseError::invalid_argument(
+                "guarded mark press-key requires --key Return",
+            ));
+        };
+        if !key.trim().eq_ignore_ascii_case("Return") {
+            return Err(ComputerUseError::invalid_argument(
+                "guarded mark press-key only supports --key Return",
+            ));
+        }
+        let Some(sha) = params.get("expectedValueSha256").and_then(Value::as_str) else {
+            return Err(ComputerUseError::invalid_argument(
+                "guarded mark press-key requires --expected-sha256",
+            ));
+        };
+        if sha.len() != 64 || !sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            return Err(ComputerUseError::invalid_argument(
+                "--expected-sha256 must be 64 lowercase hex characters",
+            ));
+        }
     }
     let mut helper = Map::new();
     helper.insert("app".into(), format!("pid:{}", table.window.pid).into());
@@ -837,6 +871,8 @@ pub(super) fn pinned_click_at(params: &Value, epoch: u64) -> Result<PinnedClick,
         "background",
         "drive",
         "speed",
+        "key",
+        "expectedValueSha256",
     ] {
         if let Some(value) = params.get(key) {
             helper.insert(key.into(), value.clone());

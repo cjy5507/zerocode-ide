@@ -220,5 +220,100 @@ final class TextReplaceOutcomeTests: XCTestCase {
         )
         XCTAssertEqual(immediateReads, 1)
         XCTAssertEqual(immediate, .init(value: "hello", focusLost: false, windowChanged: false, cancelled: false))
+
+        // A matching read that completes after the settle budget must NEVER verify.
+        var lateClockMs = 1_000
+        let lateMatch = TextReplaceOutcome.settleReadback(
+            expected: "hello",
+            settleMs: 100,
+            pollMs: 50,
+            readback: {
+                lateClockMs += 60
+                return lateClockMs >= 1_160 ? "hello" : "he"
+            },
+            nowMs: { lateClockMs },
+            sleepMs: { step in lateClockMs += step }
+        )
+        XCTAssertNotEqual(
+            TextReplaceOutcome.judge(setSucceeded: true, expected: "hello", settled: lateMatch),
+            .verified
+        )
+        XCTAssertNil(lateMatch.value)
+
+        // An initial read that runs past settleMs or past an explicit deadlineMs must NOT verify.
+        var expiredClock = 2_000
+        let expiredInitial = TextReplaceOutcome.settleReadback(
+            expected: "hello",
+            settleMs: 50,
+            pollMs: 25,
+            deadlineMs: 2_020,
+            readback: {
+                expiredClock += 30
+                return "hello"
+            },
+            nowMs: { expiredClock },
+            sleepMs: { _ in XCTFail("expired initial read must not sleep") }
+        )
+        XCTAssertNotEqual(
+            TextReplaceOutcome.judge(setSucceeded: true, expected: "hello", settled: expiredInitial),
+            .verified
+        )
+
+        // Already-expired deadlineMs fails before reading or marking verified.
+        var zeroReads = 0
+        let alreadyExpired = TextReplaceOutcome.settleReadback(
+            expected: "hello",
+            settleMs: 0,
+            pollMs: 0,
+            deadlineMs: 500,
+            readback: {
+                zeroReads += 1
+                return "hello"
+            },
+            nowMs: { 500 },
+            sleepMs: { _ in XCTFail("already expired deadline must not sleep") }
+        )
+        XCTAssertEqual(zeroReads, 0)
+        XCTAssertNotEqual(
+            TextReplaceOutcome.judge(setSucceeded: true, expected: "hello", settled: alreadyExpired),
+            .verified
+        )
+
+        // Focus loss or cancellation on the last read (even when settleMs == 0) aborts and clears value.
+        var focusOnLastRead = true
+        let lostOnLast = TextReplaceOutcome.settleReadback(
+            expected: "hello",
+            settleMs: 0,
+            pollMs: 0,
+            readback: {
+                focusOnLastRead = false
+                return "hello"
+            },
+            isSameFocus: { focusOnLastRead }
+        )
+        XCTAssertTrue(lostOnLast.focusLost)
+        XCTAssertNil(lostOnLast.value)
+        XCTAssertNotEqual(
+            TextReplaceOutcome.judge(setSucceeded: true, expected: "hello", settled: lostOnLast),
+            .verified
+        )
+
+        var cancelledOnLastRead = false
+        let cancelledOnLast = TextReplaceOutcome.settleReadback(
+            expected: "hello",
+            settleMs: 0,
+            pollMs: 0,
+            readback: {
+                cancelledOnLastRead = true
+                return "hello"
+            },
+            isCancelled: { cancelledOnLastRead }
+        )
+        XCTAssertTrue(cancelledOnLast.cancelled)
+        XCTAssertNil(cancelledOnLast.value)
+        XCTAssertNotEqual(
+            TextReplaceOutcome.judge(setSucceeded: true, expected: "hello", settled: cancelledOnLast),
+            .verified
+        )
     }
 }

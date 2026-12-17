@@ -2202,7 +2202,10 @@ fn first_look(inputs: &[&ComputerInput], ctx: &ToolContext, road: &ComputerRoad)
 fn acted_in(acts: &[&ComputerInput], ctx: &ToolContext) -> Option<ComputerTarget> {
     acts.iter()
         .rev()
-        .filter(|act| act.action.trim() != QUIT_ACTION && !timed_wait(act.action.trim()))
+        .filter(|act| {
+            let action = act.action.trim();
+            action != QUIT_ACTION && crate::computer_tools::acts(action)
+        })
         .find_map(|act| target_of(act))
         .or_else(|| ctx.computer_observed_target())
 }
@@ -2424,6 +2427,14 @@ fn apply_batch_step_defaults(
     Ok(())
 }
 
+fn result_app_name(result: &Value) -> Option<&str> {
+    let app = result.get("app")?;
+    app.as_str()
+        .or_else(|| app.get("name").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
 fn batch_already_settled(
     steps: &[ComputerInput],
     reports: &[Value],
@@ -2431,19 +2442,26 @@ fn batch_already_settled(
     refused: Option<&Value>,
     after_target: Option<&ComputerTarget>,
 ) -> bool {
-    if refused.is_some() || ran != steps.len() || steps.is_empty() {
+    if refused.is_some()
+        || ran != steps.len()
+        || steps.is_empty()
+        || reports.len() != steps.len()
+    {
         return false;
+    }
+    for (idx, (step, report)) in steps.iter().zip(reports.iter()).enumerate() {
+        let expected_n = u64::try_from(idx + 1).ok();
+        if report.get("n").and_then(Value::as_u64) != expected_n
+            || report.get("ok") != Some(&Value::Bool(true))
+            || report.get("verb").and_then(Value::as_str) != Some(step.action.trim())
+        {
+            return false;
+        }
     }
     let Some(last_step) = steps.last() else {
         return false;
     };
-    let Some(last_report) = reports.last() else {
-        return false;
-    };
-    if last_report.get("ok") != Some(&Value::Bool(true)) {
-        return false;
-    }
-    let Some(result) = last_report.get("result") else {
+    let Some(result) = reports.last().and_then(|r| r.get("result")) else {
         return false;
     };
     if result.get("satisfied") != Some(&Value::Bool(true)) {
@@ -2455,42 +2473,41 @@ fn batch_already_settled(
                 && result.get("until").and_then(Value::as_str) == Some("quiet")
         }
         "wait_for" => {
-            if last_step.absent == Some(true) || result.get("absent") == Some(&Value::Bool(true)) {
+            if last_step.absent == Some(true)
+                || last_step.window.is_some()
+                || result.get("absent") != Some(&Value::Bool(false))
+            {
+                return false;
+            }
+            let Some(matches) = result.get("matches").and_then(Value::as_array) else {
+                return false;
+            };
+            if matches.is_empty() {
                 return false;
             }
             let Some(step_app) = last_step.app.as_deref().map(str::trim).filter(|a| !a.is_empty()) else {
                 return false;
             };
-            let matches_nonempty = result
-                .get("matches")
-                .and_then(Value::as_array)
-                .map_or(true, |arr| !arr.is_empty());
-            if !matches_nonempty {
+            if let Some(res_app) = result_app_name(result)
+                && !res_app.eq_ignore_ascii_case(step_app)
+            {
                 return false;
             }
-            let result_wid = result.pointer("/window/id").and_then(Value::as_u64);
-            if let Some(target) = after_target {
-                if !step_app.eq_ignore_ascii_case(target.app.trim()) {
-                    return false;
-                }
-                if let Some(target_wid) = target.window_id {
-                    if let Some(step_wid) = last_step.window_id {
-                        if step_wid != target_wid {
-                            return false;
-                        }
-                    } else if result_wid != Some(target_wid) {
-                        return false;
-                    }
-                    if let Some(actual_wid) = result_wid {
-                        if actual_wid != target_wid {
-                            return false;
-                        }
-                    }
-                }
-            } else if last_step.window_id.is_none() && result_wid.is_none() {
+            let Some(target) = after_target else {
+                return false;
+            };
+            let Some(target_wid) = target.window_id.filter(|&id| id > 0) else {
+                return false;
+            };
+            if !step_app.eq_ignore_ascii_case(target.app.trim()) {
                 return false;
             }
-            true
+            if let Some(step_wid) = last_step.window_id
+                && step_wid != target_wid
+            {
+                return false;
+            }
+            result.pointer("/window/id").and_then(Value::as_u64) == Some(target_wid)
         }
         _ => false,
     }
@@ -7433,6 +7450,139 @@ printf '%s
             let obs_argv = std::fs::read_to_string(obs_path).unwrap();
             assert!(obs_argv.lines().any(|w| w == "--settle"), "case {idx} must still settle: {obs_argv}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn batch_settle_uses_actual_last_act_target_and_rejects_incomplete_or_mismatched_wait_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let (road, _) = fake_shim(dir.path());
+        let ctx = crate::tests::tool_context_outside_cwd_windows();
+
+        // 1) left_click on Fixture:41 followed by wait_for on OtherApp:99 -> looked_after must target Fixture:41 and keep --settle.
+        std::fs::write(
+            dir.path().join("batch"),
+            json!({
+                "ok": true,
+                "result": {
+                    "ran": 2,
+                    "of": 2,
+                    "steps": [
+                        {"n": 1, "verb": "click", "ok": true, "result": {"action": {"targetWindowId": 41}}},
+                        {"n": 2, "verb": "wait-for", "ok": true, "result": {"satisfied": true, "absent": false, "app": "OtherApp", "window": {"id": 99}, "matches": [{"index": 2}]}}
+                    ]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let out: Value = serde_json::from_str(
+            &run_computer(
+                &json!({
+                    "action": "batch",
+                    "steps": [
+                        {"action": "left_click", "app": "Fixture", "window_id": 41, "label": "Go"},
+                        {"action": "wait_for", "app": "OtherApp", "window_id": 99, "text": "Toast"}
+                    ]
+                }),
+                &ctx,
+                &road,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(out["looked_after"].get("waited_for_settle").is_none());
+        let obs_argv = std::fs::read_to_string(dir.path().join("argv-observe.1")).unwrap();
+        let obs_lines: Vec<&str> = obs_argv.lines().collect();
+        assert!(obs_lines.contains(&"--settle"), "{obs_argv}");
+        assert!(obs_lines.windows(2).any(|w| w == ["--app", "Fixture"]), "{obs_argv}");
+        assert!(obs_lines.windows(2).any(|w| w == ["--window-id", "41"]), "{obs_argv}");
+        assert!(!obs_lines.windows(2).any(|w| w == ["--app", "OtherApp"]), "{obs_argv}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn batch_settle_rejects_incomplete_ordered_or_mismatched_wait_for_and_keeps_explicit_settle() {
+        let dir = tempfile::tempdir().unwrap();
+        let (road, _) = fake_shim(dir.path());
+        let ctx = crate::tests::tool_context_outside_cwd_windows();
+
+        for (case_idx, bad_steps) in [
+            json!([
+                {"n": 1, "verb": "click", "ok": true, "result": {"action": {"targetWindowId": 41}}},
+                {"n": 2, "verb": "wait-for", "ok": true, "result": {"satisfied": true, "absent": false, "window": {"id": 41}}}
+            ]),
+            json!([
+                {"n": 1, "verb": "click", "ok": true, "result": {"action": {"targetWindowId": 41}}},
+                {"n": 2, "verb": "wait-for", "ok": true, "result": {"satisfied": true, "absent": false, "window": {"id": 41}, "matches": []}}
+            ]),
+            json!([
+                {"n": 1, "verb": "click", "ok": true, "result": {"action": {"targetWindowId": 41}}},
+                {"n": 2, "verb": "wait-for", "ok": true, "result": {"satisfied": true, "absent": false, "matches": [{"index": 5}]}}
+            ]),
+            json!([
+                {"n": 1, "verb": "click", "ok": true, "result": {"action": {"targetWindowId": 41}}},
+                {"n": 2, "verb": "wait-for", "ok": true, "result": {"satisfied": true, "absent": false, "app": "WrongApp", "window": {"id": 41}, "matches": [{"index": 5}]}}
+            ]),
+            json!([
+                {"n": 1, "verb": "click", "ok": true, "result": {"action": {"targetWindowId": 41}}},
+                {"n": 2, "verb": "wait-for", "ok": true, "result": {"satisfied": true, "window": {"id": 41}, "matches": [{"index": 5}]}}
+            ]),
+            json!([
+                {"n": 2, "verb": "wait-for", "ok": true, "result": {"satisfied": true, "absent": false, "window": {"id": 41}, "matches": [{"index": 5}]}},
+                {"n": 1, "verb": "click", "ok": true, "result": {"action": {"targetWindowId": 41}}}
+            ]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            std::fs::write(
+                dir.path().join("batch"),
+                json!({ "ok": true, "result": { "ran": 2, "of": 2, "steps": bad_steps } }).to_string(),
+            )
+            .unwrap();
+            let _ = run_computer(
+                &json!({
+                    "action": "batch",
+                    "app": "Fixture",
+                    "window_id": 41,
+                    "steps": [{"action": "left_click", "label": "Go"}, {"action": "wait_for", "text": "Done"}]
+                }),
+                &ctx,
+                &road,
+            )
+            .unwrap();
+            let obs = std::fs::read_to_string(dir.path().join(format!("argv-observe.{}", 1 + case_idx))).unwrap();
+            assert!(obs.lines().any(|w| w == "--settle"), "negative case {case_idx} must still settle: {obs}");
+        }
+
+        std::fs::write(
+            dir.path().join("batch"),
+            json!({
+                "ok": true,
+                "result": { "ran": 1, "of": 1, "steps": [{"n": 1, "verb": "click", "ok": true, "result": {"action": {"targetWindowId": 41}}}] }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let explicit_false: Value = serde_json::from_str(
+            &run_computer(
+                &json!({
+                    "action": "batch",
+                    "app": "Fixture",
+                    "window_id": 41,
+                    "settle": false,
+                    "steps": [{"action": "left_click", "label": "Go"}]
+                }),
+                &ctx,
+                &road,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(explicit_false["looked_after"]["waited_for_settle"], false);
+        let obs_last = std::fs::read_to_string(dir.path().join("argv-observe.7")).unwrap();
+        assert!(!obs_last.lines().any(|w| w == "--settle"), "{obs_last}");
     }
 
     #[cfg(unix)]

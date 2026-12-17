@@ -95,9 +95,31 @@ final class SetValueDeadlineTests: XCTestCase {
         let postWrite = code[end.upperBound..<postWriteEnd.lowerBound]
         XCTAssertTrue(postWrite.contains("TextReplaceOutcome.settlePoll("))
         XCTAssertFalse(postWrite.contains("usleep("), "setValue must use TextReplaceOutcome.settlePoll rather than raw usleep")
+        XCTAssertTrue(postWrite.contains("deadlineMs: deadline.endMs"))
+        XCTAssertTrue(postWrite.contains("OperatorHandHost.sleep("))
         XCTAssertTrue(postWrite.contains("if settled.aborted"))
-        XCTAssertTrue(postWrite.contains("\"completeValueMatch\": true"))
-        XCTAssertTrue(postWrite.contains("\"sameFieldFocused\": sameFieldFocused"))
-        XCTAssertTrue(postWrite.contains("\"nonSecret\": !secret"))
+        XCTAssertFalse(postWrite.contains("\"attestation\""), "stale setValue attestation plumbing must be removed")
+        XCTAssertTrue(code.contains("\"guardedKeyDelivery\": true"))
+        XCTAssertTrue(code.contains("requireGuardedKeyPrecondition("))
+    }
+
+    func testNativeTextReadbackAndGuardedKeyPathsUseCancellationAwareHost() throws {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+        let code = try String(contentsOf: root.appendingPathComponent("Sources/ZeroCodeComputerUseMacOS/main.swift"), encoding: .utf8)
+        let core = try String(contentsOf: root.appendingPathComponent("Sources/ZeroCodeComputerUseMacOSCore/TextReplaceOutcome.swift"), encoding: .utf8)
+        XCTAssertFalse(core.contains("usleep("), "TextReplaceOutcome.swift must not use raw usleep")
+
+        let textInputStart = try XCTUnwrap(code.range(of: "private enum TextInput {"))
+        let textInputEnd = try XCTUnwrap(code.range(of: "enum KeyMap {", range: textInputStart.upperBound..<code.endIndex))
+        let textInputBody = code[textInputStart.upperBound..<textInputEnd.lowerBound]
+        XCTAssertFalse(textInputBody.contains("usleep("))
+        XCTAssertTrue(textInputBody.contains("OperatorHandHost.sleep("))
+
+        let pressKeyStart = try XCTUnwrap(code.range(of: "private func pressKey(params:"))
+        let pressKeyEnd = try XCTUnwrap(code.range(of: "private func hotkey(params:", range: pressKeyStart.upperBound..<code.endIndex))
+        let pressKeyBody = code[pressKeyStart.upperBound..<pressKeyEnd.lowerBound]
+        XCTAssertTrue(pressKeyBody.contains("requireGuardedKeyPrecondition(params: params, snapshot: snapshot)"))
+        XCTAssertTrue(pressKeyBody.contains("OperatorHandHost.sleep(nanoseconds: 0)"))
     }
 }

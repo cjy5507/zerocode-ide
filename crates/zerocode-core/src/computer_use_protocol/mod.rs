@@ -722,6 +722,8 @@ pub struct ObservationSupport {
 pub struct ActionSupport {
     #[serde(default)]
     pub background: bool,
+    #[serde(default)]
+    pub guarded_key_delivery: bool,
     pub click: bool,
     pub type_text: bool,
     pub press_key: bool,
@@ -780,6 +782,7 @@ impl SupportMatrix {
             },
             actions: ActionSupport {
                 background: false,
+                guarded_key_delivery: false,
                 click: true,
                 type_text: true,
                 press_key: true,
