@@ -529,27 +529,37 @@ self.phoneWork = function phoneWork(context) {
   // app's frame may shrink the page with the keyboard, so the composer does
   // not wait for a shrink, and a button of the composer holds the fold its
   // field opened. Left while the screen is still short, the page unfolds only
-  // once it grows back, so a tap that closes the keyboard lands where aimed.
+  // once it grows back; left by a tap, once the tap has landed: either way a
+  // tap that closes the keyboard lands where it was aimed.
   const typing = (target) => target instanceof HTMLTextAreaElement ||
     (target instanceof HTMLInputElement && !["checkbox", "radio", "button"].includes(target.type));
   let width = 0;
   let full = 0;
+  let pressed = false;
   const keyboard = (event) => {
     const height = self.visualViewport?.height ?? innerHeight;
     if (innerWidth !== width || height > full) [width, full] = [innerWidth, height];
     const shrunk = height < full * 0.85;
     const leaving = event?.type === "focusout";
     const field = leaving ? event.relatedTarget : document.activeElement;
-    const composer = !!field?.closest?.(".work-editor") && (typing(field) ||
-      !!event?.type.startsWith("focus") && document.body.classList.contains("kb-open"));
+    const folded = document.body.classList.contains("kb-open");
+    const composer = !!field?.closest?.(".work-editor") && (typing(field) || folded && !!event?.type.startsWith("focus"));
     const open = composer || typing(field) && shrunk;
-    if (leaving && !open && shrunk) return;
+    if (folded && !open && (leaving && shrunk || pressed)) return;
     document.body.classList.toggle("kb-open", open);
   };
   self.visualViewport?.addEventListener("resize", keyboard);
   addEventListener("resize", keyboard);
   document.addEventListener("focusin", keyboard);
   document.addEventListener("focusout", keyboard);
+  // A click is aimed by then, whatever its handler does; a pan sends none.
+  addEventListener("pointerdown", () => { pressed = true; }, true);
+  for (const end of ["click", "pointercancel"]) {
+    addEventListener(end, () => {
+      pressed = false;
+      keyboard();
+    }, true);
+  }
   keyboard();
 
   function update(answer, wanted) {
