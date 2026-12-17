@@ -7207,6 +7207,51 @@ printf '%s
         assert!(calls(dir.path()).is_empty());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn batch_look_after_skips_redundant_settle_after_satisfied_watch_quiet() {
+        let dir = tempfile::tempdir().unwrap();
+        let (road, _) = fake_shim(dir.path());
+        let ctx = crate::tests::tool_context_outside_cwd_windows();
+
+        std::fs::write(
+            dir.path().join("batch"),
+            json!({
+                "ok": true,
+                "result": {
+                    "ran": 2,
+                    "of": 2,
+                    "steps": [
+                        {"n": 1, "verb": "click", "ok": true, "result": {"action": {"targetWindowId": 41}}},
+                        {"n": 2, "verb": "watch", "ok": true, "result": {"satisfied": true, "until": "quiet"}}
+                    ]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let out: Value = serde_json::from_str(
+            &run_computer(
+                &json!({
+                    "action": "batch",
+                    "drive": true,
+                    "steps": [
+                        {"action": "left_click", "app": "Fixture", "window_id": 41, "label": "Go"},
+                        {"action": "watch", "until": "quiet", "timeout_ms": 1500}
+                    ]
+                }),
+                &ctx,
+                &road,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(out["ok"], true, "{out}");
+        let obs_argv = std::fs::read_to_string(dir.path().join("argv-observe.1")).unwrap();
+        assert!(!obs_argv.lines().any(|w| w == "--settle"), "quiet watch triggered second --settle: {obs_argv}");
+        assert!(obs_argv.lines().collect::<Vec<_>>().windows(2).any(|w| w == ["--window-id", "41"]), "{obs_argv}");
+    }
+
     /// An act the core takes no `--foreground` on is told here, by the core's
     /// own parser, not by the window after a look was paid for. A batch says it
     /// step by step: the person told it one step, not the whole batch.
