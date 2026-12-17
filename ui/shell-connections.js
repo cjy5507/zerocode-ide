@@ -179,7 +179,7 @@ const MODEL_FAILURE_KINDS = Object.freeze({
 
 /* Where each preset's key is made (v2 대응표 5), by preset id. */
 const MODEL_KEY_HELP = Object.freeze({
-  "gemini-decisions": () => t("settings.models.keyHelp.geminiDecisions", "Google AI Studio(aistudio.google.com/apikey)에서 API 키를 만들고 복사합니다. 판단 전용(gemini-decision-1)으로 사용합니다."),
+  "gemini-decisions": () => t("settings.models.keyHelp.geminiDecisions", "Google AI Studio(aistudio.google.com/apikey)에서 API 키를 만들고 복사합니다. 판단 전용(gemini-decision-2)으로 사용합니다."),
   openrouter: () => t("settings.models.keyHelp.openrouter", "openrouter.ai에 로그인해 Keys 페이지에서 「Create Key」로 만들고 복사합니다."),
   agentrouter: () => t("settings.models.keyHelp.agentrouter", "agentrouter.org에 로그인해 API 키 페이지에서 새 키를 만들고 복사합니다."),
   ollama: () => t("settings.models.keyHelp.ollama", "Ollama는 이 컴퓨터에서 돌아 키가 필요 없습니다. Ollama를 켜 두고 「연결 확인」을 누르세요."),

@@ -23,6 +23,8 @@ pub const JEV_DEFAULT_MODEL: &str = "jev-latest";
 pub const JEV_KEY_ENV: &str = "TYPESAFE_API_KEY";
 pub const CUSTOM_KEY_ENV_PREFIX: &str = "JUDGMENT_API_KEY_";
 pub const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+/// The most media blocks one request's `attachments` may carry.
+pub const MAX_ATTACHMENTS: usize = 16;
 pub const MAX_ADDRESS_BYTES: usize = 8 * 1024;
 pub const MAX_MODELS: usize = 2_000;
 const ROUTE_FINGERPRINT_BYTES: usize = 16;
@@ -41,8 +43,9 @@ pub enum ProviderKind {
 pub enum Protocol {
     #[default]
     SystemOne,
-    /// Google Gemini Decisions API (`POST /v1beta/decisions`, `gemini-decision-1`),
-    /// returning calibrated probabilities with zero output tokens.
+    /// Google Gemini Decisions API (`POST /v1beta/decisions`, `gemini-decision-2`
+    /// or `gemini-decision-1`), returning calibrated probabilities with zero
+    /// output tokens.
     GeminiDecisions,
     /// A chat model asked for JSON: its probabilities are numbers it writes.
     OpenaiJson,
@@ -69,6 +72,14 @@ impl Protocol {
     #[must_use]
     pub const fn chat(self) -> bool {
         matches!(self, Self::OpenaiJson | Self::OpenaiLogprobs)
+    }
+
+    /// Whether a request in this protocol may carry `attachments` (images,
+    /// audio, documents, video). Every other protocol refuses the key, so a
+    /// caller never believes media was read when it was not.
+    #[must_use]
+    pub const fn supports_multimodal(self) -> bool {
+        matches!(self, Self::GeminiDecisions)
     }
 }
 

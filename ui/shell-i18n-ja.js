@@ -8584,7 +8584,7 @@ registerI18nCatalog("ja", {
     "jev.connection.systemOne": "尋ね方 — System One：判断専用モデルが較正された確率を返します",
     "settings.apiRouters.preset": "サービス・プリセット",
     "settings.judgment.geminiDecisionsProtocol": "Gemini Decisions · 判断専用",
-    "settings.models.keyHelp.geminiDecisions": "Google AI Studio（aistudio.google.com/apikey）で API キーを作成してコピーします。判断専用（gemini-decision-1）として使用します。",
+    "settings.models.keyHelp.geminiDecisions": "Google AI Studio（aistudio.google.com/apikey）で API キーを作成してコピーします。判断専用（gemini-decision-2）として使用します。",
     "settings.models.recoJudgmentKey": "いま接続を確認した判断専用サービスです。",
     "jev.way.geminiDecisions": "Gemini Decisions · 判断専用",
     "jev.connection.geminiDecisions": "尋ね方 — Gemini Decisions：判断専用モデルが較正された確率を返します",

@@ -381,3 +381,316 @@ fn strict_probability_tolerance_kept_for_non_gemini_protocols() {
         "GeminiDecisions must accept 0.99 sum from two-decimal rounding"
     );
 }
+
+const GOOGLE_V1BETA: &str = "https://generativelanguage.googleapis.com/v1beta";
+
+/// Decision 2 on the same route: every test above keeps Decision 1 working.
+fn decision_2() -> Provider {
+    let mut provider = gemini_provider(GOOGLE_V1BETA, false);
+    provider.model = "gemini-decision-2".to_string();
+    provider
+}
+
+fn request_of(provider: &Provider, state: Value, attachments: Option<Value>) -> Vec<u8> {
+    let mut body = json!({
+        "model": provider.identity(),
+        "state": state,
+        "questions": {"ready": {"type": "noul", "instructions": "Is the button ready?"}}
+    });
+    if let Some(attachments) = attachments {
+        body["attachments"] = attachments;
+    }
+    body.to_string().into_bytes()
+}
+
+fn png() -> Value {
+    json!({"type": "image", "mime_type": "image/png", "data": "iVBORw0KGgo=", "resolution": "medium"})
+}
+
+fn ready_answer(extra: Value) -> Vec<u8> {
+    let mut response = json!({
+        "answers": {"ready": {"type": "noul", "noul": 0.97, "confidence": 0.97}},
+        "usage": {"total_tokens": 86, "total_input_tokens": 86, "total_output_tokens": 0}
+    });
+    for (key, value) in extra.as_object().expect("an object") {
+        response[key] = value.clone();
+    }
+    response.to_string().into_bytes()
+}
+
+#[test]
+fn only_gemini_decisions_reads_media() {
+    assert!(Protocol::GeminiDecisions.supports_multimodal());
+    for protocol in [
+        Protocol::SystemOne,
+        Protocol::OpenaiJson,
+        Protocol::OpenaiLogprobs,
+    ] {
+        assert!(!protocol.supports_multimodal(), "{protocol:?}");
+    }
+}
+
+#[test]
+fn gemini_decision_2_accepts_full_zero_to_one_noul_range() {
+    let provider = decision_2();
+    let body = json!({
+        "model": provider.identity(),
+        "state": "Three clips",
+        "questions": {
+            "low": {"type": "noul", "instructions": "Clip one?"},
+            "high": {"type": "noul", "instructions": "Clip two?"},
+            "top": {"type": "noul", "instructions": "Clip three?"}
+        }
+    })
+    .to_string()
+    .into_bytes();
+    let prepared = provider.prepare(body).expect("prepare");
+    let sent: Value = serde_json::from_slice(&prepared.body).expect("sent json");
+    assert_eq!(sent["model"], "gemini-decision-2");
+    let response = json!({
+        "answers": {
+            "low": {"type": "noul", "noul": 0.0019, "confidence": 0.9981},
+            "high": {"type": "noul", "noul": 0.990_454_549_495_259_1, "confidence": 0.990_454_549_495_259_1},
+            "top": {"type": "noul", "noul": 0.9990, "confidence": 0.9990}
+        },
+        "usage": {"total_tokens": 86, "total_input_tokens": 86, "total_output_tokens": 0}
+    })
+    .to_string()
+    .into_bytes();
+    let decoded: Value =
+        serde_json::from_str(&provider.decode(&prepared, response).expect("decode")).expect("json");
+    // Read back as sent, below 0.01 and above 0.99 alike (serde_json's own
+    // float reading may land one ulp off a 16-digit literal).
+    for (name, sent) in [
+        ("low", 0.0019),
+        ("high", 0.990_454_549_495_259_1),
+        ("top", 0.9990),
+    ] {
+        let read = decoded["answers"][name]["noul"].as_f64().expect("a number");
+        assert!((read - sent).abs() < 1e-12, "{name}: {read}");
+    }
+    assert_eq!(
+        decoded["usage"],
+        json!({"input_tokens": 86, "output_tokens": 0})
+    );
+}
+
+#[test]
+fn gemini_decode_reads_total_output_tokens_and_rejects_prompt_feedback_block() {
+    let provider = decision_2();
+    let prepared = provider
+        .prepare(request_of(&provider, json!("Is it ready?"), None))
+        .expect("prepare");
+
+    let counted = ready_answer(json!({
+        "usage": {"total_tokens": 93, "total_input_tokens": 86, "total_output_tokens": 7}
+    }));
+    let decoded: Value =
+        serde_json::from_str(&provider.decode(&prepared, counted).expect("decode")).expect("json");
+    assert_eq!(
+        decoded["usage"],
+        json!({"input_tokens": 86, "output_tokens": 7})
+    );
+
+    for blocked in [
+        json!({"prompt_feedback": {"block_reason": "safety", "block_reason_message": "blocked"}}),
+        json!({"prompt_feedback": {"block_reason": "image_safety"}}),
+        json!({"promptFeedback": {"blockReason": "prohibited_content"}}),
+    ] {
+        assert_eq!(
+            provider.decode(&prepared, ready_answer(blocked.clone())),
+            Err(Refusal::Response),
+            "{blocked}"
+        );
+    }
+    for clear in [
+        json!({"prompt_feedback": {"block_reason": null}}),
+        json!({"prompt_feedback": {"block_reason": ""}}),
+        json!({"prompt_feedback": {}}),
+    ] {
+        assert!(
+            provider
+                .decode(&prepared, ready_answer(clear.clone()))
+                .is_ok(),
+            "{clear}"
+        );
+    }
+}
+
+#[test]
+fn gemini_prepare_encodes_multimodal_attachments_into_interactions_input_array() {
+    let provider = decision_2();
+    let pdf = json!({"type": "document", "mime_type": "application/pdf", "uri": "https://files.example.test/spec.pdf"});
+    let clip = json!({"type": "audio", "mime_type": "audio/wav", "data": "UklGRg=="});
+    let prepared = provider
+        .prepare(request_of(
+            &provider,
+            json!({"question": "Is the checkout button visible?"}),
+            Some(json!([png(), pdf, clip])),
+        ))
+        .expect("prepare");
+    let sent: Value = serde_json::from_slice(&prepared.body).expect("sent json");
+    assert!(sent.get("attachments").is_none(), "{sent}");
+    assert!(sent.get("state").is_none(), "{sent}");
+    assert_eq!(
+        sent["input"],
+        json!([
+            {"type": "text", "text": "{\"question\":\"Is the checkout button visible?\"}"},
+            png(),
+            pdf,
+            clip
+        ])
+    );
+    assert_eq!(sent["questions"]["ready"]["type"], "noul");
+}
+
+#[test]
+fn gemini_prepare_keeps_text_only_input_as_plain_string() {
+    let provider = decision_2();
+    for (state, input) in [
+        (json!("Plain words."), json!("Plain words.")),
+        (json!({"task": "ship"}), json!("{\"task\":\"ship\"}")),
+    ] {
+        let prepared = provider
+            .prepare(request_of(&provider, state, None))
+            .expect("prepare");
+        let sent: Value = serde_json::from_slice(&prepared.body).expect("sent json");
+        assert_eq!(sent["input"], input);
+        assert_eq!(
+            sent.as_object()
+                .expect("an object")
+                .keys()
+                .collect::<Vec<_>>(),
+            ["input", "model", "questions"]
+        );
+    }
+}
+
+#[test]
+fn non_gemini_protocols_refuse_attachments_fail_closed() {
+    let remote = |protocol| Provider {
+        kind: ProviderKind::Remote,
+        protocol,
+        base_url: "https://judge.example.test/v1".to_string(),
+        model: "judge-1".to_string(),
+        requires_auth: true,
+        connection: None,
+    };
+    let local = Provider {
+        kind: ProviderKind::Local,
+        protocol: Protocol::SystemOne,
+        base_url: "http://127.0.0.1:8080/v1".to_string(),
+        model: "judge-1".to_string(),
+        requires_auth: false,
+        connection: None,
+    };
+    let providers = [
+        Provider::jev("jev-latest"),
+        remote(Protocol::SystemOne),
+        local,
+        remote(Protocol::OpenaiJson),
+        remote(Protocol::OpenaiLogprobs),
+    ];
+    for provider in providers {
+        for attachments in [json!([png()]), json!([]), Value::Null] {
+            assert_eq!(
+                provider
+                    .prepare(request_of(
+                        &provider,
+                        json!("Is it ready?"),
+                        Some(attachments.clone())
+                    ))
+                    .err(),
+                Some(Refusal::Request),
+                "{:?} {:?} must refuse {attachments}",
+                provider.kind,
+                provider.protocol
+            );
+        }
+        assert!(
+            provider
+                .prepare(request_of(&provider, json!("Is it ready?"), None))
+                .is_ok(),
+            "{:?} {:?} still takes text",
+            provider.kind,
+            provider.protocol
+        );
+    }
+}
+
+#[test]
+fn gemini_rejects_invalid_mime_or_resolution_or_oversized_attachments() {
+    let provider = decision_2();
+    let prepare = |attachments: Value| {
+        provider.prepare(request_of(
+            &provider,
+            json!("Is it ready?"),
+            Some(attachments),
+        ))
+    };
+    assert!(prepare(json!([png()])).is_ok(), "a well-formed image goes");
+    for resolution in ["low", "medium", "high", "ultra_high"] {
+        let mut image = png();
+        image["resolution"] = json!(resolution);
+        assert!(prepare(json!([image])).is_ok(), "{resolution}");
+    }
+    assert!(prepare(Value::Array(vec![png(); 16])).is_ok(), "sixteen go");
+
+    let with = |change: &dyn Fn(&mut Value)| {
+        let mut item = png();
+        change(&mut item);
+        json!([item])
+    };
+    let refused = [
+        ("empty list", json!([])),
+        ("not a list", json!({"type": "image"})),
+        ("not an object", json!(["image.png"])),
+        ("seventeen", Value::Array(vec![png(); 17])),
+        (
+            "octet stream",
+            with(&|item| item["mime_type"] = json!("application/octet-stream")),
+        ),
+        (
+            "type and mime disagree",
+            with(&|item| item["mime_type"] = json!("audio/wav")),
+        ),
+        ("unknown kind", with(&|item| item["type"] = json!("text"))),
+        (
+            "no mime",
+            with(&|item| {
+                item.as_object_mut().unwrap().remove("mime_type");
+            }),
+        ),
+        (
+            "both data and uri",
+            with(&|item| item["uri"] = json!("https://files.example.test/a.png")),
+        ),
+        (
+            "neither data nor uri",
+            with(&|item| {
+                item.as_object_mut().unwrap().remove("data");
+            }),
+        ),
+        ("empty data", with(&|item| item["data"] = json!(""))),
+        ("data not a string", with(&|item| item["data"] = json!(42))),
+        (
+            "unknown resolution",
+            with(&|item| item["resolution"] = json!("ultra")),
+        ),
+        (
+            "unknown field",
+            with(&|item| item["inline_data"] = json!({})),
+        ),
+        (
+            "audio reads no resolution",
+            json!([{"type": "audio", "mime_type": "audio/wav", "data": "UklGRg==", "resolution": "low"}]),
+        ),
+    ];
+    for (why, attachments) in refused {
+        assert_eq!(prepare(attachments).err(), Some(Refusal::Request), "{why}");
+    }
+
+    let mut huge = png();
+    huge["data"] = json!("A".repeat(judgment_provider::MAX_RESPONSE_BYTES));
+    assert_eq!(prepare(json!([huge])).err(), Some(Refusal::TooLarge));
+}

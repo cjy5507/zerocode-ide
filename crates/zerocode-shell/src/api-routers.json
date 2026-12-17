@@ -70,7 +70,7 @@
     },
     "judgment_protocol": "gemini_decisions",
     "roles": ["judgment"],
-    "default_models": ["gemini-decision-1"],
+    "default_models": ["gemini-decision-2", "gemini-decision-1"],
     "models": {
       "path": "/models",
       "array_field": "models",

@@ -2306,7 +2306,7 @@ mod tests {
     #[tokio::test]
     async fn gemini_decisions_uses_x_goog_api_key_and_usage_metadata() {
         let body = serde_json::json!({
-            "model": "gemini-decision-1",
+            "model": "gemini-decision-2",
             "answers": {
                 "ready": {"type": "noul", "noul": 0.91}
             },
@@ -2318,7 +2318,7 @@ mod tests {
             kind: ProviderKind::Remote,
             protocol: judgment_provider::Protocol::GeminiDecisions,
             base_url: format!("{}/v1beta", mock.base_url),
-            model: "gemini-decision-1".to_string(),
+            model: "gemini-decision-2".to_string(),
             requires_auth: true,
             connection: None,
         };
@@ -2347,6 +2347,7 @@ mod tests {
         assert!(head.contains("x-goog-api-key: gemini-zo-key"), "{}", seen[0].head);
         assert!(!head.contains("authorization:"), "{}", seen[0].head);
         let sent_body: serde_json::Value = serde_json::from_str(&seen[0].body).expect("sent body");
+        assert_eq!(sent_body["model"], "gemini-decision-2");
         assert_eq!(sent_body["input"], "Is the build ready?");
     }
 

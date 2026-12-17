@@ -1748,3 +1748,103 @@ fn an_hour_is_full_at_either_bound_and_unread_is_not_full() {
         .is_full()
     );
 }
+
+/// A request carrying a screenshot, its base64 larger than a kept case may
+/// be (`learning::MAX_CASE_BYTES`), beside a document named by address.
+fn with_media(base64: &str) -> Value {
+    json!({
+        "state": {"question": "Is the checkout button visible?", "context": "after the edit"},
+        "attachments": [
+            {"type": "image", "mime_type": "image/png", "data": base64, "resolution": "low"},
+            {"type": "document", "mime_type": "application/pdf", "uri": "https://files.example.test/spec.pdf"}
+        ],
+        "questions": {"q": {"type": "noul", "instructions": "Is it visible?"}}
+    })
+}
+
+/// An attachment's bytes leave on the wire and are never kept for review
+/// (t-193369): the kept case says what each one was — kind, MIME type,
+/// resolution and decoded length, or its address — and a screenshot too big
+/// to keep whole no longer drops the review it belongs to.
+#[test]
+fn a_review_keeps_what_an_attachment_was_and_never_its_bytes() {
+    use crate::jev::AGENT_TOOL;
+    use crate::jev::learning::{Case, store};
+
+    let screenshot = "A".repeat(200 * 1024);
+    let jev = JevSettings::from_root(&json!({"smart":{"jev":{"enabled":true,"workspaces":["*"]}}}));
+    let cleared = may_send(
+        &AGENT_TOOL,
+        &asking(&jev, Some(APP), 0),
+        with_media(&screenshot),
+    )
+    .expect("cleared");
+    let sent: Value = serde_json::from_slice(cleared.bytes()).expect("the wire's body");
+    assert_eq!(
+        sent["attachments"][0]["data"],
+        screenshot.as_str(),
+        "the wire carries the bytes"
+    );
+
+    let summary = json!([
+        {"type": "image", "mime_type": "image/png", "resolution": "low", "byte_len": 153_600},
+        {"type": "document", "mime_type": "application/pdf", "uri": "https://files.example.test/spec.pdf"}
+    ]);
+    let answer = json!({"model": "jev-test", "answers": {"q": {"type": "noul", "noul": 0.5}}});
+    let case = Case::from_cleared(&AGENT_TOOL, &cleared, &answer, 10).expect("a case that fits");
+    assert_eq!(case.request["attachments"], summary);
+    assert_eq!(case.request["state"], sent["state"]);
+    assert!(
+        !case.request.to_string().contains("AAAA"),
+        "{}",
+        case.request
+    );
+
+    let home = tempfile::tempdir().expect("a home");
+    std::fs::write(
+        home.path().join("settings.json"),
+        json!({"smart":{"agentTool":"on","jev":{"enabled":true,"labelDrafts":true,"workspaces":["*"]}}})
+            .to_string(),
+    )
+    .expect("settings");
+    let pending = cleared
+        .with_review(home.path(), &AGENT_TOOL, APP)
+        .prepare_review()
+        .expect("a screenshot does not drop the review");
+    assert_eq!(
+        pending.finish(&answer, 10).expect("kept"),
+        Some(store::Recorded::Saved)
+    );
+    let cases = store::Store::at(home.path())
+        .snapshot()
+        .expect("the store")
+        .cases;
+    assert_eq!(cases.len(), 1);
+    assert_eq!(cases[0].request["attachments"], summary);
+    let stored = std::fs::read_dir(home.path().join("jev/review"))
+        .expect("the store's folder")
+        .flatten()
+        .map(|entry| std::fs::read_to_string(entry.path()).unwrap_or_default())
+        .collect::<String>();
+    assert!(!stored.contains("AAAA"), "a kept file holds the base64");
+}
+
+/// A body with no attachments is kept for review exactly as it was sent.
+#[test]
+fn a_review_of_words_alone_is_the_sent_body_to_the_byte() {
+    let jev = settings(None);
+    let cleared = may_send(
+        &crate::jev::AGENT_TOOL,
+        &asking(&jev, Some(APP), 0),
+        json!({
+            "state": {"question": "Is it ready?"},
+            "questions": {"q": {"type": "noul"}}
+        }),
+    )
+    .expect("cleared");
+    assert!(matches!(
+        cleared.review_bytes(),
+        std::borrow::Cow::Borrowed(_)
+    ));
+    assert_eq!(cleared.review_bytes().as_ref(), cleared.bytes());
+}

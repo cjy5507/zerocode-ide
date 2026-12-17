@@ -9599,7 +9599,7 @@ await test("통합 연결 편집기와 Google Gemini Decisions 프리셋은 키�
   const savedSettings = clone(backend.settings);
   backend.routerProbeAnswers = {
     ...(backend.routerProbeAnswers ?? {}),
-    "https://generativelanguage.googleapis.com/v1beta": ["gemini-decision-1", "gemini-2.5-flash"],
+    "https://generativelanguage.googleapis.com/v1beta": ["gemini-decision-2", "gemini-decision-1", "gemini-2.5-flash"],
   };
   try {
     await pageA.evaluate(() => modelConnectionsController.addManual());
@@ -9607,7 +9607,7 @@ await test("통합 연결 편집기와 Google Gemini Decisions 프리셋은 키�
     assertEqual(await pageA.inputValue("#router-auth-header"), "x-goog-api-key", "Gemini Decisions auth header must be x-goog-api-key");
     assertEqual(await pageA.inputValue("#router-auth-scheme"), "", "Gemini Decisions must use raw header without Bearer scheme");
     assertEqual(await pageA.inputValue("#router-judgment-protocol"), "gemini_decisions", "Gemini Decisions preset must set gemini_decisions protocol");
-    assertEqual(await pageA.inputValue("#router-manual-models"), "gemini-decision-1", "Gemini Decisions preset must prefill gemini-decision-1");
+    assertEqual(await pageA.inputValue("#router-manual-models"), "gemini-decision-2\ngemini-decision-1", "Gemini Decisions preset must prefill gemini-decision-2 first and keep gemini-decision-1");
     assert(await pageA.locator("#router-save-btn").isEnabled(), "prefilled default model must enable Save immediately");
 
     // Probe /v1beta/models and verify decision model is checked while coding chat model is left unchecked.
@@ -9618,7 +9618,8 @@ await test("통합 연결 편집기와 Google Gemini Decisions 프리셋은 키�
     assertEqual(probed.args.arrayField, "models");
     assertEqual(probed.args.idPrefixStrip, "models/");
     assertEqual(probed.args.contextField, "inputTokenLimit");
-    await pageA.waitForFunction(() => document.querySelectorAll(".router-model-check").length === 2);
+    await pageA.waitForFunction(() => document.querySelectorAll(".router-model-check").length === 3);
+    assert(await pageA.locator('.router-model-check[data-id="gemini-decision-2"]').isChecked());
     assert(await pageA.locator('.router-model-check[data-id="gemini-decision-1"]').isChecked());
     assert(!(await pageA.locator('.router-model-check[data-id="gemini-2.5-flash"]').isChecked()));
 
@@ -9639,12 +9640,12 @@ await test("통합 연결 편집기와 Google Gemini Decisions 프리셋은 키�
 
     // Excluded from Coding chooser, present in Judgment chooser, and selectable.
     await pageA.click('[data-model-change="coding"]');
-    assertEqual(await pageA.locator('input[name="model-pick-coding"][value*="gemini-decision-1"]').count(), 0, "judgment-only connection leaked into coding picker");
+    assertEqual(await pageA.locator('input[name="model-pick-coding"][value*="gemini-decision"]').count(), 0, "judgment-only connection leaked into coding picker");
     await pageA.click('[data-model-change="coding"]');
 
     await pageA.click('[data-model-change="judgment"]');
     const gemId = backend.zoSettings.providers.find((p) => p.name === "Google Gemini Decisions").connection.id;
-    const gemPick = pageA.locator(`input[name="model-pick-judgment"][value='${JSON.stringify([gemId, "gemini-decision-1"])}']`);
+    const gemPick = pageA.locator(`input[name="model-pick-judgment"][value='${JSON.stringify([gemId, "gemini-decision-2"])}']`);
     assertEqual(await gemPick.count(), 1, "Gemini Decisions model missing from judgment picker");
     await gemPick.check();
     await pageA.waitForSelector('[data-verdict="usable"]');
@@ -9655,7 +9656,7 @@ await test("통합 연결 편집기와 Google Gemini Decisions 프리셋은 키�
     // while semantic route edits (baseUrl) refuse with `connection_in_use`.
     await pageA.locator(`[data-connection-id="${gemId}"] button`, { hasText: "설정" }).click();
     await pageA.locator("#router-card details.settings-fold > summary").click();
-    await pageA.fill("#router-manual-models", "gemini-decision-1\ngemini-decision-preview");
+    await pageA.fill("#router-manual-models", "gemini-decision-2\ngemini-decision-preview");
     await pageA.waitForFunction(() => document.querySelectorAll(".router-model-check").length === 2);
     assert(await pageA.locator("#router-save-btn").isEnabled(), "typing manual models must enable Save immediately on input");
     await pageA.click("#router-save-btn");
@@ -9679,7 +9680,7 @@ await test("통합 연결 편집기와 Google Gemini Decisions 프리셋은 키�
       const d = document.querySelector("#router-card details.settings-fold");
       if (d && !d.open) d.open = true;
     });
-    await pageA.fill("#router-manual-models", "gemini-decision-1\ngemini-decision-preview");
+    await pageA.fill("#router-manual-models", "gemini-decision-2\ngemini-decision-preview");
     const badEditAt = backend.calls.length;
     await pageA.click("#router-save-btn");
     await backend.waitForCall("A", "save_api_router", badEditAt);

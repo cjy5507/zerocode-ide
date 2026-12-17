@@ -104,6 +104,151 @@ const ITEM_ID_PREFIX: &str = "i";
 /// The word a verdict's `routeUse` carries under `off`: the switch's own.
 const ROUTE_USE_OFF: &str = "off";
 
+/// The most bytes the files of one question carry together, before base64:
+/// what keeps a request under the wire's 8 MiB bound
+/// (`judgment_provider::MAX_RESPONSE_BYTES`).
+pub const AGENT_TOOL_ATTACHMENT_BYTES: u64 = 5 * 1024 * 1024;
+
+/// How closely an image, a PDF or a video is read; `low` unless asked.
+const RESOLUTIONS: [&str; 4] = ["low", "medium", "high", "ultra_high"];
+
+/// What a file's ending says it is — its kind and MIME type — from a list,
+/// never a guess. Text that could be pasted (CSV, Office) is left out: it
+/// belongs in `context`, where the door withholds credential lines.
+fn media_of(path: &Path) -> Option<(&'static str, &'static str)> {
+    let extension = path.extension()?.to_str()?.to_ascii_lowercase();
+    Some(match extension.as_str() {
+        "png" => ("image", "image/png"),
+        "jpg" | "jpeg" => ("image", "image/jpeg"),
+        "webp" => ("image", "image/webp"),
+        "gif" => ("image", "image/gif"),
+        "bmp" => ("image", "image/bmp"),
+        "heic" => ("image", "image/heic"),
+        "heif" => ("image", "image/heif"),
+        "tif" | "tiff" => ("image", "image/tiff"),
+        "wav" => ("audio", "audio/wav"),
+        "mp3" => ("audio", "audio/mp3"),
+        "aac" => ("audio", "audio/aac"),
+        "ogg" => ("audio", "audio/ogg"),
+        "flac" => ("audio", "audio/flac"),
+        "m4a" => ("audio", "audio/m4a"),
+        "opus" => ("audio", "audio/opus"),
+        "aif" | "aiff" => ("audio", "audio/aiff"),
+        "pdf" => ("document", "application/pdf"),
+        "mp4" => ("video", "video/mp4"),
+        "webm" => ("video", "video/webm"),
+        "mov" => ("video", "video/mov"),
+        "avi" => ("video", "video/avi"),
+        "mpg" | "mpeg" => ("video", "video/mpeg"),
+        "wmv" => ("video", "video/wmv"),
+        "flv" => ("video", "video/x-flv"),
+        "3gp" => ("video", "video/3gpp"),
+        _ => return None,
+    })
+}
+
+/// Whether the judgment provider in the person's settings reads media — the
+/// one `SystemOneConfig::from_env` sends to.
+#[must_use]
+pub fn judgment_reads_media() -> bool {
+    judgment_provider::Provider::read(&runtime::default_config_home().join("settings.json"))
+        .is_ok_and(|provider| provider.protocol.supports_multimodal())
+}
+
+/// The files an agent attached to a question, read into the media blocks a
+/// request carries. Refused before a byte is read: a provider that reads no
+/// media (`multimodal` false), more than
+/// [`judgment_provider::MAX_ATTACHMENTS`] files, a path that leaves `cwd` by
+/// `..` or a symlink, a kind [`media_of`] does not list, an empty file, or
+/// more than [`AGENT_TOOL_ATTACHMENT_BYTES`] together. Audio reads no
+/// resolution, so its block carries none.
+///
+/// # Errors
+/// The first of those, in a sentence for the caller.
+pub fn attachments_of(
+    cwd: &Path,
+    paths: &[String],
+    resolution: Option<&str>,
+    multimodal: bool,
+) -> Result<Vec<Value>, JevInvalid> {
+    use base64::Engine as _;
+    if paths.is_empty() {
+        return match resolution {
+            Some(_) => Err(JevInvalid("`resolution` reads attachments, and none were given".to_string())),
+            None => Ok(Vec::new()),
+        };
+    }
+    if !multimodal {
+        return Err(JevInvalid(
+            "attachments need a judgment provider that reads media (Google Gemini Decisions); the one \
+             in use reads words only, so nothing was sent"
+                .to_string(),
+        ));
+    }
+    if paths.len() > judgment_provider::MAX_ATTACHMENTS {
+        return Err(JevInvalid(format!(
+            "attachments takes at most {} files, not {}",
+            judgment_provider::MAX_ATTACHMENTS,
+            paths.len()
+        )));
+    }
+    let resolution = resolution.unwrap_or(RESOLUTIONS[0]);
+    if !RESOLUTIONS.contains(&resolution) {
+        return Err(JevInvalid(format!("resolution is one of {}, not {resolution:?}", RESOLUTIONS.join(", "))));
+    }
+    let root = crate::file_tools::resolve_for_boundary_check(cwd);
+    let too_big = || JevInvalid(format!("attachments carry at most {AGENT_TOOL_ATTACHMENT_BYTES} bytes together"));
+    let mut found = Vec::with_capacity(paths.len());
+    let mut total = 0_u64;
+    for (at, path) in paths.iter().enumerate() {
+        let given = Path::new(path.trim());
+        let resolved = crate::file_tools::resolve_for_boundary_check(&root.join(given));
+        if runtime::file_ops::validate_workspace_boundary(&resolved, &root).is_err() {
+            return Err(JevInvalid(format!("attachments[{at}] is outside the workspace")));
+        }
+        let (kind, mime) = media_of(&resolved).ok_or_else(|| {
+            JevInvalid(format!(
+                "attachments[{at}] is not an image, PDF, audio or video file Jev reads"
+            ))
+        })?;
+        let size = std::fs::metadata(&resolved)
+            .ok()
+            .filter(std::fs::Metadata::is_file)
+            .map(|metadata| metadata.len())
+            .ok_or_else(|| JevInvalid(format!("attachments[{at}] is not a readable file")))?;
+        if size == 0 {
+            return Err(JevInvalid(format!("attachments[{at}] is empty")));
+        }
+        total = total.saturating_add(size);
+        if total > AGENT_TOOL_ATTACHMENT_BYTES {
+            return Err(too_big());
+        }
+        found.push((at, resolved, kind, mime));
+    }
+    let mut read = 0_u64;
+    found
+        .into_iter()
+        .map(|(at, path, kind, mime)| {
+            let bytes = std::fs::read(&path)
+                .map_err(|_| JevInvalid(format!("attachments[{at}] is not a readable file")))?;
+            // A file that grew since it was measured is held to the same bound.
+            read = read.saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
+            if read > AGENT_TOOL_ATTACHMENT_BYTES {
+                return Err(too_big());
+            }
+            let mut block = json!({
+                "type": kind,
+                "mime_type": mime,
+                "data": base64::engine::general_purpose::STANDARD.encode(&bytes),
+            });
+            if kind != "audio" {
+                block["resolution"] = json!(resolution);
+            }
+            Ok(block)
+        })
+        .collect()
+}
+
 /// What a `score` is told to do with `items[k]`.
 fn score_instructions(at: usize) -> String {
     format!("Judge `items[{at}]` against `question`: which level describes it?")
@@ -583,6 +728,18 @@ fn asking_mode(cwd: &Path) -> Option<JevMode> {
 /// appended before this returns.
 #[must_use]
 pub fn decide(cwd: &Path, caller: JevCaller, question: &JevQuestion) -> JevVerdict {
+    decide_with_media(cwd, caller, question, &[])
+}
+
+/// [`decide`], each request also carrying `attachments` — the media blocks
+/// [`attachments_of`] read — beside its words.
+#[must_use]
+pub fn decide_with_media(
+    cwd: &Path,
+    caller: JevCaller,
+    question: &JevQuestion,
+    attachments: &[Value],
+) -> JevVerdict {
     let Some(mode) = asking_mode(cwd) else {
         return JevVerdict {
             shape: question.shape(),
@@ -602,7 +759,8 @@ pub fn decide(cwd: &Path, caller: JevCaller, question: &JevQuestion) -> JevVerdi
         };
     };
     let acting = mode.applies();
-    let (mut row, answer, asked) = api::sync_bridge::run_blocking(judge(cwd, caller, question, acting));
+    let (mut row, answer, asked) =
+        api::sync_bridge::run_blocking(judge(cwd, caller, question, attachments, acting));
     let answered = row.outcome == AGENT_TOOL_OUTCOME_ANSWERED;
     row.route_use = if !answered {
         ROUTE_USE_FALLBACK.to_string()
@@ -652,6 +810,7 @@ async fn judge(
     cwd: &Path,
     caller: JevCaller,
     question: &JevQuestion,
+    attachments: &[Value],
     acting: bool,
 ) -> (AgentToolRow, Option<JevAnswer>, String) {
     let askings = requests_of(question);
@@ -667,7 +826,8 @@ async fn judge(
     let gate = jev_gate::GateClient::open().await;
     // Every request at once: a score's shards are independent requests over
     // disjoint items, and the caller waits for the slowest either way.
-    let asked = askings.iter().map(|asking| ask_one(&door, gate.as_option(), asking, acting));
+    let asked =
+        askings.iter().map(|asking| ask_one(&door, gate.as_option(), asking, attachments, acting));
     let replies = futures_util::future::join_all(asked).await;
     let (mut row, answer) = fold(caller, question, &askings, replies);
     gate.override_refusal(&mut row.outcome);
@@ -699,6 +859,7 @@ async fn ask_one(
     door: &JevDoor,
     client: Option<&SystemOneClient>,
     asking: &Asking,
+    attachments: &[Value],
     acting: bool,
 ) -> Reply {
     let refused = |outcome: String| Reply {
@@ -708,11 +869,16 @@ async fn ask_one(
     };
     let request =
         SystemOneRequest { state: &asking.state, model: SYSTEMONE_MODEL, questions: &asking.questions };
-    let Some(body) = jev_gate::body_of(&request) else {
+    let Some(mut body) = jev_gate::body_of(&request) else {
         let failure = SystemOneFailure::InvalidRequest;
         telemetry::attest_failed(telemetry::HarnessFeature::AgentTool, failure.token());
         return refused(failure.ledger_token());
     };
+    // Only when there are any: a provider that reads no media refuses the
+    // key itself, even empty.
+    if !attachments.is_empty() {
+        body["attachments"] = Value::from(attachments.to_vec());
+    }
     let (cleared, client) = match (door.pass(&AGENT_TOOL, client.is_some(), body), client) {
         (Ok(cleared), Some(client)) => (cleared, client),
         // The door refuses a keyless request before anything else it asks.

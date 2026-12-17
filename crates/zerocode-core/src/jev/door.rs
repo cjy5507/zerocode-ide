@@ -543,7 +543,28 @@ impl Cleared {
     /// Prepare a bounded copy only for a request opted into local review.
     #[must_use]
     pub fn prepare_review(&self) -> Option<super::learning::store::Pending> {
-        super::learning::store::Pending::prepare(self.review.as_ref()?, &self.bytes)
+        super::learning::store::Pending::prepare(self.review.as_ref()?, &self.review_bytes())
+    }
+
+    /// The body a local review keeps: these bytes with each attachment's
+    /// media replaced by what it was — its kind, MIME type and resolution,
+    /// and its decoded length or its address — so no kept case holds a
+    /// screenshot's base64. A body without attachments is kept as sent.
+    #[must_use]
+    pub fn review_bytes(&self) -> std::borrow::Cow<'_, [u8]> {
+        let Ok(mut body) = serde_json::from_slice::<Value>(&self.bytes) else {
+            return std::borrow::Cow::Borrowed(&self.bytes);
+        };
+        match body.get_mut("attachments") {
+            None => return std::borrow::Cow::Borrowed(&self.bytes),
+            Some(Value::Array(media)) => {
+                for item in media {
+                    *item = media_summary(item);
+                }
+            }
+            Some(other) => *other = Value::Null,
+        }
+        std::borrow::Cow::Owned(body.to_string().into_bytes())
     }
 
     /// The request body, exactly as it may be sent.
@@ -562,6 +583,24 @@ impl Cleared {
     pub const fn withheld_lines(&self) -> usize {
         self.withheld_lines
     }
+}
+
+/// What a review keeps of one attachment: everything but its bytes, whose
+/// length is read off the base64 that carried them.
+fn media_summary(item: &Value) -> Value {
+    let mut kept = Map::new();
+    for key in ["type", "mime_type", "resolution", "uri"] {
+        if let Some(value) = item.get(key) {
+            kept.insert(key.to_string(), value.clone());
+        }
+    }
+    if let Some(data) = item.get("data").and_then(Value::as_str) {
+        kept.insert(
+            "byte_len".to_string(),
+            Value::from(data.trim_end_matches('=').len() * 3 / 4),
+        );
+    }
+    Value::Object(kept)
 }
 
 /// Whether one more request fits in the day, `sent` already counted.

@@ -462,7 +462,7 @@ mod pricing_contract {
                     "docs.x.ai",
                 ][..],
             ),
-            ("typesafe", &["typesafe.ai"][..]),
+            ("typesafe", &["typesafe.ai", "ai.google.dev"][..]),
         ] {
             for row in data[key].as_array().unwrap() {
                 for source in std::iter::once(&row["source"]).chain(row.get("effective_source")) {
@@ -577,5 +577,19 @@ mod pricing_contract {
         let rate = systemone_rate("JEV-1.13.0").unwrap();
         assert!((rate.cost_usd(1_000_000, 50_000) - 0.042).abs() < 1e-10);
         assert!(systemone_rate("jev-1.13-preview").is_none());
+    }
+
+    #[test]
+    fn gemini_decisions_bill_input_only_at_the_published_rate() {
+        for model in ["gemini-decision-2", "gemini-decision-1"] {
+            let rate = systemone_rate(model).unwrap();
+            assert!((rate.input - 0.10).abs() < 1e-12, "{model}");
+            assert!(rate.output.abs() < 1e-12, "{model}");
+            assert!(
+                (rate.cost_usd(1_000_000, 50_000) - 0.10).abs() < 1e-10,
+                "{model}"
+            );
+        }
+        assert!(systemone_rate("gemini-decision-3").is_none());
     }
 }

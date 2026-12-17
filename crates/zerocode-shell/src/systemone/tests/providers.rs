@@ -600,7 +600,7 @@ fn gemini_decisions_sends_x_goog_api_key_and_decodes_usage_metadata() {
     let workspace = tempfile::tempdir().expect("workspace");
     let path = home.path().join("settings.json");
     let response = json!({
-        "model": "gemini-decision-1",
+        "model": "gemini-decision-2",
         "answers": {
             "destination": {"type": "choice", "choice": "help", "confidence": 0.92, "probabilities": {"home": 0.08, "help": 0.92}},
             "urgency": {"type": "score", "score": 0.15, "confidence": 0.85, "probabilities": {"0": 0.85, "1": 0.15}},
@@ -614,7 +614,7 @@ fn gemini_decisions_sends_x_goog_api_key_and_decodes_usage_metadata() {
         kind: ProviderKind::Remote,
         protocol: Protocol::GeminiDecisions,
         base_url: format!("{}/v1beta", endpoint.base()),
-        model: "gemini-decision-1".to_string(),
+        model: "gemini-decision-2".to_string(),
         requires_auth: true,
         connection: None,
     };
@@ -639,7 +639,7 @@ fn gemini_decisions_sends_x_goog_api_key_and_decodes_usage_metadata() {
     );
     assert!(!lower_head.contains("authorization:"), "{head}");
     let payload: Value = serde_json::from_str(body).expect("gemini body");
-    assert_eq!(payload["model"], "gemini-decision-1");
+    assert_eq!(payload["model"], "gemini-decision-2");
     assert_eq!(payload["input"], "Open help; routine and ready.");
     assert!(payload["state"].is_null());
     assert_eq!(

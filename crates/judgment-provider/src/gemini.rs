@@ -7,23 +7,37 @@ use crate::{MAX_RESPONSE_BYTES, Refusal, valid_model};
 ///
 /// Differences handled:
 /// - `state` -> `input` (string passed as-is; JSON object/array serialized).
+/// - `attachments`, when present (already checked by `validate_request`) ->
+///   `input` as Interactions blocks: the state's text first, then each media
+///   block as it came. Without them `input` stays a plain string.
 /// - `noul.criteria` `true` / `false` -> `true_description` / `false_description`.
 /// - `choice.criteria` contrastive objects / nulls -> flattened descriptions.
 /// - `score.criteria` entries -> strings.
 pub(super) fn prepare(request: &Value) -> Result<Vec<u8>, Refusal> {
     let fields = request.as_object().ok_or(Refusal::Request)?;
-    if fields
-        .keys()
-        .any(|name| !matches!(name.as_str(), "model" | "state" | "questions"))
-    {
+    if fields.keys().any(|name| {
+        !matches!(
+            name.as_str(),
+            "model" | "state" | "questions" | "attachments"
+        )
+    }) {
         return Err(Refusal::Request);
     }
 
     let state = fields.get("state").ok_or(Refusal::Request)?;
-    let input = match state {
-        Value::String(text) => Value::String(text.clone()),
+    let text = match state {
+        Value::String(text) => text.clone(),
         Value::Null => return Err(Refusal::Request),
-        other => Value::String(serde_json::to_string(other).map_err(|_| Refusal::Request)?),
+        other => serde_json::to_string(other).map_err(|_| Refusal::Request)?,
+    };
+    let input = match fields.get("attachments") {
+        None => Value::String(text),
+        Some(Value::Array(media)) => Value::Array(
+            std::iter::once(json!({"type": "text", "text": text}))
+                .chain(media.iter().cloned())
+                .collect(),
+        ),
+        Some(_) => return Err(Refusal::Request),
     };
 
     let raw_questions = fields
@@ -171,6 +185,19 @@ fn flatten_choice_criterion(value: &Value) -> Result<String, Refusal> {
 pub(super) fn decode(model: &str, questions: &Value, bytes: &[u8]) -> Result<Value, Refusal> {
     let response: Value = serde_json::from_slice(bytes).map_err(|_| Refusal::Response)?;
     if response.get("error").is_some_and(|error| !error.is_null()) {
+        return Err(Refusal::Response);
+    }
+    // Input a content filter blocked is no answer, whatever else came back.
+    if response
+        .get("prompt_feedback")
+        .or_else(|| response.get("promptFeedback"))
+        .and_then(|feedback| {
+            feedback
+                .get("block_reason")
+                .or_else(|| feedback.get("blockReason"))
+        })
+        .is_some_and(|reason| !reason.is_null() && reason.as_str() != Some(""))
+    {
         return Err(Refusal::Response);
     }
 
@@ -343,6 +370,7 @@ fn extract_usage(response: &Value) -> Result<(u64, u64), Refusal> {
             .ok_or(Refusal::Response)?;
         let output = usage
             .get("output_tokens")
+            .or_else(|| usage.get("total_output_tokens"))
             .or_else(|| usage.get("completion_tokens"))
             .and_then(Value::as_u64)
             .unwrap_or(0);

@@ -3140,7 +3140,7 @@ mod tests {
                 "200 OK",
                 serde_json::json!({
                     "models": [
-                        {"name": "models/gemini-decision-1", "inputTokenLimit": 262_144},
+                        {"name": "models/gemini-decision-2", "inputTokenLimit": 262_144},
                         {"name": "models/gemini-2.5-flash", "inputTokenLimit": 1_048_576}
                     ]
                 })
@@ -3166,7 +3166,7 @@ mod tests {
         .await
         .expect("gemini models probe");
         assert_eq!(models.len(), 2);
-        assert_eq!(models[0].id, "gemini-decision-1");
+        assert_eq!(models[0].id, "gemini-decision-2");
         assert_eq!(models[0].context_length, Some(262_144));
         assert_eq!(models[1].id, "gemini-2.5-flash");
         assert_eq!(models[1].context_length, Some(1_048_576));

@@ -1,6 +1,8 @@
 use serde_json::{Value, json};
 
-use crate::{MAX_RESPONSE_BYTES, Protocol, Provider, ProviderKind, Refusal, valid_model};
+use crate::{
+    MAX_ATTACHMENTS, MAX_RESPONSE_BYTES, Protocol, Provider, ProviderKind, Refusal, valid_model,
+};
 
 pub struct Prepared {
     pub body: Vec<u8>,
@@ -10,6 +12,13 @@ pub struct Prepared {
 impl Provider {
     pub fn prepare(&self, body: Vec<u8>) -> Result<Prepared, Refusal> {
         if self.kind == ProviderKind::Jev {
+            // The default provider speaks System One, which reads no media:
+            // refused here, before its bytes pass through unread.
+            if serde_json::from_slice::<Value>(&body)
+                .is_ok_and(|request| request.get("attachments").is_some())
+            {
+                return Err(Refusal::Request);
+            }
             return Ok(Prepared {
                 body,
                 questions: None,
@@ -22,7 +31,7 @@ impl Provider {
         if request.get("model").and_then(Value::as_str) != Some(self.identity().as_str()) {
             return Err(Refusal::SettingsChanged);
         }
-        validate_request(&request)?;
+        validate_request(&request, self.protocol)?;
         request["model"] = json!(self.model);
         let body = match self.protocol {
             Protocol::OpenaiJson => {
@@ -131,9 +140,15 @@ fn labels(question: &Value) -> Result<Vec<String>, Refusal> {
     }
 }
 
-fn validate_request(request: &Value) -> Result<(), Refusal> {
+fn validate_request(request: &Value, protocol: Protocol) -> Result<(), Refusal> {
     if request.get("state").is_none_or(Value::is_null) {
         return Err(Refusal::Request);
+    }
+    if let Some(attachments) = request.get("attachments") {
+        if !protocol.supports_multimodal() {
+            return Err(Refusal::Request);
+        }
+        validate_attachments(attachments)?;
     }
     let questions = request
         .get("questions")
@@ -155,6 +170,111 @@ fn validate_request(request: &Value) -> Result<(), Refusal> {
             }
             Some("noul") => {}
             _ => return Err(Refusal::Request),
+        }
+    }
+    Ok(())
+}
+
+/// The MIME types each media kind may name. A type outside the list —
+/// `application/octet-stream` above all — is refused rather than guessed at.
+fn media_type_allowed(kind: &str, mime: &str) -> bool {
+    match kind {
+        "image" => matches!(
+            mime,
+            "image/png"
+                | "image/jpeg"
+                | "image/webp"
+                | "image/gif"
+                | "image/bmp"
+                | "image/heic"
+                | "image/heif"
+                | "image/tiff"
+        ),
+        "audio" => matches!(
+            mime,
+            "audio/wav"
+                | "audio/mp3"
+                | "audio/mpeg"
+                | "audio/aac"
+                | "audio/ogg"
+                | "audio/flac"
+                | "audio/m4a"
+                | "audio/opus"
+                | "audio/webm"
+                | "audio/aiff"
+                | "audio/l16"
+                | "audio/alaw"
+                | "audio/mulaw"
+        ),
+        "document" => matches!(
+            mime,
+            "application/pdf"
+                | "text/csv"
+                | "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+                | "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+                | "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+        ),
+        "video" => matches!(
+            mime,
+            "video/mp4"
+                | "video/webm"
+                | "video/mov"
+                | "video/avi"
+                | "video/mpeg"
+                | "video/wmv"
+                | "video/x-flv"
+                | "video/3gpp"
+        ),
+        _ => false,
+    }
+}
+
+/// One to [`MAX_ATTACHMENTS`] media blocks, each a known kind with a MIME
+/// type of that kind, exactly one of `data` (base64) or `uri`, and a
+/// `resolution` only where the kind reads one (audio does not).
+fn validate_attachments(attachments: &Value) -> Result<(), Refusal> {
+    let items = attachments
+        .as_array()
+        .filter(|items| (1..=MAX_ATTACHMENTS).contains(&items.len()))
+        .ok_or(Refusal::Request)?;
+    for item in items {
+        let fields = item.as_object().ok_or(Refusal::Request)?;
+        if fields.keys().any(|name| {
+            !matches!(
+                name.as_str(),
+                "type" | "mime_type" | "data" | "uri" | "resolution"
+            )
+        }) {
+            return Err(Refusal::Request);
+        }
+        let kind = fields
+            .get("type")
+            .and_then(Value::as_str)
+            .ok_or(Refusal::Request)?;
+        let mime = fields
+            .get("mime_type")
+            .and_then(Value::as_str)
+            .ok_or(Refusal::Request)?;
+        if !media_type_allowed(kind, mime) {
+            return Err(Refusal::Request);
+        }
+        let filled = |name: &str| match fields.get(name) {
+            None => Ok(false),
+            Some(Value::String(text)) if !text.is_empty() => Ok(true),
+            Some(_) => Err(Refusal::Request),
+        };
+        if filled("data")? == filled("uri")? {
+            return Err(Refusal::Request);
+        }
+        match fields.get("resolution") {
+            None => {}
+            Some(Value::String(resolution))
+                if kind != "audio"
+                    && matches!(
+                        resolution.as_str(),
+                        "low" | "medium" | "high" | "ultra_high"
+                    ) => {}
+            Some(_) => return Err(Refusal::Request),
         }
     }
     Ok(())

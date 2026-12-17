@@ -1106,7 +1106,8 @@ fn jev_is_deferred_still_answers_by_name_and_is_off_until_a_person_says_so() {
 #[test]
 fn jev_schema_is_measured_and_deferred() {
     const WIRE_SEAT_TOKENS: u64 = 60;
-    const CEILING_TOKENS: u64 = 260;
+    // 260 until t-193369 added `attachments` and `resolution` (about 50 more).
+    const CEILING_TOKENS: u64 = 320;
     let definition = crate::tests::builtin_registry_outside_cwd_windows()
         .definitions(Some(&std::iter::once("Jev".to_string()).collect()))
         .into_iter()

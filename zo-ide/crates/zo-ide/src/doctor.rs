@@ -970,7 +970,7 @@ mod tests {
             kind: judgment_provider::ProviderKind::Remote,
             protocol: judgment_provider::Protocol::GeminiDecisions,
             base_url: "https://generativelanguage.googleapis.com/v1beta".to_string(),
-            model: "gemini-decision-1".to_string(),
+            model: "gemini-decision-2".to_string(),
             requires_auth: true,
             connection: None,
         };
