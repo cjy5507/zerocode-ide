@@ -1964,7 +1964,10 @@ fn wire_at(home: &tempfile::TempDir, seat: &JevUse, mode: Mode) -> crate::system
     let settings = home.path().join("settings.json");
     std::fs::write(
         &settings,
-        json!({ zerocode_core::jev::SMART_SETTINGS_KEY: { seat.setting: mode.key() } }).to_string(),
+        zerocode_core::jev::fixtures::selected(
+            json!({ zerocode_core::jev::SMART_SETTINGS_KEY: { seat.setting: mode.key() } }),
+        )
+        .to_string(),
     )
     .expect("zo's settings");
     crate::systemone::Wire::at("http://127.0.0.1:1", "test-key", Some(settings))
@@ -3995,10 +3998,10 @@ pub(super) fn goal_road(mode: Mode, with_key: bool, until: Option<[u64; 2]>) -> 
     let settings = home.path().join("settings.json");
     std::fs::write(
         &settings,
-        json!({ "smart": {
+        zerocode_core::jev::fixtures::selected(json!({ "smart": {
             (zerocode_core::jev::BROWSER.setting): mode.key(),
             "jev": { "workspaces": [work.display().to_string()] },
-        } })
+        } }))
         .to_string(),
     )
     .expect("zo's settings");

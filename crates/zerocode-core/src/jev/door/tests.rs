@@ -15,7 +15,7 @@ const APP: &str = "/work/app";
 
 fn settings(daily_requests: Option<u64>) -> JevSettings {
     JevSettings {
-        decisions: std::collections::BTreeMap::default(),
+        decisions: crate::jev::fixtures::asking(),
         enabled: true,
         workspaces: vec![APP.to_string()],
         daily_requests,
@@ -221,7 +221,7 @@ fn a_worktree_of_a_consented_checkout_is_consented_and_a_strangers_is_not() {
     let strangers = cut_from(&theirs, "side");
 
     let settings = JevSettings {
-        decisions: std::collections::BTreeMap::default(),
+        decisions: crate::jev::fixtures::asking(),
         enabled: true,
         workspaces: vec![resolved_path(&mine)],
         daily_requests: None,
@@ -376,23 +376,16 @@ fn a_persons_file(enabled: Option<bool>) -> Value {
     json!({ "model": "fable", "providers": [], SMART_SETTINGS_KEY: smart })
 }
 
-/// One press on, from the file a person who set every seat by hand keeps:
-/// every seat stands at its row's recommendation, every folder is consented,
-/// and nothing else of the file moved. One press off: the switch alone
-/// moves, every seat nobody wrote a word for is off, and the door refuses
-/// every one of the twenty with `off` — nothing is sent.
 #[test]
-fn one_press_on_hands_every_seat_its_recommendation_and_one_press_off_sends_nothing() {
+fn the_switch_preserves_registrations_and_keeps_all_unregistered_channels_off() {
     for enabled in [Some(true), None] {
         one_press_on_and_one_off(enabled);
     }
 }
 
 fn one_press_on_and_one_off(enabled: Option<bool>) {
-    let before = a_persons_file(enabled);
+    let before = crate::jev::fixtures::selected(a_persons_file(enabled));
     let mut root = before.clone();
-    // Before the press, each seat stands at the word written for it, and the
-    // door sends from the four folders and nowhere else.
     for row in &JEV_USES {
         assert_eq!(
             row.mode_in(&root),
@@ -418,13 +411,25 @@ fn one_press_on_and_one_off(enabled: Option<bool>) {
     switch_on(&mut on).expect("an object");
     write(&mut root, on);
     for row in &JEV_USES {
-        assert_eq!(row.mode_in(&root), row.recommended, "{}", row.id);
-        assert!(
-            root[SMART_SETTINGS_KEY].get(row.setting).is_none(),
-            "{} kept its own word",
-            row.id
+        assert_eq!(row.mode_in(&root), row.mode_in(&before), "{}", row.id);
+        assert_eq!(
+            root[SMART_SETTINGS_KEY].get(row.setting),
+            before[SMART_SETTINGS_KEY].get(row.setting)
         );
     }
+    assert_eq!(
+        root[SMART_SETTINGS_KEY][crate::jev::builtin::SETTING],
+        before[SMART_SETTINGS_KEY][crate::jev::builtin::SETTING]
+    );
+    let door = JevSettings::from_root(&root);
+    assert!(door.enabled && !door.everywhere());
+    assert_eq!(
+        root[SMART_SETTINGS_KEY][JEV_SETTINGS_KEY][WORKSPACES_SETTING],
+        before[SMART_SETTINGS_KEY][JEV_SETTINGS_KEY][WORKSPACES_SETTING]
+    );
+    let mut every = smart(&mut root);
+    switch_on_everywhere(&mut every).expect("explicit all-folders action");
+    write(&mut root, every);
     let door = JevSettings::from_root(&root);
     assert!(door.enabled && door.everywhere());
     assert!(door.consents(&crate::test_paths::host_spelled("/a/folder/nobody/named")));
@@ -462,7 +467,7 @@ fn one_press_on_and_one_off(enabled: Option<bool>) {
     assert_eq!(root, expected, "off moves the switch and nothing else");
     let door = JevSettings::from_root(&root);
     for row in &JEV_USES {
-        assert_eq!(row.mode_in(&root), JevMode::Off, "{}", row.id);
+        assert_eq!(row.mode_in(&root), row.mode_in(&before), "{}", row.id);
         let asked = Asking {
             key: true,
             settings: &door,
@@ -859,7 +864,8 @@ fn a_key_check_asks_no_consent_but_keeps_the_switch_and_the_budget() {
 #[test]
 fn a_cleared_request_names_the_model_the_person_pinned() {
     let named = |settings: &Value| {
-        let door = JevSettings::from_root(settings);
+        let mut door = JevSettings::from_root(settings);
+        door.decisions = crate::jev::fixtures::asking();
         let cleared = may_send(
             &ROUTING,
             &asking(&door, Some(APP), 0),
@@ -920,7 +926,8 @@ fn changing_a_decision_server_changes_the_door_and_memo_identity() {
     let mut keys = std::collections::HashSet::new();
     for address in ["http://127.0.0.1:1234", "http://127.0.0.1:4321"] {
         root["smart"]["judgmentProvider"]["baseUrl"] = json!(address);
-        let settings = JevSettings::from_root(&root);
+        let mut settings = JevSettings::from_root(&root);
+        settings.decisions = crate::jev::fixtures::asking();
         let provider = judgment_provider::Provider::from_root(&root).expect("provider");
         let cleared = may_send(
             &ROUTING,
@@ -1772,7 +1779,9 @@ fn a_review_keeps_what_an_attachment_was_and_never_its_bytes() {
     use crate::jev::learning::{Case, store};
 
     let screenshot = "A".repeat(200 * 1024);
-    let jev = JevSettings::from_root(&json!({"smart":{"jev":{"enabled":true,"workspaces":["*"]}}}));
+    let mut jev =
+        JevSettings::from_root(&json!({"smart":{"jev":{"enabled":true,"workspaces":["*"]}}}));
+    jev.decisions = crate::jev::fixtures::asking();
     let cleared = may_send(
         &AGENT_TOOL,
         &asking(&jev, Some(APP), 0),
@@ -1803,7 +1812,7 @@ fn a_review_keeps_what_an_attachment_was_and_never_its_bytes() {
     let home = tempfile::tempdir().expect("a home");
     std::fs::write(
         home.path().join("settings.json"),
-        json!({"smart":{"agentTool":"on","jev":{"enabled":true,"labelDrafts":true,"workspaces":["*"]}}})
+        crate::jev::fixtures::selected(json!({"smart":{"agentTool":"on","jev":{"enabled":true,"labelDrafts":true,"workspaces":["*"]}}}))
             .to_string(),
     )
     .expect("settings");
@@ -1847,4 +1856,21 @@ fn a_review_of_words_alone_is_the_sent_body_to_the_byte() {
         std::borrow::Cow::Borrowed(_)
     ));
     assert_eq!(cleared.review_bytes().as_ref(), cleared.bytes());
+}
+
+#[test]
+fn even_direct_asks_need_a_personal_registration() {
+    let root = json!({"smart":{"jev":{"enabled":true,"workspaces":["*"]}}});
+    let settings = JevSettings::from_root(&root);
+    for row in JEV_USES
+        .iter()
+        .filter(|row| row.id != crate::jev::CUSTOM_DECISIONS.id)
+    {
+        assert_eq!(
+            may_send(row, &asking(&settings, Some(APP), 0), json!({})).err(),
+            Some(Refused::Off),
+            "{}",
+            row.id
+        );
+    }
 }

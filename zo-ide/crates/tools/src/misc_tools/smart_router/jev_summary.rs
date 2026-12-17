@@ -273,11 +273,33 @@ pub fn report_with_recent(
     offset_s: i64,
     recent: usize,
 ) -> Vec<SeatReport> {
-    let config_home = runtime::default_config_home();
-    report_with_recent_in(&config_home, roots, sessions, settings, now_ms, offset_s, recent)
+    read_ledgers::<false>(&runtime::default_config_home(), roots, sessions, settings, now_ms, offset_s, recent).seats
 }
 
-fn report_with_recent_in(
+/// The JSON report uses the same index and ledger snapshot for the custom
+/// total and each of its questions. The text report needs only the seats.
+#[must_use]
+pub fn dashboard(
+    roots: &[PathBuf],
+    sessions: Option<&Path>,
+    settings: Option<&Value>,
+    now_ms: i64,
+    offset_s: i64,
+    recent: usize,
+) -> (Vec<SeatReport>, Vec<DecisionReport>) {
+    let home = runtime::default_config_home();
+    let snapshot = read_ledgers::<true>(&home, roots, sessions, settings, now_ms, offset_s, recent);
+    let decisions = custom_reports(&home, snapshot.entries, &snapshot.custom_rows, now_ms, offset_s);
+    (snapshot.seats, decisions)
+}
+
+struct LedgerSnapshot {
+    seats: Vec<SeatReport>,
+    entries: Vec<store::Entry>,
+    custom_rows: Vec<Value>,
+}
+
+fn read_ledgers<const REGISTERED_ONLY: bool>(
     config_home: &Path,
     roots: &[PathBuf],
     sessions: Option<&Path>,
@@ -285,26 +307,36 @@ fn report_with_recent_in(
     now_ms: i64,
     offset_s: i64,
     recent: usize,
-) -> Vec<SeatReport> {
-    let custom_mode = custom_mode_in(config_home, settings.map_or(JevMode::Off, |root| CUSTOM_DECISIONS.mode_in(root)));
-    JEV_USES
-        .iter()
-        .map(|seat| {
-            let mut row = one_with(seat, roots, sessions, settings, now_ms, offset_s, recent);
-            if seat.id == CUSTOM_DECISIONS.id {
-                row.mode = custom_mode;
-                row.applies = custom_mode.applies();
+) -> LedgerSnapshot {
+    let entries = store::list(config_home).unwrap_or_default();
+    let mut custom_rows = Vec::new();
+    let mut seats = Vec::with_capacity(JEV_USES.len());
+    for seat in &JEV_USES {
+        if REGISTERED_ONLY {
+            let keep = if seat.id == CUSTOM_DECISIONS.id {
+                !entries.is_empty()
+            } else {
+                settings.is_some_and(|root| seat.registered_in(root))
+            };
+            if !keep {
+                continue;
             }
-            row
-        })
-        .collect()
+        }
+        let (mut row, rows) = one_with(seat, roots, sessions, settings, now_ms, offset_s, recent);
+        if seat.id == CUSTOM_DECISIONS.id {
+            row.mode = custom_mode(&entries, row.mode);
+            row.applies = row.mode.applies();
+            custom_rows = rows;
+        }
+        seats.push(row);
+    }
+    LedgerSnapshot { seats, entries, custom_rows }
 }
 
-fn custom_mode_in(config_home: &Path, configured: JevMode) -> JevMode {
+fn custom_mode(decisions: &[store::Entry], configured: JevMode) -> JevMode {
     if !configured.asks() {
         return JevMode::Off;
     }
-    let decisions = store::list(config_home).unwrap_or_default();
     if decisions.iter().any(|decision| decision.mode.applies()) {
         configured
     } else if decisions.iter().any(|decision| decision.mode.asks()) {
@@ -364,49 +396,43 @@ pub struct VersionReport {
     pub latest: Option<Decision>,
 }
 
-/// Every decision zo's config home keeps ([`runtime::default_config_home`]),
-/// in the order they were made, each counted off the custom seat's ledger
-/// under `roots`.
-#[must_use]
-pub fn custom_decisions(roots: &[PathBuf], sessions: Option<&Path>, now_ms: i64, offset_s: i64) -> Vec<DecisionReport> {
-    custom_decisions_in(&runtime::default_config_home(), roots, sessions, now_ms, offset_s)
-}
-
-fn custom_decisions_in(
+/// Group borrowed rows once, even with a full list of custom decisions.
+fn custom_reports(
     config_home: &Path,
-    roots: &[PathBuf],
-    sessions: Option<&Path>,
+    decisions: Vec<store::Entry>,
+    rows: &[Value],
     now_ms: i64,
     offset_s: i64,
 ) -> Vec<DecisionReport> {
-    let decisions = store::list(config_home).unwrap_or_default();
     if decisions.is_empty() {
         return Vec::new();
     }
     let mut asks_when = store::ask_when(config_home).unwrap_or_default();
-    let (_, rows) = rows_of(&CUSTOM_DECISIONS, roots, sessions);
+    let mut grouped = BTreeMap::<&str, Vec<(&str, &Value)>>::new();
+    for row in rows {
+        if let Some((id, version)) = super::custom_decisions::named_by(row) {
+            grouped.entry(id).or_default().push((version, row));
+        }
+    }
     let today = start_of_day_ms(now_ms, offset_s);
     let week = now_ms - WINDOW_DAYS * MS_PER_DAY;
     let offset_minutes = i32::try_from(offset_s / 60).unwrap_or(0);
     decisions
         .into_iter()
         .map(|entry| {
-            let named: Vec<(&str, &Value)> = rows
-                .iter()
-                .filter_map(|row| {
-                    let (decision, version) = super::custom_decisions::named_by(row)?;
-                    (decision == entry.id).then_some((version, row))
-                })
-                .collect();
+            let named = grouped.remove(entry.id.as_str()).unwrap_or_default();
             let count = |versions: &[&str], definition: &str| {
                 let held: Vec<&Value> =
                     named.iter().filter(|(version, _)| versions.contains(version)).map(|(_, row)| *row).collect();
-                let owned: Vec<Value> = held.iter().copied().cloned().collect();
+                // Custom decisions keep their outcome inline. Read only the
+                // last request, not a deep copy of every row in the series.
+                let latest = held.iter().rev().copied().find(|row| asked_something(row).is_some())
+                    .and_then(|row| recent::recent(std::slice::from_ref(row), 1).pop());
                 VersionReport {
                     definition: definition.to_string(),
                     today: summary::summarize_rows(quiet::counted_once(held.iter().copied(), today, offset_minutes), today),
                     week: summary::summarize_rows(quiet::counted_once(held.iter().copied(), week, offset_minutes), week),
-                    latest: recent::recent(&owned, 1).into_iter().next(),
+                    latest,
                 }
             };
             // A version that asks the same question as the one asking now —
@@ -576,7 +602,7 @@ fn one_with(
     now_ms: i64,
     offset_s: i64,
     recent: usize,
-) -> SeatReport {
+) -> (SeatReport, Vec<Value>) {
     let provider = judgment_provider::Provider::from_root(settings.unwrap_or(&Value::Null)).ok();
     let uses_jev = provider.as_ref().is_some_and(|provider| provider.kind == judgment_provider::ProviderKind::Jev);
     let legacy_sessions = uses_jev
@@ -616,9 +642,10 @@ fn one_with(
     let agreement_week = summary::agreement_rows(version.marks.iter().copied(), week_since_ms);
     let not_compared_week = summary::not_compared_words(version.marks.iter().copied(), week_since_ms);
     let askers_week = summary::askers_since(version.rows.iter().copied(), week_since_ms);
+    let listed = provider.as_ref().is_some_and(judgment_provider::Provider::uses_listed_route);
     let asked_model = provider.map_or_else(String::new, |provider| provider.model);
     let billed = summary::summarize(&rows, week_since_ms);
-    let cost_usd = (uses_jev && billed.unmetered_requests == 0)
+    let cost_usd = (listed && billed.unmetered_requests == 0)
         .then(|| cost_of(billed.input_tokens, &asked_model))
         .flatten();
     let asked_toward_judgment = version.asked();
@@ -637,7 +664,7 @@ fn one_with(
         judged.as_ref()?.window.answered_lower_bound().map(|bound| clears(bound, floor))
     });
     let stand = promote::standing(seat, &rows);
-    SeatReport {
+    let report = SeatReport {
         id: seat.id,
         setting: seat.setting,
         mode: settings.map_or(JevMode::default(), |root| seat.mode_in(root)),
@@ -667,7 +694,8 @@ fn one_with(
         days: days_of(&version.rows, now_ms, offset_s),
         recent: recent::recent(&rows, recent),
         calibration: calibration_of(seat, &version, line, now_ms),
-    }
+    };
+    (report, rows)
 }
 
 /// What `seat`'s graded answers say of its act line, read off the series the

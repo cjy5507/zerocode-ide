@@ -178,7 +178,7 @@ fn every_use_is_off_until_a_person_says_otherwise() {
             row.id
         );
     }
-    let set = json!({ SMART_SETTINGS_KEY: { ROUTING.setting: "shadow" } });
+    let set = fixtures::selected(json!({ SMART_SETTINGS_KEY: { ROUTING.setting: "shadow" } }));
     assert_eq!(ROUTING.mode_in(&set), JevMode::Shadow);
     assert_eq!(
         RECALL.mode_in(&set),
@@ -187,43 +187,20 @@ fn every_use_is_off_until_a_person_says_otherwise() {
     );
 }
 
-/// What a use stands at when a person turned Jev on and chose nothing seat by
-/// seat (2026-09-23, §6.1): one of the use's own modes — `auto` wherever the
-/// use offers it, and the agent's own tool, which has nothing to rise on,
-/// answers the agent.
-///
-/// `shadow` for the seat that only ever records — the vault pair review,
-/// whose proposals a person reads at the weekly review and which never rises.
-/// `off` only for a seat stopped on its own evidence until it is redesigned
-/// (docs/design/jev-engineering-review-20260923.md §7, t-6342): the patch
-/// review and the window's worker effort — and for the loop verdict, whose
-/// first slice only prepares the question (t-168954): nothing asks it yet,
-/// so a switch turned on must not start it, and a person who writes
-/// `shadow` for it is the only one who does. Anywhere else a switch turned on
-/// that left a use off would say one thing and do another.
 #[test]
-fn every_use_recommends_one_of_its_own_modes_and_off_only_where_stopped() {
-    let stopped = [PATCH_REVIEW.id, STEP_EFFORT.id, LOOP_VERDICT.id];
-    let recording = [VAULT_PAIRS.id];
+fn enabling_the_model_never_registers_a_question() {
+    let mut root = json!({SMART_SETTINGS_KEY: {}});
+    door::switch_on(root[SMART_SETTINGS_KEY].as_object_mut().unwrap()).unwrap();
     for row in &JEV_USES {
-        assert!(
-            row.modes.contains(&row.recommended),
-            "{} recommends {:?}, which it does not offer",
-            row.id,
-            row.recommended
-        );
-        let expected = if stopped.contains(&row.id) {
-            JevMode::Off
-        } else if recording.contains(&row.id) {
-            JevMode::Shadow
-        } else if row.modes.contains(&JevMode::Auto) {
-            JevMode::Auto
-        } else {
-            JevMode::On
-        };
-        assert_eq!(row.recommended, expected, "{}", row.id);
+        assert!(!row.registered_in(&root), "{}", row.id);
+        if row.id != CUSTOM_DECISIONS.id {
+            assert_eq!(row.mode_in(&root), JevMode::Off, "{}", row.id);
+            // A mode without a question cannot bring a program-defined
+            // decision into existence.
+            root[SMART_SETTINGS_KEY][row.setting] = json!(JevMode::On.key());
+            assert_eq!(row.mode_in(&root), JevMode::Off, "{}", row.id);
+        }
     }
-    assert_eq!(AGENT_TOOL.recommended, JevMode::On);
 }
 
 /// Where `auto` starts is the table's column (t-11989), and only the seats
@@ -317,19 +294,18 @@ fn a_repeated_run_moves_only_the_rows_that_say_so() {
     );
 }
 
-/// The switch decides a use nobody wrote a word for: its recommendation
-/// while Jev is switched on, `off` while it is off or was never touched —
-/// a machine that has not met Jev asks nothing. A word a person did write is
-/// theirs whatever the switch says, and a word the use does not offer is
-/// `off`, as it always was.
 #[test]
-fn a_use_with_no_word_of_its_own_follows_the_switch() {
+fn the_switch_is_a_gate_for_registered_decisions_only() {
     let on =
         json!({ SMART_SETTINGS_KEY: { door::JEV_SETTINGS_KEY: { door::ENABLED_SETTING: true } } });
     for row in &JEV_USES {
         assert_eq!(
             row.mode_in(&on),
-            row.recommended,
+            if row.id == CUSTOM_DECISIONS.id {
+                JevMode::On
+            } else {
+                JevMode::Off
+            },
             "{} under the switch",
             row.id
         );
@@ -349,7 +325,11 @@ fn a_use_with_no_word_of_its_own_follows_the_switch() {
             );
         }
         // A person's own word outranks the switch in both directions.
-        let written = |jev: Value, word: &str| json!({ SMART_SETTINGS_KEY: { door::JEV_SETTINGS_KEY: jev, row.setting: word } });
+        let written = |jev: Value, word: &str| {
+            fixtures::selected(
+                json!({ SMART_SETTINGS_KEY: { door::JEV_SETTINGS_KEY: jev, row.setting: word } }),
+            )
+        };
         assert_eq!(
             row.mode_in(&written(
                 json!({ door::ENABLED_SETTING: true }),
@@ -374,90 +354,22 @@ fn a_use_with_no_word_of_its_own_follows_the_switch() {
     }
 }
 
-/// The skill suggestion keeps the word its person wrote for the skill
-/// search until they write one of its own (t-6877 round 3, the
-/// coordinator's migration contract m-8181): it read `smart.skillSearch`
-/// until it was a seat of its own, so a file that says `off` there asks no
-/// suggestion after the update, and `shadow`, `on` and `auto` stand as
-/// written — a slip reads as `off` for both, as it did; with neither word
-/// written it stands where it stood before the split, the search's reading,
-/// whatever the switch says; and a word written for the suggestion is its
-/// own, whatever the search's says. The search never reads the
-/// suggestion's word.
 #[test]
-fn the_skill_suggestion_keeps_the_word_written_for_the_skill_search() {
-    let document = |switch: Option<bool>, search: Option<&str>, suggestion: Option<&str>| {
-        let mut smart = serde_json::Map::new();
-        if let Some(on) = switch {
-            smart.insert(
-                door::JEV_SETTINGS_KEY.to_string(),
-                json!({ door::ENABLED_SETTING: on }),
-            );
+fn registering_skill_search_does_not_register_turn_suggestions() {
+    for mode in JevMode::ALL {
+        let search =
+            fixtures::selected(json!({ SMART_SETTINGS_KEY: { SKILLS.setting: mode.key() } }));
+        assert_eq!(SKILLS.mode_in(&search), mode);
+        assert_eq!(SKILL_SUGGESTION.mode_in(&search), JevMode::Off);
+        for own in JevMode::ALL {
+            let mut split = search.clone();
+            fixtures::bind(&mut split, &SKILL_SUGGESTION, own);
+            assert_eq!(SKILL_SUGGESTION.mode_in(&split), own);
+            assert_eq!(SKILLS.mode_in(&split), mode);
         }
-        if let Some(word) = search {
-            smart.insert(SKILLS.setting.to_string(), json!(word));
-        }
-        if let Some(word) = suggestion {
-            smart.insert(SKILL_SUGGESTION.setting.to_string(), json!(word));
-        }
-        json!({ SMART_SETTINGS_KEY: smart })
-    };
-    // The contract's three cases, under the switch.
-    assert_eq!(
-        SKILL_SUGGESTION.mode_in(&document(Some(true), Some("off"), None)),
-        JevMode::Off,
-        "a search turned off by hand keeps the suggestion off after the update"
-    );
-    assert_eq!(
-        SKILL_SUGGESTION.mode_in(&document(Some(true), Some("off"), Some("auto"))),
-        JevMode::Auto,
-        "a word of the suggestion's own is its own"
-    );
-    assert_eq!(
-        SKILL_SUGGESTION.mode_in(&document(Some(true), None, None)),
-        SKILLS.mode_in(&document(Some(true), None, None)),
-        "with neither word written, where it stood before the split"
-    );
-    for switch in [Some(true), Some(false), None] {
-        let neither = document(switch, None, None);
-        assert_eq!(
-            SKILL_SUGGESTION.mode_in(&neither),
-            SKILLS.mode_in(&neither),
-            "{switch:?}: neither word written reads as the search did"
-        );
-        for search in ["off", "shadow", "on", "auto", "shadwo"] {
-            let before = document(switch, Some(search), None);
-            assert_eq!(
-                SKILL_SUGGESTION.mode_in(&before),
-                SKILLS.mode_in(&before),
-                "{switch:?} {search}: the search's word stands for the suggestion"
-            );
-            for own in ["off", "shadow", "on", "auto"] {
-                let split = document(switch, Some(search), Some(own));
-                assert_eq!(
-                    SKILL_SUGGESTION.mode_in(&split),
-                    SKILL_SUGGESTION.mode_of(Some(&json!(own))),
-                    "{switch:?} {search} {own}: the suggestion's own word"
-                );
-                assert_eq!(
-                    SKILLS.mode_in(&split),
-                    SKILLS.mode_in(&before),
-                    "{switch:?} {search} {own}: the search reads its own word alone"
-                );
-            }
-        }
-        let only_the_suggestion = document(switch, None, Some("off"));
-        assert_eq!(
-            SKILLS.mode_in(&only_the_suggestion),
-            SKILLS.mode_in(&neither),
-            "{switch:?}: the search never follows the suggestion"
-        );
     }
 }
 
-/// Recall has an apply stage (t-4676): `on` reorders what a turn reads. Its
-/// `auto` records until the judge raises it on the seat's own labels
-/// (t-5806), on the skill seat's lines read from there.
 #[test]
 fn recall_acts_when_a_person_says_on_or_its_labels_raised_it() {
     assert_eq!(RECALL.mode_of(Some(&json!("on"))), JevMode::On);
@@ -1638,20 +1550,41 @@ fn the_custom_seat_never_rises_and_has_no_auto() {
     const { assert!(!CUSTOM_DECISIONS.promotes) };
     assert_eq!(CUSTOM_DECISIONS.modes, custom::MODES);
     assert!(!CUSTOM_DECISIONS.modes.contains(&JevMode::Auto));
-    assert_eq!(CUSTOM_DECISIONS.recommended, JevMode::On);
+    assert!(CUSTOM_DECISIONS.modes.contains(&JevMode::On));
     assert_eq!(CUSTOM_DECISIONS.abstain, Abstain::Offered);
 
     let cleared_at: Vec<&str> = CUSTOM_DECISIONS.sends.iter().map(|sent| sent.at).collect();
     for input in Input::ALL {
         let at = format!("/state/{}", input.key());
+        if input == Input::Attachments {
+            let mut d = Definition::new(
+                "d-0000000a".into(),
+                "A".into(),
+                "B".into(),
+                Answer::Score(vec!["no".into(), "yes".into()]),
+                Point::AgentAsks,
+            );
+            assert!(!d.reads.contains(&input));
+            d.reads.insert(input);
+            let lent = [(input.key().to_string(), json!(["not media"]))]
+                .into_iter()
+                .collect();
+            let body = custom::body_of(&d, &lent);
+            assert!(body.pointer(&at).is_none() && body.get(input.key()).is_none());
+            continue;
+        }
         assert!(cleared_at.contains(&at.as_str()), "{at} is not cleared");
     }
-    for words in ["/questions/*/instructions", "/questions/*/criteria/*"] {
+    for words in [
+        "/state/question",
+        "/questions/*/instructions",
+        "/questions/*/criteria/*",
+    ] {
         assert!(cleared_at.contains(&words), "{words} is not cleared");
     }
 
     let settings = door::JevSettings {
-        decisions: std::collections::BTreeMap::default(),
+        decisions: crate::jev::fixtures::asking(),
         enabled: true,
         workspaces: vec!["/work/app".to_string()],
         daily_requests: None,
@@ -1907,7 +1840,7 @@ fn the_patch_review_seat_sends_a_patch_and_its_evidence_and_rises_on_hindsight()
 fn vault_pairs_are_recorded_for_review_without_automatic_promotion() {
     let row = jev_use("vault_pairs").expect("vault-pair seat");
     assert_eq!(row, &VAULT_PAIRS);
-    assert_eq!(row.recommended, JevMode::Shadow);
+    assert!(row.modes.contains(&JevMode::Shadow));
     assert_eq!(row.modes, &[JevMode::Off, JevMode::Shadow, JevMode::On]);
     assert!(!row.promotes);
     assert_eq!(row.baseline, Baseline::AlwaysSame("none"));
@@ -1926,7 +1859,7 @@ fn the_file_pick_seat_rises_only_by_the_judge_and_compares_with_recent_edits() {
     assert_eq!(jev_use("file_pick"), Some(&FILE_PICK));
     assert_eq!(FILE_PICK.setting, "jevFilePick");
     assert_eq!(FILE_PICK.ledger, "file-pick.jsonl");
-    assert_eq!(FILE_PICK.recommended, JevMode::Auto);
+    assert!(FILE_PICK.modes.contains(&JevMode::Auto));
     assert!(jev_use("file_pick").is_some_and(|row| row.promotes));
     assert_eq!(FILE_PICK.repeat, None);
     assert_eq!(FILE_PICK.baseline, Baseline::TodaysRule);
@@ -1960,7 +1893,7 @@ fn the_file_pick_seat_rises_only_by_the_judge_and_compares_with_recent_edits() {
 fn completion_claims_are_a_recording_hindsight_seat_with_bounded_evidence() {
     assert_eq!(jev_use("claim"), Some(&CLAIM));
     assert_eq!(CLAIM.setting, "jevClaimCheck");
-    assert_eq!(CLAIM.recommended, JevMode::Auto);
+    assert!(CLAIM.modes.contains(&JevMode::Auto));
     assert_eq!(CLAIM.ledger, "claim-check.jsonl");
     assert_eq!(CLAIM.agreement_kind, AgreementKind::Hindsight);
     assert_eq!(CLAIM.baseline, Baseline::AlwaysSame(CLAIM_CRITERIA[0].0));
@@ -1986,7 +1919,7 @@ fn the_command_guard_sends_a_command_its_folder_and_a_task_line_and_rises_on_hin
     assert_eq!(COMMAND_GUARD.setting, "jevCommandGuard");
     assert_eq!(COMMAND_GUARD.ledger, "command-guard.jsonl");
     assert_eq!(COMMAND_GUARD.modes, &JevMode::ALL[..]);
-    assert_eq!(COMMAND_GUARD.recommended, JevMode::Auto);
+    assert!(COMMAND_GUARD.modes.contains(&JevMode::Auto));
     assert_eq!(COMMAND_GUARD.repeat, None);
     assert!(jev_use("command_guard").is_some_and(|row| row.promotes));
     assert_eq!(COMMAND_GUARD.agreement_kind, AgreementKind::Hindsight);
@@ -2051,7 +1984,7 @@ fn the_tool_text_guard_sends_a_block_head_and_its_source_and_rises_on_hindsight(
     assert_eq!(TOOL_TEXT_GUARD.setting, "jevToolTextGuard");
     assert_eq!(TOOL_TEXT_GUARD.ledger, "tool-text-guard.jsonl");
     assert_eq!(TOOL_TEXT_GUARD.modes, &JevMode::ALL[..]);
-    assert_eq!(TOOL_TEXT_GUARD.recommended, JevMode::Auto);
+    assert!(TOOL_TEXT_GUARD.modes.contains(&JevMode::Auto));
     assert_eq!(TOOL_TEXT_GUARD.repeat, None);
     assert!(jev_use("tool_text_guard").is_some_and(|row| row.promotes));
     assert_eq!(TOOL_TEXT_GUARD.agreement_kind, AgreementKind::Hindsight);
@@ -2112,7 +2045,7 @@ fn the_reflex_decision_rises_on_what_the_hand_did_after_it() {
     assert_eq!(REFLEX_DECIDE.setting, "jevReflexDecide");
     assert_eq!(REFLEX_DECIDE.ledger, "reflex-decide.jsonl");
     assert_eq!(REFLEX_DECIDE.modes, &JevMode::ALL);
-    assert_eq!(REFLEX_DECIDE.recommended, JevMode::Auto);
+    assert!(REFLEX_DECIDE.modes.contains(&JevMode::Auto));
     assert_eq!(REFLEX_DECIDE.repeat, None);
     const { assert!(REFLEX_DECIDE.promotes) };
     // The stall seat's lines, by name — no number of its own.
@@ -2162,8 +2095,8 @@ fn the_reflex_decision_rises_on_what_the_hand_did_after_it() {
     assert_eq!(REFLEX_DECIDE.names, Naming::Request);
     assert!(REFLEX_DECIDE.label_part.is_empty());
     // Nothing rises unasked: `auto` records until its judge says otherwise.
-    assert!(!REFLEX_DECIDE.recommended.applies());
-    assert!(REFLEX_DECIDE.recommended.applies_with(true));
+    assert!(!JevMode::Auto.applies());
+    assert!(JevMode::Auto.applies_with(true));
     assert_eq!(
         REFLEX_DECIDE_DEADLINE_MS * 1_000_000,
         LIMITS.max_lease_ns,
@@ -2202,7 +2135,9 @@ fn desktop_consent_never_enables_reflex_decide() {
             );
         }
     }
-    let desktop = json!({ SMART_SETTINGS_KEY: { DESKTOP.setting: "on", EMULATOR.setting: "on" } });
+    let desktop = fixtures::selected(
+        json!({ SMART_SETTINGS_KEY: { DESKTOP.setting: "on", EMULATOR.setting: "on" } }),
+    );
     assert_eq!(DESKTOP.mode_in(&desktop), JevMode::On);
     assert_eq!(
         REFLEX_DECIDE.mode_in(&desktop),
@@ -2210,14 +2145,15 @@ fn desktop_consent_never_enables_reflex_decide() {
         "the desktop's `on` is the desktop's"
     );
     for mode in JevMode::ALL {
-        let root = json!({ SMART_SETTINGS_KEY: { REFLEX_DECIDE.setting: mode.key() } });
+        let root = fixtures::selected(
+            json!({ SMART_SETTINGS_KEY: { REFLEX_DECIDE.setting: mode.key() } }),
+        );
         assert_eq!(REFLEX_DECIDE.mode_in(&root), mode, "{}", mode.key());
     }
-    // The one switch stands it at its recommendation, which records until
-    // its judge raises it.
+    // The switch alone never creates a decision.
     let on =
         json!({ SMART_SETTINGS_KEY: { door::JEV_SETTINGS_KEY: { door::ENABLED_SETTING: true } } });
-    assert_eq!(REFLEX_DECIDE.mode_in(&on), JevMode::Auto);
+    assert_eq!(REFLEX_DECIDE.mode_in(&on), JevMode::Off);
     assert!(!REFLEX_DECIDE.mode_in(&on).applies());
 }
 
@@ -2330,9 +2266,10 @@ fn reflex_decide_sends_no_pixels_text_or_app_names() {
     assert_eq!(REFLEX_DECIDE.sends[1].cap, Cap::Bytes(MAX_IDENTIFIER_BYTES));
     // Through the real door: a list past the plan's detectors and a name past
     // the id bound are cut where the table says.
-    let settings = door::JevSettings::from_root(&json!({ SMART_SETTINGS_KEY: {
+    let mut settings = door::JevSettings::from_root(&json!({ SMART_SETTINGS_KEY: {
         door::JEV_SETTINGS_KEY: { door::ENABLED_SETTING: true, door::WORKSPACES_SETTING: [door::EVERY_WORKSPACE] }
     } }));
+    settings.decisions = fixtures::asking();
     let long = "d".repeat(MAX_IDENTIFIER_BYTES * 3);
     let sightings: Vec<Value> = (0..LIMITS.max_detectors + 4)
         .map(|_| json!({ "detector": long, "value": 1, "unknown": null, "track": 5, "age_ms": 3 }))
@@ -3278,43 +3215,22 @@ fn every_seat_says_what_its_request_name_picks_out() {
     }
 }
 
-/// A seat split off another follows a word written for the other, and only
-/// a seat that was (t-6877 round 3, m-8181): the skill suggestion follows
-/// the search's setting — another row's, never its own — reads every word
-/// the search offers as the search reads it, and the search follows
-/// nothing, so a word is followed one step and never round a circle.
 #[test]
-fn a_seat_follows_only_the_seat_it_was_split_from() {
+fn a_mode_is_read_only_from_the_integration_that_owns_it() {
     for row in &JEV_USES {
-        let Some(followed) = row.follows else {
-            continue;
-        };
-        assert_eq!(
-            (row.id, followed),
-            (SKILL_SUGGESTION.id, SKILLS.setting),
-            "only the skill suggestion was split from another seat"
-        );
-        let from = JEV_USES
-            .iter()
-            .find(|other| other.setting == followed)
-            .expect("the followed setting is a row's");
-        assert_ne!(from.id, row.id, "a seat does not follow itself");
-        assert_eq!(
-            from.follows, None,
-            "{}: a followed seat follows nothing",
-            from.id
-        );
-        for mode in from.modes {
-            assert!(
-                row.modes.contains(mode),
-                "{}: {} is a word {} offers and this seat would read as off",
-                row.id,
-                mode.key(),
-                from.id
-            );
+        let root = json!({SMART_SETTINGS_KEY: {row.setting: "shadow"}});
+        for other in &JEV_USES {
+            assert_eq!(other.word_in(&root).is_some(), row.id == other.id);
+            if other.id != CUSTOM_DECISIONS.id {
+                assert_eq!(
+                    other.mode_in(&root),
+                    JevMode::Off,
+                    "unregistered {}",
+                    other.id
+                );
+            }
         }
     }
-    assert_eq!(SKILL_SUGGESTION.follows, Some(SKILLS.setting));
 }
 
 /// The cover seat is a row of its own (t-12979): its own word and ledger, the
@@ -3329,7 +3245,7 @@ fn the_cover_seat_is_a_row_of_its_own_that_sends_the_scenes_facts_alone() {
     assert_eq!(COVER.setting, "jevCover");
     assert_eq!(COVER.ledger, "cover.jsonl");
     assert_eq!(COVER.modes, &JevMode::ALL);
-    assert_eq!(COVER.recommended, JevMode::Auto);
+    assert!(COVER.modes.contains(&JevMode::Auto));
     assert_eq!(COVER.auto_starts, promote::Stand::Applying);
     assert_eq!(COVER.agreement_kind, AgreementKind::Hindsight);
     assert_eq!(COVER.baseline, Baseline::TodaysRule);
@@ -3424,7 +3340,7 @@ fn a_provider_that_writes_its_own_probabilities_records_instead_of_acting() {
             root["smart"]["judgmentProvider"] = json!({"kind":"remote","protocol":protocol,
                 "baseUrl":"https://judge.example.com/v1","model":"acme/decision","requiresAuth":true});
         }
-        root
+        fixtures::selected(root)
     };
     for calibrated in [
         None,
@@ -3455,7 +3371,7 @@ fn a_provider_that_writes_its_own_probabilities_records_instead_of_acting() {
         "an agent's own question is answered: nothing acts on it unasked"
     );
     let mut auto = with(Some("openai_json"));
-    auto["smart"]["browserAction"] = json!("auto");
+    fixtures::bind(&mut auto, &BROWSER, JevMode::Auto);
     assert_eq!(
         BROWSER.mode_in(&auto),
         JevMode::Shadow,
@@ -3478,7 +3394,7 @@ fn the_loop_verdict_is_a_shadow_only_seat_that_stands_at_off_and_sends_no_text()
     assert_eq!(LOOP_VERDICT.setting, "jevLoopVerdict");
     assert_eq!(LOOP_VERDICT.ledger, "loop-verdict.jsonl");
     assert_eq!(LOOP_VERDICT.modes, &[JevMode::Off, JevMode::Shadow]);
-    assert_eq!(LOOP_VERDICT.recommended, JevMode::Off);
+    assert!(LOOP_VERDICT.modes.contains(&JevMode::Off));
     assert_eq!(LOOP_VERDICT.repeat, None);
     const { assert!(!LOOP_VERDICT.promotes) };
     assert_eq!(LOOP_VERDICT.baseline, Baseline::None);
@@ -3511,7 +3427,8 @@ fn the_loop_verdict_is_a_shadow_only_seat_that_stands_at_off_and_sends_no_text()
         assert_eq!(LOOP_VERDICT.mode_in(&root), JevMode::Off, "{}", row.id);
     }
     // A person's own `shadow` asks, and still applies nothing.
-    let shadow = json!({ SMART_SETTINGS_KEY: { LOOP_VERDICT.setting: "shadow" } });
+    let shadow =
+        fixtures::selected(json!({ SMART_SETTINGS_KEY: { LOOP_VERDICT.setting: "shadow" } }));
     assert_eq!(LOOP_VERDICT.mode_in(&shadow), JevMode::Shadow);
     assert!(LOOP_VERDICT.mode_in(&shadow).asks());
     assert!(!LOOP_VERDICT.mode_in(&shadow).applies());

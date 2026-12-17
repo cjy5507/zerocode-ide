@@ -796,7 +796,11 @@ fn an_applied_judgment_connection_model_is_the_next_requests_model() {
             .expect("asking mode")
             .key()
     );
-    std::fs::write(&path, root.to_string()).expect("write");
+    std::fs::write(
+        &path,
+        zerocode_core::jev::fixtures::selected(root).to_string(),
+    )
+    .expect("write");
     let reference = Reference {
         id: "fixture-judge".to_string(),
         generation: 4,

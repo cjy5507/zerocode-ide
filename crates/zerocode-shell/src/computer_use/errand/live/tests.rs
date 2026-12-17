@@ -60,8 +60,11 @@ fn door_in(home: &tempfile::TempDir, consented: &str) -> Doorway {
     let root = home.path().join(consented);
     std::fs::write(
         &settings,
-        json!({ "smart": { zerocode_core::jev::BROWSER.setting: "on",
-            "jev": { "workspaces": [root.display().to_string()] } } })
+        zerocode_core::jev::fixtures::selected(
+            json!({ "smart": { zerocode_core::jev::BROWSER.setting: "on",
+            zerocode_core::jev::BRANCHING.setting: "on",
+            "jev": { "workspaces": [root.display().to_string()] } } }),
+        )
         .to_string(),
     )
     .expect("zo's settings");

@@ -481,6 +481,20 @@ struct Asking {
 
 /// The requests one question becomes: one for an `ask` or a `choose`, one
 /// per even shard of the items for a `score`.
+pub(super) fn item_id(at: usize) -> String {
+    format!("{ITEM_ID_PREFIX}{at}")
+}
+
+pub(super) fn score_questions(items: std::ops::Range<usize>, levels: &[String]) -> BTreeMap<String, SystemOneQuestion> {
+    let start = items.start;
+    items
+        .map(|at| {
+            let question = SystemOneQuestion::score(&score_instructions(at - start), levels.iter().map(String::as_str));
+            (item_id(at), question)
+        })
+        .collect()
+}
+
 fn requests_of(question: &JevQuestion) -> Vec<Asking> {
     match question {
         JevQuestion::Ask { question, context } => vec![Asking {
@@ -513,18 +527,7 @@ fn requests_of(question: &JevQuestion) -> Vec<Asking> {
             .into_iter()
             .map(|shard| Asking {
                 state: json!({ STATE_KEYS[0]: question, STATE_KEYS[2]: &items[shard.clone()] }),
-                questions: shard
-                    .clone()
-                    .map(|at| {
-                        (
-                            format!("{ITEM_ID_PREFIX}{at}"),
-                            SystemOneQuestion::score(
-                                &score_instructions(at - shard.start),
-                                levels.iter().map(String::as_str),
-                            ),
-                        )
-                    })
-                    .collect(),
+                questions: score_questions(shard.clone(), levels),
                 items: shard,
             })
             .collect(),
@@ -939,7 +942,7 @@ fn read_reply(asking: &Asking, response: &api::SystemOneResponse) -> Result<Read
         .items
         .clone()
         .map(|at| {
-            let id = format!("{ITEM_ID_PREFIX}{at}");
+            let id = item_id(at);
             let answer = response
                 .score_answer(&id)
                 .ok_or_else(|| schema("missing_answer".to_string()))?

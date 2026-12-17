@@ -373,8 +373,11 @@ fn a_request_the_wire_sent_is_read_back_off_the_row_its_seat_wrote() {
     let path = home.path().join("settings.json");
     std::fs::write(
         &path,
-        json!({"smart": {"jev": {"workspaces": [door::resolved_path(workspace.path())]}}})
-            .to_string(),
+        zerocode_core::jev::fixtures::with(
+            json!({"smart": {"jev": {"workspaces": [door::resolved_path(workspace.path())]}}}),
+            &[&STALL],
+        )
+        .to_string(),
     )
     .expect("settings");
     let endpoint = Endpoint::serving(

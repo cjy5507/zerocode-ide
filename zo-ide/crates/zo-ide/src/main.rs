@@ -59,9 +59,8 @@ fn main() -> ExitCode {
     // never in the person's checkout. The crates keep the in-tree default for
     // their own tests; the host is the one that asks.
     runtime::relocate_traces_out_of_tree();
-    // The marks the person chose to lift go once, here and in the window's own
-    // start (t-87506).
-    let _ = zerocode_core::jev::erase::lift_kept_seats(&runtime::default_config_home().join("settings.json"));
+    // Older windows sharing the home must not undo a deletion.
+    let _ = zerocode_core::jev::erase::preserve_deletions(&runtime::default_config_home().join("settings.json"));
     let mut process_exit = zo_ide::session::process_lifecycle::install();
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let mut json_output = argv_requests_json(&argv);

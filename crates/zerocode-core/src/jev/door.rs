@@ -133,42 +133,28 @@ pub fn switched_on(root: &Value) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NotAnObject(pub &'static str);
 
-/// Turn Jev on in a settings document's `smart` object — the one switch a
-/// person sees (§6.1): the switch `true`, consent for every folder
-/// ([`EVERY_WORKSPACE`], the list the person kept replaced by it), and every
-/// use's own word removed, so each stands at its row's recommendation
-/// ([`JevUse::mode_in`]). The day's limit, the model pin and everything else
-/// under `smart` stay as they stood. Saved built-in edits and deletions keep
-/// their choices, including a legacy off word for clients without the editor.
-/// A second press changes nothing.
-///
-/// Here rather than in the window that writes it, because this is what the
-/// switch MEANS, and the readers of what it wrote — [`switched_on`],
-/// [`JevSettings::consents`], [`JevUse::mode_in`] — live beside it.
+/// Enable delivery without registering any decision, changing individual
+/// choices or reviving a deleted registration.
 ///
 /// # Errors
-/// A `smart.jev` that is not an object; nothing is changed.
+/// A non-object settings section is left untouched.
 pub fn switch_on(smart: &mut Map<String, Value>) -> Result<(), NotAnObject> {
     let jev = jev_object(smart)?;
     jev.insert(ENABLED_SETTING.to_string(), Value::Bool(true));
-    jev.insert(
+    // The first-use switch names all folders. Re-enabling a restricted
+    // installation never widens its recorded scope.
+    jev.entry(WORKSPACES_SETTING)
+        .or_insert_with(|| Value::Array(vec![Value::from(EVERY_WORKSPACE)]));
+    Ok(())
+}
+
+/// Explicit consent via the separate all-folders action.
+pub fn switch_on_everywhere(smart: &mut Map<String, Value>) -> Result<(), NotAnObject> {
+    switch_on(smart)?;
+    jev_object(smart)?.insert(
         WORKSPACES_SETTING.to_string(),
         Value::Array(vec![Value::from(EVERY_WORKSPACE)]),
     );
-    let definitions = super::builtin::read(&serde_json::json!({(SMART_SETTINGS_KEY): &*smart}));
-    for row in &super::JEV_USES {
-        if let Some(mode) = definitions
-            .get(row.id)
-            .and_then(|saved| saved.legacy_mode(row))
-        {
-            smart.insert(
-                row.setting.to_string(),
-                Value::String(mode.key().to_string()),
-            );
-        } else {
-            smart.remove(row.setting);
-        }
-    }
     Ok(())
 }
 
@@ -637,9 +623,10 @@ pub fn custom_hourly_requests(root: &Value) -> u64 {
 pub fn may_send(row: &JevUse, asking: &Asking<'_>, mut body: Value) -> Result<Cleared, Refused> {
     admit(asking, true)?;
     let decision = asking.settings.decisions.get(row.id);
-    if decision
-        .and_then(|saved| saved.mode(row))
-        .is_some_and(|mode| !mode.asks())
+    if row.id != super::CUSTOM_DECISIONS.id
+        && !decision.is_some_and(|saved| {
+            saved.registered(row) && saved.mode(row).is_some_and(super::JevMode::asks)
+        })
     {
         return Err(Refused::Off);
     }

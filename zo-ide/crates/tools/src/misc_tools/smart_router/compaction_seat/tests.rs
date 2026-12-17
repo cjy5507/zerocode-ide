@@ -25,7 +25,7 @@ const WORKSPACE: &str = "/work/zo";
 
 fn door(home: &Path) -> JevDoor {
     let settings = JevSettings {
-        decisions: std::collections::BTreeMap::default(),
+        decisions: zerocode_core::jev::fixtures::asking(),
         enabled: true,
         workspaces: vec![WORKSPACE.to_string()],
         daily_requests: None,
@@ -159,7 +159,7 @@ fn the_setting_reads_the_tables_words_and_a_slip_is_off() {
     ] {
         std::fs::write(
             home.path().join("settings.json"),
-            serde_json::json!({ "smart": { JEV_COMPACTION_SETTING: word } }).to_string(),
+            zerocode_core::jev::fixtures::selected(serde_json::json!({ "smart": { JEV_COMPACTION_SETTING: word } })).to_string(),
         )
         .expect("settings");
         let loader = runtime::ConfigLoader::new(cwd.path(), home.path());

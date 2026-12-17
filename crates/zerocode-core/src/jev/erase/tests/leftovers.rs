@@ -9,7 +9,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use super::{
-    PENDING_FILE, SWEPT_KEY, evidence_folders, forget_seat, home, lift_kept_seats, seat_deleted,
+    PENDING_FILE, SWEPT_KEY, evidence_folders, forget_seat, home, preserve_deletions, seat_deleted,
     settings_marking_four, settings_with, smart_of, tidy_at_start, write,
 };
 use crate::jev::erase::shared_ledger_lock;
@@ -44,8 +44,9 @@ fn plant_case(home: &Path, seat: &JevUse, index: usize) -> PathBuf {
 
 /// A real case, as the door lets one be made.
 fn real_case(seat: &JevUse, state: &str) -> Case {
-    let settings =
+    let mut settings =
         door::JevSettings::from_root(&json!({"smart":{"jev":{"enabled":true,"workspaces":["*"]}}}));
+    settings.decisions = crate::jev::fixtures::asking();
     let cleared = door::may_send(
         seat,
         &door::Asking {
@@ -261,7 +262,7 @@ fn a_mark_that_is_not_a_persons_delete_erases_no_leftover() {
         let settings = settings_with(home.path(), &json!({ builtin::SETTING: decisions }));
         let case = plant_leftovers(home.path(), &RECALL);
 
-        let lift = lift_kept_seats(&settings);
+        let lift = preserve_deletions(&settings);
         tidy_at_start(&settings, lift.is_ok());
 
         assert!(
@@ -314,11 +315,11 @@ fn the_sweep_keeps_the_lifted_seats_and_the_seats_never_deleted() {
     let lifted = plant_case(home.path(), &STALL, 1);
     let never = plant_case(home.path(), &COMMAND_GUARD, 2);
 
-    let lift = lift_kept_seats(&settings);
+    let lift = preserve_deletions(&settings);
     tidy_at_start(&settings, lift.is_ok());
 
     assert!(!gone.exists());
-    assert!(lifted.exists(), "a lifted seat keeps its cases");
+    assert!(!lifted.exists(), "a deleted decision stays deleted");
     assert!(never.exists());
 }
 
@@ -345,7 +346,7 @@ fn a_failed_lift_sweeps_nothing() {
     let case = plant_leftovers(home.path(), &RECALL);
     let other_writer = crate::settings_file_lock::SettingsFileLock::acquire(&settings).unwrap();
 
-    let lift = lift_kept_seats(&settings);
+    let lift = preserve_deletions(&settings);
     assert!(lift.is_err(), "the lock was held");
     tidy_at_start(&settings, lift.is_ok());
     drop(other_writer);

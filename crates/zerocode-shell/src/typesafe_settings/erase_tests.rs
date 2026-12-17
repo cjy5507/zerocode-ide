@@ -3,7 +3,9 @@
 use std::fs;
 
 use serde_json::json;
-use zerocode_core::jev::erase::{PENDING_FILE, lift_kept_seats, shared_ledger_lock, tidy_at_start};
+use zerocode_core::jev::erase::{
+    PENDING_FILE, preserve_deletions, shared_ledger_lock, tidy_at_start,
+};
 use zerocode_core::jev::{
     BROWSER, CUSTOM_DECISIONS, DESKTOP, JevMode, PLACEMENT, RECALL, STALL, builtin, memo,
 };
@@ -103,7 +105,7 @@ fn a_refused_delete_and_the_other_actions_leave_the_records() {
         &builtin::Decision::default(),
         None,
     )
-    .unwrap();
+    .unwrap_err();
 
     for folder in evidence_folders(home.path()) {
         assert!(folder.join(PLACEMENT.ledger).exists());
@@ -111,9 +113,7 @@ fn a_refused_delete_and_the_other_actions_leave_the_records() {
     }
 }
 
-/// The lift brings back a mark set before it ran. A person deleting the seat
-/// through the window after this version starts is the later deletion, and it
-/// stands.
+/// Startup preserves both older and newer deletions.
 #[test]
 fn a_kept_seat_the_person_deletes_in_the_window_stays_deleted() {
     let home = tempfile::tempdir().unwrap();
@@ -127,7 +127,7 @@ fn a_kept_seat_the_person_deletes_in_the_window_stays_deleted() {
         None,
     )
     .unwrap();
-    lift_kept_seats(&settings).unwrap();
+    preserve_deletions(&settings).unwrap();
 
     let root: Value = serde_json::from_slice(&fs::read(&settings).unwrap()).unwrap();
     assert!(builtin::in_root(&root, STALL.id).is_some_and(|decision| decision.deleted));
@@ -218,9 +218,9 @@ fn the_start_tidy_and_the_lift_end_alike_in_either_order() {
         write(&trash.join("old.json"), "{}");
         if tidy_first {
             tidy_decision_store(home.path());
-            lift_kept_seats(&settings).unwrap();
+            preserve_deletions(&settings).unwrap();
         } else {
-            lift_kept_seats(&settings).unwrap();
+            preserve_deletions(&settings).unwrap();
             tidy_decision_store(home.path());
         }
         let root: Value = serde_json::from_slice(&fs::read(&settings).unwrap()).unwrap();
@@ -231,10 +231,8 @@ fn the_start_tidy_and_the_lift_end_alike_in_either_order() {
     };
     let lifted = run(true);
     assert_eq!(lifted, run(false));
-    assert_eq!(
-        lifted[SMART_SETTINGS_KEY][STALL.setting],
-        JevMode::Shadow.key()
-    );
+    assert!(builtin::in_root(&lifted, STALL.id).unwrap().deleted);
+    assert_eq!(STALL.mode_in(&lifted), JevMode::Off);
 }
 
 /// A folder where the ledger should be: on no platform can it be removed as a

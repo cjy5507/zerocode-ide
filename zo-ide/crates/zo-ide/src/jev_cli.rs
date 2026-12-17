@@ -38,7 +38,7 @@ zo jev summary [--cwd <dir>] [--computer-use <sessions-dir>] [--recent <n>] [--a
 zo jev ask <question> [--context <text>] [--cwd <dir>] [--json]
 zo jev choose <question> (--option <text>... | --stdin) [--context <text>] [--cwd <dir>] [--json]
 zo jev score <question> --level <text>... (--item <text>... | --stdin) [--cwd <dir>] [--json]
-zo jev decide <name> [--context <text>] [--item <text>... | --stdin] [--cwd <dir>] [--json]
+zo jev decide <name> [--context <text>] [--item <text>... | --stdin] [--rank] [--attachment <path>...] [--cwd <dir>] [--json]
 zo jev review [--seat <id>] [--limit <n>] [--audit <n>] [--seed <n>] [--json]
 zo jev outcome <case-id> --question <id> --correct true|false --reviewer human|agent|execution --note <text> [--json]
 zo jev export [--seat <id>] [--json]
@@ -50,7 +50,7 @@ zo jev decisions list
 zo jev decisions ask-when <decision> (--word <word>... [--edited] | --edited | --always)
 zo jev decisions limit (<decision> --per-hour <n> | --all <n>)
 
-  summary: count every Jev seat's ledger — today and the last seven days.
+  summary: count registered Jev decisions — today and the last seven days.
   Per seat: its mode (off/shadow/on/auto), rows, how many answered and the
   95% lower bound on that share, the p50 and p95 of the answers that came
   back over the wire (a memo hit answered without asking, and a call that
@@ -71,9 +71,8 @@ zo jev decisions limit (<decision> --per-hour <n> | --all <n>)
   now; --act-lines adds every line of the grid the answers were read at
   and the row `tools/jev-seat-replay thresholds` keeps beside the ledger.
 
-  ask / choose / score: put your own question to Jev, TypeSafe's typed
-  judge, through the door every seat passes (smart.agentTool in the ZeroCode
-  settings: off sends nothing, shadow records and withholds, on answers;
+  ask / choose / score: ask through the agent tool registration in
+  the ZeroCode settings (off sends nothing, shadow records and withholds, on answers;
   consent is per workspace there too). `ask` answers yes or no. `choose`
   picks one of your options. `score` grades every item on your own levels,
   written low to high (2-10), and prints one line per item: score,
@@ -84,9 +83,10 @@ zo jev decisions limit (<decision> --per-hour <n> | --all <n>)
   Exit codes: ask 0 = yes, 1 = no, 2 = nothing answered (off, refused,
   failed, or a bad command line); choose and score 0 = answered, 2 = not.
 
-  decisions: the person's own decisions (t-107869), as JSON. `list` gives
-  each one's id, name, mode, point, hourly bound and when it asks, and the
-  bound of every decision together. `ask-when` says when one asks: only
+  decisions: `list` describes registered decisions as JSON. Check each
+  name, mode, trigger (at), answer kind, allowed inputs (reads), confidence
+  threshold (actFrom) and hourly limits. A non-null rankMaxItems gives the
+  candidate limit for --rank. `ask-when` says when one asks: only
   where one of its words stands in the command about to run (before a
   command), the turn's last answer (at a turn's end) or the person's
   request (at a turn's start) — and, at a turn's end, --edited asks only
@@ -104,6 +104,10 @@ zo jev decisions limit (<decision> --per-hour <n> | --all <n>)
   records the answer for the person and prints none, on prints the
   decision's one line when its answer is as sure as its act-from line.
   --context and --item are what the decision reads; --stdin reads the items.
+  --rank sorts candidates by a saved score scale in one request. Results
+  use zero-based source indices. Keep the input order if no result returns.
+  --attachment includes a workspace file only when the decision accepts files.
+  File contents go to the configured provider without text masking.
   --json prints the verdict. Exit codes: 0 = the line was printed, 2 = no
   line (off, shadow, refused, unsure, an unknown name, or a bad command line).
 ";
@@ -154,6 +158,8 @@ struct JudgeRequest {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct DecideRequest {
+    rank: bool,
+    attachments: Vec<String>,
     name: String,
     context: Option<String>,
     items: Vec<String>,
@@ -275,13 +281,15 @@ fn parse_judge(shape: JevShape, args: &[String]) -> Result<JudgeRequest, Refused
 fn parse_decide(args: &[String]) -> Result<DecideRequest, Refused> {
     let refuse = |message: String| Refused { message, exit: NO_ANSWER_EXIT };
     let mut request =
-        DecideRequest { name: String::new(), context: None, items: Vec::new(), stdin: false, cwd: None, json: false };
+        DecideRequest { rank: false, attachments: Vec::new(), name: String::new(), context: None, items: Vec::new(), stdin: false, cwd: None, json: false };
     let mut rest = args.iter();
     while let Some(arg) = rest.next() {
         let mut value = |flag: &str| {
             rest.next().cloned().ok_or_else(|| refuse(format!("{flag} needs a value")))
         };
         match arg.as_str() {
+            "--rank" => request.rank = true,
+            "--attachment" => request.attachments.push(value("--attachment")?),
             "--json" => request.json = true,
             "--stdin" => request.stdin = true,
             "--cwd" => request.cwd = Some(PathBuf::from(value("--cwd")?)),
@@ -315,23 +323,7 @@ pub fn parts_from_text(text: &str) -> Vec<String> {
     text.lines().map(str::trim).filter(|line| !line.is_empty()).map(str::to_string).collect()
 }
 
-type BuiltinDefinition = (&'static str, fn() -> String);
-
-/// Pure shipped definitions: no model request, credentials, or session read.
-fn builtin_definition_words(id: &str) -> Option<String> {
-    use zerocode_core::jev;
-    if let Some(words) = jev::builtin::default_words(id) { return Some(words); }
-    let definitions: &[BuiltinDefinition] = &[
-        (jev::RECALL.id, runtime::memory::rerank::rubric_words),
-        (jev::SKILLS.id, runtime::skill_rank::search_rubric_words),
-        (jev::COMPACTION.id, runtime::compaction_relevance::rubric_words),
-        (jev::PATCH_REVIEW.id, runtime::patch_review::rubric_words),
-        (jev::MENTION_RERANK.id, tools::mention_rerank_rubric_words),
-        (jev::ZO_STEP_EFFORT.id, runtime::step_rubric_words),
-    ];
-    definitions.iter().find(|(seat, _)| *seat == id).map(|(_, words)| words())
-}
-
+/// The registration editor needs the event contract without any preset text.
 fn builtin_definition_questions(id: &str) -> Option<Vec<zerocode_core::jev::builtin::QuestionDefinition>> {
     use zerocode_core::jev::{self, builtin::QuestionDefinition as D};
     if let Some(questions) = jev::builtin::default_questions(id) { return Some(questions); }
@@ -363,9 +355,15 @@ pub struct Report {
 pub fn run(args: &[String], cwd: &Path, now_ms: i64, offset_s: i64) -> Result<Report, Refused> {
     match parse(args)? {
         Request::Definition { id, json } => {
-            let words = builtin_definition_words(&id).ok_or_else(|| Refused { message: "builtin_decision_definition_unavailable".to_string(), exit: SUMMARY_REFUSED_EXIT })?;
-            let questions = builtin_definition_questions(&id).ok_or_else(|| Refused { message: "builtin_decision_definition_unavailable".to_string(), exit: SUMMARY_REFUSED_EXIT })?;
-            Ok(Report { text: if json { serde_json::json!({"id": id, "words": words, "questions": questions}).to_string() } else { words }, exit: 0 })
+            let mut questions = builtin_definition_questions(&id).ok_or_else(|| Refused {
+                message: "builtin_decision_definition_unavailable".to_string(), exit: SUMMARY_REFUSED_EXIT,
+            })?;
+            for field in &mut questions {
+                field.clear_wording();
+            }
+            let shape = serde_json::json!({"id": id, "questions": questions});
+            let text = if json { shape.to_string() } else { serde_json::to_string_pretty(&shape).unwrap_or_default() };
+            Ok(Report { text, exit: 0 })
         }
         Request::Learning(request) => learning::run(&request, &runtime::default_config_home(), now_ms),
         Request::Rules(request) => rules::run(&request, cwd, &runtime::default_config_home()),
@@ -398,19 +396,12 @@ fn run_summary(request: &SummaryRequest, cwd: &Path, now_ms: i64, offset_s: i64)
     let cwd = request.cwd.clone().unwrap_or_else(|| cwd.to_path_buf());
     let settings = tools::merged_settings_root(&cwd);
     let roots = jev_summary::ledger_roots(&cwd);
-    let seats = jev_summary::report_with_recent(
-        &roots,
-        request.sessions.as_deref(),
-        settings.as_ref(),
-        now_ms,
-        offset_s,
-        request.recent,
-    );
+    let (seats, decisions) =
+        jev_summary::dashboard(&roots, request.sessions.as_deref(), settings.as_ref(), now_ms, offset_s, request.recent);
     let seats = jev_summary::with_rests(seats, &cwd);
     Report {
         text: if request.json {
             let mut said = render_json(&seats, request.act_lines);
-            let decisions = jev_summary::custom_decisions(&roots, request.sessions.as_deref(), now_ms, offset_s);
             said["customDecisions"] = custom_decisions_json(&decisions);
             said.to_string()
         } else {
@@ -424,7 +415,9 @@ fn run_summary(request: &SummaryRequest, cwd: &Path, now_ms: i64, offset_s: i64)
 /// context: its line and exit 0 when it hands one, else why not and exit 2.
 fn run_decide(request: &DecideRequest, items: &[String], cwd: &Path) -> Result<Report, Refused> {
     let cwd = request.cwd.clone().unwrap_or_else(|| cwd.to_path_buf());
-    let verdict = tools::custom_decide(&cwd, &request.name, request.context.as_deref(), items)
+    let verdict = tools::custom_decide_with(
+        &cwd, &request.name, request.context.as_deref(), items, request.rank, &request.attachments,
+    )
         .map_err(|message| Refused { message, exit: NO_ANSWER_EXIT })?;
     let exit = if verdict.line.is_some() { HEADLESS_LOOP_EXIT_DONE } else { NO_ANSWER_EXIT };
     let text = if request.json {

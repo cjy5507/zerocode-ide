@@ -1769,7 +1769,7 @@ mod tests {
             .expect("a sample row");
         }
         let settings = JevSettings {
-            decisions: std::collections::BTreeMap::default(),
+            decisions: zerocode_core::jev::fixtures::asking(),
             enabled: true,
             workspaces: vec!["/work/zo".to_string()],
             daily_requests: None,

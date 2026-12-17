@@ -603,9 +603,15 @@ impl RetentionAssessment {
     }
 }
 
+// The ordinary compactor can operate without a vault. Optional relevance
+// filtering must leave the only copy available to the summarizer.
+fn unavailable_vault(session: &Session) -> Option<&'static str> {
+    if session.persistence_path().is_none() { return Some("no_persistence"); }
+    std::env::var_os("ZO_DISABLE_RAW_VAULT").is_some().then_some("vault_disabled")
+}
+
 pub(crate) fn retention_assessment(plan: &CompactionPlan, history_budget: usize, payback_requests: u64) -> RetentionAssessment {
-    if plan.session_shell.persistence_path().is_none() { return RetentionAssessment::withheld("no_persistence"); }
-    if std::env::var_os("ZO_DISABLE_RAW_VAULT").is_some() { return RetentionAssessment::withheld("vault_disabled"); }
+    if let Some(reason) = unavailable_vault(&plan.session_shell) { return RetentionAssessment::withheld(reason); }
     if plan.relevance_dropped == 0 { return RetentionAssessment::withheld("no_applied_drop"); }
     if history_budget == 0 { return RetentionAssessment::withheld("headroom"); }
     let original = &plan.session_shell.messages;

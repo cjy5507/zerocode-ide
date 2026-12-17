@@ -138,8 +138,11 @@ pub(crate) fn jev_review_outcome(
 /// (docs/design/jev-settings-20260917.md §6.1). On consents every folder and
 /// preserves saved decisions and otherwise uses recommended modes; off sends nothing.
 #[tauri::command(async)]
-pub(crate) fn set_jev_enabled(on: bool) -> Result<TypeSafeSettings, RouterRefusal> {
-    typesafe_settings::set_enabled(&settings_path()?, on)?;
+pub(crate) fn set_jev_enabled(
+    on: bool,
+    everywhere: Option<bool>,
+) -> Result<TypeSafeSettings, RouterRefusal> {
+    typesafe_settings::set_enabled(&settings_path()?, on, everywhere.unwrap_or(false))?;
     settings_now()
 }
 
@@ -150,14 +153,20 @@ pub(crate) fn update_builtin_decision(
     expected: zerocode_core::jev::builtin::Decision,
     draft: Option<zerocode_core::jev::builtin::Decision>,
 ) -> Result<TypeSafeSettings, RouterRefusal> {
-    if action == "save"
-        && let Some(draft) = draft.as_ref().filter(|draft| !draft.questions.is_empty())
-    {
-        zerocode_core::jev::builtin::validate_against(
-            &draft.questions,
-            &load_builtin_questions(&id)?,
-        )
-        .map_err(|error| RouterRefusal::from(error.to_string()))?;
+    use zerocode_core::jev::builtin;
+    if action != "delete" {
+        let row = builtin::seat(&id)
+            .ok_or_else(|| RouterRefusal::from("builtin_decision_missing".to_string()))?;
+        if !matches!(action.as_str(), "save" | "register")
+            || (action == "save") != expected.registered(row)
+        {
+            return Err(RouterRefusal::from("builtin_decision_changed".to_string()));
+        }
+        let input = draft
+            .as_ref()
+            .ok_or_else(|| RouterRefusal::from("builtin_decision_draft".to_string()))?;
+        builtin::validate_registration(&id, input, &load_builtin_questions(&id)?)
+            .map_err(|error| RouterRefusal::from(error.to_string()))?;
     }
     typesafe_settings::update_builtin_decision(&settings_path()?, &id, &action, &expected, draft)?;
     settings_now()

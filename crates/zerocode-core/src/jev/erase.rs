@@ -24,10 +24,7 @@ use serde_json::{Map, Value};
 use super::custom::store;
 use super::learning::store::Store;
 use super::threshold::{SEAT_KEY, THRESHOLDS_FILE};
-use super::{
-    CUSTOM_DECISIONS, JEV_USES, JevMode, JevUse, ROUTING, SMART_SETTINGS_KEY, STALL, builtin,
-    count, memo,
-};
+use super::{CUSTOM_DECISIONS, JEV_USES, SMART_SETTINGS_KEY, builtin, count, memo};
 use crate::held_file_lock::HeldFileLock;
 use crate::settings_file_lock::SettingsFileLock;
 
@@ -39,27 +36,8 @@ const PROVIDERS_DIR: &str = "providers";
 const UNCONFIGURED_DIR: &str = "provider-unconfigured";
 const CUSTOM_ROW_ID: &str = "decision";
 
-/// What a kept seat does once its mark is lifted.
-#[derive(Clone, Copy)]
-enum AfterLift {
-    /// It stands where it stood before the deletion, as a restore would leave
-    /// it: its saved word, or no word and the seat's own default.
-    AsBefore,
-    /// It stays at the mode the settings name. No word reads as Auto with the
-    /// switch on, so a seat with none is written off.
-    StaysAsWritten,
-}
-
-/// The seats the person kept after they had deleted them (11-01), lifted once;
-/// a later deletion stands. Stall asks again, since its remote beats the rule
-/// (54% to 25% over 538 pairs). Routing stays on the rule: the remote answered
-/// 0 of 427 requests and laya read below the rule (34.2% to 35.2% over 219
-/// pairs, reports/v1.1.113-zo/t-87506), so it stays off until something beats it.
-const KEPT_SEATS: [(&JevUse, AfterLift); 2] = [
-    (&STALL, AfterLift::AsBefore),
-    (&ROUTING, AfterLift::StaysAsWritten),
-];
-/// Set under `smart` once [`KEPT_SEATS`] have had their one lift.
+/// Older windows used to revive specific deleted questions once on boot.
+/// Keep their migration marker, without ever clearing a user's deletion.
 const LIFTED_KEY: &str = "keptSeatsLifted";
 /// Set under `smart` once the first start has erased what older deletes left.
 const SWEPT_KEY: &str = "deletedRecordsSwept";
@@ -111,9 +89,7 @@ pub fn forget_seat(settings: &Path, id: &str) -> io::Result<usize> {
     else {
         return Ok(0);
     };
-    if KEPT_SEATS.iter().any(|(kept, _)| kept.id == id) {
-        record_lift(settings)?;
-    }
+    preserve_deletions(settings)?;
     let Some(home) = settings.parent() else {
         return Ok(0);
     };
@@ -209,16 +185,15 @@ pub fn decision_deleted(home: &Path, id: &str) {
     }
 }
 
-/// What the window's start owes the records, off the interface thread. Not
-/// after a failed lift: a mark about to go must not cost its seat's records.
+/// Clean up explicit deletions after the settings lock has been released.
 ///
 /// The first start erases what every marked seat left, and the rows of
 /// decisions the store no longer keeps. Every later one re-erases only what
 /// [`PENDING_FILE`] names, and is one look at that file when there is none.
 /// `SWEPT_KEY` and `LEFTOVERS_KEY` are read apart: a machine past the first
 /// still owes the second, once, over the one listing of the folders.
-pub fn tidy_at_start(settings: &Path, lifted: bool) {
-    if !lifted {
+pub fn tidy_at_start(settings: &Path, settings_ready: bool) {
+    if !settings_ready {
         return;
     }
     let Some(home) = settings.parent() else {
@@ -590,44 +565,14 @@ pub(crate) fn may_remember(memo: &Path, id: &str) -> bool {
     home_of(memo).is_none_or(|home| !seat_written_off(&home, id))
 }
 
-/// Whether the lift is on record, read with no lock: every start and every
-/// deletion of a kept seat asks, and only the first of them has a write to make.
-fn already_lifted(settings: &Path) -> bool {
-    read_settings(settings).is_ok_and(|root| {
-        root.get(SMART_SETTINGS_KEY)
-            .and_then(|smart| smart.get(LIFTED_KEY))
-            .is_some()
-    })
-}
-
-/// Lift the deletion marks of the seats the person kept, once per settings
-/// file, and put each seat where its treatment says. Returns whether a mark
-/// went; the first run on a file with no marks only records the lift.
+/// Prevent an older client sharing these settings from re-registering
+/// decisions the user removed. Never add a decision or modify a mode.
 ///
 /// # Errors
-/// Whatever keeps the settings from being read or replaced.
-pub fn lift_kept_seats(settings: &Path) -> io::Result<bool> {
-    if !settings.exists() || already_lifted(settings) {
-        return Ok(false);
-    }
-    let _lock = SettingsFileLock::acquire(settings)?;
-    let mut root = read_settings(settings)?;
-    let Some(smart) = smart_of(&mut root) else {
-        return Ok(false);
-    };
-    if smart.get(LIFTED_KEY).is_some() {
-        return Ok(false);
-    }
-    smart.insert(LIFTED_KEY.to_string(), Value::Bool(true));
-    let lifted = lift_marks(&mut root);
-    write_settings(settings, &root)?;
-    Ok(lifted)
-}
-
-/// Note that [`KEPT_SEATS`] had their lift, so a seat deleted before the first
-/// lift ran is not brought back by it.
-fn record_lift(settings: &Path) -> io::Result<()> {
-    if !settings.exists() || already_lifted(settings) {
+/// Reports a lock, read or write failure before the cleanup starts.
+pub fn preserve_deletions(settings: &Path) -> io::Result<()> {
+    if !settings.exists() || read_settings(settings).is_ok_and(|root| holds_key(&root, LIFTED_KEY))
+    {
         return Ok(());
     }
     let _lock = SettingsFileLock::acquire(settings)?;
@@ -635,53 +580,11 @@ fn record_lift(settings: &Path) -> io::Result<()> {
     let Some(smart) = smart_of(&mut root) else {
         return Ok(());
     };
-    if smart.get(LIFTED_KEY).is_some() {
+    if smart.contains_key(LIFTED_KEY) {
         return Ok(());
     }
     smart.insert(LIFTED_KEY.to_string(), Value::Bool(true));
     write_settings(settings, &root)
-}
-
-/// Take the marks of [`KEPT_SEATS`] out of `root`, and put each seat where
-/// [`AfterLift`] says. What counts is [`is_marked`]: an edited seat keeps its
-/// edit, and a malformed value moves nothing.
-fn lift_marks(root: &mut Value) -> bool {
-    let marked: Vec<(&JevUse, AfterLift, Option<String>)> = KEPT_SEATS
-        .iter()
-        .filter(|(seat, _)| is_marked(root, seat.id))
-        .filter_map(|(seat, after)| {
-            let decision = builtin::in_root(root, seat.id)?;
-            Some((*seat, *after, decision.mode))
-        })
-        .collect();
-    let Some(smart) = root
-        .get_mut(SMART_SETTINGS_KEY)
-        .and_then(Value::as_object_mut)
-    else {
-        return false;
-    };
-    let mut lifted = false;
-    for (seat, after, saved) in marked {
-        let removed = smart
-            .get_mut(builtin::SETTING)
-            .and_then(Value::as_object_mut)
-            .and_then(|decisions| decisions.remove(seat.id));
-        lifted |= removed.is_some();
-        match (after, saved) {
-            (AfterLift::AsBefore, Some(word)) => {
-                smart.insert(seat.setting.to_string(), Value::String(word));
-            }
-            (AfterLift::AsBefore, None) => {
-                smart.remove(seat.setting);
-            }
-            (AfterLift::StaysAsWritten, _) => {
-                smart
-                    .entry(seat.setting)
-                    .or_insert_with(|| Value::String(JevMode::Off.key().to_string()));
-            }
-        }
-    }
-    lifted
 }
 
 fn read_settings(settings: &Path) -> io::Result<Value> {

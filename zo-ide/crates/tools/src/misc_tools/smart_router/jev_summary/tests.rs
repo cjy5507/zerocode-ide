@@ -14,7 +14,7 @@ fn one(
     now_ms: i64,
     offset_s: i64,
 ) -> SeatReport {
-    super::one_with(seat, roots, sessions, settings, now_ms, offset_s, 0)
+    super::one_with(seat, roots, sessions, settings, now_ms, offset_s, 0).0
 }
 
 /// `row` stamped with the rubric `seat` asks now — what its writer stamps on
@@ -139,7 +139,7 @@ fn the_custom_row_reads_the_config_store_and_uses_the_lower_mode() {
                 (CUSTOM_DECISIONS.setting): row_mode.key(),
             }
         });
-        let rows = report_with_recent_in(home.path(), &roots, None, Some(&settings), 1_000, 0, 0);
+        let rows = read_ledgers::<false>(home.path(), &roots, None, Some(&settings), 1_000, 0, 0).seats;
         let row = rows.into_iter().find(|row| row.id == CUSTOM_DECISIONS.id).unwrap();
         actual.push((case, row.mode, row.applies));
         expected.push((case, expected_mode, expected_mode.applies()));
@@ -201,7 +201,8 @@ fn each_decision_says_what_it_handed_and_what_the_hour_refused() {
             row(now - 1_000, hour_full, false, 0),
         ],
     );
-    let reports = custom_decisions_in(home.path(), &[ledgers.path().to_path_buf()], None, now, 0);
+    let snapshot = read_ledgers::<false>(home.path(), &[ledgers.path().to_path_buf()], None, None, now, 0, 0);
+    let reports = custom_reports(home.path(), snapshot.entries, &snapshot.custom_rows, now, 0);
     let of = |id: &str| reports.iter().find(|report| report.id == id).expect("every decision is reported");
     let hourly = |tally: &SeatTally| {
         tally.failures.iter().find(|(token, _)| token == hour_full).map_or(0, |(_, rows)| *rows)
@@ -258,7 +259,8 @@ fn a_repeating_refusal_counts_once_a_span_whoever_wrote_it() {
     rows.extend((0..4).map(|at| row(now - hour + (10 + at) * 60_000, "zo", spent, 0)));
     rows.extend((0..5).map(|at| row(ten - MS_PER_DAY + at * 1_000, "zo", full, 0)));
     write(ledgers.path(), CUSTOM_DECISIONS.ledger, &rows);
-    let reports = custom_decisions_in(home.path(), &[ledgers.path().to_path_buf()], None, now, 0);
+    let snapshot = read_ledgers::<false>(home.path(), &[ledgers.path().to_path_buf()], None, None, now, 0, 0);
+    let reports = custom_reports(home.path(), snapshot.entries, &snapshot.custom_rows, now, 0);
     assert_eq!(reports.len(), 1, "{reports:?}");
     let current = &reports[0].current;
     let failed = |tally: &SeatTally, token: &str| {
@@ -316,7 +318,8 @@ fn each_decision_is_counted_apart_by_version() {
             asked("d-0000000c", &second, now - 500),
         ],
     );
-    let reports = custom_decisions_in(home.path(), &[ledgers.path().to_path_buf()], None, now, 0);
+    let snapshot = read_ledgers::<false>(home.path(), &[ledgers.path().to_path_buf()], None, None, now, 0, 0);
+    let reports = custom_reports(home.path(), snapshot.entries, &snapshot.custom_rows, now, 0);
     let counted = |version: &VersionReport| {
         (version.definition.clone(), version.today.requests, version.week.requests, version.latest.is_some())
     };
@@ -374,7 +377,8 @@ fn a_raised_bound_keeps_its_series_and_the_words_and_left_outs_are_said() {
         (version.definition.clone(), version.today.requests, version.week.requests)
     };
 
-    let reports = custom_decisions_in(home.path(), &[ledgers.path().to_path_buf()], None, now, 0);
+    let snapshot = read_ledgers::<false>(home.path(), &[ledgers.path().to_path_buf()], None, None, now, 0, 0);
+    let reports = custom_reports(home.path(), snapshot.entries, &snapshot.custom_rows, now, 0);
     assert_eq!(reports.len(), 1, "{reports:?}");
     let report = &reports[0];
     assert_eq!(counted(&report.current), (raised.clone(), 2, 3), "one series across the raised bound");
@@ -384,7 +388,8 @@ fn a_raised_bound_keeps_its_series_and_the_words_and_left_outs_are_said() {
 
     decision.question = "Does this command remove anything?".to_string();
     let asked_anew = store::edit(home.path(), &decision, 3_000).unwrap();
-    let reports = custom_decisions_in(home.path(), &[ledgers.path().to_path_buf()], None, now, 0);
+    let snapshot = read_ledgers::<false>(home.path(), &[ledgers.path().to_path_buf()], None, None, now, 0, 0);
+    let reports = custom_reports(home.path(), snapshot.entries, &snapshot.custom_rows, now, 0);
     let report = &reports[0];
     assert_eq!(counted(&report.current), (asked_anew, 0, 0), "a changed question counts anew");
     assert_eq!(
@@ -433,7 +438,8 @@ fn a_panes_row_is_counted_in_its_decisions_week() {
         row
     };
     write(ledgers.path(), CUSTOM_DECISIONS.ledger, &[written("zo", now - 2_000), written("claude", now - 1_000)]);
-    let reports = custom_decisions_in(home.path(), &[ledgers.path().to_path_buf()], None, now, 0);
+    let snapshot = read_ledgers::<false>(home.path(), &[ledgers.path().to_path_buf()], None, None, now, 0, 0);
+    let reports = custom_reports(home.path(), snapshot.entries, &snapshot.custom_rows, now, 0);
     assert_eq!(reports.len(), 1, "{reports:?}");
     let current = &reports[0].current;
     assert_eq!((current.today.rows, current.week.rows), (2, 2), "asks today · week, the pane's among them");
@@ -676,7 +682,7 @@ fn a_seat_starts_recording_and_a_rise_row_in_its_own_ledger_makes_it_act() {
     let home = tempfile::tempdir().expect("tmp");
     let roots = [home.path().to_path_buf()];
     let seat = &zerocode_core::jev::ROUTING;
-    let auto = json!({ "smart": { seat.setting: "auto" } });
+    let auto = zerocode_core::jev::fixtures::selected(json!({ "smart": { seat.setting: "auto" } }));
 
     let answered = asked_by(seat, json!({"at": 1, "outcome": "answered", "elapsedMs": 5}));
     write(home.path(), seat.ledger, std::slice::from_ref(&answered));
@@ -1213,7 +1219,7 @@ fn the_recent_list_is_read_from_the_same_rows_and_only_when_asked() {
     assert!(quiet.recent.is_empty(), "the card's ask lists nothing");
     assert_eq!(quiet.week.rows, 2);
 
-    let asked = report_with_recent_in(home.path(), &roots, None, None, 1_000, 0, 5);
+    let asked = read_ledgers::<false>(home.path(), &roots, None, None, 1_000, 0, 5).seats;
     let stall = asked.iter().find(|row| row.id == seat.id).expect("stall");
     assert_eq!(stall.week.rows, 2, "the same count");
     assert_eq!(stall.recent.len(), 2);
@@ -1224,7 +1230,7 @@ fn the_recent_list_is_read_from_the_same_rows_and_only_when_asked() {
     assert_eq!(labelled.followed.as_deref(), Some("worker_done"));
     assert_eq!(labelled.agreed, Some(false));
     assert_eq!(labelled.asked.get("worker"), Some(&json!("w-2")));
-    let one_row = report_with_recent_in(home.path(), &roots, None, None, 1_000, 0, 1);
+    let one_row = read_ledgers::<false>(home.path(), &roots, None, None, 1_000, 0, 1).seats;
     assert_eq!(one_row.iter().find(|row| row.id == seat.id).expect("stall").recent.len(), 1);
     for other in asked.iter().filter(|row| row.id != seat.id) {
         assert!(other.recent.is_empty(), "{} has no rows to list", other.id);
@@ -2104,6 +2110,29 @@ fn the_dashboard_counts_the_current_edited_question_without_borrowing_default_ev
     assert!(report.judged.is_none());
     let restored = one(&PLACEMENT, &[home.path().to_path_buf()], None, None, 30, 0);
     assert_eq!(restored.week.rows, 0);
+}
+
+#[test]
+fn google_decision_cost_requires_the_official_endpoint_a_catalog_rate_and_complete_usage() {
+    let home = tempfile::tempdir().unwrap();
+    let seat = &CUSTOM_DECISIONS;
+    let roots = [home.path().to_path_buf()];
+    let google = "https://generativelanguage.googleapis.com/v1beta";
+    let report = |url: &str, model: &str| {
+        let settings = json!({"smart": {(judgment_provider::SETTINGS_KEY): {
+            "kind": "remote", "protocol": "gemini_decisions", "baseUrl": url, "requiresAuth": true, "model": model
+        }}});
+        one(seat, &roots, None, Some(&settings), 1_000, 0).cost_usd
+    };
+    let metered = asked_by(seat, json!({"at": 10, "outcome": "answered", "requests": 1, "inputTokens": 1_000_000}));
+    write(home.path(), seat.ledger, std::slice::from_ref(&metered));
+    let model = "gemini-decision-2";
+    assert_eq!(report(google, model), Some(api::systemone_rate(model).unwrap().input));
+    assert_eq!(report("https://proxy.example.com/v1beta", model), None);
+    assert_eq!(report(google, "gemini-decision-unknown"), None);
+    assert_eq!(report(google, api::SYSTEMONE_MODEL), None);
+    write(home.path(), seat.ledger, &[metered, asked_by(seat, json!({"at": 20, "outcome": "timeout", "requests": 1}))]);
+    assert_eq!(report(google, model), None);
 }
 
 #[test]

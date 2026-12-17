@@ -20392,8 +20392,8 @@ fn compaction_plan_for(
 /// reads is the plan `prepare_compaction` made, byte for byte; with a seat
 /// that acts, the dropped block's body is the microcompact placeholder in
 /// the summary request and nowhere else — the session itself is untouched.
-#[tokio::test]
-async fn the_compaction_seat_changes_what_the_summary_reads_and_nothing_else() {
+#[test]
+fn the_compaction_seat_changes_what_the_summary_reads_and_nothing_else() {
     use crate::compact::relevance::{CompactionAsk, CompactionJudgment, CompactionSeat};
     use crate::compact::MICROCOMPACT_PLACEHOLDER;
 
@@ -20407,7 +20407,10 @@ async fn the_compaction_seat_changes_what_the_summary_reads_and_nothing_else() {
         }
     }
 
+    let _env = crate::test_env_lock();
+    let dir = tempfile::tempdir().unwrap();
     let mut runtime = compaction_test_runtime();
+    runtime.session = Session::new().with_persistence_path(dir.path().join("session.jsonl"));
     let body = format!("READ_BODY {}", "x".repeat(600));
     for message in [
         ConversationMessage {
@@ -20454,7 +20457,7 @@ async fn the_compaction_seat_changes_what_the_summary_reads_and_nothing_else() {
     let prepared = crate::compact::prepare_compaction(&runtime.session, config).expect("a plan");
 
     // No seat: the seam is a pass-through, on both roads.
-    let same = runtime.judged_compaction_plan(prepared.clone()).await;
+    let same = api::sync_bridge::run_blocking(runtime.judged_compaction_plan(prepared.clone()));
     assert_eq!(same.messages_to_compact, prepared.messages_to_compact);
     assert_eq!(same.cache_prefix, prepared.cache_prefix);
     let same = runtime.judged_compaction_plan_blocking(prepared.clone());
@@ -20462,13 +20465,13 @@ async fn the_compaction_seat_changes_what_the_summary_reads_and_nothing_else() {
 
     // A recording seat: the same plan, byte for byte.
     runtime.set_compaction_seat(Some(Arc::new(Drops(vec![0], false))));
-    let same = runtime.judged_compaction_plan(prepared.clone()).await;
+    let same = api::sync_bridge::run_blocking(runtime.judged_compaction_plan(prepared.clone()));
     assert_eq!(same.messages_to_compact, prepared.messages_to_compact);
 
     // An acting seat: the read's body is the placeholder in the summary
     // request, the tail and the session are what they were.
     runtime.set_compaction_seat(Some(Arc::new(Drops(vec![0], true))));
-    let judged = runtime.judged_compaction_plan(prepared.clone()).await;
+    let judged = api::sync_bridge::run_blocking(runtime.judged_compaction_plan(prepared.clone()));
     let request = runtime.compaction_summary_request(&judged, None);
     let sent = format!("{:?}", request.messages);
     assert!(sent.contains(MICROCOMPACT_PLACEHOLDER), "the summary reads the placeholder");

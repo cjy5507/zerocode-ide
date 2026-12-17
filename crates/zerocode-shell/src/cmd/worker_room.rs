@@ -595,12 +595,12 @@ mod tests {
         let path = home.path().join("settings.json");
         std::fs::write(
             &path,
-            json!({
+            zerocode_core::jev::fixtures::selected(json!({
                 SMART_SETTINGS_KEY: {
                     PLACEMENT.setting: mode.key(),
                     "jev": { "workspaces": [consented] },
                 }
-            })
+            }))
             .to_string(),
         )
         .expect("zo's settings");

@@ -42,7 +42,10 @@ fn wire(home: &tempfile::TempDir, endpoint: &Endpoint, mode: &str) -> Wire {
     let settings = home.path().join("settings.json");
     std::fs::write(
         &settings,
-        json!({"smart": {SUMMON_MODEL.setting: mode, "jev": {"workspaces": ["*"]}}}).to_string(),
+        zerocode_core::jev::fixtures::selected(
+            json!({"smart": {SUMMON_MODEL.setting: mode, "jev": {"workspaces": ["*"]}}}),
+        )
+        .to_string(),
     )
     .unwrap();
     Wire::at(&endpoint.base(), "test-key", Some(settings))

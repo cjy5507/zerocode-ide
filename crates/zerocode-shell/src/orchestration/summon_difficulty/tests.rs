@@ -15,9 +15,9 @@ fn wire(home: &tempfile::TempDir, endpoint: &Endpoint, mode: &str) -> Wire {
     let settings = home.path().join("settings.json");
     std::fs::write(
         &settings,
-        json!({"smart": {
+        zerocode_core::jev::fixtures::selected(json!({"smart": {
             SUMMON_DIFFICULTY.setting: mode, "jev": {"workspaces": ["*"]}
-        }})
+        }}))
         .to_string(),
     )
     .unwrap();
@@ -73,8 +73,10 @@ fn replay_recorded_summonses() {
     let settings = home.path().join("settings.json");
     std::fs::write(
         &settings,
-        json!({"smart": {SUMMON_DIFFICULTY.setting:"shadow", "jev":{"workspaces":["*"]}}})
-            .to_string(),
+        zerocode_core::jev::fixtures::selected(
+            json!({"smart": {SUMMON_DIFFICULTY.setting:"shadow", "jev":{"workspaces":["*"]}}}),
+        )
+        .to_string(),
     )
     .unwrap();
     let wire = Wire::at(crate::systemone::SYSTEMONE_BASE_URL, &key, Some(settings));
@@ -509,7 +511,11 @@ fn switched_on(home: &tempfile::TempDir, endpoint: &Endpoint, word: Option<&str>
     if let Some(word) = word {
         smart[SUMMON_DIFFICULTY.setting] = json!(word);
     }
-    std::fs::write(&settings, json!({"smart": smart}).to_string()).unwrap();
+    std::fs::write(
+        &settings,
+        zerocode_core::jev::fixtures::selected(json!({"smart": smart})).to_string(),
+    )
+    .unwrap();
     Wire::at(&endpoint.base(), "test-key", Some(settings))
 }
 
@@ -645,16 +651,26 @@ fn recorded(wire: &Wire, prepared: &PreparedWorkerStart, checkout: &Path) -> Vec
     crate::systemone::read_rows(&crate::systemone::ledger_of(wire, &SUMMON_DIFFICULTY).unwrap())
 }
 
-/// With the one switch on and no word for the seat, a summons whose
-/// coordinator left `--model` and `--effort` out launches on the profile row
-/// of Jev's answer, asked once on the beat; its row says the answer was
-/// carried out and is that request's own receipt — asked once, not again off
-/// the beat — so what became of the work grades the seat.
+/// An unregistered integration uses the unjudged profile. A registered
+/// automatic decision asks once and carries its result on that same row.
 #[test]
-fn a_switch_left_on_carries_out_the_difficulty_answer_for_an_open_dial() {
+fn a_registered_difficulty_question_selects_an_unpinned_profile() {
+    let empty = tempfile::tempdir().unwrap();
+    let unused = Endpoint::serving("HTTP/1.1 200 OK", answer(), 0);
+    let blank = switched_on(&empty, &unused, None);
+    let (fallback, _) = summoned(&blank, empty.path(), "", "no-registration");
+    let unjudged = todays_row(difficulty::UNJUDGED_DIFFICULTY);
+    assert_eq!(fallback["model"], json!(unjudged.model));
+    assert_eq!(fallback["effort"], json!(unjudged.effort));
+    assert!(unused.asked().is_empty());
+
     let home = tempfile::tempdir().unwrap();
     let endpoint = Endpoint::serving("HTTP/1.1 200 OK", answer(), 0);
-    let wire = switched_on(&home, &endpoint, None);
+    let wire = switched_on(
+        &home,
+        &endpoint,
+        Some(zerocode_core::jev::JevMode::Auto.key()),
+    );
     let (reply, prepared) = summoned(&wire, home.path(), "", "open-dials");
     let low = todays_row(difficulty::LADDER[0].0);
     assert_eq!(reply["model"], json!(low.model), "{reply}");
@@ -706,7 +722,11 @@ fn a_switch_left_on_carries_out_the_difficulty_answer_for_an_open_dial() {
 fn under_the_switch_a_pin_applies_no_answer_and_a_persons_off_asks_nothing() {
     let home = tempfile::tempdir().unwrap();
     let endpoint = Endpoint::serving("HTTP/1.1 200 OK", answer(), 0);
-    let wire = switched_on(&home, &endpoint, None);
+    let wire = switched_on(
+        &home,
+        &endpoint,
+        Some(zerocode_core::jev::JevMode::Auto.key()),
+    );
     let (reply, prepared) = summoned(&wire, home.path(), "--model opus --effort max", "pinned");
     assert_eq!(
         (reply["model"].as_str(), reply["effort"].as_str()),
@@ -747,7 +767,11 @@ fn under_the_switch_a_late_answer_launches_the_unjudged_row_within_the_wall() {
         answer(),
         difficulty::APPLY_DEADLINE_MS + 500,
     );
-    let wire = switched_on(&home, &endpoint, None);
+    let wire = switched_on(
+        &home,
+        &endpoint,
+        Some(zerocode_core::jev::JevMode::Auto.key()),
+    );
     let began = Instant::now();
     let (reply, prepared) = summoned(&wire, home.path(), "", "late");
     assert!(began.elapsed() < Duration::from_millis(difficulty::APPLY_DEADLINE_MS + 400));

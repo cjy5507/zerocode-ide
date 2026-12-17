@@ -317,8 +317,11 @@ fn an_answer_names_its_version_on_the_row_and_an_unanswered_ask_names_none() {
     let settings = home.path().join("settings.json");
     std::fs::write(
         &settings,
-        json!({"smart": {"jevModel": "jev-1.13.0",
-                         "jev": {"workspaces": [door::resolved_path(workspace.path())]}}})
+        zerocode_core::jev::fixtures::with(
+            json!({"smart": {"jevModel": "jev-1.13.0",
+                         "jev": {"workspaces": [door::resolved_path(workspace.path())]}}}),
+            &[&STALL],
+        )
         .to_string(),
     )
     .expect("settings");
@@ -398,8 +401,11 @@ fn a_sent_request_names_its_client_whatever_came_back_and_an_unsent_one_names_no
     let settings = home.path().join("settings.json");
     std::fs::write(
         &settings,
-        json!({"smart": {"jev": {"workspaces": [door::resolved_path(workspace.path())]}}})
-            .to_string(),
+        zerocode_core::jev::fixtures::with(
+            json!({"smart": {"jev": {"workspaces": [door::resolved_path(workspace.path())]}}}),
+            &[&STALL],
+        )
+        .to_string(),
     )
     .expect("settings");
     let answer = json!({"model": ANSWERING_VERSION, "answers": {},
@@ -473,8 +479,11 @@ fn a_refused_request_keeps_the_servers_error_word_beside_its_status() {
     let settings = home.path().join("settings.json");
     std::fs::write(
         &settings,
-        json!({"smart": {"jev": {"workspaces": [door::resolved_path(workspace.path())]}}})
-            .to_string(),
+        zerocode_core::jev::fixtures::with(
+            json!({"smart": {"jev": {"workspaces": [door::resolved_path(workspace.path())]}}}),
+            &[&STALL],
+        )
+        .to_string(),
     )
     .expect("settings");
     let body = request_body(&json!({"screen": "a quiet pane"}), &json!({}));
@@ -564,8 +573,11 @@ fn a_restarting_servers_refusal_keeps_its_word_as_busy_does_and_an_unknown_word_
     let settings = home.path().join("settings.json");
     std::fs::write(
         &settings,
-        json!({"smart": {"jev": {"workspaces": [door::resolved_path(workspace.path())]}}})
-            .to_string(),
+        zerocode_core::jev::fixtures::with(
+            json!({"smart": {"jev": {"workspaces": [door::resolved_path(workspace.path())]}}}),
+            &[&STALL],
+        )
+        .to_string(),
     )
     .expect("settings");
     let body = request_body(&json!({"screen": "a quiet pane"}), &json!({}));
@@ -701,8 +713,11 @@ fn expiration_before_sending_is_not_recorded_as_real_model_use() {
     let settings = home.path().join("settings.json");
     std::fs::write(
         &settings,
-        json!({"smart": {"jev": {"workspaces": [door::resolved_path(workspace.path())]}}})
-            .to_string(),
+        zerocode_core::jev::fixtures::with(
+            json!({"smart": {"jev": {"workspaces": [door::resolved_path(workspace.path())]}}}),
+            &[&STALL],
+        )
+        .to_string(),
     )
     .expect("settings");
     let endpoint = Endpoint::serving("HTTP/1.1 200 OK", "{}".to_string(), 0);
@@ -750,6 +765,7 @@ fn the_window_wire_retains_reviewable_evidence_only_when_the_existing_settings_a
     let path = home.path().join("settings.json");
     let mut settings = json!({"smart":{"agentTool":"on","jev":{"enabled":true,
         "labelDrafts":true,"workspaces":[door::resolved_path(workspace.path())]}}});
+    settings = zerocode_core::jev::fixtures::selected(settings);
     std::fs::write(&path, settings.to_string()).expect("settings");
     let endpoint = Endpoint::serving(
         "HTTP/1.1 200 OK",
@@ -801,8 +817,10 @@ fn a_late_window_answer_rechecks_settings_without_losing_its_actual_bill() {
         let home = tempfile::tempdir().unwrap();
         let workspace = tempfile::tempdir().unwrap();
         let path = home.path().join("settings.json");
-        let root = json!({"smart":{"agentTool":"on","jev":{"enabled":true,
-            "workspaces":[door::resolved_path(workspace.path())]}}});
+        let root = zerocode_core::jev::fixtures::selected(
+            json!({"smart":{"agentTool":"on","jev":{"enabled":true,
+            "workspaces":[door::resolved_path(workspace.path())]}}}),
+        );
         std::fs::write(&path, root.to_string()).unwrap();
         let settings = path.clone();
         let endpoint = Endpoint::answering_each(
@@ -897,18 +915,75 @@ fn heard(endpoint: &Endpoint, many: usize) -> Vec<String> {
     endpoint.asked()
 }
 
+fn walk_settings() -> tempfile::NamedTempFile {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let settings = zerocode_core::jev::fixtures::with(
+        json!({"smart":{"jev":{"enabled":true, "workspaces":["*"]}}}),
+        &[&zerocode_core::jev::BROWSER],
+    );
+    std::fs::write(file.path(), settings.to_string()).unwrap();
+    file
+}
+
+#[test]
+fn inactive_walks_do_not_open_a_connection_or_use_the_next_warm_up() {
+    use zerocode_core::jev::{BROWSER, JevMode, NOTIFY, WALK_USES};
+
+    let file = walk_settings();
+    let endpoint = Endpoint::serving("HTTP/1.1 404 Not Found", String::new(), 0);
+    let wire = Wire::at(
+        &endpoint.base(),
+        "test-key",
+        Some(file.path().to_path_buf()),
+    );
+    let mut settings = json!({"smart":{"jev":{"enabled":true, "workspaces":["*"]}}});
+    for seat in WALK_USES {
+        settings["smart"][seat.setting] = json!(JevMode::Off.key());
+    }
+    settings["smart"][NOTIFY.setting] = json!(JevMode::On.key());
+    for root in [
+        json!({"smart":{"jev":{"enabled":false, "workspaces":["*"]}}}),
+        json!({"smart":{"jev":{"enabled":true, "workspaces":[]}}}),
+        json!({"smart":{"jev":{"enabled":true, "workspaces":["*"], "dailyRequests":0}}}),
+        settings.clone(),
+    ] {
+        std::fs::write(file.path(), root.to_string()).unwrap();
+        wire.warm();
+    }
+    thread::sleep(Duration::from_millis(300));
+    assert!(
+        endpoint.asked().is_empty(),
+        "an inactive screen caused a preconnect"
+    );
+
+    settings["smart"][BROWSER.setting] = json!(JevMode::Shadow.key());
+    std::fs::write(
+        file.path(),
+        zerocode_core::jev::fixtures::selected(settings).to_string(),
+    )
+    .unwrap();
+    wire.warm();
+    assert_eq!(heard(&endpoint, 1).len(), 1);
+}
+
 /// A warm-up is one bare GET of the base — no key, no words — whose only
 /// product is the pooled socket the first question rides; and a wire with
 /// no key sends none, as it would ask nothing (the same "no key, no socket"
 /// the question keeps).
 #[test]
 fn a_warm_up_sends_one_bare_get_and_a_keyless_wire_sends_none() {
+    let settings = walk_settings();
     let endpoint = Endpoint::serving("HTTP/1.1 404 Not Found", String::new(), 0);
-    Wire::at(&endpoint.base(), "", None).warm();
+    Wire::at(&endpoint.base(), "", Some(settings.path().to_path_buf())).warm();
     thread::sleep(Duration::from_millis(300));
     assert!(endpoint.asked().is_empty(), "no key, no socket");
 
-    Wire::at(&endpoint.base(), "test-key", None).warm();
+    Wire::at(
+        &endpoint.base(),
+        "test-key",
+        Some(settings.path().to_path_buf()),
+    )
+    .warm();
     let asked = heard(&endpoint, 1);
     assert_eq!(asked.len(), 1, "{asked:?}");
     assert!(asked[0].starts_with("GET / HTTP/1.1"), "{}", asked[0]);
@@ -930,12 +1005,21 @@ fn a_warm_up_sends_one_bare_get_and_a_keyless_wire_sends_none() {
 /// question could not.
 #[test]
 fn the_doors_warm_up_opens_one_socket_and_none_without_a_key() {
+    let settings = walk_settings();
     let endpoint = Endpoint::serving("HTTP/1.1 404 Not Found", String::new(), 0);
-    warm_off_thread(Wire::at(&endpoint.base(), "", None));
+    warm_off_thread(Wire::at(
+        &endpoint.base(),
+        "",
+        Some(settings.path().to_path_buf()),
+    ));
     thread::sleep(Duration::from_millis(300));
     assert!(endpoint.asked().is_empty(), "no key, no socket");
 
-    warm_off_thread(Wire::at(&endpoint.base(), "test-key", None));
+    warm_off_thread(Wire::at(
+        &endpoint.base(),
+        "test-key",
+        Some(settings.path().to_path_buf()),
+    ));
     let asked = heard(&endpoint, 1);
     assert_eq!(asked.len(), 1, "{asked:?}");
     assert!(asked[0].starts_with("GET / HTTP/1.1"), "{}", asked[0]);
@@ -947,8 +1031,14 @@ fn the_doors_warm_up_opens_one_socket_and_none_without_a_key() {
 /// socket cannot disagree.
 #[test]
 fn a_second_warm_up_inside_the_pools_idle_window_opens_no_socket() {
+    let settings = walk_settings();
     let endpoint = Endpoint::serving("HTTP/1.1 404 Not Found", String::new(), 0);
-    Wire::at(&endpoint.base(), "test-key", None).warm();
+    Wire::at(
+        &endpoint.base(),
+        "test-key",
+        Some(settings.path().to_path_buf()),
+    )
+    .warm();
     assert_eq!(
         heard(&endpoint, 1).len(),
         1,
@@ -957,7 +1047,12 @@ fn a_second_warm_up_inside_the_pools_idle_window_opens_no_socket() {
 
     // A second door, with a wire of its own — what is remembered is the
     // origin's socket, not one wire's idea of it.
-    Wire::at(&endpoint.base(), "test-key", None).warm();
+    Wire::at(
+        &endpoint.base(),
+        "test-key",
+        Some(settings.path().to_path_buf()),
+    )
+    .warm();
     thread::sleep(Duration::from_millis(300));
     let asked = endpoint.asked();
     assert_eq!(asked.len(), 1, "a live socket was warmed twice: {asked:?}");
@@ -1110,6 +1205,7 @@ fn a_builtin_edit_with_the_same_mode_invalidates_the_windows_pending_response() 
         "jev":{"enabled":true,"workspaces":[folder.path().to_string_lossy()]},
         (PLACEMENT.setting):JevMode::On.key()
     }});
+    root = zerocode_core::jev::fixtures::selected(root);
     std::fs::write(&path, root.to_string()).unwrap();
     let wire = Wire::at("http://127.0.0.1:9", "fixture-key", Some(path.clone()));
     let allowed = JevSettings::from_root(&root).resolved();

@@ -67,6 +67,7 @@ process-wrap = { version = "9.1.0", default-features = false, features = ["std",
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
 
 [dev-dependencies]
+zerocode-core = { path = "../../../crates/zerocode-core", features = ["test-support"] }
 session-corpus = { path = "../session-corpus" }
 # The order tests read the group-end and reap trace that plugins keeps for them
 # (t-19897). Only the test build of this crate turns the feature on.

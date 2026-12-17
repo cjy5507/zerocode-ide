@@ -20,12 +20,12 @@ fn settings_consenting_to(
     let settings = home.path().join("settings.json");
     std::fs::write(
         &settings,
-        json!({
+        zerocode_core::jev::fixtures::selected(json!({
             SMART_SETTINGS_KEY: {
                 NOTIFY.setting: mode.key(),
                 "jev": { "workspaces": [consented] },
             }
-        })
+        }))
         .to_string(),
     )
     .expect("zo's settings");

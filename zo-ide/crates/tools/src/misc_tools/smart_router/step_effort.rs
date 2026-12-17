@@ -412,7 +412,7 @@ mod tests {
     fn the_word_is_told_apart_from_no_word_and_reads_the_tables_modes() {
         assert_eq!(step_effort_word_in(&json!({})), StepEffortWord::Absent);
         assert_eq!(
-            step_effort_word_in(&json!({ SMART_SETTINGS_KEY: { STEP_EFFORT_SETTING: "shadow" } })),
+            step_effort_word_in(&zerocode_core::jev::fixtures::selected(json!({ SMART_SETTINGS_KEY: { STEP_EFFORT_SETTING: "shadow" } }))),
             StepEffortWord::Set(JevMode::Shadow)
         );
         assert_eq!(
@@ -435,20 +435,15 @@ mod tests {
         assert!(!auto.applies_with(false) && auto.applies_with(true));
     }
 
-    /// Jev switched on (2026-09-23, the one switch a person sees): no word of
-    /// the seat's own is the seat's recommendation, so the seat is asked like
-    /// every other seat under the switch. Off or never touched, no word is
-    /// still no word — the table runs and nobody is asked. A written word
-    /// stands whatever the switch says.
     #[test]
-    fn under_the_switch_no_word_is_the_seats_recommendation() {
+    fn switching_on_does_not_register_step_effort() {
         use zerocode_core::jev::door::{ENABLED_SETTING, JEV_SETTINGS_KEY};
         let switched = |on: bool| json!({ SMART_SETTINGS_KEY: { JEV_SETTINGS_KEY: { ENABLED_SETTING: on } } });
-        assert_eq!(step_effort_word_in(&switched(true)), StepEffortWord::Set(ZO_STEP_EFFORT.recommended));
-        assert!(step_effort_word_in(&switched(true)).asks());
+        assert_eq!(step_effort_word_in(&switched(true)), StepEffortWord::Set(JevMode::Off));
+        assert!(!step_effort_word_in(&switched(true)).asks());
         assert_eq!(step_effort_word_in(&switched(false)), StepEffortWord::Absent);
-        let written = json!({ SMART_SETTINGS_KEY: {
-            JEV_SETTINGS_KEY: { ENABLED_SETTING: true }, STEP_EFFORT_SETTING: "shadow" } });
+        let written = zerocode_core::jev::fixtures::selected(json!({ SMART_SETTINGS_KEY: {
+            JEV_SETTINGS_KEY: { ENABLED_SETTING: true }, STEP_EFFORT_SETTING: "shadow" } }));
         assert_eq!(step_effort_word_in(&written), StepEffortWord::Set(JevMode::Shadow));
     }
 
@@ -574,7 +569,7 @@ mod tests {
     async fn a_keyless_question_is_refused_at_the_door_and_leaves_no_answer() {
         let home = tempfile::tempdir().expect("tmp");
         let settings = zerocode_core::jev::door::JevSettings {
-            decisions: std::collections::BTreeMap::default(),
+            decisions: zerocode_core::jev::fixtures::asking(),
             enabled: true,
             workspaces: vec![home.path().display().to_string()],
             daily_requests: None,
@@ -632,7 +627,7 @@ mod tests {
         let mock = super::super::jev_mock::Mock::serving(200, judged_large());
         let home = tempfile::tempdir().expect("tmp");
         let settings = zerocode_core::jev::door::JevSettings {
-            decisions: std::collections::BTreeMap::default(),
+            decisions: zerocode_core::jev::fixtures::asking(),
             enabled: true,
             workspaces: vec![WORKSPACE.to_string()],
             daily_requests: None,

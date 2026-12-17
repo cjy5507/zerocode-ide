@@ -32,7 +32,7 @@ use api::{SystemOneClient, SystemOneConfig, SystemOneFailure};
 use futures_util::future::{BoxFuture, FutureExt, Shared};
 use runtime::CommandAsk;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{json, Value};
 use zerocode_core::jev::custom::quiet::{self, Quiet};
 use zerocode_core::jev::custom::{self, deadline_at, standing, store, AskWhen, Definition, Lent, Point};
 use zerocode_core::jev::door::{self, Refused};
@@ -41,6 +41,7 @@ use zerocode_core::jev::tool_guard::asks_about;
 use zerocode_core::jev::{count, JevMode, CUSTOM_DECISIONS};
 use zerocode_core::AgentKind;
 
+use super::agent_tool;
 use super::jev_gate::{self, JevDoor};
 use super::patch_review::detach;
 use super::settings::merged_settings_root_from;
@@ -292,16 +293,74 @@ impl Hours {
 /// row — none for a refusal that repeats and another ask already wrote
 /// ([`Quiet::refused`]): the row's outcome, and the line it hands when it
 /// earns one.
+struct Request {
+    body: Value,
+    rank_items: usize,
+}
+
+impl Request {
+    fn single(definition: &Definition, lent: &Lent) -> Self {
+        Self { body: custom::body_of(definition, lent), rank_items: 0 }
+    }
+
+    fn rank(&mut self, definition: &Definition, items: &[String]) -> Result<(), String> {
+        use zerocode_core::jev::{AGENT_TOOL_TEXT_CHAR_CAP, SKILL_SHARD_TARGET};
+        let Some(levels) = definition.ranking_levels() else {
+            return Err("--rank needs a score decision that reads items".into());
+        };
+        if !(2..=SKILL_SHARD_TARGET).contains(&items.len()) {
+            return Err(format!("--rank needs 2 to {SKILL_SHARD_TARGET} candidates"));
+        }
+        if items.iter().any(|item| item.trim().is_empty() || item.chars().count() > AGENT_TOOL_TEXT_CHAR_CAP) {
+            return Err(format!("each candidate needs text up to {AGENT_TOOL_TEXT_CHAR_CAP} characters"));
+        }
+        // One copy of the reader's instructions, one question per position.
+        let question = self.body["questions"][&definition.id]["instructions"].take();
+        self.body["state"]["question"] = question;
+        self.body["questions"] = json!(agent_tool::score_questions(0..items.len(), levels));
+        self.rank_items = items.len();
+        Ok(())
+    }
+}
+
+/// Return source indices and scores only. A partial batch cannot reorder a
+/// list, ties retain their source order, and every answer must clear the
+/// person's confidence threshold before the ordering can be handed on.
+fn ranked(
+    definition: &Definition,
+    response: &api::SystemOneResponse,
+    count: usize,
+) -> Result<(Value, f64, bool), String> {
+    if response.answers.len() != count {
+        return Err("candidate_count".into());
+    }
+    let mut confidence = 1.0_f64;
+    let mut certain = true;
+    let mut ranking = Vec::with_capacity(count);
+    for at in 0..count {
+        let answer = response.answers.get(&agent_tool::item_id(at)).ok_or("missing_answer")?;
+        let reading = custom::read(definition, Some(answer))?;
+        certain &= custom::earns_its_line(definition, &reading);
+        confidence = confidence.min(reading.confidence);
+        ranking.push((at, answer["score"].as_f64().ok_or("missing_score")?, reading.confidence));
+    }
+    ranking.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let result = ranking.into_iter().map(|(index, score, confidence)| json!({
+        "index": index, "score": score, "confidence": confidence,
+    })).collect();
+    Ok((Value::Array(result), confidence, certain))
+}
+
 async fn ask_one(
     cwd: &Path,
     door: &JevDoor,
     gate: &jev_gate::GateClient,
-    (asked, lent): (&Asked, &Lent),
+    (asked, request): (&Asked, Request),
     (at, quiet): (Moment, &Quiet),
 ) -> (String, Option<Handed>) {
     let mut row = DecisionRow::of(asked, door::ANSWERED_OUTCOME, at);
     let hours = Hours::of(asked, at);
-    let handed = judged(cwd, door, gate.as_option(), (asked, lent), &hours, &mut row).await;
+    let handed = judged(cwd, door, gate.as_option(), (asked, request), &hours, &mut row).await;
     gate.override_refusal(&mut row.row.outcome);
     row.row.applied = handed.is_some();
     let outcome = row.row.outcome.clone();
@@ -342,11 +401,11 @@ async fn judged(
     cwd: &Path,
     door: &JevDoor,
     client: Option<&SystemOneClient>,
-    (asked, lent): (&Asked, &Lent),
+    (asked, request): (&Asked, Request),
     hours: &Hours,
     row: &mut DecisionRow,
 ) -> Option<Handed> {
-    let body = custom::body_of(&asked.definition, lent);
+    let Request { body, rank_items } = request;
     let passed = passed_off_the_runtime(door, client.is_some(), body, hours, asked.definition.max_per_hour).await;
     let (cleared, client) = match (passed, client) {
         (Ok(cleared), Some(client)) => (cleared, client),
@@ -370,26 +429,42 @@ async fn judged(
     };
     row.row.model = Some(response.model.clone());
     row.row.input_tokens = Some(response.usage.input_tokens);
-    let reading = match custom::read(&asked.definition, response.answers.get(&asked.definition.id)) {
-        Ok(reading) => reading,
+    let result = if rank_items == 0 {
+        custom::read(&asked.definition, response.answers.get(&asked.definition.id)).map(|reading| {
+            let acts = custom::earns_its_line(&asked.definition, &reading);
+            let line = custom::line(&asked.definition.name, &custom::said(&asked.definition, &reading.shown), reading.confidence);
+            (reading.chosen, reading.confidence, acts, line)
+        })
+    } else {
+        ranked(&asked.definition, &response, rank_items).map(|(chosen, confidence, acts)| {
+            let line = chosen.as_array().into_iter().flatten()
+                .map(|item| format!("{}\t{}\t{}", item["index"], item["score"], item["confidence"]))
+                .collect::<Vec<_>>().join("\n");
+            (chosen, confidence, acts, line)
+        })
+    };
+    let (chosen, confidence, certain, line) = match result {
+        Ok(result) => result,
         Err(rule) => {
             row.row.outcome = SystemOneFailure::Schema.ledger_token();
             row.row.rejected = Some(rule);
             return None;
         }
     };
-    row.row.chosen = Some(reading.chosen.clone());
-    row.row.confidence = Some(reading.confidence);
+    // The caller gets the ranking. The activity view needs only its size.
+    row.row.chosen = Some(if rank_items == 0 { chosen.clone() } else { json!({ "rankedItems": rank_items }) });
+    row.row.confidence = Some(confidence);
     let hands = asked.mode.applies()
-        && custom::earns_its_line(&asked.definition, &reading)
+        && certain
         && switch_in(cwd) == JevMode::On
-        && door.permits_application_now();
+        && door.permits_application_now()
+        && store::list(&runtime::default_config_home()).is_ok_and(|entries| entries.contains(&asked.entry));
     hands.then(|| Handed {
         decision: asked.entry.id.clone(),
         version: asked.entry.definition.clone(),
-        line: custom::line(&asked.definition.name, &custom::said(&asked.definition, &reading.shown), reading.confidence),
-        chosen: reading.chosen,
-        confidence: reading.confidence,
+        line,
+        chosen,
+        confidence,
     })
 }
 
@@ -409,7 +484,10 @@ async fn ask_each(
     else {
         return Vec::new();
     };
-    let asks = asking.iter().map(|asked| ask_one(&cwd, &door, &gate, (asked, &lent), (at, &quiet)));
+    let asks = asking.iter().map(|asked| {
+        let request = Request::single(&asked.definition, &lent);
+        ask_one(&cwd, &door, &gate, (asked, request), (at, &quiet))
+    });
     futures_util::future::join_all(asks).await
 }
 
@@ -653,7 +731,7 @@ pub struct CustomVerdict {
     /// as sure as its act-from line.
     pub line: Option<String>,
     /// What it chose beside the line: `yes` or `no`, a choice's option, or a
-    /// score's level counted from the lowest at zero.
+    /// score's zero-based level, or ranked source indices with their scores.
     pub chosen: Option<Value>,
     /// How sure it was, from zero to one.
     pub confidence: Option<f64>,
@@ -684,6 +762,19 @@ impl CustomVerdict {
 /// No decision has `name`, the store or its definition cannot be read, or the
 /// decision asks at another point.
 pub fn decide(cwd: &Path, name: &str, context: Option<&str>, items: &[String]) -> Result<CustomVerdict, String> {
+    decide_with(cwd, name, context, items, false, &[])
+}
+
+/// Explicit extras never apply to a background decision. Files must also
+/// have been allowed on the saved decision and be inside this workspace.
+pub fn decide_with(
+    cwd: &Path,
+    name: &str,
+    context: Option<&str>,
+    items: &[String],
+    rank: bool,
+    attachments: &[String],
+) -> Result<CustomVerdict, String> {
     let off = JevMode::Off.key();
     let root = settings_root(cwd);
     let switch = root.as_ref().map_or(JevMode::Off, |root| CUSTOM_DECISIONS.mode_in(root));
@@ -734,20 +825,42 @@ pub fn decide(cwd: &Path, name: &str, context: Option<&str>, items: &[String]) -
     if !items.is_empty() {
         lent.insert(Input::Items.key().to_string(), Value::from(items.to_vec()));
     }
+    let mut request = Request::single(&asked.definition, &lent);
+    if rank {
+        request.rank(&asked.definition, items)?;
+    }
+    if !attachments.is_empty() {
+        if !asked.definition.reads.contains(&Input::Attachments) {
+            return Err("file input is disabled for this decision".into());
+        }
+        if !jev_gate::workspace_permitted_now(cwd) {
+            return Err("file input requires permission for this workspace".into());
+        }
+        let blocks = agent_tool::attachments_of(cwd, attachments, None, agent_tool::judgment_reads_media())
+            .map_err(|invalid| invalid.0)?;
+        request.body["attachments"] = Value::Array(blocks);
+    }
     let door = JevDoor::open(cwd);
     let gate = jev_gate::GateClient::from_config(SystemOneConfig::from_env());
     let (outcome, handed) =
-        api::sync_bridge::run_blocking(ask_one(cwd, &door, &gate, (&asked, &lent), (at, &quiet)));
+        api::sync_bridge::run_blocking(ask_one(cwd, &door, &gate, (&asked, request), (at, &quiet)));
     let mut verdict = CustomVerdict::nothing(name, mode, &outcome, String::new());
     match handed {
         Some(handed) => {
-            verdict.note = "Jev answered; the line is the whole of its reasoning.".to_string();
+            verdict.note = if rank {
+                "Ranked by score, highest first. Each index refers to the original list, starting at zero."
+            } else {
+                "Jev answered. The line is the whole of its reasoning."
+            }.to_string();
             verdict.line = Some(handed.line);
             verdict.chosen = Some(handed.chosen);
             verdict.confidence = Some(handed.confidence);
         }
         None if outcome != door::ANSWERED_OUTCOME => {
             verdict.note = format!("No answer ({outcome}); decide this yourself.");
+        }
+        None if rank && mode.applies() => {
+            verdict.note = "No reliable ranking. Keep the original order.".into();
         }
         None if mode.applies() => {
             verdict.note = format!(

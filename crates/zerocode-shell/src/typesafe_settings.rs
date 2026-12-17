@@ -97,14 +97,12 @@ pub struct SwitchRow {
     pub id: &'static str,
     #[serde(skip_serializing_if = "zerocode_core::jev::builtin::Decision::is_empty")]
     pub decision: zerocode_core::jev::builtin::Decision,
+    pub registered: bool,
+    pub registerable: bool,
     pub setting: &'static str,
     pub mode: &'static str,
     pub modes: Vec<ModeChoice>,
-    /// Whether a word a person wrote governs this feature
-    /// ([`JevUse::word_in`]): its own (`smart.<setting>`), or — for a feature
-    /// split off another, while it has none of its own — the one written for
-    /// that other (t-6877, [`JevUse::follows`]). A hand-written choice, which
-    /// the switch does not govern until the next press on (§6.1).
+    /// Whether this integration has its own legacy settings key.
     pub written: bool,
     /// Whether the person's choice would act but the judgment provider's
     /// probabilities hold the feature to recording
@@ -424,6 +422,8 @@ pub fn read_settings(
             .iter()
             .map(|row| SwitchRow {
                 id: row.id,
+                registered: row.registered_in(&document),
+                registerable: zerocode_core::jev::builtin::registerable(row.id),
                 decision: zerocode_core::jev::builtin::in_root(&document, row.id)
                     .unwrap_or_default(),
                 setting: row.setting,
@@ -855,9 +855,11 @@ fn write_provider_to_root(
 /// # Errors
 /// A `smart` or `smart.jev` that is not an object (refused rather than
 /// overwritten), or an unreadable or unwritable file.
-pub fn set_enabled(path: &Path, on: bool) -> Result<(), String> {
+pub fn set_enabled(path: &Path, on: bool, everywhere: bool) -> Result<(), String> {
     update_smart(path, |smart| {
-        if on {
+        if on && everywhere {
+            door::switch_on_everywhere(smart)
+        } else if on {
             door::switch_on(smart)
         } else {
             door::switch_off(smart)
@@ -900,7 +902,7 @@ pub struct BuiltinDecisionEditor {
     pub questions: Vec<zerocode_core::jev::builtin::QuestionDefinition>,
     pub dynamic: bool,
     pub mode: String,
-    pub default_mode: String,
+    pub registered: bool,
     pub modes: Vec<ModeChoice>,
     pub name_max: usize,
     pub question_max: usize,
@@ -911,24 +913,13 @@ pub struct BuiltinDecisionEditor {
 pub fn builtin_decision_editor(
     path: &Path,
     id: &str,
-    questions: Vec<zerocode_core::jev::builtin::QuestionDefinition>,
+    mut questions: Vec<zerocode_core::jev::builtin::QuestionDefinition>,
 ) -> Result<BuiltinDecisionEditor, String> {
     use zerocode_core::jev::builtin;
     let row = builtin::seat(id).ok_or("builtin_decision_missing")?;
     let document = Value::Object(crate::api_routers::read_zo_settings_root(path)?);
-    let mut defaults = document.clone();
-    if let Some(choices) = defaults
-        .get_mut(SMART_SETTINGS_KEY)
-        .and_then(|smart| smart.get_mut(builtin::SETTING))
-        .and_then(Value::as_object_mut)
-    {
-        choices.remove(id);
-    }
-    if let Some(smart) = defaults
-        .get_mut(SMART_SETTINGS_KEY)
-        .and_then(Value::as_object_mut)
-    {
-        smart.remove(row.setting);
+    for field in &mut questions {
+        field.clear_wording();
     }
     let dynamic = questions.is_empty();
     Ok(BuiltinDecisionEditor {
@@ -937,7 +928,7 @@ pub fn builtin_decision_editor(
         questions,
         dynamic,
         mode: row.mode_in(&document).key().to_string(),
-        default_mode: row.mode_in(&defaults).key().to_string(),
+        registered: row.registered_in(&document),
         modes: choices(row),
         name_max: builtin::NAME_MAX,
         question_max: builtin::QUESTION_MAX,
@@ -947,10 +938,8 @@ pub fn builtin_decision_editor(
 }
 
 /// One settings lock covers the stale-editor check and the whole edit.
-/// Deletion is a persistent tombstone and the end of the decision: nothing
-/// writes it back — there is no restore, and a save (which would clear the
-/// mark) or a reset (which would remove the whole entry) on a deleted
-/// decision is refused as `builtin_decision_deleted`.
+/// A stale save cannot undelete a question. Reusing the same event requires
+/// an explicit registration with independent wording.
 pub fn update_builtin_decision(
     path: &Path,
     id: &str,
@@ -969,8 +958,11 @@ pub fn update_builtin_decision(
         if current.deleted && matches!(action, "save" | "reset") {
             return Err("builtin_decision_deleted".to_string());
         }
+        if action == "register" && (current.registered(row) || !builtin::registerable(id)) {
+            return Err("builtin_decision_changed".to_string());
+        }
         let mut next = match action {
-            "save" => draft.ok_or("builtin_decision_draft")?,
+            "save" | "register" => draft.ok_or("builtin_decision_draft")?,
             // A delete is the end of the wording as well: only the mark stays,
             // so nothing the person wrote is kept and a question the app has
             // since changed cannot make the delete fail its own check.
@@ -978,7 +970,6 @@ pub fn update_builtin_decision(
                 deleted: true,
                 ..builtin::Decision::default()
             },
-            "reset" => builtin::Decision::default(),
             _ => return Err("builtin_decision_action".to_string()),
         };
         if action == "delete" && next.mode.is_none() {
@@ -986,7 +977,14 @@ pub fn update_builtin_decision(
                 .word_in(&root)
                 .map(|word| row.mode_of(Some(word)).key().to_string());
         }
-        if action == "save" {
+        if matches!(action, "save" | "register") {
+            if action == "register" {
+                if let Some(fields) = builtin::default_questions(id) {
+                    builtin::validate_registration(id, &next, &fields)?;
+                } else if next.name.is_none() || next.questions.is_empty() {
+                    return Err("builtin_decision_question".into());
+                }
+            }
             next.deleted = false;
             for text in [&mut next.name, &mut next.question, &mut next.criteria] {
                 *text = text
@@ -997,7 +995,8 @@ pub fn update_builtin_decision(
             }
             // A changed question starts recording. Its previous automatic
             // promotion says nothing about these new evaluation criteria.
-            if (next.question != current.question
+            if (action == "register"
+                || next.question != current.question
                 || next.criteria != current.criteria
                 || next.questions != current.questions)
                 && next.edited()
@@ -1028,13 +1027,13 @@ pub fn update_builtin_decision(
                 builtin::storage_value(&next).map_err(|error| error.to_string())?,
             );
         }
-        if action == "reset" || legacy.is_none() {
-            smart.remove(row.setting);
-        } else if let Some(mode) = legacy {
+        if let Some(mode) = legacy {
             smart.insert(
                 row.setting.to_string(),
                 Value::String(mode.key().to_string()),
             );
+        } else {
+            smart.remove(row.setting);
         }
         Ok(())
     })?;
@@ -1682,6 +1681,7 @@ pub fn set_custom_hourly_all(path: &Path, most: u64) -> Result<(), String> {
 pub struct CustomDecisionRules {
     /// The use the person's decisions stand under in the use table.
     pub feature: &'static str,
+    pub input_limits: std::collections::BTreeMap<&'static str, usize>,
     pub decisions_max: usize,
     pub name_max_chars: usize,
     pub question_max_chars: usize,
@@ -1732,8 +1732,19 @@ pub struct DecisionPoint {
 
 impl CustomDecisionRules {
     fn of(document: &Value) -> Self {
+        use zerocode_core::jev;
         Self {
-            feature: zerocode_core::jev::CUSTOM_DECISIONS.id,
+            feature: jev::CUSTOM_DECISIONS.id,
+            input_limits: std::collections::BTreeMap::from([
+                ("task", jev::ROUTING_TASK_CHAR_CAP),
+                ("reply", jev::CUSTOM_FINAL_TEXT_CHAR_CAP),
+                ("evidence", jev::CUSTOM_EVIDENCE_BYTE_CAP / 1024),
+                ("paths", jev::project_rules::MAX_EDITED_PATHS),
+                ("command", jev::COMMAND_GUARD_COMMAND_CHAR_CAP),
+                ("firstLine", jev::COMMAND_GUARD_TASK_CHAR_CAP),
+                ("items", jev::SKILL_SHARD_TARGET),
+                ("item", jev::AGENT_TOOL_TEXT_CHAR_CAP),
+            ]),
             decisions_max: custom::DECISIONS_MAX,
             name_max_chars: custom::NAME_MAX_CHARS,
             question_max_chars: custom::QUESTION_MAX_CHARS,
@@ -2383,14 +2394,8 @@ mod tests {
         assert_eq!(refusal.kind, RouterRefusalKind::KeychainUnavailable);
     }
 
-    /// The one switch (§6.1), pressed from the file a person who set every
-    /// feature by hand keeps — twenty words, four folders, and the door's own
-    /// switch never written, as this machine's file holds it on 2026-09-23.
-    /// Before the press the card says Jev is in use in some folders; one press
-    /// on and every feature stands at its recommendation in every folder; one
-    /// press off and nothing is in use. Nothing the press does not own moves:
-    /// the router rows, the model pin, other `smart` knobs, the door's own
-    /// neighbours and unknown keys stay as they were.
+    /// Resuming preserves the existing folders and per-event registrations.
+    /// Only the separate all-folders action can widen a saved scope.
     #[test]
     fn the_one_switch_is_written_where_both_programs_read_it_and_nothing_else_moves() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -2413,12 +2418,12 @@ mod tests {
         );
         smart.insert(MODEL_SETTING.to_string(), Value::from("jev-1.13.0"));
         smart.insert("plan".to_string(), serde_json::json!({"minEdge": 3}));
-        let before = serde_json::json!({
+        let before = zerocode_core::jev::fixtures::selected(serde_json::json!({
             "providers": [{"name": "OpenRouter", "base_url": "https://openrouter.ai/api/v1",
                            "models": [], "requires_auth": true, "auth_env": "ZEROCODE_ROUTER_OPENROUTER_KEY"}],
             "model": "fable",
             SMART_SETTINGS_KEY: smart,
-        });
+        }));
         std::fs::write(&path, before.to_string()).expect("write");
         let keys = HeldKeys::default();
         let read = || read_settings(&path, &keys, true).expect("settings");
@@ -2454,7 +2459,10 @@ mod tests {
         );
         assert!(held.switches.iter().all(|row| row.written));
 
-        set_enabled(&path, true).expect("on");
+        set_enabled(&path, false, false).expect("pause");
+        set_enabled(&path, true, false).expect("resume");
+        assert_eq!(read().jev, held.jev);
+        set_enabled(&path, true, true).expect("everywhere");
         let after = file();
         untouched(&after);
         let held = read();
@@ -2467,8 +2475,12 @@ mod tests {
             }
         );
         for (row, painted) in JEV_USES.iter().zip(&held.switches) {
-            assert_eq!(painted.mode, row.recommended.key(), "{}", row.id);
-            assert!(!painted.written, "{} kept its own word", row.id);
+            assert_eq!(painted.mode, row.mode_in(&before).key(), "{}", row.id);
+            assert!(painted.written, "{} lost its mode", row.id);
+            assert_eq!(
+                after[SMART_SETTINGS_KEY][row.setting],
+                before[SMART_SETTINGS_KEY][row.setting]
+            );
             // The wall the feature's paragraph names comes from the table,
             // never from its words (t-45961).
             assert_eq!(
@@ -2479,24 +2491,25 @@ mod tests {
             );
         }
 
-        set_enabled(&path, false).expect("off");
+        set_enabled(&path, false, false).expect("off");
         let mut expected = after.clone();
         expected[SMART_SETTINGS_KEY][door::JEV_SETTINGS_KEY][door::ENABLED_SETTING] =
             Value::Bool(false);
         assert_eq!(file(), expected, "off moves the switch and nothing else");
         let held = read();
         assert!(!held.jev.on);
-        for painted in &held.switches {
-            assert_eq!(painted.mode, JevMode::Off.key(), "{}", painted.id);
+        for (row, painted) in JEV_USES.iter().zip(&held.switches) {
+            assert_eq!(painted.mode, row.mode_in(&before).key(), "{}", painted.id);
         }
 
         // A machine that has never met Jev: nothing in use, and one press on
         // makes the object it needs.
         let fresh = dir.path().join("fresh.json");
         assert!(!read_settings(&fresh, &keys, true).expect("settings").jev.on);
-        set_enabled(&fresh, true).expect("on");
+        set_enabled(&fresh, true, false).expect("on");
         let fresh = read_settings(&fresh, &keys, true).expect("settings");
         assert!(fresh.jev.on && fresh.jev.everywhere);
+        assert!(fresh.switches.iter().all(|row| !row.registered));
     }
 
     fn set_model(path: &Path, word: &str) -> Result<ModelRow, String> {
@@ -2595,7 +2608,9 @@ mod tests {
     fn the_switch_reads_as_zo_reads_it_and_refuses_to_overwrite_a_stranger() {
         for row in &JEV_USES {
             let read = |value: Value| {
-                row.mode_in(&serde_json::json!({ SMART_SETTINGS_KEY: { row.setting: value } }))
+                row.mode_in(&zerocode_core::jev::fixtures::selected(
+                    serde_json::json!({ SMART_SETTINGS_KEY: { row.setting: value } }),
+                ))
             };
             for mode in row.modes {
                 let shouted = format!(" {} ", mode.key().to_ascii_uppercase());
@@ -2610,7 +2625,7 @@ mod tests {
         for stranger in [r#"{"smart": "fast"}"#, r#"{"smart": {"jev": ["/work"]}}"#] {
             std::fs::write(&path, stranger).expect("write");
             for on in [true, false] {
-                assert!(set_enabled(&path, on).is_err(), "{stranger} {on}");
+                assert!(set_enabled(&path, on, false).is_err(), "{stranger} {on}");
             }
             assert_eq!(
                 std::fs::read_to_string(&path).expect("read"),
@@ -2620,16 +2635,8 @@ mod tests {
         }
     }
 
-    /// A file written before the skill suggestion was a seat of its own
-    /// reads as it did before the update (t-6877 round 3, the coordinator's
-    /// migration contract m-8181): its person turned every feature off by
-    /// hand, the skill search among them, and the suggestion — which read the
-    /// search's word until the split — stands off too, governed by that word
-    /// and not by the switch, so the card says nothing is sent; a word
-    /// written for the suggestion itself is its own, and the search's `off`
-    /// stands beside it.
     #[test]
-    fn a_file_from_before_the_split_keeps_the_suggestion_at_the_searchs_word() {
+    fn a_suggestion_only_uses_its_own_registration() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("settings.json");
         let suggestion = &zerocode_core::jev::SKILL_SUGGESTION;
@@ -2649,7 +2656,10 @@ mod tests {
         let read = |smart: &serde_json::Map<String, Value>| {
             std::fs::write(
                 &path,
-                serde_json::json!({ SMART_SETTINGS_KEY: smart }).to_string(),
+                zerocode_core::jev::fixtures::selected(
+                    serde_json::json!({ SMART_SETTINGS_KEY: smart }),
+                )
+                .to_string(),
             )
             .expect("write");
             read_settings(&path, &keys, true).expect("settings")
@@ -2666,8 +2676,8 @@ mod tests {
         let before = read(&smart);
         assert_eq!(
             row(&before, suggestion.id),
-            (JevMode::Off.key(), true),
-            "the suggestion stands at the search's word, which the switch does not govern"
+            (JevMode::Off.key(), false),
+            "search settings never register suggestions"
         );
         assert!(
             !before.jev.on,
@@ -3338,18 +3348,11 @@ mod tests {
             .iter()
             .map(|row| {
                 let modes: Vec<&str> = row.modes.iter().map(|mode| mode.key()).collect();
-                // The setting a feature split off another reads while it has
-                // no word of its own (t-6877), named only where there is one.
-                let follows = row
-                    .follows
-                    .map(|setting| format!(", follows: \"{setting}\""))
-                    .unwrap_or_default();
                 format!(
-                    "Object.freeze({{ id: \"{}\", setting: \"{}\", modes: \"{}\", recommended: \"{}\"{follows} }}),",
+                    "Object.freeze({{ id: \"{}\", setting: \"{}\", modes: \"{}\" }}),",
                     row.id,
                     row.setting,
-                    modes.join(" "),
-                    row.recommended.key()
+                    modes.join(" ")
                 )
             })
             .collect();
@@ -3719,7 +3722,10 @@ mod tests {
         // A written word stands, and nothing else of the file moves.
         std::fs::write(
             &path,
-            br#"{"providers":[{"name":"keep"}],"smart":{"decisionShadow":"on"}}"#,
+            zerocode_core::jev::fixtures::selected(
+                serde_json::json!({"providers":[{"name":"keep"}],"smart":{ROUTING.setting:"on"}}),
+            )
+            .to_string(),
         )
         .expect("seed");
         set_classifier(&path, ClassifierMode::Deterministic.key()).expect("set");
@@ -4469,6 +4475,16 @@ mod tests {
             sent["customDecisions"],
             serde_json::json!({
                 "feature": zerocode_core::jev::CUSTOM_DECISIONS.id,
+                "inputLimits": {
+                    "task": zerocode_core::jev::ROUTING_TASK_CHAR_CAP,
+                    "reply": zerocode_core::jev::CUSTOM_FINAL_TEXT_CHAR_CAP,
+                    "evidence": zerocode_core::jev::CUSTOM_EVIDENCE_BYTE_CAP / 1024,
+                    "paths": zerocode_core::jev::project_rules::MAX_EDITED_PATHS,
+                    "command": zerocode_core::jev::COMMAND_GUARD_COMMAND_CHAR_CAP,
+                    "firstLine": zerocode_core::jev::COMMAND_GUARD_TASK_CHAR_CAP,
+                    "items": zerocode_core::jev::SKILL_SHARD_TARGET,
+                    "item": zerocode_core::jev::AGENT_TOOL_TEXT_CHAR_CAP,
+                },
                 "decisionsMax": custom::DECISIONS_MAX,
                 "nameMaxChars": custom::NAME_MAX_CHARS,
                 "questionMaxChars": custom::QUESTION_MAX_CHARS,

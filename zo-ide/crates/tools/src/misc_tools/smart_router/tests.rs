@@ -3959,7 +3959,7 @@ fn the_decision_mode_is_off_unless_a_person_writes_a_known_mode() {
     for (value, expected) in cases {
         let home = temp_config_home("decision-shadow");
         let smart = value.map_or_else(|| json!({}), |value| json!({ (DECISION_SHADOW_SETTING): value }));
-        write_settings(&home, &json!({ "smart": smart }));
+        write_settings(&home, &zerocode_core::jev::fixtures::selected(json!({ "smart": smart })));
         let mode = with_config_home(&home, || decision_shadow_mode_from(&runtime::ConfigLoader::default_for(&home)));
         assert_eq!(mode, Some(expected), "{smart}");
         let _ = fs::remove_dir_all(&home);
@@ -3976,7 +3976,7 @@ fn the_decision_mode_is_off_unless_a_person_writes_a_known_mode() {
         ("shadwo", DecisionShadowMode::Off),
     ] {
         let home = temp_config_home("rerank-mode");
-        write_settings(&home, &json!({ "smart": { (super::settings::RERANK_SHADOW_SETTING): word } }));
+        write_settings(&home, &zerocode_core::jev::fixtures::selected(json!({ "smart": { (super::settings::RERANK_SHADOW_SETTING): word } })));
         let rerank = with_config_home(&home, || {
             super::settings::rerank_shadow_mode_from(&runtime::ConfigLoader::default_for(&home))
         });

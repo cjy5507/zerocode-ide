@@ -8830,12 +8830,13 @@ function initTypeSafeEvents() {
     void setJevEnabled(event.target.checked);
   });
   el("typesafe-card")?.querySelector("[data-jev-everywhere]")?.addEventListener("click", () => {
-    void setJevEnabled(true);
+    void setJevEnabled(true, true);
   });
   el("jev-open-dashboard")?.addEventListener("click", () => {
     setSettingsOpen(false);
     openJevView();
   });
+  el("jev-new-decision")?.addEventListener("click", () => void newJevDecisionFromSettings());
   el("route-classifier-choices")?.addEventListener("change", (event) => {
     const mode = event.target.value;
     void runKeyCardStep(CLASSIFIER_CARD, () => invoke("set_route_classifier", { mode }), (state) => {

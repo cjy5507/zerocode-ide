@@ -45,7 +45,7 @@ fn settings(provider: &Provider, workspace: &Path) -> Value {
             .expect("asking mode");
         root["smart"][seat.setting] = json!(mode.key());
     }
-    root
+    zerocode_core::jev::fixtures::selected(root)
 }
 
 #[test]
@@ -228,7 +228,9 @@ fn a_local_model_cannot_inherit_a_cloud_models_promoted_standing() {
     let path = home.path().join("settings.json");
     let seat = zerocode_core::jev::ROUTING;
     assert_eq!(seat.auto_starts, Stand::Recording);
-    let cloud = json!({"smart":{"jev":{"enabled":true,"workspaces":[door::resolved_path(workspace.path())]},(seat.setting):"auto"}});
+    let cloud = zerocode_core::jev::fixtures::selected(
+        json!({"smart":{"jev":{"enabled":true,"workspaces":[door::resolved_path(workspace.path())]},(seat.setting):"auto"}}),
+    );
     std::fs::write(&path, cloud.to_string()).expect("settings");
     let wire = Wire::at("http://127.0.0.1:1", "", Some(path.clone()));
     let cloud_ledger = ledger_of(&wire, &seat).expect("cloud ledger");
@@ -240,7 +242,11 @@ fn a_local_model_cannot_inherit_a_cloud_models_promoted_standing() {
     let local = provider("http://127.0.0.1:1234".to_string());
     let mut root = settings(&local, workspace.path());
     root["smart"][seat.setting] = json!("auto");
-    std::fs::write(&path, root.to_string()).expect("local settings");
+    std::fs::write(
+        &path,
+        zerocode_core::jev::fixtures::selected(root).to_string(),
+    )
+    .expect("local settings");
     assert_ne!(ledger_of(&wire, &seat), Some(cloud_ledger.clone()));
     assert!(!applies_once_risen(&wire, &seat));
     assert!(!applies(&wire, &seat));

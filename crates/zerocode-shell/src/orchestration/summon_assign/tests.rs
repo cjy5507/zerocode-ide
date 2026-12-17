@@ -80,11 +80,11 @@ fn wire(home: &tempfile::TempDir, endpoint: &Endpoint, difficulty: &str, model: 
     let settings = home.path().join("settings.json");
     std::fs::write(
         &settings,
-        json!({"smart": {
+        zerocode_core::jev::fixtures::selected(json!({"smart": {
             SUMMON_DIFFICULTY.setting: difficulty,
             SUMMON_MODEL.setting: model,
             "jev": {"workspaces": ["*"]},
-        }})
+        }}))
         .to_string(),
     )
     .unwrap();
@@ -441,12 +441,12 @@ fn wire_with_agent(
     let settings = home.path().join("settings.json");
     std::fs::write(
         &settings,
-        json!({"smart": {
+        zerocode_core::jev::fixtures::selected(json!({"smart": {
             SUMMON.setting: agent,
             SUMMON_DIFFICULTY.setting: difficulty,
             SUMMON_MODEL.setting: model,
             "jev": {"workspaces": ["*"]},
-        }})
+        }}))
         .to_string(),
     )
     .unwrap();
@@ -836,11 +836,11 @@ fn live_assign_moment_numbers() {
     let settings = home.path().join("settings.json");
     std::fs::write(
         &settings,
-        json!({"smart": {
+        zerocode_core::jev::fixtures::selected(json!({"smart": {
             SUMMON_DIFFICULTY.setting: "on",
             SUMMON_MODEL.setting: "on",
             "jev": {"workspaces": ["*"]},
-        }})
+        }}))
         .to_string(),
     )
     .unwrap();
@@ -968,11 +968,11 @@ fn live_difficulty_answers_alone_and_joint() {
     let settings = home.path().join("settings.json");
     std::fs::write(
         &settings,
-        json!({"smart": {
+        zerocode_core::jev::fixtures::selected(json!({"smart": {
             SUMMON_DIFFICULTY.setting: "on",
             SUMMON_MODEL.setting: "on",
             "jev": {"workspaces": ["*"]},
-        }})
+        }}))
         .to_string(),
     )
     .unwrap();

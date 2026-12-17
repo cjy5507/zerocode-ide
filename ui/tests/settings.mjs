@@ -163,46 +163,39 @@ const TYPESAFE_DECISION_MODES = Object.freeze([
   Object.freeze({ mode: "on", asks: true, applies: true, automatic: false }),
   Object.freeze({ mode: "auto", asks: true, applies: false, automatic: true }),
 ]);
-/* Every seat of `zerocode_core::jev::JEV_USES`, in the table's order, with the
-   settings key a person may write by hand, the modes it offers — a labeled
-   seat offers all four, a seat nothing labels offers no `auto` — and the mode
-   it stands at while Jev is switched on and nobody wrote a word for it
-   (`JevUse::recommended`) — `off` for the two seats stopped on their own
-   evidence (t-6342) — and, for a seat split off another, the setting whose
-   word it reads while it has none of its own (`JevUse::follows`, t-6877).
-   `typesafe_settings.rs` holds this list against the table. */
+/* Event shapes only. Registration comes from the test's personal settings. */
 const JEV_SEATS = Object.freeze([
-  Object.freeze({ id: "routing", setting: "decisionShadow", modes: "off shadow on auto", recommended: "auto" }),
-  Object.freeze({ id: "recall", setting: "rerankShadow", modes: "off shadow on auto", recommended: "auto" }),
-  Object.freeze({ id: "skills", setting: "skillSearch", modes: "off shadow on auto", recommended: "auto" }),
-  Object.freeze({ id: "skill_suggestion", setting: "skillSuggestion", modes: "off shadow on auto", recommended: "auto", follows: "skillSearch" }),
-  Object.freeze({ id: "browser", setting: "browserAction", modes: "off shadow on auto", recommended: "auto" }),
-  Object.freeze({ id: "desktop", setting: "desktopAction", modes: "off shadow on auto", recommended: "auto" }),
-  Object.freeze({ id: "emulator", setting: "emulatorAction", modes: "off shadow on auto", recommended: "auto" }),
-  Object.freeze({ id: "cover", setting: "jevCover", modes: "off shadow on auto", recommended: "auto" }),
-  Object.freeze({ id: "stall", setting: "stallCause", modes: "off shadow on auto", recommended: "auto" }),
-  Object.freeze({ id: "loop_verdict", setting: "jevLoopVerdict", modes: "off shadow", recommended: "off" }),
-  Object.freeze({ id: "placement", setting: "workerPlacement", modes: "off shadow on auto", recommended: "auto" }),
-  Object.freeze({ id: "summon", setting: "summonChoice", modes: "off shadow on auto", recommended: "auto" }),
-  Object.freeze({ id: "summon_difficulty", setting: "summonDifficulty", modes: "off shadow on auto", recommended: "auto" }),
-  Object.freeze({ id: "summon_model", setting: "summonModel", modes: "off shadow on auto", recommended: "auto" }),
-  Object.freeze({ id: "effort", setting: "stepEffort", modes: "off shadow on auto", recommended: "off" }),
-  Object.freeze({ id: "step_effort", setting: "zoStepEffort", modes: "off shadow on auto", recommended: "auto" }),
-  Object.freeze({ id: "compaction", setting: "jevCompaction", modes: "off shadow on auto", recommended: "auto" }),
-  Object.freeze({ id: "agent_tool", setting: "agentTool", modes: "off shadow on", recommended: "on" }),
-  Object.freeze({ id: "project_rules", setting: "projectRules", modes: "off shadow on", recommended: "on" }),
-  Object.freeze({ id: "custom", setting: "customDecisions", modes: "off shadow on", recommended: "on" }),
-  Object.freeze({ id: "notify", setting: "jevNotify", modes: "off shadow on auto", recommended: "auto" }),
-  Object.freeze({ id: "mention_rerank", setting: "jevMentionRerank", modes: "off shadow on auto", recommended: "auto" }),
-  Object.freeze({ id: "branching", setting: "jevBranching", modes: "off shadow on auto", recommended: "auto" }),
-  Object.freeze({ id: "challenger", setting: "jevChallenger", modes: "off shadow on auto", recommended: "auto" }),
-  Object.freeze({ id: "patch_review", setting: "jevPatchReview", modes: "off shadow on auto", recommended: "off" }),
-  Object.freeze({ id: "claim", setting: "jevClaimCheck", modes: "off shadow on auto", recommended: "auto" }),
-  Object.freeze({ id: "vault_pairs", setting: "jevVaultPairs", modes: "off shadow on", recommended: "shadow" }),
-  Object.freeze({ id: "file_pick", setting: "jevFilePick", modes: "off shadow on auto", recommended: "auto" }),
-  Object.freeze({ id: "command_guard", setting: "jevCommandGuard", modes: "off shadow on auto", recommended: "auto" }),
-  Object.freeze({ id: "tool_text_guard", setting: "jevToolTextGuard", modes: "off shadow on auto", recommended: "auto" }),
-  Object.freeze({ id: "reflex_decide", setting: "jevReflexDecide", modes: "off shadow on auto", recommended: "auto" }),
+  Object.freeze({ id: "routing", setting: "decisionShadow", modes: "off shadow on auto" }),
+  Object.freeze({ id: "recall", setting: "rerankShadow", modes: "off shadow on auto" }),
+  Object.freeze({ id: "skills", setting: "skillSearch", modes: "off shadow on auto" }),
+  Object.freeze({ id: "skill_suggestion", setting: "skillSuggestion", modes: "off shadow on auto" }),
+  Object.freeze({ id: "browser", setting: "browserAction", modes: "off shadow on auto" }),
+  Object.freeze({ id: "desktop", setting: "desktopAction", modes: "off shadow on auto" }),
+  Object.freeze({ id: "emulator", setting: "emulatorAction", modes: "off shadow on auto" }),
+  Object.freeze({ id: "cover", setting: "jevCover", modes: "off shadow on auto" }),
+  Object.freeze({ id: "stall", setting: "stallCause", modes: "off shadow on auto" }),
+  Object.freeze({ id: "loop_verdict", setting: "jevLoopVerdict", modes: "off shadow" }),
+  Object.freeze({ id: "placement", setting: "workerPlacement", modes: "off shadow on auto" }),
+  Object.freeze({ id: "summon", setting: "summonChoice", modes: "off shadow on auto" }),
+  Object.freeze({ id: "summon_difficulty", setting: "summonDifficulty", modes: "off shadow on auto" }),
+  Object.freeze({ id: "summon_model", setting: "summonModel", modes: "off shadow on auto" }),
+  Object.freeze({ id: "effort", setting: "stepEffort", modes: "off shadow on auto" }),
+  Object.freeze({ id: "step_effort", setting: "zoStepEffort", modes: "off shadow on auto" }),
+  Object.freeze({ id: "compaction", setting: "jevCompaction", modes: "off shadow on auto" }),
+  Object.freeze({ id: "agent_tool", setting: "agentTool", modes: "off shadow on" }),
+  Object.freeze({ id: "project_rules", setting: "projectRules", modes: "off shadow on" }),
+  Object.freeze({ id: "custom", setting: "customDecisions", modes: "off shadow on" }),
+  Object.freeze({ id: "notify", setting: "jevNotify", modes: "off shadow on auto" }),
+  Object.freeze({ id: "mention_rerank", setting: "jevMentionRerank", modes: "off shadow on auto" }),
+  Object.freeze({ id: "branching", setting: "jevBranching", modes: "off shadow on auto" }),
+  Object.freeze({ id: "challenger", setting: "jevChallenger", modes: "off shadow on auto" }),
+  Object.freeze({ id: "patch_review", setting: "jevPatchReview", modes: "off shadow on auto" }),
+  Object.freeze({ id: "claim", setting: "jevClaimCheck", modes: "off shadow on auto" }),
+  Object.freeze({ id: "vault_pairs", setting: "jevVaultPairs", modes: "off shadow on" }),
+  Object.freeze({ id: "file_pick", setting: "jevFilePick", modes: "off shadow on auto" }),
+  Object.freeze({ id: "command_guard", setting: "jevCommandGuard", modes: "off shadow on auto" }),
+  Object.freeze({ id: "tool_text_guard", setting: "jevToolTextGuard", modes: "off shadow on auto" }),
+  Object.freeze({ id: "reflex_decide", setting: "jevReflexDecide", modes: "off shadow on auto" }),
 ]);
 /* The door's object under `smart` and the one word its folder list may hold
    that is not a folder (`zerocode_core::jev::door::JEV_SETTINGS_KEY`,
@@ -251,7 +244,7 @@ const jevSeatModes = (seat) =>
     TYPESAFE_DECISION_MODES.find((choice) => choice.mode === word));
 const ROUTER_PRESETS_CATALOG = Object.freeze(JSON.parse(
   await readFile(
-    resolve(UI, "..", "crates", "zerocode-shell", "src", "api-routers.json"),
+    resolve(UI, "..", "crates", "judgment-provider", "resources", "api-routers.json"),
     "utf8",
   ),
 ));
@@ -3892,8 +3885,8 @@ class StatefulBackend {
           throw { kind: "failed", message: "smart.jev is not an object" };
         }
         if (args.on) {
-          smart[JEV_SETTINGS_KEY] = { ...jev, enabled: true, workspaces: [JEV_EVERY_WORKSPACE] };
-          for (const seat of JEV_SEATS) delete smart[seat.setting];
+          smart[JEV_SETTINGS_KEY] = { ...jev, enabled: true,
+            workspaces: args.everywhere || jev.workspaces === undefined ? [JEV_EVERY_WORKSPACE] : jev.workspaces };
         } else {
           smart[JEV_SETTINGS_KEY] = { ...jev, enabled: false };
         }
@@ -4273,24 +4266,20 @@ class StatefulBackend {
     const door = jev !== null && typeof jev === "object" && !Array.isArray(jev) ? jev : null;
     /* `door::switched_on`: the switch written, and true. */
     const switchedOn = door?.enabled === true;
-    /* Every seat reads its own row's words and anything else is off; a seat
-       split off another reads the word written for that other while it has
-       none of its own (`JevUse::word_in`); a seat nobody wrote a word for
-       stands at its recommendation while the switch is on and is off
-       otherwise: `JevUse::mode_in`. */
-    const wordOf = (seat) => smart[seat.setting] !== undefined || seat.follows === undefined
-      ? smart[seat.setting]
-      : smart[seat.follows];
+    const wordOf = (seat) => smart[seat.setting];
     const mode = (seat, given) => {
       const offered = seat.modes.split(" ");
-      if (given === undefined) return switchedOn ? seat.recommended : offered[0];
+      if (given === undefined) return switchedOn && seat.setting === "customDecisions" ? "on" : offered[0];
       const word = String(given ?? "").trim().toLowerCase();
       return offered.includes(word) ? word : offered[0];
     };
     const switches = JEV_SEATS.map((seat) => ({
       id: seat.id,
       setting: seat.setting,
-      mode: mode(seat, wordOf(seat)),
+      registered: !!smart.builtinDecisions?.[seat.id] && !smart.builtinDecisions[seat.id].deleted,
+      registerable: !["custom", "loop_verdict"].includes(seat.id),
+      mode: seat.id === "custom" || smart.builtinDecisions?.[seat.id]
+        ? mode(seat, wordOf(seat)) : "off",
       modes: clone(jevSeatModes(seat)),
       written: wordOf(seat) !== undefined,
     }));
@@ -8820,13 +8809,13 @@ await test("TypeSafe 키는 키체인에만 가고, Jev는 스위치 하나로 �
   await statusIs(await said("settings.typesafe.unauthorized", "키가 거절되었습니다 — 키를 다시 확인하세요."));
   backend.typesafeCheck = { answered: true, model: "jev-1.13.0", elapsedMs: 612 };
 
-  // One press on: the switch, every folder, every seat at its recommendation —
+  // One press enables consent while preserving each registration
   // and nothing else of zo's settings moves.
   const routers = clone(backend.zoSettings.providers);
   const onAt = backend.calls.length;
   await toggle.click();
   assertEqual((await backend.waitForCall("A", "set_jev_enabled", onAt)).args.on, true);
-  await switchSaid(await said("settings.typesafe.turnedOn", "켰습니다. 모든 폴더에서 기능마다 권장 설정으로 판단을 요청합니다."));
+  await switchSaid(await said("settings.typesafe.turnedOn", "켰습니다. 등록한 판단의 사용 방식을 유지합니다."));
   assertEqual(doorObject(), { enabled: true, workspaces: [JEV_EVERY_WORKSPACE] });
   assertEqual(backend.zoSettings.providers, routers, "the switch moved the router rows");
   await pageA.evaluate(() => refreshApiRouters());
@@ -8839,6 +8828,7 @@ await test("TypeSafe 키는 키체인에만 가고, Jev는 스위치 하나로 �
   backend.zoSettings.smart = {
     [JEV_SEATS[0].setting]: "shadow",
     [JEV_SEATS[1].setting]: "on",
+    builtinDecisions: { [JEV_SEATS[0].id]: { name: "One", mode: "shadow" }, [JEV_SEATS[1].id]: { name: "Two", mode: "on" } },
     [JEV_SETTINGS_KEY]: { workspaces: ["/work/a", "/work/b"], labelDrafts: true },
   };
   await pageA.evaluate(() => refreshApiRouters());
@@ -8853,9 +8843,8 @@ await test("TypeSafe 키는 키체인에만 가고, Jev는 스위치 하나로 �
   assertEqual((await backend.waitForCall("A", "set_jev_enabled", everyAt)).args.on, true);
   await pageA.waitForFunction(() => document.querySelector("#typesafe-card [data-jev-partial]")?.hidden === true, null, { timeout: UI_TIMEOUT });
   assertEqual(doorObject(), { enabled: true, labelDrafts: true, workspaces: [JEV_EVERY_WORKSPACE] });
-  for (const seat of JEV_SEATS) {
-    assert(!(seat.setting in backend.zoSettings.smart), `${seat.id} kept its own word`);
-  }
+  assertEqual(backend.zoSettings.smart[JEV_SEATS[0].setting], "shadow");
+  assertEqual(backend.zoSettings.smart[JEV_SEATS[1].setting], "on");
 
   // A refused press keeps the card as it stood and says why.
   backend.typesafeSetFailure = true;
@@ -10766,7 +10755,8 @@ await test("분리 전에 손으로 끈 스킬 검색은 업데이트 뒤에도 
     assert(!(await toggle.isChecked()), "the update turned the suggestion on though its person had turned the search off");
     // A word of the suggestion's own is its own: it asks, and the switch
     // says Jev is in use, while the search's own word stands.
-    backend.zoSettings.smart = { ...backend.zoSettings.smart, [suggestion.setting]: "auto" };
+    backend.zoSettings.smart = { ...backend.zoSettings.smart, [suggestion.setting]: "auto",
+      builtinDecisions: { [suggestion.id]: { name: "Suggestion", mode: "auto" } } };
     await pageA.evaluate(() => refreshApiRouters());
     await pageA.waitForFunction(() => document.getElementById("jev-enabled")?.checked === true, null, { timeout: UI_TIMEOUT });
     assertEqual(backend.zoSettings.smart[search.setting], "off", "the search's own word moved");
@@ -10775,7 +10765,7 @@ await test("분리 전에 손으로 끈 스킬 검색은 업데이트 뒤에도 
     backend.keychain.delete(TYPESAFE_SERVICE);
   }
   await pageA.evaluate(() => refreshApiRouters());
-  return `${suggestion.id} follows ${search.setting} until it has a word of its own`;
+  return `${suggestion.id} is independent of ${search.setting}`;
 });
 
 await test("카드가 제시하는 판단은 실제로 불릴 수 있어야 한다 — 분류기가 라우팅 자리 앞에 선다", async () => {

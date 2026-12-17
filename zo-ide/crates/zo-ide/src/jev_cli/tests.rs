@@ -20,6 +20,8 @@ fn the_usage_names_every_verb_and_flag() {
         "--level",
         "--item",
         "--stdin",
+        "--rank",
+        "--attachment",
         "Exit codes",
     ] {
         assert!(USAGE.contains(word), "usage says nothing of {word}");
@@ -798,7 +800,7 @@ fn a_resting_seat_says_until_when_why_and_after_how_many() {
     let unanswered = door_number("UNANSWERED_BEFORE_REST");
     let rest_ms = door_number("REST") * 1_000;
     under_home(home.path(), || {
-        let settings = json!({"smart": {RECALL.setting: "shadow"}});
+        let settings = zerocode_core::jev::fixtures::selected(json!({"smart": {RECALL.setting: "shadow"}}));
         std::fs::write(home.path().join("settings.json"), settings.to_string()).expect("settings");
         let ledger = jev_summary::ledger_roots(project.path())[1].join(RECALL.ledger);
         std::fs::create_dir_all(ledger.parent().expect("a folder")).expect("the folder");
@@ -1008,11 +1010,21 @@ fn the_summary_names_each_decision_and_counts_its_versions_apart() {
 fn every_builtin_definition_is_read_without_running_a_judgment() {
     for seat in zerocode_core::jev::JEV_USES.iter().filter(|row| row.id != zerocode_core::jev::CUSTOM_DECISIONS.id) {
         let args = vec!["definition".to_string(), seat.id.to_string(), "--json".to_string()];
-        let report = super::run(&args, std::path::Path::new("."), 0, 0).expect("shipped definition");
+        let report = super::run(&args, std::path::Path::new("."), 0, 0).expect("event shape");
         assert_eq!(report.exit, 0);
         let value: serde_json::Value = serde_json::from_str(&report.text).unwrap();
         assert_eq!(value["id"], seat.id);
-        assert!(value["words"].is_string());
+        assert!(value.get("words").is_none());
+        for question in value["questions"].as_array().expect("event fields") {
+            assert_eq!(question["instructions"], "");
+            let criteria = &question["criteria"];
+            if let Some(values) = criteria.as_object() {
+                assert!(values.values().all(|text| text == ""));
+            }
+            if let Some(levels) = criteria.as_array() {
+                assert!(levels.iter().all(|text| text == ""));
+            }
+        }
     }
 }
 
@@ -1028,4 +1040,30 @@ fn every_builtin_editor_exports_typed_questions_and_criteria() {
         let edits = questions.iter().map(|question| (question.id.clone(), question.question.clone())).collect();
         builtin::validate_against(&edits, &questions).unwrap_or_else(|error| panic!("{}: {error}", seat.id));
     }
+}
+
+
+#[test]
+fn deciding_by_name_reads_only_explicit_files_and_rank_flag() {
+    let request = parse_decide(&words(&["demo", "--rank", "--attachment", "sheet.pdf", "--item", "one", "--item", "two"])).unwrap();
+    assert!(request.rank);
+    assert_eq!(request.attachments, ["sheet.pdf"]);
+    assert_eq!(request.items, ["one", "two"]);
+    let no_options = parse_decide(&words(&["demo"])).unwrap();
+    assert!(!no_options.rank && no_options.attachments.is_empty());
+    assert!(parse_decide(&words(&["demo", "--attachment"])).is_err());
+}
+
+#[test]
+fn a_blank_dashboard_stays_empty_under_the_global_switch() {
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    under_home(home.path(), || {
+        let root = json!({"smart":{"jev":{"enabled":true,"workspaces":["*"]}}});
+        std::fs::write(home.path().join("settings.json"), root.to_string()).unwrap();
+        let request = SummaryRequest { cwd: None, sessions: None, recent: 0, act_lines: false, json: true };
+        let report: Value = serde_json::from_str(&run_summary(&request, project.path(), 1_000, 0).text).unwrap();
+        assert_eq!(report["seats"], json!([]));
+        assert_eq!(report["customDecisions"], json!([]));
+    });
 }

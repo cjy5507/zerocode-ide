@@ -134,8 +134,8 @@ pub(super) fn run(request: &Request, home: &Path, now_ms: i64) -> Result<Report,
     Ok(Report { text: said.to_string(), exit: 0 })
 }
 
-/// Every decision: its id, name, mode, point, hourly bound and when it asks,
-/// and the bound of every decision together. A file of when they ask that
+/// Describe how to call the registered decisions without revealing their
+/// questions, criteria or folder names. A file of when they ask that
 /// does not read is said beside them, with how to get past it: every reader
 /// takes it as saying nothing, so each decision asks every time.
 fn listed(home: &Path) -> Result<Value, Refused> {
@@ -153,6 +153,11 @@ fn listed(home: &Path) -> Result<Value, Refused> {
                 "name": entry.name,
                 "mode": entry.mode.key(),
                 "at": definition.as_ref().map(|one| one.at.key()),
+                "kind": definition.as_ref().map(zerocode_core::jev::custom::Definition::answer_kind),
+                "reads": definition.as_ref().map(|one| &one.reads),
+                "actFrom": definition.as_ref().map(|one| one.act_from),
+                "rankMaxItems": definition.as_ref().and_then(zerocode_core::jev::custom::Definition::ranking_levels)
+                    .map(|_| zerocode_core::jev::SKILL_SHARD_TARGET),
                 "maxPerHour": definition.as_ref().map(|one| one.max_per_hour),
                 "askWhen": asks_when
                     .remove(&entry.id)
@@ -264,6 +269,25 @@ mod tests {
 
     fn said(report: &Report) -> Value {
         serde_json::from_str(&report.text).expect("JSON")
+    }
+
+    #[test]
+    fn a_caller_can_discover_allowed_inputs_and_ranking_without_the_saved_text() {
+        let home = tempfile::tempdir().unwrap();
+        let mut definition = Definition::new(custom::new_id(), "Test".into(), "Private wording".into(),
+            Answer::Score(words(&["Private low", "Private high"])), Point::AgentAsks);
+        store::create(home.path(), &definition, JevMode::On, 1).unwrap();
+        let first = listed(home.path()).unwrap();
+        let entry = &first["decisions"][0];
+        assert_eq!(entry["kind"], "score");
+        assert_eq!(entry["reads"], json!(["context", "items"]));
+        assert_eq!(entry["actFrom"], definition.act_from);
+        assert_eq!(entry["rankMaxItems"], zerocode_core::jev::SKILL_SHARD_TARGET);
+        assert!(!first.to_string().contains("Private"));
+        definition.reads.remove(&custom::Input::Items);
+        store::edit(home.path(), &definition, 2).unwrap();
+        let edited = listed(home.path()).unwrap();
+        assert!(edited["decisions"][0]["rankMaxItems"].is_null());
     }
 
     #[test]

@@ -35,7 +35,7 @@ fn settings(provider: &Provider, workspace: &Path) -> Value {
                 .key()
         );
     }
-    root
+    zerocode_core::jev::fixtures::selected(root)
 }
 
 #[test]

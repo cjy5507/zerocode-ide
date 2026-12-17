@@ -1122,3 +1122,67 @@ fn a_turn_that_edited_nothing_is_left_out_by_a_decision_that_asks_after_edits() 
         assert_eq!(count::left_out_over(&home, &checked.id, &Moment::now().day(), 1), [1]);
     });
 }
+
+#[test]
+fn ranking_uses_one_request_and_keeps_source_order_for_equal_scores() {
+    let mock = replying(|id| {
+        if id == agent_tool::item_id(0) { a_score(&[0.95, 0.05], 0.9) } else { a_score(&[0.01, 0.99], 0.95) }
+    });
+    machine_words(&words(Some(JevMode::On.key())), &mock.base_url, |cwd| {
+        let definition = scoring("Sort documents", Point::AgentAsks, 2);
+        keep(&definition, JevMode::On);
+        let items = ["third".into(), "first".into(), "second".into()];
+        let result = decide_with(cwd, &definition.name, Some("a query"), &items, true, &[]).unwrap();
+        let chosen = result.chosen.expect("ordered");
+        assert_eq!(chosen.as_array().unwrap().iter().map(|row| row["index"].as_u64().unwrap()).collect::<Vec<_>>(), [1, 2, 0]);
+        assert_eq!(result.confidence, Some(0.9));
+        assert_eq!(mock.requests().len(), 1);
+        let row = &rows_in(cwd, 1)[0];
+        assert_eq!(row["applied"], true);
+        assert_eq!(row["requests"], 1);
+        assert_eq!(row["chosen"], json!({ "rankedItems": items.len() }));
+        assert!(!row.to_string().contains("a query"));
+    });
+}
+
+#[test]
+fn ranking_withholds_an_incomplete_uncertain_or_recording_batch() {
+    for (mode, uncertain, missing) in [(JevMode::On, true, false), (JevMode::Shadow, false, false), (JevMode::On, false, true)] {
+        let mock = replying(move |id| {
+            if id == agent_tool::item_id(0) && missing { return Value::Null; }
+            a_score(&[0.95, 0.05], if uncertain { 0.55 } else { 0.9 })
+        });
+        machine_words(&words(Some(JevMode::On.key())), &mock.base_url, |cwd| {
+            let definition = scoring("Check", Point::AgentAsks, 2);
+            keep(&definition, mode);
+            let items = ["one".into(), "two".into()];
+            let result = decide_with(cwd, &definition.name, Some("query"), &items, true, &[]).unwrap();
+            assert!(result.chosen.is_none() && result.line.is_none());
+            assert_eq!(rows_in(cwd, 1)[0]["applied"], false);
+        });
+    }
+}
+
+#[test]
+fn invalid_rankings_and_unapproved_media_never_reach_the_provider() {
+    let mock = replying(|_| a_noul(0.99));
+    machine_words(&words(Some(JevMode::On.key())), &mock.base_url, |cwd| {
+        let plain = yes_no("plain", Point::AgentAsks);
+        keep(&plain, JevMode::On);
+        let items = ["a".into(), "b".into()];
+        assert!(decide_with(cwd, &plain.name, None, &items, true, &[]).is_err());
+        assert!(decide_with(cwd, &plain.name, None, &items, false, &["file.pdf".into()]).unwrap_err().contains("disabled"));
+        let mut score = scoring("rated", Point::AgentAsks, 3);
+        keep(&score, JevMode::On);
+        let many = vec![String::from("item"); zerocode_core::jev::SKILL_SHARD_TARGET + 1];
+        for invalid in [&many[..], &items[..1], &[String::new(), "b".into()][..]] {
+            assert!(decide_with(cwd, &score.name, None, invalid, true, &[]).is_err());
+        }
+        score.name = "no items".into();
+        score.id = custom::new_id();
+        score.reads.remove(&Input::Items);
+        keep(&score, JevMode::On);
+        assert!(decide_with(cwd, &score.name, None, &items, true, &[]).is_err());
+        assert!(mock.requests().is_empty());
+    });
+}

@@ -262,10 +262,8 @@ pub type DecisionShadowMode = zerocode_core::jev::JevMode;
 /// The settings key the routing judgment's mode is read from, under `smart`.
 pub const DECISION_SHADOW_SETTING: &str = zerocode_core::jev::ROUTING.setting;
 
-/// `smart.decisionShadow` from the settings `loader` merges; `None` when the
-/// merged settings cannot be read. Reads that one key: the shadow asks nothing
-/// else of the settings, so it pays for nothing else. A sending mode carries at
-/// most [`runtime::RUBRIC_TASK_CHAR_CAP`] characters of each task.
+/// Routing registration after applying repository limits. A sending mode
+/// carries at most [`runtime::RUBRIC_TASK_CHAR_CAP`] characters of each task.
 #[must_use]
 pub fn decision_shadow_mode_from(loader: &runtime::ConfigLoader) -> Option<DecisionShadowMode> {
     merged_settings_root_from(loader).map(|root| zerocode_core::jev::ROUTING.mode_in(&root))
@@ -310,14 +308,7 @@ pub fn skill_search_mode_from(loader: &runtime::ConfigLoader) -> Option<Decision
 /// words of the same catalog, and a seat is one question judged on its own
 /// rows.
 ///
-/// `smart.skillSuggestion` from the settings `loader` merges, on the same
-/// terms as [`skill_search_mode_from`] — and, while nobody wrote a word for
-/// it, the word written for the search (`zerocode_core::jev::JevUse::follows`,
-/// t-6877 round 3): a person who turned the search off before the two were
-/// split turned the suggestion off with it. `on`, and an `auto` this seat's
-/// own evidence has raised, hand the turn a note naming the skill the
-/// judgment chose; `shadow` and a recording `auto` write the row and hand the
-/// turn nothing.
+/// Only a separate registration can add a suggestion at the start of a turn.
 #[must_use]
 pub fn skill_suggestion_mode_from(loader: &runtime::ConfigLoader) -> Option<DecisionShadowMode> {
     merged_settings_root_from(loader).map(|root| zerocode_core::jev::SKILL_SUGGESTION.mode_in(&root))

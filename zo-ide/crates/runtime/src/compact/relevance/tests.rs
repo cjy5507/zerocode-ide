@@ -393,9 +393,12 @@ fn shadow_answers_and_unpersisted_originals_do_not_take_the_retention_road() {
     let _env = crate::test_env_lock();
     let session = session_with_four_results();
     for applies in [false, true] {
-        let (plan, _) = api::sync_bridge::run_blocking(judge_plan(&Says(CompactionJudgment { dropped: vec![0], applies }),
-            &session, plan_of(&session), MIN_BYTES, "attempt"));
+        let before = plan_of(&session);
+        let (plan, judged) = api::sync_bridge::run_blocking(judge_plan(&Says(CompactionJudgment { dropped: vec![0], applies }),
+            &session, before.clone(), MIN_BYTES, "attempt"));
         assert!(!crate::compact::can_retain_originals(&plan, usize::MAX, 5));
+        assert_eq!(judged, Judged::default(), "a result that cannot be recovered needs no judgment");
+        assert_eq!(plan.messages_to_compact, before.messages_to_compact, "the summary still reads the only copy");
     }
 }
 
@@ -467,28 +470,32 @@ impl CompactionSeat for Silent {
     }
 }
 
-#[tokio::test]
-async fn a_recording_seat_a_silent_seat_and_an_empty_answer_leave_the_plan_byte_identical() {
-    let session = session_with_four_results();
+#[test]
+fn a_recording_seat_a_silent_seat_and_an_empty_answer_leave_the_plan_byte_identical() {
+    let _env = crate::test_env_lock();
+    let dir = tempfile::tempdir().unwrap();
+    let session = session_with_four_results().with_persistence_path(dir.path().join("session.jsonl"));
     let before = plan_of(&session);
     for seat in [
         Box::new(Says(CompactionJudgment { dropped: vec![0], applies: false })) as Box<dyn CompactionSeat>,
         Box::new(Says(CompactionJudgment { dropped: vec![], applies: true })),
         Box::new(Silent),
     ] {
-        let (after, judged) = judge_plan(seat.as_ref(), &session, before.clone(), MIN_BYTES, "s@1").await;
+        let (after, judged) = api::sync_bridge::run_blocking(judge_plan(seat.as_ref(), &session, before.clone(), MIN_BYTES, "s@1"));
         assert_eq!(after.messages_to_compact, before.messages_to_compact);
         assert_eq!(after.preserved_tail, before.preserved_tail);
         assert_eq!(judged, Judged { asked: 1, dropped: 0 });
     }
 }
 
-#[tokio::test]
-async fn an_acting_seat_takes_the_dropped_block_out_of_what_the_summary_reads() {
-    let session = session_with_four_results();
+#[test]
+fn an_acting_seat_takes_the_dropped_block_out_of_what_the_summary_reads() {
+    let _env = crate::test_env_lock();
+    let dir = tempfile::tempdir().unwrap();
+    let session = session_with_four_results().with_persistence_path(dir.path().join("session.jsonl"));
     let before = plan_of(&session);
     let seat = Says(CompactionJudgment { dropped: vec![0], applies: true });
-    let (after, judged) = judge_plan(&seat, &session, before.clone(), MIN_BYTES, "s@1").await;
+    let (after, judged) = api::sync_bridge::run_blocking(judge_plan(&seat, &session, before.clone(), MIN_BYTES, "s@1"));
     assert_eq!(judged, Judged { asked: 1, dropped: 1 });
     let ContentBlock::ToolResult { output, .. } = &after.messages_to_compact[2].blocks[0] else {
         panic!("the read's result");

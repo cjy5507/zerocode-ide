@@ -17,15 +17,15 @@ fn the_command_guard_editor_reads_two_typed_questions_and_their_options() {
         .as_array()
         .expect("typed questions, not a flattened fingerprint");
     assert_eq!(definitions.len(), 2);
-    for [id, instructions, yes, no] in questions::COMMAND_GUARD_QUESTIONS {
+    for [id, ..] in questions::COMMAND_GUARD_QUESTIONS {
         let question = definitions
             .iter()
             .find(|row| row["id"] == id)
             .expect("each named question");
         assert_eq!(question["type"], "noul");
-        assert_eq!(question["instructions"], instructions);
-        assert_eq!(question["criteria"]["true"], yes);
-        assert_eq!(question["criteria"]["false"], no);
+        assert_eq!(question["instructions"], "");
+        assert_eq!(question["criteria"]["true"], "");
+        assert_eq!(question["criteria"]["false"], "");
     }
 }
 
@@ -34,7 +34,7 @@ fn builtin_edits_survive_settings_reloads_and_a_delete_is_final() {
     let folder = tempfile::tempdir().unwrap();
     let path = folder.path().join("settings.json");
     std::fs::write(&path, r#"{"theme":"dark"}"#).unwrap();
-    set_enabled(&path, true).unwrap();
+    set_enabled(&path, true, false).unwrap();
     let draft = builtin::Decision {
         name: Some("My placement decision".into()),
         question: Some("Which placement helps this task?".into()),
@@ -63,8 +63,8 @@ fn builtin_edits_survive_settings_reloads_and_a_delete_is_final() {
     update_builtin_decision(&path, PLACEMENT.id, "delete", &saved, None).unwrap();
     let deleted = builtin::in_root(&document(&path), PLACEMENT.id).unwrap();
     assert!(deleted.deleted);
-    set_enabled(&path, false).unwrap();
-    set_enabled(&path, true).unwrap();
+    set_enabled(&path, false, false).unwrap();
+    set_enabled(&path, true, false).unwrap();
     assert_eq!(PLACEMENT.mode_in(&document(&path)), JevMode::Off);
     assert_eq!(
         document(&path)["smart"][PLACEMENT.setting],
@@ -126,7 +126,7 @@ fn a_stale_builtin_editor_cannot_overwrite_another_windows_choice() {
 }
 
 #[test]
-fn invalid_builtin_wording_writes_nothing_and_the_editor_reads_shipped_defaults() {
+fn invalid_wording_writes_nothing_and_the_editor_offers_empty_fields() {
     let folder = tempfile::tempdir().unwrap();
     let path = folder.path().join("settings.json");
     std::fs::write(&path, "{\"theme\":\"light\"}\n").unwrap();
@@ -148,14 +148,21 @@ fn invalid_builtin_wording_writes_nothing_and_the_editor_reads_shipped_defaults(
     assert_eq!(std::fs::read(&path).unwrap(), before);
     let questions = builtin::default_questions(PLACEMENT.id).unwrap();
     let editor = builtin_decision_editor(&path, PLACEMENT.id, questions.clone()).unwrap();
-    assert_eq!(editor.questions, questions);
+    assert!(!editor.registered);
+    assert_eq!(editor.questions.len(), questions.len());
+    assert!(
+        editor
+            .questions
+            .iter()
+            .all(|q| q.question.instructions == "")
+    );
     assert_eq!(editor.legacy_question_max, builtin::LEGACY_QUESTION_MAX);
     assert_eq!(editor.question_max, builtin::QUESTION_MAX);
     assert!(editor.saved.is_empty());
 }
 
 #[test]
-fn typed_questions_survive_save_and_reset_and_a_delete_keeps_them_out_of_reach() {
+fn typed_questions_survive_save_and_reject_reset_and_restore() {
     use zerocode_core::jev::COMMAND_GUARD;
     let folder = tempfile::tempdir().unwrap();
     let path = folder.path().join("settings.json");
@@ -182,10 +189,8 @@ fn typed_questions_survive_save_and_reset_and_a_delete_keeps_them_out_of_reach()
         update_builtin_decision(&path, COMMAND_GUARD.id, "save", &saved, Some(invalid)).is_err()
     );
     assert_eq!(std::fs::read(&path).unwrap(), before);
-    update_builtin_decision(&path, COMMAND_GUARD.id, "reset", &saved, None).unwrap();
-    assert!(builtin::in_root(&document(&path), COMMAND_GUARD.id).is_none());
-    update_builtin_decision(&path, COMMAND_GUARD.id, "save", &blank, Some(draft)).unwrap();
-    let saved = builtin::in_root(&document(&path), COMMAND_GUARD.id).unwrap();
+    assert!(update_builtin_decision(&path, COMMAND_GUARD.id, "reset", &saved, None).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), before);
     update_builtin_decision(&path, COMMAND_GUARD.id, "delete", &saved, None).unwrap();
     let deleted = builtin::in_root(&document(&path), COMMAND_GUARD.id).unwrap();
     assert!(deleted.deleted);
@@ -213,7 +218,7 @@ fn a_deleted_builtin_decision_keeps_none_of_the_wording_the_person_wrote() {
     let folder = tempfile::tempdir().unwrap();
     let path = folder.path().join("settings.json");
     std::fs::write(&path, r#"{"theme":"dark"}"#).unwrap();
-    set_enabled(&path, true).unwrap();
+    set_enabled(&path, true, false).unwrap();
     let draft = builtin::Decision {
         name: Some(EDITED_NAME.into()),
         question: Some(EDITED_QUESTION.into()),
@@ -306,27 +311,54 @@ fn a_delete_goes_through_when_the_stored_questions_no_longer_fit_the_shipped_one
     );
 }
 
-/// A reset after an edit returns the feature to the mode shipped for it.
 #[test]
-fn a_reset_after_an_edit_returns_the_mode_to_the_recommended_one() {
+fn registering_an_event_requires_all_fields_and_never_inherits_a_previous_mode() {
+    use zerocode_core::jev::{COMMAND_GUARD, LOOP_VERDICT};
     let folder = tempfile::tempdir().unwrap();
     let path = folder.path().join("settings.json");
-    set_enabled(&path, true).unwrap();
-    let draft = builtin::Decision {
-        question: Some(EDITED_QUESTION.into()),
-        ..builtin::Decision::default()
+    set_enabled(&path, true, false).unwrap();
+    let seat = &COMMAND_GUARD;
+    let before = document(&path);
+    let blank = builtin::Decision::default();
+    assert!(!seat.registered_in(&before));
+    assert!(!builtin::registerable(LOOP_VERDICT.id));
+    let write = |expected: &builtin::Decision, draft: builtin::Decision| {
+        update_builtin_decision(&path, seat.id, "register", expected, Some(draft))
     };
-    update_builtin_decision(
-        &path,
-        PLACEMENT.id,
-        "save",
-        &builtin::Decision::default(),
-        Some(draft),
-    )
-    .unwrap();
-    assert_eq!(PLACEMENT.mode_in(&document(&path)), JevMode::Shadow);
-    let saved = builtin::in_root(&document(&path), PLACEMENT.id).unwrap();
-    update_builtin_decision(&path, PLACEMENT.id, "reset", &saved, None).unwrap();
-    assert!(builtin::in_root(&document(&path), PLACEMENT.id).is_none());
-    assert_eq!(PLACEMENT.mode_in(&document(&path)), PLACEMENT.recommended);
+    let mut draft = builtin::Decision {
+        name: Some("Before execution".into()),
+        mode: Some("on".into()),
+        ..blank.clone()
+    };
+    assert!(write(&blank, draft.clone()).is_err());
+    let fields = builtin::default_questions(seat.id).unwrap();
+    for field in fields {
+        let mut words = field.question;
+        words.instructions = Value::from("Does this command change a file?");
+        words.criteria = serde_json::json!({"true":"It writes.", "false":"It only reads."});
+        draft.questions.insert(field.id, words);
+    }
+    let mut incomplete = draft.clone();
+    incomplete.questions.values_mut().next().unwrap().criteria["true"] = Value::from(" ");
+    assert!(write(&blank, incomplete).is_err());
+    assert_eq!(document(&path), before);
+    write(&blank, draft.clone()).unwrap();
+    let saved = builtin::in_root(&document(&path), seat.id).unwrap();
+    assert_eq!(saved.questions, draft.questions);
+    assert_eq!(seat.mode_in(&document(&path)), JevMode::Shadow);
+    assert!(write(&blank, draft.clone()).is_err());
+    assert!(write(&saved, draft.clone()).is_err());
+    update_builtin_decision(&path, seat.id, "delete", &saved, None).unwrap();
+    let deleted = builtin::in_root(&document(&path), seat.id).unwrap();
+    assert!(!seat.registered_in(&document(&path)));
+    set_enabled(&path, true, false).unwrap();
+    assert!(!seat.registered_in(&document(&path)));
+    draft.name = Some("New question".into());
+    write(&deleted, draft).unwrap();
+    let after = document(&path);
+    assert_eq!(seat.mode_in(&after), JevMode::Shadow);
+    assert_eq!(
+        builtin::in_root(&after, seat.id).unwrap().name.as_deref(),
+        Some("New question")
+    );
 }

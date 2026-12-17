@@ -20,8 +20,9 @@ const WORKSPACE_TWO: &str = if cfg!(windows) {
 };
 
 fn case_with(seat: &JevUse, state: &str, questions: Value, answers: Value, model: &str) -> Case {
-    let settings =
+    let mut settings =
         door::JevSettings::from_root(&json!({"smart":{"jev":{"enabled":true,"workspaces":["*"]}}}));
+    settings.decisions = crate::jev::fixtures::asking();
     let cleared = door::may_send(
         seat,
         &door::Asking {
@@ -486,8 +487,9 @@ fn unreviewed_evidence_requires_an_explicit_archive_choice_and_failed_exports_re
 }
 
 fn prepare(home: &std::path::Path) -> store::Pending {
-    let settings =
+    let mut settings =
         door::JevSettings::from_root(&json!({"smart":{"jev":{"enabled":true,"workspaces":["*"]}}}));
+    settings.decisions = crate::jev::fixtures::asking();
     let cleared = door::may_send(
         &AGENT_TOOL,
         &door::Asking {
@@ -537,7 +539,9 @@ fn existing_settings_disable_retention_even_after_the_request_was_prepared() {
 fn recording_and_applying_both_collect_evidence_under_the_existing_preference() {
     for mode in ["shadow", "on"] {
         let home = tempfile::tempdir().unwrap();
-        let root = json!({"smart":{"agentTool":mode,"jev":{"enabled":true,"labelDrafts":true,"workspaces":["*"]}}});
+        let root = crate::jev::fixtures::selected(
+            json!({"smart":{"agentTool":mode,"jev":{"enabled":true,"labelDrafts":true,"workspaces":["*"]}}}),
+        );
         std::fs::write(home.path().join("settings.json"), root.to_string()).unwrap();
         let pending = prepare(home.path());
         assert_eq!(
@@ -570,7 +574,7 @@ fn the_case_size_limit_does_not_reject_the_persons_unrelated_or_managed_settings
     let settings = home.path().join("settings.json");
     let root = json!({"unrelated": "x".repeat(MAX_CASE_BYTES * 2),
         "smart":{"agentTool":"on","jev":{"enabled":true,"labelDrafts":true,"workspaces":["*"]}}});
-    std::fs::write(&settings, root.to_string()).unwrap();
+    std::fs::write(&settings, crate::jev::fixtures::selected(root).to_string()).unwrap();
     let response = json!({"model":"jev-test","answers":{"q":{"type":"noul","noul":0.5}}});
     assert_eq!(
         prepare(home.path()).finish(&response, 10).unwrap(),
@@ -590,7 +594,8 @@ fn the_case_size_limit_does_not_reject_the_persons_unrelated_or_managed_settings
 
 #[test]
 fn a_missing_draft_preference_prepares_no_copy_at_the_door() {
-    let settings = door::JevSettings::from_root(&json!({"smart":{"jev":{"workspaces":["*"]}}}));
+    let mut settings = door::JevSettings::from_root(&json!({"smart":{"jev":{"workspaces":["*"]}}}));
+    settings.decisions = crate::jev::fixtures::asking();
     let cleared = door::may_send(
         &AGENT_TOOL,
         &door::Asking {

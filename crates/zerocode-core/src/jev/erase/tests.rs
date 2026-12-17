@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 use serde_json::{Value, json};
 
 use super::{
-    PENDING_FILE, SWEPT_KEY, forget_custom, forget_seat, lift_kept_seats, may_write, seat_deleted,
-    tidy_at_start,
+    PENDING_FILE, SWEPT_KEY, forget_custom, forget_seat, may_write, preserve_deletions,
+    seat_deleted, tidy_at_start,
 };
 use crate::jev::builtin;
 use crate::jev::door::JEV_SETTINGS_KEY;
@@ -179,77 +179,50 @@ fn root_of(path: &Path) -> Value {
 }
 
 #[test]
-fn the_kept_seats_are_lifted_once_and_every_other_mark_stands() {
+fn startup_never_registers_or_revives_a_decision() {
     let home = home();
     let settings = as_the_person_left_them(home.path());
-    let never_deleted = json!({"smart": {(JEV_SETTINGS_KEY): {"enabled": true}}});
-    assert_eq!(STALL.mode_in(&root_of(&settings)), JevMode::Off);
-    assert_eq!(ROUTING.mode_in(&root_of(&settings)), JevMode::Off);
-
-    assert!(lift_kept_seats(&settings).expect("the first run"));
-
+    let before = smart_of(&settings);
+    preserve_deletions(&settings).unwrap();
+    let after = smart_of(&settings);
+    for (key, value) in before.as_object().unwrap() {
+        assert_eq!(&after[key], value);
+    }
     let root = root_of(&settings);
-    assert_eq!(STALL.mode_in(&root), STALL.mode_in(&never_deleted));
-    assert_eq!(STALL.mode_in(&root), JevMode::Auto, "stall asks again");
-    assert_eq!(
-        ROUTING.mode_in(&root),
-        JevMode::Off,
-        "routing stays on the rule"
-    );
-    assert_eq!(builtin::in_root(&root, STALL.id), None);
-    assert_eq!(
-        builtin::in_root(&root, ROUTING.id),
-        None,
-        "routing is not deleted"
-    );
-    let lifted = smart_of(&settings);
-    assert_eq!(lifted[ROUTING.setting], "off");
-    assert_eq!(lifted[builtin::SETTING][RECALL.id]["deleted"], true);
-    assert_eq!(
-        lifted[RECALL.setting], "off",
-        "another deleted seat stays off"
-    );
-    assert_eq!(RECALL.mode_in(&root), JevMode::Off);
-    assert_eq!(lifted[builtin::SETTING][COMMAND_GUARD.id]["name"], "kept");
-
-    let before = fs::read(&settings).unwrap();
-    assert!(!lift_kept_seats(&settings).expect("the second run"));
-    assert_eq!(
-        fs::read(&settings).unwrap(),
-        before,
-        "the second run changes nothing"
-    );
+    for row in [&STALL, &ROUTING, &RECALL] {
+        assert_eq!(row.mode_in(&root), JevMode::Off);
+        assert!(builtin::in_root(&root, row.id).unwrap().deleted);
+    }
+    let written = fs::read(&settings).unwrap();
+    preserve_deletions(&settings).unwrap();
+    assert_eq!(fs::read(&settings).unwrap(), written);
 }
 
 #[test]
-fn a_kept_seat_returns_to_the_mode_it_was_deleted_at() {
+fn a_saved_mode_under_a_deletion_cannot_resume_on_boot() {
     let home = home();
     let settings = settings_with(
         home.path(),
         &json!({
             (JEV_SETTINGS_KEY): {"enabled": true},
-            (STALL.setting): "off",
             (builtin::SETTING): {(STALL.id): {"deleted": true, "mode": "shadow"}}
         }),
     );
-
-    assert!(lift_kept_seats(&settings).expect("the lift"));
-
-    assert_eq!(STALL.mode_in(&root_of(&settings)), JevMode::Shadow);
-    assert_eq!(smart_of(&settings)[STALL.setting], "shadow");
+    preserve_deletions(&settings).unwrap();
+    assert_eq!(STALL.mode_in(&root_of(&settings)), JevMode::Off);
 }
 
 #[test]
 fn a_seat_deleted_again_after_the_lift_stays_deleted() {
     let home = home();
     let settings = settings_with(home.path(), &json!({}));
-    lift_kept_seats(&settings).expect("the first run");
+    preserve_deletions(&settings).expect("the first run");
 
     let mut root: Value = serde_json::from_slice(&fs::read(&settings).unwrap()).unwrap();
     root["smart"][builtin::SETTING] = json!({(STALL.id): {"deleted": true}});
     fs::write(&settings, root.to_string()).unwrap();
 
-    assert!(!lift_kept_seats(&settings).expect("the second run"));
+    preserve_deletions(&settings).expect("the second run");
     assert_eq!(
         smart_of(&settings)[builtin::SETTING][STALL.id]["deleted"],
         true
@@ -267,7 +240,7 @@ fn a_kept_seat_deleted_before_the_first_lift_is_not_brought_back() {
     root["smart"][builtin::SETTING] = json!({(STALL.id): {"deleted": true}});
     fs::write(&settings, root.to_string()).unwrap();
 
-    assert!(!lift_kept_seats(&settings).expect("the lift"));
+    preserve_deletions(&settings).expect("the lift");
     assert_eq!(
         smart_of(&settings)[builtin::SETTING][STALL.id]["deleted"],
         true
@@ -283,7 +256,7 @@ fn a_kept_seat_with_a_typed_edit_keeps_its_edit() {
         &json!({(builtin::SETTING): {(STALL.id): edit.clone()}}),
     );
 
-    assert!(!lift_kept_seats(&settings).expect("the lift"));
+    preserve_deletions(&settings).expect("the lift");
 
     assert_eq!(smart_of(&settings)[builtin::SETTING][STALL.id], edit);
 }
@@ -292,11 +265,11 @@ fn a_kept_seat_with_a_typed_edit_keeps_its_edit() {
 fn no_settings_file_is_left_alone() {
     let home = home();
     let settings = home.path().join("settings.json");
-    assert!(!lift_kept_seats(&settings).expect("nothing to lift"));
+    preserve_deletions(&settings).expect("nothing to lift");
     assert!(!settings.exists());
 }
 
-/// Marks for two seats the person deleted, and the two the lift brings back.
+/// Four previously deleted decisions, including two that once had special handling.
 fn settings_marking_four(home: &Path) -> PathBuf {
     settings_with(
         home,
@@ -341,7 +314,7 @@ fn jam_ledger(home: &Path, seat: &crate::jev::JevUse) -> PathBuf {
 }
 
 #[test]
-fn the_first_start_erases_what_marked_seats_left_and_keeps_the_lifted_seats() {
+fn the_first_start_erases_only_the_explicitly_deleted_decisions() {
     let home = home();
     let settings = settings_marking_four(home.path());
     plant_ledgers(
@@ -349,19 +322,13 @@ fn the_first_start_erases_what_marked_seats_left_and_keeps_the_lifted_seats() {
         &[&RECALL, &NOTIFY, &STALL, &ROUTING, &COMMAND_GUARD],
     );
 
-    let lift = lift_kept_seats(&settings);
+    let lift = preserve_deletions(&settings);
     tidy_at_start(&settings, lift.is_ok());
 
     assert!(none_stands(home.path(), &RECALL));
     assert!(none_stands(home.path(), &NOTIFY));
-    assert!(
-        all_stand(home.path(), &STALL),
-        "a lifted seat keeps its records"
-    );
-    assert!(
-        all_stand(home.path(), &ROUTING),
-        "a lifted seat keeps its records"
-    );
+    assert!(none_stands(home.path(), &STALL));
+    assert!(none_stands(home.path(), &ROUTING));
     assert!(
         all_stand(home.path(), &COMMAND_GUARD),
         "a seat never deleted"
@@ -376,7 +343,7 @@ fn a_failed_lift_erases_nothing() {
     plant_ledgers(home.path(), &[&RECALL, &STALL]);
     let other_writer = crate::settings_file_lock::SettingsFileLock::acquire(&settings).unwrap();
 
-    let lift = lift_kept_seats(&settings);
+    let lift = preserve_deletions(&settings);
     assert!(lift.is_err(), "the lock was held");
     tidy_at_start(&settings, lift.is_ok());
     drop(other_writer);
@@ -492,7 +459,7 @@ fn a_mark_that_is_not_a_persons_delete_erases_nothing() {
         );
         plant_ledgers(home.path(), &[&RECALL, &STALL, &ROUTING]);
 
-        let lift = lift_kept_seats(&settings);
+        let lift = preserve_deletions(&settings);
         tidy_at_start(&settings, lift.is_ok());
 
         for seat in [&RECALL, &STALL, &ROUTING] {
@@ -549,10 +516,10 @@ fn a_note_naming_a_seat_whose_mark_is_malformed_erases_nothing() {
 fn a_file_already_lifted_does_not_wait_for_the_settings_lock() {
     let home = home();
     let settings = settings_with(home.path(), &json!({}));
-    lift_kept_seats(&settings).unwrap();
+    preserve_deletions(&settings).unwrap();
     let other_writer = crate::settings_file_lock::SettingsFileLock::acquire(&settings).unwrap();
 
-    assert!(!lift_kept_seats(&settings).unwrap());
+    preserve_deletions(&settings).unwrap();
     forget_seat(&settings, STALL.id).unwrap();
 
     drop(other_writer);
@@ -643,16 +610,16 @@ fn a_broken_note_brings_the_first_start_back_once() {
 }
 
 #[test]
-fn a_lifted_routing_with_no_word_stays_off() {
+fn a_deleted_route_with_no_word_stays_off() {
     let home = home();
     let settings = settings_with(
         home.path(),
         &json!({ builtin::SETTING: { ROUTING.id: { "deleted": true } } }),
     );
 
-    assert!(lift_kept_seats(&settings).unwrap());
+    preserve_deletions(&settings).unwrap();
 
-    assert_eq!(smart_of(&settings)[ROUTING.setting], JevMode::Off.key());
+    assert_eq!(ROUTING.mode_in(&root_of(&settings)), JevMode::Off);
 }
 
 #[test]

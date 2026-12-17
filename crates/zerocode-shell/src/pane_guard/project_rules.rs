@@ -357,8 +357,8 @@ mod tests {
         let settings = home.path().join("settings.json");
         std::fs::write(
             &settings,
-            json!({"smart":{PROJECT_RULES.setting:mode,
-            "jev":{"enabled":true,"workspaces":[root]}}})
+            zerocode_core::jev::fixtures::selected(json!({"smart":{PROJECT_RULES.setting:mode,
+            "jev":{"enabled":true,"workspaces":[root]}}}))
             .to_string(),
         )
         .unwrap();

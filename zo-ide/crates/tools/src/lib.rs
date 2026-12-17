@@ -108,7 +108,7 @@ pub use misc_tools::stdin_is_terminal;
 pub use misc_tools::mention_rerank_rubric_words;
 pub use misc_tools::mention_rerank_question_definitions;
 pub use misc_tools::jev_summary;
-pub use misc_tools::{custom_decide, CustomVerdict};
+pub use misc_tools::{custom_decide, custom_decide_with, CustomVerdict};
 pub use misc_tools::{
     agent_tool_mode_from, agent_tool_path, jev_decide, AgentToolRow, JevAnswer, JevCaller,
     JevInvalid, JevQuestion, JevShape, JevVerdict, ScoredItem, AGENT_TOOL_FILE,

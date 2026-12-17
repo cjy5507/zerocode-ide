@@ -823,14 +823,18 @@ impl Wire {
     }
 
     fn provider(&self) -> Result<Provider, judgment_provider::Refusal> {
-        let mut provider = self
+        let provider = self
             .settings
             .as_deref()
             .map_or_else(|| Provider::from_root(&Value::Null), Provider::read)?;
+        Ok(self.routed_provider(provider))
+    }
+
+    fn routed_provider(&self, mut provider: Provider) -> Provider {
         if provider.kind == ProviderKind::Jev {
             provider.base_url.clone_from(&self.base);
         }
-        Ok(provider)
+        provider
     }
 
     fn key_for(&self, provider: &Provider) -> Option<String> {
@@ -947,7 +951,7 @@ impl Wire {
             .unwrap_or_default();
         let ask = |asking: &door::Asking<'_>| {
             let cleared = door::may_send(row, asking, body)?;
-            if row.word_in(&root).is_none() || row.mode_in(&root).asks() {
+            if row.mode_in(&root).asks() {
                 Ok(cleared)
             } else {
                 Err(Refused::Off)
@@ -1000,9 +1004,23 @@ impl Wire {
     /// nothing — also remembers nothing, and the first warm-up after a key
     /// is finally typed is not skipped as though it had already run.
     pub fn warm(&self) {
-        let Ok(provider) = self.provider() else {
+        use zerocode_core::jev::WALK_USES;
+
+        // Boot and pane opens are speculative. Read the switch, consent
+        // and screen modes before consulting the keychain or socket pool.
+        let root = self.settings_root();
+        let settings = JevSettings::from_root(&root);
+        if !settings.enabled
+            || settings.workspaces.is_empty()
+            || settings.daily_requests == Some(0)
+            || !WALK_USES.iter().any(|seat| seat.mode_in(&root).asks())
+        {
+            return;
+        }
+        let Ok(provider) = Provider::from_root(&root) else {
             return;
         };
+        let provider = self.routed_provider(provider);
         if !provider.ready_with_key(self.key_for(&provider).as_deref()) {
             return;
         }

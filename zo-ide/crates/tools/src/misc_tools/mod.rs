@@ -14,7 +14,7 @@ mod smart_router;
 pub use smart_router::jev_summary;
 pub use smart_router::mention_rerank_rubric_words;
 pub use smart_router::mention_rerank_question_definitions;
-pub use smart_router::{custom_decide, CustomVerdict};
+pub use smart_router::{custom_decide, custom_decide_with, CustomVerdict};
 mod specs;
 
 pub(crate) use dispatch::dispatch;
