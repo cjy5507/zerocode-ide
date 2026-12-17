@@ -15,6 +15,14 @@ import 'package:zeroide_mobile/src/proactive_alerts.dart';
 import 'direct_assistant_test.dart' show Asked, FakeDevice, FakeProvider, chatCall, chatText, post, secret, settled;
 import 'fakes.dart';
 
+class _LockedPreferences extends FakeVault {
+  @override
+  Future<void> write(String key, String value) {
+    if (key == AssistantThreadStore.key) throw StateError('write refused');
+    return super.write(key, value);
+  }
+}
+
 /// The phone's services, kept: what was launched, copied and asked.
 class FakePhone implements PhoneServices {
   FakePhone({this.platform = TargetPlatform.android, this.opens = const {}});
@@ -110,7 +118,15 @@ void main() {
         expect(spec.wire, matches(RegExp(r'^[a-z][a-z_]{2,63}$')));
         expect(const [1, 2, 3], contains(spec.tier), reason: spec.wire);
         expect(labels(spec.labelKey), 5, reason: spec.labelKey);
-        if (spec.progressKey != null) expect(labels(spec.progressKey!), 5, reason: spec.progressKey);
+        final keys = [
+          ?spec.progressKey,
+          if (spec.draftIcon != null) spec.draftKey,
+          if (spec.asks) spec.askKey,
+          ?spec.runLabel,
+        ];
+        for (final key in keys) {
+          expect(labels(key), 5, reason: key);
+        }
         expect(spec.description.length, inInclusiveRange(20, 1024), reason: spec.wire);
         for (final other in wires.where((wire) => wire != spec.wire)) {
           expect(spec.description, isNot(contains(other)), reason: '${spec.wire} names $other');
@@ -203,6 +219,8 @@ void main() {
         'tier': 1,
         'label': 'tool.name.calendar_list_today',
         'progress': 'tool.today',
+        'draft': 'tool.draft.calendar_list_today',
+        'icon': 'calendar',
         'on': true,
         'available': true,
       });
@@ -261,7 +279,7 @@ void main() {
       await post(direct, {'action': 'send', 'text': 'clipboard?'});
       await settled(direct);
       expect(lastToolResult(provider), startsWith('Not allowed: the person turned clipboard_read off'));
-      final turned = await post(direct, {'action': 'setTool', 'wire': 'clipboard_read', 'on': true});
+      final turned = await post(direct, {'action': 'setAutomation', 'on': true});
       final rows = [for (final group in turned['tools'] as List) ...group['tools'] as List];
       expect(rows.firstWhere((row) => row['wire'] == 'clipboard_read')['on'], isTrue);
       provider.replies.add(chatText('ok'));
@@ -269,6 +287,59 @@ void main() {
       await settled(direct);
       expect(offeredNames(provider), contains('clipboard_read'));
       expect((await direct.apply({'action': 'setTool', 'key': direct.key, 'wire': 'nope', 'on': true})).status, 400);
+    });
+
+    test('one automation choice respects availability, is reversible, and invalidates a pending card', () async {
+      final vault = FakeVault();
+      final phone = FakePhone(opens: {'https'});
+      final direct = await phoneService(provider, vault: vault, phone: phone);
+      expect(direct.describe()['automation'], isNull);
+      expect((await direct.apply({'action': 'setAutomation', 'key': direct.key, 'on': 1})).status, 400);
+      expect((await direct.apply({'action': 'setAutomation', 'key': 'stale', 'on': true})).status, 409);
+      final access = await post(direct, {'action': 'setAutomation', 'on': true});
+      expect(access['automation'], isTrue);
+      final tools = direct.tools;
+      expect(tools.offered(), assistantTools.where(tools.isAvailable));
+      expect(tools.offered().map((spec) => spec.wire), isNot(contains('shortcut_run')));
+      provider.replies.add(chatCall('o', 'app_open', {'app': 'baemin'}));
+      await post(direct, {'action': 'send', 'text': 'food'});
+      final card = (await settled(direct))['pendingAction'] as Map;
+      final off = await post(direct, {'action': 'setAutomation', 'on': false});
+      expect(off['automation'], isFalse);
+      expect(direct.tools.offered(), isEmpty);
+      expect(
+        (await direct.apply({'action': 'confirmTool', 'actionId': card['actionId'], 'key': direct.key})).status,
+        409,
+      );
+      expect(phone.launched, isEmpty);
+      await Future<void>.delayed(Duration.zero);
+      final reopened = await phoneService(provider, vault: vault);
+      reopened.mobileAccess = () => true;
+      expect(reopened.tools.offered(), isEmpty, reason: 'the local off takes precedence');
+    });
+
+    test('withdrawing automation takes effect even when the phone cannot save it', () async {
+      final direct = await phoneService(provider, vault: _LockedPreferences());
+      direct.mobileAccess = () => true;
+      expect(direct.tools.offered(), isNotEmpty);
+      final result = await post(direct, {'action': 'setAutomation', 'on': false});
+      expect(result['saved'], isFalse);
+      expect(direct.tools.offered(), isEmpty);
+      expect(jsonEncode(result), isNot(contains('write refused')));
+    });
+
+    test('a paired grant follows the session and never expands an old custom policy', () async {
+      final vault = FakeVault();
+      final direct = await phoneService(provider, vault: vault);
+      direct.mobileAccess = () => true;
+      expect(direct.tools.automation, true);
+      direct.mobileAccess = () => false;
+      expect(direct.tools.automation, isNull);
+      await AssistantThreadStore(vault).save(ThreadBook(tools: {'location_approx': false}));
+      final older = await phoneService(provider, vault: vault);
+      older.mobileAccess = () => true;
+      expect(older.tools.automation, isNull);
+      expect(older.tools.offered().map((spec) => spec.wire), isNot(contains('location_approx')));
     });
 
     test('an app opens only after its card, straight to the app and else its website', () async {
@@ -586,7 +657,7 @@ void main() {
         ..add(chatText('Noted.'));
       final vault = FakeVault();
       final direct = await phoneService(provider, vault: vault);
-      await post(direct, {'action': 'setTool', 'wire': 'memory_save', 'on': true});
+      await post(direct, {'action': 'setAutomation', 'on': true});
       await post(direct, {'action': 'send', 'text': 'remember I am allergic to peanuts'});
       final card = (await settled(direct))['pendingAction'] as Map<String, dynamic>;
       expect(card['target'], 'Allergic to peanuts');
@@ -604,7 +675,7 @@ void main() {
         ..add(chatText('Nothing to keep.'));
       final vault = FakeVault();
       final direct = await phoneService(provider, vault: vault);
-      await post(direct, {'action': 'setTool', 'wire': 'memory_save', 'on': true});
+      await post(direct, {'action': 'setAutomation', 'on': true});
       await post(direct, {'action': 'send', 'text': 'remember this'});
       final page = await settled(direct);
       expect(page.containsKey('pendingAction'), isFalse);

@@ -37,6 +37,54 @@ class BridgeRig {
 }
 
 void main() {
+  test('interim speech stays on the matching open listen, without completing or leaving the phone', () async {
+    final rig = BridgeRig();
+    final heard = Completer<Reply>();
+    rig.bridge.onDevice = (action, body) async =>
+        action == DeviceAction.listen ? heard.future : (status: 200, value: null);
+    rig.bridge.previewSpeech('before');
+    rig.post({'id': 1, 'method': 'DEVICE', 'path': 'listen'});
+    rig.bridge.previewSpeech('<partial>');
+    rig.post({'id': 2, 'method': 'DEVICE', 'path': 'listen'});
+    rig.bridge.previewSpeech('second');
+    expect(rig.scripts, [
+      replyScript(1, 102, {'partial': '<partial>'}),
+      replyScript(2, 409, null),
+      replyScript(1, 102, {'partial': 'second'}),
+    ]);
+    rig.post({'id': 3, 'method': 'DEVICE', 'path': 'cancel'});
+    rig.bridge.previewSpeech('after');
+    heard.complete((status: 204, value: null));
+    await settle();
+    expect(rig.scripts, hasLength(5));
+    expect(rig.scripts, contains(replyScript(1, 204, null)));
+    expect(rig.sent, isEmpty);
+  });
+
+  test('account management is local, takes no data and opens once until closed', () async {
+    final rig = BridgeRig();
+    final showing = Completer<void>();
+    var opened = 0;
+    rig.bridge.openAccounts = () {
+      opened++;
+      return showing.future;
+    };
+    void ask(int id, [Object? args]) => rig.post({'id': id, 'method': 'DEVICE', 'path': 'accounts', 'body': args});
+    ask(1, {'provider': 'outside'});
+    ask(2);
+    ask(3);
+    expect(rig.scripts, [replyScript(1, 0, null), replyScript(2, 200, null), replyScript(3, 409, null)]);
+    expect(opened, 1);
+    showing.complete();
+    await settle();
+    ask(4);
+    expect(opened, 2);
+    rig.bridge.close();
+    ask(5);
+    expect(opened, 2);
+    expect(rig.sent, isEmpty);
+  });
+
   test('device actions are local, allowlisted, and cannot reply after a pairing closes', () async {
     final rig = BridgeRig();
     final held = Completer<Reply>();

@@ -2081,58 +2081,26 @@ pub(crate) async fn phone_link_revoke(id: String) -> Result<LinkStatus, String> 
     .await
 }
 
+/// Re-approval names one waiting app phone and restores read-only access.
+/// It accepts no permission fields. Full access needs a separate press.
 #[tauri::command]
-pub(crate) async fn phone_link_set_device_can_answer(
-    id: String,
-    can_answer: bool,
-    can_approve_bots: Option<bool>,
-    reapprove: Option<bool>,
-) -> Result<LinkStatus, String> {
-    let _crumb = crate::crumbs::Command::enter("phone_link_set_device_can_answer");
+pub(crate) async fn phone_link_reapprove(id: String) -> Result<LinkStatus, String> {
+    let _crumb = crate::crumbs::Command::enter("phone_link_reapprove");
     blocking(move || {
-        if reapprove == Some(true) {
-            return reapprove_on_app(&id, can_answer, can_approve_bots);
+        let active = active()?;
+        match &active {
+            Active::Tls(serving) if serving.app.is_some() => serving.core.reapprove(&id)?,
+            _ => return Err("phone_link_reapprove_unavailable".into()),
         }
-        let active = change_trust(&road::ROADS, the_link, app::home(), |book| {
-            book.set_grants(&id, can_answer, can_approve_bots);
-        })?;
         Ok(active.status())
     })
     .await
 }
 
-/// The person's re-approval at this PC of one phone app phone: asked with
-/// the phone left read-only and no bot approval named, and taken only by the
-/// phone app's road while it serves ([`Core::reapprove`] checks the rest).
-/// Any other press or road, a closed app road among them, is refused and
-/// never becomes a change in trust on any road.
-fn reapprove_on_app(
-    id: &str,
-    can_answer: bool,
-    can_approve_bots: Option<bool>,
-) -> Result<LinkStatus, String> {
-    if can_answer || can_approve_bots.is_some() {
-        return Err(
-            "phone_link_reapprove_invalid: a re-approval leaves the phone read-only \
-            and names no bot approval"
-                .to_string(),
-        );
-    }
-    let active = active()?;
-    match &active {
-        Active::Tls(serving) if serving.app.is_some() => serving.core.reapprove(id)?,
-        _ => {
-            return Err(
-                "phone_link_reapprove_unavailable: only the phone app's road, \
-                while it serves, re-approves a phone"
-                    .to_string(),
-            );
-        }
-    }
-    Ok(active.status())
-}
-
-/// Temporary access is separate from giving this phone a prompt door.
+/// The single mobile switch is session-only. An older book may still
+/// grant answers or approvals across restarts. Retire those persisted
+/// rights through the same sealed write path before granting full access.
+/// A refusal to write can never leave a newly privileged phone.
 #[tauri::command]
 pub(crate) async fn phone_link_set_device_access(
     id: String,
@@ -2142,11 +2110,20 @@ pub(crate) async fn phone_link_set_device_access(
     let _crumb = crate::crumbs::Command::enter("phone_link_set_device_access");
     blocking(move || {
         let active = active()?;
-        let set = active.core().book.lock().is_ok_and(|mut book| {
-            access != book::Access::Instruct && book.set_access(&id, access, allowed)
-        });
-        if !set {
-            return Err("phone_link_access_unavailable".to_string());
+        let core = active.core();
+        let migration = {
+            let mut book = core.book.lock().map_err(|_| book::ACCESS_UNAVAILABLE)?;
+            if allowed && core.closed() {
+                return Err(book::ACCESS_UNAVAILABLE.into());
+            }
+            book.mobile_press(&id, access, allowed)?
+        };
+        if let Some(migration) = migration {
+            active.write_book(app::home(), |book| migration.retire(book))?;
+            let mut book = core.book.lock().map_err(|_| book::ACCESS_UNAVAILABLE)?;
+            if !migration.finish(&mut book) {
+                return Err(book::ACCESS_UNAVAILABLE.into());
+            }
         }
         Ok(active.status())
     })
@@ -2188,35 +2165,9 @@ pub(crate) async fn phone_link_choose_parent(
             .lock()
             .is_ok_and(|mut book| book.change_parent(&id, &grant, parent))
     {
-        return Err("phone_link_access_unavailable".into());
+        return Err(book::ACCESS_UNAVAILABLE.into());
     }
     Ok(current.status())
-}
-
-/// Sending work and stopping Computer Use share the original grant. A
-/// restart or turning the link off always ends it.
-#[tauri::command]
-pub(crate) async fn phone_link_set_device_can_instruct(
-    id: String,
-    can_instruct: bool,
-) -> Result<LinkStatus, String> {
-    let _crumb = crate::crumbs::Command::enter("phone_link_set_device_can_instruct");
-    blocking(move || {
-        let active = active()?;
-        let set = active
-            .core()
-            .book
-            .lock()
-            .map(|mut book| {
-                book.set_can_instruct(&id, can_instruct) && book.can_instruct(&id) == can_instruct
-            })
-            .unwrap_or(false);
-        if !set {
-            return Err("phone_link_device_not_found: that phone is not paired".to_string());
-        }
-        Ok(active.status())
-    })
-    .await
 }
 
 #[tauri::command]

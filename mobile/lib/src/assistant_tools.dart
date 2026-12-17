@@ -59,7 +59,9 @@ class ToolParam {
     if (value is! String) throw ToolInputError('$name must be text.');
     final text = value.trim();
     if (text.length > maxLength) throw ToolInputError('$name is longer than $maxLength characters.');
-    if (choices != null && !choices!.contains(text)) throw ToolInputError('$name must be one of ${choices!.join(', ')}.');
+    if (choices != null && !choices!.contains(text)) {
+      throw ToolInputError('$name must be one of ${choices!.join(', ')}.');
+    }
     return text;
   }
 }
@@ -84,7 +86,7 @@ class ToolAuthorizationError implements Exception {
   final String wire;
   String get message =>
       'Not allowed: the person turned $wire off on this phone. Do not call it again; '
-      'tell them they can turn it on under phone access if they want it.';
+      'tell them they can allow automation under phone access if they want it.';
   @override
   String toString() => message;
 }
@@ -161,6 +163,7 @@ class ToolSession {
     this.mailConnected = false,
     this.memory = false,
     this.enabled = const {},
+    this.automation,
   });
 
   final TargetPlatform platform;
@@ -168,13 +171,14 @@ class ToolSession {
   final bool mailConnected;
   final bool memory;
 
-  /// The person's own switches by wire name; a tool not named keeps its
-  /// default.
+  /// An explicit choice covers every supported tool. Until then preserve
+  /// the earlier per-tool choices and conservative defaults on this phone.
+  final bool? automation;
   final Map<String, bool> enabled;
 
   bool get ios => platform == TargetPlatform.iOS;
 
-  bool isOn(ToolSpec spec) => enabled[spec.wire] ?? spec.defaultEnabled;
+  bool isOn(ToolSpec spec) => automation ?? enabled[spec.wire] ?? spec.defaultEnabled;
 
   /// Usable now, whatever the switch says.
   bool isAvailable(ToolSpec spec) =>
@@ -221,8 +225,10 @@ class ToolSpec {
     this.prepare,
     this.needs,
     this.progressKey,
+    this.draftIcon,
     this.askKey = 'tool.confirmTitle',
     this.askIcon = 'ok',
+    this.runLabel,
   });
 
   final String wire;
@@ -250,9 +256,15 @@ class ToolSpec {
   /// The page's words while it runs; its label otherwise.
   final String? progressKey;
 
+  /// An optional editable suggestion on the empty conversation. The page
+  /// only offers it when this tool is enabled and available.
+  final String? draftIcon;
+  String get draftKey => 'tool.draft.$wire';
+
   /// The card's heading and its run button's icon, as the page names them.
   final String askKey;
   final String askIcon;
+  final String? runLabel;
 
   String get labelKey => 'tool.name.$wire';
 
@@ -297,6 +309,7 @@ class ToolSpec {
     'tier': tier,
     'label': labelKey,
     'progress': ?progressKey,
+    if (draftIcon != null) ...{'draft': draftKey, 'icon': draftIcon},
     'on': session.isOn(this),
     'available': session.isAvailable(this),
   };
@@ -369,7 +382,7 @@ DateTime _future(Map<String, dynamic> args, String field, ToolRuntime rt, {bool 
   final raw = args[field];
   if (raw == null && !required) return rt.now();
   final at = DateTime.tryParse('$raw');
-  if (at == null) throw ToolInputError('$field must be a local date and time like 2026-12-17T18:30.');
+  if (at == null) throw ToolInputError('$field must be an ISO 8601 local date and time.');
   if (!at.isAfter(rt.now())) throw ToolInputError('$field must be in the future.');
   return at;
 }
@@ -535,7 +548,9 @@ Future<ToolCard> _shortcutCard(Map<String, dynamic> args, ToolRuntime rt) async 
 /// A note with nothing left once kept clean is refused before its card.
 Future<ToolCard> _noteCard(Map<String, dynamic> args, ToolRuntime _) async {
   final note = sanitizeNote(args['note'] as String);
-  if (note.isEmpty) throw const ToolInputError('note has no words left once markup and control characters are removed.');
+  if (note.isEmpty) {
+    throw const ToolInputError('note has no words left once markup and control characters are removed.');
+  }
   return ToolCard(note);
 }
 
@@ -658,6 +673,7 @@ final assistantTools = <ToolSpec>[
   // Schedule and alerts.
   ToolSpec(
     wire: 'calendar_list_today',
+    draftIcon: 'calendar',
     group: ToolGroup.schedule,
     tier: 1,
     deviceAction: DeviceAction.today,
@@ -708,7 +724,7 @@ final assistantTools = <ToolSpec>[
     description: "Adds one reminder to the person's Reminders after they confirm it on screen.",
     params: [
       ToolParam('title', 'What to be reminded of.', maxLength: 200),
-      ToolParam('due', 'Optional local due time, like 2026-12-17T18:30.', required: false, maxLength: 40),
+      ToolParam('due', 'Optional local due time in ISO 8601 format.', required: false, maxLength: 40),
     ],
     prepare: _reminderCard,
     run: _reminderCreate,
@@ -721,10 +737,10 @@ final assistantTools = <ToolSpec>[
     checkAvailable: _iosOnly,
     description:
         'Schedules one notification on this phone at a local time, after the person confirms it on screen. '
-        'At most 32 can wait at once.',
+        'At most ${AssistantNative.maxAlerts} can wait at once.',
     params: [
       ToolParam('title', 'The words of the notification.', maxLength: 120),
-      ToolParam('at', 'Local time to show it, like 2026-12-17T18:30.', maxLength: 40),
+      ToolParam('at', 'Local time to show it in ISO 8601 format.', maxLength: 40),
     ],
     prepare: _alertCard,
     run: _alert,
@@ -769,6 +785,9 @@ final assistantTools = <ToolSpec>[
   ),
   const ToolSpec(
     wire: 'sms_compose',
+    askKey: 'tool.reviewDraft',
+    runLabel: 'tool.openDraft',
+    draftIcon: 'edit',
     group: ToolGroup.comms,
     tier: 2,
     confirm: true,
@@ -782,6 +801,8 @@ final assistantTools = <ToolSpec>[
   ),
   const ToolSpec(
     wire: 'email_compose',
+    askKey: 'tool.reviewDraft',
+    runLabel: 'tool.openDraft',
     group: ToolGroup.comms,
     tier: 2,
     confirm: true,
@@ -817,6 +838,7 @@ final assistantTools = <ToolSpec>[
   ),
   const ToolSpec(
     wire: 'maps_navigate',
+    draftIcon: 'pin',
     group: ToolGroup.comms,
     tier: 2,
     confirm: true,
@@ -915,7 +937,13 @@ final assistantTools = <ToolSpec>[
     defaultEnabled: false,
     checkAvailable: _notes,
     description: 'Keeps one short note about the person on this phone for later conversations, after they confirm it.',
-    params: [ToolParam('note', 'The note, up to 500 characters.', maxLength: AssistantMemoryStore.maxChars)],
+    params: [
+      ToolParam(
+        'note',
+        'The note, up to ${AssistantMemoryStore.maxChars} characters.',
+        maxLength: AssistantMemoryStore.maxChars,
+      ),
+    ],
     prepare: _noteCard,
     run: _remember,
   ),

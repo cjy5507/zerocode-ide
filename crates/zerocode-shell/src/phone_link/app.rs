@@ -3630,7 +3630,7 @@ mod tests {
         let core = Arc::clone(&serving.core);
         assert_eq!(grants(&core, &pc, PHONE_TOKEN), (200, true, true));
         assert_eq!(grants(&core, &pc, ANSWERER_TOKEN), (200, true, false));
-        // The person's press, as `phone_link_set_device_can_answer` makes it:
+        // The person's change in the older book, before the single mobile grant:
         // its answer, and what was noted while its seal was written.
         let press = |change: BookChange<()>| {
             *watch.lock().unwrap() = Some(Arc::clone(&core));
@@ -4027,7 +4027,7 @@ mod tests {
     }
 
     /// The person's changes in trust, as `phone_link_revoke` and
-    /// `phone_link_set_device_can_answer` make them: [`PHONE`] revoked, its
+    /// changes to an older book make them: [`PHONE`] revoked, its
     /// bot approval taken back, or the phone made read-only, and bot
     /// approval given to the other phone, which answers.
     fn trust_changes() -> [(&'static str, BookChange<()>); 4] {

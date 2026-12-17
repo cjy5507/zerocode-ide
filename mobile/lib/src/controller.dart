@@ -202,6 +202,7 @@ class AppController extends ChangeNotifier {
     // Its PC tools reach the paired PC only on the page's own routes.
     direct?.pc = _pcForTools;
     direct?.pcPaired = () => _phase is Paired && !_disposed;
+    direct?.mobileAccess = () => _phase is Paired && !_disposed && _compatible == true && _mobileAccess;
   }
 
   /// One request a phone tool makes of the paired PC: only a route the page
@@ -239,6 +240,8 @@ class AppController extends ChangeNotifier {
   /// provider, or the PC offers no assistant. The PC's key of its own
   /// binding and its last board stay for a switch back and an offline read.
   bool _directActive = false;
+  bool _mobileAccess = false;
+  int _boardRead = 0;
   bool _pcHasAssistant = false;
   Object? _pcKey;
   Map<String, dynamic>? _lastBoard;
@@ -347,6 +350,9 @@ class AppController extends ChangeNotifier {
   /// The phone's own assistant with no PC, from the start.
   void openStandalone() {
     if (_phase is! Start || _direct == null) return;
+    // There is nothing to choose when the phone has exactly one login.
+    final providers = _direct.credentials.keys;
+    if (providers.length == 1 && _direct.agent == null) _direct.select(providers.single.id);
     _enter(Standalone(++_session));
   }
 
@@ -520,14 +526,21 @@ class AppController extends ChangeNotifier {
     },
     run: run,
     onUnauthorized: () {},
-  );
+  )..onHome = closeStandalone;
 
   /// The answers the phone gives itself while paired: the board, with the
   /// phone's providers beside the PC's, and the assistant whenever it is the
   /// phone's own. Null sends the request to the PC as before.
   Future<Reply>? _local(int session, String method, String path, Map<String, dynamic>? body) {
     final direct = _direct!;
+    // Phone settings never go to a PC, even if an account was just removed.
+    if (method == 'POST' && path == '/api/assistant' && body?['action'] == 'setAutomation') {
+      return direct.available && (_directActive || !_pcHasAssistant) && direct.agent != null
+          ? direct.apply(body)
+          : Future.value((status: 409, value: {'error': 'assistant-changed'}));
+    }
     if (!direct.available) {
+      _mobileAccess = false;
       _directActive = false;
       return null;
     }
@@ -560,6 +573,7 @@ class AppController extends ChangeNotifier {
   }
 
   Future<Reply> _board(int session, DirectAssistantService direct) async {
+    final read = ++_boardRead;
     Reply? reply;
     Object? failure;
     try {
@@ -572,8 +586,12 @@ class AppController extends ChangeNotifier {
       unawaited(_lost(session));
       return (status: 0, value: null);
     }
+    // A late list must not restore a grant or credentials from an older
+    // board after a newer list reported revocation.
+    if (read != _boardRead) return (status: 0, value: null);
     _outcome(session, failure);
     final value = reply?.value;
+    _mobileAccess = reply?.status == 200 && value is Map && value['mobileAccess'] == true;
     if (reply?.status == 200 && value is Map<String, dynamic>) {
       final pc = value['assistant'];
       _lastBoard = value;
@@ -589,6 +607,7 @@ class AppController extends ChangeNotifier {
         ...(_lastBoard ?? {'workVersion': 2, 'panes': <Object>[]}),
         'assistant': _hybrid(direct, null),
         'pcOffline': true,
+        'mobileAccess': false,
       },
     );
   }
@@ -771,7 +790,10 @@ class AppController extends ChangeNotifier {
   /// answered, else what the connection threw.
   void _outcome(int session, Object? failure) {
     if (!_isSession(session)) return;
-    if (failure != null) _recheck = true;
+    if (failure != null) {
+      _recheck = true;
+      _mobileAccess = false;
+    }
     final route = _routeAfter(failure);
     final phase = _phase as Paired;
     if (phase.route != route) _enter(Paired(session, route, incompatible: phase.incompatible));
@@ -798,6 +820,7 @@ class AppController extends ChangeNotifier {
     if (!_isSession(session)) return;
     _bridge?.close();
     _bridge = null;
+    _clearBoard();
     _compatible = null;
     _pendingStatus = null;
     _enter(Reapproval(++_session));
@@ -860,13 +883,19 @@ class AppController extends ChangeNotifier {
     _enter(await _erase(token) ? const Start() : const Start(Notice.eraseFailed));
   }
 
-  void _closeSession() {
-    _session++;
+  void _clearBoard() {
+    _boardRead++;
     _directActive = false;
     _pcHasAssistant = false;
     _pcKey = null;
     _lastBoard = null;
+    _mobileAccess = false;
     _direct?.select(null);
+  }
+
+  void _closeSession() {
+    _session++;
+    _clearBoard();
     _bridge?.close();
     _bridge = null;
     _line?.close();

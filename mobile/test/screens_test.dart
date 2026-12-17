@@ -87,14 +87,14 @@ void expectSameBridge(WidgetTester tester, PhoneBridge bridge, String reason) {
   expect(bridge.isClosed, isFalse, reason: reason);
 }
 
-/// The route badge and the forget button sit inside the screen, side by side.
+/// The route badge and the only toolbar action fit side by side.
 void expectBarFits(WidgetTester tester, String reason) {
   final screen = tester.view.physicalSize / tester.view.devicePixelRatio;
   final badge = tester.getRect(find.byKey(const Key('route-badge')));
-  final forget = tester.getRect(find.byIcon(Icons.link_off));
+  final action = tester.getRect(find.descendant(of: find.byType(AppBar), matching: find.byType(IconButton)));
   expect(badge.left, greaterThanOrEqualTo(0), reason: reason);
-  expect(badge.right, lessThanOrEqualTo(forget.left), reason: reason);
-  expect(forget.right, lessThanOrEqualTo(screen.width), reason: reason);
+  expect(badge.right, lessThanOrEqualTo(action.left), reason: reason);
+  expect(action.right, lessThanOrEqualTo(screen.width), reason: reason);
 }
 
 void main() {
@@ -149,7 +149,7 @@ void main() {
     await tester.pump();
     await tester.pump();
     expect(find.text('Offline'), findsOneWidget);
-    expect(find.textContaining('forget it and scan a new QR code'), findsOneWidget);
+    expect(find.textContaining(const Words('en')('offline.help')), findsOneWidget);
     await tester.tap(find.widgetWithText(TextButton, 'Forget this PC'));
     await tester.pumpAndSettle();
     expect(find.text('Forget this PC?'), findsOneWidget);
@@ -620,40 +620,42 @@ void main() {
 
   DirectAssistantService phoneAssistant(FakeVault vault) => DirectAssistantService(store: OAuthCredentialStore(vault));
 
-  testWidgets(
-    'with no PC, the start screen opens the phone assistant, a key connects it, and the drawer moves the page',
-    (tester) async {
-      final rig = Rig(direct: phoneAssistant);
-      await rig.controller.start();
-      await pumpApp(tester, rig, locale: const Locale('ko'));
-      await tester.tap(find.byKey(const Key('start-direct')));
-      await tester.pumpAndSettle();
-      expect(rig.controller.phase, isA<Standalone>());
-      expect(find.text('AI에 직접 연결하기'), findsOneWidget);
-      expect(find.byKey(const Key('fake-page')), findsNothing);
-      await tester.tap(find.byKey(const Key('direct-openAiApi')));
-      await tester.pumpAndSettle();
-      await tester.enterText(find.byKey(const Key('direct-key')), '  sk-test-fake-key  ');
-      await tester.tap(find.byKey(const Key('direct-save-key')));
-      await tester.pumpAndSettle();
-      expect(rig.controller.direct!.credentials[DirectProvider.openAiApi]!.accessToken, 'sk-test-fake-key');
-      expect(rig.vault.data.keys, [OAuthCredentialStore.key]);
-      expect(find.byKey(const Key('fake-page')), findsOneWidget);
-      expect(find.byType(BottomSheet), findsNothing);
+  testWidgets('one sign-in goes from the welcome screen straight to chat with a single header', (tester) async {
+    final rig = Rig(direct: phoneAssistant);
+    await rig.controller.start();
+    await pumpApp(tester, rig, locale: const Locale('ko'));
+    expect(rig.controller.phase, isA<Start>());
+    expect(find.byKey(const Key('start-direct')), findsNothing);
+    expect(find.text('QR 코드 스캔'), findsOneWidget);
+    expect(find.byKey(const Key('fake-page')), findsNothing);
+    await tester.tap(find.byKey(const Key('direct-openAiApi')));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byKey(const Key('direct-key')), '  sk-test-fake-key  ');
+    await tester.tap(find.byKey(const Key('direct-save-key')));
+    await tester.pumpAndSettle();
+    expect(rig.controller.direct!.credentials[DirectProvider.openAiApi]!.accessToken, 'sk-test-fake-key');
+    expect(rig.vault.data.keys, [OAuthCredentialStore.key]);
+    expect(rig.controller.direct!.agent, DirectProvider.openAiApi.id);
+    expect(find.byKey(const Key('fake-page')), findsOneWidget);
+    expect(find.byType(BottomSheet), findsNothing);
 
-      await tester.tap(find.byTooltip('메뉴 열기'));
-      await tester.pumpAndSettle();
-      expect(find.text('연결됨 · ${DirectProvider.openAiApi.defaultModel}'), findsOneWidget);
-      expect(find.text('작업'), findsNothing, reason: 'no PC work without a PC');
-      await tester.tap(find.descendant(of: find.byKey(const Key('app-drawer')), matching: find.text('개인 비서')));
-      await tester.pumpAndSettle();
-      expect(rig.scripts.last, contains('zeroideShow("assistant")'));
-      await tester.tap(find.byTooltip('처음으로'));
-      await tester.pumpAndSettle();
-      expect(rig.controller.phase, isA<Start>());
-      expect(rig.controller.direct!.available, isTrue, reason: 'leaving keeps the sign-in');
-    },
-  );
+    expect(find.byType(AppBar), findsNothing, reason: 'the page has its own header');
+    final bridge = pageBridge(tester);
+    bridge.receive('{"id":1,"method":"DEVICE","path":"accounts"}');
+    await tester.pumpAndSettle();
+    expect(find.text('연결됨 · ${DirectProvider.openAiApi.defaultModel}'), findsOneWidget);
+    Navigator.of(tester.element(find.byType(BottomSheet))).pop();
+    await tester.pumpAndSettle();
+    bridge.receive('{"id":2,"method":"DEVICE","path":"home"}');
+    await tester.pumpAndSettle();
+    expect(rig.controller.phase, isA<Start>());
+    expect(rig.controller.direct!.available, isTrue, reason: 'leaving keeps the sign-in');
+    await tester.tap(find.byKey(const Key('direct-openAiApi')));
+    await tester.pumpAndSettle();
+    expect(rig.controller.phase, isA<Standalone>());
+    expect(find.byType(BottomSheet), findsNothing, reason: 'one tap reopens a saved account');
+    expect(rig.controller.direct!.agent, DirectProvider.openAiApi.id);
+  });
 
   testWidgets(
     'paired, the drawer opens from the edge or the badge at 320 by 480 in every language, and the bar still fits',
@@ -664,7 +666,8 @@ void main() {
         await rig.controller.start();
         await pumpApp(tester, rig, locale: Locale(language), size: const Size(320, 480), textScale: 1.3);
         expectBarFits(tester, language);
-        expect(find.byIcon(Icons.menu), findsNothing, reason: 'the bar holds no drawer button');
+        expect(find.byIcon(Icons.menu), findsOneWidget, reason: 'the badge visibly opens the drawer');
+        expect(find.byIcon(Icons.link_off), findsNothing, reason: 'forget belongs in the drawer');
         await tester.dragFrom(const Offset(4, 240), const Offset(260, 0));
         await slide(tester);
         expect(find.byKey(const Key('app-drawer')), findsOneWidget, reason: language);
@@ -740,7 +743,11 @@ void main() {
     expect(find.byIcon(Icons.link_off), findsNothing);
     final typing = tester.getRect(page);
     expect(typing.top, moreOrLessEquals(59), reason: 'below the status bar, not under it');
-    expect(rest.top - typing.top, moreOrLessEquals(40), reason: 'the bar gives its 40px to the page');
+    expect(
+      rest.top - typing.top,
+      moreOrLessEquals(kMinInteractiveDimension),
+      reason: 'the full toolbar goes to the page',
+    );
     expect(typing.bottom, moreOrLessEquals(844 - 300));
     expectSameBridge(tester, bridge, 'keyboard');
 
@@ -753,22 +760,22 @@ void main() {
     final alone = Rig(direct: phoneAssistant);
     await alone.controller.start();
     await pumpApp(tester, alone);
-    await tester.tap(find.byKey(const Key('start-direct')));
-    await tester.pumpAndSettle();
     await tester.tap(find.byKey(const Key('direct-openAiApi')));
     await tester.pumpAndSettle();
     await tester.enterText(find.byKey(const Key('direct-key')), 'sk-test-fake-key');
     await tester.tap(find.byKey(const Key('direct-save-key')));
     await tester.pumpAndSettle();
     final mine = tester.getRect(page);
-    expect(find.byTooltip('Open menu'), findsOneWidget);
+    final soloBridge = pageBridge(tester);
+    expect(find.byType(AppBar), findsNothing);
     tester.view.viewInsets = const FakeViewPadding(bottom: 300);
     await tester.pump();
     expect(find.byTooltip('Open menu'), findsNothing);
     expect(tester.getRect(page).top, moreOrLessEquals(59));
     tester.view.resetViewInsets();
     await tester.pump();
-    expect(find.byTooltip('Open menu'), findsOneWidget);
+    expect(find.byType(AppBar), findsNothing);
+    expectSameBridge(tester, soloBridge, 'typing did not recreate the single header');
     expect(tester.getRect(page), rectMoreOrLessEquals(mine));
   });
 

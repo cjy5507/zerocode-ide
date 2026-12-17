@@ -47,7 +47,7 @@ class _Dictation {
     if (request != null && !request.isCompleted) request.complete(words);
   }
 
-  static Future<String?> listen() async {
+  static Future<String?> listen(void Function(String)? preview) async {
     if (pending != null) return null;
     final request = pending = Completer<String?>();
     try {
@@ -61,10 +61,16 @@ class _Dictation {
       if (!ok || request.isCompleted) return null;
       await speech.listen(
         onResult: (result) {
-          if (result.finalResult && !request.isCompleted) request.complete(result.recognizedWords);
+          if (request.isCompleted || pending != request) return;
+          if (result.finalResult) {
+            request.complete(result.recognizedWords);
+          } else {
+            preview?.call(result.recognizedWords);
+          }
         },
         listenOptions: SpeechListenOptions(
           listenMode: ListenMode.dictation,
+          partialResults: true,
           cancelOnError: true,
           listenFor: maxUtterance,
         ),
@@ -89,6 +95,9 @@ class _Dictation {
 /// the contact list or calendar metadata to the PC. Sending text is a
 /// separate action through the paired bridge.
 class DeviceActions {
+  DeviceActions({this.previewSpeech});
+  final void Function(String)? previewSpeech;
+
   FlutterTts? _speaker;
   String? _voice;
   String? _number;
@@ -199,7 +208,7 @@ class DeviceActions {
       case DeviceAction.listen:
         await _speaker?.stop();
         if (issued != _generation) return _cancelled;
-        final words = (await _Dictation.listen())?.trim();
+        final words = (await _Dictation.listen(previewSpeech))?.trim();
         if (words == null || words.isEmpty) return _unavailable;
         return (status: 200, value: {'text': words});
       case DeviceAction.speak:

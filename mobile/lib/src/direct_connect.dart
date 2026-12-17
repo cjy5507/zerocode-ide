@@ -13,18 +13,15 @@ import 'words.dart';
 /// connections, and the PC. It opens by a swipe from the left edge or a
 /// tap on the route badge, and takes nothing from the bar above the page.
 class AppDrawer extends StatelessWidget {
-  const AppDrawer({super.key, required this.direct, required this.onShow, required this.pc, this.work = true});
+  const AppDrawer({super.key, required this.direct, required this.onShow, required this.pc});
 
   final DirectAssistantService direct;
 
   /// Shows `list` or `assistant` of the page, or `new`: the list with a new task begun.
   final ValueChanged<String> onShow;
 
-  /// The PC section: its route and the way to forget it, or a way to pair.
+  /// The PC section shows its route and the way to forget it.
   final Widget pc;
-
-  /// The page has PC work to show.
-  final bool work;
 
   @override
   Widget build(BuildContext context) {
@@ -44,17 +41,16 @@ class AppDrawer extends StatelessWidget {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Expanded(child: _rows(context, words, show)),
-            if (work)
-              Padding(
-                padding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
-                child: FilledButton.icon(
-                  key: const Key('drawer-new'),
-                  style: FilledButton.styleFrom(shape: const StadiumBorder()),
-                  onPressed: () => show('new'),
-                  icon: const Icon(Icons.add),
-                  label: Text(words('drawer.newTask')),
-                ),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
+              child: FilledButton.icon(
+                key: const Key('drawer-new'),
+                style: FilledButton.styleFrom(shape: const StadiumBorder()),
+                onPressed: () => show('new'),
+                icon: const Icon(Icons.add),
+                label: Text(words('drawer.newTask')),
               ),
+            ),
           ],
         ),
       ),
@@ -64,21 +60,18 @@ class AppDrawer extends StatelessWidget {
   Widget _rows(BuildContext context, Words words, void Function(String) show) => ListView(
     padding: const EdgeInsets.symmetric(vertical: 8),
     children: [
-      if (work)
-        ListTile(
-          leading: const Icon(Icons.view_list_outlined),
-          title: Text(words('drawer.work')),
-          onTap: () => show('list'),
-        ),
+      ListTile(
+        leading: const Icon(Icons.view_list_outlined),
+        title: Text(words('drawer.work')),
+        onTap: () => show('list'),
+      ),
       ListTile(
         leading: const Icon(Icons.chat_bubble_outline),
         title: Text(words('drawer.assistant')),
         onTap: () => show('assistant'),
       ),
-      // Paired, the PC's own agents answer in the assistant; the phone's
-      // connections below are for when the PC is off.
-      if (work) const _PcLinked(),
-      _Section(work ? words('drawer.aiAlone') : words('drawer.ai')),
+      const _PcLinked(),
+      _Section(words('drawer.aiAlone')),
       DirectConnections(direct: direct),
       _Section(words('drawer.pc')),
       Padding(padding: const EdgeInsets.symmetric(horizontal: 16), child: pc),
@@ -146,40 +139,68 @@ class _Section extends StatelessWidget {
 /// One row a provider: connected with its model, or how it signs in; a tap
 /// opens its sheet.
 class DirectConnections extends StatelessWidget {
-  const DirectConnections({super.key, required this.direct});
+  const DirectConnections({super.key, required this.direct, this.openChat});
 
   final DirectAssistantService direct;
+  // On the welcome screen, picking an account enters chat. In a drawer
+  // the same row opens its settings and leaves the current chat alone.
+  final ValueChanged<DirectProvider>? openChat;
+
+  static Future<void> show(BuildContext context, DirectAssistantService direct) => showModalBottomSheet<void>(
+    context: context,
+    showDragHandle: true,
+    isScrollControlled: true,
+    useSafeArea: true,
+    builder: (context) => SafeArea(
+      child: SingleChildScrollView(
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            _Section(Words.of(context)('drawer.ai')),
+            DirectConnections(direct: direct),
+          ],
+        ),
+      ),
+    ),
+  );
 
   @override
   Widget build(BuildContext context) {
     final words = Words.of(context);
     return ListenableBuilder(
       listenable: direct,
-      builder: (context, _) => Column(
-        children: [
-          for (final provider in DirectProvider.values)
-            ListTile(
-              key: Key('direct-${provider.name}'),
-              leading: Icon(
-                direct.credentials.containsKey(provider) ? Icons.check_circle_outline : Icons.add_circle_outline,
-              ),
-              title: Text(provider.label),
-              subtitle: Text(
-                switch (direct.credentials[provider]) {
-                  final credential? => [
-                    words('direct.connected'),
-                    modelName(credential),
-                    if (chosenEffort(credential) case final effort?) words('direct.effort.$effort'),
-                  ].join(' · '),
-                  null => words('direct.via.${provider.name}'),
+      builder: (context, _) {
+        final credentials = direct.credentials;
+        return Column(
+          children: [
+            for (final provider in DirectProvider.values)
+              ListTile(
+                key: Key('direct-${provider.name}'),
+                leading: credentials.containsKey(provider) ? const Icon(Icons.check_circle_outline) : null,
+                title: Text(provider.label, style: Theme.of(context).textTheme.titleMedium),
+                subtitle: Text(
+                  switch (credentials[provider]) {
+                    final credential? => [
+                      words('direct.connected'),
+                      modelName(credential),
+                      if (chosenEffort(credential) case final effort?) words('direct.effort.$effort'),
+                    ].join(' · '),
+                    null => words('direct.via.${provider.name}'),
+                  },
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                ),
+                trailing: const Icon(Icons.chevron_right),
+                onTap: () async {
+                  final open = openChat;
+                  final ready = open != null && credentials.containsKey(provider);
+                  if (!ready && await DirectConnectSheet.show(context, direct, provider) != true) return;
+                  open?.call(provider);
                 },
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
               ),
-              onTap: () => DirectConnectSheet.show(context, direct, provider),
-            ),
-        ],
-      ),
+          ],
+        );
+      },
     );
   }
 }
@@ -194,8 +215,8 @@ class DirectConnectSheet extends StatefulWidget {
   final DirectAssistantService direct;
   final DirectProvider provider;
 
-  static Future<void> show(BuildContext context, DirectAssistantService direct, DirectProvider provider) =>
-      showModalBottomSheet<void>(
+  static Future<bool?> show(BuildContext context, DirectAssistantService direct, DirectProvider provider) =>
+      showModalBottomSheet<bool>(
         context: context,
         isScrollControlled: true,
         showDragHandle: true,
@@ -244,6 +265,7 @@ class _DirectConnectSheetState extends State<DirectConnectSheet> {
   }
 
   Future<void> _run(Future<void> Function() step) async {
+    if (_busy) return;
     setState(() {
       _busy = true;
       _problem = null;
@@ -256,14 +278,17 @@ class _DirectConnectSheetState extends State<DirectConnectSheet> {
       problem = switch (error.code) {
         'cancelled' => words('direct.cancelled'),
         'no-client' => words('direct.noGoogleClient'),
+        'timeout' || 'invalid_grant' => words('direct.expired'),
+        'network' => words('direct.network'),
+        'denied' || 'ineligible' => words('direct.denied'),
         _ => words('direct.failed'),
       };
     } catch (_) {
       problem = words('direct.failed');
     }
-    if (!mounted) return;
+    if (!mounted || ModalRoute.of(context)?.isCurrent != true) return;
     if (problem == null) {
-      Navigator.of(context).pop();
+      Navigator.of(context).pop(_connected == null);
       return;
     }
     setState(() {
@@ -272,7 +297,11 @@ class _DirectConnectSheetState extends State<DirectConnectSheet> {
     });
   }
 
-  Future<void> _signedIn(Future<OAuthCredential> credential) async => widget.direct.connect(await credential);
+  Future<void> _signedIn(Future<OAuthCredential> credential) async {
+    final result = await credential;
+    if (!mounted || ModalRoute.of(context)?.isCurrent != true || (_cancel?.isCancelled ?? false)) return;
+    await widget.direct.connect(result);
+  }
 
   /// OpenAI's device code: the code shows here to copy, the page opens on a
   /// tap, and the phone waits until it is entered, cancelled or expired.
@@ -286,6 +315,7 @@ class _DirectConnectSheetState extends State<DirectConnectSheet> {
         if (mounted) setState(() => _device = device);
         await _signedIn(flows.openAiDevice(device, cancel));
       } finally {
+        _cancel = null;
         if (mounted) setState(() => _device = null);
       }
     });
@@ -508,6 +538,11 @@ class _DirectConnectSheetState extends State<DirectConnectSheet> {
                   ),
                 ],
               ],
+              if (_busy && _device == null)
+                Padding(
+                  padding: const EdgeInsets.only(top: 12),
+                  child: LinearProgressIndicator(semanticsLabel: words('page.loading')),
+                ),
               if (_problem case final problem?)
                 Padding(
                   padding: const EdgeInsets.only(top: 12),

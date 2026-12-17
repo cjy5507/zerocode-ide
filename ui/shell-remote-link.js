@@ -270,44 +270,74 @@ function remoteLinkWaitingNode(row, device) {
   const label = t("settings.remoteLink.reapprove", "다시 승인");
   actions.append(integrationActionButton("remote-link-reapprove", label, remoteLinkBusy, async () => {
     const started = handNow();
-    if (await askConfirm({
-      title: t("settings.remoteLink.reapproveTitle", "{{name}}의 연결을 읽기 전용으로 다시 승인할까요?", { name: device.name }),
-      body: t("settings.remoteLink.reapproveBody", "이 폰은 읽기 전용으로만 다시 연결됩니다. 질문 답, 봇 승인, 작업 지시는 돌아오지 않으니 필요하면 따로 허용하세요. 내 폰이 맞을 때만 승인하세요."),
-      detail: t("settings.remoteLink.reapproveWhich", "이 기기: {{tag}}", { tag: remoteLinkDeviceTag(device) }),
-      confirm: label,
-      deny: t("app.cancel", "취소"),
-      cancel: false,
-      initial: null,
-    }) !== true) return;
+    if (!await remoteLinkConfirmAccess(device,
+      t("settings.remoteLink.reapproveTitle", "{{name}}의 연결을 읽기 전용으로 다시 승인할까요?", { name: device.name }),
+      t("settings.remoteLink.reapproveBody", "이 폰은 읽기 전용으로 다시 연결됩니다. 이전 권한은 복구되지 않습니다. 내 폰이 맞을 때만 승인하세요."),
+      label) || !row.isConnected) return;
     const hand = flowHand(started);
-    void remoteLinkPress(
-      "phone_link_set_device_can_answer",
-      { id: device.id, canAnswer: false, reapprove: true },
-      hand,
-    );
+    void remoteLinkPress("phone_link_reapprove", { id: device.id }, hand);
   }), remoteLinkRevokeButton(device));
   row.append(summary, why, actions);
   return row;
 }
 
-// These grants last only for this device and this run. Older PCs that
-// supplied neither field keep their original controls.
-function remoteLinkAccessButton(device, access, on, enable, disable, description) {
-  const label = on ? disable : enable;
-  return integrationActionButton(`remote-link-${access}`, label, remoteLinkBusy, async () => {
+// One press, one native change. A partially authorized older phone never
+// becomes fully authorized because the renderer inferred it from old bits.
+function remoteLinkLimited(device) {
+  return !device.mobileAccess && (device.canAnswer || device.canInstruct || device.canReview || device.canStart || device.canAssist);
+}
+
+async function remoteLinkConfirmAccess(device, title, body, confirm) {
+  return await askConfirm({
+    title, body, confirm,
+    detail: t("settings.remoteLink.reapproveWhich", "이 기기: {{tag}}", { tag: remoteLinkDeviceTag(device) }),
+    deny: t("app.cancel", "취소"),
+    cancel: false,
+    initial: null,
+  }) === true;
+}
+
+function remoteLinkMobileAccess(device, actions) {
+  const on = device.mobileAccess === true;
+  const partial = remoteLinkLimited(device);
+  const label = document.createElement("label");
+  label.className = "settings-check remote-link-access";
+  const check = document.createElement("input");
+  check.type = "checkbox";
+  check.checked = on;
+  check.indeterminate = !!partial;
+  check.disabled = remoteLinkBusy || (!on && !remoteLinkStatus.enabled);
+  const text = document.createElement("span");
+  text.className = "settings-label";
+  say(text, () => t("settings.remoteLink.mobileAccess", "모바일 전체 권한"));
+  const change = (allowed, hand, access = "mobile") => remoteLinkPress(
+    "phone_link_set_device_access", { id: device.id, access, allowed }, hand);
+  check.addEventListener("click", async (event) => {
+    // The native reply owns the check, including cancellation or a failed save.
+    event.preventDefault();
     const started = handNow();
-    if (!on && await askConfirm({
-      title: label,
-      body: description,
-      detail: t("settings.remoteLink.instructWhich", "이 기기: {{tag}}", { tag: remoteLinkDeviceTag(device) }),
-      confirm: label,
-      deny: t("app.cancel", "취소"),
-      cancel: false,
-      initial: null,
-    }) !== true) return;
-    const hand = on ? started : flowHand(started);
-    void remoteLinkPress("phone_link_set_device_access", { id: device.id, access, allowed: !on }, hand);
+    if (on) return change(false, started);
+    if (!await remoteLinkConfirmAccess(device,
+      t("settings.remoteLink.mobileTitle", "{{name}}에 모바일 전체 권한을 허용할까요?", { name: device.name }),
+      t("settings.remoteLink.mobileBody", "이 폰에서 대화·코드·도구 결과를 보고 질문 답변, 봇 승인, 작업 지시와 PC 조작 중지, 새 작업, 개인 비서를 쓸 수 있습니다. 비서는 폰에서 허용한 일정·위치·메모 등을 사용할 수 있습니다. 열린 프로젝트와 추가한 폴더에서 폴더를 만들고 PC의 권한으로 에이전트를 실행합니다. 통화 서비스가 설정돼 있으면 폰에서 확인 후 AI 전화도 한 번 시도할 수 있습니다. AI와 통신 요금이 발생할 수 있습니다. 연결을 끄거나 PC 앱을 닫으면 권한이 끝납니다."),
+      t("settings.remoteLink.mobileAllow", "이번 실행 동안 허용")) || !check.isConnected) return;
+    await change(true, flowHand(started));
   });
+  label.append(check, text);
+  actions.append(label);
+  // A one-use call may be spent after a timeout. Keep the conversation
+  // intact and never redial or renew it on a status refresh.
+  if (on && device.canCall === false) {
+    const again = t("settings.remoteLink.callAgain", "AI 전화 1회 추가");
+    actions.append(integrationActionButton("remote-link-call-again", again, remoteLinkBusy, async () => {
+      const started = handNow();
+      if (!await remoteLinkConfirmAccess(device, again,
+        t("settings.remoteLink.callAgainBody", "이전 발신 결과를 먼저 확인하세요. 이 폰에서 번호와 용건을 확인하면 AI 전화를 한 번 더 시도할 수 있습니다. 통신 요금과 AI 사용료가 발생할 수 있습니다."), again) || !check.isConnected) return;
+      await change(true, flowHand(started), "call");
+    }));
+  }
+  if (partial) actions.append(integrationActionButton("remote-link-limit-off",
+    t("settings.remoteLink.clearLegacy", "기존 권한 해제"), remoteLinkBusy, () => change(false, handNow())));
 }
 
 function remoteLinkTaskOpened({ term, agent, worktree, started }) {
@@ -321,7 +351,6 @@ function remoteLinkTaskOpened({ term, agent, worktree, started }) {
 }
 
 function remoteLinkDeviceNode(device) {
-  const instructs = device.canInstruct === true;
   const row = document.createElement("div");
   row.className = "integration-site";
   row.dataset.deviceId = device.id;
@@ -339,97 +368,24 @@ function remoteLinkDeviceNode(device) {
     device.push
       ? t("settings.remoteLink.pushOn", "알림 켜짐")
       : t("settings.remoteLink.pushOff", "알림 꺼짐"),
-    device.canAnswer
-      ? t("settings.remoteLink.canAnswerOn", "질문 답 허용")
-      : t("settings.remoteLink.canAnswerOff", "질문 답 안 함"),
-    // A bot's approval is a grant only an answering phone can hold.
-    ...(device.canAnswer
-      ? [device.canApproveBots
-        ? t("settings.remoteLink.canApproveBotsOn", "봇 1회 승인 허용")
-        : t("settings.remoteLink.canApproveBotsOff", "봇 승인 안 함")]
-      : []),
-    instructs
-      ? t("settings.remoteLink.canInstructOn", "작업 지시 허용(이번 실행만)")
-      : t("settings.remoteLink.canInstructOff", "작업 지시 안 함"),
+    device.mobileAccess
+      ? t("settings.remoteLink.mobileOn", "전체 허용 · 이번 실행만")
+      : remoteLinkLimited(device)
+        ? t("settings.remoteLink.mobilePartial", "기존 권한만 허용")
+        : t("settings.remoteLink.mobileOff", "읽기 전용"),
     ...(device.canStart ? device.parents ?? [] : []),
   ].join(" · "));
   row.appendChild(summary);
   const actions = document.createElement("div");
   actions.className = "integration-site-actions";
-  if (typeof device.canReview === "boolean") {
-    actions.appendChild(remoteLinkAccessButton(device, "review", device.canReview,
-      t("settings.remoteLink.allowReview", "작업 내역 허용"),
-      t("settings.remoteLink.stopReview", "작업 내역 끄기"),
-      t("settings.remoteLink.reviewBody", "이번 실행 동안 이 창과 공유를 켠 Orca의 작업 제목, 대화, 도구 실행 결과와 코드 변경을 이 폰에 보여 줍니다. 민감한 프로젝트 내용이 포함될 수 있습니다. 작업 지시는 별도로 허용합니다.")));
-  }
-  if (typeof device.canAssist === "boolean") {
-    actions.appendChild(remoteLinkAccessButton(device, "assistant", device.canAssist,
-      t("settings.remoteLink.allowAssistant", "개인 비서 허용"),
-      t("settings.remoteLink.stopAssistant", "개인 비서 끄기"),
-      t("settings.remoteLink.assistantBody", "이번 실행 동안 이 폰이 PC의 AI 계정으로 별도 대화를 열 수 있습니다. 확인해서 보낸 음성 인식문과 요청이 선택한 AI에 전달되며 사용량이 차감될 수 있습니다. 폰의 기기 권한은 따로 확인합니다.")));
-  }
-  if (typeof device.canCall === "boolean") {
-    actions.appendChild(remoteLinkAccessButton(device, "call", device.canCall,
-      t("settings.remoteLink.allowCall", "AI 전화 1회 허용"),
-      t("settings.remoteLink.stopCall", "AI 전화 허용 취소"),
-      t("settings.remoteLink.callBody", "이 폰에서 확인한 번호와 용건을 OpenClaw 통화 서비스에 전달합니다. 설정한 실시간 AI가 상대방과 대화합니다. 통신사 요금과 AI 사용료가 발생할 수 있습니다. 발신 시도 한 번에만 적용됩니다.")));
-  }
-  actions.appendChild(integrationActionButton(
-    "remote-link-can-answer",
-    device.canAnswer
-      ? t("settings.remoteLink.disallowAnswer", "질문 답 끄기")
-      : t("settings.remoteLink.allowAnswer", "질문 답 허용"),
-    remoteLinkBusy,
-    () => void remoteLinkPress(
-      "phone_link_set_device_can_answer",
-      { id: device.id, canAnswer: !device.canAnswer },
-      handNow(),
-    ),
-  ));
-  if (device.canAnswer) {
-    actions.appendChild(integrationActionButton(
-      "remote-link-can-approve-bots",
-      device.canApproveBots
-        ? t("settings.remoteLink.disallowBotApproval", "봇 승인 끄기")
-        : t("settings.remoteLink.allowBotApproval", "봇 1회 승인 허용"),
-      remoteLinkBusy,
-      () => void remoteLinkPress(
-        "phone_link_set_device_can_answer",
-        { id: device.id, canAnswer: true, canApproveBots: !device.canApproveBots },
-        handNow(),
-      ),
-    ));
-  }
-  const grant = instructs
-    ? t("settings.remoteLink.disallowInstruct", "작업 지시 끄기")
-    : t("settings.remoteLink.allowInstruct", "작업 지시 허용");
-  actions.appendChild(integrationActionButton("remote-link-can-instruct", grant, remoteLinkBusy, async () => {
-    const started = handNow();
-    if (!instructs && await askConfirm({
-      title: t("settings.remoteLink.instructTitle", "{{name}}에 작업 지시를 허용할까요?", { name: device.name }),
-      body: t("settings.remoteLink.instructBody", "이 폰이 에이전트에게 작업을 지시하고 이 PC의 Computer Use를 모두 멈출 수 있습니다. 화면 공유와 민감한 확인은 이 PC에서만 합니다. 답·봇 승인과 별개이며 ZeroCode를 다시 시작하면 꺼집니다."),
-      detail: t("settings.remoteLink.instructWhich", "이 기기: {{tag}}", { tag: remoteLinkDeviceTag(device) }),
-      confirm: grant,
-      deny: t("app.cancel", "취소"),
-      cancel: false,
-      initial: null,
-    }) !== true) return;
-    const hand = instructs ? started : flowHand(started);
-    void remoteLinkPress("phone_link_set_device_can_instruct", { id: device.id, canInstruct: !instructs }, hand);
-  }));
-  if (instructs && typeof device.canStart === "boolean") {
-    actions.appendChild(remoteLinkAccessButton(device, "start", device.canStart,
-      t("settings.remoteLink.allowStart", "새 작업 허용"),
-      t("settings.remoteLink.stopStart", "새 작업 끄기"),
-      t("settings.remoteLink.startBody", "이번 실행 동안 이 폰이 열린 프로젝트와 여기서 추가한 폴더 안에서 하위 폴더를 보고 만들며 PC의 에이전트를 실행할 수 있습니다. 에이전트는 PC에 설정된 권한을 사용하며 사용료가 발생할 수 있습니다.")));
-    if (device.canStart) {
-      const parent = (clear, label) => integrationActionButton(
-        clear ? "remote-link-clear" : "remote-link-parent", label, remoteLinkBusy,
-        () => void remoteLinkPress("phone_link_choose_parent", { id: device.id, clear }, handNow()));
-      actions.appendChild(parent(false, t("settings.remoteLink.addParent", "상위 폴더 허용")));
-      if (device.parents?.length) actions.appendChild(parent(true,
-        t("settings.remoteLink.clearParents", "추가 폴더 허용 취소")));
-    }
+  remoteLinkMobileAccess(device, actions);
+  if (device.canStart) {
+    const parent = (clear, label) => integrationActionButton(
+      clear ? "remote-link-clear" : "remote-link-parent", label, remoteLinkBusy,
+      () => void remoteLinkPress("phone_link_choose_parent", { id: device.id, clear }, handNow()));
+    actions.appendChild(parent(false, t("settings.remoteLink.addParent", "상위 폴더 허용")));
+    if (device.parents?.length) actions.appendChild(parent(true,
+      t("settings.remoteLink.clearParents", "추가 폴더 허용 취소")));
   }
   actions.appendChild(remoteLinkRevokeButton(device));
   row.appendChild(actions);
@@ -592,7 +548,7 @@ function paintRemoteLink() {
 
 
 /* `hand` is the press's own (shell-boot.js `handNow`), taken where the press
- * is answered: these five commands are the person's alone. */
+ * is answered: these commands are the person's alone. */
 async function remoteLinkPress(command, args, hand, turningOff = false) {
   if (remoteLinkBusy) return;
   remoteLinkBusy = true;
@@ -622,7 +578,9 @@ async function remoteLinkPress(command, args, hand, turningOff = false) {
         ? t("settings.remoteLink.offUnsaved", "이 PC가 모바일 앱 연결을 끈 것을 기록하지 못했습니다. 디스크와 OS 자격증명 저장소에 쓸 수 있는지 확인한 뒤, 연결을 다시 켰다가 끄세요.")
         : t("settings.remoteLink.trustUnsaved", "이 변경을 저장했는지 확인하지 못했습니다. ZeroCode를 다시 시작하면 이전 권한이 남을 수 있으니, 디스크와 OS 자격증명 저장소에 쓸 수 있는지 확인한 뒤 다시 적용하세요.");
     } else {
-      remoteLinkError = REMOTE_LINK_TLS_REFUSALS.has(code) ? words(code) : String(error);
+      remoteLinkError = code === "phone_link_access_unavailable"
+        ? t("settings.remoteLink.mobileFailed", "권한을 바꾸지 못했습니다. 연결 상태와 기기를 새로 확인하세요.")
+        : REMOTE_LINK_TLS_REFUSALS.has(code) ? words(code) : String(error);
     }
   }
   remoteLinkBusy = false;

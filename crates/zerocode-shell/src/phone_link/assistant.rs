@@ -556,6 +556,18 @@ impl std::fmt::Debug for Slot {
 }
 
 impl Slot {
+    /// A configured gateway gives this device a single attempt, even if
+    /// the assistant is chosen later. A selection cannot mint another.
+    pub fn mobile(call_provider: Option<String>) -> Self {
+        Self {
+            selected: Mutex::new(Selection {
+                call_provider,
+                ..Selection::default()
+            }),
+            providers: OnceLock::new(),
+        }
+    }
+
     pub fn call_permission(&self) -> Option<bool> {
         let selected = self.selected.try_lock().ok()?;
         selected.agent.as_ref()?;
@@ -568,11 +580,18 @@ impl Slot {
         Some(selected.call_provider.is_some())
     }
 
+    pub fn renew_call(&self) -> bool {
+        let Some(provider) = voice::provider() else {
+            return false;
+        };
+        self.set_call_provider(Some(provider))
+    }
+
     pub fn set_call_provider(&self, provider: Option<String>) -> bool {
         let Ok(mut selected) = self.selected.try_lock() else {
             return false;
         };
-        if selected.agent.is_none() || selected.in_call() {
+        if selected.agent.is_none() || selected.in_call() || selected.call_provider.is_some() {
             return false;
         }
         selected.call_provider = provider;
@@ -638,6 +657,7 @@ impl Slot {
                 }
                 *selected = Selection {
                     agent,
+                    call_provider: selected.call_provider.take(),
                     tunings: std::mem::take(&mut selected.tunings),
                     persona: selected.persona.take(),
                     ..Selection::default()

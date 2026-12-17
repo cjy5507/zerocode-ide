@@ -141,10 +141,10 @@
   const appWaiting = new Map();
   let appAsked = 0;
 
-  function appApi(method, path, body) {
+  function appApi(method, path, body, preview) {
     return new Promise((resolve) => {
       const id = ++appAsked;
-      appWaiting.set(id, { resolve, timer: setTimeout(() => appSettle(id, 0, null), APP_REPLY_MS) });
+      appWaiting.set(id, { resolve, preview, timer: setTimeout(() => appSettle(id, 0, null), APP_REPLY_MS) });
       try {
         bridge.postMessage(JSON.stringify({ id, method, path, body: body ?? null }));
       } catch {
@@ -156,6 +156,12 @@
   function appSettle(id, status, value) {
     const waiting = appWaiting.get(id);
     if (!waiting) return;
+    // The installed app may preview words while a local listen is pending.
+    // Keep its original timeout and deliver only the final answer to await.
+    if (status === 102 && waiting.preview) {
+      if (typeof value?.partial === "string") waiting.preview(value.partial);
+      return;
+    }
     appWaiting.delete(id);
     clearTimeout(waiting.timer);
     waiting.resolve({ status, value });
@@ -1253,7 +1259,7 @@
     root: el("phone-groups"), t, lang, ago, clock, drafts, orders, keyOf, pollMs: POLL_MS,
     questionCard, sendOrder, orderFault, instructBytes: INSTRUCT_BYTES, cuTargets, requestId, refresh, supportsWork,
     isOffline: () => !el("phone-list-error").hidden,
-    device: bridge ? (action, body) => appApi("DEVICE", action, body) : null,
+    device: bridge ? (action, body, preview) => appApi("DEVICE", action, body, preview) : null,
     invalidate: (pane, revoked) => {
       // An in-flight list must not restore a withdrawn grant. Discard the
       // visible preview even if the subsequent refresh goes offline.

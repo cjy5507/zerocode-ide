@@ -91,12 +91,32 @@ class PhoneBridge {
   final Set<int> _inFlight = {};
   bool _closed = false;
   OnDevice? onDevice;
+  int? _listening;
+
+  /// An interim transcript belongs only to the outstanding local listen.
+  /// 102 is informational. It neither completes the request nor enters a
+  /// message, a log, or a request to the PC.
+  void previewSpeech(String words) {
+    final id = _listening;
+    if (id != null && _inFlight.contains(id)) _answer(id, 102, {'partial': words});
+  }
+
+  /// Opens native account management. The page cannot choose a provider,
+  /// pass credentials or see the result of a login.
+  Future<void> Function()? openAccounts;
+
+  /// Only a standalone page can return to the start screen.
+  void Function()? onHome;
+  bool _accountsOpen = false;
 
   bool get isClosed => _closed;
 
   void close() {
     _closed = true;
     onDevice = null;
+    _listening = null;
+    openAccounts = null;
+    onHome = null;
     _inFlight.clear();
   }
 
@@ -120,6 +140,22 @@ class PhoneBridge {
         ? DeviceAction.values.where((one) => one.name == path).firstOrNull
         : null;
     final known = request.keys.every(const {'id', 'method', 'path', 'body'}.contains);
+    final localControl = known && method == 'DEVICE' && body == null;
+    if (localControl && path == 'home' && onHome != null) {
+      _answer(id, 204, null);
+      onHome!();
+      return;
+    }
+    if (localControl && path == 'accounts' && openAccounts != null) {
+      if (_accountsOpen || _inFlight.length >= maxInFlight) {
+        _answer(id, 409, null);
+        return;
+      }
+      _accountsOpen = true;
+      unawaited(Future.sync(openAccounts!).catchError((Object _) {}).whenComplete(() => _accountsOpen = false));
+      _answer(id, 200, null);
+      return;
+    }
     if (!known ||
         method is! String ||
         path is! String ||
@@ -139,6 +175,14 @@ class PhoneBridge {
       _answer(id, 0, null);
       return;
     }
+    if (action == DeviceAction.listen) {
+      if (_listening != null) {
+        _answer(id, 409, null);
+        return;
+      }
+      _listening = id;
+    }
+    if (action == DeviceAction.cancel) _listening = null;
     _inFlight.add(id);
     unawaited(_forward(id, method, path, sent, action, local));
   }
@@ -162,6 +206,7 @@ class PhoneBridge {
     } catch (error) {
       failure = error;
     }
+    if (_listening == id) _listening = null;
     if (_closed || !_inFlight.remove(id)) return;
     if (action != null || local != null) {
       _answer(id, reply?.status ?? 0, reply?.value);
