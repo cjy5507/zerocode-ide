@@ -3822,6 +3822,7 @@ registerI18nCatalog("ja", {
     "settings.permissions.confirmTitle": "閉じる・削除する前に確認",
     "settings.permissions.details": "詳細設定",
     "settings.permissions.moved": "これらの権限は「権限」タブの詳細設定で変えます。",
+    "settings.permissions.movedTab": "アクセス権限と安全ガードは「権限」タブで変えます。",
     "settings.permissions.open": "権限を開く",
     "settings.permissions.access": "開発ツールのアクセス",
     "settings.permissions.accessHint": "このウインドウ（ZeroCode）がターミナルから起動したツールの責任プロセスなので、以下はウインドウ自身の状態であり、ツールはそれを引き継ぎます。拒否は今このプロセスが使えないという意味で、不明はmacOSが何も答えない場所です。",

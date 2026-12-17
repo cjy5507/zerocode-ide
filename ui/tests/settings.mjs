@@ -5148,7 +5148,7 @@ await test("Orca 1.4.180 settings parity is a versioned pane contract, not a men
   return `${mapped.length}/${ORCA_SETTINGS_CONTRACT.panes.length} panes have real ZeroCode owners`;
 });
 
-await test("Computer Use owns permissions, skill setup, and built-in routing on one live pane", async () => {
+await test("Computer Use's helper access stands on the Permissions tab, its skill setup and routing on its own pane", async () => {
   const from = backend.calls.length;
   await openSettings(pageA, "computer-use");
   await backend.waitForCall("A", "computer_use_permission_status", from);
@@ -5190,6 +5190,8 @@ await test("Computer Use owns permissions, skill setup, and built-in routing on 
     );
   }
 
+  // The helper's two grants stand on the Permissions tab beside the window's own.
+  await openSettings(pageA, "permissions");
   assertEqual(await pageA.locator('[data-permission-check]').count(), 2, "both permission rows need a recheck button");
   assertEqual(await pageA.locator('[data-permission-reset]').count(), 2, "both permission rows need a targeted reset");
   let askedAt = backend.calls.length;
@@ -5223,6 +5225,7 @@ await test("Computer Use owns permissions, skill setup, and built-in routing on 
   );
 
   // The typed npx road is the second button now; the first installs in-app.
+  await openSettings(pageA, "computer-use");
   askedAt = backend.calls.length;
   const expectedTerm = backend.nextTerm + 1;
   await pageA.click("#computer-use-skill-install-terminal");
@@ -5264,7 +5267,7 @@ await test("Computer Use's TCC rows say one of four grants in five languages and
   const previousLocale = backend.settings.locale;
   try {
     const from = backend.calls.length;
-    await openSettings(pageA, "computer-use");
+    await openSettings(pageA, "permissions");
     await pageA.click("#computer-use-refresh");
     await backend.waitForCall("A", "computer_use_permission_status", from);
     await pageA.waitForFunction(
@@ -6639,7 +6642,7 @@ await test("Computer Use on Windows reads ready and offers no permission door to
   }));
   try {
     const from = backend.calls.length;
-    await openSettings(pageA, "computer-use");
+    await openSettings(pageA, "permissions");
     await backend.waitForCall("A", "computer_use_permission_status", from);
     const refreshedAt = backend.calls.length;
     await pageA.click("#computer-use-refresh");

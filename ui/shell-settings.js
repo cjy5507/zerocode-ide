@@ -90,6 +90,7 @@ const PANE_OF = {
   // The Permissions tab's fold holds these (t-193518); landing opens it.
   "computer-live-reflex": "permissions",
   "computer-shared-desktop": "permissions",
+  "computer-use-refresh": "permissions",
   "computer-share-required": "permissions",
   "computer-desk-guard": "permissions",
   "agent-permission-choice": "permissions",

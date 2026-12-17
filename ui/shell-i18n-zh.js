@@ -3822,6 +3822,7 @@ registerI18nCatalog("zh", {
     "settings.permissions.confirmTitle": "关闭或删除前询问",
     "settings.permissions.details": "细项调整",
     "settings.permissions.moved": "这些权限在「权限」标签页的细项调整中更改。",
+    "settings.permissions.movedTab": "访问权限和安全防护在「权限」标签页中更改。",
     "settings.permissions.open": "打开权限",
     "settings.permissions.access": "开发工具访问权限",
     "settings.permissions.accessHint": "此窗口（ZeroCode）是其终端所启动工具的责任进程，因此以下是窗口自身的状态，工具会继承它们。“拒绝”表示此进程当前无法使用，“未知”表示 macOS 在此不给出答案。",
