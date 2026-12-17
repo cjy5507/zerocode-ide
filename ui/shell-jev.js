@@ -643,13 +643,15 @@ function jevUnanswered(held) {
   return misses * 2 > week.rows ? misses : null;
 }
 
-/* Whether the mode zo names for a feature, for the folder it counted, asks:
- * for a person's own decisions it is the lower of their switch and their own
- * modes, which the settings answer cannot say. Read among the modes the
- * feature offers; a zo that names none leaves the switch to say it. */
+/* Whether zo names an eligible, asking mode for a feature in the folder it
+ * counted: custom decisions require an explicit asking mode in the summary
+ * (the card does not load their store), while built-ins require registration
+ * and preserve older summaries that name no mode. */
 function jevZoAsks(seat, held) {
   const named = held?.mode ? seat.modes?.find((choice) => choice.mode === held.mode) : null;
-  return named?.asks !== false;
+  return seat.id === jevCustomRules()?.feature
+    ? named?.asks === true
+    : Boolean(seat.registered) && named?.asks !== false;
 }
 
 /* Whether a recording feature was measured and held under a line of its own
@@ -680,7 +682,6 @@ function paintJevStandings(root = document) {
   const heldOf = new Map((jevNumbers ?? []).map((held) => [held.id, held]));
   const rows = [];
   for (const seat of typesafeState.switches ?? []) {
-    if (!seat.registered && !(seat.id === jevCustomRules()?.feature && jevCustom?.decisions?.length)) continue;
     const choice = jevSeatChoice(typesafeState, seat.id);
     const held = heldOf.get(seat.id);
     if (!choice?.asks || !held || !jevZoAsks(seat, held)) continue;
@@ -781,7 +782,7 @@ function buildJevView() {
   // The settings card's switch, worn over the table (§6.1).
   const mirror = jevSwitchMirror();
   if (mirror) {
-    mirror.querySelector("[data-jev-switch-row]")?.append(jevCustomGuide(), jevLinkPicker());
+    mirror.querySelector("[data-jev-switch-row]")?.append(jevCustomGuide());
     root.append(mirror);
   }
 
@@ -1191,7 +1192,6 @@ function jevOption(label, value) {
 function jevLinkPicker() {
   const select = jevNode("select", "btn jev-link-picker");
   select.dataset.jevRegister = "";
-  select.hidden = true;
   select.addEventListener("change", () => {
     const id = select.value;
     select.value = "";
@@ -1201,11 +1201,17 @@ function jevLinkPicker() {
 }
 
 function paintJevLinks(view, registered) {
-  const select = view.querySelector("[data-jev-register]");
-  if (!select) return;
+  const existing = view.querySelector("[data-jev-register]");
   const available = (typesafeState?.switches ?? []).filter((row) => row.registerable && !registered.includes(row.id));
-  select.hidden = !available.length;
-  if (select.hidden || !jevMoved(select, jevLanguage(), ...available.map((row) => row.id))) return;
+  if (!available.length) {
+    existing?.remove();
+    return;
+  }
+  const row = view.querySelector("[data-jev-switch-row]");
+  if (!row) return;
+  const select = existing ?? jevLinkPicker();
+  if (select.parentElement !== row) row.append(select);
+  if (!jevMoved(select, jevLanguage(), ...available.map((row) => row.id))) return;
   const label = t("jev.link.select", "IDE 이벤트 연결");
   select.setAttribute("aria-label", label);
   select.replaceChildren(jevOption(label, ""), ...available.map((row) => jevOption(jevBuiltinDefaultName(row.id), row.id)));
@@ -5155,7 +5161,19 @@ async function openJevBuiltinEditor(id, opener, creating = false) {
   el("jev-builtin-status").classList.remove("is-error");
   el("jev-builtin-unsaved").hidden = true;
   paintJevBuiltinEditor();
-  showModal(el("jev-builtin-scrim"), { opener, animated: true });
+  const view = opener?.closest?.(".jev-view") ?? null;
+  showModal(el("jev-builtin-scrim"), {
+    opener,
+    animated: true,
+    fallback: creating && view
+      ? () => [
+        view.querySelector(`[data-jev-dash-row="${id}"] [data-jev-builtin-edit]`),
+        view.querySelector("[data-jev-switch]"),
+        view.querySelector("[data-jev-connection-check]"),
+        view.querySelector(".jev-refresh"),
+      ].find(modalFocusReady) ?? null
+      : null,
+  });
   try {
     const definition = await invoke("builtin_decision_definition", { id });
     if (jevBuiltinEditor !== editor) return;

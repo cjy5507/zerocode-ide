@@ -4445,6 +4445,16 @@ export async function testJevBuiltinDecisions(browser, origin, ok) {
       return { deleted: say(id).includes(name), kept: say(other).includes(jevSeatName(other)) };
     }, { id: gone, name: goneName, other: "recall" });
     ok("the settings line on the last request does not name a deleted decision, and still names a kept one", !lastRequest.deleted && lastRequest.kept, JSON.stringify(lastRequest));
+    const pickerReady = await page.evaluate((id) => {
+      const view = document.querySelector("#jev-view");
+      const pickers = [...view.querySelectorAll("[data-jev-register]")];
+      return {
+        inSwitchRow: pickers.length === 1 && pickers[0].parentElement?.matches("[data-jev-switch-row]") === true,
+        hasOption: pickers[0] ? [...pickers[0].options].some((option) => option.value === id) : false,
+      };
+    }, gone);
+    ok("deleting a registerable event mounts the registration picker in the switch row with that event",
+      pickerReady.inSwitchRow && pickerReady.hasOption, JSON.stringify(pickerReady));
     await page.locator("#jev-view [data-jev-register]").selectOption(gone);
     await page.waitForFunction(() => !el("jev-builtin-name").disabled);
     ok("a fresh event registration has no previous wording and no preset question",
@@ -4455,8 +4465,23 @@ export async function testJevBuiltinDecisions(browser, origin, ok) {
     const levels = page.locator("#jev-builtin-form [data-jev-question-criterion]");
     for (let index = 0; index < await levels.count(); index++) await levels.nth(index).fill(`사용자 기준 ${index + 1}`);
     await save();
+    const afterRegister = await page.evaluate((id) => {
+      const view = document.querySelector("#jev-view");
+      const now = document.activeElement;
+      return {
+        selects: view.querySelectorAll("select").length,
+        pickers: view.querySelectorAll("[data-jev-register]").length,
+        focusInView: Boolean(now?.closest("#jev-view")),
+        focusOnCreatedEdit: Boolean(now?.matches(`[data-jev-dash-row="${id}"] [data-jev-builtin-edit]`)),
+        focusReady: Boolean(now) && !now.matches(":disabled") && !now.closest("[hidden]"),
+      };
+    }, gone);
     ok("the new binding starts recording and has no restore action", await page.evaluate((id) =>
       window.__JEV__.builtin.saved[id]?.mode === "shadow" && window.__JEV__.builtin.calls.at(-1).action === "register", gone));
+    ok("registering the last available event removes the registration picker and keeps focus in the view",
+      afterRegister.selects === 0 && afterRegister.pickers === 0
+        && afterRegister.focusInView && afterRegister.focusOnCreatedEdit && afterRegister.focusReady,
+      JSON.stringify(afterRegister));
     await open("command_guard");
     await page.locator('#jev-builtin-form [data-jev-input-preview] > summary').click();
     await page.waitForSelector('[data-preview-type="noul"]');
