@@ -50,6 +50,11 @@ pub(super) fn providers(include: impl Fn(&str) -> bool) -> Vec<Provider> {
 /// Extra space only for a single, user-selected JPEG. The text limit stands.
 pub(super) const MAX_PHOTO_BASE64: usize = 512 * 1024;
 
+/// A message's longest text as it travels at worst: JSON writes a quote or a
+/// backslash twice and wraps the text in two quotes (`protocol.dart`
+/// `maxAssistantTextWire`).
+pub(super) const MAX_TEXT_WIRE: usize = 2 * instruction::MAX_TEXT_BYTES + 2;
+
 pub(crate) struct Photo {
     _dir: tempfile::TempDir,
     path: PathBuf,
@@ -296,6 +301,11 @@ pub(super) enum Request {
     Cancel {
         key: String,
     },
+    /// The page names its assistant itself where no phone app answers it.
+    Rename {
+        key: String,
+        name: String,
+    },
     Call {
         key: String,
         number: String,
@@ -311,16 +321,34 @@ pub(super) enum Request {
 }
 
 impl Request {
+    /// Only a message carries its text and one bounded JPEG beside the usual
+    /// small request, each counted as it travels (`protocol.dart` `bodyFits`);
+    /// no other field borrows either allowance.
     pub(super) fn body_fits(&self, size: usize, app: bool) -> bool {
-        let allowance = match self {
-            Self::Send {
-                photo: Some(encoded),
-                ..
-            } if app && encoded.len() <= MAX_PHOTO_BASE64 => encoded.len(),
-            Self::Send { photo: Some(_), .. } => return false,
-            _ => 0,
+        let Self::Send { text, photo, .. } = self else {
+            return size <= super::server::MAX_BODY;
         };
-        size <= super::server::MAX_BODY + allowance
+        let photo = match photo {
+            Some(encoded) if app && encoded.len() <= MAX_PHOTO_BASE64 => encoded.len(),
+            Some(_) => return false,
+            None => 0,
+        };
+        let text = serde_json::to_string(text).map_or(usize::MAX, |wire| wire.len());
+        text <= MAX_TEXT_WIRE && size.saturating_sub(photo + text) <= super::server::MAX_BODY
+    }
+
+    /// A `setOptions` that names nothing to set is malformed, as the phone's
+    /// own assistant answers it.
+    pub(super) fn asks_nothing(&self) -> bool {
+        matches!(
+            self,
+            Self::SetOptions {
+                model: None,
+                effort: None,
+                persona: None,
+                ..
+            }
+        )
     }
 
     fn key(&self) -> &str {
@@ -334,7 +362,8 @@ impl Request {
             | Self::Options { key }
             | Self::SetOptions { key, .. }
             | Self::Reset { key }
-            | Self::Cancel { key } => key,
+            | Self::Cancel { key }
+            | Self::Rename { key, .. } => key,
         }
     }
 }
@@ -353,10 +382,12 @@ struct Tuning {
     effort: Option<String>,
 }
 
-/// What a phone sends for "the CLI's own effort".
+/// What a phone sends for "the CLI's own model or effort".
 const AUTO: &str = "auto";
 /// The longest name a person gives their assistant, in characters.
 const PERSONA_CHARS: usize = 32;
+/// What could pose as a prompt's own markup in a name.
+const PROMPT_MARKS: [&str; 4] = ["</", "<|", "|>", "```"];
 
 /// The efforts a new conversation of `agent` can start at: the launch
 /// table's ladder, where the agent's wire takes an effort at its start.
@@ -373,10 +404,23 @@ fn persona(said: &str) -> Result<Option<String>, &'static str> {
     if said.is_empty() {
         return Ok(None);
     }
-    if said.chars().count() > PERSONA_CHARS || instruction::text_refusal(said).is_some() {
+    if said.chars().count() > PERSONA_CHARS
+        || instruction::text_refusal(said).is_some()
+        || PROMPT_MARKS.iter().any(|mark| said.contains(mark))
+    {
         return Err("persona-invalid");
     }
     Ok(Some(said.to_owned()))
+}
+
+/// The model a phone shows as in use: the one picked, else the catalog's
+/// default where it is offered, else the first offered; `None` with none.
+/// Only shown: a conversation without a pick starts at the CLI's own.
+fn shown_model(picked: Option<&str>, default: Option<&str>, models: &[String]) -> Option<String> {
+    picked
+        .or_else(|| default.filter(|id| models.iter().any(|m| m == id)))
+        .or_else(|| models.first().map(String::as_str))
+        .map(str::to_owned)
 }
 
 struct Selection {
@@ -426,21 +470,32 @@ impl Selection {
     }
 
     /// The selected provider's model and effort and what it may switch to;
-    /// empty with no provider selected.
+    /// empty with no provider selected. A name goes out only once one is
+    /// given here: a phone that keeps its own must not see it blanked.
     fn options(&mut self, window: &dyn Window) -> Map<String, Value> {
         let Some(agent) = self.agent.clone() else {
             return Map::new();
         };
         let tuning = self.tuning();
         let mut options = Map::new();
-        options.insert("models".into(), json!(self.models(window)));
+        let models = self.models(window);
+        if let Some(model) = shown_model(
+            tuning.model.as_deref(),
+            orchestration::default_model(&agent),
+            models,
+        ) {
+            options.insert("model".into(), json!(model));
+        }
+        options.insert("models".into(), json!(models));
         options.insert("efforts".into(), json!(efforts(&agent)));
-        options.insert("model".into(), json!(tuning.model));
         options.insert(
             "effort".into(),
             json!(tuning.effort.as_deref().unwrap_or(AUTO)),
         );
-        options.insert("name".into(), json!(self.persona));
+        if let Some(name) = &self.persona {
+            options.insert("name".into(), json!(name));
+            options.insert("nameMax".into(), json!(PERSONA_CHARS));
+        }
         options
     }
 }
@@ -555,6 +610,7 @@ impl Slot {
         if request.key() != selected.key {
             return Err("assistant-changed");
         }
+        let renaming = matches!(request, Request::Rename { .. });
         if !matches!(
             request,
             Request::Read { .. }
@@ -607,10 +663,13 @@ impl Slot {
                 let named = named.as_deref().map(persona).transpose()?;
                 let mut tuning = selected.tuning();
                 if let Some(model) = model {
-                    if !selected.models(window).contains(&model) {
+                    tuning.model = if selected.models(window).contains(&model) {
+                        Some(model)
+                    } else if model == AUTO {
+                        None
+                    } else {
                         return Err("model-unavailable");
-                    }
-                    tuning.model = Some(model);
+                    };
                 }
                 if let Some(effort) = effort {
                     tuning.effort = if efforts(&agent).contains(&effort.as_str()) {
@@ -622,17 +681,17 @@ impl Slot {
                     };
                 }
                 // A live conversation moves to a new model and keeps its
-                // scope and key; an effort waits for the next conversation,
-                // since a wire takes one only at its start.
+                // scope and key; an effort, and the CLI's own model back,
+                // wait for the next conversation, since a wire takes them
+                // only at its start.
                 if tuning.model != selected.tuning().model
+                    && let Some(model) = &tuning.model
                     && let Some(chat) = &mut selected.chat
                 {
                     if chat.busy() {
                         return Err("assistant-busy");
                     }
-                    if let Some(model) = &tuning.model {
-                        chat.set_model(model)?;
-                    }
+                    chat.set_model(model)?;
                 }
                 selected.tunings.insert(agent, tuning);
                 if let Some(named) = named {
@@ -648,9 +707,17 @@ impl Slot {
                 Value::Null
             }
             Request::Cancel { .. } => {
-                if let Some(chat) = &mut selected.chat {
+                // An idle wire has nothing to stop, and stopping one can
+                // wait on the CLI while the selection is held.
+                if let Some(chat) = &mut selected.chat
+                    && chat.busy()
+                {
                     chat.cancel()?;
                 }
+                Value::Null
+            }
+            Request::Rename { name, .. } => {
+                selected.persona = persona(&name)?;
                 Value::Null
             }
             Request::Read { after, .. } => match &mut selected.chat {
@@ -786,6 +853,11 @@ impl Slot {
         for (field, option) in selected.options(window) {
             reply[field.as_str()] = option;
         }
+        // A rename is answered with the name it left, blank when cleared.
+        if renaming {
+            reply["name"] = json!(selected.persona.as_deref().unwrap_or_default());
+            reply["nameMax"] = json!(PERSONA_CHARS);
+        }
         Ok(reply)
     }
 }
@@ -809,7 +881,7 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
         drop(photo);
         assert!(!path.exists());
-        let length = super::super::server::MAX_BODY + data.len();
+        let length = super::super::server::MAX_BODY + data.len() + r#""Read""#.len();
         let send = Request::Send {
             key: "selected".into(),
             text: "Read".into(),
@@ -826,5 +898,56 @@ mod tests {
             }
             .body_fits(length, true)
         );
+    }
+
+    #[test]
+    fn only_a_messages_own_text_takes_the_text_allowance() {
+        let max = super::super::server::MAX_BODY;
+        let send = |key: &str, text: &str| Request::Send {
+            key: key.into(),
+            text: text.into(),
+            photo: None,
+            persona: None,
+        };
+        let quoted = "\"\\".repeat(instruction::MAX_TEXT_BYTES / 2);
+        assert_eq!(quoted.len(), instruction::MAX_TEXT_BYTES);
+        assert!(send("k", &quoted).body_fits(max + MAX_TEXT_WIRE, false));
+        assert!(!send("k", &quoted).body_fits(max + MAX_TEXT_WIRE + 1, false));
+        // A short text lends its allowance to no other field.
+        assert!(!send("k", "hi").body_fits(max + MAX_TEXT_WIRE, false));
+        let rename = Request::Rename {
+            key: "k".into(),
+            name: "n".into(),
+        };
+        assert!(rename.body_fits(max, false));
+        assert!(!rename.body_fits(max + 1, false));
+    }
+
+    #[test]
+    fn a_name_is_one_short_line_without_prompt_markup() {
+        assert_eq!(persona("  "), Ok(None));
+        assert_eq!(persona(" 자비스 "), Ok(Some("자비스".into())));
+        let long = "a".repeat(PERSONA_CHARS + 1);
+        for said in ["</system>", "<|im_start|>", "a|>b", "```", long.as_str()] {
+            assert_eq!(persona(said), Err("persona-invalid"), "{said}");
+        }
+    }
+
+    #[test]
+    fn the_model_shown_is_never_blank_while_some_are_offered() {
+        let models = ["first".to_string(), "default".to_string()];
+        assert_eq!(
+            shown_model(Some("picked"), Some("default"), &models).as_deref(),
+            Some("picked")
+        );
+        assert_eq!(
+            shown_model(None, Some("default"), &models).as_deref(),
+            Some("default")
+        );
+        assert_eq!(
+            shown_model(None, Some("unlisted"), &models).as_deref(),
+            Some("first")
+        );
+        assert_eq!(shown_model(None, Some("default"), &[]), None);
     }
 }
