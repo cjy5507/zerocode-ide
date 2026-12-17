@@ -287,7 +287,8 @@ self.phoneWork = function phoneWork(context) {
           log.scrollTop = log.scrollHeight;
           unread = 0;
         } else unread += arrived;
-        paint(pinned || atBottom(log));
+        held = pinned || atBottom(log);
+        paint(held);
       },
     };
   }

@@ -2430,9 +2430,10 @@ export async function testPhonePage(browser, ok) {
               ring: getComputedStyle(document.querySelector(".work-detail .work-editor input")).outlineStyle,
             };
           });
-          ok(`the keyboard rising under the composer folds the tabs and hints away, keeps the last line in view, offers Send, and rings the pill alone (${at})`,
-            !unmoved && open.kb && open.tabs === "none" && open.hints === "none" && open.gap <= 1 && open.key === "send" && open.ring === "none",
-            JSON.stringify({ unmoved, ...open }));
+          const typed = await fits();
+          ok(`the keyboard rising under the composer folds the tabs and hints away, keeps the last line in view, offers Send, rings the pill alone and stays inside the screen (${at})`,
+            !unmoved && open.kb && open.tabs === "none" && open.hints === "none" && open.gap <= 1 && open.key === "send" && open.ring === "none" &&
+            typed.doc <= typed.wide && typed.body <= typed.wide, JSON.stringify({ unmoved, ...open, typed }));
           await input.blur();
           const held = await page.evaluate(() => document.body.classList.contains("kb-open"));
           await page.setViewportSize(viewport);

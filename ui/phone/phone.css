@@ -1150,7 +1150,7 @@ body.work-mode:has(.work-detail):has(#phone-cu[hidden]) .phone-bar { display: no
 .work-ongoing .work-call-log { max-height: none; flex: 1; font: var(--work-text); }
 .work-ongoing ~ :is(.work-log-wrap, .work-attachment, .work-editor) { display: none; }
 .work-end { color: var(--signal-halt-ink); }
-.work-return { flex: none; font: var(--type-heading-14); background: var(--signal-you-ground); color: var(--signal-you-ink); }
+.work-return { flex: none; font: var(--type-heading-14); background: var(--work-track); color: var(--ink-chalk); }
 .work-thinking .work-prose { color: var(--ink-mist); }
 /* The phone tool the assistant runs now, and a call it waits to be told to place. */
 .work-tool-pill {
@@ -1189,8 +1189,8 @@ body.work-mode:has(.work-detail):has(#phone-cu[hidden]) .phone-bar { display: no
 .work-orb path:nth-child(3n+2) { stroke: var(--blue-700); }
 .work-voice {
   margin-top: var(--work-gap);
-  background: var(--signal-you-ground);
-  color: var(--signal-you-ink);
+  background: var(--work-track);
+  color: var(--ink-chalk);
   border-radius: var(--radius-pill);
   padding-inline: var(--space-4);
   font: var(--type-heading-14);
@@ -1210,7 +1210,7 @@ body.work-mode:has(.work-detail):has(#phone-cu[hidden]) .phone-bar { display: no
 .work-sheet h2, .work-number { font: var(--type-heading-20); }
 .work-sheet textarea { resize: vertical; }
 .work-sheet .work-sub { margin-block: var(--space-2); }
-.work-choice svg:first-child { color: var(--signal-you-ink); }
+.work-choice svg:first-child { color: var(--ink-chalk); }
 /* The keyboard is up: the tabs and hints fold away, the edges tighten, and
    the composer stands as a card of two rows, the words above its buttons. */
 body.kb-open :is(.work-tabs, .work-suggestions) { display: none; }
