@@ -1,4 +1,5 @@
 import XCTest
+@testable import ZeroCodeComputerUseMacOS
 @testable import ZeroCodeComputerUseMacOSCore
 
 final class TextReplaceOutcomeTests: XCTestCase {
@@ -315,5 +316,152 @@ final class TextReplaceOutcomeTests: XCTestCase {
             TextReplaceOutcome.judge(setSucceeded: true, expected: "hello", settled: cancelledOnLast),
             .verified
         )
+    }
+
+    private final class ReceiptProbeState {
+        var windowValid = true
+        var sameFocus = true
+        var secret = false
+        var withinDeadline = true
+        var cancelled = false
+        var proofCalls = 0
+        var focusCalls = 0
+    }
+
+    private struct FinalizeReceiptCase {
+        let name: String
+        let initiallyVerified: Bool
+        let hidden: Bool
+        let requestProof: Bool
+        let setup: (ReceiptProbeState) -> Void
+        let onFocus: ((ReceiptProbeState, Int) -> Bool)?
+        let onProof: ((ReceiptProbeState) -> String?)?
+        let expected: TextReplaceOutcome.AppliedReceiptDecision<String>
+        let expectedProofCalls: Int
+
+        init(
+            _ name: String,
+            initiallyVerified: Bool = true,
+            hidden: Bool = false,
+            requestProof: Bool = true,
+            setup: @escaping (ReceiptProbeState) -> Void = { _ in },
+            onFocus: ((ReceiptProbeState, Int) -> Bool)? = nil,
+            onProof: ((ReceiptProbeState) -> String?)? = nil,
+            expected: TextReplaceOutcome.AppliedReceiptDecision<String>,
+            expectedProofCalls: Int
+        ) {
+            self.name = name
+            self.initiallyVerified = initiallyVerified
+            self.hidden = hidden
+            self.requestProof = requestProof
+            self.setup = setup
+            self.onFocus = onFocus
+            self.onProof = onProof
+            self.expected = expected
+            self.expectedProofCalls = expectedProofCalls
+        }
+    }
+
+    func testFinalizeAppliedReceiptHandlesRacesDeadlinesSecretsAndNormalEdits() {
+        let cases: [FinalizeReceiptCase] = [
+            FinalizeReceiptCase("focus_lost_before_proof", setup: { $0.sameFocus = false }, expected: .invalidated(.focusChanged), expectedProofCalls: 0),
+            FinalizeReceiptCase("focus_lost_during_proof", onProof: { $0.sameFocus = false; return "stale" }, expected: .invalidated(.focusChanged), expectedProofCalls: 1),
+            FinalizeReceiptCase("window_lost_without_proof", requestProof: false, setup: { $0.windowValid = false }, expected: .invalidated(.windowChanged), expectedProofCalls: 0),
+            FinalizeReceiptCase("window_lost_during_proof", onProof: { $0.windowValid = false; return "stale" }, expected: .invalidated(.windowChanged), expectedProofCalls: 1),
+            FinalizeReceiptCase("cancelled_before_proof", setup: { $0.cancelled = true }, expected: .invalidated(.readbackUnsupported), expectedProofCalls: 0),
+            FinalizeReceiptCase("cancelled_during_proof", onProof: { $0.cancelled = true; return "stale" }, expected: .invalidated(.readbackUnsupported), expectedProofCalls: 1),
+            FinalizeReceiptCase("timed_out_during_proof", onProof: { $0.withinDeadline = false; return "stale" }, expected: .invalidated(.readbackUnsupported), expectedProofCalls: 1),
+            FinalizeReceiptCase(
+                "last_focus_callback_cancels_no_proof",
+                requestProof: false,
+                onFocus: { state, _ in state.cancelled = true; return true },
+                expected: .invalidated(.readbackUnsupported),
+                expectedProofCalls: 0
+            ),
+            FinalizeReceiptCase(
+                "last_focus_callback_cancels_with_proof",
+                onFocus: { state, call in if call == 2 { state.cancelled = true }; return true },
+                expected: .invalidated(.readbackUnsupported),
+                expectedProofCalls: 1
+            ),
+            FinalizeReceiptCase(
+                "last_focus_callback_expires_deadline_no_proof",
+                requestProof: false,
+                onFocus: { state, _ in state.withinDeadline = false; return true },
+                expected: .invalidated(.readbackUnsupported),
+                expectedProofCalls: 0
+            ),
+            FinalizeReceiptCase(
+                "last_focus_callback_expires_deadline_with_proof",
+                onFocus: { state, call in if call == 2 { state.withinDeadline = false }; return true },
+                expected: .invalidated(.readbackUnsupported),
+                expectedProofCalls: 1
+            ),
+            FinalizeReceiptCase("hidden_initial_no_subrole_with_proof", hidden: true, requestProof: true, expected: .invalidated(.secretField), expectedProofCalls: 0),
+            FinalizeReceiptCase("hidden_initial_no_subrole_no_proof", hidden: true, requestProof: false, expected: .invalidated(.secretField), expectedProofCalls: 0),
+            FinalizeReceiptCase("hidden_initial_with_focus_loss", hidden: true, setup: { $0.sameFocus = false }, expected: .invalidated(.secretField), expectedProofCalls: 0),
+            FinalizeReceiptCase("became_secret_before_proof", setup: { $0.secret = true }, expected: .invalidated(.secretField), expectedProofCalls: 0),
+            FinalizeReceiptCase("became_secret_during_proof", onProof: { $0.secret = true; return "stale" }, expected: .invalidated(.secretField), expectedProofCalls: 1),
+            FinalizeReceiptCase("safe_mismatch_preserved", initiallyVerified: false, expected: .preserved, expectedProofCalls: 0),
+            FinalizeReceiptCase("mismatch_now_hidden_redacted", initiallyVerified: false, hidden: true, requestProof: false, expected: .invalidated(.secretField), expectedProofCalls: 0),
+            FinalizeReceiptCase("mismatch_becomes_secret_redacted", initiallyVerified: false, requestProof: false, setup: { $0.secret = true }, expected: .invalidated(.secretField), expectedProofCalls: 0),
+            FinalizeReceiptCase("verified_with_proof", expected: .verified(proof: "valid-proof"), expectedProofCalls: 1),
+            FinalizeReceiptCase("verified_without_requested_proof", requestProof: false, expected: .verified(proof: nil), expectedProofCalls: 0),
+            FinalizeReceiptCase("verified_with_unavailable_proof", onProof: { _ in nil }, expected: .verified(proof: nil), expectedProofCalls: 1),
+        ]
+
+        for row in cases {
+            let state = ReceiptProbeState()
+            row.setup(state)
+            let decision = TextReplaceOutcome.finalizeAppliedReceipt(
+                initiallyVerified: row.initiallyVerified,
+                expected: "s3cr3t",
+                hidden: row.hidden,
+                requestProof: row.requestProof,
+                isWindowValid: { state.windowValid },
+                isSameFocus: {
+                    state.focusCalls += 1
+                    return row.onFocus?(state, state.focusCalls) ?? state.sameFocus
+                },
+                isSecret: { state.secret },
+                isWithinDeadline: { state.withinDeadline },
+                isCancelled: { state.cancelled },
+                prepareProof: {
+                    state.proofCalls += 1
+                    return row.onProof.map { $0(state) } ?? "valid-proof"
+                }
+            )
+            XCTAssertEqual(decision, row.expected, row.name)
+            XCTAssertEqual(state.proofCalls, row.expectedProofCalls, row.name)
+        }
+    }
+
+    func testFinalizedAXReplaceVerificationRedactsDowngradesAndSecretsWithoutEchoingPreviews() {
+        let initialMismatch: [String: Any] = [
+            "state": "unverified",
+            "reason": "value_mismatch",
+            "expected": "s3cr3t",
+            "actualPreview": "s3cr",
+        ]
+        let preserved = Provider.finalizedAXReplaceVerification(initialVerification: initialMismatch, decision: .preserved)
+        XCTAssertEqual(preserved["reason"] as? String, "value_mismatch")
+        XCTAssertEqual(preserved["expected"] as? String, "s3cr3t")
+        XCTAssertEqual(preserved["actualPreview"] as? String, "s3cr")
+
+        for failure in [
+            TextReplaceOutcome.PostWriteReceiptFailure.secretField,
+            .focusChanged,
+            .windowChanged,
+            .readbackUnsupported,
+        ] {
+            let redacted = Provider.finalizedAXReplaceVerification(
+                initialVerification: initialMismatch,
+                decision: .invalidated(failure)
+            )
+            XCTAssertEqual(redacted["state"] as? String, "unverified")
+            XCTAssertEqual(redacted["reason"] as? String, failure.rawValue)
+            XCTAssertTrue(redacted["expected"] is NSNull, "expected must be redacted on \(failure.rawValue)")
+            XCTAssertTrue(redacted["actualPreview"] is NSNull, "actualPreview must be redacted on \(failure.rawValue)")
+        }
     }
 }

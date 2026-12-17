@@ -270,4 +270,89 @@ public enum TextReplaceOutcome: Equatable {
             cancelled: settled.cancelled
         )
     }
+
+    public enum PostWriteReceiptFailure: String, Equatable, Sendable {
+        case windowChanged = "window_changed"
+        case secretField = "secret_field"
+        case focusChanged = "focus_changed"
+        case readbackUnsupported = "readback_unsupported"
+    }
+
+    public enum AppliedReceiptDecision<Proof> {
+        case preserved
+        case verified(proof: Proof?)
+        case invalidated(PostWriteReceiptFailure)
+
+        public var isVerified: Bool {
+            if case .verified = self { return true }
+            return false
+        }
+
+        public var failure: PostWriteReceiptFailure? {
+            if case let .invalidated(reason) = self { return reason }
+            return nil
+        }
+
+        public var proof: Proof? {
+            if case let .verified(proof) = self { return proof }
+            return nil
+        }
+    }
+
+    /// Finalizes an `AXReplaceSelection` `.applied` receipt after readback and
+    /// any guarded proof preparation. Initial or later secret heuristics fail
+    /// closed (even on an earlier mismatch), stop/deadline checks run again after
+    /// the last potentially blocking AX check (with or without proof), safe
+    /// mismatches are preserved without proof, and invalidations carry no
+    /// text previews.
+    public static func finalizeAppliedReceipt<Proof>(
+        initiallyVerified: Bool,
+        expected _: String = "",
+        hidden: Bool = false,
+        requestProof: Bool,
+        isWindowValid: () -> Bool,
+        isSameFocus: () -> Bool,
+        isSecret: () -> Bool = { false },
+        isWithinDeadline: () -> Bool = { true },
+        isCancelled: () -> Bool,
+        prepareProof: () -> Proof?
+    ) -> AppliedReceiptDecision<Proof> {
+        if hidden {
+            return .invalidated(.secretField)
+        }
+        guard initiallyVerified else {
+            return isSecret() ? .invalidated(.secretField) : .preserved
+        }
+        func checkFailure() -> PostWriteReceiptFailure? {
+            if isCancelled() || !isWithinDeadline() {
+                return .readbackUnsupported
+            }
+            if !isWindowValid() {
+                return .windowChanged
+            }
+            if isSecret() {
+                return .secretField
+            }
+            if !isSameFocus() {
+                return .focusChanged
+            }
+            if isCancelled() || !isWithinDeadline() {
+                return .readbackUnsupported
+            }
+            return nil
+        }
+        if let failure = checkFailure() {
+            return .invalidated(failure)
+        }
+        guard requestProof else {
+            return .verified(proof: nil)
+        }
+        let prepared = prepareProof()
+        if let failure = checkFailure() {
+            return .invalidated(failure)
+        }
+        return .verified(proof: prepared)
+    }
 }
+
+extension TextReplaceOutcome.AppliedReceiptDecision: Equatable where Proof: Equatable {}
