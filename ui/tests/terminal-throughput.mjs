@@ -45,6 +45,7 @@ import { installTerminalWaits } from "./terminal-grid-selection.mjs";
 import { BUILD_LOG_LINES_PER_ROUND, REAL_PANE, terminalFrameFixtureSource } from "./terminal-frames.mjs";
 import { onHostedRunner } from "./machine-load.mjs";
 import { nodeCounterSource } from "./node-count.mjs";
+import { encodePulledFramesSource } from "./term-pull-wire.mjs";
 
 /* 한 프레임이 나르는 것을 사람이 읽는 한 줄로. */
 const say = (name, stat) =>
@@ -58,7 +59,7 @@ const say = (name, stat) =>
 
 export async function testTerminalThroughput(page, ok) {
   await installTerminalWaits(page);
-  const measured = await page.evaluate(async ({ fixtureSource, counterSource, pane, linesPerRound }) => {
+  const measured = await page.evaluate(async ({ fixtureSource, counterSource, encoderSource, pane, linesPerRound }) => {
     const priorAnswers = { ...window.__ANSWER__ };
     // 되돌릴 것들. 어느 갈래로 빠져나가든 원래 창을 돌려준다 — 이 수트 뒤에
     // 오는 수트가 계수기가 매달린 DOM API 를 쓰면 그 수트의 숫자가 거짓이 된다.
@@ -386,6 +387,11 @@ export async function testTerminalThroughput(page, ok) {
       const decode = {
         json: decodeCost(new TextEncoder().encode(JSON.stringify(denseAnswer)), (bytes) => JSON.parse(new TextDecoder().decode(bytes))),
       };
+      // And in the compact wire the engine answers now (`zerocode_pty::wire`), through the window's own reader.
+      if (typeof window.decodePulledFrames === "function") {
+        const encode = new Function(`return (${encoderSource})`)();
+        decode.compact = decodeCost(encode(denseAnswer), window.decodePulledFrames);
+      }
 
       /* **글리프 아틀라스 페인터를 지을 값이 있는가.**
        *
@@ -491,7 +497,7 @@ export async function testTerminalThroughput(page, ok) {
       for (const undo of restore.reverse()) undo();
       Object.assign(window.__ANSWER__, priorAnswers);
     }
-  }, { fixtureSource: terminalFrameFixtureSource, counterSource: nodeCounterSource, pane: REAL_PANE, linesPerRound: BUILD_LOG_LINES_PER_ROUND });
+  }, { fixtureSource: terminalFrameFixtureSource, counterSource: nodeCounterSource, encoderSource: encodePulledFramesSource, pane: REAL_PANE, linesPerRound: BUILD_LOG_LINES_PER_ROUND });
 
   const { scroll, flood, redraw, full, idle, pacedFlood, pacedRedraw, dense } = measured;
 

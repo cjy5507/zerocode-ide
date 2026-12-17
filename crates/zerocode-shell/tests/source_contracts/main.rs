@@ -4735,13 +4735,18 @@ mod tests {
 
         // Rule 5: the pull. Bytes, the whole of what this window is owed, and a
         // name for a declared shell that is not there.
+        // The bytes are the compact wire (`zerocode_pty::wire`, t-193402),
+        // and JSON when a number does not fit it — the window reads both.
         let pulling = block_after(backend, "fn term_pull(");
         let answering = block_after(backend, "fn pulled_bytes(");
+        let compact = block_after(backend, "fn pulled_frames(");
         assert!(
             pulling.contains("webview.label()")
-                && pulling.contains("tauri::ipc::Response::new(pulled_bytes(")
-                && answering.contains("serde_json::to_vec(&answer)"),
-            "the pull does not answer this window's own share as bytes:\n{pulling}\n{answering}"
+                && pulling.contains("tauri::ipc::Response::new(pulled_frames(")
+                && answering.contains("serde_json::to_vec(&answer)")
+                && compact.contains("zerocode_pty::wire::encode(&answer)")
+                && compact.contains("serde_json::to_vec(&answer)"),
+            "the pull does not answer this window's own share as bytes:\n{pulling}\n{compact}"
         );
         let paying = block_after(engine, "pub fn pull(");
         assert!(
@@ -24293,6 +24298,39 @@ mod tests {
             !taking.contains("glyph_drawn"),
             "taking a frame clears the readiness record, so a pull on another \
              thread can take a prompt's signal before its wait sees it:\n{taking}"
+        );
+    }
+
+    /// The round drains every shell before it takes `deliveries` (t-193402).
+    ///
+    /// A drain runs as long as a busy shell keeps its reads full, and a prompt
+    /// sent meanwhile waits on `deliveries` for as long as the pump holds it.
+    /// So the drain is a walk of its own, under each terminal's lock and no
+    /// other, and the walk that turns deliveries comes after it — taking the
+    /// terminal lock again, inside `deliveries`, as the lock order says.
+    #[test]
+    fn the_round_drains_its_shells_before_it_takes_deliveries() {
+        let backend = shipped_backend();
+        let looping = block_after(backend, "fn pump_loop(app: &AppHandle) {");
+        let drain = looping
+            .find("let mut pumped = pty.pump();")
+            .expect("the pump no longer drains its shells");
+        let deliveries = looping
+            .find("let mut deliveries = state.deliveries();")
+            .expect("the pump no longer turns deliveries");
+        assert!(
+            drain < deliveries && looping.matches("state.deliveries()").count() == 1,
+            "the pump drains its shells while it holds `deliveries`, so a prompt \
+             sent meanwhile waits out the whole drain:\n{looping}"
+        );
+        let turning = &looping[deliveries..];
+        assert!(
+            !turning.contains("pty.pump()")
+                && turning.find("let mut pty = lock_pty(held);")
+                    < turning.find("let drawn = grid.take_glyph_drawn(listening_for);")
+                && turning.contains("pane_holds.holds(*id)"),
+            "the deliveries walk pumps, or turns a delivery without the \
+             terminal's lock or the account move's hold:\n{turning}"
         );
     }
 

@@ -1,6 +1,6 @@
 use criterion::{BatchSize, Criterion, Throughput, criterion_group, criterion_main};
 use std::hint::black_box;
-use zerocode_pty::{MIN_SCROLLBACK_LINES, Terminal};
+use zerocode_pty::{GridDelta, MIN_SCROLLBACK_LINES, PulledScreen, PulledScreens, Terminal, wire};
 
 const ROWS: usize = 48;
 const COLS: usize = 160;
@@ -178,6 +178,47 @@ fn frame_json(c: &mut Criterion) {
     group.bench_function("streaming_delta", |b| {
         b.iter(|| serde_json::to_vec(black_box(&delta)).expect("a frame encodes"));
     });
+    // The same frames as `term_pull` answers them now: one pull's answer in
+    // the compact wire (`zerocode_pty::wire`, t-193402), beside its JSON.
+    let answer = |frame: &GridDelta| PulledScreens {
+        screens: vec![PulledScreen {
+            term: 1,
+            frames: vec![frame.clone()],
+        }],
+        missing: Vec::new(),
+    };
+    let (whole, streaming) = (answer(&snapshot), answer(&delta));
+    group.bench_function("full_snapshot_compact", |b| {
+        b.iter(|| wire::encode(black_box(&whole)).expect("a frame encodes"));
+    });
+    group.bench_function("streaming_delta_compact", |b| {
+        b.iter(|| wire::encode(black_box(&streaming)).expect("a frame encodes"));
+    });
+    // A 60×220 screen whose colour changes every four columns — the dense
+    // screen the window's throughput check paints.
+    let mut dense = Terminal::new(60, 220);
+    let mut bytes = Vec::new();
+    for row in 0..60 {
+        bytes.extend_from_slice(format!("\x1b[{};1H", row + 1).as_bytes());
+        for at in 0..55 {
+            bytes.extend_from_slice(
+                format!("\x1b[38;5;{}mab{:02}", (at + row) % 256, at % 100).as_bytes(),
+            );
+        }
+    }
+    dense.feed(&bytes);
+    let dense = answer(&dense.grid().snapshot());
+    group.bench_function("dense_screen_json", |b| {
+        b.iter(|| serde_json::to_vec(black_box(&dense)).expect("a frame encodes"));
+    });
+    group.bench_function("dense_screen_compact", |b| {
+        b.iter(|| wire::encode(black_box(&dense)).expect("a frame encodes"));
+    });
+    println!(
+        "dense 60x220 answer: JSON {} B, compact {} B",
+        serde_json::to_vec(&dense).map_or(0, |json| json.len()),
+        wire::encode(&dense).map_or(0, |compact| compact.len()),
+    );
     group.finish();
 }
 

@@ -29,6 +29,7 @@ pub mod recording;
 mod screen_row;
 pub mod screens;
 pub mod serialize;
+pub mod wire;
 pub mod zo;
 
 pub use blocks::{

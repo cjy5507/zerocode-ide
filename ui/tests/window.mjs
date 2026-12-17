@@ -35,6 +35,7 @@ import { testLedgerPoll } from "./ledger-poll.mjs";
 import { testUsageGoogleLogin, testUsageRefresh, testUsageWords } from "./usage-refresh.mjs";
 import { testTerminalDoor } from "./terminal-door.mjs";
 import { testTerminalRunLinks } from "./terminal-run-links.mjs";
+import { testTermPullWire } from "./term-pull-wire.mjs";
 import { testInbox } from "./inbox.mjs";
 import { testPaletteRecent } from "./palette-recent.mjs";
 import { testPaletteFolder } from "./palette-folder.mjs";
@@ -1264,6 +1265,19 @@ suite("term-pull-throw", async ({ browser, origin, ok }) => {
       JSON.stringify(seen),
     );
     ok("a paint that throws raised no renderer error", faults.length === 0, faults.join("\n"));
+  } finally {
+    await page.close();
+  }
+});
+
+/* The pull's compact wire from the window's side (term-pull-wire.mjs, t-193402): the bytes the
+ * engine pins for one answer holding every shape a frame can take decode into that answer's
+ * JSON, a pull answered in them paints, and an answer that cannot be read is refused. */
+suite("term-pull-wire", async ({ browser, origin, ok }) => {
+  const { page, faults } = await openWindowTestPage(browser, origin);
+  try {
+    await testTermPullWire(page, ok);
+    ok("term-pull-wire raised no renderer error", faults.length === 0, faults.join("\n"));
   } finally {
     await page.close();
   }

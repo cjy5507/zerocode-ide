@@ -1251,22 +1251,39 @@ pub(crate) fn watch_line(label: &str, terms: &[TermId], road: Option<&str>) -> S
 /// the engine's pull ([`zerocode_pty::WatchedTerms::pull`]) for the label
 /// Tauri knows this webview by.
 ///
-/// **Bytes, not an event.** The answer is a `tauri::ipc::Response` body: JSON
-/// the webview decodes as data, where an event's payload is spliced into
-/// JavaScript SOURCE and evaluated. And it is an answer to a question, so
-/// nothing is pushed at a page that did not ask.
+/// **Bytes, not an event.** The answer is a `tauri::ipc::Response` body: data
+/// the webview decodes, where an event's payload is spliced into JavaScript
+/// SOURCE and evaluated. And it is an answer to a question, so nothing is
+/// pushed at a page that did not ask. The bytes are the compact wire
+/// ([`pulled_frames`]), which the webview reads beside JSON.
 #[tauri::command(async)]
 pub(crate) fn term_pull(
     webview: tauri::Webview,
     state: State<'_, AppState>,
     resync: Option<bool>,
 ) -> tauri::ipc::Response {
-    tauri::ipc::Response::new(pulled_bytes(
+    tauri::ipc::Response::new(pulled_frames(
         state.watched_terms(),
         state.terminals(),
         webview.label(),
         resync,
     ))
+}
+
+/// One pull's answer for `label` in the compact wire ([`zerocode_pty::wire`]),
+/// or as [`pulled_bytes`]' JSON when a number in it does not fit that wire —
+/// the window tells the two apart by the first byte (`decodePulledFrames`).
+/// A dense 60×220 screen is a third of its JSON this way, written in one
+/// walk of its cells (t-193402).
+pub(crate) fn pulled_frames(
+    watched: &zerocode_pty::WatchedTerms,
+    terminals: &TerminalRegistry,
+    label: &str,
+    resync: Option<bool>,
+) -> Vec<u8> {
+    let answer = watched.pull(terminals, label, resync.unwrap_or(false));
+    zerocode_pty::wire::encode(&answer)
+        .unwrap_or_else(|| serde_json::to_vec(&answer).unwrap_or_default())
 }
 
 /// The bytes of one pull's answer for `label`: the whole of [`term_pull`] but
@@ -3392,7 +3409,7 @@ mod pull_before_and_after {
     use zerocode_lane::{PtyHandle, PtyTransport, PtyTransportError};
     use zerocode_pty::{Look, Pumped, Terminal};
 
-    use super::pulled_bytes;
+    use super::{pulled_bytes, pulled_frames};
     use crate::terminal_registry::{TerminalRegistry, lock_pty};
 
     /// The commands' bodies at `0a2a4eb65`, line for line, with only Tauri's
@@ -3971,6 +3988,70 @@ mod pull_before_and_after {
                 String::from_utf8_lossy(&answer)
             );
         }
+    }
+
+    /// What `term_pull` answers now — the compact wire — carries exactly what
+    /// the JSON answer carries (t-193402): two pools fed the same recorded
+    /// cases, declared and resized alike, one pulled as JSON and one as
+    /// `term_pull` pulls, and every JSON answer re-spelled in the compact wire
+    /// is the other pool's answer byte for byte.
+    #[test]
+    fn the_compact_pull_carries_what_the_json_pull_carries() {
+        let respelled = |json: &[u8]| -> Vec<u8> {
+            let answer: serde_json::Value = serde_json::from_slice(json).expect("JSON");
+            let screens = zerocode_pty::PulledScreens {
+                screens: answer["screens"]
+                    .as_array()
+                    .expect("screens")
+                    .iter()
+                    .map(|screen| zerocode_pty::PulledScreen {
+                        term: serde_json::from_value(screen["term"].clone()).expect("term"),
+                        frames: serde_json::from_value(screen["frames"].clone()).expect("frames"),
+                    })
+                    .collect(),
+                missing: serde_json::from_value(answer["missing"].clone()).expect("missing"),
+            };
+            zerocode_pty::wire::encode(&screens).expect("every number fits")
+        };
+        let json_pool = TerminalRegistry::default();
+        let compact_pool = TerminalRegistry::default();
+        let json_watched = zerocode_pty::WatchedTerms::default();
+        let compact_watched = zerocode_pty::WatchedTerms::default();
+        for (term, _) in (1..).zip(CASES) {
+            open(&json_pool, term);
+            open(&compact_pool, term);
+        }
+        json_watched.declare(&json_pool, MAIN, [1, 2, 3, 4, 5, 9]);
+        compact_watched.declare(&compact_pool, MAIN, [1, 2, 3, 4, 5, 9]);
+        let mut answers = 0;
+        for round in 0..64 {
+            for (term, (_, bytes)) in (1..).zip(CASES) {
+                let piece = bytes.chunks(bytes.len().div_ceil(48)).nth(round);
+                if let Some(piece) = piece {
+                    feed(&json_pool, term, piece);
+                    feed(&compact_pool, term, piece);
+                }
+            }
+            if round == 20 {
+                resize(&json_pool, 2, 40, 150);
+                resize(&compact_pool, 2, 40, 150);
+            }
+            let resync = (round % 13 == 12).then_some(true);
+            let json = pulled_bytes(&json_watched, &json_pool, MAIN, resync);
+            let compact = pulled_frames(&compact_watched, &compact_pool, MAIN, resync);
+            assert_eq!(
+                &compact[..4],
+                b"ZCBT",
+                "round {round}: term_pull answered JSON"
+            );
+            assert!(
+                respelled(&json) == compact,
+                "round {round}: the compact answer carries something else than the JSON one: {}",
+                String::from_utf8_lossy(&json)
+            );
+            answers += 1;
+        }
+        assert_eq!(answers, 64);
     }
 
     /// Every case in a recordings folder through the same comparison — the

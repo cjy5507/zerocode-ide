@@ -1,0 +1,232 @@
+{
+  "what": "One term_pull answer holding every shape a frame can take, as JSON and as the compact wire (zerocode_pty::wire). The Rust test pins the bytes; the window's term-pull-wire check decodes them into this JSON (t-193402).",
+  "answer": {
+    "screens": [
+      {
+        "term": 3,
+        "frames": [
+          {
+            "rows": [
+              {
+                "index": 0,
+                "text": "가\u0000 e😀\u0000",
+                "runs": [
+                  [
+                    0,
+                    2,
+                    {
+                      "fg": {
+                        "indexed": 1
+                      },
+                      "bold": true
+                    }
+                  ],
+                  [
+                    3,
+                    1,
+                    {
+                      "fg": {
+                        "rgb": [
+                          10,
+                          20,
+                          30
+                        ]
+                      },
+                      "bg": {
+                        "indexed": 200
+                      },
+                      "dim": true,
+                      "italic": true,
+                      "underline": true,
+                      "reverse": true,
+                      "strike": true,
+                      "blink": true,
+                      "link": 5
+                    }
+                  ],
+                  [
+                    4,
+                    2,
+                    {
+                      "bg": {
+                        "rgb": [
+                          255,
+                          0,
+                          128
+                        ]
+                      }
+                    }
+                  ]
+                ],
+                "zw": [
+                  [
+                    3,
+                    "́"
+                  ],
+                  [
+                    4,
+                    "️‍🔥"
+                  ]
+                ]
+              },
+              {
+                "index": 1,
+                "text": "/tmp/a.rs:3",
+                "wrap": 11,
+                "fold": {
+                  "id": 2,
+                  "role": "header"
+                }
+              },
+              {
+                "index": 2,
+                "text": "",
+                "fold": {
+                  "id": 2,
+                  "role": "body"
+                }
+              }
+            ],
+            "row_lines": [
+              100,
+              101,
+              4000000000
+            ],
+            "scrolled_lines": 0,
+            "cursor": [
+              1,
+              4
+            ],
+            "title": "빌드 ✓",
+            "alt_screen": true,
+            "size": [
+              3,
+              12
+            ],
+            "full": true,
+            "links": [
+              [
+                5,
+                "https://example.com/a?b=1"
+              ],
+              [
+                6,
+                "file:///Users/dev/한.txt"
+              ]
+            ],
+            "folds": [
+              {
+                "id": 2,
+                "collapsed": true,
+                "summary": "접힘 3줄"
+              }
+            ],
+            "cursor_visible": false,
+            "mouse_tracking": "drag",
+            "mouse_sgr": true,
+            "focus_reporting": true,
+            "bell": true,
+            "view_offset": 0,
+            "scrollback_len": 40,
+            "scrollback_trimmed": 4294967295
+          },
+          {
+            "rows": [
+              {
+                "index": 0,
+                "text": "  └ … +3 lines",
+                "fold": {
+                  "id": 2,
+                  "role": "teaser"
+                }
+              }
+            ],
+            "scrolled_lines": 0,
+            "view_shift": -2,
+            "cursor": [
+              0,
+              0
+            ],
+            "title": null,
+            "alt_screen": false,
+            "size": [
+              3,
+              12
+            ],
+            "full": false,
+            "cursor_visible": true,
+            "mouse_tracking": "off",
+            "mouse_sgr": false,
+            "focus_reporting": false,
+            "bell": false,
+            "view_offset": 2,
+            "scrollback_len": 40,
+            "scrollback_trimmed": 0
+          }
+        ]
+      },
+      {
+        "term": 7,
+        "frames": [
+          {
+            "rows": [
+              {
+                "index": 2,
+                "text": "ok"
+              }
+            ],
+            "scrolled_lines": 2,
+            "cursor": [
+              2,
+              2
+            ],
+            "title": null,
+            "alt_screen": false,
+            "size": [
+              3,
+              12
+            ],
+            "full": false,
+            "cursor_visible": true,
+            "mouse_tracking": "click",
+            "mouse_sgr": false,
+            "focus_reporting": false,
+            "bell": false,
+            "view_offset": 0,
+            "scrollback_len": 42,
+            "scrollback_trimmed": 0
+          },
+          {
+            "rows": [],
+            "scrolled_lines": 0,
+            "view_shift": 3,
+            "cursor": [
+              0,
+              0
+            ],
+            "title": "",
+            "alt_screen": false,
+            "size": [
+              3,
+              12
+            ],
+            "full": false,
+            "cursor_visible": true,
+            "mouse_tracking": "motion",
+            "mouse_sgr": false,
+            "focus_reporting": false,
+            "bell": false,
+            "view_offset": 0,
+            "scrollback_len": 42,
+            "scrollback_trimmed": 0
+          }
+        ]
+      }
+    ],
+    "missing": [
+      9,
+      12
+    ]
+  },
+  "binary": "5a434254010200000003000000020000007b000200000000000000000100000004000000030000000c0000000000000028000000ffffffff0a000000ebb98ceb939c20e29c9303000000640000006500000000286bee02000000050000001900000068747470733a2f2f6578616d706c652e636f6d2f613f623d31060000001900000066696c653a2f2f2f55736572732f6465762fed959c2e7478740100000002000000010b000000eca091ed9e982033eca484030000000000000b000000eab080002065f09f988000030000000000020001010103000100fe060a141ec805000000040002000008ff008002000000030002000000cc8104000a000000efb88fe2808df09f94a50100030b0002000000000b0000002f746d702f612e72733a330000000000000000020002020000000200000000000000000000000004000000000000feffffff0000000000000000030000000c000000020000002800000000000000000000000000000000000000010000000000020200000001120000002020e2949420e280a6202b33206c696e65730000000000000000070000000200000004000102000000000000000200000002000000030000000c000000000000002a0000000000000000000000000000000000000001000000020000020000006f6b000000000000000044000300000000030000000000000000000000030000000c000000000000002a00000000000000000000000000000000000000000000000000000002000000090000000c000000"
+}

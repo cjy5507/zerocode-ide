@@ -3922,6 +3922,9 @@ pub(super) fn pump_loop(app: &AppHandle) {
     // never held past the round that read it — a pty master kept alive for an
     // extra display frame is a child that outlives the pane it was.
     let mut entries: Vec<(TermId, terminal_registry::HeldTerminal)> = Vec::new();
+    // What the round's drain moved off each entry, slot for slot; `None` for a
+    // pane an account move holds.
+    let mut drained: Vec<Option<zerocode_pty::Pumped>> = Vec::new();
     // Which shell the round starts its walk on. The drain below is a bonus the
     // EARLIEST saturated shell tends to collect — it spends the round's budget
     // first — and a pool walked in the same order every round would hand that
@@ -4039,27 +4042,12 @@ pub(super) fn pump_loop(app: &AppHandle) {
             // the round has let go of its locks.
             let mut prompt_notes: Vec<(TermId, prompt_transaction::Turned, Duration, bool)> =
                 Vec::new();
-            // Held across the walk, exactly as the old single pool lock was:
-            // a settled delivery and the next queued prompt must swap under
-            // one guard, and a death's cleanup must finish before anybody
-            // can address the dead shell again.
-            let mut deliveries = state.deliveries();
+            // Every shell drained first, under its own lock and nothing else
+            // (t-193402): a prompt sent while a busy shell drains used to
+            // wait on `deliveries` for the whole drain. The walk after it
+            // takes `deliveries` for what the round decides about them.
+            drained.clear();
             for (id, held) in &entries {
-                // What the window knows about this pane's LINE, for the
-                // delivery waiting on it: whose hand is there, whether a
-                // question is parked, which launch it holds. Read before the
-                // pane's own lock and only when something is waiting to
-                // write, so an idle pane pays nothing and no terminal lock
-                // ever nests inside the maps these come from.
-                let line = if deliveries.contains_key(id) {
-                    prompt_transaction::line_facts(&state, *id)
-                } else {
-                    zerocode_pty::ready::Line::default()
-                };
-                let draft_agent = deliveries
-                    .contains_key(id)
-                    .then(|| state.agent_terms().get(id).copied())
-                    .flatten();
                 let mut pty = lock_pty(held);
                 // An account move is being written for this pane (t-75383):
                 // its output and its delivery go after the move, next round,
@@ -4067,6 +4055,7 @@ pub(super) fn pump_loop(app: &AppHandle) {
                 // a wall's move holds the pane under, so a round either ended
                 // before the move read the screen or sees its hold here.
                 if state.shell_runtime().pane_holds.holds(*id) {
+                    drained.push(None);
                     continue;
                 }
                 /* Drain this shell, rather than take one budget off it.
@@ -4101,6 +4090,38 @@ pub(super) fn pump_loop(app: &AppHandle) {
                 pumped_any |= pumped.bytes > 0;
                 if pumped.bytes > 0 {
                     history_moved.insert(*id, looked_at);
+                }
+                drained.push(Some(pumped));
+            }
+            // Held across the walk, exactly as the old single pool lock was:
+            // a settled delivery and the next queued prompt must swap under
+            // one guard, and a death's cleanup must finish before anybody
+            // can address the dead shell again.
+            let mut deliveries = state.deliveries();
+            for ((id, held), pumped) in entries.iter().zip(&drained) {
+                let Some(pumped) = *pumped else {
+                    continue;
+                };
+                // What the window knows about this pane's LINE, for the
+                // delivery waiting on it: whose hand is there, whether a
+                // question is parked, which launch it holds. Read before the
+                // pane's own lock and only when something is waiting to
+                // write, so an idle pane pays nothing and no terminal lock
+                // ever nests inside the maps these come from.
+                let line = if deliveries.contains_key(id) {
+                    prompt_transaction::line_facts(&state, *id)
+                } else {
+                    zerocode_pty::ready::Line::default()
+                };
+                let draft_agent = deliveries
+                    .contains_key(id)
+                    .then(|| state.agent_terms().get(id).copied())
+                    .flatten();
+                let mut pty = lock_pty(held);
+                // A move that began after the drain holds the rest of the
+                // round off the pane too: no delivery is typed into it.
+                if state.shell_runtime().pane_holds.holds(*id) {
+                    continue;
                 }
                 let look = chase_round.saw(pumped, looked_at);
                 // Read off the round just parsed, before the readers look: a
