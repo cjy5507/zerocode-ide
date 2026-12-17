@@ -17,6 +17,7 @@ class TokenServer {
     final server = TokenServer._(await HttpServer.bind(InternetAddress.loopbackIPv4, 0));
     server._server.listen((request) async {
       final body = await utf8.decoder.bind(request).join();
+      server.paths.add(request.uri.path);
       server.bodies.add(body);
       final (status, value) = await reply(body);
       request.response
@@ -30,8 +31,10 @@ class TokenServer {
 
   final HttpServer _server;
   final bodies = <String>[];
+  final paths = <String>[];
 
-  String get url => 'http://127.0.0.1:${_server.port}/token';
+  String get origin => 'http://127.0.0.1:${_server.port}';
+  String get url => '$origin/token';
 
   Future<void> close() => _server.close(force: true);
 }
@@ -203,6 +206,116 @@ void main() {
       throwsA(isA<OAuthError>().having((e) => e.code, 'code', 'state')),
     );
     expect(tokens.bodies, isEmpty);
+  });
+
+  group('OpenAI device code', () {
+    const device = DeviceCode(id: 'dev-1', userCode: 'ABCD-1234', interval: Duration(seconds: 5));
+    Matcher refused(String code) => throwsA(isA<OAuthError>().having((error) => error.code, 'code', code));
+
+    test('the code is polled until entered, then traded for an API key; the ChatGPT tokens are never kept', () async {
+      var polls = 0;
+      final server = await TokenServer.start((body) async {
+        if (body.contains('device_auth_id')) {
+          return ++polls < 3
+              ? (403, {'error': 'authorization_pending'})
+              : (200, {'authorization_code': 'auth-code', 'code_challenge': 'challenge', 'code_verifier': 'verifier'});
+        }
+        if (body.startsWith('{')) return (200, {'device_auth_id': 'dev-1', 'user_code': 'ABCD-1234', 'interval': '5'});
+        if (body.contains('grant_type=authorization_code')) {
+          return (200, {'id_token': 'id-token', 'access_token': 'chatgpt-access', 'refresh_token': 'chatgpt-refresh'});
+        }
+        return (200, {'access_token': 'sk-from-exchange'});
+      });
+      addTearDown(server.close);
+      final waits = <Duration>[];
+      final flows = OAuthFlows(
+        endpoints: OAuthEndpoints(openAiIssuer: server.origin),
+        sleep: (wait) async => waits.add(wait),
+      );
+      final code = await flows.openAiDeviceCode();
+      expect([code.id, code.userCode, code.interval], ['dev-1', 'ABCD-1234', const Duration(seconds: 5)]);
+      expect(flows.openAiVerification, Uri.parse('${server.origin}/codex/device'));
+      expect(jsonDecode(server.bodies.single), {'client_id': openAiCodexClient});
+
+      final credential = await flows.openAiDevice(code, SignInCancel());
+      expect(credential.provider, DirectProvider.openAiApi);
+      expect(credential.accessToken, 'sk-from-exchange');
+      expect(credential.isOAuth, isFalse);
+      expect(jsonEncode(credential.toJson()), isNot(contains('chatgpt')));
+      expect(waits, [const Duration(seconds: 5), const Duration(seconds: 5)]);
+      expect(server.paths, [
+        '/api/accounts/deviceauth/usercode',
+        for (var i = 0; i < 3; i++) '/api/accounts/deviceauth/token',
+        '/oauth/token',
+        '/oauth/token',
+      ]);
+      expect(jsonDecode(server.bodies[1]), {'device_auth_id': 'dev-1', 'user_code': 'ABCD-1234'});
+      expect(Uri.splitQueryString(server.bodies[4]), {
+        'grant_type': 'authorization_code',
+        'client_id': openAiCodexClient,
+        'code': 'auth-code',
+        'redirect_uri': '${server.origin}/deviceauth/callback',
+        'code_verifier': 'verifier',
+      });
+      expect(Uri.splitQueryString(server.bodies[5]), {
+        'grant_type': 'urn:ietf:params:oauth:grant-type:token-exchange',
+        'client_id': openAiCodexClient,
+        'requested_token': 'openai-api-key',
+        'subject_token': 'id-token',
+        'subject_token_type': 'urn:ietf:params:oauth:token-type:id_token',
+      });
+    });
+
+    test('an account the key exchange refuses gets no credential', () async {
+      final server = await TokenServer.start((body) async {
+        if (body.contains('device_auth_id')) return (200, {'authorization_code': 'c', 'code_verifier': 'v'});
+        if (body.contains('grant_type=authorization_code')) return (200, {'id_token': 'id-token'});
+        return (401, {'error': 'no_api_organization'});
+      });
+      addTearDown(server.close);
+      final flows = OAuthFlows(endpoints: OAuthEndpoints(openAiIssuer: server.origin));
+      await expectLater(flows.openAiDevice(device, SignInCancel()), refused('http'));
+    });
+
+    test('cancel ends the wait at once, and nothing more is asked', () async {
+      final server = await TokenServer.start((body) async => (403, {'error': 'authorization_pending'}));
+      addTearDown(server.close);
+      final asleep = Completer<void>();
+      final flows = OAuthFlows(
+        endpoints: OAuthEndpoints(openAiIssuer: server.origin),
+        sleep: (_) {
+          asleep.complete();
+          return Completer<void>().future;
+        },
+      );
+      final cancel = SignInCancel();
+      final waiting = flows.openAiDevice(device, cancel);
+      await asleep.future;
+      cancel.cancel();
+      await expectLater(waiting, refused('cancelled'));
+      expect(server.paths, ['/api/accounts/deviceauth/token']);
+    });
+
+    test('a code never entered expires after fifteen minutes of polls', () async {
+      final server = await TokenServer.start((body) async => (404, null));
+      addTearDown(server.close);
+      var now = 0;
+      final flows = OAuthFlows(
+        endpoints: OAuthEndpoints(openAiIssuer: server.origin),
+        nowMs: () => now,
+        sleep: (wait) async => now += wait.inMilliseconds,
+      );
+      await expectLater(flows.openAiDevice(device, SignInCancel()), refused('timeout'));
+      expect(server.paths, hasLength(15 * 60 ~/ 5 + 1));
+      expect(now, 15 * 60 * 1000);
+    });
+
+    test('any other answer to a poll ends the sign-in', () async {
+      final server = await TokenServer.start((body) async => (500, null));
+      addTearDown(server.close);
+      final flows = OAuthFlows(endpoints: OAuthEndpoints(openAiIssuer: server.origin));
+      await expectLater(flows.openAiDevice(device, SignInCancel()), refused('http'));
+    });
   });
 
   group('TokenRefreshGate', () {

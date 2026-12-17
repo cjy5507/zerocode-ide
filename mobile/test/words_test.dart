@@ -3,6 +3,7 @@ import 'dart:ui';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:zeroide_mobile/src/controller.dart';
+import 'package:zeroide_mobile/src/oauth_flow.dart' show DirectProvider;
 import 'package:zeroide_mobile/src/words.dart';
 
 void main() {
@@ -44,6 +45,7 @@ void main() {
     final asked = <String>{
       for (final problem in PairProblem.values) 'pair.${problem.name}',
       for (final route in PcRoute.values) 'route.${route.name}',
+      for (final provider in DirectProvider.values) 'direct.via.${provider.name}',
     };
     final source = Directory(
       'lib',

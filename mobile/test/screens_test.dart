@@ -1,4 +1,7 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:zeroide_mobile/connection.dart' show PhoneException;
@@ -707,6 +710,134 @@ void main() {
     },
   );
 
+  testWidgets('with the keyboard up the bar steps aside, paired or alone, and comes back as it was, the page kept', (
+    tester,
+  ) async {
+    final rig = Rig(saved: {PairingStore.key: savedRecord()}, direct: phoneAssistant);
+    await rig.controller.start();
+    await pumpApp(tester, rig);
+    tester.view.padding = const FakeViewPadding(top: 59);
+    addTearDown(tester.view.resetPadding);
+    addTearDown(tester.view.resetViewInsets);
+    await tester.pump();
+    final bridge = pageBridge(tester);
+    final page = find.byKey(const Key('fake-page'));
+    final rest = tester.getRect(page);
+    expectBarFits(tester, 'rest');
+
+    // A short inset is not a keyboard: the bar stays.
+    tester.view.viewInsets = const FakeViewPadding(bottom: 60);
+    await tester.pump();
+    expect(find.byKey(const Key('route-badge')), findsOneWidget);
+
+    tester.view.viewInsets = const FakeViewPadding(bottom: 300);
+    await tester.pump();
+    expect(tester.takeException(), isNull);
+    expect(find.byKey(const Key('route-badge')), findsNothing);
+    expect(find.byIcon(Icons.link_off), findsNothing);
+    final typing = tester.getRect(page);
+    expect(typing.top, moreOrLessEquals(59), reason: 'below the status bar, not under it');
+    expect(rest.top - typing.top, moreOrLessEquals(40), reason: 'the bar gives its 40px to the page');
+    expect(typing.bottom, moreOrLessEquals(844 - 300));
+    expectSameBridge(tester, bridge, 'keyboard');
+
+    tester.view.resetViewInsets();
+    await tester.pump();
+    expectBarFits(tester, 'back');
+    expect(tester.getRect(page), rectMoreOrLessEquals(rest));
+    expectSameBridge(tester, bridge, 'back');
+
+    final alone = Rig(direct: phoneAssistant);
+    await alone.controller.start();
+    await pumpApp(tester, alone);
+    await tester.tap(find.byKey(const Key('start-direct')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('direct-openAiApi')));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byKey(const Key('direct-key')), 'sk-test-fake-key');
+    await tester.tap(find.byKey(const Key('direct-save-key')));
+    await tester.pumpAndSettle();
+    final mine = tester.getRect(page);
+    expect(find.byTooltip('Open menu'), findsOneWidget);
+    tester.view.viewInsets = const FakeViewPadding(bottom: 300);
+    await tester.pump();
+    expect(find.byTooltip('Open menu'), findsNothing);
+    expect(tester.getRect(page).top, moreOrLessEquals(59));
+    tester.view.resetViewInsets();
+    await tester.pump();
+    expect(find.byTooltip('Open menu'), findsOneWidget);
+    expect(tester.getRect(page), rectMoreOrLessEquals(mine));
+  });
+
+  testWidgets('the drawer names how each AI signs in, the Claude sheet says where a subscription goes, '
+      'and OpenAI shows a device code only once the person turns it on', (tester) async {
+    final words = Words('ko');
+    final flows = _DeviceFlows();
+    final rig = Rig(
+      saved: {PairingStore.key: savedRecord()},
+      direct: (vault) => DirectAssistantService(store: OAuthCredentialStore(vault), flows: flows),
+    );
+    final copied = <Object?>[];
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+      if (call.method == 'Clipboard.setData') copied.add((call.arguments as Map)['text']);
+      return null;
+    });
+    addTearDown(() => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(SystemChannels.platform, null));
+    await rig.controller.start();
+    await pumpApp(tester, rig, locale: const Locale('ko'));
+    await tester.tap(find.byKey(const Key('route-badge')));
+    await slide(tester);
+    for (final provider in DirectProvider.values) {
+      final row = find.byKey(Key('direct-${provider.name}'));
+      await tester.ensureVisible(row);
+      await tester.pump();
+      expect(
+        find.descendant(of: row, matching: find.text(words('direct.via.${provider.name}'))),
+        findsOneWidget,
+        reason: provider.name,
+      );
+    }
+    expect(find.text('OAuth 원탭 로그인 (Claude·GPT·Gemini)'), findsOneWidget);
+
+    await tester.tap(find.byKey(const Key('direct-anthropicApi')));
+    await slide(tester);
+    expect(find.text(words('direct.claudeNote')), findsOneWidget);
+    Navigator.of(tester.element(find.byKey(const Key('direct-claude-note')))).pop();
+    await slide(tester);
+
+    await tester.ensureVisible(find.byKey(const Key('direct-openAiApi')));
+    await tester.pump();
+    await tester.tap(find.byKey(const Key('direct-openAiApi')));
+    await slide(tester);
+    expect(find.text(words('direct.deviceRisk')), findsOneWidget);
+    expect(find.byKey(const Key('direct-device')), findsNothing, reason: 'off until the person turns it on');
+    await tester.tap(find.byKey(const Key('direct-device-on')));
+    await tester.pump();
+    await tester.tap(find.byKey(const Key('direct-device')));
+    await tester.pump();
+    expect(find.text('ABCD-1234'), findsOneWidget);
+    await tester.tap(find.byKey(const Key('direct-device-copy')));
+    await tester.pump();
+    expect(copied, ['ABCD-1234']);
+
+    await tester.ensureVisible(find.byKey(const Key('direct-device-cancel')));
+    await tester.tap(find.byKey(const Key('direct-device-cancel')));
+    expect(flows.cancel!.isCancelled, isTrue);
+    flows.next.completeError(const OAuthError('cancelled'));
+    await tester.pump();
+    await tester.pump();
+    expect(find.text(words('direct.cancelled')), findsOneWidget);
+    expect(find.text('ABCD-1234'), findsNothing);
+
+    await tester.tap(find.byKey(const Key('direct-device')));
+    await tester.pump();
+    flows.next.complete(const OAuthCredential(provider: DirectProvider.openAiApi, accessToken: 'sk-from-device'));
+    await slide(tester);
+    expect(tester.takeException(), isNull);
+    expect(rig.controller.direct!.credentials[DirectProvider.openAiApi]!.accessToken, 'sk-from-device');
+    expect(find.byType(BottomSheet), findsNothing);
+  });
+
   testWidgets('a build with no phone assistant keeps the start and paired screens as they were', (tester) async {
     final rig = Rig(saved: {PairingStore.key: savedRecord()});
     await rig.controller.start();
@@ -719,4 +850,20 @@ void main() {
     await pumpApp(tester, fresh);
     expect(find.byKey(const Key('start-direct')), findsNothing);
   });
+}
+
+/// OpenAI's device code without OpenAI: one code, and a wait the test ends.
+class _DeviceFlows extends OAuthFlows {
+  SignInCancel? cancel;
+  var next = Completer<OAuthCredential>();
+
+  @override
+  Future<DeviceCode> openAiDeviceCode() async =>
+      const DeviceCode(id: 'dev-1', userCode: 'ABCD-1234', interval: Duration(seconds: 5));
+
+  @override
+  Future<OAuthCredential> openAiDevice(DeviceCode device, SignInCancel cancel) {
+    this.cancel = cancel;
+    return (next = Completer<OAuthCredential>()).future;
+  }
 }

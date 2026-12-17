@@ -1,4 +1,7 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import 'direct_assistant.dart';
@@ -98,8 +101,8 @@ class _Section extends StatelessWidget {
   );
 }
 
-/// One row a provider: connected with its model, or not; a tap opens its
-/// sheet.
+/// One row a provider: connected with its model, or how it signs in; a tap
+/// opens its sheet.
 class DirectConnections extends StatelessWidget {
   const DirectConnections({super.key, required this.direct});
 
@@ -122,7 +125,7 @@ class DirectConnections extends StatelessWidget {
               subtitle: Text(
                 switch (direct.credentials[provider]) {
                   final credential? => '${words('direct.connected')} · ${credential.modelOrDefault}',
-                  null => words('direct.notConnected'),
+                  null => words('direct.via.${provider.name}'),
                 },
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
@@ -136,8 +139,9 @@ class DirectConnections extends StatelessWidget {
 }
 
 /// Signing one provider in or out on this phone: OpenRouter in one tap or
-/// with a code, Google on iPhone, or a key; a connected one sets its model.
-/// Nothing here reaches the page or the PC.
+/// with a code, Google on iPhone, OpenAI by a device code once the person
+/// turns it on, or a key; a connected one sets its model. Nothing here
+/// reaches the page or the PC.
 class DirectConnectSheet extends StatefulWidget {
   const DirectConnectSheet({super.key, required this.direct, required this.provider});
 
@@ -164,9 +168,13 @@ class _DirectConnectSheetState extends State<DirectConnectSheet> {
   PkcePair? _headless;
   bool _busy = false;
   String? _problem;
+  bool _deviceOn = false;
+  DeviceCode? _device;
+  SignInCancel? _cancel;
 
   @override
   void dispose() {
+    _cancel?.cancel();
     _key.dispose();
     _code.dispose();
     _client.dispose();
@@ -200,6 +208,23 @@ class _DirectConnectSheetState extends State<DirectConnectSheet> {
   }
 
   Future<void> _signedIn(Future<OAuthCredential> credential) async => widget.direct.connect(await credential);
+
+  /// OpenAI's device code: the code shows here to copy, the page opens on a
+  /// tap, and the phone waits until it is entered, cancelled or expired.
+  void _deviceSignIn() {
+    final flows = widget.direct.flows;
+    final cancel = _cancel = SignInCancel();
+    _run(() async {
+      try {
+        final device = await flows.openAiDeviceCode();
+        if (cancel.isCancelled) throw const OAuthError('cancelled');
+        if (mounted) setState(() => _device = device);
+        await _signedIn(flows.openAiDevice(device, cancel));
+      } finally {
+        if (mounted) setState(() => _device = null);
+      }
+    });
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -237,6 +262,15 @@ class _DirectConnectSheetState extends State<DirectConnectSheet> {
               ),
               const SizedBox(height: 8),
               Text(words('direct.help'), style: TextStyle(color: palette.mist, fontSize: 13, height: 1.5)),
+              if (provider == DirectProvider.anthropicApi)
+                Padding(
+                  padding: const EdgeInsets.only(top: 8),
+                  child: Text(
+                    words('direct.claudeNote'),
+                    key: const Key('direct-claude-note'),
+                    style: TextStyle(color: palette.mist, fontSize: 13, height: 1.5),
+                  ),
+                ),
               if (connected != null) ...[
                 field(_model, words('direct.model'), key: const Key('direct-model')),
                 const SizedBox(height: 12),
@@ -280,6 +314,61 @@ class _DirectConnectSheetState extends State<DirectConnectSheet> {
                       child: Text(words('direct.code')),
                     ),
                 ] else ...[
+                  if (provider == DirectProvider.openAiApi) ...[
+                    const SizedBox(height: 12),
+                    Text(words('direct.deviceRisk'), style: TextStyle(color: palette.mist, fontSize: 12, height: 1.5)),
+                    SwitchListTile(
+                      key: const Key('direct-device-on'),
+                      contentPadding: EdgeInsets.zero,
+                      value: _deviceOn,
+                      onChanged: enabled ? (on) => setState(() => _deviceOn = on) : null,
+                      title: Text(words('direct.deviceOn'), style: const TextStyle(fontSize: 14)),
+                    ),
+                    if (_device case final device?) ...[
+                      Text(
+                        words('direct.deviceStep'),
+                        style: TextStyle(color: palette.mist, fontSize: 13, height: 1.5),
+                      ),
+                      const SizedBox(height: 8),
+                      SelectableText(
+                        device.userCode,
+                        key: const Key('direct-device-code'),
+                        textAlign: TextAlign.center,
+                        style: const TextStyle(fontSize: 24, fontWeight: FontWeight.w600, letterSpacing: 2),
+                      ),
+                      Wrap(
+                        alignment: WrapAlignment.center,
+                        children: [
+                          TextButton.icon(
+                            key: const Key('direct-device-copy'),
+                            onPressed: () => Clipboard.setData(ClipboardData(text: device.userCode)),
+                            icon: const Icon(Icons.copy),
+                            label: Text(words('direct.copy')),
+                          ),
+                          TextButton.icon(
+                            onPressed: () => unawaited(
+                              launchUrl(
+                                widget.direct.flows.openAiVerification,
+                                mode: LaunchMode.externalApplication,
+                              ).then((_) {}, onError: (Object _) {}),
+                            ),
+                            icon: const Icon(Icons.open_in_new),
+                            label: Text(words('direct.open')),
+                          ),
+                        ],
+                      ),
+                      OutlinedButton(
+                        key: const Key('direct-device-cancel'),
+                        onPressed: () => _cancel?.cancel(),
+                        child: Text(words('common.cancel')),
+                      ),
+                    ] else if (_deviceOn)
+                      FilledButton(
+                        key: const Key('direct-device'),
+                        onPressed: enabled ? _deviceSignIn : null,
+                        child: Text(words('direct.device')),
+                      ),
+                  ],
                   if (provider == DirectProvider.googleGemini && ios) ...[
                     field(_client, words('direct.clientId')),
                     const SizedBox(height: 12),

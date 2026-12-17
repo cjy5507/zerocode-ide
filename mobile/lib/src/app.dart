@@ -470,6 +470,7 @@ class _PairedScreenState extends State<PairedScreen> {
     ];
     final palette = Palette.of(context);
     final direct = widget.direct;
+    final typing = keyboardUp(context);
     return Scaffold(
       drawer: direct == null
           ? null
@@ -493,33 +494,40 @@ class _PairedScreenState extends State<PairedScreen> {
             ),
       drawerEdgeDragWidth: 40,
       // A thin strip in the page's own colour, with no rule under it: the
-      // page below carries on from it.
-      appBar: AppBar(
-        centerTitle: false,
-        toolbarHeight: 40,
-        backgroundColor: palette.abyss,
-        shape: const Border(),
-        automaticallyImplyLeading: false,
-        // The badge opens the drawer: no button of its own takes the bar.
-        title: direct == null
-            ? RouteBadge(route: widget.route)
-            : Builder(
-                builder: (context) => Semantics(
-                  button: true,
-                  hint: words('drawer.open'),
-                  child: InkWell(
-                    customBorder: const StadiumBorder(),
-                    onTap: () => Scaffold.of(context).openDrawer(),
-                    child: RouteBadge(route: widget.route),
-                  ),
+      // page below carries on from it. It steps aside while the keyboard is
+      // up, so the conversation keeps that room.
+      appBar: typing
+          ? null
+          : AppBar(
+              centerTitle: false,
+              toolbarHeight: 40,
+              backgroundColor: palette.abyss,
+              shape: const Border(),
+              automaticallyImplyLeading: false,
+              // The badge opens the drawer: no button of its own takes the bar.
+              title: direct == null
+                  ? RouteBadge(route: widget.route)
+                  : Builder(
+                      builder: (context) => Semantics(
+                        button: true,
+                        hint: words('drawer.open'),
+                        child: InkWell(
+                          customBorder: const StadiumBorder(),
+                          onTap: () => Scaffold.of(context).openDrawer(),
+                          child: RouteBadge(route: widget.route),
+                        ),
+                      ),
+                    ),
+              actions: [
+                IconButton(
+                  onPressed: _confirmForget,
+                  tooltip: words('forget.action'),
+                  icon: const Icon(Icons.link_off),
                 ),
-              ),
-        actions: [
-          IconButton(onPressed: _confirmForget, tooltip: words('forget.action'), icon: const Icon(Icons.link_off)),
-        ],
-      ),
+              ],
+            ),
       body: SafeArea(
-        top: false,
+        top: typing,
         child: LayoutBuilder(
           builder: (context, constraints) => Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -566,6 +574,7 @@ class StandaloneScreen extends StatelessWidget {
   Widget build(BuildContext context) {
     final words = Words.of(context);
     final palette = Palette.of(context);
+    final typing = keyboardUp(context);
     return Scaffold(
       drawer: AppDrawer(
         direct: direct,
@@ -581,25 +590,32 @@ class StandaloneScreen extends StatelessWidget {
         ),
       ),
       drawerEdgeDragWidth: 40,
-      appBar: AppBar(
-        centerTitle: false,
-        toolbarHeight: 40,
-        backgroundColor: palette.abyss,
-        shape: const Border(),
-        leading: Builder(
-          builder: (context) => IconButton(
-            onPressed: () => Scaffold.of(context).openDrawer(),
-            tooltip: words('drawer.open'),
-            icon: const Icon(Icons.menu),
-          ),
-        ),
-        title: Text(words('drawer.assistant'), style: const TextStyle(fontSize: 16)),
-        actions: [IconButton(onPressed: onClose, tooltip: words('standalone.close'), icon: const Icon(Icons.close))],
-      ),
+      appBar: typing
+          ? null
+          : AppBar(
+              centerTitle: false,
+              toolbarHeight: 40,
+              backgroundColor: palette.abyss,
+              shape: const Border(),
+              leading: Builder(
+                builder: (context) => IconButton(
+                  onPressed: () => Scaffold.of(context).openDrawer(),
+                  tooltip: words('drawer.open'),
+                  icon: const Icon(Icons.menu),
+                ),
+              ),
+              title: Text(words('drawer.assistant'), style: const TextStyle(fontSize: 16)),
+              actions: [
+                IconButton(onPressed: onClose, tooltip: words('standalone.close'), icon: const Icon(Icons.close)),
+              ],
+            ),
       body: ListenableBuilder(
         listenable: direct,
         builder: (context, _) => direct.available
-            ? SafeArea(top: false, child: _Reloading(page: page))
+            ? SafeArea(
+                top: typing,
+                child: _Reloading(page: page),
+              )
             : _Sheet(
                 children: [
                   _Heading(words('direct.heading')),
@@ -613,6 +629,9 @@ class StandaloneScreen extends StatelessWidget {
     );
   }
 }
+
+/// The keyboard is up on a phone: the screens give its bar's room to the page.
+bool keyboardUp(BuildContext context) => MediaQuery.viewInsetsOf(context).bottom > 80;
 
 /// A page that a reload builds anew.
 class _Reloading extends StatefulWidget {

@@ -518,7 +518,12 @@ class AppController extends ChangeNotifier {
       return Future.value(reply);
     }
     if (!_directActive && _pcHasAssistant) return null;
-    if (action == 'select') return _selectPc(session, direct, agent);
+    if (action == 'select') {
+      if (body['key'] != _pcKey && body['key'] != direct.key) {
+        return Future.value((status: 409, value: {'error': 'assistant-changed'}));
+      }
+      return _selectPc(session, direct, agent);
+    }
     return direct.apply(body);
   }
 
@@ -569,9 +574,12 @@ class AppController extends ChangeNotifier {
   }
 
   /// Back to a PC provider from the phone's own: the PC's select with the
-  /// PC's key, and the phone's conversation ends once the PC took it.
+  /// PC's key, and the phone's conversation ends once the PC took it. Ending
+  /// the phone's conversation needs no PC: with none to take it, or none in
+  /// reach, the phone ends it alone.
   Future<Reply> _selectPc(int session, DirectAssistantService direct, Object? agent) async {
-    if (!_pcHasAssistant || _compatible != true) return (status: 0, value: null);
+    Reply alone() => agent == null && _isSession(session) ? direct.select(null) : (status: 0, value: null);
+    if (!_pcHasAssistant || _compatible != true) return alone();
     Reply? reply;
     Object? failure;
     try {
@@ -591,7 +599,7 @@ class AppController extends ChangeNotifier {
       final value = reply!.value;
       if (value is Map) _pcKey = value['key'];
     }
-    return reply ?? (status: 0, value: null);
+    return reply ?? alone();
   }
 
   Future<Reply> _sendFor(int session, String method, String path, Map<String, dynamic>? body) async {

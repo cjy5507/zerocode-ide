@@ -38,6 +38,31 @@ const signInDone = '$appScheme://oauth/done';
 
 const googleGeminiScope = 'https://www.googleapis.com/auth/generative-language.retriever';
 
+/// The Codex CLI's public client at OpenAI (codex-rs/login): the device-code
+/// sign-in borrows it, so it opens only when the person turns it on.
+const openAiCodexClient = 'app_EMoamEEZ73f0CkXaXp7hrann';
+
+/// A device code OpenAI handed out: the person types [userCode] at
+/// [OAuthFlows.openAiVerification] while the phone waits.
+class DeviceCode {
+  const DeviceCode({required this.id, required this.userCode, required this.interval});
+
+  final String id;
+  final String userCode;
+  final Duration interval;
+}
+
+/// Ends a device-code sign-in that is still waiting.
+class SignInCancel {
+  final _done = Completer<void>();
+
+  bool get isCancelled => _done.isCompleted;
+
+  void cancel() {
+    if (!_done.isCompleted) _done.complete();
+  }
+}
+
 /// Why a sign-in or a refresh ended without a credential.
 class OAuthError implements Exception {
   const OAuthError(this.code, [this.status]);
@@ -286,6 +311,7 @@ class OAuthEndpoints {
     this.googleAuth = 'https://accounts.google.com/o/oauth2/v2/auth',
     this.googleToken = 'https://oauth2.googleapis.com/token',
     this.googleRevoke = 'https://oauth2.googleapis.com/revoke',
+    this.openAiIssuer = 'https://auth.openai.com',
   });
 
   final String openRouterAuth;
@@ -293,6 +319,7 @@ class OAuthEndpoints {
   final String googleAuth;
   final String googleToken;
   final String googleRevoke;
+  final String openAiIssuer;
 }
 
 /// The reverse client id scheme of a Google iOS client id.
@@ -308,16 +335,23 @@ class OAuthFlows {
     this.launcher = const ChannelLauncher(),
     this.endpoints = const OAuthEndpoints(),
     this.callbackTimeout = const Duration(seconds: 180),
+    this.deviceTimeout = const Duration(minutes: 15),
     Random? random,
     int Function()? nowMs,
+    Future<void> Function(Duration)? sleep,
   }) : _random = random ?? Random.secure(),
-       _nowMs = nowMs ?? (() => DateTime.now().millisecondsSinceEpoch);
+       _nowMs = nowMs ?? (() => DateTime.now().millisecondsSinceEpoch),
+       _sleep = sleep ?? Future<void>.delayed;
 
   final OAuthLauncher launcher;
   final OAuthEndpoints endpoints;
   final Duration callbackTimeout;
+
+  /// How long a device code stays good, as the Codex CLI waits for it.
+  final Duration deviceTimeout;
   final Random _random;
   final int Function() _nowMs;
+  final Future<void> Function(Duration) _sleep;
 
   /// OpenRouter's PKCE sign-in through a one-request loopback listener:
   /// the auth sheet comes back to `127.0.0.1`, the listener checks `state`,
@@ -327,19 +361,30 @@ class OAuthFlows {
     final state = randomToken(16, _random);
     final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
     final code = Completer<String>();
+    // Only the first callback counts, claimed before anything is awaited; a
+    // browser gone, or a server closed by the timeout, fails only its reply.
+    var handled = false;
+    Future<void> answer(HttpResponse response) async {
+      try {
+        await response.close();
+      } catch (_) {}
+    }
+
     try {
       server.listen((request) async {
-        if (request.uri.path != '/callback' || code.isCompleted) {
+        if (request.uri.path != '/callback' || handled) {
           request.response.statusCode = HttpStatus.notFound;
-          await request.response.close();
+          await answer(request.response);
           return;
         }
+        handled = true;
         final asked = request.uri.queryParameters;
         request.response
           ..statusCode = HttpStatus.found
           ..headers.set(HttpHeaders.locationHeader, signInDone)
           ..headers.set(HttpHeaders.cacheControlHeader, 'no-store');
-        await request.response.close();
+        await answer(request.response);
+        if (code.isCompleted) return;
         if (asked['state'] != state) {
           code.completeError(const OAuthError('state'));
         } else if (asked['code']?.isNotEmpty != true) {
@@ -456,6 +501,80 @@ class OAuthFlows {
     );
   }
 
+  /// Where the person types a device code.
+  Uri get openAiVerification => Uri.parse('${endpoints.openAiIssuer}/codex/device');
+
+  /// Asks OpenAI for a device code, as `codex login --device-auth` does.
+  Future<DeviceCode> openAiDeviceCode() async {
+    final (status, value) = await _post(
+      Uri.parse('${endpoints.openAiIssuer}/api/accounts/deviceauth/usercode'),
+      json: {'client_id': openAiCodexClient},
+    );
+    final body = value is Map ? value : const {};
+    final id = body['device_auth_id'];
+    final code = body['user_code'] ?? body['usercode'];
+    if (status != 200 || id is! String || code is! String || id.isEmpty || code.isEmpty) {
+      throw OAuthError('http', status);
+    }
+    // The interval comes as a string of seconds.
+    final seconds = int.tryParse('${body['interval'] ?? ''}'.trim()) ?? 5;
+    return DeviceCode(id: id, userCode: code, interval: Duration(seconds: max(seconds, 1)));
+  }
+
+  /// Waits for the person to enter [device]'s code, then trades the grant
+  /// for an OpenAI API key, which the phone keeps like a typed one. The
+  /// ChatGPT tokens themselves are never stored. An account with no API
+  /// organization gets no key, and the sign-in fails.
+  Future<OAuthCredential> openAiDevice(DeviceCode device, SignInCancel cancel) async {
+    final issuer = endpoints.openAiIssuer;
+    final deadline = _nowMs() + deviceTimeout.inMilliseconds;
+    Map<dynamic, dynamic> grant;
+    while (true) {
+      if (cancel.isCancelled) throw const OAuthError('cancelled');
+      final (status, value) = await _post(
+        Uri.parse('$issuer/api/accounts/deviceauth/token'),
+        json: {'device_auth_id': device.id, 'user_code': device.userCode},
+      );
+      if (cancel.isCancelled) throw const OAuthError('cancelled');
+      if (status == 200 && value is Map) {
+        grant = value;
+        break;
+      }
+      // 403 and 404: the code is not entered yet.
+      if (status != 403 && status != 404) throw OAuthError('http', status);
+      if (_nowMs() >= deadline) throw const OAuthError('timeout');
+      await Future.any([_sleep(device.interval), cancel._done.future]);
+    }
+    final code = grant['authorization_code'];
+    final verifier = grant['code_verifier'];
+    if (code is! String || verifier is! String) throw const OAuthError('http', 200);
+    final (status, tokens) = await _post(
+      Uri.parse('$issuer/oauth/token'),
+      form: {
+        'grant_type': 'authorization_code',
+        'client_id': openAiCodexClient,
+        'code': code,
+        'redirect_uri': '$issuer/deviceauth/callback',
+        'code_verifier': verifier,
+      },
+    );
+    final idToken = tokens is Map ? tokens['id_token'] : null;
+    if (status != 200 || idToken is! String) throw OAuthError('http', status);
+    final (keyStatus, key) = await _post(
+      Uri.parse('$issuer/oauth/token'),
+      form: {
+        'grant_type': 'urn:ietf:params:oauth:grant-type:token-exchange',
+        'client_id': openAiCodexClient,
+        'requested_token': 'openai-api-key',
+        'subject_token': idToken,
+        'subject_token_type': 'urn:ietf:params:oauth:token-type:id_token',
+      },
+    );
+    final apiKey = key is Map ? key['access_token'] : null;
+    if (keyStatus != 200 || apiKey is! String || apiKey.isEmpty) throw OAuthError('http', keyStatus);
+    return OAuthCredential(provider: DirectProvider.openAiApi, accessToken: apiKey);
+  }
+
   /// Best effort: Google forgets the grant too. Other providers' keys are
   /// revoked by the person in their own dashboard.
   Future<void> revoke(OAuthCredential credential) async {
@@ -469,6 +588,8 @@ class OAuthFlows {
     final client = HttpClient()..connectionTimeout = const Duration(seconds: 20);
     try {
       final request = await client.postUrl(uri);
+      // A redirect never carries a code or a token to another host.
+      request.followRedirects = false;
       if (form != null) {
         request.headers.contentType = ContentType('application', 'x-www-form-urlencoded', charset: 'utf-8');
         request.write(Uri(queryParameters: form).query);

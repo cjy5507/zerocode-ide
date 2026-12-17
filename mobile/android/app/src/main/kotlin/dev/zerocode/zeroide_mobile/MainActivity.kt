@@ -80,6 +80,14 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    override fun onDestroy() {
+        // The waiting sign-in ends with this activity: the companion outlives
+        // it in the process, and a new activity could never start another.
+        signIn?.error("CANCELED", null, null)
+        signIn = null
+        super.onDestroy()
+    }
+
     companion object {
         const val OAUTH_SCHEME = "dev.zerocode.mobile"
 

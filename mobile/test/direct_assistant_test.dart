@@ -460,6 +460,59 @@ void main() {
     expect((provider.asked.last.body['messages'] as List).last['content'], 'Approximate location: 1.000, 2.000');
   });
 
+  test('a phone action refused with a reason is not tried again', () async {
+    provider.replies
+      ..add(chatCall('c', 'location_approx', {}))
+      ..add(chatText('Could not.'));
+    final direct = await service(provider);
+    final device = FakeDevice((_, _) => (status: 409, value: 'number'));
+    direct.device = device.call;
+    await post(direct, {'action': 'send', 'text': 'where?'});
+    await settled(direct);
+    expect(device.calls, hasLength(1));
+  });
+
+  test('a reply cut short or with no stop marker runs no tool, even with its tool input cut off', () async {
+    final start = chat({
+      'tool_calls': [
+        {
+          'index': 0,
+          'id': 'c',
+          'function': {'name': 'location_approx', 'arguments': '{"pre'},
+        },
+      ],
+    });
+    for (final (name, stream) in [
+      ('length', [start, chat({}, 'length'), '[DONE]']),
+      ('no marker', [start]),
+    ]) {
+      provider.replies.add(stream);
+      final reply = await provider.client().complete(
+        credential: const OAuthCredential(provider: DirectProvider.openRouter, accessToken: secret),
+        system: 'be brief',
+        turns: const [ChatTurn.user('where?')],
+        tools: AssistantTool.values,
+        onText: (_) {},
+        abort: StreamAbort(),
+      );
+      expect(reply.runTools, isFalse, reason: name);
+      expect(reply.calls.single.args, isEmpty, reason: name);
+    }
+  });
+
+  test('an empty reply is no turn in the conversation the next request carries', () async {
+    provider.replies
+      ..add(const [])
+      ..add(chatText('Here.'));
+    final direct = await service(provider);
+    await post(direct, {'action': 'send', 'text': 'hello'});
+    await settled(direct);
+    await post(direct, {'action': 'send', 'text': 'again'});
+    await settled(direct);
+    final messages = provider.asked.last.body['messages'] as List;
+    expect([for (final message in messages) message['role']], ['system', 'user', 'user']);
+  });
+
   group('tier 3', () {
     late DirectAssistantService direct;
     late FakeDevice device;
@@ -763,6 +816,39 @@ void main() {
         }
       }
       expect(rig.scripts.join(), isNot(contains(secret)));
+    });
+
+    test('with the PC out of reach the phone ends its own conversation alone, and a stale key is refused', () async {
+      final rig = await paired();
+      final bridge = rig.controller.attachPage((rig.controller.phase as Paired).session, rig.run);
+      final link = rig.links.single;
+      ask(bridge, 1, 'GET', '/api/status');
+      link.calls.last.answer.complete((status: 200, value: status()));
+      await settle();
+      ask(bridge, 2, 'GET', '/api/panes');
+      link.calls.last.answer.complete((status: 200, value: pcBoard));
+      await settle();
+      ask(bridge, 3, 'POST', '/api/assistant', {'action': 'select', 'key': 'pc-key', 'agent': 'direct:openrouter'});
+      await settle();
+      final directKey = (answer(rig, 3)[2]! as Map)['key'];
+      expect(rig.controller.direct!.agent, 'direct:openrouter');
+
+      final asked = link.calls.length;
+      ask(bridge, 4, 'POST', '/api/assistant', {'action': 'select', 'key': 'stale-key', 'agent': null});
+      await settle();
+      expect(answer(rig, 4)[1], 409);
+      expect(link.calls, hasLength(asked), reason: 'a stale key never reaches the PC');
+
+      ask(bridge, 5, 'POST', '/api/assistant', {'action': 'select', 'key': directKey, 'agent': null});
+      await settle();
+      for (final call in link.calls.skip(asked)) {
+        if (!call.answer.isCompleted) call.answer.completeError(StateError('network down'));
+      }
+      await settle();
+      await settle();
+      expect(answer(rig, 5)[1], 200);
+      expect((answer(rig, 5)[2]! as Map)['agent'], isNull);
+      expect(rig.controller.direct!.agent, isNull, reason: 'the phone conversation ended');
     });
 
     test('a PC that removed the phone forgets the pairing and keeps the phone sign-ins', () async {

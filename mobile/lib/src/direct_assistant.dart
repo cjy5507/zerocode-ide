@@ -279,11 +279,13 @@ class DirectLlmClient {
     abort._client = client;
     try {
       final request = await client.postUrl(uri);
+      // A redirect never carries the key off the allowed host.
+      request.followRedirects = false;
       request.headers.contentType = ContentType.json;
       request.headers.set(HttpHeaders.acceptHeader, 'text/event-stream');
       headers.forEach(request.headers.set);
       request.add(utf8.encode(jsonEncode(body)));
-      final response = await request.close();
+      final response = await request.close().timeout(idle);
       if (response.statusCode != 200) {
         await response.drain<void>().catchError((Object _) {});
         throw LlmError(response.statusCode, 'http');
@@ -464,6 +466,14 @@ Map<String, dynamic> _args(Object? value) {
   return {};
 }
 
+/// A whole reply's tool arguments must parse. A reply cut short, or with no
+/// stop marker, runs no tool, so arguments it cut off are empty.
+Map<String, dynamic> _argsOf(Object? value, bool whole) {
+  if (whole) return _args(value);
+  if (value is Map<String, dynamic>) return value;
+  return value is String ? _json(value) ?? {} : {};
+}
+
 /// OpenAI Chat Completions, as OpenRouter and OpenAI stream it.
 class _ChatReader implements _Reader {
   _ChatReader(this.onText);
@@ -508,16 +518,17 @@ class _ChatReader implements _Reader {
 
   @override
   LlmReply finish() {
+    final whole = _finish != null && _finish != 'length' && _finish != 'content_filter';
     final indexes = _calls.keys.toList()..sort();
     final calls = [
       for (final index in indexes)
         ToolCall(
           _calls[index]!.id.isEmpty ? 'call-$index' : '${_calls[index]!.id}',
           '${_calls[index]!.name}',
-          _args('${_calls[index]!.args}'),
+          _argsOf('${_calls[index]!.args}', whole),
         ),
     ];
-    return LlmReply('$_text', calls, const [], runTools: _finish != 'length' && _finish != 'content_filter');
+    return LlmReply('$_text', calls, const [], runTools: whole);
   }
 }
 
@@ -569,7 +580,8 @@ class _GeminiReader implements _Reader {
   }
 
   @override
-  LlmReply finish() => LlmReply('$_text', _calls, _parts, runTools: _finish != 'MAX_TOKENS' && _finish != 'SAFETY');
+  LlmReply finish() =>
+      LlmReply('$_text', _calls, _parts, runTools: _finish != null && _finish != 'MAX_TOKENS' && _finish != 'SAFETY');
 }
 
 /// Anthropic Messages: every content block is kept as it streamed in, so the
@@ -608,8 +620,9 @@ class _AnthropicReader implements _Reader {
             _inputs[index]?.write(delta['partial_json']);
         }
       case 'content_block_stop':
+        // Parsed once the stop reason says whether the reply is whole.
         final input = _inputs.remove(index);
-        if (input != null) _blocks[index]?['input'] = _args('$input');
+        if (input != null) _blocks[index]?['input'] = '$input';
       case 'message_delta':
         final delta = event['delta'];
         if (delta is Map && delta['stop_reason'] is String) _stop = delta['stop_reason'] as String;
@@ -620,15 +633,19 @@ class _AnthropicReader implements _Reader {
 
   @override
   LlmReply finish() {
+    final whole = _stop != null && _stop != 'max_tokens' && _stop != 'refusal';
     final indexes = _blocks.keys.toList()..sort();
     final raw = [for (final index in indexes) _blocks[index]!];
+    for (final block in raw) {
+      if (block['type'] == 'tool_use') block['input'] = _argsOf(block['input'], whole);
+    }
     final text = raw.where((block) => block['type'] == 'text').map((block) => block['text'] ?? '').join();
     final calls = [
       for (final block in raw)
         if (block['type'] == 'tool_use' && block['id'] is String && block['name'] is String)
-          ToolCall(block['id'] as String, block['name'] as String, _args(block['input'])),
+          ToolCall(block['id'] as String, block['name'] as String, block['input'] as Map<String, dynamic>),
     ];
-    return LlmReply(text, calls, raw, runTools: _stop != 'max_tokens' && _stop != 'refusal');
+    return LlmReply(text, calls, raw, runTools: whole);
   }
 }
 
@@ -989,7 +1006,10 @@ class DirectAssistantService extends ChangeNotifier {
     }
     if (run != _run) return;
     _abort = null;
-    _history.add(ChatTurn.assistant(reply.text, reply.calls, reply.raw));
+    // An empty reply is no turn: the providers refuse one in the history.
+    if (reply.text.trim().isNotEmpty || reply.calls.isNotEmpty) {
+      _history.add(ChatTurn.assistant(reply.text, reply.calls, reply.raw));
+    }
     _live = '';
     if (reply.text.trim().isNotEmpty) _log.add({'role': 'assistant', 'text': reply.text.trim(), 'at': _now});
     _queue = [...reply.calls];
@@ -1050,15 +1070,18 @@ class DirectAssistantService extends ChangeNotifier {
     Reply reply;
     try {
       // The phone runs one action at a time: a reply read aloud holds it,
-      // a dial pressed during it included.
+      // a dial pressed during it included. A refusal with a reason is final:
+      // only a plain 409, busy, is tried again.
       for (var tries = 0; ; tries++) {
         reply = await device(tool.action, body);
-        if (reply.status != 409 || run != _run || tries >= 60) break;
+        if (reply.status != 409 || reply.value != null || run != _run || tries >= 60) break;
         await Future<void>.delayed(busyRetry);
       }
     } catch (_) {
       reply = (status: 503, value: null);
     }
+    // A run cancelled or replaced meanwhile leaves the new one's state alone.
+    if (run != _run) return ToolResult(call, 'Not run: the conversation moved on.', error: true);
     _tool = null;
     if (tool == AssistantTool.phoneDial) _picked = null;
     _bump();

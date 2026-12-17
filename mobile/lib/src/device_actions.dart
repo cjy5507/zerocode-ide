@@ -221,7 +221,7 @@ class DeviceActions {
       case DeviceAction.dial:
         final number = _number;
         _number = null;
-        if (number == null || number != body['number']) return (status: 409, value: null);
+        if (number == null || number != body['number']) return (status: 409, value: 'number');
         final opened = await launchUrl(
           Uri(scheme: 'tel', path: number),
           mode: LaunchMode.externalApplication,
