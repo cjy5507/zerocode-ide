@@ -15,6 +15,22 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 static AGENT_MANIFEST_LOCKS: OnceLock<Mutex<HashMap<String, Weak<Mutex<()>>>>> = OnceLock::new();
 static AGENT_FILE_TEMP_SEQUENCE: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
+/// Process-local fallback holding terminal `(agent_id, run_generation)` states
+/// whose atomic disk write failed transiently (e.g. `ENOSPC` / `os error 28`).
+/// Readers immediately observe the terminal state instead of a phantom
+/// `running` row, and the next scan after disk space recovers flushes it.
+static DEFERRED_TERMINAL_MANIFESTS: OnceLock<Mutex<HashMap<(String, u64), AgentOutput>>> =
+    OnceLock::new();
+
+fn deferred_terminal_manifests() -> &'static Mutex<HashMap<(String, u64), AgentOutput>> {
+    DEFERRED_TERMINAL_MANIFESTS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn is_security_validation_rejection(error: &str) -> bool {
+    error.starts_with("agent output ")
+        || error.starts_with("agent manifest ")
+        || error.starts_with("scanned manifest ")
+}
 
 thread_local! {
     /// Every spawned agent owns one dedicated OS thread. Pin the durable run
@@ -335,6 +351,32 @@ pub(super) fn load_agent_manifest_from_scanned_path(path: &Path) -> Result<Agent
     }
     manifest.manifest_file = manifest_path.display().to_string();
     manifest.output_file = output_path.display().to_string();
+
+    let key = (manifest.agent_id.clone(), manifest.run_generation);
+    if super::agent_output_status_is_terminal(&manifest.status) {
+        if let Ok(mut map) = deferred_terminal_manifests().lock() {
+            map.remove(&key);
+        }
+        return Ok(manifest);
+    }
+
+    let deferred = deferred_terminal_manifests()
+        .lock()
+        .ok()
+        .and_then(|map| map.get(&key).cloned());
+    if let Some(mut settled) = deferred {
+        settled.manifest_file = manifest.manifest_file;
+        settled.output_file = manifest.output_file;
+        if let Ok(json) = serde_json::to_string_pretty(&settled) {
+            if write_regular_file_atomically(&manifest_path, "manifest", json.as_bytes()).is_ok() {
+                if let Ok(mut map) = deferred_terminal_manifests().lock() {
+                    map.remove(&key);
+                }
+            }
+        }
+        return Ok(settled);
+    }
+
     Ok(manifest)
 }
 
@@ -465,10 +507,13 @@ fn persist_agent_terminal_state_with_history_if_running(
         }
 
         let blocker = error.as_deref().map(classify_lane_blocker);
-        append_agent_output(
-            &next_manifest,
-            &format_agent_terminal_output(status, result, blocker.as_ref(), error.as_deref()),
-        )?;
+        let terminal_output =
+            format_agent_terminal_output(status, result, blocker.as_ref(), error.as_deref());
+        let append_error = match append_agent_output(&next_manifest, &terminal_output) {
+            Ok(()) => None,
+            Err(err) if is_security_validation_rejection(&err) => return Err(err),
+            Err(err) => Some(err),
+        };
         next_manifest.status = status.to_string();
         next_manifest.completed_at = Some(epoch_seconds_now());
         next_manifest.current_tool = None;
@@ -496,8 +541,26 @@ fn persist_agent_terminal_state_with_history_if_running(
                 .lane_events
                 .push(LaneEvent::finished(epoch_seconds_now(), compressed_detail));
         }
-        write_agent_manifest(&next_manifest)?;
-        Ok(true)
+        let key = (next_manifest.agent_id.clone(), next_manifest.run_generation);
+        match write_agent_manifest(&next_manifest) {
+            Ok(()) => {
+                if let Ok(mut map) = deferred_terminal_manifests().lock() {
+                    map.remove(&key);
+                }
+                if let Some(err) = append_error {
+                    return Err(err);
+                }
+                Ok(true)
+            }
+            Err(write_err) => {
+                if !is_security_validation_rejection(&write_err) {
+                    if let Ok(mut map) = deferred_terminal_manifests().lock() {
+                        map.insert(key, next_manifest);
+                    }
+                }
+                Err(write_err)
+            }
+        }
     })
 }
 
@@ -1790,5 +1853,71 @@ mod activity_tests {
             final_response_section(&format!("{RESULT_BLOCK_MARKER}{FINAL_RESPONSE_MARKER}   \n")),
             None
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn transient_write_failure_settles_in_memory_and_flushes_once_directory_recovers() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("zo-enospc-reconcile-{unique}"));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let agent_id = format!("agent-enospc-{unique}");
+        let manifest_path = dir.join(format!("{agent_id}.json"));
+        let output_path = dir.join(format!("{agent_id}.md"));
+        std::fs::write(&output_path, "# Agent\n").expect("seed output");
+
+        let running: AgentOutput = serde_json::from_value(serde_json::json!({
+            "agentId": agent_id,
+            "parentSessionId": "session-enospc",
+            "name": "cu-skydive-engine",
+            "label": "Verification·cu-skydive-engine",
+            "description": "test",
+            "subagentType": "Verification",
+            "model": "gemini-4-neon",
+            "status": "running",
+            "outputFile": output_path.display().to_string(),
+            "manifestFile": manifest_path.display().to_string(),
+            "createdAt": "100",
+            "ownerPid": std::process::id(),
+            "runGeneration": 1,
+            "startedAt": "100",
+            "lastActivityAt": 100,
+            "pane": "%2"
+        }))
+        .expect("deserialize running manifest");
+        write_agent_manifest(&running).expect("seed running manifest");
+
+        // Block creating `.json.tmp` inside `dir` (simulating ENOSPC atomic write failure).
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).expect("chmod 500");
+        let err = persist_agent_terminal_state(
+            &running,
+            "failed",
+            None,
+            Some("No space left on device (os error 28)".to_string()),
+        );
+        assert!(err.is_err(), "atomic write must fail while dir is unwritable");
+
+        // Even before disk recovers, readers immediately observe `failed`, never a phantom `running`.
+        let observed = load_agent_manifest_from_scanned_path(&manifest_path)
+            .expect("reader observes deferred terminal state");
+        assert_eq!(observed.status, "failed");
+
+        // Once disk space/writability recovers, the next scan flushes `failed` to disk permanently.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).expect("chmod 700");
+        let flushed = load_agent_manifest_from_scanned_path(&manifest_path)
+            .expect("reader flushes deferred terminal state");
+        assert_eq!(flushed.status, "failed");
+
+        let on_disk: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(&manifest_path).expect("read on-disk json"),
+        )
+        .expect("parse json");
+        assert_eq!(on_disk["status"], "failed");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
