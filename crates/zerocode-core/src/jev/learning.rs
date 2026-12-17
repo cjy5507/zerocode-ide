@@ -179,17 +179,18 @@ impl Case {
         response: &Value,
         at: i64,
     ) -> Result<Self, Invalid> {
-        if cleared.bytes().len() > MAX_CASE_BYTES {
+        let bytes = cleared.review_bytes();
+        if bytes.len() > MAX_CASE_BYTES {
             return Err(Invalid::TooLarge);
         }
         let mut size = SizeBound {
-            remaining: MAX_CASE_BYTES - cleared.bytes().len(),
+            remaining: MAX_CASE_BYTES - bytes.len(),
         };
         serde_json::to_writer(&mut size, response).map_err(|_| Invalid::TooLarge)?;
         Self::from_request(
             seat.id,
             seat.rubric_version,
-            serde_json::from_slice(cleared.bytes()).map_err(|_| Invalid::Questions)?,
+            serde_json::from_slice(&bytes).map_err(|_| Invalid::Questions)?,
             response,
             at,
             None,
