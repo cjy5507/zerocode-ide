@@ -22419,10 +22419,13 @@ mod tests {
         // follows its agent into the scratch checkout it works in — and
         // last a task's other checkouts folded under its row (t-45336, "네비바에
         // … 너무 많아"), with the same exception, and the row the window stands
-        // in, inside its clause too.
+        // in, inside its clause too; and a worker's checkout whose panes all
+        // stand under its coordinator's row (t-193299, 「중복 워크트리 워커랑
+        // 밑에 같이 나오는걸 하나로」), with the same two exceptions turned
+        // round: the row the window stands in, and a checkout with no agent.
         let filtering = block_after(
             window,
-            "function shownWorktrees(project, { includeLandingFold = false } = {}) {",
+            "function shownWorktrees(project, { includeLandingFold = false, includeCrewFold = false } = {}) {",
         );
         let chained = [
             "  return project.worktrees.filter((worktree) =>",
@@ -22434,7 +22437,8 @@ mod tests {
             "      && !(keepDefaultBranchAwake && worktree.is_main))",
             "    && !(worktree.external_hidden && worktreeAgentRows(worktree.path).length === 0)",
             "    && !(taskFoldedPaths.has(worktree.path) && !worktree.active && worktreeAgentRows(worktree.path).length === 0)",
-            "    && !(sidebarGroupBy === \"repo\" && !includeLandingFold && landingFoldedPaths.has(worktree.path)));",
+            "    && !(sidebarGroupBy === \"repo\" && !includeLandingFold && landingFoldedPaths.has(worktree.path))",
+            "    && !(!includeCrewFold && crewHeldPaths.has(worktree.path) && !worktree.active && worktreeAgentRows(worktree.path).length > 0));",
         ]
         .join("\n");
         assert!(

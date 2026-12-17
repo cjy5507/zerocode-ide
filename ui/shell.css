@@ -3839,7 +3839,8 @@ svg.wt-agent-dot {
  * agent list, while the title/status row and the separately expandable
  * sessions remain fully usable. The root attribute is the single live
  * consumer of the persisted setting, so switching modes never rebuilds or
- * drops a workspace node. */
+ * drops a workspace node — but for a worker's card folded under its
+ * coordinator, which comes back (t-193299). */
 :root[data-worktree-card-layout="compact"] .wt-row {
   padding-block: 8px;
 }

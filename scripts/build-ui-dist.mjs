@@ -16,8 +16,8 @@ const SOURCE = join(ROOT, "ui");
 const DIST = join(SOURCE, "dist");
 
 const BOOT_BUDGET_HEADROOM_BYTES = 64 * 1024;
-export const EAGER_SCRIPT_BUDGET_BYTES = 8230726 + BOOT_BUDGET_HEADROOM_BYTES;
-export const EAGER_TOTAL_BUDGET_BYTES = 11110244 + BOOT_BUDGET_HEADROOM_BYTES;
+export const EAGER_SCRIPT_BUDGET_BYTES = 8234694 + BOOT_BUDGET_HEADROOM_BYTES;
+export const EAGER_TOTAL_BUDGET_BYTES = 11114301 + BOOT_BUDGET_HEADROOM_BYTES;
 
 // Production web assets, and only production web assets. Keep this list
 // explicit: copying ui/ recursively also ships browser fixtures,

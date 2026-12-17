@@ -10795,15 +10795,14 @@ function agentParentOf(term) {
  * that changed cards with a restart is the 「될때도있고 안될때도있고」 of t-139200 — and only to a card on the list
  * (`worktreeOrder`): a coordinator in a closed project or behind a filter leaves its worker in its own card. The
  * branch list's cards alone read this (`paintWorktreeAgents`); a checkout's title, the board and every other reader
- * of a checkout's rows read `worktreeAgentRows(path)`, the panes that are in it. */
-function sidebarAgentHomes() {
+ * of a checkout's rows read `worktreeAgentRows(path)`, the panes that are in it. `listed`: the list asked about. */
+function sidebarAgentHomes(listed = new Set(worktreeOrder)) {
   const cardOf = new Map();
   for (const tab of tabs) {
     if (tab.kind !== "term") continue;
     for (const term of paneLeaves(tab.layout)) cardOf.set(term, tab.worktree);
   }
   for (const [term, worktree] of detachedAgents) cardOf.set(term, worktree);
-  const listed = new Set(worktreeOrder);
   const homes = new Map();
   const homeOf = (term, walked = new Set()) => {
     if (homes.has(term)) return homes.get(term);
@@ -11123,7 +11122,7 @@ function agentRowsSaid(rows) {
         // task and its coordinator: none of it is this row's own state.
         `:${crewSaid(row.crew)}:${reclaimSaid(row.reclaim)}:${reclaimSaid(row.reclaimOf)}:${JSON.stringify(agentRowCrewOf(row))}` +
         // The files its last answer changed that nobody opened in review (t-95969 G2).
-        `:${agentRowReviewWaiting(row)}`,
+        `:${agentRowReviewWaiting(row)}:${agentRowCheckoutWords(row)}`,
     )
     .join(",");
 }
@@ -11272,7 +11271,16 @@ function agentRowTipTail(row) {
   const account = agentRowAccount(row);
   if (account?.ordinary) parts.push(account.words);
   if (row.reclaimOf?.tip) parts.push(row.reclaimOf.tip);
+  const checkout = agentRowCheckoutWords(row);
+  if (checkout) parts.push(checkout);
   return parts.join(" · ");
+}
+
+// A folded worker checkout's card words, in its row's tip (t-193299).
+function agentRowCheckoutWords(row) {
+  if (row.sub || row.work || row.crew || typeof row.term !== "number" || !crewHeldPaths.has(row.worktree)) return "";
+  return [worktreeAt(row.worktree)?.branch ?? "", landingStageWord(worktreeStageOf(row.worktree)), worktreeBlockerWord(row.worktree)]
+    .filter(Boolean).join(" · ");
 }
 
 /* A coordinator's crew: the workers its run has seated at panes elsewhere, a line each under its row — the worker's
@@ -13450,6 +13458,7 @@ function paintWorktreeAgents() {
   // Which card each pane's row stands in: a worker under its coordinator, once (t-165510).
   const homes = sidebarAgentHomes();
   sidebarAgentHomesDrawn = homes;
+  askCrewFold(homes);
   // The checkouts with a working row that stands in another card, under its coordinator (`markWorkingAway` below).
   const workingAway = new Set();
   for (const host of hosts) {

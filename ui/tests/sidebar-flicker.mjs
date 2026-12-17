@@ -475,8 +475,8 @@ export async function testSidebarFlicker({ browser, origin, ok, faults }) {
     await installFlickerProbe(page);
     const scene = await sceneRows(page);
     ok(
-      "the scene stands: three projects, the first with twelve checkouts and ten agents, two coordinators' workers under them, and the conversation list",
-      scene.checkouts >= ZERO_TREES.length + 3 && scene.agents >= 10 && scene.under >= 1 && scene.chatShown && scene.chat > 0,
+      "the scene stands: three projects, the first with twelve checkouts and ten agents, two coordinators' workers under them — their checkouts no second card (t-193299) — and the conversation list",
+      scene.checkouts >= ZERO_TREES.length + 2 && scene.agents >= 10 && scene.under >= 1 && scene.chatShown && scene.chat > 0,
       JSON.stringify(scene),
     );
     // The workers listed before the ledger named them left the list when it did: conversations that leave take their

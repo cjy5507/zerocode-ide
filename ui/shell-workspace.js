@@ -2523,6 +2523,9 @@ const openedTaskFolds = new Set();
 let landingFolds = new Map();
 let landingFoldedPaths = new Set();
 const openedLandingFolds = new Set();
+// Worker checkouts folded under their coordinator's card, and the last reading a refresh was asked for (t-193299).
+let crewHeldPaths = new Map();
+let crewHeldAsked = null;
 
 /* Where each worktree's session rows are hung, by path. Rebuilt with the
  * list, so it never outlives the nodes it points at. */
@@ -6507,8 +6510,9 @@ function scrollSidebarToPath(path) {
  * but where an agent is RUNNING in one of this window's panes stays listed.
  * Hiding the place hides the work — the person could not find the zo that held
  * their session, opened another and was refused (2026-09-13, "네비바에 안
- * 보여서"). The rows are the same fact the card draws (`worktreeAgentRows`). */
-function shownWorktrees(project, { includeLandingFold = false } = {}) {
+ * 보여서"). The rows are the same fact the card draws (`worktreeAgentRows`).
+ * Last: a worker's checkout under its coordinator (`foldCrewCheckouts`). */
+function shownWorktrees(project, { includeLandingFold = false, includeCrewFold = false } = {}) {
   return project.worktrees.filter((worktree) =>
     !(hideAutomationWorkspaces && automationBornPaths.has(worktree.path))
     && !(hideDefaultBranchWorkspaces && worktree.is_main)
@@ -6518,13 +6522,17 @@ function shownWorktrees(project, { includeLandingFold = false } = {}) {
       && !(keepDefaultBranchAwake && worktree.is_main))
     && !(worktree.external_hidden && worktreeAgentRows(worktree.path).length === 0)
     && !(taskFoldedPaths.has(worktree.path) && !worktree.active && worktreeAgentRows(worktree.path).length === 0)
-    && !(sidebarGroupBy === "repo" && !includeLandingFold && landingFoldedPaths.has(worktree.path)));
+    && !(sidebarGroupBy === "repo" && !includeLandingFold && landingFoldedPaths.has(worktree.path))
+    && !(!includeCrewFold && crewHeldPaths.has(worktree.path) && !worktree.active && worktreeAgentRows(worktree.path).length > 0));
 }
 
-/* A verified checkout keeps its unlanded commits under the project's
- * pending-landing row. Reports still awaiting the coordinator's review and
- * a worker's own claims stay visible. A live sibling keeps its task's lead
- * visible too. Other grouping modes have no project fold. */
+const FOLDED_FINISHED_STAGES = new Set(["landWait", "landed", "nothing", "closed"]);
+
+/* A finished checkout (verified, landed, nothing to land, closed) folds under
+ * the project's row until reclaimed. Reports still awaiting review, a worker's
+ * own claims and a git chip asking for a look stay visible; a closed task needs
+ * no report. A live sibling keeps its task's lead visible too. Other grouping
+ * modes have no project fold. */
 function foldFinishedCheckouts(catalog) {
   const groups = new Map();
   const folded = new Set();
@@ -6535,10 +6543,12 @@ function foldFinishedCheckouts(catalog) {
       .map((row) => row.task_id).filter(Boolean));
     const rows = shownWorktrees(project, { includeLandingFold: true }).filter((row) => {
       const facts = checkoutLedger.get(checkoutKey(row.path));
+      const stage = ledgerLandingStage(facts);
       return !row.is_main && !row.is_folder && !row.active && !openTerminals.has(row.path)
         && worktreeAgentRows(row.path).length === 0 && !liveTasks.has(row.task_id)
-        && facts?.reported === true && facts.failed !== true && facts.takenOver !== true && facts.asking !== true
-        && ledgerLandingStage(facts) === "landWait";
+        && FOLDED_FINISHED_STAGES.has(stage) && (facts.reported === true || (stage === "closed" && facts.closed != null))
+        && facts.failed !== true && facts.takenOver !== true && facts.asking !== true
+        && (stage === "landWait" || worktreeLandingSayFor(row.path)?.tone !== "check");
     });
     if (rows.length === 0) continue;
     groups.set(project.path, rows);
@@ -6546,6 +6556,59 @@ function foldFinishedCheckouts(catalog) {
   }
   landingFolds = groups;
   landingFoldedPaths = folded;
+}
+
+/* One worker, one place (t-193299): a worker's checkout leaves the list while its row stands under the coordinator's
+ * card. Judged on the list without this fold, so it never reads the paint it decides. */
+function foldCrewCheckouts() {
+  crewHeldPaths = new Map();
+  if (!crewFoldOn()) return;
+  crewHeldPaths = crewHeldCheckouts(listedProjects().flatMap((project) =>
+    sidebarGroupBy === "none" || !closedProjects.has(project.path) ? shownWorktrees(project) : []));
+}
+
+function crewFoldOn() {
+  const root = document.documentElement.dataset;
+  return (sidebarGroupBy === "repo" || sidebarGroupBy === "none") && root.worktreeCardLayout !== "compact"
+    && !(root.worktreeCardOff ?? "").split(" ").includes("agents");
+}
+
+// Managed checkouts whose every pane stands in another card (`homes`); a pane that stays keeps the card.
+function crewHeldCheckouts(eligible, homes = sidebarAgentHomes(new Set(eligible.map((worktree) => worktree.path)))) {
+  const held = new Map();
+  if (!crewFoldOn()) return held;
+  const stays = new Set();
+  const left = new Set();
+  for (const tab of tabs) {
+    if (tab.kind !== "term") continue;
+    for (const term of paneLeaves(tab.layout)) (homes.get(term) === tab.worktree ? stays : left).add(tab.worktree);
+  }
+  for (const [term, worktree] of detachedAgents) (homes.get(term) === worktree ? stays : left).add(worktree);
+  for (const worktree of eligible) {
+    if (worktree.ownership === "zerocode-managed" && !worktree.is_main && !worktree.is_folder && !worktree.active
+      && left.has(worktree.path) && !stays.has(worktree.path) && !taskFoldsUnder.has(worktree.path)
+      && worktreeAgentRows(worktree.path).length > 0) held.set(worktree.path, worktree);
+  }
+  return held;
+}
+
+function crewHeldSaid(held) {
+  return [...held.keys()].sort().join("\n");
+}
+
+// Rows move between cards without a refresh; only a refresh moves a card. Asked once a reading.
+function askCrewFold(drawn) {
+  if (!projectsRead) return;
+  const eligible = [...visibleWorktrees, ...crewHeldPaths.values()];
+  const homes = crewHeldPaths.size === 0 ? drawn : sidebarAgentHomes(new Set(eligible.map((worktree) => worktree.path)));
+  const wanted = crewHeldSaid(crewHeldCheckouts(eligible, homes));
+  if (wanted === crewHeldSaid(crewHeldPaths)) {
+    crewHeldAsked = null;
+    return;
+  }
+  if (wanted === crewHeldAsked) return;
+  crewHeldAsked = wanted;
+  void refreshWorktrees();
 }
 
 function finishedCheckoutFold(project) {
@@ -6756,7 +6819,7 @@ function compareWorktrees(left, right) {
  * checkout is hidden is not "recently active", it is not on the list. */
 function projectActivityMs(project) {
   let latest = 0;
-  for (const worktree of shownWorktrees(project)) {
+  for (const worktree of shownWorktrees(project, { includeCrewFold: true })) {
     if ((worktree.last_activity_ms ?? 0) > latest) latest = worktree.last_activity_ms ?? 0;
   }
   return latest;
@@ -6976,6 +7039,7 @@ async function refreshWorktrees() {
   // One row a task before anything below reads the list (t-45336).
   foldTaskCheckouts(projects);
   foldFinishedCheckouts(projects);
+  foldCrewCheckouts();
   const staged = allWorktrees.find((worktree) => worktree.active);
   activeWorktreePath = staged?.path ?? null;
   // The native browser panes hear about the swap NOW — the stage repaint
@@ -8549,7 +8613,7 @@ function workspaceBoardWorktrees() {
   // standing filters hide it. Clearing scope restores those preferences.
   if (scope) return projects.flatMap((project) => project.worktrees ?? [])
     .filter((worktree) => worktree.path === scope.path);
-  return listedProjects().flatMap((project) => shownWorktrees(project));
+  return listedProjects().flatMap((project) => shownWorktrees(project, { includeCrewFold: true }));
 }
 
 function workspaceBoardHostOf(worktree) {

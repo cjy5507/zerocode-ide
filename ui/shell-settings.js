@@ -2286,7 +2286,8 @@ const worktreeCardProperties = new Set(WORKTREE_CARD_PROPERTIES.map((one) => one
  * 될 속성은 이 메뉴를 한 번도 연 적 없는 사람에게 **보이는 채로** 와야 한다.
  *
  * 그리고 이 길은 목록을 다시 짓지 않는다 — CSS 한 줄이 답할 수 있는 물음에
- * 사이드바 전체를 다시 세우는 것이 이 슬라이스가 피한 값이다. */
+ * 사이드바 전체를 다시 세우는 것이 이 슬라이스가 피한 값이다. 코디 밑에 접힌
+ * 워커 카드가 달라질 때만 다시 짓는다(t-193299). */
 function paintWorktreeCardProperties() {
   const off = WORKTREE_CARD_PROPERTIES
     .filter((one) => !worktreeCardProperties.has(one.id))
@@ -2297,6 +2298,7 @@ function paintWorktreeCardProperties() {
   // Agents off uncovers the card ring of every working card: it turns where the others stand from its first frame,
   // not one frame at the top until the late road pins it (review t-103290 N3).
   keepTurnsInStep(worktreeList);
+  if (projectsRead) askCrewFold(sidebarAgentHomesDrawn);
 }
 
 function setWorktreeCardProperty(property, shown) {
@@ -2321,6 +2323,7 @@ function paintWorktreeCardLayout() {
   }
   // The compact card shows no agent rows, so it uncovers the card ring of every working card (review t-103290 N3).
   if (moved) keepTurnsInStep(worktreeList);
+  if (projectsRead) askCrewFold(sidebarAgentHomesDrawn);
 }
 
 function setCompactWorktreeCards(compact) {

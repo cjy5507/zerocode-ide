@@ -675,18 +675,19 @@ export async function testSidebarCrewReclaim({ browser, origin, ok, faults }) {
               !(key in over) || JSON.stringify(fact[key] ?? "") === JSON.stringify(over[key] ?? ""));
           });
         };
-        // The worker's row under the coordinator, what its own checkout's branch line says of the work's stage, and the
-        // words this scene reads.
+        // The worker's row under the coordinator, and what its own checkout's branch line says of the work's stage — null
+        // while that checkout's card is off the list, the worker standing here (t-193299): the row's tip says it then.
         window.__STANDS__ = (term, own) => {
           const node = document.querySelector(
             `.wt-agents[data-worktree-path="/r/main"] .wt-agent[data-term="${term}"]:not(.is-crew):not(.is-history):not([data-sub])`,
           );
-          const stage = document.querySelector(`.wt-row[data-worktree-path="${own}"] .wt-stage`);
+          const card = document.querySelector(`.wt-row[data-worktree-path="${own}"]`);
+          const stage = card?.querySelector(".wt-stage");
           return {
             ...window.__ROW__(term),
             shown: node !== null && node.getClientRects().length > 0,
             label: node?.getAttribute("aria-label") ?? "",
-            stage: stage && !stage.hidden ? stage.textContent : "",
+            stage: card ? (stage && !stage.hidden ? stage.textContent : "") : null,
           };
         };
       });
@@ -707,10 +708,10 @@ export async function testSidebarCrewReclaim({ browser, origin, ok, faults }) {
         return window.__STANDS__(worker, "/r/w-a");
       }, { worker: WORKER, reason: HELD_REASON });
       ok(
-        "㉠ a worker in a checkout of its own whose work waits on the coordinator, its pane held open by words in its line, says 「회수 보류」 on its row in the caution's ink, the reason in its tip and its name — and its checkout's line still says it waits for review",
+        "㉠ a worker in a checkout of its own whose work waits on the coordinator, its pane held open by words in its line, says 「회수 보류」 on its row in the caution's ink, the reason in its tip and its name — and, its checkout's card off the list, its tip says it waits for review",
         held.shown && held.status === words.held && held.statusInk === words.inks.wait && held.classes.includes("is-reclaim-held")
           && held.tip.includes(HELD_REASON) && held.label.includes(words.held) && held.label.includes(HELD_REASON)
-          && held.classes.includes("is-review") && held.stage === words.handedIn,
+          && held.classes.includes("is-review") && held.stage === null && held.tip.includes(words.handedIn),
         JSON.stringify(held),
       );
       // The person clears the line: the window closes the pane.
@@ -719,9 +720,9 @@ export async function testSidebarCrewReclaim({ browser, origin, ok, faults }) {
         return window.__STANDS__(worker, "/r/w-a");
       }, { worker: WORKER });
       ok(
-        "and once nothing holds the pane, the row says 「회수 중」 — what the window is about to do in its tip — while its checkout's line still says it waits for review",
+        "and once nothing holds the pane, the row says 「회수 중」 — what the window is about to do in its tip — while its tip still says it waits for review",
         going.shown && going.status === words.going && going.classes.includes("is-reclaim-busy") && going.tip.includes(words.goingTip)
-          && going.label.includes(words.going) && going.stage === words.handedIn,
+          && going.label.includes(words.going) && going.stage === null && going.tip.includes(words.handedIn),
         JSON.stringify(going),
       );
       // ㉡ its work is merged, and the person stands on its tab.
@@ -738,11 +739,11 @@ export async function testSidebarCrewReclaim({ browser, origin, ok, faults }) {
         return { closing, kept: window.__STANDS__(worker, "/r/w-a") };
       }, { worker: WORKER, reason: HELD_REASON });
       ok(
-        "㉡ merged, the person on its tab: the row still stands and says 「회수 중」, then 「회수 보류」 in the caution's ink once its line holds words — and its checkout's line says 「착지됨」",
+        "㉡ merged, the person on its tab: the row still stands and says 「회수 중」, then 「회수 보류」 in the caution's ink once its line holds words — and its tip says 「착지됨」",
         here.closing.shown && here.closing.classes.includes("is-here") && here.closing.status === words.going
-          && here.closing.stage === words.landed
+          && here.closing.stage === null && here.closing.tip.includes(words.landed)
           && here.kept.shown && here.kept.status === words.held && here.kept.statusInk === words.inks.wait && here.kept.tip.includes(HELD_REASON)
-          && here.kept.stage === words.landed,
+          && here.kept.stage === null && here.kept.tip.includes(words.landed),
         JSON.stringify(here),
       );
       // A worker in the coordinator's own checkout says where its work stands on its own row, as in 1.1.200: no other

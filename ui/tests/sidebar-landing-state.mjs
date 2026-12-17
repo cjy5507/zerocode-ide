@@ -172,6 +172,9 @@ export async function testSidebarLandingState({ browser, origin, ok, faults }) {
         await new Promise((done) => setTimeout(done, 25));
       }
       setSidebarView({ groupBy: "repo" });
+      // The project's finished-work row stands open: landed work folds under it until it is reclaimed (t-193299), and
+      // this suite reads every card's chip.
+      openedLandingFolds.add("/r");
       await refreshWorktrees();
       await window.__PAINTED__();
       window.__CHIP__ = (path) => {

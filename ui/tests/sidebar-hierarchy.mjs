@@ -29,9 +29,11 @@ import { openWindowTestPage } from "./window-boot.mjs";
  *   ⑥ a worker in a checkout of its own stands once (t-165510). The person, 12-08, over two photos of the sidebar:
  *      「지금 판에 같은 봇이 2개식 표시된다는거야..」 — such a worker stood twice, a line under its coordinator
  *      (`coordinatorCrew`, 12-01) and its row in its own checkout's card. It stands under its coordinator now, in the
- *      shape a worker in the coordinator's checkout has, with its helper; its checkout keeps its place on the list and
- *      its branch's words, and is not counted as one with no agent window. Where the coordinator's card is not on the
- *      list, the worker stands in its own card — once either way;
+ *      shape a worker in the coordinator's checkout has, with its helper. Its checkout's card stood on beside it, empty,
+ *      with the same title — the person, 12-17: 「중복 워크트리 워커랑 밑에 같이 나오는걸 하나로 나오게 해야하고」 — and
+ *      leaves the list while the worker stands there (t-193299), the row's tip saying the checkout's branch; it is not
+ *      counted as one with no agent window. Where the coordinator's card is not on the list, the worker stands in its
+ *      own card — once either way;
  *   ⑦ the title of a checkout a coordinator sits in (t-165510). In the same photos the default checkout's card, two
  *      coordinators in it, was titled with the task of one of their workers — half an hour before, with the task of a
  *      review worker that had finished there. The card reads its roots only, as its title's own rule says
@@ -42,15 +44,24 @@ import { openWindowTestPage } from "./window-boot.mjs";
  *      in a checkout of its own stands under its coordinator now, and its own row says it — in the status word's place,
  *      in the crew line's tone — and still stands when the person folds the coordinator's lineage;
  *   ⑨ the working edge (t-165510). A checkout's card turns an edge of its own only where no working row shows
- *      (`.wt-flow`, 「카드 속 카드」). A worker in a checkout of its own works under its coordinator, in another card: the
- *      row is on the list, so its checkout's card turns none — as 1.1.200 turned none, the row standing in the card.
- *      With the agent rows switched off no card shows a row, and the edge is the checkout's again;
- *   ⑩ the line of a checkout whose worker stands under its coordinator (t-165510). Its card draws no row of its own, and
- *      its branch line still says where the work there stands: a question open and answered, the hand-in, the landing —
- *      each as it happens, as 1.1.200 said it with the worker's row in the card;
+ *      (`.wt-flow`, 「카드 속 카드」). A worker in a checkout of its own works under its coordinator, in another card, and
+ *      its checkout's card is off the list (t-193299). With the agent rows switched off no card shows a row: the card is
+ *      on the list again, and the edge is the checkout's. The checkout the window stands in keeps its card, and turns no
+ *      edge while the row turns under the coordinator — as 1.1.200 turned none, the row standing in the card;
+ *   ⑩ the words of a checkout whose worker stands under its coordinator (t-165510). Its card is off the list (t-193299),
+ *      and the worker's row says in its tip what the card's branch line said: the branch, a question open and answered,
+ *      the hand-in — each as it happens. Its work lands and its pane is reclaimed: the checkout is back, folded under the
+ *      project's finished-work row, saying 「착지됨」;
  *   ⑪ a question is not folded away (review I6). A card that holds more than one agent shows what is at work and folds
  *      what is over; a coordinator parked off the stage (its tab closed, its agent running on), every turn under it
- *      over, with a worker waiting for an answer under it, is not over. */
+ *      over, with a worker waiting for an answer under it, is not over;
+ *   ⑫ the photo of 12-17 (t-193299): a coordinator in the default checkout and three workers, each in a checkout of its
+ *      own. Three rows under the coordinator and no second card; a press on a row brings its checkout to the front, its
+ *      card with it. The coordinator's card off the list, the agent rows switched off, compact cards, a worker's pane
+ *      released: each puts the cards back; a shell left in a worker's checkout keeps that one card. A task closed into another and a task landed fold under the project's finished-work row
+ *      once their panes are reclaimed;
+ *   ⑬ a worker's checkout that its task's other checkouts fold under keeps its card (t-193299): its chip is the one
+ *      way to them, and the worker still stands under its coordinator. */
 
 const RUN = "run-hier";
 const LEAD = 9801;
@@ -100,16 +111,19 @@ async function standScene(page, { parented }) {
       state: ahead > 0 ? "unlanded" : "no_commits", detached: false, ahead, dirty: false, dirty_checked_ms: Date.now() - 1000,
       compare_ref: "origin/main", ref_updated_ms: Date.now() - 86_400_000,
     });
-    const trees = [
-      { path: "/r/main", branch: "main", is_main: true, active: true, landing: landing(0) },
-      { path: "/r/idle", branch: "wt/idle", is_main: false, active: false, landing: landing(1) },
+    window.__LANDING__ = landing;
+    // The checkout the window stands in, and the checkouts it lists: a scene may add to either.
+    window.__ACTIVE__ = "/r/main";
+    window.__TREES__ = [
+      { path: "/r/main", branch: "main", is_main: true, landing: landing(0) },
+      { path: "/r/idle", branch: "wt/idle", is_main: false, landing: landing(1) },
     ];
     window.__ANSWER__.project_catalog = () => [{
       name: "r", path: "/r",
       external: { visibility: "show", legacy: false, authoritative: true, shown: 0, hidden: [], prompt: false, inbox: [] },
-      worktrees: trees.map((one, at) => ({
-        path: one.path, branch: one.branch, is_main: one.is_main, active: one.active, is_folder: false,
-        ownership: "zerocode-managed", external_hidden: false, last_activity_ms: at, task_id: null, landing: one.landing,
+      worktrees: window.__TREES__.map((one, at) => ({
+        path: one.path, branch: one.branch, is_main: one.is_main, active: one.path === window.__ACTIVE__, is_folder: false,
+        ownership: "zerocode-managed", external_hidden: false, last_activity_ms: at, task_id: one.task_id ?? null, landing: one.landing,
       })),
     }];
     window.__ANSWER__.set_sidebar_view = () => null;
@@ -472,6 +486,7 @@ export async function testSidebarHierarchy({ browser, origin, ok, faults }) {
           role: node.dataset.role ?? "",
           task: node.querySelector(".wt-agent-meta .wt-agent-task")?.textContent ?? "",
           lead: node.querySelector(".wt-agent-meta .wt-agent-lead")?.textContent ?? "",
+          tip: node.dataset.tip ?? "",
         } : null);
         const line = document.querySelector('.wt-row[data-worktree-path="/r/idle"]');
         return {
@@ -500,8 +515,9 @@ export async function testSidebarHierarchy({ browser, origin, ok, faults }) {
         JSON.stringify(once),
       );
       ok(
-        "⑥ its checkout keeps its place on the list and its task's words, and is not counted as a checkout with no agent window",
-        once.listed.includes("/r/idle") && once.line === "제 작업 트리 과업" && Array.isArray(once.seatless) && !once.seatless.includes("/r/idle"),
+        "⑥ its checkout's card leaves the list — no second card with the same task — the row's tip names the checkout's branch, and it is not counted as a checkout with no agent window",
+        !once.listed.includes("/r/idle") && once.line === null && once.away?.tip.includes("wt/idle")
+          && Array.isArray(once.seatless) && !once.seatless.includes("/r/idle"),
         JSON.stringify(once),
       );
       // (review I2) What the virtual list guesses an unmeasured card's height from: the card's shape, read off the rows that
@@ -544,7 +560,8 @@ export async function testSidebarHierarchy({ browser, origin, ok, faults }) {
       const alone = await read();
       ok(
         "⑥ with the coordinator's card off the list (the default branch hidden), the worker stands in its own card — still once",
-        !alone.listed.includes("/r/main") && alone.stands[AWAY] === 1 && alone.home?.role === "worker" && alone.away === null,
+        !alone.listed.includes("/r/main") && alone.listed.includes("/r/idle") && alone.stands[AWAY] === 1
+          && alone.home?.role === "worker" && alone.away === null && alone.line === "제 작업 트리 과업",
         JSON.stringify(alone),
       );
       await page.evaluate(async () => {
@@ -735,8 +752,8 @@ export async function testSidebarHierarchy({ browser, origin, ok, faults }) {
         }
         await window.__SETTLE__();
       }, { away: AWAY });
-      // The checkout's card: its dot, whether its own edge is drawn, and the mark that leaves it off; and the worker's
-      // row in the coordinator's card, shown and at work.
+      // The checkout's card: whether it is on the list, its dot, whether its own edge is drawn, and the mark that leaves
+      // it off; and the worker's row in the coordinator's card, shown and at work.
       const read = () => page.evaluate(({ away }) => {
         const node = document.querySelector('.wt-agents[data-worktree-path="/r/idle"]')?.closest(".wt-node") ?? null;
         const edge = node?.querySelector(":scope > .wt-flow") ?? null;
@@ -744,6 +761,7 @@ export async function testSidebarHierarchy({ browser, origin, ok, faults }) {
           `.wt-agents[data-worktree-path="/r/main"] .wt-agent[data-term="${away}"]:not(.is-crew):not(.is-history):not([data-sub])`,
         );
         return {
+          card: node !== null,
           dot: node?.querySelector(":scope > .wt-row > .wt-dot")?.dataset.state ?? "",
           edge: edge ? getComputedStyle(edge).display : "missing",
           marked: node?.hasAttribute("data-working-away") ?? false,
@@ -752,23 +770,43 @@ export async function testSidebarHierarchy({ browser, origin, ok, faults }) {
       }, { away: AWAY });
       const working = await read();
       ok(
-        "⑨ a checkout whose working worker stands under its coordinator in another card turns no working edge of its own",
-        working.dot === "working" && working.rowWorks && working.marked && working.edge === "none",
+        "⑨ a checkout whose working worker stands under its coordinator in another card is not a second card on the list",
+        !working.card && working.rowWorks,
         JSON.stringify(working),
       );
-      // The agent rows switched off (a card setting): no card shows the row, so the checkout's own edge says the work.
+      // The agent rows switched off (a card setting, through its own painter): no card shows the row, so the checkout's
+      // card is on the list again and its own edge says the work.
       const set = (off) => page.evaluate(async (off) => {
-        if (off) document.documentElement.dataset.worktreeCardOff = "agents";
-        else delete document.documentElement.dataset.worktreeCardOff;
+        if (off) worktreeCardProperties.delete("agents");
+        else worktreeCardProperties.add("agents");
+        paintWorktreeCardProperties();
         await window.__SETTLE__();
       }, off);
       await set(true);
       const rowless = await read();
       await set(false);
+      const rowsBack = await read();
       ok(
-        "⑨ with the agent rows switched off, that checkout's card turns its own edge: no row shows the work",
-        rowless.dot === "working" && rowless.edge !== "none" && rowless.edge !== "missing",
+        "⑨ with the agent rows switched off, that checkout's card is on the list again and turns its own edge: no row shows the work",
+        rowless.card && rowless.dot === "working" && rowless.edge !== "none" && rowless.edge !== "missing",
         JSON.stringify(rowless),
+      );
+      ok(
+        "⑨ with the agent rows on again, the card leaves the list and the row works under the coordinator",
+        !rowsBack.card && rowsBack.rowWorks,
+        JSON.stringify(rowsBack),
+      );
+      // The window stands in that checkout: its card is on the list, the row still works under the coordinator.
+      await page.evaluate(async () => {
+        window.__ACTIVE__ = "/r/idle";
+        await refreshWorktrees();
+        await window.__SETTLE__();
+      });
+      const standing = await read();
+      ok(
+        "⑨ the checkout the window stands in keeps its card, which turns no working edge of its own while its worker works under the coordinator",
+        standing.card && standing.dot === "working" && standing.rowWorks && standing.marked && standing.edge === "none",
+        JSON.stringify(standing),
       );
       // The worker's turn ends: nothing of that checkout works in another card, and the mark goes with it.
       await page.evaluate(async ({ away }) => {
@@ -778,7 +816,7 @@ export async function testSidebarHierarchy({ browser, origin, ok, faults }) {
       const rested = await read();
       ok(
         "⑨ once that worker's turn ends the checkout's card carries no mark of work standing elsewhere",
-        !rested.marked && rested.edge === "none",
+        rested.card && !rested.marked && rested.edge === "none",
         JSON.stringify(rested),
       );
     } finally {
@@ -816,22 +854,21 @@ export async function testSidebarHierarchy({ browser, origin, ok, faults }) {
         for (let tries = 0; tries < 80 && !heard(); tries += 1) await new Promise((done) => setTimeout(done, 25));
         await window.__SETTLE__();
       }, { away: AWAY, over, hook });
-      // The checkout's branch line, as it is shown — its task id, its stage, what holds its work back, who works there —
-      // whether the worker's row still stands under the coordinator, and whether the checkout's card draws a row itself.
+      // The worker's row under the coordinator — shown, and what its tip says — and whether the checkout's card is on the
+      // list, with its branch line's stage when it is.
       const line = () => page.evaluate(({ away }) => {
-        const row = document.querySelector('.wt-row[data-worktree-path="/r/idle"]');
-        const shown = (name) => {
-          const node = row?.querySelector(name);
-          return node && !node.hidden ? node.textContent : "";
-        };
         const under = document.querySelector(
           `.wt-agents[data-worktree-path="/r/main"] .wt-agent[data-term="${away}"]:not(.is-crew):not(.is-history):not([data-sub])`,
         );
+        const card = document.querySelector('.wt-row[data-worktree-path="/r/idle"]');
+        const stage = card?.querySelector(".wt-stage");
         return {
-          id: shown(".wt-task-id"), stage: shown(".wt-stage"), blocker: shown(".wt-blocker"), worker: shown(".wt-worker"),
           under: under !== null && under.getClientRects().length > 0,
-          own: [...document.querySelectorAll('.wt-agents[data-worktree-path="/r/idle"] .wt-agent')]
-            .some((node) => node.getClientRects().length > 0),
+          done: document.querySelector('.wt-agents[data-worktree-path="/r/main"] .wt-agent.is-history')?.textContent ?? "",
+          tip: under?.dataset.tip ?? "",
+          card: card !== null,
+          stage: stage && !stage.hidden ? stage.textContent : "",
+          fold: document.querySelector(".wt-landing-fold")?.textContent ?? "",
         };
       }, { away: AWAY });
       const seated = await line();
@@ -840,9 +877,10 @@ export async function testSidebarHierarchy({ browser, origin, ok, faults }) {
       await says({ asking: false });
       const answered = await line();
       ok(
-        "⑩ a worker in a checkout of its own, standing under its coordinator, opens a question and has it answered: its checkout's line says so and then stops saying it",
-        seated.under && seated.id === `t-${AWAY}` && seated.worker.includes(`w-${AWAY}`) && seated.blocker === ""
-          && asked.under && asked.blocker === "답을 기다림" && answered.under && answered.blocker === "",
+        "⑩ a worker in a checkout of its own, standing under its coordinator, opens a question and has it answered: its checkout's card is off the list, and the row's tip names the branch and says the question, then stops saying it",
+        seated.under && !seated.card && seated.tip.includes("wt/idle") && !seated.tip.includes("답을 기다림")
+          && asked.under && !asked.card && asked.tip.includes("답을 기다림")
+          && answered.under && !answered.card && !answered.tip.includes("답을 기다림"),
         JSON.stringify({ seated, asked, answered }),
       );
       await says({ state: "done", ledger: "reclaimable", reported: true, progress: { stage: "report_only" } }, "done");
@@ -851,12 +889,34 @@ export async function testSidebarHierarchy({ browser, origin, ok, faults }) {
         progress: { stage: "merged" }, review: { verified: true, merged: true, deployed: false, written: true, author: null },
       });
       const landed = await line();
-      // Landed, its row folds into the coordinator's 「완료 N개」: the checkout's card still draws no row of its own.
       ok(
-        "⑩ it hands in and its work lands: its checkout's line says 「넘김 끝 · 검토 대기」, no longer names it at work, and then says 「착지됨」",
-        handed.under && handed.stage === "넘김 끝 · 검토 대기" && handed.worker === "" && handed.id === `t-${AWAY}`
-          && !landed.own && landed.stage === "착지됨",
+        "⑩ it hands in: the row's tip says 「넘김 끝 · 검토 대기」; its work lands: the row folds into the coordinator's 「완료」 line, and no card of the checkout stands beside it",
+        handed.under && !handed.card && handed.tip.includes("넘김 끝 · 검토 대기")
+          && !landed.under && landed.done.includes("완료 1개") && !landed.card,
         JSON.stringify({ handed, landed }),
+      );
+      // The window reclaims the worker's pane: the ledger keeps its finished work for the checkout, which git has in main.
+      await page.evaluate(async ({ away }) => {
+        window.__TREES__.find((one) => one.path === "/r/idle").landing = { ...window.__LANDING__(0), state: "landed" };
+        window.__LEDGER__ = window.__LEDGER__.map((row) => (row.term === away
+          ? { ...row, term: null, state: "waiting", ledger: "released", hearing: "gone", settled: true }
+          : row));
+        const at = tabs.findIndex((tab) => tab.id === `tab-${away}`);
+        if (at >= 0) tabs.splice(at, 1);
+        window.__TELL__("term:exited", { term: away });
+        for (const listener of window.__LISTENERS__["ledger:changed"] ?? []) listener({ payload: Date.now() });
+        for (let tries = 0; tries < 80 && !checkoutLedger.has("/r/idle"); tries += 1) await new Promise((done) => setTimeout(done, 25));
+        await refreshWorktrees();
+        await window.__SETTLE__();
+      }, { away: AWAY });
+      const reclaimed = await line();
+      await page.locator(".wt-landing-fold").click();
+      await page.evaluate(() => window.__SETTLE__());
+      const opened = await line();
+      ok(
+        "⑩ its pane reclaimed, the landed checkout folds under the project's finished-work row, and says 「착지됨」 there",
+        !reclaimed.under && !reclaimed.card && reclaimed.fold.includes("1") && opened.card && opened.stage === "착지됨",
+        JSON.stringify({ reclaimed, opened }),
       );
     } finally {
       await page.close();
@@ -902,6 +962,273 @@ export async function testSidebarHierarchy({ browser, origin, ok, faults }) {
       ok(
         "⑪ a worker's open question under a coordinator parked off the stage is not folded away with what is over, beside another agent at work in that checkout",
         stood.parked && stood.second && stood.shown && stood.word === "답 기다림",
+        JSON.stringify(stood),
+      );
+    } finally {
+      await page.close();
+    }
+  }
+
+  /* ⑫ the photo of 12-17: a coordinator in the default checkout, three workers each in a checkout of its own. */
+  {
+    const { page } = await openWindowTestPage(browser, origin, { faults });
+    const CREW = [
+      { term: 9811, path: "/r/t-1", task: "모바일 화면 과업" },
+      { term: 9812, path: "/r/t-2", task: "사이드바 완료 워커 과업" },
+      { term: 9813, path: "/r/t-3", task: "모바일 메모리 과업" },
+    ];
+    try {
+      await standScene(page, { parented: false });
+      await page.evaluate(async (crew) => {
+        for (const one of crew) {
+          window.__TREES__.push({ path: one.path, branch: `wt/${one.path.slice(3)}/work`, is_main: false, landing: window.__LANDING__(1) });
+          tabs.push({ kind: "term", worktree: one.path, id: `tab-${one.term}`, layout: { type: "leaf", term: one.term } });
+          paneAgents.set(one.term, "claude");
+          window.__TELL__("hook:agent", { term: one.term, state: "working", agent: "claude", session: `s-${one.term}`, model: "claude-opus-5-5" });
+        }
+        window.__LEDGER__ = [...window.__LEDGER__, ...crew.map((one) => ({
+          ...window.__LEDGER__[0], term: one.term, worker: `w-${one.term}`, checkout: one.path, task: one.task, task_id: `t-${one.term}`,
+        }))];
+        window.__ANSWER__.set_active_worktree = ({ path }) => {
+          window.__ACTIVE__ = path;
+          return path === "/r/main" ? "main" : `wt/${path.slice(3)}/work`;
+        };
+        await window.__LEDGER_MOVED__();
+        for (let tries = 0; tries < 80 && !crew.every((one) => paneLedger.has(one.term)); tries += 1) {
+          await new Promise((done) => setTimeout(done, 25));
+        }
+        await window.__SETTLE__();
+      }, CREW);
+      // The workers' checkouts the list shows as cards, the cards each worker's row stands in, and their tips.
+      const read = () => page.evaluate((crew) => {
+        const rowIn = (path, term) => document.querySelector(
+          `.wt-agents[data-worktree-path="${path}"]:not([hidden]) .wt-agent[data-term="${term}"]:not(.is-crew):not(.is-history):not([data-sub])`,
+        );
+        return {
+          cards: [...document.querySelectorAll(".wt-row[data-worktree-path]")].map((node) => node.dataset.worktreePath)
+            .filter((path) => path.startsWith("/r/t-")),
+          underLead: crew.filter((one) => rowIn("/r/main", one.term) !== null).map((one) => one.path),
+          inOwn: crew.filter((one) => rowIn(one.path, one.term) !== null).map((one) => one.path),
+          tips: crew.map((one) => rowIn("/r/main", one.term)?.dataset.tip ?? ""),
+          fold: document.querySelector(".wt-landing-fold")?.textContent ?? "",
+        };
+      }, CREW);
+      const settle = () => page.evaluate(() => window.__SETTLE__());
+      const first = await read();
+      const drawn = await rows(page);
+      ok(
+        "⑫ three workers each in a checkout of its own stand once — three rows under their coordinator, and no second card with the same task",
+        first.cards.length === 0 && first.underLead.length === 3 && first.inOwn.length === 0
+          && CREW.every((one) => standsUnder(drawn, one.term, LEAD)),
+        JSON.stringify({ first, drawn }),
+      );
+      ok(
+        "⑫ each row's tip names its checkout's branch, which no card says now",
+        CREW.every((one, at) => first.tips[at].includes(`wt/${one.path.slice(3)}/work`)),
+        JSON.stringify(first.tips),
+      );
+      // A press on a worker's row goes to its pane, in its checkout: the checkout is in front, and its card is on the list.
+      await page.locator(
+        `.wt-agents[data-worktree-path="/r/main"] .wt-agent[data-term="${CREW[0].term}"]:not(.is-crew):not(.is-history):not([data-sub])`,
+      ).click();
+      await page.waitForFunction(() => activeWorktreePath === "/r/t-1", null, { timeout: 5000 }).catch(() => {});
+      await settle();
+      const pressed = await read();
+      const front = await page.evaluate(() => ({ active: activeWorktreePath, tab: activeTabId }));
+      ok(
+        "⑫ a press on a worker's row brings its checkout to the front, with its pane, and that checkout's card is on the list — the others' are not",
+        front.active === "/r/t-1" && front.tab === `tab-${CREW[0].term}`
+          && JSON.stringify(pressed.cards) === JSON.stringify(["/r/t-1"]) && pressed.underLead.length === 3,
+        JSON.stringify({ front, pressed }),
+      );
+      await page.evaluate(async () => {
+        window.__ACTIVE__ = "/r/main";
+        await refreshWorktrees();
+        await window.__SETTLE__();
+      });
+      const back = await read();
+      ok("⑫ back in the default checkout, that card leaves the list again", back.cards.length === 0 && back.underLead.length === 3,
+        JSON.stringify(back));
+      // The coordinator's card off the list (the default branch hidden): every worker stands in its own card.
+      await page.evaluate(async () => {
+        hideDefaultBranchWorkspaces = true;
+        await refreshWorktrees();
+        await window.__SETTLE__();
+      });
+      const hidden = await read();
+      await page.evaluate(async () => {
+        hideDefaultBranchWorkspaces = false;
+        await refreshWorktrees();
+        await window.__SETTLE__();
+      });
+      ok(
+        "⑫ with the coordinator's card off the list, each worker stands in its own card — still once",
+        hidden.cards.length === 3 && hidden.inOwn.length === 3 && hidden.underLead.length === 0,
+        JSON.stringify(hidden),
+      );
+      // The agent rows switched off: no card shows a row, and every checkout's card is on the list.
+      await page.evaluate(async () => {
+        worktreeCardProperties.delete("agents");
+        paintWorktreeCardProperties();
+        await window.__SETTLE__();
+      });
+      const rowless = await read();
+      await page.evaluate(async () => {
+        worktreeCardProperties.add("agents");
+        paintWorktreeCardProperties();
+        await window.__SETTLE__();
+      });
+      const rowsBack = await read();
+      ok(
+        "⑫ with the agent rows switched off every worker's checkout has its card again, and with them on the cards leave",
+        rowless.cards.length === 3 && rowsBack.cards.length === 0 && rowsBack.underLead.length === 3,
+        JSON.stringify({ rowless, rowsBack }),
+      );
+      // Switched off and back on before the list is read again, then off once more: the last switch still brings the
+      // cards back — an answer asked for earlier does not swallow it.
+      await page.evaluate(async () => {
+        worktreeCardProperties.delete("agents");
+        paintWorktreeCardProperties();
+        worktreeCardProperties.add("agents");
+        paintWorktreeCardProperties();
+        await window.__SETTLE__();
+        worktreeCardProperties.delete("agents");
+        paintWorktreeCardProperties();
+        await window.__SETTLE__();
+      });
+      const flickedOff = await read();
+      await page.evaluate(async () => {
+        worktreeCardProperties.add("agents");
+        paintWorktreeCardProperties();
+        await window.__SETTLE__();
+      });
+      const flickedOn = await read();
+      ok(
+        "⑫ the agent rows switched off, on and off again before the list is read: the cards come back, and leave once the rows return",
+        flickedOff.cards.length === 3 && flickedOn.cards.length === 0 && flickedOn.underLead.length === 3,
+        JSON.stringify({ flickedOff, flickedOn }),
+      );
+      // The compact cards draw no agent rows either: every checkout's card is on the list until the detailed cards return.
+      await page.evaluate(async () => {
+        compactWorktreeCards = true;
+        paintWorktreeCardLayout();
+        await window.__SETTLE__();
+      });
+      const compact = await read();
+      await page.evaluate(async () => {
+        compactWorktreeCards = false;
+        paintWorktreeCardLayout();
+        await window.__SETTLE__();
+      });
+      const detailed = await read();
+      ok(
+        "⑫ with compact cards every worker's checkout has its card again, and with detailed cards they leave",
+        compact.cards.length === 3 && detailed.cards.length === 0 && detailed.underLead.length === 3,
+        JSON.stringify({ compact, detailed }),
+      );
+      // A shell opened in a worker's checkout stays in that checkout's card, so the card stays; closed, the card leaves.
+      const shell = (open) => page.evaluate(async (open) => {
+        if (open) tabs.push({ kind: "term", worktree: "/r/t-2", id: "tab-9890", layout: { type: "leaf", term: 9890 } });
+        else tabs.splice(tabs.findIndex((tab) => tab.id === "tab-9890"), 1);
+        paintWorktreeAgents();
+        await window.__SETTLE__();
+      }, open);
+      await shell(true);
+      const withShell = await read();
+      await shell(false);
+      const shellGone = await read();
+      ok(
+        "⑫ a shell left in a worker's checkout keeps that card on the list, and the worker still stands once, under its coordinator",
+        JSON.stringify(withShell.cards) === JSON.stringify(["/r/t-2"]) && withShell.underLead.length === 3
+          && withShell.inOwn.length === 0 && shellGone.cards.length === 0,
+        JSON.stringify({ withShell, shellGone }),
+      );
+      // The coordinator's seat given up, heard as the window hears it — the list itself not refreshed around it: no
+      // worker stands under the seat, so each checkout's card comes back on its own.
+      const seat = (held) => page.evaluate(async (held) => {
+        window.__SEAT__ = { term: 9801, held };
+        for (const listener of window.__LISTENERS__["ledger:changed"] ?? []) listener({ payload: Date.now() });
+        for (let tries = 0; tries < 80 && coordinatorSeats.some((one) => one.held) !== held; tries += 1) {
+          await new Promise((done) => setTimeout(done, 25));
+        }
+        await window.__SETTLE__();
+      }, held);
+      await seat(false);
+      const vacant = await read();
+      await seat(true);
+      const reseated = await read();
+      ok(
+        "⑫ the coordinator's seat given up, every worker's card comes back without a refresh asked for; the seat taken again, they leave",
+        vacant.cards.length === 3 && vacant.inOwn.length === 3 && reseated.cards.length === 0 && reseated.underLead.length === 3,
+        JSON.stringify({ vacant, reseated }),
+      );
+      // The workers are released, their panes closed: one handed in for review, one whose task was closed into
+      // another, one whose work landed — git has it in main.
+      await page.evaluate(async (crew) => {
+        window.__TREES__.find((one) => one.path === "/r/t-1").landing = { ...window.__LANDING__(0), state: "landed" };
+        const ends = {
+          "/r/t-1": { reported: true, progress: { stage: "merged" },
+            review: { verified: true, merged: true, deployed: false, written: true, author: null } },
+          "/r/t-2": { reported: true, progress: { stage: "report_only" } },
+          "/r/t-3": { reported: false, progress: { stage: "closed" }, closed: { kind: "folded", into: "t-9811" } },
+        };
+        window.__LEDGER__ = window.__LEDGER__.map((row) => (ends[row.checkout] ? {
+          ...row, ...ends[row.checkout], term: null, state: "waiting", ledger: "released", hearing: "gone", settled: true,
+        } : row));
+        for (const one of crew) {
+          const at = tabs.findIndex((tab) => tab.id === `tab-${one.term}`);
+          if (at >= 0) tabs.splice(at, 1);
+          window.__TELL__("term:exited", { term: one.term });
+        }
+        for (const listener of window.__LISTENERS__["ledger:changed"] ?? []) listener({ payload: Date.now() });
+        for (let tries = 0; tries < 80 && checkoutLedger.size < 3; tries += 1) await new Promise((done) => setTimeout(done, 25));
+        await window.__SETTLE__();
+      }, CREW);
+      const released = await read();
+      ok(
+        "⑫ released, the worker handed in for review has its card back; the task closed into another and the landed one fold under the project's finished-work row",
+        JSON.stringify(released.cards) === JSON.stringify(["/r/t-2"]) && released.underLead.length === 0
+          && released.fold.includes("2"),
+        JSON.stringify(released),
+      );
+    } finally {
+      await page.close();
+    }
+  }
+
+  /* ⑬ a worker's checkout with its task's red checkout folded under it. */
+  {
+    const { page } = await openWindowTestPage(browser, origin, { faults });
+    try {
+      await standScene(page, { parented: false });
+      const stood = await page.evaluate(async () => {
+        const term = 9811;
+        window.__TREES__.push(
+          { path: "/r/t-1", branch: "wt/t-1/work", is_main: false, task_id: "t-9811", landing: window.__LANDING__(1) },
+          { path: "/r/t-1-red", branch: "wt/t-1/red", is_main: false, task_id: "t-9811", landing: window.__LANDING__(1) },
+        );
+        tabs.push({ kind: "term", worktree: "/r/t-1", id: `tab-${term}`, layout: { type: "leaf", term } });
+        paneAgents.set(term, "claude");
+        window.__TELL__("hook:agent", { term, state: "working", agent: "claude", session: `s-${term}`, model: "claude-opus-5-5" });
+        window.__LEDGER__ = [...window.__LEDGER__, {
+          ...window.__LEDGER__[0], term, worker: `w-${term}`, checkout: "/r/t-1", task: "빨강을 곁에 둔 과업", task_id: "t-9811",
+        }];
+        await window.__LEDGER_MOVED__();
+        for (let tries = 0; tries < 80 && !paneLedger.has(term); tries += 1) await new Promise((done) => setTimeout(done, 25));
+        await window.__SETTLE__();
+        return {
+          cards: [...document.querySelectorAll(".wt-row[data-worktree-path]")].map((node) => node.dataset.worktreePath)
+            .filter((path) => path.startsWith("/r/t-")),
+          tucked: taskFoldsUnder.get("/r/t-1")?.rows.map((one) => one.path) ?? [],
+          under: document.querySelector(
+            `.wt-agents[data-worktree-path="/r/main"] .wt-agent[data-term="${term}"]:not(.is-crew):not(.is-history):not([data-sub])`,
+          ) !== null,
+        };
+      });
+      ok(
+        "⑬ a worker's checkout that its task's red checkout folds under keeps its card, the fold's one way in, while the worker stands under its coordinator",
+        JSON.stringify(stood.cards) === JSON.stringify(["/r/t-1"]) && JSON.stringify(stood.tucked) === JSON.stringify(["/r/t-1-red"])
+          && stood.under,
         JSON.stringify(stood),
       );
     } finally {

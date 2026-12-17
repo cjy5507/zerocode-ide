@@ -22,8 +22,9 @@ import { coordinatorDeskFixture } from "./coordinator-desk.mjs";
  *   ③ a vacated seat takes the chip off, and 「코디 (비어 있음)」 stands once on
  *      a workspace line; a handed-over seat moves the chip to its new pane;
  *   ④ a folded summary row wears no chip — the coordinator's face is ringed instead;
- *   ⑤ the workspace line's worker cell says 워커 w-… / 사람 w-… / 코디, and a
- *      checkout whose work was handed in keeps its stage word alone;
+ *   ⑤ the workspace line's worker cell says 워커 w-… / 사람 w-… / 코디; a worker
+ *      standing under its coordinator has no line of its own (t-193299), and its
+ *      row says the stage its handed-in work waits at;
  *   ⑥ the tab strip and the desk's worker heads lead with the same words;
  *   ⑦ every new word reads in the four other catalogues.
  *
@@ -202,9 +203,9 @@ export async function testSidebarRoles({ browser, origin, ok, faults }) {
     /* ⑤ — the workspace lines' worker cells. */
     const lines = await page.evaluate((paths) => Object.fromEntries(paths.map((path) => [path, window.__LINE__(path)])), PATHS);
     ok(
-      "a workspace line says who works there: 코디 where the coordinator's pane stands, 워커 w-… for a summoned worker, 사람 w-… where the person took it over, nothing for a pane nobody seated",
+      "a workspace line says who works there: 코디 where the coordinator's pane stands, 워커 w-… for a summoned worker the person took over, nothing for a pane nobody seated — and a summoned worker standing under its coordinator has no second line (t-193299)",
       lines["/r/main"]?.worker === words.coordinator &&
-        lines["/r/w-work"]?.worker === `${words.worker} w-9502` &&
+        lines["/r/w-work"] === null &&
         lines["/r/w-person"]?.worker === `${words.worker} w-9503` &&
         lines["/r/w-own"]?.worker === "",
       JSON.stringify(lines),
@@ -308,9 +309,8 @@ export async function testSidebarRoles({ browser, origin, ok, faults }) {
       return { row: window.__CHIPS__().find((held) => held.term === one.term) ?? null, line: window.__LINE__(one.path) };
     }, HANDED);
     ok(
-      "a checkout whose work was handed in keeps its stage word and names no role on its line, while its pane's row still reads 워커",
-      handedIn.row?.kind === "worker" && handedIn.line?.stage === words.handedIn &&
-        ![words.worker, words.coordinator].some((word) => handedIn.line.worker.includes(word)),
+      "a checkout whose work was handed in, its worker standing under its coordinator, has no line of its own: its pane's row still reads 워커 and says the stage word (t-193299)",
+      handedIn.row?.kind === "worker" && handedIn.line === null && handedIn.row.aria.includes(words.handedIn),
       JSON.stringify(handedIn),
     );
 
