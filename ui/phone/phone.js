@@ -64,6 +64,8 @@
   const paused = new Map();
   /* The stop for the PC's Computer Use, one request at a time. */
   let stop = { sending: false, note: "", at: 0 };
+  // The stop note the person put away; a later stop shows again.
+  let stopSeen = -1;
   /* One pairing request at a time, and what the PC's refusals of it say. */
   let pairing = false;
   const PAIR_REFUSALS = new Map([
@@ -976,8 +978,25 @@
     const words = stop.sending ? t("cu.stopping") : t(work.active() ? "work.stop" : "cu.stop");
     if (button.textContent !== words) button.textContent = words;
     button.setAttribute("aria-disabled", String(stop.sending));
-    say("phone-cu-state", stop.note ? t(`cu.${stop.note}`, { time: clock(stop.at) }) : "");
+    const noted = stop.note && stop.at !== stopSeen;
+    say("phone-cu-state", noted ? t(`cu.${stop.note}`, { time: clock(stop.at) }) : "");
     el("phone-cu-state").dataset.tone = stop.note && stop.note !== "stopped" ? "error" : "";
+    // In the assistant's view the note is one line that can be put away.
+    let away = el("phone-cu-dismiss");
+    if (!away) {
+      away = document.createElement("button");
+      away.type = "button";
+      away.id = "phone-cu-dismiss";
+      away.className = "phone-cu-dismiss";
+      away.textContent = "×";
+      away.addEventListener("click", () => {
+        stopSeen = stop.at;
+        paintStop(!el("phone-cu").hidden);
+      });
+      el("phone-cu-state").after(away);
+    }
+    away.setAttribute("aria-label", t("cu.dismiss"));
+    away.hidden = !noted;
     say("phone-instruct-note", revoked ? t("instruct.revoked") : "");
   }
 

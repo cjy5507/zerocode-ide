@@ -1451,6 +1451,8 @@ class DirectAssistantService extends ChangeNotifier {
           'actionId': pending.actionId,
           'tool': pending.spec.wire,
           'label': pending.spec.labelKey,
+          'ask': pending.spec.askKey,
+          'icon': pending.spec.askIcon,
           'tier': pending.spec.tier,
           'target': pending.card.target,
           if (pending.card.targetIsKey) 'targetKey': true,

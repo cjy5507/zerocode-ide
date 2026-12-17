@@ -108,6 +108,8 @@ ToolOutput say(String text, {String? photo}) => (text: text, photo: photo);
 /// needs that the card fixed (a picked folder, a launch address).
 class ToolCard {
   const ToolCard(this.target, {this.name, this.detail = '', this.data, this.targetIsKey = false});
+
+  /// What it reaches, exactly; empty when it reaches no one.
   final String target;
 
   /// The target is one of the page's words, by its key (an app's name).
@@ -219,6 +221,8 @@ class ToolSpec {
     this.prepare,
     this.needs,
     this.progressKey,
+    this.askKey = 'tool.confirmTitle',
+    this.askIcon = 'ok',
   });
 
   final String wire;
@@ -245,6 +249,10 @@ class ToolSpec {
 
   /// The page's words while it runs; its label otherwise.
   final String? progressKey;
+
+  /// The card's heading and its run button's icon, as the page names them.
+  final String askKey;
+  final String askIcon;
 
   String get labelKey => 'tool.name.$wire';
 
@@ -445,7 +453,7 @@ Future<ToolCard> _smsCard(Map<String, dynamic> args, ToolRuntime rt) async {
   final to = raw == null ? '' : dialNumber(raw);
   if (to == null) throw const ToolInputError('to must be a phone number.');
   final uri = Uri(scheme: 'sms', path: to, query: 'body=${Uri.encodeComponent(args['body'] as String)}');
-  return ToolCard(to.isEmpty ? '-' : to, detail: args['body'] as String, data: AppLaunch(uri));
+  return ToolCard(to, detail: args['body'] as String, data: AppLaunch(uri));
 }
 
 final _address = RegExp(r'^[^\s@<>,;:"]+@[^\s@<>,;:"]+\.[^\s@<>,;:"]+$');
@@ -457,7 +465,7 @@ Future<ToolCard> _emailCard(Map<String, dynamic> args, ToolRuntime rt) async {
     'subject=${Uri.encodeComponent(args['subject'] as String)}',
     if (args['body'] != null) 'body=${Uri.encodeComponent(args['body'] as String)}',
   ].join('&');
-  return ToolCard(to.isEmpty ? '-' : to, detail: args['subject'] as String, data: AppLaunch(Uri.parse('mailto:$to?$query')));
+  return ToolCard(to, detail: args['subject'] as String, data: AppLaunch(Uri.parse('mailto:$to?$query')));
 }
 
 Future<ToolOutput> _share(Map<String, dynamic> args, ToolRuntime rt, ToolCard? _) async {
@@ -501,7 +509,7 @@ ToolOutput _photo(Object? value, ToolRuntime _) {
   return say('The person shared this photo.', photo: value);
 }
 
-Future<ToolCard> _clipboardReadCard(Map<String, dynamic> _, ToolRuntime _) async => const ToolCard('-');
+Future<ToolCard> _clipboardReadCard(Map<String, dynamic> _, ToolRuntime _) async => const ToolCard('');
 
 Future<ToolOutput> _clipboardRead(Map<String, dynamic> _, ToolRuntime rt, ToolCard? _) async {
   final text = await rt.phone.clipboardRead();
@@ -740,6 +748,8 @@ final assistantTools = <ToolSpec>[
     deviceAction: DeviceAction.dial,
     needs: 'contact_pick',
     progressKey: 'tool.dial',
+    askKey: 'tool.ask',
+    askIcon: 'call',
     description:
         'Calls the contact the person just picked, at the number that pick returned. '
         'The person confirms on screen before anything is dialed.',

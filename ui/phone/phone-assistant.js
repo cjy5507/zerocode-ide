@@ -4,7 +4,7 @@ self.phoneAssistant = function phoneAssistant(context) {
   "use strict";
 
   const { t, lang, node, button, entry, issue, sheet, dismiss, empty, device, request,
-    isOffline, pace, seeWork, permissions, clock, refresh, icon, place, prose, smooth, follower } = context;
+    isOffline, pace, seeWork, permissions, clock, refresh, icon, place, prose, smooth, follower, haptic } = context;
   // A spoken chunk fits well under the native bridge's byte limit and
   // finishes before its reply timeout, including on slow system voices.
   const SPOKEN_CHARS = 140;
@@ -25,12 +25,9 @@ self.phoneAssistant = function phoneAssistant(context) {
     camera: ["assistant.camera", "camera", addPhoto],
     location: ["assistant.location", "pin", addLocation],
   };
-  // What the phone's own assistant is doing with a phone tool, in words.
-  const TOOLS = {
-    calendar_list_today: "tool.today", location_approx: "tool.location", contact_pick: "tool.contact",
-    calendar_create_draft: "tool.addEvent", photo_pick: "tool.photo", camera_capture: "tool.camera",
-    phone_dial: "tool.dial",
-  };
+  // A deleted conversation can come back this long.
+  const UNDO_MS = 5000;
+  const NAME_MAX = 32;
   const approved = new Set();
   let photo;
   let attachment;
@@ -79,6 +76,8 @@ self.phoneAssistant = function phoneAssistant(context) {
   let tool = "";
   let card = null;
   let standalone = false;
+  let title = null;
+  let toast = null;
   const chosen = () => binding?.providers?.find((agent) => agent.id === binding.agent);
   // The phone's own assistant answers with the PC out of reach.
   const ready = () => !!chosen() && !!binding.key && (!isOffline() || !!binding.direct);
@@ -129,7 +128,7 @@ self.phoneAssistant = function phoneAssistant(context) {
   function hide() {
     pause(true);
     visible = false;
-    root = log = sticky = note = editor = send = mic = talk = callView = optionsPill = null;
+    root = log = sticky = note = editor = send = mic = talk = callView = optionsPill = title = toast = null;
   }
 
   function clear() {
@@ -269,13 +268,28 @@ self.phoneAssistant = function phoneAssistant(context) {
     paintInput();
   }
 
+  // The title is the name the person gave the phone's own assistant; a tap
+  // renames it. A PC's assistant keeps the tab's own name.
+  function heading() {
+    const name = binding?.direct && binding.name || t("work.mobile");
+    if (!binding?.direct) return node("h2", "work-subheading", name);
+    title = button("work-chat-name", node("span", "work-options-label", name), rename);
+    title.setAttribute("aria-label", `${t("assistant.rename")}: ${name}`);
+    return node("h2", "work-subheading", title);
+  }
+
   function render() {
     root.replaceChildren();
-    const pick = button("work-picker", chosen()?.name || t("assistant.pick"), picker);
+    const pick = button("work-picker", node("span", "work-options-label", chosen()?.name || t("assistant.pick")), picker);
     if (chosen()) pick.prepend(context.agentMark(chosen().id));
     pick.append(icon("down"));
     const controls = device && chosen() ? ["device.settings", access] : ["work.permissions", permissions];
-    root.append(node("header", "work-line", node("h2", "work-subheading", t("work.assistant")), pick,
+    // One row for one hand: a new conversation and the kept ones sit by the title.
+    const threading = binding?.direct && chosen() ? [
+      button("work-icon", t("assistant.newChat"), newChat, "newChat", true),
+      button("work-icon", t("assistant.threads"), threads, "history", true),
+    ] : [];
+    root.append(node("header", "work-line work-chat-head", heading(), pick, ...threading,
       button("work-icon", t(controls[0]), controls[1], "settings", true)));
     callView = node("section", "work-call");
     callView.hidden = true;
@@ -297,7 +311,8 @@ self.phoneAssistant = function phoneAssistant(context) {
       say("");
       return;
     }
-    editor = entry(t("assistant.placeholder", { name: chosen().name }), submit);
+    // Enter sends; it never stops a reply being written.
+    editor = entry(t("assistant.placeholder", { name: chosen().name }), () => send?.dataset.stop !== "true" && submit());
     editor.value = text;
     editor.enterKeyHint = "send";
     editor.addEventListener("input", () => {
@@ -338,6 +353,59 @@ self.phoneAssistant = function phoneAssistant(context) {
     return button("work-choice", t(label), () => use(name), symbol);
   }
 
+  // The phone's own assistant: what the model may use, drawn from the
+  // phone's one table of tools, in its sections, each with its tier.
+  const toolRows = () => Array.isArray(binding?.tools) ? binding.tools.flatMap((group) => group.tools) : [];
+
+  function toolSections() {
+    if (!binding?.direct || !Array.isArray(binding.tools)) return [];
+    const sections = binding.tools.map((group) => {
+      const rows = group.tools.filter((row) => row.available).map((row) => {
+        const toggle = button("work-choice work-tool-row", node("span", "work-body", t(row.label)), () => setTool(row, toggle));
+        toggle.append(node("span", "work-tier", t(`tool.tier.${row.tier}`)));
+        toggle.setAttribute("role", "switch");
+        toggle.setAttribute("aria-checked", String(row.on));
+        toggle.dataset.tool = row.wire;
+        return toggle;
+      });
+      return rows.length ? node("section", "work-access-group", node("h3", "work-group", t(`tool.group.${group.group}`)), ...rows) : null;
+    }).filter(Boolean);
+    const shown = [node("p", "work-sub", t("device.toolsNote")), ...sections];
+    if (binding.memories > 0) {
+      const forget = button("work-choice", node("span", "work-body", t("memory.clear"),
+        node("span", "work-sub", t("memory.count", { n: binding.memories }))), () => void forgetAll(forget), "close");
+      shown.push(forget);
+    }
+    return shown;
+  }
+
+  // One press turns one tool; a second press while it lands does nothing.
+  async function setTool(row, toggle) {
+    if (toggle.getAttribute("aria-busy") === "true") return;
+    haptic?.();
+    const on = !row.on;
+    toggle.setAttribute("aria-busy", "true");
+    toggle.setAttribute("aria-checked", String(on));
+    const { status, value } = await request(endpoint, { action: "setTool", key: binding.key, wire: row.wire, on });
+    toggle.removeAttribute("aria-busy");
+    if (status === 200 && Array.isArray(value?.tools)) {
+      binding.key = value.key ?? binding.key;
+      binding.tools = value.tools;
+      row.on = on;
+    } else toggle.setAttribute("aria-checked", String(row.on));
+  }
+
+  async function forgetAll(forget) {
+    if (forget.disabled) return;
+    forget.disabled = true;
+    const { status, value } = await request(endpoint, { action: "forgetAll", key: binding.key });
+    forget.disabled = false;
+    if (status !== 200) return;
+    binding.key = value.key ?? binding.key;
+    binding.memories = value.memories ?? 0;
+    forget.replaceWith(node("p", "work-sub", t("memory.cleared")));
+  }
+
   // These switches skip the local explanation only for this conversation.
   // The OS and the person still own actual permission and each selection.
   function access() {
@@ -354,8 +422,146 @@ self.phoneAssistant = function phoneAssistant(context) {
       toggle.setAttribute("aria-checked", String(approved.has(name)));
       return toggle;
     });
-    sheet(t("device.settings"), node("p", "work-sub", t("device.policy", { name: chosen().name })),
+    sheet(t("device.settings"), ...toolSections(), node("p", "work-sub", t("device.policy", { name: chosen().name })),
       ...rows, button("work-choice", t("work.permissions"), permissions, "settings"));
+  }
+
+  /* ---- the phone's own conversations ------------------------------------- */
+
+  // The conversation on screen moved (another one, or a new one): what the
+  // page drew of the one before goes, and a read still out is dropped.
+  function adoptThread(value) {
+    const { page: _, threads: __, ...rest } = value;
+    clear();
+    binding = { ...binding, ...rest };
+    render();
+    void read();
+  }
+
+  // One conversation action at a time; a reply that names another
+  // conversation redraws the page on it.
+  async function threadAction(body) {
+    if (pending || !binding?.direct) return null;
+    const start = generation;
+    pending = true;
+    paintInput();
+    const { status, value } = await request(endpoint, { ...body, key: binding.key });
+    if (start !== generation) return null;
+    pending = false;
+    if (status !== 200 || !value?.key) {
+      failure = "assistant.changed";
+      paintInput();
+      void refresh();
+      return null;
+    }
+    if (value.scope !== binding.scope) adoptThread(value);
+    else {
+      binding.key = value.key;
+      if ("name" in value) binding.name = value.name;
+      paintInput();
+    }
+    return value;
+  }
+
+  async function newChat() {
+    if (pending) return;
+    haptic?.("light");
+    await threadAction({ action: "newThread" });
+  }
+
+  async function threads() {
+    if (pending) return;
+    const list = node("div", "work-threads");
+    sheet(t("assistant.threads"), list, button("work-choice", t("assistant.clearChat"), clearChat, "close"));
+    const value = await threadAction({ action: "threads" });
+    if (value && list.isConnected) fillThreads(list, value.threads ?? []);
+  }
+
+  function fillThreads(list, rows) {
+    if (!rows.length) return list.replaceChildren(empty(t("assistant.noThreads")));
+    list.replaceChildren(...rows.map((row) => {
+      const open = button("work-choice", node("span", "work-body", row.title || t("assistant.untitled"),
+        node("span", "work-sub", row.current ? t("assistant.current") : clock(row.at))),
+      () => row.current ? dismiss() : void threadAction({ action: "openThread", id: row.id }), row.current ? "ok" : "assistant");
+      const item = node("div", "work-line work-thread", open);
+      item.append(button("work-icon", t("assistant.deleteThread"), () => deleteThread(row, list), "close", true));
+      item.dataset.thread = row.id;
+      return item;
+    }));
+  }
+
+  // Gone at once, back with one press for a few seconds (LobeHub); the
+  // focus moves to the row that took its place (Open WebUI).
+  async function deleteThread(row, list) {
+    if (pending) return;
+    const at = [...list.children].findIndex((item) => item.dataset.thread === row.id);
+    const value = await threadAction({ action: "deleteThread", id: row.id });
+    if (!value) return;
+    haptic?.("light");
+    if (list.isConnected) {
+      fillThreads(list, value.threads ?? []);
+      const next = list.children[Math.min(at, list.children.length - 1)]?.querySelector("button");
+      (next ?? list.closest("dialog")?.querySelector("button"))?.focus();
+    }
+    undoBar(row);
+  }
+
+  // Over an open sheet the bar lives in it, where a press reaches it; when
+  // the sheet goes first, the bar moves back to the page for its seconds.
+  function undoBar(row) {
+    toast?.remove();
+    if (!root) return;
+    const bar = node("div", "work-toast", node("span", "", t("assistant.deleted")));
+    bar.setAttribute("role", "status");
+    let live = true;
+    const end = () => {
+      live = false;
+      clearTimeout(timer);
+      bar.remove();
+    };
+    const timer = setTimeout(end, UNDO_MS);
+    bar.append(button("work-link", t("assistant.undo"), async () => {
+      end();
+      const value = await threadAction({ action: "restoreThread", id: row.id });
+      const list = document.querySelector(".work-threads");
+      if (value && list) fillThreads(list, value.threads ?? []);
+    }));
+    const open = document.querySelector("dialog.work-sheet[open]");
+    (open ?? root).append(bar);
+    open?.addEventListener("close", () => { if (live && root) root.append(bar); });
+    toast = bar;
+  }
+
+  async function clearChat() {
+    if (pending) return;
+    haptic?.("light");
+    await threadAction({ action: "clearThread" });
+  }
+
+  // The person names their assistant: one line, at most 32 characters,
+  // used from the next conversation on.
+  function rename() {
+    const field = entry(t("assistant.renameField"), () => save.click());
+    field.maxLength = NAME_MAX;
+    field.value = binding.name || "";
+    const save = button("work-primary", t("assistant.save"), async () => {
+      if (save.disabled) return;
+      save.disabled = true;
+      const value = await threadAction({ action: "rename", name: field.value.trim().slice(0, NAME_MAX) });
+      save.disabled = false;
+      if (!value) return;
+      dismiss();
+      paintTitle();
+    }, "ok");
+    sheet(t("assistant.rename"), node("p", "work-sub", t("assistant.renameHint")), field, save);
+    field.focus();
+  }
+
+  function paintTitle() {
+    if (!title) return;
+    const name = binding.name || t("work.mobile");
+    title.firstChild.textContent = name;
+    title.setAttribute("aria-label", `${t("assistant.rename")}: ${name}`);
   }
 
   // The microphone stops whatever is heard or read aloud, live voice too;
@@ -422,7 +628,7 @@ self.phoneAssistant = function phoneAssistant(context) {
       stream.classList.toggle("work-thinking", !live);
       const pill = stream.children[1];
       pill.hidden = !tool;
-      pill.textContent = tool ? t(TOOLS[tool] || "assistant.thinking") : "";
+      pill.textContent = tool ? progress(tool) : "";
       // Only the view eases in: live voice reads `live` itself, as it came.
       smooth(stream.lastElementChild, live || (tool ? "" : t("assistant.thinking")), waiting, sticky);
       parts.push(stream);
@@ -430,6 +636,14 @@ self.phoneAssistant = function phoneAssistant(context) {
     if (card) parts.push(card.node);
     place(log, parts);
     sticky.settle(pinned, arrived);
+  }
+
+  // What a phone tool is doing, in words: its row's own, else its name.
+  function progress(wire) {
+    const row = toolRows().find((one) => one.wire === wire);
+    if (row?.progress) return t(row.progress);
+    const name = t(row?.label || `tool.name.${wire}`);
+    return name.startsWith("tool.") ? t("assistant.thinking") : t("tool.working", { tool: name });
   }
 
   function paintInput() {
@@ -446,15 +660,23 @@ self.phoneAssistant = function phoneAssistant(context) {
     }
     const problem = issue(text.trim());
     const busy = pending || binding?.inCall || checking === "call";
+    // While the phone's own assistant writes, its send button stops it.
+    const stoppable = !!binding?.direct && waiting && !liveVoice;
     // Live voice listens with the field open: typing there ends it.
     editor.readOnly = busy || listening && !liveVoice;
-    send.disabled = editor.readOnly || waiting || !ready() || !!problem || !text.trim();
+    send.disabled = stoppable ? pending : editor.readOnly || waiting || !ready() || !!problem || !text.trim();
+    if (send.dataset.stop !== String(stoppable)) {
+      send.dataset.stop = String(stoppable);
+      send.replaceChildren(icon(stoppable ? "stop" : "up"));
+      send.title = t(stoppable ? "assistant.stopReply" : "instruct.send");
+      send.setAttribute("aria-label", send.title);
+    }
     if (device) {
       const active = listening || spoken === "speaking" || liveVoice;
       mic.disabled = !active && (!ready() || busy || waiting);
       mic.setAttribute("aria-label", t(active ? "assistant.stop" : "assistant.voice"));
       mic.replaceChildren(icon(active ? "stop" : "mic"));
-      talk.hidden = !liveVoice && (!!text.trim() || !!photo);
+      talk.hidden = stoppable || !liveVoice && (!!text.trim() || !!photo);
       send.hidden = !talk.hidden;
       talk.setAttribute("aria-pressed", String(liveVoice));
       talk.disabled = !liveVoice && (!ready() || busy || waiting || active);
@@ -467,7 +689,33 @@ self.phoneAssistant = function phoneAssistant(context) {
   }
 
   function submit() {
-    if (send && !send.disabled) void post(text.trim());
+    if (!send || send.disabled) return;
+    haptic?.("light");
+    if (send.dataset.stop === "true") void stopReply();
+    else void post(text.trim());
+  }
+
+  // The phone's own assistant stops its reply: what it wrote so far stays,
+  // and a piece already on its way to the page is dropped.
+  async function stopReply() {
+    if (pending || !binding?.direct || !waiting) return;
+    const start = ++generation;
+    clearTimeout(timer);
+    timer = null;
+    reading = false;
+    pending = true;
+    paintInput();
+    const { status, value } = await request(endpoint, { action: "cancel", key: binding.key });
+    if (start !== generation) return;
+    pending = false;
+    if (status === 200) {
+      binding.key = value?.key ?? binding.key;
+      waiting = false;
+      live = tool = "";
+    } else failure = "assistant.unknown";
+    draw();
+    paintInput();
+    void read();
   }
 
   async function post(words) {
@@ -566,21 +814,27 @@ self.phoneAssistant = function phoneAssistant(context) {
     if (waiting && visible) timer = setTimeout(() => { timer = null; void read(); }, again);
   }
 
-  // A phone call the phone's own assistant asks to place: it waits here
-  // until the person runs it or cancels it, once.
+  // Something the phone's own assistant asks to do — a call, an app, a PC
+  // task: it waits here, with its exact target, until the person runs it or
+  // cancels it, once.
+  // Its heading, icon and words come with it from the phone's table.
   function askCard(action) {
-    const box = node("article", "work-message work-ask", node("div", "work-sub", t("tool.ask")),
-      node("p", "", node("strong", "", action.name ? `${action.name} · ${action.target}` : action.target)));
+    const target = action.targetKey ? t(action.target) : action.target;
+    const what = [t(action.label || `tool.name.${action.tool}`), action.name, target].filter(Boolean).join(" · ");
+    const box = node("article", "work-message work-ask", node("div", "work-sub", t(action.ask || "tool.confirmTitle")),
+      node("p", "", node("strong", "", what)));
     box.dataset.role = "ask";
+    box.dataset.tool = action.tool;
     if (action.reason) box.append(node("p", "work-sub", action.reason));
     box.append(node("div", "work-line work-ask-actions",
-      button("work-primary", t("tool.run"), () => decide(action, true), "call"),
+      button("work-primary", t("tool.run"), () => decide(action, true), action.icon || "ok"),
       button("work-choice", t("tool.cancel"), () => decide(action, false), "close")));
     return box;
   }
 
   async function decide(action, run) {
     if (pending || card?.action.actionId !== action.actionId) return;
+    if (run) haptic?.("light");
     const start = generation;
     pending = true;
     for (const one of card.node.querySelectorAll("button")) one.disabled = true;

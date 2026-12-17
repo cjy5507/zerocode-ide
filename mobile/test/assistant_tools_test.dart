@@ -141,6 +141,7 @@ void main() {
     });
 
     test('the irreversible and the leaving tools ask on a card; the dial and the PC start are tier 3', () {
+      expect([toolByWire('phone_dial')!.askKey, toolByWire('phone_dial')!.askIcon], ['tool.ask', 'call']);
       Set<String> where(bool Function(ToolSpec spec) test) => {
         for (final spec in assistantTools)
           if (test(spec)) spec.wire,
@@ -261,10 +262,18 @@ void main() {
       final page = await settled(direct);
       expect(page['status'], 'asking');
       final card = page['pendingAction'] as Map<String, dynamic>;
-      expect(card, containsPair('tool', 'app_open'));
-      expect(card, containsPair('target', 'app.baemin'));
-      expect(card, containsPair('targetKey', true));
-      expect(card, containsPair('tier', 2));
+      // The card exactly as the page reads it (ui/phone/phone-assistant.js askCard).
+      expect({...card}..remove('actionId'), {
+        'tool': 'app_open',
+        'label': 'tool.name.app_open',
+        'ask': 'tool.confirmTitle',
+        'icon': 'ok',
+        'tier': 2,
+        'target': 'app.baemin',
+        'targetKey': true,
+        'reason': 'chicken',
+      });
+      expect(card['actionId'], isA<String>());
       expect(phone.launched, isEmpty, reason: 'nothing leaves the app before the press');
       await post(direct, {'action': 'confirmTool', 'actionId': card['actionId']});
       await settled(direct);
@@ -406,7 +415,14 @@ void main() {
       await post(direct, {'action': 'send', 'text': 'first'});
       await settled(direct);
       final scope = direct.describe()['scope'];
-      final id = ((await post(direct, {'action': 'threads'}))['threads'] as List).single['id'];
+      final listed = await post(direct, {'action': 'threads'});
+      // The reply and its rows exactly as the page reads them.
+      expect(listed.keys, containsAll(['key', 'scope', 'name', 'threads']));
+      final row = (listed['threads'] as List).single as Map<String, dynamic>;
+      expect(row.keys.toSet(), {'id', 'title', 'at', 'count', 'current'});
+      expect(row, allOf(containsPair('title', 'first'), containsPair('current', true)));
+      expect(row['at'], isA<int>());
+      final id = row['id'];
       final gone = await post(direct, {'action': 'deleteThread', 'id': id});
       expect(gone['threads'], isEmpty);
       expect(gone['scope'], isNot(scope), reason: 'the page reads the new empty conversation');
@@ -417,6 +433,28 @@ void main() {
       expect((await direct.apply({'action': 'restoreThread', 'key': direct.key, 'id': id})).status, 409);
       await post(direct, {'action': 'clearThread'});
       expect((await post(direct, {'action': 'threads'}))['threads'], isEmpty);
+    });
+
+    test('a long conversation is kept bounded and stays whole on screen', () async {
+      final vault = FakeVault();
+      final store = AssistantThreadStore(vault);
+      final thread = AssistantThread(
+        id: 't',
+        at: 1,
+        log: [
+          for (var i = 0; i < 50; i++) {'role': i.isEven ? 'user' : 'assistant', 'text': 'x' * 5000, 'at': i},
+          {'role': 'tool', 'name': 'photo_pick', 'photo': 'AAAA'},
+        ],
+      );
+      await store.save(ThreadBook(threads: [thread]));
+      expect(thread.log, hasLength(51), reason: 'the live log is not cut');
+      expect((thread.log.first['text'] as String).length, 5000);
+      final kept = ((jsonDecode(vault.data[AssistantThreadStore.key]!) as Map)['threads'] as List).single as Map;
+      final log = kept['log'] as List;
+      expect(log, hasLength(AssistantThreadStore.maxEntries));
+      expect((log.first as Map)['at'], 10);
+      expect(log.every((entry) => ((entry as Map)['text'] as String).length == AssistantThreadStore.maxEntryChars), isTrue);
+      expect(jsonEncode(kept), isNot(contains('photo')));
     });
 
     test('the name the person types is one line of 32 characters, no markup', () {

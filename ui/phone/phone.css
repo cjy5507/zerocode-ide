@@ -89,6 +89,33 @@ body {
   flex-basis: 100%;
 }
 
+.phone-cu-dismiss { display: none; }
+
+/* In the assistant's view the stop note is one quiet line that can be put
+   away, so the conversation keeps its height. */
+body[data-view="assistant"] .phone-cu-state:not([hidden]) {
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  padding: 0 var(--space-3);
+  border-radius: var(--radius-pill);
+  background: var(--work-track, transparent);
+  line-height: var(--dot-chip);
+}
+body[data-view="assistant"] .phone-cu-state:not([hidden]) + .phone-cu-dismiss:not([hidden]) {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  width: var(--work-hit);
+  height: var(--work-hit);
+  border: 0;
+  background: none;
+  color: var(--ink-mist);
+  font: var(--type-heading-20);
+}
+
 /* A screen 480px tall or less would give most of itself to a sticky bar of
  * three lines: there the bar scrolls with the page. */
 @media (max-height: 480px) {
@@ -534,7 +561,7 @@ body {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  * {
+  *, *::backdrop {
     transition: none !important;
     animation: none !important;
   }
@@ -551,9 +578,14 @@ body {
 /* Dot: the work view's motion, shape and rhythm, one value each, the same
  * in dark and light. Its colours follow the theme in `.work-mode` below. */
 :root {
+  /* Sheets rise and settle on iOS's own sheet curve (emilkowalski/vaul), and
+     only transform and opacity ever move: nothing that lays the page out. */
+  --sheet-ease: cubic-bezier(0.32, 0.72, 0, 1);
+  --sheet-open: 300ms;
+  --sheet-close: 240ms;
+  --sheet-handle-w: 32px;
+  --sheet-handle-h: 5px;
   --dot-ease: cubic-bezier(0.22, 1, 0.36, 1);
-  --dot-sheet-in: 220ms;
-  --dot-sheet-rise: 16px;
   --dot-arrive: 180ms;
   --dot-breath: 1.8s;
   --dot-mark: 0.5em;
@@ -985,7 +1017,7 @@ body.work-mode:has(:is(.work-detail, .work-private)) .phone-machine { display: n
   min-height: var(--work-hit);
 }
 .work-detail .work-subheading { font: var(--type-heading-16); letter-spacing: normal; }
-.work-title {
+.work-name {
   display: block;
   width: 100%;
   min-height: 0;
@@ -1403,8 +1435,85 @@ body.work-mode:has(:is(.work-detail, .work-private)) .phone-machine { display: n
   background: var(--surface-deck);
 }
 .work-sheet::backdrop { background: color-mix(in srgb, var(--surface-abyss) 60%, transparent); }
-.work-sheet[open] { animation: dot-sheet-in var(--dot-sheet-in) var(--dot-ease); }
-@keyframes dot-sheet-in { from { opacity: 0; transform: translateY(var(--dot-sheet-rise)); } }
+.work-sheet[open] { animation: sheet-in var(--sheet-open) var(--sheet-ease); transition: transform var(--sheet-open) var(--sheet-ease); }
+.work-sheet[open]::backdrop { animation: sheet-fade var(--sheet-open) var(--sheet-ease); }
+.work-sheet.work-dragging { transition: none; }
+.work-sheet.work-leaving { transform: translate3d(0, 100%, 0) !important; transition: transform var(--sheet-close) var(--sheet-ease); }
+@keyframes sheet-in { from { transform: translate3d(0, 100%, 0); } }
+@keyframes sheet-fade { from { opacity: 0; } }
+/* The handle: a 32x5 pill drawn inside a 44px target; it and the title row
+   take the drag, the rest of the sheet still scrolls. */
+.work-sheet-handle {
+  display: grid;
+  place-items: center;
+  width: var(--work-hit);
+  height: var(--work-hit);
+  margin: calc(-1 * var(--work-gap)) auto calc(-1 * var(--space-3));
+  cursor: grab;
+}
+.work-sheet-handle::before {
+  content: "";
+  width: var(--sheet-handle-w);
+  height: var(--sheet-handle-h);
+  border-radius: var(--radius-pill);
+  background: var(--ink-mist);
+  opacity: 0.45;
+}
+.work-sheet-handle, .work-sheet > header { touch-action: none; }
+/* The phone's tools, by section: hairlines between rows, a quiet tier mark
+   beside each switch, ink and stone only. */
+.work-access-group { margin-top: var(--space-3); }
+.work-group { font: var(--type-label-12); color: var(--ink-mist); margin-block: var(--space-2) var(--space-1); }
+.work-access-group > .work-choice + .work-choice { border-top: var(--work-keyline); border-radius: 0; }
+.work-tier {
+  flex: none;
+  margin-left: auto;
+  padding: 0 var(--space-2);
+  border: var(--work-keyline);
+  border-radius: var(--radius-pill);
+  color: var(--ink-mist);
+  font: var(--type-label-12);
+}
+.work-tool-row::after { margin-left: var(--space-3) !important; }
+.work-tool-row[aria-busy="true"] { opacity: 0.6; }
+/* One row for one hand: the name, the AI, a new conversation, the kept ones
+   and the access sheet, every target 44px, nothing wrapping. */
+.work-chat-head { flex-wrap: nowrap; gap: var(--space-1); }
+.work-chat-head .work-subheading { min-width: 0; flex: 0 1 auto; display: flex; }
+.work-chat-name {
+  min-width: var(--work-hit);
+  max-width: 100%;
+  min-height: var(--work-hit);
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  letter-spacing: inherit;
+}
+.work-chat-head .work-picker { min-width: 0; }
+.work-thread > .work-choice { flex: 1; min-width: 0; }
+.work-toast {
+  position: fixed;
+  left: 50%;
+  bottom: calc(max(env(safe-area-inset-bottom), var(--space-3)) + var(--work-hit) + var(--space-6));
+  z-index: 5;
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  max-width: calc(100vw - 2 * var(--space-4));
+  min-height: var(--work-hit);
+  padding: 0 var(--space-2) 0 var(--space-4);
+  border-radius: var(--radius-pill);
+  background: var(--work-fill);
+  color: var(--work-on-fill);
+  box-shadow: var(--work-shadow);
+  font: var(--type-label-14);
+  transform: translate3d(-50%, 0, 0);
+  animation: toast-in var(--sheet-open) var(--sheet-ease);
+}
+.work-toast .work-link { color: inherit; font-weight: 600; min-width: var(--work-hit); min-height: var(--work-hit); }
+@keyframes toast-in { from { opacity: 0; transform: translate3d(-50%, 8px, 0); } }
 /* The close is a small round ghost, its × centred; its 44px target stays,
    the circle drawn inside it lines up with the sheet's edge. */
 .work-sheet > .work-line > .work-icon:last-child {

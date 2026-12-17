@@ -389,11 +389,11 @@ function appChannel() {
 
 /* The native side runs one phone action at a time, as DeviceActions does: a
  * second one that arrives while another is in flight is refused with 409 and
- * kept in `__refused`. A cancel or finish is never refused; the check answers
- * those itself, after the action in flight, in the native order. */
+ * kept in `__refused`. A cancel, finish or haptic is never refused; the check
+ * answers those itself, after the action in flight, in the native order. */
 function oneAtATime() {
   const post = window.ZeroIDEApp.postMessage;
-  const free = (one) => one.method !== "DEVICE" || ["cancel", "finish"].includes(one.path);
+  const free = (one) => one.method !== "DEVICE" || ["cancel", "finish", "haptic"].includes(one.path);
   window.__refused = [];
   window.ZeroIDEApp.postMessage = (text) => {
     post(text);
@@ -2940,7 +2940,14 @@ export async function testPhonePage(browser, ok) {
       const endpoint = "/api/assistant";
       const providers = [{ id: "claude", name: "Claude Code" }, { id: "direct:openrouter", name: "OpenRouter" }];
       const pc = { providers, key: "pc1", scope: "pc-chat", agent: "claude", voice: null };
-      const mine = { direct: true, providers, key: "d1", scope: "phone-chat", agent: "direct:openrouter", voice: null, inCall: false, hasCall: false };
+      // The phone's binding carries its table of tools, each with its words.
+      const tools = [{ group: "comms", tools: [
+        { wire: "contact_pick", group: "comms", tier: 2, label: "tool.name.contact_pick", progress: "tool.contact", on: true, available: true },
+        { wire: "phone_dial", group: "comms", tier: 3, label: "tool.name.phone_dial", progress: "tool.dial", on: true, available: true },
+      ] }];
+      const mine = { direct: true, providers, key: "d1", scope: "phone-chat", agent: "direct:openrouter", voice: null, inCall: false, hasCall: false, tools };
+      // A dial's card as the phone's table sends it (assistant_tools_test pins the shape).
+      const dialCard = { tool: "phone_dial", label: "tool.name.phone_dial", ask: "tool.ask", icon: "call", tier: 3 };
       const actions = async (name) => (await sent()).filter((m) => m.path === endpoint && m.body.action === name);
       const pageOf = (next, events, status, extra = {}) => ({ next, events, status, skipped: false, live: "", ...extra });
       const card = page.locator(".work-private .work-ask");
@@ -2973,7 +2980,7 @@ export async function testPhonePage(browser, ok) {
         const stops = (await sent()).filter((m) => m.path === "cancel").length;
         await page.clock.runFor(16);
         await answer(endpoint, 200, { ...mine, key: "d2", page: pageOf(1, [], "asking", {
-          pendingAction: { actionId: "a1", tool: "phone_dial", target: "2025550101", name: "Example Cafe", reason: "자리 문의" },
+          pendingAction: { actionId: "a1", ...dialCard, target: "2025550101", name: "Example Cafe", reason: "자리 문의" },
         }) });
         const shown = await card.innerText();
         ok("a call the assistant asks for waits on a card with its number, its name and why",
@@ -2987,7 +2994,7 @@ export async function testPhonePage(browser, ok) {
           confirms[0].body.actionId === "a1" && confirms[0].body.key === "d2", JSON.stringify(confirms));
         await answer(endpoint, 200, { direct: true, key: "d2", scope: "phone-chat", agent: "direct:openrouter", page: null });
         await answer(endpoint, 200, { ...mine, key: "d2", page: pageOf(2, [{ role: "assistant", text: "다시 확인할게요." }], "asking", {
-          pendingAction: { actionId: "a2", tool: "phone_dial", target: "2025550101", reason: "" },
+          pendingAction: { actionId: "a2", ...dialCard, target: "2025550101", reason: "" },
         }) });
         ok("a new card replaces the one pressed", (await card.count()) === 1 && (await card.innerText()).includes("2025550101") &&
           !(await card.innerText()).includes("Example Cafe"));
@@ -3325,7 +3332,8 @@ export async function testPhonePage(browser, ok) {
       await phone.page.locator(".work-nav button").last().click();
       await phone.answer("/api/assistant", 200, { ...oneVoice, page: first });
       const refused = () => phone.page.evaluate(() => window.__refused);
-      const devices = async () => (await phone.sent()).filter((m) => m.method === "DEVICE").map((m) => m.path);
+      // The actions that hold the phone; a haptic tap holds nothing.
+      const devices = async () => (await phone.sent()).filter((m) => m.method === "DEVICE" && m.path !== "haptic").map((m) => m.path);
       // The phone lets go of what it was doing, then confirms the stop.
       const letGo = async (path) => {
         await phone.answer(path, 204, null);

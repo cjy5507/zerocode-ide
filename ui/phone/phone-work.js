@@ -47,7 +47,16 @@ self.phoneWork = function phoneWork(context) {
     edit: "m14 5 5 5M4 20l5-1L21 7q1-1 0-2l-2-2q-1-1-2 0L5 15ZM12 20h9",
     terminal: "M4 4h16q2 0 2 2v12q0 2-2 2H4q-2 0-2-2V6q0-2 2-2Zm3 5 3 3-3 3m6 0h4",
     clock: "M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0ZM12 6v6l4 2",
+    // A chat bubble with a plus: a new conversation, not the composer's actions.
+    newChat: "M4 4h16q1 0 1 1v11q0 1-1 1H9l-5 4V5q0-1 1-1ZM12 7.5v6M9 10.5h6",
+    history: "M3 12a9 9 0 1 0 3-6.7M3 4v4h4M12 7v5l3 2",
   };
+  // A drag on a sheet follows the finger 1:1 and lets go past a quarter of
+  // the sheet or a flick (emilkowalski/vaul); its curve and times are CSS's.
+  const SHEET = Object.freeze({ dismissShare: 0.25, flickPxPerMs: 0.4, slopPx: 8 });
+  // The keyboard counts as up below 85% of the full height, and down again
+  // only within 60px of it, so a bar that jitters never flaps the fold.
+  const KEYBOARD_BACK_PX = 60;
 
   function icon(name) {
     const svg = document.createElementNS(SVG, "svg");
@@ -450,12 +459,23 @@ self.phoneWork = function phoneWork(context) {
     return item;
   }
 
+  // A light tap the person feels, in the app only; it never waits.
+  function haptic(kind = "selection") {
+    if (device) void device("haptic", { kind });
+  }
+
   function sheet(label, ...children) {
     const previous = document.activeElement;
-    const close = button("work-icon", t("work.close"), dismiss, "close", true);
-    const dialog = node("dialog", "work-sheet",
+    const close = button("work-icon", t("work.close"), () => leave(dialog), "close", true);
+    const handle = node("div", "work-sheet-handle");
+    handle.setAttribute("aria-hidden", "true");
+    const dialog = node("dialog", "work-sheet", handle,
       node("header", "work-line", node("h2", "", label), close), ...children);
     dialog.setAttribute("aria-label", label);
+    dialog.addEventListener("cancel", (event) => {
+      event.preventDefault();
+      leave(dialog);
+    });
     dialog.addEventListener("close", () => {
       dialog.remove();
       if (previous?.isConnected && !document.querySelector("dialog.work-sheet[open]")) previous.focus({ preventScroll: true });
@@ -463,6 +483,70 @@ self.phoneWork = function phoneWork(context) {
     dismiss();
     document.body.append(dialog);
     dialog.showModal();
+    draggable(dialog);
+    haptic();
+  }
+
+  /* The person closes a sheet (its ×, Escape or a drag): it slides away on
+   * the sheet's curve, then goes. A sheet replaced by code still goes at
+   * once through dismiss(); with reduced motion nothing slides. */
+  function leave(dialog) {
+    if (!dialog.isConnected || dialog.classList.contains("work-leaving")) return;
+    haptic();
+    dialog.classList.add("work-leaving");
+    void Promise.all(dialog.getAnimations().map((one) => one.finished)).catch(() => {}).then(() => {
+      if (!dialog.isConnected) return;
+      dialog.close();
+      dialog.remove();
+    });
+  }
+
+  /* Drag to dismiss: only down, only with the sheet's own list at its top,
+   * never from a field or a range being typed in. The sheet follows the
+   * finger on the GPU (translate3d), then either settles back or slides out
+   * and closes; a reduced-motion setting keeps the gesture, without the slide. */
+  function draggable(dialog) {
+    let from = null;
+    const typing = (target) => target.closest?.("input, textarea, select, [contenteditable]");
+    const move = (y) => { dialog.style.transform = y > 0 ? `translate3d(0, ${y}px, 0)` : ""; };
+    dialog.addEventListener("pointerdown", (event) => {
+      if (event.button !== 0 || dialog.scrollTop > 0 || typing(event.target)) return;
+      from = { x: event.clientX, y: event.clientY, at: event.timeStamp, id: event.pointerId, dragging: false };
+    });
+    dialog.addEventListener("pointermove", (event) => {
+      if (!from || event.pointerId !== from.id) return;
+      const dy = event.clientY - from.y;
+      if (!from.dragging) {
+        // Sideways or upward first, or a list that scrolled meanwhile: not ours.
+        if (dialog.scrollTop > 0 || dy < -SHEET.slopPx || Math.abs(event.clientX - from.x) > SHEET.slopPx && Math.abs(event.clientX - from.x) > dy) {
+          from = null;
+          return;
+        }
+        if (dy < SHEET.slopPx) return;
+        from.dragging = true;
+        dialog.classList.add("work-dragging");
+        dialog.setPointerCapture?.(event.pointerId);
+      }
+      move(dy);
+    });
+    const end = (event) => {
+      if (!from || event.pointerId !== from.id) return;
+      const { dragging, y, at } = from;
+      from = null;
+      if (!dragging) return;
+      dialog.classList.remove("work-dragging");
+      const dy = Math.max(0, event.clientY - y);
+      const speed = dy / Math.max(1, event.timeStamp - at);
+      if (event.type === "pointerup" && (dy > dialog.offsetHeight * SHEET.dismissShare || speed > SHEET.flickPxPerMs)) {
+        // A click that ends a drag lands nowhere; the next one does.
+        const swallow = (click) => { click.stopPropagation(); click.preventDefault(); };
+        addEventListener("click", swallow, { capture: true, once: true });
+        setTimeout(() => removeEventListener("click", swallow, true), 0);
+        leave(dialog);
+      } else move(0);
+    };
+    dialog.addEventListener("pointerup", end);
+    dialog.addEventListener("pointercancel", end);
   }
 
   function dismiss() {
@@ -481,7 +565,8 @@ self.phoneWork = function phoneWork(context) {
     box.setAttribute("aria-label", placeholder);
     box.autocomplete = "off";
     box.addEventListener("keydown", (event) => {
-      if (event.key === "Enter" && !event.isComposing && !event.repeat) {
+      // keyCode 229: an IME still composing on WebKits that do not say so.
+      if (event.key === "Enter" && !event.isComposing && event.keyCode !== 229 && !event.repeat) {
         event.preventDefault();
         send();
       }
@@ -566,7 +651,7 @@ self.phoneWork = function phoneWork(context) {
 
   function nav() {
     const tabs = node("nav", "work-nav");
-    for (const [id, text, glyph] of [["list", "work.title", "work"], ["assistant", "work.assistant", "assistant"]]) {
+    for (const [id, text, glyph] of [["list", "work.title", "work"], ["assistant", "work.mobile", "assistant"]]) {
       const tab = button("", t(text), () => { if (mode !== id) go(id); }, glyph);
       if (mode === id) tab.setAttribute("aria-current", "page");
       tabs.append(tab);
@@ -588,6 +673,7 @@ self.phoneWork = function phoneWork(context) {
     if (mode === "list") scrollTop = root.querySelector(".work-items")?.scrollTop ?? scrollTop;
     if (mode === "assistant" && next !== mode) assistant.hide();
     mode = next;
+    document.body.dataset.view = next;
     selected = pane ? identity(pane) : null;
     flow = null;
     stamp = "";
@@ -623,10 +709,11 @@ self.phoneWork = function phoneWork(context) {
   let width = 0;
   let full = 0;
   let pressed = false;
+  let shrunk = false;
   const keyboard = (event) => {
     const height = self.visualViewport?.height ?? innerHeight;
     if (innerWidth !== width || height > full) [width, full] = [innerWidth, height];
-    const shrunk = height < full * 0.85;
+    shrunk = shrunk ? height < full - KEYBOARD_BACK_PX : height < full * 0.85;
     const leaving = event?.type === "focusout";
     const field = leaving ? event.relatedTarget : document.activeElement;
     const folded = document.body.classList.contains("kb-open");
@@ -1291,7 +1378,7 @@ self.phoneWork = function phoneWork(context) {
 
   const assistant = self.phoneAssistant({
     ...context, node, icon, agentMark, button, entry, issue, sheet, dismiss, empty, permissions, accessHint, pace: PACE,
-    place, prose, smooth, follower,
+    place, prose, smooth, follower, haptic,
     seeWork: () => go("list"),
   });
   document.addEventListener("visibilitychange", () => {
