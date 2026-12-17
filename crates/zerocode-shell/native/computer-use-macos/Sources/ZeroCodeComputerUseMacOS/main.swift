@@ -3584,39 +3584,17 @@ final class Provider {
         }
         let wantProof = params["requestGuardedKeyProof"]?.bool == true
         let deadline = try optionalKeyboardDeadline(params)
-        let focusedRecord = focusedRecord(snapshot)
-        let focused = focusedRecord?.element
         let config = keyboardGuardConfig(params)
         let secureInput = try gateSecretEntry(writesText: true, pastes: false, focused: keyTargets(snapshot), receiver: snapshot.app.pid)
-        let isSameForegroundFocus: () -> Bool = {
-            let currentFocus = NSWorkspace.shared.frontmostApplication?.processIdentifier == snapshot.app.pid
-                ? (appFocusedElement(snapshot.app.pid) ?? systemWideFocusedElement())
-                : systemWideFocusedElement()
-            guard let focused, let currentFocus else { return false }
-            return CFEqual(currentFocus, focused)
-        }
-        if let focused, let focusedRecord, case let .applied(verification, fullValue) = try TextInput.replaceSelection(
-            focused,
-            with: text,
+        if let result = try replaceForegroundSelection(
+            text,
+            snapshot: snapshot,
             config: config,
-            deadlineMs: deadline?.endMs,
-            isSameFocus: isSameForegroundFocus,
-            isWindowValid: { (try? self.requireValueWindow(focusedRecord, in: snapshot)) != nil }
+            deadline: deadline,
+            secureInput: secureInput,
+            requestProof: wantProof
         ) {
-            return finalizeAXReplaceSelection(
-                element: focused,
-                expectedRole: focusedRecord.role,
-                snapshot: snapshot,
-                elementIndex: focusedRecord.index,
-                expected: text,
-                fullValue: fullValue,
-                initialVerification: verification,
-                secureInput: secureInput,
-                requestProof: wantProof,
-                deadline: deadline,
-                isSameFocus: isSameForegroundFocus,
-                isWindowValid: { (try? self.requireValueWindow(focusedRecord, in: snapshot)) != nil }
-            )
+            return result
         }
         try requireTargetWindowFocused(snapshot, restoreWindowRequested: params["restoreWindow"]?.bool == true)
         let (verification, typedSecureInput, landedElement, landedFullValue) = try typeWatched(
@@ -3720,7 +3698,6 @@ final class Provider {
     ) -> [String: Any]? {
         guard snapshot.windowId > 0,
               !looksLikeSecret(element),
-              !isSecretField(element),
               let record = liveTextElementRecord(element, in: snapshot, elementIndex: elementIndex),
               let localFrame = record.localFrame,
               (try? requireValueWindow(record, in: snapshot)) != nil
@@ -3800,6 +3777,65 @@ final class Provider {
         return try SetValueDeadline(params, startedMs: RequestContext.current.receivedUptimeMs)
     }
 
+    private func isSameForegroundFocus(_ focused: AXUIElement?, in snapshot: Snapshot) -> Bool {
+        let currentFocus = NSWorkspace.shared.frontmostApplication?.processIdentifier == snapshot.app.pid
+            ? (appFocusedElement(snapshot.app.pid) ?? systemWideFocusedElement())
+            : systemWideFocusedElement()
+        guard let focused, let currentFocus else { return false }
+        return CFEqual(currentFocus, focused)
+    }
+
+    private func replaceForegroundSelection(
+        _ text: String,
+        snapshot: Snapshot,
+        config: KeyboardGuardConfig?,
+        deadline: SetValueDeadline?,
+        secureInput: SecureInputState? = nil,
+        requestProof: Bool
+    ) throws -> [String: Any]? {
+        guard let focusedRecord = focusedRecord(snapshot) else { return nil }
+        let focused = focusedRecord.element
+        let isSameFocus: () -> Bool = { self.isSameForegroundFocus(focused, in: snapshot) }
+        let isWindowValid: () -> Bool = { (try? self.requireValueWindow(focusedRecord, in: snapshot)) != nil }
+        guard case let .applied(verification, fullValue, hidden) = try TextInput.replaceSelection(
+            focused,
+            with: text,
+            config: config,
+            deadlineMs: deadline?.endMs,
+            isSameFocus: isSameFocus,
+            isWindowValid: isWindowValid
+        ) else {
+            return nil
+        }
+        return finalizeAXReplaceSelection(
+            element: focused,
+            expectedRole: focusedRecord.role,
+            snapshot: snapshot,
+            elementIndex: focusedRecord.index,
+            expected: text,
+            fullValue: fullValue,
+            initialVerification: verification,
+            hidden: hidden,
+            secureInput: secureInput ?? SecureInputState.now(),
+            requestProof: requestProof,
+            deadline: deadline,
+            isSameFocus: isSameFocus,
+            isWindowValid: isWindowValid
+        )
+    }
+
+    static func finalizedAXReplaceVerification(
+        initialVerification: [String: Any],
+        decision: TextReplaceOutcome.AppliedReceiptDecision<[String: Any]>
+    ) -> [String: Any] {
+        switch decision {
+        case .preserved, .verified:
+            return initialVerification
+        case let .invalidated(failure):
+            return unverifiedAction(reason: failure.rawValue)
+        }
+    }
+
     private func finalizeAXReplaceSelection(
         element: AXUIElement,
         expectedRole: String?,
@@ -3809,6 +3845,7 @@ final class Provider {
         expected: String,
         fullValue: String,
         initialVerification: [String: Any],
+        hidden: Bool,
         secureInput: SecureInputState,
         requestProof: Bool,
         deadline: SetValueDeadline? = nil,
@@ -3816,7 +3853,6 @@ final class Provider {
         isWindowValid: () -> Bool
     ) -> [String: Any] {
         let initiallyVerified = (initialVerification["state"] as? String) == "verified"
-        let hidden = looksLikeSecret(element)
         let decision = TextReplaceOutcome.finalizeAppliedReceipt(
             initiallyVerified: initiallyVerified,
             expected: expected,
@@ -3838,7 +3874,7 @@ final class Provider {
                 return true
             },
             isSecret: {
-                isSecretField(element)
+                looksLikeSecret(element)
             },
             isWithinDeadline: {
                 deadline.map { (try? $0.remainingMs()) != nil } ?? true
@@ -3857,16 +3893,10 @@ final class Provider {
                 )
             }
         )
-        let verification: [String: Any]
-        if let reason = decision.unverifiedReason {
-            verification = unverifiedAction(
-                reason: reason,
-                expected: decision.downgradeExpected,
-                actualPreview: decision.downgradeActualPreview
-            )
-        } else {
-            verification = initialVerification
-        }
+        let verification = Self.finalizedAXReplaceVerification(
+            initialVerification: initialVerification,
+            decision: decision
+        )
         return withGuardedKeyProof(
             withSecureInput(
                 actionMetadata(path: "accessibility", actionName: "AXReplaceSelection", verification: verification),
@@ -4090,39 +4120,16 @@ final class Provider {
         }
         let wantProof = params["requestGuardedKeyProof"]?.bool == true
         let deadline = try optionalKeyboardDeadline(params)
-        let focusedRecord = focusedRecord(snapshot)
-        let focused = focusedRecord?.element
         let config = keyboardGuardConfig(params)
         _ = try gateSecretEntry(writesText: true, pastes: false, focused: keyTargets(snapshot), receiver: snapshot.app.pid)
-        let isSameForegroundFocus: () -> Bool = {
-            let currentFocus = NSWorkspace.shared.frontmostApplication?.processIdentifier == snapshot.app.pid
-                ? (appFocusedElement(snapshot.app.pid) ?? systemWideFocusedElement())
-                : systemWideFocusedElement()
-            guard let focused, let currentFocus else { return false }
-            return CFEqual(currentFocus, focused)
-        }
-        if let focused, let focusedRecord, case let .applied(verification, fullValue) = try TextInput.replaceSelection(
-            focused,
-            with: text,
+        if let result = try replaceForegroundSelection(
+            text,
+            snapshot: snapshot,
             config: config,
-            deadlineMs: deadline?.endMs,
-            isSameFocus: isSameForegroundFocus,
-            isWindowValid: { (try? self.requireValueWindow(focusedRecord, in: snapshot)) != nil }
+            deadline: deadline,
+            requestProof: wantProof
         ) {
-            return finalizeAXReplaceSelection(
-                element: focused,
-                expectedRole: focusedRecord.role,
-                snapshot: snapshot,
-                elementIndex: focusedRecord.index,
-                expected: text,
-                fullValue: fullValue,
-                initialVerification: verification,
-                secureInput: SecureInputState.now(),
-                requestProof: wantProof,
-                deadline: deadline,
-                isSameFocus: isSameForegroundFocus,
-                isWindowValid: { (try? self.requireValueWindow(focusedRecord, in: snapshot)) != nil }
-            )
+            return result
         }
         try requireTargetWindowFocused(snapshot, restoreWindowRequested: params["restoreWindow"]?.bool == true)
         let secureInput = try gateSecretEntry(writesText: true, pastes: false, focused: [systemWideFocusedElement()].compactMap { $0 }, receiver: snapshot.app.pid)
@@ -4462,7 +4469,7 @@ final class Provider {
                 isSameFocus: isSameBackgroundFocus,
                 isWindowValid: isBackgroundWindowValid
             ) {
-            case let .applied(verification, fullValue):
+            case let .applied(verification, fullValue, hidden):
                 return finalizeAXReplaceSelection(
                     element: focus,
                     expectedRole: focusRecord?.role,
@@ -4472,6 +4479,7 @@ final class Provider {
                     expected: text,
                     fullValue: fullValue,
                     initialVerification: verification,
+                    hidden: hidden,
                     secureInput: state,
                     requestProof: requestProof,
                     deadline: deadline,
@@ -6853,10 +6861,21 @@ private func isMultiLineText(_ element: AXUIElement) -> Bool {
 /// secret (the snapshot's own redaction words): what it shows is never
 /// repeated in an answer.
 private func looksLikeSecret(_ element: AXUIElement) -> Bool {
-    let words = [kAXRoleAttribute, kAXSubroleAttribute, kAXTitleAttribute, kAXDescriptionAttribute, kAXHelpAttribute, "AXPlaceholderValue"]
-        .compactMap { rawStringAttribute(element, $0 as String) }
-        .joined(separator: " ")
-    return isSecretField(element) || SnapshotRenderHeuristics.looksLikeSecureText(words)
+    let subrole = rawStringAttribute(element, kAXSubroleAttribute as String)
+    if subrole == (kAXSecureTextFieldSubrole as String) {
+        return true
+    }
+    let words = [
+        rawStringAttribute(element, kAXRoleAttribute as String),
+        subrole,
+        rawStringAttribute(element, kAXTitleAttribute as String),
+        rawStringAttribute(element, kAXDescriptionAttribute as String),
+        rawStringAttribute(element, kAXHelpAttribute as String),
+        rawStringAttribute(element, "AXPlaceholderValue"),
+    ]
+    .compactMap { $0 }
+    .joined(separator: " ")
+    return SnapshotRenderHeuristics.looksLikeSecureText(words)
 }
 
 /// The name of the app an element belongs to — the frontmost app's when the
@@ -7308,7 +7327,7 @@ private enum ReplaceSelection {
     /// The text landed once; `verification` says whether the field still
     /// reads it back (`verified`) or holds something else (`unverified`,
     /// `value_mismatch` / `readback_unsupported` — the shared core's words). Either way a synthetic fallback would be a second copy.
-    case applied(verification: [String: Any], fullValue: String)
+    case applied(verification: [String: Any], fullValue: String, hidden: Bool)
 }
 
 private enum TextInput {
@@ -7378,14 +7397,16 @@ private enum TextInput {
         // A terminal's key sink drains the insert to the pty and clears
         // itself; an autocomplete rewrites. Anything but unavailable landed once.
         guard outcome != .unavailable else { return .unavailable }
+        let hidden = looksLikeSecret(element)
         return .applied(
             verification: verification(
                 outcome,
                 expected: text,
                 shows: settled.aborted ? nil : settled.value,
-                hidden: looksLikeSecret(element)
+                hidden: hidden
             ),
-            fullValue: next
+            fullValue: next,
+            hidden: hidden
         )
     }
 

@@ -1,4 +1,5 @@
 import XCTest
+@testable import ZeroCodeComputerUseMacOS
 @testable import ZeroCodeComputerUseMacOSCore
 
 final class TextReplaceOutcomeTests: XCTestCase {
@@ -317,248 +318,150 @@ final class TextReplaceOutcomeTests: XCTestCase {
         )
     }
 
-    func testFinalizeAppliedReceiptRejectsChangedFocusOrWindowBeforeAndDuringProofPreparation() {
-        var proofCalls = 0
-        let focusLostImmediate = TextReplaceOutcome.finalizeAppliedReceipt(
-            initiallyVerified: true,
-            expected: "hello",
-            requestProof: true,
-            isWindowValid: { true },
-            isSameFocus: { false },
-            isCancelled: { false },
-            prepareProof: {
-                proofCalls += 1
-                return "proof"
-            }
-        )
-        XCTAssertFalse(focusLostImmediate.isVerified)
-        XCTAssertEqual(focusLostImmediate.unverifiedReason, "focus_changed")
-        XCTAssertNil(focusLostImmediate.proof)
-        XCTAssertNil(focusLostImmediate.downgradeActualPreview)
-        XCTAssertFalse(focusLostImmediate.allowsSyntheticFallback)
-        XCTAssertEqual(proofCalls, 0)
-
-        var sameFocus = true
-        let focusLostDuringProof = TextReplaceOutcome.finalizeAppliedReceipt(
-            initiallyVerified: true,
-            expected: "hello",
-            requestProof: true,
-            isWindowValid: { true },
-            isSameFocus: { sameFocus },
-            isCancelled: { false },
-            prepareProof: {
-                sameFocus = false
-                return "stale-proof"
-            }
-        )
-        XCTAssertFalse(focusLostDuringProof.isVerified)
-        XCTAssertEqual(focusLostDuringProof.unverifiedReason, "focus_changed")
-        XCTAssertNil(focusLostDuringProof.proof)
-        XCTAssertNil(focusLostDuringProof.downgradeActualPreview)
-        XCTAssertFalse(focusLostDuringProof.allowsSyntheticFallback)
-
-        let windowLostImmediate = TextReplaceOutcome.finalizeAppliedReceipt(
-            initiallyVerified: true,
-            expected: "hello",
-            requestProof: false,
-            isWindowValid: { false },
-            isSameFocus: { true },
-            isCancelled: { false },
-            prepareProof: {
-                XCTFail("proof must not be prepared when not requested")
-                return "proof"
-            }
-        )
-        XCTAssertFalse(windowLostImmediate.isVerified)
-        XCTAssertEqual(windowLostImmediate.unverifiedReason, "window_changed")
-        XCTAssertNil(windowLostImmediate.proof)
-        XCTAssertNil(windowLostImmediate.downgradeActualPreview)
-        XCTAssertFalse(windowLostImmediate.allowsSyntheticFallback)
-
+    private final class ReceiptProbeState {
         var windowValid = true
-        let windowLostDuringProof = TextReplaceOutcome.finalizeAppliedReceipt(
-            initiallyVerified: true,
-            expected: "hello",
-            requestProof: true,
-            isWindowValid: { windowValid },
-            isSameFocus: { true },
-            isCancelled: { false },
-            prepareProof: {
-                windowValid = false
-                return "stale-proof"
-            }
-        )
-        XCTAssertFalse(windowLostDuringProof.isVerified)
-        XCTAssertEqual(windowLostDuringProof.unverifiedReason, "window_changed")
-        XCTAssertNil(windowLostDuringProof.proof)
-        XCTAssertNil(windowLostDuringProof.downgradeActualPreview)
-        XCTAssertFalse(windowLostDuringProof.allowsSyntheticFallback)
-    }
-
-    func testFinalizeAppliedReceiptRejectsCancellationAndTimeoutAfterExactReadIncludingDuringProofPreparation() {
-        var proofCalls = 0
-        let cancelledImmediate = TextReplaceOutcome.finalizeAppliedReceipt(
-            initiallyVerified: true,
-            expected: "hello",
-            requestProof: true,
-            isWindowValid: { true },
-            isSameFocus: { true },
-            isCancelled: { true },
-            prepareProof: {
-                proofCalls += 1
-                return "proof"
-            }
-        )
-        XCTAssertFalse(cancelledImmediate.isVerified)
-        XCTAssertEqual(cancelledImmediate.unverifiedReason, "value_mismatch")
-        XCTAssertNil(cancelledImmediate.proof)
-        XCTAssertNil(cancelledImmediate.downgradeActualPreview)
-        XCTAssertFalse(cancelledImmediate.allowsSyntheticFallback)
-        XCTAssertEqual(proofCalls, 0)
-
-        var cancelled = false
-        let cancelledDuringProof = TextReplaceOutcome.finalizeAppliedReceipt(
-            initiallyVerified: true,
-            expected: "hello",
-            requestProof: true,
-            isWindowValid: { true },
-            isSameFocus: { true },
-            isCancelled: { cancelled },
-            prepareProof: {
-                cancelled = true
-                return "stale-proof"
-            }
-        )
-        XCTAssertFalse(cancelledDuringProof.isVerified)
-        XCTAssertEqual(cancelledDuringProof.unverifiedReason, "value_mismatch")
-        XCTAssertNil(cancelledDuringProof.proof)
-        XCTAssertNil(cancelledDuringProof.downgradeActualPreview)
-        XCTAssertFalse(cancelledDuringProof.allowsSyntheticFallback)
-
+        var sameFocus = true
+        var secret = false
         var withinDeadline = true
-        let timedOutDuringProof = TextReplaceOutcome.finalizeAppliedReceipt(
-            initiallyVerified: true,
-            expected: "hello",
-            requestProof: true,
-            isWindowValid: { true },
-            isSameFocus: { true },
-            isWithinDeadline: { withinDeadline },
-            isCancelled: { false },
-            prepareProof: {
-                withinDeadline = false
-                return "stale-proof"
-            }
-        )
-        XCTAssertFalse(timedOutDuringProof.isVerified)
-        XCTAssertEqual(timedOutDuringProof.unverifiedReason, "readback_unsupported")
-        XCTAssertNil(timedOutDuringProof.proof)
-        XCTAssertNil(timedOutDuringProof.downgradeActualPreview)
-        XCTAssertFalse(timedOutDuringProof.allowsSyntheticFallback)
-    }
-
-    func testFinalizeAppliedReceiptPreservesOriginalMismatchWithoutProofOrFallback() {
+        var cancelled = false
         var proofCalls = 0
-        let mismatch = TextReplaceOutcome.finalizeAppliedReceipt(
-            initiallyVerified: false,
-            expected: "hello",
-            requestProof: true,
-            isWindowValid: { true },
-            isSameFocus: { true },
-            isCancelled: { false },
-            prepareProof: {
-                proofCalls += 1
-                return "proof"
-            }
-        )
-        XCTAssertFalse(mismatch.isVerified)
-        XCTAssertNil(mismatch.downgradeReason)
-        XCTAssertNil(mismatch.unverifiedReason)
-        XCTAssertNil(mismatch.proof)
-        XCTAssertFalse(mismatch.allowsSyntheticFallback)
-        XCTAssertEqual(proofCalls, 0)
+        var focusCalls = 0
     }
 
-    func testFinalizeAppliedReceiptSuppressesSecretPreviewAndPreservesValidEditsWithOrWithoutProof() {
-        let hiddenDowngrade = TextReplaceOutcome.finalizeAppliedReceipt(
-            initiallyVerified: true,
-            expected: "s3cr3t",
-            hidden: true,
-            requestProof: true,
-            isWindowValid: { true },
-            isSameFocus: { false },
-            isCancelled: { false },
-            prepareProof: { "proof" }
-        )
-        XCTAssertFalse(hiddenDowngrade.isVerified)
-        XCTAssertEqual(hiddenDowngrade.unverifiedReason, "focus_changed")
-        XCTAssertNil(hiddenDowngrade.downgradeExpected)
-        XCTAssertNil(hiddenDowngrade.downgradeActualPreview)
-        XCTAssertNil(hiddenDowngrade.proof)
-        XCTAssertFalse(hiddenDowngrade.allowsSyntheticFallback)
+    private struct FinalizeReceiptCase {
+        let name: String
+        let initiallyVerified: Bool
+        let hidden: Bool
+        let requestProof: Bool
+        let setup: (ReceiptProbeState) -> Void
+        let onFocus: ((ReceiptProbeState, Int) -> Bool)?
+        let onProof: ((ReceiptProbeState) -> String?)?
+        let expected: TextReplaceOutcome.AppliedReceiptDecision<String>
+        let expectedProofCalls: Int
 
-        let becameSecret = TextReplaceOutcome.finalizeAppliedReceipt(
-            initiallyVerified: true,
-            expected: "s3cr3t",
-            hidden: false,
-            requestProof: true,
-            isWindowValid: { true },
-            isSameFocus: { true },
-            isSecret: { true },
-            isCancelled: { false },
-            prepareProof: { "proof" }
-        )
-        XCTAssertFalse(becameSecret.isVerified)
-        XCTAssertEqual(becameSecret.unverifiedReason, "secret_field")
-        XCTAssertNil(becameSecret.downgradeExpected)
-        XCTAssertNil(becameSecret.downgradeActualPreview)
-        XCTAssertNil(becameSecret.proof)
-        XCTAssertFalse(becameSecret.allowsSyntheticFallback)
+        init(
+            _ name: String,
+            initiallyVerified: Bool = true,
+            hidden: Bool = false,
+            requestProof: Bool = true,
+            setup: @escaping (ReceiptProbeState) -> Void = { _ in },
+            onFocus: ((ReceiptProbeState, Int) -> Bool)? = nil,
+            onProof: ((ReceiptProbeState) -> String?)? = nil,
+            expected: TextReplaceOutcome.AppliedReceiptDecision<String>,
+            expectedProofCalls: Int
+        ) {
+            self.name = name
+            self.initiallyVerified = initiallyVerified
+            self.hidden = hidden
+            self.requestProof = requestProof
+            self.setup = setup
+            self.onFocus = onFocus
+            self.onProof = onProof
+            self.expected = expected
+            self.expectedProofCalls = expectedProofCalls
+        }
+    }
 
-        let withProof = TextReplaceOutcome.finalizeAppliedReceipt(
-            initiallyVerified: true,
-            expected: "hello",
-            requestProof: true,
-            isWindowValid: { true },
-            isSameFocus: { true },
-            isCancelled: { false },
-            prepareProof: { "valid-proof" }
-        )
-        XCTAssertTrue(withProof.isVerified)
-        XCTAssertNil(withProof.unverifiedReason)
-        XCTAssertEqual(withProof.proof, "valid-proof")
-        XCTAssertFalse(withProof.allowsSyntheticFallback)
+    func testFinalizeAppliedReceiptHandlesRacesDeadlinesSecretsAndNormalEdits() {
+        let cases: [FinalizeReceiptCase] = [
+            FinalizeReceiptCase("focus_lost_before_proof", setup: { $0.sameFocus = false }, expected: .invalidated(.focusChanged), expectedProofCalls: 0),
+            FinalizeReceiptCase("focus_lost_during_proof", onProof: { $0.sameFocus = false; return "stale" }, expected: .invalidated(.focusChanged), expectedProofCalls: 1),
+            FinalizeReceiptCase("window_lost_without_proof", requestProof: false, setup: { $0.windowValid = false }, expected: .invalidated(.windowChanged), expectedProofCalls: 0),
+            FinalizeReceiptCase("window_lost_during_proof", onProof: { $0.windowValid = false; return "stale" }, expected: .invalidated(.windowChanged), expectedProofCalls: 1),
+            FinalizeReceiptCase("cancelled_before_proof", setup: { $0.cancelled = true }, expected: .invalidated(.readbackUnsupported), expectedProofCalls: 0),
+            FinalizeReceiptCase("cancelled_during_proof", onProof: { $0.cancelled = true; return "stale" }, expected: .invalidated(.readbackUnsupported), expectedProofCalls: 1),
+            FinalizeReceiptCase("timed_out_during_proof", onProof: { $0.withinDeadline = false; return "stale" }, expected: .invalidated(.readbackUnsupported), expectedProofCalls: 1),
+            FinalizeReceiptCase(
+                "last_focus_callback_cancels_no_proof",
+                requestProof: false,
+                onFocus: { state, _ in state.cancelled = true; return true },
+                expected: .invalidated(.readbackUnsupported),
+                expectedProofCalls: 0
+            ),
+            FinalizeReceiptCase(
+                "last_focus_callback_cancels_with_proof",
+                onFocus: { state, call in if call == 2 { state.cancelled = true }; return true },
+                expected: .invalidated(.readbackUnsupported),
+                expectedProofCalls: 1
+            ),
+            FinalizeReceiptCase(
+                "last_focus_callback_expires_deadline_no_proof",
+                requestProof: false,
+                onFocus: { state, _ in state.withinDeadline = false; return true },
+                expected: .invalidated(.readbackUnsupported),
+                expectedProofCalls: 0
+            ),
+            FinalizeReceiptCase(
+                "last_focus_callback_expires_deadline_with_proof",
+                onFocus: { state, call in if call == 2 { state.withinDeadline = false }; return true },
+                expected: .invalidated(.readbackUnsupported),
+                expectedProofCalls: 1
+            ),
+            FinalizeReceiptCase("hidden_initial_no_subrole_with_proof", hidden: true, requestProof: true, expected: .invalidated(.secretField), expectedProofCalls: 0),
+            FinalizeReceiptCase("hidden_initial_no_subrole_no_proof", hidden: true, requestProof: false, expected: .invalidated(.secretField), expectedProofCalls: 0),
+            FinalizeReceiptCase("hidden_initial_with_focus_loss", hidden: true, setup: { $0.sameFocus = false }, expected: .invalidated(.secretField), expectedProofCalls: 0),
+            FinalizeReceiptCase("became_secret_before_proof", setup: { $0.secret = true }, expected: .invalidated(.secretField), expectedProofCalls: 0),
+            FinalizeReceiptCase("became_secret_during_proof", onProof: { $0.secret = true; return "stale" }, expected: .invalidated(.secretField), expectedProofCalls: 1),
+            FinalizeReceiptCase("safe_mismatch_preserved", initiallyVerified: false, expected: .preserved, expectedProofCalls: 0),
+            FinalizeReceiptCase("mismatch_now_hidden_redacted", initiallyVerified: false, hidden: true, requestProof: false, expected: .invalidated(.secretField), expectedProofCalls: 0),
+            FinalizeReceiptCase("mismatch_becomes_secret_redacted", initiallyVerified: false, requestProof: false, setup: { $0.secret = true }, expected: .invalidated(.secretField), expectedProofCalls: 0),
+            FinalizeReceiptCase("verified_with_proof", expected: .verified(proof: "valid-proof"), expectedProofCalls: 1),
+            FinalizeReceiptCase("verified_without_requested_proof", requestProof: false, expected: .verified(proof: nil), expectedProofCalls: 0),
+            FinalizeReceiptCase("verified_with_unavailable_proof", onProof: { _ in nil }, expected: .verified(proof: nil), expectedProofCalls: 1),
+        ]
 
-        var unrequestedProofCalls = 0
-        let withoutRequestedProof = TextReplaceOutcome.finalizeAppliedReceipt(
-            initiallyVerified: true,
-            expected: "hello",
-            requestProof: false,
-            isWindowValid: { true },
-            isSameFocus: { true },
-            isCancelled: { false },
-            prepareProof: {
-                unrequestedProofCalls += 1
-                return "valid-proof"
-            }
-        )
-        XCTAssertTrue(withoutRequestedProof.isVerified)
-        XCTAssertNil(withoutRequestedProof.unverifiedReason)
-        XCTAssertNil(withoutRequestedProof.proof)
-        XCTAssertFalse(withoutRequestedProof.allowsSyntheticFallback)
-        XCTAssertEqual(unrequestedProofCalls, 0)
+        for row in cases {
+            let state = ReceiptProbeState()
+            row.setup(state)
+            let decision = TextReplaceOutcome.finalizeAppliedReceipt(
+                initiallyVerified: row.initiallyVerified,
+                expected: "s3cr3t",
+                hidden: row.hidden,
+                requestProof: row.requestProof,
+                isWindowValid: { state.windowValid },
+                isSameFocus: {
+                    state.focusCalls += 1
+                    return row.onFocus?(state, state.focusCalls) ?? state.sameFocus
+                },
+                isSecret: { state.secret },
+                isWithinDeadline: { state.withinDeadline },
+                isCancelled: { state.cancelled },
+                prepareProof: {
+                    state.proofCalls += 1
+                    return row.onProof.map { $0(state) } ?? "valid-proof"
+                }
+            )
+            XCTAssertEqual(decision, row.expected, row.name)
+            XCTAssertEqual(state.proofCalls, row.expectedProofCalls, row.name)
+        }
+    }
 
-        let unavailableProof = TextReplaceOutcome.finalizeAppliedReceipt(
-            initiallyVerified: true,
-            expected: "hello",
-            requestProof: true,
-            isWindowValid: { true },
-            isSameFocus: { true },
-            isCancelled: { false },
-            prepareProof: { nil as String? }
-        )
-        XCTAssertTrue(unavailableProof.isVerified)
-        XCTAssertNil(unavailableProof.unverifiedReason)
-        XCTAssertNil(unavailableProof.proof)
-        XCTAssertFalse(unavailableProof.allowsSyntheticFallback)
+    func testFinalizedAXReplaceVerificationRedactsDowngradesAndSecretsWithoutEchoingPreviews() {
+        let initialMismatch: [String: Any] = [
+            "state": "unverified",
+            "reason": "value_mismatch",
+            "expected": "s3cr3t",
+            "actualPreview": "s3cr",
+        ]
+        let preserved = Provider.finalizedAXReplaceVerification(initialVerification: initialMismatch, decision: .preserved)
+        XCTAssertEqual(preserved["reason"] as? String, "value_mismatch")
+        XCTAssertEqual(preserved["expected"] as? String, "s3cr3t")
+        XCTAssertEqual(preserved["actualPreview"] as? String, "s3cr")
+
+        for failure in [
+            TextReplaceOutcome.PostWriteReceiptFailure.secretField,
+            .focusChanged,
+            .windowChanged,
+            .readbackUnsupported,
+        ] {
+            let redacted = Provider.finalizedAXReplaceVerification(
+                initialVerification: initialMismatch,
+                decision: .invalidated(failure)
+            )
+            XCTAssertEqual(redacted["state"] as? String, "unverified")
+            XCTAssertEqual(redacted["reason"] as? String, failure.rawValue)
+            XCTAssertTrue(redacted["expected"] is NSNull, "expected must be redacted on \(failure.rawValue)")
+            XCTAssertTrue(redacted["actualPreview"] is NSNull, "actualPreview must be redacted on \(failure.rawValue)")
+        }
     }
 }

@@ -275,31 +275,39 @@ public enum TextReplaceOutcome: Equatable {
         case windowChanged = "window_changed"
         case secretField = "secret_field"
         case focusChanged = "focus_changed"
-        case deadlineExpired = "readback_unsupported"
-        case cancelled = "value_mismatch"
+        case readbackUnsupported = "readback_unsupported"
     }
 
-    public struct AppliedReceiptDecision<Proof> {
-        public let isVerified: Bool
-        public let downgradeReason: PostWriteReceiptFailure?
-        public let downgradeExpected: String?
-        public let downgradeActualPreview: String?
-        public let allowsSyntheticFallback: Bool
-        public let proof: Proof?
+    public enum AppliedReceiptDecision<Proof> {
+        case preserved
+        case verified(proof: Proof?)
+        case invalidated(PostWriteReceiptFailure)
 
-        public var unverifiedReason: String? {
-            downgradeReason?.rawValue
+        public var isVerified: Bool {
+            if case .verified = self { return true }
+            return false
+        }
+
+        public var failure: PostWriteReceiptFailure? {
+            if case let .invalidated(reason) = self { return reason }
+            return nil
+        }
+
+        public var proof: Proof? {
+            if case let .verified(proof) = self { return proof }
+            return nil
         }
     }
 
     /// Finalizes an `AXReplaceSelection` `.applied` receipt after readback and
-    /// any guarded proof preparation. Preserves unverified receipts as-is,
-    /// rejects verified receipts if focus/window/secret/deadline/cancellation
-    /// fails before or during proof generation, suppresses proof on failure,
-    /// and never allows synthetic fallback or leaked previews.
+    /// any guarded proof preparation. Initial or later secret heuristics fail
+    /// closed (even on an earlier mismatch), stop/deadline checks run again after
+    /// the last potentially blocking AX check (with or without proof), safe
+    /// mismatches are preserved without proof, and invalidations carry no
+    /// text previews.
     public static func finalizeAppliedReceipt<Proof>(
         initiallyVerified: Bool,
-        expected: String,
+        expected _: String = "",
         hidden: Bool = false,
         requestProof: Bool,
         isWindowValid: () -> Bool,
@@ -309,22 +317,15 @@ public enum TextReplaceOutcome: Equatable {
         isCancelled: () -> Bool,
         prepareProof: () -> Proof?
     ) -> AppliedReceiptDecision<Proof> {
+        if hidden {
+            return .invalidated(.secretField)
+        }
         guard initiallyVerified else {
-            return AppliedReceiptDecision(
-                isVerified: false,
-                downgradeReason: nil,
-                downgradeExpected: nil,
-                downgradeActualPreview: nil,
-                allowsSyntheticFallback: false,
-                proof: nil
-            )
+            return isSecret() ? .invalidated(.secretField) : .preserved
         }
         func checkFailure() -> PostWriteReceiptFailure? {
-            if isCancelled() {
-                return .cancelled
-            }
-            if !isWithinDeadline() {
-                return .deadlineExpired
+            if isCancelled() || !isWithinDeadline() {
+                return .readbackUnsupported
             }
             if !isWindowValid() {
                 return .windowChanged
@@ -335,46 +336,23 @@ public enum TextReplaceOutcome: Equatable {
             if !isSameFocus() {
                 return .focusChanged
             }
+            if isCancelled() || !isWithinDeadline() {
+                return .readbackUnsupported
+            }
             return nil
         }
         if let failure = checkFailure() {
-            return AppliedReceiptDecision(
-                isVerified: false,
-                downgradeReason: failure,
-                downgradeExpected: (hidden || failure == .secretField) ? nil : expected,
-                downgradeActualPreview: nil,
-                allowsSyntheticFallback: false,
-                proof: nil
-            )
+            return .invalidated(failure)
         }
         guard requestProof else {
-            return AppliedReceiptDecision(
-                isVerified: true,
-                downgradeReason: nil,
-                downgradeExpected: nil,
-                downgradeActualPreview: nil,
-                allowsSyntheticFallback: false,
-                proof: nil
-            )
+            return .verified(proof: nil)
         }
         let prepared = prepareProof()
         if let failure = checkFailure() {
-            return AppliedReceiptDecision(
-                isVerified: false,
-                downgradeReason: failure,
-                downgradeExpected: (hidden || failure == .secretField) ? nil : expected,
-                downgradeActualPreview: nil,
-                allowsSyntheticFallback: false,
-                proof: nil
-            )
+            return .invalidated(failure)
         }
-        return AppliedReceiptDecision(
-            isVerified: true,
-            downgradeReason: nil,
-            downgradeExpected: nil,
-            downgradeActualPreview: nil,
-            allowsSyntheticFallback: false,
-            proof: prepared
-        )
+        return .verified(proof: prepared)
     }
 }
+
+extension TextReplaceOutcome.AppliedReceiptDecision: Equatable where Proof: Equatable {}
