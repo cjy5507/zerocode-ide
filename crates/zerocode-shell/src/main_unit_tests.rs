@@ -25290,7 +25290,10 @@ pub(crate) mod computer_desktop_wait {
             let env = envelope(&ans);
             assert_eq!(env["result"]["ran"], 2);
             assert_eq!(env["result"]["steps"][2]["ok"], false);
-            assert!(env["result"]["steps"][2].get("result").is_none());
+            assert_eq!(
+                env["result"]["steps"][2]["result"]["action"]["delivery"],
+                zerocode_core::computer_use_protocol::NOT_DELIVERED
+            );
             assert!(env["error"]["code"].is_string());
         }
 
@@ -25372,7 +25375,7 @@ pub(crate) mod computer_desktop_wait {
                 "elementName": "Search",
                 "elementContext": "Toolbar",
                 "elementFrame": {"x": 40.0, "y": 50.0, "width": 200.0, "height": 28.0},
-                "markTolerance": 4.0,
+                "elementIndex": 7,
             })
         };
         let helper_calls = std::rc::Rc::new(std::cell::RefCell::new(Vec::<(
@@ -25440,7 +25443,11 @@ pub(crate) mod computer_desktop_wait {
         assert_eq!(sent[1].1["expectedValueSha256"], digest);
         assert_eq!(sent[1].1["elementName"], "Search");
         assert_eq!(sent[1].1["windowId"], 41);
-        assert!(sent[1].1.get("elementIndex").is_none());
+        assert_eq!(sent[1].1["elementIndex"], 7);
+        assert_eq!(
+            sent[1].1[zerocode_core::computer_use_protocol::marks::PIN_TOLERANCE_KEY],
+            serde_json::json!(zerocode_core::computer_use::MARK_PIN_TOLERANCE_POINTS)
+        );
         drop(sent);
         let verified_raw = format!("{}{}", verified_ans.stdout, verified_ans.stderr);
         assert!(
@@ -25745,6 +25752,7 @@ pub(crate) mod computer_desktop_wait {
                 "elementName": "Search",
                 "elementContext": "Toolbar",
                 "elementFrame": {"x": 40.0, "y": 50.0, "width": 200.0, "height": 28.0},
+                "elementIndex": 7,
             })
         };
 
@@ -25891,6 +25899,10 @@ pub(crate) mod computer_desktop_wait {
             assert_eq!(env["result"]["steps"][0]["ok"], true);
             assert_eq!(env["result"]["steps"][1]["ok"], true);
             assert_eq!(env["result"]["steps"][2]["ok"], false);
+            assert_eq!(
+                env["result"]["steps"][2]["result"]["action"]["delivery"],
+                zerocode_core::computer_use_protocol::NOT_DELIVERED
+            );
             assert_eq!(ran.len(), 2);
         }
 
@@ -25911,7 +25923,14 @@ pub(crate) mod computer_desktop_wait {
                     },
                     "guardedKeyProof": click_proof
                 })),
-                "click" => Ok(serde_json::json!({"action": {"path": "accessibility"}})),
+                "click" => Ok(serde_json::json!({
+                    "action": {
+                        "path": "accessibility",
+                        "actionName": "AXPress",
+                        "delivery": "delivered_unverified",
+                        "targetWindowId": 41
+                    }
+                })),
                 other => panic!("Return after click must be blocked, got {other}"),
             }
         });
@@ -25955,11 +25974,15 @@ pub(crate) mod computer_desktop_wait {
         assert_eq!(click_env["result"]["ran"], 2);
         assert_eq!(click_env["result"]["steps"][1]["ok"], true);
         assert_eq!(click_env["result"]["steps"][2]["ok"], false);
+        assert_eq!(
+            click_env["result"]["steps"][2]["result"]["action"]["delivery"],
+            zerocode_core::computer_use_protocol::NOT_DELIVERED
+        );
         assert_eq!(*click_calls.borrow(), vec!["typeText", "click"]);
         drop(_click_helper);
 
-        // 4) Verified -> wait -> Enter sends once with MARK_PIN_TOLERANCE_POINTS, consumes once,
-        //    and a second Return does not reuse the consumed proof.
+        // 4) Verified -> wait -> Enter -> Return yields exactly 2 provider calls (edit + ONE guarded Enter),
+        //    ran=3, refusedAt=4, and step 4 preserves delivery=not_delivered.
         let enter_calls = std::rc::Rc::new(std::cell::RefCell::new(Vec::<(
             String,
             serde_json::Value,
@@ -25981,7 +26004,13 @@ pub(crate) mod computer_desktop_wait {
                     "guardedKeyProof": enter_proof
                 }),
                 "pressKey" => serde_json::json!({
-                    "action": {"path": "synthetic", "targetWindowId": 41}
+                    "action": {
+                        "path": "synthetic",
+                        "actionName": "pressKey",
+                        "delivery": "delivered_unverified",
+                        "targetWindowId": 41,
+                        "verification": {"state": "unverified", "reason": "synthetic_input"}
+                    }
                 }),
                 other => panic!("unexpected method {other}"),
             })
@@ -26022,9 +26051,25 @@ pub(crate) mod computer_desktop_wait {
             enter_batch.params["commands"].to_string(),
             "--json".into(),
         ]);
-        assert_eq!(enter_ans.exit_code, 0, "{}", enter_ans.stdout);
+        assert_ne!(enter_ans.exit_code, 0, "{}", enter_ans.stdout);
+        let enter_env = envelope(&enter_ans);
+        assert_eq!(enter_env["result"]["ran"], 3);
+        assert_eq!(enter_env["result"]["refusedAt"], 4);
+        assert_eq!(enter_env["result"]["steps"][0]["ok"], true);
+        assert_eq!(
+            enter_env["result"]["steps"][0]["result"]["action"]["delivery"],
+            "delivered_verified"
+        );
+        assert_eq!(enter_env["result"]["steps"][1]["ok"], true);
+        assert_eq!(enter_env["result"]["steps"][2]["ok"], true);
+        assert_eq!(enter_env["result"]["steps"][3]["ok"], false);
+        assert_eq!(
+            enter_env["result"]["steps"][3]["result"]["action"]["delivery"],
+            zerocode_core::computer_use_protocol::NOT_DELIVERED
+        );
         let sent = enter_calls.borrow();
-        assert_eq!(sent.len(), 3);
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0].0, "typeText");
         assert_eq!(
             sent[0].1.get("requestGuardedKeyProof"),
             Some(&serde_json::json!(true))
@@ -26032,13 +26077,10 @@ pub(crate) mod computer_desktop_wait {
         assert_eq!(sent[1].0, "pressKey");
         assert_eq!(sent[1].1["key"], "Enter");
         assert_eq!(sent[1].1["expectedValueSha256"], digest);
+        assert_eq!(sent[1].1["elementIndex"], 7);
         assert_eq!(
             sent[1].1[zerocode_core::computer_use_protocol::marks::PIN_TOLERANCE_KEY],
             serde_json::json!(zerocode_core::computer_use::MARK_PIN_TOLERANCE_POINTS)
-        );
-        assert!(
-            sent[2].1.get("expectedValueSha256").is_none(),
-            "proof must be consumed once"
         );
         drop(sent);
         drop(_enter_helper);
@@ -26104,6 +26146,527 @@ pub(crate) mod computer_desktop_wait {
                 !ans.stdout.contains("guardedKeyProof") && !ans.stderr.contains("guardedKeyProof"),
                 "{label}: proof must be stripped from public report"
             );
+        }
+
+        // 6) Consumed edit blocks modified Enter across waits/Tab/click, while a fresh verified edit reauthorizes.
+        let mod_calls = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+        let mod_log = std::rc::Rc::clone(&mod_calls);
+        let mod_proof = pin_proof(41, &digest);
+        let _mod_helper = crate::computer_use::test_helper::stand(move |method, params| {
+            mod_log.borrow_mut().push(method.to_string());
+            Ok(match method {
+                "typeText" => serde_json::json!({
+                    "action": {
+                        "path": "accessibility",
+                        "delivery": "delivered_verified",
+                        "targetWindowId": 41,
+                        "verification": {"state": "verified"}
+                    },
+                    "guardedKeyProof": mod_proof
+                }),
+                "pressKey" => {
+                    if params["key"] == "Cmd+Return" {
+                        panic!("modified Enter after consumed Enter must never run");
+                    }
+                    serde_json::json!({
+                        "action": {
+                            "path": "synthetic",
+                            "actionName": "pressKey",
+                            "delivery": "delivered_unverified",
+                            "targetWindowId": 41,
+                            "verification": {"state": "unverified", "reason": "synthetic_input"}
+                        }
+                    })
+                }
+                "click" => serde_json::json!({
+                    "action": {
+                        "path": "accessibility",
+                        "actionName": "AXPress",
+                        "delivery": "delivered_unverified",
+                        "targetWindowId": 41
+                    }
+                }),
+                "hotkey" => panic!("modified hotkey Enter after consumed Enter must never run"),
+                other => panic!("unexpected method {other}"),
+            })
+        });
+        let mod_batch = batch_of(&serde_json::json!([
+            [
+                "type-text",
+                "--app",
+                "Google Chrome",
+                "--window-id",
+                "41",
+                "--text",
+                "secret-query"
+            ],
+            [
+                "press-key",
+                "--app",
+                "Google Chrome",
+                "--window-id",
+                "41",
+                "--key",
+                "Enter"
+            ],
+            ["wait", "--ms", "15"],
+            [
+                "press-key",
+                "--app",
+                "Google Chrome",
+                "--window-id",
+                "41",
+                "--key",
+                "Tab"
+            ],
+            [
+                "click",
+                "--app",
+                "Google Chrome",
+                "--window-id",
+                "41",
+                "--label",
+                "Filter"
+            ],
+            [
+                "hotkey",
+                "--app",
+                "Google Chrome",
+                "--window-id",
+                "41",
+                "--key",
+                "Cmd+Return"
+            ],
+        ]));
+        let mod_ans = answer_computer_command(&[
+            "batch".into(),
+            "--commands".into(),
+            mod_batch.params["commands"].to_string(),
+            "--json".into(),
+        ]);
+        assert_ne!(mod_ans.exit_code, 0);
+        let mod_env = envelope(&mod_ans);
+        assert_eq!(mod_env["result"]["ran"], 5);
+        assert_eq!(mod_env["result"]["refusedAt"], 6);
+        assert_eq!(
+            mod_env["result"]["steps"][5]["result"]["action"]["delivery"],
+            zerocode_core::computer_use_protocol::NOT_DELIVERED
+        );
+        assert_eq!(
+            *mod_calls.borrow(),
+            vec!["typeText", "pressKey", "pressKey", "click"]
+        );
+
+        mod_calls.borrow_mut().clear();
+        let wait_mod_batch = batch_of(&serde_json::json!([
+            [
+                "type-text",
+                "--app",
+                "Google Chrome",
+                "--window-id",
+                "41",
+                "--text",
+                "secret-query"
+            ],
+            ["wait", "--ms", "15"],
+            [
+                "press-key",
+                "--app",
+                "Google Chrome",
+                "--window-id",
+                "41",
+                "--key",
+                "Enter"
+            ],
+            ["wait", "--ms", "15"],
+            [
+                "press-key",
+                "--app",
+                "Google Chrome",
+                "--window-id",
+                "41",
+                "--key",
+                "Cmd+Return"
+            ],
+        ]));
+        let wait_mod_ans = answer_computer_command(&[
+            "batch".into(),
+            "--commands".into(),
+            wait_mod_batch.params["commands"].to_string(),
+            "--json".into(),
+        ]);
+        assert_ne!(wait_mod_ans.exit_code, 0);
+        let wait_mod_env = envelope(&wait_mod_ans);
+        assert_eq!(wait_mod_env["result"]["ran"], 4);
+        assert_eq!(wait_mod_env["result"]["refusedAt"], 5);
+        assert_eq!(
+            wait_mod_env["result"]["steps"][4]["result"]["action"]["delivery"],
+            zerocode_core::computer_use_protocol::NOT_DELIVERED
+        );
+        assert_eq!(*mod_calls.borrow(), vec!["typeText", "pressKey"]);
+        drop(_mod_helper);
+
+        let reauth_digest = "e".repeat(64);
+        let reauth_calls = std::rc::Rc::new(std::cell::RefCell::new(Vec::<(
+            String,
+            serde_json::Value,
+        )>::new()));
+        let reauth_log = std::rc::Rc::clone(&reauth_calls);
+        let first_proof = pin_proof(41, &digest);
+        let second_proof = pin_proof(41, &reauth_digest);
+        let edit_count = std::cell::Cell::new(0);
+        let _reauth_helper = crate::computer_use::test_helper::stand(move |method, params| {
+            reauth_log
+                .borrow_mut()
+                .push((method.to_string(), params.clone()));
+            Ok(match method {
+                "typeText" => {
+                    let count = edit_count.get() + 1;
+                    edit_count.set(count);
+                    let proof = if count == 1 {
+                        first_proof.clone()
+                    } else {
+                        second_proof.clone()
+                    };
+                    serde_json::json!({
+                        "action": {
+                            "path": "accessibility",
+                            "delivery": "delivered_verified",
+                            "targetWindowId": 41,
+                            "verification": {"state": "verified"}
+                        },
+                        "guardedKeyProof": proof
+                    })
+                }
+                "pressKey" => serde_json::json!({
+                    "action": {
+                        "path": "synthetic",
+                        "actionName": "pressKey",
+                        "delivery": "delivered_unverified",
+                        "targetWindowId": 41,
+                        "verification": {"state": "unverified", "reason": "synthetic_input"}
+                    }
+                }),
+                other => panic!("unexpected method {other}"),
+            })
+        });
+        let reauth_batch = batch_of(&serde_json::json!([
+            [
+                "type-text",
+                "--app",
+                "Google Chrome",
+                "--window-id",
+                "41",
+                "--text",
+                "first"
+            ],
+            [
+                "press-key",
+                "--app",
+                "Google Chrome",
+                "--window-id",
+                "41",
+                "--key",
+                "Enter"
+            ],
+            ["wait", "--ms", "15"],
+            [
+                "type-text",
+                "--app",
+                "Google Chrome",
+                "--window-id",
+                "41",
+                "--text",
+                "second"
+            ],
+            [
+                "press-key",
+                "--app",
+                "Google Chrome",
+                "--window-id",
+                "41",
+                "--key",
+                "Return"
+            ],
+        ]));
+        let reauth_ans = answer_computer_command(&[
+            "batch".into(),
+            "--commands".into(),
+            reauth_batch.params["commands"].to_string(),
+            "--json".into(),
+        ]);
+        assert_eq!(reauth_ans.exit_code, 0, "{}", reauth_ans.stdout);
+        let reauth_sent = reauth_calls.borrow();
+        assert_eq!(reauth_sent.len(), 4);
+        assert_eq!(reauth_sent[1].1["expectedValueSha256"], digest);
+        assert_eq!(reauth_sent[1].1["elementIndex"], 7);
+        assert_eq!(
+            reauth_sent[2].1.get("requestGuardedKeyProof"),
+            Some(&serde_json::json!(true))
+        );
+        assert_eq!(reauth_sent[3].1["expectedValueSha256"], reauth_digest);
+        assert_eq!(reauth_sent[3].1["elementIndex"], 7);
+        drop(reauth_sent);
+        drop(_reauth_helper);
+
+        // 7) Distinct known windows, unrelated keys, and ordinary standalone Enter remain unchanged.
+        let scope_calls = std::rc::Rc::new(std::cell::RefCell::new(Vec::<(
+            String,
+            serde_json::Value,
+        )>::new()));
+        let scope_log = std::rc::Rc::clone(&scope_calls);
+        let scope_proof = pin_proof(41, &digest);
+        let _scope_helper = crate::computer_use::test_helper::stand(move |method, params| {
+            scope_log
+                .borrow_mut()
+                .push((method.to_string(), params.clone()));
+            Ok(match method {
+                "typeText" => serde_json::json!({
+                    "action": {
+                        "path": "accessibility",
+                        "delivery": "delivered_verified",
+                        "targetWindowId": 41,
+                        "verification": {"state": "verified"}
+                    },
+                    "guardedKeyProof": scope_proof
+                }),
+                "pressKey" | "hotkey" => serde_json::json!({
+                    "action": {
+                        "path": "synthetic",
+                        "delivery": "delivered_unverified",
+                        "verification": {"state": "unverified", "reason": "synthetic_input"}
+                    }
+                }),
+                other => panic!("unexpected method {other}"),
+            })
+        });
+        let other_window_batch = batch_of(&serde_json::json!([
+            [
+                "type-text",
+                "--app",
+                "Google Chrome",
+                "--window-id",
+                "41",
+                "--text",
+                "secret-query"
+            ],
+            [
+                "press-key",
+                "--app",
+                "Google Chrome",
+                "--window-id",
+                "41",
+                "--key",
+                "Enter"
+            ],
+            [
+                "press-key",
+                "--app",
+                "Google Chrome",
+                "--window-id",
+                "99",
+                "--key",
+                "Return"
+            ],
+        ]));
+        let other_window_ans = answer_computer_command(&[
+            "batch".into(),
+            "--commands".into(),
+            other_window_batch.params["commands"].to_string(),
+            "--json".into(),
+        ]);
+        assert_eq!(other_window_ans.exit_code, 0, "{}", other_window_ans.stdout);
+        {
+            let sent = scope_calls.borrow();
+            assert_eq!(sent.len(), 3);
+            assert_eq!(sent[1].1["expectedValueSha256"], digest);
+            assert!(sent[2].1.get("expectedValueSha256").is_none());
+        }
+
+        scope_calls.borrow_mut().clear();
+        let unrelated_key_batch = batch_of(&serde_json::json!([
+            [
+                "type-text",
+                "--app",
+                "Google Chrome",
+                "--window-id",
+                "41",
+                "--text",
+                "secret-query"
+            ],
+            [
+                "press-key",
+                "--app",
+                "Google Chrome",
+                "--window-id",
+                "41",
+                "--key",
+                "Enter"
+            ],
+            [
+                "hotkey",
+                "--app",
+                "Google Chrome",
+                "--window-id",
+                "41",
+                "--key",
+                "Cmd+A"
+            ],
+        ]));
+        let unrelated_ans = answer_computer_command(&[
+            "batch".into(),
+            "--commands".into(),
+            unrelated_key_batch.params["commands"].to_string(),
+            "--json".into(),
+        ]);
+        assert_eq!(unrelated_ans.exit_code, 0, "{}", unrelated_ans.stdout);
+        assert_eq!(scope_calls.borrow().len(), 3);
+
+        scope_calls.borrow_mut().clear();
+        let standalone_batch = batch_of(&serde_json::json!([[
+            "press-key",
+            "--app",
+            "Google Chrome",
+            "--window-id",
+            "41",
+            "--key",
+            "Enter"
+        ],]));
+        let standalone_ans = answer_computer_command(&[
+            "batch".into(),
+            "--commands".into(),
+            standalone_batch.params["commands"].to_string(),
+            "--json".into(),
+        ]);
+        assert_eq!(standalone_ans.exit_code, 0, "{}", standalone_ans.stdout);
+        assert_eq!(scope_calls.borrow().len(), 1);
+        drop(_scope_helper);
+
+        // 8) Missing, contradictory, uncertain, or unknown delivery with verification.state=verified
+        //    plus genuine native proof, and proofs missing positive elementIndex, all fail closed.
+        let mut proof_without_element = pin_proof(41, &digest);
+        proof_without_element
+            .as_object_mut()
+            .unwrap()
+            .remove("elementIndex");
+        let mut proof_zero_element = pin_proof(41, &digest);
+        proof_zero_element["elementIndex"] = serde_json::json!(0);
+
+        for (label, delivery, reason, proof, expect_reason) in [
+            ("absent delivery", None, None, pin_proof(41, &digest), None),
+            (
+                "contradictory delivered_unverified",
+                Some("delivered_unverified"),
+                None,
+                pin_proof(41, &digest),
+                None,
+            ),
+            (
+                "uncertain delivery",
+                Some(zerocode_core::computer_use_protocol::DELIVERY_UNCERTAIN),
+                Some("window_changed"),
+                pin_proof(41, &digest),
+                Some("window_changed"),
+            ),
+            (
+                "not_delivered",
+                Some(zerocode_core::computer_use_protocol::NOT_DELIVERED),
+                Some("value_unchanged"),
+                pin_proof(41, &digest),
+                Some("value_unchanged"),
+            ),
+            (
+                "unknown delivery",
+                Some("queued"),
+                None,
+                pin_proof(41, &digest),
+                None,
+            ),
+            (
+                "missing elementIndex",
+                Some("delivered_verified"),
+                None,
+                proof_without_element,
+                None,
+            ),
+            (
+                "zero elementIndex",
+                Some("delivered_verified"),
+                None,
+                proof_zero_element,
+                None,
+            ),
+        ] {
+            let calls = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+            let log = std::rc::Rc::clone(&calls);
+            let proof_copy = proof.clone();
+            let _helper = crate::computer_use::test_helper::stand(move |method, _| {
+                log.borrow_mut().push(method.to_string());
+                match method {
+                    "typeText" => {
+                        let mut action = serde_json::json!({
+                            "path": "accessibility",
+                            "targetWindowId": 41,
+                            "verification": {"state": "verified"}
+                        });
+                        if let Some(d) = delivery {
+                            action["delivery"] = serde_json::json!(d);
+                        }
+                        if let Some(r) = reason {
+                            action["verification"]["reason"] = serde_json::json!(r);
+                        }
+                        Ok(serde_json::json!({
+                            "action": action,
+                            "guardedKeyProof": proof_copy
+                        }))
+                    }
+                    other => panic!("{label}: Return must never run: {other}"),
+                }
+            });
+            let cmd = batch_of(&serde_json::json!([
+                [
+                    "type-text",
+                    "--app",
+                    "Google Chrome",
+                    "--window-id",
+                    "41",
+                    "--text",
+                    "secret-query"
+                ],
+                [
+                    "press-key",
+                    "--app",
+                    "Google Chrome",
+                    "--window-id",
+                    "41",
+                    "--key",
+                    "Return"
+                ],
+            ]));
+            let ans = answer_computer_command(&[
+                "batch".into(),
+                "--commands".into(),
+                cmd.params["commands"].to_string(),
+                "--json".into(),
+            ]);
+            assert_ne!(ans.exit_code, 0, "{label}");
+            let env = envelope(&ans);
+            assert_eq!(env["result"]["ran"], 1, "{label}");
+            assert_eq!(env["result"]["refusedAt"], 2, "{label}");
+            assert_eq!(env["result"]["steps"][0]["ok"], true, "{label}");
+            assert_eq!(env["result"]["steps"][1]["ok"], false, "{label}");
+            assert_eq!(
+                env["result"]["steps"][1]["result"]["action"]["delivery"],
+                zerocode_core::computer_use_protocol::NOT_DELIVERED,
+                "{label}"
+            );
+            assert_eq!(*calls.borrow(), vec!["typeText"], "{label}");
+            if let Some(expected_reason) = expect_reason {
+                let msg = env["error"]["message"].as_str().unwrap_or_default();
+                assert!(msg.contains(expected_reason), "{label}: {msg}");
+                assert!(msg.contains("not retried"), "{label}: {msg}");
+            }
+            drop(_helper);
         }
     }
 

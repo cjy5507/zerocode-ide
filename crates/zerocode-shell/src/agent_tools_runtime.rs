@@ -4882,54 +4882,49 @@ pub(super) fn run_batch(
         |_, argv| walk_step_holds_ms(argv, true),
         |_, argv: &Vec<String>| Next::Run(argv.clone()),
         |n, _, argv| {
+            let parsed_cmd = parse_command(argv).ok();
             let mut outbound_guard = None;
             let mut proof_request_guard = None;
-            let mut used_verified_return = false;
-            if is_return_or_enter_argv(argv) {
+            if let Some(cmd) = parsed_cmd
+                .as_ref()
+                .filter(|cmd| is_return_or_enter_command(cmd))
+            {
                 if let Some(blocked) = blocked_edits
                     .iter()
-                    .find(|edit| is_dependent_return_target(argv, edit.window_id))
+                    .find(|edit| is_dependent_return_command(cmd, edit.window_id))
                 {
-                    let body = serde_json::json!({
-                        "ok": false,
-                        "error": {
-                            "code": blocked.code,
-                            "message": blocked.message,
-                        },
-                        "result": { "action": { "delivery": "not_delivered" } },
-                    });
-                    let report = walk_step_report(n, argv, false, Some(&body), "");
-                    return (report, Some(Halt::Refused));
+                    return (
+                        pre_send_return_refusal_report(n, argv, blocked.code, &blocked.message),
+                        Some(Halt::Refused),
+                    );
                 }
                 if let Some(edit) = verified_edit
                     .as_ref()
-                    .filter(|edit| is_dependent_return_target(argv, edit.window_id))
+                    .filter(|edit| is_dependent_return_command(cmd, edit.window_id))
                 {
-                    let parsed = parse_command(argv).ok();
-                    if parsed.as_ref().is_some_and(|cmd| {
-                        matches!(
-                            cmd.method,
-                            zerocode_core::computer_use::ComputerMethod::Key
-                                | zerocode_core::computer_use::ComputerMethod::HoldKey
-                        )
-                    }) {
-                        let body = serde_json::json!({
-                            "ok": false,
-                            "error": {
-                                "code": zerocode_core::computer_use_protocol::error_code::UNSUPPORTED_CAPABILITY,
-                                "message": "guarded Return requires scoped press-key or hotkey; no key was sent",
-                            },
-                            "result": { "action": { "delivery": "not_delivered" } },
-                        });
-                        let report = walk_step_report(n, argv, false, Some(&body), "");
-                        return (report, Some(Halt::Refused));
+                    if matches!(
+                        cmd.method,
+                        zerocode_core::computer_use::ComputerMethod::Key
+                            | zerocode_core::computer_use::ComputerMethod::HoldKey
+                    ) {
+                        return (
+                            pre_send_return_refusal_report(
+                                n,
+                                argv,
+                                zerocode_core::computer_use_protocol::error_code::UNSUPPORTED_CAPABILITY,
+                                "guarded Return requires scoped press-key or hotkey; no key was sent",
+                            ),
+                            Some(Halt::Refused),
+                        );
                     }
                     outbound_guard = Some(crate::computer_use::guarded_submit::with_outbound(
                         &edit.proof,
                     ));
-                    used_verified_return = true;
                 }
-            } else if batch_requests_guarded_proof(&commands, n) {
+            } else if parsed_cmd
+                .as_ref()
+                .is_some_and(|cmd| batch_requests_guarded_proof(cmd, &commands[n..]))
+            {
                 proof_request_guard =
                     Some(crate::computer_use::guarded_submit::with_proof_request());
             }
@@ -4946,10 +4941,9 @@ pub(super) fn run_batch(
                 walk_step_report(n, argv, answer.exit_code == 0, env.as_ref(), &answer.stderr);
             let halt = (report["ok"] != serde_json::Value::Bool(true)).then_some(Halt::Refused);
             if halt.is_none() {
-                if used_verified_return {
-                    verified_edit = None;
-                } else if let Some(next_pending) =
-                    pending_edit_from_report(argv, &report, captured_proof)
+                if let Some(next_pending) = parsed_cmd
+                    .as_ref()
+                    .and_then(|cmd| pending_edit_from_report(cmd, &report, captured_proof))
                 {
                     if let Some(prev_verified) = verified_edit.take()
                         && (next_pending.is_blocked()
@@ -4969,10 +4963,13 @@ pub(super) fn run_batch(
                             verified_edit = Some(verified);
                         }
                         PendingFieldEdit::Blocked(blocked) => {
+                            if let Some(wid) = blocked.window_id {
+                                blocked_edits.retain(|existing| existing.window_id != Some(wid));
+                            }
                             blocked_edits.push(blocked);
                         }
                     }
-                } else if parse_command(argv).is_ok_and(|cmd| cmd.method.waits()) {
+                } else if parsed_cmd.as_ref().is_some_and(|cmd| cmd.method.waits()) {
                     // Preserve any pending verified or blocked field edit across inert waits.
                 } else if let Some(prev_verified) = verified_edit.take() {
                     blocked_edits.push(BlockedFieldEdit {
@@ -5033,17 +5030,32 @@ impl PendingFieldEdit {
     }
 }
 
-fn batch_requests_guarded_proof(commands: &[Vec<String>], one_based_step: usize) -> bool {
+fn pre_send_return_refusal_report(
+    n: usize,
+    argv: &[String],
+    code: &str,
+    message: &str,
+) -> serde_json::Value {
+    use zerocode_core::computer_use::walk_step_report;
+    use zerocode_core::computer_use_protocol::NOT_DELIVERED;
+
+    let body = serde_json::json!({
+        "ok": false,
+        "error": {
+            "code": code,
+            "message": message,
+        },
+    });
+    let mut report = walk_step_report(n, argv, false, Some(&body), "");
+    report["result"] = serde_json::json!({ "action": { "delivery": NOT_DELIVERED } });
+    report
+}
+
+fn batch_requests_guarded_proof(
+    edit_cmd: &zerocode_core::computer_use::ComputerCommand,
+    remaining: &[Vec<String>],
+) -> bool {
     use zerocode_core::computer_use::{ComputerMethod, parse_command};
-    let Some(edit_argv) = one_based_step
-        .checked_sub(1)
-        .and_then(|idx| commands.get(idx))
-    else {
-        return false;
-    };
-    let Ok(edit_cmd) = parse_command(edit_argv) else {
-        return false;
-    };
     if !matches!(
         edit_cmd.method,
         ComputerMethod::TypeText | ComputerMethod::SetValue | ComputerMethod::PasteText
@@ -5055,7 +5067,7 @@ fn batch_requests_guarded_proof(commands: &[Vec<String>], one_based_step: usize)
         .get("windowId")
         .and_then(serde_json::Value::as_u64)
         .filter(|id| *id > 0);
-    for next_argv in &commands[one_based_step..] {
+    for next_argv in remaining {
         let Ok(next_cmd) = parse_command(next_argv) else {
             return false;
         };
@@ -5079,14 +5091,15 @@ fn batch_requests_guarded_proof(commands: &[Vec<String>], one_based_step: usize)
 }
 
 fn pending_edit_from_report(
-    argv: &[String],
+    cmd: &zerocode_core::computer_use::ComputerCommand,
     report: &serde_json::Value,
     captured_proof: Option<crate::computer_use::guarded_submit::GuardedKeyProof>,
 ) -> Option<PendingFieldEdit> {
     use zerocode_core::computer_use::ComputerMethod;
-    use zerocode_core::computer_use_protocol::{error_code, unverified_reason};
+    use zerocode_core::computer_use_protocol::{
+        DELIVERY_UNCERTAIN, NOT_DELIVERED, error_code, unverified_reason,
+    };
 
-    let cmd = zerocode_core::computer_use::parse_command(argv).ok()?;
     let is_scoped_edit = matches!(
         cmd.method,
         ComputerMethod::TypeText | ComputerMethod::SetValue | ComputerMethod::PasteText
@@ -5142,66 +5155,91 @@ fn pending_edit_from_report(
     let reason = verification
         .and_then(|ver| ver.get("reason"))
         .and_then(serde_json::Value::as_str);
+    let reason_detail = match reason {
+        Some(unverified_reason::VALUE_UNCHANGED) => {
+            Some("field value stayed unchanged on readback (value_unchanged)".to_string())
+        }
+        Some(unverified_reason::VALUE_MISMATCH) => {
+            Some("field value remained mismatched on readback (value_mismatch)".to_string())
+        }
+        Some(unverified_reason::WINDOW_CHANGED) => {
+            Some("target window changed during edit (window_changed)".to_string())
+        }
+        Some(unverified_reason::READBACK_UNSUPPORTED) => {
+            Some("field value readback is unsupported (readback_unsupported)".to_string())
+        }
+        Some(unverified_reason::SYNTHETIC_INPUT) => Some(
+            "synthetic input was not verified by native readback (synthetic_input)".to_string(),
+        ),
+        Some(unverified_reason::SECRET_FIELD) => {
+            Some("target field is secret and cannot be verified (secret_field)".to_string())
+        }
+        Some(unverified_reason::CLIPBOARD_PASTE) => Some(
+            "clipboard paste was not verified by native readback (clipboard_paste)".to_string(),
+        ),
+        Some(unverified_reason::CLIPBOARD_RESTORE_FAILED) => {
+            Some("clipboard verification failed (clipboard_restore_failed)".to_string())
+        }
+        Some(unverified_reason::WRITE_UNCONFIRMED) => {
+            Some("field write was unconfirmed (write_unconfirmed)".to_string())
+        }
+        Some(unverified_reason::PROVIDER_UNAVAILABLE) => Some(
+            "accessibility provider was unavailable for verification (provider_unavailable)"
+                .to_string(),
+        ),
+        Some(unverified_reason::PHONE_TEXT_NOT_READ) => {
+            Some("mirrored phone text could not be verified (phone_text_not_read)".to_string())
+        }
+        Some(other)
+            if !other.is_empty()
+                && other.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') =>
+        {
+            Some(other.to_string())
+        }
+        _ => None,
+    };
 
-    if matches!(delivery, Some("not_delivered" | "delivery_uncertain")) {
-        return blocked(
-            window_id,
-            error_code::UNFINISHED,
-            "preceding text edit failed or had uncertain delivery; Return was not sent and input was not retried".to_string(),
-        );
-    }
-
-    if state != Some("verified") {
-        let detail = match reason {
-            Some(unverified_reason::VALUE_UNCHANGED) => {
-                "field value stayed unchanged on readback (value_unchanged)"
-            }
-            Some(unverified_reason::VALUE_MISMATCH) => {
-                "field value remained mismatched on readback (value_mismatch)"
-            }
-            Some(unverified_reason::WINDOW_CHANGED) => {
-                "target window changed during edit (window_changed)"
-            }
-            Some(unverified_reason::READBACK_UNSUPPORTED) => {
-                "field value readback is unsupported (readback_unsupported)"
-            }
-            Some(unverified_reason::SYNTHETIC_INPUT) => {
-                "synthetic input was not verified by native readback (synthetic_input)"
-            }
-            Some(unverified_reason::SECRET_FIELD) => {
-                "target field is secret and cannot be verified (secret_field)"
-            }
-            Some(unverified_reason::CLIPBOARD_PASTE) => {
-                "clipboard paste was not verified by native readback (clipboard_paste)"
-            }
-            Some(unverified_reason::CLIPBOARD_RESTORE_FAILED) => {
-                "clipboard verification failed (clipboard_restore_failed)"
-            }
-            Some(unverified_reason::WRITE_UNCONFIRMED) => {
-                "field write was unconfirmed (write_unconfirmed)"
-            }
-            Some(unverified_reason::PROVIDER_UNAVAILABLE) => {
-                "accessibility provider was unavailable for verification (provider_unavailable)"
-            }
-            Some(unverified_reason::PHONE_TEXT_NOT_READ) => {
-                "mirrored phone text could not be verified (phone_text_not_read)"
-            }
-            Some(other) if other.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') => {
-                return blocked(
-                    window_id,
-                    error_code::UNFINISHED,
-                    format!(
-                        "preceding text edit was delivered but remained unverified ({other}); Return was not sent and input was not retried"
-                    ),
-                );
-            }
-            _ => "preceding text edit lacked verified proof",
-        };
+    if matches!(delivery, Some(NOT_DELIVERED | DELIVERY_UNCERTAIN)) {
+        let suffix = reason_detail
+            .as_deref()
+            .map(|detail| format!(" ({detail})"))
+            .unwrap_or_default();
         return blocked(
             window_id,
             error_code::UNFINISHED,
             format!(
-                "preceding text edit was delivered but remained unverified ({detail}); Return was not sent and input was not retried"
+                "preceding text edit failed or had uncertain delivery{suffix}; Return was not sent and input was not retried"
+            ),
+        );
+    }
+
+    if state != Some("verified") {
+        let detail = reason_detail
+            .as_deref()
+            .unwrap_or("preceding text edit lacked verified proof");
+        let lead = if delivery == Some("delivered_unverified") {
+            "preceding text edit was delivered but remained unverified"
+        } else {
+            "preceding text edit remained unverified"
+        };
+        return blocked(
+            window_id,
+            error_code::UNFINISHED,
+            format!("{lead} ({detail}); Return was not sent and input was not retried"),
+        );
+    }
+
+    if delivery != Some("delivered_verified") {
+        let delivery_state = delivery.unwrap_or("missing");
+        let reason_suffix = reason_detail
+            .as_deref()
+            .map(|detail| format!(", {detail}"))
+            .unwrap_or_default();
+        return blocked(
+            window_id,
+            error_code::UNFINISHED,
+            format!(
+                "preceding text edit lacked verified delivery ({delivery_state}{reason_suffix}); Return was not sent and input was not retried"
             ),
         );
     }
@@ -5226,6 +5264,19 @@ fn pending_edit_from_report(
 
     match (window_id, captured_proof) {
         (Some(expected), Some(proof)) if proof.window_id() == Some(expected) => {
+            let has_element_identity = proof
+                .params
+                .get("elementIndex")
+                .and_then(serde_json::Value::as_u64)
+                .is_some_and(|idx| idx > 0);
+            if !has_element_identity {
+                return blocked(
+                    Some(expected),
+                    error_code::UNSUPPORTED_CAPABILITY,
+                    "preceding text edit lacked pinned receiver element identity; Return was not sent"
+                        .to_string(),
+                );
+            }
             Some(PendingFieldEdit::Verified(VerifiedFieldEdit {
                 window_id: Some(expected),
                 proof,
@@ -5270,18 +5321,10 @@ fn is_return_or_enter_command(cmd: &zerocode_core::computer_use::ComputerCommand
         .is_ok_and(|chord| matches!(chord.key.as_str(), "return" | "enter"))
 }
 
-fn is_return_or_enter_argv(argv: &[String]) -> bool {
-    zerocode_core::computer_use::parse_command(argv)
-        .is_ok_and(|cmd| is_return_or_enter_command(&cmd))
-}
-
-fn is_dependent_return_target(argv: &[String], edit_window_id: Option<u64>) -> bool {
-    let Ok(cmd) = zerocode_core::computer_use::parse_command(argv) else {
-        return false;
-    };
-    if !is_return_or_enter_command(&cmd) {
-        return false;
-    }
+fn is_dependent_return_command(
+    cmd: &zerocode_core::computer_use::ComputerCommand,
+    edit_window_id: Option<u64>,
+) -> bool {
     let next_wid = cmd
         .params
         .get("windowId")
