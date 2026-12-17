@@ -406,24 +406,30 @@ function oneAtATime() {
 }
 
 /* The bundle as the app carries it: the page's files side by side, the
- * page's root-absolute addresses made relative so a file:// page finds them. */
+ * page's root-absolute addresses made relative so a file:// page finds them.
+ * A released page already holds everything inline and stays byte-for-byte. */
 async function appBundle() {
   const dir = await mkdtemp(join(tmpdir(), "phone-app-"));
+  if (process.env.PHONE_INDEX) {
+    await writeFile(join(dir, "index.html"), await readFile(process.env.PHONE_INDEX));
+    return dir;
+  }
   for (const [path, [file]] of Object.entries(FILES)) {
     if (path === "/") continue;
     await cp(join(UI, file), join(dir, path.slice(1)));
   }
-  const page = await readFile(process.env.PHONE_INDEX || join(UI, "phone/index.html"), "utf8");
+  const page = await readFile(join(UI, "phone/index.html"), "utf8");
   await writeFile(join(dir, "index.html"), page.replace(/(href|src)="\//g, '$1="./'));
   return dir;
 }
 
 /* The same page as one string, as `loadHtmlString` opens it at about:blank:
- * styles and scripts inline, the channel first. */
+ * styles and scripts inline when read from source, or the released page as-is. */
 async function appString() {
+  if (process.env.PHONE_INDEX) return readFile(process.env.PHONE_INDEX, "utf8");
   const read = (file) => readFile(join(UI, file), "utf8");
   const [page, tokens, styles] = await Promise.all([
-    readFile(process.env.PHONE_INDEX || join(UI, "phone/index.html"), "utf8"), read("tokens.css"), read("phone/phone.css"),
+    read("phone/index.html"), read("tokens.css"), read("phone/phone.css"),
   ]);
   const scripts = /<script src="([^"]+)" defer><\/script>/g;
   const code = await Promise.all([...page.matchAll(scripts)].map(([, path]) => read(FILES[path][0])));
@@ -432,7 +438,7 @@ async function appString() {
     .replace(/<link rel="stylesheet" href="\/phone.css" \/>/, () => `<style>${styles}</style>`)
     .replace(/<link rel="(manifest|icon)"[^>]*>/g, "")
     .replace(scripts, "")
-    .replace("</body>", () => `<script>(${appChannel})();</script><script>${code.join("</script><script>")}</script></body>`);
+    .replace("</body>", () => `<script>${code.join("</script><script>")}</script></body>`);
 }
 
 async function appPhone(browser, {
@@ -443,8 +449,9 @@ async function appPhone(browser, {
   const page = await context.newPage();
   const faults = [];
   page.on("pageerror", (error) => faults.push(String(error)));
-  if (channel && !string) await page.addInitScript(appChannel);
-  if (busy) await page.addInitScript(oneAtATime);
+  const install = string ? (fn) => page.evaluate(fn) : (fn) => page.addInitScript(fn);
+  if (channel) await install(appChannel);
+  if (busy) await install(oneAtATime);
   // A page on the real clock measures time; every other one moves its own.
   if (clock) {
     await page.clock.install({ time: new Date(NOW - 1000) });
@@ -3780,20 +3787,38 @@ export async function testPhonePage(browser, ok) {
     });
 
     await scene(ok, "the app's page loaded as a string takes the channel at about:blank too", async () => {
-      const phone = await appPhone(browser, { string: await appString() });
+      const html = await appString();
+      const phone = await appPhone(browser, { string: html });
       try {
         await phone.answer("/api/status", 200, { version: "test", name: "desk" });
         await phone.answer("/api/panes", 200, listOf(NOW, false, [running(12)]));
+        const first = await phone.sent();
         const blank = await phone.page.evaluate(() => ({
           href: location.href,
           rows: document.querySelectorAll("#phone-groups .work-card").length,
           pair: getComputedStyle(document.getElementById("phone-pair")).display,
+          posted: window.__posted,
+          scripts: document.scripts.length,
         }));
         const touched = await phone.touched();
         ok("a page the app loads as a string at about:blank reads through the channel and shows no pairing card",
           blank.href === "about:blank" && blank.rows === 1 && blank.pair === "none"
             && touched.fetch === 0 && touched.storage === 0 && touched.worker === 0 && phone.faults.length === 0,
           JSON.stringify({ blank, touched, faults: phone.faults }));
+        const expectedScripts = (html.match(/<\/script>/gi) ?? []).length;
+        const released = process.env.PHONE_INDEX ? await readFile(process.env.PHONE_INDEX) : null;
+        const exact = !released || (
+          Buffer.compare(await readFile(join(bundle, "index.html")), released) === 0
+          && Buffer.compare(Buffer.from(html, "utf8"), released) === 0
+        );
+        ok("the about:blank string and bundle preserve the document without an inline channel script and post their first native reads",
+          exact && !html.includes("window.__sent") && blank.scripts === expectedScripts
+            && blank.posted.every((kind) => kind === "string")
+            && JSON.stringify(first) === JSON.stringify([
+              { id: 1, method: "GET", path: "/api/status", body: null },
+              { id: 2, method: "GET", path: "/api/panes", body: null },
+            ]),
+          JSON.stringify({ exact, scripts: blank.scripts, expectedScripts, first, posted: blank.posted }));
       } finally { await phone.close(); }
     });
 
