@@ -12183,7 +12183,7 @@ mod tests {
             "Shift+Delete",
         ] {
             let steps = json!([first, ["key", "--key", key]]);
-            let why = checked_batch(&steps.to_string(), true).unwrap_err();
+            let why = checked_batch(&steps.to_string(), true, false).unwrap_err();
             assert!(
                 why.starts_with("step 2 (key)") && why.contains("clipboard"),
                 "{why}"
@@ -12211,7 +12211,7 @@ mod tests {
                     .contains("--background")
             );
             let first = ["type-text", "--app=A", "--text=first"];
-            assert!(checked_batch(&json!([first, step]).to_string(), true).is_err());
+            assert!(checked_batch(&json!([first, step]).to_string(), true, false).is_err());
             assert!(batch_commands(&json!([first, explicit]).to_string()).is_err());
         }
     }
@@ -12249,7 +12249,7 @@ mod tests {
                 "--timeout-ms=5"
             ],
         ]);
-        let batch = checked_batch(&steps.to_string(), true).unwrap();
+        let batch = checked_batch(&steps.to_string(), true, false).unwrap();
         assert_eq!(batch[1][0], "press-key");
         assert_eq!(
             checked_parallel(&json!([steps]).to_string(), true).unwrap(),

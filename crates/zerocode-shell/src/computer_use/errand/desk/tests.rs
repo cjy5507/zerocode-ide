@@ -2773,15 +2773,34 @@ fn search_field_type_into_chains_return_in_same_step_and_never_on_confirm_words(
         })
         .to_string()
     };
+    let attested_set_value = |window_id: u64, value: &str, role: &str| {
+        json!({
+            "action": {
+                "targetWindowId": window_id,
+                "actedWindow": {"id": window_id, "pid": 42},
+                "verification": {"state": "verified", "expected": value, "actualPreview": value},
+                "attestation": {
+                    "windowId": window_id,
+                    "elementIndex": 1,
+                    "completeValueMatch": true,
+                    "sameFieldFocused": true,
+                    "nonSecret": true,
+                    "role": role
+                }
+            }
+        })
+        .to_string()
+    };
 
-    // Safe search field chains Return immediately in the same type_into step.
+    // Safe search field with full attestation chains Return immediately in the same type_into step.
     let calls = RefCell::new(Vec::<Vec<String>>::new());
     let look_json = search_look("AXSearchField", "검색");
+    let set_value_json = attested_set_value(7, "여성 반지갑", "AXSearchField");
     let mut send = |_: RecipeTool, argv: &[String], _: &[String]| {
         calls.borrow_mut().push(argv.to_vec());
         match argv[0].as_str() {
             "observe" => ok(&look_json),
-            "set-value" => ok(r#"{"action":{"verification":{"state":"verified"}}}"#),
+            "set-value" => ok(&set_value_json),
             "activate" | "press-key" => ok("{}"),
             _ => refused(),
         }
@@ -2833,19 +2852,61 @@ fn search_field_type_into_chains_return_in_same_step_and_never_on_confirm_words(
         ]
     );
 
+    // Ordinary query words like "gift card" must NOT be blocked by broad query-word lists.
+    let card_calls = RefCell::new(Vec::<Vec<String>>::new());
+    let card_set_value = attested_set_value(7, "gift card", "AXSearchField");
+    let mut card_send = |_: RecipeTool, argv: &[String], _: &[String]| {
+        card_calls.borrow_mut().push(argv.to_vec());
+        match argv[0].as_str() {
+            "observe" => ok(&look_json),
+            "set-value" => ok(&card_set_value),
+            "activate" | "press-key" => ok("{}"),
+            _ => refused(),
+        }
+    };
+    let (card_pen, _, _) = Pen::writing("gift card");
+    let mut card_world = GoalWorld::new(
+        &mut card_send,
+        Aim::App {
+            name: "Browser".into(),
+        },
+        Seen::default(),
+        None,
+        60_000,
+        0,
+    )
+    .drive(true)
+    .writing(Box::new(card_pen))
+    .remembering(memory());
+    card_world.look().unwrap();
+    assert!(matches!(
+        card_world.type_into(1, "Search gift card"),
+        Typed::Entered { .. }
+    ));
+    drop(card_world);
+    assert!(
+        card_calls
+            .borrow()
+            .iter()
+            .any(|argv| argv[0] == "press-key"),
+        "safe search query containing 'card' should auto-submit: {:?}",
+        card_calls.borrow()
+    );
+
     // Confirm words (payment/transfer/delete) must never auto-submit.
     let guarded_calls = RefCell::new(Vec::<Vec<String>>::new());
     let guarded_look = search_look("AXTextField", "검색");
+    let guarded_set_value = attested_set_value(7, "sneakers", "AXTextField");
     let mut guarded_send = |_: RecipeTool, argv: &[String], _: &[String]| {
         guarded_calls.borrow_mut().push(argv.to_vec());
         match argv[0].as_str() {
             "observe" => ok(&guarded_look),
-            "set-value" => ok(r#"{"action":{"verification":{"state":"verified"}}}"#),
+            "set-value" => ok(&guarded_set_value),
             "activate" => ok("{}"),
             _ => refused(),
         }
     };
-    let (pen, _, _) = Pen::writing("card");
+    let (pen, _, _) = Pen::writing("sneakers");
     let mut world = GoalWorld::new(
         &mut guarded_send,
         Aim::App {
@@ -2874,12 +2935,17 @@ fn search_field_type_into_chains_return_in_same_step_and_never_on_confirm_words(
         guarded_calls.borrow()
     );
 
-    // Direct helper coverage for empty, multiline, and role/label combinations.
+    // Direct helper coverage for empty, multiline, role/label, research, negations, and draft-only goals.
     let search_item = json!({"role": "AXTextField", "label": "Search products"});
     assert!(is_safe_search_autosubmit(
         &search_item,
         "Find sneakers",
         "sneakers"
+    ));
+    assert!(is_safe_search_autosubmit(
+        &search_item,
+        "Search gift card",
+        "gift card"
     ));
     assert!(!is_safe_search_autosubmit(
         &search_item,
@@ -2901,6 +2967,32 @@ fn search_field_type_into_chains_return_in_same_step_and_never_on_confirm_words(
         "Search sneakers",
         "sneakers"
     ));
+    assert!(!is_safe_search_autosubmit(
+        &json!({"role": "AXSearchField", "label": "Search"}),
+        "Research market trends",
+        "trends"
+    ));
+    assert!(!is_safe_search_autosubmit(
+        &json!({"role": "AXSearchField", "label": "Search"}),
+        "Pathfinder notes",
+        "notes"
+    ));
+    for blocked_goal in [
+        "Don't submit search query",
+        "Search draft only",
+        "Only type search text",
+        "Should I search sneakers?",
+        "검색어만 입력해",
+        "검색하지 말고 입력만",
+        "초안 작성 검색",
+        "엔터 누르지 마",
+        "반지갑 검색할까?",
+    ] {
+        assert!(
+            !is_safe_search_autosubmit(&search_item, blocked_goal, "sneakers"),
+            "goal must not auto-submit: {blocked_goal}"
+        );
+    }
 }
 
 #[test]
@@ -2952,10 +3044,9 @@ fn search_autosubmit_normalizes_chrome_marks_roles_and_enforces_intent_window_re
         "unknown role must not be broadened"
     );
 
-    // Changed window during set-value or readback mismatch must block Return; verified same-window keeps --window-id.
-    let make_look = || {
+    let make_look = |window_id: u64| {
         json!({
-            "tree": {"text": "검색", "window": {"id": 77, "title": "Chrome", "width": 800, "height": 600}},
+            "tree": {"text": "검색", "window": {"id": window_id, "title": "Chrome", "width": 800, "height": 600}},
             "marks": {
                 "lookId": "chrome-marks", "app": "Google Chrome", "documentEpoch": "[42,77]",
                 "items": [{"mark": 1, "role": "text field", "label": "검색", "centerX": 140, "centerY": 80}],
@@ -2966,23 +3057,125 @@ fn search_autosubmit_normalizes_chrome_marks_roles_and_enforces_intent_window_re
         .to_string()
     };
 
-    // 1) Window changed -> no Return.
-    let changed_calls = RefCell::new(Vec::<Vec<String>>::new());
-    let look_json = make_look();
-    let mut send_changed = |_: RecipeTool, argv: &[String], _: &[String]| {
-        changed_calls.borrow_mut().push(argv.to_vec());
+    let look_77 = make_look(77);
+
+    // Negative fixtures where auto-Return must NOT fire:
+    // state-only, missing window IDs, mismatched window ID, truncated preview, unfocused field, nonSecret=false.
+    for (label, set_value_response) in [
+        (
+            "state-only without attestation or window IDs",
+            json!({"action": {"verification": {"state": "verified"}}}),
+        ),
+        (
+            "missing result window IDs",
+            json!({
+                "action": {
+                    "verification": {"state": "verified", "expected": "여성 반지갑", "actualPreview": "여성 반지갑"},
+                    "attestation": {"windowId": 77, "completeValueMatch": true, "sameFieldFocused": true, "nonSecret": true, "role": "AXTextField"}
+                }
+            }),
+        ),
+        (
+            "window changed (actedWindow mismatch)",
+            json!({
+                "action": {
+                    "targetWindowId": 77,
+                    "actedWindow": {"id": 88, "pid": 10},
+                    "verification": {"state": "verified", "expected": "여성 반지갑", "actualPreview": "여성 반지갑"},
+                    "attestation": {"windowId": 77, "completeValueMatch": true, "sameFieldFocused": true, "nonSecret": true, "role": "AXTextField"}
+                }
+            }),
+        ),
+        (
+            "truncated preview",
+            json!({
+                "action": {
+                    "targetWindowId": 77,
+                    "actedWindow": {"id": 77, "pid": 10},
+                    "verification": {"state": "verified", "expected": "여성 반지갑", "actualPreview": "여성…"},
+                    "attestation": {"windowId": 77, "completeValueMatch": true, "sameFieldFocused": true, "nonSecret": true, "role": "AXTextField"}
+                }
+            }),
+        ),
+        (
+            "focus moved or field unfocused",
+            json!({
+                "action": {
+                    "targetWindowId": 77,
+                    "actedWindow": {"id": 77, "pid": 10},
+                    "verification": {"state": "verified", "expected": "여성 반지갑", "actualPreview": "여성 반지갑"},
+                    "attestation": {"windowId": 77, "completeValueMatch": true, "sameFieldFocused": false, "nonSecret": true, "role": "AXTextField"}
+                }
+            }),
+        ),
+        (
+            "attestation marked secret",
+            json!({
+                "action": {
+                    "targetWindowId": 77,
+                    "actedWindow": {"id": 77, "pid": 10},
+                    "verification": {"state": "verified", "expected": "여성 반지갑", "actualPreview": "여성 반지갑"},
+                    "attestation": {"windowId": 77, "completeValueMatch": true, "sameFieldFocused": true, "nonSecret": false, "role": "AXTextField"}
+                }
+            }),
+        ),
+    ] {
+        let calls = RefCell::new(Vec::<Vec<String>>::new());
+        let reply = set_value_response.to_string();
+        let mut send = |_: RecipeTool, argv: &[String], _: &[String]| {
+            calls.borrow_mut().push(argv.to_vec());
+            match argv[0].as_str() {
+                "observe" => ok(&look_77),
+                "set-value" => ok(&reply),
+                "activate" | "press-key" => ok("{}"),
+                _ => refused(),
+            }
+        };
+        let (pen, _, _) = Pen::writing("여성 반지갑");
+        let mut world = GoalWorld::new(
+            &mut send,
+            Aim::App {
+                name: "Google Chrome".into(),
+            },
+            Seen::default(),
+            None,
+            60_000,
+            0,
+        )
+        .writing(Box::new(pen))
+        .remembering(memory());
+        world.look().unwrap();
+        let _ = world.type_into(1, "여성 반지갑 검색");
+        drop(world);
+        assert!(
+            !calls.borrow().iter().any(|argv| argv[0] == "press-key"),
+            "{label} must block search auto-submit: {:?}",
+            calls.borrow()
+        );
+    }
+
+    // Zero observed window ID must also block auto-Return.
+    let zero_look = make_look(0);
+    let zero_calls = RefCell::new(Vec::<Vec<String>>::new());
+    let mut send_zero = |_: RecipeTool, argv: &[String], _: &[String]| {
+        zero_calls.borrow_mut().push(argv.to_vec());
         match argv[0].as_str() {
-            "observe" => ok(&look_json),
-            "set-value" => ok(
-                r#"{"action":{"targetWindowId":88,"verification":{"state":"verified","expected":"여성 반지갑","actualPreview":"여성 반지갑"}}}"#,
-            ),
-            "activate" | "press-key" => ok("{}"),
+            "observe" => ok(&zero_look),
+            "set-value" => ok(&json!({
+                "action": {
+                    "targetWindowId": 0,
+                    "verification": {"state": "verified", "expected": "여성 반지갑", "actualPreview": "여성 반지갑"},
+                    "attestation": {"windowId": 0, "completeValueMatch": true, "sameFieldFocused": true, "nonSecret": true}
+                }
+            })
+            .to_string()),
+            "press-key" => ok("{}"),
             _ => refused(),
         }
     };
-    let (pen1, _, _) = Pen::writing("여성 반지갑");
-    let mut world1 = GoalWorld::new(
-        &mut send_changed,
+    let (pen_zero, _, _) = Pen::writing("여성 반지갑");
+    let mut world_zero = GoalWorld::new(
+        &mut send_zero,
         Aim::App {
             name: "Google Chrome".into(),
         },
@@ -2991,67 +3184,41 @@ fn search_autosubmit_normalizes_chrome_marks_roles_and_enforces_intent_window_re
         60_000,
         0,
     )
-    .writing(Box::new(pen1))
+    .writing(Box::new(pen_zero))
     .remembering(memory());
-    world1.look().unwrap();
-    let _ = world1.type_into(1, "여성 반지갑 검색");
-    drop(world1);
+    world_zero.look().unwrap();
+    let _ = world_zero.type_into(1, "여성 반지갑 검색");
+    drop(world_zero);
     assert!(
-        !changed_calls
+        !zero_calls
             .borrow()
             .iter()
             .any(|argv| argv[0] == "press-key"),
-        "changed window must block search auto-submit: {:?}",
-        changed_calls.borrow()
+        "non-positive observed window ID must block auto-Return"
     );
 
-    // 2) Readback mismatch -> no Return.
-    let mismatch_calls = RefCell::new(Vec::<Vec<String>>::new());
-    let mut send_mismatch = |_: RecipeTool, argv: &[String], _: &[String]| {
-        mismatch_calls.borrow_mut().push(argv.to_vec());
-        match argv[0].as_str() {
-            "observe" => ok(&look_json),
-            "set-value" => ok(
-                r#"{"action":{"targetWindowId":77,"verification":{"state":"verified","expected":"여성 반지갑","actualPreview":"여성"}}}"#,
-            ),
-            "activate" | "press-key" => ok("{}"),
-            _ => refused(),
-        }
-    };
-    let (pen_mismatch, _, _) = Pen::writing("여성 반지갑");
-    let mut world_mismatch = GoalWorld::new(
-        &mut send_mismatch,
-        Aim::App {
-            name: "Google Chrome".into(),
-        },
-        Seen::default(),
-        None,
-        60_000,
-        0,
-    )
-    .writing(Box::new(pen_mismatch))
-    .remembering(memory());
-    world_mismatch.look().unwrap();
-    let _ = world_mismatch.type_into(1, "여성 반지갑 검색");
-    drop(world_mismatch);
-    assert!(
-        !mismatch_calls
-            .borrow()
-            .iter()
-            .any(|argv| argv[0] == "press-key"),
-        "readback mismatch must block search auto-submit: {:?}",
-        mismatch_calls.borrow()
-    );
-
-    // 3) Same window + matching readback -> press-key carries observed --window-id 77.
+    // Same window + attested focus/value (no raw user data in attestation) -> press-key carries --window-id 77.
     let ok_calls = RefCell::new(Vec::<Vec<String>>::new());
     let mut send_ok = |_: RecipeTool, argv: &[String], _: &[String]| {
         ok_calls.borrow_mut().push(argv.to_vec());
         match argv[0].as_str() {
-            "observe" => ok(&look_json),
-            "set-value" => ok(
-                r#"{"action":{"targetWindowId":77,"verification":{"state":"verified","expected":"여성 반지갑","actualPreview":"여성 반지갑"}}}"#,
-            ),
+            "observe" => ok(&look_77),
+            "set-value" => ok(&json!({
+                "action": {
+                    "targetWindowId": 77,
+                    "actedWindow": {"id": 77, "pid": 10},
+                    "verification": {"state": "verified"},
+                    "attestation": {
+                        "windowId": 77,
+                        "elementIndex": 1,
+                        "completeValueMatch": true,
+                        "sameFieldFocused": true,
+                        "nonSecret": true,
+                        "role": "AXTextField"
+                    }
+                }
+            })
+            .to_string()),
             "activate" | "press-key" => ok("{}"),
             _ => refused(),
         }
@@ -3084,4 +3251,47 @@ fn search_autosubmit_normalizes_chrome_marks_roles_and_enforces_intent_window_re
         press.windows(2).any(|pair| pair == ["--window-id", "77"]),
         "search submission must keep observed window id 77: {press:?}"
     );
+
+    // If press-key Return is refused, type_into must NOT claim Typed::Entered.
+    let mut send_refused = |_: RecipeTool, argv: &[String], _: &[String]| {
+        match argv[0].as_str() {
+        "observe" => ok(&look_77),
+        "set-value" => ok(&json!({
+            "action": {
+                "targetWindowId": 77,
+                "actedWindow": {"id": 77, "pid": 10},
+                "verification": {"state": "verified", "expected": "여성 반지갑", "actualPreview": "여성 반지갑"},
+                "attestation": {
+                    "windowId": 77,
+                    "elementIndex": 1,
+                    "completeValueMatch": true,
+                    "sameFieldFocused": true,
+                    "nonSecret": true,
+                    "role": "AXTextField"
+                }
+            }
+        })
+        .to_string()),
+        "press-key" => refused(),
+        _ => refused(),
+    }
+    };
+    let (pen_refused, _, _) = Pen::writing("여성 반지갑");
+    let mut world_refused = GoalWorld::new(
+        &mut send_refused,
+        Aim::App {
+            name: "Google Chrome".into(),
+        },
+        Seen::default(),
+        None,
+        60_000,
+        0,
+    )
+    .writing(Box::new(pen_refused))
+    .remembering(memory());
+    world_refused.look().unwrap();
+    assert!(matches!(
+        world_refused.type_into(1, "여성 반지갑 검색"),
+        Typed::Unverified { .. }
+    ));
 }

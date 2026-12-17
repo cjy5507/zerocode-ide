@@ -90,5 +90,14 @@ final class SetValueDeadlineTests: XCTestCase {
         XCTAssertTrue(write.contains("try requireReachable(record, in: snapshot, beforeScroll: beforeScroll)"))
         XCTAssertTrue(write.contains("try deadline.write(in: context, requireWindow: requireWindow)"))
         XCTAssertTrue(code.contains("performActionChecked(record.element, \"AXScrollToVisible\", beforeSend: beforeScroll)"))
+
+        let postWriteEnd = try XCTUnwrap(code.range(of: "private func typeText(params:", range: end.upperBound..<code.endIndex))
+        let postWrite = code[end.upperBound..<postWriteEnd.lowerBound]
+        XCTAssertTrue(postWrite.contains("TextReplaceOutcome.settlePoll("))
+        XCTAssertFalse(postWrite.contains("usleep("), "setValue must use TextReplaceOutcome.settlePoll rather than raw usleep")
+        XCTAssertTrue(postWrite.contains("if settled.aborted"))
+        XCTAssertTrue(postWrite.contains("\"completeValueMatch\": true"))
+        XCTAssertTrue(postWrite.contains("\"sameFieldFocused\": sameFieldFocused"))
+        XCTAssertTrue(postWrite.contains("\"nonSecret\": !secret"))
     }
 }

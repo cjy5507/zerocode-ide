@@ -25286,6 +25286,138 @@ pub(crate) mod computer_desktop_wait {
             || true,
         );
         assert_eq!(verified_ans.exit_code, 0);
+
+        // 5) Modified Enter/Return chords via press-key or hotkey (even after multiple waits) must also halt.
+        for submit_step in [
+            vec![
+                "press-key",
+                "--app",
+                "Chrome",
+                "--window-id",
+                "41",
+                "--key",
+                "Cmd+Return",
+            ],
+            vec![
+                "press-key",
+                "--app",
+                "Chrome",
+                "--window-id",
+                "41",
+                "--key",
+                "Ctrl+Enter",
+            ],
+            vec![
+                "hotkey",
+                "--app",
+                "Chrome",
+                "--window-id",
+                "41",
+                "--key",
+                "Cmd+Return",
+            ],
+            vec![
+                "hotkey",
+                "--app",
+                "Chrome",
+                "--window-id",
+                "41",
+                "--key",
+                "Shift+Enter",
+            ],
+            vec!["key", "--key", "CmdOrCtrl + Return"],
+        ] {
+            let cmd = batch_of(&serde_json::json!([
+                [
+                    "type-text",
+                    "--app",
+                    "Chrome",
+                    "--window-id",
+                    "41",
+                    "--text",
+                    "secret-query"
+                ],
+                ["wait", "--ms", "50"],
+                ["wait-for", "--app", "Chrome", "--text", "secret-query"],
+                submit_step,
+            ]));
+            let mut ran_steps = Vec::new();
+            let ans = run_batch(
+                &cmd,
+                |argv| {
+                    ran_steps.push(argv[0].clone());
+                    match argv[0].as_str() {
+                        "type-text" => ok_json(serde_json::json!({
+                            "action": {
+                                "path": "synthetic",
+                                "delivery": "delivered_unverified",
+                                "targetWindowId": 41,
+                                "verification": {
+                                    "state": "unverified",
+                                    "reason": "value_mismatch",
+                                    "expected": "secret-query",
+                                    "actualPreview": "secret-query"
+                                }
+                            }
+                        })),
+                        "wait" | "wait-for" => ok_json(serde_json::json!({"waitedMs": 50})),
+                        other => panic!(
+                            "modified Enter/hotkey step {other} must not execute after unverified mismatch"
+                        ),
+                    }
+                },
+                || true,
+            );
+            assert_ne!(ans.exit_code, 0, "{submit_step:?}");
+            let env = envelope(&ans);
+            assert_eq!(env["result"]["ran"], 3, "{submit_step:?}");
+            assert_eq!(ran_steps, vec!["type-text", "wait", "wait-for"]);
+            assert_eq!(
+                env["result"]["steps"][0]["result"]["action"]["delivery"],
+                "delivered_unverified"
+            );
+            let msg = env["error"]["message"].as_str().unwrap_or_default();
+            assert!(!msg.contains("secret-query"), "privacy leak: {msg}");
+        }
+
+        // 6) Non-Return hotkeys (e.g. Cmd+A) are not blocked by the Return guard.
+        let select_all_cmd = batch_of(&serde_json::json!([
+            [
+                "type-text",
+                "--app",
+                "Chrome",
+                "--window-id",
+                "41",
+                "--text",
+                "secret-query"
+            ],
+            [
+                "hotkey",
+                "--app",
+                "Chrome",
+                "--window-id",
+                "41",
+                "--key",
+                "Cmd+A"
+            ],
+        ]));
+        let select_all_ans = run_batch(
+            &select_all_cmd,
+            |argv| match argv[0].as_str() {
+                "type-text" => ok_json(serde_json::json!({
+                    "action": {
+                        "path": "synthetic",
+                        "delivery": "delivered_unverified",
+                        "targetWindowId": 41,
+                        "verification": {"state": "unverified", "reason": "value_mismatch"}
+                    }
+                })),
+                "hotkey" => ok_json(serde_json::json!({"action": {"path": "accessibility"}})),
+                other => panic!("unexpected verb {other}"),
+            },
+            || true,
+        );
+        assert_eq!(select_all_ans.exit_code, 0);
     }
 
     /// While the person is being asked, no other action goes — a key sent

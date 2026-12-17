@@ -1215,6 +1215,15 @@ where
         let Some(entry) = self.seen.as_ref().and_then(|seen| Entry::read(seen, mark)) else {
             return Typed::Refused(NO_FIELD.to_string());
         };
+        let target_field_non_secret = self.seen.as_ref().is_some_and(|seen| {
+            seen.snapshot
+                .fields
+                .iter()
+                .find(|field| field.get("mark").and_then(Value::as_u64) == u64::try_from(mark).ok())
+                .and_then(|field| field.get("secret"))
+                .and_then(Value::as_bool)
+                == Some(false)
+        });
         let mut target_item = self.seen.as_ref().and_then(|seen| {
             seen.items
                 .iter()
@@ -1230,6 +1239,9 @@ where
             }
             if !map.contains_key("label") && !entry.label.is_empty() {
                 map.insert("label".into(), Value::String(entry.label.clone()));
+            }
+            if !map.contains_key("secret") {
+                map.insert("secret".into(), Value::Bool(!target_field_non_secret));
             }
         }
         // The wall a value is written within: its road's own, never more
@@ -1349,66 +1361,108 @@ where
             _ => None,
         };
         let said = answer_value(&answer);
-        let observed_window_id = self.scroll_window.map(|(id, _, _)| id);
-        let same_window = observed_window_id.is_none_or(|expected_wid| {
-            [
-                "/action/targetWindowId",
-                "/action/actedWindow/id",
-                "/snapshot/window/id",
-            ]
-            .into_iter()
-            .filter_map(|ptr| said.as_ref()?.pointer(ptr)?.as_u64())
-            .all(|actual_wid| actual_wid == expected_wid)
-        });
-        let readback_matches = said.as_ref().is_some_and(|said| {
-            let ver = said.pointer("/action/verification");
-            let actual = ver.and_then(|v| v.get("actualPreview"));
-            let has_expected = ver
-                .and_then(|v| v.get("expected"))
-                .is_some_and(|v| !v.is_null());
-            match actual.and_then(Value::as_str) {
-                Some(preview) => {
-                    if written.chars().count() <= 120 {
-                        preview == written
-                    } else {
-                        let prefix = preview.trim_end_matches('…');
-                        !prefix.is_empty() && written.starts_with(prefix)
-                    }
-                }
-                None => !has_expected,
-            }
-        });
         if let Some(name) = app_name
             && written != entry.now
-            && same_window
-            && readback_matches
+            && target_field_non_secret
+            && let Some(said) = said.as_ref()
+            && let Some(wid) = self.verified_autosubmit_window(said, &written)
             && target_item
                 .as_ref()
                 .is_some_and(|item| is_safe_search_autosubmit(item, goal, &written))
         {
-            let mut submit = vec!["press-key".into(), "--app".into(), name];
-            if let Some(wid) = observed_window_id {
-                submit.extend(["--window-id".into(), wid.to_string()]);
-            }
-            submit.extend([
+            let mut submit = vec![
+                "press-key".into(),
+                "--app".into(),
+                name,
+                "--window-id".into(),
+                wid.to_string(),
                 "--key".into(),
                 "Return".into(),
                 NO_PICTURE_FLAG.into(),
                 JSON_FLAG.into(),
-            ]);
+            ];
             self.background_argv(&mut submit);
             self.drive_argv(&mut submit, false);
             let holds = recipe_line_holds_ms(RecipeTool::Computer, &submit);
             let left = self.left_ms();
-            if left > 0 && left >= holds {
-                let submit_answer = (self.road)(RecipeTool::Computer, &submit, &submit);
-                self.note_background(answer_value(&submit_answer).as_ref());
-                if self.background_interrupted {
-                    return Typed::Unverified { source, chars };
-                }
+            if left == 0 || left < holds {
+                return Typed::Unverified { source, chars };
+            }
+            let submit_answer = (self.road)(RecipeTool::Computer, &submit, &submit);
+            let submit_said = answer_value(&submit_answer);
+            self.note_background(submit_said.as_ref());
+            if self.background_interrupted || submit_answer.exit_code != 0 || submit_said.is_none()
+            {
+                return Typed::Unverified { source, chars };
             }
         }
         Typed::Entered { source, chars }
+    }
+
+    fn verified_autosubmit_window(&self, said: &Value, written: &str) -> Option<u64> {
+        let observed_window_id = self
+            .scroll_window
+            .map(|(id, _, _)| id)
+            .filter(|&id| id > 0)?;
+        let mut saw_result_window = false;
+        for ptr in [
+            "/action/targetWindowId",
+            "/action/actedWindow/id",
+            "/snapshot/window/id",
+        ] {
+            if let Some(val) = said.pointer(ptr) {
+                if val.is_null() {
+                    continue;
+                }
+                let wid = val.as_u64().filter(|&id| id > 0)?;
+                if wid != observed_window_id {
+                    return None;
+                }
+                saw_result_window = true;
+            }
+        }
+        if !saw_result_window {
+            return None;
+        }
+        let ver = said.pointer("/action/verification")?;
+        if ver.get("state").and_then(Value::as_str) != Some("verified") {
+            return None;
+        }
+        if let Some(expected_val) = ver.get("expected").filter(|v| !v.is_null())
+            && expected_val.as_str() != Some(written)
+        {
+            return None;
+        }
+        if let Some(actual_val) = ver.get("actualPreview").filter(|v| !v.is_null())
+            && actual_val.as_str() != Some(written)
+        {
+            return None;
+        }
+        let att = said.pointer("/action/attestation")?;
+        if att.get("windowId").and_then(Value::as_u64) != Some(observed_window_id)
+            || att.get("completeValueMatch").and_then(Value::as_bool) != Some(true)
+            || att.get("sameFieldFocused").and_then(Value::as_bool) != Some(true)
+            || att.get("nonSecret").and_then(Value::as_bool) != Some(true)
+        {
+            return None;
+        }
+        if let Some(role) = att.get("role").and_then(Value::as_str) {
+            let canon = zerocode_core::computer_use_protocol::render::canonical_role(role);
+            if !matches!(canon.as_str(), "axsearchfield" | "axtextfield")
+                && !matches!(
+                    role.trim().to_ascii_lowercase().as_str(),
+                    "searchbox" | "search" | "textbox"
+                )
+            {
+                return None;
+            }
+        }
+        if let Some(subrole) = att.get("subrole").and_then(Value::as_str)
+            && zerocode_core::computer_use_protocol::render::looks_like_secure_text(subrole)
+        {
+            return None;
+        }
+        Some(observed_window_id)
     }
 
     fn asks_ahead_of_the_press(&self) -> bool {
@@ -1549,41 +1603,28 @@ fn is_safe_search_autosubmit(item: &Value, goal: &str, written: &str) -> bool {
     let description = str_field("description");
     let has_confirm_word =
         |text: &str| zerocode_core::computer_use::confirm_kind_of(text).is_some();
-    let has_sensitive_word = |text: &str| {
-        let lower = text.to_ascii_lowercase();
-        const SENSITIVE_ASCII: &[&str] = &[
-            "password", "passcode", "secret", "token", "otp", "cvv", "cvc", "card", "ssn", "login",
-            "sign in", "signin", "email", "e-mail", "phone", "address", "comment", "message",
-            "checkout",
-        ];
-        const SENSITIVE_KO: &[&str] = &[
-            "비밀번호",
-            "암호",
-            "인증번호",
-            "보안코드",
-            "로그인",
-            "이메일",
-            "전화번호",
-            "주소",
-            "댓글",
-        ];
-        SENSITIVE_ASCII.iter().any(|word| lower.contains(word))
-            || SENSITIVE_KO.iter().any(|word| text.contains(word))
-            || lower
-                .split(|c: char| !c.is_ascii_alphanumeric())
-                .any(|tok| tok == "pin")
-    };
-    if [goal, written, label, placeholder, description]
+    if [goal, label, placeholder, description]
         .iter()
-        .any(|text| has_confirm_word(text) || has_sensitive_word(text))
+        .any(|text| has_confirm_word(text))
     {
         return false;
     }
-    let goal_lower = goal.to_ascii_lowercase();
-    let goal_is_search = goal.contains("검색")
-        || goal.contains('찾')
-        || goal_lower.contains("search")
-        || goal_lower.contains("find");
+    let field_looks_secret = [role, subrole, label, placeholder, description]
+        .iter()
+        .any(|text| zerocode_core::computer_use_protocol::render::looks_like_secure_text(text));
+    if field_looks_secret {
+        return false;
+    }
+    if has_negative_draft_or_ambiguous_intent(goal) {
+        return false;
+    }
+    let has_ascii_word = |text: &str, words: &[&str]| {
+        text.to_ascii_lowercase()
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|tok| words.contains(&tok))
+    };
+    let goal_is_search =
+        goal.contains("검색") || goal.contains('찾') || has_ascii_word(goal, &["search", "find"]);
     if !goal_is_search {
         return false;
     }
@@ -1605,8 +1646,97 @@ fn is_safe_search_autosubmit(item: &Value, goal: &str, written: &str) -> bool {
     let is_text_field = canon_role == "axtextfield" || role.trim().eq_ignore_ascii_case("textbox");
     let field_is_search = [label, placeholder, description]
         .iter()
-        .any(|text| text.contains("검색") || text.to_ascii_lowercase().contains("search"));
+        .any(|text| text.contains("검색") || has_ascii_word(text, &["search"]));
     is_text_field && field_is_search
+}
+
+fn has_negative_draft_or_ambiguous_intent(goal: &str) -> bool {
+    if goal.contains('?') {
+        return true;
+    }
+    let lower = goal.to_ascii_lowercase();
+    const EN_PHRASES: &[&str] = &[
+        "don't",
+        "don’t",
+        "do not",
+        "never ",
+        "not submit",
+        "not search",
+        "not press",
+        "without submit",
+        "without enter",
+        "without return",
+        "without press",
+        "without search",
+        "no submit",
+        "no enter",
+        "no return",
+        "skip submit",
+        "skip pressing",
+        "only type",
+        "type only",
+        "just type",
+        "only fill",
+        "fill only",
+        "only enter",
+        "enter only",
+        "input only",
+        "only input",
+        "draft only",
+        "only draft",
+        "should i",
+        "or not",
+    ];
+    if EN_PHRASES.iter().any(|phrase| lower.contains(phrase)) {
+        return true;
+    }
+    if lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|tok| matches!(tok, "draft" | "maybe" | "perhaps" | "whether"))
+    {
+        return true;
+    }
+    const KO_PHRASES: &[&str] = &[
+        "하지 마",
+        "하지마",
+        "치지 마",
+        "치지마",
+        "누르지",
+        "보내지",
+        "말고",
+        "않고",
+        "엔터 없이",
+        "엔터없이",
+        "제출 없이",
+        "제출없이",
+        "전송 없이",
+        "전송없이",
+        "검색 없이",
+        "안 함",
+        "안함",
+        "금지",
+        "입력만",
+        "작성만",
+        "검색어만",
+        "텍스트만",
+        "내용만",
+        "채우기만",
+        "적기만",
+        "기입만",
+        "만 입력",
+        "만 작성",
+        "만 적",
+        "만 기입",
+        "초안",
+        "임시저장",
+        "임시 저장",
+        "할까",
+        "말지",
+        "인지",
+        "혹시",
+        "아마",
+    ];
+    KO_PHRASES.iter().any(|phrase| goal.contains(phrase))
 }
 
 #[cfg(test)]

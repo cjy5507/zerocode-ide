@@ -3475,36 +3475,85 @@ final class Provider {
         if isSecretField(record.element) {
             return actionMetadata(path: "accessibility", actionName: "AXSetValue", verification: unverifiedAction(reason: "secret_field"))
         }
-        var readback = rawAttributeValue(record.element, kAXValueAttribute as String)
-        if case .mismatch = coercion.compare(readback: readback),
-           let config = keyboardGuardConfig(params),
-           let leftMs = try? deadline.remainingMs(),
-           leftMs > 0 {
-            let settleBudget = min(config.settleMs, Int(clamping: leftMs))
-            var settledOutcome = coercion.compare(readback: readback)
-            var waited = 0
-            while case .mismatch = settledOutcome, waited < settleBudget {
-                if OperatorGuardHost.isStopped() || (try? requireWindow()) == nil {
-                    break
-                }
-                let step = min(config.pollMs, settleBudget - waited)
-                usleep(useconds_t(step * 1_000))
-                waited += step
-                if OperatorGuardHost.isStopped() || (try? requireWindow()) == nil {
-                    break
-                }
-                readback = rawAttributeValue(record.element, kAXValueAttribute as String)
-                settledOutcome = coercion.compare(readback: readback)
+        let config = keyboardGuardConfig(params)
+        let leftMs = (try? deadline.remainingMs()) ?? 0
+        let settleBudget = min(config?.settleMs ?? 0, max(0, Int(clamping: leftMs)))
+        let pollMs = config?.pollMs ?? 0
+        let settled = TextReplaceOutcome.settlePoll(
+            settleMs: settleBudget,
+            pollMs: pollMs,
+            read: {
+                coercion.compare(readback: rawAttributeValue(record.element, kAXValueAttribute as String))
+            },
+            matches: { comparison in
+                guard let comparison else { return true }
+                if case .mismatch = comparison { return false }
+                return true
+            },
+            isSameFocus: { true },
+            isWindowValid: { (try? self.requireValueWindow(found, in: snapshot)) != nil },
+            isCancelled: {
+                OperatorGuardHost.isStopped()
+                    || (try? context.requireInput()) == nil
+                    || (try? OperatorHandHost.sleep(nanoseconds: 0)) == nil
             }
-        }
+        )
+        let secret = looksLikeSecret(record.element)
+        let safeExpected = secret ? nil : expected
         let verification: [String: Any]
-        switch coercion.compare(readback: readback) {
-        case let .match(actualPreview):
-            verification = verifiedAction(property: "value", expected: expected, actualPreview: actualPreview)
-        case let .mismatch(actualPreview):
-            verification = unverifiedAction(reason: "value_mismatch", expected: expected, actualPreview: actualPreview)
-        case .unsupported:
-            verification = unverifiedAction(reason: "readback_unsupported", expected: expected)
+        if settled.aborted {
+            verification = settled.windowChanged
+                ? unverifiedAction(reason: "window_changed", expected: safeExpected)
+                : unverifiedAction(reason: "value_mismatch", expected: safeExpected)
+        } else {
+            switch settled.value ?? .unsupported {
+            case let .match(actualPreview):
+                let currentFocus = params["background"]?.bool == true
+                    ? appFocusedElement(snapshot.app.pid)
+                    : (NSWorkspace.shared.frontmostApplication?.processIdentifier == snapshot.app.pid
+                        ? (appFocusedElement(snapshot.app.pid) ?? systemWideFocusedElement())
+                        : systemWideFocusedElement())
+                let sameFieldFocused = currentFocus.map { CFEqual($0, record.element) } == true
+                let windowValid = (try? self.requireValueWindow(found, in: snapshot)) != nil
+                let notCancelled = !OperatorGuardHost.isStopped()
+                    && (try? context.requireInput()) != nil
+                    && (try? OperatorHandHost.sleep(nanoseconds: 0)) != nil
+                if !windowValid || !notCancelled {
+                    verification = !windowValid
+                        ? unverifiedAction(reason: "window_changed", expected: safeExpected)
+                        : unverifiedAction(reason: "value_mismatch", expected: safeExpected)
+                } else {
+                    verification = verifiedAction(
+                        property: "value",
+                        expected: safeExpected,
+                        actualPreview: secret ? nil : actualPreview
+                    )
+                    var metadata = actionMetadata(path: "accessibility", actionName: "AXSetValue", verification: verification)
+                    var attestation: [String: Any] = [
+                        "windowId": Int(snapshot.windowId),
+                        "elementIndex": record.index,
+                        "completeValueMatch": true,
+                        "sameFieldFocused": sameFieldFocused,
+                        "nonSecret": !secret,
+                    ]
+                    if let role = rawStringAttribute(record.element, kAXRoleAttribute as String) {
+                        attestation["role"] = role
+                    }
+                    if let subrole = rawStringAttribute(record.element, kAXSubroleAttribute as String) {
+                        attestation["subrole"] = subrole
+                    }
+                    metadata["attestation"] = attestation
+                    return metadata
+                }
+            case let .mismatch(actualPreview):
+                verification = unverifiedAction(
+                    reason: "value_mismatch",
+                    expected: safeExpected,
+                    actualPreview: secret ? nil : actualPreview
+                )
+            case .unsupported:
+                verification = unverifiedAction(reason: "readback_unsupported", expected: safeExpected)
+            }
         }
         return actionMetadata(path: "accessibility", actionName: "AXSetValue", verification: verification)
     }
@@ -6742,38 +6791,31 @@ private enum TextInput {
         if setSucceeded {
             setSelectedTextRange(element, CFRange(location: startOffset + text.utf16.count, length: 0))
         }
-        var readback = setSucceeded ? rawStringAttribute(element, kAXValueAttribute as String) : nil
-        if setSucceeded, readback != next, let config {
-            let settled = TextReplaceOutcome.settleReadback(
-                expected: next,
-                settleMs: config.settleMs,
-                pollMs: config.pollMs,
-                readback: { rawStringAttribute(element, kAXValueAttribute as String) },
-                isSameFocus: isSameFocus,
-                isWindowValid: {
-                    var probe: CFTypeRef?
-                    return isWindowValid()
-                        && AXUIElementCopyAttributeValue(element, kAXRoleAttribute as CFString, &probe) != .invalidUIElement
-                },
-                isCancelled: {
-                    OperatorGuardHost.isStopped() || (try? RequestContext.current.requireInput()) == nil
-                }
-            )
-            if settled.focusLost || settled.windowChanged {
-                return .applied(verification: verification(
-                    .valueMismatch(readback: settled.value ?? ""),
-                    expected: text,
-                    shows: settled.value,
-                    hidden: looksLikeSecret(element)
-                ))
+        let settled = TextReplaceOutcome.settleReadback(
+            expected: next,
+            settleMs: config?.settleMs ?? 0,
+            pollMs: config?.pollMs ?? 0,
+            readback: { rawStringAttribute(element, kAXValueAttribute as String) },
+            isSameFocus: isSameFocus,
+            isWindowValid: {
+                var probe: CFTypeRef?
+                return isWindowValid()
+                    && AXUIElementCopyAttributeValue(element, kAXRoleAttribute as CFString, &probe) != .invalidUIElement
+            },
+            isCancelled: {
+                OperatorGuardHost.isStopped() || (try? RequestContext.current.requireInput()) == nil
             }
-            readback = settled.value
-        }
-        let outcome = TextReplaceOutcome.judge(setSucceeded: setSucceeded, expected: next, readback: readback)
+        )
+        let outcome = TextReplaceOutcome.judge(setSucceeded: setSucceeded, expected: next, settled: settled)
         // A terminal's key sink drains the insert to the pty and clears
         // itself; an autocomplete rewrites. Anything but unavailable landed once.
         guard outcome != .unavailable else { return .unavailable }
-        return .applied(verification: verification(outcome, expected: text, shows: readback, hidden: looksLikeSecret(element)))
+        return .applied(verification: verification(
+            outcome,
+            expected: text,
+            shows: settled.aborted ? nil : settled.value,
+            hidden: looksLikeSecret(element)
+        ))
     }
 
     /// The verification an action reports for what a text write did: the
@@ -6831,10 +6873,8 @@ private enum TextInput {
                 OperatorGuardHost.isStopped() || (try? RequestContext.current.requireInput()) == nil
             }
         )
-        if settled.focusLost || settled.windowChanged {
-            return (.valueMismatch(readback: settled.value ?? landing.before), settled.value)
-        }
-        return (TextReplaceOutcome.judgeTyped(before: landing.before, expected: landing.expected, after: settled.value), settled.value)
+        let outcome = TextReplaceOutcome.judgeTyped(before: landing.before, expected: landing.expected, settled: settled)
+        return (outcome, settled.aborted ? nil : settled.value)
     }
 
     static func selectAll(_ element: AXUIElement) -> Bool {

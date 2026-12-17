@@ -166,6 +166,7 @@ impl Picture<'_> {
     }
 }
 
+#[cfg(test)]
 pub(super) fn structured_marks(
     frame_answer: &Value,
     place: &str,

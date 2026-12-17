@@ -5024,14 +5024,19 @@ fn is_dependent_return_step(argv: &[String], edit: &PendingUnverifiedEdit) -> bo
         cmd.method,
         zerocode_core::computer_use::ComputerMethod::PressKey
             | zerocode_core::computer_use::ComputerMethod::Key
+            | zerocode_core::computer_use::ComputerMethod::Hotkey
+            | zerocode_core::computer_use::ComputerMethod::HoldKey
     ) {
         return false;
     }
     let Some(key) = cmd.params.get("key").and_then(serde_json::Value::as_str) else {
         return false;
     };
-    let normalized_key = key.trim().to_ascii_lowercase();
-    if !matches!(normalized_key.as_str(), "return" | "enter" | "kp_enter") {
+    let normalized = key.split('+').map(str::trim).collect::<Vec<_>>().join("+");
+    let is_return_or_enter =
+        zerocode_core::computer_use_protocol::keys::parse_key_spec(&normalized)
+            .is_ok_and(|chord| matches!(chord.key.as_str(), "return" | "enter"));
+    if !is_return_or_enter {
         return false;
     }
     if let (Some(next_app), Some(edit_app)) = (
