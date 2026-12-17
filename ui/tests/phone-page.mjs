@@ -2650,6 +2650,109 @@ export async function testPhonePage(browser, ok) {
     });
 
 
+    await scene(ok, "the phone's own assistant: a switch from the PC, a reply with the PC out of reach, a phone tool shown, and a call placed only on a press", async () => {
+      const phone = await appPhone(browser, { bundle });
+      const { page, answer, sent } = phone;
+      const endpoint = "/api/assistant";
+      const providers = [{ id: "claude", name: "Claude Code" }, { id: "direct:openrouter", name: "OpenRouter" }];
+      const pc = { providers, key: "pc1", scope: "pc-chat", agent: "claude", voice: null };
+      const mine = { direct: true, providers, key: "d1", scope: "phone-chat", agent: "direct:openrouter", voice: null, inCall: false, hasCall: false };
+      const actions = async (name) => (await sent()).filter((m) => m.path === endpoint && m.body.action === name);
+      const pageOf = (next, events, status, extra = {}) => ({ next, events, status, skipped: false, live: "", ...extra });
+      const card = page.locator(".work-private .work-ask");
+      try {
+        await answer("/api/status", 200, { name: "PC" });
+        await answer("/api/panes", 200, { ...listOf(NOW, false, []), workVersion: 2, assistant: pc });
+        await page.locator(".work-nav button").last().click();
+        await answer(endpoint, 200, { ...pc, page: pageOf(0, [], "idle") });
+        ok("a PC binding reads as before, with no wait the PC would refuse", !("waitMs" in (await actions("read"))[0].body));
+        await page.locator(".work-picker").click();
+        await page.locator(".work-sheet .work-choice").nth(1).click();
+        await page.locator(".work-sheet .work-primary").click();
+        const select = (await actions("select")).at(-1);
+        ok("picking a phone provider is a select with the PC's key", select.body.key === "pc1" && select.body.agent === "direct:openrouter");
+        await answer(endpoint, 200, { direct: true, key: "d1", scope: "phone-chat", agent: "direct:openrouter", page: null });
+        await answer("/api/panes", 200, { ...listOf(NOW, false, []), workVersion: 2, assistant: mine, pcOffline: true });
+        const input = page.locator(".work-private .work-editor input");
+        await input.fill("카페에 전화해 줘");
+        ok("with the PC out of reach the page says so and the phone's assistant still takes a message",
+          await page.locator("#phone-list-error").isVisible() && await page.locator(".work-private .work-send").isEnabled());
+        await page.locator(".work-private .work-send").click();
+        await answer(endpoint, 200, { direct: true, key: "d2", scope: "phone-chat", agent: "direct:openrouter" });
+        await answer(endpoint, 200, { ...mine, key: "d2", page: pageOf(1, [{ role: "user", text: "카페에 전화해 줘" }], "working", { tool: "contact_pick" }) });
+        const reads = await actions("read");
+        ok("a read on the phone's assistant waits for the next piece and carries the new key",
+          reads.at(-1).body.waitMs === 120 && reads.at(-1).body.key === "d2", JSON.stringify(reads.at(-1)));
+        ok("the phone tool at work shows as a pill in the reply's place",
+          (await page.locator(".work-stream .work-tool-pill").innerText()) === "연락처를 고르는 중…");
+        const stops = (await sent()).filter((m) => m.path === "cancel").length;
+        await page.clock.runFor(16);
+        await answer(endpoint, 200, { ...mine, key: "d2", page: pageOf(1, [], "asking", {
+          pendingAction: { actionId: "a1", tool: "phone_dial", target: "2025550101", name: "Example Cafe", reason: "자리 문의" },
+        }) });
+        const shown = await card.innerText();
+        ok("a call the assistant asks for waits on a card with its number, its name and why",
+          shown.includes("Example Cafe · 2025550101") && shown.includes("자리 문의") && shown.includes("실행") && shown.includes("취소") &&
+          !(await page.locator(".work-private").innerText()).includes("비서 대화에서는 승인할 수 없습니다"), shown);
+        ok("the card dials nothing and stops nothing, so the picked number stays the phone's",
+          !(await sent()).some((m) => m.path === "dial") && (await sent()).filter((m) => m.path === "cancel").length === stops);
+        await card.locator(".work-primary").click();
+        const confirms = await actions("confirmTool");
+        ok("the press sends one confirmation for this card and key", confirms.length === 1 &&
+          confirms[0].body.actionId === "a1" && confirms[0].body.key === "d2", JSON.stringify(confirms));
+        await answer(endpoint, 200, { direct: true, key: "d2", scope: "phone-chat", agent: "direct:openrouter", page: null });
+        await answer(endpoint, 200, { ...mine, key: "d2", page: pageOf(2, [{ role: "assistant", text: "다시 확인할게요." }], "asking", {
+          pendingAction: { actionId: "a2", tool: "phone_dial", target: "2025550101", reason: "" },
+        }) });
+        ok("a new card replaces the one pressed", (await card.count()) === 1 && (await card.innerText()).includes("2025550101") &&
+          !(await card.innerText()).includes("Example Cafe"));
+        await card.locator(".work-choice").click();
+        const cancels = await actions("cancelTool");
+        ok("cancel sends the card's own refusal and no confirmation", cancels.length === 1 && cancels[0].body.actionId === "a2" &&
+          (await actions("confirmTool")).length === 1);
+        await answer(endpoint, 200, { direct: true, key: "d2", scope: "phone-chat", agent: "direct:openrouter", page: null });
+        await answer(endpoint, 200, { ...mine, key: "d2", page: pageOf(3, [{ role: "assistant", text: "전화를 걸지 않았습니다." }], "idle") });
+        ok("the card goes once the turn ends, and the page raised no errors",
+          (await card.count()) === 0 && (await page.locator(".work-private").innerText()).includes("전화를 걸지 않았습니다.") &&
+          !phone.faults.length, phone.faults.join("\n"));
+      } finally { await phone.close(); }
+    });
+
+    await scene(ok, "live voice on the phone's own assistant reads a streamed reply as it arrives, and the app's drawer moves the page", async () => {
+      const phone = await appPhone(browser, { bundle, viewport: { width: 320, height: 640 } });
+      const { page, answer, sent } = phone;
+      const endpoint = "/api/assistant";
+      const mine = { direct: true, providers: [{ id: "direct:gemini", name: "Gemini" }], key: "g1", scope: "phone-chat",
+        agent: "direct:gemini", voice: null, inCall: false, hasCall: false };
+      const of = async (path) => (await sent()).filter((m) => m.path === path);
+      const actions = async (name) => (await of(endpoint)).filter((m) => m.body.action === name);
+      const talk = page.locator(".work-live-voice");
+      try {
+        await answer("/api/status", 200, { appProtocol: 1, standalone: true });
+        await answer("/api/panes", 200, { workVersion: 2, now: NOW, panes: [], standalone: true, assistant: mine });
+        ok("with no PC the page opens on the assistant, with nowhere else to go",
+          await page.locator(".work-private").isVisible() && (await page.locator(".work-nav").count()) === 0);
+        await page.evaluate(() => window.zeroideShow("list"));
+        ok("the drawer cannot show a PC list there is not", (await page.locator(".work-private").count()) === 1);
+        await answer(endpoint, 200, { ...mine, page: { next: 0, events: [], status: "idle", skipped: false, live: "" } });
+        await talk.click();
+        await page.locator(".work-sheet .work-primary").click();
+        await answer("listen", 200, { text: "오늘 일정 알려 줘" });
+        const sends = await actions("send");
+        ok("what live voice hears goes to the phone's assistant", sends.length === 1 && sends[0].body.key === "g1");
+        await answer(endpoint, 200, { direct: true, key: "g2", scope: "phone-chat", agent: "direct:gemini" });
+        await answer(endpoint, 200, { ...mine, key: "g2", page: { next: 1, events: [{ role: "user", text: "오늘 일정 알려 줘" }],
+          status: "working", skipped: false, live: "네, 오늘 일정을 바로 확인해 드릴게요. 잠시만" } });
+        ok("its reply is read aloud from the first sentence while it streams",
+          JSON.stringify((await of("speak")).map((m) => m.body.text)) === '["네, 오늘 일정을 바로 확인해 드릴게요."]');
+        const reads = (await actions("read")).length;
+        await page.clock.runFor(16);
+        ok("the next piece is asked for at once, the phone holding the read",
+          (await actions("read")).length === reads + 1 && (await actions("read")).at(-1).body.waitMs === 120);
+        ok("the standalone page raised no errors", !phone.faults.length, phone.faults.join("\n"));
+      } finally { await phone.close(); }
+    });
+
     await scene(ok, "phone features stay with a single assistant and require an explicit send", async () => {
       const phone = await appPhone(browser, { bundle, viewport: { width: 320, height: 640 } });
       const { page, answer, sent } = phone;

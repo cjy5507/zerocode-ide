@@ -1049,10 +1049,11 @@ class DirectAssistantService extends ChangeNotifier {
     _bump();
     Reply reply;
     try {
-      // The phone runs one action at a time: a reply read aloud holds it.
+      // The phone runs one action at a time: a reply read aloud holds it,
+      // a dial pressed during it included.
       for (var tries = 0; ; tries++) {
         reply = await device(tool.action, body);
-        if (reply.status != 409 || run != _run || tries >= (tool == AssistantTool.phoneDial ? 4 : 60)) break;
+        if (reply.status != 409 || run != _run || tries >= 60) break;
         await Future<void>.delayed(busyRetry);
       }
     } catch (_) {

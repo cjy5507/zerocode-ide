@@ -84,7 +84,7 @@ self.phoneWork = function phoneWork(context) {
   const RULE = /^ {0,3}([-*_])(?:\s*\1){2,}\s*$/;
   // Code, bold, italic, then a link that leaves the page only for http(s).
   // No lookbehind: the app's WebView reaches back to iOS 15.
-  const INLINE = /(`+)([^`]|[^`][\s\S]*?[^`])\1(?!`)|\*\*(?=\S)([\s\S]*?\S)\*\*|(^|[^\w*])\*(?=[^\s*])([^*\n]*?[^\s*])\*(?![\w*])|\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/g;
+  const INLINE = /(`+)([^`]|[^`][\s\S]*?[^`])\1(?!`)|\*\*(?=\S)((?:(?!\*\*)[\s\S])*?\S)\*\*|(^|[^\w*])\*(?=[^\s*])([^*\n]*?[^\s*])\*(?![\w*])|\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/g;
   const kindOf = (line) => BULLET.test(line) ? "ul" : NUMBER.test(line) ? "ol" : QUOTE.test(line) ? "quote" : "p";
   const closes = (line, mark) => {
     const hit = /^ {0,3}(`{3,}|~{3,})\s*$/.exec(line);
@@ -145,15 +145,23 @@ self.phoneWork = function phoneWork(context) {
   // What a stream has written so far, its open marks closed.
   function remend(text) {
     let open = null;
+    // Where the text after the last closed fence starts: no mark in a code
+    // block before it is the tail's to close.
+    let afterFence = 0;
+    let at = 0;
     for (const line of text.split("\n")) {
+      at += line.length + 1;
       const fence = FENCE.exec(line);
       if (!fence) continue;
       if (!open) open = fence[1];
-      else if (closes(line, open)) open = null;
+      else if (closes(line, open)) {
+        open = null;
+        afterFence = Math.min(at, text.length);
+      }
     }
     if (open) return text + "\n" + open;
     const cut = text.lastIndexOf("\n\n");
-    const start = cut < 0 ? 0 : cut + 2;
+    const start = Math.max(cut < 0 ? 0 : cut + 2, afterFence);
     let tail = text.slice(start);
     let ticks = null;
     let from = 0;
@@ -485,12 +493,18 @@ self.phoneWork = function phoneWork(context) {
     if (next === "detail") {
       showDetail(pane, anchor);
     } else if (next === "assistant") {
-      root.replaceChildren(assistant.open(board), nav());
+      // With no PC there is nothing else to go to.
+      root.replaceChildren(assistant.open(board), ...(board.standalone ? [] : [nav()]));
     } else {
       showList();
     }
     callShortcut();
   }
+
+  // The app's drawer shows one of the two places.
+  self.zeroideShow = (tab) => {
+    if (board && mode !== tab && (tab === "assistant" || (tab === "list" && !board.standalone))) go(tab);
+  };
 
   function update(answer, wanted) {
     if (board && context.supportsWork(board) !== context.supportsWork(answer)) reset();
@@ -509,7 +523,7 @@ self.phoneWork = function phoneWork(context) {
       machine.disabled = false;
       if (!machine.textContent) machine.textContent = t("work.permissions");
       machine.onclick = permissions;
-      go("list");
+      go(answer.standalone ? "assistant" : "list");
     }
     if (lost) {
       activity.clear();
@@ -773,6 +787,9 @@ self.phoneWork = function phoneWork(context) {
         flow.tab = tab;
         drawLog();
         flow.log.scrollTop = flow.positions[tab] ?? (tab === "all" ? flow.log.scrollHeight : 0);
+        // No scroll event follows a tab that does not scroll: the way down
+        // is put right here.
+        flow.follow.settle(flow.follow.pinned());
       });
       choice.dataset.tab = tab;
       tabs.append(choice);

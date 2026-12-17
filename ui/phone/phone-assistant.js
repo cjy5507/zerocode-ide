@@ -26,6 +26,12 @@ self.phoneAssistant = function phoneAssistant(context) {
     camera: ["assistant.camera", "camera", addPhoto],
     location: ["assistant.location", "pin", addLocation],
   };
+  // What the phone's own assistant is doing with a phone tool, in words.
+  const TOOLS = {
+    calendar_list_today: "tool.today", location_approx: "tool.location", contact_pick: "tool.contact",
+    calendar_create_draft: "tool.addEvent", photo_pick: "tool.photo", camera_capture: "tool.camera",
+    phone_dial: "tool.dial",
+  };
   const approved = new Set();
   let photo;
   let attachment;
@@ -68,8 +74,13 @@ self.phoneAssistant = function phoneAssistant(context) {
   let turns = [];
   let live = "";
   let failure = "";
+  // The phone tool running now, and a call waiting for the person's press.
+  let tool = "";
+  let card = null;
+  let standalone = false;
   const chosen = () => binding?.providers?.find((agent) => agent.id === binding.agent);
-  const ready = () => !!chosen() && !!binding.key && !isOffline();
+  // The phone's own assistant answers with the PC out of reach.
+  const ready = () => !!chosen() && !!binding.key && (!isOffline() || !!binding.direct);
   const canTalk = () => visible && ready() && !photo && !binding.inCall && checking !== "call" && !document.hidden;
   const say = (key) => {
     if (note) {
@@ -129,7 +140,8 @@ self.phoneAssistant = function phoneAssistant(context) {
     turns = [];
     stream = null;
     drawn = new WeakMap();
-    live = text = failure = "";
+    live = text = failure = tool = "";
+    card = null;
     waiting = false;
     dismiss();
   }
@@ -141,6 +153,7 @@ self.phoneAssistant = function phoneAssistant(context) {
   }
 
   function sync(board) {
+    standalone = !!board.standalone;
     const next = board.assistant;
     // A busy handshake deliberately withholds the key; it does not select
     // another assistant or empty the conversation.
@@ -186,7 +199,7 @@ self.phoneAssistant = function phoneAssistant(context) {
   }
 
   async function select(agent) {
-    if (pending || !binding || isOffline()) return;
+    if (pending || !binding || (isOffline() && !String(agent).startsWith("direct:"))) return;
     dismiss();
     const start = generation;
     pending = true;
@@ -329,8 +342,9 @@ self.phoneAssistant = function phoneAssistant(context) {
       const shortcuts = node("div", "work-choices");
       if (device) shortcuts.append(button("work-choice", t("call.choose"), () => sheet(t("call.choose"), ...numbers()), "call"),
         choice("today"));
-      shortcuts.append(button("work-choice", t("assistant.work"), seeWork, "work"));
+      if (!standalone) shortcuts.append(button("work-choice", t("assistant.work"), seeWork, "work"));
       log.replaceChildren(hero, shortcuts);
+      sticky.down.hidden = true;
       return;
     }
     let arrived = 0;
@@ -348,13 +362,18 @@ self.phoneAssistant = function phoneAssistant(context) {
     });
     if (live || waiting) {
       if (!stream) {
-        stream = node("article", "work-message work-stream", node("div", "work-sub", chosen().name), node("div", "work-prose"));
+        stream = node("article", "work-message work-stream", node("div", "work-sub", chosen().name),
+          node("p", "work-tool-pill"), node("div", "work-prose"));
         stream.dataset.role = "assistant";
       }
       stream.classList.toggle("work-thinking", !live);
-      prose(stream.lastElementChild, live || t("assistant.thinking"), !!live);
+      const pill = stream.children[1];
+      pill.hidden = !tool;
+      pill.textContent = tool ? t(TOOLS[tool] || "assistant.thinking") : "";
+      prose(stream.lastElementChild, live || (tool ? "" : t("assistant.thinking")), !!live);
       parts.push(stream);
     }
+    if (card) parts.push(card.node);
     place(log, parts);
     sticky.settle(pinned, arrived);
   }
@@ -435,7 +454,9 @@ self.phoneAssistant = function phoneAssistant(context) {
     const start = generation;
     const key = binding.key;
     reading = true;
-    const { status, value } = await request(endpoint, { action: "read", key, after: cursor });
+    // The phone's own assistant holds a read for the next piece a moment.
+    const { status, value } = await request(endpoint,
+      { action: "read", key, after: cursor, ...(binding.direct ? { waitMs: 120 } : {}) });
     if (start !== generation) return;
     reading = false;
     if (binding?.key !== key || pending) return;
@@ -448,7 +469,15 @@ self.phoneAssistant = function phoneAssistant(context) {
     }
     if (status === 200 && value?.page) {
       const page = value.page;
-      const changed = page.next !== cursor || live !== (page.live || "") || waiting !== (page.status === "working");
+      const ask = page.status === "asking" ? page.pendingAction ?? null : null;
+      const changed = page.next !== cursor || live !== (page.live || "") || waiting !== (page.status === "working")
+        || tool !== (page.tool || "") || (card?.action.actionId ?? "") !== (ask?.actionId ?? "");
+      tool = page.tool || "";
+      if (!ask) card = null;
+      else if (card?.action.actionId !== ask.actionId) card = { action: ask, node: askCard(ask) };
+      // A call waiting for a press ends live voice without stopping the phone:
+      // a stop there would forget the number the person picked.
+      if (ask) liveVoice = false;
       if (page.next < cursor) {
         turns = [];
         if (reply) stopAudio();
@@ -457,7 +486,7 @@ self.phoneAssistant = function phoneAssistant(context) {
       turns.push(...page.events);
       live = page.live || "";
       waiting = page.status === "working";
-      if (page.status === "asking") failure = "assistant.blocked";
+      if (page.status === "asking" && !ask) failure = "assistant.blocked";
       else if (["failed", "ended"].includes(page.status)) failure = "assistant.unavailable";
       else if (page.skipped) failure = "work.skipped";
       else if (failure === "assistant.unknown") failure = "";
@@ -468,7 +497,42 @@ self.phoneAssistant = function phoneAssistant(context) {
       failure = "assistant.unknown";
       paintInput();
     }
-    if (waiting && visible) timer = setTimeout(() => { timer = null; void read(); }, reply ? Math.min(liveMs, VOICE_MS) : liveMs);
+    const again = binding?.direct ? 16 : reply ? Math.min(liveMs, VOICE_MS) : liveMs;
+    if (waiting && visible) timer = setTimeout(() => { timer = null; void read(); }, again);
+  }
+
+  // A phone call the phone's own assistant asks to place: it waits here
+  // until the person runs it or cancels it, once.
+  function askCard(action) {
+    const box = node("article", "work-message work-ask", node("div", "work-sub", t("tool.ask")),
+      node("p", "", node("strong", "", action.name ? `${action.name} · ${action.target}` : action.target)));
+    box.dataset.role = "ask";
+    if (action.reason) box.append(node("p", "work-sub", action.reason));
+    box.append(node("div", "work-line work-ask-actions",
+      button("work-primary", t("tool.run"), () => decide(action, true), "call"),
+      button("work-choice", t("tool.cancel"), () => decide(action, false), "close")));
+    return box;
+  }
+
+  async function decide(action, run) {
+    if (pending || card?.action.actionId !== action.actionId) return;
+    const start = generation;
+    pending = true;
+    for (const one of card.node.querySelectorAll("button")) one.disabled = true;
+    paintInput();
+    const { status, value } = await request(endpoint,
+      { action: run ? "confirmTool" : "cancelTool", key: binding.key, actionId: action.actionId });
+    if (start !== generation) return;
+    pending = false;
+    card = null;
+    if (status === 200) {
+      binding.key = value.key;
+      waiting = true;
+      failure = "";
+    } else failure = "assistant.changed";
+    draw();
+    paintInput();
+    void read();
   }
 
   // Reads a reply aloud as it arrives, and what is left once the turn ends.

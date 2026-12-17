@@ -1183,7 +1183,8 @@
       if (status !== 200 || !value) throw new Error(String(status));
       listShown = mine;
       lastPanes = value;
-      say("phone-list-error", "");
+      // The phone answered for a PC out of reach: its own assistant still works.
+      say("phone-list-error", value.pcOffline ? t("list.offline") : "");
       paintList(value, true);
     } catch {
       if (late()) return;

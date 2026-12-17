@@ -1112,6 +1112,25 @@ body.work-mode:has(.work-detail):has(#phone-cu[hidden]) .phone-bar { display: no
 .work-end { color: var(--signal-halt-ink); }
 .work-return { flex: none; font: var(--type-heading-14); background: var(--signal-you-ground); color: var(--signal-you-ink); }
 .work-thinking .work-prose { color: var(--ink-mist); }
+/* The phone tool the assistant runs now, and a call it waits to be told to place. */
+.work-tool-pill {
+  width: fit-content;
+  max-width: 100%;
+  padding: 2px var(--space-2);
+  border-radius: 999px;
+  background: var(--work-bubble);
+  color: var(--ink-mist);
+  font: var(--type-label-12);
+}
+.work-ask {
+  padding: var(--space-3);
+  border-radius: 16px;
+  background: var(--work-bubble);
+  white-space: normal;
+}
+.work-ask p { margin-top: var(--space-1); overflow-wrap: anywhere; }
+.work-ask-actions { margin-top: var(--space-3); gap: var(--space-2); }
+.work-ask-actions > button { flex: 1 1 0; min-width: 0; min-height: 44px; }
 .work-greeting, .work-empty { text-align: center; margin: auto; padding-block: var(--space-4); }
 .work-empty { color: var(--ink-mist); }
 .work-greeting h3 { font: var(--type-heading-24); margin-bottom: var(--space-2); }
