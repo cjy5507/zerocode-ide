@@ -256,6 +256,8 @@ pub mod unverified_reason {
     pub const PROVIDER_UNAVAILABLE: &str = "provider_unavailable";
     /// The window the action named changed under it.
     pub const WINDOW_CHANGED: &str = "window_changed";
+    /// Focus moved away from the target control within the same window.
+    pub const FOCUS_CHANGED: &str = "focus_changed";
     /// Typed as a mirrored phone's keys, and the text the screen shows
     /// afterwards (read by OCR) does not hold it anew.
     pub const PHONE_TEXT_NOT_READ: &str = "phone_text_not_read";
@@ -271,6 +273,7 @@ pub mod unverified_reason {
         CLIPBOARD_RESTORE_FAILED,
         PROVIDER_UNAVAILABLE,
         WINDOW_CHANGED,
+        FOCUS_CHANGED,
         PHONE_TEXT_NOT_READ,
     ];
 }

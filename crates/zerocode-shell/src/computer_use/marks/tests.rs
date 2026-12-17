@@ -420,6 +420,21 @@ fn an_older_helper_cannot_turn_unpinned_ocr_into_clickable_marks() {
     assert!(marked.answer["items"].as_array().unwrap().is_empty());
 }
 
+fn captured_ocr_reading(text: &str) -> Value {
+    json!({
+        "capturedFrame": true,
+        "pixelTextPins": true,
+        "lines": [{
+            "text": text,
+            "confidence": 0.95,
+            "x": 120,
+            "y": 100,
+            "width": 90,
+            "height": 30,
+        }],
+    })
+}
+
 #[test]
 fn an_empty_accessibility_tree_reads_the_already_captured_frame_and_pins_ocr_clicks() {
     let clean = picture(320, 512, |_, _| [255, 255, 255, 255]);
@@ -435,9 +450,7 @@ fn an_empty_accessibility_tree_reads_the_already_captured_frame_and_pins_ocr_cli
         None,
         &mut |method, params| {
             called.push((method.to_string(), params));
-            Ok(
-                json!({"capturedFrame": true, "pixelTextPins": true, "lines": [{"text": "Next view", "confidence": 0.95, "x": 120, "y": 100, "width": 90, "height": 30}]}),
-            )
+            Ok(captured_ocr_reading("Next view"))
         },
     );
     assert_eq!(called.len(), 1);
@@ -955,75 +968,85 @@ fn pinned_click_preserves_drive_and_speed_for_ax_ocr_and_set_value_and_rejects_c
 
 #[test]
 fn ocr_mark_preserves_drive_and_sets_ocr_pin() {
-    let clean = picture(600, 400, |_, _| [255, 255, 255, 255]);
-    let placed = ShotFrame::new((0.0, 0.0), 1.0).unwrap();
-    let ocr_snapshot = json!({
-        "snapshot": {
-            "app": {"name": "CanvasApp", "bundleId": "com.example.Canvas", "pid": 43},
-            "window": {"id": 10, "title": "Canvas", "x": 0.0, "y": 0.0, "width": 600.0, "height": 400.0},
-            "elements": [],
-        },
-        "screenshot": {"format": "png", "width": 600, "height": 400, "scale": 1.0, "data": ""},
-    });
-    let ocr_text = json!({
-        "capturedFrame": true,
-        "pixelTextPins": true,
-        "lines": [{"text": "Continue", "x": 100.0, "y": 150.0, "width": 90.0, "height": 28.0}],
-    });
+    let clean = picture(320, 512, |_, _| [255, 255, 255, 255]);
+    let placed = ShotFrame::new((100.0, 50.0), 1.6).unwrap();
+    let ocr_text = captured_ocr_reading("Next view");
     let ocr_pic = Picture {
-        clean: &clean,
-        fingerprint: 92,
-        placed,
-        place: "drive-ocr",
         text: Some(&ocr_text),
-        epoch: FIXTURE_EPOCH,
+        ..shot(&clean, 92, placed, "drive-ocr")
     };
-    let ocr_params = json!({"app": "CanvasApp", "ocr": true})
+    let ocr_params = json!({"app": "Canvas", "ocr": true})
         .as_object()
         .unwrap()
         .clone();
-    let ocr_marked = mark_look(&ocr_params, &ocr_snapshot, &ocr_pic, None, &mut no_helper());
+    let ocr_marked = mark_look(
+        &ocr_params,
+        &app_answer(&[], "Canvas"),
+        &ocr_pic,
+        None,
+        &mut no_helper(),
+    );
+    assert_eq!(ocr_marked.answer["perception"], "accessibility+ocr");
+    assert_eq!(ocr_marked.answer["candidates"], 1);
+    let items = ocr_marked.answer["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["source"], "ocr");
+    assert_eq!(items[0]["label"], "Next view");
     let ocr_look_id = ocr_marked.answer["lookId"].as_str().unwrap().to_string();
-    let ocr_pin = pinned_click_at(
-        &json!({
-            "mark": 1,
-            "look": ocr_look_id,
-            "drive": true,
-            "speed": "human",
-        }),
-        FIXTURE_EPOCH,
-    )
+    let ocr_pin = pinned_click(&json!({
+        "mark": 1,
+        "look": ocr_look_id,
+        "drive": true,
+        "speed": "human",
+    }))
     .expect("ocr drive mark click");
     assert_eq!(ocr_pin.params["drive"], true);
     assert_eq!(ocr_pin.params["speed"], "human");
-    assert!(ocr_pin.params.get("ocrPin").is_some());
+    assert_eq!(ocr_pin.params["app"], "pid:4321");
+    assert_eq!(ocr_pin.params["windowId"], 77);
+    assert_eq!(ocr_pin.params["x"], 65.0);
+    assert_eq!(ocr_pin.params["y"], 65.0);
+    assert!(!ocr_pin.params.contains_key("elementIndex"));
+    assert_eq!(ocr_pin.params["ocrPin"]["text"], "Next view");
+    assert_eq!(
+        ocr_pin.params["ocrPin"]["frame"],
+        json!({ "x": 120.0, "y": 100.0, "width": 90.0, "height": 30.0 })
+    );
+    assert_eq!(
+        ocr_pin.params["ocrPin"]["window"],
+        json!({ "x": 100.0, "y": 50.0, "width": 200.0, "height": 320.0 })
+    );
 }
 
 #[test]
 fn pinned_click_enforces_exact_caller_session_scope_both_ways() {
-    let clean = picture(600, 400, |_, _| [255, 255, 255, 255]);
-    let placed = ShotFrame::new((100.0, 50.0), 1.0).unwrap();
+    let clean = picture(320, 512, |_, _| [255, 255, 255, 255]);
+    let placed = ShotFrame::new((100.0, 50.0), 1.6).unwrap();
     let mut sess_a_field = face(9, "AXTextField", (20.0, 90.0, 100.0, 28.0), "Search");
     sess_a_field.plain_input = Some(String::new());
     let answer = app_answer(&[sess_a_field], "Chrome");
 
-    let obs_cmd = zerocode_core::computer_use::parse_command(&[
+    let mut obs_params = zerocode_core::computer_use::parse_command(&[
         "observe".into(),
         "--app".into(),
         "Chrome".into(),
         "--marks".into(),
-        "--session".into(),
-        "sess-a".into(),
         "--json".into(),
     ])
-    .expect("observe --marks --session parses");
+    .expect("observe --marks parses")
+    .params
+    .as_object()
+    .unwrap()
+    .clone();
+    obs_params.insert("session".into(), "sess-a".into());
     let scoped_marked = mark_look(
-        obs_cmd.params.as_object().unwrap(),
+        &obs_params,
         &answer,
         &shot(&clean, 93, placed, "scoped-a"),
         None,
         &mut no_helper(),
     );
+    assert_eq!(scoped_marked.answer["items"].as_array().unwrap().len(), 1);
     let scoped_look_id = scoped_marked.answer["lookId"].as_str().unwrap().to_string();
 
     let click_cmd = zerocode_core::computer_use::parse_command(&[
@@ -1036,21 +1059,25 @@ fn pinned_click_enforces_exact_caller_session_scope_both_ways() {
         "sess-a".into(),
     ])
     .expect("click --mark --session parses");
-    assert!(pinned_click_at(&click_cmd.params, FIXTURE_EPOCH).is_ok());
+    let matched = pinned_click(&click_cmd.params).expect("matching session succeeds");
+    assert_eq!(matched.params["elementIndex"], 9);
 
-    let cross_session = pinned_click_at(
-        &json!({ "mark": 1, "look": scoped_look_id, "session": "sess-b" }),
-        FIXTURE_EPOCH,
-    )
+    let cross_session = pinned_click(&json!({
+        "mark": 1,
+        "look": scoped_look_id,
+        "session": "sess-b",
+    }))
     .expect_err("cross-session mark click must fail");
     assert_eq!(
         cross_session.code,
         zerocode_core::computer_use_protocol::error_code::ELEMENT_NOT_FOUND
     );
 
-    let unscoped_on_scoped =
-        pinned_click_at(&json!({ "mark": 1, "look": scoped_look_id }), FIXTURE_EPOCH)
-            .expect_err("unscoped caller must not access scoped mark table");
+    let unscoped_on_scoped = pinned_click(&json!({
+        "mark": 1,
+        "look": scoped_look_id,
+    }))
+    .expect_err("unscoped caller must not access scoped mark table");
     assert_eq!(
         unscoped_on_scoped.code,
         zerocode_core::computer_use_protocol::error_code::ELEMENT_NOT_FOUND
@@ -1063,21 +1090,23 @@ fn pinned_click_enforces_exact_caller_session_scope_both_ways() {
         None,
         &mut no_helper(),
     );
+    assert_eq!(unscoped_marked.answer["items"].as_array().unwrap().len(), 1);
     let unscoped_look_id = unscoped_marked.answer["lookId"]
         .as_str()
         .unwrap()
         .to_string();
-    assert!(
-        pinned_click_at(
-            &json!({ "mark": 1, "look": unscoped_look_id }),
-            FIXTURE_EPOCH
-        )
-        .is_ok()
-    );
-    let scoped_on_unscoped = pinned_click_at(
-        &json!({ "mark": 1, "look": unscoped_look_id, "session": "sess-a" }),
-        FIXTURE_EPOCH,
-    )
+    let unscoped_ok = pinned_click(&json!({
+        "mark": 1,
+        "look": unscoped_look_id,
+    }))
+    .expect("unscoped caller accesses unscoped mark table");
+    assert_eq!(unscoped_ok.params["elementIndex"], 9);
+
+    let scoped_on_unscoped = pinned_click(&json!({
+        "mark": 1,
+        "look": unscoped_look_id,
+        "session": "sess-a",
+    }))
     .expect_err("scoped caller must not access unscoped mark table");
     assert_eq!(
         scoped_on_unscoped.code,
