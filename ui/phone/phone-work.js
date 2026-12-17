@@ -1011,15 +1011,17 @@ self.phoneWork = function phoneWork(context) {
   const toolName = (row) => row.tool || t(row.role === "tool" ? "work.tools" : "work.result");
 
   function change(edit) {
-    const card = node("details", "work-file", node("summary", "", icon("edit"), edit.file, icon("down")));
+    const card = node("details", "work-file", node("summary", "", icon("edit"), node("span", "", edit.file), icon("down")));
     card.open = true;
+    const body = node("div", "work-diff-lines");
     for (const line of edit.lines) {
       const prefix = line.kind === "del" ? "−" : line.kind === "add" ? "+" : " ";
       const row = node("div", "work-diff", node("span", "", String(line.new ?? line.old ?? "")),
         node("code", "", prefix + " " + line.text));
       row.dataset.kind = line.kind;
-      card.append(row);
+      body.append(row);
     }
+    card.append(body);
     if (edit.omitted) card.append(node("p", "work-sub", t("work.omitted", { n: edit.omitted })));
     return card;
   }

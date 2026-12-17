@@ -2455,6 +2455,117 @@ export async function testPhonePage(browser, ok) {
       }
     });
 
+    await scene(ok, "the composer pill stays unclipped, diffs scroll horizontally inside their card with harmonized tones, and the scroll button sits bottom-right", async () => {
+      const longDiff = {
+        file: "crates/zerocode-shell/src/mobile_diff_demo.rs",
+        lines: [
+          { kind: "ctx", old: 41, new: 41, text: "pub fn format_mobile_composer(layout: &ComposerLayout) -> Result<String, LayoutError> {" },
+          { kind: "del", old: 42, text: "    let inset = layout.padding_inline.unwrap_or(4); // clips curved left edge on narrow viewports;" },
+          { kind: "add", new: 42, text: "    let inset = layout.padding_inline.unwrap_or(16).max(layout.send_inset_px + 12);" },
+          { kind: "add", new: 43, text: "    ensure_within_viewport(layout.editor_left, layout.editor_right, layout.viewport_width)?;" },
+          { kind: "ctx", old: 43, new: 44, text: "    Ok(format!(\"inset={}px\", inset))" },
+          { kind: "ctx", old: 44, new: 45, text: "}" },
+        ],
+      };
+      const filler = Array.from({ length: 14 }, (_, i) => ({ role: "assistant", text: `${i + 1}번째 작업 로그 항목입니다.`, at: NOW }));
+      for (const colorScheme of ["light", "dark"]) {
+        const viewport = { width: 390, height: 844 };
+        const phone = await appPhone(browser, { bundle, viewport, colorScheme });
+        const { page, answer } = phone;
+        const pane = { ...keyed(running(12)), review: { title: "모바일 diff 및 입력창 점검", latest: "", seat: "work-term-12", at: NOW } };
+        try {
+          await answer("/api/status", 200, { name: "PC" });
+          await answer("/api/panes", 200, { ...instructList(NOW, [pane]), workVersion: 2, canReview: true });
+          await page.locator(".work-card").first().click();
+          await answer("/api/panes/history", 200, {
+            seat: pane.review.seat,
+            page: {
+              events: [
+                { role: "user", text: "모바일 입력창과 diff 색상을 정리해 줘", at: NOW },
+                { role: "assistant", text: "입력창 여백과 diff 줄바꿈을 수정했습니다.", at: NOW },
+                { role: "tool", tool: "Edit", text: "updated mobile_diff_demo.rs", at: NOW, edits: [longDiff] },
+                ...filler,
+              ],
+              live: [], start: 0, next: 17, more: false, folded: false,
+            },
+          });
+          const log = page.locator(".work-detail .work-log");
+          const down = page.locator(".work-detail .work-new");
+          await log.locator("details.work-tool summary").first().click();
+          await log.evaluate((el) => { el.scrollTop = 0; });
+          await down.waitFor({ state: "visible", timeout: 2000 });
+
+          const measured = await page.evaluate(() => {
+            const editor = document.querySelector(".work-detail .work-editor");
+            const send = document.querySelector(".work-detail .work-editor .work-send");
+            const scroller = document.querySelector(".work-detail .work-log");
+            const file = document.querySelector(".work-detail .work-file");
+            const add = document.querySelector('.work-detail .work-diff[data-kind="add"]');
+            const del = document.querySelector('.work-detail .work-diff[data-kind="del"]');
+            const btn = document.querySelector(".work-detail .work-new");
+            const eRect = editor.getBoundingClientRect();
+            const sRect = send.getBoundingClientRect();
+            const bRect = btn.getBoundingClientRect();
+            const eStyle = getComputedStyle(editor);
+            const aStyle = getComputedStyle(add);
+            const dStyle = getComputedStyle(del);
+            return {
+              viewportWidth: innerWidth,
+              editor: {
+                left: eRect.left, right: eRect.right,
+                padLeft: parseFloat(eStyle.paddingLeft),
+                padRight: parseFloat(eStyle.paddingRight),
+                sendInside: sRect.left >= eRect.left && sRect.right <= eRect.right && sRect.top >= eRect.top && sRect.bottom <= eRect.bottom,
+              },
+              log: { scrollWidth: scroller.scrollWidth, clientWidth: scroller.clientWidth },
+              file: { scrollWidth: file.scrollWidth, clientWidth: file.clientWidth },
+              diff: {
+                whiteSpace: aStyle.whiteSpace,
+                overflowWrap: aStyle.overflowWrap,
+                addBg: aStyle.backgroundColor,
+                addColor: aStyle.color,
+                delBg: dStyle.backgroundColor,
+                delColor: dStyle.color,
+              },
+              down: { left: bRect.left, right: bRect.right, bottom: bRect.bottom },
+            };
+          });
+
+          const wantColors = colorScheme === "light"
+            ? { addBg: "rgba(45, 118, 78, 0.09)", addColor: "rgb(31, 91, 58)", delBg: "rgba(180, 62, 54, 0.09)", delColor: "rgb(154, 47, 40)" }
+            : { addBg: "rgba(74, 189, 126, 0.13)", addColor: "rgb(143, 224, 176)", delBg: "rgba(235, 98, 88, 0.13)", delColor: "rgb(245, 163, 157)" };
+
+          ok(`composer pill fits strictly inside viewport with 16px left inset (${colorScheme})`,
+            measured.editor.left >= 0 && measured.editor.right <= measured.viewportWidth &&
+            measured.editor.padLeft >= 16 && measured.editor.padRight >= 4 && measured.editor.sendInside,
+            JSON.stringify(measured.editor));
+          ok(`diff preserves indentation via white-space: pre inside a scrolling card while work-log stays clipped (${colorScheme})`,
+            measured.diff.whiteSpace === "pre" && measured.diff.overflowWrap === "normal" &&
+            measured.file.scrollWidth > measured.file.clientWidth &&
+            measured.log.scrollWidth <= measured.log.clientWidth,
+            JSON.stringify({ diff: measured.diff, file: measured.file, log: measured.log }));
+          ok(`diff uses harmonized editorial sage and terracotta surfaces (${colorScheme})`,
+            measured.diff.addBg === wantColors.addBg && measured.diff.addColor === wantColors.addColor &&
+            measured.diff.delBg === wantColors.delBg && measured.diff.delColor === wantColors.delColor,
+            JSON.stringify({ got: measured.diff, want: wantColors }));
+          ok(`floating scroll-to-bottom button sits near the right edge out of code center (${colorScheme})`,
+            measured.down.right > measured.viewportWidth * 0.65 && measured.down.right <= measured.viewportWidth,
+            JSON.stringify(measured.down));
+
+          // Verify composer pill stays unclipped when keyboard opens.
+          await page.locator(".work-detail .work-editor input").focus();
+          await page.setViewportSize({ width: 390, height: 480 });
+          const kbEditor = await page.evaluate(() => {
+            const box = document.querySelector(".work-detail .work-editor").getBoundingClientRect();
+            return { kb: document.body.classList.contains("kb-open"), left: box.left, right: box.right, width: innerWidth };
+          });
+          ok(`composer pill stays strictly inside viewport when keyboard opens (${colorScheme})`,
+            kbEditor.kb && kbEditor.left >= 0 && kbEditor.right <= kbEditor.width && !phone.faults.length,
+            JSON.stringify({ kbEditor, faults: phone.faults }));
+        } finally { await phone.close(); }
+      }
+    });
+
     await scene(ok, "with Computer Use on, the stop stays above a task whose log still takes over half the phone", async () => {
       const phone = await appPhone(browser, { bundle });
       const { page, answer } = phone;
