@@ -4084,6 +4084,7 @@ registerI18nCatalog("en", {
     "settings.permissions.presetStandard": "Standard (recommended)",
     "settings.permissions.presetFull": "Full access (runs on its own)",
     "settings.permissions.osNone": "On this operating system ZeroCode needs no separate OS permissions.",
+    "settings.permissions.confirmTitle": "Ask before closing or deleting",
     "settings.permissions.details": "Fine-tune",
     "settings.permissions.moved": "These permissions are changed under Fine-tune on the Permissions tab.",
     "settings.permissions.open": "Open Permissions",

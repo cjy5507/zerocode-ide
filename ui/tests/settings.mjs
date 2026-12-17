@@ -13618,6 +13618,29 @@ await test("권한 탭의 수준 하나는 사람의 손으로 스위치들을 �
     );
     await settles("standard");
 
+    // The fold open: every card it holds passes axe in both themes.
+    const pane = '.settings-pane[data-pane="permissions"]';
+    await pageA.evaluate(() => { document.getElementById("permission-details").open = true; });
+    const shots = process.env.PERMISSIONS_SHOTS;
+    if (shots) await mkdir(shots, { recursive: true });
+    if (shots) await pageA.setViewportSize({ width: 1000, height: 3400 });
+    for (const theme of ["dark", "light"]) {
+      await setQualityTheme(pageA, theme);
+      assertEqual(await axeViolations(pageA, AxeBuilder, pane), [], `${theme} Permissions tab accessibility`);
+      if (shots) await pageA.locator(pane).screenshot({ path: resolve(shots, `permissions-${theme}.png`), animations: "disabled" });
+    }
+    if (shots) await pageA.setViewportSize({ width: 1280, height: 900 });
+    await setQualityTheme(pageA, "dark");
+    await pageA.evaluate(() => { document.getElementById("permission-details").open = false; });
+    // A search whose words stand only in the closed fold lands there and opens it.
+    await pageA.evaluate(() => showSettingsPane("general"));
+    const word = await pageA.evaluate(() => t("computerUse.confirmPayment", "결제·구매·주문"));
+    await pageA.fill("#settings-search", word);
+    await pageA.waitForFunction(() => settingsPane === "permissions"
+      && document.getElementById("permission-details").open, undefined, { timeout: UI_TIMEOUT });
+    await pageA.fill("#settings-search", "");
+    await pageA.evaluate(() => showSettingsPane("permissions"));
+
     await choose("safe");
     assert(backend.settings.computer_share_required && !backend.settings.harness.mail.peers, "safe did not write its switches");
     assert(await pageA.locator("#computer-share-required").isChecked(), "the Computer Use switch did not follow the level");
@@ -15702,6 +15725,7 @@ await test("the harness card shows what a person set and what the window counted
       /2\.1\.319/.test(shown.promptsHint ?? ""),
     "the choice does not say what refusing does, whose panes it leaves alone and which Claude Code it needs", shown.promptsHint,
   );
+  await openSettings(pageB, "harness-workers-prompts");
   const refusing = await gestureAndWait(pageB, "B", "set_harness_settings", () =>
     pageB.selectOption("#harness-workers-prompts", "refuse"));
   assertEqual(
@@ -15726,6 +15750,7 @@ await test("the harness card shows what a person set and what the window counted
       /다른 프로젝트/.test(shown.peersHint ?? "") && /코디네이터/.test(shown.peersHint ?? ""),
     "the switch does not say whom it reaches, how often it wakes and what it keeps out", shown.peersHint,
   );
+  await openSettings(pageB, "harness-mail-peers");
   const quiet = await gestureAndWait(pageB, "B", "set_harness_settings", () =>
     pageB.selectOption("#harness-mail-peers", "off"));
   assertEqual(quiet.args.harness.mail, { peers: false }, "the switch did not send the panes' mail as off");
@@ -15894,7 +15919,7 @@ await test("Open In Apps persists presets and custom argv while stale windows me
 });
 
 await test("workspace deletion confirmation persists Orca's safe-first opt-out", async () => {
-  await openSettings(pageB, "general");
+  await openSettings(pageB, "ask-before-delete-worktree");
   const call = await gestureAndWait(
     pageB,
     "B",
@@ -15916,7 +15941,7 @@ await test("workspace deletion confirmation persists Orca's safe-first opt-out",
 });
 
 await test("automation deletion confirmation persists Orca's run-history opt-out", async () => {
-  await openSettings(pageB, "general");
+  await openSettings(pageB, "ask-before-delete-automation");
   const call = await gestureAndWait(
     pageB,
     "B",
@@ -21265,7 +21290,7 @@ await test("a list that grows above the setting a person scrolled down to leaves
   // Where the field the person came down for stands in the frame's window.
   const seen = () => pageA.evaluate(() => {
     const frame = document.querySelector("#settings-view .settings-frame");
-    const field = document.querySelector('label[for="harness-mail-peers"]');
+    const field = document.querySelector('label[for="harness-alerts-landing"]');
     return {
       top: Math.round(field.getBoundingClientRect().top - frame.getBoundingClientRect().top),
       scrollTop: Math.round(frame.scrollTop),

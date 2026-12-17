@@ -3819,6 +3819,7 @@ registerI18nCatalog("es", {
     "settings.permissions.presetStandard": "Estándar (recomendado)",
     "settings.permissions.presetFull": "Acceso total (se ejecuta solo)",
     "settings.permissions.osNone": "En este sistema operativo ZeroCode no necesita permisos del sistema aparte.",
+    "settings.permissions.confirmTitle": "Preguntar antes de cerrar o borrar",
     "settings.permissions.details": "Ajuste fino",
     "settings.permissions.moved": "Estos permisos se cambian en Ajuste fino, en la pestaña Permisos.",
     "settings.permissions.open": "Abrir Permisos",

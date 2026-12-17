@@ -3819,6 +3819,7 @@ registerI18nCatalog("ja", {
     "settings.permissions.presetStandard": "標準（推奨）",
     "settings.permissions.presetFull": "すべて許可（自動で実行）",
     "settings.permissions.osNone": "このオペレーティングシステムでは、ZeroCode が別に受け取る OS 権限はありません。",
+    "settings.permissions.confirmTitle": "閉じる・削除する前に確認",
     "settings.permissions.details": "詳細設定",
     "settings.permissions.moved": "これらの権限は「権限」タブの詳細設定で変えます。",
     "settings.permissions.open": "権限を開く",

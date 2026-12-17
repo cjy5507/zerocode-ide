@@ -27047,7 +27047,7 @@ progress:indeterminate::-webkit-progress-bar {
  * reason in words, so a cell grows to its words at a narrow width instead of
  * clipping them, and the row stays still while the one write is in flight. */
 .permission-preset-choice {
-  margin: 0 var(--space-4) var(--space-4);
+  margin: 0 var(--space-4);
 }
 
 .permission-preset-choice .segment-btn {

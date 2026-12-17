@@ -3819,6 +3819,7 @@ registerI18nCatalog("zh", {
     "settings.permissions.presetStandard": "标准（推荐）",
     "settings.permissions.presetFull": "全部允许（自动执行）",
     "settings.permissions.osNone": "在此操作系统上，ZeroCode 不需要另外的系统权限。",
+    "settings.permissions.confirmTitle": "关闭或删除前询问",
     "settings.permissions.details": "细项调整",
     "settings.permissions.moved": "这些权限在「权限」标签页的细项调整中更改。",
     "settings.permissions.open": "打开权限",
