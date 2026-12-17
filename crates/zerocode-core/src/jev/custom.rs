@@ -171,7 +171,7 @@ impl Point {
                 Input::EditedPaths,
             ],
             Self::BeforeCommand => &[Input::Command, Input::Cwd, Input::Task],
-            Self::AgentAsks => &[Input::Context, Input::Items],
+            Self::AgentAsks => &[Input::Context, Input::Items, Input::Attachments],
         }
     }
 }
@@ -196,11 +196,13 @@ pub enum Input {
     Context,
     /// The items an asking agent passed.
     Items,
+    /// Explicit workspace files passed separately from text, only on request.
+    Attachments,
 }
 
 impl Input {
     /// Every input.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Task,
         Self::FinalText,
         Self::Evidence,
@@ -209,6 +211,7 @@ impl Input {
         Self::Cwd,
         Self::Context,
         Self::Items,
+        Self::Attachments,
     ];
 
     /// The key the input is sent under in a request's `state`, and the word a
@@ -224,6 +227,7 @@ impl Input {
             Self::Cwd => "cwd",
             Self::Context => "context",
             Self::Items => "items",
+            Self::Attachments => "attachments",
         }
     }
 }
@@ -539,8 +543,27 @@ pub fn shown_level(level: usize, count: usize) -> String {
 pub struct Unreadable;
 
 impl Definition {
+    /// The same answer kind a reader would find in this saved definition.
+    #[must_use]
+    pub fn answer_kind(&self) -> &'static str {
+        self.written_options().0
+    }
+
+    /// Only an on-demand score with candidate input can rank a list.
+    #[must_use]
+    pub fn ranking_levels(&self) -> Option<&[String]> {
+        match &self.answer {
+            Answer::Score(levels)
+                if self.at == Point::AgentAsks && self.reads.contains(&Input::Items) =>
+            {
+                Some(levels)
+            }
+            _ => None,
+        }
+    }
+
     /// A definition asking `question` at `at`, with what a new decision
-    /// starts from: every input the point offers, every consented folder,
+    /// starts from: text inputs only, every consented folder,
     /// [`ACT_FROM_DEFAULT`] and [`HOURLY_DEFAULT`].
     #[must_use]
     pub fn new(id: String, name: String, question: String, answer: Answer, at: Point) -> Self {
@@ -550,7 +573,12 @@ impl Definition {
             question,
             answer,
             at,
-            reads: at.inputs().iter().copied().collect(),
+            reads: at
+                .inputs()
+                .iter()
+                .copied()
+                .filter(|input| *input != Input::Attachments)
+                .collect(),
             folders: Folders::Consented,
             act_from: ACT_FROM_DEFAULT,
             max_per_hour: HOURLY_DEFAULT,

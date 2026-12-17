@@ -60,7 +60,7 @@ pub(crate) fn restore_at_boot(app: &AppHandle) {
             let document = serde_json::Value::Object(root);
             let allowed = manager
                 .restore_provider_identity()
-                .is_some_and(|identity| restore_allowed(&document, &identity));
+                .is_some_and(|identity| restore_allowed(&document, &identity, path.parent()));
             let guard_path = path.clone();
             let _ = manager.restore_guarded(
                 allowed,
@@ -378,13 +378,25 @@ fn boot_service<Service>(
     Some(service)
 }
 
-fn restore_allowed(document: &serde_json::Value, intent_identity: &str) -> bool {
+fn restore_allowed(
+    document: &serde_json::Value,
+    intent_identity: &str,
+    home: Option<&Path>,
+) -> bool {
+    use zerocode_core::jev::{CUSTOM_DECISIONS, JEV_USES, custom::store};
     let Ok(provider) = judgment_provider::Provider::from_root(document) else {
         return false;
     };
     provider.kind == judgment_provider::ProviderKind::Local
         && provider.identity() == intent_identity
         && typesafe_settings::JevSwitch::of(document).on
+        && (JEV_USES
+            .iter()
+            .any(|row| row.registered_in(document) && row.mode_in(document).asks())
+            || (CUSTOM_DECISIONS.mode_in(document).asks()
+                && home
+                    .and_then(|path| store::list(path).ok())
+                    .is_some_and(|entries| entries.iter().any(|entry| entry.mode.asks()))))
         && document
             .get(zerocode_core::jev::SMART_SETTINGS_KEY)
             .and_then(|smart| smart.get(local_judgment::MANAGED_MODEL_KEY))
@@ -395,8 +407,6 @@ fn restore_allowed(document: &serde_json::Value, intent_identity: &str) -> bool 
 #[cfg(test)]
 mod tests {
     use serde_json::{Map, Value, json};
-
-    use super::restore_allowed;
 
     #[test]
     fn boot_service_cannot_outlive_shutdown() {
@@ -477,7 +487,16 @@ mod tests {
         zerocode_core::jev::door::switch_on(&mut smart).unwrap();
         smart.insert("judgmentProvider".to_owned(), json!(provider));
         smart.insert(local_judgment::MANAGED_MODEL_KEY.to_owned(), json!(binding));
-        let enabled = json!({"smart": smart});
+        let mut enabled = json!({"smart": smart});
+        let restore_allowed =
+            |root: &Value, identity: &str| super::restore_allowed(root, identity, None);
+        assert!(!restore_allowed(&enabled, &provider.identity()));
+        let feature = &zerocode_core::jev::JEV_USES[0];
+        zerocode_core::jev::fixtures::bind(
+            &mut enabled,
+            feature,
+            zerocode_core::jev::JevMode::Shadow,
+        );
         let mut off = enabled.clone();
         zerocode_core::jev::door::switch_off(off["smart"].as_object_mut().unwrap()).unwrap();
         assert!(!restore_allowed(&off, &provider.identity()));
@@ -504,14 +523,14 @@ mod tests {
         );
         let mut legacy = enabled;
         let feature = &zerocode_core::jev::JEV_USES[0];
-        legacy["smart"][feature.setting] = json!(feature.recommended.key());
+        legacy["smart"][feature.setting] = json!(zerocode_core::jev::JevMode::Off.key());
         legacy["smart"]["jev"]
             .as_object_mut()
             .unwrap()
             .remove(zerocode_core::jev::door::ENABLED_SETTING);
         assert!(
-            restore_allowed(&legacy, &provider.identity()),
-            "legacy settings must use the window switch semantics"
+            !restore_allowed(&legacy, &provider.identity()),
+            "an unregistered legacy mode cannot start a model"
         );
     }
 }

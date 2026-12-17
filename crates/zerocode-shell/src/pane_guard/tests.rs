@@ -53,13 +53,13 @@ fn home_asking(endpoint: &Endpoint, project: &Path, mode: JevMode) -> (tempfile:
     let settings = home.path().join("settings.json");
     std::fs::write(
         &settings,
-        json!({
+        zerocode_core::jev::fixtures::selected(json!({
             SMART_SETTINGS_KEY: {
                 COMMAND_GUARD.setting: mode.key(),
                 TOOL_TEXT_GUARD.setting: mode.key(),
                 "jev": { "workspaces": [project.to_string_lossy()] },
             }
-        })
+        }))
         .to_string(),
     )
     .expect("zo's settings");
@@ -767,8 +767,11 @@ fn write_seats(settings: &Path, project: &Path, asked: &[&JevUse], mode: JevMode
         "jev".to_string(),
         json!({ "workspaces": [project.to_string_lossy()] }),
     );
-    std::fs::write(settings, json!({ SMART_SETTINGS_KEY: smart }).to_string())
-        .expect("zo's settings");
+    std::fs::write(
+        settings,
+        zerocode_core::jev::fixtures::selected(json!({ SMART_SETTINGS_KEY: smart })).to_string(),
+    )
+    .expect("zo's settings");
 }
 
 /// An endpoint that finds every claim supported and, of a file pick's
@@ -1935,10 +1938,10 @@ fn every_seat_that_guards_comes_back_within_its_wall_on_a_cut_wire() {
                     let settings = home.path().join("settings.json");
                     std::fs::write(
                         &settings,
-                        json!({ SMART_SETTINGS_KEY: {
+                        zerocode_core::jev::fixtures::selected(json!({ SMART_SETTINGS_KEY: {
                             seat.setting: JevMode::On.key(),
                             "jev": { "workspaces": [project.to_string_lossy()] },
-                        }})
+                        }}))
                         .to_string(),
                     )
                     .expect("zo's settings");

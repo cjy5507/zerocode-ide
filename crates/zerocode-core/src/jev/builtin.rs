@@ -1,5 +1,5 @@
-//! The person's edits to built-in decisions, kept in personal settings.
-//! A deleted decision stays deleted when the global switch is enabled again.
+//! User-authored decisions bound to typed IDE events. The original
+//! storage key remains readable by older windows sharing this home.
 
 use std::collections::BTreeMap;
 
@@ -40,6 +40,25 @@ pub struct Decision {
 }
 
 impl Decision {
+    #[must_use]
+    pub fn registered(&self, seat: &JevUse) -> bool {
+        if self.deleted {
+            return false;
+        }
+        // A legacy record with an explicit display name and mode binds a
+        // caller-supplied question. A mode key alone is never a registration.
+        self.edited()
+            || (self
+                .name
+                .as_ref()
+                .is_some_and(|name| !name.trim().is_empty())
+                && self
+                    .mode
+                    .as_deref()
+                    .and_then(|mode| seat.offered(mode))
+                    .is_some())
+    }
+
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self == &Self::default()
@@ -113,6 +132,71 @@ pub fn seat(id: &str) -> Option<&'static JevUse> {
     JEV_USES
         .iter()
         .find(|row| row.id == id && row.id != super::CUSTOM_DECISIONS.id)
+}
+
+/// An archived integration can still have deletion records. Only events with
+/// a live caller are offered when creating a new registration.
+#[must_use]
+pub fn registerable(id: &str) -> bool {
+    seat(id).is_some() && id != super::LOOP_VERDICT.id
+}
+
+/// A new event binding has its own wording for the complete wire shape.
+/// Dynamic events get their variable options from the caller.
+pub fn validate_registration(
+    id: &str,
+    draft: &Decision,
+    fields: &[QuestionDefinition],
+) -> Result<(), &'static str> {
+    if !registerable(id) || draft.deleted {
+        return Err("builtin_decision_missing");
+    }
+    if draft
+        .name
+        .as_deref()
+        .is_none_or(|name| name.trim().is_empty())
+    {
+        return Err("builtin_decision_name");
+    }
+    validate_against(&draft.questions, fields)?;
+    if fields.is_empty() {
+        if draft
+            .question
+            .as_deref()
+            .is_none_or(|question| question.trim().is_empty())
+        {
+            return Err("builtin_decision_question");
+        }
+        return Ok(());
+    }
+    for field in fields {
+        let edit = draft
+            .questions
+            .get(&field.id)
+            .ok_or("builtin_decision_question")?;
+        let blank = |value: &Value| match value {
+            Value::String(text) => text.trim().is_empty(),
+            Value::Array(values) => values.is_empty(),
+            Value::Object(values) => values.is_empty(),
+            _ => true,
+        };
+        if blank(&edit.instructions) {
+            return Err("builtin_decision_question");
+        }
+        let complete = match &field.question.criteria {
+            Value::Object(options) => options
+                .keys()
+                .all(|key| edit.criteria.get(key).is_some_and(|text| !blank(text))),
+            Value::Array(levels) => edit.criteria.as_array().is_some_and(|values| {
+                values.len() == levels.len() && values.iter().all(|text| !blank(text))
+            }),
+            _ => true,
+        };
+        if !complete {
+            return Err("builtin_decision_criteria");
+        }
+    }
+    Ok(())
 }
 
 #[must_use]
@@ -278,61 +362,6 @@ fn apply_legacy(draft: &Decision, body: &mut Value) -> usize {
     question_withheld + criteria_withheld
 }
 
-/// Shipped words, read from the same functions whose versions the tests pin.
-/// Some zo seats own their words in its runtime; the companion supplies those.
-#[must_use]
-pub fn default_words(id: &str) -> Option<String> {
-    type Words = (&'static str, fn() -> String);
-    let words: &[Words] = &[
-        (super::ROUTING.id, super::questions::routing_rubric_words),
-        (
-            super::SKILL_SUGGESTION.id,
-            super::questions::skill_suggestion_rubric_words,
-        ),
-        (super::BROWSER.id, crate::screen_action::rubric_words),
-        (super::DESKTOP.id, crate::screen_action::rubric_words),
-        (super::EMULATOR.id, crate::screen_action::rubric_words),
-        (super::COVER.id, super::questions::cover_rubric_words),
-        (super::STALL.id, crate::stall_cause::rubric_words),
-        (super::LOOP_VERDICT.id, crate::loop_verdict::rubric_words),
-        (super::PLACEMENT.id, crate::worker_placement::rubric_words),
-        (super::SUMMON.id, crate::summon_choice::rubric_words),
-        (
-            super::SUMMON_DIFFICULTY.id,
-            crate::summon_difficulty::rubric_words,
-        ),
-        (super::SUMMON_MODEL.id, crate::summon_model::rubric_words),
-        (super::STEP_EFFORT.id, crate::step_effort::rubric_words),
-        (super::NOTIFY.id, crate::notify_call::rubric_words),
-        (super::BRANCHING.id, crate::branching::rubric_words),
-        (super::CHALLENGER.id, super::challenger::rubric_words),
-        (super::CLAIM.id, super::claim::rubric_words),
-        (
-            super::VAULT_PAIRS.id,
-            super::questions::vault_pair_rubric_words,
-        ),
-        (super::FILE_PICK.id, super::file_pick::rubric_words),
-        (
-            super::COMMAND_GUARD.id,
-            super::questions::command_guard_rubric_words,
-        ),
-        (
-            super::TOOL_TEXT_GUARD.id,
-            super::questions::tool_text_guard_rubric_words,
-        ),
-        (
-            super::REFLEX_DECIDE.id,
-            super::questions::reflex_decide_rubric_words,
-        ),
-    ];
-    if let Some((_, words)) = words.iter().find(|(seat, _)| *seat == id) {
-        return Some(words());
-    }
-    [super::AGENT_TOOL.id, super::PROJECT_RULES.id]
-        .contains(&id)
-        .then(String::new)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -481,11 +510,7 @@ mod tests {
     }
 
     #[test]
-    fn default_wording_is_the_same_text_as_the_versioned_placement_rubric() {
-        assert_eq!(
-            default_words(PLACEMENT.id),
-            Some(crate::worker_placement::rubric_words())
-        );
+    fn generic_custom_and_unknown_events_cannot_be_registered_as_linked_decisions() {
         assert!(seat(crate::jev::CUSTOM_DECISIONS.id).is_none());
         assert_eq!(
             validate("unknown-feature", &Decision::default()),
@@ -497,7 +522,7 @@ mod tests {
     fn older_settings_and_unknown_metadata_keep_their_existing_meaning() {
         let old = json!({"smart":{"jev":{"enabled":true}}});
         assert!(door::JevSettings::from_root(&old).decisions.is_empty());
-        assert_eq!(PLACEMENT.mode_in(&old), PLACEMENT.recommended);
+        assert_eq!(PLACEMENT.mode_in(&old), JevMode::Off);
         let future = json!({"smart":{"jev":{"enabled":true}, (SETTING):{
             (PLACEMENT.id):{"deleted":true,"futureMetadata":{"version":2}},
             "future-feature":{"deleted":true}

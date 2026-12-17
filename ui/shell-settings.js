@@ -8830,7 +8830,7 @@ function initTypeSafeEvents() {
     void setJevEnabled(event.target.checked);
   });
   el("typesafe-card")?.querySelector("[data-jev-everywhere]")?.addEventListener("click", () => {
-    void setJevEnabled(true);
+    void setJevEnabled(true, true);
   });
   el("jev-open-dashboard")?.addEventListener("click", () => {
     setSettingsOpen(false);

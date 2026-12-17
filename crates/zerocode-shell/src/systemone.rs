@@ -951,7 +951,7 @@ impl Wire {
             .unwrap_or_default();
         let ask = |asking: &door::Asking<'_>| {
             let cleared = door::may_send(row, asking, body)?;
-            if row.word_in(&root).is_none() || row.mode_in(&root).asks() {
+            if row.mode_in(&root).asks() {
                 Ok(cleared)
             } else {
                 Err(Refused::Off)
@@ -1004,7 +1004,7 @@ impl Wire {
     /// nothing — also remembers nothing, and the first warm-up after a key
     /// is finally typed is not skipped as though it had already run.
     pub fn warm(&self) {
-        use zerocode_core::jev::{BRANCHING, BROWSER, COVER, DESKTOP, EMULATOR, REFLEX_DECIDE};
+        use zerocode_core::jev::WALK_USES;
 
         // Boot and pane opens are speculative. Read the switch, consent
         // and screen modes before consulting the keychain or socket pool.
@@ -1013,16 +1013,7 @@ impl Wire {
         if !settings.enabled
             || settings.workspaces.is_empty()
             || settings.daily_requests == Some(0)
-            || ![
-                &BROWSER,
-                &DESKTOP,
-                &EMULATOR,
-                &COVER,
-                &BRANCHING,
-                &REFLEX_DECIDE,
-            ]
-            .iter()
-            .any(|seat| seat.mode_in(&root).asks())
+            || !WALK_USES.iter().any(|seat| seat.mode_in(&root).asks())
         {
             return;
         }

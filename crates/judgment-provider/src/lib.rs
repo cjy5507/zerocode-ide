@@ -25,6 +25,17 @@ pub const CUSTOM_KEY_ENV_PREFIX: &str = "JUDGMENT_API_KEY_";
 pub const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 /// The most media blocks one request's `attachments` may carry.
 pub const MAX_ATTACHMENTS: usize = 16;
+/// The same presets drive the connection picker and list-price recognition.
+pub static API_ROUTERS_PRESETS_JSON: &str = include_str!("../resources/api-routers.json");
+
+#[derive(Deserialize)]
+struct DecisionPreset {
+    base_url: String,
+    judgment_protocol: Option<Protocol>,
+    #[serde(default)]
+    default_models: Vec<String>,
+}
+
 pub const MAX_ADDRESS_BYTES: usize = 8 * 1024;
 pub const MAX_MODELS: usize = 2_000;
 const ROUTE_FINGERPRINT_BYTES: usize = 16;
@@ -163,6 +174,35 @@ impl std::fmt::Display for Refusal {
 impl std::error::Error for Refusal {}
 
 impl Provider {
+    /// A custom host advertising a known model may charge its own price.
+    /// The price table still has to supply a rate for the selected id.
+    #[must_use]
+    pub fn uses_listed_route(&self) -> bool {
+        static PRESETS: std::sync::OnceLock<Vec<DecisionPreset>> = std::sync::OnceLock::new();
+        if self.kind == ProviderKind::Jev {
+            return true;
+        }
+        self.kind == ProviderKind::Remote
+            && PRESETS
+                .get_or_init(|| {
+                    serde_json::from_str(API_ROUTERS_PRESETS_JSON).expect("valid router presets")
+                })
+                .iter()
+                .any(|preset| {
+                    if preset.judgment_protocol != Some(self.protocol)
+                        || !preset.default_models.contains(&self.model)
+                    {
+                        return false;
+                    }
+                    let official = Self {
+                        base_url: preset.base_url.clone(),
+                        connection: None,
+                        ..self.clone()
+                    };
+                    self.request_url() == official.request_url()
+                })
+    }
+
     pub fn read(path: &Path) -> Result<Self, Refusal> {
         let file = match std::fs::File::open(path) {
             Ok(file) => file,

@@ -56,6 +56,21 @@ pub struct QuestionDefinition {
 }
 
 impl QuestionDefinition {
+    /// Keep only the event's answer shape. Registration and editing obtain
+    /// actual instructions and labels from the person's saved record.
+    pub fn clear_wording(&mut self) {
+        self.question.instructions = Value::from("");
+        match &mut self.question.criteria {
+            Value::Array(levels) => levels.fill(Value::from("")),
+            Value::Object(options) => {
+                for text in options.values_mut() {
+                    *text = Value::from("");
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Read the actual request builder's output without flattening its values.
     pub fn from_questions(questions: Value) -> Result<Vec<Self>, &'static str> {
         let questions = questions

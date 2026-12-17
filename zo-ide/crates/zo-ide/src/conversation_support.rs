@@ -448,7 +448,7 @@ mod system_prompt_tests {
             (
                 "jev_cli/tests.rs",
                 "every_builtin_definition_is_read_without_running_a_judgment",
-                "`zo jev definition` answers from the built-in words; only `learning` and `rules` read the config home",
+                "`zo jev definition` serializes the event contract without reading the config home",
             ),
             ("jev_cli/tests.rs", "every_builtin_editor_exports_typed_questions_and_criteria", "the same `zo jev definition`"),
         ];

@@ -4736,12 +4736,12 @@
                   <input type="checkbox" role="switch" id="jev-enabled" data-jev-switch />
                   <span>
                     <span class="settings-label" data-i18n="settings.judgment.use">판단 사용</span>
-                    <span class="settings-row-desc model-switch-about" data-i18n="settings.judgment.useAbout">켜면 모든 폴더에서 선택한 모델로 요청과 화면 글을 보낼 수 있습니다. 끄면 판단 요청을 보내지 않습니다.</span>
+                    <span class="settings-row-desc model-switch-about" data-i18n="settings.judgment.useAbout">처음 켜면 모든 폴더에서 등록한 판단에 선택한 입력을 보낼 수 있습니다. 껐다 켜도 기존 폴더 제한은 유지됩니다.</span>
                   </span>
                 </label>
               </div>
             </div>
-            <p class="settings-row-desc model-judgment-about" data-i18n="settings.models.judgmentAbout">판단 사용을 켜면 모든 폴더에서 선택한 모델로 요청과 화면 글을 보낼 수 있습니다. 새 판단은 저장한 뒤 기록만 합니다. 결과를 확인하고 개별 판단을 켜세요.</p>
+            <p class="settings-row-desc model-judgment-about" data-i18n="settings.models.judgmentAbout">등록한 판단만 선택한 모델을 사용합니다. 새 판단은 기록을 확인한 뒤 개별적으로 켜세요.</p>
             <div class="settings-notice settings-notice--row settings-jev-partial" data-jev-partial hidden>
               <span class="settings-jev-partial-said" data-jev-partial-said></span>
               <button class="btn" type="button" data-jev-everywhere data-i18n="settings.typesafe.everyFolder">모든 폴더에서 사용</button>
@@ -5231,7 +5231,7 @@
           <div data-jev-feature="custom">
             <span data-jev-name data-i18n="settings.typesafe.custom">내가 만든 판단</span>
             <span data-jev-summary data-i18n="settings.typesafe.customSummary">질문, 시점, 모델에 보낼 입력을 직접 정합니다. 저장하면 결과만 기록하고, 개별 판단을 켜면 기준을 통과한 답을 에이전트에 전달할 수 있습니다.</span>
-            <p data-jev-hint data-i18n="settings.typesafe.customHint">선택한 입력만 질문과 기준에 더해 보냅니다. 요청은 2,000자, 마지막 답은 4,000자, 도구 결과는 16 KiB, 수정 경로는 32개까지입니다. 명령 직전에는 명령 1,000자, 실행 폴더, 요청 첫 줄 400자까지 보냅니다. 직접 호출은 맥락과 항목 최대 50개를 각각 2,000자까지 보냅니다. 비밀로 보이는 줄은 저장할 때 거절하고 보내기 전에도 가립니다. 시간당 한도는 개별·전체에 모두 적용됩니다. 판단을 켜도 명령을 실행하거나 승인하지 않습니다.</p>
+            <p data-jev-hint data-i18n="settings.typesafe.customHint">선택한 입력만 질문과 기준에 더해 보냅니다. 요청은 {{task}}자, 마지막 답은 {{reply}}자, 도구 결과는 {{evidence}} KiB, 수정 경로는 {{paths}}개까지입니다. 명령 직전에는 명령 {{command}}자, 실행 폴더, 요청 첫 줄 {{firstLine}}자까지 보냅니다. 직접 호출은 맥락과 항목 최대 {{items}}개를 각각 {{item}}자까지 보냅니다. 비밀로 보이는 줄은 저장할 때 거절하고 보내기 전에도 가립니다. 시간당 한도는 개별·전체에 모두 적용됩니다. 판단을 켜도 명령을 실행하거나 승인하지 않습니다.</p>
           </div>
           <div data-jev-feature="notify">
             <span data-jev-name data-i18n="settings.typesafe.notify">알림 보낼지 판단</span>
@@ -5312,6 +5312,7 @@
           <span data-jev-input="command" data-i18n="jev.custom.input.command">명령</span>
           <span data-jev-input="cwd" data-i18n="jev.custom.input.cwd">실행 폴더</span>
           <span data-jev-input="context" data-i18n="jev.custom.input.context">에이전트가 넘긴 맥락</span>
+          <span data-jev-input="attachments" data-i18n="jev.custom.input.attachments">직접 지정한 파일 원본 (가림 없이 전송)</span>
           <span data-jev-input="items" data-i18n="jev.custom.input.items">에이전트가 넘긴 항목</span>
           <span data-jev-field="name" data-i18n="jev.custom.field.name">이름</span>
           <span data-jev-field="question" data-i18n="jev.custom.field.question">질문</span>
@@ -10347,7 +10348,7 @@
     <div class="scrim scrim--above jev-custom-scrim" id="jev-builtin-scrim" hidden>
       <section class="jev-custom-drawer" role="dialog" aria-modal="true" aria-labelledby="jev-builtin-title">
         <div class="jev-custom-drawer-head">
-          <h2 class="jev-custom-drawer-title" id="jev-builtin-title" data-i18n="jev.builtin.editTitle">기본 결정 수정</h2>
+          <h2 class="jev-custom-drawer-title" id="jev-builtin-title" data-i18n="jev.builtin.editTitle">연결한 판단 편집</h2>
           <button class="btn" id="jev-builtin-close" type="button" data-i18n="app.close">닫기</button>
         </div>
         <form class="jev-custom-form" id="jev-builtin-form" autocomplete="off" aria-busy="false">
@@ -10374,7 +10375,6 @@
         </form>
         <div class="jev-custom-foot">
           <p class="jev-custom-unsaved" id="jev-builtin-unsaved" role="status" hidden data-i18n="jev.custom.unsaved">저장하지 않은 내용이 있습니다. 한 번 더 닫으면 버립니다.</p>
-          <button class="btn jev-custom-foot-delete" id="jev-builtin-reset" type="button" data-i18n="jev.builtin.reset">기본값 불러오기</button>
           <button class="btn" id="jev-builtin-cancel" type="button" data-i18n="app.cancel">취소</button>
           <button class="btn btn--primary" id="jev-builtin-save" type="button" data-i18n="app.save">저장</button>
         </div>

@@ -273,7 +273,7 @@ pub fn report_with_recent(
     offset_s: i64,
     recent: usize,
 ) -> Vec<SeatReport> {
-    read_ledgers(&runtime::default_config_home(), roots, sessions, settings, now_ms, offset_s, recent).seats
+    read_ledgers::<false>(&runtime::default_config_home(), roots, sessions, settings, now_ms, offset_s, recent).seats
 }
 
 /// The JSON report uses the same index and ledger snapshot for the custom
@@ -288,7 +288,7 @@ pub fn dashboard(
     recent: usize,
 ) -> (Vec<SeatReport>, Vec<DecisionReport>) {
     let home = runtime::default_config_home();
-    let snapshot = read_ledgers(&home, roots, sessions, settings, now_ms, offset_s, recent);
+    let snapshot = read_ledgers::<true>(&home, roots, sessions, settings, now_ms, offset_s, recent);
     let decisions = custom_reports(&home, snapshot.entries, &snapshot.custom_rows, now_ms, offset_s);
     (snapshot.seats, decisions)
 }
@@ -299,7 +299,7 @@ struct LedgerSnapshot {
     custom_rows: Vec<Value>,
 }
 
-fn read_ledgers(
+fn read_ledgers<const REGISTERED_ONLY: bool>(
     config_home: &Path,
     roots: &[PathBuf],
     sessions: Option<&Path>,
@@ -312,6 +312,16 @@ fn read_ledgers(
     let mut custom_rows = Vec::new();
     let mut seats = Vec::with_capacity(JEV_USES.len());
     for seat in &JEV_USES {
+        if REGISTERED_ONLY {
+            let keep = if seat.id == CUSTOM_DECISIONS.id {
+                !entries.is_empty()
+            } else {
+                settings.is_some_and(|root| seat.registered_in(root))
+            };
+            if !keep {
+                continue;
+            }
+        }
         let (mut row, rows) = one_with(seat, roots, sessions, settings, now_ms, offset_s, recent);
         if seat.id == CUSTOM_DECISIONS.id {
             row.mode = custom_mode(&entries, row.mode);
@@ -632,17 +642,10 @@ fn one_with(
     let agreement_week = summary::agreement_rows(version.marks.iter().copied(), week_since_ms);
     let not_compared_week = summary::not_compared_words(version.marks.iter().copied(), week_since_ms);
     let askers_week = summary::askers_since(version.rows.iter().copied(), week_since_ms);
-    // A proxy can serve the same model name at a different price. Only the
-    // published Decisions endpoint has the catalog's Google list rate.
-    let google_decisions = provider.as_ref().is_some_and(|provider| {
-        provider.kind == judgment_provider::ProviderKind::Remote
-            && provider.protocol == judgment_provider::Protocol::GeminiDecisions
-            && provider.model.starts_with("gemini-decision-")
-            && provider.request_url() == "https://generativelanguage.googleapis.com/v1beta/decisions"
-    });
+    let listed = provider.as_ref().is_some_and(judgment_provider::Provider::uses_listed_route);
     let asked_model = provider.map_or_else(String::new, |provider| provider.model);
     let billed = summary::summarize(&rows, week_since_ms);
-    let cost_usd = ((uses_jev || google_decisions) && billed.unmetered_requests == 0)
+    let cost_usd = (listed && billed.unmetered_requests == 0)
         .then(|| cost_of(billed.input_tokens, &asked_model))
         .flatten();
     let asked_toward_judgment = version.asked();

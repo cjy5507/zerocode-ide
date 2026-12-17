@@ -653,7 +653,7 @@ fn every_request_goes_through_the_door_and_the_door_answers_for_it() {
     let folder = tempfile::tempdir().expect("a folder");
     let workspace = folder.path().to_string_lossy().into_owned();
     let settings = door::JevSettings {
-        decisions: std::collections::BTreeMap::new(),
+        decisions: crate::jev::fixtures::asking(),
         enabled: true,
         workspaces: vec![workspace.clone()],
         daily_requests: None,

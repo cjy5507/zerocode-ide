@@ -79,6 +79,7 @@ nix = { version = "0.29", features = ["fs", "poll", "process", "signal", "term"]
 rustix = { version = "1", default-features = false, features = ["std", "termios"] }
 
 [dev-dependencies]
+zerocode-core = { path = "../../../crates/zerocode-core", features = ["test-support"] }
 session-corpus = { path = "../session-corpus" }
 mock-anthropic-service = { path = "../mock-anthropic-service" }
 tempfile.workspace = true

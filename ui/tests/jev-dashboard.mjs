@@ -311,12 +311,13 @@ export function jevDashboardFixture(real = null) {
     // core's, so the page can only have read them from here.
     hourlyAllMost: 270, askWhen: { wordsMost: 30, wordCharsMost: 48 },
     actFrom: { least: 0.55, most: 0.9 }, actFromDefault: 0.75,
+    inputLimits: { task: 123, reply: 345, evidence: 4, paths: 12, command: 111, firstLine: 222, items: 33, item: 456 },
     kinds: ["yes_no", "choice", "score"],
     points: [
       { at: "turn_start", inputs: ["task"] },
       { at: "turn_end", inputs: ["task", "final_text", "evidence", "edited_paths"] },
       { at: "before_command", inputs: ["command", "cwd", "task"] },
-      { at: "agent_asks", inputs: ["context", "items"] },
+      { at: "agent_asks", inputs: ["context", "items", "attachments"] },
     ],
     modes: modes.filter((choice) => !choice.automatic),
   };
@@ -353,6 +354,8 @@ export function jevDashboardFixture(real = null) {
     // Every seat's comparison sample floor, the use table's
     // (`JevUse::agreement_rows_wanted`, a judgment window's worth).
     switches: seats.map((id) => ({ id, setting: id, mode: builtin.saved[id]?.deleted ? "off" : (builtin.saved[id]?.mode ?? modeOf[id]),
+      registered: id !== rules.feature && !builtin.saved[id]?.deleted && (!builtin.empty || !!builtin.saved[id]),
+      registerable: ![rules.feature, "loop_verdict"].includes(id),
       decision: builtin.saved[id], modes, written: true, agreementRowsWanted: 20 })),
     classifier: { setting: "autoClassifier", mode: "probed", probes: true, gates: seats[0],
       modes: [{ mode: "probed", runs: true, markers: false, probes: true }] },
@@ -366,7 +369,7 @@ export function jevDashboardFixture(real = null) {
       { id: "placement", type: "choice", instructions: "어디서 작업하나요?", criteria: { tab: { what: "새 탭", examples: ["검토"] }, split: "옆에서 작업" }, dynamicOptions: true },
     ] : [{ id: "n*", type: "score", instructions: "기본 판단 질문", criteria: ["낮음", "보통", "높음", "매우 높음"], contextual: true }],
     dynamic: false, mode: builtin.saved[id]?.mode ?? modeOf[id],
-    defaultMode: modeOf[id], modes, nameMax: 80, questionMax: 4_000, legacyQuestionMax: 2_000, criteriaMax: 8_000,
+    registered: !builtin.saved[id]?.deleted && (!builtin.empty || !!builtin.saved[id]), modes, nameMax: 80, questionMax: 4_000, legacyQuestionMax: 2_000, criteriaMax: 8_000,
   });
   window.__ANSWER__.update_builtin_decision = ({ id, action, expected, draft }) => {
     builtin.calls.push({ id, action, expected: structuredClone(expected), draft: structuredClone(draft) });
@@ -375,12 +378,11 @@ export function jevDashboardFixture(real = null) {
     if (JSON.stringify(before) !== JSON.stringify(expected)) throw { message: "builtin_decision_changed" };
     // A deleted decision stays deleted: the backend refuses save and reset on it, and restore on any.
     if (before.deleted && (action === "save" || action === "reset")) throw { message: "builtin_decision_deleted" };
-    if (action === "save") {
+    if (action === "save" || action === "register") {
       const next = structuredClone(draft);
       if ((next.question || next.criteria || Object.keys(next.questions ?? {}).length) && (next.question !== (before.question ?? null) || next.criteria !== (before.criteria ?? null) || JSON.stringify(next.questions ?? {}) !== JSON.stringify(before.questions ?? {}))) next.mode = "shadow";
       builtin.saved[id] = next;
     } else if (action === "delete") builtin.saved[id] = { deleted: true };
-    else if (action === "reset") delete builtin.saved[id];
     else throw { message: "builtin_decision_action" };
     return settings();
   };
@@ -396,11 +398,10 @@ export function jevDashboardFixture(real = null) {
     window.__JEV__.asks.push(args ?? {});
     return jevReading(args, seats.map((id) => numbers(id, args)));
   };
-  // The switch's door, as the core presses it: on is every folder and every
-  // seat at its recommendation, off is nothing in use.
+  // The all-folders action is distinct from resuming a paused registration.
   window.__ANSWER__.set_jev_enabled = (args) => {
     window.__JEV__.pressed.push(args.on);
-    Object.assign(jev, args.on ? { on: true, everywhere: true, folders: 0 } : { on: false });
+    Object.assign(jev, args.on && args.everywhere ? { on: true, everywhere: true, folders: 0 } : { on: args.on });
     return settings();
   };
   const canonical = (value) => (Array.isArray(value) ? value.map(canonical)
@@ -2279,16 +2280,15 @@ export async function testJevConnection(browser, origin, ok) {
         none: !none.hidden, title: none.querySelector(".jev-none-title").textContent,
         conditions: [...none.querySelectorAll(".jev-none-conditions li")].map((one) => one.textContent),
         registered: view.querySelector('[data-jev-stat="registered"] dd').textContent,
-        calibration: [...view.querySelectorAll(".jev-connection-item")].at(-1)?.textContent ?? "",
+        empty: view.hasAttribute("data-jev-blank") && !view.querySelector(".jev-summary").getClientRects().length,
         toast: [...document.querySelectorAll(".toast")].map((one) => one.textContent).join("|"),
         link: !view.querySelector("[data-jev-connection]").hidden,
       };
     });
     ok("deleting them all goes through each feature's own door, and the page says what a feature needs to come back",
       cleared.deletes === registered && cleared.others === 0 && cleared.rows === 0 && !cleared.table && !cleared.foot
-        && cleared.none && cleared.title === "등록된 기능이 없습니다" && cleared.conditions.length === 4
-        && cleared.conditions[2].includes("800 ms") && cleared.registered === "0" && cleared.link
-        && cleared.calibration === "○보정 — 기능이 없어 아직 잴 것이 없습니다" && cleared.toast.includes(`기능 ${registered}개를 지웠습니다`),
+        && cleared.none && cleared.title === "등록한 판단이 없습니다" && cleared.conditions.length === 0 && cleared.registered === "0" && cleared.link
+        && cleared.empty && cleared.toast.includes(`기능 ${registered}개를 지웠습니다`),
       JSON.stringify(cleared));
     await page.screenshot({ path: join(EVIDENCE_DIR, "jev-dashboard-cleared.png") });
     ok("the connection and the deleted page raise no renderer fault", faults.length === 0, faults.join(" | "));
@@ -3370,14 +3370,13 @@ export async function testJevCustomDecisions(browser, origin, ok) {
       initial.checked === 0 && initial.disabled && !initial.invalid && initial.details === false && initial.settings
         && initial.scope?.includes(String(rules.hourlyDefault)) && initial.scope.includes("동의한 모든 폴더"),
       JSON.stringify(initial));
-    await press("#jev-custom-form [data-jev-custom-sample]");
-    await checked();
+    const first = { name: "릴리스 노트가 필요한가", question: "이번 턴의 변경이 사용자에게 보이는 동작을 바꿨나요?", yes: "보이는 동작이 바뀌었다", no: "바뀌지 않았다" };
+    await fill(first);
     const example = await page.evaluate(jevDraftRoundTrip);
-    ok("the example fills just the question and criteria, answer edits and input restrictions survive a round trip",
+    ok("user-entered answers and input restrictions survive a round trip",
       example.filled && example.kept && example.narrowed && example.back && !example.writes,
       JSON.stringify(example));
-    const first = { name: "릴리스 노트가 필요한가", question: "이번 턴의 변경이 사용자에게 보이는 동작을 바꿨나요?", yes: "보이는 동작이 바뀌었다", no: "바뀌지 않았다" };
-    const firstChecked = await fill(first);
+    const firstChecked = await checked();
     const previewed = await page.evaluate(() => ({
       line: el("jev-custom-form")?.querySelector("[data-jev-custom-line]")?.textContent.trim() ?? null,
       lastLine: window.__JEV__.custom.lines.at(-1) ?? "",
@@ -3447,6 +3446,18 @@ export async function testJevCustomDecisions(browser, origin, ok) {
 
     await press("#jev-view [data-jev-custom-new]");
     await drawerOpen();
+    const originalId = await page.evaluate(() => window.__JEV__.custom.store.decisions[0].draft.id);
+    await page.locator("#jev-custom-form [data-jev-copy]").selectOption(originalId);
+    await checked();
+    const copy = await page.evaluate(() => {
+      const form = el("jev-custom-form");
+      const draft = jevCustomDraftOf(form);
+      return { draft, disabled: el("jev-custom-save").disabled, writes: window.__JEV__.custom.saves.length };
+    });
+    ok("reusing a saved decision needs a new name and keeps the original independent",
+      !copy.draft.id && !copy.draft.name && copy.disabled && copy.writes === 1
+        && copy.draft.question === first.question && copy.draft.answer.yes === first.yes
+        && copy.draft.maxPerHour === sent.maxPerHour && copy.draft.folders === sent.folders, JSON.stringify(copy));
     const secret = { name: "명령 점검", question: "명령이 저장소 밖을 건드리나요?\nAuthorization: Bearer abc\n답은 예나 아니오로", yes: "건드린다", no: "건드리지 않는다" };
     const secretChecked = await fill(secret);
     const refused = await page.evaluate(() => {
@@ -3857,6 +3868,8 @@ export async function testJevCustomDecisions(browser, origin, ok) {
     await page.locator('#jev-custom-form [name="at"][value="agent_asks"]').check();
     await checked();
     const atAgent = await groupSeen();
+    ok("an on-demand decision requires an explicit opt-in for files",
+      !await page.locator('#jev-custom-form [name="reads"][value="attachments"]').isChecked());
     const savesBeforeAgent = await page.evaluate(() => window.__JEV__.custom.saves.length);
     await press("#jev-custom-save");
     await drawerClosed();
@@ -4255,8 +4268,16 @@ export async function testJevBuiltinDecisions(browser, origin, ok) {
       await page.locator("#jev-builtin-save").click();
       await page.waitForFunction(() => document.getElementById("jev-builtin-scrim").hidden);
     };
+    await page.evaluate(() => {
+      const { builtin } = window.__JEV__;
+      for (const id of ["recall", "command_guard", "placement"]) {
+        const fields = window.__ANSWER__.builtin_decision_definition({ id }).questions;
+        builtin.saved[id] = { questions: Object.fromEntries(fields.map(({ id, type, instructions, criteria, contextual }) =>
+          [id, { type, instructions, criteria, ...(contextual ? { contextual } : {}) }])) };
+      }
+    });
     await open();
-    ok("the built-in editor loads the shipped question and criteria", await page.locator('[data-jev-question-instructions="n*"]').inputValue() === "기본 판단 질문"
+    ok("the linked editor loads the registered question and criteria", await page.locator('[data-jev-question-instructions="n*"]').inputValue() === "기본 판단 질문"
       && await page.locator('[data-jev-question-criterion="0"]').inputValue() === "낮음"
       && await page.locator('[data-jev-question="n*"]').innerText().then((text) => text.includes("Score")));
     await page.locator("#jev-builtin-name").fill("바꾼 위키 판단");
@@ -4309,15 +4330,17 @@ export async function testJevBuiltinDecisions(browser, origin, ok) {
     await page.setViewportSize({ width: 1280, height: 860 });
     await page.locator("#jev-builtin-cancel").click();
     await open();
-    await page.locator("#jev-builtin-reset").click();
-    await save();
-    await open();
-    ok("loading and saving defaults restores the shipped question", await page.locator('[data-jev-question-instructions="n*"]').inputValue() === "기본 판단 질문"
-      && await page.evaluate(() => !window.__JEV__.builtin.saved.recall));
+    ok("reopening reads the saved question with no reset to a shipped prompt",
+      !await page.locator("#jev-builtin-reset").count()
+        && await page.locator('[data-jev-question-instructions="n*"]').inputValue() === saved.questions["n*"].instructions);
     await page.locator("#jev-builtin-cancel").click();
 
     // Deleting is final: the row, its name and any way back are gone, and turning every feature on again changes nothing.
     const gone = "stall";
+    await page.evaluate(async (id) => {
+      window.__JEV__.builtin.saved[id] = { name: "직접 등록한 상태 진단", mode: "on" };
+      paintTypeSafe(await invoke("typesafe_settings"));
+    }, gone);
     const goneName = await page.evaluate((id) => jevSeatName(id), gone);
     if (!await page.locator(`#jev-view [data-jev-builtin-delete="${gone}"]`).count()) await page.locator("#jev-view .jev-fold").click();
     await page.locator(`#jev-view [data-jev-builtin-delete="${gone}"]`).click();
@@ -4422,6 +4445,18 @@ export async function testJevBuiltinDecisions(browser, origin, ok) {
       return { deleted: say(id).includes(name), kept: say(other).includes(jevSeatName(other)) };
     }, { id: gone, name: goneName, other: "recall" });
     ok("the settings line on the last request does not name a deleted decision, and still names a kept one", !lastRequest.deleted && lastRequest.kept, JSON.stringify(lastRequest));
+    await page.locator("#jev-view [data-jev-register]").selectOption(gone);
+    await page.waitForFunction(() => !el("jev-builtin-name").disabled);
+    ok("a fresh event registration has no previous wording and no preset question",
+      await page.evaluate(() => !el("jev-builtin-name").value && el("jev-builtin-save").disabled
+        && [...el("jev-builtin-form").querySelectorAll("textarea")].every((field) => !field.value)));
+    await page.locator("#jev-builtin-name").fill("새 연결");
+    await page.locator("#jev-builtin-form [data-jev-question-instructions]").fill("이 작업의 상태를 평가하세요.");
+    const levels = page.locator("#jev-builtin-form [data-jev-question-criterion]");
+    for (let index = 0; index < await levels.count(); index++) await levels.nth(index).fill(`사용자 기준 ${index + 1}`);
+    await save();
+    ok("the new binding starts recording and has no restore action", await page.evaluate((id) =>
+      window.__JEV__.builtin.saved[id]?.mode === "shadow" && window.__JEV__.builtin.calls.at(-1).action === "register", gone));
     await open("command_guard");
     await page.locator('#jev-builtin-form [data-jev-input-preview] > summary').click();
     await page.waitForSelector('[data-preview-type="noul"]');
@@ -4434,8 +4469,8 @@ export async function testJevBuiltinDecisions(browser, origin, ok) {
     await irreversible.locator('[data-jev-question-criterion="true"]').fill("복원할 방법이 없는 경우");
     await save();
     const noul = await page.evaluate(() => window.__JEV__.builtin.saved.command_guard);
-    ok("editing one Noul criterion leaves its neighboring question on defaults", noul.questions.irreversible.criteria.true === "복원할 방법이 없는 경우"
-      && !Object.hasOwn(noul.questions, "outside") && noul.question === null && noul.criteria === null);
+    ok("editing one Noul criterion keeps its neighboring registered criteria", noul.questions.irreversible.criteria.true === "복원할 방법이 없는 경우"
+      && noul.questions.outside.criteria.true === "밖을 바꾼다" && noul.question === null && noul.criteria === null);
     await open("placement");
     await page.locator('#jev-builtin-form [data-jev-input-preview] > summary').click();
     await page.waitForSelector('[data-preview-type="choice"]');
@@ -4449,27 +4484,28 @@ export async function testJevBuiltinDecisions(browser, origin, ok) {
     await save();
     const chosen = await page.evaluate(() => window.__JEV__.builtin.saved.placement.questions.placement);
     ok("a structured Choice description stays JSON in the saved draft", chosen.type === "choice"
-      && chosen.criteria.tab.what === "함께 보기" && chosen.criteria.tab.examples[0] === "비교" && !Object.hasOwn(chosen.criteria, "split"));
+      && chosen.criteria.tab.what === "함께 보기" && chosen.criteria.tab.examples[0] === "비교" && chosen.criteria.split === "옆에서 작업");
     await open("placement");
     await tab.fill("{");
     ok("invalid structured content cannot be saved", await page.locator("#jev-builtin-save").isDisabled());
-    await page.locator("#jev-builtin-reset").click();
-    await save();
-    await page.evaluate(() => { window.__JEV__.builtin.saved.recall = { question: "이전 공통 지침", criteria: "이전 공통 기준" }; });
+    await page.locator("#jev-builtin-cancel").click();
+    await page.locator("#jev-builtin-cancel").click();
+    await page.evaluate(() => {
+      const { builtin } = window.__JEV__;
+      const [{ id, type, instructions, criteria, contextual }] = window.__ANSWER__.builtin_decision_definition({ id: "recall" }).questions;
+      builtin.saved.recall = { question: "이전 공통 지침", criteria: "이전 공통 기준", questions: { [id]: { type, instructions, criteria, contextual } } };
+    });
     await open();
-    ok("legacy common instructions stay visible and are not reinterpreted as typed questions", await page.locator("#jev-builtin-question").inputValue() === "이전 공통 지침"
+    ok("legacy guidance and registered question stay distinct", await page.locator("#jev-builtin-question").inputValue() === "이전 공통 지침"
       && await page.locator('[data-jev-question-instructions="n*"]').inputValue() === "기본 판단 질문");
-    ok("the legacy prompt keeps its old bound while typed instructions fit the shipped wording", await page.locator("#jev-builtin-question").getAttribute("maxlength") === "2000"
+    ok("legacy and typed fields keep their own bounds", await page.locator("#jev-builtin-question").getAttribute("maxlength") === "2000"
       && await page.locator('[data-jev-question-instructions="n*"]').getAttribute("maxlength") === "4000");
-    await page.locator("#jev-builtin-reset").click();
-    await save();
-    await open();
     await page.locator("#jev-builtin-name").fill("저장 실패 초안");
     await page.evaluate(() => { window.__JEV__.builtin.failNext = true; });
     await page.locator("#jev-builtin-save").click();
     await page.waitForSelector("#jev-builtin-status.is-error");
     ok("a failed built-in save preserves the open draft and persisted state", await page.locator("#jev-builtin-name").inputValue() === "저장 실패 초안"
-      && await page.evaluate(() => !window.__JEV__.builtin.saved.recall));
+      && await page.evaluate(() => window.__JEV__.builtin.saved.recall.question === "이전 공통 지침"));
     await page.evaluate(() => { window.__JEV__.builtin.saved.recall = { name: "다른 창의 수정" }; });
     await page.locator("#jev-builtin-save").click();
     await page.waitForFunction(() => document.getElementById("jev-builtin-status").textContent.includes("다른 창"));

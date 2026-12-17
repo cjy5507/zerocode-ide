@@ -201,12 +201,9 @@ async function loadJevNumbers({ recent = jevViewsShowing() } = {}) {
  * table: one command (`set_jev_enabled`), one state (`typesafeState.jev`),
  * and every surface that wears the switch painted from it here. */
 
-/* Turn Jev on or off from any surface that wears the switch: on consents
- * every folder and preserves saved choices; other features use their recommended mode. Off sends
- * nothing. The card's own step runner, so a refused press is said the same
- * way wherever it was made. */
-function setJevEnabled(on) {
-  return runKeyCardStep(JUDGMENT_SWITCH_CARD, () => invoke("set_jev_enabled", { on }), (state) => {
+/* Only the separate all-folders action widens an existing scope. */
+function setJevEnabled(on, everywhere = false) {
+  return runKeyCardStep(JUDGMENT_SWITCH_CARD, () => invoke("set_jev_enabled", { on, everywhere }), (state) => {
     const words = jevEnabledSaid(state);
     jevSayStatus(words);
     return words;
@@ -216,9 +213,7 @@ function setJevEnabled(on) {
 /* What a press did, in the words of where Jev now stands. */
 function jevEnabledSaid(state) {
   return state.jev?.on
-    ? (state.switches?.some((row) => row.decision)
-      ? t("jev.builtin.turnedOn", "켰습니다. 저장한 결정 설정과 삭제 상태를 유지합니다.")
-      : t("settings.typesafe.turnedOn", "켰습니다. 모든 폴더에서 기능마다 권장 설정으로 판단을 요청합니다."))
+    ? t("settings.typesafe.turnedOn", "켰습니다. 등록한 판단의 사용 방식을 유지합니다.")
     : t("settings.typesafe.turnedOffAll", "껐습니다. 아무것도 보내지 않습니다.");
 }
 
@@ -685,13 +680,14 @@ function paintJevStandings(root = document) {
   const heldOf = new Map((jevNumbers ?? []).map((held) => [held.id, held]));
   const rows = [];
   for (const seat of typesafeState.switches ?? []) {
-    if (seat.decision?.deleted) continue;
+    if (!seat.registered && !(seat.id === jevCustomRules()?.feature && jevCustom?.decisions?.length)) continue;
     const choice = jevSeatChoice(typesafeState, seat.id);
     const held = heldOf.get(seat.id);
     if (!choice?.asks || !held || !jevZoAsks(seat, held)) continue;
     rows.push({ seat, held, status: jevSeatStatus(held, choice) });
   }
   rows.sort((a, b) => JEV_STANDING_ORDER.indexOf(a.status) - JEV_STANDING_ORDER.indexOf(b.status));
+  holder.hidden = !rows.length && jevNumbers !== null;
   const note = holder.querySelector("[data-jev-standings-note]");
   if (note) {
     note.hidden = rows.length > 0;
@@ -755,7 +751,7 @@ function buildJevView() {
 
   const heading = jevNode("div", "jev-heading",
     jevText("jev.title", "의사결정 모델", "h1", "jev-title"),
-    jevText("jev.about", "기능별로 AI에게 판단을 몇 번 맡겼고, 얼마나 정확했고, 자동 적용까지 무엇이 남았는지 보여 줍니다.", "p", "jev-about"));
+    jevText("jev.about", "필요한 판단을 등록하고 모델의 응답과 적용 결과를 확인하세요.", "p", "jev-about"));
   const freshness = jevNode("span", "jev-freshness");
   freshness.setAttribute("role", "status");
   const refresh = jevText("jev.refresh", "새로 고침", "button", "btn jev-refresh");
@@ -785,7 +781,7 @@ function buildJevView() {
   // The settings card's switch, worn over the table (§6.1).
   const mirror = jevSwitchMirror();
   if (mirror) {
-    mirror.querySelector("[data-jev-switch-row]")?.append(jevCustomGuide());
+    mirror.querySelector("[data-jev-switch-row]")?.append(jevCustomGuide(), jevLinkPicker());
     root.append(mirror);
   }
 
@@ -819,7 +815,7 @@ function buildJevView() {
     holder.dataset.group = group;
     return holder;
   };
-  summary.append(stat("registered", jevText("jev.stat.registered", "등록된 기능", "dt"), "states"));
+  summary.append(stat("registered", jevText("jev.stat.registered", "등록한 판단", "dt"), "states"));
   for (const state of JEV_STATUSES.filter((one) => one.counted)) {
     // A state whose chip has a second word (`leftOn`) is counted under that
     // word too, before it, in its tone (`jevStripStatus`).
@@ -897,11 +893,11 @@ function jevBuildDrawer() {
   // compared nothing, reason by reason.
   const whyHead = jevNode("p", "jev-drawer-text");
   whyHead.dataset.jevWhyHead = "";
-  const fixed = jevText("jev.builtin.editable", "기본 결정도 수정하거나 삭제할 수 있습니다. 수정한 질문·판단 기준은 이 결정에 적용됩니다.", "p", "jev-drawer-fixed");
+  const fixed = jevText("jev.builtin.editable", "이 이벤트에 연결한 질문과 기준을 편집하거나 삭제할 수 있습니다.", "p", "jev-drawer-fixed");
   fixed.dataset.jevDrawerFixed = "";
   const drawer = jevNode("aside", "jev-drawer", head,
     jevNode("p", "jev-drawer-summary"), fixed,
-    jevText("jev.drawer.written", "설정 파일에 이 기능만 따로 정해 두어 스위치를 따르지 않습니다. 스위치를 다시 켜면 권장 설정으로 돌아갑니다.", "p", "jev-drawer-written"),
+    jevText("jev.drawer.written", "이 판단에 저장한 사용 방식은 전체 스위치를 껐다 켜도 유지됩니다.", "p", "jev-drawer-written"),
     part("why", "jev.drawer.why", "자동 적용 판정", jevNode("dl", "jev-drawer-facts"), whyHead, jevNode("ol", "jev-judgment")),
     part("days", "jev.drawer.days", "날마다", jevNode("div", "jev-days-picture"), jevNode("p", "jev-days-short"),
       jevNode("div", "jev-days-strip"), jevNode("div", "jev-days-legend"),
@@ -1018,7 +1014,7 @@ function jevConnectionItems(state, check, registered) {
   // itself first: nothing below it was asked.
   const unnamed = failure !== null && jevTokenRow(failure) === null;
   if (!done) {
-    if (check?.pending || state.jev?.on) items.push(item("wait", t("jev.connection.checking", "확인 중…")));
+    if (check?.pending) items.push(item("wait", t("jev.connection.checking", "확인 중…")));
   } else if (family === "reach") {
     items.push(item("no", t("jev.connection.unreached", "서버에 닿지 못했습니다 — {{why}}. 주소와 사내망·VPN 연결을 확인하세요.", { why: jevFailureSaid(failure) })));
   } else if (family === "key") {
@@ -1071,9 +1067,7 @@ function jevConnectionItems(state, check, registered) {
       ? item("part", t("jev.connection.alias", "모델 이름 — 응답한 모델은 {{model}}입니다. 고른 이름이 별칭이면 뒤의 모델이 바뀔 때 정확도 기록이 섞이니, 실제 모델로 고정하세요.", { model: answered }))
       : item("ok", t("jev.connection.named", "모델 이름 — 고른 이름 그대로 답함")));
   }
-  items.push(registered > 0
-    ? item("wait", t("jev.connection.calibrationRows", "보정 — 기능마다 정확도는 아래 표에서 봅니다"))
-    : item("wait", t("jev.connection.calibrationNone", "보정 — 기능이 없어 아직 잴 것이 없습니다")));
+  if (registered) items.push(item("wait", t("jev.connection.calibrationRows", "보정 — 기능마다 정확도는 아래 표에서 봅니다")));
   return items;
 }
 
@@ -1115,7 +1109,8 @@ function paintJevConnection(view, registered, heldOf) {
   jevSay(section.querySelector(".jev-connection-model"), name || "—");
   jevSay(section.querySelector(".jev-connection-place"), [place ? t(place.key, place.word) : "", state.providerConnectionName].filter(Boolean).join(" · "));
   jevSay(section.querySelector(".jev-connection-way"), judgmentWayWords(provider.protocol));
-  const items = jevConnectionItems(state, check, registered.length);
+  const count = registered.length + (jevCustom?.decisions?.length ?? 0);
+  const items = !count && !check ? [] : jevConnectionItems(state, check, count);
   section.querySelector(".jev-connection-checks").replaceChildren(...items.map((one) => {
     const mark = jevNode("span", "jev-mark", document.createTextNode({ ok: "✓", no: "✕", part: "△", wait: "○" }[one.mark]));
     mark.dataset.mark = one.mark;
@@ -1134,12 +1129,12 @@ function paintJevConnection(view, registered, heldOf) {
   }));
   const misses = items.filter((one) => one.mark === "no");
   const stateLine = section.querySelector(".jev-connection-state");
-  const tone = !check || check.pending ? "wait"
+  const tone = !check ? "idle" : check.pending ? "wait"
     : jevFailureFamily(check.failure) ? "halt"
       : misses.length ? "wait" : "ready";
   section.dataset.tone = tone;
   stateLine.dataset.tone = tone;
-  jevSay(stateLine, !check && !state.jev?.on
+  jevSay(stateLine, !check && (!state.jev?.on || !count)
     ? t("settings.standing.unchecked", "확인 안 됨")
     : !check || check.pending
     ? t("jev.connection.stateChecking", "확인 중")
@@ -1166,7 +1161,7 @@ function paintJevConnection(view, registered, heldOf) {
   section.querySelector("[data-jev-connection-check]").disabled = Boolean(check?.pending);
   // Opening an editor with decisions off is local. A manual connection
   // check remains available before enabling the model.
-  if (state.jev?.on && !check && !jevConnection?.pending && jevViewsShowing()) void jevCheckConnection();
+  if (state.jev?.on && count && !check && !jevConnection?.pending && jevViewsShowing()) void jevCheckConnection();
 }
 
 /* Open settings where the selected connection's judgment protocol is edited. */
@@ -1186,31 +1181,50 @@ function jevOpenJudgmentFormat() {
 
 /* ---- no features, and the foot of the table ---- */
 
-const JEV_CONDITIONS = Object.freeze([
-  { key: "jev.none.where", word: "실제로 일하는 곳에서 묻는다 — Claude Code · Codex · zo 어디서 일해도 같은 길로" },
-  { key: "jev.none.road", word: "답이 무언가를 바꾸는 길이 있다 — 에이전트에게 한 줄, 실행 전 확인, 사람에게 가는 알림" },
-  { key: "jev.none.time", word: "기다리는 시간 안에 답한다 — 훅에서 묻는 기능은 {{wall}} ms 안" },
-  { key: "jev.none.graded", word: "맞았는지 나중 결과로 잰다 — 지금 규칙보다 나을 때만 적용" },
-]);
+function jevOption(label, value) {
+  const option = document.createElement("option");
+  option.value = value;
+  option.textContent = label;
+  return option;
+}
+
+function jevLinkPicker() {
+  const select = jevNode("select", "btn jev-link-picker");
+  select.dataset.jevRegister = "";
+  select.hidden = true;
+  select.addEventListener("change", () => {
+    const id = select.value;
+    select.value = "";
+    if (id) void openJevBuiltinEditor(id, select, true);
+  });
+  return select;
+}
+
+function paintJevLinks(view, registered) {
+  const select = view.querySelector("[data-jev-register]");
+  if (!select) return;
+  const available = (typesafeState?.switches ?? []).filter((row) => row.registerable && !registered.includes(row.id));
+  select.hidden = !available.length;
+  if (select.hidden || !jevMoved(select, jevLanguage(), ...available.map((row) => row.id))) return;
+  const label = t("jev.link.select", "IDE 이벤트 연결");
+  select.setAttribute("aria-label", label);
+  select.replaceChildren(jevOption(label, ""), ...available.map((row) => jevOption(jevBuiltinDefaultName(row.id), row.id)));
+}
 
 function jevBuildNone() {
   const part = jevNode("section", "jev-none",
-    jevText("jev.none.title", "등록된 기능이 없습니다", "h2", "jev-none-title"),
-    jevText("jev.none.about", "기능은 아래 네 조건을 갖춘 것만 하나씩, 처음에는 기록만으로 다시 넣습니다. 판단 모델이 잘 이어졌는지는 위의 연결 점검에서 봅니다.", "p", "jev-none-about"),
-    jevNode("ol", "jev-none-conditions"));
+    jevText("jev.none.title", "등록한 판단이 없습니다", "h2", "jev-none-title"),
+    jevText("jev.none.about", "새 판단에서 질문과 기준을 정하세요. 저장한 뒤 기록을 확인하고 적용할 수 있습니다.", "p", "jev-none-about"));
   part.dataset.jevNone = "";
   part.hidden = true;
   return part;
 }
 
 function paintJevNone(view, registered) {
-  const part = view.querySelector("[data-jev-none]");
-  part.hidden = registered.length > 0;
+  const empty = jevCustom && registered.length + jevCustom.decisions.length === 0;
+  view.toggleAttribute("data-jev-blank", Boolean(empty));
+  view.querySelector("[data-jev-none]").hidden = !empty;
   view.querySelector(".jev-table-wrap").hidden = registered.length === 0;
-  if (part.hidden) return;
-  const wall = Number.isFinite(typesafeState?.hookWallMs) ? jevCount(typesafeState.hookWallMs) : "—";
-  part.querySelector(".jev-none-conditions").replaceChildren(...JEV_CONDITIONS.map((one) =>
-    jevNode("li", "", document.createTextNode(t(one.key, one.word, { wall })))));
 }
 
 function jevBuildTableFoot() {
@@ -1236,13 +1250,11 @@ function paintJevTableFoot(view, registered) {
 /* The built-in features the table names now: every seat but the person's own
  * decisions' row, and none deleted. */
 function jevRegistered() {
-  const order = (typesafeState?.switches ?? []).map((row) => row.id);
-  return order.filter((id) => id !== jevCustomRules()?.feature && !jevBuiltinSaved(id).deleted);
+  return (typesafeState?.switches ?? [])
+    .filter((row) => row.registered && !row.decision?.deleted && row.id !== jevCustomRules()?.feature)
+    .map((row) => row.id);
 }
 
-/* 「기능 전부 삭제」: one question for every feature and decision, each then
- * deleted through its own door — the records go with each, and nothing
- * brings one back. */
 function openJevDeleteAll(opener) {
   const ids = jevRegistered();
   const customs = [...(jevCustom?.decisions ?? [])];
@@ -1303,7 +1315,7 @@ function wireJevView(host) {
     void setJevEnabled(event.target.checked);
   });
   host.querySelector("[data-jev-everywhere]")?.addEventListener("click", () => {
-    void setJevEnabled(true);
+    void setJevEnabled(true, true);
   });
   host.querySelector(".jev-scope-switch").addEventListener("click", (event) => {
     const choice = event.target.closest("[data-jev-scope-choice]");
@@ -1625,6 +1637,7 @@ const JEV_MS_PER_SECOND = 1_000;
  * from the constant it is held to (`wallMs`, t-45961) rather than written
  * into five catalogs. Nothing for a row that names none. */
 function jevHintVars(row) {
+  if (row && row.id === jevCustomRules()?.feature) return jevCustomBounds(jevCustomRules());
   const wall = row?.wallMs;
   return Number.isFinite(wall) ? { seconds: String(wall / JEV_MS_PER_SECOND) } : {};
 }
@@ -2698,14 +2711,13 @@ function jevAgreementWords(held, standing) {
 function paintJevView(view) {
   wireJevView(view);
   const switches = typesafeState?.switches ?? [];
-  const numbers = jevNumbers ?? [];
-  const order = switches.length > 0 ? switches.map((row) => row.id) : numbers.map((row) => row.id);
+  const linked = jevRegistered();
+  const numbers = (jevNumbers ?? []).filter((row) => linked.includes(row.id)
+    || (row.id === jevCustomRules()?.feature && jevCustom?.decisions?.length));
   const heldOf = new Map(numbers.map((one) => [one.id, one]));
-  const builtIn = order.filter((id) => id !== jevCustomRules()?.feature && !jevBuiltinSaved(id).deleted);
-  // A feature zo did not count stands with its dashes, never folded: only a
-  // count of nothing says a feature was not used.
-  const unused = builtIn.filter((id) => heldOf.get(id)?.week.rows === 0);
-  const inUse = jevActivityOrder(builtIn.filter((id) => !unused.includes(id)), heldOf);
+  paintJevLinks(view, linked);
+  const unused = linked.filter((id) => heldOf.get(id)?.week.rows === 0);
+  const inUse = jevActivityOrder(linked.filter((id) => !unused.includes(id)), heldOf);
   const body = view.querySelector("[data-jev-rows]");
   jevNameColumns(view);
   const head = jevHeadModel(numbers);
@@ -2736,13 +2748,13 @@ function paintJevView(view) {
   paintJevSwitches(view);
   paintJevScope(view);
   paintJevCaption(view, numbers);
-  paintJevSummary(view, builtIn, heldOf);
-  paintJevConnection(view, builtIn, heldOf);
-  paintJevNone(view, builtIn);
-  paintJevTableFoot(view, builtIn);
+  paintJevSummary(view, linked, heldOf);
+  paintJevConnection(view, linked, heldOf);
+  paintJevNone(view, linked);
+  paintJevTableFoot(view, linked);
   paintJevFreshness(view);
   // A feature the table no longer names has no drawer to stand open.
-  const open = builtIn.includes(jevDrawerSeat) ? jevDrawerSeat : null;
+  const open = linked.includes(jevDrawerSeat) ? jevDrawerSeat : null;
   paintJevDrawer(view, open, open === null ? null : heldOf.get(open) ?? null);
 }
 
@@ -3345,7 +3357,8 @@ function paintJevSummary(view, registered, heldOf) {
   };
   const counted = jevSummed(registered, heldOf);
   const sum = (read) => counted.reduce((total, held) => total + read(held), 0);
-  said("registered", jevCount(registered.length));
+  const custom = jevCustom?.decisions ?? [];
+  said("registered", jevCount(registered.length + custom.length));
   said("week", counted.length ? jevCount(sum((held) => held.week.rows)) : "—");
   // A provider with a price says the week's cost; one with none — a model
   // on this computer or on the person's own server — its input tokens.
@@ -3364,6 +3377,12 @@ function paintJevSummary(view, registered, heldOf) {
   // week changed nothing under 「켜짐」, beside 「기록만」 (`jevStripStatus`).
   const standing = registered.map((id) => jevStripStatus(heldOf.get(id) ?? null, jevSeatChoice(typesafeState, id),
     jevSeat(typesafeState ?? {}, id)));
+  for (const kept of custom) {
+    const choice = jevCustomRules()?.modes.find((mode) => mode.mode === kept.mode);
+    const held = jevDecisionNumbers?.find((one) => one.id === kept.draft.id && one.definition === kept.version);
+    if (!choice?.asks) continue;
+    standing.push(!held?.week?.rows ? "rest" : !choice.applies ? "recording" : held.week.applied > 0 ? "applying" : JEV_LEFT_ON);
+  }
   for (const name of [JEV_LEFT_ON, ...JEV_STATUSES.filter((one) => one.counted).map((one) => one.status)]) {
     said(name, jevCount(standing.filter((status) => status === name).length));
   }
@@ -3497,6 +3516,7 @@ function jevCustomGuidance(kept) {
 
 function jevCustomBounds(rules) {
   return {
+    ...Object.fromEntries(Object.entries(rules.inputLimits ?? {}).map(([key, value]) => [key, jevCount(value)])),
     nameMax: jevCount(rules.nameMaxChars), questionMax: jevCount(rules.questionMaxChars),
     meaningMax: jevCount(rules.meaningMaxChars), optionsLeast: jevCount(rules.options.least),
     optionsMost: jevCount(rules.options.most), hourlyLeast: jevCount(rules.hourly.least),
@@ -3920,8 +3940,13 @@ function paintJevCustomAsks(row, kept) {
     // out of the example even when the decision's display name contains it.
     const name = /^[\p{L}\p{N}_][\p{L}\p{N} ._-]*$/u.test(kept.draft.name) ? kept.draft.name
       : t("jev.custom.nameLegend", "이름");
-    const input = kept.draft.reads.includes("context") ? "--context" : "--item";
-    const example = jevNode("code", "jev-custom-invocation", document.createTextNode(`zo jev decide "${name}" ${input} "…" --json`));
+    const reads = kept.draft.reads;
+    const args = ['zo jev decide "' + name + '"'];
+    if (reads.includes("context")) args.push('--context "…"');
+    if (reads.includes("items")) args.push(kept.draft.answer.kind === "score" ? '--rank --item "…" --item "…"' : '--item "…"');
+    if (reads.includes("attachments")) args.push('--attachment "…"');
+    args.push("--json");
+    const example = jevNode("code", "jev-custom-invocation", document.createTextNode(args.join(" ")));
     parts = [chip(t("jev.custom.asksAgent", "에이전트가 부를 때마다"), "always"), example];
   } else if (words.length > 0) {
     const rest = words.slice(JEV_CUSTOM_WORDS_SHOWN);
@@ -4057,7 +4082,7 @@ function jevCustomBlank(rules) {
   const folder = jevCustomWorkspace();
   return {
     id: null, name: "", question: "", answer: jevCustomBlankAnswer(rules.kinds[0], rules), at: point.at,
-    reads: [...point.inputs], folders: folder ? [folder] : null, actFrom: rules.actFromDefault, maxPerHour: rules.hourlyDefault,
+    reads: point.inputs.filter((input) => input !== "attachments"), folders: folder ? [folder] : null, actFrom: rules.actFromDefault, maxPerHour: rules.hourlyDefault,
   };
 }
 
@@ -4169,7 +4194,7 @@ function jevCustomFormOf(form, draft, rules, askWhen = {}) {
   const hint = jevFeature(rules.feature)?.hint;
   const reads = jevCustomGroup("reads", jevText("jev.custom.readsLegend", "읽는 입력", "legend"),
     jevNode("details", "jev-custom-preview", jevText("jev.custom.readsAbout", "어떤 내용을 보내나요?", "summary"),
-      hint ? jevText(hint.key, hint.source, "p", "jev-custom-about-line") : jevCustomModelLine()));
+      hint ? jevCustomAbout(hint.key, hint.source) : jevCustomModelLine()));
   const actFrom = document.createElement("input");
   actFrom.type = "range";
   actFrom.name = "actFrom";
@@ -4196,9 +4221,15 @@ function jevCustomFormOf(form, draft, rules, askWhen = {}) {
   line.dataset.jevCustomLine = "";
   const questions = jevNode("pre", "jev-custom-questions");
   questions.dataset.jevCustomQuestions = "";
-  const sample = jevText("jev.custom.fillExample", "예시로 채우기", "button", "settings-jev-link");
-  sample.type = "button";
-  sample.dataset.jevCustomSample = "";
+  const copy = jevNode("select", "btn jev-link-picker");
+  copy.dataset.jevCopy = "";
+  const saved = jevCustom?.decisions ?? [];
+  copy.hidden = Boolean(jevCustomDrawer?.kept) || !saved.length || Boolean(draft.question);
+  if (!copy.hidden) {
+    const label = t("jev.custom.copy", "기존 판단에서 시작");
+    copy.setAttribute("aria-label", label);
+    copy.append(jevOption(label, ""), ...saved.map(({ draft }) => jevOption(draft.name, draft.id)));
+  }
   const when = jevCustomAskWhenGroup(askWhen, rules);
   const limits = jevNode("details", "jev-custom-fold",
     jevNode("summary", "", jevText("jev.custom.limits", "입력·폴더·호출 조건"), jevNode("span", "jev-custom-limits")),
@@ -4222,7 +4253,7 @@ function jevCustomFormOf(form, draft, rules, askWhen = {}) {
   form.replaceChildren(jevNode("div", "jev-custom-context", jevCustomModelLine(), help), notice, refusals,
     jevCustomGroup("name", jevText("jev.custom.nameLegend", "이름", "legend"),
       jevCustomAbout("jev.custom.nameAbout", "목록에 표시할 이름 · 최대 {{nameMax}}자"),
-      jevNode("div", "jev-custom-naming", name, sample)),
+      jevNode("div", "jev-custom-naming", name, copy)),
     points, acts,
     jevCustomGroup("question", jevText("jev.custom.questionLegend", "질문", "legend"),
       jevCustomAbout("jev.custom.questionAbout", "비밀번호나 키를 빼고 적으세요. 최대 {{questionMax}}자입니다."), question),
@@ -4262,7 +4293,6 @@ function jevCustomAnswerFields(form, answer, rules) {
       jevNode("div", "jev-custom-pair",
         jevNode("label", "jev-custom-label", jevText("jev.custom.yesMeans", "「예」의 뜻"), area("yes", answer.yes)),
         jevNode("label", "jev-custom-label", jevText("jev.custom.noMeans", "「아니오」의 뜻"), area("no", answer.no))));
-    jevCustomExamples(form, answer.kind);
     return;
   }
   const named = answer.kind === "choice";
@@ -4305,39 +4335,6 @@ function jevCustomAnswerFields(form, answer, rules) {
       : jevCustomAbout("jev.custom.levelsAbout", "가장 낮은 단계부터 각 단계가 무엇을 뜻하는지 적습니다. {{optionsLeast}}~{{optionsMost}}단계, 뜻은 각 {{meaningMax}}자까지입니다."),
     jevNode("ol", "jev-custom-options", ...rows), add);
   jevCustomOptionsCounted(form, rules);
-  jevCustomExamples(form, answer.kind);
-}
-
-function jevCustomExamples(form, kind) {
-  const hints = kind === "choice" ? {
-    name: [{ key: "jev.custom.example.choice", source: "요청 분류" }],
-    question: [{ key: "jev.custom.example.choiceQuestion", source: "이 요청에서 먼저 할 일은 무엇인가요?" }],
-    option_name: [{ key: "jev.custom.example.optionName", source: "코드 수정" }, { key: "jev.custom.example.inspect", source: "원인 조사" }],
-    meaning: [{ key: "jev.custom.example.optionMeaning", source: "기능을 추가하거나 바꾸는 요청" }, { key: "jev.custom.example.inspectMeaning", source: "문제의 원인을 찾는 요청" }],
-  } : kind === "score" ? {
-    name: [{ key: "jev.custom.example.score", source: "수정 난이도" }],
-    question: [{ key: "jev.custom.example.scoreQuestion", source: "요청을 구현하는 난이도는 어느 정도인가요?" }],
-    level: [{ key: "jev.custom.example.level", source: "한 파일의 작은 수정" }, { key: "jev.custom.example.complex", source: "여러 파일의 동작이나 구조 변경" }],
-  } : {
-    name: [{ key: "jev.custom.example.name", source: "추가 확인 필요" }],
-    question: [{ key: "jev.custom.example.yesNoQuestion", source: "작업 전에 사용자에게 더 물어볼 정보가 있나요?" }],
-    yes: [{ key: "jev.custom.example.yes", source: "목표나 필수 조건이 빠져 있어 확인이 필요함" }],
-    no: [{ key: "jev.custom.example.no", source: "목표와 조건이 분명해 바로 진행할 수 있음" }],
-  };
-  for (const [name, examples] of Object.entries(hints)) {
-    form.querySelectorAll(`[name="${name}"]`).forEach((node, index) => {
-      if (!examples[index]) return;
-      const { key, source } = examples[index];
-      node.dataset.i18nPlaceholder = key;
-      node.dataset.i18nSourceplaceholder = source;
-      node.placeholder = t(key, source);
-    });
-  }
-}
-
-function jevCustomCanFill(form) {
-  return !jevCustomDrawer?.kept && form.elements.namedItem("at").value === "turn_start"
-    && [...form.querySelectorAll("[name='name'], textarea, [name='option_name']")].every((field) => !field.value && field.placeholder);
 }
 
 function jevCustomOptionsCounted(form, rules) {
@@ -4588,6 +4585,16 @@ function jevCustomEdited(event) {
   const form = el("jev-custom-form");
   const rules = jevCustomRules();
   const target = event.target;
+  if (target.matches("[data-jev-copy]")) {
+    const source = jevCustom?.decisions.find((row) => row.draft.id === target.value);
+    if (!source || drawer.kept || drawer.opened !== jevCustomDrawerState(form)) return;
+    const draft = { ...structuredClone(source.draft), id: null, name: "" };
+    jevCustomFormOf(form, draft, rules, source.askWhen);
+    form.elements.namedItem("name").focus();
+    jevCustomCheckSoon();
+    return;
+  }
+  form.querySelector("[data-jev-copy]").hidden = true;
   target.dataset.visited = "true";
   drawer.warned = false;
   el("jev-custom-unsaved").hidden = true;
@@ -4607,7 +4614,7 @@ function jevCustomEdited(event) {
     const holder = form.querySelector("[data-jev-custom-field='reads']");
     drawer.inputs.set(holder.dataset.point, [...holder.querySelectorAll("input:checked")].map((box) => box.value));
     const point = rules.points.find((one) => one.at === target.value);
-    jevCustomPointFields(form, target.value, drawer.inputs.get(target.value) ?? point.inputs, rules);
+    jevCustomPointFields(form, target.value, drawer.inputs.get(target.value) ?? point.inputs.filter((input) => input !== "attachments"), rules);
   }
   if (target.name === "actFrom") target.value = String(Math.round(Number(target.value) * 100) / 100);
   if (["at", "actFrom", "maxPerHour", "reads", "folder", "folders"].includes(target.name)) jevCustomFieldsShown(form);
@@ -4615,14 +4622,6 @@ function jevCustomEdited(event) {
 }
 
 function jevCustomOptionPressed(event) {
-  if (event.target.closest("[data-jev-custom-sample]") && jevCustomDrawer) {
-    const form = el("jev-custom-form");
-    if (!jevCustomCanFill(form)) return;
-    for (const node of form.querySelectorAll("[data-i18n-placeholder]:not([name='askWhen'])")) node.value = node.placeholder;
-    form.elements.namedItem("question").focus();
-    jevCustomEdited({ target: form.elements.namedItem("question") });
-    return;
-  }
   const word = event.target.closest("[data-jev-custom-word-add], [data-jev-custom-word-remove]");
   if (word && jevCustomDrawer) {
     jevCustomWordPressed(word);
@@ -4660,7 +4659,7 @@ function jevCustomCheckSoon(after = JEV_CUSTOM_CHECK_MS) {
   form.querySelector("[data-jev-custom-field='line']").hidden = true;
   form.querySelector("[data-jev-custom-questions]").closest("details").hidden = true;
   el("jev-custom-fix").hidden = true;
-  form.querySelector("[data-jev-custom-sample]").hidden = !jevCustomCanFill(form);
+  form.querySelector("[data-jev-copy]").hidden = true;
   paintJevInputPreview(form);
   drawer.wanted += 1;
   const wanted = drawer.wanted;
@@ -4892,13 +4891,13 @@ function jevBuiltinFailure(error) {
   const token = error?.message ?? String(error);
   const words = {
     builtin_decision_changed: t("jev.builtin.changed", "다른 창에서 이 결정을 바꿨습니다. 닫고 다시 열어 최신 내용을 확인하세요."),
-    builtin_decision_missing: t("jev.builtin.missing", "이 기본 결정을 찾지 못했습니다. 목록을 새로 읽어 주세요."),
-    builtin_decision_definition_unavailable: t("jev.builtin.unavailable", "기본 질문을 불러오지 못했습니다. 앱과 zo를 업데이트한 뒤 다시 열어 주세요."),
+    builtin_decision_missing: t("jev.builtin.missing", "이벤트를 찾지 못했습니다. 목록을 새로 읽어 주세요."),
+    builtin_decision_definition_unavailable: t("jev.builtin.unavailable", "이벤트 형식을 읽지 못했습니다. 앱과 zo를 업데이트한 뒤 다시 열어 주세요."),
     builtin_decision_credential: t("jev.builtin.credential", "질문이나 기준에 비밀번호·키로 보이는 내용이 있습니다. 지운 뒤 저장하세요."),
     builtin_decision_name: t("jev.builtin.invalidName", "이름이 비어 있거나 너무 깁니다. 입력 칸의 길이 제한을 확인하세요."),
     builtin_decision_question: t("jev.builtin.invalidQuestion", "질문이 비어 있거나 너무 깁니다. 입력 칸의 길이 제한을 확인하세요."),
     builtin_decision_criteria: t("jev.builtin.invalidCriteria", "판단 기준이 비어 있거나 너무 깁니다. 입력 칸의 길이 제한을 확인하세요."),
-    builtin_decision_question_schema: t("jev.question.schemaChanged", "저장된 문항과 현재 앱의 유형·보기가 맞지 않습니다. 기본값을 불러온 뒤 다시 수정하세요."),
+    builtin_decision_question_schema: t("jev.question.schemaChanged", "저장한 문항과 이벤트 형식이 달라졌습니다. 내용을 확인한 뒤 새로 등록하세요."),
     builtin_decision_question_content: t("jev.question.invalidContent", "질문·보기의 내용이나 길이를 확인하세요."),
     builtin_decision_options: t("jev.question.invalidOptions", "선택한 유형에 맞는 보기와 단계가 필요합니다."),
     builtin_decision_deleted: t("jev.builtin.deletedFinal", "지운 결정은 고치거나 되돌릴 수 없습니다. 목록을 새로 읽어 주세요."),
@@ -4971,11 +4970,12 @@ function jevQuestionValue(label, value, cap) {
   area.className = "jev-custom-area"; area.rows = 3;
   area.value = typeof value === "string" ? value : JSON.stringify(value, null, 2);
   area.maxLength = cap;
+  area.required = true;
   const format = document.createElement("select");
   format.className = "jev-custom-input";
   format.setAttribute("aria-label", t("jev.question.formatFor", "{{name}}의 내용 형식", { name: label }));
   for (const [key, words] of [["text", t("jev.question.text", "텍스트")], ["json", t("jev.question.json", "구조화된 JSON")]]) {
-    const option = document.createElement("option"); option.value = key; option.textContent = words; format.append(option);
+    format.append(jevOption(words, key));
   }
   format.value = typeof value === "string" ? "text" : "json";
   let previous = format.value;
@@ -5012,15 +5012,15 @@ function buildJevBuiltinQuestions() {
   const editor = jevBuiltinEditor;
   const definition = editor.definition;
   editor.fields = [];
-  const saved = editor.reset ? {} : (definition.saved?.questions ?? {});
+  const saved = editor.creating ? {} : (definition.saved?.questions ?? {});
   editor.unmatched = Object.keys(saved).some((id) => !(definition.questions ?? []).some((question) => question.id === id));
   if (editor.unmatched) {
-    el("jev-builtin-status").textContent = t("jev.question.schemaChanged", "저장된 문항과 현재 앱의 유형·보기가 맞지 않습니다. 기본값을 불러온 뒤 다시 수정하세요.");
+    el("jev-builtin-status").textContent = t("jev.question.schemaChanged", "저장한 문항과 이벤트 형식이 달라졌습니다. 내용을 확인한 뒤 새로 등록하세요.");
     el("jev-builtin-status").classList.add("is-error");
-  } else if (editor.reset) { el("jev-builtin-status").textContent = ""; el("jev-builtin-status").classList.remove("is-error"); }
+  }
   el("jev-builtin-questions").replaceChildren(...(definition.questions ?? []).map((question, index) => {
     const edit = saved[question.id];
-    const instructions = jevQuestionValue(t("jev.custom.questionLegend", "질문"), edit ? edit.instructions : question.instructions, definition.questionMax);
+    const instructions = jevQuestionValue(t("jev.custom.questionLegend", "질문"), edit?.instructions ?? "", definition.questionMax);
     instructions.area.dataset.jevQuestionInstructions = question.id;
     const criteria = question.type === "score" ? (edit?.criteria ?? question.criteria)
       : { ...(question.criteria ?? {}), ...(edit?.criteria ?? {}) };
@@ -5030,11 +5030,11 @@ function buildJevBuiltinQuestions() {
         ? key === "true" ? t("jev.custom.yesMeans", "「예」의 뜻") : t("jev.custom.noMeans", "「아니오」의 뜻")
         : question.type === "score" ? t("jev.question.level", "{{count}}단계 · 점수 {{score}}", { count: Number(key) + 1, score: key })
           : t("jev.question.option", "보기 · {{key}}", { key });
-      const field = jevQuestionValue(label, criteria[key] ?? null, definition.criteriaMax);
+      const field = jevQuestionValue(label, edit?.criteria?.[key] ?? "", definition.criteriaMax);
       field.area.dataset.jevQuestionCriterion = key;
       return { key, ...field };
     });
-    const help = jevText("jev.question.fixed", "기본 결정은 앱이 사용하는 답의 유형·보기 키·단계 순서를 유지합니다. 질문과 각 보기의 설명을 수정할 수 있습니다.", "p", "jev-custom-about-line");
+    const help = jevText("jev.question.fixed", "이벤트가 사용하는 답 형식과 순서를 유지합니다.", "p", "jev-custom-about-line");
     const heading = jevNode("legend", "", document.createTextNode(t("jev.question.number", "문항 {{count}} · {{type}}", { count: index + 1, type: jevQuestionType(question.type) })));
     const group = jevNode("fieldset", "jev-custom-field jev-builtin-question", heading,
       jevNode("code", "jev-custom-about-line", document.createTextNode(question.id)), help, instructions.node, ...fields.map((field) => field.node));
@@ -5068,12 +5068,11 @@ function jevBuiltinQuestionDraft() {
     const entries = row.criteria.map((field) => [field.key, field.read()]);
     if (!instructions.valid || entries.some(([, field]) => !field.valid)) return null;
     const original = row.question;
+    const filled = (value) => typeof value === "string" ? Boolean(value.trim()) : value && Object.keys(value).length;
+    if (!filled(instructions.value) || entries.some(([, field]) => !filled(field.value))) return null;
     const criteria = original.type === "score" ? entries.map(([, field]) => field.value)
-      : Object.fromEntries(entries.filter(([key, field]) => !jevQuestionSame(field.value, original.criteria?.[key] ?? null)).map(([key, field]) => [key, field.value]));
-    const changedCriteria = original.type === "score" ? !jevQuestionSame(criteria, original.criteria) : Object.keys(criteria).length > 0;
-    if (!jevQuestionSame(instructions.value, original.instructions) || changedCriteria) {
-      questions[original.id] = { type: original.type, instructions: instructions.value, criteria, ...(original.contextual ? { contextual: true } : {}) };
-    }
+      : Object.fromEntries(entries.map(([key, field]) => [key, field.value]));
+    questions[original.id] = { type: original.type, instructions: instructions.value, criteria, ...(original.contextual ? { contextual: true } : {}) };
   }
   return questions;
 }
@@ -5084,7 +5083,6 @@ function jevBuiltinRaw() {
     question: el("jev-builtin-question").value,
     criteria: el("jev-builtin-criteria").value,
     mode: jevBuiltinEditor?.mode ?? "",
-    reset: Boolean(jevBuiltinEditor?.reset),
     questions: (jevBuiltinEditor?.fields ?? []).map((row) => [row.instructions, ...row.criteria].map((field) => [field.format.value, field.area.value])),
   };
 }
@@ -5094,12 +5092,11 @@ function jevBuiltinDraft() {
   if (!editor?.definition) return null;
   const raw = jevBuiltinRaw();
   const questions = jevBuiltinQuestionDraft();
-  if (!questions) return null;
-  const changed = (text, original) => text.trim() && text.trim() !== original.trim() ? text.trim() : null;
+  if (!questions || !raw.name.trim() || (editor.definition.dynamic && !raw.question.trim())) return null;
   return {
-    name: changed(raw.name, editor.defaultName),
-    question: changed(raw.question, ""),
-    criteria: changed(raw.criteria, ""),
+    name: raw.name.trim(),
+    question: raw.question.trim() || null,
+    criteria: raw.criteria.trim() || null,
     questions,
     mode: raw.mode,
     deleted: false,
@@ -5113,7 +5110,7 @@ function paintJevBuiltinEditor() {
   const ready = Boolean(editor.definition);
   const draft = jevBuiltinDraft();
   const prior = editor.definition?.saved ?? {};
-  const changedQuestion = ready && draft && !editor.reset && (draft.question !== (prior.question ?? null) || draft.criteria !== (prior.criteria ?? null) || !jevQuestionSame(draft.questions, prior.questions ?? {}));
+  const changedQuestion = editor.creating || (ready && draft && (draft.question !== (prior.question ?? null) || draft.criteria !== (prior.criteria ?? null) || !jevQuestionSame(draft.questions, prior.questions ?? {})));
   const edited = Boolean(draft?.question || draft?.criteria || Object.keys(draft?.questions ?? {}).length);
   const choices = editor.definition?.modes ?? [];
   const recording = choices.find((choice) => choice.asks && !choice.applies && !choice.automatic) ?? choices[0];
@@ -5121,7 +5118,7 @@ function paintJevBuiltinEditor() {
   el("jev-builtin-recording").hidden = !edited && !changedQuestion;
   for (const button of el("jev-builtin-mode").querySelectorAll("button")) {
     const choice = choices.find((choice) => choice.mode === button.dataset.mode);
-    button.hidden = edited && Boolean(choice?.automatic);
+    button.hidden = Boolean(choice?.automatic);
     button.disabled = editor.busy || (changedQuestion && button.dataset.mode !== recording?.mode);
     const checked = button.dataset.mode === editor.mode;
     button.setAttribute("aria-checked", String(checked));
@@ -5132,22 +5129,25 @@ function paintJevBuiltinEditor() {
   }
   for (const control of el("jev-builtin-questions").querySelectorAll("textarea, select")) control.disabled = !ready || editor.busy;
   el("jev-builtin-form").setAttribute("aria-busy", String(!ready || editor.busy));
-  el("jev-builtin-reset").disabled = !ready || editor.busy;
   el("jev-builtin-save").disabled = !ready || !draft || editor.unmatched || editor.busy || JSON.stringify(jevBuiltinRaw()) === editor.opened;
   el("jev-builtin-close").disabled = editor.busy;
   el("jev-builtin-cancel").disabled = editor.busy;
 }
 
-async function openJevBuiltinEditor(id, opener) {
-  const editor = { id, opener, definition: null, busy: false, reset: false, mode: "", opened: "", warned: false, defaultName: jevBuiltinDefaultName(id) };
+async function openJevBuiltinEditor(id, opener, creating = false) {
+  const editor = { id, opener, definition: null, busy: false, creating, mode: "", opened: "", warned: false, defaultName: jevBuiltinDefaultName(id) };
   jevBuiltinEditor = editor;
+  say(el("jev-builtin-title"), () => creating
+    ? t("jev.link.create", "{{event}} 판단 등록", { event: editor.defaultName })
+    : t("jev.builtin.editTitle", "연결한 판단 편집"));
+  say(el("jev-builtin-save"), () => creating ? t("jev.custom.saveRecording", "기록만으로 저장") : t("app.save", "저장"));
   const preview = el("jev-builtin-form").querySelector("[data-jev-input-preview]");
   if (preview) preview.open = false;
   for (const name of ["name", "question", "criteria"]) el(`jev-builtin-${name}`).value = "";
   el("jev-builtin-mode").replaceChildren();
   el("jev-builtin-questions").replaceChildren();
   el("jev-builtin-legacy").hidden = true;
-  el("jev-builtin-help").textContent = t("jev.builtin.loading", "기본 질문과 저장한 내용을 읽는 중…");
+  el("jev-builtin-help").textContent = t("jev.builtin.loading", "이벤트 형식과 저장한 판단을 읽는 중…");
   el("jev-builtin-status").textContent = "";
   el("jev-builtin-status").classList.remove("is-error");
   el("jev-builtin-unsaved").hidden = true;
@@ -5156,19 +5156,21 @@ async function openJevBuiltinEditor(id, opener) {
   try {
     const definition = await invoke("builtin_decision_definition", { id });
     if (jevBuiltinEditor !== editor) return;
-    if (definition.saved?.deleted) {
+    if (creating ? definition.registered : !definition.registered || definition.saved?.deleted) {
       // Another window deleted it after this list was drawn: nothing opens,
       // the person is told, and the list is drawn again without the row.
       jevBuiltinEditor = null;
       hideModal(el("jev-builtin-scrim"));
-      toast(jevBuiltinFailure(new Error("builtin_decision_deleted")), "halt");
+      toast(jevBuiltinFailure(new Error(creating ? "builtin_decision_changed" : "builtin_decision_deleted")), "halt");
       try { paintTypeSafe(await invoke("typesafe_settings")); } catch { /* the next poll draws it */ }
       return;
     }
     editor.definition = definition;
     editor.mode = definition.mode;
-    const saved = definition.saved ?? {};
-    for (const [name, value, cap] of [["name", saved.name ?? editor.defaultName, definition.nameMax],
+    const saved = creating ? {} : (definition.saved ?? {});
+    el("jev-builtin-name").required = true;
+    el("jev-builtin-question").required = definition.dynamic;
+    for (const [name, value, cap] of [["name", saved.name ?? (creating ? "" : editor.defaultName), definition.nameMax],
       ["question", saved.question ?? "", definition.legacyQuestionMax ?? definition.questionMax], ["criteria", saved.criteria ?? "", definition.criteriaMax]]) {
       const input = el(`jev-builtin-${name}`);
       input.value = value;
@@ -5176,8 +5178,8 @@ async function openJevBuiltinEditor(id, opener) {
     }
     buildJevBuiltinQuestions();
     el("jev-builtin-help").textContent = definition.dynamic
-      ? t("jev.builtin.dynamic", "작업마다 전달되는 질문을 사용합니다. 여기에 적은 질문·기준을 공통 판단 지침으로 적용하며, 비워 두면 작업의 질문을 따릅니다.")
-      : t("jev.question.help", "실제로 보내는 문항과 유형별 보기입니다. 바꾼 내용은 해당 문항에만 적용되며, 기본값 불러오기로 원래 질문과 보기를 복원할 수 있습니다.");
+      ? t("jev.builtin.dynamic", "이벤트에서 받은 내용을 평가할 공통 질문을 입력하세요.")
+      : t("jev.question.help", "이름, 질문, 각 답변의 기준을 입력하세요. 저장하면 먼저 기록만 합니다.");
     el("jev-builtin-mode").replaceChildren(...definition.modes.map((choice) => {
       const button = document.createElement("button");
       button.type = "button";
@@ -5225,7 +5227,7 @@ async function saveJevBuiltinEditor() {
   paintJevBuiltinEditor();
   el("jev-builtin-status").textContent = "";
   try {
-    await changeJevBuiltin(editor.id, editor.reset ? "reset" : "save", editor.definition.saved ?? {}, draft);
+    await changeJevBuiltin(editor.id, editor.creating ? "register" : "save", editor.definition.saved ?? {}, draft);
     editor.busy = false;
     if (jevBuiltinEditor === editor) closeJevBuiltinEditor({ saved: true });
   } catch (error) {
@@ -5277,13 +5279,13 @@ el("jev-builtin-scrim").addEventListener("mousedown", (event) => {
 el("jev-builtin-form").addEventListener("submit", (event) => { event.preventDefault(); void saveJevBuiltinEditor(); });
 el("jev-builtin-form").addEventListener("input", () => {
   if (!jevBuiltinEditor) return;
-  jevBuiltinEditor.reset = false; jevBuiltinEditor.warned = false;
+  jevBuiltinEditor.warned = false;
   el("jev-builtin-unsaved").hidden = true; paintJevBuiltinEditor();
 });
 el("jev-builtin-mode").addEventListener("click", (event) => {
   const button = event.target.closest("[data-mode]");
   if (!button || button.disabled || !jevBuiltinEditor) return;
-  jevBuiltinEditor.mode = button.dataset.mode; jevBuiltinEditor.reset = false;
+  jevBuiltinEditor.mode = button.dataset.mode;
   paintJevBuiltinEditor();
 });
 el("jev-builtin-mode").addEventListener("keydown", (event) => {
@@ -5293,14 +5295,4 @@ el("jev-builtin-mode").addEventListener("keydown", (event) => {
   event.preventDefault();
   const next = choices[(choices.indexOf(document.activeElement) + step + choices.length) % choices.length];
   next.focus(); next.click();
-});
-el("jev-builtin-reset").addEventListener("click", () => {
-  const editor = jevBuiltinEditor;
-  if (!editor?.definition || editor.busy) return;
-  el("jev-builtin-name").value = editor.defaultName;
-  el("jev-builtin-question").value = "";
-  el("jev-builtin-criteria").value = "";
-  editor.mode = editor.definition.defaultMode; editor.reset = true; editor.warned = false;
-  buildJevBuiltinQuestions();
-  el("jev-builtin-unsaved").hidden = true; paintJevBuiltinEditor();
 });

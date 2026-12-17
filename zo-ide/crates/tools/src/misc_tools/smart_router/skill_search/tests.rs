@@ -91,7 +91,7 @@ fn zo_jev_summary_counts_the_skill_seat_from_its_own_ledger() {
     let report = super::super::jev_summary::report(
         &roots,
         None,
-        Some(&json!({"smart": {SKILLS.setting: "shadow"}})),
+        Some(&zerocode_core::jev::fixtures::selected(json!({"smart": {SKILLS.setting: "shadow"}}))),
         1_700_000_002_000,
         0,
     );
@@ -870,7 +870,7 @@ fn the_suggestion_asks_nothing_where_its_person_turned_the_search_off() {
     let own = ask(&[(SKILLS.setting, JevMode::Off.key()), (SKILL_SUGGESTION.setting, JevMode::Auto.key())]);
     assert!(own.0 && own.1 >= 1 && own.2 >= 1, "the suggestion's own auto asks: {own:?}");
     let neither = ask(&[]);
-    assert!(neither.0 && neither.1 >= 1 && neither.2 >= 1, "neither word: asked as before the split: {neither:?}");
+    assert_eq!(neither, (false, 0, 0), "no registration");
 }
 
 /// A managed server whose provider refused the suggestion's answer says why

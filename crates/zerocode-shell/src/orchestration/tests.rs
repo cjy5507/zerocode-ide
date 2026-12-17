@@ -7010,12 +7010,12 @@ impl StoppedWorker {
         let settings = home.path().join("settings.json");
         std::fs::write(
             &settings,
-            serde_json::json!({
+            zerocode_core::jev::fixtures::selected(serde_json::json!({
                 SMART_SETTINGS_KEY: {
                     STALL.setting: mode.key(),
                     "jev": { "workspaces": [consented] },
                 }
-            })
+            }))
             .to_string(),
         )
         .expect("zo's settings");
@@ -7059,12 +7059,12 @@ impl StoppedWorker {
         let settings = home.path().join("settings.json");
         std::fs::write(
             &settings,
-            serde_json::json!({
+            zerocode_core::jev::fixtures::selected(serde_json::json!({
                 SMART_SETTINGS_KEY: {
                     seat.setting: mode.key(),
                     "jev": { "workspaces": [consented] },
                 }
-            })
+            }))
             .to_string(),
         )
         .expect("zo's settings");

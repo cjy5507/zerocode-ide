@@ -22,7 +22,7 @@ const WORKSPACE: &str = "/work/zo";
 
 fn door(home: &Path) -> JevDoor {
     let settings = JevSettings {
-        decisions: std::collections::BTreeMap::default(),
+        decisions: zerocode_core::jev::fixtures::asking(),
         enabled: true,
         workspaces: vec![WORKSPACE.to_string()],
         daily_requests: None,
@@ -103,7 +103,7 @@ fn the_setting_reads_the_tables_words_and_a_slip_is_off() {
     ] {
         std::fs::write(
             home.path().join("settings.json"),
-            serde_json::json!({ "smart": { JEV_MENTION_RERANK_SETTING: word } }).to_string(),
+            zerocode_core::jev::fixtures::selected(serde_json::json!({ "smart": { JEV_MENTION_RERANK_SETTING: word } })).to_string(),
         )
         .expect("settings");
         let loader = runtime::ConfigLoader::new(cwd.path(), home.path());
@@ -278,27 +278,7 @@ fn a_credential_in_the_sentence_stays_behind_the_door() {
 /// The whole of what the seat reads: a config home holding one consented
 /// workspace and the seat's switch set to `mode`, a key, and a mock origin.
 fn machine<T>(mode: &str, base_url: &str, body: impl FnOnce(&Path) -> T) -> T {
-    let home = tempfile::tempdir().expect("a config home");
-    let work = tempfile::tempdir().expect("a workspace");
-    let cwd = std::fs::canonicalize(work.path()).expect("the workspace resolved");
-    std::fs::write(
-        home.path().join("settings.json"),
-        serde_json::json!({
-            zerocode_core::jev::SMART_SETTINGS_KEY: {
-                MENTION_RERANK.setting: mode,
-                "jev": {"enabled": true, "workspaces": [cwd.to_string_lossy()]},
-            }
-        })
-        .to_string(),
-    )
-    .expect("a settings file");
-    let _env = crate::tests::EnvGuard::set("ZO_CONFIG_HOME", &home.path().to_string_lossy())
-        .set_also("ZO_HOME", home.path())
-        .set_also("HOME", home.path())
-        .set_also(core_types::paths::ZO_STATE_DIR_ENV, home.path())
-        .set_also(api::SYSTEMONE_API_KEY_ENV, "test-key")
-        .set_also(api::SYSTEMONE_BASE_URL_ENV, base_url);
-    body(&cwd)
+    super::super::jev_mock::machine(&MENTION_RERANK, mode, base_url, body)
 }
 
 /// A seat whose answers land on a channel the test reads.

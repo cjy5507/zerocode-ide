@@ -110,7 +110,7 @@ impl Machine {
         let cwd = std::env::current_dir().expect("a working directory");
         smart["enabled"] = json!(true);
         smart["jev"] = json!({ "workspaces": [zerocode_core::jev::door::resolved_path(&cwd)] });
-        std::fs::write(home.path().join("settings.json"), json!({ "smart": smart }).to_string())
+        std::fs::write(home.path().join("settings.json"), zerocode_core::jev::fixtures::selected(json!({ "smart": smart })).to_string())
             .expect("a settings file");
         let env = crate::tests::EnvGuard::set(core_types::paths::ZO_CONFIG_HOME_ENV, &home.path().to_string_lossy())
             .set_also(core_types::paths::ZO_HOME_ENV, home.path())

@@ -334,6 +334,7 @@ fn also_asking(seat: &JevUse, mode: JevMode) {
     let path = Path::new(&std::env::var("ZO_CONFIG_HOME").expect("machine's config home")).join("settings.json");
     let mut settings: Value = serde_json::from_str(&std::fs::read_to_string(&path).expect("the settings read")).expect("JSON");
     settings[zerocode_core::jev::SMART_SETTINGS_KEY][seat.setting] = Value::from(mode.key());
+    zerocode_core::jev::fixtures::bind(&mut settings, seat, mode);
     std::fs::write(&path, settings.to_string()).expect("the settings write");
 }
 

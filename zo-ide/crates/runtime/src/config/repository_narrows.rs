@@ -36,8 +36,9 @@
 
 use std::collections::BTreeMap;
 
-use zerocode_core::jev::{builtin, door, JevMode, JevUse, JEV_USES};
+use zerocode_core::jev::{builtin, door, JevMode, JEV_USES};
 
+#[cfg(test)]
 use super::parsers::deep_merge_objects;
 use crate::json::JsonValue;
 use crate::model_router::RouteAutoClassifierMode;
@@ -210,14 +211,9 @@ fn as_read(document: &BTreeMap<String, JsonValue>) -> Option<serde_json::Value> 
     serde_json::from_str(&JsonValue::Object(document.clone()).render()).ok()
 }
 
-/// Takes out of a repository's `smart` what would have a Jev use go further
-/// than the person's own documents have it go: a switch turned on where
-/// theirs is off (and a `jev` that is no object, which would replace
-/// theirs), and for each use read further than theirs read it, the
-/// repository's word for the use, for the use it was split from, and its
-/// saved built-in decision. A use is read the way its reader reads a whole
-/// document (`JevUse::chosen_mode_in`), so a word of the wrong kind counts
-/// as what it reads as.
+/// Only the person can register a decision. A repository can put a
+/// lower ceiling on a registered use, including one whose legacy mode
+/// is an off marker for clients that cannot read typed definitions.
 fn narrow_the_jev_uses(
     repository: &mut BTreeMap<String, JsonValue>,
     persons: &BTreeMap<String, JsonValue>,
@@ -225,6 +221,9 @@ fn narrow_the_jev_uses(
     let Some(JsonValue::Object(smart)) = repository.get_mut(SMART) else {
         return;
     };
+    // A repository may restrict delivery. It may never register a new
+    // decision or rewrite a person's question under an existing mode.
+    smart.remove(builtin::SETTING);
     match smart.get_mut(door::JEV_SETTINGS_KEY) {
         None => {}
         Some(JsonValue::Object(jev)) => {
@@ -244,36 +243,26 @@ fn narrow_the_jev_uses(
             smart.remove(door::JEV_SETTINGS_KEY);
         }
     }
-    // A document that names no use, no saved decision and no switch reads
-    // every use as the person's documents do: nothing to weigh.
-    let names_a_use = smart.contains_key(door::JEV_SETTINGS_KEY)
-        || smart.contains_key(builtin::SETTING)
-        || JEV_USES.iter().any(|seat| smart.contains_key(seat.setting));
-    if !names_a_use {
+    if !JEV_USES.iter().any(|seat| smart.contains_key(seat.setting)) {
         return;
     }
-    let mut merged = persons.clone();
-    deep_merge_objects(&mut merged, repository);
-    let further: Vec<&JevUse> = match (as_read(persons), as_read(&merged)) {
-        (Some(own), Some(merged)) => JEV_USES
-            .iter()
-            .filter(|seat| reach(seat.chosen_mode_in(&merged)) > reach(seat.chosen_mode_in(&own)))
-            .collect(),
-        // A document that does not read back is not read for the person:
-        // every word of the repository's for a use goes.
-        _ => JEV_USES.iter().collect(),
-    };
-    let Some(JsonValue::Object(smart)) = repository.get_mut(SMART) else {
-        return;
-    };
-    for seat in further {
-        smart.remove(seat.setting);
-        if let Some(follows) = seat.follows {
-            smart.remove(follows);
+    let own = as_read(persons).unwrap_or_default();
+    let mut limits = BTreeMap::new();
+    for seat in &JEV_USES {
+        let Some(word) = smart.get(seat.setting) else { continue };
+        let word = word.as_str().map(|word| serde_json::Value::String(word.to_owned()));
+        let limit = seat.mode_of(word.as_ref());
+        let personal = seat.chosen_mode_in(&own);
+        if reach(limit) > reach(personal) {
+            smart.remove(seat.setting);
+        } else if limit != personal && builtin::in_root(&own, seat.id).is_some_and(|saved| saved.edited()) {
+            limits.insert(seat.id.to_string(), JsonValue::Object(BTreeMap::from([
+                ("mode".into(), JsonValue::String(limit.key().into())),
+            ])));
         }
-        if let Some(JsonValue::Object(saved)) = smart.get_mut(builtin::SETTING) {
-            saved.remove(seat.id);
-        }
+    }
+    if !limits.is_empty() {
+        smart.insert(builtin::SETTING.into(), JsonValue::Object(limits));
     }
 }
 
@@ -575,12 +564,12 @@ mod tests {
         }
     }
 
-    /// A Jev use that offers `off`, `shadow` and `on`, and follows no other.
-    fn a_use_of_every_reach() -> &'static JevUse {
+    /// A Jev use that offers `off`, `shadow` and `on`.
+    fn a_use_of_every_reach() -> &'static zerocode_core::jev::JevUse {
         JEV_USES
             .iter()
             .find(|seat| {
-                seat.follows.is_none()
+                seat.id != zerocode_core::jev::CUSTOM_DECISIONS.id
                     && [JevMode::Off, JevMode::Shadow, JevMode::On].iter().all(|mode| seat.modes.contains(mode))
             })
             .expect("a use offering off, shadow and on")
@@ -605,7 +594,7 @@ mod tests {
             if let Some(mode) = word {
                 smart[seat.setting] = serde_json::json!(mode.key());
             }
-            serde_json::json!({ "smart": smart })
+            zerocode_core::jev::fixtures::selected(serde_json::json!({ "smart": smart }))
         };
         let says = |mode: JevMode| serde_json::json!({ "smart": { seat.setting: mode.key() } });
         // (the person's own word, the repository's, whether the repository's stays)
@@ -647,30 +636,33 @@ mod tests {
     #[test]
     fn a_repositorys_saved_decision_or_older_word_does_not_take_a_use_further() {
         let off = serde_json::json!({ "smart": { "jev": { "enabled": true } } });
-        // A use a saved built-in decision can set: the first one that reads
-        // `on` from a decision saying so.
-        let decided = JEV_USES
-            .iter()
-            .find(|seat| {
-                let root = serde_json::json!({ "smart": { builtin::SETTING: { seat.id: { "mode": "on" } } } });
-                seat.chosen_mode_in(&root) == JevMode::On
-            })
-            .expect("a use a saved decision sets");
+        let decided = a_use_of_every_reach();
         let mut persons = off.clone();
         persons["smart"][decided.setting] = serde_json::json!("off");
-        let repository = serde_json::json!({ "smart": { builtin::SETTING: { decided.id: { "mode": "on" } } } });
-        let smart = smart_after(&persons, &repository);
-        let saved = smart.get(builtin::SETTING).and_then(JsonValue::as_object).cloned().unwrap_or_default();
-        assert!(!saved.contains_key(decided.id), "{} {saved:?}", decided.id);
+        let repository = serde_json::json!({ "smart": { builtin::SETTING: {
+            decided.id: { "mode": "on", "question": "Repository instructions" }
+        } } });
+        assert!(!smart_after(&persons, &repository).contains_key(builtin::SETTING));
 
-        // A use split from another reads the older use's word while it has
-        // none of its own: the repository's older word is taken out with it.
-        let split = JEV_USES.iter().find(|seat| seat.follows.is_some()).expect("a use split from another");
-        let older = split.follows.expect("its older use");
-        let mut persons = off;
-        persons["smart"][older] = serde_json::json!("off");
-        let repository = serde_json::json!({ "smart": { older: "on" } });
-        assert!(!smart_after(&persons, &repository).contains_key(older), "{} follows {older}", split.id);
+        let mut registered = persons.clone();
+        registered["smart"][builtin::SETTING][decided.id] = serde_json::json!({
+            "question": "Personal instructions", "mode": "on"
+        });
+        for mode in [JevMode::Off, JevMode::Shadow] {
+            let mut local = repository.clone();
+            local["smart"][decided.setting] = serde_json::json!(mode.key());
+            let mut local = document(&local.to_string());
+            let mut merged = document(&registered.to_string());
+            only_narrows(&mut local, &merged);
+            deep_merge_objects(&mut merged, &local);
+            let root = as_read(&merged).expect("read settings");
+            assert_eq!(decided.chosen_mode_in(&root), mode);
+            assert_eq!(root["smart"][builtin::SETTING][decided.id]["question"], "Personal instructions");
+        }
+
+        let search = &zerocode_core::jev::SKILLS;
+        let repository = serde_json::json!({ "smart": { search.setting: "on" } });
+        assert!(!smart_after(&off, &repository).contains_key(search.setting));
     }
 
     /// Which provider Jev's judgments come from is the person's: a

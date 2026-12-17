@@ -969,7 +969,11 @@ fn settings(consented: &[&str], mode: Option<&str>) -> (tempfile::TempDir, PathB
     if let Some(mode) = mode {
         root["smart"][REFLEX_DECIDE.setting] = json!(mode);
     }
-    std::fs::write(&path, root.to_string()).expect("written");
+    std::fs::write(
+        &path,
+        zerocode_core::jev::fixtures::selected(root).to_string(),
+    )
+    .expect("written");
     (home, path)
 }
 
@@ -1276,7 +1280,7 @@ fn reflex_decide_real_wire_sequential() {
     let path = home.join("settings.json");
     std::fs::write(
         &path,
-        json!({ "smart": { "jev": { "enabled": true, "workspaces": ["*"] }, (REFLEX_DECIDE.setting): "shadow" } }).to_string(),
+        zerocode_core::jev::fixtures::selected(json!({ "smart": { "jev": { "enabled": true, "workspaces": ["*"] }, (REFLEX_DECIDE.setting): "shadow" } })).to_string(),
     )
     .expect("the temporary settings");
     let ask = asker(
@@ -1768,7 +1772,7 @@ fn measure_asking_ahead_on_the_real_wire() {
     let settings = home.join("settings.json");
     std::fs::write(
         &settings,
-        json!({ "smart": { "jev": { "enabled": true, "workspaces": ["*"] }, (REFLEX_DECIDE.setting): "shadow" } }).to_string(),
+        zerocode_core::jev::fixtures::selected(json!({ "smart": { "jev": { "enabled": true, "workspaces": ["*"] }, (REFLEX_DECIDE.setting): "shadow" } })).to_string(),
     )
     .expect("the temporary settings");
     let wire = || {

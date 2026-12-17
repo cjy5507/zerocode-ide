@@ -252,8 +252,23 @@ fn inspect_cache_anchor() -> Finding {
 /// nothing: most installs never will, and a report read top to bottom should
 /// not carry a row per feature nobody chose.
 fn inspect_decision_shadow(cwd: &Path) -> Vec<Finding> {
-    let mode = tools::decision_shadow_mode_from(&runtime::ConfigLoader::default_for(cwd)).unwrap_or_default();
+    use zerocode_core::jev::{door, ROUTING};
+    let mode = tools::merged_settings_root(cwd).map_or_else(tools::DecisionShadowMode::default, |root| {
+        let chosen = ROUTING.mode_in(&root);
+        if !chosen.asks() {
+            return chosen;
+        }
+        let settings = door::JevSettings::from_root(&root);
+        if settings.enabled && settings.daily_requests != Some(0) && settings.consents(&door::resolved_path(cwd)) {
+            chosen
+        } else {
+            tools::DecisionShadowMode::Off
+        }
+    });
     let rows: Vec<tools::DecisionShadowRow> = tools::read_shadow_rows(&tools::decision_shadow_path(cwd));
+    if !mode.asks() {
+        return decision_shadow_findings_with(mode, None, false, &tools::summarize_decision_shadow(&rows));
+    }
     let settings_path = runtime::default_config_home().join("settings.json");
     let provider = judgment_provider::Provider::read(&settings_path).ok();
     decision_shadow_findings_with(
@@ -302,7 +317,7 @@ fn decision_shadow_findings_with(
         std::borrow::Cow::Borrowed(api::SYSTEMONE_API_KEY_ENV),
         judgment_provider::Provider::key_env,
     );
-    let setting = format!("smart.{} = {}", tools::DECISION_SHADOW_SETTING, mode.key());
+    let setting = format!("{} = {}", zerocode_core::jev::ROUTING.id, mode.key());
     // `auto` records until something promotes it, so it reads as record only.
     let applied = mode.applies();
     let mut findings = vec![Finding {
@@ -835,7 +850,9 @@ mod tests {
 
             std::fs::write(
                 root.join("zo-global").join("settings.json"),
-                serde_json::json!({"smart": {(tools::DECISION_SHADOW_SETTING): "shadow"}}).to_string(),
+                zerocode_core::jev::fixtures::selected(serde_json::json!({
+                    "smart": {(tools::DECISION_SHADOW_SETTING): "shadow", "jev": {"enabled": true, "workspaces": ["*"]}}
+                })).to_string(),
             )
             .expect("settings");
             let ledger = tools::decision_shadow_path(&workspace);
@@ -867,6 +884,11 @@ mod tests {
             assert!(value("Jev latency").contains("p50 240 ms"), "{}", value("Jev latency"));
             assert!(value("Jev vs probe").contains("complexity 100.00%") && value("Jev vs probe").contains("risk 0.00%"), "{}", value("Jev vs probe"));
             assert!(value("Jev cost").starts_with("1,200 input tokens"), "{}", value("Jev cost"));
+            let paused = zerocode_core::jev::fixtures::selected(serde_json::json!({
+                "smart": {(tools::DECISION_SHADOW_SETTING): "shadow", "jev": {"enabled": false, "workspaces": ["*"]}}
+            }));
+            std::fs::write(root.join("zo-global").join("settings.json"), paused.to_string()).unwrap();
+            assert!(inspect_decision_shadow(&workspace)[0].value.starts_with("off ("));
         });
     }
 
@@ -888,7 +910,7 @@ mod tests {
         let automatic = decision_shadow_findings(tools::DecisionShadowMode::Auto, true, &quiet);
         assert_eq!(automatic[0].status, Status::Pass);
         assert!(
-            automatic[0].value.starts_with("record only (smart.decisionShadow = auto)"),
+            automatic[0].value.starts_with("record only (routing = auto)"),
             "auto records until something promotes it: {}",
             automatic[0].value
         );

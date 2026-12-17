@@ -139,7 +139,7 @@ fn the_custom_row_reads_the_config_store_and_uses_the_lower_mode() {
                 (CUSTOM_DECISIONS.setting): row_mode.key(),
             }
         });
-        let rows = read_ledgers(home.path(), &roots, None, Some(&settings), 1_000, 0, 0).seats;
+        let rows = read_ledgers::<false>(home.path(), &roots, None, Some(&settings), 1_000, 0, 0).seats;
         let row = rows.into_iter().find(|row| row.id == CUSTOM_DECISIONS.id).unwrap();
         actual.push((case, row.mode, row.applies));
         expected.push((case, expected_mode, expected_mode.applies()));
@@ -201,7 +201,7 @@ fn each_decision_says_what_it_handed_and_what_the_hour_refused() {
             row(now - 1_000, hour_full, false, 0),
         ],
     );
-    let snapshot = read_ledgers(home.path(), &[ledgers.path().to_path_buf()], None, None, now, 0, 0);
+    let snapshot = read_ledgers::<false>(home.path(), &[ledgers.path().to_path_buf()], None, None, now, 0, 0);
     let reports = custom_reports(home.path(), snapshot.entries, &snapshot.custom_rows, now, 0);
     let of = |id: &str| reports.iter().find(|report| report.id == id).expect("every decision is reported");
     let hourly = |tally: &SeatTally| {
@@ -259,7 +259,7 @@ fn a_repeating_refusal_counts_once_a_span_whoever_wrote_it() {
     rows.extend((0..4).map(|at| row(now - hour + (10 + at) * 60_000, "zo", spent, 0)));
     rows.extend((0..5).map(|at| row(ten - MS_PER_DAY + at * 1_000, "zo", full, 0)));
     write(ledgers.path(), CUSTOM_DECISIONS.ledger, &rows);
-    let snapshot = read_ledgers(home.path(), &[ledgers.path().to_path_buf()], None, None, now, 0, 0);
+    let snapshot = read_ledgers::<false>(home.path(), &[ledgers.path().to_path_buf()], None, None, now, 0, 0);
     let reports = custom_reports(home.path(), snapshot.entries, &snapshot.custom_rows, now, 0);
     assert_eq!(reports.len(), 1, "{reports:?}");
     let current = &reports[0].current;
@@ -318,7 +318,7 @@ fn each_decision_is_counted_apart_by_version() {
             asked("d-0000000c", &second, now - 500),
         ],
     );
-    let snapshot = read_ledgers(home.path(), &[ledgers.path().to_path_buf()], None, None, now, 0, 0);
+    let snapshot = read_ledgers::<false>(home.path(), &[ledgers.path().to_path_buf()], None, None, now, 0, 0);
     let reports = custom_reports(home.path(), snapshot.entries, &snapshot.custom_rows, now, 0);
     let counted = |version: &VersionReport| {
         (version.definition.clone(), version.today.requests, version.week.requests, version.latest.is_some())
@@ -377,7 +377,7 @@ fn a_raised_bound_keeps_its_series_and_the_words_and_left_outs_are_said() {
         (version.definition.clone(), version.today.requests, version.week.requests)
     };
 
-    let snapshot = read_ledgers(home.path(), &[ledgers.path().to_path_buf()], None, None, now, 0, 0);
+    let snapshot = read_ledgers::<false>(home.path(), &[ledgers.path().to_path_buf()], None, None, now, 0, 0);
     let reports = custom_reports(home.path(), snapshot.entries, &snapshot.custom_rows, now, 0);
     assert_eq!(reports.len(), 1, "{reports:?}");
     let report = &reports[0];
@@ -388,7 +388,7 @@ fn a_raised_bound_keeps_its_series_and_the_words_and_left_outs_are_said() {
 
     decision.question = "Does this command remove anything?".to_string();
     let asked_anew = store::edit(home.path(), &decision, 3_000).unwrap();
-    let snapshot = read_ledgers(home.path(), &[ledgers.path().to_path_buf()], None, None, now, 0, 0);
+    let snapshot = read_ledgers::<false>(home.path(), &[ledgers.path().to_path_buf()], None, None, now, 0, 0);
     let reports = custom_reports(home.path(), snapshot.entries, &snapshot.custom_rows, now, 0);
     let report = &reports[0];
     assert_eq!(counted(&report.current), (asked_anew, 0, 0), "a changed question counts anew");
@@ -438,7 +438,7 @@ fn a_panes_row_is_counted_in_its_decisions_week() {
         row
     };
     write(ledgers.path(), CUSTOM_DECISIONS.ledger, &[written("zo", now - 2_000), written("claude", now - 1_000)]);
-    let snapshot = read_ledgers(home.path(), &[ledgers.path().to_path_buf()], None, None, now, 0, 0);
+    let snapshot = read_ledgers::<false>(home.path(), &[ledgers.path().to_path_buf()], None, None, now, 0, 0);
     let reports = custom_reports(home.path(), snapshot.entries, &snapshot.custom_rows, now, 0);
     assert_eq!(reports.len(), 1, "{reports:?}");
     let current = &reports[0].current;
@@ -682,7 +682,7 @@ fn a_seat_starts_recording_and_a_rise_row_in_its_own_ledger_makes_it_act() {
     let home = tempfile::tempdir().expect("tmp");
     let roots = [home.path().to_path_buf()];
     let seat = &zerocode_core::jev::ROUTING;
-    let auto = json!({ "smart": { seat.setting: "auto" } });
+    let auto = zerocode_core::jev::fixtures::selected(json!({ "smart": { seat.setting: "auto" } }));
 
     let answered = asked_by(seat, json!({"at": 1, "outcome": "answered", "elapsedMs": 5}));
     write(home.path(), seat.ledger, std::slice::from_ref(&answered));
@@ -1219,7 +1219,7 @@ fn the_recent_list_is_read_from_the_same_rows_and_only_when_asked() {
     assert!(quiet.recent.is_empty(), "the card's ask lists nothing");
     assert_eq!(quiet.week.rows, 2);
 
-    let asked = read_ledgers(home.path(), &roots, None, None, 1_000, 0, 5).seats;
+    let asked = read_ledgers::<false>(home.path(), &roots, None, None, 1_000, 0, 5).seats;
     let stall = asked.iter().find(|row| row.id == seat.id).expect("stall");
     assert_eq!(stall.week.rows, 2, "the same count");
     assert_eq!(stall.recent.len(), 2);
@@ -1230,7 +1230,7 @@ fn the_recent_list_is_read_from_the_same_rows_and_only_when_asked() {
     assert_eq!(labelled.followed.as_deref(), Some("worker_done"));
     assert_eq!(labelled.agreed, Some(false));
     assert_eq!(labelled.asked.get("worker"), Some(&json!("w-2")));
-    let one_row = read_ledgers(home.path(), &roots, None, None, 1_000, 0, 1).seats;
+    let one_row = read_ledgers::<false>(home.path(), &roots, None, None, 1_000, 0, 1).seats;
     assert_eq!(one_row.iter().find(|row| row.id == seat.id).expect("stall").recent.len(), 1);
     for other in asked.iter().filter(|row| row.id != seat.id) {
         assert!(other.recent.is_empty(), "{} has no rows to list", other.id);

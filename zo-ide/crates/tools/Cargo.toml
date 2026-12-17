@@ -35,6 +35,7 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread"] }
 
 [dev-dependencies]
+zerocode-core = { path = "../../../crates/zerocode-core", features = ["test-support"] }
 session-corpus = { path = "../session-corpus" }
 # One test in a child process of its own (the global config roots test), with
 # the helper the api crate's stall tests use (t-136206).

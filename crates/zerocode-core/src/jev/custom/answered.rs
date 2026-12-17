@@ -107,6 +107,8 @@ pub fn body_of(definition: &Definition, lent: &Lent) -> Value {
     let state: Map<String, Value> = definition
         .reads
         .iter()
+        // A path or arbitrary JSON in text input cannot become media.
+        .filter(|input| **input != Input::Attachments)
         .filter_map(|input| Some((input.key().to_string(), lent.get(input.key())?.clone())))
         .collect();
     json!({"state": state, "questions": questions(definition)})

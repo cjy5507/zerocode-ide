@@ -92,12 +92,12 @@ fn settings_consenting_to(home: &tempfile::TempDir, consented: &str) -> std::pat
     let settings = home.path().join("settings.json");
     std::fs::write(
         &settings,
-        json!({
+        zerocode_core::jev::fixtures::selected(json!({
             SMART_SETTINGS_KEY: {
                 SUMMON.setting: JevMode::Shadow.key(),
                 "jev": { "workspaces": [consented] },
             }
-        })
+        }))
         .to_string(),
     )
     .expect("zo's settings");
@@ -471,22 +471,25 @@ fn switched_on(home: &tempfile::TempDir, word: Option<&str>) -> std::path::PathB
     if let Some(word) = word {
         smart[SUMMON.setting] = json!(word);
     }
-    std::fs::write(&settings, json!({SMART_SETTINGS_KEY: smart}).to_string()).expect("settings");
+    std::fs::write(
+        &settings,
+        zerocode_core::jev::fixtures::selected(json!({SMART_SETTINGS_KEY: smart})).to_string(),
+    )
+    .expect("settings");
     settings
 }
 
-/// With the one switch on and no word for the seat, `--agent auto` is a
-/// summons the seat chooses for instead of refusing: asked on the beat,
-/// under the consent the window observed for the summoning pane's own
-/// checkout — the request carries that workspace, and the agent it names
-/// comes back. A person's own `shadow` for the seat still records only, and
-/// the summons is refused by name as before.
+/// Only the explicitly registered agent choice can select a worker.
 #[test]
-fn under_the_switch_an_auto_summons_is_chosen_for_under_the_summoners_consent() {
+fn an_auto_summons_needs_a_registered_choice_and_the_summoners_consent() {
     let work = tempfile::tempdir().expect("a checkout");
     let home = tempfile::tempdir().expect("a zo home");
     let endpoint = Endpoint::serving("HTTP/1.1 200 OK", an_agent_answer("kimi", "claude"), 0);
-    let wire = Wire::at(&endpoint.base(), "test-key", Some(switched_on(&home, None)));
+    let wire = Wire::at(
+        &endpoint.base(),
+        "test-key",
+        Some(switched_on(&home, Some(JevMode::On.key()))),
+    );
     let key = ["team-auto", "%1", "auto-summons"];
     let _origin = super::super::summon_difficulty::origin_with_for_tests(
         key,
@@ -498,6 +501,17 @@ fn under_the_switch_an_auto_summons_is_chosen_for_under_the_summoners_consent() 
         auto: true,
         ..shadow()
     };
+    let blank = tempfile::tempdir().expect("no registration");
+    let idle = Wire::at(
+        &endpoint.base(),
+        "test-key",
+        Some(switched_on(&blank, None)),
+    );
+    assert_eq!(
+        choose_with(&idle, &shadow.look(), &shadow.options, key),
+        None
+    );
+    assert!(endpoint.asked().is_empty());
     assert_eq!(
         choose_with(&wire, &shadow.look(), &shadow.options, key).as_deref(),
         Some("kimi"),
@@ -530,7 +544,11 @@ fn an_auto_summons_with_no_observed_origin_sends_nothing() {
     let work = tempfile::tempdir().expect("a checkout");
     let home = tempfile::tempdir().expect("a zo home");
     let endpoint = Endpoint::serving("HTTP/1.1 200 OK", an_agent_answer("kimi", "claude"), 0);
-    let wire = Wire::at(&endpoint.base(), "test-key", Some(switched_on(&home, None)));
+    let wire = Wire::at(
+        &endpoint.base(),
+        "test-key",
+        Some(switched_on(&home, Some(JevMode::On.key()))),
+    );
     let shadow = SummonShadow {
         auto: true,
         ..shadow()

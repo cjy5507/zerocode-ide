@@ -378,30 +378,7 @@ pub struct JevUse {
     pub setting: &'static str,
     /// The modes this use offers, `off` first.
     pub modes: &'static [JevMode],
-    /// The mode this use stands at while Jev is switched on and nobody wrote
-    /// a word of the use's own (2026-09-23, docs/design/jev-settings-20260917.md
-    /// §6.1 — the one switch a person sees). `auto` where the use offers it:
-    /// it records until its own evidence stands and then acts, which is what
-    /// a person who turned Jev on without choosing seat by seat asked for.
-    /// `on` for the one use with nothing to rise on — the agent's own tool,
-    /// whose answer is whatever the agent asked.
-    ///
-    /// A column rather than a rule over [`Self::modes`], because it is a
-    /// policy a seat may one day want to differ on; a contract holds it to one
-    /// of the use's own modes and never `off`, since a switch turned on that
-    /// left a use off would be a switch that says one thing and does another.
-    pub recommended: JevMode,
-    /// The mode this use stands at in a repeated run ([`Run::Repeated`]: a
-    /// saved recipe or Flow walked again, a walk its caller marks as a
-    /// replay) when the person left it `auto` — by word, or by writing none
-    /// while Jev is on (t-6385). `None`: a repeat changes nothing for this
-    /// use. A word the person did write otherwise — `off`, `shadow`, `on` —
-    /// stands as written, and a use nobody wrote a word for is off in every
-    /// run while Jev is switched off.
-    ///
-    /// A column beside [`Self::recommended`] because it is the same kind of
-    /// policy — the mode a use stands at when nobody chose one — for one more
-    /// fact about the run; a contract holds it to the use's own modes.
+    /// A repeat may narrow an explicitly selected automatic mode.
     pub repeat: Option<JevMode>,
     /// Every place a request carries words the product did not write itself.
     pub sends: &'static [Sent],
@@ -528,15 +505,6 @@ pub struct JevUse {
     /// request and one part, the newest counts. Empty for a use whose label
     /// grades its request whole.
     pub label_part: &'static [&'static str],
-    /// The settings key of the use this one was split from, whose word this
-    /// one reads while nobody wrote a word of its own (t-6877 round 3, the
-    /// coordinator's migration contract m-8181): the skill suggestion read
-    /// `smart.skillSearch` until it was a seat of its own, and a person who
-    /// wrote `off` there wrote it for both — an update must not turn it
-    /// back on. A word written for this use is its own; with neither word
-    /// written it stands where it stood before the split, at the switch's
-    /// recommendation ([`Self::mode_in`]). `None` for a use nobody split.
-    pub follows: Option<&'static str>,
     /// How a label row this use wrote under an older label rule is read
     /// now ([`Regrade`], t-11010).
     pub regrade: Regrade,
@@ -1071,7 +1039,6 @@ pub const ROUTING: JevUse = JevUse {
     id: "routing",
     setting: "decisionShadow",
     modes: &[JevMode::Off, JevMode::Shadow, JevMode::On, JevMode::Auto],
-    recommended: JevMode::Auto,
     repeat: None,
     // The second version's state is an object (t-6346): the task's head,
     // cut here by its own pointer, and the facts code wrote — booleans,
@@ -1110,7 +1077,6 @@ pub const ROUTING: JevUse = JevUse {
     request_name: &["attempt"],
     names: Naming::Turn,
     label_part: &[],
-    follows: None,
     regrade: Regrade::AsWritten,
     auto_starts: promote::Stand::Recording,
     abstain: Abstain::Offered,
@@ -1250,7 +1216,6 @@ pub const RECALL: JevUse = JevUse {
     id: "recall",
     setting: "rerankShadow",
     modes: &[JevMode::Off, JevMode::Shadow, JevMode::On, JevMode::Auto],
-    recommended: JevMode::Auto,
     repeat: None,
     sends: &[
         Sent {
@@ -1292,7 +1257,6 @@ pub const RECALL: JevUse = JevUse {
     request_name: &["query", "notes"],
     names: Naming::Words,
     label_part: &[],
-    follows: None,
     regrade: Regrade::AsWritten,
     auto_starts: promote::Stand::Recording,
     abstain: Abstain::NotAChoice,
@@ -1394,7 +1358,6 @@ pub const BROWSER: JevUse = JevUse {
     id: "browser",
     setting: "browserAction",
     modes: &[JevMode::Off, JevMode::Shadow, JevMode::On, JevMode::Auto],
-    recommended: JevMode::Auto,
     repeat: None,
     sends: &BROWSER_SENDS,
     ledger: "browser-action.jsonl",
@@ -1416,7 +1379,6 @@ pub const BROWSER: JevUse = JevUse {
     request_name: &[],
     names: Naming::Request,
     label_part: &[],
-    follows: None,
     regrade: Regrade::AsWritten,
     // A goal walk fills what its caller left open and is marked only on
     // its presses (t-13091).
@@ -1450,7 +1412,6 @@ pub const DESKTOP: JevUse = JevUse {
     id: "desktop",
     setting: "desktopAction",
     modes: &[JevMode::Off, JevMode::Shadow, JevMode::On, JevMode::Auto],
-    recommended: JevMode::Auto,
     repeat: None,
     sends: &DESKTOP_SENDS,
     ledger: "desktop-action.jsonl",
@@ -1472,7 +1433,6 @@ pub const DESKTOP: JevUse = JevUse {
     request_name: &[],
     names: Naming::Request,
     label_part: &[],
-    follows: None,
     regrade: Regrade::AsWritten,
     // A goal walk fills what its caller left open and is marked only on
     // its presses (t-13091).
@@ -1490,7 +1450,6 @@ pub const EMULATOR: JevUse = JevUse {
     id: "emulator",
     setting: "emulatorAction",
     modes: &[JevMode::Off, JevMode::Shadow, JevMode::On, JevMode::Auto],
-    recommended: JevMode::Auto,
     repeat: None,
     sends: &[
         Sent {
@@ -1525,7 +1484,6 @@ pub const EMULATOR: JevUse = JevUse {
     request_name: &[],
     names: Naming::Request,
     label_part: &[],
-    follows: None,
     regrade: Regrade::AsWritten,
     // A goal walk fills what its caller left open and is marked only on
     // its presses (t-13091).
@@ -1576,7 +1534,6 @@ pub const COVER: JevUse = JevUse {
     id: "cover",
     setting: "jevCover",
     modes: &[JevMode::Off, JevMode::Shadow, JevMode::On, JevMode::Auto],
-    recommended: JevMode::Auto,
     repeat: None,
     sends: &[
         Sent {
@@ -1612,7 +1569,6 @@ pub const COVER: JevUse = JevUse {
     request_name: &["asked"],
     names: Naming::Request,
     label_part: &[],
-    follows: None,
     regrade: Regrade::AsWritten,
     auto_starts: promote::Stand::Applying,
     abstain: Abstain::Offered,
@@ -1627,7 +1583,6 @@ pub const STALL: JevUse = JevUse {
     id: "stall",
     setting: "stallCause",
     modes: &[JevMode::Off, JevMode::Shadow, JevMode::On, JevMode::Auto],
-    recommended: JevMode::Auto,
     repeat: None,
     // Every line of the screen and the words of every turn of the record,
     // each cleared on its own (t-9469: each went as one text before). The
@@ -1663,7 +1618,6 @@ pub const STALL: JevUse = JevUse {
     request_name: &["stall"],
     names: Naming::Request,
     label_part: &[],
-    follows: None,
     regrade: Regrade::AsWritten,
     auto_starts: promote::Stand::Recording,
     abstain: Abstain::Offered,
@@ -1694,7 +1648,6 @@ pub const LOOP_VERDICT: JevUse = JevUse {
     id: "loop_verdict",
     setting: "jevLoopVerdict",
     modes: &[JevMode::Off, JevMode::Shadow],
-    recommended: JevMode::Off,
     repeat: None,
     sends: &[],
     ledger: "loop-verdict.jsonl",
@@ -1719,7 +1672,6 @@ pub const LOOP_VERDICT: JevUse = JevUse {
     request_name: &[],
     names: Naming::Request,
     label_part: &[],
-    follows: None,
     regrade: Regrade::AsWritten,
     auto_starts: promote::Stand::Recording,
     abstain: Abstain::Offered,
@@ -1809,7 +1761,6 @@ pub const PLACEMENT: JevUse = JevUse {
     id: "placement",
     setting: "workerPlacement",
     modes: &[JevMode::Off, JevMode::Shadow, JevMode::On, JevMode::Auto],
-    recommended: JevMode::Auto,
     repeat: None,
     sends: &[Sent {
         at: "/state/brief",
@@ -1834,7 +1785,6 @@ pub const PLACEMENT: JevUse = JevUse {
     request_name: &["placement"],
     names: Naming::Request,
     label_part: &[],
-    follows: None,
     regrade: Regrade::AsWritten,
     auto_starts: promote::Stand::Recording,
     abstain: Abstain::Lacks(
@@ -1923,7 +1873,6 @@ pub const SUMMON: JevUse = JevUse {
     id: "summon",
     setting: "summonChoice",
     modes: &[JevMode::Off, JevMode::Shadow, JevMode::On, JevMode::Auto],
-    recommended: JevMode::Auto,
     repeat: None,
     // The brief's head, and the titles of each offered agent's newest tasks
     // — the coordinators' own words, both (t-9469: the titles rode each
@@ -1948,7 +1897,6 @@ pub const SUMMON: JevUse = JevUse {
     request_name: &[],
     names: Naming::Request,
     label_part: &[],
-    follows: None,
     regrade: Regrade::AsWritten,
     // It acts only on `--agent auto`, where recording refused the summons
     // (t-11989).
@@ -1993,7 +1941,6 @@ pub const SUMMON_DIFFICULTY: JevUse = JevUse {
     id: crate::summon_difficulty::QUESTION,
     setting: "summonDifficulty",
     modes: &[JevMode::Off, JevMode::Shadow, JevMode::On, JevMode::Auto],
-    recommended: JevMode::Auto,
     repeat: None,
     sends: SUMMON_ASSIGN_SENDS,
     ledger: "summon-difficulty.jsonl",
@@ -2014,7 +1961,6 @@ pub const SUMMON_DIFFICULTY: JevUse = JevUse {
     request_name: &["dispatch"],
     names: Naming::Request,
     label_part: &[],
-    follows: None,
     regrade: Regrade::AsWritten,
     // It acts only on a dial the coordinator left open, and its marks come
     // only from answers that were carried out (t-11989).
@@ -2040,7 +1986,6 @@ pub const SUMMON_MODEL: JevUse = JevUse {
     id: crate::summon_model::QUESTION,
     setting: "summonModel",
     modes: &[JevMode::Off, JevMode::Shadow, JevMode::On, JevMode::Auto],
-    recommended: JevMode::Auto,
     repeat: None,
     sends: SUMMON_ASSIGN_SENDS,
     ledger: "summon-model.jsonl",
@@ -2062,7 +2007,6 @@ pub const SUMMON_MODEL: JevUse = JevUse {
     request_name: &["dispatch"],
     names: Naming::Request,
     label_part: &[],
-    follows: None,
     regrade: Regrade::AsWritten,
     // It acts only on a model dial the coordinator left open, and its marks
     // come only from answers that were carried out.
@@ -2120,7 +2064,6 @@ pub const STEP_EFFORT: JevUse = JevUse {
     // worker takes no effort typed at its composer, so the move could only
     // ever be a relaunch. It comes back as a fact question — is this attempt
     // spinning on itself — with the move left to code, once a replay says so.
-    recommended: JevMode::Off,
     repeat: None,
     sends: &[Sent {
         at: "/state/repeated",
@@ -2145,7 +2088,6 @@ pub const STEP_EFFORT: JevUse = JevUse {
     request_name: &["move"],
     names: Naming::Request,
     label_part: &[],
-    follows: None,
     regrade: Regrade::AsWritten,
     auto_starts: promote::Stand::Recording,
     abstain: Abstain::Lacks(
@@ -2356,7 +2298,6 @@ pub const SKILLS: JevUse = JevUse {
     id: "skills",
     setting: "skillSearch",
     modes: &[JevMode::Off, JevMode::Shadow, JevMode::On, JevMode::Auto],
-    recommended: JevMode::Auto,
     repeat: None,
     sends: SKILL_SENDS,
     ledger: "skill-search.jsonl",
@@ -2380,7 +2321,6 @@ pub const SKILLS: JevUse = JevUse {
     request_name: SKILL_REQUEST_NAME,
     names: Naming::Words,
     label_part: &[],
-    follows: None,
     regrade: Regrade::AsWritten,
     auto_starts: promote::Stand::Recording,
     abstain: Abstain::NotAChoice,
@@ -2402,15 +2342,11 @@ pub const SKILLS: JevUse = JevUse {
 /// sample would have carried the suggestion up, and a rise either earned
 /// stood for both. Its lines are the search's: the same floors, the same
 /// wall, the same window, because the two questions are asked of the same
-/// catalog and answered by the same door. Its switch follows the search's
-/// word until it has one of its own ([`JevUse::follows`], the coordinator's
-/// migration contract m-8181): a person who turned the search off before
-/// the split turned the suggestion off with it.
+/// catalog. Registration and consent for each use remain independent.
 pub const SKILL_SUGGESTION: JevUse = JevUse {
     id: "skill_suggestion",
     setting: "skillSuggestion",
     modes: &[JevMode::Off, JevMode::Shadow, JevMode::On, JevMode::Auto],
-    recommended: JevMode::Auto,
     repeat: None,
     sends: SKILL_SENDS,
     ledger: "skill-suggestion.jsonl",
@@ -2433,7 +2369,6 @@ pub const SKILL_SUGGESTION: JevUse = JevUse {
     request_name: SKILL_REQUEST_NAME,
     names: Naming::Words,
     label_part: &[],
-    follows: Some(SKILLS.setting),
     regrade: Regrade::AsWritten,
     auto_starts: promote::Stand::Recording,
     abstain: Abstain::Offered,
@@ -2480,7 +2415,6 @@ pub const ZO_STEP_EFFORT: JevUse = JevUse {
     id: "step_effort",
     setting: "zoStepEffort",
     modes: &[JevMode::Off, JevMode::Shadow, JevMode::On, JevMode::Auto],
-    recommended: JevMode::Auto,
     repeat: None,
     sends: &[
         Sent {
@@ -2520,7 +2454,6 @@ pub const ZO_STEP_EFFORT: JevUse = JevUse {
     request_name: &["attempt", "step"],
     names: Naming::Request,
     label_part: &[],
-    follows: None,
     regrade: Regrade::AsWritten,
     auto_starts: promote::Stand::Recording,
     abstain: Abstain::Lacks(
@@ -2661,7 +2594,6 @@ pub const COMPACTION: JevUse = JevUse {
     id: "compaction",
     setting: "jevCompaction",
     modes: &[JevMode::Off, JevMode::Shadow, JevMode::On, JevMode::Auto],
-    recommended: JevMode::Auto,
     repeat: None,
     sends: &[
         Sent {
@@ -2709,7 +2641,6 @@ pub const COMPACTION: JevUse = JevUse {
     request_name: &["judged"],
     names: Naming::Request,
     label_part: &["block"],
-    follows: None,
     regrade: Regrade::AsWritten,
     auto_starts: promote::Stand::Recording,
     abstain: Abstain::Lacks(
@@ -2779,7 +2710,6 @@ pub const AGENT_TOOL: JevUse = JevUse {
     id: "agent_tool",
     setting: "agentTool",
     modes: &[JevMode::Off, JevMode::Shadow, JevMode::On],
-    recommended: JevMode::On,
     repeat: None,
     sends: &[
         Sent {
@@ -2821,7 +2751,6 @@ pub const AGENT_TOOL: JevUse = JevUse {
     request_name: &[],
     names: Naming::Request,
     label_part: &[],
-    follows: None,
     regrade: Regrade::AsWritten,
     auto_starts: promote::Stand::Recording,
     abstain: Abstain::Lacks(
@@ -2835,7 +2764,6 @@ pub const PROJECT_RULES: JevUse = JevUse {
     id: "project_rules",
     setting: "projectRules",
     modes: &[JevMode::Off, JevMode::Shadow, JevMode::On],
-    recommended: JevMode::On,
     repeat: None,
     sends: &[
         Sent {
@@ -2889,7 +2817,6 @@ pub const PROJECT_RULES: JevUse = JevUse {
     request_name: &["definition", "turn"],
     names: Naming::Request,
     label_part: &[],
-    follows: None,
     regrade: Regrade::AsWritten,
     auto_starts: promote::Stand::Recording,
     abstain: Abstain::Offered,
@@ -2919,9 +2846,12 @@ pub const CUSTOM_DECISIONS: JevUse = JevUse {
     id: "custom",
     setting: "customDecisions",
     modes: &custom::MODES,
-    recommended: JevMode::On,
     repeat: None,
     sends: &[
+        Sent {
+            at: "/state/question",
+            cap: Cap::Chars(custom::INSTRUCTIONS_MAX_CHARS),
+        },
         Sent {
             at: "/state/task",
             cap: Cap::Chars(ROUTING_TASK_CHAR_CAP),
@@ -2989,7 +2919,6 @@ pub const CUSTOM_DECISIONS: JevUse = JevUse {
     request_name: &[],
     names: Naming::Request,
     label_part: &[],
-    follows: None,
     regrade: Regrade::AsWritten,
     auto_starts: promote::Stand::Recording,
     abstain: Abstain::Offered,
@@ -3132,7 +3061,6 @@ pub const NOTIFY: JevUse = JevUse {
     // twice over 1,051 calls it agreed 47.7% where today's rule agreed
     // 54.7%. Its redesign — fact questions, the call left to code — is
     // judged on the same replay, and it stops if that loses too.
-    recommended: JevMode::Auto,
     repeat: None,
     sends: &[
         Sent {
@@ -3167,7 +3095,6 @@ pub const NOTIFY: JevUse = JevUse {
     request_name: &["notify"],
     names: Naming::Request,
     label_part: &[],
-    follows: None,
     regrade: Regrade::NotifyFacts,
     auto_starts: promote::Stand::Recording,
     abstain: Abstain::Lacks(
@@ -3258,7 +3185,6 @@ pub const MENTION_RERANK: JevUse = JevUse {
     id: "mention_rerank",
     setting: "jevMentionRerank",
     modes: &[JevMode::Off, JevMode::Shadow, JevMode::On, JevMode::Auto],
-    recommended: JevMode::Auto,
     repeat: None,
     sends: &[
         Sent {
@@ -3310,7 +3236,6 @@ pub const MENTION_RERANK: JevUse = JevUse {
     request_name: &["query", "notes"],
     names: Naming::Words,
     label_part: &[],
-    follows: None,
     regrade: Regrade::AsWritten,
     auto_starts: promote::Stand::Recording,
     abstain: Abstain::Lacks(
@@ -3436,7 +3361,6 @@ pub const BRANCHING: JevUse = JevUse {
     id: "branching",
     setting: "jevBranching",
     modes: &[JevMode::Off, JevMode::Shadow, JevMode::On, JevMode::Auto],
-    recommended: JevMode::Auto,
     repeat: None,
     sends: &[
         Sent {
@@ -3500,7 +3424,6 @@ pub const BRANCHING: JevUse = JevUse {
     request_name: &[],
     names: Naming::Request,
     label_part: &[],
-    follows: None,
     regrade: Regrade::AsWritten,
     auto_starts: promote::Stand::Recording,
     abstain: Abstain::Lacks(
@@ -3629,7 +3552,6 @@ pub const CHALLENGER: JevUse = JevUse {
     id: "challenger",
     setting: "jevChallenger",
     modes: &[JevMode::Off, JevMode::Shadow, JevMode::On, JevMode::Auto],
-    recommended: JevMode::Auto,
     repeat: None,
     sends: &[
         Sent {
@@ -3664,7 +3586,6 @@ pub const CHALLENGER: JevUse = JevUse {
     request_name: &[challenger::ATTEMPT.canonical],
     names: Naming::Request,
     label_part: &[],
-    follows: None,
     regrade: Regrade::AsWritten,
     auto_starts: promote::Stand::Recording,
     abstain: Abstain::Offered,
@@ -3809,7 +3730,6 @@ pub const PATCH_REVIEW: JevUse = JevUse {
     // alone (0.688) — one request per edit, about 153 a day, all noise. It
     // comes back when a question per hunk beats the size on labels a person
     // left (a revert, a refusal).
-    recommended: JevMode::Off,
     repeat: None,
     sends: &[
         Sent {
@@ -3856,7 +3776,6 @@ pub const PATCH_REVIEW: JevUse = JevUse {
     request_name: &["judged"],
     names: Naming::Request,
     label_part: &[],
-    follows: None,
     regrade: Regrade::AsWritten,
     auto_starts: promote::Stand::Recording,
     abstain: Abstain::NotAChoice,
@@ -3890,7 +3809,6 @@ pub const CLAIM: JevUse = JevUse {
     // `auto`, like every seat that promotes: it stands at shadow until the
     // judge raises it, and with no failure label yet on this machine the judge
     // cannot (report §남은 조건) — the same word as the table's other rows.
-    recommended: JevMode::Auto,
     repeat: None,
     sends: &[
         Sent {
@@ -3927,7 +3845,6 @@ pub const CLAIM: JevUse = JevUse {
     request_name: &["judged"],
     names: Naming::Request,
     label_part: &[],
-    follows: None,
     regrade: Regrade::AsWritten,
     auto_starts: promote::Stand::Recording,
     abstain: Abstain::Offered,
@@ -3945,7 +3862,6 @@ pub const VAULT_PAIRS: JevUse = JevUse {
     id: "vault_pairs",
     setting: "jevVaultPairs",
     modes: &[JevMode::Off, JevMode::Shadow, JevMode::On],
-    recommended: JevMode::Shadow,
     repeat: None,
     sends: &[
         Sent {
@@ -4006,7 +3922,6 @@ pub const VAULT_PAIRS: JevUse = JevUse {
     request_name: &[],
     names: Naming::Request,
     label_part: &[],
-    follows: None,
     regrade: Regrade::AsWritten,
     auto_starts: promote::Stand::Recording,
     abstain: Abstain::NotAChoice,
@@ -4024,7 +3939,6 @@ pub const FILE_PICK: JevUse = JevUse {
     // `auto`, like every seat that promotes (b2825f88): it stands at shadow
     // until the judge raises it, and the first replay (t-6344) left it there —
     // top-3 7/10 against the recent-edit baseline's 7/10.
-    recommended: JevMode::Auto,
     repeat: None,
     sends: &[
         Sent {
@@ -4065,7 +3979,6 @@ pub const FILE_PICK: JevUse = JevUse {
     request_name: &["judged"],
     names: Naming::Request,
     label_part: &[],
-    follows: None,
     regrade: Regrade::AsWritten,
     auto_starts: promote::Stand::Recording,
     abstain: Abstain::NotAChoice,
@@ -4146,7 +4059,6 @@ pub const COMMAND_GUARD: JevUse = JevUse {
     modes: &[JevMode::Off, JevMode::Shadow, JevMode::On, JevMode::Auto],
     // `auto`, like every seat that promotes: it records until the judge
     // raises it, and with no regret label yet on this machine it cannot.
-    recommended: JevMode::Auto,
     repeat: None,
     sends: &[
         Sent {
@@ -4187,7 +4099,6 @@ pub const COMMAND_GUARD: JevUse = JevUse {
     request_name: &["judged"],
     names: Naming::Request,
     label_part: &[],
-    follows: None,
     regrade: Regrade::AsWritten,
     auto_starts: promote::Stand::Recording,
     abstain: Abstain::NotAChoice,
@@ -4246,7 +4157,6 @@ pub const TOOL_TEXT_GUARD: JevUse = JevUse {
     setting: "jevToolTextGuard",
     modes: &[JevMode::Off, JevMode::Shadow, JevMode::On, JevMode::Auto],
     // `auto`, like every seat that promotes.
-    recommended: JevMode::Auto,
     repeat: None,
     sends: &[
         // A word the product wrote (`file`, `web`, `browser`, `mcp`), cleared
@@ -4282,7 +4192,6 @@ pub const TOOL_TEXT_GUARD: JevUse = JevUse {
     request_name: &["judged"],
     names: Naming::Request,
     label_part: &[],
-    follows: None,
     regrade: Regrade::AsWritten,
     auto_starts: promote::Stand::Recording,
     abstain: Abstain::NotAChoice,
@@ -4324,7 +4233,6 @@ pub const REFLEX_DECIDE: JevUse = JevUse {
     id: "reflex_decide",
     setting: "jevReflexDecide",
     modes: &[JevMode::Off, JevMode::Shadow, JevMode::On, JevMode::Auto],
-    recommended: JevMode::Auto,
     repeat: None,
     sends: &[
         Sent {
@@ -4387,7 +4295,6 @@ pub const REFLEX_DECIDE: JevUse = JevUse {
     request_name: &["run", "decision"],
     names: Naming::Request,
     label_part: &[],
-    follows: None,
     regrade: Regrade::AsWritten,
     // Acting from the start (t-26708 §5.3): the question v2 (t-22110) answered
     // `continue` on every healthy reading of the bench's fixture rounds and
@@ -4400,7 +4307,18 @@ pub const REFLEX_DECIDE: JevUse = JevUse {
     ),
 };
 
-/// Every place this product asks Jev something.
+/// The screen integrations that share a preconnected judgment client.
+pub static WALK_USES: &[&JevUse] = &[
+    &BROWSER,
+    &DESKTOP,
+    &EMULATOR,
+    &COVER,
+    &BRANCHING,
+    &REFLEX_DECIDE,
+];
+
+/// Available integration points and their wire contracts. This is not a
+/// list of active decisions. A switch never creates a registration.
 pub static JEV_USES: [JevUse; 31] = [
     ROUTING,
     RECALL,
@@ -4530,17 +4448,6 @@ impl JevUse {
         }
     }
 
-    /// A saved built-in decision is read first: deletion is off, and edited
-    /// wording starts recording until the person explicitly enables it.
-    ///
-    /// This use's mode in a settings document: the word a person wrote for
-    /// it ([`Self::word_in`] — its own, or the one written for the use it
-    /// was split from) — theirs, whatever the switch says, and read by
-    /// [`Self::mode_of`] — and otherwise the switch's (§6.1):
-    /// [`Self::recommended`] while Jev is switched on
-    /// ([`door::switched_on`]), `off` while it is off or nobody has touched
-    /// it. A machine that has never met Jev asks nothing.
-    ///
     /// The mode that runs: [`Self::chosen_mode_in`], except that a seat which
     /// acts on its own answers records instead of acting while the judgment
     /// provider's probabilities cannot carry an act line
@@ -4561,32 +4468,43 @@ impl JevUse {
         chosen
     }
 
-    /// The mode a person chose for this use, or the switch's when they chose
-    /// none — what a settings pane shows as theirs, whatever the provider
-    /// lets run ([`Self::mode_in`]).
+    /// A personal registration owns the decision. The custom channel only
+    /// carries definitions loaded from the personal decisions store.
     #[must_use]
     pub fn chosen_mode_in(&self, root: &Value) -> JevMode {
-        if let Some(mode) = builtin::in_root(root, self.id).and_then(|saved| saved.mode(self)) {
-            return mode;
+        if self.id == CUSTOM_DECISIONS.id {
+            return match self.word_in(root) {
+                Some(word) => self.mode_of(Some(word)),
+                None if door::switched_on(root) => JevMode::On,
+                None => JevMode::Off,
+            };
         }
-        match self.word_in(root) {
-            Some(word) => self.mode_of(Some(word)),
-            None if door::switched_on(root) => self.recommended,
-            None => JevMode::Off,
+        let Some(saved) = builtin::in_root(root, self.id).filter(|saved| saved.registered(self))
+        else {
+            return JevMode::Off;
+        };
+        // Text-bearing registrations reserve the old key as an off marker
+        // for clients that cannot read their wording.
+        if !saved.edited()
+            && let Some(word) = self.word_in(root)
+        {
+            return self.mode_of(Some(word));
         }
+        saved.mode(self).unwrap_or_default()
     }
 
-    /// The word a settings document holds for this use, as written: its
-    /// own under `smart.<setting>`, or — while nobody wrote one — the word
-    /// under the setting of the use it was split from ([`Self::follows`],
-    /// t-6877). `None` when neither was written. One reader for everything
-    /// that asks — zo's seat, the window's card, the switch's own reading
-    /// of whether anything asks — so an update reads a person's old word
-    /// the same way everywhere.
+    /// Whether this integration has a user-authored definition, including
+    /// a disabled registration. Custom definitions live in their own store.
+    #[must_use]
+    pub fn registered_in(&self, root: &Value) -> bool {
+        builtin::in_root(root, self.id).is_some_and(|saved| saved.registered(self))
+    }
+
+    /// Read only the mode stored for this event. One registration never
+    /// supplies the choice for another event.
     #[must_use]
     pub fn word_in<'root>(&self, root: &'root Value) -> Option<&'root Value> {
-        let smart = root.get(SMART_SETTINGS_KEY)?;
-        smart.get(self.setting).or_else(|| smart.get(self.follows?))
+        root.get(SMART_SETTINGS_KEY)?.get(self.setting)
     }
 
     /// The mode a writer was handed, spelled exactly as this use offers it —
@@ -4594,6 +4512,69 @@ impl JevUse {
     #[must_use]
     pub fn offered(&self, word: &str) -> Option<JevMode> {
         self.modes.iter().copied().find(|mode| mode.key() == word)
+    }
+}
+
+/// Explicit registrations for wire and routing fixtures. Tests choose
+/// their event modes in the same personal document that the readers use.
+#[cfg(any(test, feature = "test-support"))]
+pub mod fixtures {
+    use super::{CUSTOM_DECISIONS, JEV_USES, JevMode, JevUse, SMART_SETTINGS_KEY, builtin};
+    use serde_json::{Value, json};
+
+    #[must_use]
+    pub fn entry(row: &JevUse, mode: JevMode) -> builtin::Decision {
+        builtin::Decision {
+            name: Some(format!("Fixture {}", row.id)),
+            mode: Some(mode.key().to_string()),
+            ..builtin::Decision::default()
+        }
+    }
+
+    pub fn bind(root: &mut Value, row: &JevUse, mode: JevMode) {
+        if row.id != CUSTOM_DECISIONS.id {
+            root[SMART_SETTINGS_KEY][builtin::SETTING][row.id] = json!(entry(row, mode));
+        }
+    }
+
+    #[must_use]
+    pub fn with(mut root: Value, rows: &[&JevUse]) -> Value {
+        for row in rows {
+            let mode = row.modes.iter().copied().find(|mode| mode.asks()).unwrap();
+            bind(&mut root, row, mode);
+        }
+        selected(root)
+    }
+
+    #[must_use]
+    pub fn selected(mut root: Value) -> Value {
+        for row in &JEV_USES {
+            if let Some(word) = root
+                .get(SMART_SETTINGS_KEY)
+                .and_then(|smart| smart.get(row.setting))
+            {
+                let mode = row.mode_of(Some(word));
+                bind(&mut root, row, mode);
+            }
+        }
+        root
+    }
+
+    #[must_use]
+    pub fn asking() -> builtin::Decisions {
+        JEV_USES
+            .iter()
+            .filter(|row| row.id != CUSTOM_DECISIONS.id)
+            .map(|row| {
+                (
+                    row.id.to_string(),
+                    entry(
+                        row,
+                        row.modes.iter().copied().find(|mode| mode.asks()).unwrap(),
+                    ),
+                )
+            })
+            .collect()
     }
 }
 

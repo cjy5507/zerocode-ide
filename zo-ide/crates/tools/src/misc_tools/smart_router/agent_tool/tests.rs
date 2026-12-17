@@ -578,7 +578,7 @@ fn a_row_is_spelled_the_way_every_jev_counter_reads_it_and_the_summary_counts_it
     let report = super::super::jev_summary::report(
         &roots,
         None,
-        Some(&json!({ "smart": { AGENT_TOOL.setting: "on" } })),
+        Some(&zerocode_core::jev::fixtures::selected(json!({ "smart": { AGENT_TOOL.setting: "on" } }))),
         1_700_000_002_000,
         0,
     );

@@ -357,7 +357,7 @@ fn machine_with<T>(words: &[(&str, &str)], wire: Option<&str>, body: impl FnOnce
     smart.insert("jev".to_string(), serde_json::json!({"enabled": true, "workspaces": [cwd.to_string_lossy()]}));
     std::fs::write(
         home.path().join("settings.json"),
-        serde_json::json!({ zerocode_core::jev::SMART_SETTINGS_KEY: smart }).to_string(),
+        zerocode_core::jev::fixtures::selected(serde_json::json!({ zerocode_core::jev::SMART_SETTINGS_KEY: smart })).to_string(),
     )
     .expect("a settings file");
     let mut env = crate::tests::EnvGuard::set("ZO_CONFIG_HOME", &home.path().to_string_lossy())

@@ -206,9 +206,8 @@ mod main_contract {
         assert_eq!(zo::KIMI_CODE_DEFAULT_BASE_URL, kimi::DEFAULT_BASE_URL);
     }
 
-    /// The TypeSafe switch the window's settings write is the one zo's router
-    /// reads: every mode the Jev use table offers routing, written where the
-    /// table says, reads back through zo's merged settings as itself.
+    /// A mode alone never registers a question. The window's registered
+    /// mode reads back through the same loader the router uses.
     #[test]
     fn the_decision_shadow_the_windows_settings_write_is_the_one_zo_reads() {
         let home = tempfile::tempdir().expect("a config home");
@@ -219,7 +218,11 @@ mod main_contract {
             });
             std::fs::write(home.path().join("settings.json"), settings.to_string()).expect("settings");
             let loader = runtime::ConfigLoader::new(home.path(), home.path());
-            assert_eq!(tools::decision_shadow_mode_from(&loader), Some(*mode), "{settings}");
+            assert_eq!(tools::decision_shadow_mode_from(&loader), Some(zerocode_core::jev::JevMode::Off));
+            let registered = zerocode_core::jev::fixtures::selected(settings);
+            std::fs::write(home.path().join("settings.json"), registered.to_string()).expect("registration");
+            let loader = runtime::ConfigLoader::new(home.path(), home.path());
+            assert_eq!(tools::decision_shadow_mode_from(&loader), Some(*mode), "{registered}");
         }
     }
 

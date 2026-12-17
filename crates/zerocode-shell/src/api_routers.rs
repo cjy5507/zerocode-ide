@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 
 use zerocode_core::settings_file_lock::SettingsFileLock;
 
-pub static API_ROUTERS_PRESETS_JSON: &str = include_str!("api-routers.json");
+pub use judgment_provider::API_ROUTERS_PRESETS_JSON;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RouterAuth {

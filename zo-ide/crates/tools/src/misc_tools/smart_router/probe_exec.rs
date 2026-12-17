@@ -1500,7 +1500,7 @@ mod live_path_tests {
 
             /// Write `smart` exactly as given.
             fn set_smart(&self, smart: &serde_json::Value) {
-                std::fs::write(self.home.path().join("settings.json"), serde_json::json!({ "smart": smart }).to_string())
+                std::fs::write(self.home.path().join("settings.json"), zerocode_core::jev::fixtures::selected(serde_json::json!({ "smart": smart })).to_string())
                     .expect("write settings");
             }
 

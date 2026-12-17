@@ -414,6 +414,7 @@ windows = { version = "0.61", features = [
 ] }
 
 [dev-dependencies]
+zerocode-core = { workspace = true, features = ["test-support"] }
 # A loopback System One that speaks HTTP/2 as well as HTTP/1.1, for the
 # tests of which connection a question rides (t-13199). All three are in the
 # lock already, beneath reqwest's `http2` feature; named here because the

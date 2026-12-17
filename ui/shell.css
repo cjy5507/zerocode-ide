@@ -55990,6 +55990,23 @@ h4.knowledge-inspector-head::after {
    line; the part between the charts and the table lists each decision with
    its mode as radios; the editor stands near the centre with room to write,
    and fits the available width and height on a phone. */
+.jev-view[data-jev-blank] :is(.jev-summary, .jev-charts-fold, .jev-scope, .jev-scope-note),
+.jev-connection-checks:empty {
+  display: none;
+}
+
+.jev-link-picker {
+  appearance: auto;
+  min-width: 0;
+  max-width: 100%;
+  field-sizing: content;
+  text-overflow: ellipsis;
+}
+
+.jev-switch .settings-jev-switch {
+  flex-wrap: wrap;
+}
+
 .jev-switch .jev-custom-guide {
   flex: none;
   align-self: center;
@@ -57977,14 +57994,6 @@ button.jev-token:hover {
 .jev-none-about {
   margin: 0;
   color: var(--ink-mist);
-  font-size: var(--jev-body-size);
-}
-
-.jev-none-conditions {
-  display: grid;
-  gap: var(--space-1);
-  margin: var(--space-1) 0 0;
-  padding-inline-start: var(--space-5);
   font-size: var(--jev-body-size);
 }
 

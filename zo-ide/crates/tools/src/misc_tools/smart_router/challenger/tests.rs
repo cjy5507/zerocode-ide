@@ -297,7 +297,7 @@ impl Rig {
         if let Some(pin) = door.pin {
             smart[MODEL_SETTING] = json!(pin);
         }
-        std::fs::write(self.home.join("settings.json"), json!({ SMART_SETTINGS_KEY: smart }).to_string())
+        std::fs::write(self.home.join("settings.json"), zerocode_core::jev::fixtures::selected(json!({ SMART_SETTINGS_KEY: smart })).to_string())
             .expect("a settings file");
     }
 
@@ -706,7 +706,7 @@ fn a_word_taken_back_while_the_draw_picks_stops_the_design_before_it_leaves() {
             if let Some(mode) = mode {
                 smart[CHALLENGER.setting] = json!(mode.key());
             }
-            std::fs::write(&settings, json!({ SMART_SETTINGS_KEY: smart }).to_string()).expect("settings");
+            std::fs::write(&settings, zerocode_core::jev::fixtures::selected(json!({ SMART_SETTINGS_KEY: smart })).to_string()).expect("settings");
         };
         let key = a_key_that_draws(Side::Challenger);
         let drawn = rig.arm_picking(taken_back).open(facts(&key, "make the parser stricter")).expect("drawn");
@@ -2619,7 +2619,7 @@ fn the_comparison_on_the_real_wire() {
     let work = tempfile::tempdir().expect("a workspace");
     let cwd = std::fs::canonicalize(work.path()).expect("resolved");
     let settings = JevSettings {
-        decisions: std::collections::BTreeMap::default(),
+        decisions: zerocode_core::jev::fixtures::asking(),
         enabled: true,
         workspaces: vec![door::resolved_path(&cwd)],
         daily_requests: Some(4),
