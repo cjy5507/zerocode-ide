@@ -26670,6 +26670,454 @@ pub(crate) mod computer_desktop_wait {
         }
     }
 
+    #[test]
+    fn guarded_submit_confirmation_retry_preserves_pin_and_rejects_ambiguous_or_revoked_sends() {
+        use std::cell::{Cell, RefCell};
+        use std::rc::Rc;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use zerocode_core::computer_use::{ConfirmKind, parse_command};
+        use zerocode_core::computer_use_protocol::marks::{
+            PIN_CONTEXT_KEY, PIN_FRAME_KEY, PIN_NAME_KEY, PIN_SIGNATURE_KEY, PIN_TOLERANCE_KEY,
+        };
+        use zerocode_core::computer_use_protocol::{DELIVERY_UNCERTAIN, NOT_DELIVERED, error_code};
+
+        let _hand = ONE_HAND
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::computer_use::guard::lift();
+        crate::computer_use::confirm::set_policy(crate::computer_use::confirm::Policy::default());
+
+        const SIG: &str = "AXSearchField\u{1f}search field\u{1f}Search\u{1f}\u{1f}\u{1f}\u{1f}";
+        const DIGEST: &str = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
+        fn expected_frame() -> serde_json::Value {
+            serde_json::json!({"x": 40.0, "y": 50.0, "width": 200.0, "height": 28.0})
+        }
+        let proof =
+            crate::computer_use::guarded_submit::GuardedKeyProof::from_value(serde_json::json!({
+                "expectedValueSha256": DIGEST,
+                "windowId": 41,
+                PIN_SIGNATURE_KEY: SIG,
+                PIN_NAME_KEY: "Search",
+                PIN_CONTEXT_KEY: "Toolbar",
+                PIN_FRAME_KEY: expected_frame(),
+                "elementIndex": 7,
+            }))
+            .expect("valid guarded key proof");
+        let cmd = parse_command(&[
+            "press-key".into(),
+            "--app".into(),
+            "Google Chrome".into(),
+            "--window-id".into(),
+            "41".into(),
+            "--key".into(),
+            "Enter".into(),
+        ])
+        .expect("press-key command");
+        let later_cmd = parse_command(&[
+            "press-key".into(),
+            "--app".into(),
+            "Google Chrome".into(),
+            "--window-id".into(),
+            "41".into(),
+            "--key".into(),
+            "Return".into(),
+        ])
+        .expect("later return command");
+
+        let guard_keys = [
+            "expectedValueSha256",
+            "windowId",
+            PIN_SIGNATURE_KEY,
+            PIN_NAME_KEY,
+            PIN_CONTEXT_KEY,
+            PIN_FRAME_KEY,
+            "elementIndex",
+            PIN_TOLERANCE_KEY,
+        ];
+        fn assert_guard_pin(params: &serde_json::Value, label: &str) {
+            assert_eq!(params["expectedValueSha256"], DIGEST, "{label}");
+            assert_eq!(params["windowId"], 41, "{label}");
+            assert_eq!(params[PIN_SIGNATURE_KEY], SIG, "{label}");
+            assert_eq!(params[PIN_NAME_KEY], "Search", "{label}");
+            assert_eq!(params[PIN_CONTEXT_KEY], "Toolbar", "{label}");
+            assert_eq!(params[PIN_FRAME_KEY], expected_frame(), "{label}");
+            assert_eq!(params["elementIndex"], 7, "{label}");
+            assert_eq!(
+                params[PIN_TOLERANCE_KEY],
+                serde_json::json!(zerocode_core::computer_use::MARK_PIN_TOLERANCE_POINTS),
+                "{label}"
+            );
+        }
+        fn assert_no_guard_pin(params: &serde_json::Value, label: &str) {
+            for key in [
+                "expectedValueSha256",
+                PIN_SIGNATURE_KEY,
+                PIN_NAME_KEY,
+                PIN_CONTEXT_KEY,
+                PIN_FRAME_KEY,
+                "elementIndex",
+                PIN_TOLERANCE_KEY,
+                "confirmed",
+                "confirmedTarget",
+                "pressApproval",
+            ] {
+                assert!(
+                    params.get(key).is_none(),
+                    "{label}: leaked {key} in {params}"
+                );
+            }
+        }
+        fn confirm_err(
+            delivery: Option<&str>,
+            msg: &str,
+            token: Option<&str>,
+        ) -> crate::computer_use::ComputerUseError {
+            let mut err =
+                crate::computer_use::ComputerUseError::new(error_code::CONFIRMATION_REQUIRED, msg);
+            if let Some(delivery) = delivery {
+                err = err.with_delivery(Some(delivery));
+            }
+            #[cfg(target_os = "macos")]
+            if let Some(token) = token {
+                err.confirmation_token = Some(token.to_string());
+            }
+            #[cfg(not(target_os = "macos"))]
+            let _ = token;
+            err
+        }
+
+        let _scope = crate::computer_use::guarded_submit::Scope::enter();
+
+        // 1) Allowed confirmation: 2 helper calls for 1 dispatch with identical guard keys,
+        //    approval token/target preserved, command params untouched, and no leak to later commands.
+        let sent = Rc::new(RefCell::new(Vec::<serde_json::Value>::new()));
+        let sent_log = Rc::clone(&sent);
+        let _helper = crate::computer_use::test_helper::stand(move |method, params| {
+            assert_eq!(method, "pressKey");
+            let idx = sent_log.borrow().len();
+            sent_log.borrow_mut().push(params.clone());
+            match idx {
+                0 => Err(confirm_err(
+                    Some(NOT_DELIVERED),
+                    "payment: Submit order",
+                    Some("tok-submit"),
+                )),
+                1 => Ok(serde_json::json!({
+                    "action": {
+                        "path": "synthetic",
+                        "delivery": "delivered_unverified",
+                        "targetWindowId": 41
+                    }
+                })),
+                2 => Ok(serde_json::json!({
+                    "action": {
+                        "path": "synthetic",
+                        "delivery": "delivered_unverified",
+                        "targetWindowId": 41
+                    }
+                })),
+                other => panic!("unexpected helper call #{other}"),
+            }
+        });
+        let outbound = crate::computer_use::guarded_submit::with_outbound(&proof);
+        let mut asked = Vec::new();
+        let ok = crate::agent_tools_runtime::call_with_confirmation_asker(
+            &cmd,
+            crate::computer_use::confirm::Asking::Person,
+            &mut crate::computer_use::call,
+            &mut |kind, label, verb| {
+                asked.push((kind, label.to_string(), verb.to_string()));
+                crate::computer_use::confirm::Decision::Allowed
+            },
+        )
+        .expect("approved guarded Enter succeeds");
+        assert_eq!(ok["action"]["targetWindowId"], 41);
+        assert_eq!(
+            asked,
+            vec![(
+                ConfirmKind::Payment,
+                "Submit order".to_string(),
+                "press-key".to_string()
+            )]
+        );
+        {
+            let recorded = sent.borrow();
+            assert_eq!(recorded.len(), 2);
+            assert_guard_pin(&recorded[0], "allowed call 1");
+            assert_guard_pin(&recorded[1], "allowed call 2");
+            for key in guard_keys {
+                assert_eq!(recorded[0][key], recorded[1][key], "mismatch for {key}");
+            }
+            assert!(recorded[0].get("confirmGuard").is_some());
+            assert!(recorded[0].get("confirmed").is_none());
+            assert!(recorded[0].get("pressApproval").is_none());
+            assert!(recorded[1].get("confirmGuard").is_none());
+            assert_eq!(recorded[1]["confirmed"], true);
+            assert_eq!(recorded[1]["confirmedTarget"], "Submit order");
+            #[cfg(target_os = "macos")]
+            assert_eq!(recorded[1]["pressApproval"], "tok-submit");
+        }
+        assert_no_guard_pin(&cmd.params, "original command params untouched");
+
+        // Even before dropping `outbound`, a separate later command does not inherit the proof.
+        crate::agent_tools_runtime::call_with_confirmation_asker(
+            &later_cmd,
+            crate::computer_use::confirm::Asking::Person,
+            &mut crate::computer_use::call,
+            &mut |_, _, _| panic!("standalone Return should not ask"),
+        )
+        .expect("later standalone command runs");
+        drop(outbound);
+        assert_eq!(sent.borrow().len(), 3);
+        assert_no_guard_pin(&sent.borrow()[2], "later command after allowed dispatch");
+        drop(_helper);
+
+        // 2) Changed focus on revalidation rejects on call 2 with 0 physical sends and no 3rd call.
+        let calls = Rc::new(Cell::new(0usize));
+        let physical_sends = Rc::new(Cell::new(0usize));
+        let calls_log = Rc::clone(&calls);
+        let sends_log = Rc::clone(&physical_sends);
+        let _helper = crate::computer_use::test_helper::stand(move |_, params| {
+            let n = calls_log.get();
+            calls_log.set(n + 1);
+            if n == 0 {
+                assert_guard_pin(params, "focus-change call 1");
+                Err(confirm_err(
+                    None,
+                    "payment: Submit order",
+                    Some("tok-focus"),
+                ))
+            } else {
+                assert_guard_pin(params, "focus-change call 2 revalidation");
+                assert_eq!(params["confirmed"], true);
+                let live_focus_matches = false;
+                if !live_focus_matches {
+                    return Err(crate::computer_use::ComputerUseError::new(
+                        "focus_changed",
+                        "focused field changed before send",
+                    )
+                    .with_delivery(Some(NOT_DELIVERED)));
+                }
+                sends_log.set(sends_log.get() + 1);
+                Ok(serde_json::json!({"action": {"path": "synthetic"}}))
+            }
+        });
+        let outbound = crate::computer_use::guarded_submit::with_outbound(&proof);
+        let err = crate::agent_tools_runtime::call_with_confirmation_asker(
+            &cmd,
+            crate::computer_use::confirm::Asking::Person,
+            &mut crate::computer_use::call,
+            &mut |_, _, _| crate::computer_use::confirm::Decision::Allowed,
+        )
+        .expect_err("focus_changed must reject without physical send");
+        drop(outbound);
+        assert_eq!(err.code, "focus_changed");
+        assert_eq!(calls.get(), 2);
+        assert_eq!(physical_sends.get(), 0);
+        drop(_helper);
+
+        // 3) Refusal, timeout, caller disconnect, and policy/stop revocation perform 0 retry sends
+        //    and leave no proof for a later command.
+        for (label, decision, expected_code, disconnect, stop_policy) in [
+            (
+                "refusal",
+                crate::computer_use::confirm::Decision::Refused,
+                error_code::CONFIRMATION_REFUSED,
+                false,
+                false,
+            ),
+            (
+                "timeout",
+                crate::computer_use::confirm::Decision::TimedOut,
+                error_code::CONFIRMATION_TIMEOUT,
+                false,
+                false,
+            ),
+            (
+                "caller disconnected",
+                crate::computer_use::confirm::Decision::Allowed,
+                error_code::ACTION_TIMEOUT,
+                true,
+                false,
+            ),
+            (
+                "policy stop revoked",
+                crate::computer_use::confirm::Decision::Allowed,
+                error_code::STOPPED,
+                false,
+                true,
+            ),
+        ] {
+            crate::computer_use::guard::lift();
+            let calls = Rc::new(Cell::new(0usize));
+            let later_seen = Rc::new(RefCell::new(None::<serde_json::Value>));
+            let calls_log = Rc::clone(&calls);
+            let later_log = Rc::clone(&later_seen);
+            let _helper = crate::computer_use::test_helper::stand(move |_, params| {
+                let n = calls_log.get();
+                calls_log.set(n + 1);
+                if n == 0 {
+                    assert_guard_pin(params, label);
+                    Err(confirm_err(
+                        Some(NOT_DELIVERED),
+                        "payment: Submit order",
+                        Some("tok-revoke"),
+                    ))
+                } else {
+                    *later_log.borrow_mut() = Some(params.clone());
+                    Ok(serde_json::json!({"action": {"path": "synthetic"}}))
+                }
+            });
+            let alive = Arc::new(AtomicBool::new(true));
+            let check_alive = Arc::clone(&alive);
+            let _req = crate::computer_use::enter_request_scope(
+                std::time::Instant::now(),
+                5_000,
+                move || check_alive.load(Ordering::Acquire),
+            );
+            let _policy = stop_policy.then(|| {
+                crate::computer_use::input_policy::enter(
+                    crate::computer_use::input_policy::InputPolicy::SharedDesktop,
+                )
+            });
+            let outbound = crate::computer_use::guarded_submit::with_outbound(&proof);
+            let err = crate::agent_tools_runtime::call_with_confirmation_asker(
+                &cmd,
+                crate::computer_use::confirm::Asking::Person,
+                &mut crate::computer_use::call,
+                &mut |_, _, _| {
+                    if disconnect {
+                        alive.store(false, Ordering::Release);
+                    }
+                    if stop_policy {
+                        crate::computer_use::guard::stop("revoked after approval");
+                    }
+                    decision
+                },
+            )
+            .expect_err(label);
+            drop(outbound);
+            assert_eq!(err.code, expected_code, "{label}");
+            assert_eq!(calls.get(), 1, "{label}: must not retry");
+            drop(_policy);
+            drop(_req);
+            crate::computer_use::guard::lift();
+
+            crate::agent_tools_runtime::call_with_confirmation_asker(
+                &later_cmd,
+                crate::computer_use::confirm::Asking::Person,
+                &mut crate::computer_use::call,
+                &mut |_, _, _| panic!("{label}: later command must not ask"),
+            )
+            .expect("later command after refusal/revocation");
+            let seen = later_seen.borrow();
+            assert_no_guard_pin(seen.as_ref().expect("later command ran"), label);
+            drop(_helper);
+        }
+
+        // 4) Uncertain, contradictory delivered, ambiguous transport error, unparseable confirmation,
+        //    and already-delivered Ok responses are never asked or retried, and do not leak.
+        let non_retry_outcomes: [(
+            &str,
+            Result<serde_json::Value, crate::computer_use::ComputerUseError>,
+        ); 6] = [
+            (
+                "confirmation_required with uncertain delivery",
+                Err(confirm_err(
+                    Some(DELIVERY_UNCERTAIN),
+                    "payment: Submit order",
+                    Some("tok-uncertain"),
+                )),
+            ),
+            (
+                "confirmation_required with delivered_verified",
+                Err(confirm_err(
+                    Some("delivered_verified"),
+                    "payment: Submit order",
+                    Some("tok-delivered"),
+                )),
+            ),
+            (
+                "confirmation_required with delivered_unverified",
+                Err(confirm_err(
+                    Some("delivered_unverified"),
+                    "payment: Submit order",
+                    Some("tok-delivered-unverified"),
+                )),
+            ),
+            (
+                "ambiguous transport/accessibility error",
+                Err(crate::computer_use::ComputerUseError::new(
+                    error_code::ACCESSIBILITY_ERROR,
+                    "transport dropped",
+                )
+                .with_delivery(Some(DELIVERY_UNCERTAIN))),
+            ),
+            (
+                "unparseable confirmation_required message",
+                Err(confirm_err(
+                    Some(NOT_DELIVERED),
+                    "missing colon separator",
+                    None,
+                )),
+            ),
+            (
+                "already delivered ok result",
+                Ok(serde_json::json!({
+                    "action": {
+                        "path": "accessibility",
+                        "delivery": "delivered_verified",
+                        "targetWindowId": 41
+                    }
+                })),
+            ),
+        ];
+        for (label, outcome) in non_retry_outcomes {
+            let calls = Rc::new(Cell::new(0usize));
+            let later_seen = Rc::new(RefCell::new(None::<serde_json::Value>));
+            let calls_log = Rc::clone(&calls);
+            let later_log = Rc::clone(&later_seen);
+            let mut outcome_slot = Some(outcome);
+            let _helper = crate::computer_use::test_helper::stand(move |_, params| {
+                let n = calls_log.get();
+                calls_log.set(n + 1);
+                if n == 0 {
+                    assert_guard_pin(params, label);
+                    outcome_slot.take().expect("single first response")
+                } else {
+                    *later_log.borrow_mut() = Some(params.clone());
+                    Ok(serde_json::json!({"action": {"path": "synthetic"}}))
+                }
+            });
+            let outbound = crate::computer_use::guarded_submit::with_outbound(&proof);
+            let res = crate::agent_tools_runtime::call_with_confirmation_asker(
+                &cmd,
+                crate::computer_use::confirm::Asking::Person,
+                &mut crate::computer_use::call,
+                &mut |_, _, _| panic!("{label}: must never ask or retry"),
+            );
+            drop(outbound);
+            assert_eq!(calls.get(), 1, "{label}: must never retry");
+            if label == "already delivered ok result" {
+                assert!(res.is_ok(), "{label}: {res:?}");
+            } else {
+                assert!(res.is_err(), "{label}: {res:?}");
+            }
+
+            crate::agent_tools_runtime::call_with_confirmation_asker(
+                &later_cmd,
+                crate::computer_use::confirm::Asking::Person,
+                &mut crate::computer_use::call,
+                &mut |_, _, _| panic!("{label}: later command must not ask"),
+            )
+            .expect("later command after non-retry outcome");
+            let seen = later_seen.borrow();
+            assert_no_guard_pin(seen.as_ref().expect("later command ran"), label);
+            drop(_helper);
+        }
+    }
+
     /// While the person is being asked, no other action goes — a key sent
     /// meanwhile could land on the question's own Allow — and a look still
     /// answers.

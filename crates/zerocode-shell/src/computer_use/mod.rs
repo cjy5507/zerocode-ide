@@ -981,24 +981,8 @@ pub(crate) mod guarded_submit {
         });
     }
 
-    pub(super) fn apply_outbound(method: &str, params: &mut Value) {
-        if matches!(method, "typeText" | "setValue" | "pasteText") {
-            let request = STATE.with(|slot| {
-                let mut state = slot.borrow_mut();
-                let want = state.depth > 0 && state.request_proof;
-                state.request_proof = false;
-                want
-            });
-            if request && let Some(obj) = params.as_object_mut() {
-                obj.insert(REQUEST_PROOF_KEY.into(), Value::Bool(true));
-            }
-            return;
-        }
-        if !matches!(method, "pressKey" | "hotkey" | "key" | "holdKey") {
-            return;
-        }
-        let proof = STATE.with(|slot| slot.borrow_mut().outbound.take());
-        let (Some(proof), Some(obj)) = (proof, params.as_object_mut()) else {
+    fn apply_key_proof(proof: &GuardedKeyProof, params: &mut Value) {
+        let Some(obj) = params.as_object_mut() else {
             return;
         };
         for key in [
@@ -1022,6 +1006,32 @@ pub(crate) mod guarded_submit {
         {
             obj.insert("windowId".into(), wid.clone());
         }
+    }
+
+    pub(crate) fn apply_outbound_key(method: &str, params: &mut Value) {
+        if !matches!(method, "pressKey" | "hotkey" | "key" | "holdKey") {
+            return;
+        }
+        let proof = STATE.with(|slot| slot.borrow_mut().outbound.take());
+        if let Some(proof) = proof {
+            apply_key_proof(&proof, params);
+        }
+    }
+
+    pub(super) fn apply_outbound(method: &str, params: &mut Value) {
+        if matches!(method, "typeText" | "setValue" | "pasteText") {
+            let request = STATE.with(|slot| {
+                let mut state = slot.borrow_mut();
+                let want = state.depth > 0 && state.request_proof;
+                state.request_proof = false;
+                want
+            });
+            if request && let Some(obj) = params.as_object_mut() {
+                obj.insert(REQUEST_PROOF_KEY.into(), Value::Bool(true));
+            }
+            return;
+        }
+        apply_outbound_key(method, params);
     }
 }
 
