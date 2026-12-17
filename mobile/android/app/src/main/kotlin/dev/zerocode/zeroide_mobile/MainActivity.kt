@@ -11,8 +11,7 @@ import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
 
 class MainActivity : FlutterActivity() {
-    /** The sign-in waiting for the browser to come back, and whether the app left for it. */
-    private var signIn: MethodChannel.Result? = null
+    /** The app left for the browser while a sign-in waits. */
     private var signInLeft = false
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
@@ -41,7 +40,7 @@ class MainActivity : FlutterActivity() {
                 }
             }
         // lib/src/oauth_flow.dart: the phone's own AI sign-in in a Custom Tab,
-        // which comes back through OAuthRedirectActivity on this app's scheme.
+        // which answers through OAuthRedirectActivity on this app's scheme.
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "zeroide/oauth")
             .setMethodCallHandler { call, result ->
                 if (call.method != "authorize") return@setMethodCallHandler result.notImplemented()
@@ -49,9 +48,12 @@ class MainActivity : FlutterActivity() {
                 if (url?.scheme != "https" || call.argument<String>("callbackScheme") != OAUTH_SCHEME || signIn != null) {
                     return@setMethodCallHandler result.error("FAILED", "arguments", null)
                 }
-                // The session extra asks the browser for a Custom Tab, with no library.
+                // The session extra asks the browser for a Custom Tab, with no
+                // library. In a task of its own and kept out of history, it is
+                // gone once the way back opens, whichever task that lands in.
                 val tab = Intent(Intent.ACTION_VIEW, url)
                     .putExtras(Bundle().apply { putBinder("android.support.customtabs.extra.SESSION", null) })
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_HISTORY)
                 try {
                     signIn = result
                     signInLeft = false
@@ -61,14 +63,6 @@ class MainActivity : FlutterActivity() {
                     result.error("FAILED", "browser", null)
                 }
             }
-    }
-
-    override fun onNewIntent(intent: Intent) {
-        super.onNewIntent(intent)
-        val back = intent.data ?: return
-        if (back.scheme != OAUTH_SCHEME) return
-        signIn?.success(back.toString())
-        signIn = null
     }
 
     override fun onPause() {
@@ -88,5 +82,14 @@ class MainActivity : FlutterActivity() {
 
     companion object {
         const val OAUTH_SCHEME = "dev.zerocode.mobile"
+
+        /** The sign-in waiting for the browser to come back. */
+        private var signIn: MethodChannel.Result? = null
+
+        /** The address the browser came back to, from OAuthRedirectActivity. */
+        fun signedIn(back: Uri) {
+            signIn?.success(back.toString())
+            signIn = null
+        }
     }
 }
