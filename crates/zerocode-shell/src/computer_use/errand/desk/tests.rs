@@ -2900,3 +2900,148 @@ fn search_field_type_into_chains_return_in_same_step_and_never_on_confirm_words(
         "sneakers"
     ));
 }
+
+#[test]
+fn search_autosubmit_normalizes_chrome_marks_roles_and_enforces_intent_window_readback_and_negative_guards()
+ {
+    // Actual `observe --marks` shapes emit "text field" / "search field" presentation roles.
+    assert!(is_safe_search_autosubmit(
+        &json!({"role": "text field", "label": "검색", "placeholder": "검색어 입력"}),
+        "여성 반지갑 검색",
+        "여성 반지갑"
+    ));
+    assert!(is_safe_search_autosubmit(
+        &json!({"role": "  Search  Field ", "label": "Site search"}),
+        "Search docs",
+        "zerocode"
+    ));
+
+    // Negative cases: non-search goals, sensitive/form/dangerous fields, unknown roles.
+    assert!(
+        !is_safe_search_autosubmit(
+            &json!({"role": "AXSearchField", "label": "Site search"}),
+            "Fill out profile form",
+            "zerocode"
+        ),
+        "AXSearchField must still require an explicit search goal"
+    );
+    assert!(
+        !is_safe_search_autosubmit(
+            &json!({"role": "search field", "label": "Password search"}),
+            "Search account",
+            "secret123"
+        ),
+        "sensitive label must never auto-submit"
+    );
+    assert!(
+        !is_safe_search_autosubmit(
+            &json!({"role": "text field", "label": "Search", "secret": true}),
+            "Search",
+            "query"
+        ),
+        "secret field must never auto-submit"
+    );
+    assert!(
+        !is_safe_search_autosubmit(
+            &json!({"role": "custom widget", "label": "Search"}),
+            "Search docs",
+            "zerocode"
+        ),
+        "unknown role must not be broadened"
+    );
+
+    // Changed window during set-value or readback mismatch must block Return; verified same-window keeps --window-id.
+    let make_look = || {
+        json!({
+            "tree": {"text": "검색", "window": {"id": 77, "title": "Chrome", "width": 800, "height": 600}},
+            "marks": {
+                "lookId": "chrome-marks", "app": "Google Chrome", "documentEpoch": "[42,77]",
+                "items": [{"mark": 1, "role": "text field", "label": "검색", "centerX": 140, "centerY": 80}],
+                "fields": [{"mark": 1, "kind": "text", "secret": false, "label": "검색",
+                    "value": "", "placeholder": "검색어 입력", "near": "Header", "identity": [3, "field", "Search"]}]
+            }
+        })
+        .to_string()
+    };
+
+    // 1) Window changed -> no Return.
+    let changed_calls = RefCell::new(Vec::<Vec<String>>::new());
+    let look_json = make_look();
+    let mut send_changed = |_: RecipeTool, argv: &[String], _: &[String]| {
+        changed_calls.borrow_mut().push(argv.to_vec());
+        match argv[0].as_str() {
+            "observe" => ok(&look_json),
+            "set-value" => ok(
+                r#"{"action":{"targetWindowId":88,"verification":{"state":"verified","expected":"여성 반지갑","actualPreview":"여성 반지갑"}}}"#,
+            ),
+            "activate" | "press-key" => ok("{}"),
+            _ => refused(),
+        }
+    };
+    let (pen1, _, _) = Pen::writing("여성 반지갑");
+    let mut world1 = GoalWorld::new(
+        &mut send_changed,
+        Aim::App {
+            name: "Google Chrome".into(),
+        },
+        Seen::default(),
+        None,
+        60_000,
+        0,
+    )
+    .writing(Box::new(pen1))
+    .remembering(memory());
+    world1.look().unwrap();
+    let _ = world1.type_into(1, "여성 반지갑 검색");
+    drop(world1);
+    assert!(
+        !changed_calls
+            .borrow()
+            .iter()
+            .any(|argv| argv[0] == "press-key"),
+        "changed window must block search auto-submit: {:?}",
+        changed_calls.borrow()
+    );
+
+    // 2) Same window + matching readback -> press-key carries observed --window-id 77.
+    let ok_calls = RefCell::new(Vec::<Vec<String>>::new());
+    let mut send_ok = |_: RecipeTool, argv: &[String], _: &[String]| {
+        ok_calls.borrow_mut().push(argv.to_vec());
+        match argv[0].as_str() {
+            "observe" => ok(&look_json),
+            "set-value" => ok(
+                r#"{"action":{"targetWindowId":77,"verification":{"state":"verified","expected":"여성 반지갑","actualPreview":"여성 반지갑"}}}"#,
+            ),
+            "activate" | "press-key" => ok("{}"),
+            _ => refused(),
+        }
+    };
+    let (pen2, _, _) = Pen::writing("여성 반지갑");
+    let mut world2 = GoalWorld::new(
+        &mut send_ok,
+        Aim::App {
+            name: "Google Chrome".into(),
+        },
+        Seen::default(),
+        None,
+        60_000,
+        0,
+    )
+    .writing(Box::new(pen2))
+    .remembering(memory());
+    world2.look().unwrap();
+    assert!(matches!(
+        world2.type_into(1, "여성 반지갑 검색"),
+        Typed::Entered { .. }
+    ));
+    drop(world2);
+    let sent = ok_calls.borrow();
+    let press = sent
+        .iter()
+        .find(|argv| argv[0] == "press-key")
+        .expect("press-key ran");
+    assert!(
+        press.windows(2).any(|pair| pair == ["--window-id", "77"]),
+        "search submission must keep observed window id 77: {press:?}"
+    );
+}

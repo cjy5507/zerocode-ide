@@ -7207,6 +7207,192 @@ printf '%s
         assert!(calls(dir.path()).is_empty());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn batch_look_after_skips_redundant_settle_after_satisfied_watch_quiet_or_matching_wait_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let (road, _) = fake_shim(dir.path());
+        let ctx = crate::tests::tool_context_outside_cwd_windows();
+
+        // 1) Final watch {until: "quiet"} satisfied -> look_after observes without --settle and preserves window.
+        std::fs::write(
+            dir.path().join("batch"),
+            json!({
+                "ok": true,
+                "result": {
+                    "ran": 2,
+                    "of": 2,
+                    "steps": [
+                        {"n": 1, "verb": "click", "ok": true, "result": {"action": {"targetWindowId": 41}}},
+                        {"n": 2, "verb": "watch", "ok": true, "result": {"satisfied": true, "until": "quiet"}}
+                    ]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let out: Value = serde_json::from_str(
+            &run_computer(
+                &json!({
+                    "action": "batch",
+                    "app": "Fixture",
+                    "window_id": 41,
+                    "steps": [
+                        {"action": "left_click", "label": "Go"},
+                        {"action": "watch", "until": "quiet", "timeout_ms": 1500}
+                    ]
+                }),
+                &ctx,
+                &road,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(out["looked_after"]["waited_for_settle"], false);
+        let obs_argv = std::fs::read_to_string(dir.path().join("argv-observe.1")).unwrap();
+        assert!(!obs_argv.lines().any(|w| w == "--settle"), "{obs_argv}");
+        assert!(obs_argv.lines().collect::<Vec<_>>().windows(2).any(|w| w == ["--window-id", "41"]), "{obs_argv}");
+
+        // 2) Explicit settle: true overrides and forces --settle even when final watch quiet satisfied.
+        let out_override: Value = serde_json::from_str(
+            &run_computer(
+                &json!({
+                    "action": "batch",
+                    "app": "Fixture",
+                    "window_id": 41,
+                    "settle": true,
+                    "steps": [
+                        {"action": "left_click", "label": "Go"},
+                        {"action": "watch", "until": "quiet", "timeout_ms": 1500}
+                    ]
+                }),
+                &ctx,
+                &road,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(out_override["looked_after"].get("waited_for_settle").is_none());
+        let obs_argv2 = std::fs::read_to_string(dir.path().join("argv-observe.2")).unwrap();
+        assert!(obs_argv2.lines().any(|w| w == "--settle"), "{obs_argv2}");
+
+        // 3) Matching scoped wait_for satisfied -> look_after observes without --settle.
+        std::fs::write(
+            dir.path().join("batch"),
+            json!({
+                "ok": true,
+                "result": {
+                    "ran": 2,
+                    "of": 2,
+                    "steps": [
+                        {"n": 1, "verb": "click", "ok": true, "result": {"action": {"targetWindowId": 41}}},
+                        {"n": 2, "verb": "wait-for", "ok": true, "result": {"satisfied": true, "absent": false, "window": {"id": 41}, "matches": [{"index": 5}]}}
+                    ]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let out_wf: Value = serde_json::from_str(
+            &run_computer(
+                &json!({
+                    "action": "batch",
+                    "app": "Fixture",
+                    "window_id": 41,
+                    "steps": [
+                        {"action": "left_click", "label": "Go"},
+                        {"action": "wait_for", "text": "Done"}
+                    ]
+                }),
+                &ctx,
+                &road,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(out_wf["looked_after"]["waited_for_settle"], false);
+        let obs_argv3 = std::fs::read_to_string(dir.path().join("argv-observe.3")).unwrap();
+        assert!(!obs_argv3.lines().any(|w| w == "--settle"), "{obs_argv3}");
+
+        // 4) watch until change, sound_wait, wait timer, and failed watch must still settle.
+        for (idx, (step, result)) in [
+            (json!({"action": "watch", "until": "change"}), json!({"satisfied": true, "until": "change"})),
+            (json!({"action": "sound_wait", "text": "chime"}), json!({"matched": true})),
+            (json!({"action": "wait", "duration": 0.2}), json!({"waitedMs": 200})),
+            (json!({"action": "watch", "until": "quiet"}), json!({"satisfied": false, "until": "quiet"})),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let batch_ok = idx < 3;
+            std::fs::write(
+                dir.path().join("batch"),
+                json!({
+                    "ok": batch_ok,
+                    "result": {
+                        "ran": if batch_ok { 2 } else { 1 },
+                        "of": 2,
+                        "steps": [
+                            {"n": 1, "verb": "click", "ok": true, "result": {"action": {"targetWindowId": 41}}},
+                            {"n": 2, "verb": "wait", "ok": batch_ok, "result": result}
+                        ]
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let _ = run_computer(
+                &json!({
+                    "action": "batch",
+                    "app": "Fixture",
+                    "window_id": 41,
+                    "steps": [{"action": "left_click", "label": "Go"}, step]
+                }),
+                &ctx,
+                &road,
+            )
+            .unwrap();
+            let obs_path = dir.path().join(format!("argv-observe.{}", 4 + idx));
+            let obs_argv = std::fs::read_to_string(obs_path).unwrap();
+            assert!(obs_argv.lines().any(|w| w == "--settle"), "case {idx} must still settle: {obs_argv}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn batch_drive_does_not_add_implicit_foreground_or_override_per_step_drive_false() {
+        let dir = tempfile::tempdir().unwrap();
+        let (road, _) = fake_shim(dir.path());
+        let ctx = crate::tests::tool_context_outside_cwd_windows();
+
+        run_computer(
+            &json!({
+                "action": "batch",
+                "drive": true,
+                "speed": "fast",
+                "steps": [
+                    {"action": "left_click", "app": "Fixture", "window_id": 41, "label": "Search", "drive": false},
+                    {"action": "type", "app": "Fixture", "window_id": 41, "text": "hello"},
+                    {"action": "key", "text": "Return"},
+                    {"action": "activate", "app": "Fixture"},
+                    {"action": "wait", "duration": 0.1}
+                ]
+            }),
+            &ctx,
+            &road,
+        )
+        .unwrap();
+        let commands: Vec<Vec<String>> =
+            serde_json::from_str(&std::fs::read_to_string(dir.path().join("batch-commands")).unwrap()).unwrap();
+        assert!(!commands[0].iter().any(|w| w == "--drive" || w == "--speed"), "per-step drive:false preserved: {:?}", commands[0]);
+        assert!(commands[1].iter().any(|w| w == "--drive"), "scoped type gets --drive: {:?}", commands[1]);
+        assert!(!commands[2].iter().any(|w| w == "--foreground"), "unscoped key gets no implicit foreground: {:?}", commands[2]);
+        assert!(!commands[3].iter().any(|w| w == "--foreground"), "activate gets no implicit foreground: {:?}", commands[3]);
+        assert!(!commands[4].iter().any(|w| w == "--drive" || w == "--foreground"), "wait gets neither: {:?}", commands[4]);
+        let batch_argv = std::fs::read_to_string(dir.path().join("argv-batch.1")).unwrap();
+        assert!(!batch_argv.lines().any(|w| w == "--drive"), "outer batch must not override per-step drive:false: {batch_argv}");
+    }
+
     /// An act the core takes no `--foreground` on is told here, by the core's
     /// own parser, not by the window after a look was paid for. A batch says it
     /// step by step: the person told it one step, not the whole batch.

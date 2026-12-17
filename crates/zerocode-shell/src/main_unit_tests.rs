@@ -14310,7 +14310,10 @@ fn apply_permission_preset_writes_each_level_and_never_lifts_payment_or_transfer
         preset.apply_to(&mut settings);
         assert_eq!(settings.computer_input_policy, input, "{preset:?}");
         assert_eq!(settings.computer_share_required, share, "{preset:?}");
-        assert_eq!(settings.harness.workers.refuse_prompts, refuse, "{preset:?}");
+        assert_eq!(
+            settings.harness.workers.refuse_prompts, refuse,
+            "{preset:?}"
+        );
         assert_eq!(settings.harness.mail.peers, peers, "{preset:?}");
         assert_eq!(settings.skip_delete_worktree_confirm, skip, "{preset:?}");
         assert_eq!(settings.skip_delete_automation_confirm, skip, "{preset:?}");
@@ -14322,9 +14325,15 @@ fn apply_permission_preset_writes_each_level_and_never_lifts_payment_or_transfer
             "{preset:?} left a last question off"
         );
         assert!(settings.computer_live_reflex, "{preset:?} wrote the reflex");
-        assert!(!settings.confirm_close_pinned, "{preset:?} wrote the pinned question");
+        assert!(
+            !settings.confirm_close_pinned,
+            "{preset:?} wrote the pinned question"
+        );
         assert_eq!(settings.emulator_real_phone_consent, phone, "{preset:?}");
-        assert!(settings.emulator_real_phone_unattended.is_empty(), "{preset:?}");
+        assert!(
+            settings.emulator_real_phone_unattended.is_empty(),
+            "{preset:?}"
+        );
     }
     let said: PermissionPreset = serde_json::from_value(serde_json::json!("full"))
         .expect("the page names a level in lower case");
@@ -14350,7 +14359,11 @@ fn apply_permission_preset_takes_shared_input_back_only_when_lowering() {
             computer_input_policy: from,
             ..SettingsDocument::default()
         };
-        assert_eq!(preset.apply_to(&mut settings), revoked, "{from:?} → {preset:?}");
+        assert_eq!(
+            preset.apply_to(&mut settings),
+            revoked,
+            "{from:?} → {preset:?}"
+        );
     }
 }
 
@@ -25078,6 +25091,241 @@ pub(crate) mod computer_desktop_wait {
             (said["result"]["ran"].clone(), said["result"]["of"].clone()),
             (1.into(), 2.into())
         );
+    }
+
+    #[test]
+    fn batch_unverified_value_mismatch_before_return_covers_delayed_unresolved_focus_unrelated_and_verified()
+     {
+        let _hand = ONE_HAND
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let ok_json = |result: serde_json::Value| zerocode_hookd::TeamAnswer {
+            exit_code: 0,
+            stdout: serde_json::json!({"ok": true, "result": result}).to_string(),
+            stderr: String::new(),
+        };
+        let batch_cmd = batch_of(&serde_json::json!([
+            [
+                "type-text",
+                "--app",
+                "Chrome",
+                "--window-id",
+                "41",
+                "--text",
+                "secret-query"
+            ],
+            [
+                "press-key",
+                "--app",
+                "Chrome",
+                "--window-id",
+                "41",
+                "--key",
+                "Return"
+            ],
+        ]));
+
+        // 1) Delayed match: initial type-text reports delivered_unverified value_mismatch,
+        //    get-app-state readback matches "secret-query", Return proceeds without retype.
+        let mut delayed_calls = Vec::new();
+        let delayed_ans = run_batch(
+            &batch_cmd,
+            |argv| {
+                delayed_calls.push(argv.to_vec());
+                match argv[0].as_str() {
+                    "type-text" => ok_json(serde_json::json!({
+                        "action": {
+                            "path": "synthetic",
+                            "delivery": "delivered_unverified",
+                            "targetWindowId": 41,
+                            "verification": {
+                                "state": "unverified",
+                                "reason": "value_mismatch",
+                                "expected": "secret-query",
+                                "actualPreview": "secret-qu"
+                            }
+                        }
+                    })),
+                    "get-app-state" => ok_json(serde_json::json!({
+                        "snapshot": {
+                            "window": {"id": 41},
+                            "focusedElementId": 2,
+                            "treeText": "0 window Chrome\n\t2 text field Search, Value: secret-query\nThe focused UI element is 2 text field Search"
+                        }
+                    })),
+                    "press-key" => ok_json(
+                        serde_json::json!({"action": {"path": "synthetic", "targetWindowId": 41}}),
+                    ),
+                    other => panic!("unexpected verb {other}"),
+                }
+            },
+            || true,
+        );
+        assert_eq!(
+            delayed_ans.exit_code, 0,
+            "delayed match should succeed: {}",
+            delayed_ans.stderr
+        );
+        assert_eq!(
+            delayed_calls.iter().filter(|a| a[0] == "type-text").count(),
+            1,
+            "never retype"
+        );
+        assert!(
+            delayed_calls.iter().any(|a| a[0] == "press-key"),
+            "Return ran after delayed match"
+        );
+
+        // 2) Unresolved mismatch: readback still mismatches -> halt before Return,
+        //    truthful partial receipt, never claim not_delivered, never leak typed text.
+        let mut unresolved_calls = Vec::new();
+        let unresolved_ans = crate::agent_tools_runtime::run_batch(
+            &batch_cmd,
+            400,
+            |argv| {
+                unresolved_calls.push(argv.to_vec());
+                match argv[0].as_str() {
+                    "type-text" => ok_json(serde_json::json!({
+                        "action": {
+                            "path": "synthetic",
+                            "delivery": "delivered_unverified",
+                            "targetWindowId": 41,
+                            "verification": {
+                                "state": "unverified",
+                                "reason": "value_mismatch",
+                                "expected": "secret-query",
+                                "actualPreview": "secret-qu"
+                            }
+                        }
+                    })),
+                    "get-app-state" => ok_json(serde_json::json!({
+                        "snapshot": {
+                            "window": {"id": 41},
+                            "focusedElementId": 2,
+                            "treeText": "0 window Chrome\n\t2 text field Search, Value: secret-qu\nThe focused UI element is 2 text field Search"
+                        }
+                    })),
+                    "press-key" => panic!("Return must never run when mismatch remains unresolved"),
+                    other => panic!("unexpected verb {other}"),
+                }
+            },
+            |_, _| {},
+            || true,
+            |_| {},
+        );
+        assert_ne!(unresolved_ans.exit_code, 0);
+        let unresolved = envelope(&unresolved_ans);
+        assert_eq!(unresolved["result"]["ran"], 1);
+        assert_eq!(unresolved["result"]["steps"][0]["ok"], true);
+        assert_eq!(
+            unresolved["result"]["steps"][0]["result"]["action"]["delivery"],
+            "delivered_unverified"
+        );
+        let err_msg = unresolved["error"]["message"].as_str().unwrap_or_default();
+        assert!(
+            !err_msg.contains("not_delivered") && !err_msg.contains("not delivered"),
+            "{err_msg}"
+        );
+        assert!(
+            !err_msg.contains("secret-query") && !err_msg.contains("secret-qu"),
+            "privacy leak: {err_msg}"
+        );
+        assert!(!unresolved_calls.iter().any(|a| a[0] == "press-key"));
+
+        // 3) Focus loss -> halt before Return.
+        let focus_loss_ans = crate::agent_tools_runtime::run_batch(
+            &batch_cmd,
+            400,
+            |argv| match argv[0].as_str() {
+                "type-text" => ok_json(serde_json::json!({
+                    "action": {
+                        "path": "synthetic",
+                        "delivery": "delivered_unverified",
+                        "targetWindowId": 41,
+                        "verification": {"state": "unverified", "reason": "value_mismatch", "expected": "secret-query", "actualPreview": ""}
+                    }
+                })),
+                "get-app-state" => ok_json(serde_json::json!({
+                    "snapshot": {
+                        "window": {"id": 41},
+                        "focusedElementId": null,
+                        "treeText": "0 window Chrome\nNo UI element is currently focused."
+                    }
+                })),
+                "press-key" => panic!("Return must never run on focus loss"),
+                other => panic!("unexpected verb {other}"),
+            },
+            |_, _| {},
+            || true,
+            |_| {},
+        );
+        assert_ne!(focus_loss_ans.exit_code, 0);
+        assert_eq!(envelope(&focus_loss_ans)["result"]["ran"], 1);
+
+        // 4) Unrelated inputs: synthetic_input (not mismatch) and non-Return Tab key both run without halting.
+        let synthetic_ans = run_batch(
+            &batch_cmd,
+            |argv| match argv[0].as_str() {
+                "type-text" => ok_json(serde_json::json!({
+                    "action": {"path": "synthetic", "delivery": "delivered_unverified", "verification": {"state": "unverified", "reason": "synthetic_input"}}
+                })),
+                "get-app-state" => {
+                    panic!("synthetic_input must not trigger readback failure check")
+                }
+                "press-key" => ok_json(serde_json::json!({"action": {"path": "synthetic"}})),
+                other => panic!("unexpected verb {other}"),
+            },
+            || true,
+        );
+        assert_eq!(synthetic_ans.exit_code, 0);
+
+        let tab_cmd = batch_of(&serde_json::json!([
+            [
+                "type-text",
+                "--app",
+                "Chrome",
+                "--window-id",
+                "41",
+                "--text",
+                "secret-query"
+            ],
+            [
+                "press-key",
+                "--app",
+                "Chrome",
+                "--window-id",
+                "41",
+                "--key",
+                "Tab"
+            ],
+        ]));
+        let tab_ans = run_batch(
+            &tab_cmd,
+            |argv| match argv[0].as_str() {
+                "type-text" => ok_json(serde_json::json!({
+                    "action": {"path": "synthetic", "delivery": "delivered_unverified", "verification": {"state": "unverified", "reason": "value_mismatch"}}
+                })),
+                "press-key" => ok_json(serde_json::json!({"action": {"path": "synthetic"}})),
+                other => panic!("unexpected verb {other}"),
+            },
+            || true,
+        );
+        assert_eq!(tab_ans.exit_code, 0);
+
+        // 5) Verified success: no extra readback poll, Return runs immediately.
+        let verified_ans = run_batch(
+            &batch_cmd,
+            |argv| match argv[0].as_str() {
+                "type-text" => ok_json(serde_json::json!({
+                    "action": {"path": "accessibility", "delivery": "delivered_verified", "verification": {"state": "verified"}}
+                })),
+                "get-app-state" => panic!("verified edit needs no extra readback"),
+                "press-key" => ok_json(serde_json::json!({"action": {"path": "synthetic"}})),
+                other => panic!("unexpected verb {other}"),
+            },
+            || true,
+        );
+        assert_eq!(verified_ans.exit_code, 0);
     }
 
     /// While the person is being asked, no other action goes — a key sent

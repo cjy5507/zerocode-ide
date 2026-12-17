@@ -884,3 +884,136 @@ fn what_drawing_the_badges_costs_on_a_real_frame() {
         (decode + drawn).as_secs_f64() * 1_000.0,
     );
 }
+
+#[test]
+fn pinned_click_preserves_drive_and_speed_for_ax_ocr_and_set_value_and_rejects_conflicts() {
+    clear();
+    let mut field = face(7, "AXTextField", (20.0, 40.0, 180.0, 28.0), "Search");
+    field.plain_input = Some(String::new());
+    field.actions = vec!["AXPress".into()];
+    let ax_look = mark_look(
+        "drive-ax",
+        MarkInput {
+            window: plan::WindowMeta {
+                app: "Chrome".into(),
+                bundle_id: Some("com.google.Chrome".into()),
+                pid: 42,
+                window_id: 9,
+                title: "Browser".into(),
+                look_id: String::new(),
+            },
+            origin: [0.0, 0.0],
+            scale: 1.0,
+            bounds: Rect::new(0.0, 0.0, 800.0, 600.0),
+            elements: vec![field],
+            occluders: Vec::new(),
+        },
+        &picture(800, 600, |_, _| [255, 255, 255, 255]),
+        0,
+    )
+    .expect("ax mark look");
+    let ax_look_id = ax_look.answer["lookId"].as_str().unwrap().to_string();
+    let next_hint = ax_look.answer["fields"][0]["next"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        next_hint.contains("set-value --mark 1 --look"),
+        "fields output should guide set-value without a second click: {}",
+        ax_look.answer
+    );
+
+    let ax_pin = pinned_click_at(
+        &json!({
+            "mark": 1,
+            "look": ax_look_id,
+            "drive": true,
+            "speed": "fast",
+        }),
+        0,
+    )
+    .expect("ax drive mark click");
+    assert_eq!(ax_pin.params["drive"], true);
+    assert_eq!(ax_pin.params["speed"], "fast");
+    let ax_answer = click_answer(&ax_pin, json!({}));
+    assert!(
+        ax_answer["next"]
+            .as_str()
+            .is_some_and(|s| s.contains("set-value --mark 1")),
+        "clicking a plain field mark should guide set-value without a second click: {ax_answer}"
+    );
+
+    let sv_pin = pinned_click_at(
+        &json!({
+            "mark": 1,
+            "look": ax_look_id,
+            "value": "query",
+            "drive": true,
+            "speed": "fast",
+        }),
+        0,
+    )
+    .expect("set-value drive mark");
+    assert_eq!(sv_pin.params["drive"], true);
+    assert_eq!(sv_pin.params["speed"], "fast");
+
+    let conflict = pinned_click_at(
+        &json!({
+            "mark": 1,
+            "look": ax_look_id,
+            "drive": true,
+            "background": true,
+        }),
+        0,
+    )
+    .expect_err("drive + background conflict must fail before executing");
+    assert_eq!(
+        conflict.code,
+        zerocode_core::computer_use_protocol::error_code::INVALID_ARGUMENT
+    );
+
+    let ocr_snapshot = json!({
+        "snapshot": {
+            "app": {"name": "CanvasApp", "bundleId": "com.example.Canvas", "pid": 43},
+            "window": {"id": 10, "title": "Canvas", "x": 0.0, "y": 0.0, "width": 600.0, "height": 400.0},
+            "elements": [],
+        },
+        "screenshot": {"format": "png", "width": 600, "height": 400, "scale": 1.0, "data": ""},
+    });
+    let ocr_text = json!({
+        "capturedFrame": true,
+        "pixelTextPins": true,
+        "lines": [{"text": "Continue", "x": 100.0, "y": 150.0, "width": 90.0, "height": 28.0}],
+    });
+    let shot = picture(600, 400, |_, _| [255, 255, 255, 255]);
+    let ocr_look = app_marks(
+        &ocr_snapshot,
+        &Picture {
+            clean: &shot,
+            placed: ShotFrame {
+                origin_x: 0.0,
+                origin_y: 0.0,
+                scale: 1.0,
+            },
+            text: Some(&ocr_text),
+        },
+        true,
+        &mut |_, _| Ok(Value::Null),
+    )
+    .expect("ocr mark look")
+    .expect("ocr table");
+    let ocr_marked = draw_answer(ocr_look, None, false);
+    let ocr_look_id = ocr_marked.answer["lookId"].as_str().unwrap().to_string();
+    let ocr_pin = pinned_click_at(
+        &json!({
+            "mark": 1,
+            "look": ocr_look_id,
+            "drive": true,
+            "speed": "human",
+        }),
+        0,
+    )
+    .expect("ocr drive mark click");
+    assert_eq!(ocr_pin.params["drive"], true);
+    assert_eq!(ocr_pin.params["speed"], "human");
+    assert!(ocr_pin.params.get("ocrPin").is_some());
+}

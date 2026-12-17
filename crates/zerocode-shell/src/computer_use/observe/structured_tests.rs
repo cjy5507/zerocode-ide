@@ -361,3 +361,47 @@ fn a_look_a_stop_lands_in_is_never_pressed_after_the_stop() {
         "{pressed:?}"
     );
 }
+
+#[test]
+fn app_marked_look_uses_mark_session_and_preserves_element_session() {
+    let mut marked_request = params("structured-mark-session");
+    marked_request.insert("session".into(), "agent-elem-1".into());
+    let mut seen_sessions = Vec::new();
+    observe_with(
+        &marked_request,
+        &super::super::eye::Memory::new(),
+        &mut |method, request| {
+            assert_eq!(method, "getAppState");
+            seen_sessions.push(request.get("session").cloned());
+            Ok(frame())
+        },
+        &mut |_| {},
+    )
+    .unwrap();
+    assert_eq!(
+        seen_sessions,
+        vec![Some(Value::String(
+            zerocode_core::computer_use::MARK_SNAPSHOT_SESSION.into()
+        ))]
+    );
+
+    let mut plain_request = params("structured-elem-session");
+    plain_request.remove("marks");
+    plain_request.insert("session".into(), "agent-elem-1".into());
+    let mut plain_sessions = Vec::new();
+    observe_with(
+        &plain_request,
+        &super::super::eye::Memory::new(),
+        &mut |method, request| {
+            assert_eq!(method, "getAppState");
+            plain_sessions.push(request.get("session").cloned());
+            Ok(frame())
+        },
+        &mut |_| {},
+    )
+    .unwrap();
+    assert_eq!(
+        plain_sessions,
+        vec![Some(Value::String("agent-elem-1".into()))]
+    );
+}

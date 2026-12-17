@@ -72,4 +72,19 @@ final class DesktopTextTests: XCTestCase {
         XCTAssertEqual(faces[1].said, "5 AXButton «Save As…»")
         XCTAssertEqual(ElementQuery(text: "Save", role: "button", label: nil).words, "--text «Save» --role button")
     }
+
+    func testNormalizedRoleMapsKnownPresentationAliasesWithoutBroadeningUnknownRoles() {
+        let textFieldQuery = ElementQuery(text: nil, role: "text field", label: nil)
+        XCTAssertTrue(textFieldQuery.matches(role: "AXTextField", label: "Search", value: nil, description: nil))
+        XCTAssertTrue(textFieldQuery.matches(role: "text field", label: "Search", value: nil, description: nil))
+        XCTAssertFalse(textFieldQuery.matches(role: "AXSearchField", label: "Search", value: nil, description: nil))
+        XCTAssertFalse(textFieldQuery.matches(role: "AXTextArea", label: "Search", value: nil, description: nil))
+
+        let searchFieldQuery = ElementQuery(text: nil, role: "  Search  Field ", label: nil)
+        XCTAssertTrue(searchFieldQuery.matches(role: "AXSearchField", label: "Search", value: nil, description: nil))
+
+        let unknownQuery = ElementQuery(text: nil, role: "custom widget", label: nil)
+        XCTAssertFalse(unknownQuery.matches(role: "customwidget", label: "Search", value: nil, description: nil))
+        XCTAssertFalse(unknownQuery.matches(role: "AXCustomWidget", label: "Search", value: nil, description: nil))
+    }
 }

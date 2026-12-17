@@ -12783,4 +12783,93 @@ mod tests {
             "{steps:?}"
         );
     }
+
+    #[test]
+    fn batch_drive_propagates_to_eligible_scoped_steps_only_and_rejects_background_and_mark_session()
+     {
+        let parsed = parse_command(&[
+            "batch".into(),
+            "--drive".into(),
+            "--commands".into(),
+            json!([
+                ["click", "--app", "Safari", "--label", "Search"],
+                ["press-key", "--app", "Safari", "--key", "Return"],
+                ["wait", "--ms", "500"],
+                ["watch", "--until", "quiet"],
+                ["activate", "--app", "Safari"],
+                ["key", "--key", "Return"],
+            ])
+            .to_string(),
+            "--json".into(),
+        ])
+        .expect("batch --drive parses");
+        let steps = batch_steps(&parsed);
+        assert!(
+            steps[0].iter().any(|w| w == "--drive"),
+            "click gets --drive: {:?}",
+            steps[0]
+        );
+        assert!(
+            steps[1].iter().any(|w| w == "--drive"),
+            "press-key gets --drive: {:?}",
+            steps[1]
+        );
+        for (idx, step) in steps.iter().enumerate().skip(2) {
+            assert!(
+                !step.iter().any(|w| w == "--drive"),
+                "step {idx} must not receive --drive: {step:?}"
+            );
+            assert!(
+                !step.iter().any(|w| w == "--foreground"),
+                "step {idx} must not receive implicit --foreground: {step:?}"
+            );
+        }
+
+        let conflict = parse_command(&[
+            "batch".into(),
+            "--drive".into(),
+            "--commands".into(),
+            json!([[
+                "click",
+                "--app",
+                "Safari",
+                "--label",
+                "Search",
+                "--background"
+            ]])
+            .to_string(),
+            "--json".into(),
+        ]);
+        assert!(
+            conflict.is_err(),
+            "batch --drive must reject a --background step"
+        );
+
+        for args in [
+            vec![
+                "click",
+                "--app",
+                "Safari",
+                "--element-index",
+                "3",
+                "--session",
+                MARK_SNAPSHOT_SESSION,
+                "--json",
+            ],
+            vec![
+                "get-app-state",
+                "--app",
+                "Safari",
+                "--session",
+                MARK_SNAPSHOT_SESSION,
+                "--json",
+            ],
+        ] {
+            let argv: Vec<String> = args.into_iter().map(str::to_string).collect();
+            assert!(
+                parse_command(&argv).is_err(),
+                "explicit mark session must be rejected: {argv:?}"
+            );
+        }
+    }
 }
