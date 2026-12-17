@@ -387,6 +387,24 @@ function appChannel() {
   Object.defineProperty(Crypto.prototype, "randomUUID", { value: undefined, configurable: true });
 }
 
+/* The native side runs one phone action at a time, as DeviceActions does: a
+ * second one that arrives while another is in flight is refused with 409 and
+ * kept in `__refused`. A cancel or finish is never refused; the check answers
+ * those itself, after the action in flight, in the native order. */
+function oneAtATime() {
+  const post = window.ZeroIDEApp.postMessage;
+  const free = (one) => one.method !== "DEVICE" || ["cancel", "finish"].includes(one.path);
+  window.__refused = [];
+  window.ZeroIDEApp.postMessage = (text) => {
+    post(text);
+    const message = window.__sent.at(-1);
+    if (free(message) || !window.__sent.some((one) => one !== message && !one.answered && !free(one))) return;
+    message.answered = true;
+    window.__refused.push(message.path);
+    queueMicrotask(() => window.zeroideReply(message.id, 409, null));
+  };
+}
+
 /* The bundle as the app carries it: the page's files side by side, the
  * page's root-absolute addresses made relative so a file:// page finds them. */
 async function appBundle() {
@@ -418,13 +436,14 @@ async function appString() {
 }
 
 async function appPhone(browser, {
-  bundle, string = null, viewport = { width: 390, height: 844 }, colorScheme, channel = true, locale = "ko-KR",
+  bundle, string = null, viewport = { width: 390, height: 844 }, colorScheme, channel = true, locale = "ko-KR", busy = false,
 } = {}) {
   const context = await browser.newContext({ viewport, locale, ...(colorScheme ? { colorScheme } : {}) });
   const page = await context.newPage();
   const faults = [];
   page.on("pageerror", (error) => faults.push(String(error)));
   if (channel && !string) await page.addInitScript(appChannel);
+  if (busy) await page.addInitScript(oneAtATime);
   await page.clock.install({ time: new Date(NOW - 1000) });
   await page.clock.pauseAt(new Date(NOW));
   if (string) await page.setContent(string);
@@ -2536,6 +2555,7 @@ export async function testPhonePage(browser, ok) {
           (await of("cancel")).length === cancels + 1 && await talk.getAttribute("aria-pressed") === "false" &&
           await input.inputValue() === "직접 쓸게요");
         await answer("listen", 200, { text: "늦게 들린 말" });
+        await answer("cancel", 200, null);
         ok("an utterance heard after live voice ended is dropped, not sent or written in",
           (await actions("send")).length === 1 && await input.inputValue() === "직접 쓸게요");
         await editor.locator(".work-send").click();
@@ -2585,6 +2605,143 @@ export async function testPhonePage(browser, ok) {
         ok("the reply that arrives after the PC returns is shown but not read aloud, and the microphone stays off",
           (await page.locator(".work-private .work-log").innerText()).includes("오늘은 맑습니다.") &&
           !(await of("speak")).length && (await of("listen")).length === 1 && !phone.faults.length, phone.faults.join("\n"));
+      } finally { await phone.close(); }
+    });
+
+    // The assistant on a phone that runs one phone action at a time.
+    const oneVoice = { key: "b1", scope: "chat-b", agent: "first", voice: "test", providers: [{ id: "first", name: "First" }] };
+    const oneAction = async (first = null) => {
+      const phone = await appPhone(browser, { bundle, busy: true });
+      await phone.answer("/api/status", 200, { name: "PC" });
+      await phone.answer("/api/panes", 200, { ...listOf(NOW, false, []), workVersion: 2, assistant: oneVoice });
+      await phone.page.locator(".work-nav button").last().click();
+      await phone.answer("/api/assistant", 200, { ...oneVoice, page: first });
+      const refused = () => phone.page.evaluate(() => window.__refused);
+      const devices = async () => (await phone.sent()).filter((m) => m.method === "DEVICE").map((m) => m.path);
+      // The phone lets go of what it was doing, then confirms the stop.
+      const letGo = async (path) => {
+        await phone.answer(path, 204, null);
+        await phone.answer("cancel", 200, null);
+      };
+      return { ...phone, refused, devices, letGo };
+    };
+
+    await scene(ok, "typing a number ends live voice, and the number is checked once the microphone has let go", async () => {
+      const phone = await oneAction();
+      const { page, answer, refused, devices, letGo } = phone;
+      const talk = page.locator(".work-live-voice");
+      try {
+        await talk.click();
+        await page.locator(".work-sheet .work-primary").click();
+        await page.locator(".work-private .work-editor .work-icon").first().click();
+        await page.locator(".work-sheet .work-choice").nth(1).click();
+        ok("choosing to type a number turns live voice off", await talk.getAttribute("aria-pressed") === "false");
+        await page.locator(".work-sheet input").fill("2025550101");
+        await page.locator(".work-sheet .work-primary").click();
+        await letGo("listen");
+        await answer("international", 200, "+1 202-555-0101");
+        const paths = await devices();
+        ok("the typed number is checked after the stop, not refused as busy",
+          !(await refused()).length && await page.locator(".work-sheet .work-number").textContent() === "+1 202-555-0101" &&
+          JSON.stringify(paths) === '["listen","cancel","international"]' && !phone.faults.length,
+          JSON.stringify({ paths, refused: await refused(), faults: phone.faults }));
+      } finally { await phone.close(); }
+    });
+
+    await scene(ok, "a phone feature allowed for the conversation waits for live voice to let go of the microphone", async () => {
+      const phone = await oneAction();
+      const { page, answer, refused, devices, letGo } = phone;
+      const talk = page.locator(".work-live-voice");
+      try {
+        await page.locator(".work-private header .work-icon").click();
+        await page.locator('.work-sheet [role="switch"]').nth(2).click();
+        await page.locator(".work-sheet .work-icon").click();
+        await talk.click();
+        await page.locator(".work-sheet .work-primary").click();
+        await page.locator(".work-private .work-editor .work-icon").first().click();
+        await page.locator(".work-sheet .work-choice").nth(2).click();
+        await letGo("listen");
+        await answer("today", 200, []);
+        const paths = await devices();
+        ok("today's calendar opens after live voice stops listening, not refused as busy",
+          !(await refused()).length && await page.getByRole("dialog", { name: await said(page, "assistant.today") }).count() === 1 &&
+          await talk.getAttribute("aria-pressed") === "false" && JSON.stringify(paths) === '["listen","cancel","today"]' &&
+          !phone.faults.length, JSON.stringify({ paths, refused: await refused(), faults: phone.faults }));
+      } finally { await phone.close(); }
+    });
+
+    await scene(ok, "a phone feature allowed for the conversation waits for live voice to let go of the voice", async () => {
+      const phone = await oneAction();
+      const { page, answer, refused, devices, letGo } = phone;
+      const talk = page.locator(".work-live-voice");
+      const reply = { next: 2, status: "idle", skipped: false, live: "", events: [
+        { role: "user", text: "날씨 알려 줘" }, { role: "assistant", text: "오늘은 맑고 따뜻합니다." }] };
+      try {
+        await page.locator(".work-private header .work-icon").click();
+        await page.locator('.work-sheet [role="switch"]').nth(6).click();
+        await page.locator(".work-sheet .work-icon").click();
+        await talk.click();
+        await page.locator(".work-sheet .work-primary").click();
+        await answer("listen", 200, { text: "날씨 알려 줘" });
+        await answer("/api/assistant", 200, { ...oneVoice, key: "b2" });
+        await answer("/api/assistant", 200, { ...oneVoice, key: "b2", page: reply });
+        await page.locator(".work-private .work-editor .work-icon").first().click();
+        await page.locator(".work-sheet .work-choice").nth(6).click();
+        await letGo("speak");
+        await answer("location", 200, "0.000, 0.000");
+        const paths = await devices();
+        ok("the location comes after live voice stops reading aloud, not refused as busy",
+          !(await refused()).length && (await page.locator(".work-private .work-editor input").inputValue()).includes("0.000") &&
+          await talk.getAttribute("aria-pressed") === "false" &&
+          JSON.stringify(paths) === '["listen","speak","cancel","location"]' && !phone.faults.length,
+          JSON.stringify({ paths, refused: await refused(), faults: phone.faults }));
+      } finally { await phone.close(); }
+    });
+
+    await scene(ok, "reading another reply aloud waits for the voice to let go of the first", async () => {
+      const phone = await oneAction({ next: 2, status: "idle", skipped: false, live: "", events: [
+        { role: "assistant", text: "첫째 답입니다." }, { role: "assistant", text: "둘째 답입니다." }] });
+      const { page, answer, refused, devices, letGo } = phone;
+      const play = page.locator('.work-message[data-role="assistant"] .work-link');
+      try {
+        await play.first().click();
+        await page.waitForFunction(() => window.__sent.some((m) => m.path === "speak"), null, { timeout: 3000 });
+        await play.last().click();
+        await letGo("speak");
+        await answer("speak", 200, null);
+        const speech = await page.evaluate(() => window.__sent.filter((m) => m.path === "speak").map((m) => m.body.text));
+        const paths = await devices();
+        ok("the second reply is read once the first has stopped, not refused as busy",
+          !(await refused()).length && JSON.stringify(speech) === '["첫째 답입니다.","둘째 답입니다."]' &&
+          JSON.stringify(paths) === '["speak","cancel","speak"]' && !phone.faults.length,
+          JSON.stringify({ paths, speech, refused: await refused(), faults: phone.faults }));
+      } finally { await phone.close(); }
+    });
+
+    await scene(ok, "removing a photo brings live voice back at once, and an emoji at a cut is never split", async () => {
+      const phone = await oneAction({ next: 1, status: "idle", skipped: false, live: "", events: [
+        { role: "assistant", text: `${"가".repeat(44)}😀${"나".repeat(20)}` }] });
+      const { page, answer } = phone;
+      const editor = page.locator(".work-private .work-editor");
+      const talk = page.locator(".work-live-voice");
+      try {
+        await editor.locator(".work-icon").first().click();
+        await page.locator(".work-sheet .work-choice").nth(4).click();
+        await page.locator(".work-sheet .work-primary").click();
+        await answer("photo", 200, "/9j/AAAA");
+        const attached = await talk.isHidden() && await editor.locator(".work-send").isVisible();
+        await page.locator(".work-attachment .work-link").click();
+        ok("removing the attached photo brings live voice back without waiting for the next poll",
+          attached && await talk.isVisible() && await editor.locator(".work-send").isHidden());
+        await page.locator('.work-message[data-role="assistant"] .work-link').click();
+        await answer("speak", 200, null);
+        await answer("speak", 200, null);
+        const pieces = await page.evaluate(() => window.__sent.filter((m) => m.path === "speak")
+          .map((m) => ({ text: m.body.text, whole: m.body.text.isWellFormed() })));
+        ok("an emoji across the 45th code unit stays whole: no piece read aloud holds half of it",
+          pieces.length === 2 && pieces.every((piece) => piece.whole) &&
+          pieces[0].text === "가".repeat(44) && pieces[1].text === "나".repeat(20) && !phone.faults.length,
+          JSON.stringify({ pieces, faults: phone.faults }));
       } finally { await phone.close(); }
     });
 

@@ -56,6 +56,9 @@ self.phoneAssistant = function phoneAssistant(context) {
   let reply = null;
   let generation = 0;
   let audio = 0;
+  // The last stop sent to the phone. It runs one action at a time, so the next
+  // one waits until the phone has let go.
+  let stopping = Promise.resolve();
   let text = "";
   let turns = [];
   let live = "";
@@ -86,11 +89,12 @@ self.phoneAssistant = function phoneAssistant(context) {
   // Every stop ends live voice too: only its own steps keep it going.
   function stopAudio(clearDevice = false) {
     audio++;
-    if (device && (clearDevice || listening || spoken === "speaking")) void device("cancel");
+    if (device && (clearDevice || listening || spoken === "speaking")) stopping = device("cancel");
     listening = liveVoice = false;
     spoken = false;
     queue = [];
     reply = null;
+    return stopping;
   }
 
   function pause(leaving = false) {
@@ -296,8 +300,9 @@ self.phoneAssistant = function phoneAssistant(context) {
     if (!device || !ready() || picking || pending) return;
     const [label, symbol] = actions[name];
     const start = generation;
-    const proceed = () => {
+    const proceed = async () => {
       dismiss();
+      await stopping;
       if (start === generation && ready()) void run(name);
     };
     if (approved.has(name) || name === "listen" && listening) return proceed();
@@ -498,7 +503,10 @@ self.phoneAssistant = function phoneAssistant(context) {
 
   function space(text, limit) {
     const at = text.lastIndexOf(" ", limit);
-    return at > 0 ? at + 1 : limit;
+    if (at > 0) return at + 1;
+    // Never between the two halves of one character, such as an emoji.
+    const code = text.charCodeAt(limit - 1);
+    return code >= 0xD800 && code <= 0xDBFF ? limit - 1 : limit;
   }
 
   // Only words are read aloud: no code, tables, addresses or markdown
@@ -549,9 +557,12 @@ self.phoneAssistant = function phoneAssistant(context) {
     if (liveVoice) void hear();
   }
 
-  function speak(words) {
+  async function speak(words) {
     if (!device || !words || !visible || listening) return;
-    stopAudio();
+    const stopped = stopAudio();
+    const run = audio;
+    await stopped;
+    if (run !== audio) return;
     queue = pieces(words, { said: 0, spoke: false, fenced: false, code: false }, true);
     void drain();
   }
@@ -618,6 +629,7 @@ self.phoneAssistant = function phoneAssistant(context) {
   function removePhoto() {
     photo = null;
     paintPhoto();
+    paintInput();
   }
 
   function paintPhoto() {
@@ -684,6 +696,11 @@ self.phoneAssistant = function phoneAssistant(context) {
 
   function typeNumber() {
     if (!binding?.voice || binding.inCall) return callUnavailable();
+    // Nothing heard while a number is typed may be sent.
+    if (liveVoice) {
+      stopAudio();
+      paintInput();
+    }
     const start = generation;
     const field = entry(t("call.phone"), () => next.click());
     field.type = "tel";
@@ -691,6 +708,8 @@ self.phoneAssistant = function phoneAssistant(context) {
     problem.setAttribute("role", "status");
     const next = button("work-primary", t("call.review"), async () => {
       next.disabled = true;
+      await stopping;
+      if (start !== generation) return;
       const result = await device("international", { number: field.value });
       if (start !== generation || !field.closest("dialog[open]")) return;
       next.disabled = false;

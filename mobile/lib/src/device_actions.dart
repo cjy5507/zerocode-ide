@@ -94,6 +94,13 @@ class DeviceActions {
   bool _disposed = false;
   bool _busy = false;
   int _generation = 0;
+  // Completes once the action in flight has let go of [_busy].
+  Future<void> _released = Future.value();
+  // The system voice being set up, shared by whoever needs it meanwhile.
+  Future<void>? _settingUp;
+  // Ends a piece read aloud when it is stopped: iOS never answers a speak it
+  // was told to stop.
+  Completer<Object?>? _silenced;
 
   static const _unavailable = (status: 503, value: null);
   static const _cancelled = (status: 204, value: null);
@@ -115,17 +122,27 @@ class DeviceActions {
   Future<FlutterTts> _speech() async {
     final speaker = _speaker ??= FlutterTts();
     final language = PlatformDispatcher.instance.locale.toLanguageTag();
-    if (_voice != language) {
+    while (_voice != language) {
+      await (_settingUp ??= _setUp(speaker, language));
+    }
+    return speaker;
+  }
+
+  Future<void> _setUp(FlutterTts speaker, String language) async {
+    try {
       await speaker.awaitSpeakCompletion(true);
       await speaker.setLanguage(language);
       _voice = language;
+    } finally {
+      _settingUp = null;
     }
-    return speaker;
   }
 
   Future<void> stopAudio() async {
     await _Dictation.cancel();
     await _speaker?.stop();
+    final silenced = _silenced;
+    if (silenced != null && !silenced.isCompleted) silenced.complete();
   }
 
   Future<void> cancel() async {
@@ -143,6 +160,8 @@ class DeviceActions {
     if (_disposed) return _unavailable;
     if (action == DeviceAction.cancel) {
       await cancel();
+      // The page sends its next action as soon as it hears this one.
+      await _released;
       return _ok;
     }
     if (action == DeviceAction.finish) {
@@ -151,12 +170,15 @@ class DeviceActions {
     }
     if (_busy) return (status: 409, value: null);
     _busy = true;
+    final released = Completer<void>();
+    _released = released.future;
     final issued = _generation;
     try {
       final reply = await _handle(action, body, issued);
       return issued == _generation ? reply : _cancelled;
     } finally {
       _busy = false;
+      released.complete();
     }
   }
 
@@ -173,7 +195,8 @@ class DeviceActions {
         if (text is! String || text.trim().isEmpty) return _unavailable;
         final speaker = await _speech();
         if (issued != _generation) return _cancelled;
-        return await speaker.speak(text) == 1 ? _ok : _unavailable;
+        final silenced = _silenced = Completer<Object?>();
+        return await Future.any<Object?>([speaker.speak(text), silenced.future]) == 1 ? _ok : _unavailable;
       case DeviceAction.contact:
         _number = null;
         final contact = await FlutterNativeContactPicker().selectPhoneNumber();

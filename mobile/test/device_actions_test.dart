@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:zeroide_mobile/src/bridge.dart';
@@ -52,5 +54,58 @@ void main() {
     await device.dispose();
     await device.warmUpSpeech();
     expect(calls.where((name) => name == 'setLanguage'), hasLength(1));
+  });
+
+  test('a reply that comes while the voice is being readied shares that set-up', () async {
+    final calls = <String>[];
+    final language = Completer<void>();
+    const channel = MethodChannel('flutter_tts');
+    final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      calls.add(call.method);
+      if (call.method == 'setLanguage') await language.future;
+      return 1;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    final device = DeviceActions();
+    final warming = device.warmUpSpeech();
+    final speaking = device.run(DeviceAction.speak, {'text': '첫 문장입니다.'});
+    language.complete();
+    await warming;
+    expect((await speaking).status, 200);
+    expect(calls, ['awaitSpeakCompletion', 'setLanguage', 'speak']);
+    await device.dispose();
+  });
+
+  test('a cancel answers once the action in flight has let go, so the next one is not refused', () async {
+    final language = Completer<void>();
+    const channel = MethodChannel('flutter_tts');
+    final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'setLanguage') await language.future;
+      // iOS never answers a speak it was told to stop.
+      if (call.method == 'speak') return Completer<Object?>().future;
+      return 1;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    final device = DeviceActions();
+    const number = {'number': '+12025550101'};
+    final readying = device.run(DeviceAction.speak, {'text': '첫 문장입니다.'});
+    expect((await device.run(DeviceAction.international, number)).status, 409);
+    var answered = false;
+    final cancelled = device.run(DeviceAction.cancel, {}).whenComplete(() => answered = true);
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+    expect(answered, isFalse, reason: 'the voice is still being set up for the cancelled piece');
+    language.complete();
+    expect((await cancelled).status, 200);
+    expect((await device.run(DeviceAction.international, number)).status, 200);
+    expect((await readying).status, 204);
+
+    final speaking = device.run(DeviceAction.speak, {'text': '두 번째 문장입니다.'});
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+    expect((await device.run(DeviceAction.cancel, {})).status, 200);
+    expect((await device.run(DeviceAction.international, number)).status, 200);
+    expect((await speaking).status, 204);
+    await device.dispose();
   });
 }
