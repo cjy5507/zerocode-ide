@@ -1176,9 +1176,14 @@ impl Window for AppWindow {
         assistant::available()
     }
 
-    fn start_assistant(&self, agent: &str) -> Option<Box<dyn assistant::Conversation>> {
+    fn start_assistant(
+        &self,
+        agent: &str,
+        model: Option<&str>,
+        effort: Option<&str>,
+    ) -> Option<Box<dyn assistant::Conversation>> {
         let state = self.app.state::<AppState>();
-        assistant::start(state.config_root(), agent).ok()
+        assistant::start(state.config_root(), agent, model, effort).ok()
     }
 
     fn voice(&self, action: voice::Action<'_>) -> Option<serde_json::Value> {

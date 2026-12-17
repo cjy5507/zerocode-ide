@@ -1,12 +1,13 @@
 //! One private conversation per phone grant. Use the IDE's agent catalog,
 //! account selection and structured chat adapters. No project, existing
 //! thread, desktop chat buffer or permission replies enter this session.
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
-use zerocode_core::agent;
+use serde_json::{Map, Value, json};
+use zerocode_core::{agent, orchestration};
 
 use super::instruction;
 use super::review::{MESSAGE_CHARS, clean};
@@ -85,6 +86,12 @@ impl Photo {
 pub(crate) trait Conversation: Send {
     fn send(&mut self, text: &str, photo: Option<Photo>) -> Result<(), &'static str>;
     fn read(&mut self, after: u64) -> Option<Value>;
+    /// A turn is under way or waits on a question.
+    fn busy(&self) -> bool;
+    /// Stop the turn under way; the conversation stays.
+    fn cancel(&mut self) -> Result<(), &'static str>;
+    /// Move the conversation to another model; it stays.
+    fn set_model(&mut self, model: &str) -> Result<(), &'static str>;
 }
 
 struct Chat {
@@ -107,6 +114,7 @@ pub(super) fn session(
     root: &Path,
     id: &str,
     cwd: &Path,
+    tuning: &[String],
     news: WireNews,
 ) -> Result<std::sync::Arc<WireSession>, String> {
     let (road, binary) = if let Some(road) = agent::wire_road(id) {
@@ -124,13 +132,25 @@ pub(super) fn session(
         env!("CARGO_PKG_VERSION"),
         None,
         None,
-        &[],
+        tuning,
         &env,
         news,
     )
 }
 
-pub(super) fn start(root: &Path, id: &str) -> Result<Box<dyn Conversation>, String> {
+/// Start at the model and effort the phone picked, by the IDE's own new-chat
+/// rule (`wire_start`): a wire that takes them as flags starts at them, any
+/// other moves its model once it stands.
+pub(super) fn start(
+    root: &Path,
+    id: &str,
+    model: Option<&str>,
+    effort: Option<&str>,
+) -> Result<Box<dyn Conversation>, String> {
+    let flags = wire::wire_tuning(id, model, effort);
+    if flags.is_err() && effort.is_some() {
+        return Err("effort-unavailable".into());
+    }
     let workspace = tempfile::tempdir().map_err(|e| e.to_string())?;
     let runtime = WireRuntime::default();
     let session = session(
@@ -138,17 +158,25 @@ pub(super) fn start(root: &Path, id: &str) -> Result<Box<dyn Conversation>, Stri
         root,
         id,
         workspace.path(),
+        flags.as_deref().unwrap_or_default(),
         WireNews {
             changed: Box::new(|_| {}),
             acted: Box::new(|_, _| {}),
         },
     )?;
-    Ok(Box::new(Chat {
+    // Built first, so a refused model still stops the wire.
+    let chat = Chat {
         runtime,
         session,
         _workspace: workspace,
         photo: None,
-    }))
+    };
+    match (flags.is_ok(), model) {
+        (true, _) => crate::wire_runtime::remember_tuning(&chat.session, model, effort),
+        (false, Some(model)) => chat.session.set_model(model)?,
+        (false, None) => {}
+    }
+    Ok(Box::new(chat))
 }
 
 impl Conversation for Chat {
@@ -213,6 +241,24 @@ impl Conversation for Chat {
         };
         Some(json!({"status":status, "events":messages, "live":live, "next":next, "skipped":cut}))
     }
+
+    fn busy(&self) -> bool {
+        self.session.state.lock().map_or(true, |state| {
+            state.status != "idle" || !state.asks.is_empty()
+        })
+    }
+
+    fn cancel(&mut self) -> Result<(), &'static str> {
+        self.session
+            .interrupt()
+            .map_err(|_| "assistant-unavailable")
+    }
+
+    fn set_model(&mut self, model: &str) -> Result<(), &'static str> {
+        self.session
+            .set_model(model)
+            .map_err(|_| "model-unavailable")
+    }
 }
 
 #[derive(Deserialize)]
@@ -231,6 +277,24 @@ pub(super) enum Request {
         key: String,
         text: String,
         photo: Option<String>,
+        #[serde(alias = "assistantName")]
+        persona: Option<String>,
+    },
+    Options {
+        key: String,
+    },
+    SetOptions {
+        key: String,
+        model: Option<String>,
+        effort: Option<String>,
+        #[serde(alias = "assistantName")]
+        persona: Option<String>,
+    },
+    Reset {
+        key: String,
+    },
+    Cancel {
+        key: String,
     },
     Call {
         key: String,
@@ -266,7 +330,11 @@ impl Request {
             | Self::Send { key, .. }
             | Self::Call { key, .. }
             | Self::CallStatus { key }
-            | Self::HangUp { key } => key,
+            | Self::HangUp { key }
+            | Self::Options { key }
+            | Self::SetOptions { key, .. }
+            | Self::Reset { key }
+            | Self::Cancel { key } => key,
         }
     }
 }
@@ -277,6 +345,40 @@ struct Call {
     active: bool,
 }
 
+/// The model and effort a provider's next conversation starts at; `None`
+/// leaves the CLI's own.
+#[derive(Clone, Default, PartialEq)]
+struct Tuning {
+    model: Option<String>,
+    effort: Option<String>,
+}
+
+/// What a phone sends for "the CLI's own effort".
+const AUTO: &str = "auto";
+/// The longest name a person gives their assistant, in characters.
+const PERSONA_CHARS: usize = 32;
+
+/// The efforts a new conversation of `agent` can start at: the launch
+/// table's ladder, where the agent's wire takes an effort at its start.
+fn efforts(agent: &str) -> Vec<&'static str> {
+    orchestration::ladder_efforts(agent)
+        .into_iter()
+        .filter(|effort| wire::wire_tuning(agent, None, Some(effort)).is_ok())
+        .collect()
+}
+
+/// One short printable line, or `None` when it is blank.
+fn persona(said: &str) -> Result<Option<String>, &'static str> {
+    let said = said.trim();
+    if said.is_empty() {
+        return Ok(None);
+    }
+    if said.chars().count() > PERSONA_CHARS || instruction::text_refusal(said).is_some() {
+        return Err("persona-invalid");
+    }
+    Ok(Some(said.to_owned()))
+}
+
 struct Selection {
     scope: String,
     key: String,
@@ -284,11 +386,62 @@ struct Selection {
     chat: Option<Box<dyn Conversation>>,
     call_provider: Option<String>,
     call: Option<Call>,
+    /// Per provider, for as long as the grant stands.
+    tunings: HashMap<String, Tuning>,
+    persona: Option<String>,
+    /// The selected agent's model ids, read once per selection.
+    models: Option<Vec<String>>,
 }
 
 impl Selection {
     fn in_call(&self) -> bool {
         self.call.as_ref().is_some_and(|call| call.active)
+    }
+
+    /// A new conversation: the next send starts it, and no cursor or key of
+    /// the old one reaches it.
+    fn restart(&mut self) {
+        self.chat = None;
+        self.scope = uuid::Uuid::new_v4().to_string();
+        self.key = uuid::Uuid::new_v4().to_string();
+    }
+
+    fn tuning(&self) -> Tuning {
+        self.agent
+            .as_ref()
+            .and_then(|agent| self.tunings.get(agent))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    fn models(&mut self, window: &dyn Window) -> &[String] {
+        let agent = self.agent.as_deref().unwrap_or_default();
+        self.models.get_or_insert_with(|| {
+            window
+                .task_models(agent)
+                .into_iter()
+                .map(|row| row.id)
+                .collect()
+        })
+    }
+
+    /// The selected provider's model and effort and what it may switch to;
+    /// empty with no provider selected.
+    fn options(&mut self, window: &dyn Window) -> Map<String, Value> {
+        let Some(agent) = self.agent.clone() else {
+            return Map::new();
+        };
+        let tuning = self.tuning();
+        let mut options = Map::new();
+        options.insert("models".into(), json!(self.models(window)));
+        options.insert("efforts".into(), json!(efforts(&agent)));
+        options.insert("model".into(), json!(tuning.model));
+        options.insert(
+            "effort".into(),
+            json!(tuning.effort.as_deref().unwrap_or(AUTO)),
+        );
+        options.insert("name".into(), json!(self.persona));
+        options
     }
 }
 
@@ -302,6 +455,9 @@ impl Default for Selection {
             chat: None,
             call_provider: None,
             call: None,
+            tunings: HashMap::new(),
+            persona: None,
+            models: None,
         }
     }
 }
@@ -373,14 +529,18 @@ impl Slot {
     pub fn describe(&self, window: &dyn Window) -> Value {
         let providers = self.providers.get_or_init(|| window.assistants());
         // A CLI handshake in progress must not stall the work list or stop.
-        let mut value = json!({"providers": providers});
-        if let Ok(selection) = self.selected.try_lock() {
+        let mut value =
+            json!({"providers": providers, "maxTextBytes": instruction::MAX_TEXT_BYTES});
+        if let Ok(mut selection) = self.selected.try_lock() {
             value["scope"] = json!(selection.scope);
             value["key"] = json!(selection.key);
             value["agent"] = json!(selection.agent);
             value["voice"] = json!(selection.call_provider);
             value["inCall"] = json!(selection.in_call());
             value["hasCall"] = json!(selection.call.is_some());
+            for (field, option) in selection.options(window) {
+                value[field.as_str()] = option;
+            }
         }
         value
     }
@@ -397,7 +557,11 @@ impl Slot {
         }
         if !matches!(
             request,
-            Request::Read { .. } | Request::CallStatus { .. } | Request::HangUp { .. }
+            Request::Read { .. }
+                | Request::CallStatus { .. }
+                | Request::HangUp { .. }
+                | Request::Options { .. }
+                | Request::Cancel { .. }
         ) && window.real_device_in_use()
         {
             return Err("real-device-in-use");
@@ -418,8 +582,75 @@ impl Slot {
                 }
                 *selected = Selection {
                     agent,
+                    tunings: std::mem::take(&mut selected.tunings),
+                    persona: selected.persona.take(),
                     ..Selection::default()
                 };
+                Value::Null
+            }
+            Request::Options { .. } => {
+                selected.agent.as_ref().ok_or("assistant-unavailable")?;
+                // Asked for, so read again: a list can change between asks.
+                selected.models = None;
+                Value::Null
+            }
+            Request::SetOptions {
+                model,
+                effort,
+                persona: named,
+                ..
+            } => {
+                if selected.in_call() {
+                    return Err("call-active");
+                }
+                let agent = selected.agent.clone().ok_or("assistant-unavailable")?;
+                let named = named.as_deref().map(persona).transpose()?;
+                let mut tuning = selected.tuning();
+                if let Some(model) = model {
+                    if !selected.models(window).contains(&model) {
+                        return Err("model-unavailable");
+                    }
+                    tuning.model = Some(model);
+                }
+                if let Some(effort) = effort {
+                    tuning.effort = if efforts(&agent).contains(&effort.as_str()) {
+                        Some(effort)
+                    } else if effort == AUTO {
+                        None
+                    } else {
+                        return Err("effort-unavailable");
+                    };
+                }
+                // A live conversation moves to a new model and keeps its
+                // scope and key; an effort waits for the next conversation,
+                // since a wire takes one only at its start.
+                if tuning.model != selected.tuning().model
+                    && let Some(chat) = &mut selected.chat
+                {
+                    if chat.busy() {
+                        return Err("assistant-busy");
+                    }
+                    if let Some(model) = &tuning.model {
+                        chat.set_model(model)?;
+                    }
+                }
+                selected.tunings.insert(agent, tuning);
+                if let Some(named) = named {
+                    selected.persona = named;
+                }
+                Value::Null
+            }
+            Request::Reset { .. } => {
+                if selected.in_call() {
+                    return Err("call-active");
+                }
+                selected.restart();
+                Value::Null
+            }
+            Request::Cancel { .. } => {
+                if let Some(chat) = &mut selected.chat {
+                    chat.cancel()?;
+                }
                 Value::Null
             }
             Request::Read { after, .. } => match &mut selected.chat {
@@ -508,17 +739,26 @@ impl Slot {
                 call.active = false;
                 json!({"inCall":false,"state":"ended","provider":call.provider})
             }
-            Request::Send { text, photo, .. } => {
+            Request::Send {
+                text,
+                photo,
+                persona: named,
+                ..
+            } => {
                 if selected.in_call() {
                     return Err("call-active");
                 }
                 if let Some(reason) = instruction::text_refusal(&text) {
                     return Err(reason);
                 }
+                let named = named.as_deref().map(persona).transpose()?;
                 let photo = photo.as_deref().map(Photo::from_phone).transpose()?;
                 if selected.chat.is_none() {
                     let id = selected.agent.as_deref().ok_or("assistant-unavailable")?;
-                    let chat = window.start_assistant(id).ok_or("assistant-unavailable")?;
+                    let tuning = selected.tuning();
+                    let chat = window
+                        .start_assistant(id, tuning.model.as_deref(), tuning.effort.as_deref())
+                        .ok_or("assistant-unavailable")?;
                     selected.chat = Some(chat);
                 }
                 if !current() || window.real_device_in_use() {
@@ -532,13 +772,21 @@ impl Slot {
                     .as_mut()
                     .ok_or("assistant-unavailable")?
                     .send(text.trim(), photo)?;
+                if let Some(named) = named {
+                    selected.persona = named;
+                }
                 Value::Null
             }
         };
         if !current() {
             return Err("assistant-changed");
         }
-        Ok(json!({"key":selected.key, "scope":selected.scope, "agent":selected.agent, "page":page}))
+        let mut reply = json!({"key":selected.key, "scope":selected.scope, "agent":selected.agent,
+            "maxTextBytes":instruction::MAX_TEXT_BYTES, "page":page});
+        for (field, option) in selected.options(window) {
+            reply[field.as_str()] = option;
+        }
+        Ok(reply)
     }
 }
 
@@ -566,6 +814,7 @@ mod tests {
             key: "selected".into(),
             text: "Read".into(),
             photo: Some(data),
+            persona: None,
         };
         assert!(send.body_fits(length, true));
         assert!(!send.body_fits(length + 1, true));

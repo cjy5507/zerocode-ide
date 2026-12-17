@@ -28,8 +28,9 @@ use crate::cmd::terminal::LogRead;
 
 /// A request line and headers bigger than this are not a phone.
 const MAX_HEAD: usize = 16 * 1024;
-/// The largest body any allowed route takes (a push subscription).
-pub(super) const MAX_BODY: usize = 8 * 1024;
+/// The largest body any allowed route takes: an assistant message at its
+/// longest text, written as JSON.
+pub(super) const MAX_BODY: usize = 32 * 1024;
 /// A phone's `last seen` is written to disk at most this often.
 const SEEN_WRITE_MS: i64 = 60 * 1000;
 /// What every authorized request of a phone that waits to be allowed again
@@ -285,7 +286,12 @@ pub(crate) trait Window: Send + Sync {
     fn assistants(&self) -> Vec<assistant::Provider> {
         Vec::new()
     }
-    fn start_assistant(&self, _agent: &str) -> Option<Box<dyn assistant::Conversation>> {
+    fn start_assistant(
+        &self,
+        _agent: &str,
+        _model: Option<&str>,
+        _effort: Option<&str>,
+    ) -> Option<Box<dyn assistant::Conversation>> {
         None
     }
     fn voice(&self, _action: voice::Action<'_>) -> Option<serde_json::Value> {
@@ -3488,6 +3494,9 @@ mod tests {
 
     const REQUEST: &str = "123e4567-e89b-42d3-a456-426614174000";
 
+    /// An assistant conversation started: agent, model, effort.
+    type Started = (String, Option<String>, Option<String>);
+
     /// A window with agents a phone may give work to.
     struct WorkWindow {
         now: std::sync::atomic::AtomicI64,
@@ -3504,6 +3513,7 @@ mod tests {
         /// What may have been typed: pane, seat, words.
         sent: Mutex<Vec<(String, String, String)>>,
         stops: std::sync::atomic::AtomicUsize,
+        assistants: Mutex<Vec<Started>>,
         /// When set, the next hand-over meets the test twice on it: once
         /// under way, and once to finish, as a delivery waits for its pane.
         gate: Mutex<Option<std::sync::Arc<std::sync::Barrier>>>,
@@ -3581,6 +3591,11 @@ mod tests {
                     id: "second",
                     name: "Second",
                 },
+                // A catalog agent whose wire takes an effort at its start.
+                assistant::Provider {
+                    id: "claude",
+                    name: "Claude",
+                },
             ]
         }
         fn voice(&self, action: voice::Action<'_>) -> Option<serde_json::Value> {
@@ -3603,7 +3618,17 @@ mod tests {
                 _ => None,
             }
         }
-        fn start_assistant(&self, agent: &str) -> Option<Box<dyn assistant::Conversation>> {
+        fn start_assistant(
+            &self,
+            agent: &str,
+            model: Option<&str>,
+            effort: Option<&str>,
+        ) -> Option<Box<dyn assistant::Conversation>> {
+            self.assistants.lock().unwrap().push((
+                agent.into(),
+                model.map(Into::into),
+                effort.map(Into::into),
+            ));
             struct Echo(String, Mutex<String>);
             impl assistant::Conversation for Echo {
                 fn send(
@@ -3616,6 +3641,20 @@ mod tests {
                 }
                 fn read(&mut self, _: u64) -> Option<serde_json::Value> {
                     Some(json!({"source":self.0,"reply":*self.1.lock().unwrap()}))
+                }
+                fn busy(&self) -> bool {
+                    false
+                }
+                fn cancel(&mut self) -> Result<(), &'static str> {
+                    self.1.lock().unwrap().push_str(" [stopped]");
+                    Ok(())
+                }
+                fn set_model(&mut self, model: &str) -> Result<(), &'static str> {
+                    self.1
+                        .lock()
+                        .unwrap()
+                        .push_str(&format!(" [model {model}]"));
+                    Ok(())
                 }
             }
             Some(Box::new(Echo(agent.into(), Mutex::default())))
@@ -3705,6 +3744,7 @@ mod tests {
             outcome: Mutex::new(InstructOutcome::Accepted),
             sent: Mutex::new(Vec::new()),
             stops: std::sync::atomic::AtomicUsize::new(0),
+            assistants: Mutex::default(),
             gate: Mutex::new(None),
         }
     }
@@ -4142,6 +4182,191 @@ mod tests {
             .unwrap()
             .set_access(&id, Access::Assistant, false);
         assert_eq!(ask(json!({"action":"read","key":second["key"]})).0, 403);
+    }
+
+    #[test]
+    fn a_long_korean_message_reaches_the_assistant_and_one_byte_more_is_refused() {
+        let core = core();
+        let win = work_window();
+        let (bearer, id) = work_phone(&core, false);
+        let ask = |body| post(&core, &win, &bearer, "/api/assistant", &body);
+        assert!(
+            core.book
+                .lock()
+                .unwrap()
+                .set_access(&id, Access::Assistant, true)
+        );
+        let list = panes_for(&core, &win, &bearer);
+        assert_eq!(
+            list["assistant"]["maxTextBytes"],
+            instruction::MAX_TEXT_BYTES
+        );
+        let (status, selected) =
+            ask(json!({"action":"select","key":list["assistant"]["key"],"agent":"first"}));
+        assert_eq!(status, 200);
+        let korean = format!("{}a", "가".repeat(833));
+        assert_eq!(korean.len(), 2_500);
+        let (status, sent) = ask(json!({"action":"send","key":selected["key"],"text":korean}));
+        assert_eq!(status, 200);
+        let read = ask(json!({"action":"read","key":sent["key"]}));
+        assert_eq!(read.1["page"]["reply"], korean);
+        // The longest text is past the old 8 KiB body and still taken.
+        let longest = format!("{}a", "가".repeat(5461));
+        assert_eq!(longest.len(), instruction::MAX_TEXT_BYTES);
+        let (status, sent) = ask(json!({"action":"send","key":sent["key"],"text":longest}));
+        assert_eq!(status, 200);
+        let too_long = "a".repeat(instruction::MAX_TEXT_BYTES + 1);
+        assert_eq!(
+            refused(ask(
+                json!({"action":"send","key":sent["key"],"text":too_long})
+            )),
+            (409, "text-too-long".into())
+        );
+    }
+
+    #[test]
+    fn the_assistant_starts_at_the_catalogs_model_and_effort_and_reset_starts_over() {
+        let core = core();
+        let win = work_window();
+        let (bearer, id) = work_phone(&core, false);
+        let ask = |body| post(&core, &win, &bearer, "/api/assistant", &body);
+        assert!(
+            core.book
+                .lock()
+                .unwrap()
+                .set_access(&id, Access::Assistant, true)
+        );
+        let key = || panes_for(&core, &win, &bearer)["assistant"]["key"].clone();
+        let started = || win.assistants.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(
+            refused(ask(json!({"action":"options","key":key()}))),
+            (409, "assistant-unavailable".into())
+        );
+        assert_eq!(
+            ask(json!({"action":"select","key":key(),"agent":"first"})).0,
+            200
+        );
+        // An agent whose wire takes no effort at its start is offered none.
+        let (status, plain) = ask(json!({"action":"options","key":key()}));
+        assert_eq!(status, 200);
+        assert_eq!(plain["efforts"], json!([]));
+        assert_eq!(
+            ask(json!({"action":"select","key":key(),"agent":"claude"})).0,
+            200
+        );
+        let (status, offered) = ask(json!({"action":"options","key":key()}));
+        assert_eq!(status, 200);
+        assert_eq!(offered["models"], json!(["test-model"]));
+        assert_eq!(
+            offered["efforts"],
+            json!(zerocode_core::orchestration::ladder_efforts("claude"))
+        );
+        assert!(
+            offered["efforts"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("high"))
+        );
+        assert_eq!(offered["model"], json!(null));
+        assert_eq!(offered["effort"], "auto");
+        for (field, value, word) in [
+            ("model", "not-listed".to_string(), "model-unavailable"),
+            ("effort", "turbo".to_string(), "effort-unavailable"),
+            ("persona", "a".repeat(33), "persona-invalid"),
+            ("persona", "\u{1b}[2J".to_string(), "persona-invalid"),
+        ] {
+            let body = json!({"action":"setOptions","key":key(),field:value});
+            assert_eq!(refused(ask(body)), (409, word.into()), "{field}");
+        }
+
+        // Before a conversation stands, the choice is kept and the key stays.
+        let before = key();
+        let (status, set) = ask(json!({"action":"setOptions","key":before,
+            "effort":"high","assistantName":" 자비스 "}));
+        assert_eq!(status, 200);
+        assert_eq!(set["key"], before);
+        assert_eq!(
+            [&set["model"], &set["effort"], &set["name"]],
+            [&json!(null), &json!("high"), &json!("자비스")]
+        );
+        let (status, sent) = ask(json!({"action":"send","key":set["key"],"text":"hello"}));
+        assert_eq!(status, 200);
+        assert_eq!(started(), ("claude".into(), None, Some("high".into())));
+
+        // A live conversation keeps its scope and key: the model moves now,
+        // the effort waits for the next conversation.
+        let (status, live) = ask(json!({"action":"setOptions","key":sent["key"],
+            "model":"test-model","effort":"auto"}));
+        assert_eq!(status, 200);
+        assert_eq!(
+            [
+                &live["key"],
+                &live["scope"],
+                &live["model"],
+                &live["effort"]
+            ],
+            [
+                &sent["key"],
+                &sent["scope"],
+                &json!("test-model"),
+                &json!("auto")
+            ]
+        );
+        let read = ask(json!({"action":"read","key":sent["key"]})).1;
+        assert_eq!(read["page"]["reply"], "hello [model test-model]");
+        // Every reply carries the dials and the text limit.
+        assert_eq!(read["models"], json!(["test-model"]));
+        assert_eq!(read["maxTextBytes"], instruction::MAX_TEXT_BYTES);
+
+        // A cancel stops the reply and keeps the conversation and its key.
+        let (status, stopped) = ask(json!({"action":"cancel","key":sent["key"]}));
+        assert_eq!(status, 200);
+        assert_eq!(
+            [&stopped["key"], &stopped["scope"]],
+            [&sent["key"], &sent["scope"]]
+        );
+        let read = ask(json!({"action":"read","key":sent["key"]})).1;
+        assert_eq!(read["page"]["reply"], "hello [model test-model] [stopped]");
+
+        // A reset starts over with the same provider and dials.
+        let (status, reset) = ask(json!({"action":"reset","key":sent["key"]}));
+        assert_eq!(status, 200);
+        assert_ne!(reset["scope"], sent["scope"]);
+        assert_eq!(reset["agent"], "claude");
+        assert_eq!(ask(json!({"action":"read","key":sent["key"]})).0, 409);
+        assert!(ask(json!({"action":"read","key":reset["key"]})).1["page"].is_null());
+        // A name sent with a message is kept from then on.
+        let (status, _) =
+            ask(json!({"action":"send","key":reset["key"],"text":"again","persona":"비서"}));
+        assert_eq!(status, 200);
+        assert_eq!(
+            started(),
+            ("claude".into(), Some("test-model".into()), None)
+        );
+
+        // Each provider keeps its own dials while the grant stands.
+        assert_eq!(
+            ask(json!({"action":"select","key":key(),"agent":"first"})).0,
+            200
+        );
+        assert_eq!(
+            panes_for(&core, &win, &bearer)["assistant"]["model"],
+            json!(null)
+        );
+        assert_eq!(
+            ask(json!({"action":"select","key":key(),"agent":"claude"})).0,
+            200
+        );
+        let state = &panes_for(&core, &win, &bearer)["assistant"];
+        assert_eq!(state["model"], "test-model");
+        assert_eq!(state["name"], "비서");
+        assert_eq!(state["models"], json!(["test-model"]));
+
+        // A field no action takes is still refused.
+        assert_eq!(
+            ask(json!({"action":"send","key":key(),"text":"x","tone":"warm"})).0,
+            400
+        );
     }
 
     #[test]

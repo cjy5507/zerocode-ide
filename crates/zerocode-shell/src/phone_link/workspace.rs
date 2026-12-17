@@ -175,6 +175,7 @@ impl Task {
                 state.config_root(),
                 id,
                 Path::new(folder),
+                &[],
                 wire::wire_news(app),
             )
             .map_err(|_| START_FAILED)?;

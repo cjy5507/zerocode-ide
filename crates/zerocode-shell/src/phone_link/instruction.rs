@@ -27,8 +27,9 @@ use zerocode_core::orchestration::WorkerState;
 
 use super::book;
 
-/// The longest text a phone may send, in UTF-8 bytes.
-pub(crate) const MAX_TEXT_BYTES: usize = 1000;
+/// The longest text a phone may send, in UTF-8 bytes: 16 KiB, some 5,400
+/// Korean syllables.
+pub(crate) const MAX_TEXT_BYTES: usize = 16 * 1024;
 /// The target that names this PC itself.
 pub(crate) const PC_TARGET: &str = "pc";
 /// A key is minted for the window of time it was read in and taken in that
@@ -503,13 +504,13 @@ mod tests {
     #[test]
     fn text_is_one_bounded_printable_line_and_no_command() {
         assert_eq!(text_refusal("Open Settings and turn on dark mode"), None);
-        assert_eq!(text_refusal(&"가".repeat(333)), None, "999 bytes");
+        assert_eq!(text_refusal(&"가".repeat(5461)), None, "16,383 bytes");
         assert_eq!(text_refusal(&"a".repeat(MAX_TEXT_BYTES)), None);
         assert_eq!(
             text_refusal(&"a".repeat(MAX_TEXT_BYTES + 1)),
             Some("text-too-long")
         );
-        assert_eq!(text_refusal(&"가".repeat(334)), Some("text-too-long"));
+        assert_eq!(text_refusal(&"가".repeat(5462)), Some("text-too-long"));
         for empty in ["", "   "] {
             assert_eq!(text_refusal(empty), Some("text-empty"), "{empty:?}");
         }
