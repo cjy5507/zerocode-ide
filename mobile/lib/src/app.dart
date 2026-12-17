@@ -430,10 +430,15 @@ class _PairedScreenState extends State<PairedScreen> {
           ),
         ),
     ];
+    final palette = Palette.of(context);
     return Scaffold(
+      // A thin strip in the page's own colour, with no rule under it: the
+      // page below carries on from it.
       appBar: AppBar(
         centerTitle: false,
-        toolbarHeight: kMinInteractiveDimension,
+        toolbarHeight: 40,
+        backgroundColor: palette.abyss,
+        shape: const Border(),
         title: RouteBadge(route: widget.route),
         actions: [
           IconButton(onPressed: _confirmForget, tooltip: words('forget.action'), icon: const Icon(Icons.link_off)),
@@ -566,7 +571,7 @@ class RouteBadge extends StatelessWidget {
       container: true,
       child: Container(
         key: const Key('route-badge'),
-        margin: const EdgeInsets.symmetric(vertical: 12),
+        margin: const EdgeInsets.symmetric(vertical: 6),
         padding: const EdgeInsets.symmetric(horizontal: 8),
         decoration: BoxDecoration(
           borderRadius: const BorderRadius.all(Radius.circular(999)),

@@ -4,7 +4,7 @@ self.phoneAssistant = function phoneAssistant(context) {
   "use strict";
 
   const { t, lang, node, button, entry, issue, sheet, dismiss, empty, device, request,
-    isOffline, liveMs, seeWork, permissions, clock, refresh, icon } = context;
+    isOffline, liveMs, seeWork, permissions, clock, refresh, icon, place, prose, follower } = context;
   // A spoken chunk fits well under the native bridge's byte limit and
   // finishes before its reply timeout, including on slow system voices.
   const SPOKEN_CHARS = 140;
@@ -34,6 +34,11 @@ self.phoneAssistant = function phoneAssistant(context) {
   let root;
   let editor;
   let log;
+  let sticky;
+  // The reply still arriving: one node, its newest block patched in place.
+  let stream = null;
+  // Each turn drawn once, for as long as the conversation holds it.
+  let drawn = new WeakMap();
   let note;
   let send;
   let mic;
@@ -112,7 +117,7 @@ self.phoneAssistant = function phoneAssistant(context) {
   function hide() {
     pause(true);
     visible = false;
-    root = log = note = editor = send = mic = talk = callView = null;
+    root = log = sticky = note = editor = send = mic = talk = callView = null;
   }
 
   function clear() {
@@ -122,6 +127,8 @@ self.phoneAssistant = function phoneAssistant(context) {
     photo = attachment = null;
     cursor = 0;
     turns = [];
+    stream = null;
+    drawn = new WeakMap();
     live = text = failure = "";
     waiting = false;
     dismiss();
@@ -211,9 +218,10 @@ self.phoneAssistant = function phoneAssistant(context) {
     log = node("div", "work-log");
     log.tabIndex = 0;
     log.setAttribute("aria-label", t("work.assistant"));
+    sticky = follower(log);
     note = node("p", "work-sub");
     note.setAttribute("role", "status");
-    root.append(callView, log, note);
+    root.append(callView, node("div", "work-log-wrap", log, sticky.down), note);
     if (!chosen()) {
       editor = send = mic = talk = null;
       const available = !!binding?.providers?.length;
@@ -313,7 +321,7 @@ self.phoneAssistant = function phoneAssistant(context) {
 
   function draw() {
     if (!log || !chosen()) return;
-    const follow = log.scrollHeight - log.scrollTop - log.clientHeight < 32;
+    const pinned = sticky.pinned();
     if (!turns.length && !live && !waiting) {
       const hero = node("div", "work-greeting", voiceMark(),
         node("h3", "", t("assistant.hello")), node("p", "work-sub", t("assistant.separate")));
@@ -325,17 +333,30 @@ self.phoneAssistant = function phoneAssistant(context) {
       log.replaceChildren(hero, shortcuts);
       return;
     }
+    let arrived = 0;
     const parts = turns.map((item) => {
+      if (drawn.has(item)) return drawn.get(item);
+      arrived++;
       const mine = item.role === "user";
       const head = node("div", "work-sub", mine ? t("work.me") : chosen().name);
       if (!mine && device) head.append(button("work-link", t("assistant.play"), () => speak(item.text), "voice"));
-      const message = node("article", "work-message", head, node("p", "", item.text));
+      const message = node("article", "work-message", head,
+        mine ? node("p", "", item.text) : prose(node("div", "work-prose"), item.text));
       message.dataset.role = item.role;
+      drawn.set(item, message);
       return message;
     });
-    if (live || waiting) parts.push(node("p", "work-stream", live || t("assistant.thinking")));
-    log.replaceChildren(...parts);
-    if (follow) log.scrollTop = log.scrollHeight;
+    if (live || waiting) {
+      if (!stream) {
+        stream = node("article", "work-message work-stream", node("div", "work-sub", chosen().name), node("div", "work-prose"));
+        stream.dataset.role = "assistant";
+      }
+      stream.classList.toggle("work-thinking", !live);
+      prose(stream.lastElementChild, live || t("assistant.thinking"), !!live);
+      parts.push(stream);
+    }
+    place(log, parts);
+    sticky.settle(pinned, arrived);
   }
 
   function paintInput() {

@@ -2238,6 +2238,220 @@ export async function testPhonePage(browser, ok) {
       } finally { await phone.close(); }
     });
 
+    // A task's reading view (t-193512): a worker's briefing is not shown as its
+    // title, a reply reads as markdown built from text alone, a reply still
+    // arriving is patched in place rather than redrawn, tools run back to back
+    // fold into one line, and the log follows only a reader at its bottom.
+    await scene(ok, "a task's reply reads as markdown, streams in place, folds its tools and follows only a reader at the bottom", async () => {
+      const phone = await appPhone(browser, { bundle });
+      const { page, answer } = phone;
+      const history = "/api/panes/history";
+      const titled = (row, title, at) => ({ ...row, review: { title, latest: "", seat: `work-${row.id}`, at } });
+      const pane = titled(running(12), "You are a worker in this window's orchestration, carrying task Optimize the build cache (t-4). When your work is done, write…", NOW);
+      const zo = titled({ ...running(13), agent: "zo" }, "This Zo pane reports turn/start and turn/end over its event channel. A turn/end only…", NOW - 1);
+      const clamped = titled(running(14), "You are a worker in this window's orchestration, carrying task Implement the phone's reading view and its…", NOW - 2);
+      const plain = titled(running(15), "코드 검토", NOW - 3);
+      const say = (text) => ({ role: "assistant", text, at: NOW });
+      const tool = (name, extra = {}) => ({ role: "tool", tool: name, text: name.toLowerCase(), at: NOW, ...extra });
+      const reply = (events, live, next) => answer(history, 200, {
+        seat: pane.review.seat, page: { events, live: live.map(say), start: 0, next, more: false, folded: false },
+      });
+      const poll = async (events, live, next) => {
+        await page.clock.runFor(1200);
+        await reply(events, live, next);
+      };
+      const log = page.locator(".work-detail .work-log");
+      const down = page.locator(".work-detail .work-new");
+      const ends = () => log.evaluate((el) => ({ top: el.scrollTop, gap: el.scrollHeight - el.clientHeight - el.scrollTop }));
+      try {
+        await answer("/api/status", 200, { name: "PC" });
+        await answer("/api/panes", 200, { ...listOf(NOW, false, [pane, zo, clamped, plain]), workVersion: 2, canReview: true });
+        const titles = await page.locator(".work-card strong").allTextContents();
+        ok("a worker's briefing gives way to its task, and a Zo pane's to its agent and task, while a plain title stays",
+          JSON.stringify([...titles].sort()) === JSON.stringify(["Implement the phone's reading view and its…",
+            "Optimize the build cache", "codex · t-13".replace("codex", "zo"), "코드 검토"].sort()), JSON.stringify(titles));
+
+        await page.locator(".work-card").filter({ hasText: "Optimize the build cache" }).click();
+        const lines = Array.from({ length: 16 }, (_, i) => say(`${i + 1}번째 진행 보고입니다.`));
+        await reply([
+          { role: "user", text: "캐시를 **고쳐** 줘", at: NOW },
+          say("키에 `Cargo.lock` 해시가 없습니다. **원인**은 둘입니다:\n\n- 하나\n- 둘\n\n[문서](https://example.com/cache) · [위험](javascript:alert(1))\n\n```sh\nkey=$(rustc -V)\n```"),
+          tool("Read"), tool("Grep"), tool("Read"), say("중간 보고"), tool("Edit"), ...lines,
+        ], ["첫 문단입니다.\n\n둘째 문단 `just"], 23);
+        const drawn = await log.evaluate((el) => ({
+          pills: [...el.querySelectorAll("code.work-inline-code")].map((one) => one.textContent),
+          code: [...el.querySelectorAll(".work-code-block pre code")].map((one) => one.textContent),
+          strong: [...el.querySelectorAll(".work-prose strong")].map((one) => one.textContent),
+          items: [...el.querySelectorAll(".work-prose li")].map((one) => one.textContent),
+          links: [...el.querySelectorAll("a")].map((one) => [one.textContent, one.getAttribute("href"), one.rel, one.target]),
+          mine: el.querySelector('article[data-role="user"] p').textContent,
+          marks: /```|\*\*|`/.test([...el.querySelectorAll('article[data-role="assistant"]')].map((one) => one.innerText).join("\n")),
+        }));
+        ok("a settled reply draws inline code pills, a fenced block, bold, a list and only an https link, with no raw marks, while the person's own words stay as typed",
+          JSON.stringify(drawn.pills) === '["Cargo.lock","just"]' && JSON.stringify(drawn.code) === '["key=$(rustc -V)"]' &&
+          JSON.stringify(drawn.strong) === '["원인"]' && JSON.stringify(drawn.items) === '["하나","둘"]' &&
+          JSON.stringify(drawn.links) === '[["문서","https://example.com/cache","noopener noreferrer","_blank"]]' &&
+          drawn.mine === "캐시를 **고쳐** 줘" && !drawn.marks, JSON.stringify(drawn));
+        const groups = await log.evaluate((el) => [...el.querySelectorAll("details.work-tool-group")].map((one) => ({
+          tools: one.querySelectorAll(":scope > details.work-tool[data-key]").length, open: one.open,
+          words: one.querySelector(":scope > summary").textContent,
+        })));
+        const loose = await log.locator("details.work-tool").evaluateAll((all) => all.filter((one) => !one.closest(".work-tool-group")).length);
+        ok("three tools in a row fold into one closed line naming them, each still inside, while a lone tool stands as it was",
+          groups.length === 1 && groups[0].tools === 3 && !groups[0].open &&
+          groups[0].words === `${await said(page, "work.toolGroup", { n: 3 })} · Read, Grep` && loose === 1, JSON.stringify({ groups, loose }));
+        ok("a log that opens follows to its newest line with no way down offered", (await ends()).gap < 2 && await down.isHidden());
+
+        await log.evaluate((el) => {
+          window.__settled = [...el.children].slice(0, -1);
+          window.__live = el.lastElementChild;
+          window.__first = el.lastElementChild.querySelector(".work-prose").firstElementChild;
+          getSelection().selectAllChildren(el.querySelector('article[data-role="assistant"] .work-prose p'));
+        });
+        await poll([], ["첫 문단입니다.\n\n둘째 문단 `just check` 진행\n\n```sh\njust lane"], 23);
+        const streamed = await log.evaluate((el) => ({
+          settled: window.__settled.every((one, i) => el.children[i] === one),
+          live: el.lastElementChild === window.__live,
+          first: window.__live.querySelector(".work-prose").firstElementChild === window.__first,
+          code: [...window.__live.querySelectorAll(".work-code-block pre code")].map((one) => one.textContent),
+          raw: /```|`/.test(window.__live.innerText),
+          selected: getSelection().toString(),
+        }));
+        ok("a reply still arriving is patched in place: settled rows, the selection in them and its finished paragraph keep their nodes, and an open fence shows as code, never as raw marks",
+          streamed.settled && streamed.live && streamed.first && JSON.stringify(streamed.code) === '["just lane"]' &&
+          !streamed.raw && streamed.selected.startsWith("키에 Cargo.lock"), JSON.stringify(streamed));
+
+        await log.evaluate((el) => { el.scrollTop = 0; });
+        await down.waitFor({ state: "visible", timeout: 2000 });
+        await poll([say("새 보고입니다."), tool("Bash"), tool("Bash", { failed: true })], [], 26);
+        const away = { ...(await ends()), words: await down.innerText() };
+        const failed = await log.evaluate((el) => [...el.querySelectorAll("details.work-tool-group")].map((one) => one.open));
+        ok("scrolled up, new rows leave the reader where they are and the way down counts them",
+          away.top === 0 && away.gap > 100 && away.words === await said(page, "work.unread", { n: 3 }), JSON.stringify(away));
+        ok("a folded run holding a failed tool opens by itself", JSON.stringify(failed) === "[false,true]", JSON.stringify(failed));
+        await log.evaluate((el) => {
+          window.__kept = [...el.children].filter((one) => one.tagName === "ARTICLE").slice(0, 10);
+        });
+        await down.click();
+        const back = await ends();
+        await poll([say("마지막 보고입니다.")], [], 27);
+        const after = await ends();
+        ok("the way down returns to the newest line, hides, and the log follows again, its earlier rows the same nodes",
+          back.gap < 2 && after.gap < 2 && await down.isHidden() &&
+          await log.evaluate((el) => window.__kept.every((one) => one.parentNode === el)), JSON.stringify({ back, after }));
+
+        const space = await page.evaluate(() => {
+          const log = document.querySelector(".work-detail .work-log");
+          const wrap = log.parentElement;
+          const fade = getComputedStyle(wrap, "::before");
+          log.scrollTop = 0;
+          const first = log.firstElementChild.getBoundingClientRect().top - log.getBoundingClientRect().top;
+          return {
+            share: log.getBoundingClientRect().height / innerHeight,
+            bar: getComputedStyle(document.querySelector(".phone-bar")).display,
+            fade: parseFloat(fade.height), pad: parseFloat(getComputedStyle(log).paddingTop), first,
+            through: fade.pointerEvents,
+          };
+        });
+        ok("with Computer Use off the task's log takes over 55% of an 844px phone, and its first line sits below the faded top edge",
+          space.share >= 0.55 && space.bar === "none" && space.fade > 0 && space.first >= space.fade &&
+          space.pad >= space.fade && space.through === "none" && !phone.faults.length, JSON.stringify({ space, faults: phone.faults }));
+      } finally { await phone.close(); }
+    });
+
+    await scene(ok, "with Computer Use on, the stop stays above a task whose log still takes over half the phone", async () => {
+      const phone = await appPhone(browser, { bundle });
+      const { page, answer } = phone;
+      const title = "릴리스 레인의 빌드 캐시가 자주 깨지는 원인을 찾아 고치고 회귀 시험까지 추가하기";
+      const pane = { ...keyed(running(12)), review: { title, latest: "", seat: "work-term-12", at: NOW, model: "claude-opus-5-5" } };
+      const child = { ...running(13), review: { title: "회귀 시험 추가", latest: "", seat: "work-term-13", at: NOW - 1, parent: pane.id } };
+      const links = page.locator(".work-detail .work-links");
+      try {
+        await answer("/api/status", 200, { name: "PC" });
+        await answer("/api/panes", 200, { ...instructList(NOW, [pane, child]), workVersion: 2, canReview: true });
+        await page.locator(".work-card").filter({ hasText: "빌드 캐시" }).click();
+        await answer("/api/panes/history", 200, { seat: pane.review.seat,
+          page: { events: [{ role: "assistant", text: "준비됐습니다.", at: NOW }], live: [], start: 0, next: 1, more: false, folded: false } });
+        const space = await page.evaluate(() => {
+          const stop = document.getElementById("phone-cu-stop").getBoundingClientRect();
+          return {
+            share: document.querySelector(".work-detail .work-log").getBoundingClientRect().height / innerHeight,
+            stop: stop.height, inside: stop.top >= 0 && stop.right <= innerWidth,
+          };
+        });
+        ok("the stop keeps a 44px target in reach and the log keeps over 55% of the height beside the composer, under a long title",
+          space.share >= 0.55 && space.stop >= 44 && space.inside && !phone.faults.length, JSON.stringify(space));
+        const targets = await page.evaluate(() => {
+          const size = (where) => {
+            const box = document.querySelector(where)?.getBoundingClientRect();
+            return box ? [Math.round(box.width), Math.round(box.height)] : [0, 0];
+          };
+          return {
+            back: size(".work-back"), gear: size(".work-detail .work-head .work-icon"), headline: size(".work-headline"),
+            input: parseFloat(getComputedStyle(document.querySelector(".work-compose input")).fontSize),
+          };
+        });
+        ok("the task header's back, title and settings are each at least a 44px target, and the field is set at 16px so iOS does not zoom into it",
+          targets.back.every((side) => side >= 44) && targets.gear.every((side) => side >= 44) && targets.headline[1] >= 44 &&
+          targets.input >= 16, JSON.stringify(targets));
+        const folded = await links.evaluate((el) => el.getClientRects().length);
+        await page.locator(".work-title").click();
+        ok("the title opens the task's links, folded away until then",
+          folded === 0 && await links.isVisible() && (await links.innerText()).includes("회귀 시험 추가") &&
+          await page.locator(".work-title").getAttribute("aria-expanded") === "true", String(folded));
+      } finally { await phone.close(); }
+    });
+
+    await scene(ok, "the assistant's reply streams in place and its log offers a way down when scrolled up", async () => {
+      const phone = await appPhone(browser, { bundle });
+      const { page, answer } = phone;
+      const endpoint = "/api/assistant";
+      const assistant = { key: "c1", scope: "chat-c", agent: "first", providers: [{ id: "first", name: "First" }] };
+      const read = (page, events, live, status = "working") => answer(endpoint, 200, { ...assistant, page: { next: page, status, skipped: false, live, events } });
+      const log = page.locator(".work-private .work-log");
+      const down = page.locator(".work-private .work-new");
+      try {
+        await answer("/api/status", 200, { name: "PC" });
+        await answer("/api/panes", 200, { ...listOf(NOW, false, []), workVersion: 2, assistant });
+        await page.locator(".work-nav button").last().click();
+        const turns = Array.from({ length: 12 }, (_, i) => ({ role: i % 2 ? "assistant" : "user", text: `${i + 1}번째 말입니다.\n\n둘째 문단입니다.` }));
+        await read(12, turns, "답을 쓰는 중입니다.\n\n`코드");
+        await log.evaluate((el) => {
+          window.__turns = [...el.children].slice(0, -1);
+          window.__stream = el.lastElementChild;
+          window.__first = el.lastElementChild.querySelector(".work-prose").firstElementChild;
+          el.scrollTop = 0;
+        });
+        await down.waitFor({ state: "visible", timeout: 2000 });
+        await page.clock.runFor(1200);
+        await read(12, [], "답을 쓰는 중입니다.\n\n`코드` 다음\n\n```js\nlet a");
+        const streamed = await log.evaluate((el) => ({
+          turns: window.__turns.every((one, i) => el.children[i] === one),
+          stream: el.lastElementChild === window.__stream && window.__stream.classList.contains("work-message"),
+          first: window.__stream.querySelector(".work-prose").firstElementChild === window.__first,
+          pills: [...window.__stream.querySelectorAll("code.work-inline-code")].map((one) => one.textContent),
+          raw: /```|`/.test(window.__stream.innerText),
+          top: el.scrollTop,
+        }));
+        ok("the assistant patches its reply in place: earlier turns and the finished paragraph keep their nodes, the open fence shows as code, and a reader scrolled up stays put",
+          streamed.turns && streamed.stream && streamed.first && JSON.stringify(streamed.pills) === '["코드"]' && !streamed.raw &&
+          streamed.top === 0, JSON.stringify(streamed));
+        await page.clock.runFor(1200);
+        await read(13, [{ role: "assistant", text: "답을 다 썼습니다." }], "", "idle");
+        const settled = await log.evaluate((el) => ({
+          turns: window.__turns.every((one, i) => el.children[i] === one),
+          stream: window.__stream.isConnected,
+          count: el.children.length,
+        }));
+        ok("the finished reply takes the stream's place, earlier turns untouched, and the way down counts it",
+          settled.turns && !settled.stream && settled.count === 13 && await down.innerText() === await said(page, "work.unread", { n: 1 }),
+          JSON.stringify(settled));
+        await down.click();
+        ok("the assistant's way down lands on the newest turn and hides", await log.evaluate((el) =>
+          el.scrollHeight - el.clientHeight - el.scrollTop < 2) && await down.isHidden() && !phone.faults.length, phone.faults.join("\n"));
+      } finally { await phone.close(); }
+    });
+
     await scene(ok, "timeline follows a session even if its pane status stays unchanged", async () => {
       const phone = await appPhone(browser, { bundle });
       const { page, sent, answer } = phone;

@@ -11,6 +11,8 @@ self.phoneWork = function phoneWork(context) {
   const RECENT_PER_PANE = 24;
   const PREVIEW_CHARS = 192;
   const FOLLOW_GAP = 32;
+  // A log counts as read to its end this close to its bottom.
+  const PIN_GAP = 48;
   const MINUTE = 60_000;
   const SVG = "http://www.w3.org/2000/svg";
   const paths = {
@@ -50,6 +52,241 @@ self.phoneWork = function phoneWork(context) {
     if (cls) element.className = cls;
     element.append(...children);
     return element;
+  }
+
+  // Puts `wanted` into `parent` in order. A node already in its place is not
+  // touched, so its text selection and disclosure stay as the person left them.
+  function place(parent, wanted) {
+    wanted.forEach((one, i) => {
+      const here = parent.children[i];
+      if (here !== one) parent.insertBefore(one, here ?? null);
+    });
+    while (parent.children.length > wanted.length) parent.lastElementChild.remove();
+  }
+
+  // The node drawn for `key` last time while its `sig` holds, else a new one.
+  function keyed(was, next, key, sig, build) {
+    const drawn = was.get(key);
+    const one = drawn?.sig === sig ? drawn.node : build();
+    next.set(key, { node: one, sig });
+    return one;
+  }
+
+  /* Markdown becomes DOM, never parsed HTML: the blocks of a message, and the
+   * marks inside a line. Text still streaming first closes what it left open,
+   * as vercel/streamdown's remend does, so half a fence or a lone backtick
+   * never shows as raw marks. A block drawn before stays the same node. */
+  const FENCE = /^ {0,3}(`{3,}|~{3,})\s*([^\s`]*)/;
+  const BULLET = /^\s*[-*+•]\s+/;
+  const NUMBER = /^\s*\d+[.)]\s+/;
+  const QUOTE = /^ {0,3}> ?/;
+  const HEADING = /^ {0,3}#{1,6}\s+(.*?)(?:\s+#+)?\s*$/;
+  const RULE = /^ {0,3}([-*_])(?:\s*\1){2,}\s*$/;
+  // Code, bold, italic, then a link that leaves the page only for http(s).
+  // No lookbehind: the app's WebView reaches back to iOS 15.
+  const INLINE = /(`+)([^`]|[^`][\s\S]*?[^`])\1(?!`)|\*\*(?=\S)([\s\S]*?\S)\*\*|(^|[^\w*])\*(?=[^\s*])([^*\n]*?[^\s*])\*(?![\w*])|\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/g;
+  const kindOf = (line) => BULLET.test(line) ? "ul" : NUMBER.test(line) ? "ol" : QUOTE.test(line) ? "quote" : "p";
+  const closes = (line, mark) => {
+    const hit = /^ {0,3}(`{3,}|~{3,})\s*$/.exec(line);
+    return !!hit && hit[1][0] === mark[0] && hit[1].length >= mark.length;
+  };
+
+  function blocks(text) {
+    const lines = text.split("\n");
+    const out = [];
+    for (let i = 0; i < lines.length;) {
+      const line = lines[i];
+      const fence = FENCE.exec(line);
+      if (fence) {
+        let end = i + 1;
+        while (end < lines.length && !closes(lines[end], fence[1])) end++;
+        out.push({ kind: "code", lang: fence[2], text: lines.slice(i + 1, end).join("\n"), src: lines.slice(i, end + 1).join("\n") });
+        i = end + 1;
+        continue;
+      }
+      if (!line.trim()) {
+        i++;
+        continue;
+      }
+      const heading = HEADING.exec(line);
+      if (RULE.test(line) || heading) {
+        out.push(heading ? { kind: "h", text: heading[1], src: line } : { kind: "hr", src: line });
+        i++;
+        continue;
+      }
+      // A list goes on through its items' wrapped lines; a quote and a
+      // paragraph go on through lines of their own kind.
+      const kind = kindOf(line);
+      let end = i + 1;
+      for (; end < lines.length; end++) {
+        const next = lines[end];
+        if (!next.trim() || FENCE.test(next) || HEADING.test(next) || RULE.test(next)) break;
+        const nextKind = kindOf(next);
+        if (nextKind !== kind && !(nextKind === "p" && (kind === "ul" || kind === "ol"))) break;
+      }
+      const part = lines.slice(i, end);
+      const joined = part.join("\n");
+      if (kind === "ul" || kind === "ol") {
+        const marker = kind === "ul" ? BULLET : NUMBER;
+        const items = [];
+        for (const one of part) {
+          if (marker.test(one)) items.push(one.replace(marker, ""));
+          else items[items.length - 1] += "\n" + one.trim();
+        }
+        out.push({ kind, items, start: kind === "ol" ? parseInt(line, 10) : 1, src: joined });
+      } else {
+        out.push({ kind, text: kind === "quote" ? part.map((one) => one.replace(QUOTE, "")).join("\n") : joined, src: joined });
+      }
+      i = end;
+    }
+    return out;
+  }
+
+  // What a stream has written so far, its open marks closed.
+  function remend(text) {
+    let open = null;
+    for (const line of text.split("\n")) {
+      const fence = FENCE.exec(line);
+      if (!fence) continue;
+      if (!open) open = fence[1];
+      else if (closes(line, open)) open = null;
+    }
+    if (open) return text + "\n" + open;
+    const cut = text.lastIndexOf("\n\n");
+    const start = cut < 0 ? 0 : cut + 2;
+    let tail = text.slice(start);
+    let ticks = null;
+    let from = 0;
+    for (const run of tail.matchAll(/`+/g)) {
+      if (!ticks) [ticks, from] = [run[0], run.index];
+      else if (run[0] === ticks) ticks = null;
+    }
+    // An opened span with words in it closes; one with none yet waits unseen.
+    if (ticks) tail = tail.slice(from + ticks.length).trim() ? tail + ticks : tail.slice(0, from);
+    if ((tail.replace(/(`+)[\s\S]*?\1/g, "").match(/\*\*/g)?.length ?? 0) % 2) {
+      const last = tail.lastIndexOf("**");
+      tail = tail.slice(last + 2).trim() ? tail + "**" : tail.slice(0, last);
+    }
+    // A link still arriving shows its words alone.
+    return text.slice(0, start) + tail.replace(/\[([^\]\n]*)\](?:\([^)\s]*)?$/, "$1");
+  }
+
+  function inline(text) {
+    const out = [];
+    let at = 0;
+    for (const hit of text.matchAll(INLINE)) {
+      const [whole, ticks, code, bold, lead, em, words, href] = hit;
+      const start = hit.index + (lead?.length ?? 0);
+      if (start > at) out.push(text.slice(at, start));
+      if (ticks) {
+        const shown = code.replace(/^ (.+) $/s, "$1");
+        const pill = node("code", "work-inline-code", shown);
+        pill.addEventListener("click", () => copy(shown, () => {
+          pill.dataset.copied = "true";
+          setTimeout(() => delete pill.dataset.copied, 1200);
+        }));
+        out.push(pill);
+      } else if (bold != null) out.push(node("strong", "", ...inline(bold)));
+      else if (em != null) out.push(node("em", "", ...inline(em)));
+      else {
+        const link = node("a", "", words);
+        link.href = href;
+        link.target = "_blank";
+        link.rel = "noopener noreferrer";
+        out.push(link);
+      }
+      at = hit.index + whole.length;
+    }
+    if (at < text.length) out.push(text.slice(at));
+    return out;
+  }
+
+  // Copies where the page may write the clipboard; elsewhere a tap does nothing.
+  function copy(text, done) {
+    navigator.clipboard?.writeText(text).then(done, () => {});
+  }
+
+  function drawBlock(block) {
+    if (block.kind === "code") {
+      const head = node("div", "work-code-head", node("span", "", block.lang));
+      if (navigator.clipboard) {
+        const press = button("work-copy", t("work.copy"), () => copy(block.text, () => {
+          press.textContent = t("work.copied");
+          setTimeout(() => { press.textContent = t("work.copy"); }, 1500);
+        }));
+        head.append(press);
+      }
+      return node("div", "work-code-block", head, node("pre", "", node("code", "", block.text)));
+    }
+    if (block.kind === "hr") return node("hr", "work-md-rule");
+    if (block.kind === "h") return node("h3", "work-md-h", ...inline(block.text));
+    if (block.kind === "quote") return node("blockquote", "work-md-quote", node("p", "", ...inline(block.text)));
+    if (block.kind === "p") return node("p", "", ...inline(block.text));
+    const list = node(block.kind, "work-md-list", ...block.items.map((item) => node("li", "", ...inline(item))));
+    if (block.start > 1) list.start = block.start;
+    return list;
+  }
+
+  // Draws `text` into `box`, keeping every leading block whose source held.
+  const proseDrawn = new WeakMap();
+  function prose(box, words, streaming = false) {
+    const text = String(words ?? "");
+    const parts = blocks(streaming ? remend(text) : text);
+    const was = proseDrawn.get(box) ?? [];
+    let same = 0;
+    while (same < parts.length && was[same] === parts[same].src && box.children[same]) same++;
+    place(box, [...[...box.children].slice(0, same), ...parts.slice(same).map(drawBlock)]);
+    proseDrawn.set(box, parts.map((part) => part.src));
+    return box;
+  }
+
+  // A log follows its newest line while the person reads at its bottom.
+  // Scrolled up, it stays put and offers a way down, counting what arrived.
+  // A read draws once, so it follows once per read, right after the draw.
+  const atBottom = (log) => log.scrollHeight - log.clientHeight - log.scrollTop < PIN_GAP;
+  function follower(log) {
+    let unread = 0;
+    const down = button("work-new", t("work.new"), () => {
+      log.scrollTop = log.scrollHeight;
+      unread = 0;
+      paint(true);
+    }, "down", true);
+    down.hidden = true;
+    const paint = (bottom) => {
+      down.hidden = bottom;
+      const words = unread ? t("work.unread", { n: unread }) : "";
+      if ((down.dataset.count ?? "") === words) return;
+      down.dataset.count = words;
+      down.replaceChildren(icon("down"), words);
+      down.setAttribute("aria-label", words || t("work.new"));
+    };
+    log.addEventListener("scroll", () => {
+      const bottom = atBottom(log);
+      if (bottom) unread = 0;
+      paint(bottom);
+    }, { passive: true });
+    return {
+      down,
+      pinned: () => atBottom(log),
+      settle(pinned, arrived = 0) {
+        if (pinned) {
+          log.scrollTop = log.scrollHeight;
+          unread = 0;
+        } else unread += arrived;
+        paint(pinned || atBottom(log));
+      },
+    };
+  }
+
+  // A worker's briefing is no title: the task it carries, or what it was
+  // asked, is. These are the openings the PC's orchestration writes.
+  const BRIEFING = /^(?:This Zo pane reports turn\/start|You are a worker (?:in this window|borrowed by another))/i;
+  function cleanTitle(raw) {
+    const title = String(raw ?? "").trim();
+    if (!BRIEFING.test(title)) return title;
+    const task = /carrying task (.+?)(?:\s*\(t-\d+\)|\. When your work|$)/s.exec(title)?.[1]
+      ?? /Now do this:\s*(.+)/s.exec(title)?.[1];
+    return task?.trim() ?? "";
   }
 
   // Resolve only marks built into this page. A PC-supplied name is never a URL.
@@ -163,10 +400,11 @@ self.phoneWork = function phoneWork(context) {
   let generation = 0;
   const activity = new Map();
   const group = (pane) => t(`group.${pane.group}`);
-  const label = (pane) => pane.review?.title || (pane.task ? [pane.agent, pane.task].join(" · ") : agentName(pane));
+  const titled = (pane) => cleanTitle(pane.review?.title);
+  const label = (pane) => titled(pane) || (pane.task ? [pane.agent, pane.task].join(" · ") : agentName(pane));
   const details = (pane, ...extra) => [
-    ...extra, pane.review?.title && agentName(pane), flow?.model || pane.review?.model,
-    flow && pane.review?.title && pane.task, !pane.task && !pane.review?.title && pane.id,
+    ...extra, titled(pane) && agentName(pane), flow?.model || pane.review?.model,
+    flow && titled(pane) && pane.task, !pane.task && !titled(pane) && pane.id,
   ].filter((part, index, all) => part && all.indexOf(part) === index).join(" · ");
   const updateTime = (pane) => pane.review?.at || pane.sinceMs;
   const identity = (pane) => pane.review?.seat || JSON.stringify([pane.id, pane.task, pane.agent, pane.name]);
@@ -525,7 +763,7 @@ self.phoneWork = function phoneWork(context) {
   }
 
   function showDetail(pane, anchor) {
-    const back = button("work-back", t("work.title"), () => go("list"), "back");
+    const back = button("work-back", t("work.title"), () => go("list"), "back", true);
     const tabs = node("div", "work-tabs");
     const paneTabs = ["all", "changes", "tools"];
     for (const tab of paneTabs) {
@@ -542,24 +780,27 @@ self.phoneWork = function phoneWork(context) {
     const log = node("div", "work-log");
     log.tabIndex = 0;
     log.setAttribute("aria-label", t("work.history"));
-    const newest = button("work-new", t("work.new"), toBottom, "down");
-    newest.hidden = true;
-    log.addEventListener("scroll", () => {
-      if (flow?.log === log && follows(log)) {
-        newest.hidden = true;
-        flow.unread = 0;
-      }
+    // One row holds the way back, the title and the settings. The title opens
+    // the rest of what is known about the task, and its parent and children.
+    const heading = button("work-title", "", () => {
+      const open = heading.getAttribute("aria-expanded") !== "true";
+      heading.setAttribute("aria-expanded", String(open));
+      screen.dataset.expanded = String(open);
     });
+    heading.setAttribute("aria-expanded", "false");
     flow = {
-      log, newest, tabs, tab: "all", positions: {}, anchor, rows: [], live: [], controls: node("div", "work-controls"),
-      heading: node("h2", "work-subheading"), meta: node("div", "work-meta"),
+      log, follow: follower(log), tabs, tab: "all", positions: {}, anchor, rows: [], live: [], controls: node("div", "work-controls"),
+      heading, meta: node("div", "work-meta"), nodes: new Map(),
       start: 0, base: 0, next: null, more: false, folded: false, skipped: false, waiting: !!pane.review, opened: {}, drawn: "",
-      failed: false, unread: 0, composer: null, links: node("div", "work-links"),
+      failed: false, composer: null, links: node("div", "work-links"),
     };
     tabs.hidden = !pane.review;
     const screen = node("section", "work-detail",
-      node("div", "work-line", back, button("work-icon", t("work.permissions"), permissions, "settings", true)),
-      flow.heading, flow.meta, flow.links, tabs, node("div", "work-log-wrap", log, newest), flow.controls);
+      node("header", "work-line work-head", back,
+        node("div", "work-headline", node("h2", "work-subheading", heading), flow.meta),
+        button("work-icon", t("work.permissions"), permissions, "settings", true)),
+      flow.links, tabs, node("div", "work-log-wrap", log, flow.follow.down), flow.controls);
+    screen.dataset.expanded = "false";
     root.replaceChildren(screen);
     updateDetail(pane);
     drawLog();
@@ -576,7 +817,7 @@ self.phoneWork = function phoneWork(context) {
     if (stamp !== mark) {
       stamp = mark;
       detail.heading.textContent = label(pane);
-      detail.meta.replaceChildren(agentMark(pane.agent), stateMark(pane), details(pane, sourceOf(pane), pane.name));
+      detail.meta.replaceChildren(agentMark(pane.agent), stateMark(pane), node("span", "", details(pane, sourceOf(pane), pane.name)));
       detail.links.replaceChildren(...links.map((p) =>
         button("work-link", t(p.id === pane.review?.parent ? "work.parent" : "work.child") + " · " + label(p),
           () => go("detail", p), "next")));
@@ -654,8 +895,10 @@ self.phoneWork = function phoneWork(context) {
       const state = active.review?.steer ? "work.steer" : "work.ready";
       help.textContent = ready ? t(state) : t("work.draft");
       send.disabled = draft.sending || !draft.target || !draft.text.trim() || !!error || !ready || isOffline();
+      // The help beside the destination already says when only a draft is
+      // possible; this line is for problems, receipts and where an order acts.
       note.textContent = error || (draft.note ? t(`instruct.${draft.note}`, { time: clock(draft.at) })
-        : !ready ? t("work.saved") : draft.target && draft.target !== "follow" ? t("instruct.targetHelp") : "");
+        : ready && draft.target && draft.target !== "follow" ? t("instruct.targetHelp") : "");
       note.hidden = !note.textContent;
       note.dataset.error = String(!!error || !!draft.note && draft.note !== "accepted");
     }
@@ -664,23 +907,28 @@ self.phoneWork = function phoneWork(context) {
     return paint;
   }
 
-  function record(row) {
+  function record(row, streaming = false) {
     const who = row.role === "user" ? t("work.me") : agentName(current());
     const time = row.at ? clock(row.at) : "";
     if (!row.role.startsWith("tool")) {
+      const text = String(row.text ?? "");
+      // What the person wrote stays as written; an agent's reply is markdown.
       const message = node("article", "work-message",
-        node("div", "work-sub", [who, time].filter(Boolean).join(" · ")), node("p", "", row.text));
+        node("div", "work-sub", [who, time].filter(Boolean).join(" · ")),
+        row.role === "user" ? node("p", "", text) : prose(node("div", "work-prose"), text, streaming));
       message.dataset.role = row.role;
       return message;
     }
     const head = node("summary", "", icon("terminal"),
-      node("span", "", row.tool || t(row.role === "tool" ? "work.tools" : "work.result")), time, icon("down"));
+      node("span", "", toolName(row)), time, icon("down"));
     const block = node("details", "work-tool", head);
     if (row.failed) head.classList.add("work-failure");
     if (row.text) block.append(node("pre", "", row.text));
     if (row.edits?.length) block.append(...row.edits.map(change));
     return block;
   }
+
+  const toolName = (row) => row.tool || t(row.role === "tool" ? "work.tools" : "work.result");
 
   function change(edit) {
     const card = node("details", "work-file", node("summary", "", icon("edit"), edit.file, icon("down")));
@@ -703,30 +951,50 @@ self.phoneWork = function phoneWork(context) {
     if (flow.drawn) {
       flow.opened[flow.drawn] = new Map([...log.querySelectorAll("details[data-key]")].map((one) => [one.dataset.key, one.open]));
     }
+    // Only rows of the same tab and session are drawn again in place; a row
+    // drawn before stays the same node, a reply still arriving is patched.
+    const was = flow.drawn === tab ? flow.nodes : new Map();
     flow.drawn = tab;
     const kept = flow.opened[tab] ?? new Map();
+    const next = new Map();
     const keep = (one, key) => {
       one.dataset.key = key;
       if (kept.has(key)) one.open = kept.get(key);
       return one;
     };
-    const all = [...flow.rows, ...flow.live];
-    const children = [];
-    if (flow.folded) children.push(button("work-link", t("work.older"), () => readLog(true), "clock"));
-    if (flow.skipped) children.push(node("p", "work-sub", t("work.skipped")));
+    const items = [];
+    const extra = (key, sig, build) => items.push(keyed(was, next, key, sig, build));
+    if (flow.folded) extra("older", "", () => button("work-link", t("work.older"), () => readLog(true), "clock"));
+    if (flow.skipped) extra("skipped", "", () => node("p", "work-sub", t("work.skipped")));
+    const settled = flow.rows.length;
+    const rows = [];
     let target;
-    for (const [i, row] of all.entries()) {
-      const key = String(flow.base + i);
+    for (const [i, row] of [...flow.rows, ...flow.live].entries()) {
+      const live = i >= settled;
+      const key = live ? `live:${i - settled}` : String(flow.base + i);
       if (tab === "changes") {
-        if (row.edits) children.push(...row.edits.map((edit, j) => keep(change(edit), `${key}:${j}`)));
+        if (row.edits) {
+          items.push(...row.edits.map((edit, j) => keyed(was, next, `${key}:${j}`, live ? JSON.stringify(edit) : "",
+            () => keep(change(edit), `${key}:${j}`))));
+        }
         continue;
       }
-      if (tab === "tools" && !row.role.startsWith("tool")) continue;
-      const item = record(row);
-      if (item.tagName === "DETAILS") {
-        item.open = tab === "tools";
-        keep(item, key);
-        [...item.querySelectorAll("details")].forEach((card, j) => keep(card, `${key}:${j}`));
+      const tool = row.role.startsWith("tool");
+      if (tab === "tools" && !tool) continue;
+      let item;
+      if (live && !tool && row.role !== "user") {
+        item = keyed(was, next, key, `${row.role}:${row.at}`, () => record(row, true));
+        prose(item.querySelector(".work-prose"), String(row.text ?? ""), true);
+      } else {
+        item = keyed(was, next, key, live ? JSON.stringify(row) : "", () => {
+          const one = record(row);
+          if (one.tagName === "DETAILS") {
+            one.open = tab === "tools";
+            keep(one, key);
+            [...one.querySelectorAll("details")].forEach((card, j) => keep(card, `${key}:${j}`));
+          }
+          return one;
+        });
       }
       if (anchor && anchor.role === row.role && anchor.at === row.at && anchor.tool === row.tool &&
           anchor.text === preview(row).text) {
@@ -734,34 +1002,62 @@ self.phoneWork = function phoneWork(context) {
         item.classList.add("work-match");
         if (item.tagName === "DETAILS") item.open = true;
       }
-      children.push(item);
+      rows.push({ row, key, item, tool });
     }
-    if (!all.length && !flow.waiting && !flow.failed && tab === "all") {
+    // Two or more tools in a row fold into one line that opens to each of
+    // them; one with a failure opens by itself.
+    for (let i = 0; i < rows.length;) {
+      let end = i;
+      while (tab === "all" && end < rows.length && rows[end].tool) end++;
+      if (end - i < 2) {
+        items.push(rows[i++].item);
+        continue;
+      }
+      const run = rows.slice(i, end);
+      const key = `g:${run[0].key}`;
+      const failed = run.some((one) => one.row.failed);
+      const group = keyed(was, next, key, "", () => {
+        const one = keep(node("details", "work-tool-group", node("summary")), key);
+        if (!kept.has(key)) one.open = failed;
+        one.dataset.failed = String(failed);
+        return one;
+      });
+      if (failed && group.dataset.failed !== "true") group.open = true;
+      group.dataset.failed = String(failed);
+      if (run.some((one) => one.item === target)) group.open = true;
+      const head = group.firstElementChild;
+      const names = [...new Set(run.map((one) => toolName(one.row)))].join(", ");
+      const words = [t("work.toolGroup", { n: run.length }), names].join(" · ");
+      if (head.dataset.words !== words) {
+        head.dataset.words = words;
+        head.replaceChildren(icon("terminal"), node("span", "", words), icon("down"));
+      }
+      head.classList.toggle("work-failure", failed);
+      place(group, [head, ...run.map((one) => one.item)]);
+      items.push(group);
+      i = end;
+    }
+    if (!flow.rows.length && !flow.live.length && !flow.waiting && !flow.failed && tab === "all") {
       const last = current()?.review?.latest;
-      if (last) children.push(node("p", "work-preview", last));
-      children.push(empty(canRead() ? t("work.noLog") : accessHint("work.statusOnly")));
-    } else if (flow.waiting || flow.failed || !children.length) {
-      children.push(empty(t(flow.waiting ? "work.loading" : flow.failed ? "work.readError" : "work.empty")));
+      if (last) extra("preview", last, () => node("p", "work-preview", last));
+      const words = canRead() ? t("work.noLog") : accessHint("work.statusOnly");
+      extra("empty", words, () => empty(words));
+    } else if (flow.waiting || flow.failed || !items.length) {
+      const words = t(flow.waiting ? "work.loading" : flow.failed ? "work.readError" : "work.empty");
+      extra("empty", words, () => empty(words));
     }
-    if (flow.more) children.push(button("work-link", t("work.later"), () => readLog()));
-    log.replaceChildren(...children);
+    if (flow.more) extra("later", "", () => button("work-link", t("work.later"), () => readLog()));
+    flow.nodes = next;
+    place(log, items);
     for (const choice of flow.tabs.children) choice.setAttribute("aria-pressed", String(choice.dataset.tab === tab));
     if (target) {
       flow.anchor = null;
-      log.scrollTop += target.getBoundingClientRect().top - log.getBoundingClientRect().top;
+      // The match lands below the log's faded top edge, not under it.
+      log.scrollTop += target.getBoundingClientRect().top - log.getBoundingClientRect().top -
+        parseFloat(getComputedStyle(log).paddingTop);
       return true;
     }
     return false;
-  }
-
-  function follows(log) {
-    return log.scrollHeight - log.clientHeight - log.scrollTop < FOLLOW_GAP;
-  }
-
-  function toBottom() {
-    flow.log.scrollTop = flow.log.scrollHeight;
-    flow.newest.hidden = true;
-    flow.unread = 0;
   }
 
   async function readLog(older = false) {
@@ -788,7 +1084,7 @@ self.phoneWork = function phoneWork(context) {
       const { log } = flow;
       const top = log.scrollTop;
       const height = log.scrollHeight;
-      const follow = follows(log) || flow.waiting;
+      const follow = flow.follow.pinned() || flow.waiting;
       flow.waiting = false;
       if (page) {
         if (older || replace || flow.next == null) {
@@ -815,15 +1111,8 @@ self.phoneWork = function phoneWork(context) {
       }
       if (!drawLog()) {
         if (older) log.scrollTop = top + log.scrollHeight - height;
-        else if (follow) toBottom();
-        else {
-          log.scrollTop = top;
-          if (page?.events.length) {
-            flow.unread += page.events.length;
-            flow.newest.textContent = t("work.unread", { n: flow.unread });
-            flow.newest.hidden = false;
-          }
-        }
+        else if (!follow) log.scrollTop = top;
+        flow.follow.settle(follow && !older, older ? 0 : page?.events.length ?? 0);
       }
     }
     if (page && !older) flow.next = page.next;
@@ -833,6 +1122,7 @@ self.phoneWork = function phoneWork(context) {
 
   const assistant = self.phoneAssistant({
     ...context, node, icon, agentMark, button, entry, issue, sheet, dismiss, empty, permissions, accessHint, liveMs: LIVE_MS,
+    place, prose, follower,
     seeWork: () => go("list"),
   });
   document.addEventListener("visibilitychange", () => {
