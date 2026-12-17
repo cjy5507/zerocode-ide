@@ -199,20 +199,22 @@ class AssistantThread {
 }
 
 /// Everything the phone keeps of its own assistant besides sign-ins: the
-/// conversations, the assistant's name and the person's tool switches.
+/// conversations, the assistant's name and the person's automation preference.
 class ThreadBook {
-  ThreadBook({List<AssistantThread>? threads, this.name = '', Map<String, bool>? tools})
+  ThreadBook({List<AssistantThread>? threads, this.name = '', this.automation, Map<String, bool>? tools})
     : threads = threads ?? [],
       tools = tools ?? {};
 
   final List<AssistantThread> threads;
   String name;
+  bool? automation;
   final Map<String, bool> tools;
 
   Map<String, Object?> toJson() => {
     'v': 1,
     'name': name,
-    'tools': tools,
+    'automation': ?automation,
+    if (tools.isNotEmpty) 'tools': tools,
     'threads': [
       for (final thread in threads)
         if (thread.log.isNotEmpty) thread.toJson(),
@@ -247,6 +249,7 @@ class AssistantThreadStore {
     if (record is! Map || record['v'] != 1) return ThreadBook();
     final tools = record['tools'] is Map ? record['tools'] as Map : const {};
     return ThreadBook(
+      automation: record['automation'] is bool ? record['automation'] as bool : null,
       name: record['name'] is String ? sanitizeAssistantName(record['name'] as String) : '',
       tools: {
         for (final MapEntry(:key, :value) in tools.entries)
@@ -260,7 +263,7 @@ class AssistantThreadStore {
 
   /// Keeps [book] to its newest conversations and writes it; each one is
   /// bounded as it is written (see [AssistantThread.toJson]).
-  Future<void> save(ThreadBook book) => _serial.run(() async {
+  Future<bool> save(ThreadBook book) => _serial.run(() async {
     book.threads.sort((a, b) => b.at.compareTo(a.at));
     if (book.threads.length > maxThreads) book.threads.removeRange(maxThreads, book.threads.length);
     // Past the book's bytes the oldest go, from the list on screen too, so
@@ -276,6 +279,9 @@ class AssistantThreadStore {
     }
     try {
       await _vault.write(key, jsonEncode(book.toJson()));
-    } catch (_) {}
+      return true;
+    } catch (_) {
+      return false;
+    }
   });
 }

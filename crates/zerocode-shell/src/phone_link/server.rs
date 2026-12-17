@@ -1599,6 +1599,7 @@ impl Core {
             200,
             &json!({
                 "now": window.now_ms(),
+                "mobileAccess": self.grant(device, Access::Mobile).is_some(),
                 "canAnswer": can_answer,
                 "canInstruct": grant.is_some(),
                 "canStart": start.is_some(),
@@ -4533,6 +4534,51 @@ mod tests {
             )),
             (413, "request".into())
         );
+    }
+
+    #[test]
+    fn a_single_mobile_grant_reaches_the_board_and_withdraws_the_assistant() {
+        let core = core();
+        let win = work_window();
+        let (bearer, id) = work_phone(&core, false);
+        for on in [false, true, false] {
+            assert!(
+                core.book
+                    .lock()
+                    .unwrap()
+                    .set_access(&id, Access::Mobile, on)
+            );
+            let page = panes_for(&core, &win, &bearer);
+            for flag in [
+                "mobileAccess",
+                "canAnswer",
+                "canInstruct",
+                "canReview",
+                "canStart",
+            ] {
+                assert_eq!(page[flag], on, "{flag}");
+            }
+            assert_eq!(page["assistant"].is_object(), on);
+            assert_eq!(core.device_can_approve_bots(&id), on);
+        }
+    }
+
+    #[test]
+    fn mobile_call_credit_survives_selection_but_is_never_reissued() {
+        let slot = super::super::assistant::Slot::mobile(Some("test".into()));
+        let win = work_window();
+        let submit = |body| {
+            let request = serde_json::from_value(body).unwrap();
+            slot.apply(&win, request, || true)
+        };
+        let key = || slot.describe(&win)["key"].clone();
+        submit(json!({"action":"select", "key":key(), "agent":"first"})).unwrap();
+        assert_eq!(slot.describe(&win)["voice"], "test");
+        let result = submit(json!({"action":"call","key":key(),"language":"ko",
+            "task":"timeout","number":"+12025550101"}));
+        assert_eq!(result.unwrap_err(), voice::UNCERTAIN);
+        submit(json!({"action":"select", "key":key(), "agent":"second"})).unwrap();
+        assert!(slot.describe(&win)["voice"].is_null());
     }
 
     #[test]

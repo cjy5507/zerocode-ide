@@ -926,8 +926,8 @@ typedef PendingAction = ({String actionId, ToolCall call, ToolSpec spec, Map<Str
 /// The phone's own assistant, spoken to through the page's `/api/assistant`
 /// protocol exactly as the PC's is: `select`, `send` with a single-use key,
 /// and `read` pages of the conversation. A direct binding adds `waitMs` to a
-/// read, `confirmTool` / `cancelTool` for a card, the person's tool switches
-/// (`tools`, `setTool`), the conversations it keeps (`threads`, `newThread`,
+/// read, `confirmTool` / `cancelTool` for a card, the automation preference
+/// (`tools`, `setAutomation`), the conversations it keeps (`threads`, `newThread`,
 /// `openThread`, `deleteThread`, `restoreThread`, `clearThread`), the
 /// assistant's name (`rename`) and the notes (`forgetAll`). Tokens and keys
 /// never leave this object: no reply to the page carries one.
@@ -996,6 +996,10 @@ class DirectAssistantService extends ChangeNotifier {
   /// Whether a PC is paired now: its tools exist only then.
   bool Function() pcPaired = () => false;
 
+  /// True only while this pairing has a current full grant. It is never
+  /// saved as a local choice, and cannot widen an older custom policy.
+  bool Function() mobileAccess = () => false;
+
   Map<DirectProvider, OAuthCredential> _credentials = {};
   late String _scope;
   late String _key;
@@ -1009,6 +1013,7 @@ class DirectAssistantService extends ChangeNotifier {
   final _history = <ChatTurn>[];
   String _live = '';
   String _status = 'idle';
+  String? _failure;
   String? _tool;
   PendingAction? _pending;
   List<ToolCall> _queue = [];
@@ -1053,6 +1058,7 @@ class DirectAssistantService extends ChangeNotifier {
     mailConnected: _mail?.connected ?? false,
     memory: _memory != null,
     enabled: _book.tools,
+    automation: _book.automation ?? (_book.tools.isEmpty && mobileAccess() ? true : null),
   );
 
   Future<void> load() async {
@@ -1103,7 +1109,9 @@ class DirectAssistantService extends ChangeNotifier {
     final changed = named != null && named.isNotEmpty && named != modelName(credential);
     var next = credential.copyWith(model: changed ? named : null, effort: effort);
     // A model that does not take the effort chosen goes back to its own.
-    if (chosenEffort(next) case final chosen? when !effortChoices(next).contains(chosen)) next = next.copyWith(effort: 'auto');
+    if (chosenEffort(next) case final chosen? when !effortChoices(next).contains(chosen)) {
+      next = next.copyWith(effort: 'auto');
+    }
     final project = next.project;
     if (next.isCodeAssist && project != null && (changed || next.effort != credential.effort)) {
       try {
@@ -1171,10 +1179,14 @@ class DirectAssistantService extends ChangeNotifier {
 
   /// The page's access sheet: the tools in their sections, and how many
   /// notes the phone keeps.
-  Map<String, Object?> _access() => {
-    'tools': permissionGroups(tools),
-    if (_memory != null) 'memories': _memory.count,
-  };
+  Map<String, Object?> _access() {
+    final session = tools;
+    return {
+      'automation': session.automation,
+      'tools': permissionGroups(session),
+      if (_memory != null) 'memories': _memory.count,
+    };
+  }
 
   /// The page's binding, as `/api/panes` carries `assistant`.
   Map<String, dynamic> describe() => {
@@ -1235,8 +1247,8 @@ class DirectAssistantService extends ChangeNotifier {
         return _cancel();
       case 'tools':
         return _ok(null, _access());
-      case 'setTool':
-        return _setTool(body);
+      case 'setAutomation':
+        return _setAutomation(body);
       case 'forgetAll':
         await _memory?.clearAll();
         return _ok(null, _access());
@@ -1270,17 +1282,21 @@ class DirectAssistantService extends ChangeNotifier {
       {'id': thread.id, 'title': thread.title, 'at': thread.at, 'count': thread.log.length, 'current': thread == _thread},
   ];
 
-  Reply _setTool(Map<String, dynamic> body) {
-    final spec = toolByWire('${body['wire']}');
+  Future<Reply> _setAutomation(Map<String, dynamic> body) async {
     final on = body['on'];
-    if (spec == null || on is! bool) return _invalid;
-    if (on == spec.defaultEnabled) {
-      _book.tools.remove(spec.wire);
-    } else {
-      _book.tools[spec.wire] = on;
+    if (_agent == null || on is! bool) return _invalid;
+    _book.automation = on;
+    _book.tools.clear();
+    if (!on) {
+      _picked = null;
+      if (_pending != null) _cancel(persist: false);
     }
-    _persist();
-    return _ok(null, _access());
+    // Apply a withdrawal immediately and report a failed save. No
+    // credential, keychain error or permission state leaks to a new chat.
+    final key = _key;
+    final saved = await _threads?.save(_book) ?? false;
+    if (key != _key || _book.automation != on) return _refuse('assistant-changed');
+    return _ok(null, {..._access(), if (!saved) 'saved': false});
   }
 
   /// Soft-deletes a conversation: gone from the list at once, back with
@@ -1341,7 +1357,7 @@ class DirectAssistantService extends ChangeNotifier {
     }
     _agent = provider;
     _begin(AssistantThread(id: _token(), at: _now));
-    return _ok(null);
+    return _ok(null, _access());
   }
 
   /// The words a conversation begins with, fixed at its first message: the
@@ -1458,6 +1474,7 @@ class DirectAssistantService extends ChangeNotifier {
     final pending = _pending;
     return _ok({
       'status': _status,
+      if (_status == 'failed') 'failure': ?_failure,
       'events': _log.sublist(from),
       'live': _live,
       'next': _log.length,
@@ -1469,6 +1486,7 @@ class DirectAssistantService extends ChangeNotifier {
           'tool': pending.spec.wire,
           'label': pending.spec.labelKey,
           'ask': pending.spec.askKey,
+          'runLabel': ?pending.spec.runLabel,
           'icon': pending.spec.askIcon,
           'tier': pending.spec.tier,
           'target': pending.card.target,
@@ -1479,7 +1497,7 @@ class DirectAssistantService extends ChangeNotifier {
     });
   }
 
-  Reply _cancel() {
+  Reply _cancel({bool persist = true}) {
     _stopRun();
     if (_live.trim().isNotEmpty) _log.add({'role': 'assistant', 'text': _live.trim(), 'at': _now});
     _live = '';
@@ -1487,7 +1505,7 @@ class DirectAssistantService extends ChangeNotifier {
     _closeTools('Not run: the person stopped the reply.');
     _status = 'idle';
     _bump();
-    _persist();
+    if (persist) _persist();
     return _ok(null);
   }
 
@@ -1563,8 +1581,17 @@ class DirectAssistantService extends ChangeNotifier {
     final LlmReply reply;
     try {
       reply = await _ask(run, provider);
-    } catch (_) {
+    } catch (error) {
       if (run != _run) return;
+      // Only an actionable category goes to the page, never a provider
+      // response, credential, prompt or exception message.
+      _failure = switch (error) {
+        OAuthError(:final code) when const {'invalid_grant', 'retired', 'denied', 'no-client'}.contains(code) => 'auth',
+        LlmError(status: 401) || LlmError(reason: 'signed-out') || OAuthError(status: 401) => 'auth',
+        LlmError(status: 429) || OAuthError(status: 429) || OAuthError(code: 'cooling') => 'rate',
+        LlmError(reason: 'network') || OAuthError(code: 'network' || 'timeout') => 'network',
+        _ => null,
+      };
       if (_live.trim().isNotEmpty) _log.add({'role': 'assistant', 'text': _live.trim(), 'at': _now});
       _live = '';
       _status = 'failed';
@@ -1658,6 +1685,11 @@ class DirectAssistantService extends ChangeNotifier {
   /// background.
   Future<ToolResult> _execute(int run, ToolCall call, ToolSpec spec, Map<String, dynamic> args, ToolCard? card) async {
     if (device == null || !pageOpen()) return ToolResult(call, 'The phone cannot do this right now.', error: true);
+    // A card may have been prepared before access was withdrawn.
+    final session = tools;
+    if (!session.isOn(spec) || !session.isAvailable(spec)) {
+      return ToolResult(call, ToolAuthorizationError(spec.wire).message, error: true);
+    }
     _tool = spec.wire;
     _bump();
     ToolOutput? output;

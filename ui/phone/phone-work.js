@@ -420,7 +420,7 @@ self.phoneWork = function phoneWork(context) {
   }
   const agentName = (pane) => markOf(pane.agent?.toLowerCase())?.name || pane.agent;
   function agentMark(agent, fallback = "") {
-    const name = String(agent || fallback || "?");
+    const name = String(agent || fallback || "?").replace(/^direct:/, "");
     const mark = node("span", "work-symbol");
     mark.setAttribute("aria-hidden", "true");
     const lookup = (id) => {
@@ -576,9 +576,9 @@ self.phoneWork = function phoneWork(context) {
     dialog?.remove();
   }
 
-  function entry(placeholder, send, rows = 1) {
-    const box = node(rows > 1 ? "textarea" : "input", "work-entry");
-    if (rows > 1) box.rows = rows;
+  function entry(placeholder, send, rows) {
+    const box = node(rows ? "textarea" : "input", "work-entry");
+    if (rows) box.rows = rows;
     else box.type = "text";
     box.placeholder = placeholder;
     box.setAttribute("aria-label", placeholder);
@@ -628,7 +628,10 @@ self.phoneWork = function phoneWork(context) {
   const visiblePanes = () => panes().filter((p) => !source || sourceOf(p) === source);
   const current = () => panes().find((p) => identity(p) === selected);
   const canRead = () => context.supportsWork(board) && board.canReview === true;
-  const accessHint = (key) => t(context.supportsWork(board) ? key : "work.updatePc");
+  const accessHint = (key) => {
+    if (!context.supportsWork(board)) return t("work.updatePc");
+    return t(typeof board.mobileAccess === "boolean" && key !== "work.statusOnly" ? "work.pcGrant" : key);
+  };
   const empty = (s) => node("p", "work-empty", s);
 
   function clearTimer() {
@@ -662,17 +665,19 @@ self.phoneWork = function phoneWork(context) {
       node("span", "", t(what)), node("strong", allowed ? "work-ready" : "", t(allowed ? "work.on" : "work.off")));
     sheet(t("work.permissions"),
       node("p", "work-sub", document.getElementById("phone-machine").textContent),
-      permission("work.history", canRead()), permission("instruct.open", board.canInstruct),
-      permission("task.new", board.canStart),
-      permission("work.answer", board.canAnswer), permission("work.assistant", board.assistant),
+      ...(typeof board.mobileAccess === "boolean" && (board.mobileAccess || !board.canAnswer)
+        ? [permission("work.mobileAccess", board.mobileAccess)]
+        : [permission("work.history", canRead()), permission("instruct.open", board.canInstruct),
+          permission("task.new", board.canStart), permission("work.answer", board.canAnswer),
+          permission("work.assistant", board.assistant && !board.assistant.direct)]),
       ...(device && board.assistant ? [permission("call.delegate", board.assistant.voice)] : []),
-      node("p", "work-sub", accessHint("work.pcGrant")), node("p", "work-sub", t("cu.help")),
+      ...board.mobileAccess ? [] : [node("p", "work-sub", accessHint("work.pcGrant"))], node("p", "work-sub", t("cu.help")),
       node("p", "work-sub", t("list.updated", { time: clock(board.now) })));
   }
 
   function nav() {
     const tabs = node("nav", "work-nav");
-    for (const [id, text, glyph] of [["list", "work.title", "work"], ["assistant", "work.mobile", "assistant"]]) {
+    for (const [id, text, glyph] of [["list", "work.title", "work"], ["assistant", "work.assistant", "assistant"]]) {
       const tab = button("", t(text), () => { if (mode !== id) go(id); }, glyph);
       if (mode === id) tab.setAttribute("aria-current", "page");
       tabs.append(tab);
@@ -841,7 +846,7 @@ self.phoneWork = function phoneWork(context) {
 
   function newTask() {
     if (!board.canStart) {
-      return sheet(t("task.new"), node("p", "work-sub", t(board.canStart == null ? "task.update" : "task.grant")));
+      return sheet(t("task.new"), node("p", "work-sub", board.canStart == null ? t("task.update") : accessHint("task.grant")));
     }
     self.phoneTask({ ...context, node, icon, agentMark, button, entry, issue, sheet, dismiss,
       opened(pane) {

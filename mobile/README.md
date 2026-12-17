@@ -1,37 +1,42 @@
 # ZeroIDE Mobile
 
-ZeroIDE Mobile is the installed iOS and Android app for the ZeroIDE window's
-phone link. It pairs with one PC by its QR code and shows the window's phone
-page (`ui/phone`) inside the app. The PC's device token stays in the phone's
-Keychain or Keystore. The page never sees the token and cannot reach the
-network.
+On iOS and Android, pick an AI account on the first screen to use an
+assistant on the phone, or scan the QR code to continue work on a PC.
+The app keeps credentials in the phone’s Keychain or Keystore. The bundled
+page (`ui/phone`) receives neither the credentials nor direct network access.
 
 ## Pair and review work
 
-1. Click the QR icon below today's completed work in the PC sidebar. Turn on
-   the mobile app link and scan the app QR. A valid code stays valid when
-   you reopen this view. Only approve if both screens show the same digits.
-2. In the PC's list of phones, allow **Work history** for this device. The
-   phone lists tasks by project and shows the latest activity. Open one to
-   read its conversation, tools, edits and related tasks. The timeline
-   follows active sessions while open. A task without a readable structured
-   log still shows its status. The phone never receives a terminal screen.
-3. Allow **Instructions** separately to continue a conversation. A running
-   session that supports steering can take a follow-up right away. Other
-   sessions keep a draft until you press Send when ready. Sending to an
-   approved device requires choosing it. Stopping PC Computer Use leaves
-   agents running. Questions and bot approvals have their own controls.
+1. Click the QR icon in the PC sidebar, enable the mobile app link and scan
+   the code with **Scan QR code**. Reopening the PC view keeps a valid code.
+   Approve only if both screens show the same digits. Pairing starts read-only.
+2. On the PC, open **Settings › Permissions › Phones**. Check the registration
+   time and last four characters of the device ID, especially for two phones
+   with the same name. Turn on **Full mobile access** and confirm the scope
+   once. Only do this for a phone you trust.
+3. In **Work**, open a task to read its conversation, tools and changes.
+   A session without a readable structured log still shows its status.
+   A running agent that supports steering can receive follow-ups immediately.
+   Other sessions keep a draft until you send it. Selecting a different
+   device is explicit. Stopping Computer Use leaves the agents running.
 
-Work history can contain private project information even after masking.
-Only enable it for a trusted phone. History, instructions, new tasks and personal
-assistant access end when the link stops or the PC app exits. A device
-waiting for reapproval receives no work details.
+Full access includes work history, answers, individual bot approvals,
+instructions, stopping Computer Use, new tasks, a separate PC assistant and
+supported phone automation. History may contain private project information.
+Agent activity may incur charges. A configured voice gateway also permits
+one delegated call attempt. Each sensitive action still requires its own
+confirmation or system picker. The phone never receives a terminal screen.
+
+Uncheck to withdraw the session grant and any added folders. Turning off the
+link or quitting the PC app also ends the grant. A previously authorized
+device may show **Previous permissions only** until you remove the old
+permissions or explicitly replace them. A waiting device sees no work
+details. Reapproval always returns it to read-only access.
 
 ### Start a task on the PC
 
-1. In the PC's phone settings, allow **Instructions** and then **New tasks**
-   for this phone. To include another location, click **Allow parent folder**
-   on the PC and pick it in the system folder dialog.
+1. With full access on, choose an open project. To include another location,
+   click **Allow parent folder** on the PC and use the system folder dialog.
 2. Tap **New task** on the phone. Choose an open IDE project or an allowed
    parent and browse its subfolders. **Create on PC and select** creates one
    real directory immediately. Canceling the task leaves that directory in
@@ -43,8 +48,8 @@ waiting for reapproval receives no work details.
    The folder selection limits browsing, creation and the starting directory.
    It does not sandbox an agent's later actions.
 
-Use **Revoke added folders** to remove the extra locations. Turning off
-instructions also ends new task access. The phone cannot supply an absolute
+Use **Revoke added folders** to remove the extra locations.
+The phone cannot supply an absolute
 path or reopen a location with an expired grant. If the connection drops
 during creation, check the folder or the list of tasks before trying again.
 
@@ -69,30 +74,66 @@ the file after two missed updates.
 
 ## Personal assistant
 
-Allow **Personal assistant** for the phone on the PC, then pick an AI in
-the phone's Assistant tab. Choices come from installed IDE chat and ACP
-adapters. An installed CLI may still need sign-in on the PC. Each choice
-opens its own session on the first message and can use the selected
-account's quota. Switching closes this conversation and clears the draft
-and phone context. Other IDE sessions retain their original agents.
-Provider-side logs and retention follow the provider's settings.
+### Start a chat
 
-In the installed app, the microphone prepares editable text. Review it
-and press Send to ask the chosen AI. The phone can read the reply aloud.
-Speech recognition and playback use the OS services, which may use a
-network. Choose a single contact number or calendar entry on the phone.
-Only a selected event's title and time enter the draft. A new event opens
-the system editor to choose the time, set a reminder and save it. A direct
-call opens the system dialer for confirmation.
-The WebView never receives a microphone stream or address book.
+- On the welcome screen, choose a provider. A successful sign-in opens
+  the conversation. A saved account opens in one tap. **Back to start**
+  leaves the credentials on this phone.
+- On a paired phone, open **Assistant**. Pick a PC agent or choose
+  **Sign in to AI on this phone**. The picker distinguishes PC sessions
+  from phone accounts. A PC agent may need sign-in on the PC. Selecting
+  another assistant clears the draft and attachments. It leaves each
+  existing IDE session with its own agent.
+- Use the account and model controls above the phone composer to change
+  the provider or its available settings. Use **Chat history** for saved
+  phone conversations. Provider quotas and retention policies apply.
 
-Phone access settings apply to the current assistant conversation. A switch
-skips the extra prompt for the selected feature. It never grants OS access.
-Use approximate location once to add coordinates to an editable draft.
-Select one photo or take a picture to preview it. Sending the message
-attaches a resized JPEG without the source metadata. A provider without
-image support refuses the request. Remove the photo to send text alone.
-An assistant switch clears these settings and any unsent photo.
+OpenRouter supports browser sign-in. Google sign-in requires a configured
+client in the build or your own client. OpenAI’s optional ChatGPT paths
+show their limitations and require explicit opt-in. OpenAI, Gemini and
+Claude also accept their respective API keys. Use a Claude subscription
+through the PC CLI. OpenRouter usage is billed separately. A phone sign-in
+uses separate credentials from the PC. Forgetting the PC leaves those
+credentials in place.
+
+### Voice and phone actions
+
+The microphone dictates editable words. Review them and press **Send**.
+The waveform starts **Live voice**, which sends a completed utterance,
+reads the reply in pieces and listens again. Stop, typing, an approval
+request or leaving the conversation interrupts the loop. Interim captions
+stay in the app and are discarded after the turn. OS speech services may
+use the network. Neither raw audio nor the address book enters the page.
+
+On a phone account, tap the calendar, text or directions suggestion to
+prepare a request. Edit and send it when ready. The assistant can open a
+draft or request an action through the phone’s tool catalog. The confirmation
+card identifies the action and target. **Open draft** leaves final delivery
+to the system app. Cancel discards the request. A photo or a location
+you attach manually stays in the draft until sent.
+
+**Phone access** contains one automation switch with expandable details.
+The default preserves existing tool choices. With no prior customization, a
+current full PC grant enables all supported tools for the session. A local
+choice takes precedence. Turning automation off blocks tool calls and
+cancels pending confirmations. Manual attachments remain available.
+The OS decides access to the microphone, camera, calendar, location and
+other protected resources. Only supported actions are listed. A paired PC
+assistant uses the phone’s manual actions. The phone’s own assistant also
+supports model-requested tools, including iOS Shortcuts on a compatible phone.
+
+### If something stops working
+
+| Symptom | What to check |
+| --- | --- |
+| Only task status is visible | Check the PC link, the correct phone and **Full mobile access**. Update an older PC if prompted. |
+| The phone asks to reconnect an account | Open the native account sheet and check the provider sign-in or API key. |
+| The provider reports a limit | Check usage and wait before trying again. Re-pairing the PC cannot restore quota. |
+| A connection drops during an action | Check the conversation or destination before retrying. No action is replayed automatically. |
+| A phone action is missing | Expand **Available actions** and check the platform, OS permission and any required account. |
+
+For support, use the failure category and the step that failed. Keep
+credentials, phone numbers, message text and transcripts out of reports.
 
 ### Optional delegated calls
 
@@ -125,8 +166,8 @@ subscription alone supplies no phone line.
    | `ZEROCODE_PHONE_VOICE_GATEWAY_TOKEN` | The gateway's private operator token |
    | `ZEROCODE_PHONE_VOICE_SESSION` | The dedicated session key, separate from main and global chats |
 
-4. With a phone assistant selected, refresh the PC device list and allow
-   one AI call. On the phone, pick or enter a number. Review the
+4. Enable full mobile access after configuring the gateway. Select a PC
+   assistant. On the phone, pick or enter a number. Review the
    international number, voice provider, request and possible charges.
    Confirm once. The opening identifies the AI and asks for permission
    to continue. The brief requests information only, with a two-minute
@@ -135,7 +176,9 @@ subscription alone supplies no phone line.
 
 The PC spends the grant before sending the request. A timeout does not
 trigger redial. If the outcome is unclear, check the gateway or carrier
-before authorizing another attempt. The phone can show only the current
+before authorizing another attempt. A spent grant can be renewed on the
+PC with **One more AI call** without closing the conversation.
+The phone can show only the current
 call's returned notes. A late report can be retrieved with **Check
 status**. Closing the app alone does not confirm a hang-up.
 
@@ -160,8 +203,15 @@ flowchart LR
   and `POST /api/assistant`. The installed app keeps its current layout
   with older PCs. It shows status and previously allowed actions while the
   PC waits for an update or restart.
-- `lib/src/bridge.dart` dispatches local `DEVICE` actions only to
-  `lib/src/device_actions.dart`. They cannot choose a PC endpoint.
+- `lib/src/bridge.dart` keeps local `DEVICE` actions on the phone.
+  `accounts` opens the native sheet and `home` leaves a standalone chat.
+  Both take no parameters. Other actions use `lib/src/device_actions.dart`.
+  An interim `listen` reply uses status 102 and the active request ID.
+  Only the final result resolves the pending request.
+- `lib/src/assistant_tools.dart` defines the supported tools, availability,
+  consent cards and draft suggestions. `lib/src/direct_assistant.dart`
+  enforces the effective permissions again before execution. A PC grant
+  never becomes a saved phone preference.
 - `bin/bundle_web.dart` builds the page from `ui/phone` and `ui/tokens.css` of
   this checkout at every build. No copy of the page is committed.
 
@@ -324,9 +374,11 @@ node --test test/orca.test.mjs
 node ../ui/tests/phone-page.mjs
 ```
 
-`flutter test` also builds the page asset, so it checks the bundle of this
-checkout. If Flutter cached an older asset after an edit in `ui/phone`,
-run `flutter clean`, `flutter pub get` and repeat the tests before packaging.
+`flutter test` compares the generated test asset with the checkout.
+Flutter may cache native assets independently. After changing `ui/phone`,
+`ui/marks` or `ui/tokens.css`, run `flutter clean`, `flutter pub get` and
+repeat the tests before packaging. Compare the packaged
+`flutter_assets/assets/phone_page.html` with a fresh bundle as well.
 One test runs JavaScript through `node` and skips itself when
 `node` is missing.
 

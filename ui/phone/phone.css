@@ -1294,6 +1294,28 @@ body.work-mode:has(:is(.work-detail, .work-private)) .phone-machine { display: n
   border-radius: 0;
   background: transparent;
 }
+/* Keep one line at rest. Long dictation and drafts grow to three lines,
+   then scroll inside the field without moving the send target off screen. */
+.work-private .work-editor {
+  align-items: flex-end;
+  border-radius: calc(var(--work-hit) / 2 + var(--space-1));
+}
+.work-editor textarea.work-entry {
+  resize: none;
+  box-sizing: border-box;
+  padding-block: calc((var(--work-hit) - 1lh) / 2);
+  max-height: calc(var(--work-hit) + 2lh);
+  overflow-wrap: anywhere;
+  field-sizing: content;
+}
+.work-editor textarea.work-entry:placeholder-shown {
+  height: var(--work-hit);
+  overflow-y: hidden;
+}
+.work-editor textarea.work-entry::placeholder { white-space: nowrap; text-overflow: ellipsis; }
+@supports not (field-sizing: content) {
+  .work-editor textarea.work-entry:not(:placeholder-shown) { height: calc(var(--work-hit) + 1lh); }
+}
 .work-mode .work-entry::placeholder { color: var(--ink-mist); }
 .work-compose {
   overflow: visible;
@@ -1315,7 +1337,7 @@ body.work-mode:has(:is(.work-detail, .work-private)) .phone-machine { display: n
 /* No fill of its own: the composer's shadow reaches up under it. */
 .work-target { background: transparent; max-width: 65%; border: 0; color: var(--ink-mist); font: var(--type-heading-14); }
 .work-target option { background: var(--surface-deck); color: var(--ink-chalk); }
-.work-picker { margin-left: auto; font: var(--type-heading-14); --work-icon: var(--space-4); }
+.work-picker { min-width: var(--work-hit); font: var(--type-heading-14); --work-icon: var(--space-4); }
 .work-live-voice { border-radius: var(--radius-pill); background: var(--work-fill); color: var(--work-on-fill); }
 .work-live-voice[aria-pressed="true"] { background: var(--signal-you-solid); color: var(--ink-on-solid); }
 .work-private .work-editor { margin-block: var(--space-2); }
@@ -1358,6 +1380,16 @@ body.work-mode:has(:is(.work-detail, .work-private)) .phone-machine { display: n
   --knob-ink: var(--work-on-fill);
   background-color: var(--work-fill);
 }
+.work-caption {
+  flex: none;
+  max-height: 3lh;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+  font: var(--type-heading-16);
+  padding-block: var(--space-2);
+}
+.work-private[data-audio="listening"] .work-orb { color: var(--signal-you-ink); }
+.work-private[data-audio="speaking"] .work-orb { color: var(--signal-ready-ink); }
 .work-private .work-log { display: flex; flex-direction: column; }
 .work-private .work-log > * { flex: none; }
 .work-private .work-message .work-sub { display: flex; align-items: center; justify-content: space-between; }
@@ -1398,7 +1430,14 @@ body.work-mode:has(:is(.work-detail, .work-private)) .phone-machine { display: n
 }
 .work-ask p { margin-top: var(--space-1); overflow-wrap: anywhere; }
 .work-ask-actions { margin-top: var(--space-3); gap: var(--space-2); }
-.work-ask-actions > button { flex: 1 1 0; min-width: 0; min-height: 44px; }
+.work-ask-actions > button {
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: var(--work-hit);
+  margin: 0;
+  justify-content: center;
+  align-self: stretch;
+}
 .work-greeting, .work-empty { text-align: center; margin: auto; padding-block: var(--space-4); }
 .work-empty { color: var(--ink-mist); }
 .work-greeting h3 { font: var(--type-heading-24); margin-bottom: var(--space-2); }
@@ -1416,14 +1455,11 @@ body.work-mode:has(:is(.work-detail, .work-private)) .phone-machine { display: n
 .work-orb path:not(:first-child) { stroke-width: .15; opacity: .55; }
 .work-orb path:nth-child(3n) { stroke: var(--ink-mist); }
 .work-orb path:nth-child(3n+2) { stroke: var(--surface-well); }
-.work-voice {
-  margin-top: var(--work-gap);
-  background: var(--work-track);
-  color: var(--ink-chalk);
-  border-radius: var(--radius-pill);
-  padding-inline: var(--space-4);
-  font: var(--type-heading-14);
-}
+.work-choices { margin-bottom: var(--space-2); }
+.work-choices .work-choice { text-align: start; }
+.work-choices .work-line { flex-wrap: wrap; }
+.work-private > p[role="status"]:not([hidden]) { padding-block: var(--space-1); }
+.work-private > p[role="status"] .work-link { margin-inline-start: var(--space-2); }
 .work-sheet {
   border: 0;
   border-radius: var(--radius) var(--radius) 0 0;
@@ -1465,7 +1501,11 @@ body.work-mode:has(:is(.work-detail, .work-private)) .phone-machine { display: n
    beside each switch, ink and stone only. */
 .work-access-group { margin-top: var(--space-3); }
 .work-group { font: var(--type-label-12); color: var(--ink-mist); margin-block: var(--space-2) var(--space-1); }
-.work-access-group > .work-choice + .work-choice { border-top: var(--work-keyline); border-radius: 0; }
+.work-tool-list { margin-block: var(--space-2); }
+.work-tool-list summary { font: var(--type-heading-14); cursor: pointer; justify-content: space-between; }
+.work-tool-row { padding-block: var(--space-2); font: var(--type-label-14); }
+.work-tool-row + .work-tool-row { border-top: var(--work-keyline); }
+.work-choice[role="switch"] + .work-sub { margin-block: var(--space-2); }
 .work-tier {
   flex: none;
   margin-left: auto;
@@ -1475,12 +1515,10 @@ body.work-mode:has(:is(.work-detail, .work-private)) .phone-machine { display: n
   color: var(--ink-mist);
   font: var(--type-label-12);
 }
-.work-tool-row::after { margin-left: var(--space-3) !important; }
-.work-tool-row[aria-busy="true"] { opacity: 0.6; }
-/* One row for one hand: the name, the AI, a new conversation, the kept ones
-   and the access sheet, every target 44px, nothing wrapping. */
+/* One row for conversation controls. On the phone's own assistant, the
+   account and model share the row above the composer. */
 .work-chat-head { flex-wrap: nowrap; gap: var(--space-1); }
-.work-chat-head .work-subheading { min-width: 0; flex: 0 1 auto; display: flex; }
+.work-chat-head .work-subheading { min-width: var(--work-hit); flex: 0 1 auto; display: flex; margin-inline-end: auto; }
 .work-chat-name {
   min-width: var(--work-hit);
   max-width: 100%;
@@ -1492,7 +1530,10 @@ body.work-mode:has(:is(.work-detail, .work-private)) .phone-machine { display: n
   font: inherit;
   letter-spacing: inherit;
 }
-.work-chat-head .work-picker { min-width: 0; }
+.work-chat-head .work-home { justify-content: flex-start; }
+.work-models { flex: none; gap: var(--space-2); }
+.work-models .work-picker { margin: 0; gap: var(--space-1); max-width: 50%; }
+.work-models .work-options { min-width: var(--work-hit); }
 .work-thread > .work-choice { flex: 1; min-width: 0; }
 .work-toast {
   position: fixed;

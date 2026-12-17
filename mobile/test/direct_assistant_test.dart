@@ -29,6 +29,7 @@ class FakeProvider {
 
   final HttpServer _server;
   final asked = <Asked>[];
+  int responseStatus = HttpStatus.ok;
   final replies = <List<String>>[];
   var _held = Completer<void>();
   final _waiting = <Completer<void>>[];
@@ -69,6 +70,7 @@ class FakeProvider {
       waiting.complete();
     }
     final reply = replies.isEmpty ? const <String>[] : replies.removeAt(0);
+    request.response.statusCode = responseStatus;
     request.response.headers.contentType = ContentType('text', 'event-stream');
     // A buffered response keeps a flushed event from the client.
     request.response.bufferOutput = false;
@@ -970,6 +972,23 @@ void main() {
     provider.release();
   });
 
+  test('actionable failures are categorical and a new turn clears them', () async {
+    final direct = await service(provider);
+    for (final failure in [(HttpStatus.unauthorized, 'auth'), (HttpStatus.tooManyRequests, 'rate')]) {
+      provider.responseStatus = failure.$1;
+      provider.replies.add(['model error with $secret']);
+      await post(direct, {'action': 'send', 'text': 'test'});
+      final page = await settled(direct);
+      expect(page['status'], 'failed');
+      expect(page['failure'], failure.$2);
+      expect(jsonEncode(page), isNot(contains(secret)));
+    }
+    provider.responseStatus = HttpStatus.ok;
+    provider.replies.add(chatText('ready'));
+    await post(direct, {'action': 'send', 'text': 'again'});
+    expect((await settled(direct)).containsKey('failure'), isFalse);
+  });
+
   group('the app routes the page to the phone or the PC', () {
     const pcBoard = {
       'workVersion': 2,
@@ -1012,6 +1031,45 @@ void main() {
       expect(answer(rig, id)[1], 200);
       return answer(rig, id)[2]! as Map<String, dynamic>;
     }
+
+    test(
+      'a single current PC grant enables automation without a second press; stale boards cannot restore it',
+      () async {
+        final rig = await paired();
+        final direct = rig.controller.direct!;
+        final bridge = rig.controller.attachPage((rig.controller.phase as Paired).session, rig.run);
+        final link = rig.links.single;
+        ask(bridge, 1, 'GET', '/api/status');
+        link.calls.last.answer.complete((status: 200, value: status()));
+        await settle();
+        ask(bridge, 2, 'GET', '/api/panes');
+        final granted = {...pcBoard, 'mobileAccess': true};
+        link.calls.last.answer.complete((status: 200, value: granted));
+        await settle();
+        expect(direct.tools.automation, isTrue);
+        final before = link.calls.length;
+        ask(bridge, 3, 'POST', '/api/assistant', {'action': 'setAutomation', 'key': 'pc-key', 'on': true});
+        await settle();
+        expect(answer(rig, 3)[1], 409);
+        expect(link.calls.length, before, reason: 'a phone preference cannot be sent to a PC');
+        ask(bridge, 4, 'GET', '/api/panes');
+        final late = link.calls.last;
+        ask(bridge, 5, 'GET', '/api/panes');
+        link.calls.last.answer.complete((status: 200, value: {...pcBoard, 'mobileAccess': false}));
+        await settle();
+        expect(direct.tools.automation, isNull);
+        late.answer.complete((status: 200, value: granted));
+        await settle();
+        expect(direct.tools.automation, isNull);
+        expect(answer(rig, 4)[1], 0);
+        ask(bridge, 6, 'GET', '/api/panes');
+        link.calls.last.answer.complete((status: 200, value: granted));
+        await settle();
+        expect(direct.tools.automation, isTrue);
+        await rig.controller.forget();
+        expect(direct.tools.automation, isNull);
+      },
+    );
 
     test('the phone\'s tools run only while its page is open: none before it opens or after it closes', () async {
       final rig = await paired();

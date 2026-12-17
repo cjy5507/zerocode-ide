@@ -1111,7 +1111,7 @@ class StatefulBackend {
     /* While set, `phone_link_disable` turns the link off and then answers that
      * the phone app's book could not record it (app.rs `UNSAVED`). */
     this.phoneLinkOffUnsaved = false;
-    /* The trust changes (`phone_link_set_device_can_answer`, `phone_link_revoke`)
+    /* The trust changes (`phone_link_reapprove`, `phone_link_revoke`)
      * that next answer, once made, that the book could not keep them, with
      * what a raw error may carry beside the seal: a path and a secret's name,
      * which no screen shows. */
@@ -2752,31 +2752,14 @@ class StatefulBackend {
         };
         if (this.phoneLinkTrustUnsaved.delete(command)) throw new Error(this.phoneLinkUnsavedRaw);
         return clone(this.phoneLink);
-      case "phone_link_set_device_can_answer":
+      case "phone_link_reapprove": {
         if (this.rejectNext.delete(command)) throw new Error(`refused: ${command}`);
-        // As the book keeps it: bot approval is granted only to a phone that
-        // already answers, is never implied by answers, and does not come
-        // back when answers do. A phone let back in after a close the PC
-        // could not confirm comes back read-only, with no grant at all.
-        this.phoneLink = {
-          ...this.phoneLink,
-          devices: this.phoneLink.devices.map((device) => {
-            if (device.id !== args.id) return device;
-            if (args.reapprove === true) {
-              const { needsReapproval: _waits, ...back } = device;
-              return { ...back, canAnswer: false, canApproveBots: false, canInstruct: false };
-            }
-            let canApproveBots = device.canApproveBots === true;
-            if ("canApproveBots" in args && (device.canAnswer || !args.canApproveBots)) {
-              canApproveBots = Boolean(args.canApproveBots);
-            }
-            const canAnswer = Boolean(args.canAnswer);
-            if (!(device.canAnswer && canAnswer)) canApproveBots = false;
-            return { ...device, canAnswer, canApproveBots };
-          }),
-        };
+        const row = this.phoneLink.devices.find((phone) => phone.id === args.id);
+        if (!row?.needsReapproval) throw new Error("not waiting");
+        Object.assign(row, { needsReapproval: false, mobileAccess: false, canAnswer: false, canApproveBots: false, canInstruct: false });
         if (this.phoneLinkTrustUnsaved.delete(command)) throw new Error(this.phoneLinkUnsavedRaw);
         return clone(this.phoneLink);
+      }
       case "phone_link_enable_tls": {
         // The app road takes no address: one written is refused, as the native side does.
         if (args.mode === "app" && (args.origin !== "" || args.bind !== "")) throw new Error("tls-address");
@@ -2803,22 +2786,20 @@ class StatefulBackend {
         return clone(this.phoneLink);
       }
       case "phone_link_set_device_access": {
+        if (this.rejectNext.delete(command)) throw new Error(`refused: ${command}`);
         const row = this.phoneLink.devices.find((phone) => phone.id === args.id);
-        const field = { review: "canReview", assistant: "canAssist", call: "canCall", start: "canStart" }[args.access];
-        if (!row || !field) throw new Error("unknown phone or access");
-        row[field] = args.allowed;
+        if (args.access === "call" && row?.mobileAccess && row.canCall === false && args.allowed) {
+          row.canCall = true;
+          return clone(this.phoneLink);
+        }
+        if (!row || args.access !== "mobile") throw new Error("unknown phone or access");
+        for (const field of ["mobileAccess", "canAnswer", "canApproveBots", "canInstruct", "canReview", "canAssist", "canStart"]) {
+          row[field] = args.allowed;
+        }
+        if (!args.allowed) row.parents = [];
+        if (this.phoneLinkTrustUnsaved.delete(command)) throw new Error(this.phoneLinkUnsavedRaw);
         return clone(this.phoneLink);
       }
-      case "phone_link_set_device_can_instruct":
-        if (this.rejectNext.delete(command)) throw new Error(`refused: ${command}`);
-        // Its own grant: answers and bot approvals stay as they are.
-        this.phoneLink = {
-          ...this.phoneLink,
-          devices: this.phoneLink.devices.map((device) => (device.id === args.id
-            ? { ...device, canInstruct: Boolean(args.canInstruct) }
-            : device)),
-        };
-        return clone(this.phoneLink);
       case "phone_link_test_push": return { sent: 1, gone: 0, failed: 0 };
       case "developer_permission_statuses": return clone(DEVELOPER_PERMISSION_STATES);
       case "request_developer_permission": return {
@@ -11751,65 +11732,12 @@ await test("Remote link turns the phone link on, shows a one-time QR, and revoke
   await backend.waitForCall("A", "phone_link_test_push", testAt);
   await pageA.locator("#remote-link-test-result").waitFor({ state: "visible" });
 
-  const phoneSummary = () => pageA
-    .locator("#remote-link-devices [data-device-id='phone-1'] .integration-site-summary")
-    .innerText();
-  const botToggles = () => pageA.locator("#remote-link-devices .remote-link-can-approve-bots").count();
-  assertEqual(await botToggles(), 0, "a read-only phone was offered bot approvals");
-  assert(
-    !(await phoneSummary()).includes("봇"),
-    "a read-only phone was drawn with a bot approval state",
-    await phoneSummary(),
-  );
-
-  const allowAt = backend.calls.length;
-  await pageA.locator("#remote-link-devices .remote-link-can-answer").click();
-  const allowed = await backend.waitForCall("A", "phone_link_set_device_can_answer", allowAt);
-  assertEqual(allowed.args, { id: "phone-1", canAnswer: true }, "allowing answers did not pass phone id and flag");
-  await pageA.waitForFunction(() =>
-    document.querySelector("#remote-link-devices [data-device-id='phone-1'] .integration-site-summary")
-      ?.textContent.includes("질문 답 허용"));
-  assert(
-    (await phoneSummary()).includes("봇 승인 안 함"),
-    "allowing answers did not say that bot approvals stay off",
-    await phoneSummary(),
-  );
-  assertEqual(await botToggles(), 1, "an answering phone had no bot approval toggle");
-
-  const botsAt = backend.calls.length;
-  await pageA.locator("#remote-link-devices .remote-link-can-approve-bots").click();
-  const botsAllowed = await backend.waitForCall("A", "phone_link_set_device_can_answer", botsAt);
-  assertEqual(
-    botsAllowed.args,
-    { id: "phone-1", canAnswer: true, canApproveBots: true },
-    "allowing bot approvals did not ride the device command with its own flag",
-  );
-  await pageA.waitForFunction(() =>
-    document.querySelector("#remote-link-devices [data-device-id='phone-1'] .integration-site-summary")
-      ?.textContent.includes("봇 1회 승인 허용"));
-
-  const disallowAt = backend.calls.length;
-  await pageA.locator("#remote-link-devices .remote-link-can-answer").click();
-  const disallowed = await backend.waitForCall("A", "phone_link_set_device_can_answer", disallowAt);
-  assertEqual(disallowed.args, { id: "phone-1", canAnswer: false }, "disallowing answers did not toggle flag back to false");
-  await pageA.waitForFunction(() =>
-    document.querySelector("#remote-link-devices [data-device-id='phone-1'] .integration-site-summary")
-      ?.textContent.includes("질문 답 안 함"));
-  assertEqual(await botToggles(), 0, "a read-only phone kept its bot approval toggle");
-  assert(!(await phoneSummary()).includes("봇"), "a read-only phone still showed bot approvals", await phoneSummary());
-
-  // Answers back on: bot approval stays off until it is allowed again.
-  const againAt = backend.calls.length;
-  await pageA.locator("#remote-link-devices .remote-link-can-answer").click();
-  await backend.waitForCall("A", "phone_link_set_device_can_answer", againAt);
-  await pageA.waitForFunction(() =>
-    document.querySelector("#remote-link-devices [data-device-id='phone-1'] .integration-site-summary")
-      ?.textContent.includes("질문 답 허용"));
-  assert(
-    (await phoneSummary()).includes("봇 승인 안 함"),
-    "bot approval came back with answers",
-    await phoneSummary(),
-  );
+  const access = pageA.locator("#remote-link-devices .remote-link-access input");
+  assertEqual(await access.count(), 1, "one permission for this phone");
+  assert(!await access.isChecked(), "pairing granted mobile access");
+  await access.click();
+  await pageA.click("#ask-yes");
+  await pageA.locator("#remote-link-devices input:checked").waitFor();
 
   const revokedAt = backend.calls.length;
   await pageA.locator("#remote-link-devices .remote-link-revoke").click();
@@ -11853,116 +11781,70 @@ await test("Remote link turns the phone link on, shows a one-time QR, and revoke
   return "tailnet-only status + one-time QR + revoke + pairing notice + off";
 });
 
-await test("Remote link gives a phone the instruction grant on its own: asked first, off at once, never with another", async () => {
-  backend.phoneLink = {
-    ...backend.phoneLink,
-    devices: [
-      // Written before instructions existed: no canInstruct at all.
-      { id: "phone-1", name: "Fixture phone", pairedMs: 1, lastSeenMs: 1, push: true, canAnswer: false, canApproveBots: false },
-      {
-        id: "phone-2", name: "Second phone", pairedMs: 1, lastSeenMs: 1, push: false,
-        canAnswer: true, canApproveBots: true, canInstruct: true,
-      },
-    ],
-  };
-  const openedAt = backend.calls.length;
-  await openSettings(pageA, "remote-link");
-  await backend.waitForCall("A", "phone_link_status", openedAt);
+await test("Remote link has one explicit session grant per device, revokes at once and respects older permissions", async () => {
+  const before = backend.phoneLink;
+  const command = "phone_link_set_device_access";
   const row = (id) => pageA.locator(`#remote-link-devices [data-device-id='${id}']`);
-  const summary = (id) => row(id).locator(".integration-site-summary").innerText();
-  const button = (id) => row(id).locator(".remote-link-can-instruct");
-  const says = (id, words) => pageA.waitForFunction(([device, text]) => document
-    .querySelector(`#remote-link-devices [data-device-id='${device}'] .integration-site-summary`)
-    ?.textContent.includes(text), [id, words]);
-  const grants = (from) => backend.calls.slice(from).filter((call) => call.command.startsWith("phone_link_set_device_"));
-  const ON = "작업 지시 허용(이번 실행만)";
-  const OFF = "작업 지시 안 함";
-  await says("phone-2", ON);
-  assert((await summary("phone-1")).includes(OFF) && (await summary("phone-1")).includes("질문 답 안 함"),
-    "a phone the book never let instruct was drawn with the grant", await summary("phone-1"));
-  assert((await summary("phone-2")).includes("질문 답 허용") && (await summary("phone-2")).includes("봇 1회 승인 허용"),
-    "the instruction grant hid the answer and bot grants beside it", await summary("phone-2"));
-  assertEqual(await button("phone-1").innerText(), "작업 지시 허용", "a phone without the grant was not offered it");
-  assertEqual(await button("phone-2").innerText(), "작업 지시 끄기", "a phone with the grant was not offered to drop it");
-
-  // Allowing asks first, naming the phone and what the grant reaches; a no changes nothing.
-  const deniedAt = backend.calls.length;
-  await button("phone-1").click();
-  await pageA.waitForFunction(() => !document.getElementById("ask-scrim")?.hidden);
-  const question = await pageA.evaluate(() => ({
-    title: document.getElementById("ask-title").textContent,
-    body: document.getElementById("ask-body").textContent,
-    onYes: document.activeElement === document.getElementById("ask-yes"),
-  }));
-  assert(
-    question.title.includes("Fixture phone") && question.body.includes("Computer Use")
-      && question.body.includes("민감한 확인은 이 PC에서만") && question.body.includes("ZeroCode를 다시 시작하면 꺼집니다")
-      && !question.onYes,
-    "the question did not name the phone, the reach of the grant and its end, or Enter could answer it",
-    question,
-  );
-  const offered = await pageA.locator("#ask-scrim button:visible").evaluateAll((buttons) =>
-    buttons.map((button) => `${button.id}:${button.textContent}`));
-  await pageA.click("#ask-no");
-  await renderSettled(pageA);
-  assertEqual(grants(deniedAt).length, 0, "a refused question still changed a grant");
-  // Judged after the no, so a failure here leaves no question over the tests after it.
-  assertEqual(offered, ["ask-yes:작업 지시 허용", "ask-no:취소"], "the question did not offer its one yes and one cancel alone");
-  await button("phone-1").click();
-  await pageA.waitForFunction(() => !document.getElementById("ask-scrim")?.hidden);
-  await pageA.keyboard.press("Escape");
-  await renderSettled(pageA);
-  assert(await pageA.locator("#ask-scrim").isHidden(), "Escape did not leave the question");
-  assertEqual(grants(deniedAt).length, 0, "a question left by Escape still changed a grant");
-
-  const allowAt = backend.calls.length;
-  await button("phone-1").click();
-  await pageA.waitForFunction(() => !document.getElementById("ask-scrim")?.hidden);
-  await pageA.click("#ask-yes");
-  const allowed = await backend.waitForCall("A", "phone_link_set_device_can_instruct", allowAt);
-  assertEqual(allowed.args, { id: "phone-1", canInstruct: true }, "allowing did not name the phone and the one flag");
-  assertEqual(allowed.hand, "person", "allowing did not say the person pressed it");
-  await says("phone-1", ON);
-  assertEqual(grants(allowAt).length, 1, "allowing instructions changed another grant too");
-  assert((await summary("phone-1")).includes("질문 답 안 함"), "allowing instructions let the phone answer", await summary("phone-1"));
-  assertEqual(await row("phone-1").locator(".remote-link-can-approve-bots").count(), 0,
-    "allowing instructions offered bot approvals to a read-only phone");
-
-  // Answers come and go beside it without touching it.
-  const answerAt = backend.calls.length;
-  await row("phone-1").locator(".remote-link-can-answer").click();
-  const answered = await backend.waitForCall("A", "phone_link_set_device_can_answer", answerAt);
-  assertEqual(answered.args, { id: "phone-1", canAnswer: true }, "allowing answers carried the instruction grant");
-  await says("phone-1", "질문 답 허용");
-  assert((await summary("phone-1")).includes(ON), "answers took the instruction grant away", await summary("phone-1"));
-
-  // Off at once, without a question, and the answers stay.
-  const offAt = backend.calls.length;
-  await button("phone-1").click();
-  const off = await backend.waitForCall("A", "phone_link_set_device_can_instruct", offAt);
-  assertEqual(off.args, { id: "phone-1", canInstruct: false }, "turning instructions off did not name the phone and the flag");
-  assertEqual(off.hand, "person", "turning instructions off did not say the person pressed it");
-  assert(await pageA.locator("#ask-scrim").isHidden(), "turning instructions off asked first");
-  await says("phone-1", OFF);
-  assert((await summary("phone-1")).includes("질문 답 허용"), "turning instructions off took the answers too", await summary("phone-1"));
-
-  // A refused withdrawal says so and draws the grant as it still is.
-  backend.rejectOnce("phone_link_set_device_can_instruct");
-  const failAt = backend.calls.length;
-  await button("phone-2").click();
-  await backend.waitForCall("A", "phone_link_set_device_can_instruct", failAt);
-  await pageA.locator("#remote-link-error").waitFor({ state: "visible" });
-  await pageA.waitForFunction(() => !document.getElementById("remote-link-refresh").disabled);
-  assert((await summary("phone-2")).includes(ON), "a refused withdrawal drew the grant as gone", await summary("phone-2"));
-  const againAt = backend.calls.length;
-  await button("phone-2").click();
-  const again = await backend.waitForCall("A", "phone_link_set_device_can_instruct", againAt);
-  assertEqual(again.args, { id: "phone-2", canInstruct: false }, "the second withdrawal did not name the phone and the flag");
-  await says("phone-2", OFF);
-  assert((await summary("phone-2")).includes("질문 답 허용") && (await summary("phone-2")).includes("봇 1회 승인 허용"),
-    "withdrawing instructions took answers or bot approvals with it", await summary("phone-2"));
-  assert(await pageA.locator("#remote-link-error").isHidden(), "the refusal outlived the withdrawal that went through");
-  return "off by default + asked before on + off at once + apart from answers and bots + a refusal drawn as one";
+  const check = (id) => row(id).getByRole("checkbox", { name: "모바일 전체 권한" });
+  const changes = (from) => backend.calls.slice(from).filter((call) => call.command.startsWith("phone_link_set_device_"));
+  const settled = () => pageA.waitForFunction(() => !document.getElementById("remote-link-refresh").disabled);
+  try {
+    backend.phoneLink = { ...before, enabled: true, listening: true, devices: [
+      { id: "phone-1", name: "Fixture phone", pairedMs: 1, lastSeenMs: 1, push: true, mobileAccess: false },
+      { id: "phone-2", name: "Second phone", pairedMs: 1, lastSeenMs: 1, canAnswer: true, canApproveBots: true },
+    ] };
+    const opened = backend.calls.length;
+    await openSettings(pageA, "remote-link");
+    await backend.waitForCall("A", "phone_link_status", opened);
+    await settled();
+    assertEqual(await row("phone-1").getByRole("checkbox").count(), 1, "a row needs one permission");
+    assert(!await check("phone-1").isChecked() && await check("phone-2").evaluate((el) => el.indeterminate),
+      "a partial grant must never become a full grant");
+    for (const cancel of ["no", "escape"]) {
+      const at = backend.calls.length;
+      await check("phone-1").click();
+      await pageA.locator("#ask-scrim").waitFor({ state: "visible" });
+      const question = await pageA.evaluate(() => ({
+        title: document.getElementById("ask-title").textContent,
+        body: document.getElementById("ask-body").textContent,
+        onYes: document.activeElement === document.getElementById("ask-yes"),
+      }));
+      assert(question.title.includes("Fixture phone") && !question.onYes &&
+        ["코드", "봇 승인", "PC 조작 중지", "새 작업", "개인 비서", "전화", "요금"].every((part) => question.body.includes(part)),
+      "the question names the device and its authority without defaulting to yes", question);
+      if (cancel === "escape") await pageA.keyboard.press("Escape");
+      else await pageA.click("#ask-no");
+      await renderSettled(pageA);
+      assertEqual(changes(at), [], "cancel changed access");
+      assert(!await check("phone-1").isChecked(), "a cancelled press moved the check");
+    }
+    const grant = async (id, on, control = check(id)) => {
+      const at = backend.calls.length;
+      await control.click();
+      if (on) await pageA.click("#ask-yes");
+      const sent = await backend.waitForCall("A", command, at);
+      await settled();
+      assertEqual(changes(at).length, 1, "one press wrote more than one grant");
+      assertEqual(sent.args, { id, access: "mobile", allowed: on }, "the grant must name this phone only");
+      assertEqual(sent.hand, "person", "mobile access needs a real press");
+    };
+    await grant("phone-1", true);
+    assert(await check("phone-1").isChecked() && await check("phone-2").evaluate((el) => el.indeterminate),
+      "one phone's access changed the other's");
+    await grant("phone-2", false, row("phone-2").locator(".remote-link-limit-off"));
+    assert(!await check("phone-2").evaluate((el) => el.checked || el.indeterminate), "older rights survived withdrawal");
+    backend.rejectOnce(command);
+    await grant("phone-1", false);
+    assert(await check("phone-1").isChecked() && await pageA.locator("#remote-link-error").isVisible(),
+      "a failed request must not report success");
+    await grant("phone-1", false);
+    assert(!await check("phone-1").isChecked() && await pageA.locator("#remote-link-error").isHidden(),
+      "a successful withdrawal did not clear the old error");
+  } finally {
+    backend.phoneLink = before;
+    backend.rejectNext.delete(command);
+  }
+  return "one check, one native request, no implicit upgrade, no cross-device access";
 });
 
 await test("Remote link tells two phones of one name apart, in the list and in the question before instructions are allowed", async () => {
@@ -11974,7 +11856,7 @@ await test("Remote link tells two phones of one name apart, in the list and in t
   const phone = (id, pairedMs) => ({
     id, name: "iPhone", pairedMs, lastSeenMs: pairedMs, push: false, canAnswer: false, canApproveBots: false, canInstruct: false,
   });
-  backend.phoneLink = { ...backend.phoneLink, devices: [phone(early, morning), phone(late, evening)] };
+  backend.phoneLink = { ...backend.phoneLink, enabled: true, devices: [phone(early, morning), phone(late, evening)] };
   try {
     const openedAt = backend.calls.length;
     await openSettings(pageA, "remote-link");
@@ -11994,7 +11876,7 @@ await test("Remote link tells two phones of one name apart, in the list and in t
     "two phones of one name were not told apart by when each paired and the end of its id, beside the name", { rows, earlyStamp, lateStamp });
 
     const grants = (from) => backend.calls.slice(from).filter((call) => call.command.startsWith("phone_link_set_device_"));
-    const button = (id) => pageA.locator(`#remote-link-devices [data-device-id='${id}'] .remote-link-can-instruct`);
+    const button = (id) => pageA.locator(`#remote-link-devices [data-device-id='${id}'] .remote-link-access input`);
     const askedAt = backend.calls.length;
     await button(late).click();
     await pageA.waitForFunction(() => !document.getElementById("ask-scrim")?.hidden);
@@ -12011,8 +11893,8 @@ await test("Remote link tells two phones of one name apart, in the list and in t
     await button(late).click();
     await pageA.waitForFunction(() => !document.getElementById("ask-scrim")?.hidden);
     await pageA.click("#ask-yes");
-    const allowed = await backend.waitForCall("A", "phone_link_set_device_can_instruct", askedAt);
-    assertEqual(allowed.args, { id: late, canInstruct: true }, "allowing named another phone than the one asked about");
+    const allowed = await backend.waitForCall("A", "phone_link_set_device_access", askedAt);
+    assertEqual(allowed.args, { id: late, access: "mobile", allowed: true }, "allowing named another phone than the one asked about");
     assertEqual(allowed.hand, "person", "allowing did not say the person pressed it");
     assertEqual(grants(askedAt).length, 1, "allowing one phone changed another grant too");
   } finally {
@@ -12022,8 +11904,10 @@ await test("Remote link tells two phones of one name apart, in the list and in t
 });
 
 await test("Remote link loads its pane on demand: phone events before the pane ever opened are heard, a link already on is drawn, and the code loads once", async () => {
+  const before = backend.phoneLink;
   backend.phoneLink = {
-    ...backend.phoneLink,
+    ...before,
+    devices: [{ id: "phone-1", name: "Fixture phone", pairedMs: 1, lastSeenMs: 1, mobileAccess: false }],
     enabled: true,
     listening: true,
     exposure: "ours",
@@ -12059,6 +11943,7 @@ await test("Remote link loads its pane on demand: phone events before the pane e
   } finally {
     await fresh.close();
     backend.pages.delete("C");
+    backend.phoneLink = before;
   }
   return "events before first open + link already on + one load + one read";
 });
@@ -12148,7 +12033,7 @@ await test("Remote link turns a TLS road on and off: same Wi-Fi and the relay, e
       && !lanOn.fields && lanOn.desc.includes("https://192.168.1.20:8443") && lanOn.desc.includes("사설 네트워크")
       && lanOn.toggle === "끄기:on" && lanOn.newCode && !lanOn.testPush && lanOn.error === ""
       && JSON.stringify(lanOn.devices) === '["tls-phone"]', "the same-Wi-Fi road on was not drawn as on, held, and with its phones", lanOn);
-    assertEqual(await pageA.locator("#remote-link-devices [data-device-id='tls-phone'] .remote-link-can-instruct").count(), 1,
+    assertEqual(await pageA.locator("#remote-link-devices [data-device-id='tls-phone'] .remote-link-access input").count(), 1,
       "the road's own phone had no instruction grant of its own");
     const codeAt = backend.calls.length;
     await pageA.locator("#remote-link-new-code").click();
@@ -12407,7 +12292,7 @@ await test("Remote link's TLS road and pairing request read in all five language
   return "ko/en/ja/zh/es × dark/light axe + no Korean left + five languages at 320px + 320/768 fit";
 });
 
-await test("Mobile QR shortcut selects the app without starting it, reuses a live code and keeps grants separate", async () => {
+await test("Mobile QR shortcut selects the app without starting it, reuses a live code and groups mobile access", async () => {
   const before = backend.phoneLink;
   const phone = { id: "test-phone", name: "Phone", canReview: false, canAssist: false, canInstruct: false, canCall: false, canStart: false };
   const open = async () => {
@@ -12435,36 +12320,43 @@ await test("Mobile QR shortcut selects the app without starting it, reuses a liv
     await open();
     assertEqual(codes().length, 1, "reopening replaced a standing code");
     const device = pageA.locator("#remote-link-devices");
-    assertEqual(await device.locator(".remote-link-start").count(), 0, "read-only phone can start tasks");
-    await device.locator(".remote-link-can-instruct").click();
+    assertEqual(await device.locator(".remote-link-parent").count(), 0, "read-only phone can add folders");
+    const control = device.getByRole("checkbox");
+    assertEqual(await control.count(), 1, "expected one access check");
+    const at = backend.calls.length;
+    await control.click();
+    await pageA.click("#ask-no");
+    assert(!backend.calls.slice(at).some((call) => call.command === "phone_link_set_device_access"), "cancel granted access");
+    await control.click();
     await pageA.click("#ask-yes");
-    for (const access of ["review", "assistant", "call", "start"]) {
-      const button = pageA.locator(`#remote-link-devices .remote-link-${access}`);
-      const at = backend.calls.length;
-      await button.click();
-      await pageA.click("#ask-no");
-      assert(!backend.calls.slice(at).some((call) => call.command === "phone_link_set_device_access"), "cancel granted access");
-      await button.click();
-      await pageA.click("#ask-yes");
-      const grant = await backend.waitForCall("A", "phone_link_set_device_access", at);
-      assertEqual(grant.args, { id: phone.id, access, allowed: true }, "the wrong grant was changed");
-      assertEqual(grant.hand, "person", "access requires a real press");
-      if (access === "start") {
-        for (const clear of [false, true]) {
-          const before = backend.calls.length;
-          await device.locator(clear ? ".remote-link-clear" : ".remote-link-parent").click();
-          const call = await backend.waitForCall("A", "phone_link_choose_parent", before);
-          assertEqual(call.hand, "person", "a folder requires the person's press");
-          assertEqual(call.args, { id: phone.id, clear }, "a renderer cannot supply a path");
-          await device.getByText("/Users/dev/projects", { exact: false }).waitFor({ state: clear ? "hidden" : "visible" });
-        }
-      }
-      const offAt = backend.calls.length;
-      await button.click();
-      const off = await backend.waitForCall("A", "phone_link_set_device_access", offAt);
-      assertEqual(off.args, { id: phone.id, access, allowed: false }, "revocation did not take immediate effect");
+    const grant = await backend.waitForCall("A", "phone_link_set_device_access", at);
+    assertEqual(grant.args, { id: phone.id, access: "mobile", allowed: true }, "the wrong grant was changed");
+    assertEqual(grant.hand, "person", "access requires a real press");
+    const again = device.locator(".remote-link-call-again");
+    const spentAt = backend.calls.length;
+    await again.click();
+    await pageA.click("#ask-no");
+    assert(!backend.calls.slice(spentAt).some((call) => call.command === "phone_link_set_device_access"), "cancel renewed a paid call");
+    await again.click();
+    await pageA.click("#ask-yes");
+    const renewed = await backend.waitForCall("A", "phone_link_set_device_access", spentAt);
+    assertEqual(renewed.args, { id: phone.id, access: "call", allowed: true }, "a spent call should leave the session intact");
+    assertEqual(renewed.hand, "person", "a call cannot renew itself");
+    await again.waitFor({ state: "detached" });
+    for (const clear of [false, true]) {
+      const before = backend.calls.length;
+      await device.locator(clear ? ".remote-link-clear" : ".remote-link-parent").click();
+      const call = await backend.waitForCall("A", "phone_link_choose_parent", before);
+      assertEqual(call.hand, "person", "a folder requires the person's press");
+      assertEqual(call.args, { id: phone.id, clear }, "a renderer cannot supply a path");
+      await device.getByText("/Users/dev/projects", { exact: false }).waitFor({ state: clear ? "hidden" : "visible" });
     }
-    return "one QR, no implicit network or assistant grant";
+    const offAt = backend.calls.length;
+    await control.click();
+    const off = await backend.waitForCall("A", "phone_link_set_device_access", offAt);
+    assertEqual(off.args, { id: phone.id, access: "mobile", allowed: false }, "revocation did not take immediate effect");
+    await device.locator(".remote-link-parent").waitFor({ state: "detached" });
+    return "one QR, one session grant and PC-selected folders";
   } finally {
     backend.phoneLink = before;
     await pageA.evaluate(() => { setSettingsOpen(false); remoteLinkMode = null; });
@@ -12525,8 +12417,8 @@ await test("Remote link turns the mobile app road on and off: no address or cert
       && off.phonesHintApp && off.toggle === "켜기:on" && off.state === "disconnected" && off.desc.includes("스스로 만든 인증서")
       && off.desc.includes("Tailscale 설정은 바꾸지 않습니다")
       && !off.desc.includes("https://") && !off.testPush, "the app road off was not drawn on its own, with nothing to write", off);
-    assert(off.pane.includes("철회할 때까지 남고") && off.pane.includes("다시 시작하면 꺼집니다"),
-      "the app road did not say its phones stay and its instruction grants end on a restart", off.pane);
+    assert(off.pane.includes("철회할 때까지 남습니다") && off.pane.includes("모바일 전체 권한은 연결을 끄거나 PC 앱을 닫으면 끝납니다"),
+      "the app road did not say its phones stay and its full access ends on disconnect or quit", off.pane);
 
     const refusals = [];
     backend.phoneLinkTlsRefusals = ["tls-listen", "tls-certificate", "tls-busy"];
@@ -13162,6 +13054,7 @@ await test("Remote link reads the link again after an off it could not write dow
 const remoteLinkRows = (page) => page.evaluate(() => Object.fromEntries(
   [...document.querySelectorAll("#remote-link-devices [data-device-id]")].map((row) => [row.dataset.deviceId, {
     name: row.querySelector(".integration-site-pick").textContent,
+    access: row.querySelector(".remote-link-access input")?.checked ?? null,
     lines: [...row.querySelectorAll(".integration-site-summary")].map((line) => line.textContent),
     buttons: [...row.querySelectorAll("button")].map((button) =>
       `${[...button.classList].find((name) => name.startsWith("remote-link-")) ?? ""}:${button.textContent}`),
@@ -13186,7 +13079,7 @@ await test("Remote link lets a phone the PC could not vouch for back in read-onl
     exposure: "absent",
     pushReady: false,
     devices: [
-      { id: kept, name: "iPhone", pairedMs: morning, lastSeenMs: morning, push: false, canAnswer: true, canApproveBots: true, canInstruct: true },
+      { id: kept, name: "iPhone", mobileAccess: true, pairedMs: morning, lastSeenMs: morning, push: false, canAnswer: true, canApproveBots: true, canInstruct: true },
       // What the book held before the close the PC could not confirm: none of it stands while the phone waits.
       {
         id: held, name: "iPhone", pairedMs: evening, lastSeenMs: evening, push: false,
@@ -13201,7 +13094,7 @@ await test("Remote link lets a phone the PC could not vouch for back in read-onl
   const settled = () => pageA.waitForFunction(() => !document.getElementById("remote-link-refresh").disabled);
   const asked = () => pageA.waitForFunction(() => !document.getElementById("ask-scrim")?.hidden);
   const changes = (from) => backend.calls.slice(from)
-    .filter((call) => call.command.startsWith("phone_link_set_device_") || call.command === "phone_link_revoke");
+    .filter((call) => call.command.startsWith("phone_link_set_device_") || call.command === "phone_link_reapprove" || call.command === "phone_link_revoke");
   const reapprove = (id) => pageA.locator(`#remote-link-devices [data-device-id='${id}'] .remote-link-reapprove`);
   const WAITING = ["remote-link-reapprove:다시 승인", "remote-link-revoke:철회"];
   // A waiting row: told apart by when it paired and its id's end, its wait
@@ -13227,13 +13120,10 @@ await test("Remote link lets a phone the PC could not vouch for back in read-onl
       && waits(first[other], heldStamp, "e5f6"),
     "a waiting phone was offered or said a grant, or was not told apart, or did not say why it waits and that it comes back read-only", first);
     assert(first[kept]?.name === "iPhone" && first[kept].lines.length === 1
-      && first[kept].lines[0].startsWith(`${keptStamp} 등록 · ID 끝 a1b2`) && first[kept].lines[0].includes("질문 답 허용")
-      && first[kept].lines[0].includes("봇 1회 승인 허용") && first[kept].lines[0].includes("작업 지시 허용(이번 실행만)")
+      && first[kept].lines[0].startsWith(`${keptStamp} 등록 · ID 끝 a1b2`) && first[kept].lines[0].includes("전체 허용")
+      && first[kept].access === true
       && !first[kept].lines[0].includes("다시 승인")
       && same(first[kept].buttons, [
-        "remote-link-can-answer:질문 답 끄기",
-        "remote-link-can-approve-bots:봇 승인 끄기",
-        "remote-link-can-instruct:작업 지시 끄기",
         "remote-link-revoke:철회",
       ]),
     "the approved phone of the same name was not drawn as before", first[kept]);
@@ -13251,7 +13141,7 @@ await test("Remote link lets a phone the PC could not vouch for back in read-onl
       onYes: document.activeElement === document.getElementById("ask-yes"),
     }));
     assert(question.title.includes("iPhone") && question.title.includes("읽기 전용") && !question.title.includes("c3d4")
-      && question.body.includes("읽기 전용으로만") && question.detail.includes(`${heldStamp} 등록`)
+      && question.body.includes("읽기 전용") && question.detail.includes(`${heldStamp} 등록`)
       && question.detail.includes("ID 끝 c3d4") && !question.detail.includes("a1b2") && question.yes === "다시 승인"
       && !question.onYes,
     "the question did not say which phone comes back and that it comes back read-only, or Enter could answer it", question);
@@ -13272,15 +13162,15 @@ await test("Remote link lets a phone the PC could not vouch for back in read-onl
     // By the keyboard: the press and the yes are the person's, the command
     // names this phone alone, and nothing is drawn as back before the
     // native side answers.
-    gate = backend.holdBeforeNext("phone_link_set_device_can_answer");
+    gate = backend.holdBeforeNext("phone_link_reapprove");
     const sentAt = backend.calls.length;
     await reapprove(held).focus();
     await pageA.keyboard.press("Enter");
     await asked();
     await pageA.locator("#ask-yes").focus();
     await pageA.keyboard.press("Enter");
-    const sent = await backend.waitForCall("A", "phone_link_set_device_can_answer", sentAt);
-    assertEqual(sent.args, { id: held, canAnswer: false, reapprove: true }, "letting the phone back in did not name it alone, read-only");
+    const sent = await backend.waitForCall("A", "phone_link_reapprove", sentAt);
+    assertEqual(sent.args, { id: held }, "letting the phone back in did not name it alone, read-only");
     assertEqual(sent.hand, "person", "letting the phone back in did not say the person pressed it");
     const unanswered = await remoteLinkRows(pageA);
     assert(waits(unanswered[held], heldStamp, "c3d4") && same(unanswered[kept], first[kept]) && same(unanswered[other], first[other]),
@@ -13290,11 +13180,9 @@ await test("Remote link lets a phone the PC could not vouch for back in read-onl
     await settled();
     const after = await remoteLinkRows(pageA);
     assert(after[held]?.lines.length === 1 && after[held].lines[0].startsWith(`${heldStamp} 등록 · ID 끝 c3d4`)
-      && after[held].lines[0].includes("질문 답 안 함") && after[held].lines[0].includes("작업 지시 안 함")
+      && after[held].lines[0].includes("읽기 전용") && after[held].access === false
       && !after[held].lines[0].includes("다시 승인") && !after[held].lines[0].includes("봇")
       && same(after[held].buttons, [
-        "remote-link-can-answer:질문 답 허용",
-        "remote-link-can-instruct:작업 지시 허용",
         "remote-link-revoke:철회",
       ]),
     "the phone let back in was not drawn read-only, with its grants offered as any read-only phone's", after[held]);
@@ -13305,40 +13193,41 @@ await test("Remote link lets a phone the PC could not vouch for back in read-onl
     // Back, it is a read-only phone like any other; the approved phone's own
     // changes keep their arguments.
     const answerAt = backend.calls.length;
-    await pageA.locator(`#remote-link-devices [data-device-id='${held}'] .remote-link-can-answer`).click();
-    const answered = await backend.waitForCall("A", "phone_link_set_device_can_answer", answerAt);
-    assertEqual(answered.args, { id: held, canAnswer: true }, "allowing answers on the phone let back in carried the reapproval");
-    assertEqual(answered.hand, "person", "allowing answers did not say the person pressed it");
+    await pageA.locator(`#remote-link-devices [data-device-id='${held}'] .remote-link-access input`).click();
+    await pageA.click("#ask-yes");
+    const answered = await backend.waitForCall("A", "phone_link_set_device_access", answerAt);
+    assertEqual(answered.args, { id: held, access: "mobile", allowed: true }, "reapproval leaked into mobile access");
+    assertEqual(answered.hand, "person", "mobile access requires a press");
     await settled();
-    const botsAt = backend.calls.length;
-    await pageA.locator(`#remote-link-devices [data-device-id='${kept}'] .remote-link-can-approve-bots`).click();
-    const bots = await backend.waitForCall("A", "phone_link_set_device_can_answer", botsAt);
-    assertEqual(bots.args, { id: kept, canAnswer: true, canApproveBots: false }, "the approved phone's bot approval changed its arguments");
+    const offAt = backend.calls.length;
+    await pageA.locator(`#remote-link-devices [data-device-id='${kept}'] .remote-link-access input`).click();
+    const off = await backend.waitForCall("A", "phone_link_set_device_access", offAt);
+    assertEqual(off.args, { id: kept, access: "mobile", allowed: false }, "the wrong phone lost its grant");
     await settled();
 
     // A refusal leaves the phone waiting and says the refusal as before: it
     // is no unsaved change, and the link is not read again for it.
-    backend.rejectOnce("phone_link_set_device_can_answer");
+    backend.rejectOnce("phone_link_reapprove");
     const failAt = backend.calls.length;
     await reapprove(other).click();
     await asked();
     await pageA.click("#ask-yes");
-    const failed = await backend.waitForCall("A", "phone_link_set_device_can_answer", failAt);
-    assertEqual(failed.args, { id: other, canAnswer: false, reapprove: true }, "the other waiting phone was not named alone");
+    const failed = await backend.waitForCall("A", "phone_link_reapprove", failAt);
+    assertEqual(failed.args, { id: other }, "the other waiting phone was not named alone");
     await settled();
     const refused = await remoteLinkRows(pageA);
     const error = await pageA.evaluate(() => {
       const node = document.getElementById("remote-link-error");
       return node.hidden ? "" : node.textContent;
     });
-    assert(waits(refused[other], heldStamp, "e5f6") && error.includes("refused: phone_link_set_device_can_answer"),
+    assert(waits(refused[other], heldStamp, "e5f6") && error.includes("refused: phone_link_reapprove"),
       "a refused reapproval drew the phone as back, or did not say the refusal", { row: refused[other], error });
     assertEqual(backend.calls.slice(failAt).filter((call) => call.command === "phone_link_status").length, 0,
       "a refused reapproval read the link again as an unsaved one");
   } finally {
     gate?.release();
-    backend.beforeHolds.delete("phone_link_set_device_can_answer");
-    backend.rejectNext.delete("phone_link_set_device_can_answer");
+    backend.beforeHolds.delete("phone_link_reapprove");
+    backend.rejectNext.delete("phone_link_reapprove");
     backend.phoneLink = before;
     await pageA.evaluate(() => {
       if (!document.getElementById("ask-scrim").hidden) document.getElementById("ask-no").click();
@@ -13346,7 +13235,7 @@ await test("Remote link lets a phone the PC could not vouch for back in read-onl
       paintRemoteLink();
     });
   }
-  return "waiting rows: tag + wait + why, only reapprove and revoke + a question naming the phone apart, Enter-proof, a no sends nothing + keyboard yes sends {id, canAnswer:false, reapprove:true} as the person's + nothing drawn before the answer + back read-only, namesake and other waiting phone unchanged + other changes keep their arguments + a refusal leaves it waiting";
+  return "waiting rows: tag + wait + why, only reapprove and revoke + a question naming the phone apart, Enter-proof, a no sends nothing + keyboard yes sends the device id alone as the person's + nothing drawn before the answer + back read-only, namesake and other waiting phone unchanged + other changes keep their arguments + a refusal leaves it waiting";
 });
 
 await test("Remote link says a phone's trust change it could not confirm saving in its own words, reads the link once more, and keeps the raw error off the screen", async () => {
@@ -13418,19 +13307,19 @@ await test("Remote link says a phone's trust change it could not confirm saving 
       "an unconfirmed revoke was sent again, or the link was not read once after it");
 
     await fresh();
-    const answers = await unsaved("phone_link_set_device_can_answer", () => row("app-phone", "remote-link-can-answer").click());
+    const answers = await unsaved("phone_link_set_device_access", () => row("app-phone", "remote-link-limit-off").click());
     assert(warns(answers.seen), "an unconfirmed grant change was not said as one, or showed the raw error", answers.seen.error);
-    assertEqual([answers.sent.map((call) => call.args), answers.reads], [[{ id: "app-phone", canAnswer: false }], 1],
+    assertEqual([answers.sent.map((call) => call.args), answers.reads], [[{ id: "app-phone", access: "mobile", allowed: false }], 1],
       "an unconfirmed grant change changed its arguments, was sent again, or the link was not read once after it");
 
     await fresh();
-    const back = await unsaved("phone_link_set_device_can_answer", async () => {
+    const back = await unsaved("phone_link_reapprove", async () => {
       await row("app-waiting", "remote-link-reapprove").click();
       await asked();
       await pageA.click("#ask-yes");
     });
     assert(warns(back.seen), "an unconfirmed reapproval was not said as one, or showed the raw error", back.seen.error);
-    assertEqual([back.sent.map((call) => call.args), back.reads], [[{ id: "app-waiting", canAnswer: false, reapprove: true }], 1],
+    assertEqual([back.sent.map((call) => call.args), back.reads], [[{ id: "app-waiting" }], 1],
       "an unconfirmed reapproval was sent again or otherwise, or the link was not read once after it");
 
     // In another language, with a status that cannot be read after it: its
@@ -13448,19 +13337,19 @@ await test("Remote link says a phone's trust change it could not confirm saving 
     // Any other failure of a trust change reads as before: its own words, no second read.
     await setQualityLocale(pageA, "ko");
     await fresh();
-    backend.rejectOnce("phone_link_set_device_can_answer");
+    backend.rejectOnce("phone_link_set_device_access");
     const refusedAt = backend.calls.length;
-    await row("app-phone", "remote-link-can-answer").click();
-    await backend.waitForCall("A", "phone_link_set_device_can_answer", refusedAt);
+    await row("app-phone", "remote-link-limit-off").click();
+    await backend.waitForCall("A", "phone_link_set_device_access", refusedAt);
     await settled();
     const refused = await view();
-    assert(refused.error.includes("refused: phone_link_set_device_can_answer") && !KO.some((part) => refused.error.includes(part)),
+    assert(refused.error.includes("refused: phone_link_set_device_access") && !KO.some((part) => refused.error.includes(part)),
       "another failure of a trust change was said as an unsaved one", refused.error);
     assertEqual(since(refusedAt, "phone_link_status").length, 0, "another failure of a trust change read the link again");
   } finally {
     backend.phoneLinkTrustUnsaved.clear();
     backend.rejectNext.delete("phone_link_status");
-    backend.rejectNext.delete("phone_link_set_device_can_answer");
+    backend.rejectNext.delete("phone_link_reapprove");
     backend.phoneLink = before;
     await setQualityLocale(pageA, "ko");
     await pageA.evaluate(() => {
@@ -13501,10 +13390,8 @@ await test("Remote link keeps the web roads' phones as they were: no reapproval 
     return remoteLinkRows(pageA);
   };
   const asBefore = (row) => Boolean(row) && row.lines.length === 1 && row.lines[0].includes("알림 켜짐")
-    && row.lines[0].includes("질문 답 안 함") && row.lines[0].includes("작업 지시 안 함") && !row.lines[0].includes("다시 승인")
+    && row.lines[0].includes("읽기 전용") && row.access === false && !row.lines[0].includes("다시 승인")
     && same(row.buttons, [
-      "remote-link-can-answer:질문 답 허용",
-      "remote-link-can-instruct:작업 지시 허용",
       "remote-link-revoke:철회",
     ]);
   try {
@@ -13519,9 +13406,10 @@ await test("Remote link keeps the web roads' phones as they were: no reapproval 
 
     await read(tailnetOn());
     const answerAt = backend.calls.length;
-    await pageA.locator("#remote-link-devices [data-device-id='web-phone'] .remote-link-can-answer").click();
-    const answered = await backend.waitForCall("A", "phone_link_set_device_can_answer", answerAt);
-    assertEqual(answered.args, { id: "web-phone", canAnswer: true }, "allowing a web phone's answers changed its arguments");
+    await pageA.locator("#remote-link-devices [data-device-id='web-phone'] .remote-link-access input").click();
+    await pageA.click("#ask-yes");
+    const answered = await backend.waitForCall("A", "phone_link_set_device_access", answerAt);
+    assertEqual(answered.args, { id: "web-phone", access: "mobile", allowed: true }, "wrong phone or grant");
     await settled();
 
     // The web's book answers the same seal when it cannot keep a change.

@@ -7,6 +7,7 @@
 //! that waits to be allowed again keeps its row and its token, and each
 //! request it makes is a 403 until the person at the PC allows it.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -76,20 +77,15 @@ pub(crate) struct Device {
     /// before it reads and seals as it did.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) needs_reapproval: bool,
-    /// This phone's grant to send work to an agent. Held while the window
-    /// runs and never written or read with the file: every start asks the
-    /// person again, a value typed into the file grants nothing, and a token
-    /// that changes under the row ends the grant.
+    /// Session access lives only in memory. A mobile grant is explicit,
+    /// never inferred from a collection of older, narrower permissions.
     #[serde(skip)]
-    instruct_grant: Option<Grant>,
+    grants: HashMap<Access, Grant>,
+    // Only a device migrating old persistent permissions waits on disk.
     #[serde(skip)]
-    start_grant: Option<Grant>,
+    pending_access: Option<uuid::Uuid>,
     #[serde(skip)]
     parents: Vec<PathBuf>,
-    #[serde(skip)]
-    review_grant: Option<Grant>,
-    #[serde(skip)]
-    assistant_grant: Option<Grant>,
 }
 
 /// A run-only grant: the token it was given under, and a value
@@ -102,9 +98,10 @@ struct Grant {
     assistant: Option<std::sync::Arc<super::assistant::Slot>>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum Access {
+    Mobile,
     Instruct,
     Start,
     Review,
@@ -126,38 +123,85 @@ impl Device {
             can_answer: false,
             can_approve_bots: false,
             needs_reapproval: false,
-            instruct_grant: None,
-            start_grant: None,
+            grants: HashMap::new(),
+            pending_access: None,
             parents: Vec::new(),
-            review_grant: None,
-            assistant_grant: None,
         }
     }
 
-    /// What the phone's keys are made under while its grant stands.
+    fn grant(&self, access: Access) -> Option<&Grant> {
+        if self.needs_reapproval || access == Access::Call {
+            return None;
+        }
+        if access == Access::Start {
+            self.grant(Access::Instruct)?;
+        }
+        self.grants
+            .get(&Access::Mobile)
+            .or_else(|| self.grants.get(&access))
+            .filter(|grant| grant.token_hash == self.token_hash)
+    }
+
+    fn mobile_access(&self) -> bool {
+        self.grant(Access::Mobile).is_some()
+    }
+
+    fn answers(&self) -> bool {
+        self.mobile_access() || (!self.needs_reapproval && self.can_answer)
+    }
+
+    fn approves(&self) -> bool {
+        self.mobile_access() || (!self.needs_reapproval && self.can_answer && self.can_approve_bots)
+    }
+
+    /// Keys stay scoped to their operation even under a shared grant.
     fn binding(&self, access: Access) -> Option<String> {
-        let grant = match access {
-            Access::Instruct => &self.instruct_grant,
-            Access::Start => {
-                self.binding(Access::Instruct)?;
-                &self.start_grant
-            }
-            Access::Review => &self.review_grant,
-            Access::Assistant => &self.assistant_grant,
-            Access::Call => return None, // Single use, owned by the current assistant.
-        };
-        grant
-            .as_ref()
-            .filter(|grant| !self.needs_reapproval && grant.token_hash == self.token_hash)
-            .map(|grant| format!("{}.{}", grant.token_hash, grant.drawn))
+        let grant = self.grant(access)?;
+        Some(format!("{}.{}.{access:?}", grant.token_hash, grant.drawn))
     }
 
     fn forget_runtime_grants(&mut self) {
-        self.instruct_grant = None;
-        self.start_grant = None;
+        self.grants.clear();
+        self.pending_access = None;
         self.parents.clear();
-        self.review_grant = None;
-        self.assistant_grant = None;
+    }
+}
+
+pub(super) const ACCESS_UNAVAILABLE: &str = "phone_link_access_unavailable";
+
+/// Only a change from a pre-existing saved policy needs a write. Pending
+/// permission is tied to this press and this token. A later off, a close
+/// or a replacement pairing supersedes it even if the save finishes late.
+pub(super) struct Migration {
+    id: String,
+    token_hash: String,
+    pending: Option<uuid::Uuid>,
+}
+
+impl Migration {
+    pub fn retire(&self, book: &mut Book) {
+        if book
+            .devices
+            .iter()
+            .any(|d| d.id == self.id && d.token_hash == self.token_hash)
+        {
+            book.set_grants(&self.id, false, None);
+        }
+    }
+
+    pub fn finish(self, book: &mut Book) -> bool {
+        let Some(pending) = self.pending else {
+            return true;
+        };
+        let Some(device) = book.devices.iter_mut().find(|d| {
+            d.id == self.id && d.token_hash == self.token_hash && d.pending_access == Some(pending)
+        }) else {
+            return false;
+        };
+        device.pending_access = None;
+        !device.can_answer
+            && !device.can_approve_bots
+            && book.set_access(&self.id, Access::Mobile, true)
     }
 }
 
@@ -179,6 +223,7 @@ pub(crate) struct DeviceView {
     pub(crate) paired_ms: i64,
     pub(crate) last_seen_ms: i64,
     pub(crate) push: bool,
+    pub(crate) mobile_access: bool,
     pub(crate) can_answer: bool,
     pub(crate) can_approve_bots: bool,
     pub(crate) can_instruct: bool,
@@ -276,7 +321,7 @@ impl Book {
         self.devices
             .iter()
             .find(|device| device.id == id)
-            .is_some_and(|device| device.can_answer)
+            .is_some_and(Device::answers)
     }
 
     /// Grant or take back bot approval. A phone that may not answer, or that
@@ -297,7 +342,7 @@ impl Book {
         self.devices
             .iter()
             .find(|device| device.id == id)
-            .is_some_and(|device| device.can_answer && device.can_approve_bots)
+            .is_some_and(Device::approves)
     }
 
     /// One press on a phone's row. Bot approval changes only when the press
@@ -375,10 +420,47 @@ impl Book {
         }
     }
 
+    /// The PC controls a single device-scoped grant. Reject old per-tool
+    /// messages rather than interpreting them as a request for full access.
+    pub(super) fn mobile_press(
+        &mut self,
+        id: &str,
+        access: Access,
+        allowed: bool,
+    ) -> Result<Option<Migration>, &'static str> {
+        let device = self
+            .devices
+            .iter_mut()
+            .find(|d| d.id == id && !d.needs_reapproval)
+            .ok_or(ACCESS_UNAVAILABLE)?;
+        match access {
+            Access::Mobile => {
+                device.pending_access = None;
+                if device.can_answer || device.can_approve_bots {
+                    if !allowed {
+                        device.forget_runtime_grants();
+                    }
+                    device.pending_access = allowed.then(uuid::Uuid::new_v4);
+                    return Ok(Some(Migration {
+                        id: id.to_owned(),
+                        token_hash: device.token_hash.clone(),
+                        pending: device.pending_access,
+                    }));
+                }
+            }
+            Access::Call if allowed => {}
+            _ => return Err(ACCESS_UNAVAILABLE),
+        }
+        self.set_access(id, access, allowed)
+            .then_some(None)
+            .ok_or(ACCESS_UNAVAILABLE)
+    }
+
     /// Grant or take back sending work to an agent, for this phone under the
     /// token it holds now. A grant of its own: answers and bot approval
     /// neither give it nor take it. `false` when no such phone is paired, or
     /// when the grant is asked for a phone that waits to be allowed again.
+    #[cfg(test)]
     pub(crate) fn set_can_instruct(&mut self, id: &str, allowed: bool) -> bool {
         self.set_access(id, Access::Instruct, allowed)
     }
@@ -387,46 +469,62 @@ impl Book {
         let Some(device) = self.devices.iter_mut().find(|device| device.id == id) else {
             return false;
         };
-        if access == Access::Start && allowed && device.binding(Access::Instruct).is_none() {
+        if allowed && device.needs_reapproval {
             return false;
         }
-        if matches!(access, Access::Instruct | Access::Start) {
-            device.start_grant = None;
+        if access == Access::Mobile {
+            // A repeated on never rotates a live key, loses a folder, or
+            // silently buys another call. Off clears every session grant.
+            if !allowed {
+                device.forget_runtime_grants();
+                return true;
+            }
+            if device.mobile_access() {
+                return true;
+            }
+        } else if access == Access::Call {
+            return allowed
+                && device
+                    .grant(Access::Mobile)
+                    .and_then(|g| g.assistant.as_deref())
+                    .is_some_and(|slot| slot.renew_call());
+        } else if device.mobile_access() {
+            return false;
+        }
+        if access == Access::Start && allowed && device.grant(Access::Instruct).is_none() {
+            return false;
+        }
+        // Prepare first. A failed draw cannot leave a partially changed row.
+        let grant = if allowed {
+            let Some(drawn) = super::random_bytes::<16>() else {
+                return false;
+            };
+            let assistant = match access {
+                Access::Mobile => Some(std::sync::Arc::new(super::assistant::Slot::mobile(
+                    super::voice::provider(),
+                ))),
+                Access::Assistant => Some(Default::default()),
+                _ => None,
+            };
+            Some(Grant {
+                token_hash: device.token_hash.clone(),
+                drawn: drawn.iter().map(|byte| format!("{byte:02x}")).collect(),
+                assistant,
+            })
+        } else {
+            None
+        };
+        if access == Access::Mobile {
+            device.forget_runtime_grants();
+        } else if matches!(access, Access::Instruct | Access::Start) {
+            device.grants.remove(&Access::Start);
             device.parents.clear();
         }
-        let grant = match access {
-            Access::Instruct => &mut device.instruct_grant,
-            Access::Start => &mut device.start_grant,
-            Access::Review => &mut device.review_grant,
-            Access::Assistant => &mut device.assistant_grant,
-            Access::Call => {
-                let provider = allowed.then(super::voice::provider).flatten();
-                if allowed && provider.is_none() {
-                    return false;
-                }
-                return device.binding(Access::Assistant).is_some()
-                    && device
-                        .assistant_grant
-                        .as_ref()
-                        .and_then(|g| g.assistant.as_deref())
-                        .is_some_and(|slot| slot.set_call_provider(provider));
-            }
-        };
-        if !allowed {
-            *grant = None;
-            return true;
+        if let Some(grant) = grant {
+            device.grants.insert(access, grant);
+        } else {
+            device.grants.remove(&access);
         }
-        if device.needs_reapproval {
-            return false;
-        }
-        let Some(drawn) = super::random_bytes::<16>() else {
-            return false;
-        };
-        *grant = Some(Grant {
-            token_hash: device.token_hash.clone(),
-            drawn: drawn.iter().map(|byte| format!("{byte:02x}")).collect(),
-            assistant: (access == Access::Assistant).then(Default::default),
-        });
         true
     }
 
@@ -448,13 +546,10 @@ impl Book {
             .devices
             .iter()
             .find(|d| d.id == id && !d.needs_reapproval)?;
-        let grant = device.assistant_grant.as_ref()?;
-        if grant.token_hash != device.token_hash {
-            return None;
-        }
-        grant.assistant.clone()
+        device.grant(Access::Assistant)?.assistant.clone()
     }
 
+    #[cfg(test)]
     pub(crate) fn can_instruct(&self, id: &str) -> bool {
         self.instruct_grant(id).is_some()
     }
@@ -550,16 +645,17 @@ impl Book {
                     paired_ms: device.paired_ms,
                     last_seen_ms: device.last_seen_ms,
                     push: device.push.is_some(),
-                    can_answer: !waits && device.can_answer,
-                    can_approve_bots: !waits && device.can_answer && device.can_approve_bots,
-                    can_instruct: device.binding(Access::Instruct).is_some(),
-                    can_start: device.binding(Access::Start).is_some(),
+                    mobile_access: device.mobile_access(),
+                    can_answer: device.answers(),
+                    can_approve_bots: device.approves(),
+                    can_instruct: device.grant(Access::Instruct).is_some(),
+                    can_start: device.grant(Access::Start).is_some(),
                     parents: self
                         .workspaces(&device.id)
                         .map(|(_, paths)| paths)
                         .unwrap_or_default(),
-                    can_review: device.binding(Access::Review).is_some(),
-                    can_assist: device.binding(Access::Assistant).is_some(),
+                    can_review: device.grant(Access::Review).is_some(),
+                    can_assist: device.grant(Access::Assistant).is_some(),
                     can_call: self
                         .assistant(&device.id)
                         .and_then(|slot| slot.call_permission()),
@@ -1018,6 +1114,108 @@ mod tests {
         }
         std::fs::write(&path, b"{ not json").expect("write");
         assert_eq!(load(&path), Book::default());
+    }
+
+    #[test]
+    fn replacing_old_rights_waits_for_a_save_and_never_revives_a_withdrawn_grant() {
+        let id = "older";
+        let mut book = Book::default();
+        book.pair("Phone", "token", id.into(), 1);
+        book.set_grants(id, true, None);
+        book.set_grants(id, true, Some(true));
+        assert!(book.mobile_press(id, Access::Review, true).is_err());
+        let pending = |book: &mut Book| {
+            book.mobile_press(id, Access::Mobile, true)
+                .unwrap()
+                .unwrap()
+        };
+        let change = pending(&mut book);
+        assert!(book.can_answer(id) && !book.can_instruct(id));
+        let mut failed = book.clone();
+        assert!(!change.finish(&mut failed));
+        assert!(!failed.can_instruct(id));
+
+        let change = pending(&mut book);
+        let (saved, given) = book.hold_back(|b| change.retire(b));
+        assert!(given.is_empty());
+        assert!(!book.can_answer(id) && !book.can_approve_bots(id));
+        assert!(!saved.can_answer(id) && !saved.can_instruct(id));
+        assert!(!book.can_instruct(id));
+        let mut revoked = book.clone();
+        assert!(change.finish(&mut book));
+        assert!(book.can_answer(id) && book.can_approve_bots(id) && book.can_instruct(id));
+        assert!(
+            book.mobile_press(id, Access::Mobile, false)
+                .unwrap()
+                .is_none()
+        );
+        assert!(!book.can_answer(id) && !book.can_approve_bots(id) && !book.can_instruct(id));
+
+        revoked.set_grants(id, true, None);
+        let late = pending(&mut revoked);
+        let _ = revoked.hold_back(|b| late.retire(b));
+        assert!(
+            revoked
+                .mobile_press(id, Access::Mobile, false)
+                .unwrap()
+                .is_none()
+        );
+        assert!(!late.finish(&mut revoked));
+        assert!(!revoked.can_instruct(id));
+    }
+
+    #[test]
+    fn mobile_access_is_explicit_atomic_scoped_and_never_written() {
+        let mut book = Book::default();
+        let id = "one";
+        book.pair("Phone", "first", id.into(), 1);
+        book.pair("Phone", "second", "other".into(), 2);
+        let mobile = |book: &Book| book.views()[0].mobile_access;
+        assert!(!book.set_access("absent", Access::Mobile, true));
+        book.set_grants(id, true, None);
+        book.set_grants(id, true, Some(true));
+        assert!(!mobile(&book));
+        assert!(!book.can_instruct(id));
+        book.set_grants(id, false, None);
+        assert!(book.set_access(id, Access::Mobile, true));
+        let view = &book.views()[0];
+        assert!(view.mobile_access && view.can_answer && view.can_approve_bots);
+        assert!(view.can_review && view.can_assist && view.can_start && view.can_instruct);
+        assert!(book.can_answer(id) && book.can_approve_bots(id));
+        assert!(!book.can_answer("other") && !book.can_instruct("other"));
+        let grant = book.grant(id, Access::Start).unwrap();
+        assert_ne!(grant, book.grant(id, Access::Review).unwrap());
+        assert!(book.change_parent(id, &grant, Some("project".into())));
+        let slot = book.assistant(id).unwrap();
+        assert!(book.set_access(id, Access::Mobile, true));
+        assert_eq!(slot, book.assistant(id).unwrap());
+        assert_eq!(book.workspaces(id).unwrap().1.len(), 1);
+        assert!(!book.set_access(id, Access::Call, true));
+
+        let saved: Book = serde_json::from_str(&serde_json::to_string(&book).unwrap()).unwrap();
+        assert!(!mobile(&saved));
+        assert!(!saved.can_answer(id) && !saved.can_approve_bots(id));
+        assert!(saved.assistant(id).is_none() && saved.workspaces(id).is_none());
+        let mut replaced = book.clone();
+        replaced.devices[0].token_hash = token_hash("rotated");
+        assert!(!mobile(&replaced) && !replaced.can_answer(id));
+        assert!(replaced.assistant(id).is_none() && !replaced.can_instruct(id));
+
+        assert!(book.set_access(id, Access::Mobile, false));
+        assert!(!mobile(&book));
+        assert!(!book.can_answer(id) && !book.can_approve_bots(id));
+        assert!(book.assistant(id).is_none() && book.workspaces(id).is_none());
+        assert!(book.set_access(id, Access::Mobile, true));
+        assert!(!book.change_parent(id, &grant, Some("stale".into())));
+        assert!(book.workspaces(id).unwrap().1.is_empty());
+        assert_ne!(slot, book.assistant(id).unwrap());
+        book.hold_for_reapproval();
+        assert!(!book.set_access(id, Access::Mobile, true));
+        assert!(book.reapprove(id));
+        assert!(!mobile(&book) && !book.can_answer(id));
+        assert!(book.set_access(id, Access::Mobile, true));
+        book.forget_runtime_grants();
+        assert!(!mobile(&book) && !book.can_approve_bots(id));
     }
 
     #[test]
