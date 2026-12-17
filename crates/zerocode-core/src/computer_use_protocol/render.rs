@@ -17,7 +17,9 @@
 use std::collections::BTreeMap;
 
 use super::{AppIdentity, MAX_TREE_DEPTH, MAX_TREE_NODES};
-use crate::computer_use::{MARK_CLIP_ROLES, MARK_NEVER_ROLES, MARK_ROLES, TEXT_ENTRY_ROLES};
+use crate::computer_use::{
+    MARK_CLIP_ROLES, MARK_NEVER_ROLES, MARK_ROLES, MARK_SKIP_TRAITS, TEXT_ENTRY_ROLES,
+};
 
 pub const MAX_PLAIN_INPUT_BYTES: usize = 4096;
 
@@ -529,9 +531,19 @@ pub fn role_text(node: &RenderNode) -> String {
     node.role.clone()
 }
 
+fn known_ax_roles() -> impl Iterator<Item = &'static str> {
+    MARK_ROLES
+        .iter()
+        .copied()
+        .chain(TEXT_ENTRY_ROLES.iter().copied())
+        .chain(COMPACT_CONTROL_ROLES.iter().copied())
+        .chain(std::iter::once("AXImage"))
+}
+
 /// Normalize known AX and presentation role aliases (such as `AXTextField` vs
 /// `"text field"`, `AXSearchField` vs `"search field"`, case, and extra spaces)
-/// to a canonical lowercase token without broadening unknown roles.
+/// to a canonical lowercase token using existing role definitions without
+/// broadening unknown roles.
 #[must_use]
 pub fn canonical_role(role: &str) -> String {
     let collapsed = role
@@ -539,34 +551,23 @@ pub fn canonical_role(role: &str) -> String {
         .collect::<Vec<_>>()
         .join(" ")
         .to_ascii_lowercase();
-    match collapsed.as_str() {
-        "axtextfield" | "text field" | "textfield" => "axtextfield".to_string(),
-        "axsearchfield" | "search field" | "searchfield" => "axsearchfield".to_string(),
-        "axtextarea" | "text area" | "textarea" => "axtextarea".to_string(),
-        "axcombobox" | "combo box" | "combobox" => "axcombobox".to_string(),
-        "axbutton" | "button" => "axbutton".to_string(),
-        "axcheckbox" | "check box" | "checkbox" => "axcheckbox".to_string(),
-        "axradiobutton" | "radio button" | "radiobutton" => "axradiobutton".to_string(),
-        "axpopupbutton" | "pop up button" | "popupbutton" | "pop-up button" => {
-            "axpopupbutton".to_string()
+    let dehyphenated = collapsed.replace('-', " ");
+    for ax_role in known_ax_roles() {
+        let ax_lower = ax_role.to_ascii_lowercase();
+        let bare_lower = ax_lower.strip_prefix("ax").unwrap_or(&ax_lower);
+        let rendered = role_text(&RenderNode::with_role(ax_role));
+        let spaced =
+            split_camel_case(ax_role.strip_prefix("AX").unwrap_or(ax_role)).to_ascii_lowercase();
+        if collapsed == ax_lower
+            || collapsed == bare_lower
+            || (!rendered.is_empty() && (collapsed == rendered || dehyphenated == rendered))
+            || collapsed == spaced
+            || dehyphenated == spaced
+        {
+            return ax_lower;
         }
-        "axmenubutton" | "menu button" | "menubutton" => "axmenubutton".to_string(),
-        "axmenuitem" | "menu item" | "menuitem" => "axmenuitem".to_string(),
-        "axtab" | "tab" => "axtab".to_string(),
-        "axslider" | "slider" => "axslider".to_string(),
-        "axswitch" | "switch" => "axswitch".to_string(),
-        "axlink" | "link" => "axlink".to_string(),
-        "axstatictext" | "static text" | "statictext" => "axstatictext".to_string(),
-        "axdisclosuretriangle" | "disclosure triangle" | "disclosuretriangle" => {
-            "axdisclosuretriangle".to_string()
-        }
-        "axincrementor" | "incrementor" => "axincrementor".to_string(),
-        "axrow" | "row" => "axrow".to_string(),
-        "axcell" | "cell" => "axcell".to_string(),
-        "axoutlinerow" | "outline row" | "outlinerow" => "axoutlinerow".to_string(),
-        "aximage" | "image" => "aximage".to_string(),
-        _ => collapsed,
     }
+    collapsed
 }
 
 /// `AXZoomWindow` → "zoom the window", `AXScrollDownByPage` → "scroll down",
@@ -1046,6 +1047,23 @@ fn has_positive_area(rect: Option<Rect>) -> bool {
     })
 }
 
+fn is_known_query_role(canon: &str) -> bool {
+    !MARK_NEVER_ROLES
+        .iter()
+        .any(|never| never.eq_ignore_ascii_case(canon))
+        && known_ax_roles().any(|known| known.eq_ignore_ascii_case(canon))
+}
+
+fn is_clickable_ax_role(canon: &str) -> bool {
+    !MARK_NEVER_ROLES
+        .iter()
+        .any(|never| never.eq_ignore_ascii_case(canon))
+        && MARK_ROLES
+            .iter()
+            .chain(TEXT_ENTRY_ROLES.iter())
+            .any(|known| known.eq_ignore_ascii_case(canon))
+}
+
 /// Resolve a semantic `--label`/`--role` click on `records` via
 /// [`canonical_role`] and exact full `name`/`placeholder`.
 ///
@@ -1077,12 +1095,7 @@ pub fn resolve_semantic_click<H>(
                 return Err(SemanticClickError::InvalidQuery("role must not be empty"));
             }
             let canon = canonical_role(trimmed);
-            if !canon.starts_with("ax")
-                || canon == "axunknown"
-                || MARK_NEVER_ROLES
-                    .iter()
-                    .any(|never| canonical_role(never) == canon)
-            {
+            if !is_known_query_role(&canon) {
                 return Err(SemanticClickError::InvalidQuery(
                     "unsupported role for click",
                 ));
@@ -1123,17 +1136,13 @@ pub fn resolve_semantic_click<H>(
     }
     let record = matches[0];
     let canon = canonical_role(&record.role);
-    let known_actionable = canon != "axunknown"
-        && !MARK_NEVER_ROLES
-            .iter()
-            .any(|never| canonical_role(never) == canon)
-        && (!record.actions.is_empty()
-            || MARK_ROLES.contains(&record.role.as_str())
-            || TEXT_ENTRY_ROLES.contains(&record.role.as_str()));
-    if !known_actionable {
+    if !is_clickable_ax_role(&canon) {
         return Err(SemanticClickError::NotActionable(record.index));
     }
-    if record.traits.iter().any(|trait_| trait_ == "disabled") {
+    if MARK_SKIP_TRAITS
+        .iter()
+        .any(|skip| record.traits.iter().any(|trait_| trait_ == skip))
+    {
         return Err(SemanticClickError::Disabled(record.index));
     }
     if !has_positive_area(record.local_frame) || !has_positive_area(record.visible) {
@@ -1734,6 +1743,8 @@ mod tests {
         assert_eq!(canonical_role("  Text  Field "), "axtextfield");
         assert_eq!(canonical_role("AXSearchField"), "axsearchfield");
         assert_eq!(canonical_role("search field"), "axsearchfield");
+        assert_eq!(canonical_role("button"), "axbutton");
+        assert_eq!(canonical_role("pop-up button"), "axpopupbutton");
         assert_ne!(canonical_role("text field"), canonical_role("search field"));
         assert_ne!(canonical_role("text field"), canonical_role("text area"));
         assert_ne!(
@@ -1741,6 +1752,11 @@ mod tests {
             canonical_role("customwidget")
         );
         assert_ne!(canonical_role("AXCustom"), canonical_role("custom"));
+        assert_ne!(
+            canonical_role("AXCustomWidget"),
+            canonical_role("custom widget")
+        );
+        assert_ne!(canonical_role("AXCustomWidget"), canonical_role("custom"));
     }
 
     #[test]
@@ -1981,5 +1997,76 @@ mod tests {
             ),
             Err(SemanticClickError::InvalidQuery(_))
         ));
+
+        records.insert(
+            8,
+            make(
+                8,
+                "AXCustomWidget",
+                Some("Magic"),
+                None,
+                &["Invoke"],
+                &[],
+                box_rect,
+                box_rect,
+            ),
+        );
+        records.insert(
+            9,
+            make(
+                9,
+                "AXStaticText",
+                Some("Clickable Text"),
+                None,
+                &["Invoke"],
+                &[],
+                box_rect,
+                box_rect,
+            ),
+        );
+        assert_eq!(
+            resolve_semantic_click(
+                &records,
+                false,
+                SemanticClickQuery {
+                    label: Some("Magic"),
+                    role: None
+                }
+            ),
+            Err(SemanticClickError::NotActionable(8))
+        );
+        assert!(matches!(
+            resolve_semantic_click(
+                &records,
+                false,
+                SemanticClickQuery {
+                    label: Some("Magic"),
+                    role: Some("AXCustomWidget")
+                }
+            ),
+            Err(SemanticClickError::InvalidQuery(_))
+        ));
+        assert!(matches!(
+            resolve_semantic_click(
+                &records,
+                false,
+                SemanticClickQuery {
+                    label: Some("Magic"),
+                    role: Some("custom")
+                }
+            ),
+            Err(SemanticClickError::InvalidQuery(_))
+        ));
+        assert_eq!(
+            resolve_semantic_click(
+                &records,
+                false,
+                SemanticClickQuery {
+                    label: Some("Clickable Text"),
+                    role: None
+                }
+            ),
+            Err(SemanticClickError::NotActionable(9))
+        );
     }
 }

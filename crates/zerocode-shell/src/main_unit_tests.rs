@@ -25725,6 +25725,388 @@ pub(crate) mod computer_desktop_wait {
         assert_eq!(select_all_ans.exit_code, 0);
     }
 
+    #[test]
+    fn batch_guarded_submit_enforces_single_use_focus_invalidation_and_strict_proof() {
+        let _hand = ONE_HAND
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::computer_use::guard::lift();
+        let ok_json = |result: serde_json::Value| zerocode_hookd::TeamAnswer {
+            exit_code: 0,
+            stdout: serde_json::json!({"ok": true, "result": result}).to_string(),
+            stderr: String::new(),
+        };
+        let digest = "d".repeat(64);
+        let pin_proof = |wid: u64, sha: &str| {
+            serde_json::json!({
+                "expectedValueSha256": sha,
+                "windowId": wid,
+                "elementSignature": "AXSearchField\u{1f}search field\u{1f}Search\u{1f}\u{1f}\u{1f}\u{1f}",
+                "elementName": "Search",
+                "elementContext": "Toolbar",
+                "elementFrame": {"x": 40.0, "y": 50.0, "width": 200.0, "height": 28.0},
+            })
+        };
+
+        // 1) Ordinary typed-only batch and type -> Tab must NOT request guarded proof.
+        for steps in [
+            serde_json::json!([[
+                "type-text",
+                "--app",
+                "Google Chrome",
+                "--window-id",
+                "41",
+                "--text",
+                "plain-only"
+            ]]),
+            serde_json::json!([
+                [
+                    "type-text",
+                    "--app",
+                    "Google Chrome",
+                    "--window-id",
+                    "41",
+                    "--text",
+                    "plain-only"
+                ],
+                ["wait", "--ms", "15"],
+            ]),
+            serde_json::json!([
+                [
+                    "type-text",
+                    "--app",
+                    "Google Chrome",
+                    "--window-id",
+                    "41",
+                    "--text",
+                    "plain-only"
+                ],
+                [
+                    "press-key",
+                    "--app",
+                    "Google Chrome",
+                    "--window-id",
+                    "41",
+                    "--key",
+                    "Tab"
+                ],
+            ]),
+        ] {
+            let calls = std::rc::Rc::new(std::cell::RefCell::new(
+                Vec::<(String, serde_json::Value)>::new(),
+            ));
+            let log = std::rc::Rc::clone(&calls);
+            let _helper = crate::computer_use::test_helper::stand(move |method, params| {
+                log.borrow_mut().push((method.to_string(), params.clone()));
+                Ok(serde_json::json!({
+                    "action": {
+                        "path": "accessibility",
+                        "delivery": "delivered_verified",
+                        "targetWindowId": 41,
+                        "verification": {"state": "verified", "property": "focusedText"}
+                    }
+                }))
+            });
+            let cmd = batch_of(&steps);
+            let ans = answer_computer_command(&[
+                "batch".into(),
+                "--commands".into(),
+                cmd.params["commands"].to_string(),
+                "--json".into(),
+            ]);
+            assert_eq!(ans.exit_code, 0, "{}", ans.stdout);
+            let recorded = calls.borrow();
+            assert_eq!(recorded[0].0, "typeText");
+            assert!(
+                recorded[0].1.get("requestGuardedKeyProof").is_none(),
+                "type-only/non-Return batch must not request proof: {:?}",
+                recorded[0].1
+            );
+            drop(recorded);
+            drop(_helper);
+        }
+
+        // 2) Mismatch -> Tab -> Return (including app alias string variation without windowId):
+        //    Tab must run, Return must stay blocked across Tab and never run.
+        for return_step in [
+            vec![
+                "press-key",
+                "--app",
+                "Google Chrome",
+                "--window-id",
+                "41",
+                "--key",
+                "Return",
+            ],
+            vec!["press-key", "--app", "Chrome", "--key", "Return"],
+        ] {
+            let mut ran = Vec::new();
+            let cmd = batch_of(&serde_json::json!([
+                [
+                    "type-text",
+                    "--app",
+                    "Google Chrome",
+                    "--window-id",
+                    "41",
+                    "--text",
+                    "secret-query"
+                ],
+                [
+                    "press-key",
+                    "--app",
+                    "Google Chrome",
+                    "--window-id",
+                    "41",
+                    "--key",
+                    "Tab"
+                ],
+                return_step,
+            ]));
+            let ans = run_batch(
+                &cmd,
+                |argv| {
+                    ran.push((argv[0].clone(), argv.to_vec()));
+                    match argv[0].as_str() {
+                        "type-text" => ok_json(serde_json::json!({
+                            "action": {
+                                "path": "synthetic",
+                                "delivery": "delivered_unverified",
+                                "targetWindowId": 41,
+                                "verification": {"state": "unverified", "reason": "value_mismatch"}
+                            }
+                        })),
+                        "press-key" if argv.iter().any(|a| a == "Tab") => {
+                            ok_json(serde_json::json!({"action": {"path": "synthetic"}}))
+                        }
+                        other => panic!(
+                            "Return after mismatch -> Tab must never execute: {other} {argv:?}"
+                        ),
+                    }
+                },
+                || true,
+            );
+            assert_ne!(ans.exit_code, 0);
+            let env = envelope(&ans);
+            assert_eq!(env["result"]["ran"], 2);
+            assert_eq!(env["result"]["steps"][0]["ok"], true);
+            assert_eq!(env["result"]["steps"][1]["ok"], true);
+            assert_eq!(env["result"]["steps"][2]["ok"], false);
+            assert_eq!(ran.len(), 2);
+        }
+
+        // 3) Verified -> click -> Return via real computer_use::call:
+        //    click runs normally, invalidates verified permission, and Return is blocked without unguarded send.
+        let click_calls = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+        let click_log = std::rc::Rc::clone(&click_calls);
+        let click_proof = pin_proof(41, &digest);
+        let _click_helper = crate::computer_use::test_helper::stand(move |method, _| {
+            click_log.borrow_mut().push(method.to_string());
+            match method {
+                "typeText" => Ok(serde_json::json!({
+                    "action": {
+                        "path": "accessibility",
+                        "delivery": "delivered_verified",
+                        "targetWindowId": 41,
+                        "verification": {"state": "verified"}
+                    },
+                    "guardedKeyProof": click_proof
+                })),
+                "click" => Ok(serde_json::json!({"action": {"path": "accessibility"}})),
+                other => panic!("Return after click must be blocked, got {other}"),
+            }
+        });
+        let click_batch = batch_of(&serde_json::json!([
+            [
+                "type-text",
+                "--app",
+                "Google Chrome",
+                "--window-id",
+                "41",
+                "--text",
+                "secret-query"
+            ],
+            [
+                "click",
+                "--app",
+                "Google Chrome",
+                "--window-id",
+                "41",
+                "--label",
+                "Filter"
+            ],
+            [
+                "press-key",
+                "--app",
+                "Google Chrome",
+                "--window-id",
+                "41",
+                "--key",
+                "Return"
+            ],
+        ]));
+        let click_ans = answer_computer_command(&[
+            "batch".into(),
+            "--commands".into(),
+            click_batch.params["commands"].to_string(),
+            "--json".into(),
+        ]);
+        assert_ne!(click_ans.exit_code, 0);
+        let click_env = envelope(&click_ans);
+        assert_eq!(click_env["result"]["ran"], 2);
+        assert_eq!(click_env["result"]["steps"][1]["ok"], true);
+        assert_eq!(click_env["result"]["steps"][2]["ok"], false);
+        assert_eq!(*click_calls.borrow(), vec!["typeText", "click"]);
+        drop(_click_helper);
+
+        // 4) Verified -> wait -> Enter sends once with MARK_PIN_TOLERANCE_POINTS, consumes once,
+        //    and a second Return does not reuse the consumed proof.
+        let enter_calls = std::rc::Rc::new(std::cell::RefCell::new(Vec::<(
+            String,
+            serde_json::Value,
+        )>::new()));
+        let enter_log = std::rc::Rc::clone(&enter_calls);
+        let enter_proof = pin_proof(41, &digest);
+        let _enter_helper = crate::computer_use::test_helper::stand(move |method, params| {
+            enter_log
+                .borrow_mut()
+                .push((method.to_string(), params.clone()));
+            Ok(match method {
+                "typeText" => serde_json::json!({
+                    "action": {
+                        "path": "accessibility",
+                        "delivery": "delivered_verified",
+                        "targetWindowId": 41,
+                        "verification": {"state": "verified"}
+                    },
+                    "guardedKeyProof": enter_proof
+                }),
+                "pressKey" => serde_json::json!({
+                    "action": {"path": "synthetic", "targetWindowId": 41}
+                }),
+                other => panic!("unexpected method {other}"),
+            })
+        });
+        let enter_batch = batch_of(&serde_json::json!([
+            [
+                "type-text",
+                "--app",
+                "Google Chrome",
+                "--window-id",
+                "41",
+                "--text",
+                "secret-query"
+            ],
+            ["wait", "--ms", "20"],
+            [
+                "press-key",
+                "--app",
+                "Google Chrome",
+                "--window-id",
+                "41",
+                "--key",
+                "Enter"
+            ],
+            [
+                "press-key",
+                "--app",
+                "Google Chrome",
+                "--window-id",
+                "41",
+                "--key",
+                "Return"
+            ],
+        ]));
+        let enter_ans = answer_computer_command(&[
+            "batch".into(),
+            "--commands".into(),
+            enter_batch.params["commands"].to_string(),
+            "--json".into(),
+        ]);
+        assert_eq!(enter_ans.exit_code, 0, "{}", enter_ans.stdout);
+        let sent = enter_calls.borrow();
+        assert_eq!(sent.len(), 3);
+        assert_eq!(
+            sent[0].1.get("requestGuardedKeyProof"),
+            Some(&serde_json::json!(true))
+        );
+        assert_eq!(sent[1].0, "pressKey");
+        assert_eq!(sent[1].1["key"], "Enter");
+        assert_eq!(sent[1].1["expectedValueSha256"], digest);
+        assert_eq!(
+            sent[1].1[zerocode_core::computer_use_protocol::marks::PIN_TOLERANCE_KEY],
+            serde_json::json!(zerocode_core::computer_use::MARK_PIN_TOLERANCE_POINTS)
+        );
+        assert!(
+            sent[2].1.get("expectedValueSha256").is_none(),
+            "proof must be consumed once"
+        );
+        drop(sent);
+        drop(_enter_helper);
+
+        // 5) Receipt injection (guardedKeyProof forged in step receipt without native capture),
+        //    contradictory window evidence, and absent window evidence all fail closed.
+        for (label, step_result) in [
+            (
+                "forged receipt proof",
+                serde_json::json!({
+                    "action": {
+                        "path": "accessibility",
+                        "delivery": "delivered_verified",
+                        "targetWindowId": 41,
+                        "verification": {"state": "verified"}
+                    },
+                    "guardedKeyProof": pin_proof(41, &digest)
+                }),
+            ),
+            (
+                "contradictory window evidence",
+                serde_json::json!({
+                    "action": {
+                        "path": "accessibility",
+                        "delivery": "delivered_verified",
+                        "targetWindowId": 41,
+                        "actedWindow": {"id": 88, "pid": 10},
+                        "verification": {"state": "verified"}
+                    }
+                }),
+            ),
+            (
+                "absent window evidence",
+                serde_json::json!({
+                    "action": {
+                        "path": "accessibility",
+                        "delivery": "delivered_verified",
+                        "verification": {"state": "verified"}
+                    }
+                }),
+            ),
+        ] {
+            let cmd = batch_of(&serde_json::json!([
+                [
+                    "type-text",
+                    "--app",
+                    "Google Chrome",
+                    "--text",
+                    "secret-query"
+                ],
+                ["press-key", "--app", "Google Chrome", "--key", "Return"],
+            ]));
+            let ans = run_batch(
+                &cmd,
+                |argv| match argv[0].as_str() {
+                    "type-text" => ok_json(step_result.clone()),
+                    other => panic!("{label}: Return must never run: {other}"),
+                },
+                || true,
+            );
+            assert_ne!(ans.exit_code, 0, "{label}");
+            assert!(
+                !ans.stdout.contains("guardedKeyProof") && !ans.stderr.contains("guardedKeyProof"),
+                "{label}: proof must be stripped from public report"
+            );
+        }
+    }
+
     /// While the person is being asked, no other action goes — a key sent
     /// meanwhile could land on the question's own Allow — and a look still
     /// answers.

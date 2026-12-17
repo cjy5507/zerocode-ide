@@ -923,7 +923,7 @@ mod tests {
             error_code::ELEMENT_NOT_FOUND
         );
 
-        let policy_words = super::super::confirm::Policy::default()
+        let policy_words = crate::computer_use::confirm::Policy::default()
             .guard_words()
             .expect("default policy provides guard words");
         let policy_guard = json!({ "confirmGuard": policy_words })

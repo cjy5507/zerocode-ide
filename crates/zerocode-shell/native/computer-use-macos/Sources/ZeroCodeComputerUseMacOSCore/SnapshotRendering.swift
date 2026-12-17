@@ -282,7 +282,7 @@ public enum SnapshotRenderHeuristics {
         node.traits.contains("selected") || clean(node.value) == "1"
     }
 
-    private static func splitCamelCase(_ value: String) -> String {
+    static func splitCamelCase(_ value: String) -> String {
         var result = ""
         for character in value {
             if character.isUppercase, !result.isEmpty {
@@ -293,7 +293,7 @@ public enum SnapshotRenderHeuristics {
         return result
     }
 
-    private static let compactControlRoles: Set<String> = [
+    static let compactControlRoles: Set<String> = [
         "AXButton",
         "AXCheckBox",
         "AXComboBox",

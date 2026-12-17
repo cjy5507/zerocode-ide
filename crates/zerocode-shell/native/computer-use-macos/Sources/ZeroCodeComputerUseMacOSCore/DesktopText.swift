@@ -95,60 +95,40 @@ public struct ElementQuery {
         return true
     }
 
+    private static let knownAXRoles: [String] = Array(
+        MarkPin.textEntryRoles
+            .union(SnapshotRenderHeuristics.compactControlRoles)
+            .union(RowSelection.itemRoles)
+            .union(MenuBarCommand.menuOpenerRoles)
+            .union(["AXLink", "AXOutlineRow"])
+    )
+
     /// Known AX and presentation role names (`"button"`, `"AXButton"`;
     /// `"text field"`, `"AXTextField"`; `"search field"`, `"AXSearchField"`)
-    /// normalize together without broadening unknown roles.
+    /// normalize together using existing role sets without broadening unknown roles.
     func normalizedRole(_ role: String) -> String {
         let collapsed = role
             .split(whereSeparator: \.isWhitespace)
             .map { $0.lowercased() }
             .joined(separator: " ")
-        switch collapsed {
-        case "axtextfield", "text field", "textfield":
-            return "axtextfield"
-        case "axsearchfield", "search field", "searchfield":
-            return "axsearchfield"
-        case "axtextarea", "text area", "textarea":
-            return "axtextarea"
-        case "axcombobox", "combo box", "combobox":
-            return "axcombobox"
-        case "axbutton", "button":
-            return "axbutton"
-        case "axcheckbox", "check box", "checkbox":
-            return "axcheckbox"
-        case "axradiobutton", "radio button", "radiobutton":
-            return "axradiobutton"
-        case "axpopupbutton", "pop up button", "popupbutton", "pop-up button":
-            return "axpopupbutton"
-        case "axmenubutton", "menu button", "menubutton":
-            return "axmenubutton"
-        case "axmenuitem", "menu item", "menuitem":
-            return "axmenuitem"
-        case "axtab", "tab":
-            return "axtab"
-        case "axslider", "slider":
-            return "axslider"
-        case "axswitch", "switch":
-            return "axswitch"
-        case "axlink", "link":
-            return "axlink"
-        case "axstatictext", "static text", "statictext":
-            return "axstatictext"
-        case "axdisclosuretriangle", "disclosure triangle", "disclosuretriangle":
-            return "axdisclosuretriangle"
-        case "axincrementor", "incrementor":
-            return "axincrementor"
-        case "axrow", "row":
-            return "axrow"
-        case "axcell", "cell":
-            return "axcell"
-        case "axoutlinerow", "outline row", "outlinerow":
-            return "axoutlinerow"
-        case "aximage", "image":
-            return "aximage"
-        default:
-            return collapsed
+        let dehyphenated = collapsed.replacingOccurrences(of: "-", with: " ")
+        for axRole in Self.knownAXRoles {
+            let axLower = axRole.lowercased()
+            let bareLower = axLower.hasPrefix("ax") ? String(axLower.dropFirst(2)) : axLower
+            let rendered = SnapshotRenderHeuristics.roleText(SnapshotRenderNode(role: axRole)).lowercased()
+            let spaced = SnapshotRenderHeuristics.splitCamelCase(
+                axRole.hasPrefix("AX") ? String(axRole.dropFirst(2)) : axRole
+            ).lowercased()
+            if collapsed == axLower
+                || collapsed == bareLower
+                || (!rendered.isEmpty && (collapsed == rendered || dehyphenated == rendered))
+                || collapsed == spaced
+                || dehyphenated == spaced
+            {
+                return axLower
+            }
         }
+        return collapsed
     }
 
     /// The query as it was asked, for an answer that names it.

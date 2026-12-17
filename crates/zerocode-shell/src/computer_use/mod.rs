@@ -824,11 +824,13 @@ pub(crate) mod guarded_submit {
     use std::cell::RefCell;
 
     use serde_json::{Map, Value};
+    use zerocode_core::computer_use::MARK_PIN_TOLERANCE_POINTS;
     use zerocode_core::computer_use_protocol::marks::{
         PIN_CONTEXT_KEY, PIN_FRAME_KEY, PIN_NAME_KEY, PIN_SIGNATURE_KEY, PIN_TOLERANCE_KEY,
     };
 
     pub(crate) const NATIVE_PROOF_KEY: &str = "guardedKeyProof";
+    pub(crate) const REQUEST_PROOF_KEY: &str = "requestGuardedKeyProof";
 
     #[derive(Debug, Clone)]
     pub(crate) struct GuardedKeyProof {
@@ -847,7 +849,6 @@ pub(crate) mod guarded_submit {
                 PIN_NAME_KEY,
                 PIN_CONTEXT_KEY,
                 PIN_FRAME_KEY,
-                PIN_TOLERANCE_KEY,
             ] {
                 if !map.contains_key(key) {
                     return None;
@@ -871,6 +872,8 @@ pub(crate) mod guarded_submit {
     #[derive(Default)]
     struct State {
         depth: usize,
+        request_proof: bool,
+        expect_proof: bool,
         captured: Option<GuardedKeyProof>,
         outbound: Option<GuardedKeyProof>,
     }
@@ -886,6 +889,8 @@ pub(crate) mod guarded_submit {
             STATE.with(|slot| {
                 let mut state = slot.borrow_mut();
                 state.depth += 1;
+                state.request_proof = false;
+                state.expect_proof = false;
                 state.captured = None;
                 state.outbound = None;
             });
@@ -899,11 +904,36 @@ pub(crate) mod guarded_submit {
                 let mut state = slot.borrow_mut();
                 state.depth = state.depth.saturating_sub(1);
                 if state.depth == 0 {
+                    state.request_proof = false;
+                    state.expect_proof = false;
                     state.captured = None;
                     state.outbound = None;
                 }
             });
         }
+    }
+
+    pub(crate) struct ProofRequestGuard(());
+
+    impl Drop for ProofRequestGuard {
+        fn drop(&mut self) {
+            STATE.with(|slot| {
+                let mut state = slot.borrow_mut();
+                state.request_proof = false;
+                state.expect_proof = false;
+            });
+        }
+    }
+
+    pub(crate) fn with_proof_request() -> ProofRequestGuard {
+        STATE.with(|slot| {
+            let mut state = slot.borrow_mut();
+            if state.depth > 0 {
+                state.request_proof = true;
+                state.expect_proof = true;
+            }
+        });
+        ProofRequestGuard(())
     }
 
     pub(crate) struct OutboundGuard(());
@@ -945,13 +975,25 @@ pub(crate) mod guarded_submit {
         let proof = strip_proof(answer);
         STATE.with(|slot| {
             let mut state = slot.borrow_mut();
-            if state.depth > 0 {
+            if state.depth > 0 && state.expect_proof {
                 state.captured = proof;
             }
         });
     }
 
     pub(super) fn apply_outbound(method: &str, params: &mut Value) {
+        if matches!(method, "typeText" | "setValue" | "pasteText") {
+            let request = STATE.with(|slot| {
+                let mut state = slot.borrow_mut();
+                let want = state.depth > 0 && state.request_proof;
+                state.request_proof = false;
+                want
+            });
+            if request && let Some(obj) = params.as_object_mut() {
+                obj.insert(REQUEST_PROOF_KEY.into(), Value::Bool(true));
+            }
+            return;
+        }
         if !matches!(method, "pressKey" | "hotkey" | "key" | "holdKey") {
             return;
         }
@@ -965,13 +1007,16 @@ pub(crate) mod guarded_submit {
             PIN_NAME_KEY,
             PIN_CONTEXT_KEY,
             PIN_FRAME_KEY,
-            PIN_TOLERANCE_KEY,
             "elementIndex",
         ] {
             if let Some(val) = proof.params.get(key) {
                 obj.insert(key.into(), val.clone());
             }
         }
+        obj.insert(
+            PIN_TOLERANCE_KEY.into(),
+            Value::from(MARK_PIN_TOLERANCE_POINTS),
+        );
         if !obj.contains_key("windowId")
             && let Some(wid) = proof.params.get("windowId")
         {

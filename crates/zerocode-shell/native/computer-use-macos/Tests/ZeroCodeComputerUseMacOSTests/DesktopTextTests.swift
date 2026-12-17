@@ -74,6 +74,11 @@ final class DesktopTextTests: XCTestCase {
     }
 
     func testNormalizedRoleMapsKnownPresentationAliasesWithoutBroadeningUnknownRoles() {
+        let buttonQuery = ElementQuery(text: nil, role: "button", label: nil)
+        XCTAssertTrue(buttonQuery.matches(role: "AXButton", label: "Save", value: nil, description: nil))
+        let popupQuery = ElementQuery(text: nil, role: "pop-up button", label: nil)
+        XCTAssertTrue(popupQuery.matches(role: "AXPopUpButton", label: "Choose", value: nil, description: nil))
+
         let textFieldQuery = ElementQuery(text: nil, role: "text field", label: nil)
         XCTAssertTrue(textFieldQuery.matches(role: "AXTextField", label: "Search", value: nil, description: nil))
         XCTAssertTrue(textFieldQuery.matches(role: "text field", label: "Search", value: nil, description: nil))
@@ -86,5 +91,9 @@ final class DesktopTextTests: XCTestCase {
         let unknownQuery = ElementQuery(text: nil, role: "custom widget", label: nil)
         XCTAssertFalse(unknownQuery.matches(role: "customwidget", label: "Search", value: nil, description: nil))
         XCTAssertFalse(unknownQuery.matches(role: "AXCustomWidget", label: "Search", value: nil, description: nil))
+        let unknownAxQuery = ElementQuery(text: nil, role: "AXCustomWidget", label: nil)
+        XCTAssertFalse(unknownAxQuery.matches(role: "custom widget", label: "Search", value: nil, description: nil))
+        XCTAssertFalse(unknownAxQuery.matches(role: "custom", label: "Search", value: nil, description: nil))
+        XCTAssertFalse(ElementQuery(text: nil, role: "custom", label: nil).matches(role: "AXCustomWidget", label: "Search", value: nil, description: nil))
     }
 }

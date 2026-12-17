@@ -7307,29 +7307,43 @@ printf '%s
     }
 
     #[cfg(unix)]
-    #[test]
-    fn batch_look_after_skips_redundant_settle_after_satisfied_watch_quiet_or_matching_wait_for() {
-        let dir = tempfile::tempdir().unwrap();
-        let (road, _) = fake_shim(dir.path());
-        let ctx = crate::tests::tool_context_outside_cwd_windows();
-
-        // 1) Final watch {until: "quiet"} satisfied -> look_after observes without --settle and preserves window.
+    fn write_two_step_batch_receipt(
+        dir: &std::path::Path,
+        step_two_verb: &str,
+        step_two_ok: bool,
+        step_two_result: Value,
+    ) {
         std::fs::write(
-            dir.path().join("batch"),
+            dir.join("batch"),
             json!({
-                "ok": true,
+                "ok": step_two_ok,
                 "result": {
-                    "ran": 2,
+                    "ran": if step_two_ok { 2 } else { 1 },
                     "of": 2,
                     "steps": [
                         {"n": 1, "verb": "click", "ok": true, "result": {"action": {"targetWindowId": 41}}},
-                        {"n": 2, "verb": "watch", "ok": true, "result": {"satisfied": true, "until": "quiet"}}
+                        {"n": 2, "verb": step_two_verb, "ok": step_two_ok, "result": step_two_result}
                     ]
                 }
             })
             .to_string(),
         )
         .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn batch_look_after_skips_redundant_settle_after_satisfied_watch_quiet() {
+        let dir = tempfile::tempdir().unwrap();
+        let (road, _) = fake_shim(dir.path());
+        let ctx = crate::tests::tool_context_outside_cwd_windows();
+        write_two_step_batch_receipt(
+            dir.path(),
+            "watch",
+            true,
+            json!({"satisfied": true, "until": "quiet"}),
+        );
+
         let out: Value = serde_json::from_str(
             &run_computer(
                 &json!({
@@ -7353,7 +7367,7 @@ printf '%s
         assert!(!obs_argv.lines().any(|w| w == "--settle"), "{obs_argv}");
         assert!(obs_argv.lines().collect::<Vec<_>>().windows(2).any(|w| w == ["--window-id", "41"]), "{obs_argv}");
 
-        // 2) Explicit settle: true overrides and forces --settle even when final watch quiet satisfied.
+        // Explicit settle: true overrides and forces --settle even when final watch quiet satisfied.
         let out_override: Value = serde_json::from_str(
             &run_computer(
                 &json!({
@@ -7377,106 +7391,7 @@ printf '%s
         let obs_argv2 = std::fs::read_to_string(dir.path().join("argv-observe.2")).unwrap();
         assert!(obs_argv2.lines().any(|w| w == "--settle"), "{obs_argv2}");
 
-        // 3) Matching scoped wait_for satisfied -> look_after observes without --settle.
-        std::fs::write(
-            dir.path().join("batch"),
-            json!({
-                "ok": true,
-                "result": {
-                    "ran": 2,
-                    "of": 2,
-                    "steps": [
-                        {"n": 1, "verb": "click", "ok": true, "result": {"action": {"targetWindowId": 41}}},
-                        {"n": 2, "verb": "wait-for", "ok": true, "result": {"satisfied": true, "absent": false, "window": {"id": 41}, "matches": [{"index": 5}]}}
-                    ]
-                }
-            })
-            .to_string(),
-        )
-        .unwrap();
-        let out_wf: Value = serde_json::from_str(
-            &run_computer(
-                &json!({
-                    "action": "batch",
-                    "app": "Fixture",
-                    "window_id": 41,
-                    "steps": [
-                        {"action": "left_click", "label": "Go"},
-                        {"action": "wait_for", "text": "Done"}
-                    ]
-                }),
-                &ctx,
-                &road,
-            )
-            .unwrap(),
-        )
-        .unwrap();
-        assert_eq!(out_wf["looked_after"]["waited_for_settle"], false);
-        let obs_argv3 = std::fs::read_to_string(dir.path().join("argv-observe.3")).unwrap();
-        assert!(!obs_argv3.lines().any(|w| w == "--settle"), "{obs_argv3}");
-
-        // 4) watch until change, sound_wait, wait timer, wrong raw verb for watch quiet, and failed watch must still settle.
-        for (idx, (step, raw_verb, result)) in [
-            (json!({"action": "watch", "until": "change"}), "watch", json!({"satisfied": true, "until": "change"})),
-            (json!({"action": "sound_wait", "text": "chime"}), "sound-wait", json!({"matched": true})),
-            (json!({"action": "wait", "duration": 0.2}), "wait", json!({"waitedMs": 200})),
-            (json!({"action": "watch", "until": "quiet"}), "wait", json!({"satisfied": true, "until": "quiet"})),
-            (json!({"action": "watch", "until": "quiet"}), "watch", json!({"satisfied": false, "until": "quiet"})),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let batch_ok = idx < 4;
-            std::fs::write(
-                dir.path().join("batch"),
-                json!({
-                    "ok": batch_ok,
-                    "result": {
-                        "ran": if batch_ok { 2 } else { 1 },
-                        "of": 2,
-                        "steps": [
-                            {"n": 1, "verb": "click", "ok": true, "result": {"action": {"targetWindowId": 41}}},
-                            {"n": 2, "verb": raw_verb, "ok": batch_ok, "result": result}
-                        ]
-                    }
-                })
-                .to_string(),
-            )
-            .unwrap();
-            let _ = run_computer(
-                &json!({
-                    "action": "batch",
-                    "app": "Fixture",
-                    "window_id": 41,
-                    "drive": true,
-                    "steps": [{"action": "left_click", "label": "Go"}, step]
-                }),
-                &ctx,
-                &road,
-            )
-            .unwrap();
-            let obs_path = dir.path().join(format!("argv-observe.{}", 4 + idx));
-            let obs_argv = std::fs::read_to_string(obs_path).unwrap();
-            assert!(obs_argv.lines().any(|w| w == "--settle"), "case {idx} must still settle: {obs_argv}");
-        }
-
-        // 5) Scoped left_click on Fixture window 41 + global watch quiet timeout 1500 skips --settle while still observing Fixture:41.
-        std::fs::write(
-            dir.path().join("batch"),
-            json!({
-                "ok": true,
-                "result": {
-                    "ran": 2,
-                    "of": 2,
-                    "steps": [
-                        {"n": 1, "verb": "click", "ok": true, "result": {"action": {"targetWindowId": 41}}},
-                        {"n": 2, "verb": "watch", "ok": true, "result": {"satisfied": true, "until": "quiet"}}
-                    ]
-                }
-            })
-            .to_string(),
-        )
-        .unwrap();
+        // Scoped left_click on Fixture:41 + global watch quiet skips --settle while still observing Fixture:41.
         let out_global: Value = serde_json::from_str(
             &run_computer(
                 &json!({
@@ -7493,9 +7408,74 @@ printf '%s
         )
         .unwrap();
         assert_eq!(out_global["looked_after"]["waited_for_settle"], false);
-        let obs_global = std::fs::read_to_string(dir.path().join("argv-observe.9")).unwrap();
+        let obs_global = std::fs::read_to_string(dir.path().join("argv-observe.3")).unwrap();
         assert!(!obs_global.lines().any(|w| w == "--settle"), "{obs_global}");
         assert!(obs_global.lines().collect::<Vec<_>>().windows(2).any(|w| w == ["--window-id", "41"]), "{obs_global}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn batch_look_after_skips_settle_on_matching_wait_for_and_settles_on_other_waits() {
+        let dir = tempfile::tempdir().unwrap();
+        let (road, _) = fake_shim(dir.path());
+        let ctx = crate::tests::tool_context_outside_cwd_windows();
+
+        // Matching scoped wait_for satisfied -> look_after observes without --settle.
+        write_two_step_batch_receipt(
+            dir.path(),
+            "wait-for",
+            true,
+            json!({"satisfied": true, "absent": false, "window": {"id": 41}, "matches": [{"index": 5}]}),
+        );
+        let out_wf: Value = serde_json::from_str(
+            &run_computer(
+                &json!({
+                    "action": "batch",
+                    "app": "Fixture",
+                    "window_id": 41,
+                    "steps": [
+                        {"action": "left_click", "label": "Go"},
+                        {"action": "wait_for", "text": "Done", "timeout_ms": 1500}
+                    ]
+                }),
+                &ctx,
+                &road,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(out_wf["looked_after"]["waited_for_settle"], false);
+        let obs_argv1 = std::fs::read_to_string(dir.path().join("argv-observe.1")).unwrap();
+        assert!(!obs_argv1.lines().any(|w| w == "--settle"), "{obs_argv1}");
+
+        // watch until change, sound_wait, wait timer, wrong raw verb for watch quiet, and failed watch must still settle.
+        for (idx, (step, raw_verb, result)) in [
+            (json!({"action": "watch", "until": "change", "timeout_ms": 1500}), "watch", json!({"satisfied": true, "until": "change"})),
+            (json!({"action": "sound_wait", "text": "chime", "timeout_ms": 1500}), "sound-wait", json!({"matched": true})),
+            (json!({"action": "wait", "duration": 0.2}), "wait", json!({"waitedMs": 200})),
+            (json!({"action": "watch", "until": "quiet", "timeout_ms": 1500}), "wait", json!({"satisfied": true, "until": "quiet"})),
+            (json!({"action": "watch", "until": "quiet", "timeout_ms": 1500}), "watch", json!({"satisfied": false, "until": "quiet"})),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            write_two_step_batch_receipt(dir.path(), raw_verb, idx < 4, result);
+            let _ = run_computer(
+                &json!({
+                    "action": "batch",
+                    "app": "Fixture",
+                    "window_id": 41,
+                    "drive": true,
+                    "steps": [{"action": "left_click", "label": "Go"}, step]
+                }),
+                &ctx,
+                &road,
+            )
+            .unwrap();
+            let obs_path = dir.path().join(format!("argv-observe.{}", 2 + idx));
+            let obs_argv = std::fs::read_to_string(obs_path).unwrap();
+            assert!(obs_argv.lines().any(|w| w == "--settle"), "case {idx} must still settle: {obs_argv}");
+        }
     }
 
     #[cfg(unix)]
@@ -7528,7 +7508,7 @@ printf '%s
                     "action": "batch",
                     "steps": [
                         {"action": "left_click", "app": "Fixture", "window_id": 41, "label": "Go"},
-                        {"action": "wait_for", "app": "OtherApp", "window_id": 99, "text": "Toast"}
+                        {"action": "wait_for", "app": "OtherApp", "window_id": 99, "text": "Toast", "timeout_ms": 1500}
                     ]
                 }),
                 &ctx,
@@ -7592,7 +7572,7 @@ printf '%s
                     "action": "batch",
                     "app": "Fixture",
                     "window_id": 41,
-                    "steps": [{"action": "left_click", "label": "Go"}, {"action": "wait_for", "text": "Done"}]
+                    "steps": [{"action": "left_click", "label": "Go"}, {"action": "wait_for", "text": "Done", "timeout_ms": 1500}]
                 }),
                 &ctx,
                 &road,
@@ -7695,7 +7675,7 @@ printf '%s
             "--drive".into(),
             "--commands".into(),
             json!([
-                ["click", "--app", "Fixture", "--window-id", "41", "--label", "Search"],
+                ["click", "--app", "Fixture", "--window-id", "41", "--label", "Search", "--mouse-button", "left", "--click-count", "1"],
                 ["press-key", "--app", "Fixture", "--window-id", "41", "--key", "Return"],
                 ["wait", "--ms", "100"],
                 ["watch", "--until", "quiet", "--timeout-ms", "1500"]
