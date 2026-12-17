@@ -63,6 +63,15 @@ void main() {
     expect(english.keys.toSet().difference(asked), isEmpty, reason: 'shipped but unused');
   });
 
+  test('a build without the Google secret says what ZeroCode\'s own Google login says', () {
+    final source = File('../crates/zerocode-shell/src/google_login.rs').readAsStringSync();
+    final said = RegExp(r'NO_CLIENT: &str =\s*"([^"—]+)—').firstMatch(source)![1]!.trim();
+    expect(const Words('ko')('direct.noGoogleClient'), startsWith(said));
+    for (final language in Words.languages) {
+      expect(Words(language)('direct.noGoogleClient'), contains('ZeroIDE Mobile'), reason: language);
+    }
+  });
+
   test('another language reads English, and any Chinese reads the Chinese catalog', () {
     expect(Words.forLocale(const Locale('fr')).language, 'en');
     expect(Words.forLocale(null).language, 'en');

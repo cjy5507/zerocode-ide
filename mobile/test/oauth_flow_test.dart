@@ -19,6 +19,9 @@ class TokenServer {
       final body = await utf8.decoder.bind(request).join();
       server.paths.add(request.uri.path);
       server.bodies.add(body);
+      final heads = <String, String>{};
+      request.headers.forEach((name, values) => heads[name] = values.join(','));
+      server.heads.add(heads);
       final (status, value) = await reply(body);
       request.response
         ..statusCode = status
@@ -32,6 +35,7 @@ class TokenServer {
   final HttpServer _server;
   final bodies = <String>[];
   final paths = <String>[];
+  final heads = <Map<String, String>>[];
 
   String get origin => 'http://127.0.0.1:${_server.port}';
   String get url => '$origin/token';
@@ -68,6 +72,26 @@ Future<(int, String?)> visit(Uri url) async {
     client.close(force: true);
   }
 }
+
+/// A browser that comes back to the redirect the auth page names, with its
+/// state and [code]. A `localhost` redirect is visited at `127.0.0.1`,
+/// where the listener is.
+FakeLauncher browser([String code = 'the-code']) => FakeLauncher((auth, scheme) async {
+  expect(scheme, appScheme);
+  final redirect = Uri.parse(auth.queryParameters['redirect_uri']!);
+  await visit(
+    redirect.replace(host: '127.0.0.1', queryParameters: {'code': code, 'state': auth.queryParameters['state']}),
+  );
+  return Uri.parse(signInDone);
+});
+
+/// An `id_token` shaped as OpenAI's, made here: its payload names [auth].
+String idToken(Map<String, Object?> auth) => [
+  {'alg': 'none'},
+  {openAiAuthClaim: auth, 'sub': 'user-test'},
+].map((part) => base64Url.encode(utf8.encode(jsonEncode(part))).replaceAll('=', '')).followedBy(['sig']).join('.');
+
+Matcher refused(String code) => throwsA(isA<OAuthError>().having((error) => error.code, 'code', code));
 
 void main() {
   test('the PKCE challenge is RFC 7636 S256 of the verifier, and a fresh pair is 43 base64url characters', () {
@@ -159,58 +183,344 @@ void main() {
     });
   });
 
-  test('Google signs in with the iOS client id and PKCE, no client secret, and refreshes with it', () async {
-    final tokens = await TokenServer.start((body) async {
-      final form = Uri.splitQueryString(body);
-      return form['grant_type'] == 'refresh_token'
-          ? (200, {'access_token': 'ya-test-second', 'expires_in': 3599})
-          : (200, {'access_token': 'ya-test-first', 'refresh_token': 'rt-test', 'expires_in': 3599, 'scope': googleGeminiScope});
-    });
-    addTearDown(tokens.close);
-    const client = '1234-abcd.apps.googleusercontent.com';
-    final launcher = FakeLauncher((auth, scheme) async {
-      expect(scheme, 'com.googleusercontent.apps.1234-abcd');
-      return Uri.parse('$scheme:/oauth2redirect?code=g-code&state=${auth.queryParameters['state']}');
-    });
-    final flows = OAuthFlows(
-      launcher: launcher,
-      endpoints: OAuthEndpoints(googleToken: tokens.url),
-      nowMs: () => 1000,
-    );
-    final credential = await flows.google(clientId: client);
-    final auth = launcher.opened.single;
-    expect(auth.host, 'accounts.google.com');
-    expect(auth.queryParameters['redirect_uri'], 'com.googleusercontent.apps.1234-abcd:/oauth2redirect');
-    final form = Uri.splitQueryString(tokens.bodies.single);
-    expect(form.keys.toSet(), {'client_id', 'code', 'code_verifier', 'grant_type', 'redirect_uri'});
-    expect(PkcePair.challengeOf(form['code_verifier']!), auth.queryParameters['code_challenge']);
-    expect(credential.accessToken, 'ya-test-first');
-    expect(credential.refreshToken, 'rt-test');
-    expect(credential.expiresAtMs, 1000 + 3599 * 1000);
-    final fresh = await flows.refreshGoogle(credential);
-    expect(fresh.accessToken, 'ya-test-second');
-    expect(fresh.refreshToken, 'rt-test', reason: 'Google keeps the refresh token');
-    expect(Uri.splitQueryString(tokens.bodies.last)['refresh_token'], 'rt-test');
-    await expectLater(flows.google(clientId: 'not a client'), throwsA(isA<OAuthError>()));
+  test('the ChatGPT account comes from the id_token claim, and nothing else gives one', () {
+    expect(chatGptAccountId(idToken({'chatgpt_account_id': 'acc-test-123'})), 'acc-test-123');
+    expect(chatGptAccountId(idToken({})), isNull);
+    expect(chatGptAccountId('not-a-jwt'), isNull);
+    expect(chatGptAccountId('a.%%%.c'), isNull);
+    expect(chatGptAccountId(null), isNull);
   });
 
-  test('a Google callback carrying another state is refused before any token request', () async {
-    final tokens = await TokenServer.start((_) async => (200, {'access_token': 'x'}));
-    addTearDown(tokens.close);
-    final flows = OAuthFlows(
-      launcher: FakeLauncher((_, scheme) async => Uri.parse('$scheme:/oauth2redirect?code=c&state=forged')),
-      endpoints: OAuthEndpoints(googleToken: tokens.url),
+  group('ChatGPT', () {
+    late TokenServer server;
+
+    setUp(() async {
+      server = await TokenServer.start((body) async {
+        final form = Uri.splitQueryString(body);
+        if (form['grant_type'] != 'refresh_token') {
+          return (
+            200,
+            {
+              'access_token': 'at-test-first',
+              'refresh_token': 'rt-test-first',
+              'id_token': idToken({'chatgpt_account_id': 'acc-test-1'}),
+              'expires_in': 3600,
+              'scope': openAiScopes,
+            },
+          );
+        }
+        return form['refresh_token'] == 'rt-test-spent'
+            ? (
+                401,
+                {
+                  'error': {'code': 'refresh_token_reused'},
+                },
+              )
+            : (200, {'access_token': 'at-test-second', 'expires_in': 60});
+      });
+    });
+    tearDown(() => server.close());
+
+    test(
+      'signs in on localhost:1455/auth/callback with the Codex client\'s parameters and keeps the account',
+      () async {
+        final launcher = browser('oa-code');
+        final flows = OAuthFlows(
+          launcher: launcher,
+          endpoints: OAuthEndpoints(openAiIssuer: server.origin, openAiCallbackPort: 0),
+          nowMs: () => 1000,
+        );
+        final credential = await flows.openAi();
+        final auth = launcher.opened.single;
+        expect(auth.path, '/oauth/authorize');
+        final asked = auth.queryParameters;
+        final redirect = Uri.parse(asked['redirect_uri']!);
+        expect([redirect.scheme, redirect.host, redirect.path], ['http', 'localhost', '/auth/callback']);
+        expect(const OAuthEndpoints().openAiCallbackPort, 1455);
+        expect(asked, {
+          'response_type': 'code',
+          'client_id': openAiCodexClient,
+          'redirect_uri': '$redirect',
+          'scope': 'openid profile email offline_access',
+          'state': asked['state'],
+          'code_challenge': asked['code_challenge'],
+          'code_challenge_method': 'S256',
+          'codex_cli_simplified_flow': 'true',
+          'id_token_add_organizations': 'true',
+          'originator': 'codex_cli_rs',
+        });
+        expect(server.paths, ['/oauth/token']);
+        final form = Uri.splitQueryString(server.bodies.single);
+        expect(form, {
+          'grant_type': 'authorization_code',
+          'code': 'oa-code',
+          'redirect_uri': '$redirect',
+          'client_id': openAiCodexClient,
+          'code_verifier': form['code_verifier'],
+        });
+        expect(PkcePair.challengeOf(form['code_verifier']!), asked['code_challenge']);
+        expect(credential.provider, DirectProvider.openAiApi);
+        expect(
+          [credential.accessToken, credential.refreshToken, credential.accountId],
+          ['at-test-first', 'rt-test-first', 'acc-test-1'],
+        );
+        expect(credential.expiresAtMs, 1000 + 3600 * 1000);
+        expect(credential.isOAuth, isTrue);
+
+        final fresh = await flows.refresh(credential);
+        expect(Uri.splitQueryString(server.bodies.last), {
+          'grant_type': 'refresh_token',
+          'refresh_token': 'rt-test-first',
+          'client_id': openAiCodexClient,
+        });
+        expect(
+          [fresh.accessToken, fresh.refreshToken, fresh.accountId],
+          ['at-test-second', 'rt-test-first', 'acc-test-1'],
+          reason: 'a refresh that omits them keeps the refresh token and the account',
+        );
+        await expectLater(flows.refresh(fresh.copyWith(refreshToken: 'rt-test-spent')), refused('invalid_grant'));
+      },
     );
-    await expectLater(
-      flows.google(clientId: '1-a.apps.googleusercontent.com'),
-      throwsA(isA<OAuthError>().having((e) => e.code, 'code', 'state')),
+  });
+
+  group('Google', () {
+    const fakeSecret = 'fake-build-secret-for-test';
+    const own = '1234-abcd.apps.googleusercontent.com';
+    late TokenServer server;
+    late Map<String, Object?> load;
+
+    setUp(() async {
+      load = {
+        'currentTier': {'id': 'standard-tier'},
+        'cloudaicompanionProject': 'proj-test-1',
+      };
+      server = await TokenServer.start(
+        (body) async => switch (server.paths.last) {
+          '/token' =>
+            Uri.splitQueryString(body)['grant_type'] == 'refresh_token'
+                ? (200, {'access_token': 'ya-test-second', 'expires_in': 3599})
+                : (
+                    200,
+                    {
+                      'access_token': 'ya-test-first',
+                      'refresh_token': 'rt-test',
+                      'expires_in': 3599,
+                      'scope': googleCodeAssistScopes.join(' '),
+                    },
+                  ),
+          '/v1internal:loadCodeAssist' => (200, load),
+          '/v1internal:onboardUser' => (200, {'name': 'operations/op-1', 'done': false}),
+          '/v1internal/operations/op-1' => (
+            200,
+            {
+              'done': true,
+              'response': {
+                'cloudaicompanionProject': {'id': 'proj-free-1'},
+              },
+            },
+          ),
+          _ => (404, null),
+        },
+      );
+    });
+    tearDown(() => server.close());
+
+    OAuthFlows flows(OAuthLauncher launcher, {String secret = fakeSecret, List<Duration>? waits}) => OAuthFlows(
+      launcher: launcher,
+      endpoints: OAuthEndpoints(
+        googleToken: server.url,
+        googleCallbackPort: 0,
+        codeAssist: '${server.origin}/v1internal',
+      ),
+      googleSecret: secret,
+      nowMs: () => 1000,
+      sleep: (wait) async => waits?.add(wait),
     );
-    expect(tokens.bodies, isEmpty);
+
+    test('the built-in client signs in on localhost:51121/oauth-callback with the build\'s secret, '
+        'then asks Code Assist for the project', () async {
+      final launcher = browser('g-code');
+      final credential = await flows(launcher).google();
+      final auth = launcher.opened.single;
+      expect([auth.host, auth.path], ['accounts.google.com', '/o/oauth2/v2/auth']);
+      final asked = auth.queryParameters;
+      final redirect = Uri.parse(asked['redirect_uri']!);
+      expect([redirect.scheme, redirect.host, redirect.path], ['http', 'localhost', '/oauth-callback']);
+      expect(const OAuthEndpoints().googleCallbackPort, 51121);
+      expect(asked['client_id'], googleClientId);
+      expect(asked['scope']!.split(' '), [...googleCodeAssistScopes, googleAgentScope]);
+      expect(
+        [asked['response_type'], asked['code_challenge_method'], asked['access_type'], asked['prompt']],
+        ['code', 'S256', 'offline', 'consent'],
+      );
+      expect('$auth', isNot(contains(fakeSecret)), reason: 'the secret goes only to the token endpoint');
+
+      expect(server.paths, ['/token', '/v1internal:loadCodeAssist']);
+      final form = Uri.splitQueryString(server.bodies.first);
+      expect(form, {
+        'grant_type': 'authorization_code',
+        'code': 'g-code',
+        'redirect_uri': '$redirect',
+        'client_id': googleClientId,
+        'client_secret': fakeSecret,
+        'code_verifier': form['code_verifier'],
+      });
+      expect(PkcePair.challengeOf(form['code_verifier']!), asked['code_challenge']);
+      expect(jsonDecode(server.bodies[1]), {'cloudaicompanionProject': null, 'metadata': codeAssistMetadata});
+      expect(server.heads[1]['authorization'], 'Bearer ya-test-first');
+      expect(server.heads[1]['user-agent'], 'antigravity/cli/1.4.12 darwin/arm64');
+      expect(jsonDecode(server.heads[1]['client-metadata']!), codeAssistMetadata);
+
+      expect(
+        [credential.accessToken, credential.refreshToken, credential.project],
+        ['ya-test-first', 'rt-test', 'proj-test-1'],
+      );
+      expect(credential.expiresAtMs, 1000 + 3599 * 1000);
+      expect(credential.isCodeAssist, isTrue);
+      expect(credential.clientSecret, isNull);
+      expect(
+        jsonEncode(credential.toJson()),
+        isNot(contains(fakeSecret)),
+        reason: 'the build\'s secret is never stored',
+      );
+
+      final fresh = await flows(browser()).refresh(credential);
+      expect(Uri.splitQueryString(server.bodies.last), {
+        'client_id': googleClientId,
+        'client_secret': fakeSecret,
+        'refresh_token': 'rt-test',
+        'grant_type': 'refresh_token',
+      });
+      expect([fresh.accessToken, fresh.refreshToken, fresh.project], ['ya-test-second', 'rt-test', 'proj-test-1']);
+    });
+
+    test('an account with no tier yet is onboarded onto the free tier, polled until it is done', () async {
+      load = {
+        'allowedTiers': [
+          {'id': 'legacy-tier'},
+          {'id': 'free-tier', 'isDefault': true},
+        ],
+      };
+      final waits = <Duration>[];
+      final credential = await flows(browser(), waits: waits).google();
+      expect(server.paths, [
+        '/token',
+        '/v1internal:loadCodeAssist',
+        '/v1internal:onboardUser',
+        '/v1internal/operations/op-1',
+      ]);
+      expect(jsonDecode(server.bodies[2]), {
+        'tierId': 'free-tier',
+        'cloudaicompanionProject': null,
+        'metadata': codeAssistMetadata,
+      });
+      expect(waits, [const Duration(seconds: 5)]);
+      expect(credential.project, 'proj-free-1');
+    });
+
+    test('an account whose tier needs a named project is refused', () async {
+      load = {
+        'allowedTiers': [
+          {'id': 'standard-tier', 'isDefault': true},
+        ],
+      };
+      await expectLater(flows(browser()).google(), refused('ineligible'));
+      expect(server.paths, ['/token', '/v1internal:loadCodeAssist']);
+    });
+
+    test('a build without the secret says so before any page opens or anything is sent', () async {
+      final launcher = browser();
+      final none = flows(launcher, secret: '');
+      await expectLater(none.google(), refused('no-client'));
+      await expectLater(none.google(clientSecret: 'own-secret-test'), refused('no-client'));
+      await expectLater(
+        none.refresh(
+          const OAuthCredential(
+            provider: DirectProvider.googleGemini,
+            accessToken: 'ya-test',
+            refreshToken: 'rt-test',
+            clientId: googleClientId,
+          ),
+        ),
+        refused('no-client'),
+      );
+      expect(launcher.opened, isEmpty);
+      expect(server.bodies, isEmpty);
+    });
+
+    test('a client id the person enters signs in on any loopback port with its own secret or none, '
+        'never the built-in one', () async {
+      final launcher = browser();
+      final credential = await flows(
+        launcher,
+        secret: '',
+      ).google(clientId: ' $own ', clientSecret: ' own-secret-test ');
+      final asked = launcher.opened.single.queryParameters;
+      final redirect = Uri.parse(asked['redirect_uri']!);
+      expect([redirect.host, redirect.path], ['127.0.0.1', '/callback']);
+      expect(redirect.port, isNot(anyOf(0, 51121)));
+      expect(asked['client_id'], own);
+      expect(asked['scope']!.split(' '), googleCodeAssistScopes);
+      final form = Uri.splitQueryString(server.bodies.first);
+      expect([form['client_id'], form['client_secret'], form['redirect_uri']], [own, 'own-secret-test', '$redirect']);
+      expect(
+        [credential.clientId, credential.clientSecret, credential.project],
+        [own, 'own-secret-test', 'proj-test-1'],
+      );
+      await flows(browser()).refresh(credential);
+      expect(Uri.splitQueryString(server.bodies.last)['client_secret'], 'own-secret-test');
+
+      server.bodies.clear();
+      final public = await flows(browser()).google(clientId: own);
+      expect(Uri.splitQueryString(server.bodies.first).containsKey('client_secret'), isFalse);
+      expect(public.clientSecret, isNull);
+      await flows(browser()).refresh(public);
+      expect(Uri.splitQueryString(server.bodies.last).containsKey('client_secret'), isFalse);
+    });
+
+    test('a redirect carrying another state is refused before any token request', () async {
+      final launcher = FakeLauncher((auth, _) async {
+        final redirect = Uri.parse(auth.queryParameters['redirect_uri']!);
+        await visit(redirect.replace(host: '127.0.0.1', queryParameters: {'code': 'stolen', 'state': 'forged'}));
+        return Uri.parse(signInDone);
+      });
+      await expectLater(flows(launcher).google(), refused('state'));
+      expect(server.bodies, isEmpty);
+    });
+  });
+
+  test('a ChatGPT account, a Code Assist project and a person\'s own client secret survive the keychain', () async {
+    final direct = OAuthCredentialStore(FakeVault());
+    await direct.save(
+      const OAuthCredential(
+        provider: DirectProvider.openAiApi,
+        accessToken: 'at-test',
+        refreshToken: 'rt-test',
+        expiresAtMs: 9,
+        accountId: 'acc-test-1',
+      ),
+    );
+    await direct.save(
+      const OAuthCredential(
+        provider: DirectProvider.googleGemini,
+        accessToken: 'ya-test',
+        refreshToken: 'rt-test',
+        expiresAtMs: 9,
+        clientId: '1234-abcd.apps.googleusercontent.com',
+        clientSecret: 'own-secret-test',
+        scopes: googleCodeAssistScopes,
+        project: 'proj-test-1',
+      ),
+    );
+    final kept = await direct.load();
+    expect(kept[DirectProvider.openAiApi]!.accountId, 'acc-test-1');
+    final google = kept[DirectProvider.googleGemini]!;
+    expect([google.clientSecret, google.project, google.isCodeAssist], ['own-secret-test', 'proj-test-1', true]);
+    expect(google.copyWith(model: 'gemini-test').project, 'proj-test-1');
   });
 
   group('OpenAI device code', () {
     const device = DeviceCode(id: 'dev-1', userCode: 'ABCD-1234', interval: Duration(seconds: 5));
-    Matcher refused(String code) => throwsA(isA<OAuthError>().having((error) => error.code, 'code', code));
 
     test('the code is polled until entered, then traded for an API key; the ChatGPT tokens are never kept', () async {
       var polls = 0;

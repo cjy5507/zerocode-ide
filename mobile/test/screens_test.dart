@@ -838,6 +838,59 @@ void main() {
     expect(find.byType(BottomSheet), findsNothing);
   });
 
+  testWidgets('Google signs in with ZeroCode\'s client on any phone and a build without its secret says so; '
+      'the person\'s own client goes with its secret; ChatGPT signs in once turned on', (tester) async {
+    final words = Words('ko');
+    final flows = _SignInFlows();
+    final rig = Rig(
+      saved: {PairingStore.key: savedRecord()},
+      direct: (vault) => DirectAssistantService(store: OAuthCredentialStore(vault), flows: flows),
+    );
+    await rig.controller.start();
+    await pumpApp(tester, rig, locale: const Locale('ko'));
+    await tester.tap(find.byKey(const Key('route-badge')));
+    await slide(tester);
+    await tester.ensureVisible(find.byKey(const Key('direct-googleGemini')));
+    await tester.pump();
+    await tester.tap(find.byKey(const Key('direct-googleGemini')));
+    await slide(tester);
+
+    await tester.tap(find.byKey(const Key('direct-google')));
+    await tester.pump();
+    await tester.pump();
+    expect(find.text(words('direct.noGoogleClient')), findsOneWidget);
+    expect(flows.asked, isEmpty);
+
+    for (final (key, text) in [
+      ('direct-client-id', '1234-abcd.apps.googleusercontent.com'),
+      ('direct-client-secret', 'own-secret-test'),
+    ]) {
+      await tester.ensureVisible(find.byKey(Key(key)));
+      await tester.pump();
+      await tester.enterText(find.byKey(Key(key)), text);
+    }
+    await tester.ensureVisible(find.byKey(const Key('direct-google')));
+    await tester.pump();
+    await tester.tap(find.byKey(const Key('direct-google')));
+    await slide(tester);
+    expect(flows.asked, [('1234-abcd.apps.googleusercontent.com', 'own-secret-test')]);
+    expect(rig.controller.direct!.credentials[DirectProvider.googleGemini]!.project, 'proj-test-1');
+    expect(find.byType(BottomSheet), findsNothing);
+
+    await tester.ensureVisible(find.byKey(const Key('direct-openAiApi')));
+    await tester.pump();
+    await tester.tap(find.byKey(const Key('direct-openAiApi')));
+    await slide(tester);
+    expect(find.byKey(const Key('direct-chatgpt')), findsNothing, reason: 'off until the person turns it on');
+    await tester.tap(find.byKey(const Key('direct-device-on')));
+    await tester.pump();
+    await tester.tap(find.byKey(const Key('direct-chatgpt')));
+    await slide(tester);
+    expect(tester.takeException(), isNull);
+    expect(rig.controller.direct!.credentials[DirectProvider.openAiApi]!.accountId, 'acc-test-1');
+    expect(find.byType(BottomSheet), findsNothing);
+  });
+
   testWidgets('a build with no phone assistant keeps the start and paired screens as they were', (tester) async {
     final rig = Rig(saved: {PairingStore.key: savedRecord()});
     await rig.controller.start();
@@ -850,6 +903,39 @@ void main() {
     await pumpApp(tester, fresh);
     expect(find.byKey(const Key('start-direct')), findsNothing);
   });
+}
+
+/// A build without the Google secret: the built-in sign-in refuses as the real
+/// one does, while the person's own client and ChatGPT sign in at once.
+class _SignInFlows extends OAuthFlows {
+  _SignInFlows() : super(googleSecret: '');
+
+  final asked = <(String, String)>[];
+
+  @override
+  Future<OAuthCredential> google({String clientId = '', String clientSecret = ''}) async {
+    if (clientId.trim().isEmpty) return super.google(clientId: clientId, clientSecret: clientSecret);
+    asked.add((clientId, clientSecret));
+    return OAuthCredential(
+      provider: DirectProvider.googleGemini,
+      accessToken: 'ya-test',
+      refreshToken: 'rt-test',
+      expiresAtMs: 9,
+      clientId: clientId.trim(),
+      clientSecret: clientSecret,
+      scopes: googleCodeAssistScopes,
+      project: 'proj-test-1',
+    );
+  }
+
+  @override
+  Future<OAuthCredential> openAi() async => const OAuthCredential(
+    provider: DirectProvider.openAiApi,
+    accessToken: 'at-test',
+    refreshToken: 'rt-test',
+    expiresAtMs: 9,
+    accountId: 'acc-test-1',
+  );
 }
 
 /// OpenAI's device code without OpenAI: one code, and a wait the test ends.

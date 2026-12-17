@@ -10,7 +10,10 @@ import 'store.dart';
 
 /// The phone's own AI sign-ins, each the phone's alone: nothing here is ever
 /// copied from the paired PC, whose rotating refresh tokens would break the
-/// moment two clients used one. `claude.ai` consumer sign-in is not offered.
+/// moment two clients used one. ChatGPT and Google sign in as ZeroCode's own
+/// do (`openai_oauth.rs`, `google_login.rs`, `gemini_code_assist.rs`).
+/// `claude.ai` consumer sign-in is not offered: ZeroCode has none of its own
+/// (`sign_in.rs`) and leaves it to the `claude` CLI on the PC.
 enum DirectProvider {
   openRouter('direct:openrouter', 'OpenRouter', 'openrouter/auto'),
   googleGemini('direct:gemini', 'Gemini', 'gemini-3.8-flash'),
@@ -38,9 +41,64 @@ const signInDone = '$appScheme://oauth/done';
 
 const googleGeminiScope = 'https://www.googleapis.com/auth/generative-language.retriever';
 
-/// The Codex CLI's public client at OpenAI (codex-rs/login): the device-code
-/// sign-in borrows it, so it opens only when the person turns it on.
+/// The Codex CLI's public PKCE client at OpenAI, no secret (`openai_oauth.rs`):
+/// the ChatGPT sign-ins borrow it, so they open only when the person turns
+/// them on.
 const openAiCodexClient = 'app_EMoamEEZ73f0CkXaXp7hrann';
+const openAiScopes = 'openid profile email offline_access';
+
+/// The `id_token` claim that holds the ChatGPT account.
+const openAiAuthClaim = 'https://api.openai.com/auth';
+
+/// Antigravity's installed-app client, the one ZeroCode signs in with
+/// (`google_login.rs` CLIENT_ID).
+const googleClientId = '1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com';
+
+/// Its secret is given to the build, never written here
+/// (`--dart-define=ZEROCODE_GOOGLE_OAUTH_CLIENT_SECRET=…`, the name ZeroCode's
+/// builds read). A build without it has no built-in Google client.
+const googleBuildSecret = String.fromEnvironment('ZEROCODE_GOOGLE_OAUTH_CLIENT_SECRET');
+
+/// `gemini_code_assist.rs` GEMINI_CODE_ASSIST_SCOPES: what any client asks.
+const googleCodeAssistScopes = [
+  'https://www.googleapis.com/auth/cloud-platform',
+  'https://www.googleapis.com/auth/userinfo.email',
+  'https://www.googleapis.com/auth/userinfo.profile',
+  'https://www.googleapis.com/auth/cclog',
+  'https://www.googleapis.com/auth/experimentsandconfigs',
+];
+
+/// The agent scope the built-in client asks for besides (`google_login.rs`).
+const googleAgentScope = 'https://www.googleapis.com/auth/aicode';
+
+/// `gemini_code_assist.rs` client_metadata(): `PLATFORM_UNSPECIFIED`, as it
+/// says for a host outside its list; the backend refuses an invented value.
+const codeAssistMetadata = {'ideType': 'ANTIGRAVITY', 'platform': 'PLATFORM_UNSPECIFIED', 'pluginType': 'GEMINI'};
+
+/// The Antigravity identity every Code Assist request carries
+/// (`gemini_code_assist.rs` antigravity_headers).
+Map<String, String> codeAssistHeaders(String accessToken) => {
+  'authorization': 'Bearer $accessToken',
+  'user-agent': 'antigravity/cli/1.4.12 darwin/arm64',
+  'x-goog-api-client': 'google-cloud-sdk vscode_cloudshelleditor/0.1',
+  'client-metadata': jsonEncode(codeAssistMetadata),
+};
+
+/// The ChatGPT account an `id_token` names, read from its payload
+/// (`openai_oauth.rs` account_id_from_id_token). The signature is not
+/// checked: the token just came over TLS from the token endpoint.
+String? chatGptAccountId(Object? idToken) {
+  final parts = idToken is String ? idToken.split('.') : const <String>[];
+  if (parts.length < 2) return null;
+  try {
+    final claims = jsonDecode(utf8.decode(base64Url.decode(base64Url.normalize(parts[1]))));
+    final auth = claims is Map ? claims[openAiAuthClaim] : null;
+    final id = auth is Map ? auth['chatgpt_account_id'] : null;
+    return id is String && id.isNotEmpty ? id : null;
+  } on FormatException {
+    return null;
+  }
+}
 
 /// A device code OpenAI handed out: the person types [userCode] at
 /// [OAuthFlows.openAiVerification] while the phone waits.
@@ -67,8 +125,8 @@ class SignInCancel {
 class OAuthError implements Exception {
   const OAuthError(this.code, [this.status]);
 
-  /// cancelled, state, denied, timeout, client, invalid_grant, cooling,
-  /// retired, http, network.
+  /// cancelled, state, denied, timeout, no-client, ineligible, invalid_grant,
+  /// cooling, retired, http, network.
   final String code;
   final int? status;
 
@@ -134,8 +192,11 @@ class OAuthCredential {
     this.refreshToken,
     this.expiresAtMs,
     this.clientId,
+    this.clientSecret,
     this.scopes = const [],
     this.model,
+    this.accountId,
+    this.project,
   });
 
   final DirectProvider provider;
@@ -145,33 +206,58 @@ class OAuthCredential {
 
   /// The Google client that issued the tokens, which also refreshes them.
   final String? clientId;
+
+  /// The person's own Google client's secret, when it has one; the built-in
+  /// client's is the build's and never stored.
+  final String? clientSecret;
   final List<String> scopes;
   final String? model;
 
+  /// The ChatGPT account, sent as `chatgpt-account-id`.
+  final String? accountId;
+
+  /// The Code Assist project the Google account answered with.
+  final String? project;
+
   bool get isOAuth => refreshToken != null || expiresAtMs != null;
+
+  /// A Google sign-in that reaches Code Assist, as ZeroCode's does; an
+  /// older one with the Generative Language scope keeps that road.
+  bool get isCodeAssist => provider == DirectProvider.googleGemini && scopes.contains(googleCodeAssistScopes.first);
   String get modelOrDefault => model?.trim().isNotEmpty == true ? model!.trim() : provider.defaultModel;
 
   /// A minute before it runs out, as the PC's providers refresh.
   bool expiresSoon(int nowMs) => expiresAtMs != null && nowMs >= expiresAtMs! - 60 * 1000;
 
-  OAuthCredential copyWith({String? accessToken, String? refreshToken, int? expiresAtMs, String? model}) =>
-      OAuthCredential(
-        provider: provider,
-        accessToken: accessToken ?? this.accessToken,
-        refreshToken: refreshToken ?? this.refreshToken,
-        expiresAtMs: expiresAtMs ?? this.expiresAtMs,
-        clientId: clientId,
-        scopes: scopes,
-        model: model ?? this.model,
-      );
+  OAuthCredential copyWith({
+    String? accessToken,
+    String? refreshToken,
+    int? expiresAtMs,
+    String? model,
+    String? project,
+  }) => OAuthCredential(
+    provider: provider,
+    accessToken: accessToken ?? this.accessToken,
+    refreshToken: refreshToken ?? this.refreshToken,
+    expiresAtMs: expiresAtMs ?? this.expiresAtMs,
+    clientId: clientId,
+    clientSecret: clientSecret,
+    scopes: scopes,
+    model: model ?? this.model,
+    accountId: accountId,
+    project: project ?? this.project,
+  );
 
   Map<String, dynamic> toJson() => {
     'accessToken': accessToken,
     'refreshToken': ?refreshToken,
     'expiresAtMs': ?expiresAtMs,
     'clientId': ?clientId,
+    'clientSecret': ?clientSecret,
     if (scopes.isNotEmpty) 'scopes': scopes,
     'model': ?model,
+    'accountId': ?accountId,
+    'project': ?project,
   };
 
   static OAuthCredential? fromJson(DirectProvider provider, Object? json) {
@@ -185,11 +271,14 @@ class OAuthCredential {
       refreshToken: text('refreshToken'),
       expiresAtMs: json['expiresAtMs'] is int ? json['expiresAtMs'] as int : null,
       clientId: text('clientId'),
+      clientSecret: text('clientSecret'),
       scopes: [
         for (final scope in json['scopes'] is List ? json['scopes'] as List : const [])
           if (scope is String) scope,
       ],
       model: text('model'),
+      accountId: text('accountId'),
+      project: text('project'),
     );
   }
 }
@@ -312,6 +401,9 @@ class OAuthEndpoints {
     this.googleToken = 'https://oauth2.googleapis.com/token',
     this.googleRevoke = 'https://oauth2.googleapis.com/revoke',
     this.openAiIssuer = 'https://auth.openai.com',
+    this.openAiCallbackPort = 1455,
+    this.googleCallbackPort = 51121,
+    this.codeAssist = 'https://daily-cloudcode-pa.googleapis.com/v1internal',
   });
 
   final String openRouterAuth;
@@ -320,12 +412,14 @@ class OAuthEndpoints {
   final String googleToken;
   final String googleRevoke;
   final String openAiIssuer;
-}
 
-/// The reverse client id scheme of a Google iOS client id.
-String? googleScheme(String clientId) {
-  final match = RegExp(r'^([A-Za-z0-9-]+)\.apps\.googleusercontent\.com$').firstMatch(clientId.trim());
-  return match == null ? null : 'com.googleusercontent.apps.${match[1]}';
+  /// The loopback seats the two borrowed clients are registered for: fixed,
+  /// so the provider accepts the redirect.
+  final int openAiCallbackPort;
+  final int googleCallbackPort;
+
+  /// The Code Assist backend Antigravity calls (`gemini_code_assist.rs`).
+  final String codeAssist;
 }
 
 /// The sign-ins themselves. Codes, verifiers and tokens stay in this process
@@ -336,6 +430,7 @@ class OAuthFlows {
     this.endpoints = const OAuthEndpoints(),
     this.callbackTimeout = const Duration(seconds: 180),
     this.deviceTimeout = const Duration(minutes: 15),
+    this.googleSecret = googleBuildSecret,
     Random? random,
     int Function()? nowMs,
     Future<void> Function(Duration)? sleep,
@@ -347,19 +442,28 @@ class OAuthFlows {
   final OAuthEndpoints endpoints;
   final Duration callbackTimeout;
 
+  /// The built-in Google client's secret: this build's, or a test's.
+  final String googleSecret;
+
   /// How long a device code stays good, as the Codex CLI waits for it.
   final Duration deviceTimeout;
   final Random _random;
   final int Function() _nowMs;
   final Future<void> Function(Duration) _sleep;
 
-  /// OpenRouter's PKCE sign-in through a one-request loopback listener:
-  /// the auth sheet comes back to `127.0.0.1`, the listener checks `state`,
-  /// takes the code, and sends the sheet on to [signInDone] so it closes.
-  Future<OAuthCredential> openRouter() async {
-    final pkce = PkcePair.generate(_random);
-    final state = randomToken(16, _random);
-    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+  /// One sign-in through a one-request loopback listener on [port] (0: any
+  /// free one): the auth sheet comes back to `http://[host]:<port>[path]`,
+  /// the listener checks [state], takes the code, and sends the sheet on to
+  /// [signInDone] so it closes. [page] builds the auth page from that
+  /// redirect; the code comes back with it, for the exchange.
+  Future<(String, String)> _loopback({
+    required int port,
+    required String host,
+    required String path,
+    required String state,
+    required Uri Function(String redirect) page,
+  }) async {
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, port);
     final code = Completer<String>();
     // Only the first callback counts, claimed before anything is awaited; a
     // browser gone, or a server closed by the timeout, fails only its reply.
@@ -372,7 +476,7 @@ class OAuthFlows {
 
     try {
       server.listen((request) async {
-        if (request.uri.path != '/callback' || handled) {
+        if (request.uri.path != path || handled) {
           request.response.statusCode = HttpStatus.notFound;
           await answer(request.response);
           return;
@@ -394,29 +498,123 @@ class OAuthFlows {
         }
         unawaited(server.close());
       });
-      final callback = Uri(scheme: 'http', host: '127.0.0.1', port: server.port, path: '/callback');
-      final auth = Uri.parse(endpoints.openRouterAuth).replace(
+      final redirect = 'http://$host:${server.port}$path';
+      unawaited(
+        launcher
+            .authorize(page(redirect), callbackScheme: appScheme)
+            .then(
+              (_) {},
+              onError: (Object error) {
+                if (!code.isCompleted) code.completeError(error is OAuthError ? error : const OAuthError('cancelled'));
+              },
+            ),
+      );
+      final got = await code.future.timeout(callbackTimeout, onTimeout: () => throw const OAuthError('timeout'));
+      return (got, redirect);
+    } finally {
+      await server.close(force: true);
+    }
+  }
+
+  /// OpenRouter's PKCE sign-in, its sheet coming back to `127.0.0.1`.
+  Future<OAuthCredential> openRouter() async {
+    final pkce = PkcePair.generate(_random);
+    final state = randomToken(16, _random);
+    final (code, _) = await _loopback(
+      port: 0,
+      host: '127.0.0.1',
+      path: '/callback',
+      state: state,
+      page: (redirect) => Uri.parse(endpoints.openRouterAuth).replace(
         queryParameters: {
-          'callback_url': '$callback',
+          'callback_url': redirect,
           'code_challenge': pkce.challenge,
           'code_challenge_method': 'S256',
           'state': state,
           'key_label': 'ZeroIDE Mobile',
         },
-      );
-      unawaited(
-        launcher.authorize(auth, callbackScheme: appScheme).then(
-          (_) {},
-          onError: (Object error) {
-            if (!code.isCompleted) code.completeError(error is OAuthError ? error : const OAuthError('cancelled'));
-          },
-        ),
-      );
-      final got = await code.future.timeout(callbackTimeout, onTimeout: () => throw const OAuthError('timeout'));
-      return openRouterExchange(got, pkce);
-    } finally {
-      await server.close(force: true);
-    }
+      ),
+    );
+    return openRouterExchange(code, pkce);
+  }
+
+  /// ChatGPT Plus/Pro sign-in as ZeroCode makes it (`openai_oauth.rs`): the
+  /// Codex CLI's public PKCE client on `localhost:1455/auth/callback`, with
+  /// the authorize parameters the Codex client adds. The tokens go to the
+  /// ChatGPT backend, billed to the subscription.
+  Future<OAuthCredential> openAi() async {
+    final pkce = PkcePair.generate(_random);
+    final state = randomToken(16, _random);
+    final (code, redirect) = await _loopback(
+      port: endpoints.openAiCallbackPort,
+      host: 'localhost',
+      path: '/auth/callback',
+      state: state,
+      page: (redirect) => Uri.parse('${endpoints.openAiIssuer}/oauth/authorize').replace(
+        queryParameters: {
+          'response_type': 'code',
+          'client_id': openAiCodexClient,
+          'redirect_uri': redirect,
+          'scope': openAiScopes,
+          'state': state,
+          'code_challenge': pkce.challenge,
+          'code_challenge_method': 'S256',
+          'codex_cli_simplified_flow': 'true',
+          'id_token_add_organizations': 'true',
+          'originator': 'codex_cli_rs',
+        },
+      ),
+    );
+    final (status, value) = await _send(
+      Uri.parse('${endpoints.openAiIssuer}/oauth/token'),
+      form: {
+        'grant_type': 'authorization_code',
+        'code': code,
+        'redirect_uri': redirect,
+        'client_id': openAiCodexClient,
+        'code_verifier': pkce.verifier,
+      },
+    );
+    return _openAiCredential(status, value, null);
+  }
+
+  Future<OAuthCredential> refreshOpenAi(OAuthCredential current) async {
+    final (status, value) = await _send(
+      Uri.parse('${endpoints.openAiIssuer}/oauth/token'),
+      form: {
+        'grant_type': 'refresh_token',
+        'refresh_token': current.refreshToken ?? '',
+        'client_id': openAiCodexClient,
+      },
+    );
+    return _openAiCredential(status, value, current);
+  }
+
+  /// A refresh that omits the refresh token or the `id_token` keeps the ones
+  /// before, as `into_tokens` does.
+  OAuthCredential _openAiCredential(int status, Object? value, OAuthCredential? before) {
+    final body = value is Map ? value : const {};
+    if (status != 200) throw OAuthError(_spent(body) ? 'invalid_grant' : 'http', status);
+    final access = body['access_token'];
+    if (access is! String || access.isEmpty) throw OAuthError('http', status);
+    final seconds = body['expires_in'] is int ? body['expires_in'] as int : 3600;
+    return OAuthCredential(
+      provider: DirectProvider.openAiApi,
+      accessToken: access,
+      refreshToken: body['refresh_token'] is String ? body['refresh_token'] as String : before?.refreshToken,
+      expiresAtMs: _nowMs() + seconds * 1000,
+      scopes: body['scope'] is String ? (body['scope'] as String).split(' ') : before?.scopes ?? const [],
+      model: before?.model,
+      accountId: chatGptAccountId(body['id_token']) ?? before?.accountId,
+    );
+  }
+
+  /// Whether the provider refused the refresh token itself: OAuth's
+  /// `invalid_grant`, or OpenAI's `refresh_token_*` codes.
+  static bool _spent(Map<dynamic, dynamic> body) {
+    final error = body['error'];
+    final code = error is Map ? error['code'] : error;
+    return code == 'invalid_grant' || (code is String && code.startsWith('refresh_token_'));
   }
 
   /// OpenRouter's headless mode: no callback, and the page shows a code the
@@ -426,7 +624,7 @@ class OAuthFlows {
   ).replace(queryParameters: {'code_challenge': pkce.challenge, 'code_challenge_method': 'S256', 'key_label': 'ZeroIDE Mobile'});
 
   Future<OAuthCredential> openRouterExchange(String code, PkcePair pkce) async {
-    final (status, value) = await _post(
+    final (status, value) = await _send(
       Uri.parse(endpoints.openRouterKeys),
       json: {'code': code.trim(), 'code_verifier': pkce.verifier, 'code_challenge_method': 'S256'},
     );
@@ -435,78 +633,155 @@ class OAuthFlows {
     return OAuthCredential(provider: DirectProvider.openRouter, accessToken: key);
   }
 
-  /// Google's PKCE sign-in with the person's own iOS client id, which
-  /// carries no secret. The auth session returns to its reverse scheme.
-  Future<OAuthCredential> google({required String clientId}) async {
-    final id = clientId.trim();
-    final scheme = googleScheme(id);
-    if (scheme == null) throw const OAuthError('client');
+  /// Google's sign-in as ZeroCode makes it (`resolve_client` in
+  /// `gemini_code_assist.rs`, `Flow` in `google_login.rs`). A client id the
+  /// person enters is their own Desktop client, sent with its own secret or
+  /// none, never the built-in one, on any loopback port. With none entered,
+  /// Antigravity's client and this build's secret sign in on the
+  /// `localhost:51121/oauth-callback` seat it is registered for; a build
+  /// given no secret says so before any page opens. Then the account's Code
+  /// Assist project is resolved, and the sign-in fails without one.
+  Future<OAuthCredential> google({String clientId = '', String clientSecret = ''}) async {
+    final own = clientId.trim();
+    final secret = own.isEmpty ? googleSecret.trim() : clientSecret.trim();
+    if (own.isEmpty && secret.isEmpty) throw const OAuthError('no-client');
+    final id = own.isEmpty ? googleClientId : own;
+    final scopes = [...googleCodeAssistScopes, if (own.isEmpty) googleAgentScope];
     final pkce = PkcePair.generate(_random);
     final state = randomToken(16, _random);
-    final redirect = '$scheme:/oauth2redirect';
-    final auth = Uri.parse(endpoints.googleAuth).replace(
-      queryParameters: {
-        'client_id': id,
-        'redirect_uri': redirect,
-        'response_type': 'code',
-        'scope': googleGeminiScope,
-        'code_challenge': pkce.challenge,
-        'code_challenge_method': 'S256',
-        'state': state,
-      },
+    final (code, redirect) = await _loopback(
+      port: own.isEmpty ? endpoints.googleCallbackPort : 0,
+      // The built-in client is registered for exactly this spelling.
+      host: own.isEmpty ? 'localhost' : '127.0.0.1',
+      path: own.isEmpty ? '/oauth-callback' : '/callback',
+      state: state,
+      page: (redirect) => Uri.parse(endpoints.googleAuth).replace(
+        queryParameters: {
+          'response_type': 'code',
+          'client_id': id,
+          'redirect_uri': redirect,
+          'scope': scopes.join(' '),
+          'state': state,
+          'code_challenge': pkce.challenge,
+          'code_challenge_method': 'S256',
+          // A refresh token, also on a repeat sign-in.
+          'access_type': 'offline',
+          'prompt': 'consent',
+        },
+      ),
     );
-    final back = await launcher.authorize(auth, callbackScheme: scheme);
-    if (back.scheme != scheme) throw const OAuthError('state');
-    final asked = back.queryParameters;
-    if (asked['state'] != state) throw const OAuthError('state');
-    final code = asked['code'];
-    if (code == null || code.isEmpty) throw const OAuthError('denied');
-    final (status, value) = await _post(
+    final (status, value) = await _send(
       Uri.parse(endpoints.googleToken),
       form: {
-        'client_id': id,
-        'code': code,
-        'code_verifier': pkce.verifier,
         'grant_type': 'authorization_code',
+        'code': code,
         'redirect_uri': redirect,
+        'client_id': id,
+        if (secret.isNotEmpty) 'client_secret': secret,
+        'code_verifier': pkce.verifier,
       },
     );
-    return _googleCredential(status, value, id, null);
+    final signedIn = _googleCredential(
+      status,
+      value,
+      OAuthCredential(
+        provider: DirectProvider.googleGemini,
+        accessToken: '',
+        clientId: id,
+        clientSecret: own.isEmpty || secret.isEmpty ? null : secret,
+        scopes: scopes,
+      ),
+    );
+    // A login that cannot be renewed is refused, as ZeroCode refuses it.
+    if (signedIn.refreshToken == null) throw OAuthError('http', status);
+    return signedIn.copyWith(project: await codeAssistProject(signedIn.accessToken));
   }
 
   Future<OAuthCredential> refreshGoogle(OAuthCredential current) async {
-    final (status, value) = await _post(
+    final secret = current.clientId == googleClientId ? googleSecret.trim() : current.clientSecret ?? '';
+    if (current.clientId == googleClientId && secret.isEmpty) throw const OAuthError('no-client');
+    final (status, value) = await _send(
       Uri.parse(endpoints.googleToken),
-      form: {'client_id': current.clientId ?? '', 'refresh_token': current.refreshToken ?? '', 'grant_type': 'refresh_token'},
+      form: {
+        'client_id': current.clientId ?? '',
+        if (secret.isNotEmpty) 'client_secret': secret,
+        'refresh_token': current.refreshToken ?? '',
+        'grant_type': 'refresh_token',
+      },
     );
-    return _googleCredential(status, value, current.clientId, current);
+    return _googleCredential(status, value, current);
   }
 
-  OAuthCredential _googleCredential(int status, Object? value, String? clientId, OAuthCredential? before) {
+  /// Google omits the refresh token and the scope when they do not change,
+  /// so [before]'s are kept.
+  OAuthCredential _googleCredential(int status, Object? value, OAuthCredential before) {
     final body = value is Map ? value : const {};
-    if (status != 200) throw OAuthError(body['error'] == 'invalid_grant' ? 'invalid_grant' : 'http', status);
+    if (status != 200) throw OAuthError(_spent(body) ? 'invalid_grant' : 'http', status);
     final access = body['access_token'];
     if (access is! String || access.isEmpty) throw OAuthError('http', status);
     final seconds = body['expires_in'] is int ? body['expires_in'] as int : 3600;
-    final refresh = body['refresh_token'] is String ? body['refresh_token'] as String : before?.refreshToken;
-    final scope = body['scope'] is String ? (body['scope'] as String).split(' ') : before?.scopes ?? const [];
     return OAuthCredential(
       provider: DirectProvider.googleGemini,
       accessToken: access,
-      refreshToken: refresh,
+      refreshToken: body['refresh_token'] is String ? body['refresh_token'] as String : before.refreshToken,
       expiresAtMs: _nowMs() + seconds * 1000,
-      clientId: clientId,
-      scopes: scope,
-      model: before?.model,
+      clientId: before.clientId,
+      clientSecret: before.clientSecret,
+      scopes: body['scope'] is String ? (body['scope'] as String).split(' ') : before.scopes,
+      model: before.model,
+      project: before.project,
     );
   }
+
+  /// The account's Code Assist project, asked as ZeroCode's `setup_user`
+  /// asks: `loadCodeAssist`, then `onboardUser` onto the free tier, polled
+  /// every five seconds while it runs. An account with neither is refused.
+  Future<String> codeAssistProject(String accessToken) async {
+    final headers = codeAssistHeaders(accessToken);
+    final (status, load) = await _send(
+      Uri.parse('${endpoints.codeAssist}:loadCodeAssist'),
+      json: {'cloudaicompanionProject': null, 'metadata': codeAssistMetadata},
+      headers: headers,
+    );
+    if (status != 200 || load is! Map) throw OAuthError('http', status);
+    if (load['currentTier'] != null) {
+      final project = load['cloudaicompanionProject'];
+      if (project is String && project.isNotEmpty) return project;
+      throw const OAuthError('ineligible');
+    }
+    final tiers = load['allowedTiers'] is List ? (load['allowedTiers'] as List).whereType<Map>() : const <Map>[];
+    final tier = tiers.where((one) => one['isDefault'] == true).firstOrNull ?? tiers.firstOrNull;
+    // Any other tier needs a project the person names, which the phone has no place for.
+    if (tier?['id'] != 'free-tier') throw const OAuthError('ineligible');
+    var (onboarded, operation) = await _send(
+      Uri.parse('${endpoints.codeAssist}:onboardUser'),
+      json: {'tierId': 'free-tier', 'cloudaicompanionProject': null, 'metadata': codeAssistMetadata},
+      headers: headers,
+    );
+    for (var polls = 0; polls < 12 && onboarded == 200 && operation is Map && operation['done'] != true; polls++) {
+      final name = operation['name'];
+      if (name is! String) break;
+      await _sleep(const Duration(seconds: 5));
+      (onboarded, operation) = await _send(Uri.parse('${endpoints.codeAssist}/$name'), get: true, headers: headers);
+    }
+    if (onboarded != 200) throw OAuthError('http', onboarded);
+    final response = operation is Map ? operation['response'] : null;
+    final project = response is Map ? response['cloudaicompanionProject'] : null;
+    final id = project is Map ? project['id'] : null;
+    if (id is String && id.isNotEmpty) return id;
+    throw const OAuthError('ineligible');
+  }
+
+  /// Renews [current] with the provider that issued it.
+  Future<OAuthCredential> refresh(OAuthCredential current) =>
+      current.provider == DirectProvider.openAiApi ? refreshOpenAi(current) : refreshGoogle(current);
 
   /// Where the person types a device code.
   Uri get openAiVerification => Uri.parse('${endpoints.openAiIssuer}/codex/device');
 
   /// Asks OpenAI for a device code, as `codex login --device-auth` does.
   Future<DeviceCode> openAiDeviceCode() async {
-    final (status, value) = await _post(
+    final (status, value) = await _send(
       Uri.parse('${endpoints.openAiIssuer}/api/accounts/deviceauth/usercode'),
       json: {'client_id': openAiCodexClient},
     );
@@ -531,7 +806,7 @@ class OAuthFlows {
     Map<dynamic, dynamic> grant;
     while (true) {
       if (cancel.isCancelled) throw const OAuthError('cancelled');
-      final (status, value) = await _post(
+      final (status, value) = await _send(
         Uri.parse('$issuer/api/accounts/deviceauth/token'),
         json: {'device_auth_id': device.id, 'user_code': device.userCode},
       );
@@ -548,7 +823,7 @@ class OAuthFlows {
     final code = grant['authorization_code'];
     final verifier = grant['code_verifier'];
     if (code is! String || verifier is! String) throw const OAuthError('http', 200);
-    final (status, tokens) = await _post(
+    final (status, tokens) = await _send(
       Uri.parse('$issuer/oauth/token'),
       form: {
         'grant_type': 'authorization_code',
@@ -560,7 +835,7 @@ class OAuthFlows {
     );
     final idToken = tokens is Map ? tokens['id_token'] : null;
     if (status != 200 || idToken is! String) throw OAuthError('http', status);
-    final (keyStatus, key) = await _post(
+    final (keyStatus, key) = await _send(
       Uri.parse('$issuer/oauth/token'),
       form: {
         'grant_type': 'urn:ietf:params:oauth:grant-type:token-exchange',
@@ -580,17 +855,27 @@ class OAuthFlows {
   Future<void> revoke(OAuthCredential credential) async {
     if (credential.provider != DirectProvider.googleGemini) return;
     try {
-      await _post(Uri.parse(endpoints.googleRevoke), form: {'token': credential.refreshToken ?? credential.accessToken});
+      await _send(Uri.parse(endpoints.googleRevoke), form: {'token': credential.refreshToken ?? credential.accessToken});
     } catch (_) {}
   }
 
-  Future<(int, Object?)> _post(Uri uri, {Map<String, String>? form, Object? json}) async {
+  /// One POST with a form or JSON body, or a GET; never a token in an error.
+  Future<(int, Object?)> _send(
+    Uri uri, {
+    Map<String, String>? form,
+    Object? json,
+    Map<String, String> headers = const {},
+    bool get = false,
+  }) async {
     final client = HttpClient()..connectionTimeout = const Duration(seconds: 20);
     try {
-      final request = await client.postUrl(uri);
+      final request = await (get ? client.getUrl(uri) : client.postUrl(uri));
       // A redirect never carries a code or a token to another host.
       request.followRedirects = false;
-      if (form != null) {
+      headers.forEach(request.headers.set);
+      if (get) {
+        // No body.
+      } else if (form != null) {
         request.headers.contentType = ContentType('application', 'x-www-form-urlencoded', charset: 'utf-8');
         request.write(Uri(queryParameters: form).query);
       } else {
