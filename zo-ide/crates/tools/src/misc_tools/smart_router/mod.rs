@@ -56,6 +56,9 @@ mod turn_reads;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use agent_tool::{
+    attachments_of as jev_attachments_of, decide_with_media as jev_decide_with_media, judgment_reads_media,
+};
 pub use agent_tool::{
     agent_tool_path, decide as jev_decide, AgentToolRow, JevAnswer, JevCaller, JevInvalid,
     JevQuestion, JevShape, JevVerdict, ScoredItem, AGENT_TOOL_FILE, AGENT_TOOL_OUTCOME_ANSWERED,

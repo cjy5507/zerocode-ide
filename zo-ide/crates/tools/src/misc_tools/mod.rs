@@ -224,7 +224,9 @@ pub(crate) struct SendToUserInput {
 /// `Jev`'s input (t-6040): which of the three questions, the question itself,
 /// and the parts each shape reads — `context` for `ask` and `choose`,
 /// `options` for `choose`, `levels` and `items` for `score`. The check is the
-/// seat's own ([`JevQuestion::new`]), the same one `zo jev` runs.
+/// seat's own ([`JevQuestion::new`]), the same one `zo jev` runs. Any shape
+/// may attach workspace files and say how closely to read them (t-193369),
+/// for a provider that reads media.
 #[derive(Debug, Deserialize)]
 pub(crate) struct JevInput {
     pub shape: JevShape,
@@ -237,6 +239,10 @@ pub(crate) struct JevInput {
     pub levels: Vec<String>,
     #[serde(default)]
     pub items: Vec<String>,
+    #[serde(default)]
+    pub attachments: Vec<String>,
+    #[serde(default)]
+    pub resolution: Option<String>,
 }
 
 /// `PushNotification`'s input — Claude Code's shape verbatim: a message and
@@ -833,7 +839,15 @@ pub(crate) fn run_jev(input: &JevInput, ctx: &ToolContext) -> Result<String, Too
         &input.items,
     )
     .map_err(|refused| ToolError::InvalidInput(refused.0))?;
-    to_pretty_json(jev_decide(&tool_cwd(ctx), JevCaller::Tool, &question))
+    let cwd = tool_cwd(ctx);
+    let attachments = smart_router::jev_attachments_of(
+        &cwd,
+        &input.attachments,
+        input.resolution.as_deref(),
+        !input.attachments.is_empty() && smart_router::judgment_reads_media(),
+    )
+    .map_err(|refused| ToolError::InvalidInput(refused.0))?;
+    to_pretty_json(smart_router::jev_decide_with_media(&cwd, JevCaller::Tool, &question, &attachments))
 }
 
 pub(crate) fn run_skill_load(

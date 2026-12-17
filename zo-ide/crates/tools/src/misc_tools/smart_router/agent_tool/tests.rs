@@ -139,6 +139,181 @@ fn a_question_is_checked_before_anything_leaves() {
     assert_eq!(score(7).candidates(), 7);
 }
 
+/// A workspace holding `files` as `(path, bytes)`, as the filesystem spells it.
+fn workspace_with(files: &[(&str, &[u8])]) -> (tempfile::TempDir, std::path::PathBuf) {
+    let dir = tempfile::tempdir().expect("a workspace");
+    let root = std::fs::canonicalize(dir.path()).expect("the workspace resolved");
+    for (path, bytes) in files {
+        let at = root.join(path);
+        std::fs::create_dir_all(at.parent().expect("a parent")).expect("folders");
+        std::fs::write(at, bytes).expect("a file");
+    }
+    (dir, root)
+}
+
+fn base64_of(bytes: &[u8]) -> String {
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
+const PNG: &[u8] = b"\x89PNG\r\n\x1a\n-a-screenshot";
+
+/// Attached files become media blocks: kind and MIME type from the list,
+/// the bytes in base64, and the resolution asked — `low` when none was —
+/// on every kind but audio, which reads none (t-193369).
+#[test]
+fn attachments_are_read_into_media_blocks_for_a_provider_that_reads_media() {
+    let (_dir, root) =
+        workspace_with(&[("shot.PNG", PNG), ("clip.wav", &b"RIFF-a-clip"[..]), ("docs/spec.pdf", &b"%PDF-1.7"[..])]);
+    let paths = strings(&["shot.PNG", "clip.wav", "docs/spec.pdf"]);
+    let blocks = attachments_of(&root, &paths, Some("medium"), true).expect("read");
+    assert_eq!(
+        blocks,
+        vec![
+            json!({"type": "image", "mime_type": "image/png", "data": base64_of(PNG), "resolution": "medium"}),
+            json!({"type": "audio", "mime_type": "audio/wav", "data": base64_of(b"RIFF-a-clip")}),
+            json!({"type": "document", "mime_type": "application/pdf", "data": base64_of(b"%PDF-1.7"), "resolution": "medium"}),
+        ]
+    );
+    let absolute = vec![root.join("shot.PNG").to_string_lossy().into_owned()];
+    let low = attachments_of(&root, &absolute, None, true).expect("read");
+    assert_eq!(low[0]["resolution"], "low", "low unless asked");
+    assert_eq!(attachments_of(&root, &[], None, false).expect("none"), Vec::<Value>::new());
+}
+
+/// Every reason an attachment cannot go is said before a byte is read or
+/// sent: a provider that reads words only, a path out of the workspace, a
+/// kind the list does not name, an empty, missing or oversized file, too
+/// many files, and a resolution that is not one of the four.
+#[test]
+fn attachments_are_refused_before_anything_leaves() {
+    let outside = tempfile::tempdir().expect("another folder");
+    let stray = std::fs::canonicalize(outside.path()).expect("resolved").join("secret.png");
+    std::fs::write(&stray, PNG).expect("a file outside");
+    let stray = stray.to_string_lossy().into_owned();
+    let big = vec![7_u8; usize::try_from(AGENT_TOOL_ATTACHMENT_BYTES).expect("fits") / 2 + 1];
+    let (_dir, root) = workspace_with(&[
+        ("shot.png", PNG),
+        ("notes.txt", &b"words"[..]),
+        ("table.csv", &b"a,b"[..]),
+        ("empty.png", &b""[..]),
+        ("half-a.png", big.as_slice()),
+        ("half-b.png", big.as_slice()),
+        ("folder.png/inside.png", PNG),
+    ]);
+    let refused = |paths: &[&str], resolution: Option<&str>, multimodal: bool| {
+        attachments_of(&root, &strings(paths), resolution, multimodal).expect_err("refused").0
+    };
+    assert!(refused(&["shot.png"], None, false).contains("reads words only"));
+    assert_eq!(refused(&["../secret.png"], None, true), "attachments[0] is outside the workspace");
+    assert_eq!(
+        refused(&["shot.png", stray.as_str()], None, true),
+        "attachments[1] is outside the workspace"
+    );
+    assert_eq!(
+        refused(&["notes.txt"], None, true),
+        "attachments[0] is not an image, PDF, audio or video file Jev reads"
+    );
+    assert_eq!(
+        refused(&["table.csv"], None, true),
+        "attachments[0] is not an image, PDF, audio or video file Jev reads"
+    );
+    assert_eq!(refused(&["empty.png"], None, true), "attachments[0] is empty");
+    assert_eq!(refused(&["missing.png"], None, true), "attachments[0] is not a readable file");
+    assert_eq!(refused(&["folder.png"], None, true), "attachments[0] is not a readable file");
+    assert_eq!(
+        refused(&["half-a.png", "half-b.png"], None, true),
+        format!("attachments carry at most {AGENT_TOOL_ATTACHMENT_BYTES} bytes together")
+    );
+    let seventeen: Vec<&str> = std::iter::repeat_n("shot.png", 17).collect();
+    assert_eq!(refused(&seventeen, None, true), "attachments takes at most 16 files, not 17");
+    assert!(refused(&["shot.png"], Some("ultra"), true).starts_with("resolution is one of low, medium, high, ultra_high"));
+    assert_eq!(refused(&[], Some("high"), true), "`resolution` reads attachments, and none were given");
+}
+
+/// A link inside the workspace that points out of it is out of it.
+#[cfg(unix)]
+#[test]
+fn an_attachment_linked_out_of_the_workspace_is_refused() {
+    let outside = tempfile::tempdir().expect("another folder");
+    let stray = outside.path().join("secret.png");
+    std::fs::write(&stray, PNG).expect("a file outside");
+    let (_dir, root) = workspace_with(&[]);
+    std::os::unix::fs::symlink(&stray, root.join("inside.png")).expect("a link");
+    std::os::unix::fs::symlink(outside.path(), root.join("away")).expect("a folder link");
+    for path in ["inside.png", "away/secret.png"] {
+        assert_eq!(
+            attachments_of(&root, &strings(&[path]), None, true).expect_err(path).0,
+            "attachments[0] is outside the workspace"
+        );
+    }
+}
+
+/// The default provider reads words only, so it is told before anything
+/// is read, and nothing leaves.
+#[test]
+fn a_provider_that_reads_words_only_refuses_attachments_and_nothing_leaves() {
+    let mock = Mock::serving(200, choice_reply("a", &["yes", "no"], "yes"));
+    let (reads_media, refused) = machine(&AGENT_TOOL, JevMode::On.key(), &mock.base_url, |cwd| {
+        std::fs::write(cwd.join("shot.png"), PNG).expect("a screenshot");
+        let reads_media = judgment_reads_media();
+        (reads_media, attachments_of(cwd, &strings(&["shot.png"]), None, reads_media))
+    });
+    assert!(!reads_media, "the default provider is Jev, which reads words only");
+    assert!(refused.expect_err("refused").0.contains("Google Gemini Decisions"));
+    assert!(mock.requests().is_empty(), "sent {:?}", mock.requests());
+}
+
+/// With Gemini Decisions in the person's settings, a screenshot rides the
+/// one door to the wire beside the words: the request's `input` is the
+/// state's text and then the image, and the answer comes back as any other.
+#[test]
+fn media_rides_the_door_to_a_gemini_decisions_request() {
+    let mock = Mock::serving(
+        200,
+        json!({
+            "answers": {"a": {"type": "choice", "choice": "yes", "probabilities": {"yes": 0.97, "no": 0.03}, "confidence": 0.97}},
+            "usage": {"total_tokens": 300, "total_input_tokens": 300, "total_output_tokens": 0}
+        })
+        .to_string(),
+    );
+    let (verdict, reads_media) = machine(&AGENT_TOOL, JevMode::On.key(), &mock.base_url, |cwd| {
+        let path = runtime::default_config_home().join("settings.json");
+        let mut root: Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).expect("settings")).expect("json");
+        root["smart"][judgment_provider::SETTINGS_KEY] = serde_json::to_value(judgment_provider::Provider {
+            kind: judgment_provider::ProviderKind::Remote,
+            protocol: judgment_provider::Protocol::GeminiDecisions,
+            base_url: format!("{}/v1beta", mock.base_url),
+            model: "gemini-decision-2".to_string(),
+            requires_auth: false,
+            connection: None,
+        })
+        .expect("a provider");
+        std::fs::write(&path, root.to_string()).expect("Gemini Decisions");
+        std::fs::write(cwd.join("shot.png"), PNG).expect("a screenshot");
+        let reads_media = judgment_reads_media();
+        let media = attachments_of(cwd, &strings(&["shot.png"]), None, reads_media).expect("read");
+        (decide_with_media(cwd, JevCaller::Tool, &ask(), &media), reads_media)
+    });
+    assert!(reads_media);
+    assert_eq!(verdict.outcome, AGENT_TOOL_OUTCOME_ANSWERED, "{verdict:?}");
+    assert_eq!(verdict.answer, Some(JevAnswer::Ask { yes: true, p_yes: 0.97, confidence: 0.97 }));
+    let heads = mock.heads();
+    assert!(heads[0].starts_with("POST /v1beta/decisions "), "{heads:?}");
+    let sent: Value = serde_json::from_str(&mock.requests()[0]).expect("a JSON body");
+    assert_eq!(sent["model"], "gemini-decision-2");
+    assert!(sent.get("attachments").is_none() && sent.get("state").is_none(), "{sent}");
+    let input = sent["input"].as_array().expect("Interactions blocks");
+    assert_eq!(input.len(), 2);
+    assert_eq!(input[0]["type"], "text");
+    assert!(input[0]["text"].as_str().is_some_and(|text| text.contains("Does the diff touch the wire?")));
+    assert_eq!(
+        input[1],
+        json!({"type": "image", "mime_type": "image/png", "data": base64_of(PNG), "resolution": "low"})
+    );
+}
+
 /// The seat off is today: nothing leaves, nothing is written, and the
 /// verdict says so in the switch's own word.
 #[test]

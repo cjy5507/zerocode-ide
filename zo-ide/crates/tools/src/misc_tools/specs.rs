@@ -354,7 +354,9 @@ pub(crate) fn tool_specs() -> Vec<ToolSpec> {
                     "context": { "type": "string", "description": "ask/choose: the facts to read first." },
                     "options": { "type": "array", "items": { "type": "string" }, "description": "choose: 2-255 options." },
                     "levels": { "type": "array", "items": { "type": "string" }, "description": "score: 2-10 level descriptions, low to high." },
-                    "items": { "type": "array", "items": { "type": "string" }, "description": "score: the items to grade." }
+                    "items": { "type": "array", "items": { "type": "string" }, "description": "score: the items to grade." },
+                    "attachments": { "type": "array", "items": { "type": "string" }, "maxItems": 16, "description": "Workspace images, PDFs, audio, video (5 MiB in all). Gemini Decisions only." },
+                    "resolution": { "type": "string", "enum": ["low", "medium", "high", "ultra_high"] }
                 },
                 "required": ["shape", "question"],
                 "additionalProperties": false
