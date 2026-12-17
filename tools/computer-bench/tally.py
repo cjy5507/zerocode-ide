@@ -181,6 +181,21 @@ def stages(folder):
     return out
 
 
+def _normalize_wire_model(value):
+    return (value.strip() or None) if isinstance(value, str) else None
+
+
+def _timing_eligible(row):
+    """True when a run is judged (pass or genuine failure, retries included)
+    and free of abort, setup failure, or invalid-run markers."""
+    return (
+        row.get("success") is not None
+        and not row.get("aborted")
+        and not row.get("setup_failed")
+        and not row.get("invalid")
+    )
+
+
 def _valid_ms(value):
     """True for finite, non-boolean, non-negative numbers."""
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value >= 0
@@ -271,10 +286,12 @@ def bench_fields(bench, steps, handoffs, confirms):
     config, and the run's costs.
 
     run_wall_ms comes only from bench-run.json (in bench.py's live lane, agent
-    wall with the clock stopped before oracle; hands lane includes oracle, so
-    lanes stay separate) and is never derived from or merged with oracle stages.
-    first_act_ms uses the first acting step record (failed attempts included)
-    captured after answer arrival, without bridging missing timestamps."""
+    wall from launch to zo exit before oracle; in the hands lane it spans
+    reference steps plus oracle, so hands and live clocks stay distinct and
+    run_wall_ms is never derived from or merged with oracle stages).
+    first_act_ms measures started_at_ms to the first acting step's recorded
+    at_epoch_ms (first act response, failed attempts included — not dispatch or
+    model inference time), without bridging missing timestamps."""
     oracle = bench.get("oracle") or {}
     setup = bench.get("setup") or {}
     exit_ = bench.get("exit") or {}
@@ -292,8 +309,7 @@ def bench_fields(bench, steps, handoffs, confirms):
     run_wall_ms = raw_wall if _valid_ms(raw_wall) else None
     raw_oracle_ms = bench.get("oracle_ms") if bench.get("oracle_ms") is not None else oracle.get("ms")
     oracle_ms = raw_oracle_ms if _valid_ms(raw_oracle_ms) else None
-    wire_model = config.get("wire_model")
-    wire_model = (wire_model.strip() or None) if isinstance(wire_model, str) else None
+    wire_model = _normalize_wire_model(config.get("wire_model"))
     success = None
     if judged:
         success = (bool(oracle.get("pass")) and not model_stop and not exit_.get("timed_out")
@@ -524,11 +540,19 @@ COUNTS = ("off_road", "claim_mismatch", "aborted", "setup_failed", "invalid")
 
 
 def _group_distributions(rows_):
+    eligible = [row for row in rows_ if _timing_eligible(row)]
     return {
-        "first_act_ms": distribution([row.get("first_act_ms") for row in rows_]),
-        "run_wall_ms": distribution([row.get("run_wall_ms") for row in rows_]),
-        "act_gap_ms": distribution([gap for row in rows_ for gap in (row.get("act_gaps_ms") or [])]),
+        "first_act_ms": distribution([row.get("first_act_ms") for row in eligible]),
+        "run_wall_ms": distribution([row.get("run_wall_ms") for row in eligible]),
+        "act_gap_ms": distribution([gap for row in eligible for gap in (row.get("act_gaps_ms") or [])]),
     }
+
+
+def _missing_model_key(known):
+    key = "(missing)"
+    while key in known:
+        key = f"({key})"
+    return key
 
 
 def _model_breakdown(wire_model, rows_):
@@ -541,6 +565,7 @@ def _model_breakdown(wire_model, rows_):
         "passed": passed,
         "success_rate": round(passed / len(judged), 4) if judged else None,
         "aborted": sum(int(row.get("aborted") or 0) for row in rows_),
+        "setup_failed": sum(int(row.get("setup_failed") or 0) for row in rows_),
         "invalid": sum(int(row.get("invalid") or 0) for row in rows_),
         "distributions": _group_distributions(rows_),
     }
@@ -548,8 +573,9 @@ def _model_breakdown(wire_model, rows_):
 
 def summarize(rows, values=None):
     """Per (scenario, lane, config): runs, success over judged runs with its
-    Wilson interval, medians, p50/p95/n distributions, and counts, plus a
-    compact wire-model breakdown when a group mixes wire models or unknown runs.
+    Wilson interval, medians, p50/p95/n timing distributions over eligible
+    judged runs (keeping hands and live clocks distinct), and counts, plus a
+    compact wire-model breakdown when a group mixes wire models or missing runs.
     A group with no judged run has no rate (invalid), never 0."""
     values = values or table()
     z = values["wilson_z"]
@@ -564,9 +590,12 @@ def summarize(rows, values=None):
         judged = [row for row in rows_ if row.get("success") is not None]
         passed = sum(1 for row in judged if row["success"])
         dists = _group_distributions(rows_)
+        by_model = {}
+        for row in rows_:
+            by_model.setdefault(_normalize_wire_model(row.get("wire_model")), []).append(row)
         entry = {
             "scenario": group["scenario"], "lane": group["lane"], "config": group["config"],
-            "wire_models": sorted({row["wire_model"] for row in rows_ if row.get("wire_model")}),
+            "wire_models": sorted(wm for wm in by_model if wm is not None),
             "runs": len(rows_), "judged": len(judged), "passed": passed,
             "success_rate": round(passed / len(judged), 4) if judged else None,
             "wilson": wilson(passed, len(judged), z),
@@ -575,9 +604,13 @@ def summarize(rows, values=None):
             "distributions": dists,
         }
         for name in MEDIANS:
-            seen = [row[name] for row in rows_ if _valid_ms(row.get(name))]
-            entry["median_" + name] = statistics.median(seen) if seen else None
-            entry["n_" + name] = len(seen)
+            if name in dists:
+                entry["median_" + name] = dists[name]["p50"]
+                entry["n_" + name] = dists[name]["n"]
+            else:
+                seen = [row[name] for row in rows_ if _valid_ms(row.get(name))]
+                entry["median_" + name] = statistics.median(seen) if seen else None
+                entry["n_" + name] = len(seen)
         for name in COUNTS:
             entry[name] = sum(int(row.get(name) or 0) for row in rows_)
         codes = {}
@@ -585,14 +618,10 @@ def summarize(rows, values=None):
             for code, n in (row.get("codes") or {}).items():
                 codes[code] = codes.get(code, 0) + n
         entry["codes"] = dict(sorted(codes.items(), key=lambda item: (-item[1], item[0])))
-        by_model = {}
-        for row in rows_:
-            wm = row.get("wire_model")
-            wm = (wm.strip() or None) if isinstance(wm, str) else None
-            by_model.setdefault(wm, []).append(row)
         if len(by_model) > 1:
+            missing_key = _missing_model_key(by_model)
             entry["by_wire_model"] = {
-                (wm if wm is not None else "unknown"): _model_breakdown(wm, group_rows)
+                (wm if wm is not None else missing_key): _model_breakdown(wm, group_rows)
                 for wm, group_rows in sorted(by_model.items(), key=lambda item: (item[0] is None, item[0] or ""))
             }
         out[key] = entry
@@ -657,7 +686,7 @@ def compare(summary, baseline, values=None):
         ):
             verdicts[key] = {"rate": "mixed models", "moved": {}}
             continue
-        if new.get("wire_models") and base.get("wire_models") and new["wire_models"] != base["wire_models"]:
+        if (new.get("wire_models") or []) != (base.get("wire_models") or []):
             verdicts[key] = {"rate": "model changed", "moved": {}}
             continue
         rate = "within noise"
@@ -722,6 +751,16 @@ def fmt_dist_ms(dist):
     return f"{fmt_n(dist.get('p50'))}/{fmt_n(dist.get('p95'))} [{dist['n']}]"
 
 
+def _model_label(entry):
+    models = list(entry.get("wire_models") or [])
+    by_model = entry.get("by_wire_model") or {}
+    if by_model:
+        if any(bucket.get("wire_model") is None for bucket in by_model.values()):
+            models.append("(missing)")
+        return f"mixed ({', '.join(models)})"
+    return ", ".join(models) or "-"
+
+
 def render(summary):
     lines = ["| scenario | lane | config | model | runs | success [95%] | tool calls | first act p50/p95 s | wall p50/p95 s | act gap p50/p95 ms | tokens | interventions | off-road | claim≠oracle | invalid |",
              "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
@@ -731,25 +770,26 @@ def render(summary):
         run_wall = fmt_dist_s(dists["run_wall_ms"]) if "run_wall_ms" in dists else fmt_ms(entry.get("median_run_wall_ms"))
         act_gap = fmt_dist_ms(dists.get("act_gap_ms"))
         lines.append(
-            f"| {entry['scenario']} | {entry['lane']} | {entry['config']} | {', '.join(entry.get('wire_models') or []) or '-'} | {entry['runs']} | {fmt_rate(entry)} | "
+            f"| {entry['scenario']} | {entry['lane']} | {entry['config']} | {_model_label(entry)} | {entry['runs']} | {fmt_rate(entry)} | "
             f"{fmt_n(entry['median_tool_calls'])} | {first_act} | {run_wall} | {act_gap} | "
             f"{fmt_n(entry['median_tokens_total'])} | {fmt_n(entry['median_interventions'])} | {entry['off_road']} | {entry['claim_mismatch']} | {entry.get('invalid', 0)} |")
     mixed = [entry for entry in summary.values() if entry.get("by_wire_model")]
     if mixed:
         lines.extend([
             "",
-            "| scenario | lane | config | wire model | runs | pass | first act p50/p95 s | wall p50/p95 s | act gap p50/p95 ms | aborted | invalid |",
-            "|---|---|---|---|---|---|---|---|---|---|---|",
+            "| scenario | lane | config | wire model | runs | pass | first act p50/p95 s | wall p50/p95 s | act gap p50/p95 ms | aborted | setup failed | invalid |",
+            "|---|---|---|---|---|---|---|---|---|---|---|---|",
         ])
         for entry in mixed:
             for bucket in entry["by_wire_model"].values():
                 dists = bucket["distributions"]
                 rate = f"{bucket['passed']}/{bucket['judged']}" if bucket["judged"] else "—"
+                wire = bucket["wire_model"] if bucket["wire_model"] is not None else "-"
                 lines.append(
-                    f"| {entry['scenario']} | {entry['lane']} | {entry['config']} | {bucket['wire_model'] or '-'} | "
+                    f"| {entry['scenario']} | {entry['lane']} | {entry['config']} | {wire} | "
                     f"{bucket['runs']} | {rate} | {fmt_dist_s(dists['first_act_ms'])} | "
                     f"{fmt_dist_s(dists['run_wall_ms'])} | {fmt_dist_ms(dists['act_gap_ms'])} | "
-                    f"{bucket['aborted']} | {bucket['invalid']} |"
+                    f"{bucket['aborted']} | {bucket.get('setup_failed', 0)} | {bucket['invalid']} |"
                 )
     return "\n".join(lines)
 

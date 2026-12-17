@@ -86,6 +86,8 @@ class RealEvidenceRegressionTest(unittest.TestCase):
 
             summary = tally.summarize(rows)["search-submit|live|drive"]
             self.assertEqual((summary["runs"], summary["judged"], summary["passed"]), (2, 2, 1))
+            self.assertEqual((summary["median_first_act_ms"], summary["n_first_act_ms"]), (625.0, 2))
+            self.assertEqual((summary["median_run_wall_ms"], summary["n_run_wall_ms"]), (5500.0, 2))
             self.assertEqual(summary["distributions"]["first_act_ms"], {"n": 2, "p50": 625.0, "p95": 900})
             self.assertEqual(summary["distributions"]["run_wall_ms"], {"n": 2, "p50": 5500.0, "p95": 7800})
             self.assertEqual(summary["distributions"]["act_gap_ms"], {"n": 3, "p50": 600, "p95": 1200})
@@ -151,10 +153,13 @@ class RealEvidenceRegressionTest(unittest.TestCase):
                     config={"id": "drive", "wire_model": None},
                     stopped_by="hotkey",
                     started_at_ms=3000,
-                    run_wall_ms=None,
+                    run_wall_ms=3,
                     tokens_total=None,
                 ),
-                steps=[],
+                steps=[
+                    {"n": 1, "at_epoch_ms": 3003, "tool": "computer", "verb": "click", "argv": ["click"], "ok": True, "acts": True},
+                    {"n": 2, "at_epoch_ms": 3006, "tool": "computer", "verb": "click", "argv": ["click"], "ok": True, "acts": True},
+                ],
             )
             invalid = _write_run(
                 root,
@@ -162,10 +167,27 @@ class RealEvidenceRegressionTest(unittest.TestCase):
                 bench=_bench_run(
                     config={"id": "drive", "wire_model": None},
                     started_at_ms=4000,
-                    run_wall_ms=None,
+                    run_wall_ms=3,
                     tokens_total=None,
                 ),
-                steps=[],
+                steps=[
+                    {"n": 1, "at_epoch_ms": 4003, "tool": "computer", "verb": "click", "argv": ["click"], "ok": True, "acts": True},
+                    {"n": 2, "at_epoch_ms": 4006, "tool": "computer", "verb": "click", "argv": ["click"], "ok": True, "acts": True},
+                ],
+            )
+            setup_failed = _write_run(
+                root,
+                "live-setup-failed",
+                bench=_bench_run(
+                    config={"id": "drive", "wire_model": None},
+                    setup={"ok": False, "why": "window missing"},
+                    started_at_ms=4500,
+                    run_wall_ms=3,
+                    tokens_total=None,
+                ),
+                steps=[
+                    {"n": 1, "at_epoch_ms": 4503, "tool": "computer", "verb": "click", "argv": ["click"], "ok": True, "acts": True},
+                ],
             )
             hands = _write_run(
                 root,
@@ -177,13 +199,23 @@ class RealEvidenceRegressionTest(unittest.TestCase):
             summary = tally.summarize(tally.collect(root, bench_only=True))
             self.assertIn("search-submit|live|drive", summary)
             self.assertIn("search-submit|hands|hands", summary, "lanes must remain separate")
+            self.assertEqual(summary["search-submit|hands|hands"]["distributions"]["run_wall_ms"], {"n": 1, "p50": 1500, "p95": 1500})
 
             live = summary["search-submit|live|drive"]
-            self.assertEqual((live["runs"], live["judged"], live["passed"], live["aborted"], live["invalid"]), (4, 2, 2, 1, 1))
+            self.assertEqual((live["runs"], live["judged"], live["passed"], live["aborted"], live["setup_failed"], live["invalid"]), (5, 2, 2, 1, 1, 1))
+            self.assertEqual((live["median_first_act_ms"], live["n_first_act_ms"]), (600.0, 2))
+            self.assertEqual((live["median_run_wall_ms"], live["n_run_wall_ms"]), (4000.0, 2))
+            self.assertEqual(live["distributions"]["first_act_ms"], {"n": 2, "p50": 600.0, "p95": 800})
+            self.assertEqual(live["distributions"]["run_wall_ms"], {"n": 2, "p50": 4000.0, "p95": 5000})
+            self.assertEqual(live["distributions"]["act_gap_ms"], {"n": 0, "p50": None, "p95": None})
             self.assertEqual(live["wire_models"], ["m1", "m2"])
-            self.assertEqual(sorted(live["by_wire_model"]), ["m1", "m2", "unknown"])
-            self.assertIsNone(live["by_wire_model"]["unknown"]["wire_model"])
-            self.assertEqual((live["by_wire_model"]["unknown"]["aborted"], live["by_wire_model"]["unknown"]["invalid"]), (1, 1))
+            self.assertEqual(sorted(live["by_wire_model"]), ["(missing)", "m1", "m2"])
+            self.assertIsNone(live["by_wire_model"]["(missing)"]["wire_model"])
+            self.assertEqual(
+                (live["by_wire_model"]["(missing)"]["aborted"], live["by_wire_model"]["(missing)"]["setup_failed"], live["by_wire_model"]["(missing)"]["invalid"]),
+                (1, 1, 1),
+            )
+            self.assertEqual(live["by_wire_model"]["(missing)"]["distributions"]["run_wall_ms"], {"n": 0, "p50": None, "p95": None})
 
             baseline = tally.summarize([tally.measure(d1)])
             self.assertEqual(tally.compare({"search-submit|live|drive": live}, baseline)["search-submit|live|drive"]["rate"], "mixed models")
