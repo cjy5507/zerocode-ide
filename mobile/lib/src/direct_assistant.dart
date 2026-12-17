@@ -10,7 +10,14 @@ import 'oauth_flow.dart';
 import 'protocol.dart';
 
 /// The only hosts the phone streams a reply from, and only over HTTPS.
-const providerHosts = {'openrouter.ai', 'generativelanguage.googleapis.com', 'api.openai.com', 'api.anthropic.com'};
+const providerHosts = {
+  'openrouter.ai',
+  'generativelanguage.googleapis.com',
+  'daily-cloudcode-pa.googleapis.com',
+  'api.openai.com',
+  'chatgpt.com',
+  'api.anthropic.com',
+};
 
 bool isProviderUri(Uri uri) => uri.scheme == 'https' && uri.port == 443 && providerHosts.contains(uri.host);
 
@@ -18,15 +25,27 @@ class DirectEndpoints {
   const DirectEndpoints({
     this.openRouter = 'https://openrouter.ai/api/v1',
     this.openAi = 'https://api.openai.com/v1',
+    this.chatGpt = 'https://chatgpt.com/backend-api/codex',
     this.gemini = 'https://generativelanguage.googleapis.com/v1beta',
+    this.codeAssist = 'https://daily-cloudcode-pa.googleapis.com/v1internal',
     this.anthropic = 'https://api.anthropic.com/v1',
   });
 
   final String openRouter;
   final String openAi;
+
+  /// Where a ChatGPT sign-in is answered (`chatgpt_backend.rs`).
+  final String chatGpt;
   final String gemini;
+
+  /// Where a Google sign-in is answered (`gemini_code_assist.rs`).
+  final String codeAssist;
   final String anthropic;
 }
+
+/// The Codex client's identity on the ChatGPT backend (`chatgpt_backend.rs`
+/// USER_AGENT): some models answer only a `codex_cli_rs` user agent.
+const chatGptUserAgent = 'codex_cli_rs/0.144.1 (Mac OS; arm64) zo';
 
 /// What the model may ask the phone to do, by tier: 1 runs at once and
 /// only reads; 2 opens the system's own picker or draft, where the person
@@ -189,6 +208,9 @@ class DirectLlmClient {
   final DirectEndpoints endpoints;
   final bool Function(Uri uri) _allow;
 
+  /// The ChatGPT backend's `session_id`, one for this client's life.
+  final _session = randomToken(16);
+
   Future<LlmReply> complete({
     required OAuthCredential credential,
     required String system,
@@ -199,6 +221,38 @@ class DirectLlmClient {
   }) async {
     final model = credential.modelOrDefault;
     final (uri, headers, body, reader) = switch (credential.provider) {
+      // A ChatGPT sign-in goes to the subscription's Responses backend.
+      DirectProvider.openAiApi when credential.isOAuth => (
+        Uri.parse('${endpoints.chatGpt}/responses'),
+        {
+          'authorization': 'Bearer ${credential.accessToken}',
+          'openai-beta': 'responses=experimental',
+          'originator': 'codex_cli_rs',
+          'user-agent': chatGptUserAgent,
+          'session_id': _session,
+          'chatgpt-account-id': ?credential.accountId,
+        },
+        {
+          'model': model,
+          'instructions': system,
+          'input': responsesInput(turns),
+          // The backend keeps nothing, and takes no output cap.
+          'store': false,
+          'stream': true,
+          'tools': [
+            for (final tool in tools)
+              {
+                'type': 'function',
+                'name': tool.wire,
+                'description': tool.description,
+                'parameters': tool.schema,
+                'strict': false,
+              },
+          ],
+          'tool_choice': 'auto',
+        },
+        _ResponsesReader(onText) as _Reader,
+      ),
       DirectProvider.openRouter || DirectProvider.openAiApi => (
         Uri.parse(
           '${credential.provider == DirectProvider.openRouter ? endpoints.openRouter : endpoints.openAi}/chat/completions',
@@ -221,6 +275,20 @@ class DirectLlmClient {
         },
         _ChatReader(onText) as _Reader,
       ),
+      // A Google sign-in goes to Code Assist, its request wrapped as
+      // `build_generate_content_request` wraps it.
+      DirectProvider.googleGemini when credential.isCodeAssist => (
+        Uri.parse('${endpoints.codeAssist}:streamGenerateContent?alt=sse'),
+        codeAssistHeaders(credential.accessToken),
+        {
+          'model': model,
+          'userAgent': 'antigravity',
+          'requestId': 'zo-${DateTime.now().microsecondsSinceEpoch}',
+          'request': _geminiRequest(system, turns, tools, codeAssist: true),
+          'project': ?credential.project,
+        },
+        _GeminiReader(onText),
+      ),
       DirectProvider.googleGemini => (
         Uri.parse('${endpoints.gemini}/models/${Uri.encodeComponent(model)}:streamGenerateContent?alt=sse'),
         {
@@ -229,26 +297,7 @@ class DirectLlmClient {
           else
             'x-goog-api-key': credential.accessToken,
         },
-        {
-          'systemInstruction': {
-            'parts': [
-              {'text': system},
-            ],
-          },
-          'contents': geminiContents(turns),
-          'tools': [
-            {
-              'functionDeclarations': [
-                for (final tool in tools)
-                  {
-                    'name': tool.wire,
-                    'description': tool.description,
-                    if (tool.parameters.isNotEmpty) 'parameters': tool.schema,
-                  },
-              ],
-            },
-          ],
-        },
+        _geminiRequest(system, turns, tools),
         _GeminiReader(onText),
       ),
       DirectProvider.anthropicApi => (
@@ -354,6 +403,91 @@ class DirectLlmClient {
         ],
       },
   ];
+
+  /// Code Assist ([codeAssist]) takes the system text as a user part and
+  /// always a thinking level, as `gemini_code_assist.rs` sends them: the high
+  /// rung its model was resolved at ([OAuthFlows.codeAssistModel]). The phone
+  /// shows no thoughts, so it asks for none.
+  static Map<String, dynamic> _geminiRequest(
+    String system,
+    List<ChatTurn> turns,
+    List<AssistantTool> tools, {
+    bool codeAssist = false,
+  }) => {
+    'systemInstruction': {
+      if (codeAssist) 'role': 'user',
+      'parts': [
+        {'text': system},
+      ],
+    },
+    if (codeAssist)
+      'generationConfig': {
+        'thinkingConfig': {'thinkingLevel': 'high'},
+      },
+    'contents': geminiContents(turns),
+    'tools': [
+      {
+        'functionDeclarations': [
+          for (final tool in tools)
+            {
+              'name': tool.wire,
+              'description': tool.description,
+              if (tool.parameters.isNotEmpty) 'parameters': tool.schema,
+            },
+        ],
+      },
+    ],
+  };
+
+  /// The Responses `input` items (`chatgpt_backend.rs` append_input_items):
+  /// text and calls as items, each result as a `function_call_output`, and a
+  /// photo as a user message after it. The backend keeps nothing, so the
+  /// reply's reasoning is not sent back.
+  @visibleForTesting
+  static List<Map<String, dynamic>> responsesInput(List<ChatTurn> turns) => [
+    for (final turn in turns)
+      ...switch (turn.role) {
+        'user' => [
+          {
+            'type': 'message',
+            'role': 'user',
+            'content': [
+              {'type': 'input_text', 'text': turn.text},
+              if (turn.photo != null) _responsesImage(turn.photo!),
+            ],
+          },
+        ],
+        'assistant' => [
+          if (turn.text.isNotEmpty)
+            {
+              'type': 'message',
+              'role': 'assistant',
+              'content': [
+                {'type': 'output_text', 'text': turn.text},
+              ],
+            },
+          for (final call in turn.calls)
+            {'type': 'function_call', 'call_id': call.id, 'name': call.name, 'arguments': jsonEncode(call.args)},
+        ],
+        _ => [
+          for (final result in turn.results) ...[
+            {'type': 'function_call_output', 'call_id': result.call.id, 'output': result.text},
+            if (result.photo != null)
+              {
+                'type': 'message',
+                'role': 'user',
+                'content': [_responsesImage(result.photo!)],
+              },
+          ],
+        ],
+      },
+  ];
+
+  static Map<String, dynamic> _responsesImage(String photo) => {
+    'type': 'input_image',
+    'image_url': 'data:image/jpeg;base64,$photo',
+    'detail': 'auto',
+  };
 
   @visibleForTesting
   static List<Map<String, dynamic>> geminiContents(List<ChatTurn> turns) => [
@@ -532,6 +666,64 @@ class _ChatReader implements _Reader {
   }
 }
 
+/// The ChatGPT backend's Responses stream (`chatgpt_backend.rs`
+/// ResponsesStreamState): text as its deltas come, a message that sent none
+/// whole when its item is done, and each function call whole when its item
+/// is done. Only `response.completed` makes the reply whole.
+class _ResponsesReader implements _Reader {
+  _ResponsesReader(this.onText);
+
+  final void Function(String text) onText;
+  final _text = StringBuffer();
+  final _calls = <Map<dynamic, dynamic>>[];
+  final _streamed = <Object?>{};
+  var _whole = false;
+
+  void _write(String text) {
+    _text.write(text);
+    onText(text);
+  }
+
+  @override
+  void add(String data) {
+    final event = _json(data);
+    if (event == null) return;
+    switch (event['type']) {
+      case 'response.output_text.delta' when event['delta'] is String:
+        _streamed.add(event['output_index']);
+        _write(event['delta'] as String);
+      case 'response.output_item.done':
+        final item = event['item'];
+        if (item is! Map) return;
+        if (item['type'] == 'function_call' && item['name'] is String) _calls.add(item);
+        if (item['type'] == 'message' && !_streamed.contains(event['output_index']) && item['content'] is List) {
+          for (final part in (item['content'] as List).whereType<Map>()) {
+            if (part['type'] == 'output_text' && part['text'] is String) _write(part['text'] as String);
+          }
+        }
+      case 'response.completed':
+        _whole = true;
+      case 'response.failed' || 'error':
+        throw const LlmError(0, 'stream');
+    }
+  }
+
+  @override
+  LlmReply finish() => LlmReply(
+    '$_text',
+    [
+      for (final (index, item) in _calls.indexed)
+        ToolCall(
+          item['call_id'] is String ? item['call_id'] as String : 'call-$index',
+          item['name'] as String,
+          _argsOf(item['arguments'], _whole),
+        ),
+    ],
+    const [],
+    runTools: _whole,
+  );
+}
+
 /// Gemini's `streamGenerateContent?alt=sse`. Parts come back as sent, a
 /// thought signature included, and a function call arrives whole.
 class _GeminiReader implements _Reader {
@@ -545,7 +737,9 @@ class _GeminiReader implements _Reader {
 
   @override
   void add(String data) {
-    final chunk = _json(data);
+    final frame = _json(data);
+    // Code Assist wraps each chunk in `{"response": …}`.
+    final chunk = frame?['response'] is Map<String, dynamic> ? frame!['response'] as Map<String, dynamic> : frame;
     if (chunk == null) return;
     if (chunk['error'] != null) throw const LlmError(0, 'stream');
     final feedback = chunk['promptFeedback'];
@@ -952,7 +1146,7 @@ class DirectAssistantService extends ChangeNotifier {
     final credential = _credentials[provider];
     if (credential == null) return null;
     if (credential.refreshToken == null || (!force && !credential.expiresSoon(_now))) return credential;
-    final fresh = await _gate.refresh(credential, flows.refreshGoogle);
+    final fresh = await _gate.refresh(credential, flows.refresh);
     await connect(fresh);
     return fresh;
   }

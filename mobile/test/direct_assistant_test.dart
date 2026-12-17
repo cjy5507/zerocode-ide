@@ -34,8 +34,14 @@ class FakeProvider {
 
   String get base => 'http://127.0.0.1:${_server.port}';
 
-  DirectEndpoints get endpoints =>
-      DirectEndpoints(openRouter: '$base/api/v1', openAi: '$base/v1', gemini: '$base/v1beta', anthropic: '$base/v1');
+  DirectEndpoints get endpoints => DirectEndpoints(
+    openRouter: '$base/api/v1',
+    openAi: '$base/v1',
+    chatGpt: '$base/backend-api/codex',
+    gemini: '$base/v1beta',
+    codeAssist: '$base/v1internal',
+    anthropic: '$base/v1',
+  );
 
   DirectLlmClient client() => DirectLlmClient(endpoints: endpoints, allow: (uri) => uri.host == '127.0.0.1');
 
@@ -132,14 +138,25 @@ class FakeDevice {
 
 const secret = 'or-test-secret-never-shown';
 
-Future<DirectAssistantService> service(FakeProvider provider, {DirectProvider kind = DirectProvider.openRouter}) async {
+/// 2100-01-01: a sign-in that does not run out during a test.
+const later = 4102444800000;
+
+/// One Responses stream event, as the ChatGPT backend sends it.
+String responses(String type, [Map<String, Object?> rest = const {}]) => jsonEncode({'type': type, ...rest});
+
+Future<DirectAssistantService> service(
+  FakeProvider provider, {
+  DirectProvider kind = DirectProvider.openRouter,
+  OAuthCredential? credential,
+}) async {
   final direct = DirectAssistantService(
     store: OAuthCredentialStore(FakeVault()),
     client: provider.client(),
     busyRetry: const Duration(milliseconds: 5),
   );
-  await direct.connect(OAuthCredential(provider: kind, accessToken: secret));
-  expect(direct.select(kind.id).status, 200);
+  final signedIn = credential ?? OAuthCredential(provider: kind, accessToken: secret);
+  await direct.connect(signedIn);
+  expect(direct.select(signedIn.provider.id).status, 200);
   return direct;
 }
 
@@ -174,9 +191,12 @@ void main() {
   setUp(() async => provider = await FakeProvider.start());
   tearDown(() => provider.close());
 
-  test('only HTTPS to the four provider hosts is allowed', () async {
+  test('only HTTPS to the provider hosts is allowed, the ChatGPT and Code Assist backends among them', () async {
     expect(isProviderUri(Uri.parse('https://openrouter.ai/api/v1/chat/completions')), isTrue);
     expect(isProviderUri(Uri.parse('https://api.anthropic.com/v1/messages')), isTrue);
+    expect(isProviderUri(Uri.parse('${const DirectEndpoints().chatGpt}/responses')), isTrue);
+    expect(isProviderUri(Uri.parse('${const DirectEndpoints().codeAssist}:streamGenerateContent?alt=sse')), isTrue);
+    expect(isProviderUri(Uri.parse('https://chatgpt.com.example.com/x')), isFalse);
     expect(isProviderUri(Uri.parse('http://openrouter.ai/api/v1/chat/completions')), isFalse);
     expect(isProviderUri(Uri.parse('https://openrouter.ai:8443/x')), isFalse);
     expect(isProviderUri(Uri.parse('https://example.com/v1')), isFalse);
@@ -229,6 +249,256 @@ void main() {
       );
     }
   });
+
+  test(
+    'a ChatGPT sign-in streams from the Responses backend with the Codex headers and gets its call back as items',
+    () async {
+      provider.replies
+        ..add([
+          responses('response.created'),
+          responses('response.output_text.delta', {'output_index': 0, 'delta': 'Let me '}),
+          responses('response.output_text.delta', {'output_index': 0, 'delta': 'look.'}),
+          responses('response.output_item.done', {
+            'output_index': 0,
+            'item': {
+              'type': 'message',
+              'content': [
+                {'type': 'output_text', 'text': 'Let me look.'},
+              ],
+            },
+          }),
+          responses('response.output_item.done', {
+            'output_index': 1,
+            'item': {
+              'type': 'function_call',
+              'call_id': 'call-today',
+              'name': 'calendar_list_today',
+              'arguments': '{}',
+            },
+          }),
+          responses('response.completed'),
+        ])
+        ..add([
+          responses('response.output_item.done', {
+            'output_index': 0,
+            'item': {
+              'type': 'message',
+              'content': [
+                {'type': 'output_text', 'text': 'Nothing today.'},
+              ],
+            },
+          }),
+          responses('response.completed'),
+        ]);
+      final direct = await service(
+        provider,
+        credential: const OAuthCredential(
+          provider: DirectProvider.openAiApi,
+          accessToken: secret,
+          refreshToken: 'rt-test',
+          expiresAtMs: later,
+          accountId: 'acc-test-1',
+        ),
+      );
+      direct.device = FakeDevice((_, _) => (status: 200, value: <Object>[])).call;
+      await post(direct, {'action': 'send', 'text': 'today?'});
+      final page = await settled(direct);
+      expect([for (final event in page['events'] as List) event['text']], ['today?', 'Let me look.', 'Nothing today.']);
+      final first = provider.asked.first;
+      expect(first.path, '/backend-api/codex/responses');
+      expect(first.headers['authorization'], 'Bearer $secret');
+      expect(first.headers['chatgpt-account-id'], 'acc-test-1');
+      expect(first.headers['originator'], 'codex_cli_rs');
+      expect(first.headers['openai-beta'], 'responses=experimental');
+      expect(first.headers['user-agent'], chatGptUserAgent);
+      expect(first.headers['session_id'], isNotEmpty);
+      expect(first.body['model'], DirectProvider.openAiApi.defaultModel);
+      expect([first.body['store'], first.body['stream'], first.body['tool_choice']], [false, true, 'auto']);
+      expect(first.body.containsKey('max_output_tokens'), isFalse, reason: 'the backend refuses an output cap');
+      expect(first.body['instructions'], contains('ZeroIDE Mobile'));
+      expect(first.body['input'], [
+        {
+          'type': 'message',
+          'role': 'user',
+          'content': [
+            {'type': 'input_text', 'text': 'today?'},
+          ],
+        },
+      ]);
+      const tool = AssistantTool.calendarListToday;
+      expect((first.body['tools'] as List).first, {
+        'type': 'function',
+        'name': tool.wire,
+        'description': tool.description,
+        'parameters': tool.schema,
+        'strict': false,
+      });
+      final next = provider.asked.last;
+      expect((next.body['input'] as List).sublist(1), [
+        {
+          'type': 'message',
+          'role': 'assistant',
+          'content': [
+            {'type': 'output_text', 'text': 'Let me look.'},
+          ],
+        },
+        {'type': 'function_call', 'call_id': 'call-today', 'name': 'calendar_list_today', 'arguments': '{}'},
+        {'type': 'function_call_output', 'call_id': 'call-today', 'output': 'No events today.'},
+      ]);
+      expect(next.headers['session_id'], first.headers['session_id']);
+    },
+  );
+
+  test('a Responses stream that never completes runs no tool, and a failed one is an error', () async {
+    const chatGpt = OAuthCredential(provider: DirectProvider.openAiApi, accessToken: secret, expiresAtMs: later);
+    final call = responses('response.output_item.done', {
+      'output_index': 0,
+      'item': {'type': 'function_call', 'call_id': 'call-1', 'name': 'calendar_create_draft', 'arguments': '{"title":'},
+    });
+    provider.replies
+      ..add([call, responses('response.incomplete')])
+      ..add([responses('response.failed')]);
+    Future<LlmReply> ask() => provider.client().complete(
+      credential: chatGpt,
+      system: '',
+      turns: const [ChatTurn.user('plan lunch')],
+      tools: AssistantTool.values,
+      onText: (_) {},
+      abort: StreamAbort(),
+    );
+    final cut = await ask();
+    expect(cut.runTools, isFalse);
+    expect(cut.calls.single.args, isEmpty, reason: 'its cut-off arguments are not parsed');
+    await expectLater(ask(), throwsA(isA<LlmError>().having((e) => e.reason, 'reason', 'stream')));
+  });
+
+  test('a Google sign-in streams from Code Assist with its project, each chunk unwrapped; '
+      'an older Gemini sign-in keeps its own road', () async {
+    String chunk(String text, [String? finish]) => jsonEncode({
+      'response': {
+        'candidates': [
+          {
+            'content': {
+              'role': 'model',
+              'parts': [
+                {'text': text},
+              ],
+            },
+            'finishReason': ?finish,
+          },
+        ],
+      },
+    });
+    provider.replies
+      ..add([chunk('Hello '), chunk('there.', 'STOP')])
+      ..add([chunk('Hi.', 'STOP')]);
+    Future<LlmReply> ask(OAuthCredential credential, List<String> pieces) => provider.client().complete(
+      credential: credential,
+      system: 'be brief',
+      turns: const [ChatTurn.user('hi')],
+      tools: AssistantTool.values,
+      onText: pieces.add,
+      abort: StreamAbort(),
+    );
+    const signedIn = OAuthCredential(
+      provider: DirectProvider.googleGemini,
+      accessToken: secret,
+      refreshToken: 'rt-test',
+      expiresAtMs: later,
+      scopes: googleCodeAssistScopes,
+      project: 'proj-test-1',
+      model: 'gemini-test',
+    );
+    final pieces = <String>[];
+    final reply = await ask(signedIn, pieces);
+    expect(pieces, ['Hello ', 'there.']);
+    expect(reply.runTools, isTrue);
+    final asked = provider.asked.single;
+    expect(asked.path, '/v1internal:streamGenerateContent?alt=sse');
+    expect(asked.headers['authorization'], 'Bearer $secret');
+    expect(asked.headers['user-agent'], 'antigravity/cli/1.4.12 darwin/arm64');
+    expect(jsonDecode(asked.headers['client-metadata']!), codeAssistMetadata);
+    expect(asked.headers.containsKey('x-goog-api-key'), isFalse);
+    expect(
+      [asked.body['model'], asked.body['project'], asked.body['userAgent']],
+      ['gemini-test', 'proj-test-1', 'antigravity'],
+    );
+    expect(asked.body['requestId'], startsWith('zo-'));
+    final request = asked.body['request'] as Map<String, dynamic>;
+    expect(request['contents'], [
+      {
+        'role': 'user',
+        'parts': [
+          {'text': 'hi'},
+        ],
+      },
+    ]);
+    expect(request['systemInstruction'], {
+      'role': 'user',
+      'parts': [
+        {'text': 'be brief'},
+      ],
+    });
+    expect(request['generationConfig'], {
+      'thinkingConfig': {'thinkingLevel': 'high'},
+    });
+
+    await ask(
+      const OAuthCredential(
+        provider: DirectProvider.googleGemini,
+        accessToken: secret,
+        refreshToken: 'rt-test',
+        expiresAtMs: later,
+        scopes: [googleGeminiScope],
+      ),
+      [],
+    );
+    expect(provider.asked.last.path, startsWith('/v1beta/models/'));
+    expect(provider.asked.last.body.containsKey('generationConfig'), isFalse);
+    expect((provider.asked.last.body['systemInstruction'] as Map).containsKey('role'), isFalse);
+  });
+
+  test(
+    'an expired ChatGPT sign-in is refreshed with the Codex client before the request, keeping its account',
+    () async {
+      final tokens = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => tokens.close(force: true));
+      final forms = <Map<String, String>>[];
+      tokens.listen((request) async {
+        forms.add(Uri.splitQueryString(await utf8.decoder.bind(request).join()));
+        request.response
+          ..headers.contentType = ContentType.json
+          ..write(jsonEncode({'access_token': 'at-test-fresh', 'expires_in': 3600}));
+        await request.response.close();
+      });
+      final direct = DirectAssistantService(
+        store: OAuthCredentialStore(FakeVault()),
+        client: provider.client(),
+        flows: OAuthFlows(endpoints: OAuthEndpoints(openAiIssuer: 'http://127.0.0.1:${tokens.port}')),
+      );
+      await direct.connect(
+        const OAuthCredential(
+          provider: DirectProvider.openAiApi,
+          accessToken: 'at-test-old',
+          refreshToken: 'rt-test',
+          expiresAtMs: 0,
+          accountId: 'acc-test-1',
+        ),
+      );
+      direct.select(DirectProvider.openAiApi.id);
+      provider.replies.add([
+        responses('response.output_text.delta', {'output_index': 0, 'delta': 'Hi.'}),
+        responses('response.completed'),
+      ]);
+      await post(direct, {'action': 'send', 'text': 'hello'});
+      final page = await settled(direct);
+      expect((page['events'] as List).last['text'], 'Hi.');
+      expect(forms.single, {'grant_type': 'refresh_token', 'refresh_token': 'rt-test', 'client_id': openAiCodexClient});
+      expect(provider.asked.single.headers['authorization'], 'Bearer at-test-fresh');
+      expect(provider.asked.single.headers['chatgpt-account-id'], 'acc-test-1');
+      expect(direct.credentials[DirectProvider.openAiApi]!.accessToken, 'at-test-fresh');
+    },
+  );
 
   test('Gemini streams text, a whole function call, and gets its parts back unchanged with the result', () async {
     final signed = {

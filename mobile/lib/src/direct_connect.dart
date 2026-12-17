@@ -139,9 +139,9 @@ class DirectConnections extends StatelessWidget {
 }
 
 /// Signing one provider in or out on this phone: OpenRouter in one tap or
-/// with a code, Google on iPhone, OpenAI by a device code once the person
-/// turns it on, or a key; a connected one sets its model. Nothing here
-/// reaches the page or the PC.
+/// with a code, Google with ZeroCode's client or the person's own, ChatGPT
+/// or a device code once the person turns them on, or a key; a connected
+/// one sets its model. Nothing here reaches the page or the PC.
 class DirectConnectSheet extends StatefulWidget {
   const DirectConnectSheet({super.key, required this.direct, required this.provider});
 
@@ -164,6 +164,7 @@ class _DirectConnectSheetState extends State<DirectConnectSheet> {
   final _key = TextEditingController();
   final _code = TextEditingController();
   final _client = TextEditingController();
+  final _secret = TextEditingController();
   late final _model = TextEditingController(text: widget.direct.credentials[widget.provider]?.modelOrDefault);
   PkcePair? _headless;
   bool _busy = false;
@@ -178,6 +179,7 @@ class _DirectConnectSheetState extends State<DirectConnectSheet> {
     _key.dispose();
     _code.dispose();
     _client.dispose();
+    _secret.dispose();
     _model.dispose();
     super.dispose();
   }
@@ -192,7 +194,11 @@ class _DirectConnectSheetState extends State<DirectConnectSheet> {
     try {
       await step();
     } on OAuthError catch (error) {
-      problem = error.code == 'cancelled' ? words('direct.cancelled') : words('direct.failed');
+      problem = switch (error.code) {
+        'cancelled' => words('direct.cancelled'),
+        'no-client' => words('direct.noGoogleClient'),
+        _ => words('direct.failed'),
+      };
     } catch (_) {
       problem = words('direct.failed');
     }
@@ -233,7 +239,6 @@ class _DirectConnectSheetState extends State<DirectConnectSheet> {
     final direct = widget.direct;
     final provider = widget.provider;
     final connected = direct.credentials[provider];
-    final ios = Theme.of(context).platform == TargetPlatform.iOS;
     final enabled = !_busy;
     Widget field(TextEditingController controller, String label, {bool secret = false, Key? key}) => Padding(
       padding: const EdgeInsets.only(top: 12),
@@ -362,22 +367,33 @@ class _DirectConnectSheetState extends State<DirectConnectSheet> {
                         onPressed: () => _cancel?.cancel(),
                         child: Text(words('common.cancel')),
                       ),
-                    ] else if (_deviceOn)
+                    ] else if (_deviceOn) ...[
                       FilledButton(
+                        key: const Key('direct-chatgpt'),
+                        onPressed: enabled ? () => _run(() => _signedIn(direct.flows.openAi())) : null,
+                        child: Text(words('direct.chatgpt')),
+                      ),
+                      const SizedBox(height: 8),
+                      OutlinedButton(
                         key: const Key('direct-device'),
                         onPressed: enabled ? _deviceSignIn : null,
                         child: Text(words('direct.device')),
                       ),
+                    ],
                   ],
-                  if (provider == DirectProvider.googleGemini && ios) ...[
-                    field(_client, words('direct.clientId')),
+                  if (provider == DirectProvider.googleGemini) ...[
                     const SizedBox(height: 12),
-                    OutlinedButton(
+                    FilledButton(
+                      key: const Key('direct-google'),
                       onPressed: enabled
-                          ? () => _run(() => _signedIn(direct.flows.google(clientId: _client.text.trim())))
+                          ? () => _run(
+                              () => _signedIn(direct.flows.google(clientId: _client.text, clientSecret: _secret.text)),
+                            )
                           : null,
                       child: Text(words('direct.google')),
                     ),
+                    field(_client, words('direct.clientId'), key: const Key('direct-client-id')),
+                    field(_secret, words('direct.clientSecret'), secret: true, key: const Key('direct-client-secret')),
                   ],
                   field(_key, words('direct.key'), secret: true, key: const Key('direct-key')),
                   Padding(
