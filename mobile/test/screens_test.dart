@@ -689,6 +689,13 @@ void main() {
 
         await tester.tap(find.byKey(const Key('route-badge')));
         await slide(tester);
+        await tester.tap(find.byKey(const Key('drawer-new')));
+        await slide(tester);
+        expect(find.byKey(const Key('app-drawer')), findsNothing, reason: '$language new task');
+        expect(rig.scripts.last, contains('zeroideShow("new")'));
+
+        await tester.tap(find.byKey(const Key('route-badge')));
+        await slide(tester);
         await tester.ensureVisible(find.byKey(const Key('direct-anthropicApi')));
         await tester.pump();
         await tester.tap(find.byKey(const Key('direct-anthropicApi')));

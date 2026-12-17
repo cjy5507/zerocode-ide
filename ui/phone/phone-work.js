@@ -507,9 +507,13 @@ self.phoneWork = function phoneWork(context) {
     callShortcut();
   }
 
-  // The app's drawer shows one of the two places.
+  // The app's drawer shows one of the two places, or starts a task on the PC.
   self.zeroideShow = (tab) => {
-    if (board && mode !== tab && (tab === "assistant" || (tab === "list" && !board.standalone))) go(tab);
+    if (!board || (board.standalone && tab !== "assistant")) return;
+    if (tab === "new") {
+      if (mode !== "list") go("list");
+      newTask();
+    } else if (mode !== tab && (tab === "assistant" || tab === "list")) go(tab);
   };
 
   // The keyboard is up while a field has focus and the screen has shrunk: the

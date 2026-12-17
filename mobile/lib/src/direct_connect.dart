@@ -14,7 +14,7 @@ class AppDrawer extends StatelessWidget {
 
   final DirectAssistantService direct;
 
-  /// Shows `list` or `assistant` of the page.
+  /// Shows `list` or `assistant` of the page, or `new`: the list with a new task begun.
   final ValueChanged<String> onShow;
 
   /// The PC section: its route and the way to forget it, or a way to pair.
@@ -37,29 +37,47 @@ class AppDrawer extends StatelessWidget {
       width: MediaQuery.sizeOf(context).width * 0.82,
       backgroundColor: palette.abyss,
       child: SafeArea(
-        child: ListView(
-          padding: const EdgeInsets.symmetric(vertical: 8),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
           children: [
+            Expanded(child: _rows(context, words, show)),
             if (work)
-              ListTile(
-                leading: const Icon(Icons.view_list_outlined),
-                title: Text(words('drawer.work')),
-                onTap: () => show('list'),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
+                child: FilledButton.icon(
+                  key: const Key('drawer-new'),
+                  style: FilledButton.styleFrom(shape: const StadiumBorder()),
+                  onPressed: () => show('new'),
+                  icon: const Icon(Icons.add),
+                  label: Text(words('drawer.newTask')),
+                ),
               ),
-            ListTile(
-              leading: const Icon(Icons.chat_bubble_outline),
-              title: Text(words('drawer.assistant')),
-              onTap: () => show('assistant'),
-            ),
-            _Section(words('drawer.ai')),
-            DirectConnections(direct: direct),
-            _Section(words('drawer.pc')),
-            Padding(padding: const EdgeInsets.symmetric(horizontal: 16), child: pc),
           ],
         ),
       ),
     );
   }
+
+  Widget _rows(BuildContext context, Words words, void Function(String) show) => ListView(
+    padding: const EdgeInsets.symmetric(vertical: 8),
+    children: [
+      if (work)
+        ListTile(
+          leading: const Icon(Icons.view_list_outlined),
+          title: Text(words('drawer.work')),
+          onTap: () => show('list'),
+        ),
+      ListTile(
+        leading: const Icon(Icons.chat_bubble_outline),
+        title: Text(words('drawer.assistant')),
+        onTap: () => show('assistant'),
+      ),
+      _Section(words('drawer.ai')),
+      DirectConnections(direct: direct),
+      _Section(words('drawer.pc')),
+      Padding(padding: const EdgeInsets.symmetric(horizontal: 16), child: pc),
+    ],
+  );
 }
 
 class _Section extends StatelessWidget {

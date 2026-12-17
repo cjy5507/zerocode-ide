@@ -2438,6 +2438,10 @@ export async function testPhonePage(browser, ok) {
           await page.setViewportSize(viewport);
           await page.waitForFunction(() => !document.body.classList.contains("kb-open"));
           ok(`the tabs come back once the keyboard has gone, not at the tap that closes it (${at})`, held);
+          await page.evaluate(() => window.zeroideShow("new"));
+          ok(`the drawer's new task leaves the conversation for the list and begins one there (${at})`,
+            await page.locator(".work-list").isVisible() && await page.locator(".work-sheet").isVisible() &&
+            (await page.locator(".work-sheet h2").first().textContent()) === "새 작업");
           ok(`the page raised no errors (${at})`, !phone.faults.length, phone.faults.join("\n"));
         } finally { await phone.close(); }
       }

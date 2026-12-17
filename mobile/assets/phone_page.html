@@ -2,7 +2,7 @@
 <html lang="en" data-theme="dark">
 <head>
   <meta charset="utf-8" />
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-jZ13Xngirbx2liYY3ASHCBp9I/+Xg2eO52DltXdSXOU=' 'sha256-+7hJ1ih9tdhhLV9eqEJuzvj1kj/kXV4AZd6jWWFcztY=' 'sha256-Y+ohdAvw9FswDn9NGt52Isl1GQrpsaIT18dIOW3GtMg=' 'sha256-ZdDILCU07pOm8kaENIPTEdpRbVOqmZsoJ+nj3WCMxm4=' 'sha256-A1SemKjHceWy4OSC7MFW0ojwKUguaUpr+Pg78yGgt3k='; style-src 'sha256-TMaISNcS8V08ExR2w/pbK3Wxyp5numgoyBBgTAuhnrY=' 'sha256-GsSvLnG134BOXRmHx3hRKvr8ysjcjTIkKdy0C1D7pVQ='; img-src data:; font-src 'none'; connect-src 'none'; media-src 'none'; object-src 'none'; frame-src 'none'; child-src 'none'; worker-src 'none'; manifest-src 'none'; base-uri 'none'; form-action 'none'" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-jZ13Xngirbx2liYY3ASHCBp9I/+Xg2eO52DltXdSXOU=' 'sha256-+7hJ1ih9tdhhLV9eqEJuzvj1kj/kXV4AZd6jWWFcztY=' 'sha256-Y+ohdAvw9FswDn9NGt52Isl1GQrpsaIT18dIOW3GtMg=' 'sha256-c4eLccCnh9qLyzuZHsEYC0Gb64pNpPtDjefXSUvWPBw=' 'sha256-A1SemKjHceWy4OSC7MFW0ojwKUguaUpr+Pg78yGgt3k='; style-src 'sha256-TMaISNcS8V08ExR2w/pbK3Wxyp5numgoyBBgTAuhnrY=' 'sha256-GsSvLnG134BOXRmHx3hRKvr8ysjcjTIkKdy0C1D7pVQ='; img-src data:; font-src 'none'; connect-src 'none'; media-src 'none'; object-src 'none'; frame-src 'none'; child-src 'none'; worker-src 'none'; manifest-src 'none'; base-uri 'none'; form-action 'none'" />
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
   <meta name="color-scheme" content="dark light" />
   <meta name="referrer" content="no-referrer" />
@@ -8323,9 +8323,13 @@ self.phoneWork = function phoneWork(context) {
     callShortcut();
   }
 
-  // The app's drawer shows one of the two places.
+  // The app's drawer shows one of the two places, or starts a task on the PC.
   self.zeroideShow = (tab) => {
-    if (board && mode !== tab && (tab === "assistant" || (tab === "list" && !board.standalone))) go(tab);
+    if (!board || (board.standalone && tab !== "assistant")) return;
+    if (tab === "new") {
+      if (mode !== "list") go("list");
+      newTask();
+    } else if (mode !== tab && (tab === "assistant" || tab === "list")) go(tab);
   };
 
   // The keyboard is up while a field has focus and the screen has shrunk: the
