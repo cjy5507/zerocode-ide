@@ -850,6 +850,8 @@ function applySettingsSnapshot(snapshot) {
   applyNavigationSettingsSnapshot(snapshot);
   applyWorkflowSettingsSnapshot(snapshot, first);
   applyFloatingWorkspaceSettingsSnapshot(snapshot);
+  permissionSettings = { ...permissionSettings, ...snapshot };
+  paintPermissionPreset();
 
   if (revision !== null) settingsRevision = Math.max(settingsRevision, revision);
   settingsHydrated = true;
@@ -1118,8 +1120,7 @@ function paneMatches(pane, query) {
 
 function settingsPaneAvailable(pane) {
   // 숨은 페이지는 버전 줄을 5번 누른 창에만 있다 (shell-design.js).
-  if (pane === "design-system") return designPageAvailable();
-  return pane !== "macos-permissions" || usesCommandModifier;
+  return pane !== "design-system" || designPageAvailable();
 }
 
 function showSettingsPane(pane) {
@@ -1134,6 +1135,7 @@ function showSettingsPane(pane) {
   if (pane === "onboarding") pane = "general";
   if (pane === "hooks") pane = "agents";
   if (pane === "ssh-hosts" || pane === "remote-servers" || pane === "remote-link") pane = "ssh";
+  if (pane === "macos-permissions") pane = "permissions";
   const arriving = settingsView.hidden || pane !== settingsPane;
   if (pane !== settingsPane) settingsFrame.scrollTop = 0;
   settingsPane = pane;
@@ -1258,7 +1260,7 @@ function showSettingsPane(pane) {
     if (arriving || requested === "remote-servers") void refreshRemoteServers();
     if (arriving || requested === "remote-link") void refreshRemoteLink();
   }
-  if (pane === "macos-permissions" && arriving) void refreshDeveloperPermissions();
+  if (pane === "permissions" && arriving && usesCommandModifier) void refreshDeveloperPermissions();
 }
 
 settingsRailItems.forEach((item) => {
@@ -2948,6 +2950,66 @@ async function setAgentPermissionMode(mode) {
   if (failure !== null) showError(String(failure));
 }
 
+/* The Permissions tab's one level (t-193518). It keeps no key of its own: the
+ * level is read back from the switches `apply_permission_preset` writes, and a
+ * switch moved by hand reads as 「사용자 지정」. A custom launch line is the
+ * person's own contract, which no level rewrites, so it does not count. */
+const PERMISSION_PRESETS = Object.freeze({
+  safe: { agents: "asks", input: "background", share: true, refuse: false, peers: false, skip: false },
+  standard: { agents: "unattended", input: "background", share: false, refuse: false, peers: true, skip: false },
+  full: { agents: "unattended", input: "shared-desktop", share: false, refuse: true, peers: true, skip: true },
+});
+let permissionSettings = null;
+let permissionPresetInFlight = false;
+
+function derivePermissionPreset() {
+  const held = permissionSettings;
+  if (held === null) return null;
+  const agents = [...launchPlans.values()].filter((plan) => plan.has_switch).map((plan) => plan.permission);
+  const input = held.computer_input_policy === "shared-desktop" ? "shared-desktop" : "background";
+  const asked = held.computer_confirm_payment !== false
+    && held.computer_confirm_transfer !== false
+    && held.computer_confirm_delete !== false;
+  const found = Object.entries(PERMISSION_PRESETS).find(([, want]) => asked
+    && agents.every((mode) => mode === "mixed" || mode === want.agents)
+    && input === want.input
+    && (held.computer_share_required === true) === want.share
+    && (held.harness?.workers?.refuse_prompts === true) === want.refuse
+    && (held.harness?.mail?.peers !== false) === want.peers
+    && (held.skip_delete_worktree_confirm === true) === want.skip
+    && (held.skip_delete_automation_confirm === true) === want.skip);
+  return found ? found[0] : "custom";
+}
+
+function paintPermissionPreset() {
+  const current = derivePermissionPreset();
+  const group = el("permission-preset-choice");
+  group.setAttribute("aria-busy", String(permissionPresetInFlight));
+  for (const button of group.querySelectorAll("[data-preset]")) {
+    const active = button.dataset.preset === current;
+    button.classList.toggle("is-active", active);
+    button.setAttribute("aria-pressed", String(active));
+    button.disabled = current === null || permissionPresetInFlight;
+  }
+  el("permission-preset-custom").hidden = current !== "custom";
+}
+
+/* One press, one command: the settings document in one commit, then the
+ * agents' launch lines, which are re-read whatever the answer was. */
+async function applyPermissionPreset(preset, hand) {
+  if (permissionPresetInFlight || derivePermissionPreset() === preset) return;
+  permissionPresetInFlight = true;
+  paintPermissionPreset();
+  await commitSetting("permission_preset", "apply_permission_preset", { preset }, { hand });
+  await refreshLaunchPlans();
+  permissionPresetInFlight = false;
+  paintAgents();
+}
+
+for (const button of el("permission-preset-choice").querySelectorAll("[data-preset]")) {
+  button.addEventListener("click", () => void applyPermissionPreset(button.dataset.preset, handNow()));
+}
+
 /* Whether the Claude panes the person opens start with Claude Code's Remote
  * Control — the phone link's first step. The backend reads the word at each
  * launch (`zerocode_core::remote_control`); this control says it and writes
@@ -3428,6 +3490,7 @@ function paintAgents(editedAgent = null) {
   fill(el("agent-available"), available);
   paintAgentPills();
   paintAgentPermissionMode();
+  paintPermissionPreset();
 }
 
 async function chooseDefaultAgent(preference) {

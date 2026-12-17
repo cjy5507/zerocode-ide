@@ -27043,6 +27043,25 @@ progress:indeterminate::-webkit-progress-bar {
   cursor: wait;
 }
 
+/* The Permissions tab's level (t-193518): three answers that carry their
+ * reason in words, so a cell grows to its words at a narrow width instead of
+ * clipping them, and the row stays still while the one write is in flight. */
+.permission-preset-choice {
+  margin: 0 var(--space-4) var(--space-4);
+}
+
+.permission-preset-choice .segment-btn {
+  height: auto;
+  min-height: var(--segment-height);
+  padding: var(--space-1) var(--space-2);
+  word-break: keep-all;
+}
+
+.permission-preset-choice .segment-btn:disabled {
+  opacity: 0.5;
+  cursor: wait;
+}
+
 .agent-pill {
   display: inline-flex;
   align-items: center;

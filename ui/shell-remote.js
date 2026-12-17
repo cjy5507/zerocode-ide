@@ -2102,14 +2102,17 @@ async function testLocalNetworkPermission() {
   paintLocalNetworkTest();
 }
 
-el("settings-security-group").hidden = !usesCommandModifier;
+// The Permissions tab stands on every platform (t-193518); only its macOS
+// card is macOS's, and another platform reads one line in its place.
+el("os-permissions-card").hidden = !usesCommandModifier;
+el("os-permissions-none").hidden = usesCommandModifier;
 el("developer-permissions-refresh").addEventListener(
   "click",
   () => void refreshDeveloperPermissions(),
 );
 el("local-network-test").addEventListener("click", () => void testLocalNetworkPermission());
 window.addEventListener("focus", () => {
-  if (!settingsView.hidden && settingsPane === "macos-permissions") {
+  if (!settingsView.hidden && settingsPane === "permissions" && usesCommandModifier) {
     void refreshDeveloperPermissions();
   }
 });

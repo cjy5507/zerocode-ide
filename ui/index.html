@@ -4276,9 +4276,9 @@
             </div>
             <div class="settings-rail-group-box" data-group="security" id="settings-security-group">
               <p class="settings-rail-group" data-i18n="settings.rail.security">개인정보 보호 및 보안</p>
-              <button class="settings-rail-item" type="button" data-pane="macos-permissions">
+              <button class="settings-rail-item" type="button" data-pane="permissions">
                 <svg class="icon" aria-hidden="true"><use href="#i-shield"></use></svg>
-                <span data-i18n="settings.permissions.title">macOS 권한</span>
+                <span data-i18n="settings.permissions.title">권한</span>
               </button>
             </div>
             <!-- 숨은 페이지(t-67484): 「일반」의 버전 줄을 5번 누르면 나타난다. -->
@@ -6219,17 +6219,46 @@
         </div>
         </section>
 
-        <section class="settings-pane" data-pane="macos-permissions" hidden>
+        <section class="settings-pane" data-pane="permissions" hidden>
         <header class="settings-section-head settings-section-head--scoped">
           <div>
-            <h2 class="settings-section-title" data-i18n="settings.permissions.title">macOS 권한</h2>
+            <h2 class="settings-section-title" data-i18n="settings.permissions.title">권한</h2>
             <p class="settings-section-desc" data-i18n="settings.permissions.about">
-              터미널에서 실행한 개발 도구가 사용할 수 있는 macOS 개인정보 보호 권한을 확인하고 관리합니다.
+              에이전트와 Computer Use가 묻지 않고 해도 되는 일을 한 번에 정하고, 이 기기의 OS 권한을 확인합니다.
             </p>
           </div>
           <span class="settings-scope" data-i18n="settings.scope.local">이 기기</span>
         </header>
-        <div class="settings-card settings-card--providers">
+        <!-- One level over the switches it writes (t-193518): no key of its
+             own, read back from them, chosen by the person's hand alone. The
+             payment and transfer questions, the OS permissions, a real phone's
+             consent and zo's desk guard stay outside every level. -->
+        <div class="settings-card">
+          <div class="settings-subhead settings-subhead--acts">
+            <div>
+              <h3 class="settings-subhead-title" id="permission-preset-title"
+                  data-i18n="settings.permissions.preset">권한 수준</h3>
+              <p class="settings-subhead-desc" data-i18n="settings.permissions.presetHint">
+                에이전트 권한, 워커의 허락 질문, 판끼리 편지, Computer Use 입력과 앱 공유, 삭제 확인을 한 번에 바꿉니다. 결제·이체 확인과 OS 권한, 진짜 폰 허용, zo 데스크 가드는 어느 수준에서도 꺼지지 않습니다.
+              </p>
+            </div>
+            <span class="settings-state" id="permission-preset-custom" role="status" aria-live="polite"
+                  data-state="unchecked" data-i18n="settings.permissions.presetCustom" hidden>사용자 지정</span>
+          </div>
+          <div class="segment permission-preset-choice" id="permission-preset-choice" role="group"
+               aria-labelledby="permission-preset-title" data-person-only>
+            <button class="segment-btn" type="button" data-preset="safe" aria-pressed="false"
+                    data-person-only data-i18n="settings.permissions.presetSafe">안전 (확인 후 실행)</button>
+            <button class="segment-btn" type="button" data-preset="standard" aria-pressed="false"
+                    data-person-only data-i18n="settings.permissions.presetStandard">표준 (권장)</button>
+            <button class="segment-btn" type="button" data-preset="full" aria-pressed="false"
+                    data-person-only data-i18n="settings.permissions.presetFull">전체 허용 (자동 실행)</button>
+          </div>
+        </div>
+        <p class="settings-subhead-desc" id="os-permissions-none" data-i18n="settings.permissions.osNone" hidden>
+          이 운영체제에서는 ZeroCode가 따로 받을 OS 권한이 없습니다.
+        </p>
+        <div class="settings-card settings-card--providers" id="os-permissions-card">
           <section class="integration-provider" aria-labelledby="developer-permissions-card-title">
             <header class="integration-provider-head">
               <div class="integration-provider-identity">
