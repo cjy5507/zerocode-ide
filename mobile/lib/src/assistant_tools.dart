@@ -1,0 +1,958 @@
+import 'dart:convert';
+
+import 'package:flutter/foundation.dart';
+
+import 'app_catalog.dart';
+import 'assistant_memory.dart';
+import 'bridge.dart';
+import 'device_actions.dart' show dialNumber;
+import 'proactive_alerts.dart';
+
+/// The three calm sections of the phone's access sheet, in their order.
+enum ToolGroup { schedule, comms, device }
+
+/// One parameter a tool takes: a string by default, or a bounded integer,
+/// or one of a fixed set of strings.
+class ToolParam {
+  const ToolParam(
+    this.name,
+    this.description, {
+    this.type = 'string',
+    this.required = true,
+    this.min,
+    this.max,
+    this.maxLength = 500,
+    this.choices,
+  });
+
+  final String name;
+  final String description;
+  final String type;
+  final bool required;
+  final int? min;
+  final int? max;
+  final int maxLength;
+  final List<String>? choices;
+
+  Map<String, dynamic> get schema => {
+    'type': type,
+    'description': description,
+    if (choices != null) 'enum': choices,
+    if (type == 'integer' && min != null) 'minimum': min,
+    if (type == 'integer' && max != null) 'maximum': max,
+  };
+
+  /// The value as the tool reads it, or a [ToolInputError] naming the fault.
+  Object? check(Object? value) {
+    if (value == null || value is String && value.trim().isEmpty) {
+      if (required) throw ToolInputError('$name is required.');
+      return null;
+    }
+    if (type == 'integer') {
+      final number = value is num && value == value.roundToDouble() ? value.toInt() : null;
+      if (number == null) throw ToolInputError('$name must be a whole number.');
+      if ((min != null && number < min!) || (max != null && number > max!)) {
+        throw ToolInputError('$name must be between $min and $max.');
+      }
+      return number;
+    }
+    if (value is! String) throw ToolInputError('$name must be text.');
+    final text = value.trim();
+    if (text.length > maxLength) throw ToolInputError('$name is longer than $maxLength characters.');
+    if (choices != null && !choices!.contains(text)) throw ToolInputError('$name must be one of ${choices!.join(', ')}.');
+    return text;
+  }
+}
+
+/// Arguments the model sent that the tool cannot take. The model may fix
+/// them and call again.
+class ToolInputError implements Exception {
+  const ToolInputError(this.detail, {this.plain = false});
+  final String detail;
+
+  /// Said as it is, with no `Invalid input` before it.
+  final bool plain;
+  String get message => plain ? detail : 'Invalid input: $detail';
+  @override
+  String toString() => message;
+}
+
+/// A tool the person has not allowed in this conversation. The model must
+/// not call it again: asking twice changes nothing.
+class ToolAuthorizationError implements Exception {
+  const ToolAuthorizationError(this.wire);
+  final String wire;
+  String get message =>
+      'Not allowed: the person turned $wire off on this phone. Do not call it again; '
+      'tell them they can turn it on under phone access if they want it.';
+  @override
+  String toString() => message;
+}
+
+/// The phone, the person or the PC could not do it now: a permission off,
+/// nothing installed, nothing in reach.
+class ToolUnavailableError implements Exception {
+  const ToolUnavailableError([this.detail = 'The phone could not do this: permission off or unavailable.']);
+  final String detail;
+  @override
+  String toString() => detail;
+}
+
+/// What a tool says back to the model, with a photo it saw.
+typedef ToolOutput = ({String text, String? photo});
+
+ToolOutput say(String text, {String? photo}) => (text: text, photo: photo);
+
+/// What the person sees on a confirmation card before the tool runs: the
+/// exact target, a name beside it, the detail it carries, and what the run
+/// needs that the card fixed (a picked folder, a launch address).
+class ToolCard {
+  const ToolCard(this.target, {this.name, this.detail = '', this.data, this.targetIsKey = false});
+  final String target;
+
+  /// The target is one of the page's words, by its key (an app's name).
+  final bool targetIsKey;
+  final String? name;
+  final String detail;
+  final Object? data;
+}
+
+/// What a tool reaches while it runs. The service builds one per run.
+abstract interface class ToolRuntime {
+  /// The page's own phone actions, one at a time, retried while busy.
+  Future<Reply> device(DeviceAction action, Map<String, dynamic> body);
+
+  /// The phone's system services beside the page.
+  PhoneServices get phone;
+
+  /// The person's notes on this phone; null in a build that keeps none.
+  AssistantMemoryStore? get memory;
+
+  /// The person's opted-in mail check; null when there is none.
+  GmailSync? get mail;
+
+  /// The public web, bounded.
+  SafeHttp get web;
+
+  /// One allowed request to the paired PC: status 0 when none answered.
+  Future<Reply> pc(String method, String path, Map<String, dynamic>? body);
+
+  DateTime now();
+
+  /// The contact the person just picked, the only number a dial may use.
+  ({String? name, String number})? get picked;
+  set picked(({String? name, String number})? value);
+
+  /// A fresh v4 UUID for a PC write.
+  String requestId();
+}
+
+typedef ToolRun = Future<ToolOutput> Function(Map<String, dynamic> args, ToolRuntime rt, ToolCard? card);
+typedef ToolPrepare = Future<ToolCard> Function(Map<String, dynamic> args, ToolRuntime rt);
+
+/// What decides, per conversation, which tools exist: the platform, a
+/// paired PC, an opted-in mailbox, a notes store, and the person's switches.
+class ToolSession {
+  const ToolSession({
+    this.platform = TargetPlatform.android,
+    this.pcPaired = false,
+    this.mailConnected = false,
+    this.memory = false,
+    this.enabled = const {},
+  });
+
+  final TargetPlatform platform;
+  final bool pcPaired;
+  final bool mailConnected;
+  final bool memory;
+
+  /// The person's own switches by wire name; a tool not named keeps its
+  /// default.
+  final Map<String, bool> enabled;
+
+  bool get ios => platform == TargetPlatform.iOS;
+
+  bool isOn(ToolSpec spec) => enabled[spec.wire] ?? spec.defaultEnabled;
+
+  /// Usable now, whatever the switch says.
+  bool isAvailable(ToolSpec spec) =>
+      (!spec.requiresPairedPc || pcPaired) &&
+      spec.checkAvailable(this) &&
+      _needMet(spec.needs);
+
+  bool _needMet(String? wire) {
+    if (wire == null) return true;
+    final need = toolByWire(wire);
+    return need != null && isOn(need) && isAvailable(need);
+  }
+
+  /// What the model is offered in this conversation.
+  List<ToolSpec> offered() => [
+    for (final spec in assistantTools)
+      if (isOn(spec) && isAvailable(spec)) spec,
+  ];
+}
+
+bool _always(ToolSession _) => true;
+bool _iosOnly(ToolSession session) => session.ios;
+bool _mailbox(ToolSession session) => session.mailConnected;
+bool _notes(ToolSession session) => session.memory;
+
+/// One thing the model may ask the phone to do, declared once: its wire
+/// name, its section and tier, its words for the model and the person, its
+/// parameters, its defaults and gates, and how it runs. Tier 1 only reads
+/// and runs at once; tier 2 opens the system's own picker or draft, or asks
+/// on a card first when it has none; tier 3 always waits for a card.
+class ToolSpec {
+  const ToolSpec({
+    required this.wire,
+    required this.group,
+    required this.tier,
+    required this.description,
+    required this.run,
+    this.deviceAction,
+    this.params = const [],
+    this.defaultEnabled = true,
+    this.requiresPairedPc = false,
+    this.checkAvailable = _always,
+    this.confirm = false,
+    this.prepare,
+    this.needs,
+    this.progressKey,
+  });
+
+  final String wire;
+  final ToolGroup group;
+  final int tier;
+  final String description;
+  final ToolRun run;
+
+  /// The page's phone action it runs on, when it runs on one.
+  final DeviceAction? deviceAction;
+  final List<ToolParam> params;
+  final bool defaultEnabled;
+  final bool requiresPairedPc;
+  final bool Function(ToolSession session) checkAvailable;
+
+  /// A tier 2 tool with no system picker of its own asks on a card.
+  final bool confirm;
+
+  /// Builds the card; may refuse the call before anyone is asked.
+  final ToolPrepare? prepare;
+
+  /// Another tool this one only works after.
+  final String? needs;
+
+  /// The page's words while it runs; its label otherwise.
+  final String? progressKey;
+
+  String get labelKey => 'tool.name.$wire';
+
+  /// A card stands before every tier 3 tool and every tier 2 one that asks.
+  bool get asks => tier == 3 || confirm;
+
+  Map<String, dynamic> get schema => {
+    'type': 'object',
+    'properties': {for (final param in params) param.name: param.schema},
+    'required': [
+      for (final param in params)
+        if (param.required) param.name,
+    ],
+  };
+
+  /// The arguments as the tool reads them; unknown ones are dropped.
+  Map<String, dynamic> check(Map<String, dynamic> args) => {
+    for (final param in params) param.name: ?param.check(args[param.name]),
+  };
+
+  Map<String, dynamic> get openAiChat => {
+    'type': 'function',
+    'function': {'name': wire, 'description': description, 'parameters': schema},
+  };
+
+  Map<String, dynamic> get responses => {
+    'type': 'function',
+    'name': wire,
+    'description': description,
+    'parameters': schema,
+    'strict': false,
+  };
+
+  Map<String, dynamic> get anthropic => {'name': wire, 'description': description, 'input_schema': schema};
+
+  Map<String, dynamic> get gemini => {'name': wire, 'description': description, if (params.isNotEmpty) 'parameters': schema};
+
+  /// The row the page's access sheet draws.
+  Map<String, Object?> describe(ToolSession session) => {
+    'wire': wire,
+    'group': group.name,
+    'tier': tier,
+    'label': labelKey,
+    'progress': ?progressKey,
+    'on': session.isOn(this),
+    'available': session.isAvailable(this),
+  };
+}
+
+ToolSpec? toolByWire(String name) => assistantTools.where((spec) => spec.wire == name).firstOrNull;
+
+/// The page's access sheet: its sections in order, each with its rows.
+List<Map<String, Object?>> permissionGroups(ToolSession session) => [
+  for (final group in ToolGroup.values)
+    {
+      'group': group.name,
+      'tools': [
+        for (final spec in assistantTools)
+          if (spec.group == group) spec.describe(session),
+      ],
+    },
+];
+
+/* ---- how the rows run ------------------------------------------------------ */
+
+const _closed = 'The person closed it without choosing anything.';
+
+/// A tool that runs on one of the page's phone actions.
+ToolRun _onDevice(
+  DeviceAction action,
+  ToolOutput Function(Object? value, ToolRuntime rt) done, {
+  Map<String, dynamic> Function(Map<String, dynamic> args)? body,
+}) => (args, rt, _) async {
+  final reply = await rt.device(action, body?.call(args) ?? const {});
+  if (reply.status == 204) return say(_closed);
+  if (reply.status != 200) throw const ToolUnavailableError();
+  return done(reply.value, rt);
+};
+
+String _when(Object? at) =>
+    at is int ? DateTime.fromMillisecondsSinceEpoch(at).toIso8601String() : 'all day';
+
+ToolOutput _events(Object? value, ToolRuntime _) {
+  final events = value is List ? value.whereType<Map>() : const <Map>[];
+  if (events.isEmpty) return say('No events today.');
+  return say(jsonEncode([
+    for (final event in events) {'title': event['title'], 'at': _when(event['at'])},
+  ]));
+}
+
+Future<ToolOutput> _range(Map<String, dynamic> args, ToolRuntime rt, ToolCard? _) async {
+  final today = rt.now();
+  final start = DateTime(today.year, today.month, today.day - ((args['days_back'] as int?) ?? 0));
+  final end = DateTime(today.year, today.month, today.day + 1 + (args['days_ahead'] as int));
+  final events = await rt.phone.calendarRange(start, end);
+  if (events == null) throw const ToolUnavailableError();
+  if (events.isEmpty) return say('No events in that range.');
+  return say(jsonEncode([
+    for (final event in events.take(50)) {'title': event['title'], 'at': _when(event['at'])},
+  ]));
+}
+
+Future<ToolOutput> _reminders(Map<String, dynamic> _, ToolRuntime rt, ToolCard? _) async {
+  final list = await rt.phone.native.listReminders();
+  if (list == null) throw const ToolUnavailableError();
+  if (list.isEmpty) return say('No open reminders.');
+  return say(jsonEncode([
+    for (final one in list.take(50)) {'title': one['title'], 'due': _when(one['due'])},
+  ]));
+}
+
+/// A local time the model wrote, read on the phone's clock: never past.
+DateTime _future(Map<String, dynamic> args, String field, ToolRuntime rt, {bool required = true}) {
+  final raw = args[field];
+  if (raw == null && !required) return rt.now();
+  final at = DateTime.tryParse('$raw');
+  if (at == null) throw ToolInputError('$field must be a local date and time like 2026-12-17T18:30.');
+  if (!at.isAfter(rt.now())) throw ToolInputError('$field must be in the future.');
+  return at;
+}
+
+Future<ToolCard> _reminderCard(Map<String, dynamic> args, ToolRuntime rt) async {
+  final due = args['due'] == null ? null : _future(args, 'due', rt);
+  return ToolCard(args['title'] as String, detail: due?.toIso8601String() ?? '', data: due);
+}
+
+Future<ToolOutput> _reminderCreate(Map<String, dynamic> args, ToolRuntime rt, ToolCard? card) async {
+  final ok = await rt.phone.native.createReminder(args['title'] as String, card?.data as DateTime?);
+  if (!ok) throw const ToolUnavailableError();
+  return say('Added the reminder.');
+}
+
+Future<ToolCard> _alertCard(Map<String, dynamic> args, ToolRuntime rt) async {
+  final at = _future(args, 'at', rt);
+  return ToolCard(args['title'] as String, detail: at.toIso8601String(), data: at);
+}
+
+Future<ToolOutput> _alert(Map<String, dynamic> args, ToolRuntime rt, ToolCard? card) async {
+  final result = await rt.phone.native.scheduleAlert(args['title'] as String, card!.data! as DateTime);
+  return switch (result) {
+    AlertResult.scheduled => say('Scheduled the notification.'),
+    AlertResult.full => throw const ToolUnavailableError(
+      'Not scheduled: ${AssistantNative.maxAlerts} notifications already wait on this phone.',
+    ),
+    AlertResult.refused => throw const ToolUnavailableError(),
+  };
+}
+
+Future<ToolOutput> _mail(Map<String, dynamic> _, ToolRuntime rt, ToolCard? _) async {
+  final mail = rt.mail;
+  if (mail == null) throw const ToolUnavailableError();
+  final list = await mail.recent();
+  if (list.isEmpty) return say('No new unread mail since the last check.');
+  return say(jsonEncode([for (final one in list) one.toJson()]));
+}
+
+ToolOutput _contact(Object? value, ToolRuntime rt) {
+  if (value is! Map || value['number'] is! String) throw const ToolUnavailableError('No number was picked.');
+  final name = value['name'] is String ? value['name'] as String : null;
+  rt.picked = (name: name, number: value['number'] as String);
+  return say(jsonEncode({'name': name, 'number': value['number']}));
+}
+
+Future<ToolCard> _dialCard(Map<String, dynamic> args, ToolRuntime rt) async {
+  final picked = rt.picked;
+  if (picked == null || args['number'] != picked.number) {
+    throw const ToolInputError(
+      'Not dialed: phone_dial only calls the number contact_pick just returned. Ask the person to pick the contact first.',
+      plain: true,
+    );
+  }
+  return ToolCard(picked.number, name: picked.name, detail: (args['reason'] as String?) ?? '');
+}
+
+Future<ToolOutput> _dial(Map<String, dynamic> args, ToolRuntime rt, ToolCard? _) async {
+  final reply = await rt.device(DeviceAction.dial, {'number': args['number']});
+  rt.picked = null;
+  if (reply.status == 409) {
+    throw const ToolUnavailableError(
+      'Not dialed: the number no longer matches the picked contact. Ask the person to pick it again.',
+    );
+  }
+  if (reply.status != 200) throw const ToolUnavailableError();
+  return say('Opened the phone app with the number. The person places the call there.');
+}
+
+/// A launch the card fixed, opened outside the app; its web page when no
+/// app answers.
+Future<ToolOutput> _launch(Map<String, dynamic> _, ToolRuntime rt, ToolCard? card) async {
+  final launch = card!.data! as AppLaunch;
+  final opened = await launch.open(rt.phone.launch);
+  if (opened == null) throw const ToolUnavailableError('Nothing on the phone could open it.');
+  return say(opened == launch.app ? 'Opened it for the person.' : 'The app is not installed: opened its website instead.');
+}
+
+Future<ToolCard> _smsCard(Map<String, dynamic> args, ToolRuntime rt) async {
+  final raw = args['to'] as String?;
+  final to = raw == null ? '' : dialNumber(raw);
+  if (to == null) throw const ToolInputError('to must be a phone number.');
+  final uri = Uri(scheme: 'sms', path: to, query: 'body=${Uri.encodeComponent(args['body'] as String)}');
+  return ToolCard(to.isEmpty ? '-' : to, detail: args['body'] as String, data: AppLaunch(uri));
+}
+
+final _address = RegExp(r'^[^\s@<>,;:"]+@[^\s@<>,;:"]+\.[^\s@<>,;:"]+$');
+
+Future<ToolCard> _emailCard(Map<String, dynamic> args, ToolRuntime rt) async {
+  final to = (args['to'] as String?) ?? '';
+  if (to.isNotEmpty && !_address.hasMatch(to)) throw const ToolInputError('to must be one email address.');
+  final query = [
+    'subject=${Uri.encodeComponent(args['subject'] as String)}',
+    if (args['body'] != null) 'body=${Uri.encodeComponent(args['body'] as String)}',
+  ].join('&');
+  return ToolCard(to.isEmpty ? '-' : to, detail: args['subject'] as String, data: AppLaunch(Uri.parse('mailto:$to?$query')));
+}
+
+Future<ToolOutput> _share(Map<String, dynamic> args, ToolRuntime rt, ToolCard? _) async {
+  final ok = await rt.phone.native.share(args['text'] as String);
+  if (!ok) throw const ToolUnavailableError();
+  return say('Opened the share sheet for the person.');
+}
+
+Future<ToolCard> _appCard(Map<String, dynamic> args, ToolRuntime rt) async {
+  final app = appById(args['app'] as String)!;
+  return ToolCard(
+    app.labelKey,
+    targetIsKey: true,
+    detail: (args['query'] as String?) ?? '',
+    data: app.launch(args['query'] as String?),
+  );
+}
+
+Future<ToolCard> _mapsCard(Map<String, dynamic> args, ToolRuntime rt) async {
+  final place = args['destination'] as String;
+  return ToolCard(place, data: mapsLaunch(place, ios: rt.phone.platform == TargetPlatform.iOS));
+}
+
+Future<ToolCard> _urlCard(Map<String, dynamic> args, ToolRuntime rt) async {
+  final uri = Uri.tryParse(args['url'] as String);
+  if (uri == null || uri.scheme != 'https' || uri.host.isEmpty || uri.userInfo.isNotEmpty) {
+    throw const ToolInputError('url must be one https address.');
+  }
+  return ToolCard(uri.toString(), data: AppLaunch(uri));
+}
+
+Future<ToolOutput> _search(Map<String, dynamic> args, ToolRuntime rt, ToolCard? _) async {
+  final answer = await rt.web.lookup(args['query'] as String);
+  return say(answer ?? 'Nothing brief was found. Suggest the person search the web themselves.');
+}
+
+ToolOutput _location(Object? value, ToolRuntime _) => say('Approximate location: $value');
+
+ToolOutput _photo(Object? value, ToolRuntime _) {
+  if (value is! String) throw const ToolUnavailableError('No photo was shared.');
+  return say('The person shared this photo.', photo: value);
+}
+
+Future<ToolCard> _clipboardReadCard(Map<String, dynamic> _, ToolRuntime _) async => const ToolCard('-');
+
+Future<ToolOutput> _clipboardRead(Map<String, dynamic> _, ToolRuntime rt, ToolCard? _) async {
+  final text = await rt.phone.clipboardRead();
+  if (text == null || text.trim().isEmpty) return say('The clipboard holds no text.');
+  return say(text.length > 2000 ? '${text.substring(0, 2000)}…' : text);
+}
+
+Future<ToolCard> _clipboardWriteCard(Map<String, dynamic> args, ToolRuntime _) async => ToolCard(args['text'] as String);
+
+Future<ToolOutput> _clipboardWrite(Map<String, dynamic> args, ToolRuntime rt, ToolCard? _) async {
+  await rt.phone.clipboardWrite(args['text'] as String);
+  return say('Copied to the clipboard.');
+}
+
+Future<ToolCard> _shortcutCard(Map<String, dynamic> args, ToolRuntime rt) async {
+  final name = args['name'] as String;
+  final input = args['input'] as String?;
+  return ToolCard(name, detail: input ?? '', data: shortcutLaunch(name, input));
+}
+
+Future<ToolCard> _noteCard(Map<String, dynamic> args, ToolRuntime _) async => ToolCard(sanitizeNote(args['note'] as String));
+
+AssistantMemoryStore _memoryOf(ToolRuntime rt) => rt.memory ?? (throw const ToolUnavailableError());
+
+Future<ToolOutput> _remember(Map<String, dynamic> _, ToolRuntime rt, ToolCard? card) async {
+  final note = await _memoryOf(rt).save(card!.target);
+  return say('Saved the note as ${note.id}.');
+}
+
+Future<ToolOutput> _recall(Map<String, dynamic> args, ToolRuntime rt, ToolCard? _) async {
+  final found = await _memoryOf(rt).search(args['query'] as String);
+  if (found.isEmpty) return say('No saved note matches.');
+  return say(jsonEncode([for (final note in found) note.toJson()]));
+}
+
+Future<ToolCard> _forgetCard(Map<String, dynamic> args, ToolRuntime rt) async {
+  final id = args['id'] as String;
+  final note = (await _memoryOf(rt).load()).where((one) => one.id == id).firstOrNull;
+  if (note == null) throw ToolInputError('no saved note has the id $id.');
+  return ToolCard(note.text, data: id);
+}
+
+Future<ToolOutput> _forget(Map<String, dynamic> _, ToolRuntime rt, ToolCard? card) async {
+  await _memoryOf(rt).delete(card!.data! as String);
+  return say('Deleted the note.');
+}
+
+const _weekdays = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
+
+Future<ToolOutput> _context(Map<String, dynamic> _, ToolRuntime rt, ToolCard? _) async {
+  final now = rt.now();
+  final battery = await rt.phone.native.battery();
+  return say(jsonEncode({
+    'local': now.toIso8601String(),
+    'weekday': _weekdays[now.weekday - 1],
+    'timeZone': now.timeZoneName,
+    'utcOffsetMinutes': now.timeZoneOffset.inMinutes,
+    'batteryPercent': ?battery,
+  }));
+}
+
+Future<ToolOutput> _pcWork(Map<String, dynamic> _, ToolRuntime rt, ToolCard? _) async {
+  final reply = await rt.pc('GET', '/api/panes', null);
+  final value = reply.value;
+  if (reply.status != 200 || value is! Map || value['panes'] is! List) {
+    throw const ToolUnavailableError('The PC did not answer.');
+  }
+  final panes = (value['panes'] as List).whereType<Map>().toList();
+  final counts = <String, int>{};
+  for (final pane in panes) {
+    counts.update('${pane['group']}', (n) => n + 1, ifAbsent: () => 1);
+  }
+  return say(jsonEncode({
+    'counts': counts,
+    'agents': [
+      for (final pane in panes.take(12))
+        {
+          'name': pane['review'] is Map ? (pane['review'] as Map)['title'] ?? pane['name'] : pane['name'],
+          'agent': pane['agent'],
+          'state': pane['group'],
+          'waiting': ?pane['waiting'],
+        },
+    ],
+  }));
+}
+
+/// The folder and agent the PC offers that the model named, else its first.
+Future<ToolCard> _taskCard(Map<String, dynamic> args, ToolRuntime rt) async {
+  final reply = await rt.pc('POST', '/api/workspaces', {'action': 'catalog'});
+  final value = reply.value;
+  final roots = value is Map && value['roots'] is List ? (value['roots'] as List).whereType<Map>().toList() : <Map>[];
+  final agents = value is Map && value['agents'] is List ? (value['agents'] as List).whereType<Map>().toList() : <Map>[];
+  if (reply.status != 200 || roots.isEmpty || agents.isEmpty) {
+    throw const ToolUnavailableError('The PC offers no folder or agent to start a task in.');
+  }
+  Map pick(List<Map> rows, Object? wanted, List<String> fields) {
+    final name = '${wanted ?? ''}'.toLowerCase();
+    return rows.where((row) => name.isNotEmpty && fields.any((field) => '${row[field]}'.toLowerCase() == name)).firstOrNull ??
+        rows.first;
+  }
+
+  final root = pick(roots, args['folder'], ['name']);
+  final agent = pick(agents, args['agent'], ['id', 'name']);
+  return ToolCard(
+    '${root['name']} · ${agent['name'] ?? agent['id']}',
+    detail: args['text'] as String,
+    data: {
+      'folder': {'root': root['id'], 'path': <String>[]},
+      'agent': agent['id'],
+    },
+  );
+}
+
+/// One start on the PC, with one request id: an answer that never came is
+/// not sent again.
+Future<ToolOutput> _taskStart(Map<String, dynamic> args, ToolRuntime rt, ToolCard? card) async {
+  final chosen = card!.data! as Map<String, Object?>;
+  final reply = await rt.pc('POST', '/api/workspaces', {
+    'action': 'start',
+    ...chosen,
+    'text': args['text'],
+    'requestId': rt.requestId(),
+  });
+  if (reply.status == 200) return say('Started the task on the PC. The person can follow it in the work list.');
+  if (reply.status == 0) {
+    throw const ToolUnavailableError('The PC did not answer, so it is not known whether the task started. Do not start it again.');
+  }
+  final value = reply.value;
+  throw ToolUnavailableError('The PC did not start it (${value is Map ? value['error'] : reply.status}).');
+}
+
+/* ---- the table --------------------------------------------------------------
+ * One row per tool. A new tool is one row here and its label in the page's
+ * five languages (ui/phone/phone-i18n.js `tool.name.<wire>`); the schemas, the
+ * access sheet, the cards and the dispatch all follow it. A description
+ * names no other tool: a tool switched off must never be suggested by one
+ * still on. */
+final assistantTools = <ToolSpec>[
+  // Schedule and alerts.
+  ToolSpec(
+    wire: 'calendar_list_today',
+    group: ToolGroup.schedule,
+    tier: 1,
+    deviceAction: DeviceAction.today,
+    progressKey: 'tool.today',
+    description: "Lists today's events from the calendar on the person's phone.",
+    run: _onDevice(DeviceAction.today, _events),
+  ),
+  const ToolSpec(
+    wire: 'calendar_list_range',
+    group: ToolGroup.schedule,
+    tier: 1,
+    progressKey: 'tool.today',
+    description: "Lists events from the calendar on the person's phone, from some days back to some days ahead of today.",
+    params: [
+      ToolParam('days_ahead', 'Days after today to include, 1 to 14.', type: 'integer', min: 1, max: 14),
+      ToolParam('days_back', 'Days before today to include, 0 to 7.', type: 'integer', min: 0, max: 7, required: false),
+    ],
+    run: _range,
+  ),
+  ToolSpec(
+    wire: 'calendar_create_draft',
+    group: ToolGroup.schedule,
+    tier: 2,
+    deviceAction: DeviceAction.addEvent,
+    progressKey: 'tool.addEvent',
+    description: 'Opens a new calendar event for the person to review and save. Nothing is saved without them.',
+    params: const [ToolParam('title', 'The event title.')],
+    run: _onDevice(
+      DeviceAction.addEvent,
+      (_, _) => say('Opened the new event for the person to review and save.'),
+      body: (args) => {'title': args['title']},
+    ),
+  ),
+  const ToolSpec(
+    wire: 'reminder_list',
+    group: ToolGroup.schedule,
+    tier: 1,
+    checkAvailable: _iosOnly,
+    description: "Lists the person's open reminders on this phone, with their due times.",
+    run: _reminders,
+  ),
+  const ToolSpec(
+    wire: 'reminder_create',
+    group: ToolGroup.schedule,
+    tier: 2,
+    confirm: true,
+    checkAvailable: _iosOnly,
+    description: "Adds one reminder to the person's Reminders after they confirm it on screen.",
+    params: [
+      ToolParam('title', 'What to be reminded of.', maxLength: 200),
+      ToolParam('due', 'Optional local due time, like 2026-12-17T18:30.', required: false, maxLength: 40),
+    ],
+    prepare: _reminderCard,
+    run: _reminderCreate,
+  ),
+  const ToolSpec(
+    wire: 'alert_schedule',
+    group: ToolGroup.schedule,
+    tier: 2,
+    confirm: true,
+    checkAvailable: _iosOnly,
+    description:
+        'Schedules one notification on this phone at a local time, after the person confirms it on screen. '
+        'At most 32 can wait at once.',
+    params: [
+      ToolParam('title', 'The words of the notification.', maxLength: 120),
+      ToolParam('at', 'Local time to show it, like 2026-12-17T18:30.', maxLength: 40),
+    ],
+    prepare: _alertCard,
+    run: _alert,
+  ),
+  const ToolSpec(
+    wire: 'mail_recent',
+    group: ToolGroup.schedule,
+    tier: 1,
+    defaultEnabled: false,
+    checkAvailable: _mailbox,
+    description: 'Summarizes unread mail that arrived since the last check: sender, subject and date only, never the text.',
+    run: _mail,
+  ),
+  // Conversations and apps.
+  ToolSpec(
+    wire: 'contact_pick',
+    group: ToolGroup.comms,
+    tier: 2,
+    deviceAction: DeviceAction.contact,
+    progressKey: 'tool.contact',
+    description: "Opens the phone's contact picker. The person chooses one contact; returns its name and phone number.",
+    run: _onDevice(DeviceAction.contact, _contact),
+  ),
+  const ToolSpec(
+    wire: 'phone_dial',
+    group: ToolGroup.comms,
+    tier: 3,
+    deviceAction: DeviceAction.dial,
+    needs: 'contact_pick',
+    progressKey: 'tool.dial',
+    description:
+        'Calls the contact the person just picked, at the number that pick returned. '
+        'The person confirms on screen before anything is dialed.',
+    params: [
+      ToolParam('number', 'The number the pick returned.', maxLength: 32),
+      ToolParam('reason', 'Why to call, shown to the person.', maxLength: 200),
+    ],
+    prepare: _dialCard,
+    run: _dial,
+  ),
+  const ToolSpec(
+    wire: 'sms_compose',
+    group: ToolGroup.comms,
+    tier: 2,
+    confirm: true,
+    description: "Opens a text message draft in the phone's messages app for the person to review and send.",
+    params: [
+      ToolParam('body', 'The message text.'),
+      ToolParam('to', 'Optional phone number to send it to.', required: false, maxLength: 32),
+    ],
+    prepare: _smsCard,
+    run: _launch,
+  ),
+  const ToolSpec(
+    wire: 'email_compose',
+    group: ToolGroup.comms,
+    tier: 2,
+    confirm: true,
+    description: "Opens an email draft in the phone's mail app for the person to review and send.",
+    params: [
+      ToolParam('subject', 'The subject line.', maxLength: 200),
+      ToolParam('body', 'Optional message text.', required: false, maxLength: 2000),
+      ToolParam('to', 'Optional email address to send it to.', required: false, maxLength: 200),
+    ],
+    prepare: _emailCard,
+    run: _launch,
+  ),
+  const ToolSpec(
+    wire: 'share_sheet',
+    group: ToolGroup.comms,
+    tier: 2,
+    description: "Opens the phone's share sheet with some text; the person chooses where it goes.",
+    params: [ToolParam('text', 'The text to share.', maxLength: 2000)],
+    run: _share,
+  ),
+  ToolSpec(
+    wire: 'app_open',
+    group: ToolGroup.comms,
+    tier: 2,
+    confirm: true,
+    description: 'Opens one app from a fixed list on the phone after the person confirms it, or its website when it is not installed.',
+    params: [
+      ToolParam('app', 'Which app.', choices: [for (final app in appCatalog) app.id]),
+      const ToolParam('query', 'Optional words to search for in it.', required: false, maxLength: 200),
+    ],
+    prepare: _appCard,
+    run: _launch,
+  ),
+  const ToolSpec(
+    wire: 'maps_navigate',
+    group: ToolGroup.comms,
+    tier: 2,
+    confirm: true,
+    description: "Opens directions to a place in the phone's maps app after the person confirms it.",
+    params: [ToolParam('destination', 'The place or address.', maxLength: 200)],
+    prepare: _mapsCard,
+    run: _launch,
+  ),
+  const ToolSpec(
+    wire: 'url_open',
+    group: ToolGroup.comms,
+    tier: 2,
+    confirm: true,
+    description: "Opens one https web address in the phone's browser after the person confirms it.",
+    params: [ToolParam('url', 'The https address.', maxLength: 2000)],
+    prepare: _urlCard,
+    run: _launch,
+  ),
+  const ToolSpec(
+    wire: 'web_search',
+    group: ToolGroup.comms,
+    tier: 1,
+    defaultEnabled: false,
+    description: 'Looks a short query up on the public web and returns a brief answer with its source, when one is found.',
+    params: [ToolParam('query', 'A few words to look up.', maxLength: 200)],
+    run: _search,
+  ),
+  // The device, notes and the home PC.
+  ToolSpec(
+    wire: 'location_approx',
+    group: ToolGroup.device,
+    tier: 1,
+    deviceAction: DeviceAction.location,
+    progressKey: 'tool.location',
+    description: "The phone's approximate location, rounded to about 100 m, as latitude, longitude.",
+    run: _onDevice(DeviceAction.location, _location),
+  ),
+  ToolSpec(
+    wire: 'photo_pick',
+    group: ToolGroup.device,
+    tier: 2,
+    deviceAction: DeviceAction.photo,
+    progressKey: 'tool.photo',
+    description: "Opens the phone's photo picker. The person chooses one photo, which you then see.",
+    run: _onDevice(DeviceAction.photo, _photo),
+  ),
+  ToolSpec(
+    wire: 'camera_capture',
+    group: ToolGroup.device,
+    tier: 2,
+    deviceAction: DeviceAction.camera,
+    progressKey: 'tool.camera',
+    description: 'Opens the camera. The person takes one photo, which you then see.',
+    run: _onDevice(DeviceAction.camera, _photo),
+  ),
+  const ToolSpec(
+    wire: 'clipboard_read',
+    group: ToolGroup.device,
+    tier: 2,
+    confirm: true,
+    defaultEnabled: false,
+    description: "Reads the text on the phone's clipboard after the person allows it on screen.",
+    prepare: _clipboardReadCard,
+    run: _clipboardRead,
+  ),
+  const ToolSpec(
+    wire: 'clipboard_write',
+    group: ToolGroup.device,
+    tier: 2,
+    confirm: true,
+    defaultEnabled: false,
+    description: "Puts some text on the phone's clipboard after the person allows it on screen.",
+    params: [ToolParam('text', 'The text to copy.', maxLength: 2000)],
+    prepare: _clipboardWriteCard,
+    run: _clipboardWrite,
+  ),
+  const ToolSpec(
+    wire: 'shortcut_run',
+    group: ToolGroup.device,
+    tier: 2,
+    confirm: true,
+    checkAvailable: _iosOnly,
+    description: "Runs one of the person's Shortcuts by its exact name, with optional text input, after they confirm it.",
+    params: [
+      ToolParam('name', 'The exact name of the shortcut.', maxLength: 100),
+      ToolParam('input', 'Optional text given to it.', required: false, maxLength: 1000),
+    ],
+    prepare: _shortcutCard,
+    run: _launch,
+  ),
+  const ToolSpec(
+    wire: 'memory_save',
+    group: ToolGroup.device,
+    tier: 2,
+    confirm: true,
+    defaultEnabled: false,
+    checkAvailable: _notes,
+    description: 'Keeps one short note about the person on this phone for later conversations, after they confirm it.',
+    params: [ToolParam('note', 'The note, up to 500 characters.', maxLength: AssistantMemoryStore.maxChars)],
+    prepare: _noteCard,
+    run: _remember,
+  ),
+  const ToolSpec(
+    wire: 'memory_search',
+    group: ToolGroup.device,
+    tier: 1,
+    defaultEnabled: false,
+    checkAvailable: _notes,
+    description: "Finds the person's saved notes on this phone that match a few words.",
+    params: [ToolParam('query', 'A few words to match.', maxLength: 100)],
+    run: _recall,
+  ),
+  const ToolSpec(
+    wire: 'memory_delete',
+    group: ToolGroup.device,
+    tier: 2,
+    confirm: true,
+    defaultEnabled: false,
+    checkAvailable: _notes,
+    description: 'Deletes one saved note by its id after the person confirms it.',
+    params: [ToolParam('id', 'The id of the note.', maxLength: 40)],
+    prepare: _forgetCard,
+    run: _forget,
+  ),
+  const ToolSpec(
+    wire: 'device_context',
+    group: ToolGroup.device,
+    tier: 1,
+    description: "The phone's local date, time, weekday, time zone and battery level.",
+    run: _context,
+  ),
+  const ToolSpec(
+    wire: 'pc_work_status',
+    group: ToolGroup.device,
+    tier: 1,
+    requiresPairedPc: true,
+    description: "A short read-only summary of the agents on the person's paired PC: what waits for them, runs or finished.",
+    run: _pcWork,
+  ),
+  const ToolSpec(
+    wire: 'pc_task_create',
+    group: ToolGroup.device,
+    tier: 3,
+    requiresPairedPc: true,
+    description:
+        "Starts one new agent task on the person's paired PC with an instruction, after they confirm the exact folder, "
+        'agent and words on screen.',
+    params: [
+      ToolParam('text', 'The instruction for the agent, one sentence or a few.', maxLength: 1000),
+      ToolParam('folder', 'Optional folder name on the PC.', required: false, maxLength: 200),
+      ToolParam('agent', 'Optional agent name.', required: false, maxLength: 100),
+    ],
+    prepare: _taskCard,
+    run: _taskStart,
+  ),
+];

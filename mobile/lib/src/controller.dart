@@ -197,6 +197,30 @@ class AppController extends ChangeNotifier {
     // time with the page's, and a dial only to the number a pick returned.
     direct?.device = (action, body) =>
         _bridge?.onDevice?.call(action, body) ?? Future.value((status: 503, value: null));
+    // Its PC tools reach the paired PC only on the page's own routes.
+    direct?.pc = _pcForTools;
+    direct?.pcPaired = () => _phase is Paired && !_disposed;
+  }
+
+  /// One request a phone tool makes of the paired PC: only a route the page
+  /// may use, a write only on a PC that takes writes, and a 401 forgets the
+  /// pairing as the page's would.
+  Future<Reply> _pcForTools(String method, String path, Map<String, dynamic>? body) async {
+    final phase = _phase;
+    if (phase is! Paired || _disposed || !allowedRequests.contains((method, path))) return (status: 0, value: null);
+    if (method == 'POST' && _compatible != true) return (status: 0, value: null);
+    final session = phase.session;
+    Reply reply;
+    try {
+      reply = await _sendFor(session, method, path, body);
+    } catch (_) {
+      return (status: 0, value: null);
+    }
+    if (reply.status == 401 && _isSession(session)) {
+      unawaited(_lost(session));
+      return (status: 0, value: null);
+    }
+    return reply;
   }
 
   final PairingStore _store;

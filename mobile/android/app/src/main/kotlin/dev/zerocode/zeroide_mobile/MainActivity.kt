@@ -1,8 +1,10 @@
 package dev.zerocode.zeroide_mobile
 
 import android.content.ActivityNotFoundException
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.BatteryManager
 import android.os.Bundle
 import android.provider.Settings
 import android.view.WindowManager
@@ -61,6 +63,41 @@ class MainActivity : FlutterActivity() {
                 } catch (error: ActivityNotFoundException) {
                     signIn = null
                     result.error("FAILED", "browser", null)
+                }
+            }
+        assistantNative(flutterEngine)
+    }
+
+    /**
+     * lib/src/proactive_alerts.dart: the assistant's own reach on the phone,
+     * with no plugin. Reminders and timed notifications are iOS's here: this
+     * side answers that it has none, and the assistant never offers them.
+     */
+    private fun assistantNative(flutterEngine: FlutterEngine) {
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "zeroide/assistant_native")
+            .setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "shareSheet" -> {
+                        val text = call.argument<String>("text")
+                            ?: return@setMethodCallHandler result.success(false)
+                        val send = Intent(Intent.ACTION_SEND).setType("text/plain")
+                            .putExtra(Intent.EXTRA_TEXT, text)
+                        try {
+                            startActivity(Intent.createChooser(send, null))
+                            result.success(true)
+                        } catch (error: ActivityNotFoundException) {
+                            result.success(false)
+                        }
+                    }
+                    "batteryState" -> {
+                        val battery = getSystemService(Context.BATTERY_SERVICE) as BatteryManager?
+                        result.success(battery?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY) ?: -1)
+                    }
+                    "scheduleAlert" -> result.success("refused")
+                    "listReminders" -> result.success(null)
+                    "createReminder" -> result.success(false)
+                    "cancelAlerts" -> result.success(null)
+                    else -> result.notImplemented()
                 }
             }
     }

@@ -29,6 +29,10 @@ enum DeviceAction {
   photo,
   camera,
   location,
+
+  /// A light tap the person feels: `selection` or `light`. It runs beside
+  /// whatever action is in flight.
+  haptic,
 }
 
 typedef OnDevice = Future<Reply> Function(DeviceAction action, Map<String, dynamic> body);

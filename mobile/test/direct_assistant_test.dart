@@ -228,7 +228,7 @@ void main() {
         credential: OAuthCredential(provider: kind, accessToken: secret, model: 'test-model'),
         system: 'be brief',
         turns: const [ChatTurn.user('plan lunch')],
-        tools: AssistantTool.values,
+        tools: assistantTools,
         onText: pieces.add,
         abort: StreamAbort(),
       );
@@ -245,7 +245,7 @@ void main() {
       expect((asked.body['messages'] as List).first, {'role': 'system', 'content': 'be brief'});
       expect(
         [for (final tool in asked.body['tools'] as List) tool['function']['name']],
-        [for (final tool in AssistantTool.values) tool.wire],
+        [for (final tool in assistantTools) tool.wire],
       );
     }
   });
@@ -325,7 +325,7 @@ void main() {
           ],
         },
       ]);
-      const tool = AssistantTool.calendarListToday;
+      final tool = toolByWire('calendar_list_today')!;
       expect((first.body['tools'] as List).first, {
         'type': 'function',
         'name': tool.wire,
@@ -362,7 +362,7 @@ void main() {
       credential: chatGpt,
       system: '',
       turns: const [ChatTurn.user('plan lunch')],
-      tools: AssistantTool.values,
+      tools: assistantTools,
       onText: (_) {},
       abort: StreamAbort(),
     );
@@ -396,7 +396,7 @@ void main() {
       credential: credential,
       system: 'be brief',
       turns: const [ChatTurn.user('hi')],
-      tools: AssistantTool.values,
+      tools: assistantTools,
       onText: pieces.add,
       abort: StreamAbort(),
     );
@@ -761,7 +761,7 @@ void main() {
         credential: const OAuthCredential(provider: DirectProvider.openRouter, accessToken: secret),
         system: 'be brief',
         turns: const [ChatTurn.user('where?')],
-        tools: AssistantTool.values,
+        tools: assistantTools,
         onText: (_) {},
         abort: StreamAbort(),
       );
@@ -1200,7 +1200,7 @@ void main() {
         credential: credential,
         system: 'be brief',
         turns: const [ChatTurn.user('hi')],
-        tools: AssistantTool.values,
+        tools: assistantTools,
         onText: (_) {},
         abort: StreamAbort(),
       );

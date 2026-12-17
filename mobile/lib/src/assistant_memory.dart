@@ -1,0 +1,232 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:math';
+
+import 'store.dart';
+
+final _control = RegExp(r'[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]');
+
+/// Words that could pose as a prompt's own markup in a name or a note.
+final _delimiters = RegExp(r'</?\s*(system|assistant|user|tool)\s*>|```|<\||\|>', caseSensitive: false);
+
+String _clean(String raw, int max) {
+  final text = raw.replaceAll(_control, ' ').replaceAll(_delimiters, ' ').replaceAll(RegExp(r'\s+'), ' ').trim();
+  final runes = text.runes.toList();
+  return runes.length <= max ? text : String.fromCharCodes(runes.take(max)).trim();
+}
+
+/// A note as it is kept: one line, no markup, at most 500 characters.
+String sanitizeNote(String raw) => _clean(raw, AssistantMemoryStore.maxChars);
+
+/// The name the person gave their assistant: one line, no markup, at most
+/// 32 characters; empty for the default.
+String sanitizeAssistantName(String raw) => _clean(raw, AssistantThreadStore.maxName);
+
+/// One note the person let the assistant keep.
+class MemoryNote {
+  const MemoryNote(this.id, this.text, this.at);
+
+  final String id;
+  final String text;
+  final int at;
+
+  Map<String, Object> toJson() => {'id': id, 'text': text, 'at': at};
+
+  static MemoryNote? fromJson(Object? json) {
+    if (json is! Map || json['id'] is! String || json['text'] is! String || json['at'] is! int) return null;
+    return MemoryNote(json['id'] as String, json['text'] as String, json['at'] as int);
+  }
+}
+
+/// Runs writes to one vault key in order, each on the record the one
+/// before it left.
+class _Serial {
+  Future<void> _last = Future.value();
+
+  Future<T> run<T>(Future<T> Function() work) {
+    final result = _last.then((_) => work());
+    _last = result.then((_) {}, onError: (Object _) {});
+    return result;
+  }
+}
+
+/// The person's notes, in the device-only Keychain entry of their own: never
+/// synced, never sent to the page or the PC. At most 100 notes of 500
+/// characters; the oldest goes first. Only the person turns this on, and
+/// [clearAll] empties it.
+class AssistantMemoryStore {
+  AssistantMemoryStore(this._vault, {DateTime Function()? clock, Random? random})
+    : _clock = clock ?? DateTime.now,
+      _random = random ?? Random.secure();
+
+  static const key = 'zeroide.assistant_memory.v1';
+  static const maxNotes = 100;
+  static const maxChars = 500;
+
+  final Vault _vault;
+  final DateTime Function() _clock;
+  final Random _random;
+  final _serial = _Serial();
+
+  /// The notes kept, the last count read or written.
+  int count = 0;
+
+  Future<List<MemoryNote>> load() async {
+    final text = await _vault.read(key);
+    final record = text == null ? null : jsonDecode(text);
+    final notes = record is Map && record['v'] == 1 && record['notes'] is List
+        ? [for (final one in record['notes'] as List) ?MemoryNote.fromJson(one)]
+        : <MemoryNote>[];
+    count = notes.length;
+    return notes;
+  }
+
+  Future<void> _write(List<MemoryNote> notes) async {
+    count = notes.length;
+    if (notes.isEmpty) return _vault.delete(key);
+    await _vault.write(key, jsonEncode({'v': 1, 'notes': [for (final note in notes) note.toJson()]}));
+  }
+
+  Future<MemoryNote> save(String raw) => _serial.run(() async {
+    final text = sanitizeNote(raw);
+    if (text.isEmpty) throw const FormatException('empty note');
+    final id = 'm${_random.nextInt(1 << 32).toRadixString(36)}';
+    final note = MemoryNote(id, text, _clock().millisecondsSinceEpoch);
+    final notes = [...await load(), note];
+    await _write(notes.sublist(max(0, notes.length - maxNotes)));
+    return note;
+  });
+
+  /// Notes holding every word of [query], newest first.
+  Future<List<MemoryNote>> search(String query, {int limit = 10}) async {
+    final words = query.toLowerCase().split(RegExp(r'\s+')).where((word) => word.isNotEmpty).toList();
+    final notes = await load();
+    return [
+      for (final note in notes.reversed)
+        if (words.every(note.text.toLowerCase().contains)) note,
+    ].take(limit).toList();
+  }
+
+  Future<bool> delete(String id) => _serial.run(() async {
+    final notes = await load();
+    final kept = notes.where((note) => note.id != id).toList();
+    if (kept.length == notes.length) return false;
+    await _write(kept);
+    return true;
+  });
+
+  Future<void> clearAll() => _serial.run(() => _write(const []));
+}
+
+/// One conversation as the phone keeps it: text only, never a photo or a
+/// provider's own blocks. Its system words are fixed by its first message,
+/// so a later rename never changes what a provider cached for it.
+class AssistantThread {
+  AssistantThread({required this.id, required this.at, this.system, List<Map<String, Object?>>? log})
+    : log = log ?? [];
+
+  final String id;
+  int at;
+
+  /// The words the conversation began with, the assistant's name in them;
+  /// null until its first message.
+  String? system;
+  final List<Map<String, Object?>> log;
+
+  String get title {
+    final first = log.where((entry) => entry['role'] == 'user').firstOrNull?['text'];
+    return first is String ? (first.length > 60 ? '${first.substring(0, 60)}…' : first) : '';
+  }
+
+  Map<String, Object?> toJson() => {'id': id, 'at': at, 'system': ?system, 'log': log};
+
+  static AssistantThread? fromJson(Object? json) {
+    if (json is! Map || json['id'] is! String || json['at'] is! int) return null;
+    final log = json['log'] is List ? json['log'] as List : const [];
+    return AssistantThread(
+      id: json['id'] as String,
+      at: json['at'] as int,
+      system: json['system'] is String ? json['system'] as String : null,
+      log: [
+        for (final entry in log)
+          if (entry is Map && entry['text'] is String && (entry['role'] == 'user' || entry['role'] == 'assistant'))
+            {'role': entry['role'], 'text': entry['text'], 'at': entry['at'] is int ? entry['at'] : 0},
+      ],
+    );
+  }
+}
+
+/// Everything the phone keeps of its own assistant besides sign-ins: the
+/// conversations, the assistant's name and the person's tool switches.
+class ThreadBook {
+  ThreadBook({List<AssistantThread>? threads, this.name = '', Map<String, bool>? tools})
+    : threads = threads ?? [],
+      tools = tools ?? {};
+
+  final List<AssistantThread> threads;
+  String name;
+  final Map<String, bool> tools;
+
+  Map<String, Object?> toJson() => {
+    'v': 1,
+    'name': name,
+    'tools': tools,
+    'threads': [
+      for (final thread in threads)
+        if (thread.log.isNotEmpty) thread.toJson(),
+    ],
+  };
+}
+
+/// [ThreadBook] in its own device-only Keychain entry, bounded: 20
+/// conversations of 40 entries of 4000 characters, the oldest going first.
+class AssistantThreadStore {
+  AssistantThreadStore(this._vault);
+
+  static const key = 'zeroide.assistant_threads.v1';
+  static const maxThreads = 20;
+  static const maxEntries = 40;
+  static const maxEntryChars = 4000;
+  static const maxName = 32;
+
+  final Vault _vault;
+  final _serial = _Serial();
+
+  Future<ThreadBook> load() async {
+    final String? text;
+    try {
+      text = await _vault.read(key);
+    } catch (_) {
+      return ThreadBook();
+    }
+    final record = text == null ? null : jsonDecode(text);
+    if (record is! Map || record['v'] != 1) return ThreadBook();
+    final tools = record['tools'] is Map ? record['tools'] as Map : const {};
+    return ThreadBook(
+      name: record['name'] is String ? sanitizeAssistantName(record['name'] as String) : '',
+      tools: {
+        for (final MapEntry(:key, :value) in tools.entries)
+          if (key is String && value is bool) key: value,
+      },
+      threads: [
+        for (final one in record['threads'] is List ? record['threads'] as List : const []) ?AssistantThread.fromJson(one),
+      ],
+    );
+  }
+
+  /// Keeps [book] within its bounds and writes it.
+  Future<void> save(ThreadBook book) => _serial.run(() async {
+    book.threads.sort((a, b) => b.at.compareTo(a.at));
+    if (book.threads.length > maxThreads) book.threads.removeRange(maxThreads, book.threads.length);
+    for (final thread in book.threads) {
+      if (thread.log.length > maxEntries) thread.log.removeRange(0, thread.log.length - maxEntries);
+      for (final entry in thread.log) {
+        final text = entry['text'] as String;
+        if (text.length > maxEntryChars) entry['text'] = text.substring(0, maxEntryChars);
+      }
+    }
+    try {
+      await _vault.write(key, jsonEncode(book.toJson()));
+    } catch (_) {}
+  });
+}
