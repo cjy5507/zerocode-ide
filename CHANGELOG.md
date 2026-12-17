@@ -1,5 +1,16 @@
 # Changelog
 
+## [1.1.220] — 2026-12-17
+
+_since v1.1.219 (3 commits)_
+
+### feat
+- feat(computer-use): wire Skydive-speed foreground --drive across core, macOS/Windows helpers, walk, and Computer tool
+- feat(computer-use): unify smooth Drive pointer curve, remove dead template & polling overhead, and skip redundant read IPC
+
+### fix
+- fix(zo-ide): settle agent manifests in memory on transient ENOSPC write failure and flush on recovery
+
 ## [1.1.219] — 2026-12-17
 
 _since v1.1.218 (16 commits)_
