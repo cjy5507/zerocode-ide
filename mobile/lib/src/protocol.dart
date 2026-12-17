@@ -26,6 +26,10 @@ const maxPhotoBase64 = 512 * 1024; // phone_link/assistant.rs MAX_PHOTO_BASE64
 /// page reads it from the binding (`maxTextBytes`); a PC binding names its own.
 const maxAssistantTextBytes = 16 * 1024;
 
+/// That text as it travels at worst: JSON writes a quote or a backslash
+/// twice, and wraps the text in two quotes.
+const maxAssistantTextWire = 2 * maxAssistantTextBytes + 2;
+
 /// Only an assistant message can carry one bounded JPEG and one long text
 /// beside the usual small request. No other field can borrow either allowance.
 bool bodyFits((String, String) call, Map<String, dynamic>? body, int bytes) {
@@ -33,10 +37,9 @@ bool bodyFits((String, String) call, Map<String, dynamic>? body, int bytes) {
   final photo = body?['photo'];
   final text = body?['text'];
   final photoShare = photo is String ? photo.length : 0;
-  // The text as it travels: JSON may write a quote or a backslash twice.
   final textShare = text is String ? utf8.encode(jsonEncode(text)).length : 0;
   return photoShare <= maxPhotoBase64 &&
-      textShare <= 2 * maxAssistantTextBytes + 2 &&
+      textShare <= maxAssistantTextWire &&
       bytes - photoShare - textShare <= maxRequestBody;
 }
 

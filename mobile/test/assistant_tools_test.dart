@@ -488,18 +488,20 @@ void main() {
         AssistantThread(id: 'one', at: 1, log: [{'role': 'user', 'text': longest, 'at': 1}]),
       ]));
       expect((await store.load()).threads.single.log.single['text'], longest);
-      await store.save(ThreadBook(threads: [
+      final book = ThreadBook(threads: [
         for (var i = 0; i < AssistantThreadStore.maxThreads; i++)
           AssistantThread(id: 't$i', at: i, log: [
             for (var j = 0; j < 4; j++) {'role': 'user', 'text': longest, 'at': j},
           ]),
-      ]));
+      ]);
+      await store.save(book);
       final written = vault.data[AssistantThreadStore.key]!;
       expect(utf8.encode(written).length, lessThanOrEqualTo(AssistantThreadStore.maxBookBytes + 1024));
       final ids = [for (final one in (jsonDecode(written) as Map)['threads'] as List) (one as Map)['id']];
       expect(ids, isNotEmpty);
       expect(ids.first, 't${AssistantThreadStore.maxThreads - 1}', reason: 'the newest stays');
       expect(ids, isNot(contains('t0')));
+      expect([for (final one in book.threads) one.id], ids, reason: 'the list on screen is what comes back');
     });
 
     test('the name the person types is one line of 32 characters, no markup', () {

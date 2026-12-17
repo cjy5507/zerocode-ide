@@ -72,7 +72,7 @@ class PhoneBridge {
   /// The largest request message, in UTF-16 code units: the largest body
   /// [bodyFits] lets through (a photo and a long text, each JSON-escaped at
   /// worst), with room for the envelope around it.
-  static const maxMessage = maxRequestBody + maxPhotoBase64 + 2 * maxAssistantTextBytes + 2 + 1024;
+  static const maxMessage = maxRequestBody + maxPhotoBase64 + maxAssistantTextWire + 1024;
 
   /// The largest body excluding an optional photo, in UTF-8 bytes.
   static const maxBody = maxRequestBody;

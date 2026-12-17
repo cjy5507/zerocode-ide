@@ -251,16 +251,19 @@ class AssistantThreadStore {
   Future<void> save(ThreadBook book) => _serial.run(() async {
     book.threads.sort((a, b) => b.at.compareTo(a.at));
     if (book.threads.length > maxThreads) book.threads.removeRange(maxThreads, book.threads.length);
-    final record = book.toJson();
-    final kept = <Object?>[];
+    // Past the book's bytes the oldest go, from the list on screen too, so
+    // what it shows is what comes back.
     var bytes = 0;
-    for (final thread in record['threads']! as List) {
-      bytes += utf8.encode(jsonEncode(thread)).length;
-      if (kept.isNotEmpty && bytes > maxBookBytes) break;
-      kept.add(thread);
+    for (var i = 0; i < book.threads.length; i++) {
+      if (book.threads[i].log.isEmpty) continue;
+      bytes += utf8.encode(jsonEncode(book.threads[i].toJson())).length;
+      if (i > 0 && bytes > maxBookBytes) {
+        book.threads.removeRange(i, book.threads.length);
+        break;
+      }
     }
     try {
-      await _vault.write(key, jsonEncode({...record, 'threads': kept}));
+      await _vault.write(key, jsonEncode(book.toJson()));
     } catch (_) {}
   });
 }

@@ -541,9 +541,13 @@ class AppController extends ChangeNotifier {
       if (reply.status == 200) _directActive = true;
       return Future.value(reply);
     }
-    // The assistant's name lives on this phone, whichever provider answers.
-    if (action == 'rename') return Future.value(direct.rename(body['name']));
-    if (!_directActive && _pcHasAssistant) return null;
+    if (!_directActive && _pcHasAssistant) {
+      // The assistant's name lives on this phone, whichever provider answers:
+      // the PC never hears a rename. The PC's key turns with each send and
+      // this app sees it only on the next board, so it is not checked here;
+      // a name reaches no conversation a stale key could mistake.
+      return action == 'rename' ? Future.value(direct.rename(body['name'])) : null;
+    }
     if (action == 'select') {
       if (body['key'] != _pcKey && body['key'] != direct.key) {
         return Future.value((status: 409, value: {'error': 'assistant-changed'}));

@@ -90,7 +90,7 @@ void main() {
     expect({for (final [id, status, _] in replies(rig.scripts)) id: status}, {1: 200, 2: 401, 3: 0, 4: 0});
   });
 
-  test('only one bounded photo may exceed the text budget on an assistant send', () {
+  test('only one bounded photo and one bounded text may exceed the body budget on an assistant send', () {
     final rig = BridgeRig();
     final image = 'a' * maxPhotoBase64;
     void ask(int id, String path, String action, String photo, {String text = 'Describe'}) {
