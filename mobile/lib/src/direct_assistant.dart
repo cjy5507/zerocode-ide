@@ -49,8 +49,9 @@ const directEfforts = ['low', 'medium', 'high', 'xhigh'];
 /// One way the phone reaches a model: a provider, signed in one way.
 enum DirectRoad { chatGpt, openAiKey, openRouter, codeAssist, gemini, anthropic }
 
-/// How a road lists its models live: null when it does not answer.
-typedef ModelList = Future<List<String>?> Function(DirectLlmClient client, OAuthCredential credential);
+/// How a road lists its models live, each with the efforts it takes (null:
+/// the road's own); null when the list does not answer.
+typedef ModelList = Future<Map<String, List<String>?>?> Function(DirectLlmClient client, OAuthCredential credential);
 
 /// What one road offers the person, and how a choice reaches its wire.
 class RoadOptions {
@@ -87,7 +88,8 @@ const directRoads = <DirectRoad, RoadOptions>{
   DirectRoad.openRouter: RoadOptions(),
   // A Code Assist request always names a level.
   DirectRoad.codeAssist: RoadOptions(levels: _geminiLevels, unset: 'high', list: DirectLlmClient.codeAssistModels),
-  DirectRoad.gemini: RoadOptions(levels: _geminiLevels, list: DirectLlmClient.geminiModels),
+  // A key's list names Gemini models older than `thinkingLevel`: its row only.
+  DirectRoad.gemini: RoadOptions(levels: _geminiLevels),
   // Claude Opus 5.5 thinks at medium unless asked otherwise.
   DirectRoad.anthropic: RoadOptions(
     models: ['claude-sonnet-5-5', 'claude-haiku-5-5', 'claude-fable-5-2'],
@@ -494,57 +496,40 @@ class DirectLlmClient {
       'x-goog-api-key': credential.accessToken,
   };
 
-  /// Anthropic's `GET /v1/models`, read as `anthropic_rows` reads it.
-  static Future<List<String>?> anthropicModels(DirectLlmClient client, OAuthCredential credential) async {
+  /// Anthropic's `GET /v1/models`: the models that take an effort, as this
+  /// road always sends one, each with the levels its `capabilities` support.
+  static Future<Map<String, List<String>?>?> anthropicModels(DirectLlmClient client, OAuthCredential credential) async {
     final listed = await client._json(Uri.parse('${client.endpoints.anthropic}/models?limit=100'), {
       'x-api-key': credential.accessToken,
       'anthropic-version': '2023-06-01',
     });
-    return _ids([
+    final models = {
       if (listed case {'data': final List rows})
         for (final row in rows)
-          if (row case {'id': final String id}) id,
-    ]);
+          if (row case {'id': final String id, 'capabilities': {'effort': final Map effort}}
+              when id.trim().isNotEmpty && effort['supported'] == true)
+            id.trim(): [
+              for (final level in directEfforts)
+                if (effort[level] case {'supported': true}) level,
+            ],
+    };
+    return models.isEmpty ? null : models;
   }
 
-  /// What `google_rows` leaves out of `GET /v1beta/models`.
-  static const _notText = ['embedding', 'aqa', 'imagen', 'veo', 'tts', 'audio', 'image', 'live', 'robotics', 'computer-use', 'exp'];
-
-  /// Google's `GET /v1beta/models`: the Gemini models that write text.
-  static Future<List<String>?> geminiModels(DirectLlmClient client, OAuthCredential credential) async {
-    final listed = await client._json(
-      Uri.parse('${client.endpoints.gemini}/models?pageSize=200'),
-      _geminiHeaders(credential),
-    );
-    return _ids([
-      if (listed case {'models': final List rows})
-        for (final row in rows)
-          if (row case {'name': final String name, 'supportedGenerationMethods': final List methods}
-              when methods.contains('generateContent'))
-            if (name.trim().replaceFirst('models/', '') case final id
-                when id.toLowerCase().startsWith('gemini-') && !_notText.any(id.toLowerCase().contains))
-              id,
-    ]);
-  }
-
-  /// The Code Assist registry (`fetchAvailableModels`), each model once
-  /// without its rung, which follows the effort.
-  static Future<List<String>?> codeAssistModels(DirectLlmClient client, OAuthCredential credential) async {
+  /// The Code Assist registry (`fetchAvailableModels`): each Gemini model
+  /// once, without its rung, which follows the effort.
+  static Future<Map<String, List<String>?>?> codeAssistModels(DirectLlmClient client, OAuthCredential credential) async {
     final listed = await client._json(
       Uri.parse('${client.endpoints.codeAssist}:fetchAvailableModels'),
       codeAssistHeaders(credential.accessToken),
       post: {'project': ?credential.project},
     );
-    return _ids([
+    final models = <String, List<String>?>{
       if (listed case {'models': final Map models})
         for (final id in models.keys)
-          if (id is String) id.replaceFirst(codeAssistTier, ''),
-    ]);
-  }
-
-  static List<String>? _ids(List<String> ids) {
-    final named = {for (final id in ids) if (id.trim().isNotEmpty) id.trim()}.toList();
-    return named.isEmpty ? null : named;
+          if (id is String && id.trim().startsWith('gemini-')) id.trim().replaceFirst(codeAssistTier, ''): null,
+    };
+    return models.isEmpty ? null : models;
   }
 
   /// [uri]'s JSON, or null for any answer but one: a list that does not
@@ -1100,6 +1085,8 @@ class DirectAssistantService extends ChangeNotifier {
   }
 
   Future<void> connect(OAuthCredential credential) async {
+    // Another sign-in may see another list.
+    if (_credentials[credential.provider]?.accessToken != credential.accessToken) _listed.remove(roadOf(credential));
     await _store.save(credential);
     _credentials = {..._credentials, credential.provider: credential};
     notifyListeners();
@@ -1124,6 +1111,8 @@ class DirectAssistantService extends ChangeNotifier {
     final named = model?.trim();
     final changed = named != null && named.isNotEmpty && named != modelName(credential);
     var next = credential.copyWith(model: changed ? named : null, effort: effort);
+    // A model that does not take the effort chosen goes back to its own.
+    if (chosenEffort(next) case final chosen? when !effortChoices(next).contains(chosen)) next = next.copyWith(effort: 'auto');
     final project = next.project;
     if (next.isCodeAssist && project != null && (changed || next.effort != credential.effort)) {
       try {
@@ -1143,8 +1132,9 @@ class DirectAssistantService extends ChangeNotifier {
     await connect(next);
   }
 
-  /// Each road's live model list, once read.
-  final _listed = <DirectRoad, List<String>>{};
+  /// Each road's live model list, once asked: empty when it did not answer,
+  /// so a road is asked once per sign-in.
+  final _listed = <DirectRoad, Map<String, List<String>?>>{};
 
   /// Reads [provider]'s live model list, once; a road without one, or one
   /// that does not answer, keeps its row in [directRoads].
@@ -1152,18 +1142,29 @@ class DirectAssistantService extends ChangeNotifier {
     final credential = _credentials[provider];
     final list = credential == null ? null : optionsOf(credential).list;
     if (credential == null || list == null || _listed.containsKey(roadOf(credential))) return;
+    _listed[roadOf(credential)] = const {};
     try {
       final models = await list(_client, await _usable(provider) ?? credential);
       if (models != null) _listed[roadOf(credential)] = models;
     } catch (_) {}
   }
 
+  Map<String, List<String>?>? _listOf(OAuthCredential credential) {
+    final models = _listed[roadOf(credential)];
+    return models == null || models.isEmpty ? null : models;
+  }
+
   /// The models [credential] may switch to, the one in use first: its
   /// road's live list once read, else its row.
   List<String> modelChoices(OAuthCredential credential) => {
     modelName(credential),
-    ...(_listed[roadOf(credential)] ?? [credential.provider.defaultModel, ...optionsOf(credential).models]),
+    ...(_listOf(credential)?.keys ?? [credential.provider.defaultModel, ...optionsOf(credential).models]),
   }.toList();
+
+  /// The efforts [credential]'s model takes: what its live list says, else
+  /// its road's row.
+  List<String> effortChoices(OAuthCredential credential) =>
+      _listOf(credential)?[modelName(credential)] ?? optionsOf(credential).efforts;
 
   /// The model and effort of the provider in use, and what it may switch to.
   Map<String, Object?> _options() {
@@ -1173,7 +1174,7 @@ class DirectAssistantService extends ChangeNotifier {
       'model': modelName(credential),
       'models': modelChoices(credential),
       'effort': chosenEffort(credential) ?? 'auto',
-      'efforts': optionsOf(credential).efforts,
+      'efforts': effortChoices(credential),
     };
   }
 
@@ -1263,7 +1264,9 @@ class DirectAssistantService extends ChangeNotifier {
     final effort = body['effort'];
     if (model == null && effort == null ||
         model != null && !modelChoices(credential).contains(model) ||
-        effort != null && effort != 'auto' && !optionsOf(credential).efforts.contains(effort)) {
+        effort != null &&
+            effort != 'auto' &&
+            !effortChoices(credential.copyWith(model: model as String?)).contains(effort)) {
       return (status: 400, value: {'error': 'invalid-assistant-request'});
     }
     await setOptions(provider, model: model as String?, effort: effort as String?);

@@ -3075,11 +3075,13 @@ export async function testPhonePage(browser, ok) {
           (await pill.getAttribute("aria-label")) === "모델 · 추론 노력: claude-opus-5-5 · 자동", JSON.stringify(box));
         await page.evaluate(() => { window.__log = document.querySelector(".work-private .work-log"); });
         await pill.click();
-        const listed = await actions("options");
-        ok("opening the pill asks the phone what it offers now, with the conversation's key",
-          listed.length === 1 && listed[0].body.key === "c1", JSON.stringify(listed));
-        await answer(endpoint, 200, { ...mine, models: [...options.models, "claude-listed-1"], page: null });
         const sheet = page.locator(".work-sheet");
+        const before = await sheet.innerText();
+        const listed = await actions("options");
+        ok("the pill opens its sheet at once and asks the phone what it offers now, with the conversation's key",
+          listed.length === 1 && listed[0].body.key === "c1" && before.includes("claude-sonnet-5-5") && !before.includes("claude-listed-1"),
+          JSON.stringify(listed));
+        await answer(endpoint, 200, { ...mine, models: [...options.models, "claude-listed-1"], page: null });
         const offered = await sheet.innerText();
         ok("its sheet lists the models it read live and every effort the road takes",
           ["claude-listed-1", "claude-sonnet-5-5", "추론 노력", "자동", "낮음", "보통", "높음", "최대"].every((one) => offered.includes(one)), offered);
@@ -3135,6 +3137,7 @@ export async function testPhonePage(browser, ok) {
           JSON.stringify({ behind, settled }));
         if (shots) {
           await page.getByRole("button", { name: "휴대폰 접근 관리" }).click({ timeout: 2000 });
+          await page.locator('.work-sheet [role="switch"]').first().click();
           await shoot("access-sheet");
         }
         ok("the pill and the streaming raised no page errors", !phone.faults.length, phone.faults.join("\n"));

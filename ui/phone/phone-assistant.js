@@ -235,22 +235,26 @@ self.phoneAssistant = function phoneAssistant(context) {
     return true;
   }
 
+  // The sheet opens on what the page holds; a list the phone reads live
+  // fills it in when it lands.
   async function chooseOptions() {
     if (choosing || pending || waiting) return;
-    const start = generation;
-    choosing = true;
-    paintInput();
-    const { status, value } = await request(endpoint, { action: "options", key: binding.key });
-    if (start !== generation) return;
-    choosing = false;
-    if (status === 200) adopt(value);
-    paintInput();
-    const choices = (field, values, label) => values.map((one) => button("work-choice", label(one),
-      () => setOptions({ [field]: one }), one === binding[field] ? "ok" : null));
-    sheet(t("assistant.options"), node("p", "work-sub", t("assistant.model")),
-      ...choices("model", binding.models, (model) => model),
-      ...(binding.efforts?.length ? [node("p", "work-sub", t("assistant.effort")),
-        ...choices("effort", ["auto", ...binding.efforts], (effort) => t(`effort.${effort}`))] : []));
+    const list = node("div");
+    const fill = () => {
+      const choices = (field, values, label) => values.map((one) => button("work-choice", label(one),
+        () => setOptions({ [field]: one }), one === binding[field] ? "ok" : null));
+      list.replaceChildren(node("p", "work-sub", t("assistant.model")), ...choices("model", binding.models, (model) => model),
+        ...(binding.efforts?.length ? [node("p", "work-sub", t("assistant.effort")),
+          ...choices("effort", ["auto", ...binding.efforts], (effort) => t(`effort.${effort}`))] : []));
+    };
+    fill();
+    sheet(t("assistant.options"), list);
+    const key = binding.key;
+    const { status, value } = await request(endpoint, { action: "options", key });
+    if (status === 200 && binding?.key === key && adopt(value)) {
+      if (list.isConnected) fill();
+      paintInput();
+    }
   }
 
   async function setOptions(change) {
@@ -420,7 +424,7 @@ self.phoneAssistant = function phoneAssistant(context) {
       pill.hidden = !tool;
       pill.textContent = tool ? t(TOOLS[tool] || "assistant.thinking") : "";
       // Only the view eases in: live voice reads `live` itself, as it came.
-      smooth(stream.lastElementChild, live || (tool ? "" : t("assistant.thinking")), waiting && !!live, sticky);
+      smooth(stream.lastElementChild, live || (tool ? "" : t("assistant.thinking")), waiting, sticky);
       parts.push(stream);
     }
     if (card) parts.push(card.node);

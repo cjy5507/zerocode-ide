@@ -1392,7 +1392,7 @@ body.work-mode:has(:is(.work-detail, .work-private)) .phone-machine { display: n
   font: var(--type-heading-14);
 }
 .work-sheet {
-  border: var(--work-keyline);
+  border: 0;
   border-radius: var(--radius) var(--radius) 0 0;
   width: min(100%, var(--work-max));
   margin: auto auto 0;

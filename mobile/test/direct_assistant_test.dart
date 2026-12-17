@@ -1392,7 +1392,28 @@ void main() {
         final answer = switch (request.uri.path) {
           '/v1/models' => {
             'data': [
-              {'id': 'claude-listed-1', 'display_name': 'Listed'},
+              {
+                'id': 'claude-listed-1',
+                'display_name': 'Listed',
+                'capabilities': {
+                  'effort': {
+                    'supported': true,
+                    'low': {'supported': true},
+                    'medium': {'supported': true},
+                    'high': {'supported': true},
+                    'xhigh': {'supported': false},
+                    'max': {'supported': true},
+                  },
+                },
+              },
+              // Served, but takes no effort: this road always sends one.
+              {
+                'id': 'claude-no-effort',
+                'capabilities': {
+                  'effort': {'supported': false},
+                },
+              },
+              {'id': 'claude-no-capabilities'},
               {'id': ' '},
               {'name': 'no id'},
             ],
@@ -1418,7 +1439,7 @@ void main() {
             ],
           },
           '/v1internal:fetchAvailableModels' => {
-            'models': {'gemini-registry-high': {}, 'gemini-registry-low': {}, 'gemini-other': {}},
+            'models': {'gemini-registry-high': {}, 'gemini-registry-low': {}, 'gemini-other': {}, 'claude-in-registry': {}},
           },
           _ => null,
         };
@@ -1449,15 +1470,24 @@ void main() {
         'claude-fable-5-2',
       ], reason: 'its row until the list answers');
       expect((await direct.apply({'key': direct.key, 'action': 'setOptions', 'model': 'claude-listed-1'})).status, 400);
+      expect((await post(direct, {'action': 'setOptions', 'effort': 'xhigh'}))['effort'], 'xhigh');
       final listed = await post(direct, {'action': 'options'});
-      expect(listed['models'], ['claude-opus-5-5', 'claude-listed-1']);
-      expect((await post(direct, {'action': 'setOptions', 'model': 'claude-listed-1'}))['model'], 'claude-listed-1');
+      expect(listed['models'], ['claude-opus-5-5', 'claude-listed-1'], reason: 'only models that take an effort');
+      // A model that takes no xhigh is asked at its own effort, and offers none.
+      final moved = await post(direct, {'action': 'setOptions', 'model': 'claude-listed-1'});
+      expect([moved['model'], moved['effort'], moved['efforts']], [
+        'claude-listed-1',
+        'auto',
+        ['low', 'medium', 'high'],
+      ]);
+      expect((await direct.apply({'key': direct.key, 'action': 'setOptions', 'effort': 'xhigh'})).status, 400);
       await post(direct, {'action': 'options'});
       expect(paths.where((path) => path.startsWith('GET /v1/models')), hasLength(1), reason: 'read once');
 
+      // A Gemini key's list names models older than `thinkingLevel`: its row only, nothing asked.
       await direct.connect(const OAuthCredential(provider: DirectProvider.googleGemini, accessToken: secret));
       await direct.listModels(DirectProvider.googleGemini);
-      expect(direct.modelChoices(direct.credentials[DirectProvider.googleGemini]!), ['gemini-3.8-flash', 'gemini-listed']);
+      expect(direct.modelChoices(direct.credentials[DirectProvider.googleGemini]!), ['gemini-3.8-flash']);
       await direct.connect(codeAssist);
       await direct.listModels(DirectProvider.googleGemini);
       expect(direct.modelChoices(direct.credentials[DirectProvider.googleGemini]!), [
@@ -1469,11 +1499,7 @@ void main() {
       await direct.connect(const OAuthCredential(provider: DirectProvider.openAiApi, accessToken: secret));
       await direct.listModels(DirectProvider.openAiApi);
       expect(direct.modelChoices(direct.credentials[DirectProvider.openAiApi]!), ['gpt-6.2-sol', 'gpt-6.2-astra']);
-      expect(paths, [
-        'GET /v1/models?limit=100',
-        'GET /v1beta/models?pageSize=200',
-        'POST /v1internal:fetchAvailableModels',
-      ]);
+      expect(paths, ['GET /v1/models?limit=100', 'POST /v1internal:fetchAvailableModels']);
     });
   });
 }

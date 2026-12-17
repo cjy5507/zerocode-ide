@@ -351,7 +351,7 @@ class _DirectConnectSheetState extends State<DirectConnectSheet> {
                       ),
                   ],
                 ),
-                if (optionsOf(connected).efforts.isNotEmpty) ...[
+                if (direct.effortChoices(connected).isNotEmpty) ...[
                   const SizedBox(height: 16),
                   Text(words('direct.effort'), style: TextStyle(color: palette.mist, fontSize: 13)),
                   const SizedBox(height: 8),
@@ -359,7 +359,7 @@ class _DirectConnectSheetState extends State<DirectConnectSheet> {
                     spacing: 8,
                     runSpacing: 8,
                     children: [
-                      for (final effort in ['auto', ...optionsOf(connected).efforts])
+                      for (final effort in ['auto', ...direct.effortChoices(connected)])
                         ChoiceChip(
                           key: Key('direct-effort-$effort'),
                           label: Text(words('direct.effort.$effort')),
