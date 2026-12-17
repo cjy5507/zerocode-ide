@@ -87,10 +87,11 @@ const PANE_OF = {
   // The field of the key a page's typing asks with now (t-9537) — drawn per
   // key, and this id is the one a walk reads (`paintTypeValueSlot`).
   "type-value-key-input": "computer-use",
-  "computer-live-reflex": "computer-use",
-  "computer-shared-desktop": "computer-use",
-  "computer-share-required": "computer-use",
-  "computer-desk-guard": "computer-use",
+  // The Permissions tab's fold holds these (t-193518); landing opens it.
+  "computer-live-reflex": "permissions",
+  "computer-shared-desktop": "permissions",
+  "computer-share-required": "permissions",
+  "computer-desk-guard": "permissions",
   "show-automations": "appearance",
   "show-tasks": "appearance",
   "worktree-prefix": "git",
@@ -1195,7 +1196,6 @@ function showSettingsPane(pane) {
   if (pane === "computer-use" && arriving) {
     void refreshComputerUse();
     void refreshPhoneAwakeRows();
-    void refreshDeskGuard();
   }
   // 프로필은 다른 창이 만든 것도 이 목록의 것이라, 올 때마다 파일을 다시
   // 읽는다 — 읽기 하나 값이고 이 페이지는 자주 열리지 않는다.
@@ -1260,7 +1260,14 @@ function showSettingsPane(pane) {
     if (arriving || requested === "remote-servers") void refreshRemoteServers();
     if (arriving || requested === "remote-link") void refreshRemoteLink();
   }
-  if (pane === "permissions" && arriving && usesCommandModifier) void refreshDeveloperPermissions();
+  if (pane === "permissions" && arriving) {
+    // The level reads the agents' launch lines too, which nothing else may have read yet.
+    void refreshLaunchPlans().then(paintPermissionPreset);
+    // The fold's live reflex lines read the helper's report; its desk guard, zo's file.
+    void refreshComputerUse();
+    void refreshDeskGuard();
+    if (usesCommandModifier) void refreshDeveloperPermissions();
+  }
 }
 
 settingsRailItems.forEach((item) => {
@@ -1304,6 +1311,10 @@ function paintSettingsSearch(preferred = settingsPane) {
   const match = names.length === 1 || !keep ? names[0] ?? first : preferred;
   showSettingsPane(exact ?? match ?? preferred);
   if (!query) settingsSearchOrigin = null;
+  // What the search found may sit in a closed fold of the page it chose.
+  for (const fold of settingsPaneById.get(settingsPane)?.querySelectorAll("details.permission-details:not([open])") ?? []) {
+    if (query && fold.textContent.toLowerCase().includes(query)) fold.open = true;
+  }
 }
 
 listen("settings:open", (ev) => {
@@ -3009,6 +3020,10 @@ async function applyPermissionPreset(preset, hand) {
 for (const button of el("permission-preset-choice").querySelectorAll("[data-preset]")) {
   button.addEventListener("click", () => void applyPermissionPreset(button.dataset.preset, handNow()));
 }
+// A pane whose permissions moved says so in one line that lands on them.
+for (const button of settingsView.querySelectorAll("[data-permissions-open]")) {
+  button.addEventListener("click", () => setSettingsOpen(true, button.dataset.permissionsOpen));
+}
 
 /* Whether the Claude panes the person opens start with Claude Code's Remote
  * Control — the phone link's first step. The backend reads the word at each
@@ -3855,7 +3870,7 @@ el("computer-desk-guard").addEventListener("change", async () => {
 });
 
 window.addEventListener("focus", () => {
-  if (!settingsView.hidden && settingsPane === "computer-use") void refreshDeskGuard();
+  if (!settingsView.hidden && settingsPane === "permissions") void refreshDeskGuard();
 });
 
 /* A real phone from inside (t-90894): a stored answer is a seal, so the page asks
@@ -4508,7 +4523,7 @@ el("computer-use-skill-copy").addEventListener("click", () => {
   if (command !== "") void clipboardText.write(command);
 });
 window.addEventListener("focus", () => {
-  if (!settingsView.hidden && settingsPane === "computer-use" && !computerUseLoading) {
+  if (!settingsView.hidden && ["computer-use", "permissions"].includes(settingsPane) && !computerUseLoading) {
     void refreshComputerUse();
   }
 });

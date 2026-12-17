@@ -27062,6 +27062,31 @@ progress:indeterminate::-webkit-progress-bar {
   cursor: wait;
 }
 
+/* 세부 조정: the cards the level writes, folded under one line. */
+.permission-details {
+  margin-top: var(--space-4);
+}
+
+.permission-details > summary {
+  color: var(--ink-mist);
+  font: var(--type-label-14);
+  cursor: pointer;
+  transition: color var(--motion-fast) var(--ease-standard);
+}
+
+.permission-details > summary:hover {
+  color: var(--ink-chalk);
+}
+
+/* A pane whose permissions moved: one line and the way there. */
+.permission-moved {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  margin: 0;
+}
+
 .agent-pill {
   display: inline-flex;
   align-items: center;

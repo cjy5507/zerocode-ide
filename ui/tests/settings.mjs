@@ -6696,8 +6696,8 @@ await test("Computer Use는 기본 배경 입력을 유지하고 공유 입력�
     await bootPage(peer, peerId);
     backend.settings.computer_input_policy = "background";
     await backend.broadcast(null, ["computer_input_policy"]);
-    await openSettings(pageA, "computer-use");
-    await openSettings(peer, "computer-use");
+    await openSettings(pageA, "computer-shared-desktop");
+    await openSettings(peer, "computer-shared-desktop");
     const first = pageA.locator("#computer-shared-desktop");
     const second = peer.locator("#computer-shared-desktop");
     assert(await pageA.locator("#computer-input-policy-card").isVisible());
@@ -6755,8 +6755,8 @@ await test("Computer Use 공유 의무는 기본 꺼짐이며 저장과 다른 �
     await installTauri(peer, peerId);
     attachFaultRecorder(peer, peerId);
     await bootPage(peer, peerId);
-    await openSettings(pageA, "computer-use");
-    await openSettings(peer, "computer-use");
+    await openSettings(pageA, "computer-share-required");
+    await openSettings(peer, "computer-share-required");
     const first = pageA.locator("#computer-share-required");
     const second = peer.locator("#computer-share-required");
     assertEqual(await first.count(), 1, "share requirement setting is missing");
@@ -6841,7 +6841,7 @@ await test("zo 화면 조작 막기 줄은 zo 설정 파일이 말하는 대로 
     }
     backend.deskGuard = { on: true, why: null };
     const asked = backend.calls.length;
-    await openSettings(pageA, "computer-use");
+    await openSettings(pageA, "computer-desk-guard");
     await backend.waitForCall("A", "desk_guard_setting", asked);
     await stands(on);
     const first = await read();
@@ -7005,7 +7005,8 @@ await test("Computer Use의 실시간 반사 층 스위치는 지원·권한·�
   const line = (name) => pageA.locator(`#computer-live-reflex-${name}`);
   const refresh = async () => {
     const at = backend.calls.length;
-    await pageA.click("#computer-use-refresh");
+    // The card stands in the Permissions tab's fold now; its lines read the same report.
+    await pageA.evaluate(() => void refreshComputerUse());
     await backend.waitForCall("A", "computer_use_capabilities", at);
     await renderSettled(pageA);
   };
@@ -7034,9 +7035,9 @@ await test("Computer Use의 실시간 반사 층 스위치는 지원·권한·�
   try {
     // Nothing granted, nothing checked: off, unpressable, and saying why —
     // the tip is what the switch is described by.
-    await openSettings(pageA, "computer-use");
+    await openSettings(pageA, "computer-live-reflex");
     await refresh();
-    assert(await card.isVisible(), "the Computer Use pane has no live reflex card");
+    assert(await card.isVisible(), "the Permissions tab's fold has no live reflex card");
     assert(!(await toggle.isChecked()), "live reflex is on by default");
     assertEqual(await toggle.getAttribute("role"), "switch");
     assertEqual(await toggle.getAttribute("aria-describedby"), "computer-live-reflex-why");
@@ -7120,7 +7121,7 @@ await test("Computer Use의 실시간 반사 층 스위치는 지원·권한·�
         return lives === undefined || lives === pane ? [] : [{ id, pane, lives }];
       }),
     }));
-    assertEqual(landing, { pane: "computer-use", strays: [] }, "settings does not land on the live reflex switch");
+    assertEqual(landing, { pane: "permissions", strays: [] }, "settings does not land on the live reflex switch");
   } finally {
     backend.computerUsePlatform = "darwin";
     backend.liveReflexHelperReads = true;
@@ -13589,7 +13590,7 @@ await test("권한 탭의 수준 하나는 사람의 손으로 스위치들을 �
   const settles = (want) => pageA.waitForFunction((preset) => {
     const on = [...document.querySelectorAll("#permission-preset-choice [data-preset]")]
       .filter((button) => button.getAttribute("aria-pressed") === "true").map((button) => button.dataset.preset);
-    const custom = !document.getElementById("permission-preset-custom").hidden;
+    const custom = document.getElementById("permission-preset-custom").checkVisibility();
     return preset === "custom" ? on.length === 0 && custom : on.join() === preset && !custom;
   }, want, { timeout: UI_TIMEOUT });
   const choose = async (preset) => {
@@ -13600,6 +13601,12 @@ await test("권한 탭의 수준 하나는 사람의 손으로 스위치들을 �
     await settles(preset);
   };
   try {
+    // Agents all asking is no standard level, even before this page read their lines.
+    backend.applyAgentPermissionMode("manual");
+    await openSettings(pageA, "permissions");
+    await settles("custom");
+    backend.applyAgentPermissionMode("yolo");
+    await pageA.evaluate(() => setSettingsOpen(false));
     // The old name still opens the tab, which now stands for every platform.
     await openSettings(pageA, "macos-permissions");
     assertEqual(await pageA.evaluate(() => settingsPane), "permissions", "the old pane name did not open the Permissions tab");
