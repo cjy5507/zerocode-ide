@@ -1,0 +1,1114 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+import 'dart:math';
+
+import 'package:flutter/foundation.dart';
+
+import 'bridge.dart';
+import 'oauth_flow.dart';
+import 'protocol.dart';
+
+/// The only hosts the phone streams a reply from, and only over HTTPS.
+const providerHosts = {'openrouter.ai', 'generativelanguage.googleapis.com', 'api.openai.com', 'api.anthropic.com'};
+
+bool isProviderUri(Uri uri) => uri.scheme == 'https' && uri.port == 443 && providerHosts.contains(uri.host);
+
+class DirectEndpoints {
+  const DirectEndpoints({
+    this.openRouter = 'https://openrouter.ai/api/v1',
+    this.openAi = 'https://api.openai.com/v1',
+    this.gemini = 'https://generativelanguage.googleapis.com/v1beta',
+    this.anthropic = 'https://api.anthropic.com/v1',
+  });
+
+  final String openRouter;
+  final String openAi;
+  final String gemini;
+  final String anthropic;
+}
+
+/// What the model may ask the phone to do, by tier: 1 runs at once and
+/// only reads; 2 opens the system's own picker or draft, where the person
+/// chooses; 3 waits for the person to confirm on a card first.
+enum AssistantTool {
+  calendarListToday('calendar_list_today', 1, DeviceAction.today, "Lists today's events from the calendar on the person's phone.", {}),
+  locationApprox(
+    'location_approx',
+    1,
+    DeviceAction.location,
+    "The phone's approximate location, rounded to about 100 m, as latitude, longitude.",
+    {},
+  ),
+  contactPick(
+    'contact_pick',
+    2,
+    DeviceAction.contact,
+    "Opens the phone's contact picker. The person chooses one contact; returns its name and phone number.",
+    {},
+  ),
+  calendarCreateDraft(
+    'calendar_create_draft',
+    2,
+    DeviceAction.addEvent,
+    'Opens a new calendar event for the person to review and save. Nothing is saved without them.',
+    {'title': 'The event title.'},
+  ),
+  photoPick('photo_pick', 2, DeviceAction.photo, "Opens the phone's photo picker. The person chooses one photo, which you then see.", {}),
+  cameraCapture('camera_capture', 2, DeviceAction.camera, 'Opens the camera. The person takes one photo, which you then see.', {}),
+  phoneDial(
+    'phone_dial',
+    3,
+    DeviceAction.dial,
+    'Calls the contact the person just picked with contact_pick, at the number it returned. '
+        'The person confirms on screen before anything is dialed.',
+    {'number': 'The number contact_pick returned.', 'reason': 'Why to call, shown to the person.'},
+  );
+
+  const AssistantTool(this.wire, this.tier, this.action, this.description, this.parameters);
+
+  final String wire;
+  final int tier;
+  final DeviceAction action;
+  final String description;
+
+  /// Each parameter is a required string, by name and description.
+  final Map<String, String> parameters;
+
+  Map<String, dynamic> get schema => {
+    'type': 'object',
+    'properties': {
+      for (final MapEntry(:key, :value) in parameters.entries) key: {'type': 'string', 'description': value},
+    },
+    'required': parameters.keys.toList(),
+  };
+
+  static AssistantTool? byWire(String name) => values.where((one) => one.wire == name).firstOrNull;
+}
+
+class ToolCall {
+  const ToolCall(this.id, this.name, this.args, {this.sentId = true});
+
+  final String id;
+  final String name;
+  final Map<String, dynamic> args;
+
+  /// False when the provider gave no id and this one was made up here.
+  final bool sentId;
+}
+
+class ToolResult {
+  const ToolResult(this.call, this.text, {this.photo, this.error = false});
+
+  final ToolCall call;
+  final String text;
+
+  /// One base64 JPEG the person chose to share with the model.
+  final String? photo;
+  final bool error;
+}
+
+/// One turn of the model's conversation: the person's words, the model's
+/// reply as the provider sent it (replayed unchanged, thinking blocks and
+/// signatures included), or the tools' results.
+class ChatTurn {
+  const ChatTurn.user(this.text, {this.photo}) : role = 'user', calls = const [], raw = null, results = const [];
+
+  const ChatTurn.assistant(this.text, this.calls, this.raw) : role = 'assistant', photo = null, results = const [];
+
+  const ChatTurn.tools(this.results) : role = 'tool', text = '', photo = null, calls = const [], raw = null;
+
+  final String role;
+  final String text;
+  final String? photo;
+  final List<ToolCall> calls;
+  final List<Object?>? raw;
+  final List<ToolResult> results;
+}
+
+class LlmReply {
+  const LlmReply(this.text, this.calls, this.raw, {this.runTools = true});
+
+  final String text;
+  final List<ToolCall> calls;
+  final List<Object?> raw;
+
+  /// False after a refusal or a reply cut at its token limit: a tool call
+  /// in it may be incomplete and never runs.
+  final bool runTools;
+}
+
+class LlmError implements Exception {
+  const LlmError(this.status, this.reason);
+
+  final int status;
+  final String reason;
+
+  @override
+  String toString() => 'LlmError($status, $reason)';
+}
+
+/// Stops one streamed request at once.
+class StreamAbort {
+  HttpClient? _client;
+  bool cancelled = false;
+
+  void cancel() {
+    cancelled = true;
+    _client?.close(force: true);
+  }
+}
+
+/// The `data:` payloads of a server-sent event stream.
+Stream<String> sseData(Stream<List<int>> bytes) async* {
+  final data = StringBuffer();
+  var has = false;
+  await for (final line in utf8.decoder.bind(bytes).transform(const LineSplitter())) {
+    if (line.isEmpty) {
+      if (has) yield data.toString();
+      data.clear();
+      has = false;
+    } else if (line.startsWith('data:')) {
+      if (has) data.write('\n');
+      data.write(line.startsWith('data: ') ? line.substring(6) : line.substring(5));
+      has = true;
+    }
+  }
+  if (has) yield data.toString();
+}
+
+/// Streams one reply from a provider with dart:io, which keeps no response
+/// cache. Each request has its own client, so a cancel cuts it mid-stream.
+class DirectLlmClient {
+  DirectLlmClient({this.endpoints = const DirectEndpoints(), bool Function(Uri uri)? allow})
+    : _allow = allow ?? isProviderUri;
+
+  static const idle = Duration(seconds: 90);
+  static const _fallbackModels = {'claude-fable-5-2', 'claude-fable-5-1', 'claude-opus-5-5', 'claude-opus-5', 'claude-sonnet-5-5'};
+
+  final DirectEndpoints endpoints;
+  final bool Function(Uri uri) _allow;
+
+  Future<LlmReply> complete({
+    required OAuthCredential credential,
+    required String system,
+    required List<ChatTurn> turns,
+    required List<AssistantTool> tools,
+    required void Function(String text) onText,
+    required StreamAbort abort,
+  }) async {
+    final model = credential.modelOrDefault;
+    final (uri, headers, body, reader) = switch (credential.provider) {
+      DirectProvider.openRouter || DirectProvider.openAiApi => (
+        Uri.parse(
+          '${credential.provider == DirectProvider.openRouter ? endpoints.openRouter : endpoints.openAi}/chat/completions',
+        ),
+        {
+          'authorization': 'Bearer ${credential.accessToken}',
+          if (credential.provider == DirectProvider.openRouter) 'x-title': 'ZeroIDE Mobile',
+        },
+        {
+          'model': model,
+          'stream': true,
+          'messages': chatMessages(system, turns),
+          'tools': [
+            for (final tool in tools)
+              {
+                'type': 'function',
+                'function': {'name': tool.wire, 'description': tool.description, 'parameters': tool.schema},
+              },
+          ],
+        },
+        _ChatReader(onText) as _Reader,
+      ),
+      DirectProvider.googleGemini => (
+        Uri.parse('${endpoints.gemini}/models/${Uri.encodeComponent(model)}:streamGenerateContent?alt=sse'),
+        {
+          if (credential.isOAuth)
+            'authorization': 'Bearer ${credential.accessToken}'
+          else
+            'x-goog-api-key': credential.accessToken,
+        },
+        {
+          'systemInstruction': {
+            'parts': [
+              {'text': system},
+            ],
+          },
+          'contents': geminiContents(turns),
+          'tools': [
+            {
+              'functionDeclarations': [
+                for (final tool in tools)
+                  {
+                    'name': tool.wire,
+                    'description': tool.description,
+                    if (tool.parameters.isNotEmpty) 'parameters': tool.schema,
+                  },
+              ],
+            },
+          ],
+        },
+        _GeminiReader(onText),
+      ),
+      DirectProvider.anthropicApi => (
+        Uri.parse('${endpoints.anthropic}/messages'),
+        {
+          'x-api-key': credential.accessToken,
+          'anthropic-version': '2023-06-01',
+          if (_fallbackModels.contains(model)) 'anthropic-beta': 'server-side-fallback-2026-07-01',
+        },
+        {
+          'model': model,
+          'max_tokens': 64000,
+          'stream': true,
+          'system': system,
+          'messages': anthropicMessages(turns),
+          'tools': [
+            for (final tool in tools) {'name': tool.wire, 'description': tool.description, 'input_schema': tool.schema},
+          ],
+          'output_config': {'effort': 'medium'},
+          if (_fallbackModels.contains(model)) 'fallbacks': 'default',
+        },
+        _AnthropicReader(onText),
+      ),
+    };
+    if (!_allow(uri)) throw const LlmError(0, 'host');
+    if (abort.cancelled) throw const LlmError(0, 'cancelled');
+    final client = HttpClient()..connectionTimeout = const Duration(seconds: 20);
+    abort._client = client;
+    try {
+      final request = await client.postUrl(uri);
+      request.headers.contentType = ContentType.json;
+      request.headers.set(HttpHeaders.acceptHeader, 'text/event-stream');
+      headers.forEach(request.headers.set);
+      request.add(utf8.encode(jsonEncode(body)));
+      final response = await request.close();
+      if (response.statusCode != 200) {
+        await response.drain<void>().catchError((Object _) {});
+        throw LlmError(response.statusCode, 'http');
+      }
+      await for (final data in sseData(response).timeout(idle)) {
+        reader.add(data);
+      }
+      return reader.finish();
+    } on LlmError {
+      rethrow;
+    } catch (_) {
+      throw LlmError(0, abort.cancelled ? 'cancelled' : 'network');
+    } finally {
+      abort._client = null;
+      client.close(force: true);
+    }
+  }
+
+  @visibleForTesting
+  static List<Map<String, dynamic>> chatMessages(String system, List<ChatTurn> turns) => [
+    {'role': 'system', 'content': system},
+    for (final turn in turns)
+      ...switch (turn.role) {
+        'user' => [
+          {
+            'role': 'user',
+            'content': turn.photo == null
+                ? turn.text
+                : [
+                    {'type': 'text', 'text': turn.text},
+                    {
+                      'type': 'image_url',
+                      'image_url': {'url': 'data:image/jpeg;base64,${turn.photo}'},
+                    },
+                  ],
+          },
+        ],
+        'assistant' => [
+          {
+            'role': 'assistant',
+            'content': turn.text.isEmpty ? null : turn.text,
+            if (turn.calls.isNotEmpty)
+              'tool_calls': [
+                for (final call in turn.calls)
+                  {
+                    'id': call.id,
+                    'type': 'function',
+                    'function': {'name': call.name, 'arguments': jsonEncode(call.args)},
+                  },
+              ],
+          },
+        ],
+        _ => [
+          for (final result in turn.results) {'role': 'tool', 'tool_call_id': result.call.id, 'content': result.text},
+          for (final result in turn.results)
+            if (result.photo != null)
+              {
+                'role': 'user',
+                'content': [
+                  {
+                    'type': 'image_url',
+                    'image_url': {'url': 'data:image/jpeg;base64,${result.photo}'},
+                  },
+                ],
+              },
+        ],
+      },
+  ];
+
+  @visibleForTesting
+  static List<Map<String, dynamic>> geminiContents(List<ChatTurn> turns) => [
+    for (final turn in turns)
+      switch (turn.role) {
+        'user' => {
+          'role': 'user',
+          'parts': [
+            {'text': turn.text},
+            if (turn.photo != null)
+              {
+                'inlineData': {'mimeType': 'image/jpeg', 'data': turn.photo},
+              },
+          ],
+        },
+        'assistant' => {
+          'role': 'model',
+          'parts':
+              turn.raw ??
+              [
+                {'text': turn.text},
+              ],
+        },
+        _ => {
+          'role': 'user',
+          'parts': [
+            for (final result in turn.results)
+              {
+                'functionResponse': {
+                  if (result.call.sentId) 'id': result.call.id,
+                  'name': result.call.name,
+                  'response': {'result': result.text},
+                },
+              },
+            for (final result in turn.results)
+              if (result.photo != null)
+                {
+                  'inlineData': {'mimeType': 'image/jpeg', 'data': result.photo},
+                },
+          ],
+        },
+      },
+  ];
+
+  @visibleForTesting
+  static List<Map<String, dynamic>> anthropicMessages(List<ChatTurn> turns) => [
+    for (final turn in turns)
+      switch (turn.role) {
+        'user' => {
+          'role': 'user',
+          'content': [
+            if (turn.photo != null) _anthropicImage(turn.photo!),
+            {'type': 'text', 'text': turn.text},
+          ],
+        },
+        'assistant' => {
+          'role': 'assistant',
+          'content':
+              turn.raw ??
+              [
+                {'type': 'text', 'text': turn.text},
+              ],
+        },
+        // Every result of one reply goes back in one message.
+        _ => {
+          'role': 'user',
+          'content': [
+            for (final result in turn.results)
+              {
+                'type': 'tool_result',
+                'tool_use_id': result.call.id,
+                'content': [
+                  {'type': 'text', 'text': result.text},
+                  if (result.photo != null) _anthropicImage(result.photo!),
+                ],
+                if (result.error) 'is_error': true,
+              },
+          ],
+        },
+      },
+  ];
+
+  static Map<String, dynamic> _anthropicImage(String photo) => {
+    'type': 'image',
+    'source': {'type': 'base64', 'media_type': 'image/jpeg', 'data': photo},
+  };
+}
+
+abstract class _Reader {
+  void add(String data);
+  LlmReply finish();
+}
+
+Map<String, dynamic>? _json(String data) {
+  try {
+    final value = jsonDecode(data);
+    return value is Map<String, dynamic> ? value : null;
+  } on FormatException {
+    return null;
+  }
+}
+
+Map<String, dynamic> _args(Object? value) {
+  if (value is Map<String, dynamic>) return value;
+  if (value is String && value.trim().isNotEmpty) {
+    final parsed = _json(value);
+    if (parsed == null) throw const LlmError(0, 'tool-input');
+    return parsed;
+  }
+  return {};
+}
+
+/// OpenAI Chat Completions, as OpenRouter and OpenAI stream it.
+class _ChatReader implements _Reader {
+  _ChatReader(this.onText);
+
+  final void Function(String text) onText;
+  final _text = StringBuffer();
+  final _calls = <int, ({StringBuffer id, StringBuffer name, StringBuffer args})>{};
+  String? _finish;
+
+  @override
+  void add(String data) {
+    if (data.trim() == '[DONE]') return;
+    final chunk = _json(data);
+    if (chunk == null) return;
+    if (chunk['error'] != null) throw const LlmError(0, 'stream');
+    final choices = chunk['choices'];
+    if (choices is! List || choices.isEmpty || choices.first is! Map) return;
+    final choice = choices.first as Map;
+    final delta = choice['delta'];
+    if (delta is Map) {
+      final content = delta['content'];
+      if (content is String && content.isNotEmpty) {
+        _text.write(content);
+        onText(content);
+      }
+      final calls = delta['tool_calls'];
+      if (calls is List) {
+        for (final call in calls.whereType<Map>()) {
+          final index = call['index'] is int ? call['index'] as int : 0;
+          final slot = _calls[index] ??= (id: StringBuffer(), name: StringBuffer(), args: StringBuffer());
+          if (call['id'] is String) slot.id.write(call['id']);
+          final function = call['function'];
+          if (function is Map) {
+            if (function['name'] is String) slot.name.write(function['name']);
+            if (function['arguments'] is String) slot.args.write(function['arguments']);
+          }
+        }
+      }
+    }
+    if (choice['finish_reason'] is String) _finish = choice['finish_reason'] as String;
+  }
+
+  @override
+  LlmReply finish() {
+    final indexes = _calls.keys.toList()..sort();
+    final calls = [
+      for (final index in indexes)
+        ToolCall(
+          _calls[index]!.id.isEmpty ? 'call-$index' : '${_calls[index]!.id}',
+          '${_calls[index]!.name}',
+          _args('${_calls[index]!.args}'),
+        ),
+    ];
+    return LlmReply('$_text', calls, const [], runTools: _finish != 'length' && _finish != 'content_filter');
+  }
+}
+
+/// Gemini's `streamGenerateContent?alt=sse`. Parts come back as sent, a
+/// thought signature included, and a function call arrives whole.
+class _GeminiReader implements _Reader {
+  _GeminiReader(this.onText);
+
+  final void Function(String text) onText;
+  final _text = StringBuffer();
+  final _parts = <Object?>[];
+  final _calls = <ToolCall>[];
+  String? _finish;
+
+  @override
+  void add(String data) {
+    final chunk = _json(data);
+    if (chunk == null) return;
+    if (chunk['error'] != null) throw const LlmError(0, 'stream');
+    final feedback = chunk['promptFeedback'];
+    if (feedback is Map && feedback['blockReason'] != null) _finish = 'SAFETY';
+    final candidates = chunk['candidates'];
+    if (candidates is! List || candidates.isEmpty || candidates.first is! Map) return;
+    final candidate = candidates.first as Map;
+    if (candidate['finishReason'] is String) _finish = candidate['finishReason'] as String;
+    final content = candidate['content'];
+    final parts = content is Map ? content['parts'] : null;
+    if (parts is! List) return;
+    for (final part in parts.whereType<Map<String, dynamic>>()) {
+      _parts.add(part);
+      final text = part['text'];
+      if (text is String && part['thought'] != true) {
+        _text.write(text);
+        onText(text);
+      }
+      final call = part['functionCall'];
+      if (call is Map && call['name'] is String) {
+        final id = call['id'];
+        _calls.add(
+          ToolCall(
+            id is String ? id : 'call-${_calls.length}',
+            call['name'] as String,
+            _args(call['args']),
+            sentId: id is String,
+          ),
+        );
+      }
+    }
+  }
+
+  @override
+  LlmReply finish() => LlmReply('$_text', _calls, _parts, runTools: _finish != 'MAX_TOKENS' && _finish != 'SAFETY');
+}
+
+/// Anthropic Messages: every content block is kept as it streamed in, so the
+/// next request replays thinking blocks and their signatures unchanged.
+class _AnthropicReader implements _Reader {
+  _AnthropicReader(this.onText);
+
+  final void Function(String text) onText;
+  final _blocks = <int, Map<String, dynamic>>{};
+  final _inputs = <int, StringBuffer>{};
+  String? _stop;
+
+  @override
+  void add(String data) {
+    final event = _json(data);
+    if (event == null) return;
+    final index = event['index'] is int ? event['index'] as int : 0;
+    switch (event['type']) {
+      case 'content_block_start':
+        final block = event['content_block'];
+        if (block is Map<String, dynamic>) _blocks[index] = Map.of(block);
+        if (block is Map && block['type'] == 'tool_use') _inputs[index] = StringBuffer();
+      case 'content_block_delta':
+        final block = _blocks[index];
+        final delta = event['delta'];
+        if (block == null || delta is! Map) return;
+        switch (delta['type']) {
+          case 'text_delta' when delta['text'] is String:
+            block['text'] = '${block['text'] ?? ''}${delta['text']}';
+            onText(delta['text'] as String);
+          case 'thinking_delta' when delta['thinking'] is String:
+            block['thinking'] = '${block['thinking'] ?? ''}${delta['thinking']}';
+          case 'signature_delta' when delta['signature'] is String:
+            block['signature'] = '${block['signature'] ?? ''}${delta['signature']}';
+          case 'input_json_delta' when delta['partial_json'] is String:
+            _inputs[index]?.write(delta['partial_json']);
+        }
+      case 'content_block_stop':
+        final input = _inputs.remove(index);
+        if (input != null) _blocks[index]?['input'] = _args('$input');
+      case 'message_delta':
+        final delta = event['delta'];
+        if (delta is Map && delta['stop_reason'] is String) _stop = delta['stop_reason'] as String;
+      case 'error':
+        throw const LlmError(0, 'stream');
+    }
+  }
+
+  @override
+  LlmReply finish() {
+    final indexes = _blocks.keys.toList()..sort();
+    final raw = [for (final index in indexes) _blocks[index]!];
+    final text = raw.where((block) => block['type'] == 'text').map((block) => block['text'] ?? '').join();
+    final calls = [
+      for (final block in raw)
+        if (block['type'] == 'tool_use' && block['id'] is String && block['name'] is String)
+          ToolCall(block['id'] as String, block['name'] as String, _args(block['input'])),
+    ];
+    return LlmReply(text, calls, raw, runTools: _stop != 'max_tokens' && _stop != 'refusal');
+  }
+}
+
+/// What the person must confirm before a tier 3 tool runs.
+typedef PendingAction = ({String actionId, ToolCall call, String? name});
+
+/// The phone's own assistant, spoken to through the page's `/api/assistant`
+/// protocol exactly as the PC's is: `select`, `send` with a single-use key,
+/// and `read` pages of the conversation. A direct binding adds `waitMs` to a
+/// read, and `confirmTool` / `cancelTool` for a tier 3 card. Tokens and keys
+/// never leave this object: no reply to the page carries one.
+class DirectAssistantService extends ChangeNotifier {
+  DirectAssistantService({
+    required OAuthCredentialStore store,
+    OAuthFlows? flows,
+    DirectLlmClient? client,
+    TokenRefreshGate? gate,
+    Random? random,
+    DateTime Function()? clock,
+    this.busyRetry = const Duration(milliseconds: 250),
+  }) : _store = store,
+       flows = flows ?? OAuthFlows(),
+       _client = client ?? DirectLlmClient(),
+       _gate = gate ?? TokenRefreshGate(),
+       _random = random ?? Random.secure(),
+       _clock = clock ?? DateTime.now {
+    _scope = _token();
+    _key = _token();
+  }
+
+  /// Model requests one sent message may lead to.
+  static const maxSteps = 8;
+
+  /// The longest a read may wait for the next piece of a reply.
+  static const maxWaitMs = 120;
+  static const cancelled = 'User cancelled action';
+
+  final OAuthCredentialStore _store;
+  final OAuthFlows flows;
+  final DirectLlmClient _client;
+  final TokenRefreshGate _gate;
+  final Random _random;
+  final DateTime Function() _clock;
+  final Duration busyRetry;
+
+  /// The page's phone actions (DeviceActions.run) of the page on screen,
+  /// one at a time, with its single-use dial number; null with no page.
+  OnDevice? device;
+
+  Map<DirectProvider, OAuthCredential> _credentials = {};
+  late String _scope;
+  late String _key;
+  DirectProvider? _agent;
+  String _system = '';
+  final _log = <Map<String, Object?>>[];
+  final _history = <ChatTurn>[];
+  String _live = '';
+  String _status = 'idle';
+  String? _tool;
+  PendingAction? _pending;
+  List<ToolCall> _queue = [];
+  List<ToolResult> _results = [];
+  ({String? name, String number})? _picked;
+  int _run = 0;
+  int _steps = 0;
+  int _version = 0;
+  int _served = -1;
+  Completer<void>? _changed;
+  StreamAbort? _abort;
+
+  String _token() => randomToken(16, _random);
+  int get _now => _clock().millisecondsSinceEpoch;
+
+  Map<DirectProvider, OAuthCredential> get credentials => Map.unmodifiable(_credentials);
+  bool get available => _credentials.isNotEmpty;
+  String get key => _key;
+  String? get agent => _agent?.id;
+
+  List<Map<String, String>> get providers => [
+    for (final provider in DirectProvider.values)
+      if (_credentials.containsKey(provider)) {'id': provider.id, 'name': provider.label},
+  ];
+
+  Future<void> load() async {
+    try {
+      _credentials = await _store.load();
+    } catch (_) {
+      return;
+    }
+    notifyListeners();
+  }
+
+  Future<void> connect(OAuthCredential credential) async {
+    await _store.save(credential);
+    _credentials = {..._credentials, credential.provider: credential};
+    notifyListeners();
+  }
+
+  Future<void> disconnect(DirectProvider provider) async {
+    final credential = _credentials[provider];
+    await _store.remove(provider);
+    _credentials = {..._credentials}..remove(provider);
+    if (_agent == provider) select(null);
+    if (credential != null) unawaited(flows.revoke(credential));
+    notifyListeners();
+  }
+
+  Future<void> setModel(DirectProvider provider, String model) async {
+    final credential = _credentials[provider];
+    if (credential == null) return;
+    await connect(credential.copyWith(model: model.trim()));
+  }
+
+  /// The page's binding, as `/api/panes` carries `assistant`.
+  Map<String, dynamic> describe() => {
+    'direct': true,
+    'providers': providers,
+    'scope': _scope,
+    'key': _key,
+    'agent': _agent?.id,
+    'voice': null,
+    'inCall': false,
+    'hasCall': false,
+  };
+
+  Reply _ok(Object? page) => (
+    status: 200,
+    value: {'direct': true, 'key': _key, 'scope': _scope, 'agent': _agent?.id, 'page': page},
+  );
+
+  static Reply _refuse(String reason) => (status: 409, value: {'error': reason});
+
+  Future<Reply> apply(Map<String, dynamic>? body) async {
+    final action = body?['action'];
+    if (body == null || action is! String) return (status: 400, value: {'error': 'invalid-assistant-request'});
+    if (body['key'] != _key) return _refuse('assistant-changed');
+    switch (action) {
+      case 'read':
+        return _read(body);
+      case 'select':
+        return select(body['agent']);
+      case 'send':
+        return _send(body);
+      case 'confirmTool' || 'cancelTool':
+        return _decide(body, confirm: action == 'confirmTool');
+      case 'cancel':
+        return _cancel();
+    }
+    return (status: 400, value: {'error': 'invalid-assistant-request'});
+  }
+
+  /// A new conversation with [agent] (none when null): the one before, its
+  /// stream and any card waiting in it end here.
+  Reply select(Object? agent) {
+    final provider = DirectProvider.byId(agent);
+    if (agent != null && (provider == null || !_credentials.containsKey(provider))) {
+      return _refuse('assistant-unavailable');
+    }
+    _stopRun();
+    _scope = _token();
+    _key = _token();
+    _agent = provider;
+    _log.clear();
+    _history.clear();
+    _live = '';
+    _status = 'idle';
+    _tool = null;
+    _pending = null;
+    _queue = [];
+    _results = [];
+    _picked = null;
+    final now = _clock();
+    _system =
+        "You are the person's assistant inside ZeroIDE Mobile, on their phone. Answer in the language they write in. "
+        'Keep replies short and plain: they may be read aloud. You can use the phone through tools; use one only when '
+        'it helps. To phone someone, first call contact_pick so the person chooses the contact, then phone_dial with '
+        'the number it returned; the person confirms on screen. Local time when this conversation began: '
+        '${now.toIso8601String()} (UTC offset ${now.timeZoneOffset.inMinutes} minutes).';
+    _bump();
+    return _ok(null);
+  }
+
+  void _stopRun() {
+    _run++;
+    _abort?.cancel();
+    _abort = null;
+  }
+
+  void _bump() {
+    _version++;
+    final changed = _changed;
+    _changed = null;
+    if (changed != null && !changed.isCompleted) changed.complete();
+  }
+
+  static final _control = RegExp(r'[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]');
+
+  static bool _isJpeg(String photo) {
+    if (photo.length > maxPhotoBase64) return false;
+    try {
+      final bytes = base64Decode(photo);
+      return bytes.length > 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF;
+    } on FormatException {
+      return false;
+    }
+  }
+
+  Future<Reply> _send(Map<String, dynamic> body) async {
+    final provider = _agent;
+    if (provider == null || !_credentials.containsKey(provider)) return _refuse('assistant-unavailable');
+    if (_status == 'working') return _refuse('assistant-busy');
+    final text = body['text'];
+    final words = text is String ? text.trim() : '';
+    if (words.isEmpty || utf8.encode(words).length > 1000 || _control.hasMatch(words)) return _refuse('text-invalid');
+    final photo = body['photo'];
+    if (photo != null && (photo is! String || !_isJpeg(photo))) return _refuse('photo-invalid');
+    // A new message passes over a card still waiting: the model hears it
+    // was not confirmed.
+    if (_pending != null) _closeTools(cancelled);
+    _key = _token();
+    _log.add({'role': 'user', 'text': words, 'at': _now});
+    _history.add(ChatTurn.user(words, photo: photo as String?));
+    _status = 'working';
+    _steps = 0;
+    _bump();
+    final run = ++_run;
+    unawaited(_step(run));
+    return _ok(null);
+  }
+
+  /// Every call of the model's last reply gets an answer, the one waiting
+  /// or running included, so the next request is complete.
+  void _closeTools(String why) {
+    if (_queue.isEmpty && _results.isEmpty) return;
+    _results.addAll([for (final call in _queue) ToolResult(call, why, error: true)]);
+    _history.add(ChatTurn.tools(_results));
+    _queue = [];
+    _results = [];
+    _pending = null;
+  }
+
+  Future<Reply> _read(Map<String, dynamic> body) async {
+    final after = body['after'] is int ? body['after'] as int : 0;
+    final wait = body['waitMs'] is int ? (body['waitMs'] as int).clamp(0, maxWaitMs) : 0;
+    if (wait > 0 && _status == 'working' && _version == _served) {
+      await (_changed ??= Completer<void>()).future.timeout(Duration(milliseconds: wait), onTimeout: () {});
+    }
+    _served = _version;
+    final from = after < 0 || after > _log.length ? 0 : after;
+    final pending = _pending;
+    return _ok({
+      'status': _status,
+      'events': _log.sublist(from),
+      'live': _live,
+      'next': _log.length,
+      'skipped': false,
+      'tool': ?_tool,
+      if (pending != null)
+        'pendingAction': {
+          'actionId': pending.actionId,
+          'tool': pending.call.name,
+          'target': pending.call.args['number'],
+          'name': ?pending.name,
+          'reason': pending.call.args['reason'] is String ? pending.call.args['reason'] : '',
+        },
+    });
+  }
+
+  Reply _cancel() {
+    _stopRun();
+    if (_live.trim().isNotEmpty) _log.add({'role': 'assistant', 'text': _live.trim(), 'at': _now});
+    _live = '';
+    _tool = null;
+    _closeTools('Not run: the person stopped the reply.');
+    _status = 'idle';
+    _bump();
+    return _ok(null);
+  }
+
+  Future<Reply> _decide(Map<String, dynamic> body, {required bool confirm}) async {
+    final pending = _pending;
+    if (pending == null || body['actionId'] != pending.actionId || _queue.firstOrNull != pending.call) {
+      return _refuse('action-changed');
+    }
+    // One use: a second press, or a replay of this one, finds nothing.
+    _pending = null;
+    _status = 'working';
+    _steps = 0;
+    _bump();
+    final run = _run;
+    unawaited(() async {
+      final result = confirm
+          ? await _execute(run, pending.call, AssistantTool.phoneDial)
+          : ToolResult(pending.call, cancelled, error: true);
+      if (run != _run) return;
+      _queue.removeAt(0);
+      _results.add(result);
+      await _drain(run);
+    }());
+    return _ok(null);
+  }
+
+  Future<OAuthCredential?> _usable(DirectProvider provider, {bool force = false}) async {
+    final credential = _credentials[provider];
+    if (credential == null) return null;
+    if (credential.refreshToken == null || (!force && !credential.expiresSoon(_now))) return credential;
+    final fresh = await _gate.refresh(credential, flows.refreshGoogle);
+    await connect(fresh);
+    return fresh;
+  }
+
+  Future<LlmReply> _ask(int run, DirectProvider provider, {bool refreshed = false}) async {
+    final credential = await _usable(provider, force: refreshed);
+    if (credential == null) throw const LlmError(0, 'signed-out');
+    final abort = _abort = StreamAbort();
+    if (run != _run) abort.cancel();
+    try {
+      return await _client.complete(
+        credential: credential,
+        system: _system,
+        turns: List.of(_history),
+        tools: AssistantTool.values,
+        onText: (text) {
+          if (run != _run) return;
+          _live += text;
+          _bump();
+        },
+        abort: abort,
+      );
+    } on LlmError catch (error) {
+      // An access token the provider refused is refreshed once.
+      if (error.status == 401 && !refreshed && credential.refreshToken != null && _live.isEmpty) {
+        return _ask(run, provider, refreshed: true);
+      }
+      rethrow;
+    }
+  }
+
+  /// One model request, then the tools its reply asked for.
+  Future<void> _step(int run) async {
+    final provider = _agent;
+    if (provider == null || run != _run) return;
+    if (_steps++ >= maxSteps) {
+      _status = 'idle';
+      _bump();
+      return;
+    }
+    final LlmReply reply;
+    try {
+      reply = await _ask(run, provider);
+    } catch (_) {
+      if (run != _run) return;
+      if (_live.trim().isNotEmpty) _log.add({'role': 'assistant', 'text': _live.trim(), 'at': _now});
+      _live = '';
+      _status = 'failed';
+      _bump();
+      return;
+    }
+    if (run != _run) return;
+    _abort = null;
+    _history.add(ChatTurn.assistant(reply.text, reply.calls, reply.raw));
+    _live = '';
+    if (reply.text.trim().isNotEmpty) _log.add({'role': 'assistant', 'text': reply.text.trim(), 'at': _now});
+    _queue = [...reply.calls];
+    _results = [];
+    if (_queue.isEmpty || !reply.runTools) {
+      _closeTools('Not run: the reply was cut short.');
+      _status = 'idle';
+      _bump();
+      return;
+    }
+    _bump();
+    await _drain(run);
+  }
+
+  Future<void> _drain(int run) async {
+    while (_queue.isNotEmpty) {
+      final call = _queue.first;
+      final tool = AssistantTool.byWire(call.name);
+      if (tool == AssistantTool.phoneDial) {
+        final picked = _picked;
+        if (picked == null || call.args['number'] != picked.number) {
+          _queue.removeAt(0);
+          _results.add(
+            ToolResult(
+              call,
+              'Not dialed: phone_dial only calls the number contact_pick just returned. '
+              'Ask the person to pick the contact first.',
+              error: true,
+            ),
+          );
+          continue;
+        }
+        _pending = (actionId: _token(), call: call, name: picked.name);
+        _status = 'asking';
+        _bump();
+        return;
+      }
+      final result = await _execute(run, call, tool);
+      if (run != _run) return;
+      _queue.removeAt(0);
+      _results.add(result);
+    }
+    _history.add(ChatTurn.tools(_results));
+    _results = [];
+    await _step(run);
+  }
+
+  Future<ToolResult> _execute(int run, ToolCall call, AssistantTool? tool) async {
+    final device = this.device;
+    if (tool == null) return ToolResult(call, 'Unknown tool ${call.name}.', error: true);
+    if (device == null) return ToolResult(call, 'The phone cannot do this right now.', error: true);
+    final body = <String, dynamic>{
+      if (tool == AssistantTool.calendarCreateDraft) 'title': '${call.args['title'] ?? ''}',
+      if (tool == AssistantTool.phoneDial) 'number': call.args['number'],
+    };
+    _tool = tool.wire;
+    _bump();
+    Reply reply;
+    try {
+      // The phone runs one action at a time: a reply read aloud holds it.
+      for (var tries = 0; ; tries++) {
+        reply = await device(tool.action, body);
+        if (reply.status != 409 || run != _run || tries >= (tool == AssistantTool.phoneDial ? 4 : 60)) break;
+        await Future<void>.delayed(busyRetry);
+      }
+    } catch (_) {
+      reply = (status: 503, value: null);
+    }
+    _tool = null;
+    if (tool == AssistantTool.phoneDial) _picked = null;
+    _bump();
+    return _result(call, tool, reply);
+  }
+
+  ToolResult _result(ToolCall call, AssistantTool tool, Reply reply) {
+    final value = reply.value;
+    if (reply.status == 204) return ToolResult(call, 'The person closed it without choosing anything.');
+    if (reply.status == 409 && tool == AssistantTool.phoneDial) {
+      return ToolResult(call, 'Not dialed: the number no longer matches the picked contact. Ask the person to pick it again.', error: true);
+    }
+    if (reply.status != 200) return ToolResult(call, 'The phone could not do this: permission off or unavailable.', error: true);
+    switch (tool) {
+      case AssistantTool.calendarListToday:
+        final events = value is List ? value.whereType<Map>() : const <Map>[];
+        return ToolResult(
+          call,
+          events.isEmpty
+              ? 'No events today.'
+              : jsonEncode([
+                  for (final event in events)
+                    {
+                      'title': event['title'],
+                      'at': event['at'] is int
+                          ? DateTime.fromMillisecondsSinceEpoch(event['at'] as int).toIso8601String()
+                          : 'all day',
+                    },
+                ]),
+        );
+      case AssistantTool.locationApprox:
+        return ToolResult(call, 'Approximate location: $value');
+      case AssistantTool.contactPick:
+        if (value is! Map || value['number'] is! String) return ToolResult(call, 'No number was picked.', error: true);
+        final name = value['name'] is String ? value['name'] as String : null;
+        _picked = (name: name, number: value['number'] as String);
+        return ToolResult(call, jsonEncode({'name': name, 'number': value['number']}));
+      case AssistantTool.calendarCreateDraft:
+        return ToolResult(call, 'Opened the new event for the person to review and save.');
+      case AssistantTool.photoPick:
+      case AssistantTool.cameraCapture:
+        if (value is! String) return ToolResult(call, 'No photo was shared.', error: true);
+        return ToolResult(call, 'The person shared this photo.', photo: value);
+      case AssistantTool.phoneDial:
+        return ToolResult(call, 'Opened the phone app with the number. The person places the call there.');
+    }
+  }
+
+  @override
+  void dispose() {
+    _stopRun();
+    super.dispose();
+  }
+}
