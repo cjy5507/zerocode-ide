@@ -13659,6 +13659,19 @@ await test("권한 탭의 수준 하나는 사람의 손으로 스위치들을 �
         `a search for ${word} did not list the Permissions tab`);
       await pageA.fill("#settings-search", "");
     }
+    // Every pointer left where a switch stood lands on it, the fold opened.
+    const pointers = await pageA.$$eval("[data-permissions-open]", (buttons) => buttons.map((button) =>
+      [button.closest(".settings-pane").dataset.pane, button.dataset.permissionsOpen]));
+    assertEqual(pointers.length, 6, "a pane lost the line that says where its switches went");
+    for (const [from, target] of pointers) {
+      await pageA.evaluate(() => { document.getElementById("permission-details").open = false; });
+      await pageA.evaluate((pane) => showSettingsPane(pane), from);
+      await pageA.locator(`.settings-pane[data-pane="${from}"] [data-permissions-open="${target}"]`).click();
+      await pageA.waitForFunction((id) => {
+        const box = document.getElementById(id)?.getBoundingClientRect();
+        return settingsPane === "permissions" && box?.height > 0 && box.top >= 0 && box.bottom <= innerHeight;
+      }, target, { timeout: UI_TIMEOUT }).catch(() => assert(false, `the line on ${from} did not land on ${target}`));
+    }
     await pageA.evaluate(() => showSettingsPane("permissions"));
 
     await choose("safe");

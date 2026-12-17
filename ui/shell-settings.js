@@ -91,6 +91,7 @@ const PANE_OF = {
   "computer-live-reflex": "permissions",
   "computer-shared-desktop": "permissions",
   "computer-use-refresh": "permissions",
+  "remote-link-road-title": "permissions",
   "computer-share-required": "permissions",
   "computer-desk-guard": "permissions",
   "agent-permission-choice": "permissions",
