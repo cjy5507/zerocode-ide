@@ -10315,15 +10315,15 @@ await test("Jev 키 확인은 입력 키를 임시로 쓰고 실패해도 기존
   return "candidate Jev key preflight is read-only · stale identity discarded";
 });
 
-// While Jev is on, the card says for each feature whether it acts or still
-// records, and what a recording one waits on (t-11989) — read off the
-// numbers `zo jev summary` answers, the dashboard's own reading: the two
-// summons seats, which start acting, say so first; one the door refused for
-// consent says what it waits for; one counting its window says how much of
-// it is in, and one measured under its bar says that. A feature that asks
-// nothing is not listed, the list is gone while the switch is off, and a zo
-// that does not answer is said. Set `JEV_STANDING_SHOTS` to a folder to keep
-// the card in both treatments.
+// While Jev is on, the card says for each registered feature whether it acts
+// or still records, and what a recording one waits on (t-11989) — read off
+// the numbers `zo jev summary` answers, the dashboard's own reading: the two
+// registered summons seats, which are acting, say so first; one the door
+// refused for consent says what it waits for; one counting its window says
+// how much of it is in, and one measured under its bar says that. An
+// unregistered feature or one that asks nothing is not listed, the list is
+// gone while the switch is off, and a zo that does not answer is said. Set
+// `JEV_STANDING_SHOTS` to a folder to keep the card in both treatments.
 await test("Jev를 켜면 카드가 기능마다 적용 중인지, 기록 중이면 판정까지 얼마나 모였는지 zo의 숫자로 말한다", async () => {
   await openJudgmentSettings(pageA);
   const said = (key, fallback, vars) => pageA.evaluate(([one, words, values]) => t(one, words, values), [key, fallback, vars]);
@@ -10337,106 +10337,130 @@ await test("Jev를 켜면 카드가 기능마다 적용 중인지, 기록 중이
   });
   const judged = (rows, wanted) => ({ window: tally(rows), windowWanted: wanted, agreement: { compared: 0, agreed: 0 } });
   const refusedForConsent = tally(4, 0, [{ token: "not_consented", rows: 4 }]);
-  backend.keychain.set(TYPESAFE_SERVICE, "apikey_fixture");
-  backend.zoSettings.smart = { [JEV_SETTINGS_KEY]: { enabled: true, workspaces: [JEV_EVERY_WORKSPACE] } };
-  backend.jevSummary = {
-    scope: { scope: "workspace", workspace: "/Users/dev/project", workspaceName: "project", recorded: true, projects: [], windowDays: 7 },
-    seats: [
-      numbers("routing", { verdict: { verdict: "hold", line: "too_few_rows" }, rowsToNextJudgment: 40, judged: judged(13, 53), week: tally(13) }),
-      numbers("placement", { verdict: { verdict: "hold", line: "agreement" }, rowsToNextJudgment: 5, judged: judged(25, 25), week: tally(25) }),
-      // Acting, and its week changed something (2026-11-08: a feature left to
-      // act that changed nothing records).
-      numbers("summon", { stand: "applying", applies: true, verdict: { verdict: "keep", line: null }, judged: judged(3, 53), week: { ...tally(3), applied: 2 } }),
-      numbers("summon_difficulty", { stand: "applying", applies: true, verdict: { verdict: "keep", line: null }, judged: judged(12, 53), week: { ...tally(12), applied: 5 } }),
-      numbers("notify", { week: refusedForConsent, today: refusedForConsent }),
-      // Stopped on its own evidence: switched on, it still asks nothing.
-      numbers("patch_review", { week: tally(2) }),
-    ],
-  };
-  const summaryAt = backend.count("A", "jev_summary");
-  await pageA.evaluate(() => refreshApiRouters());
-  const list = pageA.locator("#typesafe-card [data-jev-standings]");
-  await pageA.locator("#judgment-feature-details > summary").click();
-  await pageA.waitForFunction(
-    () => document.querySelectorAll("#typesafe-card [data-jev-standing]").length === 5,
-    null, { timeout: UI_TIMEOUT },
+  const activeSeats = ["routing", "placement", "summon", "summon_difficulty", "notify"].map((id) =>
+    JEV_SEATS.find((seat) => seat.id === id),
   );
-  assert(backend.count("A", "jev_summary") > summaryAt, "the card drew standings nobody asked zo for");
-  assert(await list.isVisible(), "a card with Jev on shows no standings");
-  const rows = await pageA.locator("#typesafe-card [data-jev-standing]").evaluateAll((all) => all.map((row) => {
-    const standing = row.querySelector(".settings-jev-standing");
-    return {
-      id: row.dataset.jevStanding,
-      name: row.querySelector(".settings-jev-standing-name").textContent,
-      said: standing.textContent,
-      status: standing.dataset.status,
-      tip: standing.dataset.tip ?? null,
+  const previousSmart = backend.zoSettings.smart === undefined ? undefined : clone(backend.zoSettings.smart);
+  const previousSummary = backend.jevSummary;
+  const previousKey = backend.keychain.get(TYPESAFE_SERVICE);
+  const details = pageA.locator("#judgment-feature-details");
+  const detailsOpenBefore = await details.evaluate((element) => element.open);
+  try {
+    backend.keychain.set(TYPESAFE_SERVICE, "apikey_fixture");
+    backend.zoSettings.smart = {
+      ...Object.fromEntries(activeSeats.map((seat) => [seat.setting, "auto"])),
+      builtinDecisions: Object.fromEntries(activeSeats.map((seat) => [seat.id, { name: seat.id, mode: "auto" }])),
+      [JEV_SETTINGS_KEY]: { enabled: true, workspaces: [JEV_EVERY_WORKSPACE] },
     };
-  }));
-  const applying = await said("jev.status.applying", "적용 중");
-  const recording = await said("jev.status.recording", "기록만");
-  const counted = (detail) => said("settings.typesafe.standingWith", "{{state}} · {{detail}}", { state: recording, detail });
-  assertEqual(rows.map((row) => [row.id, row.said, row.status]), [
-    ["summon", applying, "applying"],
-    ["summon_difficulty", applying, "applying"],
-    ["notify", await said("jev.status.needsConsent", "동의 필요"), "blocked"],
-    ["routing", await counted("13/53"), "recording"],
-    ["placement", await counted(await said("jev.status.under", "기준 미달")), "recording"],
-  ], "the card's standings");
-  assertEqual(rows.find((row) => row.id === "routing").tip,
-    await said("jev.window", "판정 표본 {{rows}}/{{wanted}}건", { rows: "13", wanted: "53" }),
-    "the counted sample's tip is the table's sentence");
-  const names = await pageA.evaluate(() => Object.fromEntries(["summon", "summon_difficulty"].map((id) => {
-    const words = jevFeature(id).name;
-    return [id, t(words.key, words.source)];
-  })));
-  assertEqual(rows.slice(0, 2).map((row) => row.name), [names.summon, names.summon_difficulty], "a feature is named by the template");
-  // In words, not by colour alone: every state says itself, and no two
-  // states say the same thing.
-  assert(rows.every((row) => row.said.trim() !== ""), "a state was drawn with no words", rows);
-  assertEqual(new Set(rows.map((row) => row.status)).size, new Set(rows.map((row) => row.said.split(" · ")[0])).size,
-    "two states read the same");
-
-  const shots = process.env.JEV_STANDING_SHOTS;
-  if (shots) {
-    const card = pageA.locator("#typesafe-card");
-    for (const theme of ["dark", "light"]) {
-      await pageA.evaluate((treatment) => { document.documentElement.dataset.theme = treatment; }, theme);
-      await renderSettled(pageA);
-      await list.scrollIntoViewIfNeeded();
-      await card.screenshot({ path: resolve(shots, `jev-standings-${theme}.png`), animations: "disabled" });
+    backend.jevSummary = {
+      scope: { scope: "workspace", workspace: "/Users/dev/project", workspaceName: "project", recorded: true, projects: [], windowDays: 7 },
+      seats: [
+        numbers("routing", { verdict: { verdict: "hold", line: "too_few_rows" }, rowsToNextJudgment: 40, judged: judged(13, 53), week: tally(13) }),
+        numbers("placement", { verdict: { verdict: "hold", line: "agreement" }, rowsToNextJudgment: 5, judged: judged(25, 25), week: tally(25) }),
+        // Acting, and its week changed something (2026-11-08: a feature left to
+        // act that changed nothing records).
+        numbers("summon", { stand: "applying", applies: true, verdict: { verdict: "keep", line: null }, judged: judged(3, 53), week: { ...tally(3), applied: 2 } }),
+        numbers("summon_difficulty", { stand: "applying", applies: true, verdict: { verdict: "keep", line: null }, judged: judged(12, 53), week: { ...tally(12), applied: 5 } }),
+        numbers("notify", { week: refusedForConsent, today: refusedForConsent }),
+        // Unregistered: summary rows exist, but unregistered features are omitted.
+        numbers("patch_review", { week: tally(2) }),
+      ],
+    };
+    const summaryAt = backend.count("A", "jev_summary");
+    await pageA.evaluate(() => refreshApiRouters());
+    const list = pageA.locator("#typesafe-card [data-jev-standings]");
+    if (!(await details.evaluate((element) => element.open))) {
+      await details.locator("summary").click();
     }
+    await pageA.waitForFunction(
+      () => document.querySelectorAll("#typesafe-card [data-jev-standing]").length === 5,
+      null, { timeout: UI_TIMEOUT },
+    );
+    assert(backend.count("A", "jev_summary") > summaryAt, "the card drew standings nobody asked zo for");
+    assert(await list.isVisible(), "a card with Jev on shows no standings");
+    const rows = await pageA.locator("#typesafe-card [data-jev-standing]").evaluateAll((all) => all.map((row) => {
+      const standing = row.querySelector(".settings-jev-standing");
+      return {
+        id: row.dataset.jevStanding,
+        name: row.querySelector(".settings-jev-standing-name").textContent,
+        said: standing.textContent,
+        status: standing.dataset.status,
+        tip: standing.dataset.tip ?? null,
+      };
+    }));
+    const applying = await said("jev.status.applying", "적용 중");
+    const recording = await said("jev.status.recording", "기록만");
+    const counted = (detail) => said("settings.typesafe.standingWith", "{{state}} · {{detail}}", { state: recording, detail });
+    assertEqual(rows.map((row) => [row.id, row.said, row.status]), [
+      ["summon", applying, "applying"],
+      ["summon_difficulty", applying, "applying"],
+      ["notify", await said("jev.status.needsConsent", "동의 필요"), "blocked"],
+      ["routing", await counted("13/53"), "recording"],
+      ["placement", await counted(await said("jev.status.under", "기준 미달")), "recording"],
+    ], "the card's standings");
+    assertEqual(rows.find((row) => row.id === "routing").tip,
+      await said("jev.window", "판정 표본 {{rows}}/{{wanted}}건", { rows: "13", wanted: "53" }),
+      "the counted sample's tip is the table's sentence");
+    const names = await pageA.evaluate(() => Object.fromEntries(["summon", "summon_difficulty"].map((id) => {
+      const words = jevFeature(id).name;
+      return [id, t(words.key, words.source)];
+    })));
+    assertEqual(rows.slice(0, 2).map((row) => row.name), [names.summon, names.summon_difficulty], "a feature is named by the template");
+    // In words, not by colour alone: every state says itself, and no two
+    // states say the same thing.
+    assert(rows.every((row) => row.said.trim() !== ""), "a state was drawn with no words", rows);
+    assertEqual(new Set(rows.map((row) => row.status)).size, new Set(rows.map((row) => row.said.split(" · ")[0])).size,
+      "two states read the same");
+
+    const shots = process.env.JEV_STANDING_SHOTS;
+    if (shots) {
+      const card = pageA.locator("#typesafe-card");
+      for (const theme of ["dark", "light"]) {
+        await pageA.evaluate((treatment) => { document.documentElement.dataset.theme = treatment; }, theme);
+        await renderSettled(pageA);
+        await list.scrollIntoViewIfNeeded();
+        await card.screenshot({ path: resolve(shots, `jev-standings-${theme}.png`), animations: "disabled" });
+      }
+      await pageA.evaluate(() => { delete document.documentElement.dataset.theme; });
+    }
+
+    // A zo that does not answer is said, not drawn as nothing.
+    backend.jevSummary = null;
+    await pageA.evaluate(async () => {
+      jevNumbers = null;
+      await refreshApiRouters();
+      await jevNumbersAsking;
+    });
+    await pageA.waitForFunction(
+      () => document.querySelector("#typesafe-card [data-jev-standings-note]")?.hidden === false,
+      null, { timeout: UI_TIMEOUT },
+    );
+    assertEqual(
+      (await pageA.locator("#typesafe-card [data-jev-standings-note]").textContent()).trim(),
+      await said("settings.typesafe.standingsUnanswered", "zo가 기능별 상태를 알려 주지 않았습니다."),
+    );
+    assertEqual(await pageA.locator("#typesafe-card [data-jev-standing]").count(), 0, "a silent zo left rows standing");
+
+    // Off: no standings at all.
+    backend.zoSettings.smart = { [JEV_SETTINGS_KEY]: { enabled: false, workspaces: [JEV_EVERY_WORKSPACE] } };
+    await pageA.evaluate(() => refreshApiRouters());
+    await pageA.waitForFunction(
+      () => document.querySelector("#typesafe-card [data-jev-standings]")?.hidden === true,
+      null, { timeout: UI_TIMEOUT },
+    );
+    return `${rows.length} standings · ${rows.filter((row) => row.status === "applying").length} applying`;
+  } finally {
     await pageA.evaluate(() => { delete document.documentElement.dataset.theme; });
+    if ((await details.evaluate((element) => element.open)) !== detailsOpenBefore) {
+      await details.locator("summary").click();
+    }
+    backend.jevSummary = previousSummary;
+    if (previousSmart === undefined) delete backend.zoSettings.smart;
+    else backend.zoSettings.smart = previousSmart;
+    if (previousKey === undefined) backend.keychain.delete(TYPESAFE_SERVICE);
+    else backend.keychain.set(TYPESAFE_SERVICE, previousKey);
+    await pageA.evaluate(() => refreshApiRouters());
   }
-
-  // A zo that does not answer is said, not drawn as nothing.
-  backend.jevSummary = null;
-  await pageA.evaluate(async () => {
-    jevNumbers = null;
-    await refreshApiRouters();
-    await jevNumbersAsking;
-  });
-  await pageA.waitForFunction(
-    () => document.querySelector("#typesafe-card [data-jev-standings-note]")?.hidden === false,
-    null, { timeout: UI_TIMEOUT },
-  );
-  assertEqual(
-    (await pageA.locator("#typesafe-card [data-jev-standings-note]").textContent()).trim(),
-    await said("settings.typesafe.standingsUnanswered", "zo가 기능별 상태를 알려 주지 않았습니다."),
-  );
-  assertEqual(await pageA.locator("#typesafe-card [data-jev-standing]").count(), 0, "a silent zo left rows standing");
-
-  // Off: no standings at all.
-  backend.zoSettings.smart = { [JEV_SETTINGS_KEY]: { enabled: false, workspaces: [JEV_EVERY_WORKSPACE] } };
-  await pageA.evaluate(() => refreshApiRouters());
-  await pageA.waitForFunction(
-    () => document.querySelector("#typesafe-card [data-jev-standings]")?.hidden === true,
-    null, { timeout: UI_TIMEOUT },
-  );
-  delete backend.zoSettings.smart;
-  backend.keychain.delete(TYPESAFE_SERVICE);
-  await pageA.evaluate(() => refreshApiRouters());
-  return `${rows.length} standings · ${rows.filter((row) => row.status === "applying").length} applying`;
 });
 
 await test("zo가 아무것도 묻지 않는다고 읽는 기능은 카드에 서지 않고, 내가 만든 결정은 결정이 묻기 시작해야 줄이 생긴다", async () => {
@@ -10450,29 +10474,95 @@ await test("zo가 아무것도 묻지 않는다고 읽는 기능은 카드에 �
     id, stand: "recording", applies: false, verdict: null, rowsToNextJudgment: null, judged: null,
     today: tally(0), week: tally(2), days: [], recent: [], askersWeek: {}, ...extra,
   });
-  const summaryBefore = backend.jevSummary;
-  backend.keychain.set(TYPESAFE_SERVICE, "apikey_fixture");
-  backend.zoSettings.smart = { [JEV_SETTINGS_KEY]: { enabled: true, workspaces: [JEV_EVERY_WORKSPACE] } };
-  const standingAt = async (mode, applies, applied = 0) => {
-    backend.jevSummary = {
-      scope: { scope: "workspace", workspace: "/Users/dev/project", workspaceName: "project", recorded: true, projects: [], windowDays: 7 },
-      seats: [numbers("routing", { mode: "auto" }), numbers("custom", { mode, applies, week: { ...tally(2), applied } })],
-    };
-    await pageA.evaluate(async () => {
-      jevNumbers = null;
-      await refreshApiRouters();
-      await jevNumbersAsking;
-    });
-    await pageA.waitForFunction(
-      () => document.querySelector('#typesafe-card [data-jev-standing="routing"]') !== null,
-      null, { timeout: UI_TIMEOUT },
-    );
-    return pageA.evaluate(() => {
-      const standing = document.querySelector('#typesafe-card [data-jev-standing="custom"] .settings-jev-standing');
-      return standing ? { said: standing.textContent, status: standing.dataset.status } : null;
-    });
+  const routing = JEV_SEATS.find((seat) => seat.id === "routing");
+  const customSeat = JEV_SEATS.find((seat) => seat.id === "custom");
+  const customRules = {
+    feature: customSeat.id,
+    inputLimits: { task: 8000, reply: 8000, evidence: 16, paths: 20, command: 2000, firstLine: 500, items: 50, item: 1000 },
+    decisionsMax: 20,
+    nameMaxChars: 40,
+    questionMaxChars: 1000,
+    meaningMaxChars: 600,
+    options: { least: 2, most: 10 },
+    hourly: { least: 1, most: 120 },
+    hourlyDefault: 20,
+    hourlyAll: 60,
+    hourlyAllMost: CUSTOM_HOURLY_ALL_MOST,
+    askWhen: { wordsMost: 20, wordCharsMost: 48 },
+    actFrom: { least: 0.5, most: 0.95 },
+    actFromDefault: 0.8,
+    kinds: ["yes_no", "choice", "score"],
+    points: [
+      { at: "turn_start", inputs: ["task"] },
+      { at: "turn_end", inputs: ["task", "final_text", "evidence", "edited_paths"] },
+      { at: "before_command", inputs: ["command", "cwd", "task"] },
+      { at: "agent_asks", inputs: ["context", "items", "attachments"] },
+    ],
+    modes: clone(jevSeatModes(customSeat)),
   };
+  const previousSmart = backend.zoSettings.smart === undefined ? undefined : clone(backend.zoSettings.smart);
+  const summaryBefore = backend.jevSummary;
+  const customBefore = backend.customDecisions === undefined ? undefined : clone(backend.customDecisions);
+  const customMadeBefore = backend.customMade;
+  const previousKey = backend.keychain.get(TYPESAFE_SERVICE);
+  const details = pageA.locator("#judgment-feature-details");
+  const detailsOpenBefore = await details.evaluate((element) => element.open);
   try {
+    backend.typesafeSettings = () => ({
+      ...StatefulBackend.prototype.typesafeSettings.call(backend),
+      customDecisions: customRules,
+    });
+    backend.customDecisions = { decisions: [], folders: [], everywhere: false };
+    const savedStore = await backend.invoke("A", "save_custom_decision", {
+      draft: {
+        name: "Fixture decision",
+        question: "Does this turn require review?",
+        answer: { kind: "yes_no", yes: "Yes", no: "No" },
+        at: "turn_end",
+        reads: ["task"],
+      },
+    });
+    const savedDecision = savedStore.decisions[0];
+    backend.keychain.set(TYPESAFE_SERVICE, "apikey_fixture");
+    backend.zoSettings.smart = {
+      [routing.setting]: "auto",
+      builtinDecisions: { [routing.id]: { name: "Routing", mode: "auto" } },
+      [JEV_SETTINGS_KEY]: { enabled: true, workspaces: [JEV_EVERY_WORKSPACE] },
+    };
+    if (!(await details.evaluate((element) => element.open))) {
+      await details.locator("summary").click();
+    }
+    const standingAt = async (mode, applies, applied = 0) => {
+      await backend.invoke("A", "set_custom_decision_mode", { id: savedDecision.draft.id, mode });
+      backend.jevSummary = {
+        scope: { scope: "workspace", workspace: "/Users/dev/project", workspaceName: "project", recorded: true, projects: [], windowDays: 7 },
+        seats: [
+          numbers(routing.id, { mode: "auto" }),
+          numbers(customSeat.id, { mode, applies, week: { ...tally(2), applied } }),
+        ],
+        decisions: [{
+          id: savedDecision.draft.id,
+          definition: savedDecision.version,
+          today: tally(0),
+          week: { ...tally(2), applied },
+          latest: null,
+          leftOut: { today: 0, week: 0 },
+        }],
+      };
+      await pageA.evaluate(async () => {
+        jevNumbers = null;
+        await refreshApiRouters();
+        await jevNumbersAsking;
+      });
+      await pageA.waitForFunction(
+        () => document.querySelector('#typesafe-card [data-jev-standing="routing"]') !== null,
+        null, { timeout: UI_TIMEOUT },
+      );
+      return pageA.evaluate(() => {
+        const standing = document.querySelector('#typesafe-card [data-jev-standing="custom"] .settings-jev-standing');
+        return standing ? { said: standing.textContent, status: standing.dataset.status } : null;
+      });
+    };
     assertEqual(await standingAt("off", false), null, "a feature zo reads as asking nothing stands on the card");
     assertEqual(await standingAt("shadow", false),
       { said: await said("jev.status.recording", "기록만"), status: "recording" },
@@ -10486,9 +10576,19 @@ await test("zo가 아무것도 묻지 않는다고 읽는 기능은 카드에 �
       { said: await said("jev.status.applying", "적용 중"), status: "applying" },
       "a decision that acts");
   } finally {
+    delete backend.typesafeSettings;
+    if ((await details.evaluate((element) => element.open)) !== detailsOpenBefore) {
+      await details.locator("summary").click();
+    }
     backend.jevSummary = summaryBefore;
-    delete backend.zoSettings.smart;
-    backend.keychain.delete(TYPESAFE_SERVICE);
+    if (customBefore === undefined) delete backend.customDecisions;
+    else backend.customDecisions = customBefore;
+    if (customMadeBefore === undefined) delete backend.customMade;
+    else backend.customMade = customMadeBefore;
+    if (previousSmart === undefined) delete backend.zoSettings.smart;
+    else backend.zoSettings.smart = previousSmart;
+    if (previousKey === undefined) backend.keychain.delete(TYPESAFE_SERVICE);
+    else backend.keychain.set(TYPESAFE_SERVICE, previousKey);
     await pageA.evaluate(() => refreshApiRouters());
   }
   return "off: no line · shadow: recording · on: applying";
@@ -10750,162 +10850,184 @@ await test("분리 전에 손으로 끈 스킬 검색은 업데이트 뒤에도 
 });
 
 await test("카드가 제시하는 판단은 실제로 불릴 수 있어야 한다 — 분류기가 라우팅 자리 앞에 선다", async () => {
-  await openJudgmentSettings(pageA);
-  backend.keychain.set(TYPESAFE_SERVICE, "apikey_fixture");
-  delete backend.zoSettings.smart;
-  await pageA.evaluate(() => refreshApiRouters());
-  await renderSettled(pageA);
-  const said = (key, fallback) => pageA.evaluate(([one, words]) => t(one, words), [key, fallback]);
-  const unreachable = pageA.locator("[data-jev-unreachable]");
-  // The classifier stands on a card of its own on the orchestration pane
-  // (t-75762 v2, decision 4; the draft passed 2026-10-27).
-  await openSettings(pageA, "orchestration");
-  const choices = pageA.locator('#route-classifier-choices input[type="radio"]');
-  const choose = async (mode) => {
-    await pageA.locator(`#route-classifier-choices input[value="${mode}"]`).click();
-  };
-  const chosen = () => pageA.evaluate(() => document.querySelector("#route-classifier-choices input:checked")?.value ?? null);
-
-  // The gate is on the card, and it offers the four words the classifier has —
-  // named by what each does, never by the word it writes.
-  assertEqual(
-    await choices.evaluateAll((all) => all.map((input) => input.value)),
-    CLASSIFIER_MODES.map((choice) => choice.mode),
-    "the card does not offer the classifier's own words",
-  );
-  assertEqual(
-    await pageA.locator("#route-classifier-choices .route-classifier-name").evaluateAll((all) => all.map((name) => name.textContent)),
-    [
-      await said("settings.classifier.modeOff", "끔"),
-      await said("settings.classifier.modeWords", "키워드만"),
-      await said("settings.classifier.modeMarkers", "키워드 + 과업 표시"),
-      await said("settings.classifier.modeProbed", "키워드 + 빠른 모델 확인"),
-    ],
-    "a classifier choice is not named by what it does",
-  );
-  // Nothing written means the probing word, which is zo's own reading of an
-  // absent key — so an untouched machine reaches the seat.
-  assertEqual(await chosen(), CLASSIFIER_MODES.at(-1).mode, "an untouched settings file did not read as the probing word");
-  // A word that reaches the seat says whether the seat is asked, as it stands:
-  // Jev was never switched on here, so it is not.
-  const seatLine = pageA.locator("#route-classifier-seat");
-  const seatSays = (key, fallback) => pageA.waitForFunction(
-    ([one, words]) => {
-      const line = document.getElementById("route-classifier-seat");
-      return Boolean(line) && !line.hidden && line.textContent === t(one, words);
-    },
-    [key, fallback],
-    { timeout: UI_TIMEOUT },
-  );
-  await seatSays("settings.classifier.seatQuiet", "「모델 선택 판단」은 꺼져 있어 묻지 않습니다.");
-
-  // A word zo does not route on reads as zo reads it: zo routes `"Probed"` as
-  // the provider-free word and asks no model, so the card stands on
-  // 「키워드만」 rather than promising a fast model nobody asks.
-  const keywordsOnly = CLASSIFIER_MODES.find((choice) => choice.runs && !choice.markers && !choice.probes).mode;
-  backend.zoSettings.smart = { [CLASSIFIER_SETTING]: "Probed" };
-  await pageA.evaluate(() => refreshApiRouters());
-  await pageA.waitForFunction(
-    (word) => document.querySelector("#route-classifier-choices input:checked")?.value === word,
-    keywordsOnly,
-    { timeout: UI_TIMEOUT },
-  );
-  assertEqual(
-    await pageA.evaluate(() => document.querySelector("#route-classifier-choices input:checked")
-      ?.closest(".route-classifier-choice")?.querySelector(".route-classifier-name")?.textContent ?? null),
-    await said("settings.classifier.modeWords", "키워드만"),
-    "a word in another case drew a choice zo does not run",
-  );
-  delete backend.zoSettings.smart;
-  await pageA.evaluate(() => refreshApiRouters());
-  await pageA.waitForFunction(
-    (word) => document.querySelector("#route-classifier-choices input:checked")?.value === word,
-    CLASSIFIER_MODES.at(-1).mode,
-    { timeout: UI_TIMEOUT },
-  );
-
-  // A word that calls no probe still reaches the routing seat (t-6346): the
-  // change says only that no Fast-tier model is asked, and no warning stands.
-  const quiet = CLASSIFIER_MODES.find((choice) => choice.runs && !choice.probes).mode;
-  const chosenAt = backend.calls.length;
-  await choose(quiet);
-  assertEqual((await backend.waitForCall("A", "set_route_classifier", chosenAt)).args.mode, quiet);
-  await pageA.waitForFunction(
-    (words) => document.querySelector("#route-classifier-status .settings-status-said")?.textContent === words,
-    await said("settings.classifier.nowQuiet", "바꿨습니다 — 이 방식은 빠른 등급 모델에게 묻지 않습니다."),
-    { timeout: UI_TIMEOUT },
-  );
-  assertEqual(backend.zoSettings.smart.autoClassifier, quiet, "the choice was not written to zo's settings");
-  assert(await unreachable.count() === 1, "exactly one warning stands beside the classifier");
-  assert(
-    await unreachable.isHidden(),
-    "a feature that asks nothing yet was warned about a mode it is not in",
-  );
-
-  // Turn Jev on: the gated feature now stands at its recommendation and asks,
-  // and a word that calls no probe still reaches it — nothing to warn about.
-  const onAt = backend.calls.length;
-  await openJudgmentSettings(pageA);
-  await pageA.locator("#jev-enabled").click();
-  await backend.waitForCall("A", "set_jev_enabled", onAt);
-  await openSettings(pageA, "orchestration");
-  await renderSettled(pageA);
-  assert(
-    await unreachable.isHidden(),
-    "the card warned that a word which reaches the feature cannot reach it",
-  );
-  await seatSays("settings.classifier.seatAsks", "「모델 선택 판단」이 꺼져 있지 않아, 그 판단에도 묻습니다.");
-
-  // Automatic routing off is the one word nothing reaches the feature under:
-  // the change says so, and the card says why the feature asks nothing.
-  const off = CLASSIFIER_MODES.find((choice) => !choice.reaches).mode;
-  const offAt = backend.calls.length;
-  await choose(off);
-  await backend.waitForCall("A", "set_route_classifier", offAt);
-  await pageA.waitForFunction(() => !document.querySelector("[data-jev-unreachable]").hidden, null, { timeout: UI_TIMEOUT });
-  assertEqual(
-    await statusSaid(pageA, "route-classifier-status"),
-    await said("settings.classifier.nowOff", "바꿨습니다 — 키워드 판정만 쓰고, 「모델 선택 판단」도 판단을 요청하지 않습니다."),
-  );
-  assertEqual(
-    (await unreachable.textContent()).trim(),
-    await said("settings.typesafe.routingUnreachable", "판정 방식이 「끔」이라 「모델 선택 판단」은 판단을 요청하지 않습니다. 「끔」이 아닌 방식을 고르면 요청합니다."),
-    "the classifier does not say why the feature it gates cannot be reached",
-  );
-  assert(await seatLine.isHidden(), "the off word, which asks nobody, still says what the seat does under it");
-
-  // Put the probing word back and the warning goes with it.
-  const probing = CLASSIFIER_MODES.at(-1).mode;
-  const backAt = backend.calls.length;
-  await choose(probing);
-  await backend.waitForCall("A", "set_route_classifier", backAt);
-  await pageA.waitForFunction(() => document.querySelector("[data-jev-unreachable]").hidden, null, { timeout: UI_TIMEOUT });
-  assertEqual(
-    await statusSaid(pageA, "route-classifier-status"),
-    await said("settings.classifier.nowProbes", "이제 빠른 등급 모델에게도 묻습니다."),
-  );
-  await seatSays("settings.classifier.seatAsks", "「모델 선택 판단」이 꺼져 있지 않아, 그 판단에도 묻습니다.");
-
-  // A refused change keeps the card as it stood.
-  backend.typesafeSetFailure = true;
+  const previousSmart = backend.zoSettings.smart === undefined ? undefined : clone(backend.zoSettings.smart);
+  const previousKey = backend.keychain.get(TYPESAFE_SERVICE);
+  const routing = JEV_SEATS.find((seat) => seat.id === "routing");
   try {
-    const refusedAt = backend.calls.length;
-    await choose(quiet);
-    await backend.waitForCall("A", "set_route_classifier", refusedAt);
-    await pageA.waitForFunction(
-      (word) => document.querySelector("#route-classifier-choices input:checked")?.value === word,
-      probing,
+    await openJudgmentSettings(pageA);
+    backend.keychain.set(TYPESAFE_SERVICE, "apikey_fixture");
+    delete backend.zoSettings.smart;
+    await pageA.evaluate(() => refreshApiRouters());
+    await renderSettled(pageA);
+    const said = (key, fallback) => pageA.evaluate(([one, words]) => t(one, words), [key, fallback]);
+    const unreachable = pageA.locator("[data-jev-unreachable]");
+    // The classifier stands on a card of its own on the orchestration pane
+    // (t-75762 v2, decision 4; the draft passed 2026-10-27).
+    await openSettings(pageA, "orchestration");
+    const choices = pageA.locator('#route-classifier-choices input[type="radio"]');
+    const choose = async (mode) => {
+      await pageA.locator(`#route-classifier-choices input[value="${mode}"]`).click();
+    };
+    const chosen = () => pageA.evaluate(() => document.querySelector("#route-classifier-choices input:checked")?.value ?? null);
+
+    // The gate is on the card, and it offers the four words the classifier has —
+    // named by what each does, never by the word it writes.
+    assertEqual(
+      await choices.evaluateAll((all) => all.map((input) => input.value)),
+      CLASSIFIER_MODES.map((choice) => choice.mode),
+      "the card does not offer the classifier's own words",
+    );
+    assertEqual(
+      await pageA.locator("#route-classifier-choices .route-classifier-name").evaluateAll((all) => all.map((name) => name.textContent)),
+      [
+        await said("settings.classifier.modeOff", "끔"),
+        await said("settings.classifier.modeWords", "키워드만"),
+        await said("settings.classifier.modeMarkers", "키워드 + 과업 표시"),
+        await said("settings.classifier.modeProbed", "키워드 + 빠른 모델 확인"),
+      ],
+      "a classifier choice is not named by what it does",
+    );
+    // Nothing written means the probing word, which is zo's own reading of an
+    // absent key — so an untouched machine reaches the seat.
+    assertEqual(await chosen(), CLASSIFIER_MODES.at(-1).mode, "an untouched settings file did not read as the probing word");
+    // A word that reaches the seat says whether the seat is asked, as it stands:
+    // Jev was never switched on here, so it is not.
+    const seatLine = pageA.locator("#route-classifier-seat");
+    const seatSays = (key, fallback) => pageA.waitForFunction(
+      ([one, words]) => {
+        const line = document.getElementById("route-classifier-seat");
+        return Boolean(line) && !line.hidden && line.textContent === t(one, words);
+      },
+      [key, fallback],
       { timeout: UI_TIMEOUT },
     );
-    assertEqual(backend.zoSettings.smart.autoClassifier, probing, "a refused change mutated the backend");
+    await seatSays("settings.classifier.seatQuiet", "「모델 선택 판단」은 꺼져 있어 묻지 않습니다.");
+
+    // A word zo does not route on reads as zo reads it: zo routes `"Probed"` as
+    // the provider-free word and asks no model, so the card stands on
+    // 「키워드만」 rather than promising a fast model nobody asks.
+    const keywordsOnly = CLASSIFIER_MODES.find((choice) => choice.runs && !choice.markers && !choice.probes).mode;
+    backend.zoSettings.smart = { [CLASSIFIER_SETTING]: "Probed" };
+    await pageA.evaluate(() => refreshApiRouters());
+    await pageA.waitForFunction(
+      (word) => document.querySelector("#route-classifier-choices input:checked")?.value === word,
+      keywordsOnly,
+      { timeout: UI_TIMEOUT },
+    );
+    assertEqual(
+      await pageA.evaluate(() => document.querySelector("#route-classifier-choices input:checked")
+        ?.closest(".route-classifier-choice")?.querySelector(".route-classifier-name")?.textContent ?? null),
+      await said("settings.classifier.modeWords", "키워드만"),
+      "a word in another case drew a choice zo does not run",
+    );
+    delete backend.zoSettings.smart;
+    await pageA.evaluate(() => refreshApiRouters());
+    await pageA.waitForFunction(
+      (word) => document.querySelector("#route-classifier-choices input:checked")?.value === word,
+      CLASSIFIER_MODES.at(-1).mode,
+      { timeout: UI_TIMEOUT },
+    );
+
+    // A word that calls no probe still reaches the routing seat (t-6346): the
+    // change says only that no Fast-tier model is asked, and no warning stands.
+    const quiet = CLASSIFIER_MODES.find((choice) => choice.runs && !choice.probes).mode;
+    const chosenAt = backend.calls.length;
+    await choose(quiet);
+    assertEqual((await backend.waitForCall("A", "set_route_classifier", chosenAt)).args.mode, quiet);
+    await pageA.waitForFunction(
+      (words) => document.querySelector("#route-classifier-status .settings-status-said")?.textContent === words,
+      await said("settings.classifier.nowQuiet", "바꿨습니다 — 이 방식은 빠른 등급 모델에게 묻지 않습니다."),
+      { timeout: UI_TIMEOUT },
+    );
+    assertEqual(backend.zoSettings.smart.autoClassifier, quiet, "the choice was not written to zo's settings");
+    assert(await unreachable.count() === 1, "exactly one warning stands beside the classifier");
+    assert(
+      await unreachable.isHidden(),
+      "a feature that asks nothing yet was warned about a mode it is not in",
+    );
+
+    // Turning Jev on alone leaves unregistered routing off until explicitly registered.
+    const onAt = backend.calls.length;
+    await openJudgmentSettings(pageA);
+    await pageA.locator("#jev-enabled").click();
+    await backend.waitForCall("A", "set_jev_enabled", onAt);
+    await openSettings(pageA, "orchestration");
+    await renderSettled(pageA);
+    assert(
+      await unreachable.isHidden(),
+      "an unregistered routing seat was warned while still off",
+    );
+    await seatSays("settings.classifier.seatQuiet", "「모델 선택 판단」은 꺼져 있어 묻지 않습니다.");
+
+    // Explicitly register routing and set its mode so it asks under the active classifier.
+    backend.zoSettings.smart = {
+      ...backend.zoSettings.smart,
+      [routing.setting]: "auto",
+      builtinDecisions: { [routing.id]: { name: "Routing", mode: "auto" } },
+    };
+    await pageA.evaluate(() => refreshApiRouters());
+    await renderSettled(pageA);
+    assert(
+      await unreachable.isHidden(),
+      "the card warned that a word which reaches the feature cannot reach it",
+    );
+    await seatSays("settings.classifier.seatAsks", "「모델 선택 판단」이 꺼져 있지 않아, 그 판단에도 묻습니다.");
+
+    // Automatic routing off is the one word nothing reaches the feature under:
+    // the change says so, and the card says why the feature asks nothing.
+    const off = CLASSIFIER_MODES.find((choice) => !choice.reaches).mode;
+    const offAt = backend.calls.length;
+    await choose(off);
+    await backend.waitForCall("A", "set_route_classifier", offAt);
+    await pageA.waitForFunction(() => !document.querySelector("[data-jev-unreachable]").hidden, null, { timeout: UI_TIMEOUT });
+    assertEqual(
+      await statusSaid(pageA, "route-classifier-status"),
+      await said("settings.classifier.nowOff", "바꿨습니다 — 키워드 판정만 쓰고, 「모델 선택 판단」도 판단을 요청하지 않습니다."),
+    );
+    assertEqual(
+      (await unreachable.textContent()).trim(),
+      await said("settings.typesafe.routingUnreachable", "판정 방식이 「끔」이라 「모델 선택 판단」은 판단을 요청하지 않습니다. 「끔」이 아닌 방식을 고르면 요청합니다."),
+      "the classifier does not say why the feature it gates cannot be reached",
+    );
+    assert(await seatLine.isHidden(), "the off word, which asks nobody, still says what the seat does under it");
+
+    // Put the probing word back and the warning goes with it.
+    const probing = CLASSIFIER_MODES.at(-1).mode;
+    const backAt = backend.calls.length;
+    await choose(probing);
+    await backend.waitForCall("A", "set_route_classifier", backAt);
+    await pageA.waitForFunction(() => document.querySelector("[data-jev-unreachable]").hidden, null, { timeout: UI_TIMEOUT });
+    assertEqual(
+      await statusSaid(pageA, "route-classifier-status"),
+      await said("settings.classifier.nowProbes", "이제 빠른 등급 모델에게도 묻습니다."),
+    );
+    await seatSays("settings.classifier.seatAsks", "「모델 선택 판단」이 꺼져 있지 않아, 그 판단에도 묻습니다.");
+
+    // A refused change keeps the card as it stood.
+    backend.typesafeSetFailure = true;
+    try {
+      const refusedAt = backend.calls.length;
+      await choose(quiet);
+      await backend.waitForCall("A", "set_route_classifier", refusedAt);
+      await pageA.waitForFunction(
+        (word) => document.querySelector("#route-classifier-choices input:checked")?.value === word,
+        probing,
+        { timeout: UI_TIMEOUT },
+      );
+      assertEqual(backend.zoSettings.smart.autoClassifier, probing, "a refused change mutated the backend");
+    } finally {
+      delete backend.typesafeSetFailure;
+    }
+
+    return `${CLASSIFIER_MODES.length} words · gate on ${JEV_SEATS[0].id}`;
   } finally {
     delete backend.typesafeSetFailure;
+    if (previousSmart === undefined) delete backend.zoSettings.smart;
+    else backend.zoSettings.smart = previousSmart;
+    if (previousKey === undefined) backend.keychain.delete(TYPESAFE_SERVICE);
+    else backend.keychain.set(TYPESAFE_SERVICE, previousKey);
+    await pageA.evaluate(() => refreshApiRouters());
   }
-
-  backend.keychain.delete(TYPESAFE_SERVICE);
-  delete backend.zoSettings.smart;
-  await pageA.evaluate(() => refreshApiRouters());
-  return `${CLASSIFIER_MODES.length} words · gate on ${JEV_SEATS[0].id}`;
 });
 
 await test("SSH targets are added by parsing what was typed, edited back, and removed on confirmation", async () => {
