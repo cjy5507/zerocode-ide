@@ -6440,10 +6440,19 @@ async function pullTermFrames() {
   } catch {
     termPull.resync = true;
   }
-  const failed = answer === null;
-  const brought = !failed && applyPulledScreens(answer);
-  termPull.flying = false;
-  for (const resolve of waiters) resolve(answer);
+  let failed = answer === null;
+  let brought = false;
+  try {
+    brought = !failed && applyPulledScreens(answer);
+  } catch (error) {
+    // Never left in the air (t-193322).
+    failed = true;
+    termPull.resync = true;
+    tellWindowLog(`terminal frames not painted: ${error}`);
+  } finally {
+    termPull.flying = false;
+    for (const resolve of waiters) resolve(answer);
+  }
   // A declaration that came while this pull was in the air waits for the
   // next answer, and it cannot wait for a display frame: a hidden window has
   // none, and every later declaration queues behind this one. Its waiters
@@ -7832,7 +7841,7 @@ function persistPaneLayouts(worktree) {
           let made = [];
           try {
             const before = tabs.find((t) => t.kind === "term" && t.worktree === worktree) ?? null;
-            made = records.map((r) => openStoredTab(r, worktree, "restore-behind", { before }));
+            made = batchTabOpens(() => records.map((r) => openStoredTab(r, worktree, "restore-behind", { before })));
           } finally {
             restoringPanes = false;
           }
@@ -8337,78 +8346,80 @@ async function restoreStageLayout(worktree) {
     else storedTermSeats.delete(worktree);
     const drafts = new Map();
     let focusTab = null;
-    for (const [at, group] of record.groups.entries()) {
-      const docs = [];
-      for (const tab of group.tabs ?? []) {
-        const id = stageTabId(tab);
-        const held = tabs.find((one) => one.id === id);
-        const ready = prepared.get(id);
-        const seen = visit?.seen.has(id);
-        if (ready && !seen && (!held || (held.worktree !== worktree && !isDirty(held)))) {
-          if (tab.path || tab.kind === "artifacts") {
-            // A saved preview must not displace a newer preview.
-            if (tab.path && tabs.some((one) => one.worktree === worktree && one.preview)) ready.preview = false;
-            if (tab.kind === "artifacts") artifactAskedAt = 0;
-            openTab({ ...ready, pane: ids[at] }, { focus: false });
-          } else if (tab.kind === "changes") {
-            ready({ pane: ids[at] }, { focus: false });
-          } else if (preserveFocus) {
-            openTab({ id, kind: tab.kind, pane: ids[at] }, { focus: false });
-          } else {
-            focusedPane = ids[at];
-            ready();
+    batchTabOpens(() => {
+      for (const [at, group] of record.groups.entries()) {
+        const docs = [];
+        for (const tab of group.tabs ?? []) {
+          const id = stageTabId(tab);
+          const held = tabs.find((one) => one.id === id);
+          const ready = prepared.get(id);
+          const seen = visit?.seen.has(id);
+          if (ready && !seen && (!held || (held.worktree !== worktree && !isDirty(held)))) {
+            if (tab.path || tab.kind === "artifacts") {
+              // A saved preview must not displace a newer preview.
+              if (tab.path && tabs.some((one) => one.worktree === worktree && one.preview)) ready.preview = false;
+              if (tab.kind === "artifacts") artifactAskedAt = 0;
+              openTab({ ...ready, pane: ids[at] }, { focus: false });
+            } else if (tab.kind === "changes") {
+              ready({ pane: ids[at] }, { focus: false });
+            } else if (preserveFocus) {
+              openTab({ id, kind: tab.kind, pane: ids[at] }, { focus: false });
+            } else {
+              focusedPane = ids[at];
+              ready();
+            }
+          }
+          const opened = tabs.find((one) => one.worktree === worktree && one.id === id);
+          docs.push(opened);
+          if (!opened && !seen && tab.kind === "file" && typeof tab.draft === "string" && !drafts.has(id)) {
+            // Seats count documents AND terminals. A refused file takes no
+            // place on the live strip but keeps its place in every snapshot.
+            const after = new Set(group.tabs.slice(0, docs.length - 1).map(stageTabId));
+            for (const seat of [...(group.terms ?? [])].sort((a, b) => a.at - b.at)) {
+              if (seat.at <= after.size) after.add(seat.id);
+              else break;
+            }
+            drafts.set(id, { ...tab, id, pane: ids[at], after });
+          }
+          if (opened) {
+            if (!seen) {
+              opened.pane = ids[at];
+              if (tab.pinned) opened.pinned = true;
+            }
+            // The unsaved typing comes back INTO the field it left. Dirty
+            // follows from the comparison — and if the disk caught up with
+            // the draft while the window was closed, the same comparison
+            // makes it clean again, which is the honest answer.
+            if (typeof tab.draft === "string" && opened.kind === "file" && !isDirty(opened) &&
+                !opened.saved && !opened.saveInFlight && !visit?.edited.has(id)) {
+              opened.draft = tab.draft;
+              protectRecoveredDraft(opened);
+            }
           }
         }
-        const opened = tabs.find((one) => one.worktree === worktree && one.id === id);
-        docs.push(opened);
-        if (!opened && !seen && tab.kind === "file" && typeof tab.draft === "string" && !drafts.has(id)) {
-          // Seats count documents AND terminals. A refused file takes no
-          // place on the live strip but keeps its place in every snapshot.
-          const after = new Set(group.tabs.slice(0, docs.length - 1).map(stageTabId));
-          for (const seat of [...(group.terms ?? [])].sort((a, b) => a.at - b.at)) {
-            if (seat.at <= after.size) after.add(seat.id);
-            else break;
+        // The recency order, back onto the reopened tabs: the record's
+        // indices name documents, and the door above just gave each one an
+        // id. Restored per group so the first close after a restart already
+        // knows where the eye had been.
+        const recent = (group.recent ?? [])
+          .map((index) => docs[index]?.id ?? (group.tabs?.[index] && drafts.get(stageTabId(group.tabs[index]))?.id))
+          .filter((id) => id !== undefined);
+        if (recent.length > 0) {
+          if (preserveFocus) {
+            for (const id of groupRecents.get(ids[at]) ?? []) {
+              if (!recent.includes(id)) recent.push(id);
+            }
           }
-          drafts.set(id, { ...tab, id, pane: ids[at], after });
+          groupRecents.set(ids[at], recent);
         }
-        if (opened) {
-          if (!seen) {
-            opened.pane = ids[at];
-            if (tab.pinned) opened.pinned = true;
-          }
-          // The unsaved typing comes back INTO the field it left. Dirty
-          // follows from the comparison — and if the disk caught up with
-          // the draft while the window was closed, the same comparison
-          // makes it clean again, which is the honest answer.
-          if (typeof tab.draft === "string" && opened.kind === "file" && !isDirty(opened) &&
-              !opened.saved && !opened.saveInFlight && !visit?.edited.has(id)) {
-            opened.draft = tab.draft;
-            protectRecoveredDraft(opened);
-          }
+        // Which of the group's tabs had the eye, remembered for the group the
+        // FOCUS comes back to — the single active-tab register is the
+        // window's, so the other groups fall back to their last tab.
+        if (at === record.focused) {
+          focusTab = docs[group.active] ?? docs.findLast(Boolean) ?? null;
         }
       }
-      // The recency order, back onto the reopened tabs: the record's
-      // indices name documents, and the door above just gave each one an
-      // id. Restored per group so the first close after a restart already
-      // knows where the eye had been.
-      const recent = (group.recent ?? [])
-        .map((index) => docs[index]?.id ?? (group.tabs?.[index] && drafts.get(stageTabId(group.tabs[index]))?.id))
-        .filter((id) => id !== undefined);
-      if (recent.length > 0) {
-        if (preserveFocus) {
-          for (const id of groupRecents.get(ids[at]) ?? []) {
-            if (!recent.includes(id)) recent.push(id);
-          }
-        }
-        groupRecents.set(ids[at], recent);
-      }
-      // Which of the group's tabs had the eye, remembered for the group the
-      // FOCUS comes back to — the single active-tab register is the
-      // window's, so the other groups fall back to their last tab.
-      if (at === record.focused) {
-        focusTab = docs[group.active] ?? docs.findLast(Boolean) ?? null;
-      }
-    }
+    });
     if (drafts.size) unrestoredDrafts.set(worktree, drafts);
     else unrestoredDrafts.delete(worktree);
     if (!preserveFocus) {
@@ -9104,8 +9115,21 @@ const eagerWakes = new Map();
  * in it. Opening a workspace IS its restore, and the conversation the door
  * names may be one of the panes that restore is waking; asked before those
  * land, the backend's answer names a pane no tab holds yet, and the door has
- * nothing to go to. */
-async function storedWakesSettled(worktree) {
+ * nothing to go to. With `known`, only the tabs whose record may hold that
+ * conversation: one waking is joined, one waiting its turn woken now (t-193322). */
+async function storedWakesSettled(worktree, known = null) {
+  const id = known?.session?.id;
+  if (id) {
+    const holds = (tab) => Object.values((tab.asleep ?? tab.partialWake?.record)?.agents ?? {})
+      .some((wake) => wake?.agent && (wake.id == null || wake.id === id));
+    await Promise.allSettled(tabs.filter((tab) => tab.worktree === worktree && holds(tab)).map((tab) => {
+      if (!tab.asleep) return waking.get(tab.id);
+      delete tab.waitForPick;
+      delete tab.wakeOrder;
+      return wakeStoredTab(tab).catch(showError);
+    }));
+    return;
+  }
   await Promise.allSettled([
     eagerWakes.get(worktree),
     ...tabs.filter((tab) => tab.worktree === worktree).map((tab) => waking.get(tab.id)),
@@ -9329,7 +9353,7 @@ async function restoreWorktreeLayouts(
   restoringPanes = true;
   let made = [];
   try {
-    made = records.map((record) => openStoredTab(record, worktree, road));
+    made = batchTabOpens(() => records.map((record) => openStoredTab(record, worktree, road)));
     worktreesWithSavedTabs.add(worktree);
   } finally {
     restoringPanes = false;

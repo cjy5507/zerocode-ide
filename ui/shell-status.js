@@ -5785,6 +5785,24 @@ function previewReplaceable(kind) {
   return kind === "file" || kind === "diff" || kind === "image";
 }
 
+/* Tabs opened in one restore loop paint the strip, stage and watch list once,
+ * when the outermost batch ends, not once per tab (t-193322). */
+let tabOpenBatch = null;
+
+function batchTabOpens(open) {
+  if (tabOpenBatch) return open();
+  const batch = (tabOpenBatch = {});
+  try {
+    return open();
+  } finally {
+    tabOpenBatch = null;
+    renderTabs();
+    updateStage();
+    syncWatchedFiles();
+    if (batch.cards) scheduleAgentPaint(["cards"]);
+  }
+}
+
 /* `focus: false` puts a tab on the strip without taking the stage from what
  * is on it. Only one road asks for that today — a schedule firing at 9am,
  * which must be findable afterwards and must not seize the screen of somebody
@@ -5833,6 +5851,7 @@ function openTab(tab, { focus = true, before = null } = {}) {
     if (before) tabs.splice(tabs.indexOf(before), 0, { pane, ...owned });
     else tabs.push({ pane, ...owned });
   }
+  const batch = tabOpenBatch;
   if (focus) {
     setActiveTab(owned.id);
   } else {
@@ -5840,10 +5859,12 @@ function openTab(tab, { focus = true, before = null } = {}) {
     // `setActiveTab` with the old id put back: that would acknowledge the new
     // tab, move it up the recency order and hand the keyboard around — three
     // things a tab nobody has looked at has no business claiming.
-    renderTabs();
-    updateStage();
+    if (!batch) {
+      renderTabs();
+      updateStage();
+    }
   }
-  syncWatchedFiles();
+  if (!batch) syncWatchedFiles();
   // A terminal tab being born is a layout change too — `renderPanes` ran
   // before this tab was on the strip, so the persist it fired missed it.
   // It is also the fact the sidebar dot is folded from: a live shell makes a
@@ -5851,7 +5872,8 @@ function openTab(tab, { focus = true, before = null } = {}) {
   // has to hear about the shell rather than about the first hook.
   if (owned.kind === "term") {
     persistPaneLayouts(owned.worktree);
-    scheduleAgentPaint(["cards"]);
+    if (batch) batch.cards = true;
+    else scheduleAgentPaint(["cards"]);
   }
   // And a document being born is a stage change.
   if (STAGE_STORED_KINDS.has(owned.kind)) persistStageLayouts();

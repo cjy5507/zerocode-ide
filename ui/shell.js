@@ -13147,7 +13147,8 @@ function makePastRow({ agent, name: words, said: word, at, worktree, session }) 
  * 그 되살림이 **끝난 뒤**다. 한 대화에 한 판이라는 판정은 백엔드가 하고
  * (`resumeSession` → `wakeConversation`), 이 문은 그 답이 가리키는 판으로 간다.
  * 2026-09-16의 두 번째 `zo --resume`은 활성화 직후에 물은 결과였다: 그때 대화는
- * 아직 깨어나는 중이었고, 이 창의 사본 판정은 그것을 보지 못했다.
+ * 아직 깨어나는 중이었고, 이 창의 사본 판정은 그것을 보지 못했다. 기다리는 것은
+ * 그 대화를 담은 판뿐이다(t-193322).
  *
  * 그리고 이 문은 그 워크트리의 첫 터미널을 스스로 세운다 — 되살릴 대화가
  * 그것이다. 활성화가 첫 터미널까지 세우면, 원장 워커가 끝난 체크아웃에서는
@@ -13174,7 +13175,7 @@ async function reopenConversationIn(path, known) {
   } else if (path && arrivals.has(path) && !(await arrivals.get(path))) {
     return;
   }
-  await storedWakesSettled(path);
+  await storedWakesSettled(path, known);
   await resumeSession(known, path, "inspect");
 }
 

@@ -1305,7 +1305,153 @@ async function testRestoredComparisons(browser, origin, ok) {
   } finally { await page.close(); }
 }
 
+/* Sixty stored tabs back on the strip (t-193322). Each tab the restore opened
+ * repainted the whole strip, so the open loop painted 1+2+…+60 = 1,830 tab
+ * nodes and asked for the watch list sixty times; the set is painted once
+ * now, when the loop is done. Counted where the loop ends — the restore seats
+ * the set right after it — because the eye put in front and its wake paint
+ * the strip again on their own account. */
+async function exerciseRestoreBatch() {
+  const worktree = "/tmp/zo-restore/batch";
+  const count = 60;
+  const records = Array.from({ length: count }, (unused, at) => ({
+    id: at + 1, root: { type: "leaf" }, titles: { 0: `stored ${at + 1}` },
+  }));
+  window.__ANSWER__.save_pane_layouts = () => null;
+  activeWorktreePath = worktree;
+  const paint = paintTabNode;
+  const watch = syncWatchedFiles;
+  const seat = seatStoredTerms;
+  const seen = { count, paints: 0, watches: 0, loop: null };
+  paintTabNode = (...args) => {
+    seen.paints += 1;
+    return paint(...args);
+  };
+  syncWatchedFiles = () => {
+    seen.watches += 1;
+    return watch();
+  };
+  seatStoredTerms = (...args) => {
+    seen.loop ??= { paints: seen.paints, watches: seen.watches };
+    return seat(...args);
+  };
+  try {
+    await restoreWorktreeLayouts(worktree, records);
+    await storedWakesSettled(worktree);
+  } finally {
+    paintTabNode = paint;
+    syncWatchedFiles = watch;
+    seatStoredTerms = seat;
+  }
+  const own = tabs.filter((tab) => tab.worktree === worktree);
+  seen.tabs = own.length;
+  seen.drawn = own.filter((tab) => document.querySelector(`[data-tab="${CSS.escape(tab.id)}"]`)).length;
+  seen.labels = own.map(tabLabel).filter((label, at) => label === `stored ${at + 1}`).length;
+  return seen;
+}
+
+/* One past conversation picked while its workspace is still waking the rest
+ * (t-193322). The door used to wait for every stored conversation of the
+ * workspace — the eager loop behind the front — so one slow wake held every
+ * pick. It waits now only for the tab whose record holds the one asked for:
+ * a tab waiting its turn is woken at once, a tab already waking is joined,
+ * and a conversation no tab holds is asked for straight away. The backend
+ * stub judges "already standing" when it is asked, so a second process for
+ * one conversation shows as a second spawn. */
+async function exercisePickedConversation() {
+  const worktree = "/tmp/zo-restore/picked";
+  const id = (n) => `session-179000000030${n}-0`;
+  const known = (n) => ({ agent: "zo", session: { key: "session_id", id: id(n) } });
+  const standing = new Map();
+  const spawned = [];
+  let nextTerm = 9900;
+  let releaseA;
+  const holdA = new Promise((done) => { releaseA = done; });
+  window.__ANSWER__.save_pane_layouts = () => null;
+  window.__ANSWER__.open_term_tab = () => (nextTerm += 1);
+  window.__ANSWER__.resume_session = async (args) => {
+    const asked = args.session.id;
+    if (standing.has(asked)) return { term: standing.get(asked), standing: true };
+    spawned.push(asked);
+    const term = (nextTerm += 1);
+    if (asked === id(1)) await holdA;
+    standing.set(asked, term);
+    return { term, standing: false };
+  };
+  const record = (n, focused = false) => ({
+    id: n, root: { type: "leaf" }, focused,
+    ...(n > 0 && { agents: { 0: { agent: "zo", key: "session_id", id: id(n) } }, running: { 0: "zo" } }),
+  });
+  const settle = (ms) => new Promise((done) => setTimeout(done, ms));
+  const within = (promise, ms) => Promise.race([promise.then(() => "settled"), settle(ms).then(() => "waiting")]);
+  activeWorktreePath = worktree;
+  // The eye on a plain shell; conversations A (1) and B (2) wait their turns
+  // behind it, A first — and A's wake does not come back until released.
+  await restoreWorktreeLayouts(worktree, [record(0, true), record(1), record(2)]);
+  await settle(50);
+  const seen = { aWaking: spawned.includes(id(1)) && !standing.has(id(1)) };
+  let doorA = null;
+  try {
+    seen.unheld = await within(reopenConversationIn(worktree, known(3)), 1500);
+    seen.behind = await within(reopenConversationIn(worktree, known(2)), 1500);
+    const b = tabs.find((tab) => tab.worktree === worktree && tab.storedId === 2);
+    seen.bAwake = Boolean(b && !b.asleep && paneLeaves(b.layout).includes(standing.get(id(2))));
+    doorA = reopenConversationIn(worktree, known(1));
+    seen.aBeforeItsWake = await within(doorA, 300);
+  } finally {
+    releaseA();
+  }
+  seen.aAfterItsWake = doorA ? await within(doorA, 1500) : "never asked";
+  await within(storedWakesSettled(worktree), 1500);
+  seen.spawned = [1, 2, 3].map((n) => spawned.filter((one) => one === id(n)).length);
+  return seen;
+}
+
+async function testRestorePriorities(browser, origin, ok) {
+  {
+    const { page, faults } = await openWindowTestPage(browser, origin);
+    try {
+      const seen = await page.evaluate(exerciseRestoreBatch);
+      console.log(`MEASURE tab nodes painted by the open loop of a ${seen.count}-tab restore: ${seen.loop?.paints} (watch list asked ${seen.loop?.watches}×)`);
+      ok(
+        "a restore of sixty stored tabs paints each tab node once and asks for the watch list once, not once per tab opened",
+        seen.loop?.paints === seen.count && seen.loop.watches === 1,
+        JSON.stringify(seen),
+      );
+      ok(
+        "and all sixty tabs stand on the strip, drawn, with their stored names",
+        seen.tabs === seen.count && seen.drawn === seen.count && seen.labels === seen.count && faults.length === 0,
+        JSON.stringify({ seen, faults }),
+      );
+    } finally {
+      await page.close();
+    }
+  }
+  const { page, faults } = await openWindowTestPage(browser, origin);
+  try {
+    const seen = await page.evaluate(exercisePickedConversation);
+    ok(
+      "a picked conversation no tab holds opens while another conversation of its workspace is still waking",
+      seen.aWaking && seen.unheld === "settled" && seen.spawned[2] === 1,
+      JSON.stringify(seen),
+    );
+    ok(
+      "a picked conversation waiting its turn behind a slow wake is woken at once, in its own tab, and started once",
+      seen.behind === "settled" && seen.bAwake && seen.spawned[1] === 1,
+      JSON.stringify(seen),
+    );
+    ok(
+      "picking the conversation that is waking waits for that wake and starts no second process",
+      seen.aBeforeItsWake === "waiting" && seen.aAfterItsWake === "settled" && seen.spawned[0] === 1 && faults.length === 0,
+      JSON.stringify({ seen, faults }),
+    );
+  } finally {
+    await page.close();
+  }
+}
+
 export async function testZoRestore(browser, origin, ok) {
+  await testRestorePriorities(browser, origin, ok);
   await testLateViewers(browser, origin, ok);
   await testComparisonRoundTrip(browser, origin, ok);
   await testRestoredComparisons(browser, origin, ok);

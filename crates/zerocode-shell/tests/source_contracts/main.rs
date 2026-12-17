@@ -31567,7 +31567,7 @@ mod tests {
         // 읽힐 뿐 다시 시작되지 않고, 그 판정은 백엔드가 그 길 이름으로 한다.
         let reopening = block_after(window, "async function reopenConversationIn(path, known) {");
         let settled = reopening
-            .find("storedWakesSettled(path)")
+            .find("storedWakesSettled(path, known)")
             .expect("the door asks before the restore it started has landed");
         let asked = reopening
             .find("resumeSession(known, path, \"inspect\")")
