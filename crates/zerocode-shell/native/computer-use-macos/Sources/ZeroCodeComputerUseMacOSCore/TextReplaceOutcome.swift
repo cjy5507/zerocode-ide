@@ -270,4 +270,111 @@ public enum TextReplaceOutcome: Equatable {
             cancelled: settled.cancelled
         )
     }
+
+    public enum PostWriteReceiptFailure: String, Equatable, Sendable {
+        case windowChanged = "window_changed"
+        case secretField = "secret_field"
+        case focusChanged = "focus_changed"
+        case deadlineExpired = "readback_unsupported"
+        case cancelled = "value_mismatch"
+    }
+
+    public struct AppliedReceiptDecision<Proof> {
+        public let isVerified: Bool
+        public let downgradeReason: PostWriteReceiptFailure?
+        public let downgradeExpected: String?
+        public let downgradeActualPreview: String?
+        public let allowsSyntheticFallback: Bool
+        public let proof: Proof?
+
+        public var unverifiedReason: String? {
+            downgradeReason?.rawValue
+        }
+    }
+
+    /// Finalizes an `AXReplaceSelection` `.applied` receipt after readback and
+    /// any guarded proof preparation. Preserves unverified receipts as-is,
+    /// rejects verified receipts if focus/window/secret/deadline/cancellation
+    /// fails before or during proof generation, suppresses proof on failure,
+    /// and never allows synthetic fallback or leaked previews.
+    public static func finalizeAppliedReceipt<Proof>(
+        initiallyVerified: Bool,
+        expected: String,
+        hidden: Bool = false,
+        requestProof: Bool,
+        isWindowValid: () -> Bool,
+        isSameFocus: () -> Bool,
+        isSecret: () -> Bool = { false },
+        isWithinDeadline: () -> Bool = { true },
+        isCancelled: () -> Bool,
+        prepareProof: () -> Proof?
+    ) -> AppliedReceiptDecision<Proof> {
+        guard initiallyVerified else {
+            return AppliedReceiptDecision(
+                isVerified: false,
+                downgradeReason: nil,
+                downgradeExpected: nil,
+                downgradeActualPreview: nil,
+                allowsSyntheticFallback: false,
+                proof: nil
+            )
+        }
+        func checkFailure() -> PostWriteReceiptFailure? {
+            if isCancelled() {
+                return .cancelled
+            }
+            if !isWithinDeadline() {
+                return .deadlineExpired
+            }
+            if !isWindowValid() {
+                return .windowChanged
+            }
+            if isSecret() {
+                return .secretField
+            }
+            if !isSameFocus() {
+                return .focusChanged
+            }
+            return nil
+        }
+        if let failure = checkFailure() {
+            return AppliedReceiptDecision(
+                isVerified: false,
+                downgradeReason: failure,
+                downgradeExpected: (hidden || failure == .secretField) ? nil : expected,
+                downgradeActualPreview: nil,
+                allowsSyntheticFallback: false,
+                proof: nil
+            )
+        }
+        guard requestProof else {
+            return AppliedReceiptDecision(
+                isVerified: true,
+                downgradeReason: nil,
+                downgradeExpected: nil,
+                downgradeActualPreview: nil,
+                allowsSyntheticFallback: false,
+                proof: nil
+            )
+        }
+        let prepared = prepareProof()
+        if let failure = checkFailure() {
+            return AppliedReceiptDecision(
+                isVerified: false,
+                downgradeReason: failure,
+                downgradeExpected: (hidden || failure == .secretField) ? nil : expected,
+                downgradeActualPreview: nil,
+                allowsSyntheticFallback: false,
+                proof: nil
+            )
+        }
+        return AppliedReceiptDecision(
+            isVerified: true,
+            downgradeReason: nil,
+            downgradeExpected: nil,
+            downgradeActualPreview: nil,
+            allowsSyntheticFallback: false,
+            proof: prepared
+        )
+    }
 }

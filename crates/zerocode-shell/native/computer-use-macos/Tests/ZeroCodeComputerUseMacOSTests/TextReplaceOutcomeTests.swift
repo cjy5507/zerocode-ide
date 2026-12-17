@@ -316,4 +316,249 @@ final class TextReplaceOutcomeTests: XCTestCase {
             .verified
         )
     }
+
+    func testFinalizeAppliedReceiptRejectsChangedFocusOrWindowBeforeAndDuringProofPreparation() {
+        var proofCalls = 0
+        let focusLostImmediate = TextReplaceOutcome.finalizeAppliedReceipt(
+            initiallyVerified: true,
+            expected: "hello",
+            requestProof: true,
+            isWindowValid: { true },
+            isSameFocus: { false },
+            isCancelled: { false },
+            prepareProof: {
+                proofCalls += 1
+                return "proof"
+            }
+        )
+        XCTAssertFalse(focusLostImmediate.isVerified)
+        XCTAssertEqual(focusLostImmediate.unverifiedReason, "focus_changed")
+        XCTAssertNil(focusLostImmediate.proof)
+        XCTAssertNil(focusLostImmediate.downgradeActualPreview)
+        XCTAssertFalse(focusLostImmediate.allowsSyntheticFallback)
+        XCTAssertEqual(proofCalls, 0)
+
+        var sameFocus = true
+        let focusLostDuringProof = TextReplaceOutcome.finalizeAppliedReceipt(
+            initiallyVerified: true,
+            expected: "hello",
+            requestProof: true,
+            isWindowValid: { true },
+            isSameFocus: { sameFocus },
+            isCancelled: { false },
+            prepareProof: {
+                sameFocus = false
+                return "stale-proof"
+            }
+        )
+        XCTAssertFalse(focusLostDuringProof.isVerified)
+        XCTAssertEqual(focusLostDuringProof.unverifiedReason, "focus_changed")
+        XCTAssertNil(focusLostDuringProof.proof)
+        XCTAssertNil(focusLostDuringProof.downgradeActualPreview)
+        XCTAssertFalse(focusLostDuringProof.allowsSyntheticFallback)
+
+        let windowLostImmediate = TextReplaceOutcome.finalizeAppliedReceipt(
+            initiallyVerified: true,
+            expected: "hello",
+            requestProof: false,
+            isWindowValid: { false },
+            isSameFocus: { true },
+            isCancelled: { false },
+            prepareProof: {
+                XCTFail("proof must not be prepared when not requested")
+                return "proof"
+            }
+        )
+        XCTAssertFalse(windowLostImmediate.isVerified)
+        XCTAssertEqual(windowLostImmediate.unverifiedReason, "window_changed")
+        XCTAssertNil(windowLostImmediate.proof)
+        XCTAssertNil(windowLostImmediate.downgradeActualPreview)
+        XCTAssertFalse(windowLostImmediate.allowsSyntheticFallback)
+
+        var windowValid = true
+        let windowLostDuringProof = TextReplaceOutcome.finalizeAppliedReceipt(
+            initiallyVerified: true,
+            expected: "hello",
+            requestProof: true,
+            isWindowValid: { windowValid },
+            isSameFocus: { true },
+            isCancelled: { false },
+            prepareProof: {
+                windowValid = false
+                return "stale-proof"
+            }
+        )
+        XCTAssertFalse(windowLostDuringProof.isVerified)
+        XCTAssertEqual(windowLostDuringProof.unverifiedReason, "window_changed")
+        XCTAssertNil(windowLostDuringProof.proof)
+        XCTAssertNil(windowLostDuringProof.downgradeActualPreview)
+        XCTAssertFalse(windowLostDuringProof.allowsSyntheticFallback)
+    }
+
+    func testFinalizeAppliedReceiptRejectsCancellationAndTimeoutAfterExactReadIncludingDuringProofPreparation() {
+        var proofCalls = 0
+        let cancelledImmediate = TextReplaceOutcome.finalizeAppliedReceipt(
+            initiallyVerified: true,
+            expected: "hello",
+            requestProof: true,
+            isWindowValid: { true },
+            isSameFocus: { true },
+            isCancelled: { true },
+            prepareProof: {
+                proofCalls += 1
+                return "proof"
+            }
+        )
+        XCTAssertFalse(cancelledImmediate.isVerified)
+        XCTAssertEqual(cancelledImmediate.unverifiedReason, "value_mismatch")
+        XCTAssertNil(cancelledImmediate.proof)
+        XCTAssertNil(cancelledImmediate.downgradeActualPreview)
+        XCTAssertFalse(cancelledImmediate.allowsSyntheticFallback)
+        XCTAssertEqual(proofCalls, 0)
+
+        var cancelled = false
+        let cancelledDuringProof = TextReplaceOutcome.finalizeAppliedReceipt(
+            initiallyVerified: true,
+            expected: "hello",
+            requestProof: true,
+            isWindowValid: { true },
+            isSameFocus: { true },
+            isCancelled: { cancelled },
+            prepareProof: {
+                cancelled = true
+                return "stale-proof"
+            }
+        )
+        XCTAssertFalse(cancelledDuringProof.isVerified)
+        XCTAssertEqual(cancelledDuringProof.unverifiedReason, "value_mismatch")
+        XCTAssertNil(cancelledDuringProof.proof)
+        XCTAssertNil(cancelledDuringProof.downgradeActualPreview)
+        XCTAssertFalse(cancelledDuringProof.allowsSyntheticFallback)
+
+        var withinDeadline = true
+        let timedOutDuringProof = TextReplaceOutcome.finalizeAppliedReceipt(
+            initiallyVerified: true,
+            expected: "hello",
+            requestProof: true,
+            isWindowValid: { true },
+            isSameFocus: { true },
+            isWithinDeadline: { withinDeadline },
+            isCancelled: { false },
+            prepareProof: {
+                withinDeadline = false
+                return "stale-proof"
+            }
+        )
+        XCTAssertFalse(timedOutDuringProof.isVerified)
+        XCTAssertEqual(timedOutDuringProof.unverifiedReason, "readback_unsupported")
+        XCTAssertNil(timedOutDuringProof.proof)
+        XCTAssertNil(timedOutDuringProof.downgradeActualPreview)
+        XCTAssertFalse(timedOutDuringProof.allowsSyntheticFallback)
+    }
+
+    func testFinalizeAppliedReceiptPreservesOriginalMismatchWithoutProofOrFallback() {
+        var proofCalls = 0
+        let mismatch = TextReplaceOutcome.finalizeAppliedReceipt(
+            initiallyVerified: false,
+            expected: "hello",
+            requestProof: true,
+            isWindowValid: { true },
+            isSameFocus: { true },
+            isCancelled: { false },
+            prepareProof: {
+                proofCalls += 1
+                return "proof"
+            }
+        )
+        XCTAssertFalse(mismatch.isVerified)
+        XCTAssertNil(mismatch.downgradeReason)
+        XCTAssertNil(mismatch.unverifiedReason)
+        XCTAssertNil(mismatch.proof)
+        XCTAssertFalse(mismatch.allowsSyntheticFallback)
+        XCTAssertEqual(proofCalls, 0)
+    }
+
+    func testFinalizeAppliedReceiptSuppressesSecretPreviewAndPreservesValidEditsWithOrWithoutProof() {
+        let hiddenDowngrade = TextReplaceOutcome.finalizeAppliedReceipt(
+            initiallyVerified: true,
+            expected: "s3cr3t",
+            hidden: true,
+            requestProof: true,
+            isWindowValid: { true },
+            isSameFocus: { false },
+            isCancelled: { false },
+            prepareProof: { "proof" }
+        )
+        XCTAssertFalse(hiddenDowngrade.isVerified)
+        XCTAssertEqual(hiddenDowngrade.unverifiedReason, "focus_changed")
+        XCTAssertNil(hiddenDowngrade.downgradeExpected)
+        XCTAssertNil(hiddenDowngrade.downgradeActualPreview)
+        XCTAssertNil(hiddenDowngrade.proof)
+        XCTAssertFalse(hiddenDowngrade.allowsSyntheticFallback)
+
+        let becameSecret = TextReplaceOutcome.finalizeAppliedReceipt(
+            initiallyVerified: true,
+            expected: "s3cr3t",
+            hidden: false,
+            requestProof: true,
+            isWindowValid: { true },
+            isSameFocus: { true },
+            isSecret: { true },
+            isCancelled: { false },
+            prepareProof: { "proof" }
+        )
+        XCTAssertFalse(becameSecret.isVerified)
+        XCTAssertEqual(becameSecret.unverifiedReason, "secret_field")
+        XCTAssertNil(becameSecret.downgradeExpected)
+        XCTAssertNil(becameSecret.downgradeActualPreview)
+        XCTAssertNil(becameSecret.proof)
+        XCTAssertFalse(becameSecret.allowsSyntheticFallback)
+
+        let withProof = TextReplaceOutcome.finalizeAppliedReceipt(
+            initiallyVerified: true,
+            expected: "hello",
+            requestProof: true,
+            isWindowValid: { true },
+            isSameFocus: { true },
+            isCancelled: { false },
+            prepareProof: { "valid-proof" }
+        )
+        XCTAssertTrue(withProof.isVerified)
+        XCTAssertNil(withProof.unverifiedReason)
+        XCTAssertEqual(withProof.proof, "valid-proof")
+        XCTAssertFalse(withProof.allowsSyntheticFallback)
+
+        var unrequestedProofCalls = 0
+        let withoutRequestedProof = TextReplaceOutcome.finalizeAppliedReceipt(
+            initiallyVerified: true,
+            expected: "hello",
+            requestProof: false,
+            isWindowValid: { true },
+            isSameFocus: { true },
+            isCancelled: { false },
+            prepareProof: {
+                unrequestedProofCalls += 1
+                return "valid-proof"
+            }
+        )
+        XCTAssertTrue(withoutRequestedProof.isVerified)
+        XCTAssertNil(withoutRequestedProof.unverifiedReason)
+        XCTAssertNil(withoutRequestedProof.proof)
+        XCTAssertFalse(withoutRequestedProof.allowsSyntheticFallback)
+        XCTAssertEqual(unrequestedProofCalls, 0)
+
+        let unavailableProof = TextReplaceOutcome.finalizeAppliedReceipt(
+            initiallyVerified: true,
+            expected: "hello",
+            requestProof: true,
+            isWindowValid: { true },
+            isSameFocus: { true },
+            isCancelled: { false },
+            prepareProof: { nil as String? }
+        )
+        XCTAssertTrue(unavailableProof.isVerified)
+        XCTAssertNil(unavailableProof.unverifiedReason)
+        XCTAssertNil(unavailableProof.proof)
+        XCTAssertFalse(unavailableProof.allowsSyntheticFallback)
+    }
 }
