@@ -9,8 +9,9 @@ import 'package:zeroide_mobile/src/protocol.dart' show maxPhotoBase64;
 import 'fakes.dart';
 
 class BridgeRig {
-  BridgeRig({this.fail = false, this.writes = true}) {
+  BridgeRig({this.fail = false, this.writes = true, LocalSend? local}) {
     bridge = PhoneBridge(
+      local: local,
       send: (method, path, body) {
         final call = Call(method, path, null, body);
         sent.add(call);
@@ -55,6 +56,38 @@ void main() {
     await settle();
     expect(rig.scripts, hasLength(2));
     expect(rig.outcomes, isEmpty);
+  });
+
+  test('a request the phone answers itself skips the PC, its write gate and its route, even on a 401', () async {
+    final asked = <(String, String)>[];
+    final rig = BridgeRig(
+      writes: false,
+      local: (method, path, body) {
+        asked.add((method, path));
+        if (path != '/api/assistant') return null;
+        return Future.value(body?['action'] == 'read' ? (status: 401, value: null) : (status: 200, value: {'ok': true}));
+      },
+    );
+    rig.post({
+      'id': 1,
+      'method': 'POST',
+      'path': '/api/assistant',
+      'body': {'action': 'send', 'key': 'k', 'text': 'hi'},
+    });
+    rig.post({
+      'id': 2,
+      'method': 'POST',
+      'path': '/api/assistant',
+      'body': {'action': 'read', 'key': 'k'},
+    });
+    rig.post({'id': 3, 'method': 'POST', 'path': '/api/cu/stop'});
+    rig.post({'id': 4, 'method': 'POST', 'path': '/api/unknown'});
+    await settle();
+    expect(asked, [('POST', '/api/assistant'), ('POST', '/api/assistant'), ('POST', '/api/cu/stop')]);
+    expect(rig.sent, isEmpty, reason: 'the PC write gate still holds what the phone does not answer');
+    expect(rig.outcomes, isEmpty);
+    expect(rig.unauthorized, 0);
+    expect({for (final [id, status, _] in replies(rig.scripts)) id: status}, {1: 200, 2: 401, 3: 0, 4: 0});
   });
 
   test('only one bounded photo may exceed the text budget on an assistant send', () {

@@ -196,10 +196,13 @@ class OAuthCredentialStore {
       final record = jsonDecode(text);
       final providers = record is Map<String, dynamic> && record['v'] == 1 ? record['providers'] : null;
       if (providers is! Map<String, dynamic>) return {};
-      return {
-        for (final MapEntry(:key, :value) in providers.entries)
-          if (DirectProvider.byId(key) case final provider?) provider: ?OAuthCredential.fromJson(provider, value),
-      };
+      final loaded = <DirectProvider, OAuthCredential>{};
+      for (final MapEntry(:key, :value) in providers.entries) {
+        final provider = DirectProvider.byId(key);
+        final credential = provider == null ? null : OAuthCredential.fromJson(provider, value);
+        if (credential != null) loaded[provider!] = credential;
+      }
+      return loaded;
     } on FormatException {
       return {};
     }

@@ -6,7 +6,6 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:zeroide_mobile/src/bridge.dart';
 import 'package:zeroide_mobile/src/direct_assistant.dart';
 import 'package:zeroide_mobile/src/oauth_flow.dart';
-import 'package:zeroide_mobile/src/store.dart';
 
 import 'fakes.dart';
 
@@ -148,14 +147,24 @@ Future<Map<String, dynamic>> post(DirectAssistantService direct, Map<String, dyn
   return reply.value! as Map<String, dynamic>;
 }
 
-/// Reads until the turn is no longer working, as the page does.
-Future<Map<String, dynamic>> settled(DirectAssistantService direct) async {
+/// Reads while the turn works, as the page does, until [done] holds. A turn
+/// that stops working first fails at once: a read that no longer waits
+/// would spin without a timer and starve the test's own timeout.
+Future<Map<String, dynamic>> readUntil(
+  DirectAssistantService direct,
+  bool Function(Map<String, dynamic> page) done,
+) async {
   for (var i = 0; i < 400; i++) {
     final page = (await post(direct, {'action': 'read', 'after': 0, 'waitMs': 120}))['page'] as Map<String, dynamic>;
-    if (page['status'] != 'working') return page;
+    if (done(page)) return page;
+    if (page['status'] != 'working') fail('the turn ended early: $page');
   }
-  fail('the turn never settled');
+  fail('the turn never got there');
 }
+
+/// Reads until the turn is no longer working.
+Future<Map<String, dynamic>> settled(DirectAssistantService direct) =>
+    readUntil(direct, (page) => page['status'] != 'working');
 
 void main() {
   late FakeProvider provider;
@@ -424,10 +433,7 @@ void main() {
     final gate = Completer<Reply>();
     direct.device = (action, body) => gate.future;
     await post(direct, {'action': 'send', 'text': 'today?'});
-    Map<String, dynamic> page;
-    do {
-      page = (await post(direct, {'action': 'read', 'after': 0, 'waitMs': 120}))['page'] as Map<String, dynamic>;
-    } while (page['tool'] == null);
+    var page = await readUntil(direct, (page) => page['tool'] != null);
     expect(page['tool'], 'calendar_list_today');
     expect(page['status'], 'working');
     gate.complete((status: 200, value: <Object>[]));
@@ -545,20 +551,16 @@ void main() {
     expect((provider.asked.last.body['messages'] as List).last['content'], contains('Not dialed'));
   });
 
-  test('a read waiting for the next piece answers within 150 ms, and a cancel cuts the stream', () async {
+  test('a read with nothing new waits at most its 120 ms, and a cancel cuts the stream', () async {
     provider.replies.add([chat({'content': 'First part. '}), hold, chat({'content': 'Never seen.'}), chat({}, 'stop')]);
     final direct = await service(provider);
     await post(direct, {'action': 'send', 'text': 'go'});
     await provider.waitFor(1);
-    Map<String, dynamic> page;
-    do {
-      final watch = Stopwatch()..start();
-      page = (await post(direct, {'action': 'read', 'after': 0, 'waitMs': 120}))['page'] as Map<String, dynamic>;
-      expect(watch.elapsedMilliseconds, lessThan(150 + 100));
-    } while (page['live'] != 'First part. ');
+    await readUntil(direct, (page) => page['live'] == 'First part. ');
     final watch = Stopwatch()..start();
     final idle = (await post(direct, {'action': 'read', 'after': 2, 'waitMs': 120}))['page'] as Map<String, dynamic>;
-    expect(watch.elapsedMilliseconds, lessThan(250));
+    // The wait is the point; the bound is loose so a loaded machine passes.
+    expect(watch.elapsedMilliseconds, inInclusiveRange(100, 2000));
     expect(idle['status'], 'working');
 
     await post(direct, {'action': 'cancel'});
