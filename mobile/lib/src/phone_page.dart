@@ -72,7 +72,9 @@ class _PhonePageState extends State<PhonePage> {
 
   Future<void> _load(Color background) async {
     try {
-      final html = await rootBundle.loadString(pageAsset);
+      // The web view keeps its own copy of the page; the bundle's string
+      // cache would hold a second one for as long as the app runs.
+      final html = await rootBundle.loadString(pageAsset, cache: false);
       await _lockDown(background);
       if (!mounted || _stopped) return;
       await _web.loadHtmlString(html);

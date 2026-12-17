@@ -53,19 +53,24 @@ self.phoneWork = function phoneWork(context) {
   }
 
   // Resolve only marks built into this page. A PC-supplied name is never a URL.
-  const marks = new Map([...document.querySelectorAll('meta[name^="mark-"]')].map((tag) => {
-    const svg = atob(tag.content.split(",")[1]);
-    const name = /<title>([^<>]+)<\/title>/.exec(svg)?.[1];
-    return [tag.name.slice(5), { url: tag.content, name, tint: svg.includes("currentColor") }];
-  }));
-  const agentName = (pane) => marks.get(pane.agent?.toLowerCase())?.name || pane.agent;
+  // A mark is decoded the first time a pane names it, not every mark at start.
+  const marks = new Map([...document.querySelectorAll('meta[name^="mark-"]')].map((tag) => [tag.name.slice(5), tag.content]));
+  function markOf(id) {
+    const found = marks.get(id);
+    if (typeof found !== "string") return found;
+    const svg = atob(found.split(",")[1]);
+    const data = { url: found, name: /<title>([^<>]+)<\/title>/.exec(svg)?.[1], tint: svg.includes("currentColor") };
+    marks.set(id, data);
+    return data;
+  }
+  const agentName = (pane) => markOf(pane.agent?.toLowerCase())?.name || pane.agent;
   function agentMark(agent, fallback = "") {
     const name = String(agent || fallback || "?");
     const mark = node("span", "work-symbol");
     mark.setAttribute("aria-hidden", "true");
     const lookup = (id) => {
       const key = id.toLowerCase();
-      return marks.get(key) || marks.get(key.split(/[- /:]/)[0]);
+      return markOf(key) || markOf(key.split(/[- /:]/)[0]);
     };
     const data = lookup(name) || lookup(fallback);
     if (data) {
@@ -458,7 +463,11 @@ self.phoneWork = function phoneWork(context) {
   }
 
   // A visible timeline follows active sessions from their own cursors.
-  // Fetch serially to leave room on the bridge for answers and stop.
+  // At most ACTIVITY_READS wait at once, a read an earlier pass left
+  // unanswered included: the app's bridge refuses every request past eight
+  // in flight, a stop included, so most of it stays free.
+  const ACTIVITY_READS = 3;
+  let activityOpen = 0;
   function preview({ at, role, text = "", tool }) {
     return { at, role, text: [...text].slice(0, PREVIEW_CHARS).join(""), tool };
   }
@@ -468,24 +477,33 @@ self.phoneWork = function phoneWork(context) {
     const start = generation;
     reading = true;
     let changed = false;
-    for (const pane of visiblePanes()) {
-      const key = identity(pane);
-      const previous = activity.get(key);
-      if (!pane.review || (previous && pane.group !== "working" && previous.group === pane.group &&
-          previous.at === updateTime(pane) && !previous.more)) continue;
-      const page = await historyPage(pane, previous ? { after: previous.next } : {});
-      if (generation !== start || query.trim() || !panes().some((p) => identity(p) === key)) break;
-      if (!page) continue;
-      const rows = previous && page.next >= previous.next ? previous.rows : [];
-      const live = page.live.slice(-RECENT_PER_PANE).map(preview);
-      const next = {
-        group: pane.group, at: updateTime(pane), next: page.next, more: page.more, live,
-        rows: [...rows, ...page.events.slice(-RECENT_PER_PANE).map(preview)].slice(-RECENT_PER_PANE),
-      };
-      activity.set(key, next);
-      changed ||= !previous || page.events.length || previous.next !== page.next ||
-        JSON.stringify(previous.live) !== JSON.stringify(live);
-    }
+    let stopped = false;
+    const queue = visiblePanes();
+    const reader = async () => {
+      for (let pane; !stopped && activityOpen < ACTIVITY_READS && (pane = queue.shift());) {
+        const key = identity(pane);
+        const previous = activity.get(key);
+        if (!pane.review || (previous && pane.group !== "working" && previous.group === pane.group &&
+            previous.at === updateTime(pane) && !previous.more)) continue;
+        activityOpen++;
+        const page = await historyPage(pane, previous ? { after: previous.next } : {}).finally(() => activityOpen--);
+        if (generation !== start || query.trim() || !panes().some((p) => identity(p) === key)) {
+          stopped = true;
+          return;
+        }
+        if (!page) continue;
+        const rows = previous && page.next >= previous.next ? previous.rows : [];
+        const live = page.live.slice(-RECENT_PER_PANE).map(preview);
+        const next = {
+          group: pane.group, at: updateTime(pane), next: page.next, more: page.more, live,
+          rows: [...rows, ...page.events.slice(-RECENT_PER_PANE).map(preview)].slice(-RECENT_PER_PANE),
+        };
+        activity.set(key, next);
+        changed ||= !previous || page.events.length || previous.next !== page.next ||
+          JSON.stringify(previous.live) !== JSON.stringify(live);
+      }
+    };
+    await Promise.all(Array.from({ length: ACTIVITY_READS }, reader));
     if (generation === start) {
       reading = false;
       if (changed && !query.trim()) paintTimeline();

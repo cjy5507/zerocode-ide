@@ -2251,6 +2251,101 @@ export async function testPhonePage(browser, ok) {
       } finally { await phone.close(); }
     });
 
+    await scene(ok, "an unchanged work list keeps its cards; the timeline reads three histories at a time and forgets a closed pane", async () => {
+      const phone = await appPhone(browser, { bundle });
+      const { page, answer } = phone;
+      const path = "/api/panes/history";
+      const review = (n, latest = "검토 중") => ({ ...running(30 + n), review: { title: `작업 ${n}`, latest, seat: `seat-${n}`, at: NOW } });
+      const board = (panes) => ({ ...listOf(NOW, false, panes), workVersion: 2, canReview: true });
+      const waiting = () => page.evaluate((want) =>
+        window.__sent.filter((one) => one.path === want && !one.answered).map((one) => one.body), path);
+      const settles = (left) => page.waitForFunction(([want, count]) =>
+        window.__sent.filter((one) => one.path === want && !one.answered).length === count, [path, left], { timeout: 3000 });
+      // Answers the oldest read still waiting, with its own pane's seat.
+      const reply = async (next, text) => {
+        await page.evaluate(([want, at, said]) => {
+          const one = window.__sent.find((message) => message.path === want && !message.answered);
+          one.answered = true;
+          const events = said ? [{ role: "assistant", text: `${said} ${one.body.pane}`, at: 1_800_000_000_000 + at }] : [];
+          window.zeroideReply(one.id, 200, { seat: one.body.seat, page: { events, live: [], next: at, start: 0, folded: false, more: false } });
+        }, [path, next, text]);
+        await page.clock.runFor(1);
+      };
+      // Answers `count` reads as they come; the most that waited at once and the bodies asked.
+      const drain = async (count, next, text) => {
+        let most = 0;
+        const asked = [];
+        for (let done = 1; done <= count; done++) {
+          const open = await waiting();
+          most = Math.max(most, open.length);
+          asked.push(open[0]);
+          await reply(next, text);
+          await settles(Math.min(3, count - done));
+        }
+        return { most, asked };
+      };
+      const all = [1, 2, 3, 4, 5].map((n) => review(n));
+      const changed = [review(1, "테스트 통과"), ...all.slice(1)];
+      try {
+        await answer("/api/status", 200, { name: "PC" });
+        await answer("/api/panes", 200, board(all));
+        await page.evaluate(() => { window.__cards = [...document.querySelectorAll(".work-card")]; });
+        await page.clock.runFor(5000);
+        await answer("/api/panes", 200, board(all));
+        const kept = await page.evaluate(() => {
+          const cards = [...document.querySelectorAll(".work-card")];
+          return { count: cards.length, same: cards.length === window.__cards.length && cards.every((one, at) => one === window.__cards[at]) };
+        });
+        ok("an unchanged list keeps every work card as the same node", kept.count === 5 && kept.same, JSON.stringify(kept));
+        await page.clock.runFor(5000);
+        await answer("/api/panes", 200, board(changed));
+        const summary = await page.locator(".work-card").filter({ hasText: "작업 1" }).locator(".work-summary").innerText();
+        ok("a changed pane redraws its card at once", summary === "테스트 통과", summary);
+
+        await page.locator(".work-tabs button").last().click();
+        await settles(3);
+        const first = await drain(5, 7, "완료");
+        const feed = await page.locator(".work-items").innerText();
+        ok("the timeline reads five histories with three at a time at most, and shows each once",
+          first.most === 3 && first.asked.length === 5 && first.asked.every((body) => body.after === undefined) &&
+            [31, 32, 33, 34, 35].every((n) => (feed.match(new RegExp(`완료 term-${n}`, "g")) || []).length === 1),
+          JSON.stringify({ most: first.most, asked: first.asked, feed }));
+
+        await page.clock.runFor(5000);
+        await answer("/api/panes", 200, board(changed.slice(0, 4)));
+        await settles(3);
+        await drain(4, 7);
+        await page.clock.runFor(5000);
+        await answer("/api/panes", 200, board(changed));
+        await settles(3);
+        const back = await drain(5, 7);
+        const returned = back.asked.find((body) => body.pane === "term-35");
+        ok("a pane gone from the list loses its history: back again, it is read from the start, the others from their cursor",
+          returned && returned.after === undefined && back.asked.filter((body) => body.pane !== "term-35").every((body) => body.after === 7) &&
+            back.most === 3, JSON.stringify(back.asked));
+
+        // Leaving the timeline and coming back while three reads still wait
+        // starts no more: the three count against the next read too.
+        await page.clock.runFor(5000);
+        await answer("/api/panes", 200, board(changed));
+        await settles(3);
+        await page.locator(".work-tabs button").first().click();
+        await page.locator(".work-tabs button").last().click();
+        await page.clock.runFor(1);
+        const after = (await waiting()).length;
+        ok("a timeline left and opened again with three reads waiting asks for none more", after === 3, String(after));
+        await drain(3, 7);
+        await page.clock.runFor(5000);
+        await answer("/api/panes", 200, board(changed));
+        await settles(3);
+        const again = await drain(5, 8, "다시");
+        const refilled = await page.locator(".work-items").innerText();
+        ok("once those are answered, the next list fills the timeline three reads at a time",
+          again.most === 3 && [31, 32, 33, 34, 35].every((n) => refilled.includes(`다시 term-${n}`)) &&
+            !phone.faults.length, JSON.stringify({ most: again.most, faults: phone.faults }));
+      } finally { await phone.close(); }
+    });
+
     await scene(ok, "paired assistant: verified speech, one contact, one delegation and a provider switch", async () => {
       const phone = await appPhone(browser, { bundle, colorScheme: "dark" });
       const { page, answer, sent } = phone;
