@@ -1,0 +1,924 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:zeroide_mobile/src/bridge.dart';
+import 'package:zeroide_mobile/src/controller.dart';
+import 'package:zeroide_mobile/src/direct_assistant.dart';
+import 'package:zeroide_mobile/src/oauth_flow.dart';
+import 'package:zeroide_mobile/src/store.dart';
+
+import 'fakes.dart';
+
+const hold = '<hold>';
+
+typedef Asked = ({String path, Map<String, String> headers, Map<String, dynamic> body});
+
+/// A model provider on this machine. Each request takes the next scripted
+/// reply: its `data:` payloads in order, pausing at [hold] until [release].
+class FakeProvider {
+  FakeProvider._(this._server);
+
+  static Future<FakeProvider> start() async {
+    final provider = FakeProvider._(await HttpServer.bind(InternetAddress.loopbackIPv4, 0));
+    provider._server.listen(provider._answer);
+    return provider;
+  }
+
+  final HttpServer _server;
+  final asked = <Asked>[];
+  final replies = <List<String>>[];
+  var _held = Completer<void>();
+  final _waiting = <Completer<void>>[];
+
+  String get base => 'http://127.0.0.1:${_server.port}';
+
+  DirectEndpoints get endpoints =>
+      DirectEndpoints(openRouter: '$base/api/v1', openAi: '$base/v1', gemini: '$base/v1beta', anthropic: '$base/v1');
+
+  DirectLlmClient client() => DirectLlmClient(endpoints: endpoints, allow: (uri) => uri.host == '127.0.0.1');
+
+  void release() {
+    _held.complete();
+    _held = Completer<void>();
+  }
+
+  /// Completes once [count] requests have come in.
+  Future<void> waitFor(int count) {
+    if (asked.length >= count) return Future.value();
+    final done = Completer<void>();
+    _waiting.add(done);
+    return done.future.then((_) => waitFor(count));
+  }
+
+  Future<void> _answer(HttpRequest request) async {
+    final body = jsonDecode(await utf8.decoder.bind(request).join()) as Map<String, dynamic>;
+    final headers = <String, String>{};
+    request.headers.forEach((name, values) => headers[name] = values.join(','));
+    asked.add((path: request.uri.toString(), headers: headers, body: body));
+    for (final waiting in List.of(_waiting)) {
+      _waiting.remove(waiting);
+      waiting.complete();
+    }
+    final reply = replies.isEmpty ? const <String>[] : replies.removeAt(0);
+    request.response.headers.contentType = ContentType('text', 'event-stream');
+    // A buffered response keeps a flushed event from the client.
+    request.response.bufferOutput = false;
+    try {
+      for (final data in reply) {
+        if (data == hold) {
+          await request.response.flush();
+          await _held.future;
+          continue;
+        }
+        request.response.write('data: $data\n\n');
+        await request.response.flush();
+      }
+      await request.response.close();
+    } catch (_) {}
+  }
+
+  Future<void> close() => _server.close(force: true);
+}
+
+String chat(Map<String, dynamic> delta, [String? finish]) => jsonEncode({
+  'choices': [
+    {'delta': delta, 'finish_reason': ?finish},
+  ],
+});
+
+List<String> chatText(String text) => [
+  chat({'content': text}),
+  chat({}, 'stop'),
+  '[DONE]',
+];
+
+List<String> chatCall(String id, String name, Map<String, dynamic> args) => [
+  chat({
+    'tool_calls': [
+      {
+        'index': 0,
+        'id': id,
+        'type': 'function',
+        'function': {'name': name, 'arguments': ''},
+      },
+    ],
+  }),
+  chat({
+    'tool_calls': [
+      {
+        'index': 0,
+        'function': {'arguments': jsonEncode(args)},
+      },
+    ],
+  }),
+  chat({}, 'tool_calls'),
+  '[DONE]',
+];
+
+/// The page's phone actions: each call is kept and answered by [answer].
+class FakeDevice {
+  FakeDevice(this.answer);
+
+  final Reply Function(DeviceAction action, Map<String, dynamic> body) answer;
+  final calls = <(DeviceAction, Map<String, dynamic>)>[];
+
+  Future<Reply> call(DeviceAction action, Map<String, dynamic> body) async {
+    calls.add((action, body));
+    return answer(action, body);
+  }
+}
+
+const secret = 'or-test-secret-never-shown';
+
+Future<DirectAssistantService> service(FakeProvider provider, {DirectProvider kind = DirectProvider.openRouter}) async {
+  final direct = DirectAssistantService(
+    store: OAuthCredentialStore(FakeVault()),
+    client: provider.client(),
+    busyRetry: const Duration(milliseconds: 5),
+  );
+  await direct.connect(OAuthCredential(provider: kind, accessToken: secret));
+  expect(direct.select(kind.id).status, 200);
+  return direct;
+}
+
+Future<Map<String, dynamic>> post(DirectAssistantService direct, Map<String, dynamic> body) async {
+  final reply = await direct.apply({'key': direct.key, ...body});
+  expect(reply.status, 200, reason: '${reply.value}');
+  return reply.value! as Map<String, dynamic>;
+}
+
+/// Reads while the turn works, as the page does, until [done] holds. A turn
+/// that stops working first fails at once: a read that no longer waits
+/// would spin without a timer and starve the test's own timeout.
+Future<Map<String, dynamic>> readUntil(
+  DirectAssistantService direct,
+  bool Function(Map<String, dynamic> page) done,
+) async {
+  for (var i = 0; i < 400; i++) {
+    final page = (await post(direct, {'action': 'read', 'after': 0, 'waitMs': 120}))['page'] as Map<String, dynamic>;
+    if (done(page)) return page;
+    if (page['status'] != 'working') fail('the turn ended early: $page');
+  }
+  fail('the turn never got there');
+}
+
+/// Reads until the turn is no longer working.
+Future<Map<String, dynamic>> settled(DirectAssistantService direct) =>
+    readUntil(direct, (page) => page['status'] != 'working');
+
+void main() {
+  late FakeProvider provider;
+
+  setUp(() async => provider = await FakeProvider.start());
+  tearDown(() => provider.close());
+
+  test('only HTTPS to the four provider hosts is allowed', () async {
+    expect(isProviderUri(Uri.parse('https://openrouter.ai/api/v1/chat/completions')), isTrue);
+    expect(isProviderUri(Uri.parse('https://api.anthropic.com/v1/messages')), isTrue);
+    expect(isProviderUri(Uri.parse('http://openrouter.ai/api/v1/chat/completions')), isFalse);
+    expect(isProviderUri(Uri.parse('https://openrouter.ai:8443/x')), isFalse);
+    expect(isProviderUri(Uri.parse('https://example.com/v1')), isFalse);
+    final client = DirectLlmClient(endpoints: provider.endpoints);
+    await expectLater(
+      client.complete(
+        credential: const OAuthCredential(provider: DirectProvider.openRouter, accessToken: secret),
+        system: '',
+        turns: const [ChatTurn.user('hi')],
+        tools: const [],
+        onText: (_) {},
+        abort: StreamAbort(),
+      ),
+      throwsA(isA<LlmError>().having((e) => e.reason, 'reason', 'host')),
+    );
+    expect(provider.asked, isEmpty);
+  });
+
+  test('OpenRouter and OpenAI chat streams give text as it comes and tool calls from fragments', () async {
+    for (final kind in [DirectProvider.openRouter, DirectProvider.openAiApi]) {
+      provider.asked.clear();
+      provider.replies.add([
+        chat({'content': 'Let me '}),
+        chat({'content': 'check.'}),
+        ...chatCall('call_1', 'calendar_create_draft', {'title': 'Lunch'}),
+      ]);
+      final pieces = <String>[];
+      final reply = await provider.client().complete(
+        credential: OAuthCredential(provider: kind, accessToken: secret, model: 'test-model'),
+        system: 'be brief',
+        turns: const [ChatTurn.user('plan lunch')],
+        tools: AssistantTool.values,
+        onText: pieces.add,
+        abort: StreamAbort(),
+      );
+      expect(pieces, ['Let me ', 'check.']);
+      expect(reply.text, 'Let me check.');
+      expect(reply.calls.single.id, 'call_1');
+      expect(reply.calls.single.name, 'calendar_create_draft');
+      expect(reply.calls.single.args, {'title': 'Lunch'});
+      final asked = provider.asked.single;
+      expect(asked.path, kind == DirectProvider.openRouter ? '/api/v1/chat/completions' : '/v1/chat/completions');
+      expect(asked.headers['authorization'], 'Bearer $secret');
+      expect(asked.body['stream'], isTrue);
+      expect(asked.body['model'], 'test-model');
+      expect((asked.body['messages'] as List).first, {'role': 'system', 'content': 'be brief'});
+      expect(
+        [for (final tool in asked.body['tools'] as List) tool['function']['name']],
+        [for (final tool in AssistantTool.values) tool.wire],
+      );
+    }
+  });
+
+  test('Gemini streams text, a whole function call, and gets its parts back unchanged with the result', () async {
+    final signed = {
+      'functionCall': {'name': 'location_approx', 'args': {}},
+      'thoughtSignature': 'sig-test',
+    };
+    provider.replies
+      ..add([
+        jsonEncode({
+          'candidates': [
+            {
+              'content': {
+                'role': 'model',
+                'parts': [
+                  {'text': 'One moment. '},
+                ],
+              },
+            },
+          ],
+        }),
+        jsonEncode({
+          'candidates': [
+            {
+              'content': {
+                'role': 'model',
+                'parts': [signed],
+              },
+              'finishReason': 'STOP',
+            },
+          ],
+        }),
+      ])
+      ..add([
+        jsonEncode({
+          'candidates': [
+            {
+              'content': {
+                'parts': [
+                  {'text': 'You are near the river.'},
+                ],
+              },
+              'finishReason': 'STOP',
+            },
+          ],
+        }),
+      ]);
+    final direct = await service(provider, kind: DirectProvider.googleGemini);
+    final device = FakeDevice((_, _) => (status: 200, value: '37.566, 126.978'));
+    direct.device = device.call;
+    await post(direct, {'action': 'send', 'text': 'where am I'});
+    final page = await settled(direct);
+    expect(page['status'], 'idle');
+    expect(
+      [for (final event in page['events'] as List) event['text']],
+      ['where am I', 'One moment.', 'You are near the river.'],
+    );
+    expect(device.calls.single.$1, DeviceAction.location);
+    expect(provider.asked.first.path, '/v1beta/models/gemini-3.8-flash:streamGenerateContent?alt=sse');
+    expect(provider.asked.first.headers['x-goog-api-key'], secret);
+    final contents = provider.asked.last.body['contents'] as List;
+    expect(contents[1], {
+      'role': 'model',
+      'parts': [
+        {'text': 'One moment. '},
+        signed,
+      ],
+    });
+    expect(contents[2]['parts'][0]['functionResponse']['name'], 'location_approx');
+    expect(contents[2]['parts'][0]['functionResponse']['response']['result'], contains('37.566, 126.978'));
+  });
+
+  test('a Gemini stream that breaks after its function call is never sent again and runs no tool', () async {
+    provider.replies.add([
+      jsonEncode({
+        'candidates': [
+          {
+            'content': {
+              'parts': [
+                {
+                  'functionCall': {'name': 'calendar_list_today', 'args': {}},
+                },
+              ],
+            },
+          },
+        ],
+      }),
+      'not json {',
+      hold,
+    ]);
+    final direct = await service(provider, kind: DirectProvider.googleGemini);
+    final device = FakeDevice((_, _) => (status: 200, value: []));
+    direct.device = device.call;
+    await post(direct, {'action': 'send', 'text': 'today?'});
+    await provider.waitFor(1);
+    await provider.close();
+    provider.release();
+    final page = await settled(direct);
+    expect(page['status'], 'failed');
+    expect(provider.asked, hasLength(1));
+    expect(device.calls, isEmpty);
+  });
+
+  test('Anthropic streams thinking, text and a tool call, and replays every block with its signature', () async {
+    String event(Map<String, dynamic> value) => jsonEncode(value);
+    provider.replies
+      ..add([
+        event({'type': 'message_start', 'message': {}}),
+        event({
+          'type': 'content_block_start',
+          'index': 0,
+          'content_block': {'type': 'thinking', 'thinking': '', 'signature': ''},
+        }),
+        event({
+          'type': 'content_block_delta',
+          'index': 0,
+          'delta': {'type': 'signature_delta', 'signature': 'sig-1'},
+        }),
+        event({'type': 'content_block_stop', 'index': 0}),
+        event({
+          'type': 'content_block_start',
+          'index': 1,
+          'content_block': {'type': 'text', 'text': ''},
+        }),
+        event({
+          'type': 'content_block_delta',
+          'index': 1,
+          'delta': {'type': 'text_delta', 'text': 'Checking your day.'},
+        }),
+        event({'type': 'content_block_stop', 'index': 1}),
+        event({
+          'type': 'content_block_start',
+          'index': 2,
+          'content_block': {'type': 'tool_use', 'id': 'toolu_1', 'name': 'calendar_list_today', 'input': {}},
+        }),
+        event({
+          'type': 'content_block_delta',
+          'index': 2,
+          'delta': {'type': 'input_json_delta', 'partial_json': ''},
+        }),
+        event({'type': 'content_block_stop', 'index': 2}),
+        event({
+          'type': 'message_delta',
+          'delta': {'stop_reason': 'tool_use'},
+        }),
+        event({'type': 'message_stop'}),
+      ])
+      ..add([
+        event({
+          'type': 'content_block_start',
+          'index': 0,
+          'content_block': {'type': 'text', 'text': ''},
+        }),
+        event({
+          'type': 'content_block_delta',
+          'index': 0,
+          'delta': {'type': 'text_delta', 'text': 'Design sync at 2 pm.'},
+        }),
+        event({
+          'type': 'message_delta',
+          'delta': {'stop_reason': 'end_turn'},
+        }),
+      ]);
+    final direct = await service(provider, kind: DirectProvider.anthropicApi);
+    final device = FakeDevice(
+      (_, _) => (
+        status: 200,
+        value: [
+          {'title': 'Design sync', 'at': DateTime(2026, 12, 17, 14).millisecondsSinceEpoch},
+        ],
+      ),
+    );
+    direct.device = device.call;
+    await post(direct, {'action': 'send', 'text': 'my day?'});
+    final page = await settled(direct);
+    expect(page['status'], 'idle');
+    expect((page['events'] as List).last['text'], 'Design sync at 2 pm.');
+    final first = provider.asked.first;
+    expect(first.path, '/v1/messages');
+    expect(first.headers['x-api-key'], secret);
+    expect(first.headers['anthropic-version'], '2023-06-01');
+    expect(first.body['model'], 'claude-opus-5-5');
+    expect(first.body.containsKey('tool_choice'), isFalse);
+    expect(first.body.containsKey('temperature'), isFalse);
+    final messages = provider.asked.last.body['messages'] as List;
+    expect(messages[1], {
+      'role': 'assistant',
+      'content': [
+        {'type': 'thinking', 'thinking': '', 'signature': 'sig-1'},
+        {'type': 'text', 'text': 'Checking your day.'},
+        {'type': 'tool_use', 'id': 'toolu_1', 'name': 'calendar_list_today', 'input': {}},
+      ],
+    });
+    final results = messages[2]['content'] as List;
+    expect(results.single['type'], 'tool_result');
+    expect(results.single['tool_use_id'], 'toolu_1');
+    expect(results.single['content'][0]['text'], contains('Design sync'));
+  });
+
+  test('tier 1 runs at once and shows which tool works; the next request carries its result', () async {
+    provider.replies
+      ..add(chatCall('call_today', 'calendar_list_today', {}))
+      ..add(chatText('Nothing today.'));
+    final direct = await service(provider);
+    final gate = Completer<Reply>();
+    direct.device = (action, body) => gate.future;
+    await post(direct, {'action': 'send', 'text': 'today?'});
+    var page = await readUntil(direct, (page) => page['tool'] != null);
+    expect(page['tool'], 'calendar_list_today');
+    expect(page['status'], 'working');
+    gate.complete((status: 200, value: <Object>[]));
+    page = await settled(direct);
+    expect(page.containsKey('tool'), isFalse);
+    expect((page['events'] as List).last['text'], 'Nothing today.');
+    final messages = provider.asked.last.body['messages'] as List;
+    expect(messages.last, {'role': 'tool', 'tool_call_id': 'call_today', 'content': 'No events today.'});
+  });
+
+  test('a busy phone action is tried again, not reported to the model as a failure', () async {
+    provider.replies
+      ..add(chatCall('c', 'location_approx', {}))
+      ..add(chatText('Found you.'));
+    final direct = await service(provider);
+    var busy = 3;
+    final device = FakeDevice((_, _) => busy-- > 0 ? (status: 409, value: null) : (status: 200, value: '1.000, 2.000'));
+    direct.device = device.call;
+    await post(direct, {'action': 'send', 'text': 'where?'});
+    await settled(direct);
+    expect(device.calls, hasLength(4));
+    expect((provider.asked.last.body['messages'] as List).last['content'], 'Approximate location: 1.000, 2.000');
+  });
+
+  test('a phone action refused with a reason is not tried again', () async {
+    provider.replies
+      ..add(chatCall('c', 'location_approx', {}))
+      ..add(chatText('Could not.'));
+    final direct = await service(provider);
+    final device = FakeDevice((_, _) => (status: 409, value: 'number'));
+    direct.device = device.call;
+    await post(direct, {'action': 'send', 'text': 'where?'});
+    await settled(direct);
+    expect(device.calls, hasLength(1));
+  });
+
+  test('a reply cut short or with no stop marker runs no tool, even with its tool input cut off', () async {
+    final start = chat({
+      'tool_calls': [
+        {
+          'index': 0,
+          'id': 'c',
+          'function': {'name': 'location_approx', 'arguments': '{"pre'},
+        },
+      ],
+    });
+    for (final (name, stream) in [
+      ('length', [start, chat({}, 'length'), '[DONE]']),
+      ('no marker', [start]),
+    ]) {
+      provider.replies.add(stream);
+      final reply = await provider.client().complete(
+        credential: const OAuthCredential(provider: DirectProvider.openRouter, accessToken: secret),
+        system: 'be brief',
+        turns: const [ChatTurn.user('where?')],
+        tools: AssistantTool.values,
+        onText: (_) {},
+        abort: StreamAbort(),
+      );
+      expect(reply.runTools, isFalse, reason: name);
+      expect(reply.calls.single.args, isEmpty, reason: name);
+    }
+  });
+
+  test('an empty reply is no turn in the conversation the next request carries', () async {
+    provider.replies
+      ..add(const [])
+      ..add(chatText('Here.'));
+    final direct = await service(provider);
+    await post(direct, {'action': 'send', 'text': 'hello'});
+    await settled(direct);
+    await post(direct, {'action': 'send', 'text': 'again'});
+    await settled(direct);
+    final messages = provider.asked.last.body['messages'] as List;
+    expect([for (final message in messages) message['role']], ['system', 'user', 'user']);
+  });
+
+  group('tier 3', () {
+    late DirectAssistantService direct;
+    late FakeDevice device;
+
+    setUp(() async {
+      provider.replies
+        ..add(chatCall('pick', 'contact_pick', {}))
+        ..add(chatCall('dial', 'phone_dial', {'number': '2025550101', 'reason': 'Book a table'}));
+      direct = await service(provider);
+      device = FakeDevice(
+        (action, body) => switch (action) {
+          DeviceAction.contact => (
+            status: 200,
+            value: {'name': 'Example Cafe', 'number': '2025550101', 'international': '+1 202-555-0101'},
+          ),
+          DeviceAction.dial => (status: 200, value: null),
+          _ => (status: 503, value: null),
+        },
+      );
+      direct.device = device.call;
+      await post(direct, {'action': 'send', 'text': 'call the cafe'});
+    });
+
+    test('dialing waits on a card, runs once on its own action id and key, and a replay finds nothing', () async {
+      final page = await settled(direct);
+      expect(page['status'], 'asking');
+      final card = page['pendingAction'] as Map<String, dynamic>;
+      expect(card['tool'], 'phone_dial');
+      expect(card['target'], '2025550101');
+      expect(card['name'], 'Example Cafe');
+      expect(card['reason'], 'Book a table');
+      expect(device.calls.map((call) => call.$1), [DeviceAction.contact], reason: 'nothing dials before the press');
+
+      final wrong = await direct.apply({'action': 'confirmTool', 'key': direct.key, 'actionId': 'guess'});
+      expect(wrong.status, 409);
+      final stale = await direct.apply({'action': 'confirmTool', 'key': 'old-key', 'actionId': card['actionId']});
+      expect(stale.status, 409);
+      expect(device.calls, hasLength(1));
+
+      provider.replies.add(chatText('Calling them now.'));
+      await post(direct, {'action': 'confirmTool', 'actionId': card['actionId']});
+      final replay = await direct.apply({'action': 'confirmTool', 'key': direct.key, 'actionId': card['actionId']});
+      expect(replay.status, 409);
+      final done = await settled(direct);
+      expect(done['status'], 'idle');
+      expect(done.containsKey('pendingAction'), isFalse);
+      expect(device.calls.last.$1, DeviceAction.dial);
+      expect(device.calls.last.$2, {'number': '2025550101'});
+      expect(device.calls.where((call) => call.$1 == DeviceAction.dial), hasLength(1));
+      expect((provider.asked.last.body['messages'] as List).last['content'], contains('Opened the phone app'));
+    });
+
+    test('a cancelled card dials nothing and tells the model the person cancelled', () async {
+      final card = (await settled(direct))['pendingAction'] as Map<String, dynamic>;
+      provider.replies.add(chatText('Okay, I will not call.'));
+      await post(direct, {'action': 'cancelTool', 'actionId': card['actionId']});
+      final done = await settled(direct);
+      expect(done['status'], 'idle');
+      expect(device.calls.where((call) => call.$1 == DeviceAction.dial), isEmpty);
+      expect((provider.asked.last.body['messages'] as List).last, {
+        'role': 'tool',
+        'tool_call_id': 'dial',
+        'content': DirectAssistantService.cancelled,
+      });
+    });
+
+    test('a new message passes over the card, and the model hears it was not confirmed', () async {
+      final card = (await settled(direct))['pendingAction'] as Map<String, dynamic>;
+      provider.replies.add(chatText('Sure.'));
+      await post(direct, {'action': 'send', 'text': 'never mind'});
+      expect(
+        (await direct.apply({'action': 'confirmTool', 'key': direct.key, 'actionId': card['actionId']})).status,
+        409,
+      );
+      await settled(direct);
+      final messages = provider.asked.last.body['messages'] as List;
+      expect(messages[messages.length - 2]['content'], DirectAssistantService.cancelled);
+      expect(messages.last, {'role': 'user', 'content': 'never mind'});
+      expect(device.calls.where((call) => call.$1 == DeviceAction.dial), isEmpty);
+    });
+  });
+
+  test('phone_dial for a number nobody picked shows no card and is refused to the model', () async {
+    provider.replies
+      ..add(chatCall('dial', 'phone_dial', {'number': '2025550199', 'reason': 'x'}))
+      ..add(chatText('Please pick the contact first.'));
+    final direct = await service(provider);
+    final device = FakeDevice((_, _) => (status: 200, value: null));
+    direct.device = device.call;
+    await post(direct, {'action': 'send', 'text': 'call 2025550199'});
+    final page = await settled(direct);
+    expect(page['status'], 'idle');
+    expect(device.calls, isEmpty);
+    expect((provider.asked.last.body['messages'] as List).last['content'], contains('Not dialed'));
+  });
+
+  test('a read with nothing new waits at most its 120 ms, and a cancel cuts the stream', () async {
+    provider.replies.add([
+      chat({'content': 'First part. '}),
+      hold,
+      chat({'content': 'Never seen.'}),
+      chat({}, 'stop'),
+    ]);
+    final direct = await service(provider);
+    await post(direct, {'action': 'send', 'text': 'go'});
+    await provider.waitFor(1);
+    await readUntil(direct, (page) => page['live'] == 'First part. ');
+    final watch = Stopwatch()..start();
+    final idle = (await post(direct, {'action': 'read', 'after': 2, 'waitMs': 120}))['page'] as Map<String, dynamic>;
+    // The wait is the point; the bound is loose so a loaded machine passes.
+    expect(watch.elapsedMilliseconds, inInclusiveRange(100, 2000));
+    expect(idle['status'], 'working');
+
+    await post(direct, {'action': 'cancel'});
+    provider.release();
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+    final after = (await post(direct, {'action': 'read', 'after': 0}))['page'] as Map<String, dynamic>;
+    expect(after['status'], 'idle');
+    expect(after['live'], '');
+    expect([for (final event in after['events'] as List) event['text']], ['go', 'First part.']);
+  });
+
+  test('a provider switch cuts the stream, starts a new conversation, and no reply ever carries a key', () async {
+    provider.replies.add([
+      chat({'content': 'Half'}),
+      hold,
+    ]);
+    final direct = await service(provider);
+    await direct.connect(
+      const OAuthCredential(provider: DirectProvider.anthropicApi, accessToken: 'sk-test-other-secret'),
+    );
+    final scripts = <String>[];
+    Future<Map<String, dynamic>> heard(Map<String, dynamic> body) async {
+      final reply = await direct.apply({'key': direct.key, ...body});
+      scripts.add(replyScript(1, reply.status, reply.value));
+      return reply.value! as Map<String, dynamic>;
+    }
+
+    scripts.add(replyScript(1, 200, direct.describe()));
+    final before = direct.describe()['scope'];
+    await heard({'action': 'send', 'text': 'hello'});
+    await provider.waitFor(1);
+    await heard({'action': 'read', 'after': 0, 'waitMs': 120});
+    final switched = await heard({'action': 'select', 'agent': DirectProvider.anthropicApi.id});
+    expect(switched['agent'], 'direct:anthropic');
+    expect(switched['scope'], isNot(before));
+    provider.release();
+    final page = (await heard({'action': 'read', 'after': 0}))['page'] as Map<String, dynamic>;
+    expect(page['events'], isEmpty);
+    expect((await direct.apply({'action': 'select', 'key': direct.key, 'agent': 'direct:gemini'})).status, 409);
+    expect(scripts.join(), isNot(contains(secret)));
+    expect(scripts.join(), isNot(contains('sk-test-other-secret')));
+    expect(direct.describe()['providers'], [
+      {'id': 'direct:openrouter', 'name': 'OpenRouter'},
+      {'id': 'direct:anthropic', 'name': 'Claude'},
+    ]);
+  });
+
+  test('a send is checked as the PC checks it: text, photo, busy, and the key spent once', () async {
+    provider.replies.add([hold]);
+    final direct = await service(provider);
+    Future<Reply> send(Map<String, dynamic> extra) => direct.apply({'action': 'send', 'key': direct.key, ...extra});
+    expect((await send({'text': '  '})).value, {'error': 'text-invalid'});
+    expect((await send({'text': 'a\nb'})).value, {'error': 'text-invalid'});
+    expect(
+      (await send({
+        'text': 'look',
+        'photo': base64Encode([1, 2, 3, 4]),
+      })).value,
+      {'error': 'photo-invalid'},
+    );
+    final key = direct.key;
+    final sent = await send({
+      'text': 'look',
+      'photo': base64Encode([0xFF, 0xD8, 0xFF, 0xE0, 1]),
+    });
+    expect(sent.status, 200);
+    expect((sent.value! as Map)['key'], isNot(key));
+    expect((await direct.apply({'action': 'send', 'key': key, 'text': 'again'})).value, {'error': 'assistant-changed'});
+    expect((await send({'text': 'again'})).value, {'error': 'assistant-busy'});
+    await provider.waitFor(1);
+    final content = (provider.asked.single.body['messages'] as List).last['content'] as List;
+    expect(content.last['image_url']['url'], startsWith('data:image/jpeg;base64,'));
+    provider.release();
+  });
+
+  group('the app routes the page to the phone or the PC', () {
+    const pcBoard = {
+      'workVersion': 2,
+      'now': 1,
+      'panes': <Object>[],
+      'assistant': {
+        'providers': [
+          {'id': 'claude', 'name': 'Claude Code'},
+        ],
+        'scope': 'pc-scope',
+        'key': 'pc-key',
+        'agent': 'claude',
+        'voice': null,
+      },
+    };
+
+    Future<Rig> paired({bool saved = true}) async {
+      final rig = Rig(
+        saved: saved ? {PairingStore.key: savedRecord()} : null,
+        direct: (vault) => DirectAssistantService(
+          store: OAuthCredentialStore(vault),
+          client: provider.client(),
+          busyRetry: const Duration(milliseconds: 5),
+        ),
+      );
+      await rig.controller.direct!.connect(
+        const OAuthCredential(provider: DirectProvider.openRouter, accessToken: secret),
+      );
+      await rig.controller.start();
+      return rig;
+    }
+
+    void ask(PhoneBridge bridge, int id, String method, String path, [Map<String, dynamic>? body]) =>
+        bridge.receive(jsonEncode({'id': id, 'method': method, 'path': path, 'body': ?body}));
+
+    List<Object?> answer(Rig rig, int id) =>
+        replies(rig.scripts).lastWhere((reply) => reply[0] == id, orElse: () => fail('no answer to $id'));
+
+    Map<String, dynamic> board(Rig rig, int id) {
+      expect(answer(rig, id)[1], 200);
+      return answer(rig, id)[2]! as Map<String, dynamic>;
+    }
+
+    test('the PC providers and the phone ones sit side by side, and the phone ones work with the PC gone', () async {
+      final rig = await paired();
+      final session = (rig.controller.phase as Paired).session;
+      final bridge = rig.controller.attachPage(session, rig.run);
+      final link = rig.links.single;
+      ask(bridge, 1, 'GET', '/api/status');
+      link.calls.last.answer.complete((status: 200, value: status()));
+      await settle();
+      ask(bridge, 2, 'GET', '/api/panes');
+      link.calls.last.answer.complete((status: 200, value: pcBoard));
+      await settle();
+      var page = board(rig, 2);
+      expect(page['assistant']['key'], 'pc-key', reason: 'the PC keeps its binding until the person switches');
+      expect(page['assistant']['providers'], [
+        {'id': 'claude', 'name': 'Claude Code'},
+        {'id': 'direct:openrouter', 'name': 'OpenRouter'},
+      ]);
+
+      ask(bridge, 3, 'POST', '/api/assistant', {'action': 'select', 'key': 'pc-key', 'agent': 'direct:openrouter'});
+      await settle();
+      final directKey = (answer(rig, 3)[2]! as Map)['key'];
+      expect((answer(rig, 3)[2]! as Map)['agent'], 'direct:openrouter');
+      expect(link.calls.map((call) => call.path), ['/api/status', '/api/panes']);
+
+      ask(bridge, 4, 'GET', '/api/panes');
+      link.calls.last.answer.completeError(StateError('network down'));
+      await settle();
+      await settle();
+      page = board(rig, 4);
+      expect(page['pcOffline'], isTrue);
+      expect(page['assistant']['direct'], isTrue);
+      expect(page['assistant']['key'], directKey);
+      expect((rig.controller.phase as Paired).route, PcRoute.offline);
+
+      provider.replies.add(chatText('Still here.'));
+      ask(bridge, 5, 'POST', '/api/assistant', {'action': 'send', 'key': directKey, 'text': 'hello'});
+      await settle();
+      final sentKey = (answer(rig, 5)[2]! as Map)['key'];
+      await provider.waitFor(1);
+      for (var i = 0; i < 100; i++) {
+        ask(bridge, 6, 'POST', '/api/assistant', {'action': 'read', 'key': sentKey, 'after': 0, 'waitMs': 120});
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+        final read = answer(rig, 6)[2]! as Map;
+        if ((read['page'] as Map)['status'] == 'idle') break;
+      }
+      expect(((answer(rig, 6)[2]! as Map)['page']['events'] as List).last['text'], 'Still here.');
+
+      ask(bridge, 7, 'GET', '/api/panes');
+      link.calls.last.answer.complete((status: 200, value: pcBoard));
+      await settle();
+      expect(board(rig, 7)['assistant']['key'], sentKey, reason: 'the phone keeps the binding until switched back');
+      expect(link.calls.last.path, '/api/status', reason: 'a read after a failure asks the status again');
+      link.calls.last.answer.complete((status: 200, value: status()));
+      await settle();
+
+      ask(bridge, 8, 'POST', '/api/assistant', {'action': 'select', 'key': sentKey, 'agent': 'claude'});
+      await settle();
+      expect(link.calls.last.body, {'action': 'select', 'key': 'pc-key', 'agent': 'claude'});
+      link.calls.last.answer.complete((
+        status: 200,
+        value: {'key': 'pc-key-2', 'scope': 'pc-scope', 'agent': 'claude', 'page': null},
+      ));
+      await settle();
+      expect(answer(rig, 8)[1], 200);
+      expect(rig.controller.direct!.agent, isNull, reason: 'the phone conversation ended');
+      ask(bridge, 9, 'POST', '/api/assistant', {'action': 'read', 'key': 'pc-key-2', 'after': 0});
+      await settle();
+      expect(link.calls.last.body, {'action': 'read', 'key': 'pc-key-2', 'after': 0});
+      for (final call in link.calls) {
+        for (final word in ['waitMs', 'confirmTool', 'cancelTool', 'direct:openrouter']) {
+          expect(jsonEncode(call.body ?? {}), isNot(contains(word)), reason: 'the PC never hears $word');
+        }
+      }
+      expect(rig.scripts.join(), isNot(contains(secret)));
+    });
+
+    test('with the PC out of reach the phone ends its own conversation alone, and a stale key is refused', () async {
+      final rig = await paired();
+      final bridge = rig.controller.attachPage((rig.controller.phase as Paired).session, rig.run);
+      final link = rig.links.single;
+      ask(bridge, 1, 'GET', '/api/status');
+      link.calls.last.answer.complete((status: 200, value: status()));
+      await settle();
+      ask(bridge, 2, 'GET', '/api/panes');
+      link.calls.last.answer.complete((status: 200, value: pcBoard));
+      await settle();
+      ask(bridge, 3, 'POST', '/api/assistant', {'action': 'select', 'key': 'pc-key', 'agent': 'direct:openrouter'});
+      await settle();
+      final directKey = (answer(rig, 3)[2]! as Map)['key'];
+      expect(rig.controller.direct!.agent, 'direct:openrouter');
+
+      final asked = link.calls.length;
+      ask(bridge, 4, 'POST', '/api/assistant', {'action': 'select', 'key': 'stale-key', 'agent': null});
+      await settle();
+      expect(answer(rig, 4)[1], 409);
+      expect(link.calls, hasLength(asked), reason: 'a stale key never reaches the PC');
+
+      ask(bridge, 5, 'POST', '/api/assistant', {'action': 'select', 'key': directKey, 'agent': null});
+      await settle();
+      for (final call in link.calls.skip(asked)) {
+        if (!call.answer.isCompleted) call.answer.completeError(StateError('network down'));
+      }
+      await settle();
+      await settle();
+      expect(answer(rig, 5)[1], 200);
+      expect((answer(rig, 5)[2]! as Map)['agent'], isNull);
+      expect(rig.controller.direct!.agent, isNull, reason: 'the phone conversation ended');
+    });
+
+    test('a PC that removed the phone forgets the pairing and keeps the phone sign-ins', () async {
+      final rig = await paired();
+      final bridge = rig.controller.attachPage((rig.controller.phase as Paired).session, rig.run);
+      final link = rig.links.single;
+      ask(bridge, 1, 'GET', '/api/status');
+      link.calls.last.answer.complete((status: 200, value: status()));
+      await settle();
+      ask(bridge, 2, 'GET', '/api/panes');
+      link.calls.last.answer.complete((status: 401, value: {'error': 'token'}));
+      await settle();
+      await settle();
+      expect(rig.controller.phase, isA<Start>());
+      expect(rig.vault.data.containsKey(PairingStore.key), isFalse);
+      expect(rig.vault.data.containsKey(OAuthCredentialStore.key), isTrue);
+      expect(rig.controller.direct!.available, isTrue);
+    });
+
+    test('the model runs the phone action of the page on screen', () async {
+      final rig = await paired();
+      final bridge = rig.controller.attachPage((rig.controller.phase as Paired).session, rig.run);
+      final actions = <DeviceAction>[];
+      bridge.onDevice = (action, body) async {
+        actions.add(action);
+        return (status: 200, value: <Object>[]);
+      };
+      provider.replies
+        ..add(chatCall('c', 'calendar_list_today', {}))
+        ..add(chatText('A free day.'));
+      final direct = rig.controller.direct!;
+      expect(direct.select('direct:openrouter').status, 200);
+      await post(direct, {'action': 'send', 'text': 'today?'});
+      expect((await settled(direct))['status'], 'idle');
+      expect(actions, [DeviceAction.today]);
+    });
+
+    test('with no PC the page talks to the phone alone, and closing it goes back to the start', () async {
+      final rig = await paired(saved: false);
+      expect(rig.controller.phase, isA<Start>());
+      rig.controller.openStandalone();
+      final session = (rig.controller.phase as Standalone).session;
+      final bridge = rig.controller.attachPage(session, rig.run);
+      ask(bridge, 1, 'GET', '/api/status');
+      ask(bridge, 2, 'GET', '/api/panes');
+      await settle();
+      expect(answer(rig, 1)[2], {'appProtocol': 1, 'standalone': true});
+      final page = board(rig, 2);
+      expect(page['standalone'], isTrue);
+      expect(page['panes'], isEmpty);
+      final key = page['assistant']['key'];
+      ask(bridge, 3, 'POST', '/api/assistant', {'action': 'select', 'key': key, 'agent': 'direct:openrouter'});
+      ask(bridge, 4, 'POST', '/api/cu/stop');
+      await settle();
+      expect(answer(rig, 3)[1], 200);
+      expect(answer(rig, 4)[1], 0);
+      expect(rig.links, isEmpty);
+      rig.controller.showPage('assistant');
+      expect(rig.scripts.last, contains('zeroideShow("assistant")'));
+      rig.controller.closeStandalone();
+      expect(rig.controller.phase, isA<Start>());
+      expect(bridge.isClosed, isTrue);
+      expect(rig.controller.direct!.agent, isNull);
+    });
+
+    test('a build with no phone assistant routes nothing locally and offers no standalone', () async {
+      final rig = Rig();
+      await rig.controller.start();
+      rig.controller.openStandalone();
+      expect(rig.controller.phase, isA<Start>());
+    });
+  });
+}

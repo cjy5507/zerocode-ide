@@ -33,6 +33,11 @@ enum DeviceAction {
 
 typedef OnDevice = Future<Reply> Function(DeviceAction action, Map<String, dynamic> body);
 
+/// The phone's own answer to an allowed request, or null to send it to the
+/// PC. A local answer asks no PC write permission and teaches the PC route
+/// nothing.
+typedef LocalSend = Future<Reply>? Function(String method, String path, Map<String, dynamic>? body);
+
 /// The page's side of the app: `ZeroIDEApp.postMessage` hands this one JSON
 /// request `{id, method, path, body}`, and the answer goes back as
 /// `zeroideReply(id, status, value)`, with status 0 and value null when no
@@ -48,11 +53,13 @@ class PhoneBridge {
     required void Function() onUnauthorized,
     void Function(Object? failure)? onOutcome,
     bool Function()? canWrite,
+    LocalSend? local,
   }) : _send = send,
        _run = run,
        _onUnauthorized = onUnauthorized,
        _onOutcome = onOutcome,
-       _canWrite = canWrite;
+       _canWrite = canWrite,
+       _local = local;
 
   /// Requests waiting for the PC at once; the page polls every few seconds
   /// and acts one press at a time.
@@ -74,6 +81,7 @@ class PhoneBridge {
   /// [Send] threw. The page hears only status 0, never the reason.
   final void Function(Object? failure)? _onOutcome;
   final bool Function()? _canWrite;
+  final LocalSend? _local;
   final Set<int> _inFlight = {};
   bool _closed = false;
   OnDevice? onDevice;
@@ -113,28 +121,43 @@ class PhoneBridge {
         (method == 'GET' && body != null) ||
         (body != null && body is! Map<String, dynamic>) ||
         (body != null && !bodyFits((method, path), body, utf8.encode(jsonEncode(body)).length)) ||
-        (method == 'POST' && !(_canWrite?.call() ?? true)) ||
         _inFlight.length >= maxInFlight) {
       _answer(id, 0, null);
       return;
     }
-    _inFlight.add(id);
     // The PC refuses a write that is not JSON; the page sends `{}` for a
     // write with nothing to say.
     final sent = method == 'GET' ? null : (body as Map<String, dynamic>?) ?? <String, dynamic>{};
-    unawaited(_forward(id, method, path, sent, action));
+    final local = action == null ? _local?.call(method, path, sent) : null;
+    if (local == null && method == 'POST' && !(_canWrite?.call() ?? true)) {
+      _answer(id, 0, null);
+      return;
+    }
+    _inFlight.add(id);
+    unawaited(_forward(id, method, path, sent, action, local));
   }
 
-  Future<void> _forward(int id, String method, String path, Map<String, dynamic>? body, DeviceAction? action) async {
+  Future<void> _forward(
+    int id,
+    String method,
+    String path,
+    Map<String, dynamic>? body,
+    DeviceAction? action,
+    Future<Reply>? local,
+  ) async {
     Reply? reply;
     Object? failure;
     try {
-      reply = action == null ? await _send(method, path, body) : await onDevice!(action, body!);
+      reply = local != null
+          ? await local
+          : action == null
+          ? await _send(method, path, body)
+          : await onDevice!(action, body!);
     } catch (error) {
       failure = error;
     }
     if (_closed || !_inFlight.remove(id)) return;
-    if (action != null) {
+    if (action != null || local != null) {
       _answer(id, reply?.status ?? 0, reply?.value);
       return;
     }
@@ -149,6 +172,13 @@ class PhoneBridge {
     } else {
       _answer(id, reply.status, reply.value);
     }
+  }
+
+  /// Shows one of the page's own places, `list` or `assistant`, as the
+  /// app's drawer asks.
+  void show(String tab) {
+    if (_closed || !const {'list', 'assistant', 'new'}.contains(tab)) return;
+    _run('typeof window.zeroideShow==="function"&&window.zeroideShow("$tab");').catchError((Object _) {});
   }
 
   void _answer(int id, int status, Object? value) {

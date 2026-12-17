@@ -6,6 +6,7 @@ import 'package:flutter_test/flutter_test.dart';
 
 import 'package:zeroide_mobile/src/bridge.dart';
 import 'package:zeroide_mobile/src/controller.dart';
+import 'package:zeroide_mobile/src/direct_assistant.dart';
 import 'package:zeroide_mobile/src/store.dart';
 
 const token = 'tok_0123456789abcdefghijklmnopqrstuvwxyzABCDE';
@@ -72,9 +73,10 @@ class FakeLink implements Link {
   void close() => closed = true;
 }
 
-/// The app's controller over fakes, with what it opened and ran on hand.
+/// The app's controller over fakes, with what it opened and ran on hand;
+/// [direct] builds the phone's own assistant on the same keychain.
 class Rig {
-  Rig({Map<String, String>? saved}) {
+  Rig({Map<String, String>? saved, DirectAssistantService Function(FakeVault vault)? direct}) {
     vault.data.addAll(saved ?? {});
     controller = AppController(
       store: PairingStore(vault),
@@ -93,6 +95,7 @@ class Rig {
       },
       deviceName: 'iPhone',
       random: Random(7),
+      direct: direct?.call(vault),
     );
   }
 

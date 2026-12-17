@@ -8,10 +8,16 @@ import 'connection.dart';
 import 'src/app.dart';
 import 'src/bridge.dart';
 import 'src/controller.dart';
+import 'src/direct_assistant.dart';
+import 'src/oauth_flow.dart';
 import 'src/store.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
+  // The phone's own AI sign-ins: a keychain record of their own, apart
+  // from the PC pairing.
+  final direct = DirectAssistantService(store: OAuthCredentialStore(const SecureVault()));
+  unawaited(direct.load());
   final controller = AppController(
     store: PairingStore(const SecureVault()),
     readInvite: (text) {
@@ -20,6 +26,7 @@ void main() {
     },
     openLink: (pc) => _ConnectionLink(PhoneConnection(PairedPc.fromJson(pc))),
     deviceName: _deviceName(),
+    direct: direct,
   );
   runApp(ZeroIdeApp(controller: controller));
   unawaited(controller.start());

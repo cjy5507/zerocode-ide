@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -56,6 +58,7 @@ class _PhonePageState extends State<PhonePage> {
     _bridge = widget.attach(_web.runJavaScript)..onDevice = _device.run;
     // A native contact picker can temporarily background the WebView.
     _lifecycle = AppLifecycleListener(onPause: _device.stopAudio);
+    unawaited(_device.warmUpSpeech());
   }
 
   @override
@@ -69,7 +72,9 @@ class _PhonePageState extends State<PhonePage> {
 
   Future<void> _load(Color background) async {
     try {
-      final html = await rootBundle.loadString(pageAsset);
+      // The web view keeps its own copy of the page; the bundle's string
+      // cache would hold a second one for as long as the app runs.
+      final html = await rootBundle.loadString(pageAsset, cache: false);
       await _lockDown(background);
       if (!mounted || _stopped) return;
       await _web.loadHtmlString(html);

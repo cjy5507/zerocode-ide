@@ -1,7 +1,8 @@
 import 'package:flutter/material.dart';
 
 /// The native screens wear the phone page's colours: the values below are the
-/// roles ui/phone/phone.css reads from ui/tokens.css, dark and light.
+/// warm surface the paired page's work view sets in ui/phone/phone.css
+/// (`.work-mode`), dark and light, so the app bar runs into the page.
 class Palette {
   const Palette({
     required this.abyss,
@@ -24,23 +25,23 @@ class Palette {
   final Color wait;
 
   static const dark = Palette(
-    abyss: Color(0xFF000000),
-    deck: Color(0xFF0A0A0A),
-    well: Color(0xFF1A1A1A),
-    chalk: Color(0xFFEDEDED),
-    mist: Color(0xFFA1A1A1),
-    edge: Color(0xFF2E2E2E),
+    abyss: Color(0xFF141413),
+    deck: Color(0xFF1F1E1C),
+    well: Color(0xFF2A2926),
+    chalk: Color(0xFFECEAE4),
+    mist: Color(0xFF9E9B93),
+    edge: Color(0x1FFFFFFF),
     halt: Color(0xFFFF6166),
     wait: Color(0xFFF2A20D),
   );
 
   static const light = Palette(
-    abyss: Color(0xFFFAFAFA),
+    abyss: Color(0xFFF5F4EF),
     deck: Color(0xFFFFFFFF),
-    well: Color(0xFFF2F2F2),
-    chalk: Color(0xFF171717),
-    mist: Color(0xFF4C4C4C),
-    edge: Color(0xFFEBEBEB),
+    well: Color(0xFFEAE8E0),
+    chalk: Color(0xFF1C1917),
+    mist: Color(0xFF6B6860),
+    edge: Color(0x171C1917),
     halt: Color(0xFFCB2A2F),
     wait: Color(0xFFA35200),
   );
