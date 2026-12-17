@@ -903,7 +903,8 @@ body {
 .work-sub[data-error="true"], .work-tool .work-failure { color: var(--signal-halt-ink); }
 .work-target { background: var(--surface-abyss); max-width: 65%; border: 0; }
 .work-picker { margin-left: auto; font: var(--type-heading-14); --work-icon: var(--space-4); }
-.work-live-voice[aria-pressed="true"] { background: var(--signal-you-ground); color: var(--signal-you-ink); }
+.work-live-voice { border-radius: var(--radius-pill); background: var(--signal-you-ground); color: var(--signal-you-ink); }
+.work-live-voice[aria-pressed="true"] { background: var(--signal-you-solid); color: var(--ink-on-solid); }
 .work-private .work-editor { margin-block: var(--space-2); }
 .work-attachment img { max-width: 40%; max-height: 12vh; object-fit: contain; border-radius: var(--radius); }
 .work-choice[role="switch"]::after {

@@ -200,13 +200,8 @@ self.phoneAssistant = function phoneAssistant(context) {
     if (chosen()) pick.prepend(context.agentMark(chosen().id));
     pick.append(icon("down"));
     const controls = device && chosen() ? ["device.settings", access] : ["work.permissions", permissions];
-    talk = device && chosen() ? button("work-live-voice", t("assistant.liveVoice"), () => {
-      if (!liveVoice) return use("listen", startLive);
-      stopAudio();
-      paintInput();
-    }, "voice", true) : null;
     root.append(node("header", "work-line", node("h2", "work-subheading", t("work.assistant")), pick,
-      ...(talk ? [talk] : []), button("work-icon", t(controls[0]), controls[1], "settings", true)));
+      button("work-icon", t(controls[0]), controls[1], "settings", true)));
     callView = node("section", "work-call");
     callView.hidden = true;
     log = node("div", "work-log");
@@ -216,7 +211,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     note.setAttribute("role", "status");
     root.append(callView, log, note);
     if (!chosen()) {
-      editor = send = mic = null;
+      editor = send = mic = talk = null;
       const available = !!binding?.providers?.length;
       const explanation = binding ? t(available ? "assistant.separate" : "assistant.none")
         : context.accessHint("assistant.grant");
@@ -236,9 +231,15 @@ self.phoneAssistant = function phoneAssistant(context) {
     });
     send = button("work-send", t("instruct.send"), submit, "up", true);
     mic = button("work-icon", t("assistant.voice"), voice, "mic", true);
+    // Live voice takes the send button's place while there is nothing to send.
+    talk = device ? button("work-live-voice", t("assistant.liveVoice"), () => {
+      if (!liveVoice) return use("listen", startLive);
+      stopAudio();
+      paintInput();
+    }, "voice", true) : null;
     const options = button("work-icon", t("assistant.actions"), deviceMenu, "plus", true);
     const compose = node("div", "work-editor", options, editor);
-    if (device) compose.append(mic);
+    if (device) compose.append(mic, talk);
     compose.append(send);
     attachment = node("div", "work-line work-attachment");
     root.append(attachment, compose);
@@ -344,9 +345,10 @@ self.phoneAssistant = function phoneAssistant(context) {
       mic.disabled = !active && (!ready() || busy || waiting);
       mic.setAttribute("aria-label", t(active ? "assistant.stop" : "assistant.voice"));
       mic.replaceChildren(icon(active ? "stop" : "mic"));
-      talk.hidden = !!binding?.inCall;
+      talk.hidden = !liveVoice && (!!text.trim() || !!photo);
+      send.hidden = !talk.hidden;
       talk.setAttribute("aria-pressed", String(liveVoice));
-      talk.disabled = !liveVoice && (!ready() || busy || waiting || active || !!photo || !!text.trim());
+      talk.disabled = !liveVoice && (!ready() || busy || waiting || active);
     }
     if (problem) {
       note.textContent = problem;
@@ -396,6 +398,11 @@ self.phoneAssistant = function phoneAssistant(context) {
   }
 
   async function read() {
+    // A PC out of reach ends live voice before its reply could be spoken later.
+    if (liveVoice && !ready()) {
+      stopAudio();
+      paintInput();
+    }
     if (!visible || !ready() || reading || pending || document.hidden) return;
     clearTimeout(timer);
     timer = null;

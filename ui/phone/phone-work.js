@@ -623,7 +623,9 @@ self.phoneWork = function phoneWork(context) {
           for (const target of devices) opts.push(new Option(target.label, target.id));
         }
         destination.replaceChildren(new Option(t("instruct.pick"), ""), ...opts);
-        if (active.review?.steer && draft.target !== "follow") draft.target = "";
+        // A readable session answers its own conversation unless the person
+        // chose a place still offered. A device that left asks again.
+        if (active.review && draft.note !== "gone" && !opts.some((one) => one.value === draft.target)) draft.target = "follow";
       }
       destination.value = draft.target;
       destination.disabled = draft.sending;
@@ -780,7 +782,13 @@ self.phoneWork = function phoneWork(context) {
           flow.base -= page.events.length;
         }
         else {
-          if (replace) flow.rows = [];
+          if (replace) {
+            // A session that started over shares no rows, and so no disclosures.
+            flow.rows = [];
+            flow.base = 0;
+            flow.opened = {};
+            flow.drawn = "";
+          }
           flow.rows.push(...page.events);
           flow.live = page.live;
           flow.more = page.more;

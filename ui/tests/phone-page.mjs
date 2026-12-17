@@ -2141,8 +2141,8 @@ export async function testPhonePage(browser, ok) {
       const { page, sent, answer } = phone;
       const history = "/api/panes/history";
       const pane = { ...keyed(running(12)), review: { title: "코드 검토", latest: "검토 중", seat: "work-term-12", at: NOW } };
-      const plain = keyed(running(13));
-      const desk = (panes) => ({ ...instructList(NOW, panes), workVersion: 2, canReview: true });
+      const plain = seated(running(13), "seat-13", "key-term-13");
+      const desk = (panes, options) => ({ ...instructList(NOW, panes, options), workVersion: 2, canReview: true });
       const event = (text) => ({ role: "assistant", text, at: NOW });
       const tool = { role: "tool", tool: "Edit", text: "source", at: NOW,
         edits: [{ file: "a.rs", lines: [{ kind: "add", new: 1, text: "pass" }] }] };
@@ -2175,6 +2175,16 @@ export async function testPhonePage(browser, ok) {
         await page.clock.runFor(5000);
         await answer("/api/panes", 200, desk([pane, plain]));
         ok("a place the person chose holds across list updates", await target.inputValue() === "pc");
+        const steered = { ...pane, review: { ...pane.review, steer: true } };
+        await page.clock.runFor(5000);
+        await answer("/api/panes", 200, desk([steered, plain]));
+        ok("a place no longer offered gives way to the session's own conversation", await target.inputValue() === "follow");
+        await page.clock.runFor(5000);
+        await answer("/api/panes", 200, desk([pane, plain]));
+        await target.selectOption("dev-ios");
+        await page.clock.runFor(5000);
+        await answer("/api/panes", 200, desk([pane, plain], { cuTargets: [DEVICES[1]] }));
+        ok("a chosen device that left asks again rather than turning to the conversation", await target.inputValue() === "");
         await block.locator("summary").first().click();
         await block.locator("details.work-file summary").click();
         await reply([event("다음 단계입니다.")], { next: 4 });
@@ -2197,8 +2207,15 @@ export async function testPhonePage(browser, ok) {
         await box.fill("빌드를 다시 돌려 줘");
         const pick = await target.evaluate((el) => [el.value, el.getBoundingClientRect().height]);
         ok("a status-only pane still asks where Computer Use acts, with a 44px choice",
-          pick[0] === "" && pick[1] >= 44 && await page.locator(".work-compose .work-send").isDisabled() &&
-          !phone.faults.length, JSON.stringify({ pick, faults: phone.faults }));
+          pick[0] === "" && pick[1] >= 44 && await page.locator(".work-compose .work-send").isDisabled(),
+          JSON.stringify(pick));
+        const reviewed = { ...plain, review: { title: "빌드 확인", latest: "", seat: "work-term-13", at: NOW } };
+        await page.clock.runFor(5000);
+        await answer("/api/panes", 200, desk([pane, reviewed]));
+        await page.locator(".work-card").filter({ hasText: "빌드 확인" }).click();
+        ok("a held draft whose pane becomes readable turns to that session's conversation",
+          await target.inputValue() === "follow" && await box.inputValue() === "빌드를 다시 돌려 줘" && !phone.faults.length,
+          JSON.stringify(phone.faults));
       } finally { await phone.close(); }
     });
 
@@ -2388,12 +2405,15 @@ export async function testPhonePage(browser, ok) {
         await page.locator(".work-sheet .work-primary").click();
         await answer("listen", 200, { text: "회의 시간 알려 줘" });
         ok("with live voice off the microphone still yields an editable draft, never a send",
-          await input.inputValue() === "회의 시간 알려 줘" && !(await actions("send")).length && await talk.isDisabled());
+          await input.inputValue() === "회의 시간 알려 줘" && !(await actions("send")).length &&
+          await talk.isHidden() && await editor.locator(".work-send").isVisible());
         await input.fill("");
-        ok("live voice is a separate switch beside the chat, off", await talk.getAttribute("aria-pressed") === "false" &&
-          !(await talk.isDisabled()));
+        ok("with nothing to send, live voice takes the send button's place, off",
+          await talk.getAttribute("aria-pressed") === "false" && await talk.isEnabled() &&
+          await editor.locator(".work-send").isHidden());
         await talk.click();
         await page.locator(".work-sheet .work-primary").click();
+        if (process.env.PHONE_SHOTS) await page.screenshot({ path: join(process.env.PHONE_SHOTS, "phone-live-voice-on-dark.png") });
         await answer("listen", 200, { text: "오늘 일정 알려 줘" });
         const first = await actions("send");
         ok("what live voice hears goes to this conversation without a press", first.length === 1 &&
@@ -2420,7 +2440,9 @@ export async function testPhonePage(browser, ok) {
         ok("typing while live voice listens stops the microphone and turns live voice off",
           (await of("cancel")).length === cancels + 1 && await talk.getAttribute("aria-pressed") === "false" &&
           await input.inputValue() === "직접 쓸게요");
-        await answer("listen", 204, null);
+        await answer("listen", 200, { text: "늦게 들린 말" });
+        ok("an utterance heard after live voice ended is dropped, not sent or written in",
+          (await actions("send")).length === 1 && await input.inputValue() === "직접 쓸게요");
         await editor.locator(".work-send").click();
         await answer(endpoint, 200, { ...assistant, key: "k3" });
         await turn("k3", 4, [{ role: "user", text: "직접 쓸게요" }, { role: "assistant", text: "알겠습니다." }]);
@@ -2434,6 +2456,40 @@ export async function testPhonePage(browser, ok) {
         ok("the switch turns live voice off at once and nothing heard is sent",
           (await of("cancel")).length === cancels + 2 && await talk.getAttribute("aria-pressed") === "false" &&
           (await actions("send")).length === 2 && !phone.faults.length, phone.faults.join("\n"));
+      } finally { await phone.close(); }
+    });
+
+    await scene(ok, "a PC out of reach mid-reply ends live voice, and nothing is read or heard when it returns", async () => {
+      const phone = await appPhone(browser, { bundle });
+      const { page, answer, sent } = phone;
+      const endpoint = "/api/assistant";
+      const assistant = { key: "o1", scope: "chat-o", agent: "first", providers: [{ id: "first", name: "First" }] };
+      const board = { ...listOf(NOW, false, []), workVersion: 2, assistant };
+      const of = async (path) => (await sent()).filter((m) => m.path === path);
+      const talk = page.locator(".work-live-voice");
+      const turn = (key, next, events, status) =>
+        answer(endpoint, 200, { ...assistant, key, page: { next, events, status, skipped: false, live: "" } });
+      try {
+        await answer("/api/status", 200, { name: "PC" });
+        await answer("/api/panes", 200, board);
+        await page.locator(".work-nav button").last().click();
+        await answer(endpoint, 200, { ...assistant, page: null });
+        await talk.click();
+        await page.locator(".work-sheet .work-primary").click();
+        await answer("listen", 200, { text: "날씨 알려 줘" });
+        await answer(endpoint, 200, { ...assistant, key: "o2" });
+        await turn("o2", 1, [{ role: "user", text: "날씨 알려 줘" }], "working");
+        await page.clock.runFor(5000);
+        await answer("/api/panes", 503, null);
+        await turn("o2", 1, [], "working");
+        await page.clock.runFor(250);
+        ok("live voice ends once the PC is out of reach", await talk.getAttribute("aria-pressed") === "false");
+        await page.clock.runFor(5000);
+        await answer("/api/panes", 200, board);
+        await turn("o1", 2, [{ role: "assistant", text: "오늘은 맑습니다." }], "idle");
+        ok("the reply that arrives after the PC returns is shown but not read aloud, and the microphone stays off",
+          (await page.locator(".work-private .work-log").innerText()).includes("오늘은 맑습니다.") &&
+          !(await of("speak")).length && (await of("listen")).length === 1 && !phone.faults.length, phone.faults.join("\n"));
       } finally { await phone.close(); }
     });
 
@@ -2471,8 +2527,8 @@ export async function testPhonePage(browser, ok) {
             await phone.answer("/api/assistant", 200, { ...assistant, page: null });
             const fit = await phone.page.evaluate(() => {
               const pane = document.querySelector(".work-private");
-              const boxes = [...pane.querySelectorAll("header .work-icon, .work-live-voice, .work-editor button")]
-                .map((one) => one.getBoundingClientRect());
+              const boxes = [...pane.querySelectorAll("header .work-icon, .work-editor button")]
+                .filter((one) => one.getClientRects().length).map((one) => one.getBoundingClientRect());
               return {
                 wide: document.scrollingElement.scrollWidth, pane: pane.scrollWidth - pane.clientWidth,
                 inside: boxes.every((box) => box.left >= 0 && box.right <= innerWidth),
@@ -2480,6 +2536,9 @@ export async function testPhonePage(browser, ok) {
                 talk: document.querySelector(".work-live-voice")?.getClientRects().length === 1,
               };
             });
+            if (process.env.PHONE_SHOTS && locale === "ko-KR") {
+              await phone.page.screenshot({ path: join(process.env.PHONE_SHOTS, `phone-live-voice-off-${colorScheme}.png`) });
+            }
             if (fit.wide > 320 || fit.pane > 0 || !fit.inside || !fit.tall || !fit.talk || phone.faults.length) {
               misfits.push({ locale, colorScheme, ...fit, faults: phone.faults });
             }
