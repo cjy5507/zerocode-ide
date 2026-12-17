@@ -25093,6 +25093,39 @@ pub(crate) mod computer_desktop_wait {
         );
     }
 
+    fn run_real_batch(command: &ComputerCommand) -> zerocode_hookd::TeamAnswer {
+        let _policy = crate::computer_use::input_policy::enter(
+            crate::computer_use::input_policy::InputPolicy::SharedDesktop,
+        );
+        run_batch(command, answer_computer_command, || true)
+    }
+
+    fn chrome_list_apps() -> serde_json::Value {
+        serde_json::json!({
+            "apps": [{
+                "name": "Google Chrome",
+                "bundleId": "com.google.Chrome",
+                "pid": 4242,
+                "isRunning": true
+            }],
+            "named": true
+        })
+    }
+
+    fn preflight_helper_reply(
+        method: &str,
+    ) -> Option<Result<serde_json::Value, crate::computer_use::ComputerUseError>> {
+        match method {
+            "listApps" => Some(Ok(chrome_list_apps())),
+            "status" => Some(Ok(serde_json::json!({ "stopped": false }))),
+            "eyeChanges" => Some(Err(crate::computer_use::ComputerUseError::new(
+                zerocode_core::computer_use_protocol::error_code::UNSUPPORTED_CAPABILITY,
+                "no eye stream in fixture",
+            ))),
+            _ => None,
+        }
+    }
+
     #[test]
     fn batch_unverified_value_mismatch_before_return_halts_across_waits_and_allows_unrelated_or_verified()
      {
@@ -25385,6 +25418,9 @@ pub(crate) mod computer_desktop_wait {
         let recorded = std::rc::Rc::clone(&helper_calls);
         let proof_copy = pin_proof(41, &digest);
         let _helper = crate::computer_use::test_helper::stand(move |method, params| {
+            if let Some(reply) = preflight_helper_reply(method) {
+                return reply;
+            }
             recorded
                 .borrow_mut()
                 .push((method.to_string(), params.clone()));
@@ -25429,13 +25465,12 @@ pub(crate) mod computer_desktop_wait {
                 "Return"
             ],
         ]));
-        let verified_ans = answer_computer_command(&[
-            "batch".into(),
-            "--commands".into(),
-            unmarked_batch.params["commands"].to_string(),
-            "--json".into(),
-        ]);
-        assert_eq!(verified_ans.exit_code, 0, "{}", verified_ans.stdout);
+        let verified_ans = run_real_batch(&unmarked_batch);
+        assert_eq!(
+            verified_ans.exit_code, 0,
+            "stdout={} stderr={}",
+            verified_ans.stdout, verified_ans.stderr
+        );
         let sent = helper_calls.borrow();
         assert_eq!(sent.len(), 2);
         assert_eq!(sent[0].0, "typeText");
@@ -25466,12 +25501,7 @@ pub(crate) mod computer_desktop_wait {
         // Older unsupported helper (guardedKeyDelivery=false) must fail closed and never send pressKey.
         helper_calls.borrow_mut().clear();
         crate::computer_use::test_helper::set_guarded_key_delivery(false);
-        let unsupported_ans = answer_computer_command(&[
-            "batch".into(),
-            "--commands".into(),
-            unmarked_batch.params["commands"].to_string(),
-            "--json".into(),
-        ]);
+        let unsupported_ans = run_real_batch(&unmarked_batch);
         assert_ne!(unsupported_ans.exit_code, 0);
         let unsupported_sent = helper_calls.borrow();
         assert_eq!(
@@ -25485,8 +25515,11 @@ pub(crate) mod computer_desktop_wait {
 
         // Refused guarded pressKey (e.g. focus_changed in helper) preserves partial result of step 1.
         let focus_fail_proof = pin_proof(41, &digest);
-        let _focus_fail_helper =
-            crate::computer_use::test_helper::stand(move |method, _| match method {
+        let _focus_fail_helper = crate::computer_use::test_helper::stand(move |method, _| {
+            if let Some(reply) = preflight_helper_reply(method) {
+                return reply;
+            }
+            match method {
                 "typeText" => Ok(serde_json::json!({
                     "action": {
                         "path": "accessibility",
@@ -25501,13 +25534,9 @@ pub(crate) mod computer_desktop_wait {
                     "focus changed during final value verification; no key was sent",
                 )),
                 other => panic!("unexpected helper method {other}"),
-            });
-        let focus_fail_ans = answer_computer_command(&[
-            "batch".into(),
-            "--commands".into(),
-            unmarked_batch.params["commands"].to_string(),
-            "--json".into(),
-        ]);
+            }
+        });
+        let focus_fail_ans = run_real_batch(&unmarked_batch);
         assert_ne!(focus_fail_ans.exit_code, 0);
         let focus_fail_env = envelope(&focus_fail_ans);
         assert_eq!(focus_fail_env["result"]["ran"], 2);
@@ -25521,6 +25550,9 @@ pub(crate) mod computer_desktop_wait {
         let type_only_log = std::rc::Rc::clone(&type_only_calls);
         let type_only_proof = pin_proof(41, &digest);
         let _type_only_helper = crate::computer_use::test_helper::stand(move |method, _| {
+            if let Some(reply) = preflight_helper_reply(method) {
+                return reply;
+            }
             type_only_log.borrow_mut().push(method.to_string());
             Ok(serde_json::json!({
                 "action": {"path": "accessibility", "delivery": "delivered_verified", "targetWindowId": 41, "verification": {"state": "verified"}},
@@ -25536,13 +25568,12 @@ pub(crate) mod computer_desktop_wait {
             "--text",
             "secret-query"
         ]]));
-        let type_only_ans = answer_computer_command(&[
-            "batch".into(),
-            "--commands".into(),
-            type_only_batch.params["commands"].to_string(),
-            "--json".into(),
-        ]);
-        assert_eq!(type_only_ans.exit_code, 0);
+        let type_only_ans = run_real_batch(&type_only_batch);
+        assert_eq!(
+            type_only_ans.exit_code, 0,
+            "stdout={} stderr={}",
+            type_only_ans.stdout, type_only_ans.stderr
+        );
         assert_eq!(*type_only_calls.borrow(), vec!["typeText"]);
         drop(_type_only_helper);
 
@@ -25553,6 +25584,9 @@ pub(crate) mod computer_desktop_wait {
         ));
         let sv_log = std::rc::Rc::clone(&sv_calls);
         let _sv_helper = crate::computer_use::test_helper::stand(move |method, params| {
+            if let Some(reply) = preflight_helper_reply(method) {
+                return reply;
+            }
             sv_log
                 .borrow_mut()
                 .push((method.to_string(), params.clone()));
@@ -25585,7 +25619,11 @@ pub(crate) mod computer_desktop_wait {
             "hello".into(),
             "--json".into(),
         ]);
-        assert_eq!(sv_ans.exit_code, 0, "{}", sv_ans.stderr);
+        assert_eq!(
+            sv_ans.exit_code, 0,
+            "stdout={} stderr={}",
+            sv_ans.stdout, sv_ans.stderr
+        );
         assert_eq!(
             sv_cmd.method,
             zerocode_core::computer_use::ComputerMethod::SetValue
@@ -25650,7 +25688,15 @@ pub(crate) mod computer_desktop_wait {
                     "secret-query"
                 ],
                 ["wait", "--ms", "50"],
-                ["wait-for", "--app", "Chrome", "--text", "secret-query"],
+                [
+                    "wait-for",
+                    "--app",
+                    "Chrome",
+                    "--text",
+                    "secret-query",
+                    "--timeout-ms",
+                    "50"
+                ],
                 submit_step,
             ]));
             let mut ran_steps = Vec::new();
@@ -25805,6 +25851,9 @@ pub(crate) mod computer_desktop_wait {
             ));
             let log = std::rc::Rc::clone(&calls);
             let _helper = crate::computer_use::test_helper::stand(move |method, params| {
+                if let Some(reply) = preflight_helper_reply(method) {
+                    return reply;
+                }
                 log.borrow_mut().push((method.to_string(), params.clone()));
                 Ok(serde_json::json!({
                     "action": {
@@ -25816,13 +25865,12 @@ pub(crate) mod computer_desktop_wait {
                 }))
             });
             let cmd = batch_of(&steps);
-            let ans = answer_computer_command(&[
-                "batch".into(),
-                "--commands".into(),
-                cmd.params["commands"].to_string(),
-                "--json".into(),
-            ]);
-            assert_eq!(ans.exit_code, 0, "{}", ans.stdout);
+            let ans = run_real_batch(&cmd);
+            assert_eq!(
+                ans.exit_code, 0,
+                "stdout={} stderr={}",
+                ans.stdout, ans.stderr
+            );
             let recorded = calls.borrow();
             assert_eq!(recorded[0].0, "typeText");
             assert!(
@@ -25912,6 +25960,9 @@ pub(crate) mod computer_desktop_wait {
         let click_log = std::rc::Rc::clone(&click_calls);
         let click_proof = pin_proof(41, &digest);
         let _click_helper = crate::computer_use::test_helper::stand(move |method, _| {
+            if let Some(reply) = preflight_helper_reply(method) {
+                return reply;
+            }
             click_log.borrow_mut().push(method.to_string());
             match method {
                 "typeText" => Ok(serde_json::json!({
@@ -25963,12 +26014,7 @@ pub(crate) mod computer_desktop_wait {
                 "Return"
             ],
         ]));
-        let click_ans = answer_computer_command(&[
-            "batch".into(),
-            "--commands".into(),
-            click_batch.params["commands"].to_string(),
-            "--json".into(),
-        ]);
+        let click_ans = run_real_batch(&click_batch);
         assert_ne!(click_ans.exit_code, 0);
         let click_env = envelope(&click_ans);
         assert_eq!(click_env["result"]["ran"], 2);
@@ -25990,6 +26036,9 @@ pub(crate) mod computer_desktop_wait {
         let enter_log = std::rc::Rc::clone(&enter_calls);
         let enter_proof = pin_proof(41, &digest);
         let _enter_helper = crate::computer_use::test_helper::stand(move |method, params| {
+            if let Some(reply) = preflight_helper_reply(method) {
+                return reply;
+            }
             enter_log
                 .borrow_mut()
                 .push((method.to_string(), params.clone()));
@@ -26045,13 +26094,12 @@ pub(crate) mod computer_desktop_wait {
                 "Return"
             ],
         ]));
-        let enter_ans = answer_computer_command(&[
-            "batch".into(),
-            "--commands".into(),
-            enter_batch.params["commands"].to_string(),
-            "--json".into(),
-        ]);
-        assert_ne!(enter_ans.exit_code, 0, "{}", enter_ans.stdout);
+        let enter_ans = run_real_batch(&enter_batch);
+        assert_ne!(
+            enter_ans.exit_code, 0,
+            "stdout={} stderr={}",
+            enter_ans.stdout, enter_ans.stderr
+        );
         let enter_env = envelope(&enter_ans);
         assert_eq!(enter_env["result"]["ran"], 3);
         assert_eq!(enter_env["result"]["refusedAt"], 4);
@@ -26153,6 +26201,9 @@ pub(crate) mod computer_desktop_wait {
         let mod_log = std::rc::Rc::clone(&mod_calls);
         let mod_proof = pin_proof(41, &digest);
         let _mod_helper = crate::computer_use::test_helper::stand(move |method, params| {
+            if let Some(reply) = preflight_helper_reply(method) {
+                return reply;
+            }
             mod_log.borrow_mut().push(method.to_string());
             Ok(match method {
                 "typeText" => serde_json::json!({
@@ -26238,12 +26289,7 @@ pub(crate) mod computer_desktop_wait {
                 "Cmd+Return"
             ],
         ]));
-        let mod_ans = answer_computer_command(&[
-            "batch".into(),
-            "--commands".into(),
-            mod_batch.params["commands"].to_string(),
-            "--json".into(),
-        ]);
+        let mod_ans = run_real_batch(&mod_batch);
         assert_ne!(mod_ans.exit_code, 0);
         let mod_env = envelope(&mod_ans);
         assert_eq!(mod_env["result"]["ran"], 5);
@@ -26289,12 +26335,7 @@ pub(crate) mod computer_desktop_wait {
                 "Cmd+Return"
             ],
         ]));
-        let wait_mod_ans = answer_computer_command(&[
-            "batch".into(),
-            "--commands".into(),
-            wait_mod_batch.params["commands"].to_string(),
-            "--json".into(),
-        ]);
+        let wait_mod_ans = run_real_batch(&wait_mod_batch);
         assert_ne!(wait_mod_ans.exit_code, 0);
         let wait_mod_env = envelope(&wait_mod_ans);
         assert_eq!(wait_mod_env["result"]["ran"], 4);
@@ -26316,6 +26357,9 @@ pub(crate) mod computer_desktop_wait {
         let second_proof = pin_proof(41, &reauth_digest);
         let edit_count = std::cell::Cell::new(0);
         let _reauth_helper = crate::computer_use::test_helper::stand(move |method, params| {
+            if let Some(reply) = preflight_helper_reply(method) {
+                return reply;
+            }
             reauth_log
                 .borrow_mut()
                 .push((method.to_string(), params.clone()));
@@ -26389,13 +26433,12 @@ pub(crate) mod computer_desktop_wait {
                 "Return"
             ],
         ]));
-        let reauth_ans = answer_computer_command(&[
-            "batch".into(),
-            "--commands".into(),
-            reauth_batch.params["commands"].to_string(),
-            "--json".into(),
-        ]);
-        assert_eq!(reauth_ans.exit_code, 0, "{}", reauth_ans.stdout);
+        let reauth_ans = run_real_batch(&reauth_batch);
+        assert_eq!(
+            reauth_ans.exit_code, 0,
+            "stdout={} stderr={}",
+            reauth_ans.stdout, reauth_ans.stderr
+        );
         let reauth_sent = reauth_calls.borrow();
         assert_eq!(reauth_sent.len(), 4);
         assert_eq!(reauth_sent[1].1["expectedValueSha256"], digest);
@@ -26417,6 +26460,9 @@ pub(crate) mod computer_desktop_wait {
         let scope_log = std::rc::Rc::clone(&scope_calls);
         let scope_proof = pin_proof(41, &digest);
         let _scope_helper = crate::computer_use::test_helper::stand(move |method, params| {
+            if let Some(reply) = preflight_helper_reply(method) {
+                return reply;
+            }
             scope_log
                 .borrow_mut()
                 .push((method.to_string(), params.clone()));
@@ -26469,13 +26515,12 @@ pub(crate) mod computer_desktop_wait {
                 "Return"
             ],
         ]));
-        let other_window_ans = answer_computer_command(&[
-            "batch".into(),
-            "--commands".into(),
-            other_window_batch.params["commands"].to_string(),
-            "--json".into(),
-        ]);
-        assert_eq!(other_window_ans.exit_code, 0, "{}", other_window_ans.stdout);
+        let other_window_ans = run_real_batch(&other_window_batch);
+        assert_eq!(
+            other_window_ans.exit_code, 0,
+            "stdout={} stderr={}",
+            other_window_ans.stdout, other_window_ans.stderr
+        );
         {
             let sent = scope_calls.borrow();
             assert_eq!(sent.len(), 3);
@@ -26513,13 +26558,12 @@ pub(crate) mod computer_desktop_wait {
                 "Cmd+A"
             ],
         ]));
-        let unrelated_ans = answer_computer_command(&[
-            "batch".into(),
-            "--commands".into(),
-            unrelated_key_batch.params["commands"].to_string(),
-            "--json".into(),
-        ]);
-        assert_eq!(unrelated_ans.exit_code, 0, "{}", unrelated_ans.stdout);
+        let unrelated_ans = run_real_batch(&unrelated_key_batch);
+        assert_eq!(
+            unrelated_ans.exit_code, 0,
+            "stdout={} stderr={}",
+            unrelated_ans.stdout, unrelated_ans.stderr
+        );
         assert_eq!(scope_calls.borrow().len(), 3);
 
         scope_calls.borrow_mut().clear();
@@ -26532,13 +26576,12 @@ pub(crate) mod computer_desktop_wait {
             "--key",
             "Enter"
         ],]));
-        let standalone_ans = answer_computer_command(&[
-            "batch".into(),
-            "--commands".into(),
-            standalone_batch.params["commands"].to_string(),
-            "--json".into(),
-        ]);
-        assert_eq!(standalone_ans.exit_code, 0, "{}", standalone_ans.stdout);
+        let standalone_ans = run_real_batch(&standalone_batch);
+        assert_eq!(
+            standalone_ans.exit_code, 0,
+            "stdout={} stderr={}",
+            standalone_ans.stdout, standalone_ans.stderr
+        );
         assert_eq!(scope_calls.borrow().len(), 1);
         drop(_scope_helper);
 
@@ -26601,6 +26644,9 @@ pub(crate) mod computer_desktop_wait {
             let log = std::rc::Rc::clone(&calls);
             let proof_copy = proof.clone();
             let _helper = crate::computer_use::test_helper::stand(move |method, _| {
+                if let Some(reply) = preflight_helper_reply(method) {
+                    return reply;
+                }
                 log.borrow_mut().push(method.to_string());
                 match method {
                     "typeText" => {
@@ -26643,12 +26689,7 @@ pub(crate) mod computer_desktop_wait {
                     "Return"
                 ],
             ]));
-            let ans = answer_computer_command(&[
-                "batch".into(),
-                "--commands".into(),
-                cmd.params["commands"].to_string(),
-                "--json".into(),
-            ]);
+            let ans = run_real_batch(&cmd);
             assert_ne!(ans.exit_code, 0, "{label}");
             let env = envelope(&ans);
             assert_eq!(env["result"]["ran"], 1, "{label}");
