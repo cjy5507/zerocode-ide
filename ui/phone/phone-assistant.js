@@ -199,7 +199,9 @@ self.phoneAssistant = function phoneAssistant(context) {
   }
 
   async function select(agent) {
-    if (pending || !binding || (isOffline() && !String(agent).startsWith("direct:"))) return;
+    // The phone's own conversation starts and ends on the phone, the PC away.
+    const local = String(agent).startsWith("direct:") || agent === null && !!binding?.direct;
+    if (pending || !binding || (isOffline() && !local)) return;
     dismiss();
     const start = generation;
     pending = true;

@@ -654,10 +654,11 @@ body {
   align-items: center;
   box-shadow: none;
 }
-/* A task's own header names the task, so the PC's bar steps aside there;
- * the stop brings it back whenever it may be pressed. On its own: a browser
- * without :has() drops only this rule. */
-body.work-mode:has(.work-detail):has(#phone-cu[hidden]) .phone-bar { display: none; }
+/* A task's own header names the task, and the assistant's names it, so the
+ * PC's bar steps aside in both; the stop brings back only itself whenever it
+ * may be pressed. On their own: a browser without :has() drops only these. */
+body.work-mode:has(:is(.work-detail, .work-private)):has(#phone-cu[hidden]) .phone-bar { display: none; }
+body.work-mode:has(:is(.work-detail, .work-private)) .phone-machine { display: none; }
 .work-mode .phone-title, .work-mode .phone-updated { display: none; }
 .work-mode .phone-machine {
   justify-content: flex-start;
@@ -746,13 +747,22 @@ body.work-mode:has(.work-detail):has(#phone-cu[hidden]) .phone-bar { display: no
   border-radius: var(--radius);
 }
 .work-line > .work-icon:last-child { justify-content: flex-end; }
+/* A 36px track drawn inside the 44px row the targets keep. */
 .work-tabs {
   flex: none;
   gap: 0;
+  position: relative;
+  isolation: isolate;
+  border-radius: var(--radius-pill);
+  overflow: hidden;
+}
+.work-tabs::before {
+  content: "";
+  position: absolute;
+  inset: var(--space-1) 0;
+  z-index: -1;
   border-radius: var(--radius-pill);
   background: var(--work-track);
-  margin-top: var(--space-1);
-  overflow: hidden;
 }
 .work-tabs button {
   flex: 1 1 0;
@@ -764,10 +774,14 @@ body.work-mode:has(.work-detail):has(#phone-cu[hidden]) .phone-bar { display: no
   padding-inline: var(--space-3);
 }
 /* The chosen segment is a pill inset in the track, inside a 44px target. */
-.work-tabs button[aria-pressed="true"] {
-  color: var(--ink-chalk);
+.work-tabs button[aria-pressed="true"] { position: relative; color: var(--ink-chalk); }
+.work-tabs button[aria-pressed="true"]::before {
+  content: "";
+  position: absolute;
+  inset: 7px 3px;
+  z-index: -1;
+  border-radius: var(--radius-pill);
   background: var(--surface-deck);
-  box-shadow: inset 0 0 0 3px var(--work-track);
 }
 .work-source {
   margin-left: auto;
@@ -922,7 +936,7 @@ body.work-mode:has(.work-detail):has(#phone-cu[hidden]) .phone-bar { display: no
 .work-info { font: var(--type-copy-13); color: var(--ink-mist); }
 .work-back, .work-link { font: var(--type-heading-14); }
 .work-links { flex-wrap: wrap; flex: none; max-height: calc(2 * var(--work-hit)); }
-.work-head { flex: none; justify-content: flex-start; gap: var(--space-1); min-height: 52px; }
+.work-head { flex: none; justify-content: flex-start; gap: var(--space-1); min-height: var(--work-hit); }
 .work-head .work-back { width: var(--work-hit); justify-content: flex-start; }
 .work-headline {
   position: relative;
@@ -954,6 +968,17 @@ body.work-mode:has(.work-detail):has(#phone-cu[hidden]) .phone-bar { display: no
 .work-head .work-meta > :not(:last-child) { flex: none; white-space: nowrap; }
 .work-head .work-meta > span:last-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .work-detail .work-head .work-meta .work-symbol { --mark: var(--space-4); }
+/* Folded, the header is one row: the title and its state's dot. The rest of
+ * what is known stays readable to a screen reader and opens with the title. */
+.work-detail[data-expanded="false"] .work-headline { grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: var(--space-2); }
+.work-detail[data-expanded="false"] .work-head .work-state { width: var(--space-3); overflow: hidden; }
+.work-detail[data-expanded="false"] .work-head .work-meta > :not(.work-state) {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  clip-path: inset(50%);
+  overflow: hidden;
+}
 .work-detail[data-expanded="true"] .work-title { white-space: normal; }
 .work-detail[data-expanded="true"] .work-head .work-meta { flex-wrap: wrap; }
 .work-detail[data-expanded="true"] .work-head .work-meta > span:last-child { white-space: normal; }
@@ -1084,13 +1109,14 @@ body.work-mode:has(.work-detail):has(#phone-cu[hidden]) .phone-bar { display: no
   border: var(--work-keyline);
   background: var(--work-panel);
 }
+/* One slim row; focus darkens its keyline rather than ringing a box round it. */
 .work-editor {
-  padding: var(--space-1);
+  padding: 2px;
   gap: var(--space-1);
   border-radius: 26px;
   background: var(--surface-deck);
 }
-.work-editor:focus-within { outline: var(--focus-ring); outline-offset: calc(-1 * var(--focus-ring-offset)); }
+.work-editor:focus-within { border-color: var(--ink-mist); }
 .work-editor .work-entry:focus-visible { outline: none; }
 .work-editor .work-send { border-radius: var(--radius-pill); }
 .work-editor .work-entry { min-width: 0; flex: 1; padding-inline: var(--space-1); border: 0; }
@@ -1181,12 +1207,13 @@ body.work-mode:has(.work-detail):has(#phone-cu[hidden]) .phone-bar { display: no
   display: grid;
   place-items: center;
   margin: var(--space-1) auto var(--space-4);
-  color: var(--signal-you-ink);
+  color: var(--ink-chalk);
 }
+/* The resting mark is ink and stone: colour is kept for listening, speaking and errors. */
 .work-orb path:first-child { transform-origin: center; transform: scale(.28); }
 .work-orb path:not(:first-child) { stroke-width: .15; opacity: .55; }
-.work-orb path:nth-child(3n) { stroke: var(--syntax-type); }
-.work-orb path:nth-child(3n+2) { stroke: var(--blue-700); }
+.work-orb path:nth-child(3n) { stroke: var(--ink-mist); }
+.work-orb path:nth-child(3n+2) { stroke: var(--surface-well); }
 .work-voice {
   margin-top: var(--work-gap);
   background: var(--work-track);
@@ -1211,19 +1238,17 @@ body.work-mode:has(.work-detail):has(#phone-cu[hidden]) .phone-bar { display: no
 .work-sheet textarea { resize: vertical; }
 .work-sheet .work-sub { margin-block: var(--space-2); }
 .work-choice svg:first-child { color: var(--ink-chalk); }
-/* The keyboard is up: the tabs and hints fold away, the edges tighten, and
-   the composer stands as a card of two rows, the words above its buttons. */
-body.kb-open :is(.work-tabs, .work-suggestions) { display: none; }
-body.kb-open .work-head { min-height: var(--work-hit); }
+/* The keyboard is up: the tabs, the hints, the dock and an empty page's mark
+   fold away, the edges tighten, and the composer stays one row. While words
+   are typed to this conversation, the line naming it folds too; any other
+   place an order goes, or none chosen yet, stays in sight. */
+body.kb-open :is(.work-tabs, .work-suggestions, .work-nav, .work-greeting .work-orb) { display: none; }
 body.kb-open .work-compose { padding-bottom: var(--space-1); }
-body.kb-open .work-editor { flex-wrap: wrap; border-radius: 20px; }
-body.kb-open .work-editor > .work-entry { order: -1; flex: 1 1 100%; }
-body.kb-open .work-editor > .work-entry + * { margin-inline-start: auto; }
+body.kb-open .work-compose:has(.work-entry:focus):has(option[value="follow"]:checked) .work-target-row { display: none; }
 @media (max-width: 360px), (max-height: 610px) {
   .work-mode { --work-gap: var(--space-3); }
   .work-mode .work-heading { font: var(--type-heading-20); }
   .work-links { max-height: var(--work-hit); }
-  .work-tabs { margin-top: 0; }
 }
 @media (max-height: 420px) {
   .work-mode .phone-bar { padding-block: 0; }

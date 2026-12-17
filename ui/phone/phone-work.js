@@ -261,7 +261,8 @@ self.phoneWork = function phoneWork(context) {
     }, "down", true);
     down.hidden = true;
     const paint = (bottom) => {
-      down.hidden = bottom;
+      // A greeting the keyboard leaves no room for is nothing to go down to.
+      down.hidden = bottom || !log.querySelector(".work-message, details");
       const words = unread ? t("work.unread", { n: unread }) : "";
       if ((down.dataset.count ?? "") === words) return;
       down.dataset.count = words;
@@ -269,7 +270,11 @@ self.phoneWork = function phoneWork(context) {
       down.setAttribute("aria-label", words || t("work.new"));
     };
     let held = true;
+    let height = 0;
     log.addEventListener("scroll", () => {
+      // A scroll that arrives with a new size is the browser clamping to
+      // it, not the person: the resize below decides.
+      if (log.clientHeight !== height) return;
       const bottom = atBottom(log);
       held = bottom;
       if (bottom) unread = 0;
@@ -277,7 +282,9 @@ self.phoneWork = function phoneWork(context) {
     }, { passive: true });
     // The keyboard or a folded bar shrinks the log: a reader at its end stays there.
     new ResizeObserver(() => {
+      height = log.clientHeight;
       if (held) log.scrollTop = log.scrollHeight;
+      paint(atBottom(log));
     }).observe(log);
     return {
       down,
@@ -517,21 +524,32 @@ self.phoneWork = function phoneWork(context) {
     } else if (mode !== tab && (tab === "assistant" || tab === "list")) go(tab);
   };
 
-  // The keyboard is up while a field has focus and the screen has shrunk: the
-  // page folds what it can spare. It unfolds only once the screen grows back,
-  // so a tap that closes the keyboard still lands where it was aimed.
+  // The keyboard is up while the composer's field has focus, or any field has
+  // focus and the screen has shrunk: the page folds what it can spare. The
+  // app's frame may shrink the page with the keyboard, so the composer does
+  // not wait for a shrink, and a button of the composer holds the fold its
+  // field opened. Left while the screen is still short, the page unfolds only
+  // once it grows back, so a tap that closes the keyboard lands where aimed.
   const typing = (target) => target instanceof HTMLTextAreaElement ||
     (target instanceof HTMLInputElement && !["checkbox", "radio", "button"].includes(target.type));
   let width = 0;
   let full = 0;
-  const keyboard = () => {
+  const keyboard = (event) => {
     const height = self.visualViewport?.height ?? innerHeight;
     if (innerWidth !== width || height > full) [width, full] = [innerWidth, height];
-    document.body.classList.toggle("kb-open", typing(document.activeElement) && height < full * 0.85);
+    const shrunk = height < full * 0.85;
+    const leaving = event?.type === "focusout";
+    const field = leaving ? event.relatedTarget : document.activeElement;
+    const composer = !!field?.closest?.(".work-editor") && (typing(field) ||
+      !!event?.type.startsWith("focus") && document.body.classList.contains("kb-open"));
+    const open = composer || typing(field) && shrunk;
+    if (leaving && !open && shrunk) return;
+    document.body.classList.toggle("kb-open", open);
   };
   self.visualViewport?.addEventListener("resize", keyboard);
   addEventListener("resize", keyboard);
   document.addEventListener("focusin", keyboard);
+  document.addEventListener("focusout", keyboard);
   keyboard();
 
   function update(answer, wanted) {
@@ -901,7 +919,7 @@ self.phoneWork = function phoneWork(context) {
       }));
     }
     flow.controls.replaceChildren(node("div", "work-compose",
-      node("div", "work-line", destination, help), editor, note, suggestions));
+      node("div", "work-line work-target-row", destination, help), editor, note, suggestions));
 
     function deliver() {
       if (draft.sending || send.disabled || isOffline()) return;

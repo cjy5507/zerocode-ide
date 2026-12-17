@@ -2415,9 +2415,16 @@ export async function testPhonePage(browser, ok) {
             icons.icon <= icons.head + 0.5, JSON.stringify({ rails, icons }));
           const input = page.locator(".work-detail .work-editor input");
           await input.focus();
-          const unmoved = await page.evaluate(() => document.body.classList.contains("kb-open"));
-          await page.setViewportSize({ width: viewport.width, height: Math.round(viewport.height * 0.55) });
-          await page.waitForFunction(() => document.body.classList.contains("kb-open"));
+          // The app's frame shrinks the page with the keyboard, so the
+          // composer's focus folds the page before any shrink is seen.
+          const unmoved = await page.evaluate(() =>
+            document.body.classList.contains("kb-open") && visualViewport.height === innerHeight);
+          const short = Math.round(viewport.height * 0.55);
+          await page.setViewportSize({ width: viewport.width, height: short });
+          await page.waitForFunction((tall) => {
+            const scroller = document.querySelector(".work-detail .work-log");
+            return innerHeight === tall && scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop <= 1;
+          }, short, { timeout: 3000 }).catch(() => {});
           await shot("keyboard");
           const open = await page.evaluate(() => {
             const scroller = document.querySelector(".work-detail .work-log");
@@ -2431,8 +2438,8 @@ export async function testPhonePage(browser, ok) {
             };
           });
           const typed = await fits();
-          ok(`the keyboard rising under the composer folds the tabs and hints away, keeps the last line in view, offers Send, rings the pill alone and stays inside the screen (${at})`,
-            !unmoved && open.kb && open.tabs === "none" && open.hints === "none" && open.gap <= 1 && open.key === "send" && open.ring === "none" &&
+          ok(`focus on the composer folds the tabs and hints away with no shrink seen, and the keyboard rising keeps the last line in view, offers Send, rings the pill alone and stays inside the screen (${at})`,
+            unmoved && open.kb && open.tabs === "none" && open.hints === "none" && open.gap <= 1 && open.key === "send" && open.ring === "none" &&
             typed.doc <= typed.wide && typed.body <= typed.wide, JSON.stringify({ unmoved, ...open, typed }));
           await input.blur();
           const held = await page.evaluate(() => document.body.classList.contains("kb-open"));
@@ -2538,6 +2545,56 @@ export async function testPhonePage(browser, ok) {
         await down.click();
         ok("the assistant's way down lands on the newest turn and hides", await log.evaluate((el) =>
           el.scrollHeight - el.clientHeight - el.scrollTop < 2) && await down.isHidden() && !phone.faults.length, phone.faults.join("\n"));
+      } finally { await phone.close(); }
+    });
+
+    await scene(ok, "with the keyboard up at 390×500, one header row and one slim composer leave the log over 340px, in a task and in an empty assistant", async () => {
+      const phone = await appPhone(browser, { bundle, viewport: { width: 390, height: 500 } });
+      const { page, answer } = phone;
+      const pane = { ...keyed(running(12)), review: { title: "빌드 캐시 고치기", latest: "", seat: "work-term-12", at: NOW, model: "claude-opus-5-5" } };
+      const assistant = { key: "c1", scope: "chat-c", agent: "first", providers: [{ id: "first", name: "First" }] };
+      const measure = (where) => page.evaluate((scope) => {
+        const height = (one) => Math.round(document.querySelector(`${scope} ${one}`)?.getBoundingClientRect().height ?? 0);
+        const drawn = (one) => !!document.querySelector(one)?.getClientRects().length;
+        return {
+          kb: document.body.classList.contains("kb-open"), same: visualViewport.height === innerHeight,
+          log: height(".work-log"), editor: height(".work-editor"), head: height(".work-head"),
+          nav: drawn(".work-nav"), row: drawn(".work-target-row"), machine: drawn("#phone-machine"),
+        };
+      }, where);
+      try {
+        await answer("/api/status", 200, { name: "PC" });
+        await answer("/api/panes", 200, { ...instructList(NOW, [pane]), workVersion: 2, canReview: true, assistant });
+        await page.locator(".work-card").first().click();
+        await answer("/api/panes/history", 200, { seat: pane.review.seat, page: { events: [
+          { role: "user", text: "캐시를 고쳐 줘", at: NOW }, { role: "assistant", text: "고쳤습니다.", at: NOW },
+        ], live: [], start: 0, next: 2, more: false, folded: false } });
+        const rest = { ...await measure(".work-detail"), meta: await page.locator(".work-detail .work-meta").innerText() };
+        await page.locator(".work-detail .work-editor input").focus();
+        const typing = await measure(".work-detail");
+        ok("in a task the header is one row that keeps its details for a screen reader, and focus on the composer, with no shrink, folds the page to leave the log over 340px above one slim row",
+          rest.head <= 48 && rest.editor < 64 && rest.row && !rest.machine && rest.meta.includes("claude-opus-5-5") && rest.meta.includes("site-12") &&
+          typing.kb && typing.same && typing.log >= 340 && typing.editor < 64 && !typing.row && !typing.machine,
+          JSON.stringify({ rest, typing }));
+        await page.locator(".work-detail .work-editor input").blur();
+        ok("leaving the composer with no shrink unfolds the page", !(await measure(".work-detail")).kb);
+        await page.locator(".work-back").click();
+        await page.locator(".work-nav button").last().click();
+        await answer("/api/assistant", 200, { ...assistant, page: null });
+        await page.locator(".work-private .work-editor input").focus();
+        const empty = await measure(".work-private");
+        const down = await page.locator(".work-private .work-log").evaluate((log) => {
+          // A greeting taller than the room the keyboard leaves, scrolled to its top.
+          log.style.paddingBottom = "600px";
+          log.scrollTop = 0;
+          log.dispatchEvent(new Event("scroll"));
+          const hidden = log.parentElement.querySelector(".work-new").hidden;
+          log.style.paddingBottom = "";
+          return { hidden, orb: !!log.querySelector(".work-orb")?.getClientRects().length };
+        });
+        ok("in an empty assistant, focus on the composer folds the dock and the mark away, offers no way down over the greeting, and keeps the log over 340px above one slim row",
+          empty.kb && empty.same && !empty.nav && !empty.machine && empty.log >= 340 && empty.editor < 64 && down.hidden && !down.orb &&
+          !phone.faults.length, JSON.stringify({ empty, down, faults: phone.faults }));
       } finally { await phone.close(); }
     });
 
