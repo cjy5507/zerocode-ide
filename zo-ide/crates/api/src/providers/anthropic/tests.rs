@@ -2751,7 +2751,7 @@ async fn spawn_capture_server(
     std::net::SocketAddr,
     tokio::task::JoinHandle<Vec<(String, serde_json::Value)>>,
 ) {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::AsyncWriteExt;
     use tokio::net::TcpListener;
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2760,28 +2760,7 @@ async fn spawn_capture_server(
         let mut captured = Vec::with_capacity(expected_requests);
         for _ in 0..expected_requests {
             let (mut socket, _) = listener.accept().await.unwrap();
-            let mut buffer = Vec::new();
-            let mut chunk = [0_u8; 8192];
-            let body_start = loop {
-                let read = socket.read(&mut chunk).await.unwrap();
-                assert!(read > 0, "request ended inside its headers");
-                buffer.extend_from_slice(&chunk[..read]);
-                if let Some(end) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
-                    break end + 4;
-                }
-            };
-            let headers = String::from_utf8_lossy(&buffer[..body_start]).to_ascii_lowercase();
-            let length: usize = headers
-                .lines()
-                .find_map(|line| line.strip_prefix("content-length:"))
-                .map_or(0, |value| value.trim().parse().expect("content length"));
-            while buffer.len() < body_start + length {
-                let read = socket.read(&mut chunk).await.unwrap();
-                if read == 0 {
-                    break;
-                }
-                buffer.extend_from_slice(&chunk[..read]);
-            }
+            let (headers, body) = read_request(&mut socket).await;
             let sse = concat!(
                 "event: message_delta\n",
                 "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null},\"usage\":{\"input_tokens\":3,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0,\"output_tokens\":5}}\n\n",
@@ -2795,13 +2774,42 @@ async fn spawn_capture_server(
             socket.write_all(head.as_bytes()).await.unwrap();
             socket.write_all(sse.as_bytes()).await.unwrap();
             socket.flush().await.unwrap();
-            let body = serde_json::from_slice::<serde_json::Value>(&buffer[body_start..])
-                .expect("request body");
+            let body = serde_json::from_slice::<serde_json::Value>(&body).expect("request body");
             captured.push((headers, body));
         }
         captured
     });
     (addr, server)
+}
+
+/// One request off `socket`: its head, lowercased, and its body's bytes.
+async fn read_request(socket: &mut tokio::net::TcpStream) -> (String, Vec<u8>) {
+    use tokio::io::AsyncReadExt;
+
+    let mut buffer = Vec::new();
+    let mut chunk = [0_u8; 8192];
+    let body_start = loop {
+        let read = socket.read(&mut chunk).await.unwrap();
+        assert!(read > 0, "request ended inside its headers");
+        buffer.extend_from_slice(&chunk[..read]);
+        if let Some(end) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
+            break end + 4;
+        }
+    };
+    let headers = String::from_utf8_lossy(&buffer[..body_start]).to_ascii_lowercase();
+    let length: usize = headers
+        .lines()
+        .find_map(|line| line.strip_prefix("content-length:"))
+        .map_or(0, |value| value.trim().parse().expect("content length"));
+    while buffer.len() < body_start + length {
+        let read = socket.read(&mut chunk).await.unwrap();
+        if read == 0 {
+            break;
+        }
+        buffer.extend_from_slice(&chunk[..read]);
+    }
+    let body = buffer.split_off(body_start);
+    (headers, body)
 }
 
 #[test]
@@ -3189,5 +3197,253 @@ mod effort_marks {
         };
 
         assert!(is_per_message_effort_unsupported(&refused));
+    }
+}
+
+/// The retry ladder against the headers the official SDK reads, and the body
+/// it sends on each rung — built once, not on every retry.
+mod retry_ladder {
+    use super::super::{AnthropicClient, WIRE_BODIES_BUILT};
+    use super::{env_lock, read_request, sonnet_xhigh_band_request, streaming_request, EnvVarGuard, ResetRegistryOnDrop};
+    use crate::types::{InputContentBlock, InputMessage};
+    use crate::ApiError;
+    use std::cell::Cell;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    /// The ladder's whole run in these tests: each wait is zero, so a test
+    /// that takes longer waited on a hint it should have read otherwise.
+    const LADDER_BUDGET: Duration = Duration::from_secs(10);
+
+    /// A loopback server that answers the requests it accepts with
+    /// `replies`, one each, in order, and hands back what each request
+    /// carried: its head, lowercased, and its body's bytes.
+    async fn spawn_scripted_server(
+        replies: Vec<String>,
+    ) -> (std::net::SocketAddr, tokio::task::JoinHandle<Vec<(String, Vec<u8>)>>) {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut requests = Vec::with_capacity(replies.len());
+            for reply in replies {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                requests.push(read_request(&mut socket).await);
+                socket.write_all(reply.as_bytes()).await.unwrap();
+                socket.flush().await.unwrap();
+                let _ = socket.shutdown().await;
+            }
+            requests
+        });
+        (addr, server)
+    }
+
+    /// An error answer: `status` and `headers` (each line ending `\r\n`) over
+    /// an Anthropic error body.
+    fn refusal(status: &str, headers: &str, error_type: &str, message: &str) -> String {
+        let body = serde_json::json!({ "type": "error", "error": { "type": error_type, "message": message } }).to_string();
+        format!(
+            "HTTP/1.1 {status}\r\n{headers}content-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    /// A finished stream: the end of a turn and its usage.
+    fn answered() -> String {
+        let sse = concat!(
+            "event: message_delta\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null},\"usage\":{\"input_tokens\":3,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0,\"output_tokens\":5}}\n\n",
+            "event: message_stop\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        );
+        format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{sse}",
+            sse.len()
+        )
+    }
+
+    fn bodies_built() -> usize {
+        WIRE_BODIES_BUILT.with(Cell::get)
+    }
+
+    /// A 529 the server asks to wait out for 0 ms, though `retry-after`
+    /// says 30 s.
+    fn overloaded() -> String {
+        refusal(
+            "529 Overloaded",
+            "retry-after-ms: 0\r\nretry-after: 30\r\n",
+            "overloaded_error",
+            "Overloaded",
+        )
+    }
+
+    #[tokio::test]
+    async fn a_ladder_of_overloads_sends_the_body_it_built_once() {
+        let (addr, server) = spawn_scripted_server(vec![overloaded(), overloaded(), answered()]).await;
+        let delays = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&delays);
+        let client = AnthropicClient::new("token")
+            .with_base_url(format!("http://{addr}"))
+            .with_retry_policy(3, Duration::from_millis(1), Duration::from_millis(5))
+            .with_retry_notice_callback(move |notice| seen.lock().unwrap().push(notice.delay));
+        let before = bodies_built();
+
+        let mut stream = tokio::time::timeout(LADDER_BUDGET, client.stream_message(&streaming_request()))
+            .await
+            .expect("the ladder waited out retry-after, not retry-after-ms")
+            .expect("the third attempt is answered");
+        while stream.next_event().await.expect("event parses").is_some() {}
+        let built = bodies_built() - before;
+        let requests = server.await.unwrap();
+
+        assert_eq!(requests.len(), 3, "two overloads and the answer");
+        assert_eq!(built, 1, "the body was built again on a retry that changed nothing");
+        assert!(
+            requests.iter().all(|(_, body)| *body == requests[0].1),
+            "every attempt must send the same bytes"
+        );
+        assert_eq!(
+            requests[0].1,
+            client.wire_body(&streaming_request().with_streaming()).expect("body").payload,
+            "a retry sends the bytes a first build gives"
+        );
+        assert_eq!(
+            *delays.lock().unwrap(),
+            vec![Duration::ZERO, Duration::ZERO],
+            "retry-after-ms outranks retry-after"
+        );
+    }
+
+    #[tokio::test]
+    async fn x_should_retry_false_stops_the_ladder_on_a_status_it_would_retry() {
+        for (status, error_type) in [
+            ("429 Too Many Requests", "rate_limit_error"),
+            ("500 Internal Server Error", "api_error"),
+            ("529 Overloaded", "overloaded_error"),
+        ] {
+            let (addr, server) = spawn_scripted_server(vec![refusal(
+                status,
+                "x-should-retry: false\r\nretry-after-ms: 0\r\n",
+                error_type,
+                "not this time",
+            )])
+            .await;
+            let client = AnthropicClient::new("token")
+                .with_base_url(format!("http://{addr}"))
+                .with_retry_policy(3, Duration::from_millis(1), Duration::from_millis(5));
+
+            let error = tokio::time::timeout(LADDER_BUDGET, client.stream_message(&streaming_request()))
+                .await
+                .expect("the ladder ends at once")
+                .expect_err("a status the server says not to retry is the answer");
+            server.await.unwrap();
+
+            assert!(
+                matches!(&error, ApiError::Api { status: code, .. } if status.starts_with(code.as_str())),
+                "{status}: the first answer goes up as it came, not as an exhausted ladder: {error:?}"
+            );
+            assert!(!error.is_retryable(), "{status}: x-should-retry: false outranks the status: {error:?}");
+            assert_eq!(error.retry_after(), Some(Duration::ZERO), "{status}: the hint still rides up: {error:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn x_should_retry_true_retries_a_status_it_would_not() {
+        let (addr, server) = spawn_scripted_server(vec![
+            refusal(
+                "400 Bad Request",
+                "x-should-retry: true\r\nretry-after-ms: 0\r\n",
+                "invalid_request_error",
+                "try again",
+            ),
+            answered(),
+        ])
+        .await;
+        let client = AnthropicClient::new("token")
+            .with_base_url(format!("http://{addr}"))
+            .with_retry_policy(3, Duration::from_millis(1), Duration::from_millis(5));
+
+        let mut stream = tokio::time::timeout(LADDER_BUDGET, client.stream_message(&streaming_request()))
+            .await
+            .expect("the ladder ends at once")
+            .expect("a 400 the server says to retry is retried");
+        while stream.next_event().await.expect("event parses").is_some() {}
+
+        assert_eq!(server.await.unwrap().len(), 2, "the 400 and the answer");
+    }
+
+    /// A retry that changes the request builds its body again: once the
+    /// surface refuses per-message effort, the retry carries the effort at
+    /// the top level and no effort-only message. In a process of its own:
+    /// the refusal holds for the rest of the process.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_retry_that_changes_the_request_builds_its_body_again() {
+        if !test_own_process::is_child() {
+            test_own_process::run(|_| env_lock());
+            return;
+        }
+        let _guard = env_lock();
+        let _reset = ResetRegistryOnDrop;
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_nanos());
+        let session = format!("retry-rebuilds-body-{}-{nonce}", std::process::id());
+        let home = std::env::temp_dir().join(format!("zo-{session}"));
+        let _home = EnvVarGuard::set("ZO_CONFIG_HOME", Some(home.to_str().expect("utf8 home")));
+        let _band = EnvVarGuard::set(super::super::super::ULTRA_BAND_ENV, None);
+        let _ceilings = EnvVarGuard::set(super::super::super::MODEL_EFFORT_CEILINGS_ENV, None);
+        let (addr, server) = spawn_scripted_server(vec![
+            answered(),
+            refusal(
+                "400 Bad Request",
+                "",
+                "invalid_request_error",
+                "output_config.effort requires a model that supports per-turn effort; this model does not",
+            ),
+            answered(),
+        ])
+        .await;
+        let client = AnthropicClient::new("test-key")
+            .with_base_url(format!("http://{addr}"))
+            .with_prompt_cache(crate::PromptCache::new(session));
+        let first = sonnet_xhigh_band_request(vec![InputMessage::user_text("hi")]);
+        let mut stream = client.stream_message(&first).await.expect("the first request is answered");
+        while stream.next_event().await.expect("event parses").is_some() {}
+        let changed = sonnet_xhigh_band_request(vec![
+            InputMessage::user_text("hi"),
+            InputMessage {
+                role: "assistant".to_string(),
+                content: vec![InputContentBlock::Text {
+                    text: "hello".to_string(),
+                    cache_control: None,
+                }],
+                thought_signature: None,
+                reasoning_replay: None,
+            },
+            InputMessage::user_text("please refactor this module"),
+        ]);
+        let before = bodies_built();
+
+        let mut stream = tokio::time::timeout(LADDER_BUDGET, client.stream_message(&changed))
+            .await
+            .expect("the refusal is answered at once")
+            .expect("the retry without per-message effort is answered");
+        while stream.next_event().await.expect("event parses").is_some() {}
+        let built = bodies_built() - before;
+        let requests = server.await.unwrap();
+        let _ = std::fs::remove_dir_all(&home);
+
+        assert_eq!(built, 2, "the retry after the refusal must build its body again");
+        let messages = |at: usize| {
+            let body: serde_json::Value = serde_json::from_slice(&requests[at].1).expect("request body");
+            body["messages"].as_array().expect("messages").len()
+        };
+        assert_eq!(messages(1), 4, "the refused attempt carried the effort-only message");
+        assert_eq!(messages(2), 3, "the retry dropped it");
+        assert!(
+            !requests[2].0.contains("mid-conversation-output-config"),
+            "the retry dropped the per-message effort beta: {}",
+            requests[2].0
+        );
     }
 }

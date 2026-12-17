@@ -22,6 +22,7 @@ pub mod openai_compat;
 pub mod openai_oauth;
 pub(crate) mod refresh_gate;
 mod retry_backoff;
+mod retry_headers;
 
 pub const EXPERIMENTAL_PROVIDERS_ENV: &str = "ZO_EXPERIMENTAL_PROVIDERS";
 pub const NON_CLAUDE_ADAPTERS_ENV: &str = "ZO_EXPERIMENTAL_PROVIDER_ADAPTERS";
