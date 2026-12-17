@@ -34755,6 +34755,13 @@ input[type="search"]::-webkit-search-cancel-button {
   height: 16px;
 }
 
+/* The helper's card stands beside the window's own grants: it says whose. */
+.computer-use-summary-name {
+  margin: 0 0 var(--space-1);
+  color: var(--ink-mist);
+  font: var(--type-label-12);
+}
+
 .computer-use-summary-title-row,
 .computer-use-permission-title-row {
   display: flex;

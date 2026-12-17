@@ -13651,6 +13651,13 @@ await test("권한 탭의 수준 하나는 사람의 손으로 스위치들을 �
     await pageA.waitForFunction(() => settingsPane === "permissions"
       && document.getElementById("permission-details").open, undefined, { timeout: UI_TIMEOUT });
     await pageA.fill("#settings-search", "");
+    // The helper's grants are found where they stand, in any language.
+    for (const word of ["접근성", "accessibility", "screenshot"]) {
+      await pageA.fill("#settings-search", word);
+      assert(await pageA.locator('.settings-rail-item[data-pane="permissions"]').isVisible(),
+        `a search for ${word} did not list the Permissions tab`);
+      await pageA.fill("#settings-search", "");
+    }
     await pageA.evaluate(() => showSettingsPane("permissions"));
 
     await choose("safe");
