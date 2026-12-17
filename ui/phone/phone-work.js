@@ -3,10 +3,22 @@
 self.phoneWork = function phoneWork(context) {
   "use strict";
 
-  const { root, t, ago, clock, drafts, orders, keyOf, questionCard, sendOrder, orderFault,
+  const { root, t, ago, clock, drafts, orders, keyOf, questionCard, sendOrder, orderFault, instructBytes,
     cuTargets, request, device, isOffline } = context;
-  // Keep a single read in flight while the selected pane is visible.
-  const LIVE_MS = 1200;
+  /* Every streaming pace, in one place. A visible pane keeps one read in
+   * flight: often while its agent writes, less after a read that failed.
+   * What a read brings is written out a few characters a frame, faster the
+   * further the view falls behind. */
+  const PACE = Object.freeze({
+    pcPollMs: 250,
+    retryMs: 1200,
+    // The phone's own assistant holds each read a moment for the next piece.
+    directPollMs: 16,
+    directWaitMs: 120,
+    voicePollMs: 250,
+    minCharsPerFrame: 3,
+    backlogDivisor: 10,
+  });
   // This overview holds short previews. Opening one reads the full session.
   const RECENT_PER_PANE = 24;
   const PREVIEW_CHARS = 192;
@@ -35,7 +47,16 @@ self.phoneWork = function phoneWork(context) {
     edit: "m14 5 5 5M4 20l5-1L21 7q1-1 0-2l-2-2q-1-1-2 0L5 15ZM12 20h9",
     terminal: "M4 4h16q2 0 2 2v12q0 2-2 2H4q-2 0-2-2V6q0-2 2-2Zm3 5 3 3-3 3m6 0h4",
     clock: "M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0ZM12 6v6l4 2",
+    // A chat bubble with a plus: a new conversation, not the composer's actions.
+    newChat: "M4 4h16q1 0 1 1v11q0 1-1 1H9l-5 4V5q0-1 1-1ZM12 7.5v6M9 10.5h6",
+    history: "M3 12a9 9 0 1 0 3-6.7M3 4v4h4M12 7v5l3 2",
   };
+  // A drag on a sheet follows the finger 1:1 and lets go past a quarter of
+  // the sheet or a flick (emilkowalski/vaul); its curve and times are CSS's.
+  const SHEET = Object.freeze({ dismissShare: 0.25, flickPxPerMs: 0.4, slopPx: 8 });
+  // The keyboard counts as up below 85% of the full height, and down again
+  // only within 60px of it, so a bar that jitters never flaps the fold.
+  const KEYBOARD_BACK_PX = 60;
 
   function icon(name) {
     const svg = document.createElementNS(SVG, "svg");
@@ -93,6 +114,12 @@ self.phoneWork = function phoneWork(context) {
 
   function blocks(text) {
     const lines = text.split("\n");
+    const starts = [];
+    let pos = 0;
+    for (const line of lines) {
+      starts.push(pos);
+      pos += line.length + 1;
+    }
     const out = [];
     for (let i = 0; i < lines.length;) {
       const line = lines[i];
@@ -100,7 +127,7 @@ self.phoneWork = function phoneWork(context) {
       if (fence) {
         let end = i + 1;
         while (end < lines.length && !closes(lines[end], fence[1])) end++;
-        out.push({ kind: "code", lang: fence[2], text: lines.slice(i + 1, end).join("\n"), src: lines.slice(i, end + 1).join("\n") });
+        out.push({ kind: "code", lang: fence[2], text: lines.slice(i + 1, end).join("\n"), src: lines.slice(i, end + 1).join("\n"), at: starts[i] });
         i = end + 1;
         continue;
       }
@@ -110,7 +137,7 @@ self.phoneWork = function phoneWork(context) {
       }
       const heading = HEADING.exec(line);
       if (RULE.test(line) || heading) {
-        out.push(heading ? { kind: "h", text: heading[1], src: line } : { kind: "hr", src: line });
+        out.push(heading ? { kind: "h", text: heading[1], src: line, at: starts[i] } : { kind: "hr", src: line, at: starts[i] });
         i++;
         continue;
       }
@@ -133,9 +160,10 @@ self.phoneWork = function phoneWork(context) {
           if (marker.test(one)) items.push(one.replace(marker, ""));
           else items[items.length - 1] += "\n" + one.trim();
         }
-        out.push({ kind, items, start: kind === "ol" ? parseInt(line, 10) : 1, src: joined });
+        out.push({ kind, items, start: kind === "ol" ? parseInt(line, 10) : 1, src: joined, at: starts[i] });
       } else {
-        out.push({ kind, text: kind === "quote" ? part.map((one) => one.replace(QUOTE, "")).join("\n") : joined, src: joined });
+        out.push({ kind, text: kind === "quote" ? part.map((one) => one.replace(QUOTE, "")).join("\n") : joined, src: joined,
+          at: starts[i] });
       }
       i = end;
     }
@@ -235,17 +263,85 @@ self.phoneWork = function phoneWork(context) {
     return list;
   }
 
-  // Draws `text` into `box`, keeping every leading block whose source held.
+  /* Draws `text` into `box`, keeping every block whose source held. While
+   * it streams, the blocks before its last two stand as drawn and only the
+   * tail after them is read again, however long the reply grows; a block
+   * still being written keeps its node, so its arrival plays once, and a
+   * block new to the stream arrives softly. A later block's growth never
+   * moves where an earlier complete line put a boundary. */
   const proseDrawn = new WeakMap();
   function prose(box, words, streaming = false) {
     const text = String(words ?? "");
-    const parts = blocks(streaming ? remend(text) : text);
-    const was = proseDrawn.get(box) ?? [];
-    let same = 0;
-    while (same < parts.length && was[same] === parts[same].src && box.children[same]) same++;
-    place(box, [...[...box.children].slice(0, same), ...parts.slice(same).map(drawBlock)]);
-    proseDrawn.set(box, parts.map((part) => part.src));
+    let drawn = proseDrawn.get(box);
+    if (!drawn) proseDrawn.set(box, drawn = { srcs: [], head: "", kept: 0 });
+    const from = streaming && drawn.head && text.startsWith(drawn.head) ? drawn.head.length : 0;
+    const kept = from ? drawn.kept : 0;
+    const tail = from ? text.slice(from) : text;
+    const parts = blocks(streaming ? remend(tail) : tail);
+    const was = drawn.srcs;
+    parts.forEach((part, i) => {
+      const at = kept + i;
+      const old = box.children[at];
+      if (old && was[at] === part.src) return;
+      const fresh = drawBlock(part);
+      if (streaming && old && at < was.length && old.tagName === fresh.tagName) {
+        old.replaceChildren(...fresh.childNodes);
+        if (old.tagName === "OL") old.start = fresh.start;
+        return;
+      }
+      if (streaming) fresh.classList.add("work-arrive");
+      if (old) old.replaceWith(fresh);
+      else box.append(fresh);
+    });
+    while (box.children.length > kept + parts.length) box.lastElementChild.remove();
+    was.length = kept + parts.length;
+    parts.forEach((part, i) => { was[kept + i] = part.src; });
+    if (!streaming) drawn.head = "";
+    else if (!from) [drawn.head, drawn.kept] = ["", 0];
+    if (streaming && parts.length > 2) {
+      drawn.head = text.slice(0, from + parts[parts.length - 2].at);
+      drawn.kept = kept + parts.length - 2;
+    }
     return box;
+  }
+
+  /* A reply streams in a few characters a frame, as Dot writes, not in the
+   * lumps each read brings: gently while it keeps up, faster the further it
+   * falls behind. What a box held when it first streamed shows at once, and
+   * a stream that settles, or a reader who asked for less motion, shows
+   * whole. Only the view eases: whatever reads a reply aloud reads the text
+   * as it came. A reader at the log's end stays there through every frame. */
+  const still = matchMedia("(prefers-reduced-motion: reduce)");
+  const reveals = new WeakMap();
+  function smooth(box, words, working, follow) {
+    const text = String(words ?? "");
+    let one = reveals.get(box);
+    if (!one) reveals.set(box, one = { text, shown: text.length, frame: 0 });
+    let same = 0;
+    while (same < one.shown && same < text.length && one.text[same] === text[same]) same++;
+    one.shown = !working || still.matches ? text.length : same;
+    one.text = text;
+    one.follow = follow;
+    box.classList.toggle("work-streaming", !!working);
+    prose(box, text.slice(0, one.shown), true);
+    if (one.shown < text.length && !one.frame) one.frame = requestAnimationFrame(() => reveal(box));
+    return box;
+  }
+
+  function reveal(box) {
+    const one = reveals.get(box);
+    one.frame = 0;
+    if (!box.isConnected || one.shown >= one.text.length) return;
+    const pinned = one.follow?.pinned();
+    const behind = one.text.length - one.shown;
+    let end = one.shown + Math.min(behind, Math.max(PACE.minCharsPerFrame, Math.ceil(behind / PACE.backlogDivisor)));
+    // Never between the two halves of one character, such as an emoji.
+    const code = one.text.charCodeAt(end - 1);
+    if (code >= 0xD800 && code <= 0xDBFF) end++;
+    one.shown = end;
+    prose(box, one.text.slice(0, end), true);
+    if (pinned) one.follow.settle(true);
+    if (end < one.text.length) one.frame = requestAnimationFrame(() => reveal(box));
   }
 
   // A log follows its newest line while the person reads at its bottom.
@@ -351,6 +447,25 @@ self.phoneWork = function phoneWork(context) {
     return mark;
   }
 
+  /* One tap, one request. On a control that sends, runs or removes, a second
+   * tap on the same spot within a double tap's time, with nothing typed
+   * between, is the same finger again: whatever the first tap put there (the
+   * next row, a stop where send stood) is left alone. Other taps, and clicks
+   * from a keyboard or assistive tech (detail 0), are never held back. */
+  const BOUNCE = Object.freeze({ ms: 300, px: 12 });
+  let taps = [null, null];
+  addEventListener("click", (event) => {
+    taps = [taps[1], event.detail ? { at: event.timeStamp, x: event.clientX, y: event.clientY } : null];
+  }, true);
+  for (const kind of ["input", "keydown"]) addEventListener(kind, () => { taps = [null, null]; }, true);
+  function once(run) {
+    return (event) => {
+      const [before, now] = taps;
+      const again = before && now && now.at - before.at < BOUNCE.ms && Math.hypot(now.x - before.x, now.y - before.y) <= BOUNCE.px;
+      if (!again) run(event);
+    };
+  }
+
   function button(cls, label, run, glyph, iconOnly = false) {
     const item = node("button", cls);
     item.type = "button";
@@ -363,12 +478,23 @@ self.phoneWork = function phoneWork(context) {
     return item;
   }
 
+  // A light tap the person feels, in the app only; it never waits.
+  function haptic(kind = "selection") {
+    if (device) void device("haptic", { kind });
+  }
+
   function sheet(label, ...children) {
     const previous = document.activeElement;
-    const close = button("work-icon", t("work.close"), dismiss, "close", true);
-    const dialog = node("dialog", "work-sheet",
+    const close = button("work-icon", t("work.close"), () => leave(dialog), "close", true);
+    const handle = node("div", "work-sheet-handle");
+    handle.setAttribute("aria-hidden", "true");
+    const dialog = node("dialog", "work-sheet", handle,
       node("header", "work-line", node("h2", "", label), close), ...children);
     dialog.setAttribute("aria-label", label);
+    dialog.addEventListener("cancel", (event) => {
+      event.preventDefault();
+      leave(dialog);
+    });
     dialog.addEventListener("close", () => {
       dialog.remove();
       if (previous?.isConnected && !document.querySelector("dialog.work-sheet[open]")) previous.focus({ preventScroll: true });
@@ -376,6 +502,70 @@ self.phoneWork = function phoneWork(context) {
     dismiss();
     document.body.append(dialog);
     dialog.showModal();
+    draggable(dialog);
+    haptic();
+  }
+
+  /* The person closes a sheet (its ×, Escape or a drag): it slides away on
+   * the sheet's curve, then goes. A sheet replaced by code still goes at
+   * once through dismiss(); with reduced motion nothing slides. */
+  function leave(dialog) {
+    if (!dialog.isConnected || dialog.classList.contains("work-leaving")) return;
+    haptic();
+    dialog.classList.add("work-leaving");
+    void Promise.all(dialog.getAnimations().map((one) => one.finished)).catch(() => {}).then(() => {
+      if (!dialog.isConnected) return;
+      dialog.close();
+      dialog.remove();
+    });
+  }
+
+  /* Drag to dismiss: only down, only with the sheet's own list at its top,
+   * never from a field or a range being typed in. The sheet follows the
+   * finger on the GPU (translate3d), then either settles back or slides out
+   * and closes; a reduced-motion setting keeps the gesture, without the slide. */
+  function draggable(dialog) {
+    let from = null;
+    const typing = (target) => target.closest?.("input, textarea, select, [contenteditable]");
+    const move = (y) => { dialog.style.transform = y > 0 ? `translate3d(0, ${y}px, 0)` : ""; };
+    dialog.addEventListener("pointerdown", (event) => {
+      if (event.button !== 0 || dialog.scrollTop > 0 || typing(event.target)) return;
+      from = { x: event.clientX, y: event.clientY, at: event.timeStamp, id: event.pointerId, dragging: false };
+    });
+    dialog.addEventListener("pointermove", (event) => {
+      if (!from || event.pointerId !== from.id) return;
+      const dy = event.clientY - from.y;
+      if (!from.dragging) {
+        // Sideways or upward first, or a list that scrolled meanwhile: not ours.
+        if (dialog.scrollTop > 0 || dy < -SHEET.slopPx || Math.abs(event.clientX - from.x) > SHEET.slopPx && Math.abs(event.clientX - from.x) > dy) {
+          from = null;
+          return;
+        }
+        if (dy < SHEET.slopPx) return;
+        from.dragging = true;
+        dialog.classList.add("work-dragging");
+        dialog.setPointerCapture?.(event.pointerId);
+      }
+      move(dy);
+    });
+    const end = (event) => {
+      if (!from || event.pointerId !== from.id) return;
+      const { dragging, y, at } = from;
+      from = null;
+      if (!dragging) return;
+      dialog.classList.remove("work-dragging");
+      const dy = Math.max(0, event.clientY - y);
+      const speed = dy / Math.max(1, event.timeStamp - at);
+      if (event.type === "pointerup" && (dy > dialog.offsetHeight * SHEET.dismissShare || speed > SHEET.flickPxPerMs)) {
+        // A click that ends a drag lands nowhere; the next one does.
+        const swallow = (click) => { click.stopPropagation(); click.preventDefault(); };
+        addEventListener("click", swallow, { capture: true, once: true });
+        setTimeout(() => removeEventListener("click", swallow, true), 0);
+        leave(dialog);
+      } else move(0);
+    };
+    dialog.addEventListener("pointerup", end);
+    dialog.addEventListener("pointercancel", end);
   }
 
   function dismiss() {
@@ -394,7 +584,8 @@ self.phoneWork = function phoneWork(context) {
     box.setAttribute("aria-label", placeholder);
     box.autocomplete = "off";
     box.addEventListener("keydown", (event) => {
-      if (event.key === "Enter" && !event.isComposing && !event.repeat) {
+      // keyCode 229: an IME still composing on WebKits that do not say so.
+      if (event.key === "Enter" && !event.isComposing && event.keyCode !== 229 && !event.repeat) {
         event.preventDefault();
         send();
       }
@@ -402,9 +593,11 @@ self.phoneWork = function phoneWork(context) {
     return box;
   }
 
-  function issue(text) {
-    const fault = orderFault(text);
-    return fault ? t(`instruct.${fault}`, { n: new TextEncoder().encode(text).length }) : "";
+  // What keeps words from going, against the receiver's own limit when it
+  // names one (the phone's assistant does), else the PC's.
+  function issue(text, limit = instructBytes) {
+    const fault = orderFault(text, limit);
+    return fault ? t(`instruct.${fault}`, { n: new TextEncoder().encode(text).length, limit }) : "";
   }
 
   let board = null;
@@ -479,7 +672,7 @@ self.phoneWork = function phoneWork(context) {
 
   function nav() {
     const tabs = node("nav", "work-nav");
-    for (const [id, text, glyph] of [["list", "work.title", "work"], ["assistant", "work.assistant", "assistant"]]) {
+    for (const [id, text, glyph] of [["list", "work.title", "work"], ["assistant", "work.mobile", "assistant"]]) {
       const tab = button("", t(text), () => { if (mode !== id) go(id); }, glyph);
       if (mode === id) tab.setAttribute("aria-current", "page");
       tabs.append(tab);
@@ -501,6 +694,7 @@ self.phoneWork = function phoneWork(context) {
     if (mode === "list") scrollTop = root.querySelector(".work-items")?.scrollTop ?? scrollTop;
     if (mode === "assistant" && next !== mode) assistant.hide();
     mode = next;
+    document.body.dataset.view = next;
     selected = pane ? identity(pane) : null;
     flow = null;
     stamp = "";
@@ -536,10 +730,11 @@ self.phoneWork = function phoneWork(context) {
   let width = 0;
   let full = 0;
   let pressed = false;
+  let shrunk = false;
   const keyboard = (event) => {
     const height = self.visualViewport?.height ?? innerHeight;
     if (innerWidth !== width || height > full) [width, full] = [innerWidth, height];
-    const shrunk = height < full * 0.85;
+    shrunk = shrunk ? height < full - KEYBOARD_BACK_PX : height < full * 0.85;
     const leaving = event?.type === "focusout";
     const field = leaving ? event.relatedTarget : document.activeElement;
     const folded = document.body.classList.contains("kb-open");
@@ -1011,15 +1206,17 @@ self.phoneWork = function phoneWork(context) {
   const toolName = (row) => row.tool || t(row.role === "tool" ? "work.tools" : "work.result");
 
   function change(edit) {
-    const card = node("details", "work-file", node("summary", "", icon("edit"), edit.file, icon("down")));
+    const card = node("details", "work-file", node("summary", "", icon("edit"), node("span", "", edit.file), icon("down")));
     card.open = true;
+    const body = node("div", "work-diff-lines");
     for (const line of edit.lines) {
       const prefix = line.kind === "del" ? "−" : line.kind === "add" ? "+" : " ";
       const row = node("div", "work-diff", node("span", "", String(line.new ?? line.old ?? "")),
         node("code", "", prefix + " " + line.text));
       row.dataset.kind = line.kind;
-      card.append(row);
+      body.append(row);
     }
+    card.append(body);
     if (edit.omitted) card.append(node("p", "work-sub", t("work.omitted", { n: edit.omitted })));
     return card;
   }
@@ -1064,7 +1261,7 @@ self.phoneWork = function phoneWork(context) {
       let item;
       if (live && !tool && row.role !== "user") {
         item = keyed(was, next, key, `${row.role}:${row.at}`, () => record(row, true));
-        prose(item.querySelector(".work-prose"), String(row.text ?? ""), true);
+        smooth(item.querySelector(".work-prose"), String(row.text ?? ""), current()?.group === "working", flow.follow);
       } else {
         item = keyed(was, next, key, live ? JSON.stringify(row) : "", () => {
           const one = record(row);
@@ -1196,13 +1393,13 @@ self.phoneWork = function phoneWork(context) {
       }
     }
     if (page && !older) flow.next = page.next;
-    const fast = pane.group === "working" || !page;
-    timer = setTimeout(() => { timer = null; void readLog(); }, page?.more && !older ? 0 : fast ? LIVE_MS : context.pollMs);
+    const wait = page?.more && !older ? 0 : !page ? PACE.retryMs : pane.group === "working" ? PACE.pcPollMs : context.pollMs;
+    timer = setTimeout(() => { timer = null; void readLog(); }, wait);
   }
 
   const assistant = self.phoneAssistant({
-    ...context, node, icon, agentMark, button, entry, issue, sheet, dismiss, empty, permissions, accessHint, liveMs: LIVE_MS,
-    place, prose, follower,
+    ...context, node, icon, agentMark, button, entry, issue, sheet, dismiss, empty, permissions, accessHint, pace: PACE,
+    place, prose, smooth, follower, haptic, once,
     seeWork: () => go("list"),
   });
   document.addEventListener("visibilitychange", () => {

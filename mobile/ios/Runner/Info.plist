@@ -61,6 +61,10 @@
 	<string>Show today's schedule or open an event for your review.</string>
 	<key>NSCalendarsWriteOnlyAccessUsageDescription</key>
 	<string>Open a calendar entry for you to review and save.</string>
+	<key>NSRemindersFullAccessUsageDescription</key>
+	<string>List your open reminders, or add one you confirm, when you ask your assistant.</string>
+	<key>NSRemindersUsageDescription</key>
+	<string>List your open reminders, or add one you confirm, when you ask your assistant.</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>ZeroIDE Mobile connects to your PC directly on the same network.</string>
 	<key>UIApplicationSceneManifest</key>

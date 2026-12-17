@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:zeroide_mobile/src/assistant_memory.dart' show AssistantThreadStore;
 import 'package:zeroide_mobile/src/bridge.dart';
 import 'package:zeroide_mobile/src/controller.dart';
 import 'package:zeroide_mobile/src/direct_assistant.dart';
@@ -34,8 +35,14 @@ class FakeProvider {
 
   String get base => 'http://127.0.0.1:${_server.port}';
 
-  DirectEndpoints get endpoints =>
-      DirectEndpoints(openRouter: '$base/api/v1', openAi: '$base/v1', gemini: '$base/v1beta', anthropic: '$base/v1');
+  DirectEndpoints get endpoints => DirectEndpoints(
+    openRouter: '$base/api/v1',
+    openAi: '$base/v1',
+    chatGpt: '$base/backend-api/codex',
+    gemini: '$base/v1beta',
+    codeAssist: '$base/v1internal',
+    anthropic: '$base/v1',
+  );
 
   DirectLlmClient client() => DirectLlmClient(endpoints: endpoints, allow: (uri) => uri.host == '127.0.0.1');
 
@@ -132,14 +139,25 @@ class FakeDevice {
 
 const secret = 'or-test-secret-never-shown';
 
-Future<DirectAssistantService> service(FakeProvider provider, {DirectProvider kind = DirectProvider.openRouter}) async {
+/// 2100-01-01: a sign-in that does not run out during a test.
+const later = 4102444800000;
+
+/// One Responses stream event, as the ChatGPT backend sends it.
+String responses(String type, [Map<String, Object?> rest = const {}]) => jsonEncode({'type': type, ...rest});
+
+Future<DirectAssistantService> service(
+  FakeProvider provider, {
+  DirectProvider kind = DirectProvider.openRouter,
+  OAuthCredential? credential,
+}) async {
   final direct = DirectAssistantService(
     store: OAuthCredentialStore(FakeVault()),
     client: provider.client(),
     busyRetry: const Duration(milliseconds: 5),
   );
-  await direct.connect(OAuthCredential(provider: kind, accessToken: secret));
-  expect(direct.select(kind.id).status, 200);
+  final signedIn = credential ?? OAuthCredential(provider: kind, accessToken: secret);
+  await direct.connect(signedIn);
+  expect(direct.select(signedIn.provider.id).status, 200);
   return direct;
 }
 
@@ -174,9 +192,12 @@ void main() {
   setUp(() async => provider = await FakeProvider.start());
   tearDown(() => provider.close());
 
-  test('only HTTPS to the four provider hosts is allowed', () async {
+  test('only HTTPS to the provider hosts is allowed, the ChatGPT and Code Assist backends among them', () async {
     expect(isProviderUri(Uri.parse('https://openrouter.ai/api/v1/chat/completions')), isTrue);
     expect(isProviderUri(Uri.parse('https://api.anthropic.com/v1/messages')), isTrue);
+    expect(isProviderUri(Uri.parse('${const DirectEndpoints().chatGpt}/responses')), isTrue);
+    expect(isProviderUri(Uri.parse('${const DirectEndpoints().codeAssist}:streamGenerateContent?alt=sse')), isTrue);
+    expect(isProviderUri(Uri.parse('https://chatgpt.com.example.com/x')), isFalse);
     expect(isProviderUri(Uri.parse('http://openrouter.ai/api/v1/chat/completions')), isFalse);
     expect(isProviderUri(Uri.parse('https://openrouter.ai:8443/x')), isFalse);
     expect(isProviderUri(Uri.parse('https://example.com/v1')), isFalse);
@@ -208,7 +229,7 @@ void main() {
         credential: OAuthCredential(provider: kind, accessToken: secret, model: 'test-model'),
         system: 'be brief',
         turns: const [ChatTurn.user('plan lunch')],
-        tools: AssistantTool.values,
+        tools: assistantTools,
         onText: pieces.add,
         abort: StreamAbort(),
       );
@@ -225,10 +246,260 @@ void main() {
       expect((asked.body['messages'] as List).first, {'role': 'system', 'content': 'be brief'});
       expect(
         [for (final tool in asked.body['tools'] as List) tool['function']['name']],
-        [for (final tool in AssistantTool.values) tool.wire],
+        [for (final tool in assistantTools) tool.wire],
       );
     }
   });
+
+  test(
+    'a ChatGPT sign-in streams from the Responses backend with the Codex headers and gets its call back as items',
+    () async {
+      provider.replies
+        ..add([
+          responses('response.created'),
+          responses('response.output_text.delta', {'output_index': 0, 'delta': 'Let me '}),
+          responses('response.output_text.delta', {'output_index': 0, 'delta': 'look.'}),
+          responses('response.output_item.done', {
+            'output_index': 0,
+            'item': {
+              'type': 'message',
+              'content': [
+                {'type': 'output_text', 'text': 'Let me look.'},
+              ],
+            },
+          }),
+          responses('response.output_item.done', {
+            'output_index': 1,
+            'item': {
+              'type': 'function_call',
+              'call_id': 'call-today',
+              'name': 'calendar_list_today',
+              'arguments': '{}',
+            },
+          }),
+          responses('response.completed'),
+        ])
+        ..add([
+          responses('response.output_item.done', {
+            'output_index': 0,
+            'item': {
+              'type': 'message',
+              'content': [
+                {'type': 'output_text', 'text': 'Nothing today.'},
+              ],
+            },
+          }),
+          responses('response.completed'),
+        ]);
+      final direct = await service(
+        provider,
+        credential: const OAuthCredential(
+          provider: DirectProvider.openAiApi,
+          accessToken: secret,
+          refreshToken: 'rt-test',
+          expiresAtMs: later,
+          accountId: 'acc-test-1',
+        ),
+      );
+      direct.device = FakeDevice((_, _) => (status: 200, value: <Object>[])).call;
+      await post(direct, {'action': 'send', 'text': 'today?'});
+      final page = await settled(direct);
+      expect([for (final event in page['events'] as List) event['text']], ['today?', 'Let me look.', 'Nothing today.']);
+      final first = provider.asked.first;
+      expect(first.path, '/backend-api/codex/responses');
+      expect(first.headers['authorization'], 'Bearer $secret');
+      expect(first.headers['chatgpt-account-id'], 'acc-test-1');
+      expect(first.headers['originator'], 'codex_cli_rs');
+      expect(first.headers['openai-beta'], 'responses=experimental');
+      expect(first.headers['user-agent'], chatGptUserAgent);
+      expect(first.headers['session_id'], isNotEmpty);
+      expect(first.body['model'], DirectProvider.openAiApi.defaultModel);
+      expect([first.body['store'], first.body['stream'], first.body['tool_choice']], [false, true, 'auto']);
+      expect(first.body.containsKey('max_output_tokens'), isFalse, reason: 'the backend refuses an output cap');
+      expect(first.body['instructions'], contains('ZeroIDE Mobile'));
+      expect(first.body['input'], [
+        {
+          'type': 'message',
+          'role': 'user',
+          'content': [
+            {'type': 'input_text', 'text': 'today?'},
+          ],
+        },
+      ]);
+      final tool = toolByWire('calendar_list_today')!;
+      expect((first.body['tools'] as List).first, {
+        'type': 'function',
+        'name': tool.wire,
+        'description': tool.description,
+        'parameters': tool.schema,
+        'strict': false,
+      });
+      final next = provider.asked.last;
+      expect((next.body['input'] as List).sublist(1), [
+        {
+          'type': 'message',
+          'role': 'assistant',
+          'content': [
+            {'type': 'output_text', 'text': 'Let me look.'},
+          ],
+        },
+        {'type': 'function_call', 'call_id': 'call-today', 'name': 'calendar_list_today', 'arguments': '{}'},
+        {'type': 'function_call_output', 'call_id': 'call-today', 'output': 'No events today.'},
+      ]);
+      expect(next.headers['session_id'], first.headers['session_id']);
+    },
+  );
+
+  test('a Responses stream that never completes runs no tool, and a failed one is an error', () async {
+    const chatGpt = OAuthCredential(provider: DirectProvider.openAiApi, accessToken: secret, expiresAtMs: later);
+    final call = responses('response.output_item.done', {
+      'output_index': 0,
+      'item': {'type': 'function_call', 'call_id': 'call-1', 'name': 'calendar_create_draft', 'arguments': '{"title":'},
+    });
+    provider.replies
+      ..add([call, responses('response.incomplete')])
+      ..add([responses('response.failed')]);
+    Future<LlmReply> ask() => provider.client().complete(
+      credential: chatGpt,
+      system: '',
+      turns: const [ChatTurn.user('plan lunch')],
+      tools: assistantTools,
+      onText: (_) {},
+      abort: StreamAbort(),
+    );
+    final cut = await ask();
+    expect(cut.runTools, isFalse);
+    expect(cut.calls.single.args, isEmpty, reason: 'its cut-off arguments are not parsed');
+    await expectLater(ask(), throwsA(isA<LlmError>().having((e) => e.reason, 'reason', 'stream')));
+  });
+
+  test('a Google sign-in streams from Code Assist with its project, each chunk unwrapped; '
+      'an older Gemini sign-in keeps its own road', () async {
+    String chunk(String text, [String? finish]) => jsonEncode({
+      'response': {
+        'candidates': [
+          {
+            'content': {
+              'role': 'model',
+              'parts': [
+                {'text': text},
+              ],
+            },
+            'finishReason': ?finish,
+          },
+        ],
+      },
+    });
+    provider.replies
+      ..add([chunk('Hello '), chunk('there.', 'STOP')])
+      ..add([chunk('Hi.', 'STOP')]);
+    Future<LlmReply> ask(OAuthCredential credential, List<String> pieces) => provider.client().complete(
+      credential: credential,
+      system: 'be brief',
+      turns: const [ChatTurn.user('hi')],
+      tools: assistantTools,
+      onText: pieces.add,
+      abort: StreamAbort(),
+    );
+    const signedIn = OAuthCredential(
+      provider: DirectProvider.googleGemini,
+      accessToken: secret,
+      refreshToken: 'rt-test',
+      expiresAtMs: later,
+      scopes: googleCodeAssistScopes,
+      project: 'proj-test-1',
+      model: 'gemini-test',
+    );
+    final pieces = <String>[];
+    final reply = await ask(signedIn, pieces);
+    expect(pieces, ['Hello ', 'there.']);
+    expect(reply.runTools, isTrue);
+    final asked = provider.asked.single;
+    expect(asked.path, '/v1internal:streamGenerateContent?alt=sse');
+    expect(asked.headers['authorization'], 'Bearer $secret');
+    expect(asked.headers['user-agent'], 'antigravity/cli/1.4.12 darwin/arm64');
+    expect(jsonDecode(asked.headers['client-metadata']!), codeAssistMetadata);
+    expect(asked.headers.containsKey('x-goog-api-key'), isFalse);
+    expect(
+      [asked.body['model'], asked.body['project'], asked.body['userAgent']],
+      ['gemini-test', 'proj-test-1', 'antigravity'],
+    );
+    expect(asked.body['requestId'], startsWith('zo-'));
+    final request = asked.body['request'] as Map<String, dynamic>;
+    expect(request['contents'], [
+      {
+        'role': 'user',
+        'parts': [
+          {'text': 'hi'},
+        ],
+      },
+    ]);
+    expect(request['systemInstruction'], {
+      'role': 'user',
+      'parts': [
+        {'text': 'be brief'},
+      ],
+    });
+    expect(request['generationConfig'], {
+      'thinkingConfig': {'thinkingLevel': 'high'},
+    });
+
+    await ask(
+      const OAuthCredential(
+        provider: DirectProvider.googleGemini,
+        accessToken: secret,
+        refreshToken: 'rt-test',
+        expiresAtMs: later,
+        scopes: [googleGeminiScope],
+      ),
+      [],
+    );
+    expect(provider.asked.last.path, startsWith('/v1beta/models/'));
+    expect(provider.asked.last.body.containsKey('generationConfig'), isFalse);
+    expect((provider.asked.last.body['systemInstruction'] as Map).containsKey('role'), isFalse);
+  });
+
+  test(
+    'an expired ChatGPT sign-in is refreshed with the Codex client before the request, keeping its account',
+    () async {
+      final tokens = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => tokens.close(force: true));
+      final forms = <Map<String, String>>[];
+      tokens.listen((request) async {
+        forms.add(Uri.splitQueryString(await utf8.decoder.bind(request).join()));
+        request.response
+          ..headers.contentType = ContentType.json
+          ..write(jsonEncode({'access_token': 'at-test-fresh', 'expires_in': 3600}));
+        await request.response.close();
+      });
+      final direct = DirectAssistantService(
+        store: OAuthCredentialStore(FakeVault()),
+        client: provider.client(),
+        flows: OAuthFlows(endpoints: OAuthEndpoints(openAiIssuer: 'http://127.0.0.1:${tokens.port}')),
+      );
+      await direct.connect(
+        const OAuthCredential(
+          provider: DirectProvider.openAiApi,
+          accessToken: 'at-test-old',
+          refreshToken: 'rt-test',
+          expiresAtMs: 0,
+          accountId: 'acc-test-1',
+        ),
+      );
+      direct.select(DirectProvider.openAiApi.id);
+      provider.replies.add([
+        responses('response.output_text.delta', {'output_index': 0, 'delta': 'Hi.'}),
+        responses('response.completed'),
+      ]);
+      await post(direct, {'action': 'send', 'text': 'hello'});
+      final page = await settled(direct);
+      expect((page['events'] as List).last['text'], 'Hi.');
+      expect(forms.single, {'grant_type': 'refresh_token', 'refresh_token': 'rt-test', 'client_id': openAiCodexClient});
+      expect(provider.asked.single.headers['authorization'], 'Bearer at-test-fresh');
+      expect(provider.asked.single.headers['chatgpt-account-id'], 'acc-test-1');
+      expect(direct.credentials[DirectProvider.openAiApi]!.accessToken, 'at-test-fresh');
+    },
+  );
 
   test('Gemini streams text, a whole function call, and gets its parts back unchanged with the result', () async {
     final signed = {
@@ -491,7 +762,7 @@ void main() {
         credential: const OAuthCredential(provider: DirectProvider.openRouter, accessToken: secret),
         system: 'be brief',
         turns: const [ChatTurn.user('where?')],
-        tools: AssistantTool.values,
+        tools: assistantTools,
         onText: (_) {},
         abort: StreamAbort(),
       );
@@ -742,6 +1013,16 @@ void main() {
       return answer(rig, id)[2]! as Map<String, dynamic>;
     }
 
+    test('the phone\'s tools run only while its page is open: none before it opens or after it closes', () async {
+      final rig = await paired();
+      final direct = rig.controller.direct!;
+      expect(direct.pageOpen(), isFalse, reason: 'no page yet');
+      final bridge = rig.controller.attachPage((rig.controller.phase as Paired).session, rig.run);
+      expect(direct.pageOpen(), isTrue);
+      bridge.close();
+      expect(direct.pageOpen(), isFalse, reason: 'the page closed its own bridge');
+    });
+
     test('the PC providers and the phone ones sit side by side, and the phone ones work with the PC gone', () async {
       final rig = await paired();
       final session = (rig.controller.phase as Paired).session;
@@ -816,6 +1097,34 @@ void main() {
         }
       }
       expect(rig.scripts.join(), isNot(contains(secret)));
+    });
+
+    test("the assistant's name is the phone's: a PC binding shows it, and renaming never reaches the PC", () async {
+      final rig = await paired();
+      final session = (rig.controller.phase as Paired).session;
+      final bridge = rig.controller.attachPage(session, rig.run);
+      final link = rig.links.single;
+      ask(bridge, 1, 'GET', '/api/status');
+      link.calls.last.answer.complete((status: 200, value: status()));
+      await settle();
+      ask(bridge, 2, 'GET', '/api/panes');
+      link.calls.last.answer.complete((status: 200, value: pcBoard));
+      await settle();
+      expect(board(rig, 2)['assistant'], containsPair('key', 'pc-key'));
+      expect(board(rig, 2)['assistant'], containsPair('name', ''));
+      expect(board(rig, 2)['assistant'], containsPair('nameMax', AssistantThreadStore.maxName));
+      expect(board(rig, 2)['assistant'], isNot(contains('maxTextBytes')), reason: "the PC's own limit stays");
+      final calls = link.calls.length;
+
+      ask(bridge, 3, 'POST', '/api/assistant', {'action': 'rename', 'key': 'pc-key', 'name': 'Jarvis'});
+      await settle();
+      expect(answer(rig, 3), [3, 200, {'name': 'Jarvis'}]);
+      expect(link.calls, hasLength(calls), reason: 'the PC never hears a rename');
+      ask(bridge, 4, 'GET', '/api/panes');
+      link.calls.last.answer.complete((status: 200, value: pcBoard));
+      await settle();
+      expect(board(rig, 4)['assistant'], containsPair('key', 'pc-key'));
+      expect(board(rig, 4)['assistant'], containsPair('name', 'Jarvis'));
     });
 
     test('with the PC out of reach the phone ends its own conversation alone, and a stale key is refused', () async {
@@ -919,6 +1228,317 @@ void main() {
       await rig.controller.start();
       rig.controller.openStandalone();
       expect(rig.controller.phase, isA<Start>());
+    });
+  });
+
+  group('model and effort', () {
+    /// One request on [credential]'s road, its reply empty.
+    Future<Map<String, dynamic>> asked(OAuthCredential credential) async {
+      final before = provider.asked.length;
+      await provider.client().complete(
+        credential: credential,
+        system: 'be brief',
+        turns: const [ChatTurn.user('hi')],
+        tools: assistantTools,
+        onText: (_) {},
+        abort: StreamAbort(),
+      );
+      expect(provider.asked.length, before + 1);
+      return provider.asked.last.body;
+    }
+
+    const chatGpt = OAuthCredential(
+      provider: DirectProvider.openAiApi,
+      accessToken: secret,
+      refreshToken: 'rt-test',
+      expiresAtMs: later,
+    );
+    const codeAssist = OAuthCredential(
+      provider: DirectProvider.googleGemini,
+      accessToken: secret,
+      refreshToken: 'rt-test',
+      expiresAtMs: later,
+      scopes: googleCodeAssistScopes,
+      project: 'proj-test-1',
+      model: 'gemini-test',
+    );
+    Map<String, dynamic>? thinking(Map<String, dynamic> body) =>
+        ((body['request'] ?? body) as Map<String, dynamic>)['generationConfig']?['thinkingConfig'] as Map<String, dynamic>?;
+
+    test('with no effort chosen every road asks as it did, and a chosen one goes in each road\'s own field', () async {
+      // None chosen, or auto: what each road sent before.
+      for (final effort in [null, 'auto']) {
+        expect((await asked(chatGpt.copyWith(effort: effort))).containsKey('reasoning'), isFalse);
+        final router = await asked(OAuthCredential(provider: DirectProvider.openRouter, accessToken: secret, effort: effort));
+        expect(router.containsKey('reasoning'), isFalse);
+        expect(thinking(await asked(codeAssist.copyWith(effort: effort))), {'thinkingLevel': 'high'});
+        final key = OAuthCredential(provider: DirectProvider.googleGemini, accessToken: secret, effort: effort);
+        expect((await asked(key)).containsKey('generationConfig'), isFalse);
+        final claude = OAuthCredential(provider: DirectProvider.anthropicApi, accessToken: secret, effort: effort);
+        expect((await asked(claude))['output_config'], {'effort': 'medium'});
+      }
+
+      expect((await asked(chatGpt.copyWith(effort: 'xhigh')))['reasoning'], {'effort': 'xhigh'});
+      final router = await asked(
+        const OAuthCredential(provider: DirectProvider.openRouter, accessToken: secret, effort: 'low'),
+      );
+      expect(router['reasoning'], {'effort': 'low'});
+      // OpenAI's chat completions refuse an effort beside function tools.
+      final key = await asked(const OAuthCredential(provider: DirectProvider.openAiApi, accessToken: secret, effort: 'high'));
+      expect([key.containsKey('reasoning'), key.containsKey('reasoning_effort')], [false, false]);
+      final claude = await asked(
+        const OAuthCredential(provider: DirectProvider.anthropicApi, accessToken: secret, effort: 'xhigh'),
+      );
+      expect(claude['output_config'], {'effort': 'xhigh'});
+      expect(claude.containsKey('thinking'), isFalse, reason: 'a thinking budget is refused on the current models');
+      final gemini = await asked(
+        const OAuthCredential(provider: DirectProvider.googleGemini, accessToken: secret, effort: 'xhigh'),
+      );
+      expect(thinking(gemini), {'thinkingLevel': 'high'}, reason: "Gemini's scale stops at high");
+      expect(thinking(await asked(codeAssist.copyWith(effort: 'low'))), {'thinkingLevel': 'low'});
+      // An id with its rung baked in thinks at that rung, whatever was chosen.
+      final tiered = await asked(codeAssist.copyWith(model: 'gemini-test-high', effort: 'low'));
+      expect([tiered['model'], thinking(tiered)], ['gemini-test-high', {'thinkingLevel': 'high'}]);
+    });
+
+    test('the page picks a model and an effort it was offered; they persist, keep the conversation and reach the next request', () async {
+      final vault = FakeVault();
+      final direct = DirectAssistantService(store: OAuthCredentialStore(vault), client: provider.client());
+      await direct.connect(const OAuthCredential(provider: DirectProvider.anthropicApi, accessToken: secret));
+      expect(direct.select('direct:anthropic').status, 200);
+      final binding = direct.describe();
+      expect([binding['model'], binding['effort'], binding['efforts']], [
+        'claude-opus-5-5',
+        'auto',
+        ['low', 'medium', 'high', 'xhigh'],
+      ]);
+      expect(binding['models'], ['claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5', 'claude-fable-5-2']);
+      final scope = binding['scope'];
+      final key = binding['key'];
+
+      final picked = await post(direct, {'action': 'setOptions', 'model': 'claude-sonnet-5-5', 'effort': 'high'});
+      expect([picked['scope'], picked['key'], picked['agent']], [scope, key, 'direct:anthropic']);
+      expect([picked['model'], picked['effort']], ['claude-sonnet-5-5', 'high']);
+      expect(direct.describe()['model'], 'claude-sonnet-5-5');
+      final saved = (await OAuthCredentialStore(vault).load())[DirectProvider.anthropicApi]!;
+      expect([saved.model, saved.effort, saved.accessToken], ['claude-sonnet-5-5', 'high', secret]);
+
+      provider.replies.add([
+        jsonEncode({
+          'type': 'content_block_start',
+          'index': 0,
+          'content_block': {'type': 'text', 'text': ''},
+        }),
+        jsonEncode({
+          'type': 'content_block_delta',
+          'index': 0,
+          'delta': {'type': 'text_delta', 'text': 'Hi.'},
+        }),
+        jsonEncode({
+          'type': 'message_delta',
+          'delta': {'stop_reason': 'end_turn'},
+        }),
+      ]);
+      await post(direct, {'action': 'send', 'text': 'hello'});
+      await settled(direct);
+      expect([provider.asked.last.body['model'], provider.asked.last.body['output_config']], [
+        'claude-sonnet-5-5',
+        {'effort': 'high'},
+      ]);
+
+      // Back to the road's own effort, and nothing it was not offered.
+      expect((await post(direct, {'action': 'setOptions', 'effort': 'auto'}))['effort'], 'auto');
+      for (final wrong in [
+        {'model': 'claude-unknown'},
+        {'effort': 'max'},
+        {'effort': 7},
+        <String, Object>{},
+      ]) {
+        final reply = await direct.apply({'key': direct.key, 'action': 'setOptions', ...wrong});
+        expect(reply.status, 400, reason: '$wrong');
+      }
+      expect((await direct.apply({'key': 'old-key', 'action': 'setOptions', 'effort': 'low'})).status, 409);
+      expect(direct.describe()['model'], 'claude-sonnet-5-5');
+
+      // An OpenAI key's road offers no effort, so none is taken.
+      await direct.connect(const OAuthCredential(provider: DirectProvider.openAiApi, accessToken: secret));
+      expect(direct.select('direct:openai').status, 200);
+      expect(direct.describe()['efforts'], isEmpty);
+      expect((await direct.apply({'key': direct.key, 'action': 'setOptions', 'effort': 'high'})).status, 400);
+      expect(
+        (await post(direct, {'action': 'setOptions', 'model': 'gpt-6.2-astra'}))['model'],
+        'gpt-6.2-astra',
+      );
+    });
+
+    test('a Code Assist effort looks its id up again at that rung, and a registry out of reach keeps the id', () async {
+      final registry = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      var models = <String, Object>{'gemini-test-low': {}, 'gemini-test-high': {}};
+      var status = 200;
+      final bodies = <Object?>[];
+      registry.listen((request) async {
+        bodies.add(jsonDecode(await utf8.decoder.bind(request).join()));
+        request.response
+          ..statusCode = status
+          ..headers.contentType = ContentType.json
+          ..write(jsonEncode({'models': models}));
+        await request.response.close();
+      });
+      addTearDown(() => registry.close(force: true));
+      final direct = DirectAssistantService(
+        store: OAuthCredentialStore(FakeVault()),
+        client: provider.client(),
+        flows: OAuthFlows(endpoints: OAuthEndpoints(codeAssist: 'http://127.0.0.1:${registry.port}/v1internal')),
+      );
+      await direct.connect(codeAssist.copyWith(model: 'gemini-test-high'));
+      expect(direct.select('direct:gemini').status, 200);
+      expect([direct.describe()['model'], direct.describe()['models']], [
+        'gemini-test',
+        ['gemini-test', 'gemini-3.8-flash'],
+      ]);
+
+      final low = await post(direct, {'action': 'setOptions', 'effort': 'low'});
+      expect([low['model'], low['effort']], ['gemini-test', 'low']);
+      expect(bodies.single, {'project': 'proj-test-1'});
+      final credential = direct.credentials[DirectProvider.googleGemini]!;
+      expect([credential.model, credential.effort], ['gemini-test-low', 'low']);
+      final body = await asked(credential);
+      expect([body['model'], thinking(body)], ['gemini-test-low', {'thinkingLevel': 'low'}]);
+
+      // No middle rung: medium goes up to the high id and thinks there.
+      await post(direct, {'action': 'setOptions', 'effort': 'medium'});
+      final medium = await asked(direct.credentials[DirectProvider.googleGemini]!);
+      expect([medium['model'], thinking(medium)], ['gemini-test-high', {'thinkingLevel': 'high'}]);
+
+      status = 503;
+      models = {};
+      await post(direct, {'action': 'setOptions', 'effort': 'low'});
+      final kept = direct.credentials[DirectProvider.googleGemini]!;
+      expect([kept.model, kept.effort], ['gemini-test-high', 'low'], reason: 'a registry out of reach keeps the id');
+      expect(DirectLlmClient.codeAssistLevel(kept.modelOrDefault, 'low'), 'high');
+      // The model in use, saved again as the sheet saves it, keeps its served id.
+      await direct.setOptions(DirectProvider.googleGemini, model: 'gemini-test', effort: 'medium');
+      expect(direct.credentials[DirectProvider.googleGemini]!.model, 'gemini-test-high');
+      await post(direct, {'action': 'setOptions', 'model': 'gemini-test'});
+      expect(direct.credentials[DirectProvider.googleGemini]!.model, 'gemini-test-high');
+    });
+
+    test('a road with a live list offers what it lists, and takes it; one without keeps its row', () async {
+      final catalog = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      final paths = <String>[];
+      catalog.listen((request) async {
+        paths.add('${request.method} ${request.uri}');
+        final answer = switch (request.uri.path) {
+          '/v1/models' => {
+            'data': [
+              {
+                'id': 'claude-listed-1',
+                'display_name': 'Listed',
+                'capabilities': {
+                  'effort': {
+                    'supported': true,
+                    'low': {'supported': true},
+                    'medium': {'supported': true},
+                    'high': {'supported': true},
+                    'xhigh': {'supported': false},
+                    'max': {'supported': true},
+                  },
+                },
+              },
+              // Served, but takes no effort: this road always sends one.
+              {
+                'id': 'claude-no-effort',
+                'capabilities': {
+                  'effort': {'supported': false},
+                },
+              },
+              {'id': 'claude-no-capabilities'},
+              {'id': ' '},
+              {'name': 'no id'},
+            ],
+          },
+          '/v1beta/models' => {
+            'models': [
+              {
+                'name': 'models/gemini-listed',
+                'supportedGenerationMethods': ['generateContent'],
+              },
+              {
+                'name': 'models/gemini-listed-tts',
+                'supportedGenerationMethods': ['generateContent'],
+              },
+              {
+                'name': 'models/gemini-embedding',
+                'supportedGenerationMethods': ['embedContent'],
+              },
+              {
+                'name': 'models/text-bison',
+                'supportedGenerationMethods': ['generateContent'],
+              },
+            ],
+          },
+          '/v1internal:fetchAvailableModels' => {
+            'models': {'gemini-registry-high': {}, 'gemini-registry-low': {}, 'gemini-other': {}, 'claude-in-registry': {}},
+          },
+          _ => null,
+        };
+        request.response
+          ..statusCode = answer == null ? 404 : 200
+          ..headers.contentType = ContentType.json
+          ..write(jsonEncode(answer));
+        await request.response.close();
+      });
+      addTearDown(() => catalog.close(force: true));
+      final base = 'http://127.0.0.1:${catalog.port}';
+      final client = DirectLlmClient(
+        endpoints: DirectEndpoints(
+          anthropic: '$base/v1',
+          gemini: '$base/v1beta',
+          codeAssist: '$base/v1internal',
+          openAi: '$base/v1',
+        ),
+        allow: (uri) => uri.host == '127.0.0.1',
+      );
+      final direct = DirectAssistantService(store: OAuthCredentialStore(FakeVault()), client: client);
+      await direct.connect(const OAuthCredential(provider: DirectProvider.anthropicApi, accessToken: secret));
+      expect(direct.select('direct:anthropic').status, 200);
+      expect(direct.describe()['models'], [
+        'claude-opus-5-5',
+        'claude-sonnet-5-5',
+        'claude-haiku-5-5',
+        'claude-fable-5-2',
+      ], reason: 'its row until the list answers');
+      expect((await direct.apply({'key': direct.key, 'action': 'setOptions', 'model': 'claude-listed-1'})).status, 400);
+      expect((await post(direct, {'action': 'setOptions', 'effort': 'xhigh'}))['effort'], 'xhigh');
+      final listed = await post(direct, {'action': 'options'});
+      expect(listed['models'], ['claude-opus-5-5', 'claude-listed-1'], reason: 'only models that take an effort');
+      // A model that takes no xhigh is asked at its own effort, and offers none.
+      final moved = await post(direct, {'action': 'setOptions', 'model': 'claude-listed-1'});
+      expect([moved['model'], moved['effort'], moved['efforts']], [
+        'claude-listed-1',
+        'auto',
+        ['low', 'medium', 'high'],
+      ]);
+      expect((await direct.apply({'key': direct.key, 'action': 'setOptions', 'effort': 'xhigh'})).status, 400);
+      await post(direct, {'action': 'options'});
+      expect(paths.where((path) => path.startsWith('GET /v1/models')), hasLength(1), reason: 'read once');
+
+      // A Gemini key's list names models older than `thinkingLevel`: its row only, nothing asked.
+      await direct.connect(const OAuthCredential(provider: DirectProvider.googleGemini, accessToken: secret));
+      await direct.listModels(DirectProvider.googleGemini);
+      expect(direct.modelChoices(direct.credentials[DirectProvider.googleGemini]!), ['gemini-3.8-flash']);
+      await direct.connect(codeAssist);
+      await direct.listModels(DirectProvider.googleGemini);
+      expect(direct.modelChoices(direct.credentials[DirectProvider.googleGemini]!), [
+        'gemini-test',
+        'gemini-registry',
+        'gemini-other',
+      ]);
+      // An OpenAI key's road lists nothing live: its row stays, and nothing is asked.
+      await direct.connect(const OAuthCredential(provider: DirectProvider.openAiApi, accessToken: secret));
+      await direct.listModels(DirectProvider.openAiApi);
+      expect(direct.modelChoices(direct.credentials[DirectProvider.openAiApi]!), ['gpt-6.2-sol', 'gpt-6.2-astra']);
+      expect(paths, ['GET /v1/models?limit=100', 'POST /v1internal:fetchAvailableModels']);
     });
   });
 }

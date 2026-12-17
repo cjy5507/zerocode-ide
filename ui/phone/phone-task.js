@@ -15,6 +15,7 @@ self.phoneTask = function phoneTask(context) {
   let selected;
   let agent;
   let model;
+  let effort = "";
   let busy = false;
   const sub = (s) => node("span", "work-sub", s);
   const location = (root, path) => [root.name, ...path].join(" / ");
@@ -83,7 +84,8 @@ self.phoneTask = function phoneTask(context) {
   async function start() {
     if (busy || run.disabled) return;
     const result = await ask("start", {
-      folder: selected.folder, agent: agent.id, model: model?.id, text: prompt.value.trim(), requestId: requestId(),
+      folder: selected.folder, agent: agent.id, model: model?.id, ...(effort ? { effort } : {}), text: prompt.value.trim(),
+      requestId: requestId(),
     });
     if (result?.pane) opened(result.pane);
   }
@@ -94,6 +96,7 @@ self.phoneTask = function phoneTask(context) {
     show(locationRow, agentRow);
     if (agent) panel.append(choice(model?.display_name || model?.id || t("task.default"), model?.provider || t("task.model"),
       agentMark(model?.provider, agent.id), models));
+    if (agent?.efforts?.length) panel.append(choice(t(`effort.${effort || "auto"}`), t("task.effort"), icon("settings"), efforts));
     panel.append(prompt, run);
     canStart();
   }
@@ -168,7 +171,10 @@ self.phoneTask = function phoneTask(context) {
     if (!catalog.agents.length) return message(t("task.none"), true);
     picker(t("task.agent"), catalog.agents, agent?.id, (row, picked) =>
       choice(row.name, "", agentMark(row.id), () => {
-        if (!picked) model = null;
+        if (!picked) {
+          model = null;
+          effort = "";
+        }
         agent = row;
         form();
       }, picked));
@@ -183,6 +189,16 @@ self.phoneTask = function phoneTask(context) {
         model = row.id ? row : null;
         form();
       }, picked));
+  }
+
+  // Only an agent the PC offers efforts for asks for one; the rest start
+  // as they always did.
+  function efforts() {
+    const rows = ["", ...agent.efforts].map((id) => ({ id, name: t(`effort.${id || "auto"}`) }));
+    picker(t("task.effort"), rows, effort, (row, picked) => choice(row.name, "", icon("settings"), () => {
+      effort = row.id;
+      form();
+    }, picked));
   }
 
   form();

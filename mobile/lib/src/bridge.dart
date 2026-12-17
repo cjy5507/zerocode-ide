@@ -29,6 +29,10 @@ enum DeviceAction {
   photo,
   camera,
   location,
+
+  /// A light tap the person feels: `selection` or `light`. It runs beside
+  /// whatever action is in flight.
+  haptic,
 }
 
 typedef OnDevice = Future<Reply> Function(DeviceAction action, Map<String, dynamic> body);
@@ -65,8 +69,10 @@ class PhoneBridge {
   /// and acts one press at a time.
   static const maxInFlight = 8;
 
-  /// The largest request message, in UTF-16 code units.
-  static const maxMessage = 32 * 1024 + maxPhotoBase64;
+  /// The largest request message, in UTF-16 code units: the largest body
+  /// [bodyFits] lets through (a photo and a long text, each JSON-escaped at
+  /// worst), with room for the envelope around it.
+  static const maxMessage = maxRequestBody + maxPhotoBase64 + maxAssistantTextWire + 1024;
 
   /// The largest body excluding an optional photo, in UTF-8 bytes.
   static const maxBody = maxRequestBody;

@@ -3,6 +3,7 @@ import 'dart:ui';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:zeroide_mobile/src/controller.dart';
+import 'package:zeroide_mobile/src/direct_assistant.dart' show directEfforts;
 import 'package:zeroide_mobile/src/oauth_flow.dart' show DirectProvider;
 import 'package:zeroide_mobile/src/words.dart';
 
@@ -46,6 +47,7 @@ void main() {
       for (final problem in PairProblem.values) 'pair.${problem.name}',
       for (final route in PcRoute.values) 'route.${route.name}',
       for (final provider in DirectProvider.values) 'direct.via.${provider.name}',
+      for (final effort in ['auto', ...directEfforts]) 'direct.effort.$effort',
     };
     final source = Directory(
       'lib',
@@ -61,6 +63,15 @@ void main() {
     );
     expect(asked.difference(english.keys.toSet()), isEmpty, reason: 'asked but missing');
     expect(english.keys.toSet().difference(asked), isEmpty, reason: 'shipped but unused');
+  });
+
+  test('a build without the Google secret says what ZeroCode\'s own Google login says', () {
+    final source = File('../crates/zerocode-shell/src/google_login.rs').readAsStringSync();
+    final said = RegExp(r'NO_CLIENT: &str =\s*"([^"—]+)—').firstMatch(source)![1]!.trim();
+    expect(const Words('ko')('direct.noGoogleClient'), startsWith(said));
+    for (final language in Words.languages) {
+      expect(Words(language)('direct.noGoogleClient'), contains('ZeroIDE Mobile'), reason: language);
+    }
   });
 
   test('another language reads English, and any Chinese reads the Chinese catalog', () {

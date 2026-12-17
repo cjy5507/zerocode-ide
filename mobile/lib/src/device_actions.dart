@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:ui' show PlatformDispatcher;
 
 import 'package:device_calendar_plus/device_calendar_plus.dart';
+import 'package:flutter/services.dart' show HapticFeedback;
 import 'package:flutter_image_compress/flutter_image_compress.dart';
 import 'package:flutter_native_contact_picker/flutter_native_contact_picker.dart';
 import 'package:flutter_tts/flutter_tts.dart';
@@ -107,6 +108,10 @@ class DeviceActions {
   static const _ok = (status: 200, value: null);
   static const _photoEdge = 1024.0;
   static const _locationSettings = LocationSettings(accuracy: LocationAccuracy.low, timeLimit: Duration(seconds: 20));
+  static const _haptics = <Object?, Future<void> Function()>{
+    'selection': HapticFeedback.selectionClick,
+    'light': HapticFeedback.lightImpact,
+  };
 
   /// Readies the system voice before the first reply, so it starts at once.
   /// A failure here leaves the first reply to try again.
@@ -166,6 +171,13 @@ class DeviceActions {
     }
     if (action == DeviceAction.finish) {
       await _Dictation.speech.stop();
+      return _ok;
+    }
+    // A tap's feel never waits on, nor blocks, the action it goes with.
+    if (action == DeviceAction.haptic) {
+      final feel = _haptics[body['kind']];
+      if (feel == null) return _unavailable;
+      await feel();
       return _ok;
     }
     if (_busy) return (status: 409, value: null);
@@ -278,6 +290,7 @@ class DeviceActions {
         );
       case DeviceAction.cancel:
       case DeviceAction.finish:
+      case DeviceAction.haptic:
         return _cancelled;
     }
   }

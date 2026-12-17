@@ -197,6 +197,32 @@ class AppController extends ChangeNotifier {
     // time with the page's, and a dial only to the number a pick returned.
     direct?.device = (action, body) =>
         _bridge?.onDevice?.call(action, body) ?? Future.value((status: 503, value: null));
+    // A page that closed, or a session that ended, leaves no bridge open.
+    direct?.pageOpen = () => _bridge?.isClosed == false;
+    // Its PC tools reach the paired PC only on the page's own routes.
+    direct?.pc = _pcForTools;
+    direct?.pcPaired = () => _phase is Paired && !_disposed;
+  }
+
+  /// One request a phone tool makes of the paired PC: only a route the page
+  /// may use, a write only on a PC that takes writes, and a 401 forgets the
+  /// pairing as the page's would.
+  Future<Reply> _pcForTools(String method, String path, Map<String, dynamic>? body) async {
+    final phase = _phase;
+    if (phase is! Paired || _disposed || !allowedRequests.contains((method, path))) return (status: 0, value: null);
+    if (method == 'POST' && _compatible != true) return (status: 0, value: null);
+    final session = phase.session;
+    Reply reply;
+    try {
+      reply = await _sendFor(session, method, path, body);
+    } catch (_) {
+      return (status: 0, value: null);
+    }
+    if (reply.status == 401 && _isSession(session)) {
+      unawaited(_lost(session));
+      return (status: 0, value: null);
+    }
+    return reply;
   }
 
   final PairingStore _store;
@@ -517,7 +543,13 @@ class AppController extends ChangeNotifier {
       if (reply.status == 200) _directActive = true;
       return Future.value(reply);
     }
-    if (!_directActive && _pcHasAssistant) return null;
+    if (!_directActive && _pcHasAssistant) {
+      // The assistant's name lives on this phone, whichever provider answers:
+      // the PC never hears a rename. The PC's key turns with each send and
+      // this app sees it only on the next board, so it is not checked here;
+      // a name reaches no conversation a stale key could mistake.
+      return action == 'rename' ? Future.value(direct.rename(body['name'])) : null;
+    }
     if (action == 'select') {
       if (body['key'] != _pcKey && body['key'] != direct.key) {
         return Future.value((status: 409, value: {'error': 'assistant-changed'}));
@@ -570,6 +602,9 @@ class AppController extends ChangeNotifier {
     return {
       ...binding,
       'providers': [...theirs, ...mine['providers'] as List],
+      // The name is the phone's, whichever provider answers.
+      'name': mine['name'],
+      'nameMax': mine['nameMax'],
     };
   }
 

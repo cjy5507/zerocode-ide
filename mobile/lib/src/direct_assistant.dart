@@ -5,12 +5,25 @@ import 'dart:math';
 
 import 'package:flutter/foundation.dart';
 
+import 'assistant_memory.dart';
+import 'assistant_tools.dart';
 import 'bridge.dart';
 import 'oauth_flow.dart';
+import 'proactive_alerts.dart';
 import 'protocol.dart';
 
+export 'assistant_tools.dart' show ToolSpec, assistantTools, toolByWire;
+export 'protocol.dart' show maxAssistantTextBytes;
+
 /// The only hosts the phone streams a reply from, and only over HTTPS.
-const providerHosts = {'openrouter.ai', 'generativelanguage.googleapis.com', 'api.openai.com', 'api.anthropic.com'};
+const providerHosts = {
+  'openrouter.ai',
+  'generativelanguage.googleapis.com',
+  'daily-cloudcode-pa.googleapis.com',
+  'api.openai.com',
+  'chatgpt.com',
+  'api.anthropic.com',
+};
 
 bool isProviderUri(Uri uri) => uri.scheme == 'https' && uri.port == 443 && providerHosts.contains(uri.host);
 
@@ -18,73 +31,105 @@ class DirectEndpoints {
   const DirectEndpoints({
     this.openRouter = 'https://openrouter.ai/api/v1',
     this.openAi = 'https://api.openai.com/v1',
+    this.chatGpt = 'https://chatgpt.com/backend-api/codex',
     this.gemini = 'https://generativelanguage.googleapis.com/v1beta',
+    this.codeAssist = 'https://daily-cloudcode-pa.googleapis.com/v1internal',
     this.anthropic = 'https://api.anthropic.com/v1',
   });
 
   final String openRouter;
   final String openAi;
+
+  /// Where a ChatGPT sign-in is answered (`chatgpt_backend.rs`).
+  final String chatGpt;
   final String gemini;
+
+  /// Where a Google sign-in is answered (`gemini_code_assist.rs`).
+  final String codeAssist;
   final String anthropic;
 }
 
-/// What the model may ask the phone to do, by tier: 1 runs at once and
-/// only reads; 2 opens the system's own picker or draft, where the person
-/// chooses; 3 waits for the person to confirm on a card first.
-enum AssistantTool {
-  calendarListToday('calendar_list_today', 1, DeviceAction.today, "Lists today's events from the calendar on the person's phone.", {}),
-  locationApprox(
-    'location_approx',
-    1,
-    DeviceAction.location,
-    "The phone's approximate location, rounded to about 100 m, as latitude, longitude.",
-    {},
-  ),
-  contactPick(
-    'contact_pick',
-    2,
-    DeviceAction.contact,
-    "Opens the phone's contact picker. The person chooses one contact; returns its name and phone number.",
-    {},
-  ),
-  calendarCreateDraft(
-    'calendar_create_draft',
-    2,
-    DeviceAction.addEvent,
-    'Opens a new calendar event for the person to review and save. Nothing is saved without them.',
-    {'title': 'The event title.'},
-  ),
-  photoPick('photo_pick', 2, DeviceAction.photo, "Opens the phone's photo picker. The person chooses one photo, which you then see.", {}),
-  cameraCapture('camera_capture', 2, DeviceAction.camera, 'Opens the camera. The person takes one photo, which you then see.', {}),
-  phoneDial(
-    'phone_dial',
-    3,
-    DeviceAction.dial,
-    'Calls the contact the person just picked with contact_pick, at the number it returned. '
-        'The person confirms on screen before anything is dialed.',
-    {'number': 'The number contact_pick returned.', 'reason': 'Why to call, shown to the person.'},
-  );
+/// The reasoning efforts the phone offers, on the PC's scale.
+const directEfforts = ['low', 'medium', 'high', 'xhigh'];
 
-  const AssistantTool(this.wire, this.tier, this.action, this.description, this.parameters);
+/// One way the phone reaches a model: a provider, signed in one way.
+enum DirectRoad { chatGpt, openAiKey, openRouter, codeAssist, gemini, anthropic }
 
-  final String wire;
-  final int tier;
-  final DeviceAction action;
-  final String description;
+/// How a road lists its models live, each with the efforts it takes (null:
+/// the road's own); null when the list does not answer.
+typedef ModelList = Future<Map<String, List<String>?>?> Function(DirectLlmClient client, OAuthCredential credential);
 
-  /// Each parameter is a required string, by name and description.
-  final Map<String, String> parameters;
+/// What one road offers the person, and how a choice reaches its wire.
+class RoadOptions {
+  const RoadOptions({this.models = const [], this.efforts = directEfforts, this.levels = const {}, this.unset, this.list});
 
-  Map<String, dynamic> get schema => {
-    'type': 'object',
-    'properties': {
-      for (final MapEntry(:key, :value) in parameters.entries) key: {'type': 'string', 'description': value},
-    },
-    'required': parameters.keys.toList(),
-  };
+  /// Models offered beside the provider's default while no live list answers.
+  final List<String> models;
 
-  static AssistantTool? byWire(String name) => values.where((one) => one.wire == name).firstOrNull;
+  /// The efforts the road takes; none where it refuses one.
+  final List<String> efforts;
+
+  /// An effort the road's own scale names otherwise.
+  final Map<String, String> levels;
+
+  /// The level the road asks at when the person chose none; null asks none.
+  final String? unset;
+
+  /// How the road lists its models live, where it can.
+  final ModelList? list;
+
+  /// The level for [effort], one the road takes, or none chosen.
+  String? level(String? effort) => effort == null ? unset : levels[effort] ?? effort;
 }
+
+/// Gemini's scale stops at high (`gemini_thinking_level`).
+const _geminiLevels = {'xhigh': 'high'};
+
+/// Every road's models and efforts, one row each: a new model, effort or
+/// road is an edit here, and the page and the connect sheet follow it.
+const directRoads = <DirectRoad, RoadOptions>{
+  DirectRoad.chatGpt: RoadOptions(models: ['gpt-6.2-astra']),
+  // Chat completions refuse an effort beside function tools.
+  DirectRoad.openAiKey: RoadOptions(models: ['gpt-6.2-astra'], efforts: []),
+  DirectRoad.openRouter: RoadOptions(),
+  // A Code Assist request always names a level.
+  DirectRoad.codeAssist: RoadOptions(levels: _geminiLevels, unset: 'high', list: DirectLlmClient.codeAssistModels),
+  // A key's list names Gemini models older than `thinkingLevel`: its row only.
+  DirectRoad.gemini: RoadOptions(levels: _geminiLevels),
+  // Claude Opus 5.5 thinks at medium unless asked otherwise.
+  DirectRoad.anthropic: RoadOptions(
+    models: ['claude-sonnet-5-5', 'claude-haiku-5-5', 'claude-fable-5-2'],
+    unset: 'medium',
+    list: DirectLlmClient.anthropicModels,
+  ),
+};
+
+/// The road [credential] travels.
+DirectRoad roadOf(OAuthCredential credential) => switch (credential.provider) {
+  DirectProvider.openAiApi => credential.isOAuth ? DirectRoad.chatGpt : DirectRoad.openAiKey,
+  DirectProvider.openRouter => DirectRoad.openRouter,
+  DirectProvider.googleGemini => credential.isCodeAssist ? DirectRoad.codeAssist : DirectRoad.gemini,
+  DirectProvider.anthropicApi => DirectRoad.anthropic,
+};
+
+/// [credential]'s row in [directRoads].
+RoadOptions optionsOf(OAuthCredential credential) => directRoads[roadOf(credential)]!;
+
+/// The rung a Code Assist id carries (`gemini-3.8-flash-high`).
+final codeAssistTier = RegExp(r'-(low|medium|high|tiered)$');
+
+/// The model as the person picks it: a Code Assist id without its rung,
+/// which follows the effort instead.
+String modelName(OAuthCredential credential) =>
+    credential.isCodeAssist ? credential.modelOrDefault.replaceFirst(codeAssistTier, '') : credential.modelOrDefault;
+
+/// The effort the person chose, or null for the road's own.
+String? chosenEffort(OAuthCredential credential) =>
+    optionsOf(credential).efforts.contains(credential.effort) ? credential.effort : null;
+
+/// The Codex client's identity on the ChatGPT backend (`chatgpt_backend.rs`
+/// USER_AGENT): some models answer only a `codex_cli_rs` user agent.
+const chatGptUserAgent = 'codex_cli_rs/0.144.1 (Mac OS; arm64) zo';
 
 class ToolCall {
   const ToolCall(this.id, this.name, this.args, {this.sentId = true});
@@ -189,16 +234,43 @@ class DirectLlmClient {
   final DirectEndpoints endpoints;
   final bool Function(Uri uri) _allow;
 
+  /// The ChatGPT backend's `session_id`, one for this client's life.
+  final _session = randomToken(16);
+
   Future<LlmReply> complete({
     required OAuthCredential credential,
     required String system,
     required List<ChatTurn> turns,
-    required List<AssistantTool> tools,
+    required List<ToolSpec> tools,
     required void Function(String text) onText,
     required StreamAbort abort,
   }) async {
     final model = credential.modelOrDefault;
+    final level = optionsOf(credential).level(chosenEffort(credential));
     final (uri, headers, body, reader) = switch (credential.provider) {
+      // A ChatGPT sign-in goes to the subscription's Responses backend.
+      DirectProvider.openAiApi when credential.isOAuth => (
+        Uri.parse('${endpoints.chatGpt}/responses'),
+        {
+          'authorization': 'Bearer ${credential.accessToken}',
+          'openai-beta': 'responses=experimental',
+          'originator': 'codex_cli_rs',
+          'user-agent': chatGptUserAgent,
+          'session_id': _session,
+          'chatgpt-account-id': ?credential.accountId,
+        },
+        {
+          'model': model,
+          'instructions': system,
+          'input': responsesInput(turns),
+          // The backend keeps nothing, and takes no output cap.
+          'store': false,
+          'stream': true,
+          if (tools.isNotEmpty) ...{'tools': [for (final tool in tools) tool.responses], 'tool_choice': 'auto'},
+          if (level != null) 'reasoning': {'effort': level},
+        },
+        _ResponsesReader(onText) as _Reader,
+      ),
       DirectProvider.openRouter || DirectProvider.openAiApi => (
         Uri.parse(
           '${credential.provider == DirectProvider.openRouter ? endpoints.openRouter : endpoints.openAi}/chat/completions',
@@ -211,44 +283,30 @@ class DirectLlmClient {
           'model': model,
           'stream': true,
           'messages': chatMessages(system, turns),
-          'tools': [
-            for (final tool in tools)
-              {
-                'type': 'function',
-                'function': {'name': tool.wire, 'description': tool.description, 'parameters': tool.schema},
-              },
-          ],
+          if (tools.isNotEmpty) 'tools': [for (final tool in tools) tool.openAiChat],
+          // OpenRouter's own field; an OpenAI key's road takes no effort.
+          if (level != null) 'reasoning': {'effort': level},
         },
         _ChatReader(onText) as _Reader,
       ),
+      // A Google sign-in goes to Code Assist, its request wrapped as
+      // `build_generate_content_request` wraps it.
+      DirectProvider.googleGemini when credential.isCodeAssist => (
+        Uri.parse('${endpoints.codeAssist}:streamGenerateContent?alt=sse'),
+        codeAssistHeaders(credential.accessToken),
+        {
+          'model': model,
+          'userAgent': 'antigravity',
+          'requestId': 'zo-${DateTime.now().microsecondsSinceEpoch}',
+          'request': _geminiRequest(system, turns, tools, codeAssist: true, level: codeAssistLevel(model, level)),
+          'project': ?credential.project,
+        },
+        _GeminiReader(onText),
+      ),
       DirectProvider.googleGemini => (
         Uri.parse('${endpoints.gemini}/models/${Uri.encodeComponent(model)}:streamGenerateContent?alt=sse'),
-        {
-          if (credential.isOAuth)
-            'authorization': 'Bearer ${credential.accessToken}'
-          else
-            'x-goog-api-key': credential.accessToken,
-        },
-        {
-          'systemInstruction': {
-            'parts': [
-              {'text': system},
-            ],
-          },
-          'contents': geminiContents(turns),
-          'tools': [
-            {
-              'functionDeclarations': [
-                for (final tool in tools)
-                  {
-                    'name': tool.wire,
-                    'description': tool.description,
-                    if (tool.parameters.isNotEmpty) 'parameters': tool.schema,
-                  },
-              ],
-            },
-          ],
-        },
+        _geminiHeaders(credential),
+        _geminiRequest(system, turns, tools, level: level),
         _GeminiReader(onText),
       ),
       DirectProvider.anthropicApi => (
@@ -264,10 +322,8 @@ class DirectLlmClient {
           'stream': true,
           'system': system,
           'messages': anthropicMessages(turns),
-          'tools': [
-            for (final tool in tools) {'name': tool.wire, 'description': tool.description, 'input_schema': tool.schema},
-          ],
-          'output_config': {'effort': 'medium'},
+          if (tools.isNotEmpty) 'tools': [for (final tool in tools) tool.anthropic],
+          'output_config': {'effort': ?level},
           if (_fallbackModels.contains(model)) 'fallbacks': 'default',
         },
         _AnthropicReader(onText),
@@ -354,6 +410,160 @@ class DirectLlmClient {
         ],
       },
   ];
+
+  /// An id with its rung baked in thinks at that rung, as
+  /// `gemini_code_assist.rs` keeps the two in step; any other at [level].
+  @visibleForTesting
+  static String? codeAssistLevel(String model, String? level) {
+    final rung = codeAssistTier.firstMatch(model)?.group(1);
+    return rung != null && rung != 'tiered' ? rung : level;
+  }
+
+  static Map<String, String> _geminiHeaders(OAuthCredential credential) => {
+    if (credential.isOAuth)
+      'authorization': 'Bearer ${credential.accessToken}'
+    else
+      'x-goog-api-key': credential.accessToken,
+  };
+
+  /// Anthropic's `GET /v1/models`: the models that take an effort, as this
+  /// road always sends one, each with the levels its `capabilities` support.
+  static Future<Map<String, List<String>?>?> anthropicModels(DirectLlmClient client, OAuthCredential credential) async {
+    final listed = await client._json(Uri.parse('${client.endpoints.anthropic}/models?limit=100'), {
+      'x-api-key': credential.accessToken,
+      'anthropic-version': '2023-06-01',
+    });
+    final models = {
+      if (listed case {'data': final List rows})
+        for (final row in rows)
+          if (row case {'id': final String id, 'capabilities': {'effort': final Map effort}}
+              when id.trim().isNotEmpty && effort['supported'] == true)
+            id.trim(): [
+              for (final level in directEfforts)
+                if (effort[level] case {'supported': true}) level,
+            ],
+    };
+    return models.isEmpty ? null : models;
+  }
+
+  /// The Code Assist registry (`fetchAvailableModels`): each Gemini model
+  /// once, without its rung, which follows the effort.
+  static Future<Map<String, List<String>?>?> codeAssistModels(DirectLlmClient client, OAuthCredential credential) async {
+    final listed = await client._json(
+      Uri.parse('${client.endpoints.codeAssist}:fetchAvailableModels'),
+      codeAssistHeaders(credential.accessToken),
+      post: {'project': ?credential.project},
+    );
+    final models = <String, List<String>?>{
+      if (listed case {'models': final Map models})
+        for (final id in models.keys)
+          if (id is String && id.trim().startsWith('gemini-')) id.trim().replaceFirst(codeAssistTier, ''): null,
+    };
+    return models.isEmpty ? null : models;
+  }
+
+  /// [uri]'s JSON, or null for any answer but one: a list that does not
+  /// answer leaves the road's own row.
+  Future<Object?> _json(Uri uri, Map<String, String> headers, {Object? post}) async {
+    if (!_allow(uri)) return null;
+    final client = HttpClient()..connectionTimeout = const Duration(seconds: 10);
+    try {
+      final request = await (post == null ? client.getUrl(uri) : client.postUrl(uri));
+      // A redirect never carries the key off the allowed host.
+      request.followRedirects = false;
+      headers.forEach(request.headers.set);
+      if (post != null) {
+        request.headers.contentType = ContentType.json;
+        request.add(utf8.encode(jsonEncode(post)));
+      }
+      final response = await request.close().timeout(const Duration(seconds: 10));
+      final text = await response.transform(utf8.decoder).join().timeout(const Duration(seconds: 10));
+      return response.statusCode == 200 ? jsonDecode(text) : null;
+    } catch (_) {
+      return null;
+    } finally {
+      client.close(force: true);
+    }
+  }
+
+  /// Code Assist ([codeAssist]) takes the system text as a user part, as
+  /// `gemini_code_assist.rs` sends it, and a thinking [level] always. The
+  /// phone shows no thoughts, so it asks for none.
+  static Map<String, dynamic> _geminiRequest(
+    String system,
+    List<ChatTurn> turns,
+    List<ToolSpec> tools, {
+    bool codeAssist = false,
+    String? level,
+  }) => {
+    'systemInstruction': {
+      if (codeAssist) 'role': 'user',
+      'parts': [
+        {'text': system},
+      ],
+    },
+    if (level != null)
+      'generationConfig': {
+        'thinkingConfig': {'thinkingLevel': level},
+      },
+    'contents': geminiContents(turns),
+    if (tools.isNotEmpty)
+      'tools': [
+        {
+          'functionDeclarations': [for (final tool in tools) tool.gemini],
+        },
+      ],
+  };
+
+  /// The Responses `input` items (`chatgpt_backend.rs` append_input_items):
+  /// text and calls as items, each result as a `function_call_output`, and a
+  /// photo as a user message after it. The backend keeps nothing, so the
+  /// reply's reasoning is not sent back.
+  @visibleForTesting
+  static List<Map<String, dynamic>> responsesInput(List<ChatTurn> turns) => [
+    for (final turn in turns)
+      ...switch (turn.role) {
+        'user' => [
+          {
+            'type': 'message',
+            'role': 'user',
+            'content': [
+              {'type': 'input_text', 'text': turn.text},
+              if (turn.photo != null) _responsesImage(turn.photo!),
+            ],
+          },
+        ],
+        'assistant' => [
+          if (turn.text.isNotEmpty)
+            {
+              'type': 'message',
+              'role': 'assistant',
+              'content': [
+                {'type': 'output_text', 'text': turn.text},
+              ],
+            },
+          for (final call in turn.calls)
+            {'type': 'function_call', 'call_id': call.id, 'name': call.name, 'arguments': jsonEncode(call.args)},
+        ],
+        _ => [
+          for (final result in turn.results) ...[
+            {'type': 'function_call_output', 'call_id': result.call.id, 'output': result.text},
+            if (result.photo != null)
+              {
+                'type': 'message',
+                'role': 'user',
+                'content': [_responsesImage(result.photo!)],
+              },
+          ],
+        ],
+      },
+  ];
+
+  static Map<String, dynamic> _responsesImage(String photo) => {
+    'type': 'input_image',
+    'image_url': 'data:image/jpeg;base64,$photo',
+    'detail': 'auto',
+  };
 
   @visibleForTesting
   static List<Map<String, dynamic>> geminiContents(List<ChatTurn> turns) => [
@@ -532,6 +742,64 @@ class _ChatReader implements _Reader {
   }
 }
 
+/// The ChatGPT backend's Responses stream (`chatgpt_backend.rs`
+/// ResponsesStreamState): text as its deltas come, a message that sent none
+/// whole when its item is done, and each function call whole when its item
+/// is done. Only `response.completed` makes the reply whole.
+class _ResponsesReader implements _Reader {
+  _ResponsesReader(this.onText);
+
+  final void Function(String text) onText;
+  final _text = StringBuffer();
+  final _calls = <Map<dynamic, dynamic>>[];
+  final _streamed = <Object?>{};
+  var _whole = false;
+
+  void _write(String text) {
+    _text.write(text);
+    onText(text);
+  }
+
+  @override
+  void add(String data) {
+    final event = _json(data);
+    if (event == null) return;
+    switch (event['type']) {
+      case 'response.output_text.delta' when event['delta'] is String:
+        _streamed.add(event['output_index']);
+        _write(event['delta'] as String);
+      case 'response.output_item.done':
+        final item = event['item'];
+        if (item is! Map) return;
+        if (item['type'] == 'function_call' && item['name'] is String) _calls.add(item);
+        if (item['type'] == 'message' && !_streamed.contains(event['output_index']) && item['content'] is List) {
+          for (final part in (item['content'] as List).whereType<Map>()) {
+            if (part['type'] == 'output_text' && part['text'] is String) _write(part['text'] as String);
+          }
+        }
+      case 'response.completed':
+        _whole = true;
+      case 'response.failed' || 'error':
+        throw const LlmError(0, 'stream');
+    }
+  }
+
+  @override
+  LlmReply finish() => LlmReply(
+    '$_text',
+    [
+      for (final (index, item) in _calls.indexed)
+        ToolCall(
+          item['call_id'] is String ? item['call_id'] as String : 'call-$index',
+          item['name'] as String,
+          _argsOf(item['arguments'], _whole),
+        ),
+    ],
+    const [],
+    runTools: _whole,
+  );
+}
+
 /// Gemini's `streamGenerateContent?alt=sse`. Parts come back as sent, a
 /// thought signature included, and a function call arrives whole.
 class _GeminiReader implements _Reader {
@@ -545,7 +813,9 @@ class _GeminiReader implements _Reader {
 
   @override
   void add(String data) {
-    final chunk = _json(data);
+    final frame = _json(data);
+    // Code Assist wraps each chunk in `{"response": …}`.
+    final chunk = frame?['response'] is Map<String, dynamic> ? frame!['response'] as Map<String, dynamic> : frame;
     if (chunk == null) return;
     if (chunk['error'] != null) throw const LlmError(0, 'stream');
     final feedback = chunk['promptFeedback'];
@@ -649,13 +919,17 @@ class _AnthropicReader implements _Reader {
   }
 }
 
-/// What the person must confirm before a tier 3 tool runs.
-typedef PendingAction = ({String actionId, ToolCall call, String? name});
+/// What the person must confirm before a tool that asks runs: the call,
+/// its row, its checked arguments and the card it showed.
+typedef PendingAction = ({String actionId, ToolCall call, ToolSpec spec, Map<String, dynamic> args, ToolCard card});
 
 /// The phone's own assistant, spoken to through the page's `/api/assistant`
 /// protocol exactly as the PC's is: `select`, `send` with a single-use key,
 /// and `read` pages of the conversation. A direct binding adds `waitMs` to a
-/// read, and `confirmTool` / `cancelTool` for a tier 3 card. Tokens and keys
+/// read, `confirmTool` / `cancelTool` for a card, the person's tool switches
+/// (`tools`, `setTool`), the conversations it keeps (`threads`, `newThread`,
+/// `openThread`, `deleteThread`, `restoreThread`, `clearThread`), the
+/// assistant's name (`rename`) and the notes (`forgetAll`). Tokens and keys
 /// never leave this object: no reply to the page carries one.
 class DirectAssistantService extends ChangeNotifier {
   DirectAssistantService({
@@ -666,14 +940,25 @@ class DirectAssistantService extends ChangeNotifier {
     Random? random,
     DateTime Function()? clock,
     this.busyRetry = const Duration(milliseconds: 250),
+    AssistantThreadStore? threads,
+    AssistantMemoryStore? memory,
+    GmailSync? mail,
+    PhoneServices? phone,
+    SafeHttp? web,
   }) : _store = store,
        flows = flows ?? OAuthFlows(),
        _client = client ?? DirectLlmClient(),
        _gate = gate ?? TokenRefreshGate(),
        _random = random ?? Random.secure(),
-       _clock = clock ?? DateTime.now {
+       _clock = clock ?? DateTime.now,
+       _threads = threads,
+       _memory = memory,
+       _mail = mail,
+       _phone = phone ?? const SystemPhoneServices(),
+       _web = web ?? SafeHttp() {
     _scope = _token();
     _key = _token();
+    _thread = AssistantThread(id: _token(), at: _now);
   }
 
   /// Model requests one sent message may lead to.
@@ -690,17 +975,37 @@ class DirectAssistantService extends ChangeNotifier {
   final Random _random;
   final DateTime Function() _clock;
   final Duration busyRetry;
+  final AssistantThreadStore? _threads;
+  final AssistantMemoryStore? _memory;
+  final GmailSync? _mail;
+  final PhoneServices _phone;
+  final SafeHttp _web;
 
   /// The page's phone actions (DeviceActions.run) of the page on screen,
   /// one at a time, with its single-use dial number; null with no page.
   OnDevice? device;
 
+  /// Whether that page is still open: [device] may stay set after its page
+  /// closed, and no tool runs then.
+  bool Function() pageOpen = () => true;
+
+  /// One allowed request to the paired PC; status 0 when none answered or
+  /// no PC is paired.
+  Future<Reply> Function(String method, String path, Map<String, dynamic>? body)? pc;
+
+  /// Whether a PC is paired now: its tools exist only then.
+  bool Function() pcPaired = () => false;
+
   Map<DirectProvider, OAuthCredential> _credentials = {};
   late String _scope;
   late String _key;
   DirectProvider? _agent;
-  String _system = '';
-  final _log = <Map<String, Object?>>[];
+  ThreadBook _book = ThreadBook();
+  late AssistantThread _thread;
+
+  /// The conversation deleted last, for its undo, and whether it was open.
+  ({AssistantThread thread, bool open})? _deleted;
+  List<Map<String, Object?>> get _log => _thread.log;
   final _history = <ChatTurn>[];
   String _live = '';
   String _status = 'idle';
@@ -724,10 +1029,31 @@ class DirectAssistantService extends ChangeNotifier {
   String get key => _key;
   String? get agent => _agent?.id;
 
+  /// The name the person gave their assistant; empty for the default.
+  String get assistantName => _book.name;
+
+  /// Names the assistant on this phone, whichever provider answers: the
+  /// name is the phone's, so the app answers this one for a PC binding too.
+  Reply rename(Object? name) {
+    if (name is! String) return _invalid;
+    _book.name = sanitizeAssistantName(name);
+    _persist();
+    return (status: 200, value: {'name': _book.name});
+  }
+
   List<Map<String, String>> get providers => [
     for (final provider in DirectProvider.values)
       if (_credentials.containsKey(provider)) {'id': provider.id, 'name': provider.label},
   ];
+
+  /// What decides the tools of this conversation now.
+  ToolSession get tools => ToolSession(
+    platform: _phone.platform,
+    pcPaired: pc != null && pcPaired(),
+    mailConnected: _mail?.connected ?? false,
+    memory: _memory != null,
+    enabled: _book.tools,
+  );
 
   Future<void> load() async {
     try {
@@ -735,10 +1061,23 @@ class DirectAssistantService extends ChangeNotifier {
     } catch (_) {
       return;
     }
+    final threads = _threads;
+    if (threads != null) _book = await threads.load();
+    await _mail?.load();
+    try {
+      await _memory?.load();
+    } catch (_) {}
     notifyListeners();
   }
 
+  void _persist() {
+    final threads = _threads;
+    if (threads != null) unawaited(threads.save(_book));
+  }
+
   Future<void> connect(OAuthCredential credential) async {
+    // Another sign-in may see another list.
+    if (_credentials[credential.provider]?.accessToken != credential.accessToken) _listed.remove(roadOf(credential));
     await _store.save(credential);
     _credentials = {..._credentials, credential.provider: credential};
     notifyListeners();
@@ -753,11 +1092,89 @@ class DirectAssistantService extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<void> setModel(DirectProvider provider, String model) async {
+  /// The model and effort [provider] answers with from its next request.
+  /// A Code Assist id is looked up again at the chosen rung; a registry it
+  /// cannot read keeps the id it had.
+  Future<void> setOptions(DirectProvider provider, {String? model, String? effort}) async {
     final credential = _credentials[provider];
     if (credential == null) return;
-    await connect(credential.copyWith(model: model.trim()));
+    // The model in use, named again, keeps the id it is served as.
+    final named = model?.trim();
+    final changed = named != null && named.isNotEmpty && named != modelName(credential);
+    var next = credential.copyWith(model: changed ? named : null, effort: effort);
+    // A model that does not take the effort chosen goes back to its own.
+    if (chosenEffort(next) case final chosen? when !effortChoices(next).contains(chosen)) next = next.copyWith(effort: 'auto');
+    final project = next.project;
+    if (next.isCodeAssist && project != null && (changed || next.effort != credential.effort)) {
+      try {
+        final usable = await _usable(provider) ?? credential;
+        next = usable.copyWith(
+          model: await flows.codeAssistModel(
+            usable.accessToken,
+            project,
+            modelName(next),
+            rung: optionsOf(next).level(chosenEffort(next)) ?? 'high',
+            keep: next.modelOrDefault,
+          ),
+          effort: next.effort,
+        );
+      } catch (_) {}
+    }
+    await connect(next);
   }
+
+  /// Each road's live model list, once asked: empty when it did not answer,
+  /// so a road is asked once per sign-in.
+  final _listed = <DirectRoad, Map<String, List<String>?>>{};
+
+  /// Reads [provider]'s live model list, once; a road without one, or one
+  /// that does not answer, keeps its row in [directRoads].
+  Future<void> listModels(DirectProvider provider) async {
+    final credential = _credentials[provider];
+    final list = credential == null ? null : optionsOf(credential).list;
+    if (credential == null || list == null || _listed.containsKey(roadOf(credential))) return;
+    _listed[roadOf(credential)] = const {};
+    try {
+      final models = await list(_client, await _usable(provider) ?? credential);
+      if (models != null) _listed[roadOf(credential)] = models;
+    } catch (_) {}
+  }
+
+  Map<String, List<String>?>? _listOf(OAuthCredential credential) {
+    final models = _listed[roadOf(credential)];
+    return models == null || models.isEmpty ? null : models;
+  }
+
+  /// The models [credential] may switch to, the one in use first: its
+  /// road's live list once read, else its row.
+  List<String> modelChoices(OAuthCredential credential) => {
+    modelName(credential),
+    ...(_listOf(credential)?.keys ?? [credential.provider.defaultModel, ...optionsOf(credential).models]),
+  }.toList();
+
+  /// The efforts [credential]'s model takes: what its live list says, else
+  /// its road's row.
+  List<String> effortChoices(OAuthCredential credential) =>
+      _listOf(credential)?[modelName(credential)] ?? optionsOf(credential).efforts;
+
+  /// The model and effort of the provider in use, and what it may switch to.
+  Map<String, Object?> _options() {
+    final credential = _credentials[_agent];
+    if (credential == null) return const {};
+    return {
+      'model': modelName(credential),
+      'models': modelChoices(credential),
+      'effort': chosenEffort(credential) ?? 'auto',
+      'efforts': effortChoices(credential),
+    };
+  }
+
+  /// The page's access sheet: the tools in their sections, and how many
+  /// notes the phone keeps.
+  Map<String, Object?> _access() => {
+    'tools': permissionGroups(tools),
+    if (_memory != null) 'memories': _memory.count,
+  };
 
   /// The page's binding, as `/api/panes` carries `assistant`.
   Map<String, dynamic> describe() => {
@@ -766,35 +1183,153 @@ class DirectAssistantService extends ChangeNotifier {
     'scope': _scope,
     'key': _key,
     'agent': _agent?.id,
+    'name': _book.name,
+    'nameMax': AssistantThreadStore.maxName,
+    'maxTextBytes': maxAssistantTextBytes,
+    ..._options(),
+    ..._access(),
     'voice': null,
     'inCall': false,
     'hasCall': false,
   };
 
-  Reply _ok(Object? page) => (
+  Reply _ok(Object? page, [Map<String, Object?> extra = const {}]) => (
     status: 200,
-    value: {'direct': true, 'key': _key, 'scope': _scope, 'agent': _agent?.id, 'page': page},
+    value: {
+      'direct': true,
+      'key': _key,
+      'scope': _scope,
+      'agent': _agent?.id,
+      'name': _book.name,
+      'nameMax': AssistantThreadStore.maxName,
+      'maxTextBytes': maxAssistantTextBytes,
+      ..._options(),
+      ...extra,
+      'page': page,
+    },
   );
 
   static Reply _refuse(String reason) => (status: 409, value: {'error': reason});
+  static const Reply _invalid = (status: 400, value: {'error': 'invalid-assistant-request'});
 
   Future<Reply> apply(Map<String, dynamic>? body) async {
     final action = body?['action'];
-    if (body == null || action is! String) return (status: 400, value: {'error': 'invalid-assistant-request'});
+    if (body == null || action is! String) return _invalid;
     if (body['key'] != _key) return _refuse('assistant-changed');
     switch (action) {
       case 'read':
         return _read(body);
       case 'select':
         return select(body['agent']);
+      case 'options':
+        final provider = _agent;
+        if (provider != null) await listModels(provider);
+        return _ok(null);
+      case 'setOptions':
+        return _setOptions(body);
       case 'send':
         return _send(body);
       case 'confirmTool' || 'cancelTool':
         return _decide(body, confirm: action == 'confirmTool');
       case 'cancel':
         return _cancel();
+      case 'tools':
+        return _ok(null, _access());
+      case 'setTool':
+        return _setTool(body);
+      case 'forgetAll':
+        await _memory?.clearAll();
+        return _ok(null, _access());
+      case 'rename':
+        final named = rename(body['name']);
+        return named.status == 200 ? _ok(null) : named;
+      case 'threads':
+        return _ok(null, {'threads': _threadList()});
+      case 'newThread':
+        return select(_agent?.id);
+      case 'openThread':
+        final thread = _book.threads.where((one) => one.id == body['id']).firstOrNull;
+        if (thread == null) return _refuse('thread-gone');
+        _begin(thread);
+        return _ok(null);
+      case 'deleteThread':
+        return _deleteThread(body['id']);
+      case 'restoreThread':
+        return _restoreThread(body['id']);
+      case 'clearThread':
+        _book.threads.remove(_thread);
+        _begin(AssistantThread(id: _token(), at: _now));
+        _persist();
+        return _ok(null);
     }
-    return (status: 400, value: {'error': 'invalid-assistant-request'});
+    return _invalid;
+  }
+
+  List<Map<String, Object?>> _threadList() => [
+    for (final thread in [..._book.threads]..sort((a, b) => b.at.compareTo(a.at)))
+      {'id': thread.id, 'title': thread.title, 'at': thread.at, 'count': thread.log.length, 'current': thread == _thread},
+  ];
+
+  Reply _setTool(Map<String, dynamic> body) {
+    final spec = toolByWire('${body['wire']}');
+    final on = body['on'];
+    if (spec == null || on is! bool) return _invalid;
+    if (on == spec.defaultEnabled) {
+      _book.tools.remove(spec.wire);
+    } else {
+      _book.tools[spec.wire] = on;
+    }
+    _persist();
+    return _ok(null, _access());
+  }
+
+  /// Soft-deletes a conversation: gone from the list at once, back with
+  /// [_restoreThread] until another is deleted. The open one ends here,
+  /// its stream and card with it.
+  Reply _deleteThread(Object? id) {
+    final thread = _book.threads.where((one) => one.id == id).firstOrNull ?? (_thread.id == id ? _thread : null);
+    if (thread == null) return _refuse('thread-gone');
+    final open = thread == _thread;
+    _book.threads.remove(thread);
+    _deleted = (thread: thread, open: open);
+    if (open) _begin(AssistantThread(id: _token(), at: _now));
+    _persist();
+    return _ok(null, {'threads': _threadList()});
+  }
+
+  Reply _restoreThread(Object? id) {
+    final deleted = _deleted;
+    if (deleted == null || deleted.thread.id != id) return _refuse('thread-gone');
+    _deleted = null;
+    if (deleted.thread.log.isNotEmpty) _book.threads.add(deleted.thread);
+    if (deleted.open) _begin(deleted.thread);
+    _persist();
+    return _ok(null, {'threads': _threadList()});
+  }
+
+  /// [thread] on screen from here: the stream and any card of the one
+  /// before end, and the page reads it again from its start.
+  void _begin(AssistantThread thread) {
+    _stopRun();
+    _scope = _token();
+    _key = _token();
+    _thread = thread;
+    _history
+      ..clear()
+      ..addAll([
+        for (final entry in thread.log)
+          entry['role'] == 'user'
+              ? ChatTurn.user(entry['text']! as String)
+              : ChatTurn.assistant(entry['text']! as String, const [], null),
+      ]);
+    _live = '';
+    _status = 'idle';
+    _tool = null;
+    _pending = null;
+    _queue = [];
+    _results = [];
+    _picked = null;
+    _bump();
   }
 
   /// A new conversation with [agent] (none when null): the one before, its
@@ -804,27 +1339,45 @@ class DirectAssistantService extends ChangeNotifier {
     if (agent != null && (provider == null || !_credentials.containsKey(provider))) {
       return _refuse('assistant-unavailable');
     }
-    _stopRun();
-    _scope = _token();
-    _key = _token();
     _agent = provider;
-    _log.clear();
-    _history.clear();
-    _live = '';
-    _status = 'idle';
-    _tool = null;
-    _pending = null;
-    _queue = [];
-    _results = [];
-    _picked = null;
+    _begin(AssistantThread(id: _token(), at: _now));
+    return _ok(null);
+  }
+
+  /// The words a conversation begins with, fixed at its first message: the
+  /// assistant's name then, and how to use the tools then on.
+  String _frozenSystem() {
     final now = _clock();
-    _system =
-        "You are the person's assistant inside ZeroIDE Mobile, on their phone. Answer in the language they write in. "
-        'Keep replies short and plain: they may be read aloud. You can use the phone through tools; use one only when '
-        'it helps. To phone someone, first call contact_pick so the person chooses the contact, then phone_dial with '
-        'the number it returned; the person confirms on screen. Local time when this conversation began: '
-        '${now.toIso8601String()} (UTC offset ${now.timeZoneOffset.inMinutes} minutes).';
-    _bump();
+    final name = _book.name;
+    final offered = {for (final spec in tools.offered()) spec.wire};
+    return [
+      "You are the person's assistant inside ZeroIDE Mobile, on their phone. Answer in the language they write in.",
+      if (name.isNotEmpty) 'The person named you "$name"; use that name when you introduce yourself.',
+      'Keep replies short and plain: they may be read aloud. You can use the phone through tools; use one only when it helps.',
+      if (offered.containsAll(const {'contact_pick', 'phone_dial'}))
+        'To phone someone, first call contact_pick so the person chooses the contact, then phone_dial with the number '
+            'it returned; the person confirms on screen.',
+      'Local time when this conversation began: ${now.toIso8601String()} '
+          '(UTC offset ${now.timeZoneOffset.inMinutes} minutes).',
+    ].join(' ');
+  }
+
+  /// The page picks the model or effort of the conversation in use, from
+  /// the ones it was offered; the conversation goes on with them.
+  Future<Reply> _setOptions(Map<String, dynamic> body) async {
+    final provider = _agent;
+    final credential = _credentials[provider];
+    if (provider == null || credential == null) return _refuse('assistant-unavailable');
+    final model = body['model'];
+    final effort = body['effort'];
+    if (model == null && effort == null ||
+        model != null && !modelChoices(credential).contains(model) ||
+        effort != null &&
+            effort != 'auto' &&
+            !effortChoices(credential.copyWith(model: model as String?)).contains(effort)) {
+      return _invalid;
+    }
+    await setOptions(provider, model: model as String?, effort: effort as String?);
     return _ok(null);
   }
 
@@ -859,18 +1412,25 @@ class DirectAssistantService extends ChangeNotifier {
     if (_status == 'working') return _refuse('assistant-busy');
     final text = body['text'];
     final words = text is String ? text.trim() : '';
-    if (words.isEmpty || utf8.encode(words).length > 1000 || _control.hasMatch(words)) return _refuse('text-invalid');
+    if (words.isEmpty || utf8.encode(words).length > maxAssistantTextBytes || _control.hasMatch(words)) {
+      return _refuse('text-invalid');
+    }
     final photo = body['photo'];
     if (photo != null && (photo is! String || !_isJpeg(photo))) return _refuse('photo-invalid');
     // A new message passes over a card still waiting: the model hears it
     // was not confirmed.
     if (_pending != null) _closeTools(cancelled);
     _key = _token();
+    // Turn 1 fixes the conversation's words; it joins the kept list.
+    _thread.system ??= _frozenSystem();
+    if (!_book.threads.contains(_thread)) _book.threads.add(_thread);
+    _thread.at = _now;
     _log.add({'role': 'user', 'text': words, 'at': _now});
     _history.add(ChatTurn.user(words, photo: photo as String?));
     _status = 'working';
     _steps = 0;
     _bump();
+    _persist();
     final run = ++_run;
     unawaited(_step(run));
     return _ok(null);
@@ -906,10 +1466,15 @@ class DirectAssistantService extends ChangeNotifier {
       if (pending != null)
         'pendingAction': {
           'actionId': pending.actionId,
-          'tool': pending.call.name,
-          'target': pending.call.args['number'],
-          'name': ?pending.name,
-          'reason': pending.call.args['reason'] is String ? pending.call.args['reason'] : '',
+          'tool': pending.spec.wire,
+          'label': pending.spec.labelKey,
+          'ask': pending.spec.askKey,
+          'icon': pending.spec.askIcon,
+          'tier': pending.spec.tier,
+          'target': pending.card.target,
+          if (pending.card.targetIsKey) 'targetKey': true,
+          'name': ?pending.card.name,
+          'reason': pending.card.detail,
         },
     });
   }
@@ -922,6 +1487,7 @@ class DirectAssistantService extends ChangeNotifier {
     _closeTools('Not run: the person stopped the reply.');
     _status = 'idle';
     _bump();
+    _persist();
     return _ok(null);
   }
 
@@ -938,7 +1504,7 @@ class DirectAssistantService extends ChangeNotifier {
     final run = _run;
     unawaited(() async {
       final result = confirm
-          ? await _execute(run, pending.call, AssistantTool.phoneDial)
+          ? await _execute(run, pending.call, pending.spec, pending.args, pending.card)
           : ToolResult(pending.call, cancelled, error: true);
       if (run != _run) return;
       _queue.removeAt(0);
@@ -952,7 +1518,7 @@ class DirectAssistantService extends ChangeNotifier {
     final credential = _credentials[provider];
     if (credential == null) return null;
     if (credential.refreshToken == null || (!force && !credential.expiresSoon(_now))) return credential;
-    final fresh = await _gate.refresh(credential, flows.refreshGoogle);
+    final fresh = await _gate.refresh(credential, flows.refresh);
     await connect(fresh);
     return fresh;
   }
@@ -965,9 +1531,9 @@ class DirectAssistantService extends ChangeNotifier {
     try {
       return await _client.complete(
         credential: credential,
-        system: _system,
+        system: _thread.system ??= _frozenSystem(),
         turns: List.of(_history),
-        tools: AssistantTool.values,
+        tools: tools.offered(),
         onText: (text) {
           if (run != _run) return;
           _live += text;
@@ -991,6 +1557,7 @@ class DirectAssistantService extends ChangeNotifier {
     if (_steps++ >= maxSteps) {
       _status = 'idle';
       _bump();
+      _persist();
       return;
     }
     final LlmReply reply;
@@ -1002,6 +1569,7 @@ class DirectAssistantService extends ChangeNotifier {
       _live = '';
       _status = 'failed';
       _bump();
+      _persist();
       return;
     }
     if (run != _run) return;
@@ -1018,36 +1586,65 @@ class DirectAssistantService extends ChangeNotifier {
       _closeTools('Not run: the reply was cut short.');
       _status = 'idle';
       _bump();
+      _persist();
       return;
     }
     _bump();
     await _drain(run);
   }
 
+  /// Why a tool did not run, in words the model acts on: input to fix, a
+  /// switch the person owns, or something out of reach now.
+  static String _explain(Object error) => switch (error) {
+    ToolInputError(:final message) => message,
+    ToolAuthorizationError(:final message) => message,
+    ToolUnavailableError(:final detail) => detail,
+    _ => const ToolUnavailableError().detail,
+  };
+
+  /// The row for [call], checked against this conversation: one switched off
+  /// is a refusal the model must not retry, one out of reach says so.
+  (ToolSpec, Map<String, dynamic>) _check(ToolCall call) {
+    final spec = toolByWire(call.name);
+    if (spec == null) throw ToolInputError('there is no tool named ${call.name}.');
+    final session = tools;
+    if (!session.isOn(spec)) throw ToolAuthorizationError(spec.wire);
+    if (!session.isAvailable(spec)) throw ToolUnavailableError('${spec.wire} is not available on this phone now.');
+    return (spec, spec.check(call.args));
+  }
+
   Future<void> _drain(int run) async {
     while (_queue.isNotEmpty) {
       final call = _queue.first;
-      final tool = AssistantTool.byWire(call.name);
-      if (tool == AssistantTool.phoneDial) {
-        final picked = _picked;
-        if (picked == null || call.args['number'] != picked.number) {
-          _queue.removeAt(0);
-          _results.add(
-            ToolResult(
-              call,
-              'Not dialed: phone_dial only calls the number contact_pick just returned. '
-              'Ask the person to pick the contact first.',
-              error: true,
-            ),
-          );
-          continue;
+      ToolSpec? spec;
+      var args = const <String, dynamic>{};
+      ToolCard? card;
+      String? refusal;
+      try {
+        (spec, args) = _check(call);
+        if (spec.asks) {
+          _tool = spec.wire;
+          _bump();
+          card = await spec.prepare?.call(args, _Runtime(this, run)) ?? ToolCard(spec.wire);
         }
-        _pending = (actionId: _token(), call: call, name: picked.name);
+      } catch (error) {
+        refusal = _explain(error);
+      }
+      if (run != _run) return;
+      _tool = null;
+      if (refusal != null || spec == null) {
+        _queue.removeAt(0);
+        _results.add(ToolResult(call, refusal ?? '', error: true));
+        continue;
+      }
+      if (card != null) {
+        _pending = (actionId: _token(), call: call, spec: spec, args: args, card: card);
         _status = 'asking';
         _bump();
+        _persist();
         return;
       }
-      final result = await _execute(run, call, tool);
+      final result = await _execute(run, call, spec, args, null);
       if (run != _run) return;
       _queue.removeAt(0);
       _results.add(result);
@@ -1057,77 +1654,35 @@ class DirectAssistantService extends ChangeNotifier {
     await _step(run);
   }
 
-  Future<ToolResult> _execute(int run, ToolCall call, AssistantTool? tool) async {
-    final device = this.device;
-    if (tool == null) return ToolResult(call, 'Unknown tool ${call.name}.', error: true);
-    if (device == null) return ToolResult(call, 'The phone cannot do this right now.', error: true);
-    final body = <String, dynamic>{
-      if (tool == AssistantTool.calendarCreateDraft) 'title': '${call.args['title'] ?? ''}',
-      if (tool == AssistantTool.phoneDial) 'number': call.args['number'],
-    };
-    _tool = tool.wire;
+  /// Runs one checked call while the page is on screen: never in the
+  /// background.
+  Future<ToolResult> _execute(int run, ToolCall call, ToolSpec spec, Map<String, dynamic> args, ToolCard? card) async {
+    if (device == null || !pageOpen()) return ToolResult(call, 'The phone cannot do this right now.', error: true);
+    _tool = spec.wire;
     _bump();
-    Reply reply;
+    ToolOutput? output;
+    String? failure;
     try {
-      // The phone runs one action at a time: a reply read aloud holds it,
-      // a dial pressed during it included. A refusal with a reason is final:
-      // only a plain 409, busy, is tried again.
-      for (var tries = 0; ; tries++) {
-        reply = await device(tool.action, body);
-        if (reply.status != 409 || reply.value != null || run != _run || tries >= 60) break;
-        await Future<void>.delayed(busyRetry);
-      }
-    } catch (_) {
-      reply = (status: 503, value: null);
+      output = await spec.run(args, _Runtime(this, run), card);
+    } catch (error) {
+      failure = _explain(error);
     }
     // A run cancelled or replaced meanwhile leaves the new one's state alone.
     if (run != _run) return ToolResult(call, 'Not run: the conversation moved on.', error: true);
     _tool = null;
-    if (tool == AssistantTool.phoneDial) _picked = null;
     _bump();
-    return _result(call, tool, reply);
+    return output == null
+        ? ToolResult(call, failure ?? '', error: true)
+        : ToolResult(call, output.text, photo: output.photo);
   }
 
-  ToolResult _result(ToolCall call, AssistantTool tool, Reply reply) {
-    final value = reply.value;
-    if (reply.status == 204) return ToolResult(call, 'The person closed it without choosing anything.');
-    if (reply.status == 409 && tool == AssistantTool.phoneDial) {
-      return ToolResult(call, 'Not dialed: the number no longer matches the picked contact. Ask the person to pick it again.', error: true);
-    }
-    if (reply.status != 200) return ToolResult(call, 'The phone could not do this: permission off or unavailable.', error: true);
-    switch (tool) {
-      case AssistantTool.calendarListToday:
-        final events = value is List ? value.whereType<Map>() : const <Map>[];
-        return ToolResult(
-          call,
-          events.isEmpty
-              ? 'No events today.'
-              : jsonEncode([
-                  for (final event in events)
-                    {
-                      'title': event['title'],
-                      'at': event['at'] is int
-                          ? DateTime.fromMillisecondsSinceEpoch(event['at'] as int).toIso8601String()
-                          : 'all day',
-                    },
-                ]),
-        );
-      case AssistantTool.locationApprox:
-        return ToolResult(call, 'Approximate location: $value');
-      case AssistantTool.contactPick:
-        if (value is! Map || value['number'] is! String) return ToolResult(call, 'No number was picked.', error: true);
-        final name = value['name'] is String ? value['name'] as String : null;
-        _picked = (name: name, number: value['number'] as String);
-        return ToolResult(call, jsonEncode({'name': name, 'number': value['number']}));
-      case AssistantTool.calendarCreateDraft:
-        return ToolResult(call, 'Opened the new event for the person to review and save.');
-      case AssistantTool.photoPick:
-      case AssistantTool.cameraCapture:
-        if (value is! String) return ToolResult(call, 'No photo was shared.', error: true);
-        return ToolResult(call, 'The person shared this photo.', photo: value);
-      case AssistantTool.phoneDial:
-        return ToolResult(call, 'Opened the phone app with the number. The person places the call there.');
-    }
+  /// A v4 UUID, as the PC checks a request id.
+  String _uuid() {
+    final bytes = [for (var i = 0; i < 16; i++) _random.nextInt(256)];
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    final hex = [for (final byte in bytes) byte.toRadixString(16).padLeft(2, '0')].join();
+    return '${hex.substring(0, 8)}-${hex.substring(8, 12)}-${hex.substring(12, 16)}-${hex.substring(16, 20)}-${hex.substring(20)}';
   }
 
   @override
@@ -1135,4 +1690,66 @@ class DirectAssistantService extends ChangeNotifier {
     _stopRun();
     super.dispose();
   }
+}
+
+/// What one run's tools reach: the service's page, stores and PC, and the
+/// run it belongs to, so a busy phone is retried only while it lasts.
+class _Runtime implements ToolRuntime {
+  _Runtime(this._service, this._run);
+
+  final DirectAssistantService _service;
+  final int _run;
+
+  @override
+  Future<Reply> device(DeviceAction action, Map<String, dynamic> body) async {
+    final device = _service.device;
+    if (device == null) return (status: 503, value: null);
+    try {
+      // The phone runs one action at a time: a reply read aloud holds it,
+      // a dial pressed during it included. A refusal with a reason is final:
+      // only a plain 409, busy, is tried again.
+      for (var tries = 0; ; tries++) {
+        final reply = await device(action, body);
+        if (reply.status != 409 || reply.value != null || _run != _service._run || tries >= 60) return reply;
+        await Future<void>.delayed(_service.busyRetry);
+      }
+    } catch (_) {
+      return (status: 503, value: null);
+    }
+  }
+
+  @override
+  PhoneServices get phone => _service._phone;
+
+  @override
+  AssistantMemoryStore? get memory => _service._memory;
+
+  @override
+  GmailSync? get mail => _service._mail;
+
+  @override
+  SafeHttp get web => _service._web;
+
+  @override
+  Future<Reply> pc(String method, String path, Map<String, dynamic>? body) async {
+    final send = _service.pc;
+    if (send == null || !_service.pcPaired()) return (status: 0, value: null);
+    try {
+      return await send(method, path, body);
+    } catch (_) {
+      return (status: 0, value: null);
+    }
+  }
+
+  @override
+  DateTime now() => _service._clock();
+
+  @override
+  ({String? name, String number})? get picked => _service._picked;
+
+  @override
+  set picked(({String? name, String number})? value) => _service._picked = value;
+
+  @override
+  String requestId() => _service._uuid();
 }

@@ -75,12 +75,54 @@ class AppDrawer extends StatelessWidget {
         title: Text(words('drawer.assistant')),
         onTap: () => show('assistant'),
       ),
-      _Section(words('drawer.ai')),
+      // Paired, the PC's own agents answer in the assistant; the phone's
+      // connections below are for when the PC is off.
+      if (work) const _PcLinked(),
+      _Section(work ? words('drawer.aiAlone') : words('drawer.ai')),
       DirectConnections(direct: direct),
       _Section(words('drawer.pc')),
       Padding(padding: const EdgeInsets.symmetric(horizontal: 16), child: pc),
     ],
   );
+}
+
+/// What pairing gives the assistant: the agents the PC has installed. It
+/// names the pairing, not whether the PC answers now; the badge below says that.
+class _PcLinked extends StatelessWidget {
+  const _PcLinked();
+
+  @override
+  Widget build(BuildContext context) {
+    final words = Words.of(context);
+    final palette = Palette.of(context);
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 16, 16, 0),
+      child: DecoratedBox(
+        key: const Key('drawer-pc-linked'),
+        decoration: BoxDecoration(color: palette.deck, borderRadius: const BorderRadius.all(Radius.circular(14))),
+        child: Padding(
+          padding: const EdgeInsets.all(14),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Icon(Icons.link, size: 20, color: palette.chalk),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(words('drawer.pcLinked'), style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w600)),
+                    const SizedBox(height: 2),
+                    Text(words('drawer.pcAgents'), style: TextStyle(color: palette.mist, fontSize: 13, height: 1.45)),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
 }
 
 class _Section extends StatelessWidget {
@@ -124,7 +166,11 @@ class DirectConnections extends StatelessWidget {
               title: Text(provider.label),
               subtitle: Text(
                 switch (direct.credentials[provider]) {
-                  final credential? => '${words('direct.connected')} · ${credential.modelOrDefault}',
+                  final credential? => [
+                    words('direct.connected'),
+                    modelName(credential),
+                    if (chosenEffort(credential) case final effort?) words('direct.effort.$effort'),
+                  ].join(' · '),
                   null => words('direct.via.${provider.name}'),
                 },
                 maxLines: 1,
@@ -139,9 +185,9 @@ class DirectConnections extends StatelessWidget {
 }
 
 /// Signing one provider in or out on this phone: OpenRouter in one tap or
-/// with a code, Google on iPhone, OpenAI by a device code once the person
-/// turns it on, or a key; a connected one sets its model. Nothing here
-/// reaches the page or the PC.
+/// with a code, Google with ZeroCode's client or the person's own, ChatGPT
+/// or a device code once the person turns them on, or a key; a connected
+/// one sets its model and effort. Nothing here reaches the page or the PC.
 class DirectConnectSheet extends StatefulWidget {
   const DirectConnectSheet({super.key, required this.direct, required this.provider});
 
@@ -164,7 +210,10 @@ class _DirectConnectSheetState extends State<DirectConnectSheet> {
   final _key = TextEditingController();
   final _code = TextEditingController();
   final _client = TextEditingController();
-  late final _model = TextEditingController(text: widget.direct.credentials[widget.provider]?.modelOrDefault);
+  final _secret = TextEditingController();
+  late final _connected = widget.direct.credentials[widget.provider];
+  late final _model = TextEditingController(text: _connected == null ? null : modelName(_connected));
+  late String _effort = _connected == null ? 'auto' : chosenEffort(_connected) ?? 'auto';
   PkcePair? _headless;
   bool _busy = false;
   String? _problem;
@@ -173,11 +222,23 @@ class _DirectConnectSheetState extends State<DirectConnectSheet> {
   SignInCancel? _cancel;
 
   @override
+  void initState() {
+    super.initState();
+    // A connected road's live model list, where it has one, replaces its row.
+    if (_connected != null) {
+      widget.direct.listModels(widget.provider).then((_) {
+        if (mounted) setState(() {});
+      });
+    }
+  }
+
+  @override
   void dispose() {
     _cancel?.cancel();
     _key.dispose();
     _code.dispose();
     _client.dispose();
+    _secret.dispose();
     _model.dispose();
     super.dispose();
   }
@@ -192,7 +253,11 @@ class _DirectConnectSheetState extends State<DirectConnectSheet> {
     try {
       await step();
     } on OAuthError catch (error) {
-      problem = error.code == 'cancelled' ? words('direct.cancelled') : words('direct.failed');
+      problem = switch (error.code) {
+        'cancelled' => words('direct.cancelled'),
+        'no-client' => words('direct.noGoogleClient'),
+        _ => words('direct.failed'),
+      };
     } catch (_) {
       problem = words('direct.failed');
     }
@@ -233,7 +298,6 @@ class _DirectConnectSheetState extends State<DirectConnectSheet> {
     final direct = widget.direct;
     final provider = widget.provider;
     final connected = direct.credentials[provider];
-    final ios = Theme.of(context).platform == TargetPlatform.iOS;
     final enabled = !_busy;
     Widget field(TextEditingController controller, String label, {bool secret = false, Key? key}) => Padding(
       padding: const EdgeInsets.only(top: 12),
@@ -273,9 +337,44 @@ class _DirectConnectSheetState extends State<DirectConnectSheet> {
                 ),
               if (connected != null) ...[
                 field(_model, words('direct.model'), key: const Key('direct-model')),
-                const SizedBox(height: 12),
+                const SizedBox(height: 8),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    for (final model in direct.modelChoices(connected))
+                      ChoiceChip(
+                        key: Key('direct-model-$model'),
+                        label: Text(model),
+                        selected: _model.text.trim() == model,
+                        onSelected: enabled ? (_) => setState(() => _model.text = model) : null,
+                      ),
+                  ],
+                ),
+                if (direct.effortChoices(connected).isNotEmpty) ...[
+                  const SizedBox(height: 16),
+                  Text(words('direct.effort'), style: TextStyle(color: palette.mist, fontSize: 13)),
+                  const SizedBox(height: 8),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: [
+                      for (final effort in ['auto', ...direct.effortChoices(connected)])
+                        ChoiceChip(
+                          key: Key('direct-effort-$effort'),
+                          label: Text(words('direct.effort.$effort')),
+                          selected: _effort == effort,
+                          onSelected: enabled ? (_) => setState(() => _effort = effort) : null,
+                        ),
+                    ],
+                  ),
+                ],
+                const SizedBox(height: 16),
                 FilledButton(
-                  onPressed: enabled ? () => _run(() => direct.setModel(provider, _model.text)) : null,
+                  key: const Key('direct-save-options'),
+                  onPressed: enabled
+                      ? () => _run(() => direct.setOptions(provider, model: _model.text, effort: _effort))
+                      : null,
                   child: Text(words('direct.save')),
                 ),
                 const SizedBox(height: 8),
@@ -362,22 +461,33 @@ class _DirectConnectSheetState extends State<DirectConnectSheet> {
                         onPressed: () => _cancel?.cancel(),
                         child: Text(words('common.cancel')),
                       ),
-                    ] else if (_deviceOn)
+                    ] else if (_deviceOn) ...[
                       FilledButton(
+                        key: const Key('direct-chatgpt'),
+                        onPressed: enabled ? () => _run(() => _signedIn(direct.flows.openAi())) : null,
+                        child: Text(words('direct.chatgpt')),
+                      ),
+                      const SizedBox(height: 8),
+                      OutlinedButton(
                         key: const Key('direct-device'),
                         onPressed: enabled ? _deviceSignIn : null,
                         child: Text(words('direct.device')),
                       ),
+                    ],
                   ],
-                  if (provider == DirectProvider.googleGemini && ios) ...[
-                    field(_client, words('direct.clientId')),
+                  if (provider == DirectProvider.googleGemini) ...[
                     const SizedBox(height: 12),
-                    OutlinedButton(
+                    FilledButton(
+                      key: const Key('direct-google'),
                       onPressed: enabled
-                          ? () => _run(() => _signedIn(direct.flows.google(clientId: _client.text.trim())))
+                          ? () => _run(
+                              () => _signedIn(direct.flows.google(clientId: _client.text, clientSecret: _secret.text)),
+                            )
                           : null,
                       child: Text(words('direct.google')),
                     ),
+                    field(_client, words('direct.clientId'), key: const Key('direct-client-id')),
+                    field(_secret, words('direct.clientSecret'), secret: true, key: const Key('direct-client-secret')),
                   ],
                   field(_key, words('direct.key'), secret: true, key: const Key('direct-key')),
                   Padding(

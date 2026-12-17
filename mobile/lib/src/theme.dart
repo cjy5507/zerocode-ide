@@ -36,7 +36,7 @@ class Palette {
   );
 
   static const light = Palette(
-    abyss: Color(0xFFF5F4EF),
+    abyss: Color(0xFFF7F5F0),
     deck: Color(0xFFFFFFFF),
     well: Color(0xFFEAE8E0),
     chalk: Color(0xFF1C1917),

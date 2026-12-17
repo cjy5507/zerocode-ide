@@ -4,7 +4,7 @@ import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:zeroide_mobile/src/bridge.dart';
-import 'package:zeroide_mobile/src/protocol.dart' show maxPhotoBase64;
+import 'package:zeroide_mobile/src/protocol.dart' show maxAssistantTextBytes, maxPhotoBase64, maxRequestBody;
 
 import 'fakes.dart';
 
@@ -90,7 +90,7 @@ void main() {
     expect({for (final [id, status, _] in replies(rig.scripts)) id: status}, {1: 200, 2: 401, 3: 0, 4: 0});
   });
 
-  test('only one bounded photo may exceed the text budget on an assistant send', () {
+  test('only one bounded photo and one bounded text may exceed the body budget on an assistant send', () {
     final rig = BridgeRig();
     final image = 'a' * maxPhotoBase64;
     void ask(int id, String path, String action, String photo, {String text = 'Describe'}) {
@@ -106,7 +106,8 @@ void main() {
     ask(2, '/api/assistant', 'send', '${image}data');
     ask(3, '/api/assistant', 'call', image);
     ask(4, '/api/cu/instruct', 'send', image);
-    ask(5, '/api/assistant', 'send', image, text: 'a' * PhoneBridge.maxBody);
+    // A text has its own bound: past it (quotes travel twice), it is refused.
+    ask(5, '/api/assistant', 'send', 'a' * 1000, text: '"' * (maxAssistantTextBytes + 1));
     expect(rig.sent, hasLength(1));
     expect(rig.sent.single.body?['photo'], image);
     expect(rig.scripts, hasLength(4));
@@ -218,6 +219,37 @@ void main() {
     await settle();
     expect(rig.sent, isEmpty);
     expect(rig.scripts, isEmpty);
+  });
+
+  test("the longest message the phone's own assistant takes fits beside the largest photo, quotes and all", () async {
+    final rig = BridgeRig();
+    final text = '"' * maxAssistantTextBytes;
+    rig.post({
+      'id': 1,
+      'method': 'POST',
+      'path': '/api/assistant',
+      'body': {'action': 'send', 'key': 'k', 'text': text, 'photo': 'a' * maxPhotoBase64},
+    });
+    // No other field, and no other action, borrows the text's allowance.
+    final long = 'x' * (maxRequestBody + 1);
+    rig.post({
+      'id': 2,
+      'method': 'POST',
+      'path': '/api/assistant',
+      'body': {'action': 'send', 'key': 'k', 'text': 'hi', 'name': long},
+    });
+    rig.post({
+      'id': 3,
+      'method': 'POST',
+      'path': '/api/assistant',
+      'body': {'action': 'rename', 'key': 'k', 'text': long},
+    });
+    await settle();
+    expect(rig.sent.single.body?['text'], text);
+    expect(replies(rig.scripts), [
+      [2, 0, null],
+      [3, 0, null],
+    ]);
   });
 
   test('an id still waiting is not sent twice, and at most eight wait at once', () async {
