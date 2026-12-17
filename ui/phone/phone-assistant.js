@@ -4,7 +4,7 @@ self.phoneAssistant = function phoneAssistant(context) {
   "use strict";
 
   const { t, lang, node, button, entry, issue, sheet, dismiss, empty, device, request,
-    isOffline, pace, seeWork, permissions, clock, refresh, icon, place, prose, smooth, follower, haptic } = context;
+    isOffline, pace, seeWork, permissions, clock, refresh, icon, place, prose, smooth, follower, haptic, once } = context;
   // A spoken chunk fits well under the native bridge's byte limit and
   // finishes before its reply timeout, including on slow system voices.
   const SPOKEN_CHARS = 140;
@@ -321,7 +321,7 @@ self.phoneAssistant = function phoneAssistant(context) {
       failure = "";
       paintInput();
     });
-    send = button("work-send", t("instruct.send"), submit, "up", true);
+    send = button("work-send", t("instruct.send"), once(submit), "up", true);
     mic = button("work-icon", t("assistant.voice"), voice, "mic", true);
     // Live voice takes the send button's place while there is nothing to send.
     talk = device ? button("work-live-voice", t("assistant.liveVoice"), () => {
@@ -361,7 +361,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     if (!binding?.direct || !Array.isArray(binding.tools)) return [];
     const sections = binding.tools.map((group) => {
       const rows = group.tools.filter((row) => row.available).map((row) => {
-        const toggle = button("work-choice work-tool-row", node("span", "work-body", t(row.label)), () => setTool(row, toggle));
+        const toggle = button("work-choice work-tool-row", node("span", "work-body", t(row.label)), once(() => setTool(row, toggle)));
         toggle.append(node("span", "work-tier", t(`tool.tier.${row.tier}`)));
         toggle.setAttribute("role", "switch");
         toggle.setAttribute("aria-checked", String(row.on));
@@ -484,7 +484,7 @@ self.phoneAssistant = function phoneAssistant(context) {
         node("span", "work-sub", row.current ? t("assistant.current") : clock(row.at))),
       () => row.current ? dismiss() : void threadAction({ action: "openThread", id: row.id }), row.current ? "ok" : "assistant");
       const item = node("div", "work-line work-thread", open);
-      item.append(button("work-icon", t("assistant.deleteThread"), () => deleteThread(row, list), "close", true));
+      item.append(button("work-icon", t("assistant.deleteThread"), once(() => deleteThread(row, list)), "close", true));
       item.dataset.thread = row.id;
       return item;
     }));
@@ -827,7 +827,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     box.dataset.tool = action.tool;
     if (action.reason) box.append(node("p", "work-sub", action.reason));
     box.append(node("div", "work-line work-ask-actions",
-      button("work-primary", t("tool.run"), () => decide(action, true), action.icon || "ok"),
+      button("work-primary", t("tool.run"), once(() => decide(action, true)), action.icon || "ok"),
       button("work-choice", t("tool.cancel"), () => decide(action, false), "close")));
     return box;
   }

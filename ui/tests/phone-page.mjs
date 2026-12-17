@@ -3986,6 +3986,14 @@ export async function testPhonePage(browser, ok) {
       const fresh = () => page.evaluate(() => { window.__clicks = 0; });
       const held = () => page.evaluate((want) => window.__sent.filter((one) => one.path === want && !one.answered).map((one) => one.body.action), endpoint);
       const named = "자비스";
+      // A double tap: the same spot again 16 ms after the first, with the
+      // phone's answer to the first already in, as the app answers at once.
+      const spot = async (locator) => {
+        // Where it rests: a sheet still rising would move it under the tap.
+        await page.evaluate(() => Promise.all((document.querySelector("dialog.work-sheet")?.getAnimations() ?? []).map((one) => one.finished)));
+        const box = await locator.boundingBox();
+        return () => page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
+      };
       const bound = (key, scope, extra = {}) => ({ direct: true, key, scope, agent: "direct:openrouter", name: named, page: null, ...extra });
       const small = [];
       const look = async (where) => {
@@ -4048,16 +4056,16 @@ export async function testPhonePage(browser, ok) {
         const listed = await list.innerText();
         await look("threads");
         await shootMobile(page, "threads");
-        const remove = list.locator(".work-thread").first().locator(".work-icon");
-        await remove.click();
+        const remove = await spot(list.locator(".work-thread").first().locator(".work-icon"));
+        await remove();
         const deleteTaps = await clicks();
-        await page.clock.runFor(16);
-        await remove.click();
-        const deletes = (await actions("deleteThread")).length;
         await answer(endpoint, 200, bound("m2", "s2", { threads: [rows[1]] }));
         const toast = page.locator(".work-sheet .work-toast");
         const after = { rows: await list.locator(".work-thread").count(), toast: await toast.isVisible(),
           focus: await page.evaluate(() => document.activeElement?.closest(".work-thread")?.dataset.thread) };
+        await page.clock.runFor(16);
+        await remove();
+        const deletes = (await actions("deleteThread")).length;
         ok("A/C: deleting is two taps (history, delete), a 16 ms double tap deletes once, the row goes at once and focus moves to the next",
           listed.includes("카페 예약 문의") && listed.includes("이번 주 일정 정리") && deleteTaps === 2 && deletes === 1 &&
           after.rows === 1 && after.toast && after.focus === "t2", JSON.stringify({ deleteTaps, deletes, after }));
@@ -4091,12 +4099,13 @@ export async function testPhonePage(browser, ok) {
         await look("access");
         await shootMobile(page, "grouped-sheet");
         const web = sheet.locator("[data-tool='web_search']");
-        await web.click();
+        const flip = await spot(web);
+        await flip();
         const toggleTaps = await clicks();
-        await page.clock.runFor(16);
-        await web.click();
-        const changes = await actions("setTool");
         await answer(endpoint, 200, bound("m3", "s3", { tools: mobileTools(true), memories: 3 }));
+        await page.clock.runFor(16);
+        await flip();
+        const changes = await actions("setTool");
         ok("A/C: a tool is turned on in two taps (access, switch), and a 16 ms double tap sends one change",
           toggleTaps === 2 && changes.length === 1 && changes[0].body.wire === "web_search" && changes[0].body.on === true &&
           (await web.getAttribute("aria-checked")) === "true", JSON.stringify({ toggleTaps, changes: changes.map((one) => one.body) }));
@@ -4127,11 +4136,14 @@ export async function testPhonePage(browser, ok) {
         const words = "zerocode에서 실패한 시험을 고쳐 줘";
         await input.fill(words);
         await fresh();
-        await send.click();
-        await page.clock.runFor(16);
-        await send.click({ force: true });
-        const sends = (await actions("send")).length;
+        const press = await spot(send);
+        await press();
+        const sendTaps = await clicks();
         await answer(endpoint, 200, { direct: true, key: "m4", scope: "s3", agent: "direct:openrouter" });
+        await page.clock.runFor(16);
+        await press();
+        const sends = (await actions("send")).length;
+        const stopped = (await actions("cancel")).length;
         const task = { actionId: "p1", tool: "pc_task_create", label: "tool.name.pc_task_create", ask: "tool.confirmTitle", icon: "ok",
           tier: 3, target: "zerocode · Claude Code", reason: words };
         await answer(endpoint, 200, { ...mobile, name: named, key: "m4", scope: "s3",
@@ -4140,27 +4152,35 @@ export async function testPhonePage(browser, ok) {
         const asked = await card.innerText();
         await look("card");
         const before = (await actions("confirmTool")).length;
-        await card.locator(".work-primary").click();
-        const confirmTaps = await clicks();
-        await page.clock.runFor(16);
-        await card.locator(".work-primary").click({ force: true });
+        const run = await spot(card.locator(".work-primary"));
+        await fresh();
+        await run();
+        const confirmTaps = sendTaps + await clicks();
         const confirmed = await actions("confirmTool");
-        ok("C: a 16 ms double tap on send sends once", sends === 1, String(sends));
+        ok("C: a 16 ms double tap on send sends once and does not stop the reply it started", sends === 1 && stopped === 0,
+          JSON.stringify({ sends, stopped }));
         ok("A: a tier 3 PC task waits on its card (exact folder, agent, words) and runs on the second tap — send, run — once",
           asked.includes("PC에 새 작업 · zerocode · Claude Code") && asked.includes(await said(page, "tool.confirmTitle")) &&
           before === 0 && confirmTaps === 2 && confirmed.length === 1 && confirmed[0].body.actionId === "p1",
           JSON.stringify({ asked, before, confirmTaps, confirmed: confirmed.length }));
         await answer(endpoint, 200, { direct: true, key: "m5", scope: "s3", agent: "direct:openrouter" });
+        await page.clock.runFor(16);
+        await run();
+        const runs = (await actions("confirmTool")).filter((one) => one.body.actionId === "p1").length;
+        ok("C: a 16 ms double tap on a task's run starts it once", runs === 1, String(runs));
         const dial = { actionId: "p2", tool: "phone_dial", label: "tool.name.phone_dial", ask: "tool.ask", icon: "call", tier: 3,
           target: "2025550101", name: "Example Cafe", reason: "자리 문의" };
         await answer(endpoint, 200, { ...mobile, name: named, key: "m5", scope: "s3",
           page: { next: 2, events: [], status: "asking", skipped: false, live: "", pendingAction: dial } });
-        await card.locator(".work-primary").click();
+        const call = await spot(card.locator(".work-primary"));
+        // The person reads the new card before pressing run on it.
+        await page.clock.runFor(400);
+        await call();
+        await answer(endpoint, 200, { direct: true, key: "m6", scope: "s3", agent: "direct:openrouter" });
         await page.clock.runFor(16);
-        await card.locator(".work-primary").click({ force: true });
+        await call();
         const dials = (await actions("confirmTool")).filter((one) => one.body.actionId === "p2").length;
         ok("C: a 16 ms double tap on a call's run dials once", dials === 1, String(dials));
-        await answer(endpoint, 200, { direct: true, key: "m6", scope: "s3", agent: "direct:openrouter" });
         await answer(endpoint, 200, { ...mobile, name: named, key: "m6", scope: "s3", page: quiet(2) });
 
         // A reply held 15 s: the tabs and the stop still answer; what comes

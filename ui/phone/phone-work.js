@@ -447,6 +447,25 @@ self.phoneWork = function phoneWork(context) {
     return mark;
   }
 
+  /* One tap, one request. On a control that sends, runs or removes, a second
+   * tap on the same spot within a double tap's time, with nothing typed
+   * between, is the same finger again: whatever the first tap put there (the
+   * next row, a stop where send stood) is left alone. Other taps, and clicks
+   * from a keyboard or assistive tech (detail 0), are never held back. */
+  const BOUNCE = Object.freeze({ ms: 300, px: 12 });
+  let taps = [null, null];
+  addEventListener("click", (event) => {
+    taps = [taps[1], event.detail ? { at: event.timeStamp, x: event.clientX, y: event.clientY } : null];
+  }, true);
+  for (const kind of ["input", "keydown"]) addEventListener(kind, () => { taps = [null, null]; }, true);
+  function once(run) {
+    return (event) => {
+      const [before, now] = taps;
+      const again = before && now && now.at - before.at < BOUNCE.ms && Math.hypot(now.x - before.x, now.y - before.y) <= BOUNCE.px;
+      if (!again) run(event);
+    };
+  }
+
   function button(cls, label, run, glyph, iconOnly = false) {
     const item = node("button", cls);
     item.type = "button";
@@ -1378,7 +1397,7 @@ self.phoneWork = function phoneWork(context) {
 
   const assistant = self.phoneAssistant({
     ...context, node, icon, agentMark, button, entry, issue, sheet, dismiss, empty, permissions, accessHint, pace: PACE,
-    place, prose, smooth, follower, haptic,
+    place, prose, smooth, follower, haptic, once,
     seeWork: () => go("list"),
   });
   document.addEventListener("visibilitychange", () => {
