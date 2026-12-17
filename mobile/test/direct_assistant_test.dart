@@ -4,8 +4,10 @@ import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:zeroide_mobile/src/bridge.dart';
+import 'package:zeroide_mobile/src/controller.dart';
 import 'package:zeroide_mobile/src/direct_assistant.dart';
 import 'package:zeroide_mobile/src/oauth_flow.dart';
+import 'package:zeroide_mobile/src/store.dart';
 
 import 'fakes.dart';
 
@@ -32,12 +34,8 @@ class FakeProvider {
 
   String get base => 'http://127.0.0.1:${_server.port}';
 
-  DirectEndpoints get endpoints => DirectEndpoints(
-    openRouter: '$base/api/v1',
-    openAi: '$base/v1',
-    gemini: '$base/v1beta',
-    anthropic: '$base/v1',
-  );
+  DirectEndpoints get endpoints =>
+      DirectEndpoints(openRouter: '$base/api/v1', openAi: '$base/v1', gemini: '$base/v1beta', anthropic: '$base/v1');
 
   DirectLlmClient client() => DirectLlmClient(endpoints: endpoints, allow: (uri) => uri.host == '127.0.0.1');
 
@@ -90,7 +88,11 @@ String chat(Map<String, dynamic> delta, [String? finish]) => jsonEncode({
   ],
 });
 
-List<String> chatText(String text) => [chat({'content': text}), chat({}, 'stop'), '[DONE]'];
+List<String> chatText(String text) => [
+  chat({'content': text}),
+  chat({}, 'stop'),
+  '[DONE]',
+];
 
 List<String> chatCall(String id, String name, Map<String, dynamic> args) => [
   chat({
@@ -221,9 +223,10 @@ void main() {
       expect(asked.body['stream'], isTrue);
       expect(asked.body['model'], 'test-model');
       expect((asked.body['messages'] as List).first, {'role': 'system', 'content': 'be brief'});
-      expect([for (final tool in asked.body['tools'] as List) tool['function']['name']], [
-        for (final tool in AssistantTool.values) tool.wire,
-      ]);
+      expect(
+        [for (final tool in asked.body['tools'] as List) tool['function']['name']],
+        [for (final tool in AssistantTool.values) tool.wire],
+      );
     }
   });
 
@@ -278,11 +281,10 @@ void main() {
     await post(direct, {'action': 'send', 'text': 'where am I'});
     final page = await settled(direct);
     expect(page['status'], 'idle');
-    expect([for (final event in page['events'] as List) event['text']], [
-      'where am I',
-      'One moment.',
-      'You are near the river.',
-    ]);
+    expect(
+      [for (final event in page['events'] as List) event['text']],
+      ['where am I', 'One moment.', 'You are near the river.'],
+    );
     expect(device.calls.single.$1, DeviceAction.location);
     expect(provider.asked.first.path, '/v1beta/models/gemini-3.8-flash:streamGenerateContent?alt=sse');
     expect(provider.asked.first.headers['x-goog-api-key'], secret);
@@ -528,7 +530,10 @@ void main() {
       final card = (await settled(direct))['pendingAction'] as Map<String, dynamic>;
       provider.replies.add(chatText('Sure.'));
       await post(direct, {'action': 'send', 'text': 'never mind'});
-      expect((await direct.apply({'action': 'confirmTool', 'key': direct.key, 'actionId': card['actionId']})).status, 409);
+      expect(
+        (await direct.apply({'action': 'confirmTool', 'key': direct.key, 'actionId': card['actionId']})).status,
+        409,
+      );
       await settled(direct);
       final messages = provider.asked.last.body['messages'] as List;
       expect(messages[messages.length - 2]['content'], DirectAssistantService.cancelled);
@@ -552,7 +557,12 @@ void main() {
   });
 
   test('a read with nothing new waits at most its 120 ms, and a cancel cuts the stream', () async {
-    provider.replies.add([chat({'content': 'First part. '}), hold, chat({'content': 'Never seen.'}), chat({}, 'stop')]);
+    provider.replies.add([
+      chat({'content': 'First part. '}),
+      hold,
+      chat({'content': 'Never seen.'}),
+      chat({}, 'stop'),
+    ]);
     final direct = await service(provider);
     await post(direct, {'action': 'send', 'text': 'go'});
     await provider.waitFor(1);
@@ -573,9 +583,14 @@ void main() {
   });
 
   test('a provider switch cuts the stream, starts a new conversation, and no reply ever carries a key', () async {
-    provider.replies.add([chat({'content': 'Half'}), hold]);
+    provider.replies.add([
+      chat({'content': 'Half'}),
+      hold,
+    ]);
     final direct = await service(provider);
-    await direct.connect(const OAuthCredential(provider: DirectProvider.anthropicApi, accessToken: 'sk-test-other-secret'));
+    await direct.connect(
+      const OAuthCredential(provider: DirectProvider.anthropicApi, accessToken: 'sk-test-other-secret'),
+    );
     final scripts = <String>[];
     Future<Map<String, dynamic>> heard(Map<String, dynamic> body) async {
       final reply = await direct.apply({'key': direct.key, ...body});
@@ -609,9 +624,18 @@ void main() {
     Future<Reply> send(Map<String, dynamic> extra) => direct.apply({'action': 'send', 'key': direct.key, ...extra});
     expect((await send({'text': '  '})).value, {'error': 'text-invalid'});
     expect((await send({'text': 'a\nb'})).value, {'error': 'text-invalid'});
-    expect((await send({'text': 'look', 'photo': base64Encode([1, 2, 3, 4])})).value, {'error': 'photo-invalid'});
+    expect(
+      (await send({
+        'text': 'look',
+        'photo': base64Encode([1, 2, 3, 4]),
+      })).value,
+      {'error': 'photo-invalid'},
+    );
     final key = direct.key;
-    final sent = await send({'text': 'look', 'photo': base64Encode([0xFF, 0xD8, 0xFF, 0xE0, 1])});
+    final sent = await send({
+      'text': 'look',
+      'photo': base64Encode([0xFF, 0xD8, 0xFF, 0xE0, 1]),
+    });
     expect(sent.status, 200);
     expect((sent.value! as Map)['key'], isNot(key));
     expect((await direct.apply({'action': 'send', 'key': key, 'text': 'again'})).value, {'error': 'assistant-changed'});
@@ -620,5 +644,195 @@ void main() {
     final content = (provider.asked.single.body['messages'] as List).last['content'] as List;
     expect(content.last['image_url']['url'], startsWith('data:image/jpeg;base64,'));
     provider.release();
+  });
+
+  group('the app routes the page to the phone or the PC', () {
+    const pcBoard = {
+      'workVersion': 2,
+      'now': 1,
+      'panes': <Object>[],
+      'assistant': {
+        'providers': [
+          {'id': 'claude', 'name': 'Claude Code'},
+        ],
+        'scope': 'pc-scope',
+        'key': 'pc-key',
+        'agent': 'claude',
+        'voice': null,
+      },
+    };
+
+    Future<Rig> paired({bool saved = true}) async {
+      final rig = Rig(
+        saved: saved ? {PairingStore.key: savedRecord()} : null,
+        direct: (vault) => DirectAssistantService(
+          store: OAuthCredentialStore(vault),
+          client: provider.client(),
+          busyRetry: const Duration(milliseconds: 5),
+        ),
+      );
+      await rig.controller.direct!.connect(
+        const OAuthCredential(provider: DirectProvider.openRouter, accessToken: secret),
+      );
+      await rig.controller.start();
+      return rig;
+    }
+
+    void ask(PhoneBridge bridge, int id, String method, String path, [Map<String, dynamic>? body]) =>
+        bridge.receive(jsonEncode({'id': id, 'method': method, 'path': path, 'body': ?body}));
+
+    List<Object?> answer(Rig rig, int id) =>
+        replies(rig.scripts).lastWhere((reply) => reply[0] == id, orElse: () => fail('no answer to $id'));
+
+    Map<String, dynamic> board(Rig rig, int id) {
+      expect(answer(rig, id)[1], 200);
+      return answer(rig, id)[2]! as Map<String, dynamic>;
+    }
+
+    test('the PC providers and the phone ones sit side by side, and the phone ones work with the PC gone', () async {
+      final rig = await paired();
+      final session = (rig.controller.phase as Paired).session;
+      final bridge = rig.controller.attachPage(session, rig.run);
+      final link = rig.links.single;
+      ask(bridge, 1, 'GET', '/api/status');
+      link.calls.last.answer.complete((status: 200, value: status()));
+      await settle();
+      ask(bridge, 2, 'GET', '/api/panes');
+      link.calls.last.answer.complete((status: 200, value: pcBoard));
+      await settle();
+      var page = board(rig, 2);
+      expect(page['assistant']['key'], 'pc-key', reason: 'the PC keeps its binding until the person switches');
+      expect(page['assistant']['providers'], [
+        {'id': 'claude', 'name': 'Claude Code'},
+        {'id': 'direct:openrouter', 'name': 'OpenRouter'},
+      ]);
+
+      ask(bridge, 3, 'POST', '/api/assistant', {'action': 'select', 'key': 'pc-key', 'agent': 'direct:openrouter'});
+      await settle();
+      final directKey = (answer(rig, 3)[2]! as Map)['key'];
+      expect((answer(rig, 3)[2]! as Map)['agent'], 'direct:openrouter');
+      expect(link.calls.map((call) => call.path), ['/api/status', '/api/panes']);
+
+      ask(bridge, 4, 'GET', '/api/panes');
+      link.calls.last.answer.completeError(StateError('network down'));
+      await settle();
+      await settle();
+      page = board(rig, 4);
+      expect(page['pcOffline'], isTrue);
+      expect(page['assistant']['direct'], isTrue);
+      expect(page['assistant']['key'], directKey);
+      expect((rig.controller.phase as Paired).route, PcRoute.offline);
+
+      provider.replies.add(chatText('Still here.'));
+      ask(bridge, 5, 'POST', '/api/assistant', {'action': 'send', 'key': directKey, 'text': 'hello'});
+      await settle();
+      final sentKey = (answer(rig, 5)[2]! as Map)['key'];
+      await provider.waitFor(1);
+      for (var i = 0; i < 100; i++) {
+        ask(bridge, 6, 'POST', '/api/assistant', {'action': 'read', 'key': sentKey, 'after': 0, 'waitMs': 120});
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+        final read = answer(rig, 6)[2]! as Map;
+        if ((read['page'] as Map)['status'] == 'idle') break;
+      }
+      expect(((answer(rig, 6)[2]! as Map)['page']['events'] as List).last['text'], 'Still here.');
+
+      ask(bridge, 7, 'GET', '/api/panes');
+      link.calls.last.answer.complete((status: 200, value: pcBoard));
+      await settle();
+      expect(board(rig, 7)['assistant']['key'], sentKey, reason: 'the phone keeps the binding until switched back');
+      expect(link.calls.last.path, '/api/status', reason: 'a read after a failure asks the status again');
+      link.calls.last.answer.complete((status: 200, value: status()));
+      await settle();
+
+      ask(bridge, 8, 'POST', '/api/assistant', {'action': 'select', 'key': sentKey, 'agent': 'claude'});
+      await settle();
+      expect(link.calls.last.body, {'action': 'select', 'key': 'pc-key', 'agent': 'claude'});
+      link.calls.last.answer.complete((
+        status: 200,
+        value: {'key': 'pc-key-2', 'scope': 'pc-scope', 'agent': 'claude', 'page': null},
+      ));
+      await settle();
+      expect(answer(rig, 8)[1], 200);
+      expect(rig.controller.direct!.agent, isNull, reason: 'the phone conversation ended');
+      ask(bridge, 9, 'POST', '/api/assistant', {'action': 'read', 'key': 'pc-key-2', 'after': 0});
+      await settle();
+      expect(link.calls.last.body, {'action': 'read', 'key': 'pc-key-2', 'after': 0});
+      for (final call in link.calls) {
+        for (final word in ['waitMs', 'confirmTool', 'cancelTool', 'direct:openrouter']) {
+          expect(jsonEncode(call.body ?? {}), isNot(contains(word)), reason: 'the PC never hears $word');
+        }
+      }
+      expect(rig.scripts.join(), isNot(contains(secret)));
+    });
+
+    test('a PC that removed the phone forgets the pairing and keeps the phone sign-ins', () async {
+      final rig = await paired();
+      final bridge = rig.controller.attachPage((rig.controller.phase as Paired).session, rig.run);
+      final link = rig.links.single;
+      ask(bridge, 1, 'GET', '/api/status');
+      link.calls.last.answer.complete((status: 200, value: status()));
+      await settle();
+      ask(bridge, 2, 'GET', '/api/panes');
+      link.calls.last.answer.complete((status: 401, value: {'error': 'token'}));
+      await settle();
+      await settle();
+      expect(rig.controller.phase, isA<Start>());
+      expect(rig.vault.data.containsKey(PairingStore.key), isFalse);
+      expect(rig.vault.data.containsKey(OAuthCredentialStore.key), isTrue);
+      expect(rig.controller.direct!.available, isTrue);
+    });
+
+    test('the model runs the phone action of the page on screen', () async {
+      final rig = await paired();
+      final bridge = rig.controller.attachPage((rig.controller.phase as Paired).session, rig.run);
+      final actions = <DeviceAction>[];
+      bridge.onDevice = (action, body) async {
+        actions.add(action);
+        return (status: 200, value: <Object>[]);
+      };
+      provider.replies
+        ..add(chatCall('c', 'calendar_list_today', {}))
+        ..add(chatText('A free day.'));
+      final direct = rig.controller.direct!;
+      expect(direct.select('direct:openrouter').status, 200);
+      await post(direct, {'action': 'send', 'text': 'today?'});
+      expect((await settled(direct))['status'], 'idle');
+      expect(actions, [DeviceAction.today]);
+    });
+
+    test('with no PC the page talks to the phone alone, and closing it goes back to the start', () async {
+      final rig = await paired(saved: false);
+      expect(rig.controller.phase, isA<Start>());
+      rig.controller.openStandalone();
+      final session = (rig.controller.phase as Standalone).session;
+      final bridge = rig.controller.attachPage(session, rig.run);
+      ask(bridge, 1, 'GET', '/api/status');
+      ask(bridge, 2, 'GET', '/api/panes');
+      await settle();
+      expect(answer(rig, 1)[2], {'appProtocol': 1, 'standalone': true});
+      final page = board(rig, 2);
+      expect(page['standalone'], isTrue);
+      expect(page['panes'], isEmpty);
+      final key = page['assistant']['key'];
+      ask(bridge, 3, 'POST', '/api/assistant', {'action': 'select', 'key': key, 'agent': 'direct:openrouter'});
+      ask(bridge, 4, 'POST', '/api/cu/stop');
+      await settle();
+      expect(answer(rig, 3)[1], 200);
+      expect(answer(rig, 4)[1], 0);
+      expect(rig.links, isEmpty);
+      rig.controller.showPage('assistant');
+      expect(rig.scripts.last, contains('zeroideShow("assistant")'));
+      rig.controller.closeStandalone();
+      expect(rig.controller.phase, isA<Start>());
+      expect(bridge.isClosed, isTrue);
+      expect(rig.controller.direct!.agent, isNull);
+    });
+
+    test('a build with no phone assistant routes nothing locally and offers no standalone', () async {
+      final rig = Rig();
+      await rig.controller.start();
+      rig.controller.openStandalone();
+      expect(rig.controller.phase, isA<Start>());
+    });
   });
 }

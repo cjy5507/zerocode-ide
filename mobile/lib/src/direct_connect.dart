@@ -1,0 +1,308 @@
+import 'package:flutter/material.dart';
+import 'package:url_launcher/url_launcher.dart';
+
+import 'direct_assistant.dart';
+import 'oauth_flow.dart';
+import 'theme.dart';
+import 'words.dart';
+
+/// The side drawer of the page: the page's own two places, the phone's AI
+/// connections, and the PC. It opens by a swipe from the left edge or a
+/// tap on the route badge, and takes nothing from the bar above the page.
+class AppDrawer extends StatelessWidget {
+  const AppDrawer({super.key, required this.direct, required this.onShow, required this.pc, this.work = true});
+
+  final DirectAssistantService direct;
+
+  /// Shows `list` or `assistant` of the page.
+  final ValueChanged<String> onShow;
+
+  /// The PC section: its route and the way to forget it, or a way to pair.
+  final Widget pc;
+
+  /// The page has PC work to show.
+  final bool work;
+
+  @override
+  Widget build(BuildContext context) {
+    final words = Words.of(context);
+    final palette = Palette.of(context);
+    void show(String tab) {
+      Navigator.of(context).pop();
+      onShow(tab);
+    }
+
+    return Drawer(
+      key: const Key('app-drawer'),
+      width: MediaQuery.sizeOf(context).width * 0.82,
+      backgroundColor: palette.abyss,
+      child: SafeArea(
+        child: ListView(
+          padding: const EdgeInsets.symmetric(vertical: 8),
+          children: [
+            if (work)
+              ListTile(
+                leading: const Icon(Icons.view_list_outlined),
+                title: Text(words('drawer.work')),
+                onTap: () => show('list'),
+              ),
+            ListTile(
+              leading: const Icon(Icons.chat_bubble_outline),
+              title: Text(words('drawer.assistant')),
+              onTap: () => show('assistant'),
+            ),
+            _Section(words('drawer.ai')),
+            DirectConnections(direct: direct),
+            _Section(words('drawer.pc')),
+            Padding(padding: const EdgeInsets.symmetric(horizontal: 16), child: pc),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _Section extends StatelessWidget {
+  const _Section(this.text);
+
+  final String text;
+
+  @override
+  Widget build(BuildContext context) => Padding(
+    padding: const EdgeInsets.fromLTRB(16, 20, 16, 4),
+    child: Semantics(
+      header: true,
+      child: Text(
+        text,
+        style: TextStyle(color: Palette.of(context).mist, fontSize: 13, fontWeight: FontWeight.w600),
+      ),
+    ),
+  );
+}
+
+/// One row a provider: connected with its model, or not; a tap opens its
+/// sheet.
+class DirectConnections extends StatelessWidget {
+  const DirectConnections({super.key, required this.direct});
+
+  final DirectAssistantService direct;
+
+  @override
+  Widget build(BuildContext context) {
+    final words = Words.of(context);
+    return ListenableBuilder(
+      listenable: direct,
+      builder: (context, _) => Column(
+        children: [
+          for (final provider in DirectProvider.values)
+            ListTile(
+              key: Key('direct-${provider.name}'),
+              leading: Icon(
+                direct.credentials.containsKey(provider) ? Icons.check_circle_outline : Icons.add_circle_outline,
+              ),
+              title: Text(provider.label),
+              subtitle: Text(
+                switch (direct.credentials[provider]) {
+                  final credential? => '${words('direct.connected')} · ${credential.modelOrDefault}',
+                  null => words('direct.notConnected'),
+                },
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+              ),
+              onTap: () => DirectConnectSheet.show(context, direct, provider),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+/// Signing one provider in or out on this phone: OpenRouter in one tap or
+/// with a code, Google on iPhone, or a key; a connected one sets its model.
+/// Nothing here reaches the page or the PC.
+class DirectConnectSheet extends StatefulWidget {
+  const DirectConnectSheet({super.key, required this.direct, required this.provider});
+
+  final DirectAssistantService direct;
+  final DirectProvider provider;
+
+  static Future<void> show(BuildContext context, DirectAssistantService direct, DirectProvider provider) =>
+      showModalBottomSheet<void>(
+        context: context,
+        isScrollControlled: true,
+        showDragHandle: true,
+        builder: (context) => DirectConnectSheet(direct: direct, provider: provider),
+      );
+
+  @override
+  State<DirectConnectSheet> createState() => _DirectConnectSheetState();
+}
+
+class _DirectConnectSheetState extends State<DirectConnectSheet> {
+  final _key = TextEditingController();
+  final _code = TextEditingController();
+  final _client = TextEditingController();
+  late final _model = TextEditingController(text: widget.direct.credentials[widget.provider]?.modelOrDefault);
+  PkcePair? _headless;
+  bool _busy = false;
+  String? _problem;
+
+  @override
+  void dispose() {
+    _key.dispose();
+    _code.dispose();
+    _client.dispose();
+    _model.dispose();
+    super.dispose();
+  }
+
+  Future<void> _run(Future<void> Function() step) async {
+    setState(() {
+      _busy = true;
+      _problem = null;
+    });
+    final words = Words.of(context);
+    String? problem;
+    try {
+      await step();
+    } on OAuthError catch (error) {
+      problem = error.code == 'cancelled' ? words('direct.cancelled') : words('direct.failed');
+    } catch (_) {
+      problem = words('direct.failed');
+    }
+    if (!mounted) return;
+    if (problem == null) {
+      Navigator.of(context).pop();
+      return;
+    }
+    setState(() {
+      _busy = false;
+      _problem = problem;
+    });
+  }
+
+  Future<void> _signedIn(Future<OAuthCredential> credential) async => widget.direct.connect(await credential);
+
+  @override
+  Widget build(BuildContext context) {
+    final words = Words.of(context);
+    final palette = Palette.of(context);
+    final direct = widget.direct;
+    final provider = widget.provider;
+    final connected = direct.credentials[provider];
+    final ios = Theme.of(context).platform == TargetPlatform.iOS;
+    final enabled = !_busy;
+    Widget field(TextEditingController controller, String label, {bool secret = false, Key? key}) => Padding(
+      padding: const EdgeInsets.only(top: 12),
+      child: TextField(
+        key: key,
+        controller: controller,
+        enabled: enabled,
+        obscureText: secret,
+        autocorrect: false,
+        enableSuggestions: false,
+        decoration: InputDecoration(labelText: label, border: const OutlineInputBorder()),
+      ),
+    );
+
+    return Padding(
+      padding: EdgeInsets.only(bottom: MediaQuery.viewInsetsOf(context).bottom),
+      child: SafeArea(
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Semantics(
+                header: true,
+                child: Text(provider.label, style: const TextStyle(fontSize: 20, fontWeight: FontWeight.w600)),
+              ),
+              const SizedBox(height: 8),
+              Text(words('direct.help'), style: TextStyle(color: palette.mist, fontSize: 13, height: 1.5)),
+              if (connected != null) ...[
+                field(_model, words('direct.model'), key: const Key('direct-model')),
+                const SizedBox(height: 12),
+                FilledButton(
+                  onPressed: enabled ? () => _run(() => direct.setModel(provider, _model.text)) : null,
+                  child: Text(words('direct.save')),
+                ),
+                const SizedBox(height: 8),
+                OutlinedButton(
+                  key: const Key('direct-disconnect'),
+                  onPressed: enabled ? () => _run(() => direct.disconnect(provider)) : null,
+                  child: Text(words('direct.disconnect')),
+                ),
+              ] else ...[
+                if (provider == DirectProvider.openRouter) ...[
+                  const SizedBox(height: 12),
+                  FilledButton(
+                    key: const Key('direct-sign-in'),
+                    onPressed: enabled ? () => _run(() => _signedIn(direct.flows.openRouter())) : null,
+                    child: Text(words('direct.signIn')),
+                  ),
+                  const SizedBox(height: 8),
+                  if (_headless case final pkce?) ...[
+                    field(_code, words('direct.codeHint'), key: const Key('direct-code')),
+                    const SizedBox(height: 12),
+                    FilledButton(
+                      onPressed: enabled
+                          ? () => _run(() => _signedIn(direct.flows.openRouterExchange(_code.text, pkce)))
+                          : null,
+                      child: Text(words('direct.save')),
+                    ),
+                  ] else
+                    OutlinedButton(
+                      onPressed: enabled
+                          ? () {
+                              final pkce = PkcePair.generate();
+                              setState(() => _headless = pkce);
+                              launchUrl(direct.flows.openRouterHeadless(pkce), mode: LaunchMode.externalApplication);
+                            }
+                          : null,
+                      child: Text(words('direct.code')),
+                    ),
+                ] else ...[
+                  if (provider == DirectProvider.googleGemini && ios) ...[
+                    field(_client, words('direct.clientId')),
+                    const SizedBox(height: 12),
+                    OutlinedButton(
+                      onPressed: enabled
+                          ? () => _run(() => _signedIn(direct.flows.google(clientId: _client.text.trim())))
+                          : null,
+                      child: Text(words('direct.google')),
+                    ),
+                  ],
+                  field(_key, words('direct.key'), secret: true, key: const Key('direct-key')),
+                  Padding(
+                    padding: const EdgeInsets.only(top: 4),
+                    child: Text(words('direct.keyHint'), style: TextStyle(color: palette.mist, fontSize: 12)),
+                  ),
+                  const SizedBox(height: 12),
+                  FilledButton(
+                    key: const Key('direct-save-key'),
+                    onPressed: enabled
+                        ? () => _run(() async {
+                            final key = _key.text.trim();
+                            if (key.isEmpty || key.contains(RegExp(r'\s'))) throw const FormatException('key');
+                            await direct.connect(OAuthCredential(provider: provider, accessToken: key));
+                          })
+                        : null,
+                    child: Text(words('direct.save')),
+                  ),
+                ],
+              ],
+              if (_problem case final problem?)
+                Padding(
+                  padding: const EdgeInsets.only(top: 12),
+                  child: Semantics(
+                    liveRegion: true,
+                    child: Text(problem, style: TextStyle(color: palette.halt, fontSize: 13)),
+                  ),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}

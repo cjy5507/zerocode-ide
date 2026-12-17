@@ -5,6 +5,8 @@ import 'package:zeroide_mobile/connection.dart' show PhoneException;
 import 'package:zeroide_mobile/src/app.dart';
 import 'package:zeroide_mobile/src/bridge.dart';
 import 'package:zeroide_mobile/src/controller.dart';
+import 'package:zeroide_mobile/src/direct_assistant.dart';
+import 'package:zeroide_mobile/src/oauth_flow.dart';
 import 'package:zeroide_mobile/src/phone_page.dart';
 import 'package:zeroide_mobile/src/scanner.dart';
 import 'package:zeroide_mobile/src/store.dart';
@@ -604,5 +606,110 @@ void main() {
         await tester.pumpWidget(const SizedBox.shrink());
       }
     }
+  });
+
+  // The badge's spinner never settles: a drawer or a sheet is in place
+  // within a second.
+  Future<void> slide(WidgetTester tester) async {
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 1));
+  }
+
+  DirectAssistantService phoneAssistant(FakeVault vault) => DirectAssistantService(store: OAuthCredentialStore(vault));
+
+  testWidgets(
+    'with no PC, the start screen opens the phone assistant, a key connects it, and the drawer moves the page',
+    (tester) async {
+      final rig = Rig(direct: phoneAssistant);
+      await rig.controller.start();
+      await pumpApp(tester, rig, locale: const Locale('ko'));
+      await tester.tap(find.byKey(const Key('start-direct')));
+      await tester.pumpAndSettle();
+      expect(rig.controller.phase, isA<Standalone>());
+      expect(find.text('AI에 직접 연결하기'), findsOneWidget);
+      expect(find.byKey(const Key('fake-page')), findsNothing);
+      await tester.tap(find.byKey(const Key('direct-openAiApi')));
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byKey(const Key('direct-key')), '  sk-test-fake-key  ');
+      await tester.tap(find.byKey(const Key('direct-save-key')));
+      await tester.pumpAndSettle();
+      expect(rig.controller.direct!.credentials[DirectProvider.openAiApi]!.accessToken, 'sk-test-fake-key');
+      expect(rig.vault.data.keys, [OAuthCredentialStore.key]);
+      expect(find.byKey(const Key('fake-page')), findsOneWidget);
+      expect(find.byType(BottomSheet), findsNothing);
+
+      await tester.tap(find.byTooltip('메뉴 열기'));
+      await tester.pumpAndSettle();
+      expect(find.text('연결됨 · ${DirectProvider.openAiApi.defaultModel}'), findsOneWidget);
+      expect(find.text('작업'), findsNothing, reason: 'no PC work without a PC');
+      await tester.tap(find.descendant(of: find.byKey(const Key('app-drawer')), matching: find.text('개인 비서')));
+      await tester.pumpAndSettle();
+      expect(rig.scripts.last, contains('zeroideShow("assistant")'));
+      await tester.tap(find.byTooltip('처음으로'));
+      await tester.pumpAndSettle();
+      expect(rig.controller.phase, isA<Start>());
+      expect(rig.controller.direct!.available, isTrue, reason: 'leaving keeps the sign-in');
+    },
+  );
+
+  testWidgets(
+    'paired, the drawer opens from the edge or the badge at 320 by 480 in every language, and the bar still fits',
+    (tester) async {
+      for (final language in Words.languages) {
+        final words = Words(language);
+        final rig = Rig(saved: {PairingStore.key: savedRecord()}, direct: phoneAssistant);
+        await rig.controller.start();
+        await pumpApp(tester, rig, locale: Locale(language), size: const Size(320, 480), textScale: 1.3);
+        expectBarFits(tester, language);
+        expect(find.byIcon(Icons.menu), findsNothing, reason: 'the bar holds no drawer button');
+        await tester.dragFrom(const Offset(4, 240), const Offset(260, 0));
+        await slide(tester);
+        expect(find.byKey(const Key('app-drawer')), findsOneWidget, reason: language);
+        expect(tester.takeException(), isNull, reason: language);
+        final list = find.descendant(of: find.byKey(const Key('app-drawer')), matching: find.byType(Scrollable));
+        for (final provider in DirectProvider.values) {
+          await tester.scrollUntilVisible(find.byKey(Key('direct-${provider.name}')), 80, scrollable: list);
+        }
+        final forget = find.widgetWithText(TextButton, words('forget.action'));
+        await tester.scrollUntilVisible(forget, 80, scrollable: list);
+        await tester.ensureVisible(forget);
+        await tester.pump();
+        expect(tester.getRect(forget).right, lessThanOrEqualTo(320 * 0.82), reason: language);
+        Navigator.of(tester.element(find.byKey(const Key('app-drawer')))).pop();
+        await slide(tester);
+        expect(find.byKey(const Key('app-drawer')), findsNothing, reason: language);
+
+        await tester.tap(find.byKey(const Key('route-badge')));
+        await slide(tester);
+        expect(find.byKey(const Key('app-drawer')), findsOneWidget, reason: '$language badge');
+        await tester.tap(find.text(words('drawer.work')));
+        await slide(tester);
+        expect(find.byKey(const Key('app-drawer')), findsNothing, reason: language);
+        expect(rig.scripts.last, contains('zeroideShow("list")'));
+
+        await tester.tap(find.byKey(const Key('route-badge')));
+        await slide(tester);
+        await tester.ensureVisible(find.byKey(const Key('direct-anthropicApi')));
+        await tester.pump();
+        await tester.tap(find.byKey(const Key('direct-anthropicApi')));
+        await slide(tester);
+        expect(tester.takeException(), isNull, reason: '$language sheet');
+        expect(find.byKey(const Key('direct-key')), findsOneWidget);
+        await tester.pumpWidget(const SizedBox.shrink());
+      }
+    },
+  );
+
+  testWidgets('a build with no phone assistant keeps the start and paired screens as they were', (tester) async {
+    final rig = Rig(saved: {PairingStore.key: savedRecord()});
+    await rig.controller.start();
+    await pumpApp(tester, rig);
+    await tester.dragFrom(const Offset(4, 400), const Offset(260, 0));
+    await slide(tester);
+    expect(find.byKey(const Key('app-drawer')), findsNothing);
+    final fresh = Rig();
+    await fresh.controller.start();
+    await pumpApp(tester, fresh);
+    expect(find.byKey(const Key('start-direct')), findsNothing);
   });
 }

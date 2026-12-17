@@ -174,6 +174,13 @@ class PhoneBridge {
     }
   }
 
+  /// Shows one of the page's own places, `list` or `assistant`, as the
+  /// app's drawer asks.
+  void show(String tab) {
+    if (_closed || (tab != 'list' && tab != 'assistant')) return;
+    _run('typeof window.zeroideShow==="function"&&window.zeroideShow("$tab");').catchError((Object _) {});
+  }
+
   void _answer(int id, int status, Object? value) {
     if (_closed) return;
     final String script;
