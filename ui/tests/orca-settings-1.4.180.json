@@ -181,7 +181,7 @@
     { "group": "Remote Hosts", "orca": "SSH Hosts", "zerocode": "ssh", "state": "partial" },
     { "group": "Remote Hosts", "orca": "Remote Orca Servers", "zerocode": "ssh", "state": "partial" },
     { "group": "Privacy & Security", "orca": "Privacy & Telemetry", "zerocode": null, "state": "blocked" },
-    { "group": "Privacy & Security", "orca": "macOS Permissions", "zerocode": "macos-permissions", "state": "partial" },
+    { "group": "Privacy & Security", "orca": "macOS Permissions", "zerocode": "permissions", "state": "partial" },
     { "group": "Advanced", "orca": "Advanced", "zerocode": null, "state": "blocked" },
     { "group": "Experimental", "orca": "Experimental", "zerocode": null, "state": "blocked" },
     { "group": "Experimental", "orca": "Plugins", "zerocode": null, "state": "blocked" },

@@ -87,10 +87,19 @@ const PANE_OF = {
   // The field of the key a page's typing asks with now (t-9537) — drawn per
   // key, and this id is the one a walk reads (`paintTypeValueSlot`).
   "type-value-key-input": "computer-use",
-  "computer-live-reflex": "computer-use",
-  "computer-shared-desktop": "computer-use",
-  "computer-share-required": "computer-use",
-  "computer-desk-guard": "computer-use",
+  // The Permissions tab's fold holds these (t-193518); landing opens it.
+  "computer-live-reflex": "permissions",
+  "computer-shared-desktop": "permissions",
+  "computer-use-refresh": "permissions",
+  "remote-link-road-title": "permissions",
+  "computer-share-required": "permissions",
+  "computer-desk-guard": "permissions",
+  "agent-permission-choice": "permissions",
+  "harness-workers-prompts": "permissions",
+  "harness-mail-peers": "permissions",
+  "confirm-close-pinned": "permissions",
+  "ask-before-delete-worktree": "permissions",
+  "ask-before-delete-automation": "permissions",
   "show-automations": "appearance",
   "show-tasks": "appearance",
   "worktree-prefix": "git",
@@ -850,6 +859,8 @@ function applySettingsSnapshot(snapshot) {
   applyNavigationSettingsSnapshot(snapshot);
   applyWorkflowSettingsSnapshot(snapshot, first);
   applyFloatingWorkspaceSettingsSnapshot(snapshot);
+  permissionSettings = { ...permissionSettings, ...snapshot };
+  paintPermissionPreset();
 
   if (revision !== null) settingsRevision = Math.max(settingsRevision, revision);
   settingsHydrated = true;
@@ -1073,6 +1084,12 @@ listen("settings:changed", (event) => {
     if (settingsPane === "ssh" && !settingsView.hidden) void refreshSshTargets();
     void refreshSidebarSshHosts();
   }
+  // Half the level is the agents' launch lines, which this news does not
+  // carry: on its tab they are read first, so the level is never judged half-new.
+  if (settingsPane === "permissions" && !settingsView.hidden) {
+    void refreshLaunchPlans().then(() => refreshSettingsSnapshot()).then(() => paintAgents());
+    return;
+  }
   void refreshSettingsSnapshot();
 }).catch(() => {});
 
@@ -1118,8 +1135,7 @@ function paneMatches(pane, query) {
 
 function settingsPaneAvailable(pane) {
   // 숨은 페이지는 버전 줄을 5번 누른 창에만 있다 (shell-design.js).
-  if (pane === "design-system") return designPageAvailable();
-  return pane !== "macos-permissions" || usesCommandModifier;
+  return pane !== "design-system" || designPageAvailable();
 }
 
 function showSettingsPane(pane) {
@@ -1133,7 +1149,9 @@ function showSettingsPane(pane) {
   if (pane === "api-routers") pane = "judgment-models";
   if (pane === "onboarding") pane = "general";
   if (pane === "hooks") pane = "agents";
-  if (pane === "ssh-hosts" || pane === "remote-servers" || pane === "remote-link") pane = "ssh";
+  if (pane === "ssh-hosts" || pane === "remote-servers") pane = "ssh";
+  if (pane === "remote-link") pane = "permissions";
+  if (pane === "macos-permissions") pane = "permissions";
   const arriving = settingsView.hidden || pane !== settingsPane;
   if (pane !== settingsPane) settingsFrame.scrollTop = 0;
   settingsPane = pane;
@@ -1193,7 +1211,6 @@ function showSettingsPane(pane) {
   if (pane === "computer-use" && arriving) {
     void refreshComputerUse();
     void refreshPhoneAwakeRows();
-    void refreshDeskGuard();
   }
   // 프로필은 다른 창이 만든 것도 이 목록의 것이라, 올 때마다 파일을 다시
   // 읽는다 — 읽기 하나 값이고 이 페이지는 자주 열리지 않는다.
@@ -1256,9 +1273,16 @@ function showSettingsPane(pane) {
       void refreshRemoteWorkspaces();
     }
     if (arriving || requested === "remote-servers") void refreshRemoteServers();
-    if (arriving || requested === "remote-link") void refreshRemoteLink();
   }
-  if (pane === "macos-permissions" && arriving) void refreshDeveloperPermissions();
+  if (pane === "permissions" && arriving) {
+    // The level reads the agents' launch lines too, which nothing else may have read yet.
+    void refreshLaunchPlans().then(() => paintAgents());
+    // The fold's live reflex lines read the helper's report; its desk guard, zo's file.
+    void refreshComputerUse();
+    void refreshDeskGuard();
+    if (usesCommandModifier) void refreshDeveloperPermissions();
+  }
+  if (pane === "permissions" && (arriving || requested === "remote-link")) void refreshRemoteLink();
 }
 
 settingsRailItems.forEach((item) => {
@@ -1302,6 +1326,10 @@ function paintSettingsSearch(preferred = settingsPane) {
   const match = names.length === 1 || !keep ? names[0] ?? first : preferred;
   showSettingsPane(exact ?? match ?? preferred);
   if (!query) settingsSearchOrigin = null;
+  // What the search found may sit in a closed fold of the page it chose.
+  for (const fold of settingsPaneById.get(settingsPane)?.querySelectorAll("details.permission-details:not([open])") ?? []) {
+    if (query && fold.textContent.toLowerCase().includes(query)) fold.open = true;
+  }
 }
 
 listen("settings:open", (ev) => {
@@ -2951,6 +2979,66 @@ async function setAgentPermissionMode(mode) {
   if (failure !== null) showError(String(failure));
 }
 
+/* The Permissions tab's level (t-193518): no key of its own, read back from the
+ * switches it writes; a custom launch line, which no level rewrites, does not count. */
+const PERMISSION_PRESETS = Object.freeze({
+  safe: { agents: "asks", input: "background", share: true, refuse: false, peers: false, skip: false },
+  standard: { agents: "unattended", input: "background", share: false, refuse: false, peers: true, skip: false },
+  full: { agents: "unattended", input: "shared-desktop", share: false, refuse: true, peers: true, skip: true },
+});
+let permissionSettings = null;
+let permissionPresetInFlight = false;
+
+function derivePermissionPreset() {
+  const held = permissionSettings;
+  if (held === null) return null;
+  const agents = [...launchPlans.values()].filter((plan) => plan.has_switch).map((plan) => plan.permission);
+  const input = held.computer_input_policy === "shared-desktop" ? "shared-desktop" : "background";
+  const asked = held.computer_confirm_payment !== false
+    && held.computer_confirm_transfer !== false
+    && held.computer_confirm_delete !== false;
+  const found = Object.entries(PERMISSION_PRESETS).find(([, want]) => asked
+    && agents.every((mode) => mode === "mixed" || mode === want.agents)
+    && input === want.input
+    && (held.computer_share_required === true) === want.share
+    && (held.harness?.workers?.refuse_prompts === true) === want.refuse
+    && (held.harness?.mail?.peers !== false) === want.peers
+    && (held.skip_delete_worktree_confirm === true) === want.skip
+    && (held.skip_delete_automation_confirm === true) === want.skip);
+  return found ? found[0] : "custom";
+}
+
+function paintPermissionPreset() {
+  const current = derivePermissionPreset();
+  const group = el("permission-preset-choice");
+  group.setAttribute("aria-busy", String(permissionPresetInFlight));
+  for (const button of group.querySelectorAll("[data-preset]")) {
+    const active = button.dataset.preset === current;
+    button.classList.toggle("is-active", active);
+    button.setAttribute("aria-pressed", String(active));
+    button.disabled = current === null || permissionPresetInFlight;
+  }
+  el("permission-preset-custom").hidden = current !== "custom";
+}
+
+async function applyPermissionPreset(preset, hand) {
+  if (permissionPresetInFlight || derivePermissionPreset() === preset) return;
+  permissionPresetInFlight = true;
+  paintPermissionPreset();
+  await commitSetting("permission_preset", "apply_permission_preset", { preset }, { hand });
+  await refreshLaunchPlans();
+  permissionPresetInFlight = false;
+  paintAgents();
+}
+
+for (const button of el("permission-preset-choice").querySelectorAll("[data-preset]")) {
+  button.addEventListener("click", () => void applyPermissionPreset(button.dataset.preset, handNow()));
+}
+// A pane whose permissions moved says so in one line that lands on them.
+for (const button of settingsView.querySelectorAll("[data-permissions-open]")) {
+  button.addEventListener("click", () => setSettingsOpen(true, button.dataset.permissionsOpen));
+}
+
 /* Whether the Claude panes the person opens start with Claude Code's Remote
  * Control — the phone link's first step. The backend reads the word at each
  * launch (`zerocode_core::remote_control`); this control says it and writes
@@ -3431,6 +3519,7 @@ function paintAgents(editedAgent = null) {
   fill(el("agent-available"), available);
   paintAgentPills();
   paintAgentPermissionMode();
+  paintPermissionPreset();
 }
 
 async function chooseDefaultAgent(preference) {
@@ -3795,7 +3884,7 @@ el("computer-desk-guard").addEventListener("change", async () => {
 });
 
 window.addEventListener("focus", () => {
-  if (!settingsView.hidden && settingsPane === "computer-use") void refreshDeskGuard();
+  if (!settingsView.hidden && settingsPane === "permissions") void refreshDeskGuard();
 });
 
 /* A real phone from inside (t-90894): a stored answer is a seal, so the page asks
@@ -4448,7 +4537,7 @@ el("computer-use-skill-copy").addEventListener("click", () => {
   if (command !== "") void clipboardText.write(command);
 });
 window.addEventListener("focus", () => {
-  if (!settingsView.hidden && settingsPane === "computer-use" && !computerUseLoading) {
+  if (!settingsView.hidden && ["computer-use", "permissions"].includes(settingsPane) && !computerUseLoading) {
     void refreshComputerUse();
   }
 });

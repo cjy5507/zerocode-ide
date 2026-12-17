@@ -1860,6 +1860,114 @@ pub(crate) fn set_computer_live_reflex(
     )
 }
 
+/// The Permissions tab's one switch (t-193518): 안전 · 표준 · 전체 허용.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum PermissionPreset {
+    Safe,
+    Standard,
+    Full,
+}
+
+impl PermissionPreset {
+    /// The settings keys a level writes, for the change event.
+    pub(crate) const KEYS: [&str; 8] = [
+        setting_key::HARNESS,
+        setting_key::COMPUTER_INPUT_POLICY,
+        setting_key::COMPUTER_SHARE_REQUIRED,
+        setting_key::COMPUTER_CONFIRM_PAYMENT,
+        setting_key::COMPUTER_CONFIRM_TRANSFER,
+        setting_key::COMPUTER_CONFIRM_DELETE,
+        setting_key::SKIP_DELETE_WORKTREE_CONFIRM,
+        setting_key::SKIP_DELETE_AUTOMATION_CONFIRM,
+    ];
+
+    /// Writes this level into the settings document. Every level keeps the
+    /// payment, transfer and delete questions on; the desk guard, a real
+    /// phone's consent and the live reflex are never written here. Answers
+    /// whether shared desktop input was taken back.
+    pub(crate) fn apply_to(self, settings: &mut SettingsDocument) -> bool {
+        use zerocode_core::computer_use_protocol::execution::InputPolicy;
+        let full = self == Self::Full;
+        let input = if full {
+            InputPolicy::SharedDesktop
+        } else {
+            InputPolicy::Background
+        };
+        let revoked = settings.computer_input_policy == InputPolicy::SharedDesktop
+            && input == InputPolicy::Background;
+        settings.computer_input_policy = input;
+        settings.computer_share_required = self == Self::Safe;
+        settings.computer_confirm_payment = true;
+        settings.computer_confirm_transfer = true;
+        settings.computer_confirm_delete = true;
+        settings.harness.workers.refuse_prompts = full;
+        settings.harness.mail.peers = self != Self::Safe;
+        settings.skip_delete_worktree_confirm = full;
+        settings.skip_delete_automation_confirm = full;
+        revoked
+    }
+
+    /// The agents' launch switch for this level; a custom launch stays as written.
+    pub(crate) const fn agent_mode(self) -> zerocode_core::AgentPermissionMode {
+        match self {
+            Self::Safe => zerocode_core::AgentPermissionMode::Manual,
+            Self::Standard | Self::Full => zerocode_core::AgentPermissionMode::Yolo,
+        }
+    }
+}
+
+/// One level written into the settings document in one commit. Answers the
+/// snapshot and whether shared input was taken back.
+pub(crate) fn apply_permission_preset_in(
+    repository: &settings::SettingsRepository,
+    preset: PermissionPreset,
+) -> Result<(SettingsSnapshot, bool), String> {
+    let mut revoked = false;
+    let snapshot = mutate_settings(repository, |settings| {
+        revoked = preset.apply_to(settings);
+        Ok(())
+    })?;
+    Ok((snapshot, revoked))
+}
+
+/// Only the person may choose a level (t-193518). The live policies take the
+/// new values at once, and taking shared input back stops the operator as
+/// `set_computer_input_policy` does. The agents' launch document is written
+/// last: if it refuses, the settings already stand and the page reads a
+/// custom level.
+#[tauri::command(async)]
+pub(crate) fn apply_permission_preset(
+    app: AppHandle,
+    webview: tauri::Webview,
+    state: State<'_, AppState>,
+    preset: PermissionPreset,
+) -> Result<SettingsSnapshot, String> {
+    let (snapshot, revoked) = apply_permission_preset_in(state.settings(), preset)?;
+    let settings = &snapshot.document;
+    computer_use::confirm::set_policy(settings.computer_confirm_policy());
+    crate::orchestration::set_workers_refuse_prompts(settings.harness.workers.refuse_prompts);
+    crate::orchestration::peer_room::set_peer_mail(settings.harness.mail.peers);
+    if revoked {
+        computer_use::guard::stop(zerocode_core::computer_use::STOP_REASON_WINDOW);
+        let _ = app.emit(
+            "computer:activity",
+            computer_use::guard::activity_report(None),
+        );
+    }
+    let agents = set_agent_permission_mode_in(state.settings(), preset.agent_mode());
+    // Told once the agents' launch lines are written too, so a window that
+    // re-reads them on this news reads the whole level.
+    emit_settings_changed(
+        &app,
+        webview.label(),
+        snapshot.revision,
+        &PermissionPreset::KEYS,
+    );
+    agents?;
+    Ok(snapshot)
+}
+
 /// Which road Computer Use's generator takes (`computer_generator_road`,
 /// t-10372): the Claude Code login, a person's own API key, or nobody. A
 /// writer reads it when it is made, so the next walk or autopilot takes the

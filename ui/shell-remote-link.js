@@ -670,7 +670,7 @@ function remoteLinkPaired(payload) {
       },
     },
   });
-  if (settingsPane === "ssh" && !settingsView.hidden) void remoteLinkRead();
+  if (settingsPane === "permissions" && !settingsView.hidden) void remoteLinkRead();
 }
 // The tile's width follows the pane's, and its QR is fitted again to each.
 new ResizeObserver(fitRemoteLinkQr).observe(el("remote-link-qr"));
@@ -701,7 +701,7 @@ for (const id of ["remote-link-origin", "remote-link-bind"]) el(id).addEventList
 // The sidebar opens the same pairing controls. Never replace another
 // window's active code or turn on a listener as a side effect of navigation.
 async function remoteLinkShortcut(hand) {
-  const here = () => !settingsView.hidden && settingsPane === "ssh" && settingsSection === "remote-link";
+  const here = () => !settingsView.hidden && settingsPane === "permissions" && settingsSection === "remote-link";
   if (!here() || remoteLinkBusy) return;
   const status = remoteLinkStatus;
   if (status && !status.enabled) {

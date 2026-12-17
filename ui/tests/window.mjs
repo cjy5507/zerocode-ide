@@ -30801,9 +30801,9 @@ const deleteWorktreeConfirm = await page.evaluate(async () => {
     await settle();
   };
 
-  // Turn the question off through the real General control.
+  // Turn the question off through the real control, on the Permissions tab.
   setSettingsOpen(true);
-  showSettingsPane("general");
+  showSettingsPane("permissions");
   el("ask-before-delete-worktree").click();
   await settle();
   seen.skipStored = skipDeleteWorktreeConfirm;
@@ -57641,7 +57641,7 @@ const computerHand = await page.evaluate(async () => {
   await popupGone();
   seen.closedByBackend = el("ask-scrim").hidden;
   setSettingsOpen(true);
-  showSettingsPane("computer-use");
+  showSettingsPane("permissions");
   await settle();
   await settle();
   seen.policyOn = el("computer-confirm-payment").checked === true && el("computer-confirm-delete").checked === true;

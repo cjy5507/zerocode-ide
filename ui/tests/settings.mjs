@@ -896,6 +896,7 @@ const SETTINGS_MUTATION_COMMANDS = new Set([
   "set_shortcut_visibility", "set_task_source_visibility", "set_keybinding",
   "set_diff_side_by_side", "set_conversation_timeline_view", "set_agent_pane_first_view", "set_new_chat_engine", "set_confirm_close_pinned",
   "set_computer_live_reflex", "set_computer_generator_road", "set_computer_input_policy", "set_computer_share_required", "set_emulator_real_phone",
+  "apply_permission_preset",
   "set_skip_close_terminal_with_running_process_confirm", "set_ctrl_tab_order_mode",
   "patch_workspace_creation_prefs",
   "patch_floating_workspace",
@@ -1322,6 +1323,23 @@ class StatefulBackend {
     return this.snapshot();
   }
 
+  applyAgentPermissionMode(mode) {
+    const defaults = new Map(DEFAULT_AGENT_LAUNCH_PLANS.map((row) => [row.agent, row]));
+    this.agentLaunchPlans = this.agentLaunchPlans.map((row) => {
+      if (!row.has_switch || row.permission === "mixed") return row;
+      const measured = defaults.get(row.agent);
+      if (mode === "yolo") return clone(measured);
+      return {
+        ...row,
+        args: measured.args ? "" : row.args,
+        env: measured.env.length > 0 ? [] : row.env,
+        env_line: measured.env.length > 0 ? "" : row.env_line,
+        permission: "asks",
+        is_default: false,
+      };
+    });
+  }
+
   async mutate(windowId, command, args) {
     const deferred = this.deferredRejectNext.get(command);
     if (deferred) {
@@ -1632,6 +1650,31 @@ class StatefulBackend {
         this.settings.computer_share_required = args.on === true;
         keys = ["computer_share_required"];
         break;
+      // The backend's matrix (`PermissionPreset::apply_to`, t-193518): every
+      // level keeps the payment, transfer and delete questions on.
+      case "apply_permission_preset": {
+        if (!["safe", "standard", "full"].includes(args.preset)) throw new Error(`unknown variant \`${args.preset}\``);
+        const full = args.preset === "full";
+        this.settings.computer_input_policy = full ? "shared-desktop" : "background";
+        this.settings.computer_share_required = args.preset === "safe";
+        this.settings.computer_confirm_payment = true;
+        this.settings.computer_confirm_transfer = true;
+        this.settings.computer_confirm_delete = true;
+        this.settings.harness = {
+          ...this.settings.harness,
+          workers: { refuse_prompts: full },
+          mail: { peers: args.preset !== "safe" },
+        };
+        this.settings.skip_delete_worktree_confirm = full;
+        this.settings.skip_delete_automation_confirm = full;
+        this.applyAgentPermissionMode(args.preset === "safe" ? "manual" : "yolo");
+        keys = [
+          "harness", "computer_input_policy", "computer_share_required", "computer_confirm_payment",
+          "computer_confirm_transfer", "computer_confirm_delete", "skip_delete_worktree_confirm",
+          "skip_delete_automation_confirm",
+        ];
+        break;
+      }
       case "set_computer_input_policy":
         if (!["background", "shared-desktop"].includes(args.policy)) throw "invalid input policy";
         this.settings.computer_input_policy = args.policy;
@@ -2145,6 +2188,10 @@ class StatefulBackend {
       await before.waiting;
     }
 
+    // The Permissions tab's level is the person's alone (`PERSON_ONLY_COMMANDS`).
+    if (command === "apply_permission_preset" && hand !== "person") {
+      throw new Error(`apply_permission_preset is the person's alone: refused for the hand ${hand}`);
+    }
     if (SETTINGS_MUTATION_COMMANDS.has(command)) {
       return this.mutate(windowId, command, args);
     }
@@ -2337,20 +2384,7 @@ class StatefulBackend {
         : clone(this.zoIntegration ?? { records: [], installed: false, window: {} });
       case "set_agent_permission_mode": {
         if (this.rejectNext.delete(command)) throw new Error(`refused: ${command}`);
-        const defaults = new Map(DEFAULT_AGENT_LAUNCH_PLANS.map((row) => [row.agent, row]));
-        this.agentLaunchPlans = this.agentLaunchPlans.map((row) => {
-          if (!row.has_switch || row.permission === "mixed") return row;
-          const measured = defaults.get(row.agent);
-          if (args.mode === "yolo") return clone(measured);
-          return {
-            ...row,
-            args: measured.args ? "" : row.args,
-            env: measured.env.length > 0 ? [] : row.env,
-            env_line: measured.env.length > 0 ? "" : row.env_line,
-            permission: "asks",
-            is_default: false,
-          };
-        });
+        this.applyAgentPermissionMode(args.mode);
         const answer = clone(this.agentLaunchPlans);
         if (this.loseAckNext.delete(command)) {
           throw new Error(`lost acknowledgement after commit: ${command}`);
@@ -5114,7 +5148,7 @@ await test("Orca 1.4.180 settings parity is a versioned pane contract, not a men
   return `${mapped.length}/${ORCA_SETTINGS_CONTRACT.panes.length} panes have real ZeroCode owners`;
 });
 
-await test("Computer Use owns permissions, skill setup, and built-in routing on one live pane", async () => {
+await test("Computer Use's helper access stands on the Permissions tab, its skill setup and routing on its own pane", async () => {
   const from = backend.calls.length;
   await openSettings(pageA, "computer-use");
   await backend.waitForCall("A", "computer_use_permission_status", from);
@@ -5156,6 +5190,8 @@ await test("Computer Use owns permissions, skill setup, and built-in routing on 
     );
   }
 
+  // The helper's two grants stand on the Permissions tab beside the window's own.
+  await openSettings(pageA, "permissions");
   assertEqual(await pageA.locator('[data-permission-check]').count(), 2, "both permission rows need a recheck button");
   assertEqual(await pageA.locator('[data-permission-reset]').count(), 2, "both permission rows need a targeted reset");
   let askedAt = backend.calls.length;
@@ -5189,6 +5225,7 @@ await test("Computer Use owns permissions, skill setup, and built-in routing on 
   );
 
   // The typed npx road is the second button now; the first installs in-app.
+  await openSettings(pageA, "computer-use");
   askedAt = backend.calls.length;
   const expectedTerm = backend.nextTerm + 1;
   await pageA.click("#computer-use-skill-install-terminal");
@@ -5230,7 +5267,7 @@ await test("Computer Use's TCC rows say one of four grants in five languages and
   const previousLocale = backend.settings.locale;
   try {
     const from = backend.calls.length;
-    await openSettings(pageA, "computer-use");
+    await openSettings(pageA, "permissions");
     await pageA.click("#computer-use-refresh");
     await backend.waitForCall("A", "computer_use_permission_status", from);
     await pageA.waitForFunction(
@@ -6605,7 +6642,7 @@ await test("Computer Use on Windows reads ready and offers no permission door to
   }));
   try {
     const from = backend.calls.length;
-    await openSettings(pageA, "computer-use");
+    await openSettings(pageA, "permissions");
     await backend.waitForCall("A", "computer_use_permission_status", from);
     const refreshedAt = backend.calls.length;
     await pageA.click("#computer-use-refresh");
@@ -6662,8 +6699,8 @@ await test("Computer Use는 기본 배경 입력을 유지하고 공유 입력�
     await bootPage(peer, peerId);
     backend.settings.computer_input_policy = "background";
     await backend.broadcast(null, ["computer_input_policy"]);
-    await openSettings(pageA, "computer-use");
-    await openSettings(peer, "computer-use");
+    await openSettings(pageA, "computer-shared-desktop");
+    await openSettings(peer, "computer-shared-desktop");
     const first = pageA.locator("#computer-shared-desktop");
     const second = peer.locator("#computer-shared-desktop");
     assert(await pageA.locator("#computer-input-policy-card").isVisible());
@@ -6721,8 +6758,8 @@ await test("Computer Use 공유 의무는 기본 꺼짐이며 저장과 다른 �
     await installTauri(peer, peerId);
     attachFaultRecorder(peer, peerId);
     await bootPage(peer, peerId);
-    await openSettings(pageA, "computer-use");
-    await openSettings(peer, "computer-use");
+    await openSettings(pageA, "computer-share-required");
+    await openSettings(peer, "computer-share-required");
     const first = pageA.locator("#computer-share-required");
     const second = peer.locator("#computer-share-required");
     assertEqual(await first.count(), 1, "share requirement setting is missing");
@@ -6807,7 +6844,7 @@ await test("zo 화면 조작 막기 줄은 zo 설정 파일이 말하는 대로 
     }
     backend.deskGuard = { on: true, why: null };
     const asked = backend.calls.length;
-    await openSettings(pageA, "computer-use");
+    await openSettings(pageA, "computer-desk-guard");
     await backend.waitForCall("A", "desk_guard_setting", asked);
     await stands(on);
     const first = await read();
@@ -6971,7 +7008,8 @@ await test("Computer Use의 실시간 반사 층 스위치는 지원·권한·�
   const line = (name) => pageA.locator(`#computer-live-reflex-${name}`);
   const refresh = async () => {
     const at = backend.calls.length;
-    await pageA.click("#computer-use-refresh");
+    // The card stands in the Permissions tab's fold now; its lines read the same report.
+    await pageA.evaluate(() => void refreshComputerUse());
     await backend.waitForCall("A", "computer_use_capabilities", at);
     await renderSettled(pageA);
   };
@@ -7000,9 +7038,9 @@ await test("Computer Use의 실시간 반사 층 스위치는 지원·권한·�
   try {
     // Nothing granted, nothing checked: off, unpressable, and saying why —
     // the tip is what the switch is described by.
-    await openSettings(pageA, "computer-use");
+    await openSettings(pageA, "computer-live-reflex");
     await refresh();
-    assert(await card.isVisible(), "the Computer Use pane has no live reflex card");
+    assert(await card.isVisible(), "the Permissions tab's fold has no live reflex card");
     assert(!(await toggle.isChecked()), "live reflex is on by default");
     assertEqual(await toggle.getAttribute("role"), "switch");
     assertEqual(await toggle.getAttribute("aria-describedby"), "computer-live-reflex-why");
@@ -7086,7 +7124,7 @@ await test("Computer Use의 실시간 반사 층 스위치는 지원·권한·�
         return lives === undefined || lives === pane ? [] : [{ id, pane, lives }];
       }),
     }));
-    assertEqual(landing, { pane: "computer-use", strays: [] }, "settings does not land on the live reflex switch");
+    assertEqual(landing, { pane: "permissions", strays: [] }, "settings does not land on the live reflex switch");
   } finally {
     backend.computerUsePlatform = "darwin";
     backend.liveReflexHelperReads = true;
@@ -11791,7 +11829,7 @@ await test("Remote link turns the phone link on, shows a one-time QR, and revoke
   await notice.waitFor({ state: "visible" });
   const clickAt = backend.calls.length;
   await notice.locator(".toast-action").click();
-  await pageA.waitForFunction(() => settingsPane === "ssh" && !settingsView.hidden);
+  await pageA.waitForFunction(() => settingsPane === "permissions" && !settingsView.hidden);
   await backend.waitForCall("A", "phone_link_status", pairedAt);
   await notice.waitFor({ state: "detached" });
   assert(
@@ -13523,7 +13561,7 @@ await test("Remote link pairing help on the phone names the window's own setting
     const words = (selector) => document.querySelector(selector)?.textContent.trim();
     return {
       "app.settings": words('#foot-settings [data-i18n="app.settings"]'),
-      "settings.ssh.title": words("#ssh-target-list-title"),
+      "settings.permissions.title": words('.settings-pane[data-pane="permissions"] .settings-section-title'),
       "settings.remoteLink.phones": words("#remote-link-phones-title"),
       "settings.remoteLink.newCode": words("#remote-link-new-code"),
     };
@@ -13532,7 +13570,7 @@ await test("Remote link pairing help on the phone names the window's own setting
     const words = catalogs[language];
     const path = [
       words["app.settings"],
-      words["settings.ssh.title"],
+      words["settings.permissions.title"],
       words["settings.remoteLink.phones"],
     ].join(" › ");
     const help = phone[language]["pair.help"];
@@ -13543,16 +13581,147 @@ await test("Remote link pairing help on the phone names the window's own setting
       { button: words["settings.remoteLink.newCode"], help },
     );
   }
-  return "ko/en/ja/zh/es: Settings › SSH Hosts › Phones › New code";
+  return "ko/en/ja/zh/es: Settings › Permissions › Phones › New code";
+});
+
+// The Permissions tab's one level (t-193518): no key of its own, read back
+// from the switches it writes; a press is the person's, every level leaves the
+// payment and transfer questions on, and a switch moved by hand reads custom.
+await test("권한 탭의 수준 하나는 사람의 손으로 스위치들을 한 번에 바꾸고 결제·이체 확인은 끄지 않는다", async () => {
+  const pressed = () => pageA.evaluate(() => [...document.querySelectorAll("#permission-preset-choice [data-preset]")]
+    .filter((button) => button.getAttribute("aria-pressed") === "true").map((button) => button.dataset.preset));
+  const settles = (want) => pageA.waitForFunction((preset) => {
+    const on = [...document.querySelectorAll("#permission-preset-choice [data-preset]")]
+      .filter((button) => button.getAttribute("aria-pressed") === "true").map((button) => button.dataset.preset);
+    const custom = document.getElementById("permission-preset-custom").checkVisibility();
+    return preset === "custom" ? on.length === 0 && custom : on.join() === preset && !custom;
+  }, want, { timeout: UI_TIMEOUT });
+  const choose = async (preset) => {
+    const from = backend.calls.length;
+    await pageA.locator(`#permission-preset-choice [data-preset="${preset}"]`).click();
+    const call = await backend.waitForCall("A", "apply_permission_preset", from);
+    assertEqual([call.args, call.hand], [{ preset }, "person"], "the level did not carry the press's own hand");
+    await settles(preset);
+  };
+  try {
+    // Agents all asking is no standard level, even before this page read their lines.
+    backend.applyAgentPermissionMode("manual");
+    await pageA.evaluate(() => setSettingsOpen(false));
+    await openSettings(pageA, "permissions");
+    await settles("custom");
+    backend.applyAgentPermissionMode("yolo");
+    await pageA.evaluate(() => setSettingsOpen(false));
+    // The old name still opens the tab, which now stands for every platform.
+    await openSettings(pageA, "macos-permissions");
+    assertEqual(await pageA.evaluate(() => settingsPane), "permissions", "the old pane name did not open the Permissions tab");
+    assert(await pageA.locator('.settings-rail-item[data-pane="permissions"]').isVisible(), "the Permissions tab is not on the rail");
+    assert(
+      await pageA.$$eval("#permission-preset-choice [data-preset]", (buttons) => buttons.length === 3
+        && buttons.every((button) => "personOnly" in button.dataset)),
+      "a level button lacks the person-only mark",
+    );
+    await settles("standard");
+
+    // The fold open: every card it holds passes axe in both themes.
+    const pane = '.settings-pane[data-pane="permissions"]';
+    await pageA.evaluate(() => { document.getElementById("permission-details").open = true; });
+    const shots = process.env.PERMISSIONS_SHOTS;
+    if (shots) await mkdir(shots, { recursive: true });
+    if (shots) await pageA.setViewportSize({ width: 1000, height: 3400 });
+    for (const theme of ["dark", "light"]) {
+      await setQualityTheme(pageA, theme);
+      assertEqual(await axeViolations(pageA, AxeBuilder, pane), [], `${theme} Permissions tab accessibility`);
+      if (shots) await pageA.locator(pane).screenshot({ path: resolve(shots, `permissions-${theme}.png`), animations: "disabled" });
+    }
+    if (shots) await pageA.setViewportSize({ width: 1280, height: 900 });
+    for (const moved of shots ? ["agents", "provider-accounts", "general", "computer-use", "ssh"] : []) {
+      await pageA.evaluate((p) => showSettingsPane(p), moved);
+      const line = pageA.locator(`.settings-pane[data-pane="${moved}"] .permission-moved`).first();
+      await line.scrollIntoViewIfNeeded();
+      const box = await line.boundingBox();
+      await pageA.screenshot({ path: resolve(shots, `moved-${moved}.png`), animations: "disabled",
+        clip: { x: 0, y: Math.max(0, box.y - 120), width: 1280, height: box.height + 240 } });
+    }
+    if (shots) await pageA.evaluate(() => showSettingsPane("permissions"));
+    await setQualityTheme(pageA, "dark");
+    await pageA.evaluate(() => { document.getElementById("permission-details").open = false; });
+    // A search whose words stand only in the closed fold lands there and opens it.
+    await pageA.evaluate(() => showSettingsPane("general"));
+    const word = await pageA.evaluate(() => t("computerUse.confirmPayment", "결제·구매·주문"));
+    await pageA.fill("#settings-search", word);
+    await pageA.waitForFunction(() => settingsPane === "permissions"
+      && document.getElementById("permission-details").open, undefined, { timeout: UI_TIMEOUT });
+    await pageA.fill("#settings-search", "");
+    // The helper's grants are found where they stand, in any language.
+    for (const word of ["접근성", "accessibility", "screenshot"]) {
+      await pageA.fill("#settings-search", word);
+      assert(await pageA.locator('.settings-rail-item[data-pane="permissions"]').isVisible(),
+        `a search for ${word} did not list the Permissions tab`);
+      await pageA.fill("#settings-search", "");
+    }
+    // Every pointer left where a switch stood lands on it, the fold opened.
+    const pointers = await pageA.$$eval("[data-permissions-open]", (buttons) => buttons.map((button) =>
+      [button.closest(".settings-pane").dataset.pane, button.dataset.permissionsOpen]));
+    assertEqual(pointers.length, 6, "a pane lost the line that says where its switches went");
+    for (const [from, target] of pointers) {
+      await pageA.evaluate(() => { document.getElementById("permission-details").open = false; });
+      await pageA.evaluate((pane) => showSettingsPane(pane), from);
+      await pageA.locator(`.settings-pane[data-pane="${from}"] [data-permissions-open="${target}"]`).click();
+      await pageA.waitForFunction((id) => {
+        const box = document.getElementById(id)?.getBoundingClientRect();
+        return settingsPane === "permissions" && box?.height > 0 && box.top >= 0 && box.bottom <= innerHeight;
+      }, target, { timeout: UI_TIMEOUT }).catch(() => assert(false, `the line on ${from} did not land on ${target}`));
+    }
+    await pageA.evaluate(() => showSettingsPane("permissions"));
+
+    await choose("safe");
+    assert(backend.settings.computer_share_required && !backend.settings.harness.mail.peers, "safe did not write its switches");
+    assert(await pageA.locator("#computer-share-required").isChecked(), "the Computer Use switch did not follow the level");
+    assertEqual(await pageA.locator("#harness-mail-peers").inputValue(), "off", "the panes' mail did not follow the level");
+
+    // A person who turned the payment question off: the tab says custom, and
+    // the next level turns it back on — no level ever writes it off.
+    await backend.externalPatch({ computer_confirm_payment: false });
+    await settles("custom");
+    assertEqual(await pressed(), [], "a level stayed pressed over a switch moved by hand");
+    await choose("full");
+    assertEqual(
+      [backend.settings.computer_input_policy, backend.settings.computer_confirm_payment, backend.settings.computer_confirm_transfer],
+      ["shared-desktop", true, true],
+      "full access lowered a payment or transfer question",
+    );
+
+    // An agent's press is refused by the second wall, and nothing moves.
+    const refused = await pageA.evaluate(() => invoke("apply_permission_preset", { preset: "safe" }, { hand: "agent" })
+      .then(() => "ran", (error) => String(error)));
+    assert(refused.includes("person's alone"), `an agent's press chose a level: ${refused}`);
+    assertEqual(backend.settings.computer_input_policy, "shared-desktop", "a refused level moved a switch");
+    await choose("standard");
+  } finally {
+    backend.applyAgentPermissionMode("yolo");
+    await backend.externalPatch({
+      computer_input_policy: "background",
+      computer_share_required: false,
+      computer_confirm_payment: true,
+      computer_confirm_transfer: true,
+      computer_confirm_delete: true,
+      harness: { ...backend.settings.harness, workers: { refuse_prompts: false }, mail: { peers: true } },
+      skip_delete_worktree_confirm: false,
+      skip_delete_automation_confirm: false,
+    });
+    await pageA.evaluate(() => setSettingsOpen(false));
+  }
 });
 
 await test("macOS Permissions exposes one closed native inventory and a private-LAN-only test", async () => {
   if (!await pageA.evaluate(() => usesCommandModifier)) {
+    await openSettings(pageA, "macos-permissions");
     assert(
-      await pageA.locator("#settings-security-group").isHidden(),
-      "macOS Permissions was reachable on a non-Apple platform",
+      await pageA.locator("#os-permissions-card").isHidden()
+        && await pageA.locator("#os-permissions-none").isVisible(),
+      "the macOS card was drawn on a non-Apple platform, or its one line was not",
     );
-    return "hidden off macOS; native command returns Unsupported";
+    return "the Permissions tab stands off macOS with one line in place of the macOS card";
   }
   const openedAt = backend.calls.length;
   await openSettings(pageA, "macos-permissions");
@@ -15414,6 +15583,32 @@ const ROLLBACKS = [
   },
 ];
 
+await test("권한 탭의 수준은 옆 창에서도 에이전트 몫까지 한 번에 따라 바뀐다", async () => {
+  // The level is half settings, half the agents' launch lines; the other
+  // window hears of the first and must read the second before it judges.
+  const level = (page, want) => page.waitForFunction((preset) => {
+    const on = [...document.querySelectorAll("#permission-preset-choice [data-preset]")]
+      .filter((button) => button.getAttribute("aria-pressed") === "true").map((button) => button.dataset.preset);
+    return on.join() === preset && !document.getElementById("permission-preset-custom").checkVisibility()
+      && document.getElementById(preset === "safe" ? "agent-permission-manual" : "agent-permission-yolo")
+        .getAttribute("aria-pressed") === "true";
+  }, want, { timeout: UI_TIMEOUT });
+  try {
+    await openSettings(pageA, "permissions");
+    await openSettings(pageB, "permissions");
+    for (const preset of ["safe", "standard"]) {
+      const from = backend.calls.length;
+      await pageA.locator(`#permission-preset-choice [data-preset="${preset}"]`).click();
+      await backend.waitForCall("A", "apply_permission_preset", from);
+      await level(pageA, preset);
+      await level(pageB, preset);
+    }
+  } finally {
+    backend.applyAgentPermissionMode("yolo");
+    for (const page of [pageA, pageB]) await page.evaluate(() => setSettingsOpen(false));
+  }
+});
+
 for (const row of ROLLBACKS) {
   await test(`${row.kind} rejects, visibly rolls back, and stays canonical after reopen`, async () => {
     await openSettings(pageB, row.pane);
@@ -15589,6 +15784,7 @@ await test("the harness card shows what a person set and what the window counted
       /2\.1\.319/.test(shown.promptsHint ?? ""),
     "the choice does not say what refusing does, whose panes it leaves alone and which Claude Code it needs", shown.promptsHint,
   );
+  await openSettings(pageB, "harness-workers-prompts");
   const refusing = await gestureAndWait(pageB, "B", "set_harness_settings", () =>
     pageB.selectOption("#harness-workers-prompts", "refuse"));
   assertEqual(
@@ -15613,6 +15809,7 @@ await test("the harness card shows what a person set and what the window counted
       /다른 프로젝트/.test(shown.peersHint ?? "") && /코디네이터/.test(shown.peersHint ?? ""),
     "the switch does not say whom it reaches, how often it wakes and what it keeps out", shown.peersHint,
   );
+  await openSettings(pageB, "harness-mail-peers");
   const quiet = await gestureAndWait(pageB, "B", "set_harness_settings", () =>
     pageB.selectOption("#harness-mail-peers", "off"));
   assertEqual(quiet.args.harness.mail, { peers: false }, "the switch did not send the panes' mail as off");
@@ -15781,7 +15978,7 @@ await test("Open In Apps persists presets and custom argv while stale windows me
 });
 
 await test("workspace deletion confirmation persists Orca's safe-first opt-out", async () => {
-  await openSettings(pageB, "general");
+  await openSettings(pageB, "ask-before-delete-worktree");
   const call = await gestureAndWait(
     pageB,
     "B",
@@ -15803,7 +16000,7 @@ await test("workspace deletion confirmation persists Orca's safe-first opt-out",
 });
 
 await test("automation deletion confirmation persists Orca's run-history opt-out", async () => {
-  await openSettings(pageB, "general");
+  await openSettings(pageB, "ask-before-delete-automation");
   const call = await gestureAndWait(
     pageB,
     "B",
@@ -18390,7 +18587,7 @@ await test("Settings controls fit the split pane and the active section stays in
     await bootPage(page, id);
     const panes = await openQualitySettings(page);
     const failures = [];
-    const widePanes = panes.filter(name => ["judgment-models", "macos-permissions"].includes(name));
+    const widePanes = panes.filter(name => ["judgment-models", "permissions"].includes(name));
     for (const [width, locale, targets] of [
       [320, "es", panes],
       [390, "es", ["provider-accounts", "judgment-models"]],
@@ -21152,7 +21349,7 @@ await test("a list that grows above the setting a person scrolled down to leaves
   // Where the field the person came down for stands in the frame's window.
   const seen = () => pageA.evaluate(() => {
     const frame = document.querySelector("#settings-view .settings-frame");
-    const field = document.querySelector('label[for="harness-mail-peers"]');
+    const field = document.querySelector('label[for="harness-alerts-landing"]');
     return {
       top: Math.round(field.getBoundingClientRect().top - frame.getBoundingClientRect().top),
       scrollTop: Math.round(frame.scrollTop),

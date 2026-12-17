@@ -4276,9 +4276,9 @@
             </div>
             <div class="settings-rail-group-box" data-group="security" id="settings-security-group">
               <p class="settings-rail-group" data-i18n="settings.rail.security">개인정보 보호 및 보안</p>
-              <button class="settings-rail-item" type="button" data-pane="macos-permissions">
+              <button class="settings-rail-item" type="button" data-pane="permissions">
                 <svg class="icon" aria-hidden="true"><use href="#i-shield"></use></svg>
-                <span data-i18n="settings.permissions.title">macOS 권한</span>
+                <span data-i18n="settings.permissions.title">권한</span>
               </button>
             </div>
             <!-- 숨은 페이지(t-67484): 「일반」의 버전 줄을 5번 누르면 나타난다. -->
@@ -4357,24 +4357,7 @@
         </div>
         <div class="agent-pills" id="agent-pills" role="group" tabindex="-1" data-i18n-aria="settings.agents.default" aria-label="기본 에이전트"></div>
 
-        <!-- Orca 1.4.180's `AgentPermissionsSetting`: one global choice backed
-             by the same per-agent args/env document the rows below expose.
-             Custom launch overrides are intentionally left alone. -->
-        <div class="settings-subhead settings-subhead--acts">
-          <div>
-            <h3 class="settings-subhead-title" data-i18n="settings.agents.permissions">에이전트 권한</h3>
-            <p class="settings-subhead-desc" data-i18n="settings.agents.permissionsHint">
-              Yolo는 파일 수정과 명령 실행을 덜 묻고 진행합니다. 수동은 매번 확인하며, 직접 바꾼 실행 설정은 그대로 둡니다.
-            </p>
-          </div>
-          <div class="segment agent-permission-choice" id="agent-permission-choice" role="group"
-               data-i18n-aria="settings.agents.permissions" aria-label="에이전트 권한">
-            <button class="segment-btn" id="agent-permission-yolo" type="button" data-mode="yolo"
-                    aria-pressed="false" data-i18n="settings.agents.permissionYolo">Yolo</button>
-            <button class="segment-btn" id="agent-permission-manual" type="button" data-mode="manual"
-                    aria-pressed="false" data-i18n="settings.agents.permissionManual">수동</button>
-          </div>
-        </div>
+        <p class="settings-hint permission-moved"><span data-i18n="settings.permissions.moved">이 권한들은 권한 탭의 세부 조정에서 바꿉니다.</span> <button class="btn" type="button" data-permissions-open="agent-permission-choice" data-i18n="settings.permissions.open">권한 열기</button></p>
 
         <!-- The phone link's first step: the Claude panes a person opens start
              with Claude Code's Remote Control. Two answers — a pane the ledger
@@ -4682,26 +4665,7 @@
               <option value="off" data-i18n="settings.harness.alertsOff">끔</option>
             </select>
           </label>
-          <label class="settings-field" data-field="md" for="harness-workers-prompts">
-            <span class="settings-label" data-i18n="settings.harness.prompts">소환한 워커가 허락을 물을 때</span>
-            <span class="settings-hint" id="harness-workers-prompts-hint" data-i18n="settings.harness.promptsHint">
-              「묻기」는 지금처럼 워커가 허락 창에서 사람의 답을 기다립니다. 「거절하고 계속」은 그 호출을 바로 거절하고 모델에게 알린 뒤 턴을 이어 가며, 거절이 여러 번 이어지면 턴을 끝냅니다. 허락했을 수도 있는 일을 거절하는 대신 워커가 멈춰 서지 않습니다. 창은 워커를 묻지 않고 일하게 띄우므로 Codex · zo를 비롯한 대부분의 에이전트는 허락 창을 열지 않고, 그래도 묻는 Claude Code 워커(2.1.319 이상)에 이 설정이 닿습니다. 사람이 직접 연 판은 바뀌지 않고, 이미 도는 워커는 다음에 띄울 때부터 따릅니다.
-            </span>
-            <select class="settings-input" id="harness-workers-prompts" aria-describedby="harness-workers-prompts-hint">
-              <option value="ask" data-i18n="settings.harness.promptsAsk">묻기</option>
-              <option value="refuse" data-i18n="settings.harness.promptsRefuse">거절하고 계속</option>
-            </select>
-          </label>
-          <label class="settings-field" data-field="md" for="harness-mail-peers">
-            <span class="settings-label" data-i18n="settings.harness.peerMail">에이전트 판끼리 편지</span>
-            <span class="settings-hint" id="harness-mail-peers-hint" data-i18n="settings.harness.peerMailHint">
-              켜면 이 창에서 연 에이전트 판이 같은 프로젝트의 다른 판에게 원장으로 편지를 보낼 수 있습니다. 판은 zerocode-orc peers로 서로를 찾습니다. 편지가 한 판을 깨우는 것은 사람이 그 판에 마지막으로 입력한 뒤 세 번까지이고, 답장은 깨우지 않습니다. 다른 프로젝트의 판에게는 보내지 못하고, 워커에게 가는 편지는 그 실행의 코디네이터에게 갑니다. 끄면 새 편지는 거절되고, 이미 온 편지는 읽을 수 있습니다.
-            </span>
-            <select class="settings-input" id="harness-mail-peers" aria-describedby="harness-mail-peers-hint">
-              <option value="on" data-i18n="settings.harness.peerMailOn">켬</option>
-              <option value="off" data-i18n="settings.harness.peerMailOff">끔</option>
-            </select>
-          </label>
+          <p class="settings-hint permission-moved"><span data-i18n="settings.permissions.moved">이 권한들은 권한 탭의 세부 조정에서 바꿉니다.</span> <button class="btn" type="button" data-permissions-open="harness-workers-prompts" data-i18n="settings.permissions.open">권한 열기</button></p>
           <div class="settings-subhead">
             <h3 class="settings-subhead-title" data-i18n="settings.harness.launchesTitle">에이전트 호출 한도</h3>
             <p class="settings-subhead-desc" data-i18n="settings.harness.launchesAbout">
@@ -5441,13 +5405,7 @@
               <option value="sequential" data-i18n="settings.tabs.orderSequential">탭 띠 순서</option>
             </select>
           </label>
-          <label class="settings-check">
-            <input type="checkbox" id="confirm-close-pinned" />
-            <span class="settings-label" data-i18n="settings.tabs.confirmClosePinned">고정한 탭을 닫을 때 확인</span>
-          </label>
-          <p class="settings-hint" data-i18n="settings.tabs.confirmClosePinnedHint">
-            고정한 탭을 직접 닫을 때 한 번 물어봅니다. 꺼도 「나머지 탭 닫기」는 여전히 고정한 탭을 건드리지 않습니다.
-          </p>
+          <p class="settings-hint permission-moved"><span data-i18n="settings.permissions.moved">이 권한들은 권한 탭의 세부 조정에서 바꿉니다.</span> <button class="btn" type="button" data-permissions-open="confirm-close-pinned" data-i18n="settings.permissions.open">권한 열기</button></p>
         </div>
         <div class="settings-card">
           <div class="settings-subhead">
@@ -5475,24 +5433,7 @@
               </span>
             </span>
           </label>
-          <label class="settings-check settings-check--separated">
-            <input type="checkbox" id="ask-before-delete-worktree" />
-            <span class="settings-label" data-i18n="settings.workspace.askBeforeDelete">
-              워크스페이스를 삭제하기 전에 확인
-            </span>
-          </label>
-          <p class="settings-hint" data-i18n="settings.workspace.askBeforeDeleteHint">
-            컨텍스트 메뉴에서 워크스페이스를 삭제하기 전에 확인합니다. 확인을 꺼도 안전 삭제가 실패하면 강제 삭제 확인창을 표시합니다.
-          </p>
-          <label class="settings-check">
-            <input type="checkbox" id="ask-before-delete-automation" />
-            <span class="settings-label" data-i18n="settings.workspace.askBeforeDeleteAutomation">
-              자동화를 삭제하기 전에 확인
-            </span>
-          </label>
-          <p class="settings-hint" data-i18n="settings.workspace.askBeforeDeleteAutomationHint">
-            자동화와 실행 기록을 삭제하기 전에 확인합니다. 이전 실행이 만든 워크스페이스는 삭제하지 않습니다.
-          </p>
+          <p class="settings-hint permission-moved"><span data-i18n="settings.permissions.moved">이 권한들은 권한 탭의 세부 조정에서 바꿉니다.</span> <button class="btn" type="button" data-permissions-open="ask-before-delete-worktree" data-i18n="settings.permissions.open">권한 열기</button></p>
           <!-- Orca's computerAwakeMode (P0-17): a person walks away, the
                laptop sleeps, the agent they left working stops mid-task. -->
           <label class="settings-field" for="computer-awake-mode">
@@ -6108,6 +6049,176 @@
               </button>
             </div>
           </section>
+          <section class="integration-provider">
+            <p class="settings-hint permission-moved"><span data-i18n="settings.permissions.movedPhones">폰 연결과 폰마다의 권한은 권한 탭에서 바꿉니다.</span> <button class="btn" type="button" data-permissions-open="remote-link-road-title" data-i18n="settings.permissions.open">권한 열기</button></p>
+          </section>
+        </div>
+        </section>
+
+        <section class="settings-pane" data-pane="permissions" hidden
+                 data-keywords="permissions accessibility screen recording screenshot 권한 접근성 화면 기록 스크린샷">
+        <header class="settings-section-head settings-section-head--scoped">
+          <div>
+            <h2 class="settings-section-title" data-i18n="settings.permissions.title">권한</h2>
+            <p class="settings-section-desc" data-i18n="settings.permissions.about">
+              에이전트와 Computer Use가 묻지 않고 해도 되는 일을 한 번에 정하고, 이 기기의 OS 권한을 확인합니다.
+            </p>
+          </div>
+          <span class="settings-scope" data-i18n="settings.scope.local">이 기기</span>
+        </header>
+        <div class="settings-card">
+          <div class="settings-subhead settings-subhead--acts">
+            <div>
+              <h3 class="settings-subhead-title" id="permission-preset-title"
+                  data-i18n="settings.permissions.preset">권한 수준</h3>
+              <p class="settings-subhead-desc" data-i18n="settings.permissions.presetHint">
+                에이전트 권한, 워커의 허락 질문, 판끼리 편지, Computer Use 입력과 앱 공유, 삭제 확인을 한 번에 바꿉니다. 결제·이체 확인과 OS 권한, 진짜 폰 허용, zo 데스크 가드는 어느 수준에서도 꺼지지 않습니다.
+              </p>
+            </div>
+            <span class="settings-state" id="permission-preset-custom" role="status" aria-live="polite"
+                  data-state="unchecked" data-i18n="settings.permissions.presetCustom" hidden>사용자 지정</span>
+          </div>
+          <div class="segment permission-preset-choice" id="permission-preset-choice" role="group"
+               aria-labelledby="permission-preset-title" data-person-only>
+            <button class="segment-btn" type="button" data-preset="safe" aria-pressed="false"
+                    data-person-only data-i18n="settings.permissions.presetSafe">안전 (확인 후 실행)</button>
+            <button class="segment-btn" type="button" data-preset="standard" aria-pressed="false"
+                    data-person-only data-i18n="settings.permissions.presetStandard">표준 (권장)</button>
+            <button class="segment-btn" type="button" data-preset="full" aria-pressed="false"
+                    data-person-only data-i18n="settings.permissions.presetFull">전체 허용 (자동 실행)</button>
+          </div>
+        </div>
+        <p class="settings-subhead-desc" id="os-permissions-none" data-i18n="settings.permissions.osNone" hidden>
+          이 운영체제에서는 ZeroCode가 따로 받을 OS 권한이 없습니다.
+        </p>
+        <div class="settings-card settings-card--providers" id="os-permissions-card">
+          <section class="integration-provider" aria-labelledby="developer-permissions-card-title">
+            <header class="integration-provider-head">
+              <div class="integration-provider-identity">
+                <span class="integration-mark" aria-hidden="true">OS</span>
+                <div>
+                  <h3 class="integration-provider-title" id="developer-permissions-card-title"
+                      data-i18n="settings.permissions.access">개발 도구 접근</h3>
+                  <p class="integration-provider-desc" data-i18n="settings.permissions.accessHint">
+                    이 창(ZeroCode)이 터미널에서 띄운 도구의 책임 프로세스이므로, 아래 상태는 창 자신의 것이고 도구가 그대로 물려받습니다. 거부됨은 지금 이 프로세스가 쓸 수 없다는 뜻이고, 알 수 없음은 macOS가 답을 주지 않는 자리입니다.
+                  </p>
+                </div>
+              </div>
+              <span class="settings-state" id="developer-permissions-summary" role="status"
+                    aria-live="polite" data-state="unchecked">확인 전</span>
+            </header>
+            <p class="integration-error" id="developer-permissions-error" role="alert" hidden></p>
+            <div class="integration-site-list" id="developer-permission-list" role="list"
+                 aria-live="polite" aria-describedby="developer-permission-list-help"></div>
+            <p class="sr" id="developer-permission-list-help" data-i18n="settings.permissions.listHelp">
+              각 권한의 현재 상태를 확인하고 macOS 요청 또는 시스템 설정을 열 수 있습니다.
+            </p>
+            <div class="integration-actions integration-actions--end">
+              <button class="btn" id="developer-permissions-refresh" type="button">
+                <svg class="icon" aria-hidden="true"><use href="#i-refresh"></use></svg>
+                <span data-i18n="settings.permissions.refresh">상태 새로 고침</span>
+              </button>
+            </div>
+          </section>
+
+          <section class="integration-provider" aria-labelledby="local-network-test-title">
+            <header class="integration-provider-head">
+              <div>
+                <h3 class="integration-provider-title" id="local-network-test-title"
+                    data-i18n="settings.permissions.localTest">로컬 네트워크 연결 테스트</h3>
+                <p class="integration-provider-desc" data-i18n="settings.permissions.localTestHint">
+                  공인 인터넷 주소는 거부하고 loopback, 사설 LAN, 링크 로컬 주소에만 TCP 연결을 시도합니다.
+                </p>
+              </div>
+            </header>
+            <div class="integration-form-grid">
+              <label class="settings-field" data-field="full" for="local-network-host">
+                <span class="settings-label" data-i18n="settings.permissions.host">호스트</span>
+                <input class="settings-input settings-input--mono" id="local-network-host" type="text"
+                       autocomplete="off" spellcheck="false" placeholder="build-box.local" />
+              </label>
+              <label class="settings-field" data-field="full" for="local-network-port">
+                <span class="settings-label" data-i18n="settings.permissions.port">포트</span>
+                <input class="settings-input" id="local-network-port" type="number"
+                       min="1" max="65535" step="1" inputmode="numeric" value="22" />
+              </label>
+            </div>
+            <div class="integration-actions integration-actions--end">
+              <p class="settings-inline-status" id="local-network-test-status" role="status"
+                 aria-live="polite"></p>
+              <button class="btn" id="local-network-test" type="button">
+                <svg class="icon" aria-hidden="true"><use href="#i-plug"></use></svg>
+                <span data-i18n="settings.permissions.testConnection">연결 테스트</span>
+              </button>
+            </div>
+          </section>
+        </div>
+
+        <div class="settings-card computer-use-card">
+          <div class="computer-use-summary">
+            <div class="computer-use-summary-copy">
+              <span class="computer-use-summary-mark"><svg class="icon" aria-hidden="true"><use href="#i-shield"></use></svg></span>
+              <div>
+                <p class="computer-use-summary-name" data-i18n="computerUse.title">컴퓨터 사용</p>
+                <div class="computer-use-summary-title-row">
+                  <h3 class="computer-use-summary-title" id="computer-use-summary-title"></h3>
+                  <span class="orch-pill" id="computer-use-ready-pill" hidden></span>
+                </div>
+                <p class="computer-use-summary-description" id="computer-use-summary-description"></p>
+              </div>
+            </div>
+            <button class="btn" id="computer-use-refresh" type="button">
+              <svg class="icon" aria-hidden="true"><use href="#i-refresh"></use></svg>
+              <span data-i18n="computerUse.refresh">새로고침</span>
+            </button>
+          </div>
+          <p class="orch-error" id="computer-use-permission-error" role="alert" hidden></p>
+          <div class="computer-use-permissions" role="list">
+            <div class="computer-use-permission" role="listitem" data-permission="accessibility">
+              <span class="computer-use-permission-mark"><svg class="icon" aria-hidden="true"><use href="#i-accessibility"></use></svg></span>
+              <div class="computer-use-permission-copy">
+                <div class="computer-use-permission-title-row">
+                  <span class="computer-use-permission-title" data-i18n="computerUse.accessibility">접근성</span>
+                  <span class="computer-use-permission-state" id="computer-use-accessibility-state"></span>
+                </div>
+                <p data-i18n="computerUse.accessibilityAbout">앱 인터페이스 트리를 읽고 요청한 동작을 수행합니다.</p>
+              </div>
+              <div class="computer-permission-actions">
+              <button class="btn computer-use-permission-open" type="button" data-permission-open="accessibility">
+                <svg class="icon" aria-hidden="true"><use href="#i-external"></use></svg>
+                <span data-i18n="computerUse.openSettings">설정 열기</span>
+              </button>
+              <button class="btn" type="button" data-permission-check="accessibility" data-i18n="computerUse.checkAgain">다시 확인</button>
+              <button class="btn" type="button" data-permission-reset="accessibility" data-i18n="computerUse.resetPermission">권한 재설정</button>
+              </div>
+              <ul class="computer-use-tcc-rows" id="computer-use-accessibility-tcc" data-i18n-aria="computerUse.tccRows" aria-label="TCC 기록" hidden></ul>
+              <p class="computer-permission-hint" id="computer-use-accessibility-hint"></p>
+            </div>
+            <div class="computer-use-permission" role="listitem" data-permission="screenshots">
+              <span class="computer-use-permission-mark"><svg class="icon" aria-hidden="true"><use href="#i-camera"></use></svg></span>
+              <div class="computer-use-permission-copy">
+                <div class="computer-use-permission-title-row">
+                  <span class="computer-use-permission-title" data-i18n="computerUse.screenshots">스크린샷</span>
+                  <span class="computer-use-permission-state" id="computer-use-screenshots-state"></span>
+                </div>
+                <p data-i18n="computerUse.screenshotsAbout">에이전트가 시각 상태를 검사할 수 있도록 앱 창을 캡처합니다.</p>
+              </div>
+              <div class="computer-permission-actions">
+              <button class="btn computer-use-permission-open" type="button" data-permission-open="screenshots">
+                <svg class="icon" aria-hidden="true"><use href="#i-external"></use></svg>
+                <span data-i18n="computerUse.openSettings">설정 열기</span>
+              </button>
+              <button class="btn" type="button" data-permission-check="screenshots" data-i18n="computerUse.checkAgain">다시 확인</button>
+              <button class="btn" type="button" data-permission-reset="screenshots" data-i18n="computerUse.resetPermission">권한 재설정</button>
+              </div>
+              <ul class="computer-use-tcc-rows" id="computer-use-screenshots-tcc" data-i18n-aria="computerUse.tccRows" aria-label="TCC 기록" hidden></ul>
+              <p class="computer-permission-hint" id="computer-use-screenshots-hint"></p>
+            </div>
+          </div>
+          <button class="computer-use-reset" id="computer-use-reset" type="button"
+                  data-i18n="computerUse.reset">접근 권한 초기화</button>
+        </div>
+        <div class="settings-card settings-card--providers" id="permission-phones-card">
           <section class="integration-provider" aria-labelledby="remote-link-road-title">
             <header class="integration-provider-head">
               <div class="integration-provider-identity">
@@ -6217,80 +6328,164 @@
             </div>
           </section>
         </div>
-        </section>
-
-        <section class="settings-pane" data-pane="macos-permissions" hidden>
-        <header class="settings-section-head settings-section-head--scoped">
+        <details class="permission-details" id="permission-details">
+          <summary data-i18n="settings.permissions.details">세부 조정</summary>
+        <div class="settings-card" id="permission-agents-card">
+        <!-- Orca 1.4.180's `AgentPermissionsSetting`: one global choice backed
+             by the same per-agent args/env document the rows below expose.
+             Custom launch overrides are intentionally left alone. -->
+        <div class="settings-subhead settings-subhead--acts">
           <div>
-            <h2 class="settings-section-title" data-i18n="settings.permissions.title">macOS 권한</h2>
-            <p class="settings-section-desc" data-i18n="settings.permissions.about">
-              터미널에서 실행한 개발 도구가 사용할 수 있는 macOS 개인정보 보호 권한을 확인하고 관리합니다.
+            <h3 class="settings-subhead-title" data-i18n="settings.agents.permissions">에이전트 권한</h3>
+            <p class="settings-subhead-desc" data-i18n="settings.agents.permissionsHint">
+              Yolo는 파일 수정과 명령 실행을 덜 묻고 진행합니다. 수동은 매번 확인하며, 직접 바꾼 실행 설정은 그대로 둡니다.
             </p>
           </div>
-          <span class="settings-scope" data-i18n="settings.scope.local">이 기기</span>
-        </header>
-        <div class="settings-card settings-card--providers">
-          <section class="integration-provider" aria-labelledby="developer-permissions-card-title">
-            <header class="integration-provider-head">
-              <div class="integration-provider-identity">
-                <span class="integration-mark" aria-hidden="true">OS</span>
-                <div>
-                  <h3 class="integration-provider-title" id="developer-permissions-card-title"
-                      data-i18n="settings.permissions.access">개발 도구 접근</h3>
-                  <p class="integration-provider-desc" data-i18n="settings.permissions.accessHint">
-                    이 창(ZeroCode)이 터미널에서 띄운 도구의 책임 프로세스이므로, 아래 상태는 창 자신의 것이고 도구가 그대로 물려받습니다. 거부됨은 지금 이 프로세스가 쓸 수 없다는 뜻이고, 알 수 없음은 macOS가 답을 주지 않는 자리입니다.
-                  </p>
-                </div>
-              </div>
-              <span class="settings-state" id="developer-permissions-summary" role="status"
-                    aria-live="polite" data-state="unchecked">확인 전</span>
-            </header>
-            <p class="integration-error" id="developer-permissions-error" role="alert" hidden></p>
-            <div class="integration-site-list" id="developer-permission-list" role="list"
-                 aria-live="polite" aria-describedby="developer-permission-list-help"></div>
-            <p class="sr" id="developer-permission-list-help" data-i18n="settings.permissions.listHelp">
-              각 권한의 현재 상태를 확인하고 macOS 요청 또는 시스템 설정을 열 수 있습니다.
-            </p>
-            <div class="integration-actions integration-actions--end">
-              <button class="btn" id="developer-permissions-refresh" type="button">
-                <svg class="icon" aria-hidden="true"><use href="#i-refresh"></use></svg>
-                <span data-i18n="settings.permissions.refresh">상태 새로 고침</span>
-              </button>
-            </div>
-          </section>
-
-          <section class="integration-provider" aria-labelledby="local-network-test-title">
-            <header class="integration-provider-head">
-              <div>
-                <h3 class="integration-provider-title" id="local-network-test-title"
-                    data-i18n="settings.permissions.localTest">로컬 네트워크 연결 테스트</h3>
-                <p class="integration-provider-desc" data-i18n="settings.permissions.localTestHint">
-                  공인 인터넷 주소는 거부하고 loopback, 사설 LAN, 링크 로컬 주소에만 TCP 연결을 시도합니다.
-                </p>
-              </div>
-            </header>
-            <div class="integration-form-grid">
-              <label class="settings-field" data-field="full" for="local-network-host">
-                <span class="settings-label" data-i18n="settings.permissions.host">호스트</span>
-                <input class="settings-input settings-input--mono" id="local-network-host" type="text"
-                       autocomplete="off" spellcheck="false" placeholder="build-box.local" />
-              </label>
-              <label class="settings-field" data-field="full" for="local-network-port">
-                <span class="settings-label" data-i18n="settings.permissions.port">포트</span>
-                <input class="settings-input" id="local-network-port" type="number"
-                       min="1" max="65535" step="1" inputmode="numeric" value="22" />
-              </label>
-            </div>
-            <div class="integration-actions integration-actions--end">
-              <p class="settings-inline-status" id="local-network-test-status" role="status"
-                 aria-live="polite"></p>
-              <button class="btn" id="local-network-test" type="button">
-                <svg class="icon" aria-hidden="true"><use href="#i-plug"></use></svg>
-                <span data-i18n="settings.permissions.testConnection">연결 테스트</span>
-              </button>
-            </div>
-          </section>
+          <div class="segment agent-permission-choice" id="agent-permission-choice" role="group"
+               data-i18n-aria="settings.agents.permissions" aria-label="에이전트 권한">
+            <button class="segment-btn" id="agent-permission-yolo" type="button" data-mode="yolo"
+                    aria-pressed="false" data-i18n="settings.agents.permissionYolo">Yolo</button>
+            <button class="segment-btn" id="agent-permission-manual" type="button" data-mode="manual"
+                    aria-pressed="false" data-i18n="settings.agents.permissionManual">수동</button>
+          </div>
         </div>
+          <label class="settings-field" data-field="md" for="harness-workers-prompts">
+            <span class="settings-label" data-i18n="settings.harness.prompts">소환한 워커가 허락을 물을 때</span>
+            <span class="settings-hint" id="harness-workers-prompts-hint" data-i18n="settings.harness.promptsHint">
+              「묻기」는 지금처럼 워커가 허락 창에서 사람의 답을 기다립니다. 「거절하고 계속」은 그 호출을 바로 거절하고 모델에게 알린 뒤 턴을 이어 가며, 거절이 여러 번 이어지면 턴을 끝냅니다. 허락했을 수도 있는 일을 거절하는 대신 워커가 멈춰 서지 않습니다. 창은 워커를 묻지 않고 일하게 띄우므로 Codex · zo를 비롯한 대부분의 에이전트는 허락 창을 열지 않고, 그래도 묻는 Claude Code 워커(2.1.319 이상)에 이 설정이 닿습니다. 사람이 직접 연 판은 바뀌지 않고, 이미 도는 워커는 다음에 띄울 때부터 따릅니다.
+            </span>
+            <select class="settings-input" id="harness-workers-prompts" aria-describedby="harness-workers-prompts-hint">
+              <option value="ask" data-i18n="settings.harness.promptsAsk">묻기</option>
+              <option value="refuse" data-i18n="settings.harness.promptsRefuse">거절하고 계속</option>
+            </select>
+          </label>
+          <label class="settings-field" data-field="md" for="harness-mail-peers">
+            <span class="settings-label" data-i18n="settings.harness.peerMail">에이전트 판끼리 편지</span>
+            <span class="settings-hint" id="harness-mail-peers-hint" data-i18n="settings.harness.peerMailHint">
+              켜면 이 창에서 연 에이전트 판이 같은 프로젝트의 다른 판에게 원장으로 편지를 보낼 수 있습니다. 판은 zerocode-orc peers로 서로를 찾습니다. 편지가 한 판을 깨우는 것은 사람이 그 판에 마지막으로 입력한 뒤 세 번까지이고, 답장은 깨우지 않습니다. 다른 프로젝트의 판에게는 보내지 못하고, 워커에게 가는 편지는 그 실행의 코디네이터에게 갑니다. 끄면 새 편지는 거절되고, 이미 온 편지는 읽을 수 있습니다.
+            </span>
+            <select class="settings-input" id="harness-mail-peers" aria-describedby="harness-mail-peers-hint">
+              <option value="on" data-i18n="settings.harness.peerMailOn">켬</option>
+              <option value="off" data-i18n="settings.harness.peerMailOff">끔</option>
+            </select>
+          </label>
+        </div>
+
+        <div class="settings-card" id="computer-input-policy-card">
+          <div class="settings-subhead">
+            <h3 class="settings-subhead-title" data-i18n="computerUse.inputPolicyTitle">백그라운드로 작업</h3>
+            <p class="settings-subhead-desc" id="computer-input-policy-about" data-i18n="computerUse.inputPolicyAbout">기본은 백그라운드입니다. 지원되지 않는 동작은 멈추며 전경 입력으로 우회하지 않습니다. 아래 옵션을 켜도 저절로 빌리지 않습니다. 시킨 작업에서 에이전트가 명시할 때만 마우스·키보드·포커스를 씁니다.</p>
+          </div>
+          <label class="settings-check">
+            <input type="checkbox" id="computer-shared-desktop" aria-describedby="computer-input-policy-about" disabled />
+            <span class="settings-label" data-i18n="computerUse.sharedDesktop">공유 마우스·키보드 사용 허용</span>
+          </label>
+          <label class="settings-check settings-check--separated" data-person-only>
+            <input type="checkbox" id="computer-share-required" aria-describedby="computer-share-required-about" disabled />
+            <span class="settings-label" data-i18n="computerUse.shareRequired">공유를 의무로</span>
+          </label>
+          <p class="settings-hint" id="computer-share-required-about" data-i18n="computerUse.shareRequiredAbout">공유하지 않은 앱의 행동을 막습니다. 답이 없어도 진행하지 않습니다. 보기는 기존 규칙을 따릅니다.</p>
+          <p class="settings-hint" id="computer-input-policy-state" role="status" data-i18n="computerUse.inputPolicyUnknown">현재 입력 정책을 확인하지 못했습니다.</p>
+          <!-- zo's desk guard (v1.1.146): the person's zo settings file says it,
+               not the window's settings — read when this page is opened. -->
+          <label class="settings-check settings-check--separated" data-person-only>
+            <input type="checkbox" id="computer-desk-guard" aria-describedby="computer-desk-guard-about computer-desk-guard-state" disabled />
+            <span class="settings-label" data-i18n="computerUse.deskGuard">zo가 셸 명령으로 화면을 움직이는 것을 막기</span>
+          </label>
+          <p class="settings-hint" id="computer-desk-guard-about" data-i18n="computerUse.deskGuardAbout">이 창의 zo 판에서 모델이 cliclick이나 System Events 스크립트처럼 화면을 직접 움직이는 셸 명령을 내면, 권한 모드와 상관없이 거절하고 Computer 도구로 돌려보냅니다. 명령 글에 그 이름이 보일 때만 잡고, Claude Code와 Codex 판에는 걸리지 않습니다. 바꾼 값은 새로 시작하는 zo 세션에 적용되고, 이미 실행 중인 세션은 전에 읽은 값을 그대로 쓸 수 있습니다.</p>
+          <p class="settings-hint" id="computer-desk-guard-state" role="status" hidden></p>
+        </div>
+
+        <!-- The last step is the person's (§1.5): three kinds, on unless
+             chosen off; and where the operator stands (§1.3). -->
+        <div class="settings-card" id="computer-confirm-card">
+          <div class="settings-subhead">
+            <h3 class="settings-subhead-title" data-i18n="computerUse.confirmTitle">마지막 한 번은 사람이</h3>
+            <p class="settings-subhead-desc" data-i18n="computerUse.confirmAbout">
+              에이전트가 결제·이체·삭제 단추에 닿으면 창이 한 줄 묻고, 사람이 누른 뒤에만 보냅니다. 끄면 묻지 않습니다.
+            </p>
+          </div>
+          <label class="settings-check" data-person-only>
+            <input type="checkbox" id="computer-confirm-payment" />
+            <span class="settings-label" data-i18n="computerUse.confirmPayment">결제·구매·주문</span>
+          </label>
+          <label class="settings-check" data-person-only>
+            <input type="checkbox" id="computer-confirm-transfer" />
+            <span class="settings-label" data-i18n="computerUse.confirmTransfer">이체·송금</span>
+          </label>
+          <label class="settings-check" data-person-only>
+            <input type="checkbox" id="computer-confirm-delete" />
+            <span class="settings-label" data-i18n="computerUse.confirmDelete">삭제·제거</span>
+          </label>
+          <p class="settings-hint" id="computer-guard-line"></p>
+        </div>
+
+        <!-- The live reflex layer (t-10221): the switch the reflex door reads
+             (`computer_live_reflex`) and three lines under it — whether this
+             platform and helper read the kernel (`liveReflex.supported`),
+             whether both permissions are granted (the permission report's
+             own judgment) and whether a check with this helper passed. The
+             switch turns on only when all three stand; off always works. -->
+        <div class="settings-card" id="computer-live-reflex-card">
+          <div class="settings-subhead">
+            <h3 class="settings-subhead-title" data-i18n="computerUse.liveReflex">실시간 반사 층</h3>
+            <p class="settings-subhead-desc" data-i18n="computerUse.liveReflexAbout">
+              게임처럼 빠른 화면에서, 에이전트가 반사 계획을 시작하면 헬퍼가 화면을 직접 보고 계획대로 누릅니다. 켜 두어도 계획이 시작될 때만 돕니다. 기본은 꺼짐입니다.
+            </p>
+          </div>
+          <label class="settings-check" for="computer-live-reflex">
+            <input type="checkbox" role="switch" id="computer-live-reflex"
+                   aria-describedby="computer-live-reflex-why" aria-disabled="true" />
+            <span class="settings-label" data-i18n="computerUse.liveReflexUse">실시간 반사 층 사용</span>
+          </label>
+          <dl class="computer-live-reflex-lines">
+            <dt data-i18n="computerUse.liveReflexSupport">지원</dt>
+            <dd id="computer-live-reflex-support"></dd>
+            <dt data-i18n="computerUse.liveReflexPermissions">권한</dt>
+            <dd id="computer-live-reflex-permissions"></dd>
+            <dt data-i18n="computerUse.liveReflexCheck">점검</dt>
+            <dd id="computer-live-reflex-check-line"></dd>
+          </dl>
+          <p class="settings-hint" id="computer-live-reflex-why" role="status" aria-live="polite"></p>
+          <p class="settings-hint" data-i18n="computerUse.liveReflexCheckAbout">
+            점검은 헬퍼가 반사 커널과 이 계획 계약을 읽는지, 멈춤이 걸려 있지 않은지만 봅니다. 입력은 보내지 않습니다. 커널이 실제로 화면을 보고 맞히는지는 벤치가 잽니다.
+          </p>
+          <div class="settings-action-row">
+            <button class="btn" type="button" id="computer-live-reflex-check" data-i18n="computerUse.liveReflexCheckRun">지금 점검</button>
+          </div>
+        </div>
+
+        <div class="settings-card" id="permission-confirm-card">
+          <div class="settings-subhead">
+            <h3 class="settings-subhead-title" data-i18n="settings.permissions.confirmTitle">닫기·삭제 전에 묻기</h3>
+          </div>
+          <label class="settings-check">
+            <input type="checkbox" id="confirm-close-pinned" />
+            <span class="settings-label" data-i18n="settings.tabs.confirmClosePinned">고정한 탭을 닫을 때 확인</span>
+          </label>
+          <p class="settings-hint" data-i18n="settings.tabs.confirmClosePinnedHint">
+            고정한 탭을 직접 닫을 때 한 번 물어봅니다. 꺼도 「나머지 탭 닫기」는 여전히 고정한 탭을 건드리지 않습니다.
+          </p>
+          <label class="settings-check settings-check--separated">
+            <input type="checkbox" id="ask-before-delete-worktree" />
+            <span class="settings-label" data-i18n="settings.workspace.askBeforeDelete">
+              워크스페이스를 삭제하기 전에 확인
+            </span>
+          </label>
+          <p class="settings-hint" data-i18n="settings.workspace.askBeforeDeleteHint">
+            컨텍스트 메뉴에서 워크스페이스를 삭제하기 전에 확인합니다. 확인을 꺼도 안전 삭제가 실패하면 강제 삭제 확인창을 표시합니다.
+          </p>
+          <label class="settings-check">
+            <input type="checkbox" id="ask-before-delete-automation" />
+            <span class="settings-label" data-i18n="settings.workspace.askBeforeDeleteAutomation">
+              자동화를 삭제하기 전에 확인
+            </span>
+          </label>
+          <p class="settings-hint" data-i18n="settings.workspace.askBeforeDeleteAutomationHint">
+            자동화와 실행 기록을 삭제하기 전에 확인합니다. 이전 실행이 만든 워크스페이스는 삭제하지 않습니다.
+          </p>
+        </div>
+        </details>
         </section>
 
         <section class="settings-pane" data-pane="automations" hidden>
@@ -7209,124 +7404,16 @@
         </section>
 
         <section class="settings-pane" data-pane="computer-use" hidden
-                 data-keywords="computer use accessibility screen recording screenshot desktop apps automation skill 컴퓨터 사용 접근성 화면 기록 스크린샷 데스크톱 앱 자동화 스킬">
+                 data-keywords="computer use desktop apps automation skill 컴퓨터 사용 데스크톱 앱 자동화 스킬">
         <header class="settings-section-head">
           <h2 class="settings-section-title" data-i18n="computerUse.title">컴퓨터 사용</h2>
           <p class="settings-section-desc" data-i18n="computerUse.about">
             요청할 때 에이전트가 로컬 데스크톱 앱을 검사하고 조작할 수 있게 합니다.
           </p>
         </header>
-        <div class="settings-card computer-use-card">
-          <div class="computer-use-summary">
-            <div class="computer-use-summary-copy">
-              <span class="computer-use-summary-mark"><svg class="icon" aria-hidden="true"><use href="#i-shield"></use></svg></span>
-              <div>
-                <div class="computer-use-summary-title-row">
-                  <h3 class="computer-use-summary-title" id="computer-use-summary-title"></h3>
-                  <span class="orch-pill" id="computer-use-ready-pill" hidden></span>
-                </div>
-                <p class="computer-use-summary-description" id="computer-use-summary-description"></p>
-              </div>
-            </div>
-            <button class="btn" id="computer-use-refresh" type="button">
-              <svg class="icon" aria-hidden="true"><use href="#i-refresh"></use></svg>
-              <span data-i18n="computerUse.refresh">새로고침</span>
-            </button>
-          </div>
-          <p class="orch-error" id="computer-use-permission-error" role="alert" hidden></p>
-          <div class="computer-use-permissions" role="list">
-            <div class="computer-use-permission" role="listitem" data-permission="accessibility">
-              <span class="computer-use-permission-mark"><svg class="icon" aria-hidden="true"><use href="#i-accessibility"></use></svg></span>
-              <div class="computer-use-permission-copy">
-                <div class="computer-use-permission-title-row">
-                  <span class="computer-use-permission-title" data-i18n="computerUse.accessibility">접근성</span>
-                  <span class="computer-use-permission-state" id="computer-use-accessibility-state"></span>
-                </div>
-                <p data-i18n="computerUse.accessibilityAbout">앱 인터페이스 트리를 읽고 요청한 동작을 수행합니다.</p>
-              </div>
-              <div class="computer-permission-actions">
-              <button class="btn computer-use-permission-open" type="button" data-permission-open="accessibility">
-                <svg class="icon" aria-hidden="true"><use href="#i-external"></use></svg>
-                <span data-i18n="computerUse.openSettings">설정 열기</span>
-              </button>
-              <button class="btn" type="button" data-permission-check="accessibility" data-i18n="computerUse.checkAgain">다시 확인</button>
-              <button class="btn" type="button" data-permission-reset="accessibility" data-i18n="computerUse.resetPermission">권한 재설정</button>
-              </div>
-              <ul class="computer-use-tcc-rows" id="computer-use-accessibility-tcc" data-i18n-aria="computerUse.tccRows" aria-label="TCC 기록" hidden></ul>
-              <p class="computer-permission-hint" id="computer-use-accessibility-hint"></p>
-            </div>
-            <div class="computer-use-permission" role="listitem" data-permission="screenshots">
-              <span class="computer-use-permission-mark"><svg class="icon" aria-hidden="true"><use href="#i-camera"></use></svg></span>
-              <div class="computer-use-permission-copy">
-                <div class="computer-use-permission-title-row">
-                  <span class="computer-use-permission-title" data-i18n="computerUse.screenshots">스크린샷</span>
-                  <span class="computer-use-permission-state" id="computer-use-screenshots-state"></span>
-                </div>
-                <p data-i18n="computerUse.screenshotsAbout">에이전트가 시각 상태를 검사할 수 있도록 앱 창을 캡처합니다.</p>
-              </div>
-              <div class="computer-permission-actions">
-              <button class="btn computer-use-permission-open" type="button" data-permission-open="screenshots">
-                <svg class="icon" aria-hidden="true"><use href="#i-external"></use></svg>
-                <span data-i18n="computerUse.openSettings">설정 열기</span>
-              </button>
-              <button class="btn" type="button" data-permission-check="screenshots" data-i18n="computerUse.checkAgain">다시 확인</button>
-              <button class="btn" type="button" data-permission-reset="screenshots" data-i18n="computerUse.resetPermission">권한 재설정</button>
-              </div>
-              <ul class="computer-use-tcc-rows" id="computer-use-screenshots-tcc" data-i18n-aria="computerUse.tccRows" aria-label="TCC 기록" hidden></ul>
-              <p class="computer-permission-hint" id="computer-use-screenshots-hint"></p>
-            </div>
-          </div>
-          <button class="computer-use-reset" id="computer-use-reset" type="button"
-                  data-i18n="computerUse.reset">접근 권한 초기화</button>
-        </div>
 
-        <div class="settings-card" id="computer-input-policy-card">
-          <div class="settings-subhead">
-            <h3 class="settings-subhead-title" data-i18n="computerUse.inputPolicyTitle">백그라운드로 작업</h3>
-            <p class="settings-subhead-desc" id="computer-input-policy-about" data-i18n="computerUse.inputPolicyAbout">기본은 백그라운드입니다. 지원되지 않는 동작은 멈추며 전경 입력으로 우회하지 않습니다. 아래 옵션을 켜도 저절로 빌리지 않습니다. 시킨 작업에서 에이전트가 명시할 때만 마우스·키보드·포커스를 씁니다.</p>
-          </div>
-          <label class="settings-check">
-            <input type="checkbox" id="computer-shared-desktop" aria-describedby="computer-input-policy-about" disabled />
-            <span class="settings-label" data-i18n="computerUse.sharedDesktop">공유 마우스·키보드 사용 허용</span>
-          </label>
-          <label class="settings-check settings-check--separated" data-person-only>
-            <input type="checkbox" id="computer-share-required" aria-describedby="computer-share-required-about" disabled />
-            <span class="settings-label" data-i18n="computerUse.shareRequired">공유를 의무로</span>
-          </label>
-          <p class="settings-hint" id="computer-share-required-about" data-i18n="computerUse.shareRequiredAbout">공유하지 않은 앱의 행동을 막습니다. 답이 없어도 진행하지 않습니다. 보기는 기존 규칙을 따릅니다.</p>
-          <p class="settings-hint" id="computer-input-policy-state" role="status" data-i18n="computerUse.inputPolicyUnknown">현재 입력 정책을 확인하지 못했습니다.</p>
-          <!-- zo's desk guard (v1.1.146): the person's zo settings file says it,
-               not the window's settings — read when this page is opened. -->
-          <label class="settings-check settings-check--separated" data-person-only>
-            <input type="checkbox" id="computer-desk-guard" aria-describedby="computer-desk-guard-about computer-desk-guard-state" disabled />
-            <span class="settings-label" data-i18n="computerUse.deskGuard">zo가 셸 명령으로 화면을 움직이는 것을 막기</span>
-          </label>
-          <p class="settings-hint" id="computer-desk-guard-about" data-i18n="computerUse.deskGuardAbout">이 창의 zo 판에서 모델이 cliclick이나 System Events 스크립트처럼 화면을 직접 움직이는 셸 명령을 내면, 권한 모드와 상관없이 거절하고 Computer 도구로 돌려보냅니다. 명령 글에 그 이름이 보일 때만 잡고, Claude Code와 Codex 판에는 걸리지 않습니다. 바꾼 값은 새로 시작하는 zo 세션에 적용되고, 이미 실행 중인 세션은 전에 읽은 값을 그대로 쓸 수 있습니다.</p>
-          <p class="settings-hint" id="computer-desk-guard-state" role="status" hidden></p>
-        </div>
-
-        <!-- The last step is the person's (§1.5): three kinds, on unless
-             chosen off; and where the operator stands (§1.3). -->
-        <div class="settings-card" id="computer-confirm-card">
-          <div class="settings-subhead">
-            <h3 class="settings-subhead-title" data-i18n="computerUse.confirmTitle">마지막 한 번은 사람이</h3>
-            <p class="settings-subhead-desc" data-i18n="computerUse.confirmAbout">
-              에이전트가 결제·이체·삭제 단추에 닿으면 창이 한 줄 묻고, 사람이 누른 뒤에만 보냅니다. 끄면 묻지 않습니다.
-            </p>
-          </div>
-          <label class="settings-check">
-            <input type="checkbox" id="computer-confirm-payment" />
-            <span class="settings-label" data-i18n="computerUse.confirmPayment">결제·구매·주문</span>
-          </label>
-          <label class="settings-check">
-            <input type="checkbox" id="computer-confirm-transfer" />
-            <span class="settings-label" data-i18n="computerUse.confirmTransfer">이체·송금</span>
-          </label>
-          <label class="settings-check">
-            <input type="checkbox" id="computer-confirm-delete" />
-            <span class="settings-label" data-i18n="computerUse.confirmDelete">삭제·제거</span>
-          </label>
-          <p class="settings-hint" id="computer-guard-line"></p>
+        <div class="settings-card">
+          <p class="settings-hint permission-moved"><span data-i18n="settings.permissions.movedTab">접근 권한과 안전 가드는 권한 탭에서 바꿉니다.</span> <button class="btn" type="button" data-permissions-open="computer-use-refresh" data-i18n="settings.permissions.open">권한 열기</button></p>
         </div>
 
         <!-- A real phone driven from inside (t-90894): the first use asks on a card,
@@ -7374,41 +7461,6 @@
             <button class="btn" id="phone-wireless-find" type="button" data-i18n="phoneWireless.find">찾기</button>
             <div class="phone-awake-rows" id="phone-wireless-offers"></div>
             <p class="settings-hint" id="phone-wireless-said" role="status" hidden></p>
-          </div>
-        </div>
-
-        <!-- The live reflex layer (t-10221): the switch the reflex door reads
-             (`computer_live_reflex`) and three lines under it — whether this
-             platform and helper read the kernel (`liveReflex.supported`),
-             whether both permissions are granted (the permission report's
-             own judgment) and whether a check with this helper passed. The
-             switch turns on only when all three stand; off always works. -->
-        <div class="settings-card" id="computer-live-reflex-card">
-          <div class="settings-subhead">
-            <h3 class="settings-subhead-title" data-i18n="computerUse.liveReflex">실시간 반사 층</h3>
-            <p class="settings-subhead-desc" data-i18n="computerUse.liveReflexAbout">
-              게임처럼 빠른 화면에서, 에이전트가 반사 계획을 시작하면 헬퍼가 화면을 직접 보고 계획대로 누릅니다. 켜 두어도 계획이 시작될 때만 돕니다. 기본은 꺼짐입니다.
-            </p>
-          </div>
-          <label class="settings-check" for="computer-live-reflex">
-            <input type="checkbox" role="switch" id="computer-live-reflex"
-                   aria-describedby="computer-live-reflex-why" aria-disabled="true" />
-            <span class="settings-label" data-i18n="computerUse.liveReflexUse">실시간 반사 층 사용</span>
-          </label>
-          <dl class="computer-live-reflex-lines">
-            <dt data-i18n="computerUse.liveReflexSupport">지원</dt>
-            <dd id="computer-live-reflex-support"></dd>
-            <dt data-i18n="computerUse.liveReflexPermissions">권한</dt>
-            <dd id="computer-live-reflex-permissions"></dd>
-            <dt data-i18n="computerUse.liveReflexCheck">점검</dt>
-            <dd id="computer-live-reflex-check-line"></dd>
-          </dl>
-          <p class="settings-hint" id="computer-live-reflex-why" role="status" aria-live="polite"></p>
-          <p class="settings-hint" data-i18n="computerUse.liveReflexCheckAbout">
-            점검은 헬퍼가 반사 커널과 이 계획 계약을 읽는지, 멈춤이 걸려 있지 않은지만 봅니다. 입력은 보내지 않습니다. 커널이 실제로 화면을 보고 맞히는지는 벤치가 잽니다.
-          </p>
-          <div class="settings-action-row">
-            <button class="btn" type="button" id="computer-live-reflex-check" data-i18n="computerUse.liveReflexCheckRun">지금 점검</button>
           </div>
         </div>
 
