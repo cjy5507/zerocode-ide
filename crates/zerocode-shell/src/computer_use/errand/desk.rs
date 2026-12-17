@@ -569,6 +569,9 @@ pub struct GoalWorld<'a, Road> {
     pixels: bool,
     pixel_baseline: Option<Option<bool>>,
     background: bool,
+    drive: bool,
+    speed: Option<String>,
+    drive_activated: bool,
     background_interrupted: bool,
     /// The person's setting lets a step borrow the desktop, so the app in front
     /// changing during an act stops nothing.
@@ -645,6 +648,9 @@ impl<'a, Road> GoalWorld<'a, Road> {
             pixels: false,
             pixel_baseline: None,
             background: false,
+            drive: false,
+            speed: None,
+            drive_activated: false,
             background_interrupted: false,
             may_borrow_desktop: false,
             missed: None,
@@ -653,7 +659,22 @@ impl<'a, Road> GoalWorld<'a, Road> {
 
     #[must_use]
     pub fn background(mut self, requested: bool) -> Self {
-        self.background = requested && matches!(self.aim, Aim::App { .. });
+        self.background = requested && !self.drive && matches!(self.aim, Aim::App { .. });
+        self
+    }
+
+    #[must_use]
+    pub fn drive(mut self, requested: bool) -> Self {
+        self.drive = requested && matches!(self.aim, Aim::App { .. });
+        if self.drive {
+            self.background = false;
+        }
+        self
+    }
+
+    #[must_use]
+    pub fn speed(mut self, speed: Option<String>) -> Self {
+        self.speed = speed.filter(|word| !word.trim().is_empty());
         self
     }
 
@@ -671,6 +692,41 @@ impl<'a, Road> GoalWorld<'a, Road> {
         if self.background {
             argv.push("--background".into());
         }
+    }
+
+    fn drive_argv(&self, argv: &mut Vec<String>, accepts_speed: bool) {
+        if self.drive && matches!(self.aim, Aim::App { .. }) {
+            argv.push("--drive".into());
+            if accepts_speed && let Some(speed) = &self.speed {
+                argv.push("--speed".into());
+                argv.push(speed.clone());
+            }
+        }
+    }
+
+    fn ensure_drive_activated(&mut self)
+    where
+        Road: FnMut(RecipeTool, &[String], &[String]) -> TeamAnswer,
+    {
+        if !self.drive || self.drive_activated {
+            return;
+        }
+        let Aim::App { name } = &self.aim else {
+            return;
+        };
+        let argv = vec![
+            "activate".into(),
+            "--app".into(),
+            name.clone(),
+            "--foreground".into(),
+            JSON_FLAG.into(),
+        ];
+        let left = self.left_ms();
+        if left == 0 || left < recipe_line_holds_ms(RecipeTool::Computer, &argv) {
+            return;
+        }
+        let _ = (self.road)(RecipeTool::Computer, &argv, &argv);
+        self.drive_activated = true;
     }
 
     fn workspace_argv(&self, tool: RecipeTool, argv: &mut Vec<String>) {
@@ -749,7 +805,9 @@ impl<'a, Road> GoalWorld<'a, Road> {
         if self.background_interrupted {
             return false;
         }
+        self.ensure_drive_activated();
         self.background_argv(&mut argv);
+        self.drive_argv(&mut argv, true);
         if let (Aim::Phone { .. }, Some(until)) = (&self.aim, &self.until) {
             argv.extend(["--text".to_string(), until.clone()]);
         }
@@ -854,24 +912,45 @@ where
             return Some(screen);
         }
         self.seen = None;
-        let mut argv = self.aim.look_argv();
-        self.background_argv(&mut argv);
-        if self.pixels {
-            argv.push("--ocr".into());
-        }
-        let answer = read_unjudged(self.road, self.aim.tool(), &argv);
-        let Some(said) = answer_value(&answer) else {
-            self.missed = Some(missed_of(&answer));
-            return None;
-        };
-        self.pixels |=
-            said.pointer("/marks/perception").and_then(Value::as_str) == Some("accessibility+ocr");
-        // A CLI answer is `{ ok, result }` when it went through the door's
-        // envelope and the bare answer when it did not; both are read here so
-        // the walk is not one envelope's prisoner.
-        let Some((mut screen, look)) = screen_of(&self.aim, &said) else {
-            self.missed = Some(unnumbered(&said));
-            return None;
+        let (said, mut screen, look) = loop {
+            let mut argv = self.aim.look_argv();
+            self.background_argv(&mut argv);
+            if self.pixels {
+                argv.push("--ocr".into());
+            }
+            let answer = read_unjudged(self.road, self.aim.tool(), &argv);
+            let Some(said) = answer_value(&answer) else {
+                let missed = missed_of(&answer);
+                if self.drive
+                    && !self.pixels
+                    && matches!(self.aim, Aim::App { .. })
+                    && missed.reason == walk_words::EMPTY_TREE
+                {
+                    self.pixels = true;
+                    continue;
+                }
+                self.missed = Some(missed);
+                return None;
+            };
+            self.pixels |= said.pointer("/marks/perception").and_then(Value::as_str)
+                == Some("accessibility+ocr");
+            // A CLI answer is `{ ok, result }` when it went through the door's
+            // envelope and the bare answer when it did not; both are read here so
+            // the walk is not one envelope's prisoner.
+            let Some((screen, look)) = screen_of(&self.aim, &said) else {
+                let missed = unnumbered(&said);
+                if self.drive
+                    && !self.pixels
+                    && matches!(self.aim, Aim::App { .. })
+                    && missed.reason == walk_words::EMPTY_TREE
+                {
+                    self.pixels = true;
+                    continue;
+                }
+                self.missed = Some(missed);
+                return None;
+            };
+            break (said, screen, look);
         };
         self.scroll_window = (|| {
             let window = said.pointer("/tree/window")?;
@@ -1054,6 +1133,7 @@ where
         };
         if action != Navigation::Wait {
             self.background_argv(&mut argv);
+            self.drive_argv(&mut argv, false);
         }
         self.workspace_argv(tool, &mut argv);
         let left = self.left_ms();
@@ -1135,6 +1215,23 @@ where
         let Some(entry) = self.seen.as_ref().and_then(|seen| Entry::read(seen, mark)) else {
             return Typed::Refused(NO_FIELD.to_string());
         };
+        let mut target_item = self.seen.as_ref().and_then(|seen| {
+            seen.items
+                .iter()
+                .find(|item| item.get("mark").and_then(Value::as_u64) == u64::try_from(mark).ok())
+                .cloned()
+        });
+        if let Some(Value::Object(map)) = target_item.as_mut() {
+            if !map.contains_key("placeholder") && !entry.placeholder.is_empty() {
+                map.insert(
+                    "placeholder".into(),
+                    Value::String(entry.placeholder.clone()),
+                );
+            }
+            if !map.contains_key("label") && !entry.label.is_empty() {
+                map.insert("label".into(), Value::String(entry.label.clone()));
+            }
+        }
         // The wall a value is written within: its road's own, never more
         // than the call has left.
         let left = Duration::from_millis(self.left_ms());
@@ -1187,6 +1284,10 @@ where
         // press — and typed at once, by the look's own selector for it: a
         // press that settles before it answers, since the typing follows it.
         let chars = value.chars().count();
+        let written = value.clone();
+        if matches!(self.aim, Aim::App { .. }) {
+            self.ensure_drive_activated();
+        }
         let (tool, mut argv) = match &self.aim {
             Aim::Pane { label } => {
                 let pane = label.clone();
@@ -1220,6 +1321,7 @@ where
             Aim::Phone { .. } => return Typed::Refused(NO_TYPING.to_string()),
         };
         self.background_argv(&mut argv);
+        self.drive_argv(&mut argv, true);
         self.workspace_argv(tool, &mut argv);
         let logged = crate::run_evidence::redacted(tool.as_str(), &argv);
         let holds = recipe_line_holds_ms(tool, &argv);
@@ -1241,6 +1343,37 @@ where
                     != Some("verified"))
         {
             return Typed::Unverified { source, chars };
+        }
+        let app_name = match &self.aim {
+            Aim::App { name } => Some(name.clone()),
+            _ => None,
+        };
+        if let Some(name) = app_name
+            && written != entry.now
+            && target_item
+                .as_ref()
+                .is_some_and(|item| is_safe_search_autosubmit(item, goal, &written))
+        {
+            let mut submit = vec![
+                "press-key".into(),
+                "--app".into(),
+                name,
+                "--key".into(),
+                "Return".into(),
+                NO_PICTURE_FLAG.into(),
+                JSON_FLAG.into(),
+            ];
+            self.background_argv(&mut submit);
+            self.drive_argv(&mut submit, false);
+            let holds = recipe_line_holds_ms(RecipeTool::Computer, &submit);
+            let left = self.left_ms();
+            if left > 0 && left >= holds {
+                let submit_answer = (self.road)(RecipeTool::Computer, &submit, &submit);
+                self.note_background(answer_value(&submit_answer).as_ref());
+                if self.background_interrupted {
+                    return Typed::Unverified { source, chars };
+                }
+            }
         }
         Typed::Entered { source, chars }
     }
@@ -1360,6 +1493,51 @@ where
             snapshots.delete(&saved.name);
         }
     }
+}
+
+/// Whether a desktop `set-value` into `item` can safely chain an immediate
+/// `Return` press in the same walk step to submit a search query.
+fn is_safe_search_autosubmit(item: &Value, goal: &str, written: &str) -> bool {
+    if written.trim().is_empty() || written.contains('\n') {
+        return false;
+    }
+    let str_field = |key: &str| item.get(key).and_then(Value::as_str).unwrap_or_default();
+    let role = str_field("role");
+    let subrole = str_field("subrole");
+    let label = str_field("label");
+    let placeholder = str_field("placeholder");
+    let description = str_field("description");
+    let has_confirm_word =
+        |text: &str| zerocode_core::computer_use::confirm_kind_of(text).is_some();
+    if has_confirm_word(goal)
+        || has_confirm_word(written)
+        || has_confirm_word(label)
+        || has_confirm_word(placeholder)
+        || has_confirm_word(description)
+    {
+        return false;
+    }
+    if matches!(
+        role.to_ascii_lowercase().as_str(),
+        "axsearchfield" | "searchbox" | "search"
+    ) || matches!(
+        subrole.to_ascii_lowercase().as_str(),
+        "axsearchfield" | "searchbox" | "search"
+    ) {
+        return true;
+    }
+    let is_text_field = matches!(
+        role.to_ascii_lowercase().as_str(),
+        "axtextfield" | "textbox"
+    );
+    let field_is_search = [label, placeholder, description]
+        .iter()
+        .any(|text| text.contains("검색") || text.to_ascii_lowercase().contains("search"));
+    let goal_is_search = goal.contains("검색")
+        || goal.contains('찾')
+        || goal.to_ascii_lowercase().contains("search")
+        || goal.to_ascii_lowercase().contains("find");
+    is_text_field && field_is_search && goal_is_search
 }
 
 #[cfg(test)]

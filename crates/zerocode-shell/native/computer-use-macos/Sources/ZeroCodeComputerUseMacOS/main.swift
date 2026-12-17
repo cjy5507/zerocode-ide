@@ -1146,11 +1146,12 @@ final class Provider {
         case "mouseMove":
             let target = try desktopPoint(params, "x", "y")
             let drive = params["drive"]?.bool == true
+            let fast = params["speed"]?.string == "fast"
             if drive { context.keepPointerAtDestination = true }
             let explicitSteps = try optionalInteger(params, "steps")
             if let explicitSteps, explicitSteps > 1 {
                 if drive {
-                    let count = try Input.desktopDriveMove(to: target, steps: explicitSteps)
+                    let count = try Input.desktopDriveMove(to: target, steps: explicitSteps, fast: fast)
                     return ["path": "synthetic", "steps": count, "drive": true]
                 }
                 // One round trip, many events: the helper glides at its own cadence
@@ -1159,7 +1160,7 @@ final class Provider {
                 return ["path": "synthetic", "steps": explicitSteps]
             }
             if drive && explicitSteps == nil {
-                let count = try Input.desktopDriveMove(to: target, steps: nil)
+                let count = try Input.desktopDriveMove(to: target, steps: nil, fast: fast)
                 return ["path": "synthetic", "steps": count, "drive": true]
             }
             try Input.desktopMove(to: target)
@@ -1171,9 +1172,10 @@ final class Provider {
             }
             let targetPoint = try desktopPoint(params, "x", "y")
             let drive = params["drive"]?.bool == true
+            let fast = params["speed"]?.string == "fast"
             if drive {
                 context.keepPointerAtDestination = true
-                _ = try Input.desktopDriveMove(to: targetPoint, steps: nil)
+                _ = try Input.desktopDriveMove(to: targetPoint, steps: nil, fast: fast)
             }
             try deliverDesktopClick(
                 at: targetPoint,
@@ -1196,9 +1198,10 @@ final class Provider {
             let toPoint = try desktopPoint(params, "toX", "toY")
             let steps = try optionalInteger(params, "steps") ?? Input.desktopDragSteps
             let drive = params["drive"]?.bool == true
+            let fast = params["speed"]?.string == "fast"
             if drive {
                 context.keepPointerAtDestination = true
-                try Input.desktopDriveDrag(from: fromPoint, to: toPoint, steps: steps)
+                try Input.desktopDriveDrag(from: fromPoint, to: toPoint, steps: steps, fast: fast)
                 return ["path": "synthetic", "steps": steps, "drive": true]
             }
             try Input.desktopDrag(from: fromPoint, to: toPoint, steps: steps)
@@ -2437,6 +2440,28 @@ final class Provider {
         return result
     }
 
+    /// Visibly glide the physical desktop cursor to `point` in `--drive` mode
+    /// and leave it at the arrived target without snapping back.
+    private func driveCursorTo(_ point: CGPoint, fast: Bool) throws {
+        RequestContext.current.keepPointerAtDestination = true
+        _ = try Input.desktopDriveMove(to: point, steps: nil, fast: fast)
+    }
+
+    private func prepareDriveSetValue(
+        _ record: ElementRecord,
+        in snapshot: Snapshot,
+        params: [String: JSONValue],
+        beforeSend: () throws -> Void
+    ) throws {
+        guard params["background"]?.bool != true, params["drive"]?.bool == true else { return }
+        try beforeSend()
+        try recoverWindow(snapshot.app, windowId: snapshot.windowId, windowBounds: snapshot.windowBounds)
+        if let targetPoint = center(record.visible ?? record.localFrame, in: snapshot.windowBounds) {
+            try driveCursorTo(targetPoint, fast: params["speed"]?.string == "fast")
+        }
+        _ = AXUIElementSetAttributeValue(record.element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+    }
+
     private func click(params: [String: JSONValue], snapshot: Snapshot) throws -> [String: Any] {
         let button = try mouseButton(params["mouseButton"]?.string)
         let count = try positiveInteger(params["clickCount"]?.number, defaultValue: 1, name: "clickCount")
@@ -2541,6 +2566,8 @@ final class Provider {
         if let requested = params["ocrPin"] {
             try validatePixelTarget(requested, snapshot: snapshot)
         }
+        let drive = params["drive"]?.bool == true
+        let fast = params["speed"]?.string == "fast"
         // A control named by what it reads is chosen on this dispatch's fresh
         // tree — after the steps before it in a batch changed that tree.
         var named = try optionalInteger(params, "elementIndex")
@@ -2554,6 +2581,9 @@ final class Provider {
             // the control, on top at its centre, now that its window is in front.
             if try markPin(params) != nil {
                 try requireOnTop(record, in: snapshot)
+            }
+            if drive, let targetPoint = center(record.visible ?? record.localFrame, in: snapshot.windowBounds) {
+                try driveCursorTo(targetPoint, fast: fast)
             }
             let plain = modifiers.isEmpty && count <= 1
             // A click into a field is where the typing goes: focus it, else
@@ -2595,6 +2625,9 @@ final class Provider {
             throw ProviderError.coded("element_not_clickable", "element \(record.index) has no clickable frame")
         }
         let point = try coordinatePoint(params: params, xKey: "x", yKey: "y", snapshot: snapshot)
+        if drive {
+            try driveCursorTo(point, fast: fast)
+        }
         try Input.click(
             at: point,
             button: button,
@@ -3321,6 +3354,8 @@ final class Provider {
         let record = try inView(found, in: snapshot) { try beforeScroll() }
         if params["background"]?.bool == true {
             try requireReachable(record, in: snapshot, beforeScroll: beforeScroll)
+        } else {
+            try prepareDriveSetValue(record, in: snapshot, params: params, beforeSend: beforeScroll)
         }
         let current = rawAttributeValue(record.element, kAXValueAttribute as String)
         let coercion = AttributeValueCoercion(existingValue: current, requested: expected)
@@ -3843,6 +3878,14 @@ final class Provider {
         } else {
             start = try coordinatePoint(params: params, xKey: "fromX", yKey: "fromY", snapshot: snapshot)
             end = try coordinatePoint(params: params, xKey: "toX", yKey: "toY", snapshot: snapshot)
+        }
+        if params["background"]?.bool != true && params["drive"]?.bool == true {
+            try recoverWindow(snapshot.app, windowId: snapshot.windowId, windowBounds: snapshot.windowBounds)
+            RequestContext.current.keepPointerAtDestination = true
+            let steps = try optionalInteger(params, "steps") ?? Input.desktopDragSteps
+            let fast = params["speed"]?.string == "fast"
+            try Input.desktopDriveDrag(from: start, to: end, steps: steps, fast: fast)
+            return actionMetadata(path: "synthetic")
         }
         try Input.drag(pid: snapshot.app.pid, from: start, to: end)
         return actionMetadata(path: "synthetic")
@@ -8879,14 +8922,19 @@ extension Input {
     /// Smooth minimum-jerk cubic-Bezier foreground glide for `--drive` mode,
     /// yielding with `person_pointing` if physical human pointer movement occurs.
     @discardableResult
-    static func desktopDriveMove(to point: CGPoint, steps: Int?) throws -> Int {
+    static func desktopDriveMove(to point: CGPoint, steps: Int?, fast: Bool = false) throws -> Int {
         let start = desktopCursorPosition()
         let origin = SmoothPointerPath.Point(x: start.x, y: start.y)
         let target = SmoothPointerPath.Point(x: point.x, y: point.y)
         let points = if let steps {
-            SmoothPointerPath.handPoints(from: origin, to: target, steps: max(1, steps), bow: SmoothPointerPath.defaultDriveBow)
+            SmoothPointerPath.handPoints(
+                from: origin,
+                to: target,
+                steps: max(1, steps),
+                bow: fast ? SmoothPointerPath.fastArcShare : SmoothPointerPath.defaultDriveBow
+            )
         } else {
-            SmoothPointerPath.waypoints(from: origin, to: target)
+            SmoothPointerPath.waypoints(from: origin, to: target, fast: fast)
         }
         let startNs = OperatorHandHost.hand.nowNs()
         let path = points.enumerated().map { index, pt in
@@ -8902,24 +8950,29 @@ extension Input {
 
     /// Smooth `--drive` drag: glides to `start`, presses down, drags smoothly
     /// along cubic-Bezier waypoints to `end`, releases, and leaves the cursor there.
-    static func desktopDriveDrag(from start: CGPoint, to end: CGPoint, steps: Int) throws {
-        _ = try desktopDriveMove(to: start, steps: nil)
+    static func desktopDriveDrag(from start: CGPoint, to end: CGPoint, steps: Int, fast: Bool = false) throws {
+        _ = try desktopDriveMove(to: start, steps: nil, fast: fast)
         if RequestContext.current.asksThePerson {
             try DesktopBorrowHost.refuseIfThePersonIsBusy()
         }
         try desktopPost(.buttonDown(.left, clickState: 1), at: start)
+        let dragBow = (fast ? SmoothPointerPath.fastArcShare : SmoothPointerPath.defaultDriveBow) * 0.5
         let dragPoints = SmoothPointerPath.handPoints(
             from: .init(x: start.x, y: start.y),
             to: .init(x: end.x, y: end.y),
             steps: max(1, steps),
-            bow: SmoothPointerPath.defaultDriveBow * 0.5
+            bow: dragBow
         )
         let startNs = OperatorHandHost.hand.nowNs()
         let path = dragPoints.enumerated().map { index, pt in
             PointerWaypoint(x: pt.x, y: pt.y, dueNs: startNs &+ UInt64(index) &* desktopStepNs)
         }
         do {
-            try OperatorHandHost.walk(path) { HandEvent(.buttonDrag(.left, clickState: 1), x: $0.x, y: $0.y) }
+            try OperatorHandHost.walk(path, beforePost: {
+                if RequestContext.current.asksThePerson {
+                    try DesktopBorrowHost.refuseIfThePersonIsBusy()
+                }
+            }) { HandEvent(.buttonDrag(.left, clickState: 1), x: $0.x, y: $0.y) }
             try OperatorHandHost.sleep(nanoseconds: desktopStepNs)
         } catch {
             try? desktopPost(.buttonUp(.left, clickState: 1), at: desktopCursorPosition())

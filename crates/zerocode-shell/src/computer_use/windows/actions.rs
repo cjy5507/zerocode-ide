@@ -46,6 +46,12 @@ use super::provider::Provider;
 use super::snapshot::Snapshot;
 use super::uia::{self, LiveValue, UiaTextField, ValueKind};
 
+fn drive_flags(params: &Map<String, Value>) -> (bool, bool) {
+    let drive = params::flag(params, "drive");
+    let fast = params::optional_str(params, "speed") == Some("fast");
+    (drive, fast)
+}
+
 fn coordinate(
     params: &Map<String, Value>,
     x_key: &str,
@@ -192,6 +198,7 @@ impl Provider {
         input::click_modifier_keys(&modifiers)?;
         // A click into the target makes the next keyboard action safe, on
         // either road.
+        let (drive, fast) = drive_flags(params);
         self.sent_by(Road::Raise);
         desktop_windows::bring_to_front(&snapshot.window);
         if let Some(index) = params::optional_index(params, "elementIndex")? {
@@ -213,6 +220,9 @@ impl Provider {
                         ),
                     ));
                 }
+            }
+            if drive && let Some(centre) = snapshot.center_of(record) {
+                input::drive_move_to(centre, fast)?;
             }
             if modifiers.is_empty()
                 && count <= 1
@@ -245,6 +255,9 @@ impl Provider {
                 .verified_as(Verification::synthetic_input()));
         }
         let point = coordinate(params, "x", "y", &snapshot)?;
+        if drive {
+            input::drive_move_to(point, fast)?;
+        }
         let presses = self.press_at(point, button, count, &modifiers, &snapshot)?;
         self.sent_by(Road::PressAtPoint(presses));
         Ok(ActionMetadata::new(ActionPath::Synthetic).verified_as(Verification::synthetic_input()))
@@ -307,6 +320,14 @@ impl Provider {
         };
         if probe.read_only {
             return Err(not_settable());
+        }
+        let (drive, fast) = drive_flags(params);
+        if drive {
+            self.sent_by(Road::Raise);
+            desktop_windows::bring_to_front(&snapshot.window);
+            if let Some(centre) = snapshot.center_of(record) {
+                input::drive_move_to(centre, fast)?;
+            }
         }
         // A value the provider will not read (a password edit) is still
         // settable: as the helper does without a readable current value,
@@ -621,7 +642,12 @@ impl Provider {
                 coordinate(params, "toX", "toY", &snapshot)?,
             )
         };
-        input::drag(start, end)?;
+        let (drive, fast) = drive_flags(params);
+        if drive {
+            self.sent_by(Road::Raise);
+            desktop_windows::bring_to_front(&snapshot.window);
+        }
+        input::drag(start, end, drive, fast)?;
         self.sent_by(Road::Drag);
         Ok(ActionMetadata::new(ActionPath::Synthetic))
     }

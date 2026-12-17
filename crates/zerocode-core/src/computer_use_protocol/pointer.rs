@@ -45,13 +45,23 @@ pub const GLIDE_MIN_MS: u64 = 90;
 /// Longest glide duration in milliseconds for a smooth pointer reach.
 pub const GLIDE_MAX_MS: u64 = 320;
 
+/// Shortest glide duration in milliseconds for a fast (`--speed fast`) pointer reach.
+pub const FAST_GLIDE_MIN_MS: u64 = 24;
+
+/// Longest glide duration in milliseconds for a fast (`--speed fast`) pointer reach.
+pub const FAST_GLIDE_MAX_MS: u64 = 110;
+
 /// Reach distance in points at which glide duration saturates at
-/// [`GLIDE_MAX_MS`].
+/// [`GLIDE_MAX_MS`] (or [`FAST_GLIDE_MAX_MS`] in fast mode).
 pub const GLIDE_REFERENCE_DISTANCE_PT: f64 = 1200.0;
 
 /// Midpoint perpendicular bow of a human-like pointer arc, as a share of the
 /// chord distance.
 pub const HAND_ARC_SHARE: f64 = 0.08;
+
+/// Midpoint perpendicular bow of a fast (`--speed fast`) pointer arc, as a share
+/// of the chord distance.
+pub const FAST_HAND_ARC_SHARE: f64 = 0.04;
 
 /// Maximum midpoint perpendicular bow of a pointer arc, in points.
 pub const HAND_ARC_MAX_PT: f64 = 48.0;
@@ -70,23 +80,39 @@ pub fn minimum_jerk(u: f64) -> f64 {
     t * t * t * (10.0 + t * (-15.0 + 6.0 * t))
 }
 
-/// Duration in milliseconds for a smooth pointer glide from `from` to `to`.
+/// Duration in milliseconds for a smooth pointer glide from `from` to `to`,
+/// using the fast profile when `fast` is true.
 #[must_use]
-pub fn glide_duration_ms(from: (f64, f64), to: (f64, f64)) -> u64 {
+pub fn glide_duration_ms_with_speed(from: (f64, f64), to: (f64, f64), fast: bool) -> u64 {
     let dist = (to.0 - from.0).hypot(to.1 - from.1);
     if !dist.is_finite() || dist < GLIDE_ARRIVED_DISTANCE_PT {
         return 0;
     }
-    GLIDE_MIN_MS
-        + ((GLIDE_MAX_MS - GLIDE_MIN_MS) as f64
-            * (dist / GLIDE_REFERENCE_DISTANCE_PT).clamp(0.0, 1.0))
-        .round() as u64
+    let (min_ms, max_ms) = if fast {
+        (FAST_GLIDE_MIN_MS, FAST_GLIDE_MAX_MS)
+    } else {
+        (GLIDE_MIN_MS, GLIDE_MAX_MS)
+    };
+    min_ms
+        + ((max_ms - min_ms) as f64 * (dist / GLIDE_REFERENCE_DISTANCE_PT).clamp(0.0, 1.0)).round()
+            as u64
+}
+
+/// Duration in milliseconds for a smooth pointer glide from `from` to `to`.
+#[must_use]
+pub fn glide_duration_ms(from: (f64, f64), to: (f64, f64)) -> u64 {
+    glide_duration_ms_with_speed(from, to, false)
 }
 
 /// Waypoints along an asymmetric cubic-Bezier pointer path paced by
-/// [`minimum_jerk`], ending exactly on `to`.
+/// [`minimum_jerk`], ending exactly on `to`, using a tighter arc when `fast` is true.
 #[must_use]
-pub fn hand_points(from: (f64, f64), to: (f64, f64), count: usize) -> Vec<(f64, f64)> {
+pub fn hand_points_with_speed(
+    from: (f64, f64),
+    to: (f64, f64),
+    count: usize,
+    fast: bool,
+) -> Vec<(f64, f64)> {
     if count == 0 {
         return Vec::new();
     }
@@ -96,7 +122,12 @@ pub fn hand_points(from: (f64, f64), to: (f64, f64), count: usize) -> Vec<(f64, 
     if count == 1 || !dist.is_finite() || dist < HAND_ARC_MIN_DISTANCE_PT {
         return vec![to];
     }
-    let arc = (dist * HAND_ARC_SHARE).min(HAND_ARC_MAX_PT);
+    let arc_share = if fast {
+        FAST_HAND_ARC_SHARE
+    } else {
+        HAND_ARC_SHARE
+    };
+    let arc = (dist * arc_share).min(HAND_ARC_MAX_PT);
     let nx = -dy / dist;
     let ny = dx / dist;
     let c1 = (
@@ -122,6 +153,13 @@ pub fn hand_points(from: (f64, f64), to: (f64, f64), count: usize) -> Vec<(f64, 
             )
         })
         .collect()
+}
+
+/// Waypoints along an asymmetric cubic-Bezier pointer path paced by
+/// [`minimum_jerk`], ending exactly on `to`.
+#[must_use]
+pub fn hand_points(from: (f64, f64), to: (f64, f64), count: usize) -> Vec<(f64, f64)> {
+    hand_points_with_speed(from, to, count, false)
 }
 
 #[cfg(test)]

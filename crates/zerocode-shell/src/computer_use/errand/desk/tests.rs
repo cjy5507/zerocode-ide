@@ -2682,3 +2682,221 @@ fn a_look_that_came_back_with_nothing_says_which_of_four_reasons() {
     // Every row at once, so a misread names each row it misreads.
     assert_eq!(read, want);
 }
+
+#[test]
+fn walk_drive_glides_with_drive_flag_and_climbs_empty_tree_to_ocr_in_one_look() {
+    let sent = RefCell::new(Vec::<Vec<String>>::new());
+    let mut send = |_: RecipeTool, argv: &[String], _: &[String]| {
+        sent.borrow_mut().push(argv.to_vec());
+        match argv[0].as_str() {
+            "observe" if argv.iter().any(|word| word == "--ocr") => ok(&json!({
+                "ok": true,
+                "result": {
+                    "tree": { "text": "Play", "window": { "id": 9, "title": "Canvas", "width": 800, "height": 600 } },
+                    "marks": {
+                        "app": "CanvasApp",
+                        "lookId": "ocr-look-1",
+                        "perception": "accessibility+ocr",
+                        "items": [
+                            { "mark": 1, "role": "button", "label": "Play", "centerX": 120.0, "centerY": 80.0 }
+                        ]
+                    }
+                }
+            })
+            .to_string()),
+            "observe" => ok(&json!({
+                "ok": true,
+                "result": {
+                    "tree": { "window": { "id": 9, "title": "Canvas" } },
+                    "marks": { "unavailable": { "state": "skipped", "reason": "no_screenshot_flag" } }
+                }
+            })
+            .to_string()),
+            "activate" | "click" => ok("{}"),
+            _ => refused(),
+        }
+    };
+    let mut world = GoalWorld::new(
+        &mut send,
+        Aim::App {
+            name: "CanvasApp".into(),
+        },
+        Seen::default(),
+        None,
+        60_000,
+        0,
+    )
+    .background(true)
+    .drive(true)
+    .speed(Some("fast".into()));
+
+    let screen = world
+        .look()
+        .expect("empty tree climbs to OCR within the same look call");
+    assert_eq!(screen.items.len(), 1);
+    assert!(world.press(1));
+    assert!(world.press(1));
+    drop(world);
+
+    let sent = sent.borrow();
+    assert_eq!(
+        sent.len(),
+        5,
+        "observe -> observe --ocr -> activate -> click -> click: {sent:?}"
+    );
+    assert!(!sent[0].iter().any(|w| w == "--ocr" || w == "--background"));
+    assert!(sent[1].iter().any(|w| w == "--ocr"));
+    assert_eq!(
+        sent[2],
+        vec!["activate", "--app", "CanvasApp", "--foreground", "--json"]
+    );
+    assert!(sent[3].iter().any(|w| w == "--drive"));
+    assert!(sent[3].windows(2).any(|pair| pair == ["--speed", "fast"]));
+    assert!(!sent[3].iter().any(|w| w == "--background"));
+    assert_eq!(
+        sent[4][0], "click",
+        "activate runs only once per drive walk"
+    );
+}
+
+#[test]
+fn search_field_type_into_chains_return_in_same_step_and_never_on_confirm_words() {
+    let search_look = |role: &str, label: &str| {
+        json!({
+            "tree": {"text": label, "window": {"id": 7, "title": "Browser", "width": 800, "height": 600}},
+            "marks": {
+                "lookId": "search-look", "app": "Browser", "documentEpoch": "[42,7]",
+                "items": [{"mark": 1, "role": role, "label": label, "centerX": 140, "centerY": 80}],
+                "fields": [{"mark": 1, "kind": "text", "secret": false, "label": label,
+                    "value": "", "placeholder": "검색어 입력", "near": "Header", "identity": [3, "field", "Search"]}]
+            }
+        })
+        .to_string()
+    };
+
+    // Safe search field chains Return immediately in the same type_into step.
+    let calls = RefCell::new(Vec::<Vec<String>>::new());
+    let look_json = search_look("AXSearchField", "검색");
+    let mut send = |_: RecipeTool, argv: &[String], _: &[String]| {
+        calls.borrow_mut().push(argv.to_vec());
+        match argv[0].as_str() {
+            "observe" => ok(&look_json),
+            "set-value" => ok(r#"{"action":{"verification":{"state":"verified"}}}"#),
+            "activate" | "press-key" => ok("{}"),
+            _ => refused(),
+        }
+    };
+    let (pen, _, _) = Pen::writing("여성 반지갑");
+    let mut world = GoalWorld::new(
+        &mut send,
+        Aim::App {
+            name: "Browser".into(),
+        },
+        Seen::default(),
+        None,
+        60_000,
+        0,
+    )
+    .drive(true)
+    .speed(Some("fast".into()))
+    .writing(Box::new(pen))
+    .remembering(memory());
+    world.look().unwrap();
+    assert!(matches!(
+        world.type_into(1, "여성 반지갑 검색"),
+        Typed::Entered { .. }
+    ));
+    drop(world);
+    let sent = calls.borrow();
+    assert_eq!(
+        sent.len(),
+        4,
+        "observe -> activate -> set-value -> press-key Return: {sent:?}"
+    );
+    assert_eq!(sent[1][0], "activate");
+    assert_eq!(sent[2][0], "set-value");
+    assert!(sent[2].iter().any(|w| w == "--drive"));
+    assert!(sent[2].windows(2).any(|pair| pair == ["--speed", "fast"]));
+    assert_eq!(
+        sent[3],
+        vec![
+            "press-key",
+            "--app",
+            "Browser",
+            "--key",
+            "Return",
+            "--no-screenshot",
+            "--json",
+            "--drive"
+        ]
+    );
+
+    // Confirm words (payment/transfer/delete) must never auto-submit.
+    let guarded_calls = RefCell::new(Vec::<Vec<String>>::new());
+    let guarded_look = search_look("AXTextField", "검색");
+    let mut guarded_send = |_: RecipeTool, argv: &[String], _: &[String]| {
+        guarded_calls.borrow_mut().push(argv.to_vec());
+        match argv[0].as_str() {
+            "observe" => ok(&guarded_look),
+            "set-value" => ok(r#"{"action":{"verification":{"state":"verified"}}}"#),
+            "activate" => ok("{}"),
+            _ => refused(),
+        }
+    };
+    let (pen, _, _) = Pen::writing("card");
+    let mut world = GoalWorld::new(
+        &mut guarded_send,
+        Aim::App {
+            name: "Browser".into(),
+        },
+        Seen::default(),
+        None,
+        60_000,
+        0,
+    )
+    .drive(true)
+    .writing(Box::new(pen))
+    .remembering(memory());
+    world.look().unwrap();
+    assert!(matches!(
+        world.type_into(1, "결제 검색"),
+        Typed::Entered { .. }
+    ));
+    drop(world);
+    assert!(
+        !guarded_calls
+            .borrow()
+            .iter()
+            .any(|argv| argv[0] == "press-key"),
+        "confirm words must never auto-submit: {:?}",
+        guarded_calls.borrow()
+    );
+
+    // Direct helper coverage for empty, multiline, and role/label combinations.
+    let search_item = json!({"role": "AXTextField", "label": "Search products"});
+    assert!(is_safe_search_autosubmit(
+        &search_item,
+        "Find sneakers",
+        "sneakers"
+    ));
+    assert!(!is_safe_search_autosubmit(
+        &search_item,
+        "Find sneakers",
+        "   "
+    ));
+    assert!(!is_safe_search_autosubmit(
+        &search_item,
+        "Find sneakers",
+        "line1\nline2"
+    ));
+    assert!(!is_safe_search_autosubmit(
+        &search_item,
+        "Delete account",
+        "sneakers"
+    ));
+    assert!(!is_safe_search_autosubmit(
+        &json!({"role": "AXTextField", "label": "Nickname"}),
+        "Search sneakers",
+        "sneakers"
+    ));
+}

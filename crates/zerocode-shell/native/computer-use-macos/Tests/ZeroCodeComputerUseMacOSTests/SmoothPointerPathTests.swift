@@ -75,4 +75,25 @@ final class SmoothPointerPathTests: XCTestCase {
         XCTAssertGreaterThan(midStep, firstStep * 2)
         XCTAssertGreaterThan(midStep, lastStep * 2)
     }
+
+    func testFastProfileBoundsDurationAndTightensArc() {
+        XCTAssertEqual(SmoothPointerPath.glideSeconds(distance: 0, fast: true), SmoothPointerPath.fastMinimumSeconds)
+        let mid = SmoothPointerPath.glideSeconds(distance: 72, fast: true)
+        XCTAssertGreaterThan(mid, SmoothPointerPath.fastMinimumSeconds)
+        XCTAssertLessThan(mid, SmoothPointerPath.fastMaximumSeconds)
+        XCTAssertEqual(SmoothPointerPath.glideSeconds(distance: 5_000, fast: true), SmoothPointerPath.fastMaximumSeconds)
+
+        let start = SmoothPointerPath.Point(x: 0, y: 0)
+        let end = SmoothPointerPath.Point(x: 500, y: 0)
+        let fastArc = SmoothPointerPath.handPoints(from: start, to: end, count: 20, fast: true)
+        let humanArc = SmoothPointerPath.handPoints(from: start, to: end, count: 20, fast: false)
+        XCTAssertEqual(fastArc.last, end)
+        XCTAssertEqual(fastArc[9].y, 20, accuracy: 0.001)
+        XCTAssertLessThan(fastArc[9].y, humanArc[9].y)
+
+        let fastWaypoints = SmoothPointerPath.waypoints(from: start, to: end, fast: true)
+        let humanWaypoints = SmoothPointerPath.waypoints(from: start, to: end, fast: false)
+        XCTAssertEqual(fastWaypoints.last, end)
+        XCTAssertLessThan(fastWaypoints.count, humanWaypoints.count)
+    }
 }

@@ -1010,6 +1010,8 @@ pub const EYE_IDLE_STOP_MS: u64 = 30_000;
 pub const EYE_FIRST_FRAME_MS: u64 = 2_000;
 /// What `watch` waits for: the first repaint, or the screen going still.
 pub const WATCH_UNTIL: &[&str] = &["change", "quiet"];
+/// Valid `--speed` profiles for foreground `--drive` cursor motion.
+pub const DRIVE_SPEED_VALUES: &[&str] = &["human", "fast"];
 /// How often the window reads a live reflex run's receipts, and with them its
 /// status (t-9205). An empirical poll: at 200 actions a minute a second holds
 /// about seven leaves against the helper's queue of
@@ -4483,6 +4485,7 @@ fn parse_flags(
         ("sheet", "sheet"),
         ("table", "table"),
         ("range", "range"),
+        ("speed", "speed"),
     ] {
         if let Some(value) = optional_string_allowing_empty(&flags, flag)? {
             params.insert(key.into(), Value::String(value));
@@ -4773,6 +4776,8 @@ pub(crate) fn allowed(method: ComputerMethod) -> &'static [&'static str] {
         ComputerMethod::GetAppState => OBSERVE,
         ComputerMethod::Click => &[
             "background",
+            "drive",
+            "speed",
             "json",
             "app",
             "worktree",
@@ -4815,6 +4820,7 @@ pub(crate) fn allowed(method: ComputerMethod) -> &'static [&'static str] {
         ],
         ComputerMethod::Scroll => &[
             "background",
+            "drive",
             "json",
             "app",
             "worktree",
@@ -4831,6 +4837,8 @@ pub(crate) fn allowed(method: ComputerMethod) -> &'static [&'static str] {
             WINDOW_FRAME_FLAG,
         ],
         ComputerMethod::Drag => &[
+            "drive",
+            "speed",
             "json",
             "app",
             "worktree",
@@ -4849,6 +4857,7 @@ pub(crate) fn allowed(method: ComputerMethod) -> &'static [&'static str] {
         ],
         ComputerMethod::TypeText | ComputerMethod::PasteText => &[
             "background",
+            "drive",
             "json",
             "app",
             "worktree",
@@ -4861,6 +4870,7 @@ pub(crate) fn allowed(method: ComputerMethod) -> &'static [&'static str] {
         ],
         ComputerMethod::PressKey | ComputerMethod::Hotkey => &[
             "background",
+            "drive",
             "json",
             "app",
             "worktree",
@@ -4874,6 +4884,8 @@ pub(crate) fn allowed(method: ComputerMethod) -> &'static [&'static str] {
         ],
         ComputerMethod::SetValue => &[
             "background",
+            "drive",
+            "speed",
             "json",
             "app",
             "worktree",
@@ -4889,7 +4901,7 @@ pub(crate) fn allowed(method: ComputerMethod) -> &'static [&'static str] {
         ],
         ComputerMethod::Screenshot => &["json", "display", "region", "full-res", "viewer"],
         ComputerMethod::Zoom => &["json", "display", "region"],
-        ComputerMethod::MouseMove => &["json", "x", "y", "steps", "instant", "drive"],
+        ComputerMethod::MouseMove => &["json", "x", "y", "steps", "instant", "drive", "speed"],
         ComputerMethod::MouseClick => &[
             "json",
             "x",
@@ -4899,6 +4911,7 @@ pub(crate) fn allowed(method: ComputerMethod) -> &'static [&'static str] {
             "modifiers",
             "instant",
             "drive",
+            "speed",
             "allow-self",
             "confirming",
         ],
@@ -4911,6 +4924,7 @@ pub(crate) fn allowed(method: ComputerMethod) -> &'static [&'static str] {
             "steps",
             "instant",
             "drive",
+            "speed",
             "allow-self",
             "confirming",
         ],
@@ -5016,14 +5030,20 @@ pub(crate) fn allowed(method: ComputerMethod) -> &'static [&'static str] {
         ComputerMethod::SoundRead => &["json", "after"],
         ComputerMethod::SoundWait => &["json", "label", "min-confidence", "timeout-ms", "after"],
         ComputerMethod::Watch => &["json", "until", "timeout-ms", "display"],
-        ComputerMethod::Batch | ComputerMethod::Parallel
+        ComputerMethod::Batch if crate::computer_use_protocol::execution::HAS_BACKGROUND_ROAD => {
+            &["json", BATCH_COMMANDS_FLAG, "background", "drive"]
+        }
+        ComputerMethod::Batch => &["json", BATCH_COMMANDS_FLAG, "drive"],
+        ComputerMethod::Parallel
             if crate::computer_use_protocol::execution::HAS_BACKGROUND_ROAD =>
         {
             &["json", BATCH_COMMANDS_FLAG, "background"]
         }
-        ComputerMethod::Batch | ComputerMethod::Parallel => &["json", BATCH_COMMANDS_FLAG],
+        ComputerMethod::Parallel => &["json", BATCH_COMMANDS_FLAG],
         ComputerMethod::Walk => &[
             "background",
+            "drive",
+            "speed",
             "json",
             "goal",
             "app",
@@ -5115,6 +5135,14 @@ fn validate(
         ));
     }
     let has = |key: &str| params.contains_key(key);
+    if has("drive") && params.get("background") == Some(&Value::Bool(true)) {
+        return Err("--drive and --background cannot go together".into());
+    }
+    if let Some(speed) = params.get("speed").and_then(Value::as_str)
+        && !DRIVE_SPEED_VALUES.contains(&speed)
+    {
+        return Err("--speed must be human or fast".into());
+    }
     if has("windowId") && has("windowIndex") {
         return Err("use either --window-id or --window-index, not both".into());
     }
@@ -11531,6 +11559,98 @@ mod tests {
         assert_eq!(drag_drive.params.get("drive"), Some(&Value::Bool(true)));
 
         assert!(parse_command(&words(&["key", "--key", "a", "--drive"])).is_err());
+    }
+
+    #[test]
+    fn drive_and_speed_flags_work_on_app_verbs_batch_and_walk_and_reject_conflicts() {
+        let click_drive = parse_command(&words(&[
+            "click", "--app", "Safari", "--label", "Search", "--drive", "--speed", "fast",
+        ]))
+        .expect("click --drive --speed fast parses");
+        assert_eq!(click_drive.params.get("drive"), Some(&Value::Bool(true)));
+        assert_eq!(click_drive.params.get("speed"), Some(&json!("fast")));
+
+        let set_val = parse_command(&words(&[
+            "set-value",
+            "--app",
+            "Safari",
+            "--element-index",
+            "2",
+            "--value",
+            "hello",
+            "--drive",
+            "--speed",
+            "human",
+        ]))
+        .expect("set-value --drive --speed human parses");
+        assert_eq!(set_val.params.get("drive"), Some(&Value::Bool(true)));
+        assert_eq!(set_val.params.get("speed"), Some(&json!("human")));
+
+        let type_drive = parse_command(&words(&[
+            "type-text",
+            "--app",
+            "Safari",
+            "--text",
+            "hello",
+            "--drive",
+        ]))
+        .expect("type-text --drive parses");
+        assert_eq!(type_drive.params.get("drive"), Some(&Value::Bool(true)));
+
+        let key_drive = parse_command(&words(&[
+            "press-key",
+            "--app",
+            "Safari",
+            "--key",
+            "Return",
+            "--drive",
+        ]))
+        .expect("press-key --drive parses");
+        assert_eq!(key_drive.params.get("drive"), Some(&Value::Bool(true)));
+
+        let batch_drive = parse_command(&words(&[
+            "batch",
+            "--drive",
+            "--commands",
+            r#"[["click","--app","Safari","--label","Search","--drive"]]"#,
+        ]))
+        .expect("batch --drive parses");
+        assert_eq!(batch_drive.params.get("drive"), Some(&Value::Bool(true)));
+
+        let walk_drive = parse_command(&words(&[
+            "walk",
+            "--app",
+            "Safari",
+            "--goal",
+            "Search items",
+            "--drive",
+            "--speed",
+            "fast",
+        ]))
+        .expect("walk --drive --speed fast parses");
+        assert_eq!(walk_drive.params.get("drive"), Some(&Value::Bool(true)));
+        assert_eq!(walk_drive.params.get("speed"), Some(&json!("fast")));
+
+        assert!(
+            parse_command(&words(&[
+                "click",
+                "--app",
+                "Safari",
+                "--label",
+                "Search",
+                "--drive",
+                "--background",
+            ]))
+            .unwrap_err()
+            .contains("--drive and --background cannot go together")
+        );
+        assert!(
+            parse_command(&words(&[
+                "click", "--app", "Safari", "--label", "Search", "--drive", "--speed", "turbo",
+            ]))
+            .unwrap_err()
+            .contains("--speed must be human or fast")
+        );
     }
 
     /// t-37883: a control on a window with no tree is named by the words its

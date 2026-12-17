@@ -134,6 +134,38 @@ pub(super) fn move_to(x: f64, y: f64) -> Result<(), ProviderError> {
     send(&[absolute_move(x, y)]).map_err(InputRefusal::into_error)
 }
 
+/// Current desktop cursor position in physical screen pixels.
+pub(super) fn cursor_position() -> Option<(f64, f64)> {
+    let mut point = windows::Win32::Foundation::POINT::default();
+    // SAFETY: `point` outlives the call and is the struct the API fills.
+    unsafe { windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut point) }.ok()?;
+    Some((f64::from(point.x), f64::from(point.y)))
+}
+
+/// Smooth minimum-jerk cubic-Bezier glide for `--drive` mode, leaving the
+/// pointer at `to` without snapping back.
+pub(super) fn drive_move_to(to: (f64, f64), fast: bool) -> Result<(), ProviderError> {
+    let Some(from) = cursor_position() else {
+        return move_to(to.0, to.1);
+    };
+    let duration_ms =
+        zerocode_core::computer_use_protocol::pointer::glide_duration_ms_with_speed(from, to, fast);
+    if duration_ms == 0 {
+        return move_to(to.0, to.1);
+    }
+    let step_ms = 8u64;
+    let steps = usize::try_from(duration_ms.div_ceil(step_ms))
+        .unwrap_or(1)
+        .max(1);
+    for (px, py) in
+        zerocode_core::computer_use_protocol::pointer::hand_points_with_speed(from, to, steps, fast)
+    {
+        move_to(px, py)?;
+        std::thread::sleep(std::time::Duration::from_millis(step_ms));
+    }
+    Ok(())
+}
+
 fn button_flags(button: MouseButton, down: bool) -> MOUSE_EVENT_FLAGS {
     match (button, down) {
         (MouseButton::Left, true) => MOUSEEVENTF_LEFTDOWN,
@@ -363,18 +395,43 @@ pub(super) fn scroll(
     send(&[mouse_input(0, 0, delta, flags)]).map_err(InputRefusal::into_error)
 }
 
-/// `drag`: press at the start, ten smoothly curved moves, release at the end.
+/// `drag`: press at the start, smoothly curved moves, release at the end.
+/// In `--drive` mode, glides smoothly to `from`, paces the drag by the chosen
+/// speed profile, and leaves the cursor at `to` without snapping back.
 /// A refusal after the press releases the button before it is reported.
-pub(super) fn drag(from: (f64, f64), to: (f64, f64)) -> Result<(), ProviderError> {
-    move_to(from.0, from.1)?;
+pub(super) fn drag(
+    from: (f64, f64),
+    to: (f64, f64),
+    drive: bool,
+    fast: bool,
+) -> Result<(), ProviderError> {
+    if drive {
+        drive_move_to(from, fast)?;
+    } else {
+        move_to(from.0, from.1)?;
+    }
     button(MouseButton::Left, true)?;
-    let moved = zerocode_core::computer_use_protocol::pointer::hand_points(from, to, 10)
-        .into_iter()
-        .try_for_each(|(px, py)| {
-            move_to(px, py)?;
-            std::thread::sleep(std::time::Duration::from_millis(15));
-            Ok::<(), ProviderError>(())
-        });
+    let step_ms = if drive { 8u64 } else { 15u64 };
+    let steps = if drive {
+        let duration_ms =
+            zerocode_core::computer_use_protocol::pointer::glide_duration_ms_with_speed(
+                from, to, fast,
+            );
+        usize::try_from(duration_ms.div_ceil(step_ms))
+            .unwrap_or(10)
+            .max(10)
+    } else {
+        10
+    };
+    let moved = zerocode_core::computer_use_protocol::pointer::hand_points_with_speed(
+        from, to, steps, fast,
+    )
+    .into_iter()
+    .try_for_each(|(px, py)| {
+        move_to(px, py)?;
+        std::thread::sleep(std::time::Duration::from_millis(step_ms));
+        Ok::<(), ProviderError>(())
+    });
     let released = button(MouseButton::Left, false);
     moved.and(released)
 }

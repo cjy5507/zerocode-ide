@@ -5456,8 +5456,13 @@ pub(super) fn run_goal(
             "request deadline elapsed or caller disconnected before walk began; nothing was sent",
         );
     }
+    // Start warming the value-writer connection before the first look so setup
+    // overlaps with observation and the first judgment call.
+    computer_use::errand::value::ValueWriter::warm(&writer);
     let mut world = desk::GoalWorld::new(&mut road, aim, page, word("until"), live_deadline_ms, 0)
         .background(command.params.get("background") == Some(&serde_json::Value::Bool(true)))
+        .drive(command.params.get("drive") == Some(&serde_json::Value::Bool(true)))
+        .speed(word("speed"))
         .may_borrow_desktop(
             command.params.get("mayBorrowDesktop") == Some(&serde_json::Value::Bool(true)),
         )

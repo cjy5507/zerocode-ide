@@ -110,3 +110,45 @@ fn hand_points_bows_sideways_lands_on_target_and_follows_minimum_jerk_speed() {
         "expected bell-shaped speed: first={first_step}, middle={middle_step}, last={last_step}"
     );
 }
+
+#[test]
+fn fast_speed_profile_uses_tighter_duration_and_arc_with_minimum_jerk_velocity() {
+    assert_eq!(
+        glide_duration_ms_with_speed((0.0, 0.0), (0.5, 0.0), true),
+        FAST_GLIDE_MIN_MS
+    );
+    let mid_ms = glide_duration_ms_with_speed((0.0, 0.0), (600.0, 0.0), true);
+    assert!((FAST_GLIDE_MIN_MS..=FAST_GLIDE_MAX_MS).contains(&mid_ms));
+    assert!(mid_ms > FAST_GLIDE_MIN_MS && mid_ms < FAST_GLIDE_MAX_MS);
+    assert_eq!(
+        glide_duration_ms_with_speed((0.0, 0.0), (GLIDE_REFERENCE_DISTANCE_PT, 0.0), true),
+        FAST_GLIDE_MAX_MS
+    );
+    assert_eq!(
+        glide_duration_ms_with_speed((0.0, 0.0), (4000.0, 0.0), true),
+        FAST_GLIDE_MAX_MS
+    );
+
+    let from = (0.0, 0.0);
+    let to = (500.0, 0.0);
+    let fast_points = hand_points_with_speed(from, to, 20, true);
+    let human_points = hand_points_with_speed(from, to, 20, false);
+    assert_eq!(fast_points.len(), 20);
+    assert_eq!(*fast_points.last().unwrap(), to);
+    assert!((fast_points[9].0 - 250.0).abs() < 1e-9);
+    assert!(
+        (fast_points[9].1 - 20.0).abs() < 1e-9,
+        "fast mid.y = {}",
+        fast_points[9].1
+    );
+    assert!(fast_points[9].1 < human_points[9].1);
+
+    let step_distance = |a: (f64, f64), b: (f64, f64)| (b.0 - a.0).hypot(b.1 - a.1);
+    let first_step = step_distance(from, fast_points[0]);
+    let middle_step = step_distance(fast_points[9], fast_points[10]);
+    let last_step = step_distance(fast_points[18], fast_points[19]);
+    assert!(
+        middle_step > first_step && middle_step > last_step,
+        "expected bell-shaped speed in fast mode: first={first_step}, middle={middle_step}, last={last_step}"
+    );
+}

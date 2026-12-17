@@ -34,6 +34,9 @@ public enum SmoothPointerPath {
     public static let bezierSecondArcMultiplier = 8.0 / 3.0 - 1.6
     public static let defaultDriveStepSeconds = 0.008
     public static let defaultDriveBow = 0.08
+    public static let fastMinimumSeconds: Double = 0.024
+    public static let fastMaximumSeconds: Double = 0.110
+    public static let fastArcShare: Double = 0.04
 
     /// A hand's reach to `end`: the minimum-jerk pace (fast off the mark,
     /// settling smoothly on the point, the standard model of a person's arm)
@@ -70,21 +73,28 @@ public enum SmoothPointerPath {
         }
     }
 
+    /// A hand's reach to `end` selecting the default or fast arc bow.
+    public static func handPoints(from start: Point, to end: Point, count: Int, fast: Bool = false) -> [Point] {
+        handPoints(from: start, to: end, steps: count, bow: fast ? fastArcShare : defaultDriveBow)
+    }
+
     /// Waypoints for a continuous foreground `--drive` glide sized by
-    /// `glideSeconds(distance:)`.
+    /// `glideSeconds(distance:fast:)`.
     public static func waypoints(
         from start: Point,
         to end: Point,
         stepIntervalSeconds: Double = defaultDriveStepSeconds,
-        bow: Double = defaultDriveBow
+        bow: Double? = nil,
+        fast: Bool = false
     ) -> [Point] {
         let dx = end.x - start.x
         let dy = end.y - start.y
         let distance = (dx * dx + dy * dy).squareRoot()
         if distance < arrivedPoints { return [end] }
-        let duration = glideSeconds(distance: distance)
+        let duration = glideSeconds(distance: distance, fast: fast)
         let stepCount = max(1, Int(ceil(duration / max(0.001, stepIntervalSeconds))))
-        return handPoints(from: start, to: end, steps: stepCount, bow: bow)
+        let effectiveBow = bow ?? (fast ? fastArcShare : defaultDriveBow)
+        return handPoints(from: start, to: end, steps: stepCount, bow: effectiveBow)
     }
 
     /// The minimum-jerk share of the way at `fraction` of the time.
@@ -98,11 +108,23 @@ public enum SmoothPointerPath {
 
     /// How long a hand takes to reach a point `distance` points away: longer
     /// for a longer reach, by less and less (Fitts), within agent-desktop's
-    /// 90-320 ms travel. The drawn pointer takes this long; the act does not
-    /// wait for it (`PointerArrival`).
-    public static func glideSeconds(distance: Double) -> Double {
-        let reach = minGlideSeconds + glideSecondsPerDoubling * log2(1 + max(0, distance) / glideTargetPoints)
-        return min(maxGlideSeconds, reach)
+    /// 90-320 ms travel (or 24-110 ms when `fast` is true). The drawn pointer
+    /// takes this long; the act does not wait for it (`PointerArrival`).
+    public static func glideSeconds(distance: Double, fast: Bool = false) -> Double {
+        let minSeconds = fast ? fastMinimumSeconds : minGlideSeconds
+        let maxSeconds = fast ? fastMaximumSeconds : maxGlideSeconds
+        let perDoubling = fast ? (glideSecondsPerDoubling * 0.4) : glideSecondsPerDoubling
+        let reach = minSeconds + perDoubling * log2(1 + max(0, distance) / glideTargetPoints)
+        return min(maxSeconds, reach)
+    }
+
+    /// Point-to-point overload for `glideSeconds(distance:fast:)`.
+    public static func glideSeconds(from start: Point, to end: Point, fast: Bool = false) -> Double {
+        let dx = end.x - start.x
+        let dy = end.y - start.y
+        let distance = (dx * dx + dy * dy).squareRoot()
+        if distance < arrivedPoints { return 0 }
+        return glideSeconds(distance: distance, fast: fast)
     }
 
     public static let minGlideSeconds = 0.09
