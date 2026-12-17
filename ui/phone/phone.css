@@ -548,6 +548,22 @@ body {
   background: transparent;
 }
 
+/* Dot: the work view's motion, shape and rhythm, one value each, the same
+ * in dark and light. Its colours follow the theme in `.work-mode` below. */
+:root {
+  --dot-ease: cubic-bezier(0.22, 1, 0.36, 1);
+  --dot-sheet-in: 220ms;
+  --dot-sheet-rise: 16px;
+  --dot-arrive: 180ms;
+  --dot-breath: 1.8s;
+  --dot-mark: 0.5em;
+  --dot-chip: 32px;
+  --dot-chip-icon: 16px;
+  --dot-pill-pad-x: 12px;
+  --dot-pill-font: 500 13px / 18px var(--font-ui);
+  --dot-line-height: 1.66;
+}
+
 /* The work view reads on a warm surface of its own, dark and light; the
  * window's tokens stay as they are. Its roles are re-pointed here, so every
  * rule below and every sheet it opens wears the same surface. */
@@ -576,13 +592,19 @@ body {
   --work-gap: var(--space-4);
   --work-keyline: var(--rule-width) solid var(--edge-rule);
   --work-panel: var(--surface-raised);
-  --work-text: 400 15px / 1.65 var(--font-ui);
+  --work-text: 400 15px / var(--dot-line-height) var(--font-ui);
   --work-max: 560px;
   /* The one filled action: warm monochrome; colour is kept for signals. */
   --work-fill: #eceae4;
   --work-on-fill: #141413;
   --work-fill-off: #2e2d2a;
   --work-on-fill-off: #706d66;
+  /* A quiet chip, the live tail's mark, and a switch in the same monochrome. */
+  --dot-chip-bg: rgb(255 255 255 / 7%);
+  --dot-chip-bg-strong: rgb(255 255 255 / 14%);
+  --dot-ink: #eceae4;
+  --dot-switch-off: #3a3935;
+  --dot-switch-thumb: #eceae4;
   -webkit-user-select: none;
   user-select: none;
   -webkit-touch-callout: none;
@@ -597,7 +619,7 @@ body {
 }
 
 [data-theme="light"] .work-mode {
-  --surface-abyss: #f5f4ef;
+  --surface-abyss: #f7f5f0;
   --surface-deck: #ffffff;
   --surface-raised: #ffffff;
   --surface-well: #eae8e0;
@@ -618,6 +640,11 @@ body {
   --signal-ready-ink: #1F5B3A;
   --diff-del-surface: rgba(180, 62, 54, 0.09);
   --signal-halt-ink: #9A2F28;
+  --dot-chip-bg: rgb(28 25 23 / 6%);
+  --dot-chip-bg-strong: rgb(28 25 23 / 12%);
+  --dot-ink: #1c1917;
+  --dot-switch-off: #d6d3cb;
+  --dot-switch-thumb: #ffffff;
 }
 
 .work-mode :where(p, h2, h3, pre, ul, ol, blockquote) { margin: 0; }
@@ -1027,6 +1054,25 @@ body.work-mode:has(:is(.work-detail, .work-private)) .phone-machine { display: n
 }
 .work-log > *, .work-prose > * { min-width: 0; max-width: 100%; box-sizing: border-box; }
 .work-prose { display: grid; gap: 10px; min-width: 0; }
+/* A block new to a stream fades in once; the live tail breathes a dot
+   after its last word while the reply is still being written. Opacity and
+   scale only: nothing around it moves. */
+.work-arrive { animation: dot-arrive var(--dot-arrive) ease-out; }
+@keyframes dot-arrive { from { opacity: 0; } }
+.work-streaming > :is(p, h3):last-child::after,
+.work-streaming > blockquote:last-child > p::after,
+.work-streaming > :is(ul, ol):last-child > li:last-child::after {
+  content: "";
+  display: inline-block;
+  width: var(--dot-mark);
+  height: var(--dot-mark);
+  margin-inline-start: 0.3em;
+  border-radius: 50%;
+  background: var(--dot-ink);
+  vertical-align: 0.05em;
+  animation: dot-breathe var(--dot-breath) ease-in-out infinite;
+}
+@keyframes dot-breathe { 0%, 100% { opacity: 0.35; transform: scale(0.8); } 50% { opacity: 1; transform: scale(1); } }
 .work-md-h { font: var(--type-heading-16); }
 .work-md-list { display: grid; gap: var(--space-1); padding-inline-start: 1.4em; }
 .work-md-quote { padding-inline-start: var(--space-3); border-inline-start: 3px solid var(--edge-rule); color: var(--ink-mist); }
@@ -1240,6 +1286,28 @@ body.work-mode:has(:is(.work-detail, .work-private)) .phone-machine { display: n
 .work-live-voice { border-radius: var(--radius-pill); background: var(--work-fill); color: var(--work-on-fill); }
 .work-live-voice[aria-pressed="true"] { background: var(--signal-you-solid); color: var(--ink-on-solid); }
 .work-private .work-editor { margin-block: var(--space-2); }
+/* Model · effort: a compact chip over the composer, drawn inside a 44px
+   target; a long name ends in an ellipsis rather than widening the page. */
+.work-mode .work-options {
+  position: relative;
+  isolation: isolate;
+  align-self: flex-start;
+  max-width: 100%;
+  padding-inline: var(--dot-pill-pad-x);
+  gap: var(--space-1);
+  color: var(--ink-mist);
+  font: var(--dot-pill-font);
+  --work-icon: var(--dot-chip-icon);
+}
+.work-options::before {
+  content: "";
+  position: absolute;
+  inset: calc((var(--work-hit) - var(--dot-chip)) / 2) 0;
+  z-index: -1;
+  border-radius: var(--radius-pill);
+  background: var(--dot-chip-bg);
+}
+.work-options-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .work-attachment img { max-width: 40%; max-height: 12vh; object-fit: contain; border-radius: var(--radius); }
 .work-choice[role="switch"]::after {
   content: "";
@@ -1249,11 +1317,13 @@ body.work-mode:has(:is(.work-detail, .work-private)) .phone-machine { display: n
   height: var(--space-5);
   border-radius: var(--radius-pill);
   background: radial-gradient(circle at var(--knob, var(--space-3)) center,
-    var(--ink-on-solid) var(--space-2), transparent calc(var(--space-2) + var(--rule-width))) var(--ink-mist);
+    var(--knob-ink, var(--dot-switch-thumb)) var(--space-2), transparent calc(var(--space-2) + var(--rule-width)))
+    var(--dot-switch-off);
 }
 .work-choice[aria-checked="true"]::after {
   --knob: calc(100% - var(--space-3));
-  background-color: var(--signal-you-solid);
+  --knob-ink: var(--work-on-fill);
+  background-color: var(--work-fill);
 }
 .work-private .work-log { display: flex; flex-direction: column; }
 .work-private .work-log > * { flex: none; }
@@ -1333,6 +1403,27 @@ body.work-mode:has(:is(.work-detail, .work-private)) .phone-machine { display: n
   background: var(--surface-deck);
 }
 .work-sheet::backdrop { background: color-mix(in srgb, var(--surface-abyss) 60%, transparent); }
+.work-sheet[open] { animation: dot-sheet-in var(--dot-sheet-in) var(--dot-ease); }
+@keyframes dot-sheet-in { from { opacity: 0; transform: translateY(var(--dot-sheet-rise)); } }
+/* The close is a small round ghost, its × centred; its 44px target stays,
+   the circle drawn inside it lines up with the sheet's edge. */
+.work-sheet > .work-line > .work-icon:last-child {
+  position: relative;
+  isolation: isolate;
+  justify-content: center;
+  margin-inline-end: calc((var(--dot-chip) - var(--work-hit)) / 2);
+  --work-icon: var(--dot-chip-icon);
+}
+.work-sheet > .work-line > .work-icon:last-child::before {
+  content: "";
+  position: absolute;
+  inset: calc((var(--work-hit) - var(--dot-chip)) / 2);
+  z-index: -1;
+  border-radius: 50%;
+  background: var(--dot-chip-bg);
+}
+.work-sheet > .work-line > .work-icon:last-child:focus-visible { outline: none; }
+.work-sheet > .work-line > .work-icon:last-child:focus-visible::before { background: var(--dot-chip-bg-strong); }
 .work-sheet h2, .work-number { font: var(--type-heading-20); }
 .work-sheet textarea { resize: vertical; }
 .work-sheet .work-sub { margin-block: var(--space-2); }

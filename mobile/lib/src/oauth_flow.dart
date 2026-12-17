@@ -195,6 +195,7 @@ class OAuthCredential {
     this.clientSecret,
     this.scopes = const [],
     this.model,
+    this.effort,
     this.accountId,
     this.project,
   });
@@ -212,6 +213,10 @@ class OAuthCredential {
   final String? clientSecret;
   final List<String> scopes;
   final String? model;
+
+  /// How hard the model thinks: `low`, `medium`, `high`, `xhigh`, or `auto`
+  /// (or none) for what the phone asked before it could choose.
+  final String? effort;
 
   /// The ChatGPT account, sent as `chatgpt-account-id`.
   final String? accountId;
@@ -234,6 +239,7 @@ class OAuthCredential {
     String? refreshToken,
     int? expiresAtMs,
     String? model,
+    String? effort,
     String? project,
   }) => OAuthCredential(
     provider: provider,
@@ -244,6 +250,7 @@ class OAuthCredential {
     clientSecret: clientSecret,
     scopes: scopes,
     model: model ?? this.model,
+    effort: effort ?? this.effort,
     accountId: accountId,
     project: project ?? this.project,
   );
@@ -256,6 +263,7 @@ class OAuthCredential {
     'clientSecret': ?clientSecret,
     if (scopes.isNotEmpty) 'scopes': scopes,
     'model': ?model,
+    'effort': ?effort,
     'accountId': ?accountId,
     'project': ?project,
   };
@@ -277,6 +285,7 @@ class OAuthCredential {
           if (scope is String) scope,
       ],
       model: text('model'),
+      effort: text('effort'),
       accountId: text('accountId'),
       project: text('project'),
     );
@@ -605,6 +614,7 @@ class OAuthFlows {
       expiresAtMs: _nowMs() + seconds * 1000,
       scopes: body['scope'] is String ? (body['scope'] as String).split(' ') : before?.scopes ?? const [],
       model: before?.model,
+      effort: before?.effort,
       accountId: chatGptAccountId(body['id_token']) ?? before?.accountId,
     );
   }
@@ -733,6 +743,7 @@ class OAuthFlows {
       clientSecret: before.clientSecret,
       scopes: body['scope'] is String ? (body['scope'] as String).split(' ') : before.scopes,
       model: before.model,
+      effort: before.effort,
       project: before.project,
     );
   }
@@ -779,8 +790,16 @@ class OAuthFlows {
   /// The id Code Assist serves [model] under, from its registry
   /// (`model_discovery.rs` antigravity_rows): a release is published as its
   /// tiers (`-low`, `-medium`, `-high`) or one `-tiered` id, seldom bare. The
-  /// phone asks at the high rung; a registry it cannot read leaves [model].
-  Future<String> codeAssistModel(String accessToken, String project, String model) async {
+  /// phone asks at [rung], the high one unless the person chose another, and
+  /// a missing middle rung goes up as `gemini_thinking_level` takes it; a
+  /// registry it cannot read leaves [keep], or [model].
+  Future<String> codeAssistModel(
+    String accessToken,
+    String project,
+    String model, {
+    String rung = 'high',
+    String? keep,
+  }) async {
     try {
       final (status, listed) = await _send(
         Uri.parse('${endpoints.codeAssist}:fetchAvailableModels'),
@@ -788,16 +807,19 @@ class OAuthFlows {
         headers: codeAssistHeaders(accessToken),
       );
       final models = status == 200 && listed is Map ? listed['models'] : null;
-      if (models is! Map) return model;
+      if (models is! Map) return keep ?? model;
+      // The asked rung, then the ones above it, then the ones below.
+      const rungs = ['low', 'medium', 'high'];
+      final at = rungs.contains(rung) ? rungs.indexOf(rung) : rungs.length - 1;
+      final order = [...rungs.skip(at), ...rungs.take(at).toList().reversed];
       return [
         model,
-        '$model-high',
+        '$model-${order.first}',
         '$model-tiered',
-        '$model-medium',
-        '$model-low',
-      ].firstWhere(models.containsKey, orElse: () => model);
+        for (final other in order.skip(1)) '$model-$other',
+      ].firstWhere(models.containsKey, orElse: () => keep ?? model);
     } on OAuthError {
-      return model;
+      return keep ?? model;
     }
   }
 

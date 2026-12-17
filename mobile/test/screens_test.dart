@@ -699,7 +699,10 @@ void main() {
 
         await tester.tap(find.byKey(const Key('route-badge')));
         await slide(tester);
-        await tester.ensureVisible(find.byKey(const Key('direct-anthropicApi')));
+        // The PC's card stands above the phone's own connections.
+        await tester.scrollUntilVisible(find.text(words('drawer.aiAlone')), 80, scrollable: list);
+        expect(find.byKey(const Key('drawer-pc-linked')), findsOneWidget, reason: language);
+        await tester.scrollUntilVisible(find.byKey(const Key('direct-anthropicApi')), 80, scrollable: list);
         await tester.pump();
         await tester.tap(find.byKey(const Key('direct-anthropicApi')));
         await slide(tester);
@@ -767,6 +770,56 @@ void main() {
     await tester.pump();
     expect(find.byTooltip('Open menu'), findsOneWidget);
     expect(tester.getRect(page), rectMoreOrLessEquals(mine));
+  });
+
+  testWidgets('a connected sheet offers its road\'s models, an effort only where the road takes one, and saves both', (
+    tester,
+  ) async {
+    final words = Words('ko');
+    final rig = Rig(
+      saved: {PairingStore.key: savedRecord()},
+      // No live list reaches a network here: each road shows its own row.
+      direct: (vault) =>
+          DirectAssistantService(store: OAuthCredentialStore(vault), client: DirectLlmClient(allow: (_) => false)),
+    );
+    await rig.controller.start();
+    final direct = rig.controller.direct!;
+    await direct.connect(const OAuthCredential(provider: DirectProvider.anthropicApi, accessToken: 'sk-ant-test-fake'));
+    await direct.connect(const OAuthCredential(provider: DirectProvider.openAiApi, accessToken: 'sk-test-fake-key'));
+    await pumpApp(tester, rig, locale: const Locale('ko'));
+    Future<void> open(DirectProvider provider) async {
+      if (find.byKey(const Key('app-drawer')).evaluate().isEmpty) {
+        await tester.tap(find.byKey(const Key('route-badge')));
+        await slide(tester);
+      }
+      await tester.ensureVisible(find.byKey(Key('direct-${provider.name}')));
+      await tester.pump();
+      await tester.tap(find.byKey(Key('direct-${provider.name}')));
+      await slide(tester);
+    }
+
+    await open(DirectProvider.anthropicApi);
+    for (final effort in ['auto', ...directEfforts]) {
+      expect(find.byKey(Key('direct-effort-$effort')), findsOneWidget, reason: effort);
+    }
+    await tester.tap(find.byKey(const Key('direct-model-claude-sonnet-5-5')));
+    await tester.ensureVisible(find.byKey(const Key('direct-effort-high')));
+    await tester.pump();
+    await tester.tap(find.byKey(const Key('direct-effort-high')));
+    await tester.pump();
+    expect(tester.widget<TextField>(find.byKey(const Key('direct-model'))).controller!.text, 'claude-sonnet-5-5');
+    await tester.ensureVisible(find.byKey(const Key('direct-save-options')));
+    await tester.tap(find.byKey(const Key('direct-save-options')));
+    await slide(tester);
+    final saved = direct.credentials[DirectProvider.anthropicApi]!;
+    expect([saved.model, saved.effort], ['claude-sonnet-5-5', 'high']);
+    expect(find.text('${words('direct.connected')} · claude-sonnet-5-5 · ${words('direct.effort.high')}'), findsOneWidget);
+
+    await open(DirectProvider.openAiApi);
+    expect(find.byKey(const Key('direct-model-gpt-6.2-astra')), findsOneWidget);
+    expect(find.text(words('direct.effort')), findsNothing, reason: "an OpenAI key's road takes no effort");
+    expect(find.byKey(const Key('direct-effort-auto')), findsNothing);
+    expect(tester.takeException(), isNull);
   });
 
   testWidgets('the drawer names how each AI signs in, the Claude sheet says where a subscription goes, '

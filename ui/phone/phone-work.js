@@ -5,8 +5,20 @@ self.phoneWork = function phoneWork(context) {
 
   const { root, t, ago, clock, drafts, orders, keyOf, questionCard, sendOrder, orderFault,
     cuTargets, request, device, isOffline } = context;
-  // Keep a single read in flight while the selected pane is visible.
-  const LIVE_MS = 1200;
+  /* Every streaming pace, in one place. A visible pane keeps one read in
+   * flight: often while its agent writes, less after a read that failed.
+   * What a read brings is written out a few characters a frame, faster the
+   * further the view falls behind. */
+  const PACE = Object.freeze({
+    pcPollMs: 250,
+    retryMs: 1200,
+    // The phone's own assistant holds each read a moment for the next piece.
+    directPollMs: 16,
+    directWaitMs: 120,
+    voicePollMs: 250,
+    minCharsPerFrame: 3,
+    backlogDivisor: 10,
+  });
   // This overview holds short previews. Opening one reads the full session.
   const RECENT_PER_PANE = 24;
   const PREVIEW_CHARS = 192;
@@ -93,6 +105,12 @@ self.phoneWork = function phoneWork(context) {
 
   function blocks(text) {
     const lines = text.split("\n");
+    const starts = [];
+    let pos = 0;
+    for (const line of lines) {
+      starts.push(pos);
+      pos += line.length + 1;
+    }
     const out = [];
     for (let i = 0; i < lines.length;) {
       const line = lines[i];
@@ -100,7 +118,7 @@ self.phoneWork = function phoneWork(context) {
       if (fence) {
         let end = i + 1;
         while (end < lines.length && !closes(lines[end], fence[1])) end++;
-        out.push({ kind: "code", lang: fence[2], text: lines.slice(i + 1, end).join("\n"), src: lines.slice(i, end + 1).join("\n") });
+        out.push({ kind: "code", lang: fence[2], text: lines.slice(i + 1, end).join("\n"), src: lines.slice(i, end + 1).join("\n"), at: starts[i] });
         i = end + 1;
         continue;
       }
@@ -110,7 +128,7 @@ self.phoneWork = function phoneWork(context) {
       }
       const heading = HEADING.exec(line);
       if (RULE.test(line) || heading) {
-        out.push(heading ? { kind: "h", text: heading[1], src: line } : { kind: "hr", src: line });
+        out.push(heading ? { kind: "h", text: heading[1], src: line, at: starts[i] } : { kind: "hr", src: line, at: starts[i] });
         i++;
         continue;
       }
@@ -133,9 +151,10 @@ self.phoneWork = function phoneWork(context) {
           if (marker.test(one)) items.push(one.replace(marker, ""));
           else items[items.length - 1] += "\n" + one.trim();
         }
-        out.push({ kind, items, start: kind === "ol" ? parseInt(line, 10) : 1, src: joined });
+        out.push({ kind, items, start: kind === "ol" ? parseInt(line, 10) : 1, src: joined, at: starts[i] });
       } else {
-        out.push({ kind, text: kind === "quote" ? part.map((one) => one.replace(QUOTE, "")).join("\n") : joined, src: joined });
+        out.push({ kind, text: kind === "quote" ? part.map((one) => one.replace(QUOTE, "")).join("\n") : joined, src: joined,
+          at: starts[i] });
       }
       i = end;
     }
@@ -235,17 +254,85 @@ self.phoneWork = function phoneWork(context) {
     return list;
   }
 
-  // Draws `text` into `box`, keeping every leading block whose source held.
+  /* Draws `text` into `box`, keeping every block whose source held. While
+   * it streams, the blocks before its last two stand as drawn and only the
+   * tail after them is read again, however long the reply grows; a block
+   * still being written keeps its node, so its arrival plays once, and a
+   * block new to the stream arrives softly. A later block's growth never
+   * moves where an earlier complete line put a boundary. */
   const proseDrawn = new WeakMap();
   function prose(box, words, streaming = false) {
     const text = String(words ?? "");
-    const parts = blocks(streaming ? remend(text) : text);
-    const was = proseDrawn.get(box) ?? [];
-    let same = 0;
-    while (same < parts.length && was[same] === parts[same].src && box.children[same]) same++;
-    place(box, [...[...box.children].slice(0, same), ...parts.slice(same).map(drawBlock)]);
-    proseDrawn.set(box, parts.map((part) => part.src));
+    let drawn = proseDrawn.get(box);
+    if (!drawn) proseDrawn.set(box, drawn = { srcs: [], head: "", kept: 0 });
+    const from = streaming && drawn.head && text.startsWith(drawn.head) ? drawn.head.length : 0;
+    const kept = from ? drawn.kept : 0;
+    const tail = from ? text.slice(from) : text;
+    const parts = blocks(streaming ? remend(tail) : tail);
+    const was = drawn.srcs;
+    parts.forEach((part, i) => {
+      const at = kept + i;
+      const old = box.children[at];
+      if (old && was[at] === part.src) return;
+      const fresh = drawBlock(part);
+      if (streaming && old && at < was.length && old.tagName === fresh.tagName) {
+        old.replaceChildren(...fresh.childNodes);
+        if (old.tagName === "OL") old.start = fresh.start;
+        return;
+      }
+      if (streaming) fresh.classList.add("work-arrive");
+      if (old) old.replaceWith(fresh);
+      else box.append(fresh);
+    });
+    while (box.children.length > kept + parts.length) box.lastElementChild.remove();
+    was.length = kept + parts.length;
+    parts.forEach((part, i) => { was[kept + i] = part.src; });
+    if (!streaming) drawn.head = "";
+    else if (!from) [drawn.head, drawn.kept] = ["", 0];
+    if (streaming && parts.length > 2) {
+      drawn.head = text.slice(0, from + parts[parts.length - 2].at);
+      drawn.kept = kept + parts.length - 2;
+    }
     return box;
+  }
+
+  /* A reply streams in a few characters a frame, as Dot writes, not in the
+   * lumps each read brings: gently while it keeps up, faster the further it
+   * falls behind. What a box held when it first streamed shows at once, and
+   * a stream that settles, or a reader who asked for less motion, shows
+   * whole. Only the view eases: whatever reads a reply aloud reads the text
+   * as it came. A reader at the log's end stays there through every frame. */
+  const still = matchMedia("(prefers-reduced-motion: reduce)");
+  const reveals = new WeakMap();
+  function smooth(box, words, working, follow) {
+    const text = String(words ?? "");
+    let one = reveals.get(box);
+    if (!one) reveals.set(box, one = { text, shown: text.length, frame: 0 });
+    let same = 0;
+    while (same < one.shown && same < text.length && one.text[same] === text[same]) same++;
+    one.shown = !working || still.matches ? text.length : same;
+    one.text = text;
+    one.follow = follow;
+    box.classList.toggle("work-streaming", !!working);
+    prose(box, text.slice(0, one.shown), true);
+    if (one.shown < text.length && !one.frame) one.frame = requestAnimationFrame(() => reveal(box));
+    return box;
+  }
+
+  function reveal(box) {
+    const one = reveals.get(box);
+    one.frame = 0;
+    if (!box.isConnected || one.shown >= one.text.length) return;
+    const pinned = one.follow?.pinned();
+    const behind = one.text.length - one.shown;
+    let end = one.shown + Math.min(behind, Math.max(PACE.minCharsPerFrame, Math.ceil(behind / PACE.backlogDivisor)));
+    // Never between the two halves of one character, such as an emoji.
+    const code = one.text.charCodeAt(end - 1);
+    if (code >= 0xD800 && code <= 0xDBFF) end++;
+    one.shown = end;
+    prose(box, one.text.slice(0, end), true);
+    if (pinned) one.follow.settle(true);
+    if (end < one.text.length) one.frame = requestAnimationFrame(() => reveal(box));
   }
 
   // A log follows its newest line while the person reads at its bottom.
@@ -1066,7 +1153,7 @@ self.phoneWork = function phoneWork(context) {
       let item;
       if (live && !tool && row.role !== "user") {
         item = keyed(was, next, key, `${row.role}:${row.at}`, () => record(row, true));
-        prose(item.querySelector(".work-prose"), String(row.text ?? ""), true);
+        smooth(item.querySelector(".work-prose"), String(row.text ?? ""), current()?.group === "working", flow.follow);
       } else {
         item = keyed(was, next, key, live ? JSON.stringify(row) : "", () => {
           const one = record(row);
@@ -1198,13 +1285,13 @@ self.phoneWork = function phoneWork(context) {
       }
     }
     if (page && !older) flow.next = page.next;
-    const fast = pane.group === "working" || !page;
-    timer = setTimeout(() => { timer = null; void readLog(); }, page?.more && !older ? 0 : fast ? LIVE_MS : context.pollMs);
+    const wait = page?.more && !older ? 0 : !page ? PACE.retryMs : pane.group === "working" ? PACE.pcPollMs : context.pollMs;
+    timer = setTimeout(() => { timer = null; void readLog(); }, wait);
   }
 
   const assistant = self.phoneAssistant({
-    ...context, node, icon, agentMark, button, entry, issue, sheet, dismiss, empty, permissions, accessHint, liveMs: LIVE_MS,
-    place, prose, follower,
+    ...context, node, icon, agentMark, button, entry, issue, sheet, dismiss, empty, permissions, accessHint, pace: PACE,
+    place, prose, smooth, follower,
     seeWork: () => go("list"),
   });
   document.addEventListener("visibilitychange", () => {

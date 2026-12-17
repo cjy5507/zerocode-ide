@@ -3,6 +3,7 @@ import 'dart:ui';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:zeroide_mobile/src/controller.dart';
+import 'package:zeroide_mobile/src/direct_assistant.dart' show directEfforts;
 import 'package:zeroide_mobile/src/oauth_flow.dart' show DirectProvider;
 import 'package:zeroide_mobile/src/words.dart';
 
@@ -46,6 +47,7 @@ void main() {
       for (final problem in PairProblem.values) 'pair.${problem.name}',
       for (final route in PcRoute.values) 'route.${route.name}',
       for (final provider in DirectProvider.values) 'direct.via.${provider.name}',
+      for (final effort in ['auto', ...directEfforts]) 'direct.effort.$effort',
     };
     final source = Directory(
       'lib',

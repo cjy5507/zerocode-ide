@@ -43,6 +43,82 @@ class DirectEndpoints {
   final String anthropic;
 }
 
+/// The reasoning efforts the phone offers, on the PC's scale.
+const directEfforts = ['low', 'medium', 'high', 'xhigh'];
+
+/// One way the phone reaches a model: a provider, signed in one way.
+enum DirectRoad { chatGpt, openAiKey, openRouter, codeAssist, gemini, anthropic }
+
+/// How a road lists its models live: null when it does not answer.
+typedef ModelList = Future<List<String>?> Function(DirectLlmClient client, OAuthCredential credential);
+
+/// What one road offers the person, and how a choice reaches its wire.
+class RoadOptions {
+  const RoadOptions({this.models = const [], this.efforts = directEfforts, this.levels = const {}, this.unset, this.list});
+
+  /// Models offered beside the provider's default while no live list answers.
+  final List<String> models;
+
+  /// The efforts the road takes; none where it refuses one.
+  final List<String> efforts;
+
+  /// An effort the road's own scale names otherwise.
+  final Map<String, String> levels;
+
+  /// The level the road asks at when the person chose none; null asks none.
+  final String? unset;
+
+  /// How the road lists its models live, where it can.
+  final ModelList? list;
+
+  /// The level for [effort], one the road takes, or none chosen.
+  String? level(String? effort) => effort == null ? unset : levels[effort] ?? effort;
+}
+
+/// Gemini's scale stops at high (`gemini_thinking_level`).
+const _geminiLevels = {'xhigh': 'high'};
+
+/// Every road's models and efforts, one row each: a new model, effort or
+/// road is an edit here, and the page and the connect sheet follow it.
+const directRoads = <DirectRoad, RoadOptions>{
+  DirectRoad.chatGpt: RoadOptions(models: ['gpt-6.2-astra']),
+  // Chat completions refuse an effort beside function tools.
+  DirectRoad.openAiKey: RoadOptions(models: ['gpt-6.2-astra'], efforts: []),
+  DirectRoad.openRouter: RoadOptions(),
+  // A Code Assist request always names a level.
+  DirectRoad.codeAssist: RoadOptions(levels: _geminiLevels, unset: 'high', list: DirectLlmClient.codeAssistModels),
+  DirectRoad.gemini: RoadOptions(levels: _geminiLevels, list: DirectLlmClient.geminiModels),
+  // Claude Opus 5.5 thinks at medium unless asked otherwise.
+  DirectRoad.anthropic: RoadOptions(
+    models: ['claude-sonnet-5-5', 'claude-haiku-5-5', 'claude-fable-5-2'],
+    unset: 'medium',
+    list: DirectLlmClient.anthropicModels,
+  ),
+};
+
+/// The road [credential] travels.
+DirectRoad roadOf(OAuthCredential credential) => switch (credential.provider) {
+  DirectProvider.openAiApi => credential.isOAuth ? DirectRoad.chatGpt : DirectRoad.openAiKey,
+  DirectProvider.openRouter => DirectRoad.openRouter,
+  DirectProvider.googleGemini => credential.isCodeAssist ? DirectRoad.codeAssist : DirectRoad.gemini,
+  DirectProvider.anthropicApi => DirectRoad.anthropic,
+};
+
+/// [credential]'s row in [directRoads].
+RoadOptions optionsOf(OAuthCredential credential) => directRoads[roadOf(credential)]!;
+
+/// The rung a Code Assist id carries (`gemini-3.8-flash-high`).
+final codeAssistTier = RegExp(r'-(low|medium|high|tiered)$');
+
+/// The model as the person picks it: a Code Assist id without its rung,
+/// which follows the effort instead.
+String modelName(OAuthCredential credential) =>
+    credential.isCodeAssist ? credential.modelOrDefault.replaceFirst(codeAssistTier, '') : credential.modelOrDefault;
+
+/// The effort the person chose, or null for the road's own.
+String? chosenEffort(OAuthCredential credential) =>
+    optionsOf(credential).efforts.contains(credential.effort) ? credential.effort : null;
+
 /// The Codex client's identity on the ChatGPT backend (`chatgpt_backend.rs`
 /// USER_AGENT): some models answer only a `codex_cli_rs` user agent.
 const chatGptUserAgent = 'codex_cli_rs/0.144.1 (Mac OS; arm64) zo';
@@ -220,6 +296,7 @@ class DirectLlmClient {
     required StreamAbort abort,
   }) async {
     final model = credential.modelOrDefault;
+    final level = optionsOf(credential).level(chosenEffort(credential));
     final (uri, headers, body, reader) = switch (credential.provider) {
       // A ChatGPT sign-in goes to the subscription's Responses backend.
       DirectProvider.openAiApi when credential.isOAuth => (
@@ -250,6 +327,7 @@ class DirectLlmClient {
               },
           ],
           'tool_choice': 'auto',
+          if (level != null) 'reasoning': {'effort': level},
         },
         _ResponsesReader(onText) as _Reader,
       ),
@@ -272,6 +350,8 @@ class DirectLlmClient {
                 'function': {'name': tool.wire, 'description': tool.description, 'parameters': tool.schema},
               },
           ],
+          // OpenRouter's own field; an OpenAI key's road takes no effort.
+          if (level != null) 'reasoning': {'effort': level},
         },
         _ChatReader(onText) as _Reader,
       ),
@@ -284,20 +364,15 @@ class DirectLlmClient {
           'model': model,
           'userAgent': 'antigravity',
           'requestId': 'zo-${DateTime.now().microsecondsSinceEpoch}',
-          'request': _geminiRequest(system, turns, tools, codeAssist: true),
+          'request': _geminiRequest(system, turns, tools, codeAssist: true, level: codeAssistLevel(model, level)),
           'project': ?credential.project,
         },
         _GeminiReader(onText),
       ),
       DirectProvider.googleGemini => (
         Uri.parse('${endpoints.gemini}/models/${Uri.encodeComponent(model)}:streamGenerateContent?alt=sse'),
-        {
-          if (credential.isOAuth)
-            'authorization': 'Bearer ${credential.accessToken}'
-          else
-            'x-goog-api-key': credential.accessToken,
-        },
-        _geminiRequest(system, turns, tools),
+        _geminiHeaders(credential),
+        _geminiRequest(system, turns, tools, level: level),
         _GeminiReader(onText),
       ),
       DirectProvider.anthropicApi => (
@@ -316,7 +391,7 @@ class DirectLlmClient {
           'tools': [
             for (final tool in tools) {'name': tool.wire, 'description': tool.description, 'input_schema': tool.schema},
           ],
-          'output_config': {'effort': 'medium'},
+          'output_config': {'effort': ?level},
           if (_fallbackModels.contains(model)) 'fallbacks': 'default',
         },
         _AnthropicReader(onText),
@@ -404,15 +479,107 @@ class DirectLlmClient {
       },
   ];
 
-  /// Code Assist ([codeAssist]) takes the system text as a user part and
-  /// always a thinking level, as `gemini_code_assist.rs` sends them: the high
-  /// rung its model was resolved at ([OAuthFlows.codeAssistModel]). The phone
-  /// shows no thoughts, so it asks for none.
+  /// An id with its rung baked in thinks at that rung, as
+  /// `gemini_code_assist.rs` keeps the two in step; any other at [level].
+  @visibleForTesting
+  static String? codeAssistLevel(String model, String? level) {
+    final rung = codeAssistTier.firstMatch(model)?.group(1);
+    return rung != null && rung != 'tiered' ? rung : level;
+  }
+
+  static Map<String, String> _geminiHeaders(OAuthCredential credential) => {
+    if (credential.isOAuth)
+      'authorization': 'Bearer ${credential.accessToken}'
+    else
+      'x-goog-api-key': credential.accessToken,
+  };
+
+  /// Anthropic's `GET /v1/models`, read as `anthropic_rows` reads it.
+  static Future<List<String>?> anthropicModels(DirectLlmClient client, OAuthCredential credential) async {
+    final listed = await client._json(Uri.parse('${client.endpoints.anthropic}/models?limit=100'), {
+      'x-api-key': credential.accessToken,
+      'anthropic-version': '2023-06-01',
+    });
+    return _ids([
+      if (listed case {'data': final List rows})
+        for (final row in rows)
+          if (row case {'id': final String id}) id,
+    ]);
+  }
+
+  /// What `google_rows` leaves out of `GET /v1beta/models`.
+  static const _notText = ['embedding', 'aqa', 'imagen', 'veo', 'tts', 'audio', 'image', 'live', 'robotics', 'computer-use', 'exp'];
+
+  /// Google's `GET /v1beta/models`: the Gemini models that write text.
+  static Future<List<String>?> geminiModels(DirectLlmClient client, OAuthCredential credential) async {
+    final listed = await client._json(
+      Uri.parse('${client.endpoints.gemini}/models?pageSize=200'),
+      _geminiHeaders(credential),
+    );
+    return _ids([
+      if (listed case {'models': final List rows})
+        for (final row in rows)
+          if (row case {'name': final String name, 'supportedGenerationMethods': final List methods}
+              when methods.contains('generateContent'))
+            if (name.trim().replaceFirst('models/', '') case final id
+                when id.toLowerCase().startsWith('gemini-') && !_notText.any(id.toLowerCase().contains))
+              id,
+    ]);
+  }
+
+  /// The Code Assist registry (`fetchAvailableModels`), each model once
+  /// without its rung, which follows the effort.
+  static Future<List<String>?> codeAssistModels(DirectLlmClient client, OAuthCredential credential) async {
+    final listed = await client._json(
+      Uri.parse('${client.endpoints.codeAssist}:fetchAvailableModels'),
+      codeAssistHeaders(credential.accessToken),
+      post: {'project': ?credential.project},
+    );
+    return _ids([
+      if (listed case {'models': final Map models})
+        for (final id in models.keys)
+          if (id is String) id.replaceFirst(codeAssistTier, ''),
+    ]);
+  }
+
+  static List<String>? _ids(List<String> ids) {
+    final named = {for (final id in ids) if (id.trim().isNotEmpty) id.trim()}.toList();
+    return named.isEmpty ? null : named;
+  }
+
+  /// [uri]'s JSON, or null for any answer but one: a list that does not
+  /// answer leaves the road's own row.
+  Future<Object?> _json(Uri uri, Map<String, String> headers, {Object? post}) async {
+    if (!_allow(uri)) return null;
+    final client = HttpClient()..connectionTimeout = const Duration(seconds: 10);
+    try {
+      final request = await (post == null ? client.getUrl(uri) : client.postUrl(uri));
+      // A redirect never carries the key off the allowed host.
+      request.followRedirects = false;
+      headers.forEach(request.headers.set);
+      if (post != null) {
+        request.headers.contentType = ContentType.json;
+        request.add(utf8.encode(jsonEncode(post)));
+      }
+      final response = await request.close().timeout(const Duration(seconds: 10));
+      final text = await response.transform(utf8.decoder).join().timeout(const Duration(seconds: 10));
+      return response.statusCode == 200 ? jsonDecode(text) : null;
+    } catch (_) {
+      return null;
+    } finally {
+      client.close(force: true);
+    }
+  }
+
+  /// Code Assist ([codeAssist]) takes the system text as a user part, as
+  /// `gemini_code_assist.rs` sends it, and a thinking [level] always. The
+  /// phone shows no thoughts, so it asks for none.
   static Map<String, dynamic> _geminiRequest(
     String system,
     List<ChatTurn> turns,
     List<AssistantTool> tools, {
     bool codeAssist = false,
+    String? level,
   }) => {
     'systemInstruction': {
       if (codeAssist) 'role': 'user',
@@ -420,9 +587,9 @@ class DirectLlmClient {
         {'text': system},
       ],
     },
-    if (codeAssist)
+    if (level != null)
       'generationConfig': {
-        'thinkingConfig': {'thinkingLevel': 'high'},
+        'thinkingConfig': {'thinkingLevel': level},
       },
     'contents': geminiContents(turns),
     'tools': [
@@ -947,10 +1114,67 @@ class DirectAssistantService extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<void> setModel(DirectProvider provider, String model) async {
+  /// The model and effort [provider] answers with from its next request.
+  /// A Code Assist id is looked up again at the chosen rung; a registry it
+  /// cannot read keeps the id it had.
+  Future<void> setOptions(DirectProvider provider, {String? model, String? effort}) async {
     final credential = _credentials[provider];
     if (credential == null) return;
-    await connect(credential.copyWith(model: model.trim()));
+    // The model in use, named again, keeps the id it is served as.
+    final named = model?.trim();
+    final changed = named != null && named.isNotEmpty && named != modelName(credential);
+    var next = credential.copyWith(model: changed ? named : null, effort: effort);
+    final project = next.project;
+    if (next.isCodeAssist && project != null && (changed || next.effort != credential.effort)) {
+      try {
+        final usable = await _usable(provider) ?? credential;
+        next = usable.copyWith(
+          model: await flows.codeAssistModel(
+            usable.accessToken,
+            project,
+            modelName(next),
+            rung: optionsOf(next).level(chosenEffort(next)) ?? 'high',
+            keep: next.modelOrDefault,
+          ),
+          effort: next.effort,
+        );
+      } catch (_) {}
+    }
+    await connect(next);
+  }
+
+  /// Each road's live model list, once read.
+  final _listed = <DirectRoad, List<String>>{};
+
+  /// Reads [provider]'s live model list, once; a road without one, or one
+  /// that does not answer, keeps its row in [directRoads].
+  Future<void> listModels(DirectProvider provider) async {
+    final credential = _credentials[provider];
+    final list = credential == null ? null : optionsOf(credential).list;
+    if (credential == null || list == null || _listed.containsKey(roadOf(credential))) return;
+    try {
+      final models = await list(_client, await _usable(provider) ?? credential);
+      if (models != null) _listed[roadOf(credential)] = models;
+    } catch (_) {}
+  }
+
+  /// The models [credential] may switch to, the one in use first: its
+  /// road's live list once read, else its row.
+  List<String> modelChoices(OAuthCredential credential) => {
+    modelName(credential),
+    ...(_listed[roadOf(credential)] ?? [credential.provider.defaultModel, ...optionsOf(credential).models]),
+  }.toList();
+
+  /// The model and effort of the provider in use, and what it may switch to.
+  Map<String, Object?> _options() {
+    final credential = _credentials[_agent];
+    if (credential == null) return const {};
+    return {
+      'model': modelName(credential),
+      'models': modelChoices(credential),
+      'effort': chosenEffort(credential) ?? 'auto',
+      'efforts': optionsOf(credential).efforts,
+    };
   }
 
   /// The page's binding, as `/api/panes` carries `assistant`.
@@ -960,6 +1184,7 @@ class DirectAssistantService extends ChangeNotifier {
     'scope': _scope,
     'key': _key,
     'agent': _agent?.id,
+    ..._options(),
     'voice': null,
     'inCall': false,
     'hasCall': false,
@@ -967,7 +1192,7 @@ class DirectAssistantService extends ChangeNotifier {
 
   Reply _ok(Object? page) => (
     status: 200,
-    value: {'direct': true, 'key': _key, 'scope': _scope, 'agent': _agent?.id, 'page': page},
+    value: {'direct': true, 'key': _key, 'scope': _scope, 'agent': _agent?.id, ..._options(), 'page': page},
   );
 
   static Reply _refuse(String reason) => (status: 409, value: {'error': reason});
@@ -981,6 +1206,12 @@ class DirectAssistantService extends ChangeNotifier {
         return _read(body);
       case 'select':
         return select(body['agent']);
+      case 'options':
+        final provider = _agent;
+        if (provider != null) await listModels(provider);
+        return _ok(null);
+      case 'setOptions':
+        return _setOptions(body);
       case 'send':
         return _send(body);
       case 'confirmTool' || 'cancelTool':
@@ -1019,6 +1250,23 @@ class DirectAssistantService extends ChangeNotifier {
         'the number it returned; the person confirms on screen. Local time when this conversation began: '
         '${now.toIso8601String()} (UTC offset ${now.timeZoneOffset.inMinutes} minutes).';
     _bump();
+    return _ok(null);
+  }
+
+  /// The page picks the model or effort of the conversation in use, from
+  /// the ones it was offered; the conversation goes on with them.
+  Future<Reply> _setOptions(Map<String, dynamic> body) async {
+    final provider = _agent;
+    final credential = _credentials[provider];
+    if (provider == null || credential == null) return _refuse('assistant-unavailable');
+    final model = body['model'];
+    final effort = body['effort'];
+    if (model == null && effort == null ||
+        model != null && !modelChoices(credential).contains(model) ||
+        effort != null && effort != 'auto' && !optionsOf(credential).efforts.contains(effort)) {
+      return (status: 400, value: {'error': 'invalid-assistant-request'});
+    }
+    await setOptions(provider, model: model as String?, effort: effort as String?);
     return _ok(null);
   }
 

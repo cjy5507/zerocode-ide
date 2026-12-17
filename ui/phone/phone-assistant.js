@@ -4,12 +4,11 @@ self.phoneAssistant = function phoneAssistant(context) {
   "use strict";
 
   const { t, lang, node, button, entry, issue, sheet, dismiss, empty, device, request,
-    isOffline, liveMs, seeWork, permissions, clock, refresh, icon, place, prose, follower } = context;
+    isOffline, pace, seeWork, permissions, clock, refresh, icon, place, prose, smooth, follower } = context;
   // A spoken chunk fits well under the native bridge's byte limit and
   // finishes before its reply timeout, including on slow system voices.
   const SPOKEN_CHARS = 140;
   // While a reply is read aloud as it arrives, it is read this often.
-  const VOICE_MS = 250;
   // A reply is read aloud in pieces: the first ends at the first clause past
   // a few words, later ones at whole sentences. A stop needs a space after
   // it, so 1.1.217 is never cut.
@@ -49,6 +48,7 @@ self.phoneAssistant = function phoneAssistant(context) {
   let send;
   let mic;
   let talk;
+  let optionsPill;
   let cursor = 0;
   let timer;
   let callTimer;
@@ -60,6 +60,7 @@ self.phoneAssistant = function phoneAssistant(context) {
   let waiting = false;
   let reading = false;
   let pending = false;
+  let choosing = false;
   let listening = false;
   let liveVoice = false;
   let spoken = false;
@@ -121,14 +122,14 @@ self.phoneAssistant = function phoneAssistant(context) {
     generation++;
     reading = false;
     checking = "";
-    pending = false;
+    pending = choosing = false;
     stopAudio(leaving && visible);
   }
 
   function hide() {
     pause(true);
     visible = false;
-    root = log = sticky = note = editor = send = mic = talk = callView = null;
+    root = log = sticky = note = editor = send = mic = talk = callView = optionsPill = null;
   }
 
   function clear() {
@@ -220,6 +221,50 @@ self.phoneAssistant = function phoneAssistant(context) {
     void refresh();
   }
 
+  // The phone's own assistant answers with the model and effort the person
+  // picks here; a road that takes no effort shows only its model.
+  function optionsLabel() {
+    return binding.efforts?.length ? `${binding.model} · ${t(`effort.${binding.effort}`)}` : binding.model;
+  }
+
+  // What the phone says it offers now: a list it read live replaces its own.
+  function adopt(value) {
+    if (!Array.isArray(value?.models) || value.key !== binding?.key) return false;
+    const { model, models, effort, efforts } = value;
+    Object.assign(binding, { model, models, effort, efforts });
+    return true;
+  }
+
+  async function chooseOptions() {
+    if (choosing || pending || waiting) return;
+    const start = generation;
+    choosing = true;
+    paintInput();
+    const { status, value } = await request(endpoint, { action: "options", key: binding.key });
+    if (start !== generation) return;
+    choosing = false;
+    if (status === 200) adopt(value);
+    paintInput();
+    const choices = (field, values, label) => values.map((one) => button("work-choice", label(one),
+      () => setOptions({ [field]: one }), one === binding[field] ? "ok" : null));
+    sheet(t("assistant.options"), node("p", "work-sub", t("assistant.model")),
+      ...choices("model", binding.models, (model) => model),
+      ...(binding.efforts?.length ? [node("p", "work-sub", t("assistant.effort")),
+        ...choices("effort", ["auto", ...binding.efforts], (effort) => t(`effort.${effort}`))] : []));
+  }
+
+  async function setOptions(change) {
+    dismiss();
+    const start = generation;
+    choosing = true;
+    paintInput();
+    const { status, value } = await request(endpoint, { action: "setOptions", key: binding.key, ...change });
+    if (start !== generation) return;
+    choosing = false;
+    failure = status === 200 && adopt(value) ? "" : "assistant.optionsFailed";
+    paintInput();
+  }
+
   function render() {
     root.replaceChildren();
     const pick = button("work-picker", chosen()?.name || t("assistant.pick"), picker);
@@ -270,7 +315,8 @@ self.phoneAssistant = function phoneAssistant(context) {
     if (device) compose.append(mic, talk);
     compose.append(send);
     attachment = node("div", "work-line work-attachment");
-    root.append(attachment, compose);
+    optionsPill = button("work-options", "", chooseOptions);
+    root.append(attachment, optionsPill, compose);
     paintPhoto();
     paintCall();
     draw();
@@ -373,7 +419,8 @@ self.phoneAssistant = function phoneAssistant(context) {
       const pill = stream.children[1];
       pill.hidden = !tool;
       pill.textContent = tool ? t(TOOLS[tool] || "assistant.thinking") : "";
-      prose(stream.lastElementChild, live || (tool ? "" : t("assistant.thinking")), !!live);
+      // Only the view eases in: live voice reads `live` itself, as it came.
+      smooth(stream.lastElementChild, live || (tool ? "" : t("assistant.thinking")), waiting && !!live, sticky);
       parts.push(stream);
     }
     if (card) parts.push(card.node);
@@ -383,6 +430,16 @@ self.phoneAssistant = function phoneAssistant(context) {
 
   function paintInput() {
     if (!editor) return;
+    // Only the phone's own assistant offers a model and an effort.
+    optionsPill.hidden = !binding?.direct || !Array.isArray(binding.models);
+    if (!optionsPill.hidden) {
+      const label = optionsLabel();
+      if (optionsPill.firstChild?.textContent !== label) {
+        optionsPill.replaceChildren(node("span", "work-options-label", label), icon("down"));
+      }
+      optionsPill.setAttribute("aria-label", `${t("assistant.options")}: ${label}`);
+      optionsPill.disabled = choosing || pending || waiting;
+    }
     const problem = issue(text.trim());
     const busy = pending || binding?.inCall || checking === "call";
     // Live voice listens with the field open: typing there ends it.
@@ -459,7 +516,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     reading = true;
     // The phone's own assistant holds a read for the next piece a moment.
     const { status, value } = await request(endpoint,
-      { action: "read", key, after: cursor, ...(binding.direct ? { waitMs: 120 } : {}) });
+      { action: "read", key, after: cursor, ...(binding.direct ? { waitMs: pace.directWaitMs } : {}) });
     if (start !== generation) return;
     reading = false;
     if (binding?.key !== key || pending) return;
@@ -471,6 +528,7 @@ self.phoneAssistant = function phoneAssistant(context) {
       return;
     }
     if (status === 200 && value?.page) {
+      adopt(value);
       const page = value.page;
       const ask = page.status === "asking" ? page.pendingAction ?? null : null;
       const changed = page.next !== cursor || live !== (page.live || "") || waiting !== (page.status === "working")
@@ -500,7 +558,7 @@ self.phoneAssistant = function phoneAssistant(context) {
       failure = "assistant.unknown";
       paintInput();
     }
-    const again = binding?.direct ? 16 : reply ? Math.min(liveMs, VOICE_MS) : liveMs;
+    const again = binding?.direct ? pace.directPollMs : reply ? Math.min(pace.pcPollMs, pace.voicePollMs) : pace.pcPollMs;
     if (waiting && visible) timer = setTimeout(() => { timer = null; void read(); }, again);
   }
 
