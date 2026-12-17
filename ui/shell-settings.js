@@ -1082,6 +1082,12 @@ listen("settings:changed", (event) => {
     if (settingsPane === "ssh" && !settingsView.hidden) void refreshSshTargets();
     void refreshSidebarSshHosts();
   }
+  // Half the level is the agents' launch lines, which this news does not
+  // carry: on its tab they are read first, so the level is never judged half-new.
+  if (settingsPane === "permissions" && !settingsView.hidden) {
+    void refreshLaunchPlans().then(() => refreshSettingsSnapshot()).then(() => paintAgents());
+    return;
+  }
   void refreshSettingsSnapshot();
 }).catch(() => {});
 
@@ -1268,7 +1274,7 @@ function showSettingsPane(pane) {
   }
   if (pane === "permissions" && arriving) {
     // The level reads the agents' launch lines too, which nothing else may have read yet.
-    void refreshLaunchPlans().then(paintPermissionPreset);
+    void refreshLaunchPlans().then(() => paintAgents());
     // The fold's live reflex lines read the helper's report; its desk guard, zo's file.
     void refreshComputerUse();
     void refreshDeskGuard();

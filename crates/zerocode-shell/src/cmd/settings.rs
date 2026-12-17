@@ -1944,12 +1944,6 @@ pub(crate) fn apply_permission_preset(
     preset: PermissionPreset,
 ) -> Result<SettingsSnapshot, String> {
     let (snapshot, revoked) = apply_permission_preset_in(state.settings(), preset)?;
-    emit_settings_changed(
-        &app,
-        webview.label(),
-        snapshot.revision,
-        &PermissionPreset::KEYS,
-    );
     let settings = &snapshot.document;
     computer_use::confirm::set_policy(settings.computer_confirm_policy());
     crate::orchestration::set_workers_refuse_prompts(settings.harness.workers.refuse_prompts);
@@ -1961,7 +1955,16 @@ pub(crate) fn apply_permission_preset(
             computer_use::guard::activity_report(None),
         );
     }
-    set_agent_permission_mode_in(state.settings(), preset.agent_mode())?;
+    let agents = set_agent_permission_mode_in(state.settings(), preset.agent_mode());
+    // Told once the agents' launch lines are written too, so a window that
+    // re-reads them on this news reads the whole level.
+    emit_settings_changed(
+        &app,
+        webview.label(),
+        snapshot.revision,
+        &PermissionPreset::KEYS,
+    );
+    agents?;
     Ok(snapshot)
 }
 

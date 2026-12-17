@@ -15559,6 +15559,32 @@ const ROLLBACKS = [
   },
 ];
 
+await test("권한 탭의 수준은 옆 창에서도 에이전트 몫까지 한 번에 따라 바뀐다", async () => {
+  // The level is half settings, half the agents' launch lines; the other
+  // window hears of the first and must read the second before it judges.
+  const level = (page, want) => page.waitForFunction((preset) => {
+    const on = [...document.querySelectorAll("#permission-preset-choice [data-preset]")]
+      .filter((button) => button.getAttribute("aria-pressed") === "true").map((button) => button.dataset.preset);
+    return on.join() === preset && !document.getElementById("permission-preset-custom").checkVisibility()
+      && document.getElementById(preset === "safe" ? "agent-permission-manual" : "agent-permission-yolo")
+        .getAttribute("aria-pressed") === "true";
+  }, want, { timeout: UI_TIMEOUT });
+  try {
+    await openSettings(pageA, "permissions");
+    await openSettings(pageB, "permissions");
+    for (const preset of ["safe", "standard"]) {
+      const from = backend.calls.length;
+      await pageA.locator(`#permission-preset-choice [data-preset="${preset}"]`).click();
+      await backend.waitForCall("A", "apply_permission_preset", from);
+      await level(pageA, preset);
+      await level(pageB, preset);
+    }
+  } finally {
+    backend.applyAgentPermissionMode("yolo");
+    for (const page of [pageA, pageB]) await page.evaluate(() => setSettingsOpen(false));
+  }
+});
+
 for (const row of ROLLBACKS) {
   await test(`${row.kind} rejects, visibly rolls back, and stays canonical after reopen`, async () => {
     await openSettings(pageB, row.pane);
