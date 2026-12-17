@@ -59,13 +59,20 @@ exit 0
     # test always names its pasteboard (BENCH_PASTEBOARD_NAME, environment()):
     # a call without the name is one the real osascript would have run on the
     # person's general pasteboard, so it is refused here.
-    "osascript": """#!/bin/sh
+    "osascript": r"""#!/bin/sh
 mode="$4"; dir="$5"; clip="$FAKE_STATE/clipboard"
 [ -n "$6" ] || { echo "no pasteboard name: this call would reach the person's clipboard" >&2; exit 1; }
 # The order log notes each step and whether the scripted zo was still up then.
-zo=none; [ -f "$FAKE_STATE/zo-calls" ] && zo=gone
-pid=$(sed -n 's/.*"pid": \([0-9][0-9]*\).*/\1/p' "$FAKE_STATE/zo-calls" 2>/dev/null | tail -1)
-[ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && zo=alive
+zo=none
+if [ -f "$FAKE_STATE/zo-calls" ]; then
+  zo=unknown
+  last=$(tail -n 1 "$FAKE_STATE/zo-calls" 2>/dev/null)
+  pid=$(printf '%s\n' "$last" | sed -n 's/.*"pid"[[:space:]]*:[[:space:]]*\([1-9][0-9]*\)[[:space:],}].*/\1/p')
+  case "$pid" in
+    ''|*[!0-9]*|0*) ;;
+    *) if kill -0 "$pid" 2>/dev/null; then zo=alive; else zo=gone; fi ;;
+  esac
+fi
 echo "pasteboard $mode zo:$zo" >> "$FAKE_STATE/order"
 case "$mode" in
   save) if [ -f "$clip" ]; then cp "$clip" "$dir/manifest.json"; else : > "$dir/manifest.json"; fi; echo 1 ;;
@@ -165,7 +172,7 @@ class Bench(unittest.TestCase):
 
     def order(self):
         """The desk's steps as the fakes logged them: `shim <verb>`, `zo up`
-        and `pasteboard <mode> zo:<alive|gone|none>`."""
+        and `pasteboard <mode> zo:<alive|gone|unknown|none>`."""
         path = self.state / "order"
         return path.read_text().splitlines() if path.exists() else []
 
@@ -349,6 +356,74 @@ class Bench(unittest.TestCase):
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertIsInstance(json.loads(out.stdout)["result"]["helper"], dict)
         self.assertEqual((self.state / "status-polls").read_text(), "1")
+
+    def test_the_fake_pasteboard_order_reports_live_gone_and_unknown_zo_accurately(self):
+        pb_dir = self.tmp / "pb"
+        pb_dir.mkdir()
+        env = self.environment()
+        calls_log = self.state / "zo-calls"
+        pasteboard_name = env["BENCH_PASTEBOARD_NAME"]
+
+        def run_fake_osascript(mode):
+            out = subprocess.run(
+                [str(self.bin / "osascript"), "-l", "JavaScript", "pasteboard.js", mode, str(pb_dir), pasteboard_name],
+                env=env, capture_output=True, text=True, timeout=10,
+            )
+            self.assertEqual(out.returncode, 0, out.stderr)
+            return self.order()[-1]
+
+        self.assertEqual(run_fake_osascript("save"), "pasteboard save zo:none")
+        self.assertEqual(run_fake_osascript("restore"), "pasteboard restore zo:none")
+
+        child = subprocess.Popen(["cat"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        def cleanup_child():
+            if child.poll() is None:
+                child.stdin.close()
+                child.kill()
+                child.wait(timeout=10)
+        self.addCleanup(cleanup_child)
+
+        real_record = {
+            "argv": ["--json"], "env": {"ZEROCODE_RUN_EVIDENCE_DIR": str(self.top)},
+            "stdin": "Say 42.\n", "cwd": str(self.tmp / "work"), "pid": child.pid, "clipboard": "",
+        }
+        calls_log.write_text(json.dumps(real_record) + "\n")
+        self.assertEqual(run_fake_osascript("restore"), "pasteboard restore zo:alive")
+
+        calls_log.write_text(json.dumps({"pid": os.getpid()}, separators=(",", ":")) + "\n")
+        self.assertEqual(run_fake_osascript("restore"), "pasteboard restore zo:alive")
+
+        child.stdin.close()
+        child.wait(timeout=10)
+        calls_log.write_text(json.dumps(real_record) + "\n")
+        self.assertEqual(run_fake_osascript("restore"), "pasteboard restore zo:gone")
+
+        calls_log.write_text("")
+        self.assertEqual(run_fake_osascript("restore"), "pasteboard restore zo:unknown")
+
+        live_prefix = json.dumps({"pid": os.getpid()}) + "\n"
+        for bad_last in (
+            json.dumps({"argv": ["--json"]}),
+            json.dumps({"pid": 0}),
+            json.dumps({"pid": -1}),
+            json.dumps({"pid": "not-a-pid"}),
+            '{"pid": 123abc}',
+            '{"pid": 12.5}',
+        ):
+            calls_log.write_text(live_prefix + bad_last + "\n")
+            step = run_fake_osascript("restore")
+            self.assertNotIn("zo:gone", step, bad_last)
+            self.assertEqual(step, "pasteboard restore zo:unknown", bad_last)
+
+        if os.geteuid() != 0:
+            calls_log.write_text(live_prefix)
+            calls_log.chmod(0o000)
+            try:
+                step = run_fake_osascript("restore")
+                self.assertNotIn("zo:gone", step)
+                self.assertEqual(step, "pasteboard restore zo:unknown")
+            finally:
+                calls_log.chmod(0o600)
 
     def test_a_signal_to_the_runner_kills_zo_and_puts_the_clipboard_back(self):
         # The run's budget outlasts the test, so the signal is what ends it: with
