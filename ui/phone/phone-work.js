@@ -552,14 +552,20 @@ self.phoneWork = function phoneWork(context) {
   addEventListener("resize", keyboard);
   document.addEventListener("focusin", keyboard);
   document.addEventListener("focusout", keyboard);
-  // A click is aimed by then, whatever its handler does; a pan sends none.
-  addEventListener("pointerdown", () => { pressed = true; }, true);
-  for (const end of ["click", "pointercancel"]) {
-    addEventListener(end, () => {
-      pressed = false;
-      keyboard();
-    }, true);
-  }
+  // A click is aimed by then, whatever its handler does; a pan cancels, and a
+  // press that never clicks (a long press, a tap on plain text) lets go soon after.
+  let letGo = 0;
+  const release = () => {
+    clearTimeout(letGo);
+    pressed = false;
+    keyboard();
+  };
+  addEventListener("pointerdown", () => {
+    clearTimeout(letGo);
+    pressed = true;
+  }, true);
+  addEventListener("pointerup", () => { letGo = setTimeout(release, 500); }, true);
+  for (const end of ["click", "pointercancel"]) addEventListener(end, release, true);
   keyboard();
 
   function update(answer, wanted) {

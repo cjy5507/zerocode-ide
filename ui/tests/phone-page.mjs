@@ -2570,19 +2570,37 @@ export async function testPhonePage(browser, ok) {
           { role: "user", text: "캐시를 고쳐 줘", at: NOW }, { role: "assistant", text: "고쳤습니다.", at: NOW },
         ], live: [], start: 0, next: 2, more: false, folded: false } });
         const rest = { ...await measure(".work-detail"), meta: await page.locator(".work-detail .work-meta").innerText() };
+        const shot = (name) => process.env.PHONE_SHOTS && page.screenshot({ path: join(process.env.PHONE_SHOTS, `phone-keyboard-${name}.png`) });
+        await shot("task-rest");
         await page.locator(".work-detail .work-editor input").focus();
         const typing = await measure(".work-detail");
+        await shot("task-typing");
         ok("in a task the header is one row that keeps its details for a screen reader, and focus on the composer, with no shrink, folds the page to leave the log over 340px above one slim row",
           rest.head <= 48 && rest.editor < 64 && rest.row && !rest.machine && rest.meta.includes("claude-opus-5-5") && rest.meta.includes("site-12") &&
           typing.kb && typing.same && typing.log >= 340 && typing.editor < 64 && !typing.row && !typing.machine,
           JSON.stringify({ rest, typing }));
         await page.locator(".work-detail .work-editor input").blur();
         ok("leaving the composer with no shrink unfolds the page", !(await measure(".work-detail")).kb);
+        await page.locator(".work-detail .work-editor input").focus();
+        const held = await page.locator(".work-detail .work-log").evaluate((log) => {
+          // A press on the conversation that takes the focus and sends no click, as a phone's long press does.
+          log.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
+          document.activeElement.blur();
+          log.dispatchEvent(new PointerEvent("pointerup", { bubbles: true }));
+          return document.body.classList.contains("kb-open");
+        });
+        await page.clock.runFor(600);
+        const after = await measure(".work-detail");
+        const tabs = await page.locator(".work-detail .work-tabs").isVisible();
+        ok("a press that takes the focus and never clicks still unfolds the page once it lets go",
+          held && !after.kb && tabs, JSON.stringify({ held, after, tabs }));
         await page.locator(".work-back").click();
         await page.locator(".work-nav button").last().click();
         await answer("/api/assistant", 200, { ...assistant, page: null });
+        await shot("assistant-rest");
         await page.locator(".work-private .work-editor input").focus();
         const empty = await measure(".work-private");
+        await shot("assistant-typing");
         const down = await page.locator(".work-private .work-log").evaluate((log) => {
           // A greeting taller than the room the keyboard leaves, scrolled to its top.
           log.style.paddingBottom = "600px";
