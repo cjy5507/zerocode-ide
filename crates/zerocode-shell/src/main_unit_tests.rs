@@ -14258,6 +14258,155 @@ fn the_global_agent_permission_choice_is_atomic_persistent_and_custom_safe() {
     assert_eq!(stored.get("droid"), Some(&custom_droid));
 }
 
+/// The Permissions tab's three levels (t-193518): each writes its own row, and
+/// every one leaves the payment, transfer and delete questions on — even over
+/// a person who turned them off — and never touches a real phone's consent,
+/// the live reflex or the pinned tab's question.
+#[test]
+fn apply_permission_preset_writes_each_level_and_never_lifts_payment_or_transfer() {
+    use crate::cmd::settings::PermissionPreset;
+    use zerocode_core::computer_use_protocol::execution::InputPolicy;
+    for (preset, input, share, refuse, peers, skip, agents) in [
+        (
+            PermissionPreset::Safe,
+            InputPolicy::Background,
+            true,
+            false,
+            false,
+            false,
+            zerocode_core::AgentPermissionMode::Manual,
+        ),
+        (
+            PermissionPreset::Standard,
+            InputPolicy::Background,
+            false,
+            false,
+            true,
+            false,
+            zerocode_core::AgentPermissionMode::Yolo,
+        ),
+        (
+            PermissionPreset::Full,
+            InputPolicy::SharedDesktop,
+            false,
+            true,
+            true,
+            true,
+            zerocode_core::AgentPermissionMode::Yolo,
+        ),
+    ] {
+        let mut settings = SettingsDocument {
+            computer_confirm_payment: false,
+            computer_confirm_transfer: false,
+            computer_confirm_delete: false,
+            computer_live_reflex: true,
+            confirm_close_pinned: false,
+            ..SettingsDocument::default()
+        };
+        settings
+            .emulator_real_phone_consent
+            .insert("fixture-phone".to_string(), "sealed".to_string());
+        let phone = settings.emulator_real_phone_consent.clone();
+        preset.apply_to(&mut settings);
+        assert_eq!(settings.computer_input_policy, input, "{preset:?}");
+        assert_eq!(settings.computer_share_required, share, "{preset:?}");
+        assert_eq!(settings.harness.workers.refuse_prompts, refuse, "{preset:?}");
+        assert_eq!(settings.harness.mail.peers, peers, "{preset:?}");
+        assert_eq!(settings.skip_delete_worktree_confirm, skip, "{preset:?}");
+        assert_eq!(settings.skip_delete_automation_confirm, skip, "{preset:?}");
+        assert_eq!(preset.agent_mode(), agents, "{preset:?}");
+        assert!(
+            settings.computer_confirm_payment
+                && settings.computer_confirm_transfer
+                && settings.computer_confirm_delete,
+            "{preset:?} left a last question off"
+        );
+        assert!(settings.computer_live_reflex, "{preset:?} wrote the reflex");
+        assert!(!settings.confirm_close_pinned, "{preset:?} wrote the pinned question");
+        assert_eq!(settings.emulator_real_phone_consent, phone, "{preset:?}");
+        assert!(settings.emulator_real_phone_unattended.is_empty(), "{preset:?}");
+    }
+    let said: PermissionPreset = serde_json::from_value(serde_json::json!("full"))
+        .expect("the page names a level in lower case");
+    assert_eq!(said, PermissionPreset::Full);
+    assert!(serde_json::from_value::<PermissionPreset>(serde_json::json!("yolo")).is_err());
+}
+
+/// Lowering from shared desktop input is the one move that takes input back,
+/// so the command stops the operator only then (t-193518).
+#[test]
+fn apply_permission_preset_takes_shared_input_back_only_when_lowering() {
+    use crate::cmd::settings::PermissionPreset;
+    use zerocode_core::computer_use_protocol::execution::InputPolicy;
+    for (from, preset, revoked) in [
+        (InputPolicy::SharedDesktop, PermissionPreset::Safe, true),
+        (InputPolicy::SharedDesktop, PermissionPreset::Standard, true),
+        (InputPolicy::SharedDesktop, PermissionPreset::Full, false),
+        (InputPolicy::Background, PermissionPreset::Safe, false),
+        (InputPolicy::Background, PermissionPreset::Standard, false),
+        (InputPolicy::Background, PermissionPreset::Full, false),
+    ] {
+        let mut settings = SettingsDocument {
+            computer_input_policy: from,
+            ..SettingsDocument::default()
+        };
+        assert_eq!(preset.apply_to(&mut settings), revoked, "{from:?} → {preset:?}");
+    }
+}
+
+/// A level is one commit of the settings document, kept across a restart,
+/// and the agents' move keeps a custom launch as written (t-193518).
+#[test]
+fn apply_permission_preset_commits_once_and_keeps_a_custom_launch() {
+    use crate::cmd::settings::{PermissionPreset, apply_permission_preset_in};
+    let directory = tempfile::tempdir().expect("permission preset sandbox");
+    let repository = settings::SettingsRepository::new(directory.path());
+    let custom = zerocode_core::LaunchOverride {
+        args: Some("--permission-mode plan".to_string()),
+        env: None,
+    };
+    repository
+        .write_json(
+            AGENT_LAUNCH_DOCUMENT_FILE,
+            &AgentLaunchOverrides::from([("claude".to_string(), custom.clone())]),
+        )
+        .expect("seed a custom launch");
+    let before = load_settings_resilient(&repository).revision;
+    let (snapshot, revoked) =
+        apply_permission_preset_in(&repository, PermissionPreset::Safe).expect("choose safe");
+    assert!(!revoked);
+    assert_eq!(snapshot.revision, before + 1, "one commit for the level");
+    let rows = set_agent_permission_mode_in(&repository, PermissionPreset::Safe.agent_mode())
+        .expect("the agents follow");
+    assert!(rows.iter().any(|row| {
+        row.agent == "claude"
+            && row.permission == zerocode_core::PermissionMode::Mixed
+            && row.args == "--permission-mode plan"
+    }));
+    drop(repository);
+    let restarted = settings::SettingsRepository::new(directory.path());
+    let read = load_settings_resilient(&restarted).document;
+    assert!(read.computer_share_required && !read.harness.mail.peers);
+    assert!(read.computer_confirm_payment && read.computer_confirm_transfer);
+}
+
+/// Only the person's own hand chooses a level (t-193518).
+#[test]
+fn apply_permission_preset_is_the_persons_alone() {
+    use crate::computer_use::self_surface::{PERSON_ONLY_COMMANDS, person_only_refusal};
+    assert!(PERSON_ONLY_COMMANDS.contains(&"apply_permission_preset"));
+    for hand in [Some("agent"), Some("none"), Some("program"), Some(""), None] {
+        assert!(
+            person_only_refusal("apply_permission_preset", hand).is_some(),
+            "a level was chosen for the hand {hand:?}"
+        );
+    }
+    assert_eq!(
+        person_only_refusal("apply_permission_preset", Some("person")),
+        None
+    );
+}
+
 /// The env line is read at the door, in the args line's own grammar.
 ///
 /// The window has no splitter, and two copies of one grammar disagree the

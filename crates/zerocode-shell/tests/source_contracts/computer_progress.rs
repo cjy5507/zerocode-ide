@@ -443,16 +443,22 @@ fn the_persons_resume_is_the_main_windows_alone() {
 fn turning_shared_desktop_input_off_is_the_persons_stop_and_reaches_the_work_browsers() {
     use zerocode_core::computer_use::{STOP_REASON_WINDOW, persons_stop};
     let settings = strip_rust_comments(SETTINGS);
-    let revoke = block_after(&settings, "pub(crate) fn set_computer_input_policy(");
-    let stopped = revoke
-        .find("computer_use::guard::stop(zerocode_core::computer_use::STOP_REASON_WINDOW)")
-        .unwrap_or_else(|| {
-            panic!("turning shared input off stops with the window's stop: {revoke}")
-        });
-    let told = revoke
-        .find("\"computer:activity\"")
-        .expect("and tells the band");
-    assert!(stopped < told, "the band hears the stop it made: {revoke}");
+    // The Permissions tab's one switch takes shared input back the same way (t-193518).
+    for command in [
+        "pub(crate) fn set_computer_input_policy(",
+        "pub(crate) fn apply_permission_preset(",
+    ] {
+        let revoke = block_after(&settings, command);
+        let stopped = revoke
+            .find("computer_use::guard::stop(zerocode_core::computer_use::STOP_REASON_WINDOW)")
+            .unwrap_or_else(|| {
+                panic!("turning shared input off stops with the window's stop: {revoke}")
+            });
+        let told = revoke
+            .find("\"computer:activity\"")
+            .expect("and tells the band");
+        assert!(stopped < told, "the band hears the stop it made: {revoke}");
+    }
     assert!(
         persons_stop(STOP_REASON_WINDOW),
         "the window's own stop is the person's"
