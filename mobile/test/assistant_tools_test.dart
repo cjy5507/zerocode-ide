@@ -219,6 +219,25 @@ void main() {
   });
 
   group('the service runs the table', () {
+    test('a message may be 16 KiB long (5,461 Korean syllables), and one byte more is refused', () async {
+      provider.replies
+        ..add(chatText('ok'))
+        ..add(chatText('ok'));
+      final direct = await phoneService(provider);
+      expect(direct.describe()['maxTextBytes'], maxAssistantTextBytes);
+      final korean = '가' * 834;
+      expect(utf8.encode(korean).length, greaterThan(2500));
+      final sent = await post(direct, {'action': 'send', 'text': korean});
+      expect(sent['maxTextBytes'], maxAssistantTextBytes, reason: 'every reply names the limit');
+      await settled(direct);
+      final over = '가' * (maxAssistantTextBytes ~/ 3) + 'ab';
+      expect(utf8.encode(over), hasLength(maxAssistantTextBytes + 1));
+      expect((await direct.apply({'action': 'send', 'key': direct.key, 'text': over})).value, {'error': 'text-invalid'});
+      await post(direct, {'action': 'send', 'text': over.substring(0, over.length - 1)});
+      await settled(direct);
+      expect(provider.asked, hasLength(2));
+    });
+
     test('bad input is named to the model, and a tool switched off is not even offered', () async {
       provider.replies
         ..add(chatCall('b', 'calendar_list_range', {'days_ahead': 99}))
@@ -435,26 +454,52 @@ void main() {
       expect((await post(direct, {'action': 'threads'}))['threads'], isEmpty);
     });
 
-    test('a long conversation is kept bounded and stays whole on screen', () async {
+    test('a long conversation is kept bounded by entries and bytes, and stays whole on screen', () async {
       final vault = FakeVault();
       final store = AssistantThreadStore(vault);
+      final longest = '가' * 6000; // 18,000 bytes: cut to the longest message
       final thread = AssistantThread(
         id: 't',
         at: 1,
         log: [
           for (var i = 0; i < 50; i++) {'role': i.isEven ? 'user' : 'assistant', 'text': 'x' * 5000, 'at': i},
           {'role': 'tool', 'name': 'photo_pick', 'photo': 'AAAA'},
+          {'role': 'assistant', 'text': longest, 'at': 50},
         ],
       );
       await store.save(ThreadBook(threads: [thread]));
-      expect(thread.log, hasLength(51), reason: 'the live log is not cut');
-      expect((thread.log.first['text'] as String).length, 5000);
+      expect(thread.log, hasLength(52), reason: 'the live log is not cut');
+      expect(thread.log.last['text'], longest);
       final kept = ((jsonDecode(vault.data[AssistantThreadStore.key]!) as Map)['threads'] as List).single as Map;
-      final log = kept['log'] as List;
-      expect(log, hasLength(AssistantThreadStore.maxEntries));
-      expect((log.first as Map)['at'], 10);
-      expect(log.every((entry) => ((entry as Map)['text'] as String).length == AssistantThreadStore.maxEntryChars), isTrue);
+      final log = [for (final entry in kept['log'] as List) entry as Map];
+      final bytes = log.fold<int>(0, (sum, entry) => sum + utf8.encode(entry['text'] as String).length);
+      expect(bytes, lessThanOrEqualTo(AssistantThreadStore.maxThreadBytes));
+      expect(log.last['text'], '가' * (maxAssistantTextBytes ~/ 3), reason: 'cut between characters, never inside one');
+      expect(log.first['at'], 41, reason: 'the newest go in until the bytes run out');
       expect(jsonEncode(kept), isNot(contains('photo')));
+    });
+
+    test('the longest message comes back whole, and the book stays under its bytes, the oldest going first', () async {
+      final vault = FakeVault();
+      final store = AssistantThreadStore(vault);
+      final longest = '가' * (maxAssistantTextBytes ~/ 3) + 'a';
+      expect(utf8.encode(longest), hasLength(maxAssistantTextBytes));
+      await store.save(ThreadBook(threads: [
+        AssistantThread(id: 'one', at: 1, log: [{'role': 'user', 'text': longest, 'at': 1}]),
+      ]));
+      expect((await store.load()).threads.single.log.single['text'], longest);
+      await store.save(ThreadBook(threads: [
+        for (var i = 0; i < AssistantThreadStore.maxThreads; i++)
+          AssistantThread(id: 't$i', at: i, log: [
+            for (var j = 0; j < 4; j++) {'role': 'user', 'text': longest, 'at': j},
+          ]),
+      ]));
+      final written = vault.data[AssistantThreadStore.key]!;
+      expect(utf8.encode(written).length, lessThanOrEqualTo(AssistantThreadStore.maxBookBytes + 1024));
+      final ids = [for (final one in (jsonDecode(written) as Map)['threads'] as List) (one as Map)['id']];
+      expect(ids, isNotEmpty);
+      expect(ids.first, 't${AssistantThreadStore.maxThreads - 1}', reason: 'the newest stays');
+      expect(ids, isNot(contains('t0')));
     });
 
     test('the name the person types is one line of 32 characters, no markup', () {

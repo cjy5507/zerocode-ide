@@ -13,6 +13,7 @@ import 'proactive_alerts.dart';
 import 'protocol.dart';
 
 export 'assistant_tools.dart' show ToolSpec, assistantTools, toolByWire;
+export 'protocol.dart' show maxAssistantTextBytes;
 
 /// The only hosts the phone streams a reply from, and only over HTTPS.
 const providerHosts = {
@@ -1027,6 +1028,15 @@ class DirectAssistantService extends ChangeNotifier {
   /// The name the person gave their assistant; empty for the default.
   String get assistantName => _book.name;
 
+  /// Names the assistant on this phone, whichever provider answers: the
+  /// name is the phone's, so the app answers this one for a PC binding too.
+  Reply rename(Object? name) {
+    if (name is! String) return _invalid;
+    _book.name = sanitizeAssistantName(name);
+    _persist();
+    return (status: 200, value: {'name': _book.name});
+  }
+
   List<Map<String, String>> get providers => [
     for (final provider in DirectProvider.values)
       if (_credentials.containsKey(provider)) {'id': provider.id, 'name': provider.label},
@@ -1170,6 +1180,8 @@ class DirectAssistantService extends ChangeNotifier {
     'key': _key,
     'agent': _agent?.id,
     'name': _book.name,
+    'nameMax': AssistantThreadStore.maxName,
+    'maxTextBytes': maxAssistantTextBytes,
     ..._options(),
     ..._access(),
     'voice': null,
@@ -1185,6 +1197,8 @@ class DirectAssistantService extends ChangeNotifier {
       'scope': _scope,
       'agent': _agent?.id,
       'name': _book.name,
+      'nameMax': AssistantThreadStore.maxName,
+      'maxTextBytes': maxAssistantTextBytes,
       ..._options(),
       ...extra,
       'page': page,
@@ -1223,11 +1237,8 @@ class DirectAssistantService extends ChangeNotifier {
         await _memory?.clearAll();
         return _ok(null, _access());
       case 'rename':
-        final name = body['name'];
-        if (name is! String) return _invalid;
-        _book.name = sanitizeAssistantName(name);
-        _persist();
-        return _ok(null);
+        final named = rename(body['name']);
+        return named.status == 200 ? _ok(null) : named;
       case 'threads':
         return _ok(null, {'threads': _threadList()});
       case 'newThread':
@@ -1397,7 +1408,9 @@ class DirectAssistantService extends ChangeNotifier {
     if (_status == 'working') return _refuse('assistant-busy');
     final text = body['text'];
     final words = text is String ? text.trim() : '';
-    if (words.isEmpty || utf8.encode(words).length > 1000 || _control.hasMatch(words)) return _refuse('text-invalid');
+    if (words.isEmpty || utf8.encode(words).length > maxAssistantTextBytes || _control.hasMatch(words)) {
+      return _refuse('text-invalid');
+    }
     final photo = body['photo'];
     if (photo != null && (photo is! String || !_isJpeg(photo))) return _refuse('photo-invalid');
     // A new message passes over a card still waiting: the model hears it

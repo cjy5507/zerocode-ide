@@ -1380,7 +1380,7 @@ export async function testPhonePage(browser, ok) {
         const seen = await orderView(page, "term-12");
         await input.press("Enter");
         const bytes = new TextEncoder().encode(words.trim()).length;
-        tried.push({ fault, problem: seen.problem, ok: seen.problem === await said(page, `instruct.${fault}`, { n: bytes }) && seen.blocked === "true" });
+        tried.push({ fault, problem: seen.problem, ok: seen.problem === await said(page, `instruct.${fault}`, { n: bytes, limit: 1000 }) && seen.blocked === "true" });
       }
       ok("control characters, a line break, a / or ! command and more than 1000 bytes are each named and cannot be sent",
         tried.every((one) => one.ok) && (await sentTo(page, "/api/cu/instruct")).length === 0, JSON.stringify(tried));
@@ -3163,7 +3163,7 @@ export async function testPhonePage(browser, ok) {
       ] };
       const board = (info) => ({ ...listOf(NOW, false, []), workVersion: 2, assistant: info });
       const editor = page.locator(".work-private .work-editor");
-      const gear = page.locator(".work-private header .work-icon");
+      const gear = page.getByRole("button", { name: await said(page, "device.settings"), exact: true });
       const open = () => editor.locator(".work-icon").first().click();
       const option = (label) => page.locator(".work-sheet .work-choice").filter({ hasText: label }).first();
       const onlyOnce = () => page.locator(".work-sheet .work-primary").click();
@@ -3373,7 +3373,7 @@ export async function testPhonePage(browser, ok) {
       const { page, answer, refused, devices, letGo } = phone;
       const talk = page.locator(".work-live-voice");
       try {
-        await page.locator(".work-private header .work-icon").click();
+        await page.getByRole("button", { name: await said(page, "device.settings"), exact: true }).click();
         await page.locator('.work-sheet [role="switch"]').nth(2).click();
         await page.locator(".work-sheet .work-icon").click();
         await talk.click();
@@ -3397,7 +3397,7 @@ export async function testPhonePage(browser, ok) {
       const reply = { next: 2, status: "idle", skipped: false, live: "", events: [
         { role: "user", text: "날씨 알려 줘" }, { role: "assistant", text: "오늘은 맑고 따뜻합니다." }] };
       try {
-        await page.locator(".work-private header .work-icon").click();
+        await page.getByRole("button", { name: await said(page, "device.settings"), exact: true }).click();
         await page.locator('.work-sheet [role="switch"]').nth(6).click();
         await page.locator(".work-sheet .work-icon").click();
         await talk.click();
@@ -3811,7 +3811,8 @@ export async function testPhonePage(browser, ok) {
         mobileRow("device", "memory_save", 2, false), mobileRow("device", "pc_task_create", 3)] },
     ];
     const mobile = { direct: true, providers: [{ id: "direct:openrouter", name: "OpenRouter" }], key: "m1", scope: "s1",
-      agent: "direct:openrouter", voice: null, inCall: false, hasCall: false, name: "", tools: mobileTools(), memories: 3 };
+      agent: "direct:openrouter", voice: null, inCall: false, hasCall: false, name: "", nameMax: 32, maxTextBytes: 16384,
+      tools: mobileTools(), memories: 3 };
     const quiet = (next = 0, events = []) => ({ next, events, status: "idle", skipped: false, live: "" });
     const shootMobile = async (page, name) => {
       const dir = process.env.MOBILE_SHOTS;
@@ -4235,6 +4236,122 @@ export async function testPhonePage(browser, ok) {
           !small.length, JSON.stringify(small));
         ok("C: the matrix raised no page errors and no console errors", !phone.faults.length && !errors.length,
           JSON.stringify({ faults: phone.faults, errors }));
+      } finally { await phone.close(); }
+    });
+
+    /* One Mobile tab for every provider: a PC's assistant gets the same name,
+     * new chat, composer and options pill as the phone's own, within what the
+     * PC takes; each side's byte limit comes from its binding. */
+    await scene(ok, "v1.1.219 Mobile, every provider: a PC conversation has the same name, new chat and composer, the PC hears only its own actions, and each side's limit comes from its binding", async () => {
+      const phone = await appPhone(browser, { bundle });
+      const { page, answer, sent } = phone;
+      const endpoint = "/api/assistant";
+      const providers = [{ id: "claude", name: "Claude Code" }, { id: "direct:openrouter", name: "OpenRouter" }];
+      // As the app hands a PC binding on: the name is the phone's.
+      const pc = { providers, key: "pc1", scope: "pc-chat", agent: "claude", voice: null, inCall: false, name: "", nameMax: 32 };
+      const pcActions = new Set(["read", "select", "send", "call", "callStatus", "hangUp"]);
+      const note = page.locator(".work-private p.work-sub[role='status']");
+      const input = page.locator(".work-private .work-editor input");
+      const sendButton = page.locator(".work-private .work-send");
+      const role = async (key) => page.getByRole("button", { name: await said(page, key), exact: true });
+      const controls = () => page.locator(".work-private .work-editor button").evaluateAll((all) =>
+        all.map((one) => one.getAttribute("aria-label")));
+      const bytes = (words) => new TextEncoder().encode(words).length;
+      try {
+        await answer("/api/status", 200, { name: "PC" });
+        await answer("/api/panes", 200, { ...listOf(NOW, false, []), workVersion: 2, assistant: pc });
+        await page.locator(".work-nav button").last().click();
+        await answer(endpoint, 200, { ...pc, page: quiet() });
+        const title = page.locator(".work-private .work-chat-name");
+        ok("a PC conversation shows the phone's name and new chat; the kept list stays the phone's own",
+          (await title.innerText()).trim() === "모바일" && await (await role("assistant.newChat")).isVisible() &&
+          await page.getByRole("button", { name: await said(page, "assistant.threads"), exact: true }).count() === 0);
+        const pcControls = await controls();
+
+        const overPc = `${"가".repeat(333)}ab`;
+        await input.fill(overPc);
+        ok("a PC's assistant takes its own 1000 bytes, and the note names that limit",
+          (await note.innerText()) === await said(page, "instruct.long", { n: bytes(overPc), limit: 1000 }) &&
+          await sendButton.isDisabled(), await note.innerText());
+        await input.fill("");
+
+        await title.click();
+        await page.locator(".work-sheet input").fill("자비스");
+        await page.locator(".work-sheet input").press("Enter");
+        const rename = (await sent()).filter((m) => m.path === endpoint && m.body.action === "rename").at(-1)?.body;
+        await answer(endpoint, 200, { name: "자비스" });
+        ok("renaming on a PC conversation names the phone's assistant and keeps the PC's conversation",
+          rename?.key === "pc1" && rename?.name === "자비스" && (await title.innerText()).trim() === "자비스" &&
+          await page.locator(".work-sheet").count() === 0, JSON.stringify(rename));
+
+        await (await role("assistant.newChat")).click();
+        const fresh = (await sent()).filter((m) => m.path === endpoint && m.body.action === "select").at(-1)?.body;
+        await answer(endpoint, 200, { key: "pc2", scope: "pc-chat-2", agent: "claude", page: null });
+        await answer(endpoint, 200, { ...pc, key: "pc2", scope: "pc-chat-2", name: "자비스", page: quiet() });
+        ok("a new chat on a PC is the PC's own select of the same agent, and the name stays",
+          fresh?.key === "pc1" && fresh?.agent === "claude" && (await title.innerText()).trim() === "자비스", JSON.stringify(fresh));
+
+        const pcSent = (await sent()).filter((m) => m.path === endpoint).map((m) => m.body.action);
+        ok("on a PC conversation the page asks the PC only what it takes; the name is the phone's to answer",
+          pcSent.every((action) => pcActions.has(action) || action === "rename"), JSON.stringify(pcSent));
+
+        // The phone's own assistant: the same tab, its own 16 KiB.
+        await page.locator(".work-picker").click();
+        await page.locator(".work-sheet .work-choice").nth(1).click();
+        await page.locator(".work-sheet .work-primary").click();
+        // A select as the phone answers it: the name and the limit come with it.
+        await answer(endpoint, 200, { direct: true, key: "m1", scope: "s1", agent: "direct:openrouter", name: "자비스",
+          nameMax: 32, maxTextBytes: 16384, page: null });
+        await input.fill(`${"가".repeat(400)}`);
+        ok("right after the switch the phone's own assistant keeps the name and takes more than the PC's 1000 bytes",
+          (await title.innerText()).trim() === "자비스" && (await note.innerText()) === "" && await sendButton.isEnabled());
+        await answer("/api/panes", 200, { ...listOf(NOW, false, []), workVersion: 2,
+          assistant: { ...mobile, providers, name: "자비스", key: "m1", scope: "s1" } });
+        ok("the phone's own assistant has the same composer controls as the PC's",
+          JSON.stringify(await controls()) === JSON.stringify(pcControls), JSON.stringify({ pc: pcControls, mine: await controls() }));
+        const long = "가".repeat(834);
+        await input.fill(long);
+        const fits = { note: await note.innerText(), enabled: await sendButton.isEnabled() };
+        const over = `${"가".repeat(5461)}ab`;
+        await input.fill(over);
+        ok("the phone's own assistant takes a 2,502-byte Korean message and refuses 16,385 bytes, naming its 16,384",
+          bytes(long) === 2502 && fits.note === "" && fits.enabled && bytes(over) === 16385 &&
+          (await note.innerText()) === await said(page, "instruct.long", { n: 16385, limit: 16384 }) && await sendButton.isDisabled(),
+          JSON.stringify({ fits, over: await note.innerText() }));
+        await input.fill(over.slice(0, -1));
+        await sendButton.click();
+        const sentText = (await sent()).filter((m) => m.path === endpoint && m.body.action === "send").at(-1)?.body.text;
+        ok("exactly 16,384 bytes goes to the phone's own assistant whole", sentText === over.slice(0, -1) && bytes(sentText) === 16384);
+        await answer(endpoint, 200, { direct: true, key: "m2", scope: "s1", agent: "direct:openrouter" });
+        await answer(endpoint, 200, { ...mobile, providers, name: "자비스", key: "m2", scope: "s1", page: quiet(1, [{ role: "user", text: sentText }]) });
+        // And back to the PC: the name stays, the PC's own limit returns.
+        await page.locator(".work-picker").click();
+        await page.locator(".work-sheet .work-choice").first().click();
+        await page.locator(".work-sheet .work-primary").click();
+        await answer(endpoint, 200, { key: "pc3", scope: "pc-chat-3", agent: "claude", page: null });
+        await input.fill(overPc);
+        ok("back on the PC the name stays and the PC's 1000 bytes hold again",
+          (await title.innerText()).trim() === "자비스" &&
+          (await note.innerText()) === await said(page, "instruct.long", { n: bytes(overPc), limit: 1000 }), await note.innerText());
+        ok("C: the page raised no errors on either provider", !phone.faults.length, JSON.stringify(phone.faults));
+      } finally { await phone.close(); }
+    });
+
+    await scene(ok, "v1.1.219 Mobile, every provider: a PC binding that names models and efforts gets the same options pill, read with no request until a tap", async () => {
+      const phone = await appPhone(browser, { bundle });
+      const { page, answer, sent } = phone;
+      const pc = { providers: [{ id: "claude", name: "Claude Code" }], key: "pc1", scope: "pc-chat", agent: "claude", voice: null,
+        inCall: false, name: "", nameMax: 32, models: ["opus"], model: "opus", efforts: ["high"], effort: "high" };
+      try {
+        await answer("/api/status", 200, { name: "PC" });
+        await answer("/api/panes", 200, { ...listOf(NOW, false, []), workVersion: 2, assistant: pc });
+        await page.locator(".work-nav button").last().click();
+        await answer("/api/assistant", 200, { ...pc, page: quiet() });
+        const pill = page.locator(".work-private .work-options");
+        const asked = (await sent()).filter((m) => m.path === "/api/assistant").map((m) => m.body.action);
+        ok("a PC binding with models shows the pill as the phone's own does, and asks nothing until tapped",
+          await pill.isVisible() && (await pill.innerText()).includes("opus") && asked.every((action) => action === "read"),
+          JSON.stringify(asked));
       } finally { await phone.close(); }
     });
   } finally {

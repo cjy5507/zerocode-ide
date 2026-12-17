@@ -27,7 +27,6 @@ self.phoneAssistant = function phoneAssistant(context) {
   };
   // A deleted conversation can come back this long.
   const UNDO_MS = 5000;
-  const NAME_MAX = 32;
   const approved = new Set();
   let photo;
   let attachment;
@@ -211,7 +210,8 @@ self.phoneAssistant = function phoneAssistant(context) {
     pending = false;
     if (status === 200 && value.agent === agent) {
       clear();
-      binding = { providers: binding.providers, ...value };
+      // The name is the phone's: it stays across a switch of provider.
+      binding = { providers: binding.providers, name: binding.name, nameMax: binding.nameMax, ...value };
       render();
     } else {
       say("assistant.changed");
@@ -268,11 +268,13 @@ self.phoneAssistant = function phoneAssistant(context) {
     paintInput();
   }
 
-  // The title is the name the person gave the phone's own assistant; a tap
-  // renames it. A PC's assistant keeps the tab's own name.
+  // The title is the name the person gave their assistant on this phone,
+  // whichever provider answers; a tap renames it. A binding with no name
+  // from the phone keeps the tab's own.
+  const nameable = () => typeof binding?.name === "string" && binding.nameMax > 0;
   function heading() {
-    const name = binding?.direct && binding.name || t("work.mobile");
-    if (!binding?.direct) return node("h2", "work-subheading", name);
+    const name = nameable() && binding.name || t("work.mobile");
+    if (!nameable()) return node("h2", "work-subheading", name);
     title = button("work-chat-name", node("span", "work-options-label", name), rename);
     title.setAttribute("aria-label", `${t("assistant.rename")}: ${name}`);
     return node("h2", "work-subheading", title);
@@ -284,10 +286,11 @@ self.phoneAssistant = function phoneAssistant(context) {
     if (chosen()) pick.prepend(context.agentMark(chosen().id));
     pick.append(icon("down"));
     const controls = device && chosen() ? ["device.settings", access] : ["work.permissions", permissions];
-    // One row for one hand: a new conversation and the kept ones sit by the title.
-    const threading = binding?.direct && chosen() ? [
+    // One row for one hand: a new conversation, and the ones the phone keeps,
+    // sit by the title. A PC keeps no list the phone could show.
+    const threading = chosen() ? [
       button("work-icon", t("assistant.newChat"), newChat, "newChat", true),
-      button("work-icon", t("assistant.threads"), threads, "history", true),
+      ...binding.direct ? [button("work-icon", t("assistant.threads"), threads, "history", true)] : [],
     ] : [];
     root.append(node("header", "work-line work-chat-head", heading(), pick, ...threading,
       button("work-icon", t(controls[0]), controls[1], "settings", true)));
@@ -441,7 +444,7 @@ self.phoneAssistant = function phoneAssistant(context) {
   // One conversation action at a time; a reply that names another
   // conversation redraws the page on it.
   async function threadAction(body) {
-    if (pending || !binding?.direct) return null;
+    if (pending || !binding) return null;
     const start = generation;
     pending = true;
     paintInput();
@@ -463,10 +466,11 @@ self.phoneAssistant = function phoneAssistant(context) {
     return value;
   }
 
+  // On a PC, a new conversation is the PC's own select of the same agent.
   async function newChat() {
     if (pending) return;
     haptic?.("light");
-    await threadAction({ action: "newThread" });
+    await threadAction(binding.direct ? { action: "newThread" } : { action: "select", agent: binding.agent });
   }
 
   async function threads() {
@@ -538,18 +542,21 @@ self.phoneAssistant = function phoneAssistant(context) {
     await threadAction({ action: "clearThread" });
   }
 
-  // The person names their assistant: one line, at most 32 characters,
-  // used from the next conversation on.
+  // The person names their assistant: one line, as long as the phone keeps
+  // (`nameMax`), used from the next conversation on. The phone answers this
+  // itself, whichever provider is chosen.
   function rename() {
     const field = entry(t("assistant.renameField"), () => save.click());
-    field.maxLength = NAME_MAX;
+    field.maxLength = binding.nameMax;
     field.value = binding.name || "";
     const save = button("work-primary", t("assistant.save"), async () => {
-      if (save.disabled) return;
+      if (save.disabled || !binding) return;
       save.disabled = true;
-      const value = await threadAction({ action: "rename", name: field.value.trim().slice(0, NAME_MAX) });
+      const name = [...field.value.trim()].slice(0, binding.nameMax).join("");
+      const { status, value } = await request(endpoint, { action: "rename", key: binding.key, name });
       save.disabled = false;
-      if (!value) return;
+      if (status !== 200 || typeof value?.name !== "string" || !binding) return;
+      binding.name = value.name;
       dismiss();
       paintTitle();
     }, "ok");
@@ -649,7 +656,8 @@ self.phoneAssistant = function phoneAssistant(context) {
   function paintInput() {
     if (!editor) return;
     // Only the phone's own assistant offers a model and an effort.
-    optionsPill.hidden = !binding?.direct || !Array.isArray(binding.models);
+    // Any provider that names its models and efforts offers the same pill.
+    optionsPill.hidden = !Array.isArray(binding?.models);
     if (!optionsPill.hidden) {
       const label = optionsLabel();
       if (optionsPill.firstChild?.textContent !== label) {
@@ -658,7 +666,7 @@ self.phoneAssistant = function phoneAssistant(context) {
       optionsPill.setAttribute("aria-label", `${t("assistant.options")}: ${label}`);
       optionsPill.disabled = choosing || pending || waiting;
     }
-    const problem = issue(text.trim());
+    const problem = issue(text.trim(), binding?.maxTextBytes);
     const busy = pending || binding?.inCall || checking === "call";
     // While the phone's own assistant writes, its send button stops it.
     const stoppable = !!binding?.direct && waiting && !liveVoice;
@@ -719,7 +727,7 @@ self.phoneAssistant = function phoneAssistant(context) {
   }
 
   async function post(words) {
-    if (pending || waiting || !ready() || !words || issue(words)) return;
+    if (pending || waiting || !ready() || !words || issue(words, binding?.maxTextBytes)) return;
     const start = generation;
     pending = true;
     clearTimeout(timer);
@@ -990,7 +998,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     if (run !== audio || start !== generation || !visible) return;
     listening = false;
     const words = status === 200 ? value?.text?.trim() : "";
-    if (!words || issue(words) || !canTalk() || pending || waiting) {
+    if (!words || issue(words, binding?.maxTextBytes) || !canTalk() || pending || waiting) {
       stopAudio();
       if (words) text = editor.value = words;
       else if (status === 503) failure = "assistant.noAudio";

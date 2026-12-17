@@ -3,7 +3,7 @@
 self.phoneWork = function phoneWork(context) {
   "use strict";
 
-  const { root, t, ago, clock, drafts, orders, keyOf, questionCard, sendOrder, orderFault,
+  const { root, t, ago, clock, drafts, orders, keyOf, questionCard, sendOrder, orderFault, instructBytes,
     cuTargets, request, device, isOffline } = context;
   /* Every streaming pace, in one place. A visible pane keeps one read in
    * flight: often while its agent writes, less after a read that failed.
@@ -593,9 +593,11 @@ self.phoneWork = function phoneWork(context) {
     return box;
   }
 
-  function issue(text) {
-    const fault = orderFault(text);
-    return fault ? t(`instruct.${fault}`, { n: new TextEncoder().encode(text).length }) : "";
+  // What keeps words from going, against the receiver's own limit when it
+  // names one (the phone's assistant does), else the PC's.
+  function issue(text, limit = instructBytes) {
+    const fault = orderFault(text, limit);
+    return fault ? t(`instruct.${fault}`, { n: new TextEncoder().encode(text).length, limit }) : "";
   }
 
   let board = null;

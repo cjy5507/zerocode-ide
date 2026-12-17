@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:zeroide_mobile/src/assistant_memory.dart' show AssistantThreadStore;
 import 'package:zeroide_mobile/src/bridge.dart';
 import 'package:zeroide_mobile/src/controller.dart';
 import 'package:zeroide_mobile/src/direct_assistant.dart';
@@ -1086,6 +1087,34 @@ void main() {
         }
       }
       expect(rig.scripts.join(), isNot(contains(secret)));
+    });
+
+    test("the assistant's name is the phone's: a PC binding shows it, and renaming never reaches the PC", () async {
+      final rig = await paired();
+      final session = (rig.controller.phase as Paired).session;
+      final bridge = rig.controller.attachPage(session, rig.run);
+      final link = rig.links.single;
+      ask(bridge, 1, 'GET', '/api/status');
+      link.calls.last.answer.complete((status: 200, value: status()));
+      await settle();
+      ask(bridge, 2, 'GET', '/api/panes');
+      link.calls.last.answer.complete((status: 200, value: pcBoard));
+      await settle();
+      expect(board(rig, 2)['assistant'], containsPair('key', 'pc-key'));
+      expect(board(rig, 2)['assistant'], containsPair('name', ''));
+      expect(board(rig, 2)['assistant'], containsPair('nameMax', AssistantThreadStore.maxName));
+      expect(board(rig, 2)['assistant'], isNot(contains('maxTextBytes')), reason: "the PC's own limit stays");
+      final calls = link.calls.length;
+
+      ask(bridge, 3, 'POST', '/api/assistant', {'action': 'rename', 'key': 'pc-key', 'name': 'Jarvis'});
+      await settle();
+      expect(answer(rig, 3), [3, 200, {'name': 'Jarvis'}]);
+      expect(link.calls, hasLength(calls), reason: 'the PC never hears a rename');
+      ask(bridge, 4, 'GET', '/api/panes');
+      link.calls.last.answer.complete((status: 200, value: pcBoard));
+      await settle();
+      expect(board(rig, 4)['assistant'], containsPair('key', 'pc-key'));
+      expect(board(rig, 4)['assistant'], containsPair('name', 'Jarvis'));
     });
 
     test('with the PC out of reach the phone ends its own conversation alone, and a stale key is refused', () async {

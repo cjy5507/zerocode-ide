@@ -2,12 +2,24 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:math';
 
+import 'protocol.dart' show maxAssistantTextBytes;
 import 'store.dart';
 
 final _control = RegExp(r'[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]');
 
 /// Words that could pose as a prompt's own markup in a name or a note.
 final _delimiters = RegExp(r'</?\s*(system|assistant|user|tool)\s*>|```|<\||\|>', caseSensitive: false);
+
+/// [text] cut to at most [max] UTF-8 bytes, never inside a character.
+({String text, int bytes}) _cutBytes(String text, int max) {
+  final bytes = utf8.encode(text);
+  if (bytes.length <= max) return (text: text, bytes: bytes.length);
+  var end = max;
+  while (end > 0 && bytes[end] & 0xC0 == 0x80) {
+    end--;
+  }
+  return (text: utf8.decode(bytes.sublist(0, end)), bytes: end);
+}
 
 String _clean(String raw, int max) {
   final text = raw.replaceAll(_control, ' ').replaceAll(_delimiters, ' ').replaceAll(RegExp(r'\s+'), ' ').trim();
@@ -138,23 +150,24 @@ class AssistantThread {
     return first is String ? (first.length > 60 ? '${first.substring(0, 60)}…' : first) : '';
   }
 
-  /// As it is kept: its text entries only, the last [AssistantThreadStore.maxEntries]
-  /// of them, each cut at [AssistantThreadStore.maxEntryChars]. The log on
+  /// As it is kept: its text entries only, the newest of them up to
+  /// [AssistantThreadStore.maxEntries] and [AssistantThreadStore.maxThreadBytes],
+  /// each cut at the longest message, [maxAssistantTextBytes]. The log on
   /// screen stays whole.
   Map<String, Object?> toJson() {
-    final kept = [
-      for (final entry in log)
-        if (entry['text'] case final String text when entry['role'] == 'user' || entry['role'] == 'assistant')
-          {
-            'role': entry['role'],
-            'text': text.length > AssistantThreadStore.maxEntryChars
-                ? text.substring(0, AssistantThreadStore.maxEntryChars)
-                : text,
-            'at': entry['at'],
-          },
-    ];
-    final from = kept.length > AssistantThreadStore.maxEntries ? kept.length - AssistantThreadStore.maxEntries : 0;
-    return {'id': id, 'at': at, 'system': ?system, 'log': kept.sublist(from)};
+    final kept = <Map<String, Object?>>[];
+    var bytes = 0;
+    for (final entry in log.reversed) {
+      if (entry['text'] case final String text when entry['role'] == 'user' || entry['role'] == 'assistant') {
+        final cut = _cutBytes(text, maxAssistantTextBytes);
+        bytes += cut.bytes;
+        if (kept.length == AssistantThreadStore.maxEntries || kept.isNotEmpty && bytes > AssistantThreadStore.maxThreadBytes) {
+          break;
+        }
+        kept.add({'role': entry['role'], 'text': cut.text, 'at': entry['at']});
+      }
+    }
+    return {'id': id, 'at': at, 'system': ?system, 'log': kept.reversed.toList()};
   }
 
   static AssistantThread? fromJson(Object? json) {
@@ -196,14 +209,16 @@ class ThreadBook {
 }
 
 /// [ThreadBook] in its own device-only Keychain entry, bounded: 20
-/// conversations of 40 entries of 4000 characters, the oldest going first.
+/// conversations of 40 entries and 64 KiB each, 256 KiB in all, the oldest
+/// going first.
 class AssistantThreadStore {
   AssistantThreadStore(this._vault);
 
   static const key = 'zeroide.assistant_threads.v1';
   static const maxThreads = 20;
   static const maxEntries = 40;
-  static const maxEntryChars = 4000;
+  static const maxThreadBytes = 64 * 1024;
+  static const maxBookBytes = 256 * 1024;
   static const maxName = 32;
 
   final Vault _vault;
@@ -236,8 +251,16 @@ class AssistantThreadStore {
   Future<void> save(ThreadBook book) => _serial.run(() async {
     book.threads.sort((a, b) => b.at.compareTo(a.at));
     if (book.threads.length > maxThreads) book.threads.removeRange(maxThreads, book.threads.length);
+    final record = book.toJson();
+    final kept = <Object?>[];
+    var bytes = 0;
+    for (final thread in record['threads']! as List) {
+      bytes += utf8.encode(jsonEncode(thread)).length;
+      if (kept.isNotEmpty && bytes > maxBookBytes) break;
+      kept.add(thread);
+    }
     try {
-      await _vault.write(key, jsonEncode(book.toJson()));
+      await _vault.write(key, jsonEncode({...record, 'threads': kept}));
     } catch (_) {}
   });
 }

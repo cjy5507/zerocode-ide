@@ -541,6 +541,8 @@ class AppController extends ChangeNotifier {
       if (reply.status == 200) _directActive = true;
       return Future.value(reply);
     }
+    // The assistant's name lives on this phone, whichever provider answers.
+    if (action == 'rename') return Future.value(direct.rename(body['name']));
     if (!_directActive && _pcHasAssistant) return null;
     if (action == 'select') {
       if (body['key'] != _pcKey && body['key'] != direct.key) {
@@ -594,6 +596,9 @@ class AppController extends ChangeNotifier {
     return {
       ...binding,
       'providers': [...theirs, ...mine['providers'] as List],
+      // The name is the phone's, whichever provider answers.
+      'name': mine['name'],
+      'nameMax': mine['nameMax'],
     };
   }
 
