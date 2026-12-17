@@ -1691,6 +1691,7 @@ registerI18nCatalog("ja", {
     "jev.custom.askWhenAgent": "エージェントが名前で尋ねる決定は絞り込みません。",
     "jev.custom.latest": "最後の回答",
     "jev.custom.latestAgo": "{{answer}} · {{ago}}前",
+    "jev.custom.ranked": "候補 {{count}} 件を評価",
     "jev.custom.latestNow": "{{answer}} · たった今",
     "jev.custom.neverAsked": "まだ一度も尋ねていません",
     "jev.custom.answer.yes": "はい",

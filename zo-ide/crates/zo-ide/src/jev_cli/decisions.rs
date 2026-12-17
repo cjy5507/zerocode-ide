@@ -153,10 +153,10 @@ fn listed(home: &Path) -> Result<Value, Refused> {
                 "name": entry.name,
                 "mode": entry.mode.key(),
                 "at": definition.as_ref().map(|one| one.at.key()),
-                "kind": definition.as_ref().map(|one| one.answer_kind()),
+                "kind": definition.as_ref().map(zerocode_core::jev::custom::Definition::answer_kind),
                 "reads": definition.as_ref().map(|one| &one.reads),
                 "actFrom": definition.as_ref().map(|one| one.act_from),
-                "rankMaxItems": definition.as_ref().and_then(|one| one.ranking_levels())
+                "rankMaxItems": definition.as_ref().and_then(zerocode_core::jev::custom::Definition::ranking_levels)
                     .map(|_| zerocode_core::jev::SKILL_SHARD_TARGET),
                 "maxPerHour": definition.as_ref().map(|one| one.max_per_hour),
                 "askWhen": asks_when

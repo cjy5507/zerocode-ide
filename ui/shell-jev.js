@@ -3812,6 +3812,9 @@ function jevCustomAnswerWords(latest) {
     return token ? t(token.key, token.word) : latest.outcome;
   }
   const answer = latest.answered;
+  if (Number.isInteger(answer?.rankedItems)) {
+    return t("jev.custom.ranked", "후보 {{count}}개 평가", { count: jevCount(answer.rankedItems) });
+  }
   if (Object.hasOwn(JEV_CUSTOM_ANSWERS, String(answer))) {
     const words = JEV_CUSTOM_ANSWERS[String(answer)];
     return t(words.key, words.word);

@@ -1691,6 +1691,7 @@ registerI18nCatalog("en", {
     "jev.custom.askWhenAgent": "A decision an agent asks by name is never filtered.",
     "jev.custom.latest": "Last answer",
     "jev.custom.latestAgo": "{{answer}} · {{ago}} ago",
+    "jev.custom.ranked": "{{count}} candidates scored",
     "jev.custom.latestNow": "{{answer}} · just now",
     "jev.custom.neverAsked": "Never asked yet",
     "jev.custom.answer.yes": "Yes",

@@ -1140,6 +1140,7 @@ fn ranking_uses_one_request_and_keeps_source_order_for_equal_scores() {
         let row = &rows_in(cwd, 1)[0];
         assert_eq!(row["applied"], true);
         assert_eq!(row["requests"], 1);
+        assert_eq!(row["chosen"], json!({ "rankedItems": items.len() }));
         assert!(!row.to_string().contains("a query"));
     });
 }

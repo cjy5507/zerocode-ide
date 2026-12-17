@@ -451,9 +451,8 @@ async fn judged(
             return None;
         }
     };
-    if rank_items == 0 {
-        row.row.chosen = Some(chosen.clone());
-    }
+    // The caller gets the ranking. The activity view needs only its size.
+    row.row.chosen = Some(if rank_items == 0 { chosen.clone() } else { json!({ "rankedItems": rank_items }) });
     row.row.confidence = Some(confidence);
     let hands = asked.mode.applies()
         && certain

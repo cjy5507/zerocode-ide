@@ -1513,6 +1513,7 @@ registerI18nCatalog("zh", {
     "jev.custom.askWhenAgent": "代理按名称询问的决定不做过滤。",
     "jev.custom.latest": "最后的回答",
     "jev.custom.latestAgo": "{{answer}} · {{ago}}前",
+    "jev.custom.ranked": "已评估 {{count}} 个候选项",
     "jev.custom.latestNow": "{{answer}} · 刚刚",
     "jev.custom.neverAsked": "还从未询问过",
     "jev.custom.answer.yes": "是",

@@ -1517,6 +1517,7 @@ registerI18nCatalog("es", {
     "jev.custom.askWhenAgent": "Una decisión que un agente pregunta por su nombre nunca se filtra.",
     "jev.custom.latest": "Última respuesta",
     "jev.custom.latestAgo": "{{answer}} · hace {{ago}}",
+    "jev.custom.ranked": "{{count}} candidatos evaluados",
     "jev.custom.latestNow": "{{answer}} · ahora mismo",
     "jev.custom.neverAsked": "Aún no se ha preguntado",
     "jev.custom.answer.yes": "Sí",
