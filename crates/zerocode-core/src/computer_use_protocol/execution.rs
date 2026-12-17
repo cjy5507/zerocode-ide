@@ -397,17 +397,25 @@ pub fn require_support(supported: bool, params: &Map<String, Value>) -> Result<(
     Ok(())
 }
 
-/// Guarded search key delivery binds `pressKey` to a pinned element, live focus,
-/// and exact non-secret text digest at keystroke delivery. An older helper that
-/// does not advertise `guardedKeyDelivery` must fail closed rather than sending
-/// an ordinary Return.
+/// Guarded submit key delivery binds dependent `Return`/`Enter` keys to a
+/// pinned element, live focus, and exact field value digest at keystroke delivery.
+/// An older helper that does not advertise `guardedKeyDelivery` (or an unscoped
+/// desktop key method) must fail closed rather than sending an unguarded Return.
 pub fn require_guarded_key_support(
     supported: bool,
     method: &str,
     params: &Map<String, Value>,
 ) -> Result<(), ProviderError> {
-    let guarded = method == "pressKey"
-        && (params.contains_key("expectedValueSha256") || params.contains_key("elementIndex"));
+    let has_guard = params.contains_key("expectedValueSha256")
+        || params.contains_key(crate::computer_use_protocol::marks::PIN_SIGNATURE_KEY);
+    if has_guard && matches!(method, "key" | "holdKey") {
+        return Err(ProviderError::new(
+            error_code::UNSUPPORTED_CAPABILITY,
+            "guarded key delivery requires a scoped press-key or hotkey; no key was sent",
+        ));
+    }
+    let guarded = matches!(method, "pressKey" | "hotkey")
+        && (has_guard || params.contains_key("elementIndex"));
     if guarded && !supported {
         return Err(ProviderError::new(
             error_code::UNSUPPORTED_CAPABILITY,

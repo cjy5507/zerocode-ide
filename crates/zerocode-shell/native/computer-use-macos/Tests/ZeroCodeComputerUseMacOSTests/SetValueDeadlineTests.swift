@@ -121,5 +121,50 @@ final class SetValueDeadlineTests: XCTestCase {
         let pressKeyBody = code[pressKeyStart.upperBound..<pressKeyEnd.lowerBound]
         XCTAssertTrue(pressKeyBody.contains("requireGuardedKeyPrecondition(params: params, snapshot: snapshot)"))
         XCTAssertTrue(pressKeyBody.contains("OperatorHandHost.sleep(nanoseconds: 0)"))
+
+        let hotkeyStart = try XCTUnwrap(code.range(of: "private func hotkey(params:"))
+        let hotkeyEnd = try XCTUnwrap(code.range(of: "private func pasteText(params:", range: hotkeyStart.upperBound..<code.endIndex))
+        let hotkeyBody = code[hotkeyStart.upperBound..<hotkeyEnd.lowerBound]
+        XCTAssertTrue(hotkeyBody.contains("requireGuardedKeyPrecondition(params: params, snapshot: snapshot)"))
+        XCTAssertTrue(hotkeyBody.contains("OperatorHandHost.sleep(nanoseconds: 0)"))
+
+        let guardStart = try XCTUnwrap(code.range(of: "private func requireGuardedKeyPrecondition("))
+        let guardEnd = try XCTUnwrap(code.range(of: "private func pressKey(params:", range: guardStart.upperBound..<code.endIndex))
+        let guardBody = code[guardStart.upperBound..<guardEnd.lowerBound]
+        let shaRead = try XCTUnwrap(guardBody.range(of: "rawStringAttribute(record.element, kAXValueAttribute as String)"))
+        let afterShaRead = guardBody[shaRead.upperBound..<guardBody.endIndex]
+        XCTAssertTrue(afterShaRead.contains("askThePersonIfFirst()"))
+        XCTAssertTrue(afterShaRead.contains("OperatorGuardHost.isStopped()"))
+        XCTAssertTrue(afterShaRead.contains("OperatorHandHost.sleep(nanoseconds: 0)"))
+        XCTAssertTrue(afterShaRead.contains("currentVerifiedFocus()"))
+        XCTAssertTrue(afterShaRead.contains("requireValueWindow(record, in: snapshot)"))
+        XCTAssertTrue(afterShaRead.contains("MarkPin.holds("))
+    }
+
+    func testSettlePollAbortsWhenFocusChangesDuringFinalRead() {
+        var reads = 0
+        var focused = true
+        let outcome = TextReplaceOutcome.settlePoll(
+            settleMs: 50,
+            pollMs: 10,
+            deadlineMs: 500,
+            read: {
+                reads += 1
+                if reads == 1 {
+                    focused = false
+                }
+                return "hello"
+            },
+            matches: { $0 == "hello" },
+            isSameFocus: { focused },
+            isWindowValid: { true },
+            isCancelled: { false },
+            nowMs: { 0 },
+            sleepMs: { _ in }
+        )
+        XCTAssertTrue(outcome.aborted)
+        XCTAssertTrue(outcome.focusLost)
+        XCTAssertFalse(outcome.windowChanged)
+        XCTAssertNil(outcome.value)
     }
 }

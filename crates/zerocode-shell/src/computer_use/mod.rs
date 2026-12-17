@@ -217,6 +217,7 @@ pub fn call(method: &str, params: Value) -> Result<Value, ComputerUseError> {
     }
     let params = input_policy::current().prepare_provider(method, params)?;
     let (mut params, card_held_the_borrow) = keep_off_the_desk(params, confirm::asking())?;
+    guarded_submit::apply_outbound(method, &mut params);
     REQUEST_SCOPE.with(|slot| {
         if let Some(scope) = slot.borrow().as_ref() {
             scope.owners.pin(&mut params);
@@ -226,8 +227,20 @@ pub fn call(method: &str, params: Value) -> Result<Value, ComputerUseError> {
         zerocode_core::computer_use_protocol::execution::validate(method, params)?;
     }
     #[cfg(test)]
-    if let Some(answer) = test_helper::answer(method, &params) {
-        return answer;
+    if test_helper::standing() {
+        if let Some(params_obj) = params.as_object() {
+            zerocode_core::computer_use_protocol::execution::require_guarded_key_support(
+                test_helper::supports_guarded_key_delivery(),
+                method,
+                params_obj,
+            )?;
+        }
+        if let Some(answer) = test_helper::answer(method, &params) {
+            return answer.map(|mut value| {
+                guarded_submit::capture_from_answer(&mut value);
+                value
+            });
+        }
     }
     let session = standing_session()?;
     if let Some(params) = params.as_object() {
@@ -277,7 +290,8 @@ pub fn call(method: &str, params: Value) -> Result<Value, ComputerUseError> {
         .as_object()
         .is_some_and(zerocode_core::computer_use_protocol::execution::requested);
     match session.request(method, params) {
-        Ok(answer) => {
+        Ok(mut answer) => {
+            guarded_submit::capture_from_answer(&mut answer);
             // A look's answer names the app it read: where that app is in
             // use, the share counts the look as a use of it (t-109874).
             share::heard(&answer);
@@ -802,6 +816,170 @@ pub fn tcc_row_action(
     platform::tcc_row_action(id, bundle_id, action)
 }
 
+/// Ephemeral single-batch transport for native guarded-submit proof: carries
+/// the actual receiver pin + expected-value digest from a verified field edit
+/// to an explicit dependent Return/Enter inside `run_batch`, while stripping
+/// the raw proof from provider answers so digests never enter step records.
+pub(crate) mod guarded_submit {
+    use std::cell::RefCell;
+
+    use serde_json::{Map, Value};
+    use zerocode_core::computer_use_protocol::marks::{
+        PIN_CONTEXT_KEY, PIN_FRAME_KEY, PIN_NAME_KEY, PIN_SIGNATURE_KEY, PIN_TOLERANCE_KEY,
+    };
+
+    pub(crate) const NATIVE_PROOF_KEY: &str = "guardedKeyProof";
+
+    #[derive(Debug, Clone)]
+    pub(crate) struct GuardedKeyProof {
+        pub(crate) params: Map<String, Value>,
+    }
+
+    impl GuardedKeyProof {
+        pub(crate) fn from_value(value: Value) -> Option<Self> {
+            let map = value.as_object()?.clone();
+            let sha = map.get("expectedValueSha256")?.as_str()?;
+            if sha.len() != 64 || !sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+                return None;
+            }
+            for key in [
+                PIN_SIGNATURE_KEY,
+                PIN_NAME_KEY,
+                PIN_CONTEXT_KEY,
+                PIN_FRAME_KEY,
+                PIN_TOLERANCE_KEY,
+            ] {
+                if !map.contains_key(key) {
+                    return None;
+                }
+            }
+            let wid = map.get("windowId").and_then(Value::as_u64)?;
+            if wid == 0 {
+                return None;
+            }
+            Some(Self { params: map })
+        }
+
+        pub(crate) fn window_id(&self) -> Option<u64> {
+            self.params
+                .get("windowId")
+                .and_then(Value::as_u64)
+                .filter(|id| *id > 0)
+        }
+    }
+
+    #[derive(Default)]
+    struct State {
+        depth: usize,
+        captured: Option<GuardedKeyProof>,
+        outbound: Option<GuardedKeyProof>,
+    }
+
+    thread_local! {
+        static STATE: RefCell<State> = RefCell::new(State::default());
+    }
+
+    pub(crate) struct Scope(());
+
+    impl Scope {
+        pub(crate) fn enter() -> Self {
+            STATE.with(|slot| {
+                let mut state = slot.borrow_mut();
+                state.depth += 1;
+                state.captured = None;
+                state.outbound = None;
+            });
+            Self(())
+        }
+    }
+
+    impl Drop for Scope {
+        fn drop(&mut self) {
+            STATE.with(|slot| {
+                let mut state = slot.borrow_mut();
+                state.depth = state.depth.saturating_sub(1);
+                if state.depth == 0 {
+                    state.captured = None;
+                    state.outbound = None;
+                }
+            });
+        }
+    }
+
+    pub(crate) struct OutboundGuard(());
+
+    impl Drop for OutboundGuard {
+        fn drop(&mut self) {
+            STATE.with(|slot| {
+                slot.borrow_mut().outbound = None;
+            });
+        }
+    }
+
+    pub(crate) fn with_outbound(proof: &GuardedKeyProof) -> OutboundGuard {
+        STATE.with(|slot| {
+            let mut state = slot.borrow_mut();
+            if state.depth > 0 {
+                state.outbound = Some(proof.clone());
+            }
+        });
+        OutboundGuard(())
+    }
+
+    pub(crate) fn take_captured() -> Option<GuardedKeyProof> {
+        STATE.with(|slot| slot.borrow_mut().captured.take())
+    }
+
+    pub(crate) fn strip_proof(value: &mut Value) -> Option<GuardedKeyProof> {
+        let top = value
+            .as_object_mut()
+            .and_then(|obj| obj.remove(NATIVE_PROOF_KEY));
+        let nested = value
+            .get_mut("action")
+            .and_then(Value::as_object_mut)
+            .and_then(|action| action.remove(NATIVE_PROOF_KEY));
+        top.or(nested).and_then(GuardedKeyProof::from_value)
+    }
+
+    pub(super) fn capture_from_answer(answer: &mut Value) {
+        let proof = strip_proof(answer);
+        STATE.with(|slot| {
+            let mut state = slot.borrow_mut();
+            if state.depth > 0 {
+                state.captured = proof;
+            }
+        });
+    }
+
+    pub(super) fn apply_outbound(method: &str, params: &mut Value) {
+        if !matches!(method, "pressKey" | "hotkey" | "key" | "holdKey") {
+            return;
+        }
+        let proof = STATE.with(|slot| slot.borrow_mut().outbound.take());
+        let (Some(proof), Some(obj)) = (proof, params.as_object_mut()) else {
+            return;
+        };
+        for key in [
+            "expectedValueSha256",
+            PIN_SIGNATURE_KEY,
+            PIN_NAME_KEY,
+            PIN_CONTEXT_KEY,
+            PIN_FRAME_KEY,
+            PIN_TOLERANCE_KEY,
+            "elementIndex",
+        ] {
+            if let Some(val) = proof.params.get(key) {
+                obj.insert(key.into(), val.clone());
+            }
+        }
+        if !obj.contains_key("windowId")
+            && let Some(wid) = proof.params.get("windowId")
+        {
+            obj.insert("windowId".into(), wid.clone());
+        }
+    }
+}
+
 /// A test's helper, on the thread that stood it (t-66760): it answers
 /// [`call`] and [`status_unless_busy`] in place of a session until the
 /// handle drops, so a test can look, wait and be stopped without a helper.
@@ -817,6 +995,7 @@ pub(crate) mod test_helper {
 
     thread_local! {
         static STANDING: RefCell<Option<Answers>> = const { RefCell::new(None) };
+        static SUPPORTS_GUARDED_KEY_DELIVERY: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
     }
 
     /// The helper stands while this lives.
@@ -825,14 +1004,24 @@ pub(crate) mod test_helper {
     impl Drop for Standing {
         fn drop(&mut self) {
             STANDING.with(|standing| standing.borrow_mut().take());
+            SUPPORTS_GUARDED_KEY_DELIVERY.with(|flag| flag.set(true));
         }
     }
 
     pub(crate) fn stand(
         answers: impl FnMut(&str, &Value) -> Result<Value, ComputerUseError> + 'static,
     ) -> Standing {
+        SUPPORTS_GUARDED_KEY_DELIVERY.with(|flag| flag.set(true));
         STANDING.with(|standing| *standing.borrow_mut() = Some(Box::new(answers)));
         Standing(())
+    }
+
+    pub(crate) fn set_guarded_key_delivery(supported: bool) {
+        SUPPORTS_GUARDED_KEY_DELIVERY.with(|flag| flag.set(supported));
+    }
+
+    pub(super) fn supports_guarded_key_delivery() -> bool {
+        SUPPORTS_GUARDED_KEY_DELIVERY.with(std::cell::Cell::get)
     }
 
     /// Whether a test stands a helper on this thread.

@@ -203,19 +203,13 @@ impl Provider {
         input::click_modifier_keys(&modifiers)?;
         let semantic_index = prepare_semantic_click(params, &snapshot.records, snapshot.truncated)?;
         let target_index = if let Some(index) = semantic_index {
-            let (record, element) = snapshot.element(index)?;
-            let centre = snapshot.center_of(record).ok_or_else(|| {
+            let (record, _) = snapshot.element(index)?;
+            let _ = snapshot.center_of(record).ok_or_else(|| {
                 ProviderError::new(
                     error_code::ELEMENT_NOT_CLICKABLE,
                     format!("element {index} has no clickable frame"),
                 )
             })?;
-            if !self.client.on_top(element, centre)? {
-                return Err(ProviderError::new(
-                    error_code::ELEMENT_NOT_FOUND,
-                    format!("element {index} is covered at its centre; run get-app-state again"),
-                ));
-            }
             let actual_label = record.name.as_deref().or(record.placeholder.as_deref());
             check_confirm_guard(params, actual_label)?;
             Some(index)
@@ -234,9 +228,10 @@ impl Provider {
         desktop_windows::bring_to_front(&snapshot.window);
         if let Some(index) = target_index {
             let (record, element) = snapshot.element(index)?;
-            // A click by a mark's number presses only what a person would hit
-            // there: the control, on top at its centre, its window in front.
-            if semantic_index.is_none() && Pin::from_params(params)?.is_some() {
+            // A semantic click or mark click presses only what a person would
+            // hit there: the control, on top at its centre, after activation
+            // and before any pointer motion.
+            if semantic_index.is_some() || Pin::from_params(params)?.is_some() {
                 let centre = snapshot.center_of(record).ok_or_else(|| {
                     ProviderError::new(
                         error_code::ELEMENT_NOT_CLICKABLE,
@@ -244,11 +239,14 @@ impl Provider {
                     )
                 })?;
                 if !self.client.on_top(element, centre)? {
+                    let hint = if semantic_index.is_some() {
+                        "run get-app-state again"
+                    } else {
+                        "look again with --marks"
+                    };
                     return Err(ProviderError::new(
                         error_code::ELEMENT_NOT_FOUND,
-                        format!(
-                            "element {index} is covered at its centre; look again with --marks"
-                        ),
+                        format!("element {index} is covered at its centre; {hint}"),
                     ));
                 }
             }
@@ -820,14 +818,17 @@ fn check_confirm_guard(
             ));
         };
         let lower = label.to_lowercase();
-        let ordered_kinds = ["payment", "transfer", "delete"];
-        for kind in ordered_kinds {
-            if let Some(words_val) = guard.get(kind) {
-                match_guard_words(&lower, kind, words_val, label)?;
+        for kind in zerocode_core::guarded::ConfirmKind::ALL {
+            let kind_name = kind.as_str();
+            if let Some(words_val) = guard.get(kind_name) {
+                match_guard_words(&lower, kind_name, words_val, label)?;
             }
         }
         for (kind, words_val) in guard {
-            if !ordered_kinds.contains(&kind.as_str()) {
+            if !zerocode_core::guarded::ConfirmKind::ALL
+                .iter()
+                .any(|known| known.as_str() == kind.as_str())
+            {
                 match_guard_words(&lower, kind, words_val, label)?;
             }
         }
@@ -920,6 +921,20 @@ mod tests {
                 .unwrap_err()
                 .code,
             error_code::ELEMENT_NOT_FOUND
+        );
+
+        let policy_words = super::super::confirm::Policy::default()
+            .guard_words()
+            .expect("default policy provides guard words");
+        let policy_guard = json!({ "confirmGuard": policy_words })
+            .as_object()
+            .unwrap()
+            .clone();
+        assert_eq!(
+            check_confirm_guard(&policy_guard, Some("Delete account"))
+                .unwrap_err()
+                .code,
+            error_code::CONFIRMATION_REQUIRED
         );
     }
 }

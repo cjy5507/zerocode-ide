@@ -937,23 +937,6 @@ fn pinned_click_preserves_drive_and_speed_for_ax_ocr_and_set_value_and_rejects_c
     assert_eq!(sv_pin.params["speed"], "human");
     assert_eq!(sv_pin.params["value"], "hello");
 
-    let digest = "b".repeat(64);
-    let pk_pin = pinned_click_at(
-        &json!({
-            "mark": 1,
-            "look": ax_look_id,
-            "key": "Return",
-            "expectedValueSha256": digest,
-            "drive": true,
-        }),
-        FIXTURE_EPOCH,
-    )
-    .expect("guarded press-key mark");
-    assert_eq!(pk_pin.params["key"], "Return");
-    assert_eq!(pk_pin.params["expectedValueSha256"], digest);
-    assert_eq!(pk_pin.params["drive"], true);
-    assert!(pk_pin.params.get("expectedPlainValue").is_none());
-
     let conflict = pinned_click_at(
         &json!({
             "mark": 1,
@@ -971,7 +954,7 @@ fn pinned_click_preserves_drive_and_speed_for_ax_ocr_and_set_value_and_rejects_c
 }
 
 #[test]
-fn ocr_mark_preserves_drive_and_refuses_guarded_press_key() {
+fn ocr_mark_preserves_drive_and_sets_ocr_pin() {
     let clean = picture(600, 400, |_, _| [255, 255, 255, 255]);
     let placed = ShotFrame::new((0.0, 0.0), 1.0).unwrap();
     let ocr_snapshot = json!({
@@ -1014,20 +997,6 @@ fn ocr_mark_preserves_drive_and_refuses_guarded_press_key() {
     assert_eq!(ocr_pin.params["drive"], true);
     assert_eq!(ocr_pin.params["speed"], "human");
     assert!(ocr_pin.params.get("ocrPin").is_some());
-    let ocr_key_err = pinned_click_at(
-        &json!({
-            "mark": 1,
-            "look": ocr_look_id,
-            "key": "Return",
-            "expectedValueSha256": "b".repeat(64),
-        }),
-        FIXTURE_EPOCH,
-    )
-    .expect_err("ocr mark cannot carry guarded press-key");
-    assert_eq!(
-        ocr_key_err.code,
-        zerocode_core::computer_use_protocol::error_code::VALUE_NOT_SETTABLE
-    );
 }
 
 #[test]

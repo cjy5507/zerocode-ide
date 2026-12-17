@@ -1189,13 +1189,13 @@ pub(crate) fn argv_for(input: &ComputerInput) -> Result<Vec<String>, ToolError> 
         ) {
             argv.push("--drive".into());
         }
-    }
-    if let Some(speed) = input.speed.as_deref().map(str::trim).filter(|speed| !speed.is_empty()) {
-        if matches!(
-            verb.as_str(),
-            "click" | "drag" | "set-value" | "mouse-move" | "mouse-click" | "mouse-drag" | "walk"
-        ) {
-            push(&mut argv, &["--speed", speed]);
+        if let Some(speed) = input.speed.as_deref().map(str::trim).filter(|speed| !speed.is_empty()) {
+            if matches!(
+                verb.as_str(),
+                "click" | "drag" | "set-value" | "mouse-move" | "mouse-click" | "mouse-drag" | "walk"
+            ) {
+                push(&mut argv, &["--speed", speed]);
+            }
         }
     }
     if presses(action) {
@@ -2437,6 +2437,7 @@ fn result_app_name(result: &Value) -> Option<&str> {
 
 fn batch_already_settled(
     steps: &[ComputerInput],
+    cli_verbs: &[String],
     reports: &[Value],
     ran: usize,
     refused: Option<&Value>,
@@ -2446,16 +2447,25 @@ fn batch_already_settled(
         || ran != steps.len()
         || steps.is_empty()
         || reports.len() != steps.len()
+        || cli_verbs.len() != steps.len()
     {
         return false;
     }
-    for (idx, (step, report)) in steps.iter().zip(reports.iter()).enumerate() {
+    for (idx, (expected_verb, report)) in cli_verbs.iter().zip(reports.iter()).enumerate() {
         let expected_n = u64::try_from(idx + 1).ok();
         if report.get("n").and_then(Value::as_u64) != expected_n
             || report.get("ok") != Some(&Value::Bool(true))
-            || report.get("verb").and_then(Value::as_str) != Some(step.action.trim())
+            || report.get("verb").and_then(Value::as_str) != Some(expected_verb.as_str())
         {
             return false;
+        }
+    }
+    if let Some(act_idx) = steps.iter().rposition(|step| step.action.trim() != QUIT_ACTION && acts(step.action.trim())) {
+        if let Some(target_wid) = after_target.and_then(|target| target.window_id).filter(|&id| id > 0) {
+            let act_result = reports[act_idx].get("result").unwrap_or(&Value::Null);
+            if checked_window(act_result, Some(target_wid)).is_err() {
+                return false;
+            }
         }
     }
     let Some(last_step) = steps.last() else {
@@ -2488,9 +2498,7 @@ fn batch_already_settled(
             let Some(step_app) = last_step.app.as_deref().map(str::trim).filter(|a| !a.is_empty()) else {
                 return false;
             };
-            if let Some(res_app) = result_app_name(result)
-                && !res_app.eq_ignore_ascii_case(step_app)
-            {
+            if result_app_name(result).is_some_and(|res_app| !res_app.eq_ignore_ascii_case(step_app)) {
                 return false;
             }
             let Some(target) = after_target else {
@@ -2502,9 +2510,7 @@ fn batch_already_settled(
             if !step_app.eq_ignore_ascii_case(target.app.trim()) {
                 return false;
             }
-            if let Some(step_wid) = last_step.window_id
-                && step_wid != target_wid
-            {
+            if last_step.window_id.is_some_and(|step_wid| step_wid != target_wid) {
                 return false;
             }
             result.pointer("/window/id").and_then(Value::as_u64) == Some(target_wid)
@@ -2546,7 +2552,11 @@ fn run_computer_batch(mut input: ComputerInput, ctx: &ToolContext, road: &Comput
         }
         argv
     };
-    zerocode_core::computer_use::parse_command(&with_drive(batch_argv(&steps, ShotFrame::UNIT, look)?)).map_err(ToolError::InvalidInput)?;
+    let parsed_batch = zerocode_core::computer_use::parse_command(&with_drive(batch_argv(&steps, ShotFrame::UNIT, look)?)).map_err(ToolError::InvalidInput)?;
+    let cli_verbs: Vec<String> = zerocode_core::computer_use::batch_steps(&parsed_batch)
+        .into_iter()
+        .filter_map(|argv| argv.into_iter().next())
+        .collect();
     let first_look = first_look(&steps.iter().collect::<Vec<_>>(), ctx, road)?;
     let frame = ctx.computer_frame().unwrap_or(ShotFrame::UNIT);
     // A batch the person's pointer or keys held up before its first step is
@@ -2562,6 +2572,20 @@ fn run_computer_batch(mut input: ComputerInput, ctx: &ToolContext, road: &Comput
     if let Some(refused) = refusal(&answer).filter(|_| ran == 0) {
         return Err(refused.into());
     }
+    let refused = refusal(&answer).map(|refused| {
+        let at = answer.pointer("/result/refusedAt").cloned().unwrap_or(Value::Null);
+        let action = at
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .and_then(|n| n.checked_sub(1))
+            .and_then(|at| steps.get(at))
+            .map(|step| step.action.trim().to_string());
+        json!({ "step": at, "action": action, "code": refused.code, "message": refused.message })
+    });
+    let ran_steps: Vec<&ComputerInput> = steps.iter().take(ran).collect();
+    let acted = ran_steps.iter().any(|step| acts(step.action.trim()));
+    let after_target = acted_in(&ran_steps, ctx);
+    let already_settled = batch_already_settled(&steps, &cli_verbs, &reports, ran, refused.as_ref(), after_target.as_ref());
     for report in &mut reports {
         let n = report["n"].as_u64().and_then(|n| usize::try_from(n).ok()).unwrap_or(0);
         if let Some(step) = n.checked_sub(1).and_then(|at| steps.get(at)) {
@@ -2580,23 +2604,7 @@ fn run_computer_batch(mut input: ComputerInput, ctx: &ToolContext, road: &Comput
             *message = json!(refusal_words(&code, message.as_str().unwrap_or_default()));
         }
     }
-    let refused = refusal(&answer).map(|refused| {
-        let at = answer.pointer("/result/refusedAt").cloned().unwrap_or(Value::Null);
-        let action = at
-            .as_u64()
-            .and_then(|n| usize::try_from(n).ok())
-            .and_then(|n| n.checked_sub(1))
-            .and_then(|at| steps.get(at))
-            .map(|step| step.action.trim().to_string());
-        json!({ "step": at, "action": action, "code": refused.code, "message": refused.message })
-    });
-    let ran_steps: Vec<&ComputerInput> = steps.iter().take(ran).collect();
-    let acted = ran_steps.iter().any(|step| acts(step.action.trim()));
-    let after_target = acted_in(&ran_steps, ctx);
-    let settle = explicit_settle.unwrap_or_else(|| {
-        SETTLE_AFTER_ACT
-            && !batch_already_settled(&steps, &reports, ran, refused.as_ref(), after_target.as_ref())
-    });
+    let settle = explicit_settle.unwrap_or(SETTLE_AFTER_ACT && !already_settled);
     let reports = shown(Value::Array(reports), ctx.computer_frame());
     let looked_after = (LOOK_AFTER_ACT && acted).then(|| look_after(road, ctx, settle, after_target.as_ref()));
     to_pretty_json(with_stood_by(json!({
@@ -7407,17 +7415,18 @@ printf '%s
         let obs_argv3 = std::fs::read_to_string(dir.path().join("argv-observe.3")).unwrap();
         assert!(!obs_argv3.lines().any(|w| w == "--settle"), "{obs_argv3}");
 
-        // 4) watch until change, sound_wait, wait timer, and failed watch must still settle.
-        for (idx, (step, result)) in [
-            (json!({"action": "watch", "until": "change"}), json!({"satisfied": true, "until": "change"})),
-            (json!({"action": "sound_wait", "text": "chime"}), json!({"matched": true})),
-            (json!({"action": "wait", "duration": 0.2}), json!({"waitedMs": 200})),
-            (json!({"action": "watch", "until": "quiet"}), json!({"satisfied": false, "until": "quiet"})),
+        // 4) watch until change, sound_wait, wait timer, wrong raw verb for watch quiet, and failed watch must still settle.
+        for (idx, (step, raw_verb, result)) in [
+            (json!({"action": "watch", "until": "change"}), "watch", json!({"satisfied": true, "until": "change"})),
+            (json!({"action": "sound_wait", "text": "chime"}), "sound-wait", json!({"matched": true})),
+            (json!({"action": "wait", "duration": 0.2}), "wait", json!({"waitedMs": 200})),
+            (json!({"action": "watch", "until": "quiet"}), "wait", json!({"satisfied": true, "until": "quiet"})),
+            (json!({"action": "watch", "until": "quiet"}), "watch", json!({"satisfied": false, "until": "quiet"})),
         ]
         .into_iter()
         .enumerate()
         {
-            let batch_ok = idx < 3;
+            let batch_ok = idx < 4;
             std::fs::write(
                 dir.path().join("batch"),
                 json!({
@@ -7427,7 +7436,7 @@ printf '%s
                         "of": 2,
                         "steps": [
                             {"n": 1, "verb": "click", "ok": true, "result": {"action": {"targetWindowId": 41}}},
-                            {"n": 2, "verb": "wait", "ok": batch_ok, "result": result}
+                            {"n": 2, "verb": raw_verb, "ok": batch_ok, "result": result}
                         ]
                     }
                 })
@@ -7450,6 +7459,43 @@ printf '%s
             let obs_argv = std::fs::read_to_string(obs_path).unwrap();
             assert!(obs_argv.lines().any(|w| w == "--settle"), "case {idx} must still settle: {obs_argv}");
         }
+
+        // 5) Scoped left_click on Fixture window 41 + global watch quiet timeout 1500 skips --settle while still observing Fixture:41.
+        std::fs::write(
+            dir.path().join("batch"),
+            json!({
+                "ok": true,
+                "result": {
+                    "ran": 2,
+                    "of": 2,
+                    "steps": [
+                        {"n": 1, "verb": "click", "ok": true, "result": {"action": {"targetWindowId": 41}}},
+                        {"n": 2, "verb": "watch", "ok": true, "result": {"satisfied": true, "until": "quiet"}}
+                    ]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let out_global: Value = serde_json::from_str(
+            &run_computer(
+                &json!({
+                    "action": "batch",
+                    "steps": [
+                        {"action": "left_click", "app": "Fixture", "window_id": 41, "label": "Go"},
+                        {"action": "watch", "until": "quiet", "timeout_ms": 1500}
+                    ]
+                }),
+                &ctx,
+                &road,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(out_global["looked_after"]["waited_for_settle"], false);
+        let obs_global = std::fs::read_to_string(dir.path().join("argv-observe.9")).unwrap();
+        assert!(!obs_global.lines().any(|w| w == "--settle"), "{obs_global}");
+        assert!(obs_global.lines().collect::<Vec<_>>().windows(2).any(|w| w == ["--window-id", "41"]), "{obs_global}");
     }
 
     #[cfg(unix)]
@@ -7598,7 +7644,7 @@ printf '%s
                 "drive": true,
                 "speed": "fast",
                 "steps": [
-                    {"action": "left_click", "app": "Fixture", "window_id": 41, "label": "Search", "drive": false},
+                    {"action": "left_click", "app": "Fixture", "window_id": 41, "label": "Search", "drive": false, "speed": "fast"},
                     {"action": "type", "app": "Fixture", "window_id": 41, "text": "hello"},
                     {"action": "key", "app": "Fixture", "window_id": 41, "text": "Return"},
                     {"action": "key", "text": "Return"},

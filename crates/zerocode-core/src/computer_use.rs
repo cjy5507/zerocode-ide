@@ -4490,7 +4490,6 @@ fn parse_flags(
         ("l1", "l1"),
         ("after-text", "afterText"),
         ("flow-check", "flowCheck"),
-        ("expected-sha256", "expectedValueSha256"),
         (FLOW_SHA256_FLAG, FLOW_SHA256_PARAM),
         ("every", "every"),
         ("at", "at"),
@@ -4900,9 +4899,6 @@ pub(crate) fn allowed(method: ComputerMethod) -> &'static [&'static str] {
             "no-screenshot",
             "key",
             "confirming",
-            "mark",
-            "look",
-            "expected-sha256",
         ],
         ComputerMethod::Hotkey => &[
             "background",
@@ -5188,10 +5184,7 @@ fn validate(
         return Err("use either --window-id or --window-index, not both".into());
     }
     // A mark names its own app and window: the look it was drawn on.
-    let by_mark = matches!(
-        method,
-        ComputerMethod::Click | ComputerMethod::SetValue | ComputerMethod::PressKey
-    ) && has("mark");
+    let by_mark = matches!(method, ComputerMethod::Click | ComputerMethod::SetValue) && has("mark");
     // A control named by what it reads is found on a fresh tree at the press.
     let by_query = method == ComputerMethod::Click && QUERY_CLICK_KEYS.iter().any(|key| has(key));
     // A method that offers `--pane` names its place that way instead of by an
@@ -5316,26 +5309,6 @@ fn validate(
                 .and_then(Value::as_str)
                 .ok_or("missing required --key")?;
             validate_press_key(key)?;
-            if by_mark {
-                validate_mark_click(params)?;
-                if !key.trim().eq_ignore_ascii_case("Return") {
-                    return Err("press-key --mark only supports --key Return".into());
-                }
-                let sha = params
-                    .get("expectedValueSha256")
-                    .and_then(Value::as_str)
-                    .ok_or("press-key --mark requires --expected-sha256")?;
-                if sha.len() != 64 || !sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
-                    return Err("--expected-sha256 must be 64 lowercase hex characters".into());
-                }
-            } else {
-                if has("look") {
-                    return Err("--look requires --mark".into());
-                }
-                if has("expectedValueSha256") {
-                    return Err("--expected-sha256 requires --mark and --look".into());
-                }
-            }
         }
         ComputerMethod::Hotkey => validate_hotkey(
             params
@@ -12956,29 +12929,8 @@ mod tests {
     }
 
     #[test]
-    fn press_key_mark_requires_return_look_and_sha256_and_scoped_session_works() {
+    fn press_key_rejects_mark_and_expected_sha256_cli_flags() {
         let digest = "a".repeat(64);
-        let ok = parse_command(&words(&[
-            "press-key",
-            "--mark",
-            "1",
-            "--look",
-            "77.1",
-            "--key",
-            "Return",
-            "--expected-sha256",
-            &digest,
-            "--session",
-            "sess-a",
-        ]))
-        .expect("guarded press-key parses");
-        assert_eq!(ok.method, ComputerMethod::PressKey);
-        assert_eq!(ok.params["mark"], 1);
-        assert_eq!(ok.params["look"], "77.1");
-        assert_eq!(ok.params["expectedValueSha256"], digest);
-        assert_eq!(ok.params["session"], "sess-a");
-        assert!(ok.params.get("value").is_none());
-
         for bad in [
             &[
                 "press-key",
@@ -12996,20 +12948,9 @@ mod tests {
                 "--look",
                 "77.1",
                 "--key",
-                "Escape",
-                "--expected-sha256",
-                &digest,
-            ][..],
-            &[
-                "press-key",
-                "--mark",
-                "1",
-                "--look",
-                "77.1",
-                "--key",
                 "Return",
                 "--expected-sha256",
-                "not-hex",
+                &digest,
             ][..],
             &[
                 "press-key",

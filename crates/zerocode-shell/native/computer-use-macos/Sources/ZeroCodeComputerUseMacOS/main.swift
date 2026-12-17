@@ -1290,7 +1290,7 @@ final class Provider {
         case "type":
             try DesktopBorrowHost.refuseAppLessKeys(agent: RequestContext.current.agent)
             let text = try requiredStringAllowingEmpty(params, "text")
-            let (verification, secureInput) = try typeWatched(text, pid: 0, receiver: nil, config: keyboardGuardConfig(params))
+            let (verification, secureInput, _, _) = try typeWatched(text, pid: 0, receiver: nil, config: keyboardGuardConfig(params))
             return withSecureInput(["path": "synthetic", "verification": verification], secureInput)
         // Apps, windows and the system (§2.2).
         case "launchApp":
@@ -1846,6 +1846,9 @@ final class Provider {
         // A click by a mark's number: the pin is the proof, so no cached
         // snapshot is needed — the marked look may be filed anywhere.
         if let pin = try markPin(params) {
+            if params["expectedValueSha256"] != nil && params["elementIndex"] == nil {
+                return
+            }
             let index = try requiredInteger(params, "elementIndex")
             let record = current.elements[index]
             guard MarkPin.holds(
@@ -3506,6 +3509,7 @@ final class Provider {
         let secret = looksLikeSecret(record.element)
         let safeExpected = secret ? nil : expected
         let verification: [String: Any]
+        var proof: [String: Any]?
         if settled.aborted {
             verification = settled.windowChanged
                 ? unverifiedAction(reason: "window_changed", expected: safeExpected)
@@ -3518,8 +3522,10 @@ final class Provider {
                 let notCancelled = !OperatorGuardHost.isStopped()
                     && (try? context.requireInput()) != nil
                     && (try? OperatorHandHost.sleep(nanoseconds: 0)) != nil
-                if !windowValid || !notCancelled || !withinDeadline {
-                    verification = !windowValid
+                let liveStable = liveTextElementRecord(found.element, in: snapshot, elementIndex: found.index)
+                    .map { $0.signature == found.signature } ?? true
+                if !windowValid || !notCancelled || !withinDeadline || !liveStable {
+                    verification = (!windowValid || !liveStable)
                         ? unverifiedAction(reason: "window_changed", expected: safeExpected)
                         : (!withinDeadline
                             ? unverifiedAction(reason: "readback_unsupported", expected: safeExpected)
@@ -3529,6 +3535,12 @@ final class Provider {
                         property: "value",
                         expected: safeExpected,
                         actualPreview: secret ? nil : actualPreview
+                    )
+                    proof = guardedKeyProof(
+                        element: found.element,
+                        snapshot: snapshot,
+                        elementIndex: found.index,
+                        expectedValue: expected
                     )
                 }
             case let .mismatch(actualPreview):
@@ -3541,7 +3553,10 @@ final class Provider {
                 verification = unverifiedAction(reason: "readback_unsupported", expected: safeExpected)
             }
         }
-        return actionMetadata(path: "accessibility", actionName: "AXSetValue", verification: verification)
+        return withGuardedKeyProof(
+            actionMetadata(path: "accessibility", actionName: "AXSetValue", verification: verification),
+            proof
+        )
     }
 
     private func typeText(params: [String: JSONValue]) throws -> [String: Any] {
@@ -3557,24 +3572,178 @@ final class Provider {
         let focused = focusedRecord?.element
         let config = keyboardGuardConfig(params)
         let secureInput = try gateSecretEntry(writesText: true, pastes: false, focused: keyTargets(snapshot), receiver: snapshot.app.pid)
-        if let focused, let focusedRecord, case .applied(let verification) = try TextInput.replaceSelection(
+        let isSameForegroundFocus: () -> Bool = {
+            let currentFocus = NSWorkspace.shared.frontmostApplication?.processIdentifier == snapshot.app.pid
+                ? (self.appFocusedElement(snapshot.app.pid) ?? systemWideFocusedElement())
+                : systemWideFocusedElement()
+            guard let focused, let currentFocus else { return false }
+            return CFEqual(currentFocus, focused)
+        }
+        if let focused, let focusedRecord, case let .applied(verification, fullValue) = try TextInput.replaceSelection(
             focused,
             with: text,
             config: config,
-            isSameFocus: {
-                let currentFocus = NSWorkspace.shared.frontmostApplication?.processIdentifier == snapshot.app.pid
-                    ? (appFocusedElement(snapshot.app.pid) ?? systemWideFocusedElement())
-                    : systemWideFocusedElement()
-                guard let currentFocus else { return false }
-                return CFEqual(currentFocus, focused)
-            },
+            isSameFocus: isSameForegroundFocus,
             isWindowValid: { (try? self.requireValueWindow(focusedRecord, in: snapshot)) != nil }
         ) {
-            return withSecureInput(actionMetadata(path: "accessibility", actionName: "AXReplaceSelection", verification: verification), secureInput)
+            let verified = (verification["state"] as? String) == "verified"
+                && isSameForegroundFocus()
+                && (try? self.requireValueWindow(focusedRecord, in: snapshot)) != nil
+                && !OperatorGuardHost.isStopped()
+                && (try? RequestContext.current.requireInput()) != nil
+            let proof = verified
+                ? guardedKeyProof(
+                    element: focused,
+                    snapshot: snapshot,
+                    elementIndex: focusedRecord.index,
+                    expectedValue: fullValue
+                )
+                : nil
+            return withGuardedKeyProof(
+                withSecureInput(actionMetadata(path: "accessibility", actionName: "AXReplaceSelection", verification: verification), secureInput),
+                proof
+            )
         }
         try requireTargetWindowFocused(snapshot, restoreWindowRequested: params["restoreWindow"]?.bool == true)
-        let (verification, typedSecureInput) = try typeWatched(text, pid: snapshot.app.pid, receiver: snapshot.app.pid, config: config)
-        return withSecureInput(actionMetadata(path: "synthetic", actionName: "typeText", verification: verification), typedSecureInput)
+        let (verification, typedSecureInput, landedElement, landedFullValue) = try typeWatched(
+            text,
+            pid: snapshot.app.pid,
+            receiver: snapshot.app.pid,
+            config: config,
+            snapshot: snapshot
+        )
+        let proof: [String: Any]? = if (verification["state"] as? String) == "verified",
+                                        let landedElement,
+                                        let landedFullValue
+        {
+            guardedKeyProof(
+                element: landedElement,
+                snapshot: snapshot,
+                elementIndex: snapshot.elements.values.first(where: { CFEqual($0.element, landedElement) })?.index,
+                expectedValue: landedFullValue
+            )
+        } else {
+            nil
+        }
+        return withGuardedKeyProof(
+            withSecureInput(actionMetadata(path: "synthetic", actionName: "typeText", verification: verification), typedSecureInput),
+            proof
+        )
+    }
+
+    private func liveElementContext(_ element: AXUIElement) -> String? {
+        let reader = AXSnapshotReader()
+        var current: AXUIElement? = copyElement(element, kAXParentAttribute as String)
+        for _ in 0..<32 {
+            guard let node = current else { return nil }
+            let role = reader.stringAttribute(node, kAXRoleAttribute as String) ?? ""
+            if role == "AXWindow" || role == "AXApplication" {
+                return nil
+            }
+            let renderNode = SnapshotRenderNode(
+                role: role,
+                roleDescription: reader.stringAttribute(node, kAXRoleDescriptionAttribute as String),
+                title: reader.stringAttribute(node, kAXTitleAttribute as String),
+                label: reader.stringAttribute(node, kAXDescriptionAttribute as String),
+                value: reader.valueString(node, role: role),
+                rowSummary: reader.rowTextSummary(node, role: role)
+            )
+            if let display = SnapshotRenderHeuristics.displayName(renderNode) {
+                return display
+            }
+            current = copyElement(node, kAXParentAttribute as String)
+        }
+        return nil
+    }
+
+    private func liveTextElementRecord(_ element: AXUIElement, in snapshot: Snapshot, elementIndex: Int?) -> ElementRecord? {
+        let reader = AXSnapshotReader()
+        guard let role = reader.stringAttribute(element, kAXRoleAttribute as String),
+              MarkPin.textEntryRoles.contains(role)
+        else {
+            return nil
+        }
+        let rawActions = reader.actions(element)
+        let title = reader.stringAttribute(element, kAXTitleAttribute as String)
+        let label = reader.stringAttribute(element, kAXDescriptionAttribute as String)
+        let roleDescription = reader.stringAttribute(element, kAXRoleDescriptionAttribute as String)
+        let placeholder = reader.placeholderString(element)
+        let url = reader.stringAttribute(element, kAXURLAttribute as String)
+        let node = SnapshotRenderNode(
+            role: role,
+            roleDescription: roleDescription,
+            title: title,
+            label: label,
+            placeholder: placeholder,
+            url: url,
+            rawActions: rawActions
+        )
+        let name = SnapshotRenderHeuristics.displayName(node)
+        let signature = elementSignature(node)
+        let localFrame = frame(element, windowBounds: snapshot.windowBounds)
+        let context = liveElementContext(element)
+        let observedWindow = copyElement(element, kAXWindowAttribute as String)
+        return ElementRecord(
+            index: elementIndex ?? 0,
+            element: element,
+            localFrame: localFrame,
+            actions: rawActions,
+            signature: signature,
+            role: role,
+            name: name,
+            placeholder: placeholder,
+            context: context,
+            observedWindow: observedWindow
+        )
+    }
+
+    private func guardedKeyProof(
+        element: AXUIElement,
+        snapshot: Snapshot,
+        elementIndex: Int?,
+        expectedValue: String
+    ) -> [String: Any]? {
+        guard snapshot.windowId > 0,
+              !looksLikeSecret(element),
+              !isSecretField(element),
+              let record = liveTextElementRecord(element, in: snapshot, elementIndex: elementIndex),
+              let localFrame = record.localFrame,
+              (try? requireValueWindow(record, in: snapshot)) != nil
+        else {
+            return nil
+        }
+        let digest = SHA256.hash(data: Data(expectedValue.utf8)).map { String(format: "%02x", $0) }.joined()
+        var proof: [String: Any] = [
+            "expectedValueSha256": digest,
+            "windowId": Int(snapshot.windowId),
+            MarkPin.signatureKey: record.signature,
+            MarkPin.nameKey: record.words ?? "",
+            MarkPin.contextKey: record.context ?? "",
+            MarkPin.frameKey: [
+                "x": Double(localFrame.minX),
+                "y": Double(localFrame.minY),
+                "width": Double(localFrame.width),
+                "height": Double(localFrame.height),
+            ],
+            MarkPin.toleranceKey: 4.0,
+        ]
+        if let elementIndex {
+            proof["elementIndex"] = elementIndex
+        }
+        return proof
+    }
+
+    private func withGuardedKeyProof(_ metadata: [String: Any], _ proof: [String: Any]?) -> [String: Any] {
+        guard let proof else { return metadata }
+        var enriched = metadata
+        enriched["guardedKeyProof"] = proof
+        return enriched
+    }
+
+    private func hasGuardedKeyParams(_ params: [String: JSONValue]) -> Bool {
+        params["expectedValueSha256"] != nil
+            || params["elementIndex"] != nil
+            || params[MarkPin.signatureKey] != nil
     }
 
     private func requireGuardedKeyPrecondition(params: [String: JSONValue], snapshot: Snapshot) throws -> ElementRecord {
@@ -3583,27 +3752,23 @@ final class Provider {
               sha.unicodeScalars.allSatisfy({
                   ("0"..."9").contains($0) || ("a"..."f").contains($0)
               }),
-              let elementIndex = try optionalInteger(params, "elementIndex"),
-              try markPin(params) != nil
+              let pin = try markPin(params)
         else {
             throw ProviderError.coded("focus_changed", "guarded key delivery requires pinned element proof and expected value digest; no key was sent")
         }
-        let record = try element(snapshot, elementIndex)
-        try requireValueWindow(record, in: snapshot)
-        guard record.role == "AXSearchField" || record.role == "AXTextField" else {
-            throw ProviderError.coded("focus_changed", "pinned element is not a single-line text or search field; no key was sent")
+        if let requestedWid = try optionalInteger(params, "windowId"), requestedWid != Int(snapshot.windowId) {
+            throw ProviderError.coded("window_stale", "guarded key delivery target window changed; no key was sent")
         }
-        guard !looksLikeSecret(record.element), !isSecretField(record.element) else {
-            throw ProviderError.coded("secure_input", "cannot auto-submit a password or secret field; no key was sent")
-        }
-        if params["background"]?.bool == true {
-            try requireBackgroundWindow(snapshot)
-            let actual = appFocusedElement(snapshot.app.pid)
-            try requireBackgroundFocus(actual, in: snapshot)
-            guard let actual, CFEqual(actual, record.element) else {
-                throw ProviderError.coded("focus_changed", "background focus is no longer on the pinned search field; no key was sent")
+        func currentVerifiedFocus() throws -> AXUIElement {
+            if params["background"]?.bool == true {
+                try requireBackgroundWindow(snapshot)
+                let actual = appFocusedElement(snapshot.app.pid)
+                try requireBackgroundFocus(actual, in: snapshot)
+                guard let actual else {
+                    throw ProviderError.coded("focus_changed", "background focus is no longer on the pinned field; no key was sent")
+                }
+                return actual
             }
-        } else {
             guard NSWorkspace.shared.frontmostApplication?.processIdentifier == snapshot.app.pid else {
                 throw ProviderError.coded("window_not_focused", "the target app is no longer frontmost; no key was sent")
             }
@@ -3611,28 +3776,109 @@ final class Provider {
             let appFocus = appFocusedElement(snapshot.app.pid)
             let sysFocus = systemWideFocusedElement()
             guard let liveFocus = appFocus ?? sysFocus,
-                  CFEqual(liveFocus, record.element),
-                  sysFocus.map({ CFEqual($0, record.element) }) ?? true
+                  sysFocus.map({ CFEqual($0, liveFocus) }) ?? true
             else {
-                throw ProviderError.coded("focus_changed", "live focus is no longer on the pinned search field; no key was sent")
+                throw ProviderError.coded("focus_changed", "live focus is no longer on the pinned field; no key was sent")
             }
+            return liveFocus
         }
-        guard !looksLikeSecret(record.element), !isSecretField(record.element),
-              let liveValue = rawStringAttribute(record.element, kAXValueAttribute as String)
-        else {
-            throw ProviderError.coded("focus_changed", "pinned search field value could not be verified live; no key was sent")
+
+        let elementIndex = try optionalInteger(params, "elementIndex")
+        let record: ElementRecord
+        if let elementIndex {
+            let snapshotRecord = try element(snapshot, elementIndex)
+            try requireValueWindow(snapshotRecord, in: snapshot)
+            guard let live = liveTextElementRecord(snapshotRecord.element, in: snapshot, elementIndex: elementIndex),
+                  MarkPin.holds(
+                      expectedSignature: pin.signature,
+                      expectedName: pin.name,
+                      expectedContext: pin.context,
+                      expectedFrame: pin.frame,
+                      actualSignature: live.signature,
+                      actualName: live.words,
+                      actualContext: live.context,
+                      actualFrame: live.localFrame,
+                      tolerance: pin.tolerance
+                  )
+            else {
+                throw ProviderError.coded("focus_changed", "pinned element moved or changed before key delivery; no key was sent")
+            }
+            let liveFocus = try currentVerifiedFocus()
+            guard CFEqual(liveFocus, live.element) else {
+                throw ProviderError.coded("focus_changed", "live focus is no longer on the pinned field; no key was sent")
+            }
+            record = live
+        } else {
+            let liveFocus = try currentVerifiedFocus()
+            guard let live = liveTextElementRecord(liveFocus, in: snapshot, elementIndex: nil) else {
+                throw ProviderError.coded("focus_changed", "focused element is not a pinned text entry field; no key was sent")
+            }
+            try requireValueWindow(live, in: snapshot)
+            guard MarkPin.holds(
+                expectedSignature: pin.signature,
+                expectedName: pin.name,
+                expectedContext: pin.context,
+                expectedFrame: pin.frame,
+                actualSignature: live.signature,
+                actualName: live.words,
+                actualContext: live.context,
+                actualFrame: live.localFrame,
+                tolerance: pin.tolerance
+            ) else {
+                throw ProviderError.coded("focus_changed", "live focus moved to a different element before key delivery; no key was sent")
+            }
+            record = live
+        }
+
+        guard MarkPin.textEntryRoles.contains(record.role) else {
+            throw ProviderError.coded("focus_changed", "pinned element is not a text entry field; no key was sent")
+        }
+        guard !looksLikeSecret(record.element), !isSecretField(record.element) else {
+            throw ProviderError.coded("secure_input", "cannot submit a password or secret field; no key was sent")
+        }
+        guard let liveValue = rawStringAttribute(record.element, kAXValueAttribute as String) else {
+            throw ProviderError.coded("focus_changed", "pinned field value could not be verified live; no key was sent")
         }
         let digest = SHA256.hash(data: Data(liveValue.utf8)).map { String(format: "%02x", $0) }.joined()
         guard digest == sha else {
-            throw ProviderError.coded("focus_changed", "pinned search field value changed before key delivery; no key was sent")
+            throw ProviderError.coded("focus_changed", "pinned field value changed before key delivery; no key was sent")
         }
-        return record
+
+        // Recheck stop/takeover/consent, focus, window, and element identity AFTER final AX read before OS send.
+        try RequestContext.current.askThePersonIfFirst()
+        if OperatorGuardHost.isStopped() {
+            throw ProviderError.coded("operator_stopped", "stopped by operator before key delivery; no key was sent")
+        }
+        try OperatorHandHost.sleep(nanoseconds: 0)
+        let recheckedFocus = try currentVerifiedFocus()
+        guard CFEqual(recheckedFocus, record.element) else {
+            throw ProviderError.coded("focus_changed", "focus changed during final value verification; no key was sent")
+        }
+        try requireValueWindow(record, in: snapshot)
+        guard !looksLikeSecret(record.element),
+              !isSecretField(record.element),
+              let recheckedRecord = liveTextElementRecord(record.element, in: snapshot, elementIndex: elementIndex),
+              MarkPin.holds(
+                  expectedSignature: pin.signature,
+                  expectedName: pin.name,
+                  expectedContext: pin.context,
+                  expectedFrame: pin.frame,
+                  actualSignature: recheckedRecord.signature,
+                  actualName: recheckedRecord.words,
+                  actualContext: recheckedRecord.context,
+                  actualFrame: recheckedRecord.localFrame,
+                  tolerance: pin.tolerance
+              )
+        else {
+            throw ProviderError.coded("focus_changed", "pinned element or window changed during final value verification; no key was sent")
+        }
+        return recheckedRecord
     }
 
     private func pressKey(params: [String: JSONValue]) throws -> [String: Any] {
         let snapshot = try currentKeyboardSnapshot(params: params)
         let key = try requiredString(params, "key")
-        let isGuardedKey = params["expectedValueSha256"] != nil || params["elementIndex"] != nil
+        let isGuardedKey = hasGuardedKeyParams(params)
         if snapshot.app.bundleId == PhoneTyping.mirroringBundleId {
             if isGuardedKey {
                 throw ProviderError.coded("unsupported_capability", "guarded key delivery is unsupported on mirrored phones; no key was sent")
@@ -3666,17 +3912,21 @@ final class Provider {
     private func hotkey(params: [String: JSONValue], shortcut: (Snapshot) throws -> ShortcutPress?, snapshot loadSnapshot: () throws -> Snapshot) throws -> [String: Any] {
         let snapshot = try loadSnapshot()
         let key = try requiredString(params, "key")
+        let isGuardedKey = hasGuardedKeyParams(params)
+        if snapshot.app.bundleId == PhoneTyping.mirroringBundleId, isGuardedKey {
+            throw ProviderError.coded("unsupported_capability", "guarded key delivery is unsupported on mirrored phones; no key was sent")
+        }
         if params["background"]?.bool == true {
             // A shortcut that is one of the app's own menu items is that item
             // (t-125705 D4), the one this request found before any check.
-            if let item = try shortcut(snapshot) {
+            if !isGuardedKey, let item = try shortcut(snapshot) {
                 return try backgroundMenuShortcut(item, key: key, snapshot: snapshot)
             }
-            return try backgroundKey(key, snapshot: snapshot)
+            return try backgroundKey(key, snapshot: snapshot, params: params)
         }
         let writes = KeyboardInputSafety.chordWrites(key)
         _ = try gateSecretEntry(writesText: writes == .character, pastes: writes == .clipboard, focused: keyTargets(snapshot), receiver: snapshot.app.pid)
-        if isSelectAllHotkey(key), let focused = focusedRecord(snapshot) {
+        if !isGuardedKey, isSelectAllHotkey(key), let focused = focusedRecord(snapshot) {
             let context = RequestContext.current
             let sentBefore = context.sent
             try context.askThePersonIfFirst()
@@ -3691,7 +3941,15 @@ final class Provider {
             context.sent = sentBefore
         }
         try requireTargetWindowFocused(snapshot, restoreWindowRequested: params["restoreWindow"]?.bool == true)
-        let secureInput = try gateSecretEntry(writesText: writes == .character, pastes: writes == .clipboard, focused: [systemWideFocusedElement()].compactMap { $0 }, receiver: snapshot.app.pid)
+        let secureInput: SecureInputState
+        if isGuardedKey {
+            try RequestContext.current.askThePersonIfFirst()
+            try OperatorHandHost.sleep(nanoseconds: 0)
+            let record = try requireGuardedKeyPrecondition(params: params, snapshot: snapshot)
+            secureInput = try gateSecretEntry(writesText: writes == .character, pastes: writes == .clipboard, focused: [record.element], receiver: snapshot.app.pid)
+        } else {
+            secureInput = try gateSecretEntry(writesText: writes == .character, pastes: writes == .clipboard, focused: [systemWideFocusedElement()].compactMap { $0 }, receiver: snapshot.app.pid)
+        }
         try Input.pressKey(key, pid: snapshot.app.pid)
         return withSecureInput(actionMetadata(
             path: "synthetic",
@@ -3710,20 +3968,37 @@ final class Provider {
         let focused = focusedRecord?.element
         let config = keyboardGuardConfig(params)
         _ = try gateSecretEntry(writesText: true, pastes: false, focused: keyTargets(snapshot), receiver: snapshot.app.pid)
-        if let focused, let focusedRecord, case .applied(let verification) = try TextInput.replaceSelection(
+        let isSameForegroundFocus: () -> Bool = {
+            let currentFocus = NSWorkspace.shared.frontmostApplication?.processIdentifier == snapshot.app.pid
+                ? (self.appFocusedElement(snapshot.app.pid) ?? systemWideFocusedElement())
+                : systemWideFocusedElement()
+            guard let focused, let currentFocus else { return false }
+            return CFEqual(currentFocus, focused)
+        }
+        if let focused, let focusedRecord, case let .applied(verification, fullValue) = try TextInput.replaceSelection(
             focused,
             with: text,
             config: config,
-            isSameFocus: {
-                let currentFocus = NSWorkspace.shared.frontmostApplication?.processIdentifier == snapshot.app.pid
-                    ? (appFocusedElement(snapshot.app.pid) ?? systemWideFocusedElement())
-                    : systemWideFocusedElement()
-                guard let currentFocus else { return false }
-                return CFEqual(currentFocus, focused)
-            },
+            isSameFocus: isSameForegroundFocus,
             isWindowValid: { (try? self.requireValueWindow(focusedRecord, in: snapshot)) != nil }
         ) {
-            return withSecureInput(actionMetadata(path: "accessibility", actionName: "AXReplaceSelection", verification: verification), SecureInputState.now())
+            let verified = (verification["state"] as? String) == "verified"
+                && isSameForegroundFocus()
+                && (try? self.requireValueWindow(focusedRecord, in: snapshot)) != nil
+                && !OperatorGuardHost.isStopped()
+                && (try? RequestContext.current.requireInput()) != nil
+            let proof = verified
+                ? guardedKeyProof(
+                    element: focused,
+                    snapshot: snapshot,
+                    elementIndex: focusedRecord.index,
+                    expectedValue: fullValue
+                )
+                : nil
+            return withGuardedKeyProof(
+                withSecureInput(actionMetadata(path: "accessibility", actionName: "AXReplaceSelection", verification: verification), SecureInputState.now()),
+                proof
+            )
         }
         try requireTargetWindowFocused(snapshot, restoreWindowRequested: params["restoreWindow"]?.bool == true)
         let secureInput = try gateSecretEntry(writesText: true, pastes: false, focused: [systemWideFocusedElement()].compactMap { $0 }, receiver: snapshot.app.pid)
@@ -3798,8 +4073,15 @@ final class Provider {
     /// `user\tpass` never carries `pass` into a password field. Text that stays
     /// in one field is read back after the settle and judged (the core's
     /// `judge_typed`). Both need the window's keyboard table. Answers the
-    /// verification and the keyboard's secure mode.
-    private func typeWatched(_ text: String, pid: pid_t, receiver: pid_t?, config: KeyboardGuardConfig?, background: Snapshot? = nil) throws -> ([String: Any], SecureInputState) {
+    /// verification, the keyboard's secure mode, and the verified receiver.
+    private func typeWatched(
+        _ text: String,
+        pid: pid_t,
+        receiver: pid_t?,
+        config: KeyboardGuardConfig?,
+        background: Snapshot? = nil,
+        snapshot: Snapshot? = nil
+    ) throws -> ([String: Any], SecureInputState, AXUIElement?, String?) {
         func readFocus() -> AXUIElement? {
             if case .some = background { return appFocusedElement(pid) }
             return systemWideFocusedElement()
@@ -3851,10 +4133,37 @@ final class Provider {
             typed += piece.unicodeScalars.count
         }
         guard let config, let landing else {
-            return (unverifiedAction(reason: "synthetic_input"), state)
+            return (unverifiedAction(reason: "synthetic_input"), state, nil, nil)
         }
         let (outcome, shows) = TextInput.landingFinish(landing, config: config, readFocus: readFocus)
-        return (TextInput.verification(outcome, expected: text, shows: shows, hidden: looksLikeSecret(landing.element)), state)
+        let hidden = looksLikeSecret(landing.element)
+        if outcome == .verified {
+            let stillFocused = readFocus().map { CFEqual($0, landing.element) } ?? false
+            let windowOk: Bool
+            if let background {
+                windowOk = (try? self.requireBackgroundWindow(background)) != nil
+            } else if let snapshot {
+                windowOk = (try? self.requireTargetWindowFocused(snapshot, restoreWindowRequested: false)) != nil
+            } else {
+                windowOk = true
+            }
+            let cancelled = OperatorGuardHost.isStopped()
+                || (try? RequestContext.current.requireInput()) == nil
+                || (try? OperatorHandHost.sleep(nanoseconds: 0)) == nil
+            if !windowOk {
+                return (unverifiedAction(reason: "window_changed", expected: hidden ? nil : text), state, nil, nil)
+            }
+            if !stillFocused || cancelled {
+                return (unverifiedAction(reason: "focus_changed", expected: hidden ? nil : text), state, nil, nil)
+            }
+            return (
+                TextInput.verification(outcome, expected: text, shows: shows, hidden: hidden),
+                state,
+                landing.element,
+                landing.expected
+            )
+        }
+        return (TextInput.verification(outcome, expected: text, shows: shows, hidden: hidden), state, nil, nil)
     }
 
     /// Where the focus settled after a piece that moved it: read every poll
@@ -4013,19 +4322,36 @@ final class Provider {
         try requireBackgroundField(focus, in: snapshot)
         if pasting || isMultiLineText(focus) || !KeyboardInputSafety.movesTheFocus(text), isSettable(focus, kAXValueAttribute as String) {
             let state = try gateSecretEntry(writesText: true, pastes: false, focused: [focus], receiver: snapshot.app.pid)
+            let isSameBackgroundFocus: () -> Bool = {
+                appFocusedElement(snapshot.app.pid).map { CFEqual($0, focus) } == true
+            }
             switch try TextInput.replaceSelection(
                 focus,
                 with: text,
                 config: config,
-                isSameFocus: {
-                    appFocusedElement(snapshot.app.pid).map { CFEqual($0, focus) } == true
-                },
+                isSameFocus: isSameBackgroundFocus,
                 isWindowValid: {
                     (try? self.requireBackgroundWindow(snapshot)) != nil
                 }
             ) {
-            case let .applied(verification):
-                return withSecureInput(actionMetadata(path: "accessibility", actionName: "AXReplaceSelection", verification: verification), state)
+            case let .applied(verification, fullValue):
+                let verified = (verification["state"] as? String) == "verified"
+                    && isSameBackgroundFocus()
+                    && (try? self.requireBackgroundWindow(snapshot)) != nil
+                    && !OperatorGuardHost.isStopped()
+                    && (try? RequestContext.current.requireInput()) != nil
+                let proof = verified
+                    ? guardedKeyProof(
+                        element: focus,
+                        snapshot: snapshot,
+                        elementIndex: snapshot.elements.values.first(where: { CFEqual($0.element, focus) })?.index,
+                        expectedValue: fullValue
+                    )
+                    : nil
+                return withGuardedKeyProof(
+                    withSecureInput(actionMetadata(path: "accessibility", actionName: "AXReplaceSelection", verification: verification), state),
+                    proof
+                )
             case .unavailable:
                 throw ProviderError.coded("value_not_settable", "background text replacement failed; no synthetic retry was attempted")
             }
@@ -4034,8 +4360,24 @@ final class Provider {
             throw ProviderError.coded("requires_foreground", "background paste with control characters requires a field-specific value writer; no keys were sent")
         }
         try requireBackgroundKeyboard(snapshot, expected: focus)
-        let (verification, state) = try typeWatched(text, pid: snapshot.app.pid, receiver: snapshot.app.pid, config: config, background: snapshot)
-        return withSecureInput(actionMetadata(path: "window", actionName: "typeText", verification: verification), state)
+        let (verification, state, landedElement, landedFullValue) = try typeWatched(text, pid: snapshot.app.pid, receiver: snapshot.app.pid, config: config, background: snapshot)
+        let proof: [String: Any]? = if (verification["state"] as? String) == "verified",
+                                        let landedElement,
+                                        let landedFullValue
+        {
+            guardedKeyProof(
+                element: landedElement,
+                snapshot: snapshot,
+                elementIndex: snapshot.elements.values.first(where: { CFEqual($0.element, landedElement) })?.index,
+                expectedValue: landedFullValue
+            )
+        } else {
+            nil
+        }
+        return withGuardedKeyProof(
+            withSecureInput(actionMetadata(path: "window", actionName: "typeText", verification: verification), state),
+            proof
+        )
     }
 
     private func requireBackgroundKeyboard(_ snapshot: Snapshot, expected: AXUIElement) throws {
@@ -4052,7 +4394,7 @@ final class Provider {
             throw ProviderError.coded("requires_foreground", BackgroundInput.clipboardWords)
         }
         try requireBackgroundWindow(snapshot)
-        let isGuardedKey = params["expectedValueSha256"] != nil || params["elementIndex"] != nil
+        let isGuardedKey = hasGuardedKeyParams(params)
         let writes = KeyboardInputSafety.chordWrites(key)
         var state = SecureInputState.now()
         if isGuardedKey {
@@ -6839,7 +7181,7 @@ private enum ReplaceSelection {
     /// The text landed once; `verification` says whether the field still
     /// reads it back (`verified`) or holds something else (`unverified`,
     /// `value_mismatch` / `readback_unsupported` — the shared core's words). Either way a synthetic fallback would be a second copy.
-    case applied(verification: [String: Any])
+    case applied(verification: [String: Any], fullValue: String)
 }
 
 private enum TextInput {
@@ -6907,12 +7249,15 @@ private enum TextInput {
         // A terminal's key sink drains the insert to the pty and clears
         // itself; an autocomplete rewrites. Anything but unavailable landed once.
         guard outcome != .unavailable else { return .unavailable }
-        return .applied(verification: verification(
-            outcome,
-            expected: text,
-            shows: settled.aborted ? nil : settled.value,
-            hidden: looksLikeSecret(element)
-        ))
+        return .applied(
+            verification: verification(
+                outcome,
+                expected: text,
+                shows: settled.aborted ? nil : settled.value,
+                hidden: looksLikeSecret(element)
+            ),
+            fullValue: next
+        )
     }
 
     /// The verification an action reports for what a text write did: the
