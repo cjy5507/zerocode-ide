@@ -278,6 +278,30 @@ class TallyTest(unittest.TestCase):
             self.assertEqual(tally.stages(bare)["step"], [])
             self.assertEqual(tally.summarize_stages([tally.measure(bare)], tally.table())["step"]["n"], 0)
 
+    def test_distributions_and_wire_model_breakdown(self):
+        base = {"scenario": "s", "lane": "live", "config": "c1", "wire_model": "m1",
+                "first_act_ms": 400, "run_wall_ms": 2000, "act_gaps_ms": [200, 500], "success": True}
+        rows = [
+            base,
+            dict(base, first_act_ms=900, run_wall_ms=6000, act_gaps_ms=[800], success=False),
+            dict(base, first_act_ms=None, run_wall_ms=None, act_gaps_ms=[]),
+        ]
+        single = tally.summarize(rows)["s|live|c1"]
+        self.assertNotIn("by_wire_model", single)
+        self.assertEqual(single["distributions"]["first_act_ms"], {"n": 2, "p50": 650, "p95": 900})
+        self.assertEqual(single["distributions"]["run_wall_ms"], {"n": 2, "p50": 4000, "p95": 6000})
+        self.assertEqual(single["distributions"]["act_gap_ms"], {"n": 3, "p50": 500, "p95": 800})
+        self.assertEqual((single["p95_first_act_ms"], single["p95_run_wall_ms"]), (900, 6000))
+
+        mixed = tally.summarize(rows + [dict(base, wire_model="m2", first_act_ms=1200, run_wall_ms=8000),
+                                        dict(base, wire_model=None, success=None, invalid=1)])
+        entry = mixed["s|live|c1"]
+        self.assertEqual(sorted(entry["by_wire_model"]), ["m1", "m2", "unknown"])
+        self.assertIsNone(entry["by_wire_model"]["unknown"]["wire_model"])
+        self.assertEqual(tally.compare(mixed, tally.summarize(rows))["s|live|c1"]["rate"], "mixed models")
+        rendered = tally.render(mixed)
+        self.assertIn("| s | live | c1 | - | 1 | — |", rendered)
+
 
 if __name__ == "__main__":
     unittest.main()
