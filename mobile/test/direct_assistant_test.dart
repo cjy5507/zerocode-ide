@@ -1067,6 +1067,7 @@ void main() {
         expect(board(rig, 2)['assistant']['direct'], isTrue);
         expect(board(rig, 2)['assistant']['providers'], [
           {'id': 'direct:openrouter', 'name': 'OpenRouter'},
+          {'id': 'ide:claude', 'name': 'Claude Code', 'source': 'ide'},
         ]);
 
         final before = link.calls.length;
@@ -1358,7 +1359,9 @@ void main() {
       await settle();
       final firstBoard = board(rig, 2);
       expect(firstBoard['assistant']['direct'], isTrue);
-      expect(firstBoard['assistant']['providers'], isEmpty);
+      expect(firstBoard['assistant']['providers'], [
+        {'id': 'ide:claude', 'name': 'Claude Code', 'source': 'ide'},
+      ]);
       expect(firstBoard['assistant']['key'], direct.key);
       expect(firstBoard['assistant']['agent'], isNull);
       expect(jsonEncode(firstBoard['assistant']), isNot(contains('pc-key')));
