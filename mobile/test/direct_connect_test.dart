@@ -78,7 +78,7 @@ void main() {
     expect(flows.calls, 1);
     expect(direct.credentials[provider]!.accessToken, 'test-key');
     expect(direct.credentials[provider]!.isOAuth, isFalse);
-    expect(subtitle('direct.via.anthropicApi'), findsOneWidget);
+    expect(subtitle('direct.via.anthropicApi'), findsNothing);
     expect(subtitle('direct.via.claudeOAuth'), findsNothing);
   });
 }
