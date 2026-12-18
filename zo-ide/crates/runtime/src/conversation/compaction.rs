@@ -3026,7 +3026,6 @@ mod compaction_notice_dedupe_tests {
             tools_used: vec!["edit_file".to_string(), "bash".to_string()],
             tool_result_count: 2,
             tool_error_count: 0,
-            error_tools: Vec::new(),
             files_edited,
             head_transitions,
             output_tokens: 10,
