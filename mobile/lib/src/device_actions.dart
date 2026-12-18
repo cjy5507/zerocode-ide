@@ -14,6 +14,7 @@ import 'package:phone_numbers_parser/phone_numbers_parser.dart';
 import 'package:speech_to_text/speech_to_text.dart';
 import 'package:url_launcher/url_launcher.dart';
 
+import 'answer_link.dart';
 import 'bridge.dart';
 import 'protocol.dart';
 
@@ -151,19 +152,23 @@ class DeviceActions {
     this.previewSpeech,
     @visibleForTesting DeviceCalendar? calendar,
     @visibleForTesting CalendarPermissionGate? calendarAccess,
+    OpenAnswerLink? openAnswerLink,
   }) : _calendar = calendar,
        _calendarAccess =
-           calendarAccess ?? (calendar == null ? CalendarPermissionGate.shared : CalendarPermissionGate());
+           calendarAccess ?? (calendar == null ? CalendarPermissionGate.shared : CalendarPermissionGate()),
+       _openAnswerLink = openAnswerLink;
 
   final void Function(String)? previewSpeech;
   final DeviceCalendar? _calendar;
   final CalendarPermissionGate _calendarAccess;
+  final OpenAnswerLink? _openAnswerLink;
 
   FlutterTts? _speaker;
   String? _voice;
   String? _number;
   bool _disposed = false;
   bool _busy = false;
+  bool _openingLink = false;
   int _generation = 0;
   // Location and speech are prompted at most once per page session after a
   // refusal: Android folds a soft denial back into an askable status.
@@ -171,6 +176,10 @@ class DeviceActions {
   bool _speechPrompted = false;
   // Completes once the action in flight has let go of [_busy].
   Future<void> _released = Future.value();
+  // Completes once an in-flight answer-link confirmation has let go.
+  Future<void> _linkReleased = Future.value();
+  // Signals an in-flight answer-link confirmation to dismiss without opening.
+  Completer<void>? _linkCancelled;
   // The system voice being set up, shared by whoever needs it meanwhile.
   Future<void>? _settingUp;
   // Ends a piece read aloud when it is stopped: iOS never answers a speak it
@@ -184,6 +193,7 @@ class DeviceActions {
   }
 
   static const _unavailable = (status: 503, value: null);
+  static const _badRequest = (status: 400, value: null);
   static const _cancelled = (status: 204, value: null);
   static const _ok = (status: 200, value: null);
   static const _photoEdge = 1024.0;
@@ -230,9 +240,15 @@ class DeviceActions {
     if (silenced != null && !silenced.isCompleted) silenced.complete();
   }
 
+  void _cancelLink() {
+    final pending = _linkCancelled;
+    if (pending != null && !pending.isCompleted) pending.complete();
+  }
+
   Future<void> cancel() async {
     _generation++;
     _number = null;
+    _cancelLink();
     await stopAudio();
   }
 
@@ -246,7 +262,7 @@ class DeviceActions {
     if (action == DeviceAction.cancel) {
       await cancel();
       // The page sends its next action as soon as it hears this one.
-      await _released;
+      await Future.wait<void>([_released, _linkReleased]);
       return _ok;
     }
     if (action == DeviceAction.finish) {
@@ -260,6 +276,9 @@ class DeviceActions {
       await feel();
       return _ok;
     }
+    if (action == DeviceAction.openLink) {
+      return _runOpenLink(body);
+    }
     if (_busy) return (status: 409, value: null);
     _busy = true;
     final released = Completer<void>();
@@ -272,6 +291,36 @@ class DeviceActions {
       return issued == _generation ? _unavailable : _cancelled;
     } finally {
       _busy = false;
+      released.complete();
+    }
+  }
+
+  Future<Reply> _runOpenLink(Map<String, dynamic> body) async {
+    if (body.length != 1) return _badRequest;
+    final link = parseAnswerLink(body['url']);
+    if (link == null) return _badRequest;
+    if (_openingLink) return (status: 409, value: null);
+    final opener = _openAnswerLink;
+    if (opener == null) return _unavailable;
+
+    _openingLink = true;
+    final released = Completer<void>();
+    _linkReleased = released.future;
+    final cancelled = _linkCancelled = Completer<void>();
+    final issued = _generation;
+    try {
+      final outcome = await opener(link, cancelled: cancelled.future);
+      if (issued != _generation || _disposed) return _cancelled;
+      return switch (outcome) {
+        AnswerLinkOutcome.opened => _ok,
+        AnswerLinkOutcome.cancelled => _cancelled,
+        AnswerLinkOutcome.failed => _unavailable,
+      };
+    } on Exception {
+      return issued == _generation && !_disposed ? _unavailable : _cancelled;
+    } finally {
+      if (identical(_linkCancelled, cancelled)) _linkCancelled = null;
+      _openingLink = false;
       released.complete();
     }
   }
@@ -392,6 +441,7 @@ class DeviceActions {
       case DeviceAction.cancel:
       case DeviceAction.finish:
       case DeviceAction.haptic:
+      case DeviceAction.openLink:
         return _cancelled;
     }
   }

@@ -7,6 +7,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:speech_to_text/speech_to_text.dart';
+import 'package:zeroide_mobile/src/answer_link.dart';
 import 'package:zeroide_mobile/src/bridge.dart';
 import 'package:zeroide_mobile/src/device_actions.dart';
 import 'package:zeroide_mobile/src/proactive_alerts.dart';
@@ -706,6 +707,111 @@ void main() {
       throw PlatformException(code: 'photo_access_denied', message: 'Denied');
     });
     expect((await device.run(DeviceAction.photo, {})).status, 503);
+    await device.dispose();
+  });
+
+  test(
+    'openLink validates destinations strictly and maps opened, cancel, unsafe, failure, and missing opener',
+    () async {
+      const chart = 'https://www.tradingview.com/chart/?symbol=NASDAQ%3AAAPL';
+      final opened = <VerifiedAnswerLink>[];
+      var outcome = AnswerLinkOutcome.opened;
+      var throwOnOpen = false;
+      final device = DeviceActions(
+        openAnswerLink: (link, {required cancelled}) async {
+          opened.add(link);
+          if (throwOnOpen) throw PlatformException(code: 'LAUNCH_FAILED');
+          return outcome;
+        },
+      );
+
+      final ok = await device.run(DeviceAction.openLink, {'url': chart});
+      expect(ok, (status: 200, value: null));
+      expect(opened.single.host, 'www.tradingview.com');
+      expect(opened.single.destination, chart);
+
+      outcome = AnswerLinkOutcome.cancelled;
+      expect(await device.run(DeviceAction.openLink, {'url': chart}), (status: 204, value: null));
+
+      outcome = AnswerLinkOutcome.failed;
+      expect(await device.run(DeviceAction.openLink, {'url': chart}), (status: 503, value: null));
+
+      throwOnOpen = true;
+      expect(await device.run(DeviceAction.openLink, {'url': chart}), (status: 503, value: null));
+      throwOnOpen = false;
+      opened.clear();
+
+      for (final bad in <Map<String, dynamic>>[
+        {},
+        {'url': 123},
+        {'url': chart, 'extra': true},
+        {'url': 'http://www.tradingview.com/chart/'},
+        {'url': 'javascript:alert(1)'},
+        {'url': 'https://user:pass@example.com/'},
+        {'url': 'https://127.0.0.1/'},
+        {'url': 'https://localhost/'},
+      ]) {
+        expect(await device.run(DeviceAction.openLink, bad), (status: 400, value: null), reason: 'bad body: $bad');
+      }
+      expect(opened, isEmpty, reason: 'unsafe destinations never reach the opener');
+
+      await device.dispose();
+      expect(await device.run(DeviceAction.openLink, {'url': chart}), (status: 503, value: null));
+
+      // Without an attached native confirmation opener, valid links fail closed (never auto-open).
+      final headless = DeviceActions();
+      expect(await headless.run(DeviceAction.openLink, {'url': chart}), (status: 503, value: null));
+      expect(await headless.run(DeviceAction.openLink, {'url': 'javascript:alert(1)'}), (status: 400, value: null));
+      await headless.dispose();
+    },
+  );
+
+  test('openLink enforces concurrency, cancel, and disposal guards', () async {
+    const chart = 'https://www.tradingview.com/chart/?symbol=NASDAQ%3AAAPL';
+    final pending = Completer<AnswerLinkOutcome>();
+    var calls = 0;
+    var cancelFired = false;
+    final device = DeviceActions(
+      openAnswerLink: (link, {required cancelled}) {
+        calls++;
+        unawaited(
+          cancelled.then((_) {
+            cancelFired = true;
+            if (!pending.isCompleted) pending.complete(AnswerLinkOutcome.cancelled);
+          }),
+        );
+        return pending.future;
+      },
+    );
+
+    final first = device.run(DeviceAction.openLink, {'url': chart});
+    expect(await device.run(DeviceAction.openLink, {'url': chart}), (status: 409, value: null));
+    expect(calls, 1);
+
+    // Cancel signals the in-flight opener and waits until it releases.
+    expect(await device.run(DeviceAction.cancel, {}), (status: 200, value: null));
+    expect(cancelFired, isTrue);
+    expect(await first, (status: 204, value: null));
+
+    // After cancel releases, a fresh openLink proceeds cleanly and disposal cancels it too.
+    final secondPending = Completer<AnswerLinkOutcome>();
+    var secondCancelFired = false;
+    final disposing = DeviceActions(
+      openAnswerLink: (link, {required cancelled}) {
+        unawaited(
+          cancelled.then((_) {
+            secondCancelFired = true;
+            if (!secondPending.isCompleted) secondPending.complete(AnswerLinkOutcome.opened);
+          }),
+        );
+        return secondPending.future;
+      },
+    );
+    final inFlight = disposing.run(DeviceAction.openLink, {'url': chart});
+    await disposing.dispose();
+    expect(secondCancelFired, isTrue);
+    expect(await inFlight, (status: 204, value: null));
+    expect(await disposing.run(DeviceAction.openLink, {'url': chart}), (status: 503, value: null));
     await device.dispose();
   });
 }
