@@ -311,12 +311,14 @@ class StartScreen extends StatelessWidget {
               ),
             ),
             const SizedBox(height: 20),
-            FilledButton.icon(
+            Semantics(header: true, child: Text(words('drawer.pc'), style: Theme.of(context).textTheme.titleSmall)),
+            const SizedBox(height: 8),
+            OutlinedButton.icon(
               onPressed: onScan,
               icon: const Icon(Icons.qr_code_scanner),
               label: Text(words('start.scan')),
             ),
-            const SizedBox(height: 12),
+            const SizedBox(height: 8),
             Text(
               words('start.help'),
               textAlign: TextAlign.center,

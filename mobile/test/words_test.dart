@@ -98,4 +98,17 @@ void main() {
       expect(words('reapproval.help'), contains(words('reapproval.check')), reason: language);
     }
   });
+
+  test('Claude and Codex disclosures name Claude Code, Codex, and OpenRouter in every language', () {
+    for (final language in Words.languages) {
+      final words = Words(language);
+      expect(
+        words('direct.claudeNote'),
+        allOf(contains('Claude Code'), contains('Codex'), contains('OpenRouter')),
+        reason: language,
+      );
+      expect(words('direct.deviceRisk'), allOf(contains('ChatGPT'), contains('Codex')), reason: language);
+      expect(words('drawer.pcWork'), contains('Claude Code'), reason: language);
+    }
+  });
 }

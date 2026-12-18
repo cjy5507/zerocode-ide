@@ -702,10 +702,12 @@ void main() {
 
         await tester.tap(find.byKey(const Key('route-badge')));
         await slide(tester);
-        // The PC's card stands above the phone's own connections.
+        // The misleading PC-agents-in-assistant card is gone; PC agents live under PC / Work.
+        expect(find.byKey(const Key('drawer-pc-linked')), findsNothing, reason: language);
         await tester.scrollUntilVisible(find.text(words('drawer.aiAlone')), 80, scrollable: list);
-        expect(find.byKey(const Key('drawer-pc-linked')), findsOneWidget, reason: language);
-        await tester.scrollUntilVisible(find.byKey(const Key('direct-anthropicApi')), 80, scrollable: list);
+        await tester.scrollUntilVisible(find.byKey(const Key('drawer-pc-work')), 80, scrollable: list);
+        expect(find.byKey(const Key('drawer-pc-work')), findsOneWidget, reason: language);
+        await tester.scrollUntilVisible(find.byKey(const Key('direct-anthropicApi')), -80, scrollable: list);
         await tester.pump();
         await tester.tap(find.byKey(const Key('direct-anthropicApi')));
         await slide(tester);
@@ -786,8 +788,10 @@ void main() {
     final rig = Rig(
       saved: {PairingStore.key: savedRecord()},
       // No live list reaches a network here: each road shows its own row.
-      direct: (vault) =>
-          DirectAssistantService(store: OAuthCredentialStore(vault), client: DirectLlmClient(allow: (_) => false)),
+      direct: (vault) => DirectAssistantService(
+        store: OAuthCredentialStore(vault),
+        client: DirectLlmClient(allow: (_) => false),
+      ),
     );
     await rig.controller.start();
     final direct = rig.controller.direct!;
@@ -820,7 +824,10 @@ void main() {
     await slide(tester);
     final saved = direct.credentials[DirectProvider.anthropicApi]!;
     expect([saved.model, saved.effort], ['claude-sonnet-5-5', 'high']);
-    expect(find.text('${words('direct.connected')} · claude-sonnet-5-5 · ${words('direct.effort.high')}'), findsOneWidget);
+    expect(
+      find.text('${words('direct.connected')} · claude-sonnet-5-5 · ${words('direct.effort.high')}'),
+      findsOneWidget,
+    );
 
     await open(DirectProvider.openAiApi);
     expect(find.byKey(const Key('direct-model-gpt-6.2-astra')), findsOneWidget);
@@ -857,11 +864,23 @@ void main() {
         reason: provider.name,
       );
     }
-    expect(find.text('OAuth 원탭 로그인 (Claude·GPT·Gemini)'), findsOneWidget);
+    expect(
+      tester.getTopLeft(find.byKey(const Key('direct-googleGemini'))).dy,
+      lessThan(tester.getTopLeft(find.byKey(const Key('direct-openAiApi'))).dy),
+    );
+    expect(
+      tester.getTopLeft(find.byKey(const Key('direct-openAiApi'))).dy,
+      lessThan(tester.getTopLeft(find.byKey(const Key('direct-anthropicApi'))).dy),
+    );
+    expect(
+      tester.getTopLeft(find.byKey(const Key('direct-anthropicApi'))).dy,
+      lessThan(tester.getTopLeft(find.byKey(const Key('direct-openRouter'))).dy),
+    );
 
     await tester.tap(find.byKey(const Key('direct-anthropicApi')));
     await slide(tester);
     expect(find.text(words('direct.claudeNote')), findsOneWidget);
+    expect(find.byKey(const Key('direct-via-openrouter')), findsOneWidget);
     Navigator.of(tester.element(find.byKey(const Key('direct-claude-note')))).pop();
     await slide(tester);
 
@@ -875,6 +894,7 @@ void main() {
     await tester.pump();
     await tester.tap(find.byKey(const Key('direct-device')));
     await tester.pump();
+    expect(find.byKey(const Key('direct-device-card')), findsOneWidget);
     expect(find.text('ABCD-1234'), findsOneWidget);
     await tester.tap(find.byKey(const Key('direct-device-copy')));
     await tester.pump();
@@ -891,23 +911,33 @@ void main() {
 
     await tester.tap(find.byKey(const Key('direct-device')));
     await tester.pump();
-    flows.next.complete(const OAuthCredential(provider: DirectProvider.openAiApi, accessToken: 'sk-from-device'));
+    flows.next.complete(
+      const OAuthCredential(
+        provider: DirectProvider.openAiApi,
+        accessToken: 'at-from-device',
+        refreshToken: 'rt-from-device',
+        expiresAtMs: 9,
+        accountId: 'acc-device-1',
+      ),
+    );
     await slide(tester);
     expect(tester.takeException(), isNull);
-    expect(rig.controller.direct!.credentials[DirectProvider.openAiApi]!.accessToken, 'sk-from-device');
+    final savedOpenAi = rig.controller.direct!.credentials[DirectProvider.openAiApi]!;
+    expect(savedOpenAi.accessToken, 'at-from-device');
+    expect(savedOpenAi.accountId, 'acc-device-1');
     expect(find.byType(BottomSheet), findsNothing);
   });
 
-  testWidgets('Google signs in with ZeroCode\'s client on any phone and a build without its secret says so; '
-      'the person\'s own client goes with its secret; ChatGPT signs in once turned on', (tester) async {
-    final words = Words('ko');
-    final flows = _SignInFlows();
-    final rig = Rig(
+  testWidgets('unconfigured Google shows an actionable notice with no broken button or desktop client fields, '
+      'while configured Google signs in natively without args and ChatGPT signs in once turned on', (tester) async {
+    final words = Words('en');
+    final missingFlows = _SignInFlows(configured: false);
+    final missingRig = Rig(
       saved: {PairingStore.key: savedRecord()},
-      direct: (vault) => DirectAssistantService(store: OAuthCredentialStore(vault), flows: flows),
+      direct: (vault) => DirectAssistantService(store: OAuthCredentialStore(vault), flows: missingFlows),
     );
-    await rig.controller.start();
-    await pumpApp(tester, rig, locale: const Locale('ko'));
+    await missingRig.controller.start();
+    await pumpApp(tester, missingRig, locale: const Locale('en'));
     await tester.tap(find.byKey(const Key('route-badge')));
     await slide(tester);
     await tester.ensureVisible(find.byKey(const Key('direct-googleGemini')));
@@ -915,28 +945,54 @@ void main() {
     await tester.tap(find.byKey(const Key('direct-googleGemini')));
     await slide(tester);
 
-    await tester.tap(find.byKey(const Key('direct-google')));
-    await tester.pump();
-    await tester.pump();
+    expect(find.byKey(const Key('direct-google-unconfigured')), findsOneWidget);
     expect(find.text(words('direct.noGoogleClient')), findsOneWidget);
-    expect(flows.asked, isEmpty);
+    expect(find.byKey(const Key('direct-google')), findsNothing, reason: 'no broken Google button when unconfigured');
+    expect(find.byKey(const Key('direct-client-id')), findsNothing);
+    expect(find.byKey(const Key('direct-client-secret')), findsNothing);
+    expect(find.byKey(const Key('direct-via-openrouter')), findsOneWidget);
+    expect(find.byKey(const Key('direct-key')), findsOneWidget);
+    expect(missingFlows.googleCalls, 0);
 
-    for (final (key, text) in [
-      ('direct-client-id', '1234-abcd.apps.googleusercontent.com'),
-      ('direct-client-secret', 'own-secret-test'),
-    ]) {
-      await tester.ensureVisible(find.byKey(Key(key)));
-      await tester.pump();
-      await tester.enterText(find.byKey(Key(key)), text);
-    }
-    await tester.ensureVisible(find.byKey(const Key('direct-google')));
-    await tester.pump();
-    await tester.tap(find.byKey(const Key('direct-google')));
+    await tester.ensureVisible(find.byKey(const Key('direct-key')));
+    await tester.enterText(find.byKey(const Key('direct-key')), 'gemini-api-key-test');
+    await tester.ensureVisible(find.byKey(const Key('direct-save-key')));
+    await tester.tap(find.byKey(const Key('direct-save-key')));
     await slide(tester);
-    expect(flows.asked, [('1234-abcd.apps.googleusercontent.com', 'own-secret-test')]);
-    expect(rig.controller.direct!.credentials[DirectProvider.googleGemini]!.project, 'proj-test-1');
+    expect(missingRig.controller.direct!.credentials[DirectProvider.googleGemini]!.accessToken, 'gemini-api-key-test');
     expect(find.byType(BottomSheet), findsNothing);
+    await tester.pumpWidget(const SizedBox.shrink());
 
+    final readyFlows = _SignInFlows(configured: true);
+    final readyRig = Rig(
+      direct: (vault) => DirectAssistantService(store: OAuthCredentialStore(vault), flows: readyFlows),
+    );
+    await readyRig.controller.start();
+    await pumpApp(tester, readyRig, locale: const Locale('en'));
+    await tester.tap(find.byKey(const Key('direct-googleGemini')));
+    await tester.pumpAndSettle();
+
+    expect(find.byKey(const Key('direct-google-unconfigured')), findsNothing);
+    expect(find.byKey(const Key('direct-google')), findsOneWidget);
+    expect(find.byKey(const Key('direct-client-id')), findsNothing);
+    expect(find.byKey(const Key('direct-client-secret')), findsNothing);
+    await tester.tap(find.byKey(const Key('direct-google')));
+    await tester.pumpAndSettle();
+    expect(readyFlows.googleCalls, 1);
+    expect(readyRig.controller.direct!.credentials[DirectProvider.googleGemini]!.project, 'proj-test-1');
+    expect(readyRig.controller.direct!.agent, DirectProvider.googleGemini.id);
+    expect(readyRig.controller.phase, isA<Standalone>());
+    expect(find.byType(BottomSheet), findsNothing);
+    await tester.pumpWidget(const SizedBox.shrink());
+
+    final codexRig = Rig(
+      saved: {PairingStore.key: savedRecord()},
+      direct: (vault) => DirectAssistantService(store: OAuthCredentialStore(vault), flows: readyFlows),
+    );
+    await codexRig.controller.start();
+    await pumpApp(tester, codexRig, locale: const Locale('en'));
+    await tester.tap(find.byKey(const Key('route-badge')));
+    await slide(tester);
     await tester.ensureVisible(find.byKey(const Key('direct-openAiApi')));
     await tester.pump();
     await tester.tap(find.byKey(const Key('direct-openAiApi')));
@@ -947,8 +1003,136 @@ void main() {
     await tester.tap(find.byKey(const Key('direct-chatgpt')));
     await slide(tester);
     expect(tester.takeException(), isNull);
-    expect(rig.controller.direct!.credentials[DirectProvider.openAiApi]!.accountId, 'acc-test-1');
+    expect(codexRig.controller.direct!.credentials[DirectProvider.openAiApi]!.accountId, 'acc-test-1');
     expect(find.byType(BottomSheet), findsNothing);
+  });
+
+  testWidgets('Claude and Gemini sheets offer explicit separately billed OpenRouter OAuth with exact models, '
+      'no token duplication, welcome chat routing, and confirmation before overwriting an active model', (
+    tester,
+  ) async {
+    final words = Words('en');
+    final flows = _SignInFlows(configured: false);
+    final rig = Rig(
+      direct: (vault) => DirectAssistantService(store: OAuthCredentialStore(vault), flows: flows),
+    );
+    await rig.controller.start();
+    await pumpApp(tester, rig, locale: const Locale('en'));
+
+    // Welcome screen puts Gemini (Google), OpenAI (Codex), Claude ahead of OpenRouter.
+    expect(find.text('Gemini (Google)'), findsOneWidget);
+    expect(find.text('OpenAI (Codex)'), findsOneWidget);
+    expect(find.text('Claude'), findsOneWidget);
+    expect(find.text('OpenRouter'), findsOneWidget);
+
+    // Claude sheet: sign in via separately billed OpenRouter OAuth -> sets anthropic/claude-sonnet-5.5
+    // and opens direct:openrouter in chat (not unsaved direct:anthropic).
+    await tester.tap(find.byKey(const Key('direct-anthropicApi')));
+    await tester.pumpAndSettle();
+    expect(find.text(words('direct.claudeNote')), findsOneWidget);
+    expect(find.textContaining('anthropic/claude-sonnet-5.5'), findsOneWidget);
+    await tester.ensureVisible(find.byKey(const Key('direct-via-openrouter')));
+    await tester.tap(find.byKey(const Key('direct-via-openrouter')));
+    await tester.pumpAndSettle();
+
+    final direct = rig.controller.direct!;
+    expect(flows.openRouterCalls, 1);
+    expect(direct.credentials.keys, [DirectProvider.openRouter], reason: 'no token duplication under anthropicApi');
+    expect(direct.credentials[DirectProvider.openRouter]!.model, 'anthropic/claude-sonnet-5.5');
+    expect(direct.agent, DirectProvider.openRouter.id, reason: 'opens OpenRouter agent, not unsaved direct:anthropic');
+    expect(rig.controller.phase, isA<Standalone>());
+    expect(find.byKey(const Key('fake-page')), findsOneWidget);
+
+    // Active OpenRouter chat: opening Gemini sheet via Accounts and picking OpenRouter requires
+    // explicit confirmation naming both models and the active chat, and Cancel leaves it untouched.
+    final bridge = pageBridge(tester);
+    bridge.receive('{"id":1,"method":"DEVICE","path":"accounts"}');
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('direct-googleGemini')));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('google/gemini-3.8-flash'), findsOneWidget);
+    await tester.ensureVisible(find.byKey(const Key('direct-via-openrouter')));
+    await tester.tap(find.byKey(const Key('direct-via-openrouter')));
+    await tester.pumpAndSettle();
+
+    final dialog = find.byKey(const Key('direct-openrouter-switch-dialog'));
+    expect(dialog, findsOneWidget);
+    expect(find.descendant(of: dialog, matching: find.textContaining('anthropic/claude-sonnet-5.5')), findsOneWidget);
+    expect(find.descendant(of: dialog, matching: find.textContaining('google/gemini-3.8-flash')), findsOneWidget);
+    expect(
+      find.descendant(of: dialog, matching: find.textContaining(words('direct.openRouterSwitchActive'))),
+      findsOneWidget,
+    );
+    await tester.tap(find.descendant(of: dialog, matching: find.widgetWithText(TextButton, words('common.cancel'))));
+    await tester.pumpAndSettle();
+    expect(direct.credentials[DirectProvider.openRouter]!.model, 'anthropic/claude-sonnet-5.5');
+    expect(flows.openRouterCalls, 1, reason: 'reuses existing OpenRouter session without logging in again');
+
+    // Confirming the switch updates OpenRouter to google/gemini-3.8-flash with no token duplication.
+    await tester.ensureVisible(find.byKey(const Key('direct-via-openrouter')));
+    await tester.tap(find.byKey(const Key('direct-via-openrouter')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('direct-openrouter-switch-confirm')));
+    await tester.pumpAndSettle();
+    expect(flows.openRouterCalls, 1);
+    expect(direct.credentials.keys, [DirectProvider.openRouter]);
+    expect(direct.credentials[DirectProvider.openRouter]!.model, 'google/gemini-3.8-flash');
+
+    // Dismiss accounts modal, return to welcome, and confirm matching model needs no overwrite dialog
+    // and opens direct:openrouter directly in chat.
+    Navigator.of(tester.element(find.byType(BottomSheet))).pop();
+    await tester.pumpAndSettle();
+    bridge.receive('{"id":2,"method":"DEVICE","path":"home"}');
+    await tester.pumpAndSettle();
+    expect(rig.controller.phase, isA<Start>());
+
+    await tester.tap(find.byKey(const Key('direct-googleGemini')));
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.byKey(const Key('direct-via-openrouter')));
+    await tester.tap(find.byKey(const Key('direct-via-openrouter')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('direct-openrouter-switch-dialog')), findsNothing);
+    expect(flows.openRouterCalls, 1);
+    expect(rig.controller.phase, isA<Standalone>());
+    expect(direct.agent, DirectProvider.openRouter.id);
+
+    // Fresh Gemini sheet from Welcome: picking separately billed OpenRouter OAuth sets
+    // google/gemini-3.8-flash and opens direct:openrouter in chat with no token duplication.
+    await tester.pumpWidget(const SizedBox.shrink());
+    final geminiFlows = _SignInFlows(configured: false);
+    final geminiRig = Rig(
+      direct: (vault) => DirectAssistantService(store: OAuthCredentialStore(vault), flows: geminiFlows),
+    );
+    await geminiRig.controller.start();
+    await pumpApp(tester, geminiRig, locale: const Locale('en'));
+    await tester.tap(find.byKey(const Key('direct-googleGemini')));
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.byKey(const Key('direct-via-openrouter')));
+    await tester.tap(find.byKey(const Key('direct-via-openrouter')));
+    await tester.pumpAndSettle();
+    expect(geminiFlows.openRouterCalls, 1);
+    expect(geminiRig.controller.direct!.credentials.keys, [DirectProvider.openRouter]);
+    expect(geminiRig.controller.direct!.credentials[DirectProvider.openRouter]!.model, 'google/gemini-3.8-flash');
+    expect(geminiRig.controller.direct!.agent, DirectProvider.openRouter.id);
+    expect(geminiRig.controller.phase, isA<Standalone>());
+
+    // Claude Console API key path still works independently.
+    await tester.pumpWidget(const SizedBox.shrink());
+    final keyRig = Rig(
+      direct: (vault) => DirectAssistantService(store: OAuthCredentialStore(vault), flows: flows),
+    );
+    await keyRig.controller.start();
+    await pumpApp(tester, keyRig, locale: const Locale('en'));
+    await tester.tap(find.byKey(const Key('direct-anthropicApi')));
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.byKey(const Key('direct-key')));
+    await tester.enterText(find.byKey(const Key('direct-key')), 'sk-ant-test-key');
+    await tester.ensureVisible(find.byKey(const Key('direct-save-key')));
+    await tester.tap(find.byKey(const Key('direct-save-key')));
+    await tester.pumpAndSettle();
+    expect(keyRig.controller.direct!.credentials[DirectProvider.anthropicApi]!.accessToken, 'sk-ant-test-key');
+    expect(keyRig.controller.direct!.agent, DirectProvider.anthropicApi.id);
+    expect(keyRig.controller.phase, isA<Standalone>());
   });
 
   testWidgets('a build with no phone assistant keeps the start and paired screens as they were', (tester) async {
@@ -965,27 +1149,34 @@ void main() {
   });
 }
 
-/// A build without the Google secret: the built-in sign-in refuses as the real
-/// one does, while the person's own client and ChatGPT sign in at once.
+/// Configurable Google native sign-in, OpenRouter OAuth, and ChatGPT sign-in for widget tests.
 class _SignInFlows extends OAuthFlows {
-  _SignInFlows() : super(googleSecret: '');
+  _SignInFlows({required bool configured}) : googleConfigured = configured;
 
-  final asked = <(String, String)>[];
+  @override
+  final bool googleConfigured;
+
+  int googleCalls = 0;
+  int openRouterCalls = 0;
 
   @override
   Future<OAuthCredential> google({String clientId = '', String clientSecret = ''}) async {
-    if (clientId.trim().isEmpty) return super.google(clientId: clientId, clientSecret: clientSecret);
-    asked.add((clientId, clientSecret));
-    return OAuthCredential(
+    if (!googleConfigured) throw const OAuthError('no-client');
+    googleCalls++;
+    return const OAuthCredential(
       provider: DirectProvider.googleGemini,
       accessToken: 'ya-test',
       refreshToken: 'rt-test',
       expiresAtMs: 9,
-      clientId: clientId.trim(),
-      clientSecret: clientSecret,
       scopes: googleCodeAssistScopes,
       project: 'proj-test-1',
     );
+  }
+
+  @override
+  Future<OAuthCredential> openRouter() async {
+    openRouterCalls++;
+    return const OAuthCredential(provider: DirectProvider.openRouter, accessToken: 'sk-or-test-fake');
   }
 
   @override

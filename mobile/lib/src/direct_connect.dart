@@ -9,9 +9,30 @@ import 'oauth_flow.dart';
 import 'theme.dart';
 import 'words.dart';
 
-/// The side drawer of the page: the page's own two places, the phone's AI
-/// connections, and the PC. It opens by a swipe from the left edge or a
-/// tap on the route badge, and takes nothing from the bar above the page.
+const _providerOrder = [
+  DirectProvider.googleGemini,
+  DirectProvider.openAiApi,
+  DirectProvider.anthropicApi,
+  DirectProvider.openRouter,
+];
+
+String _providerTitle(DirectProvider provider) => switch (provider) {
+  DirectProvider.googleGemini => 'Gemini (Google)',
+  DirectProvider.openAiApi => 'OpenAI (Codex)',
+  DirectProvider.anthropicApi => 'Claude',
+  DirectProvider.openRouter => 'OpenRouter',
+};
+
+String? _openRouterTargetModel(DirectProvider provider) => switch (provider) {
+  DirectProvider.anthropicApi => 'anthropic/claude-sonnet-5.5',
+  DirectProvider.googleGemini => 'google/gemini-3.8-flash',
+  _ => null,
+};
+
+/// The side drawer of the page: the phone-first assistant, Work on the PC,
+/// the phone's AI connections, and the PC link. It opens by a swipe from the
+/// left edge or a tap on the route badge, and takes nothing from the bar above
+/// the page.
 class AppDrawer extends StatelessWidget {
   const AppDrawer({super.key, required this.direct, required this.onShow, required this.pc});
 
@@ -61,61 +82,35 @@ class AppDrawer extends StatelessWidget {
     padding: const EdgeInsets.symmetric(vertical: 8),
     children: [
       ListTile(
-        leading: const Icon(Icons.view_list_outlined),
-        title: Text(words('drawer.work')),
-        onTap: () => show('list'),
-      ),
-      ListTile(
         leading: const Icon(Icons.chat_bubble_outline),
         title: Text(words('drawer.assistant')),
         onTap: () => show('assistant'),
       ),
-      const _PcLinked(),
+      ListTile(
+        leading: const Icon(Icons.view_list_outlined),
+        title: Text(words('drawer.work')),
+        onTap: () => show('list'),
+      ),
       _Section(words('drawer.aiAlone')),
       DirectConnections(direct: direct),
       _Section(words('drawer.pc')),
-      Padding(padding: const EdgeInsets.symmetric(horizontal: 16), child: pc),
-    ],
-  );
-}
-
-/// What pairing gives the assistant: the agents the PC has installed. It
-/// names the pairing, not whether the PC answers now; the badge below says that.
-class _PcLinked extends StatelessWidget {
-  const _PcLinked();
-
-  @override
-  Widget build(BuildContext context) {
-    final words = Words.of(context);
-    final palette = Palette.of(context);
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(16, 16, 16, 0),
-      child: DecoratedBox(
-        key: const Key('drawer-pc-linked'),
-        decoration: BoxDecoration(color: palette.deck, borderRadius: const BorderRadius.all(Radius.circular(14))),
-        child: Padding(
-          padding: const EdgeInsets.all(14),
-          child: Row(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Icon(Icons.link, size: 20, color: palette.chalk),
-              const SizedBox(width: 12),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(words('drawer.pcLinked'), style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w600)),
-                    const SizedBox(height: 2),
-                    Text(words('drawer.pcAgents'), style: TextStyle(color: palette.mist, fontSize: 13, height: 1.45)),
-                  ],
-                ),
-              ),
-            ],
-          ),
+      Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              words('drawer.pcWork'),
+              key: const Key('drawer-pc-work'),
+              style: TextStyle(color: Palette.of(context).mist, fontSize: 13, height: 1.45),
+            ),
+            const SizedBox(height: 8),
+            pc,
+          ],
         ),
       ),
-    );
-  }
+    ],
+  );
 }
 
 class _Section extends StatelessWidget {
@@ -173,11 +168,12 @@ class DirectConnections extends StatelessWidget {
         final credentials = direct.credentials;
         return Column(
           children: [
-            for (final provider in DirectProvider.values)
+            for (final provider in _providerOrder) ...[
+              if (provider == DirectProvider.openRouter) const Divider(height: 1),
               ListTile(
                 key: Key('direct-${provider.name}'),
                 leading: credentials.containsKey(provider) ? const Icon(Icons.check_circle_outline) : null,
-                title: Text(provider.label, style: Theme.of(context).textTheme.titleMedium),
+                title: Text(_providerTitle(provider), style: Theme.of(context).textTheme.titleMedium),
                 subtitle: Text(
                   switch (credentials[provider]) {
                     final credential? => [
@@ -194,10 +190,11 @@ class DirectConnections extends StatelessWidget {
                 onTap: () async {
                   final open = openChat;
                   final ready = open != null && credentials.containsKey(provider);
-                  if (!ready && await DirectConnectSheet.show(context, direct, provider) != true) return;
-                  open?.call(provider);
+                  final chosen = ready ? provider : await DirectConnectSheet.show(context, direct, provider);
+                  if (chosen != null) open?.call(chosen);
                 },
               ),
+            ],
           ],
         );
       },
@@ -205,9 +202,9 @@ class DirectConnections extends StatelessWidget {
   }
 }
 
-/// Signing one provider in or out on this phone: OpenRouter in one tap or
-/// with a code, Google with ZeroCode's client or the person's own, ChatGPT
-/// or a device code once the person turns them on, or a key; a connected
+/// Signing one provider in or out on this phone: Google native sign-in when
+/// configured, ChatGPT (Codex) browser or device code once enabled, Claude
+/// Console API key, separately billed OpenRouter OAuth, or a key; a connected
 /// one sets its model and effort. Nothing here reaches the page or the PC.
 class DirectConnectSheet extends StatefulWidget {
   const DirectConnectSheet({super.key, required this.direct, required this.provider});
@@ -215,8 +212,8 @@ class DirectConnectSheet extends StatefulWidget {
   final DirectAssistantService direct;
   final DirectProvider provider;
 
-  static Future<bool?> show(BuildContext context, DirectAssistantService direct, DirectProvider provider) =>
-      showModalBottomSheet<bool>(
+  static Future<DirectProvider?> show(BuildContext context, DirectAssistantService direct, DirectProvider provider) =>
+      showModalBottomSheet<DirectProvider>(
         context: context,
         isScrollControlled: true,
         showDragHandle: true,
@@ -230,8 +227,6 @@ class DirectConnectSheet extends StatefulWidget {
 class _DirectConnectSheetState extends State<DirectConnectSheet> {
   final _key = TextEditingController();
   final _code = TextEditingController();
-  final _client = TextEditingController();
-  final _secret = TextEditingController();
   late final _connected = widget.direct.credentials[widget.provider];
   late final _model = TextEditingController(text: _connected == null ? null : modelName(_connected));
   late String _effort = _connected == null ? 'auto' : chosenEffort(_connected) ?? 'auto';
@@ -258,13 +253,11 @@ class _DirectConnectSheetState extends State<DirectConnectSheet> {
     _cancel?.cancel();
     _key.dispose();
     _code.dispose();
-    _client.dispose();
-    _secret.dispose();
     _model.dispose();
     super.dispose();
   }
 
-  Future<void> _run(Future<void> Function() step) async {
+  Future<void> _run(Future<DirectProvider?> Function() step) async {
     if (_busy) return;
     setState(() {
       _busy = true;
@@ -272,8 +265,9 @@ class _DirectConnectSheetState extends State<DirectConnectSheet> {
     });
     final words = Words.of(context);
     String? problem;
+    DirectProvider? result;
     try {
-      await step();
+      result = await step();
     } on OAuthError catch (error) {
       problem = switch (error.code) {
         'cancelled' => words('direct.cancelled'),
@@ -288,7 +282,7 @@ class _DirectConnectSheetState extends State<DirectConnectSheet> {
     }
     if (!mounted || ModalRoute.of(context)?.isCurrent != true) return;
     if (problem == null) {
-      Navigator.of(context).pop(_connected == null);
+      Navigator.of(context).pop(result);
       return;
     }
     setState(() {
@@ -297,10 +291,74 @@ class _DirectConnectSheetState extends State<DirectConnectSheet> {
     });
   }
 
-  Future<void> _signedIn(Future<OAuthCredential> credential) async {
+  Future<DirectProvider?> _signedIn(Future<OAuthCredential> credential) async {
     final result = await credential;
-    if (!mounted || ModalRoute.of(context)?.isCurrent != true || (_cancel?.isCancelled ?? false)) return;
+    if (!mounted || ModalRoute.of(context)?.isCurrent != true || (_cancel?.isCancelled ?? false)) return null;
     await widget.direct.connect(result);
+    return _connected == null ? widget.provider : null;
+  }
+
+  Future<bool> _confirmOpenRouterSwitch(String currentModel, String targetModel, {required bool activeChat}) async {
+    final words = Words.of(context);
+    final palette = Palette.of(context);
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        key: const Key('direct-openrouter-switch-dialog'),
+        title: Text(words('direct.openRouterSwitchTitle')),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(words('direct.openRouterSwitchBody')),
+            const SizedBox(height: 8),
+            Text('$currentModel → $targetModel', style: const TextStyle(fontWeight: FontWeight.w600)),
+            if (activeChat) ...[
+              const SizedBox(height: 8),
+              Text(words('direct.openRouterSwitchActive'), style: TextStyle(color: palette.mist, fontSize: 13)),
+            ],
+          ],
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.of(context).pop(false), child: Text(words('common.cancel'))),
+          FilledButton(
+            key: const Key('direct-openrouter-switch-confirm'),
+            onPressed: () => Navigator.of(context).pop(true),
+            child: Text(words('direct.openRouterSwitchConfirm')),
+          ),
+        ],
+      ),
+    );
+    return confirmed == true;
+  }
+
+  Future<void> _useViaOpenRouter(String targetModel) async {
+    if (_busy) return;
+    final direct = widget.direct;
+    final existing = direct.credentials[DirectProvider.openRouter];
+    if (existing != null) {
+      final currentModel = modelName(existing);
+      if (currentModel == targetModel) {
+        if (mounted && ModalRoute.of(context)?.isCurrent == true) {
+          Navigator.of(context).pop(DirectProvider.openRouter);
+        }
+        return;
+      }
+      final activeChat = direct.agent == DirectProvider.openRouter.id;
+      if (!await _confirmOpenRouterSwitch(currentModel, targetModel, activeChat: activeChat)) return;
+      if (!mounted || ModalRoute.of(context)?.isCurrent != true) return;
+      await _run(() async {
+        await direct.setOptions(DirectProvider.openRouter, model: targetModel);
+        return DirectProvider.openRouter;
+      });
+      return;
+    }
+    await _run(() async {
+      final credential = await direct.flows.openRouter();
+      if (!mounted || ModalRoute.of(context)?.isCurrent != true) return null;
+      await direct.connect(credential.copyWith(model: targetModel));
+      return DirectProvider.openRouter;
+    });
   }
 
   /// OpenAI's device code: the code shows here to copy, the page opens on a
@@ -313,7 +371,7 @@ class _DirectConnectSheetState extends State<DirectConnectSheet> {
         final device = await flows.openAiDeviceCode();
         if (cancel.isCancelled) throw const OAuthError('cancelled');
         if (mounted) setState(() => _device = device);
-        await _signedIn(flows.openAiDevice(device, cancel));
+        return await _signedIn(flows.openAiDevice(device, cancel));
       } finally {
         _cancel = null;
         if (mounted) setState(() => _device = null);
@@ -352,7 +410,10 @@ class _DirectConnectSheetState extends State<DirectConnectSheet> {
             children: [
               Semantics(
                 header: true,
-                child: Text(provider.label, style: const TextStyle(fontSize: 20, fontWeight: FontWeight.w600)),
+                child: Text(
+                  _providerTitle(provider),
+                  style: const TextStyle(fontSize: 20, fontWeight: FontWeight.w600),
+                ),
               ),
               const SizedBox(height: 8),
               Text(words('direct.help'), style: TextStyle(color: palette.mist, fontSize: 13, height: 1.5)),
@@ -403,14 +464,22 @@ class _DirectConnectSheetState extends State<DirectConnectSheet> {
                 FilledButton(
                   key: const Key('direct-save-options'),
                   onPressed: enabled
-                      ? () => _run(() => direct.setOptions(provider, model: _model.text, effort: _effort))
+                      ? () => _run(() async {
+                          await direct.setOptions(provider, model: _model.text, effort: _effort);
+                          return null;
+                        })
                       : null,
                   child: Text(words('direct.save')),
                 ),
                 const SizedBox(height: 8),
                 OutlinedButton(
                   key: const Key('direct-disconnect'),
-                  onPressed: enabled ? () => _run(() => direct.disconnect(provider)) : null,
+                  onPressed: enabled
+                      ? () => _run(() async {
+                          await direct.disconnect(provider);
+                          return null;
+                        })
+                      : null,
                   child: Text(words('direct.disconnect')),
                 ),
               ] else ...[
@@ -445,7 +514,11 @@ class _DirectConnectSheetState extends State<DirectConnectSheet> {
                 ] else ...[
                   if (provider == DirectProvider.openAiApi) ...[
                     const SizedBox(height: 12),
-                    Text(words('direct.deviceRisk'), style: TextStyle(color: palette.mist, fontSize: 12, height: 1.5)),
+                    Text(
+                      words('direct.deviceRisk'),
+                      key: const Key('direct-device-risk'),
+                      style: TextStyle(color: palette.mist, fontSize: 12, height: 1.5),
+                    ),
                     SwitchListTile(
                       key: const Key('direct-device-on'),
                       contentPadding: EdgeInsets.zero,
@@ -454,42 +527,62 @@ class _DirectConnectSheetState extends State<DirectConnectSheet> {
                       title: Text(words('direct.deviceOn'), style: const TextStyle(fontSize: 14)),
                     ),
                     if (_device case final device?) ...[
-                      Text(
-                        words('direct.deviceStep'),
-                        style: TextStyle(color: palette.mist, fontSize: 13, height: 1.5),
-                      ),
-                      const SizedBox(height: 8),
-                      SelectableText(
-                        device.userCode,
-                        key: const Key('direct-device-code'),
-                        textAlign: TextAlign.center,
-                        style: const TextStyle(fontSize: 24, fontWeight: FontWeight.w600, letterSpacing: 2),
-                      ),
-                      Wrap(
-                        alignment: WrapAlignment.center,
-                        children: [
-                          TextButton.icon(
-                            key: const Key('direct-device-copy'),
-                            onPressed: () => Clipboard.setData(ClipboardData(text: device.userCode)),
-                            icon: const Icon(Icons.copy),
-                            label: Text(words('direct.copy')),
+                      DecoratedBox(
+                        key: const Key('direct-device-card'),
+                        decoration: BoxDecoration(
+                          color: palette.deck,
+                          borderRadius: const BorderRadius.all(Radius.circular(12)),
+                          border: Border.all(color: palette.edge),
+                        ),
+                        child: Padding(
+                          padding: const EdgeInsets.all(12),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: [
+                              Text(
+                                words('direct.deviceStep'),
+                                style: TextStyle(color: palette.mist, fontSize: 13, height: 1.5),
+                              ),
+                              const SizedBox(height: 10),
+                              SelectableText(
+                                device.userCode,
+                                key: const Key('direct-device-code'),
+                                textAlign: TextAlign.center,
+                                style: const TextStyle(fontSize: 24, fontWeight: FontWeight.w600, letterSpacing: 2),
+                              ),
+                              const SizedBox(height: 8),
+                              Wrap(
+                                alignment: WrapAlignment.center,
+                                spacing: 8,
+                                children: [
+                                  TextButton.icon(
+                                    key: const Key('direct-device-copy'),
+                                    onPressed: () => Clipboard.setData(ClipboardData(text: device.userCode)),
+                                    icon: const Icon(Icons.copy),
+                                    label: Text(words('direct.copy')),
+                                  ),
+                                  TextButton.icon(
+                                    key: const Key('direct-device-open'),
+                                    onPressed: () => unawaited(
+                                      launchUrl(
+                                        widget.direct.flows.openAiVerification,
+                                        mode: LaunchMode.externalApplication,
+                                      ).then((_) {}, onError: (Object _) {}),
+                                    ),
+                                    icon: const Icon(Icons.open_in_new),
+                                    label: Text(words('direct.open')),
+                                  ),
+                                ],
+                              ),
+                              const SizedBox(height: 4),
+                              OutlinedButton(
+                                key: const Key('direct-device-cancel'),
+                                onPressed: () => _cancel?.cancel(),
+                                child: Text(words('common.cancel')),
+                              ),
+                            ],
                           ),
-                          TextButton.icon(
-                            onPressed: () => unawaited(
-                              launchUrl(
-                                widget.direct.flows.openAiVerification,
-                                mode: LaunchMode.externalApplication,
-                              ).then((_) {}, onError: (Object _) {}),
-                            ),
-                            icon: const Icon(Icons.open_in_new),
-                            label: Text(words('direct.open')),
-                          ),
-                        ],
-                      ),
-                      OutlinedButton(
-                        key: const Key('direct-device-cancel'),
-                        onPressed: () => _cancel?.cancel(),
-                        child: Text(words('common.cancel')),
+                        ),
                       ),
                     ] else if (_deviceOn) ...[
                       FilledButton(
@@ -507,17 +600,67 @@ class _DirectConnectSheetState extends State<DirectConnectSheet> {
                   ],
                   if (provider == DirectProvider.googleGemini) ...[
                     const SizedBox(height: 12),
-                    FilledButton(
-                      key: const Key('direct-google'),
-                      onPressed: enabled
-                          ? () => _run(
-                              () => _signedIn(direct.flows.google(clientId: _client.text, clientSecret: _secret.text)),
-                            )
-                          : null,
-                      child: Text(words('direct.google')),
+                    if (direct.flows.googleConfigured)
+                      FilledButton(
+                        key: const Key('direct-google'),
+                        onPressed: enabled ? () => _run(() => _signedIn(direct.flows.google())) : null,
+                        child: Text(words('direct.google')),
+                      )
+                    else
+                      DecoratedBox(
+                        key: const Key('direct-google-unconfigured'),
+                        decoration: BoxDecoration(
+                          color: palette.deck,
+                          borderRadius: const BorderRadius.all(Radius.circular(12)),
+                          border: Border.all(color: palette.edge),
+                        ),
+                        child: Padding(
+                          padding: const EdgeInsets.all(12),
+                          child: Row(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Icon(Icons.info_outline, size: 18, color: palette.mist),
+                              const SizedBox(width: 10),
+                              Expanded(
+                                child: Text(
+                                  words('direct.noGoogleClient'),
+                                  style: TextStyle(color: palette.mist, fontSize: 13, height: 1.45),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                  ],
+                  if (_openRouterTargetModel(provider) case final targetModel?) ...[
+                    const SizedBox(height: 12),
+                    DecoratedBox(
+                      key: const Key('direct-openrouter-alt'),
+                      decoration: BoxDecoration(
+                        color: palette.deck,
+                        borderRadius: const BorderRadius.all(Radius.circular(12)),
+                        border: Border.all(color: palette.edge),
+                      ),
+                      child: Padding(
+                        padding: const EdgeInsets.all(12),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            Text(
+                              '${words('direct.openRouterAltNote')} ($targetModel)',
+                              key: const Key('direct-via-openrouter-note'),
+                              style: TextStyle(color: palette.mist, fontSize: 12, height: 1.45),
+                            ),
+                            const SizedBox(height: 10),
+                            OutlinedButton(
+                              key: const Key('direct-via-openrouter'),
+                              onPressed: enabled ? () => _useViaOpenRouter(targetModel) : null,
+                              child: Text(words('direct.openRouterAltButton')),
+                            ),
+                          ],
+                        ),
+                      ),
                     ),
-                    field(_client, words('direct.clientId'), key: const Key('direct-client-id')),
-                    field(_secret, words('direct.clientSecret'), secret: true, key: const Key('direct-client-secret')),
                   ],
                   field(_key, words('direct.key'), secret: true, key: const Key('direct-key')),
                   Padding(
@@ -532,6 +675,7 @@ class _DirectConnectSheetState extends State<DirectConnectSheet> {
                             final key = _key.text.trim();
                             if (key.isEmpty || key.contains(RegExp(r'\s'))) throw const FormatException('key');
                             await direct.connect(OAuthCredential(provider: provider, accessToken: key));
+                            return provider;
                           })
                         : null,
                     child: Text(words('direct.save')),
