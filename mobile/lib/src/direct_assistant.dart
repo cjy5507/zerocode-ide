@@ -13,10 +13,20 @@ import 'bridge.dart';
 import 'gmail_preview.dart' show isValidGmailMessageId;
 import 'model_server.dart';
 import 'oauth_flow.dart';
+import 'openai_models.dart';
 import 'proactive_alerts.dart';
 import 'protocol.dart';
 
 export 'assistant_tools.dart' show ToolSpec, assistantTools, toolByWire;
+export 'openai_models.dart'
+    show
+        isChatCapableOpenAiModel,
+        isValidOpenAiModelId,
+        openAiCatalogCached,
+        openAiCatalogIdle,
+        openAiCatalogLive,
+        openAiCatalogUnavailable,
+        openAiCodexClientVersion;
 export 'protocol.dart' show maxAssistantTextBytes;
 
 /// The only hosts the phone streams a reply from, and only over HTTPS.
@@ -92,9 +102,9 @@ const _geminiLevels = {'xhigh': 'high'};
 /// Every road's models and efforts, one row each: a new model, effort or
 /// road is an edit here, and the page and the connect sheet follow it.
 const directRoads = <DirectRoad, RoadOptions>{
-  DirectRoad.chatGpt: RoadOptions(models: ['gpt-6.2-astra']),
+  DirectRoad.chatGpt: RoadOptions(list: DirectLlmClient.chatGptModels),
   // Chat completions refuse an effort beside function tools.
-  DirectRoad.openAiKey: RoadOptions(models: ['gpt-6.2-astra'], efforts: []),
+  DirectRoad.openAiKey: RoadOptions(efforts: [], list: DirectLlmClient.openAiKeyModels),
   DirectRoad.openRouter: RoadOptions(),
   // A Code Assist request always names a level.
   DirectRoad.codeAssist: RoadOptions(levels: _geminiLevels, unset: 'high', list: DirectLlmClient.codeAssistModels),
@@ -139,7 +149,7 @@ String? chosenEffort(OAuthCredential credential) =>
 
 /// The Codex client's identity on the ChatGPT backend (`chatgpt_backend.rs`
 /// USER_AGENT): some models answer only a `codex_cli_rs` user agent.
-const chatGptUserAgent = 'codex_cli_rs/0.144.1 (Mac OS; arm64) zo';
+const chatGptUserAgent = 'codex_cli_rs/$openAiCodexClientVersion (Mac OS; arm64) zo';
 
 class ToolCall {
   const ToolCall(this.id, this.name, this.args, {this.sentId = true});
@@ -235,14 +245,20 @@ Stream<String> sseData(Stream<List<int>> bytes) async* {
 /// Streams one reply from a provider with dart:io, which keeps no response
 /// cache. Each request has its own client, so a cancel cuts it mid-stream.
 class DirectLlmClient {
-  DirectLlmClient({this.endpoints = const DirectEndpoints(), bool Function(Uri uri)? allow})
-    : _allow = allow ?? isProviderUri;
+  DirectLlmClient({
+    this.endpoints = const DirectEndpoints(),
+    bool Function(Uri uri)? allow,
+    this.modelsTimeout = openAiModelsTimeout,
+  }) : _allow = allow ?? isProviderUri,
+       _customAllow = allow != null;
 
   static const idle = Duration(seconds: 90);
   static const _fallbackModels = {'claude-fable-5-2', 'claude-fable-5-1', 'claude-opus-5-5', 'claude-opus-5', 'claude-sonnet-5-5'};
 
   final DirectEndpoints endpoints;
   final bool Function(Uri uri) _allow;
+  final bool _customAllow;
+  final Duration modelsTimeout;
 
   /// The ChatGPT backend's `session_id`, one for this client's life.
   final _session = randomToken(16);
@@ -343,6 +359,12 @@ class DirectLlmClient {
       DirectProvider.custom => _modelServerRequest(credential, model, system, turns, tools, onText),
     };
     if (!credential.provider.isModelServer && !_allow(uri)) throw const LlmError(0, 'host');
+    if (credential.provider == DirectProvider.openAiApi) {
+      final allowedHost = credential.isOAuth
+          ? (_customAllow ? uri.userInfo.isEmpty && uri.host.toLowerCase() != 'api.openai.com' : isCodexHostUri(uri))
+          : (_customAllow ? uri.userInfo.isEmpty && uri.host.toLowerCase() != 'chatgpt.com' : isOpenAiApiHostUri(uri));
+      if (!allowedHost) throw const LlmError(0, 'host');
+    }
     if (abort.cancelled) throw const LlmError(0, 'cancelled');
     final client = HttpClient()..connectionTimeout = const Duration(seconds: 20);
     abort._client = client;
@@ -463,6 +485,40 @@ class DirectLlmClient {
         if (tools.isNotEmpty) 'tools': [for (final tool in tools) tool.openAiChat],
       },
       _ChatReader(onText),
+    );
+  }
+
+  /// Signed-in ChatGPT/Codex account models (`GET /backend-api/codex/models`).
+  static Future<Map<String, List<String>?>?> chatGptModels(DirectLlmClient client, OAuthCredential credential) async =>
+      (await client.fetchOpenAiModels(credential)).models;
+
+  /// OpenAI API-key models (`GET /v1/models`).
+  static Future<Map<String, List<String>?>?> openAiKeyModels(DirectLlmClient client, OAuthCredential credential) async =>
+      (await client.fetchOpenAiModels(credential)).models;
+
+  /// Fetches live models for an OpenAI credential, strictly separating
+  /// ChatGPT subscription OAuth tokens (`chatgpt.com`) from API keys
+  /// (`api.openai.com`).
+  Future<OpenAiModelsFetchResult> fetchOpenAiModels(OAuthCredential credential) async {
+    if (credential.provider != DirectProvider.openAiApi) return (status: null, models: null);
+    if (credential.isOAuth) {
+      return fetchCodexModels(
+        chatGptBase: endpoints.chatGpt,
+        accessToken: credential.accessToken,
+        userAgent: chatGptUserAgent,
+        accountId: credential.accountId,
+        allow: _allow,
+        customAllow: _customAllow,
+        allowedEfforts: directEfforts,
+        timeout: modelsTimeout,
+      );
+    }
+    return fetchOpenAiApiKeyModels(
+      openAiBase: endpoints.openAi,
+      apiKey: credential.accessToken,
+      allow: _allow,
+      customAllow: _customAllow,
+      timeout: modelsTimeout,
     );
   }
 
@@ -1127,6 +1183,7 @@ class DirectAssistantService extends ChangeNotifier {
   Future<void> load() async {
     _clearStorage();
     _invalidateAppAccess();
+    _resetOpenAiCatalog();
     await flows.resolveGoogleConfigured();
     await _resolveMailConfigured();
     try {
@@ -1152,24 +1209,62 @@ class DirectAssistantService extends ChangeNotifier {
 
   int _bumpAuthEpoch(DirectProvider provider) => _authEpoch[provider] = (_authEpoch[provider] ?? 0) + 1;
 
+  int _openAiAuthGeneration = 0;
+  String _openAiCatalogState = openAiCatalogIdle;
+  Map<String, List<String>?>? _openAiModels;
+  Future<void>? _openAiInFlight;
+  int _openAiInFlightGeneration = -1;
+
+  /// Live catalog state for OpenAI: `'idle'`, `'live'`, `'cached'`, or
+  /// `'unavailable'`.
+  String get openAiCatalogState =>
+      _credentials.containsKey(DirectProvider.openAiApi) ? _openAiCatalogState : openAiCatalogIdle;
+
+  static bool _sameOpenAiAuth(OAuthCredential a, OAuthCredential b) =>
+      a.provider == DirectProvider.openAiApi &&
+      b.provider == DirectProvider.openAiApi &&
+      roadOf(a) == roadOf(b) &&
+      a.accessToken == b.accessToken &&
+      a.refreshToken == b.refreshToken &&
+      a.accountId == b.accountId;
+
+  void _resetOpenAiCatalog() {
+    _openAiAuthGeneration++;
+    _openAiCatalogState = openAiCatalogIdle;
+    _openAiModels = null;
+    _openAiInFlight = null;
+    _openAiInFlightGeneration = -1;
+  }
+
   Future<void> connect(OAuthCredential credential) async {
     if (!credential.isValid) throw const FormatException('invalid-credential');
     final epoch = _bumpAuthEpoch(credential.provider);
+    final beforeSave = _credentials[credential.provider];
+    if (credential.provider == DirectProvider.openAiApi &&
+        (beforeSave == null || !_sameOpenAiAuth(beforeSave, credential))) {
+      _resetOpenAiCatalog();
+    }
     await _store.save(credential);
     if ((_authEpoch[credential.provider] ?? 0) != epoch) return;
     final previous = _credentials[credential.provider];
     final saved = credential.provider.isModelServer ? credential.copyWith(model: credential.model!.trim()) : credential;
     final switchedEndpoint = previous != null && previous.baseUrl != saved.baseUrl;
     final road = roadOf(saved);
-    // Another sign-in or endpoint may see another list.
-    if (previous != null && roadOf(previous) != road) {
-      _listed.remove(roadOf(previous));
-    }
-    if (previous == null ||
-        previous.accessToken != saved.accessToken ||
-        switchedEndpoint ||
-        _listed[road]?.isEmpty == true) {
-      _listed.remove(road);
+    if (saved.provider == DirectProvider.openAiApi) {
+      if (previous == null || !_sameOpenAiAuth(previous, saved)) {
+        _resetOpenAiCatalog();
+      }
+    } else {
+      // Another sign-in or endpoint may see another list.
+      if (previous != null && roadOf(previous) != road) {
+        _listed.remove(roadOf(previous));
+      }
+      if (previous == null ||
+          previous.accessToken != saved.accessToken ||
+          switchedEndpoint ||
+          _listed[road]?.isEmpty == true) {
+        _listed.remove(road);
+      }
     }
     _credentials = {..._credentials, saved.provider: saved};
     // Switching endpoints ends the open conversation so nothing replays to the
@@ -1185,11 +1280,16 @@ class DirectAssistantService extends ChangeNotifier {
 
   Future<void> disconnect(DirectProvider provider) async {
     final epoch = _bumpAuthEpoch(provider);
+    if (provider == DirectProvider.openAiApi) _resetOpenAiCatalog();
     final credential = _credentials[provider];
     await _store.remove(provider);
     if ((_authEpoch[provider] ?? 0) != epoch) return;
     _credentials = {..._credentials}..remove(provider);
-    if (credential != null) _listed.remove(roadOf(credential));
+    if (provider == DirectProvider.openAiApi) {
+      _resetOpenAiCatalog();
+    } else if (credential != null) {
+      _listed.remove(roadOf(credential));
+    }
     if (_agent == provider) select(null);
     if (credential != null) unawaited(flows.revoke(credential));
     notifyListeners();
@@ -1204,7 +1304,14 @@ class DirectAssistantService extends ChangeNotifier {
     // The model in use, named again, keeps the id it is served as.
     final named = model?.trim();
     if (provider.isModelServer && named != null && !isValidModelId(named)) return;
-    final changed = named != null && named.isNotEmpty && named != modelName(credential);
+    if (provider == DirectProvider.openAiApi && named != null && named.isNotEmpty) {
+      if (!isChatCapableOpenAiModel(named) || !modelChoices(credential).contains(named)) return;
+    }
+    final currentModel = provider == DirectProvider.openAiApi ? effectiveModel(credential) : modelName(credential);
+    final changed =
+        named != null &&
+        named.isNotEmpty &&
+        (named != modelName(credential) || (provider == DirectProvider.openAiApi && named != currentModel));
     var next = credential.copyWith(model: changed ? named : null, effort: effort);
     // A model that does not take the effort chosen goes back to its own.
     if (chosenEffort(next) case final chosen? when !effortChoices(next).contains(chosen)) {
@@ -1233,9 +1340,11 @@ class DirectAssistantService extends ChangeNotifier {
   /// so a road is asked once per sign-in.
   final _listed = <DirectRoad, Map<String, List<String>?>>{};
 
-  /// Reads [provider]'s live model list, once; a road without one, or one
-  /// that does not answer, keeps its row in [directRoads].
+  /// Reads [provider]'s live model list. OpenAI asks on demand with in-flight
+  /// deduplication and retry-after-failure; other roads keep their once-per-
+  /// sign-in behavior and [directRoads] fallback.
   Future<void> listModels(DirectProvider provider) async {
+    if (provider == DirectProvider.openAiApi) return _listOpenAiModels();
     final epoch = _authEpoch[provider] ?? 0;
     final credential = _credentials[provider];
     final list = credential == null ? null : optionsOf(credential).list;
@@ -1259,36 +1368,152 @@ class DirectAssistantService extends ChangeNotifier {
     } catch (_) {}
   }
 
+  Future<void> _listOpenAiModels() {
+    final credential = _credentials[DirectProvider.openAiApi];
+    if (credential == null) return Future.value();
+    final generation = _openAiAuthGeneration;
+    final existing = _openAiInFlight;
+    if (existing != null && _openAiInFlightGeneration == generation) {
+      return existing;
+    }
+    var settled = false;
+    final run = _fetchOpenAiModelsForGeneration(generation, roadOf(credential)).whenComplete(() {
+      settled = true;
+    });
+    if (!settled) {
+      _openAiInFlight = run;
+      _openAiInFlightGeneration = generation;
+    }
+    return run;
+  }
+
+  Future<void> _fetchOpenAiModelsForGeneration(int generation, DirectRoad road) async {
+    try {
+      var usable = await _usable(DirectProvider.openAiApi);
+      if (usable == null || _openAiAuthGeneration != generation || roadOf(usable) != road) return;
+      var result = await _client.fetchOpenAiModels(usable);
+      if (_openAiAuthGeneration != generation) return;
+      if (result.status == 401 && usable.canRefresh) {
+        final refreshed = await _usable(DirectProvider.openAiApi, force: true);
+        if (refreshed == null || _openAiAuthGeneration != generation || roadOf(refreshed) != road) return;
+        usable = refreshed;
+        result = await _client.fetchOpenAiModels(usable);
+        if (_openAiAuthGeneration != generation) return;
+      }
+      final current = _credentials[DirectProvider.openAiApi];
+      if (current == null ||
+          roadOf(current) != road ||
+          current.accountId != usable.accountId ||
+          (road == DirectRoad.openAiKey && current.accessToken != usable.accessToken)) {
+        return;
+      }
+      final models = result.models;
+      if (models != null && models.isNotEmpty) {
+        _openAiModels = Map.unmodifiable({
+          for (final MapEntry(:key, :value) in models.entries)
+            key: value == null ? null : List<String>.unmodifiable(value),
+        });
+        _openAiCatalogState = openAiCatalogLive;
+      } else {
+        _openAiCatalogState = _openAiModels != null && _openAiModels!.isNotEmpty
+            ? openAiCatalogCached
+            : openAiCatalogUnavailable;
+      }
+      notifyListeners();
+    } catch (_) {
+      if (_openAiAuthGeneration != generation || !_credentials.containsKey(DirectProvider.openAiApi)) return;
+      _openAiCatalogState = _openAiModels != null && _openAiModels!.isNotEmpty
+          ? openAiCatalogCached
+          : openAiCatalogUnavailable;
+      notifyListeners();
+    } finally {
+      if (_openAiInFlightGeneration == generation) {
+        _openAiInFlight = null;
+        _openAiInFlightGeneration = -1;
+      }
+    }
+  }
+
+  Map<String, List<String>?>? _openAiListFor(OAuthCredential credential) {
+    if (credential.provider != DirectProvider.openAiApi) return null;
+    final active = _credentials[DirectProvider.openAiApi];
+    if (active == null || !_sameOpenAiAuth(active, credential)) return null;
+    final models = _openAiModels;
+    return models == null || models.isEmpty ? null : models;
+  }
+
   Map<String, List<String>?>? _listOf(OAuthCredential credential) {
     final models = _listed[roadOf(credential)];
     return models == null || models.isEmpty ? null : models;
   }
 
+  /// The active model for [credential]: for OpenAI, preserves an explicit
+  /// choice when present in the loaded catalog (or while offline), and falls
+  /// forward to the first live model when unset or no longer listed.
+  String effectiveModel(OAuthCredential credential) {
+    if (credential.provider != DirectProvider.openAiApi) return modelName(credential);
+    final live = _openAiListFor(credential);
+    final explicit = credential.model?.trim();
+    if (live != null) {
+      if (explicit != null && explicit.isNotEmpty && live.containsKey(explicit)) {
+        return explicit;
+      }
+      return live.keys.first;
+    }
+    if (explicit != null && explicit.isNotEmpty && isChatCapableOpenAiModel(explicit)) {
+      return explicit;
+    }
+    return credential.provider.defaultModel;
+  }
+
   /// The models [credential] may switch to, the one in use first: its
   /// road's live list once read, else its row.
-  List<String> modelChoices(OAuthCredential credential) => {
-    if (modelName(credential).isNotEmpty) modelName(credential),
-    ...(_listOf(credential)?.keys ??
-        [
-          if (credential.provider.defaultModel.isNotEmpty) credential.provider.defaultModel,
-          ...optionsOf(credential).models,
-        ]),
-  }.toList();
+  List<String> modelChoices(OAuthCredential credential) {
+    if (credential.provider == DirectProvider.openAiApi) {
+      final live = _openAiListFor(credential);
+      if (live != null) {
+        final selected = effectiveModel(credential);
+        return [
+          if (live.containsKey(selected)) selected,
+          for (final id in live.keys)
+            if (id != selected) id,
+        ];
+      }
+      return [effectiveModel(credential)];
+    }
+    return {
+      if (modelName(credential).isNotEmpty) modelName(credential),
+      ...(_listOf(credential)?.keys ??
+          [
+            if (credential.provider.defaultModel.isNotEmpty) credential.provider.defaultModel,
+            ...optionsOf(credential).models,
+          ]),
+    }.toList();
+  }
 
   /// The efforts [credential]'s model takes: what its live list says, else
   /// its road's row.
-  List<String> effortChoices(OAuthCredential credential) =>
-      _listOf(credential)?[modelName(credential)] ?? optionsOf(credential).efforts;
+  List<String> effortChoices(OAuthCredential credential) {
+    if (credential.provider == DirectProvider.openAiApi) {
+      final live = _openAiListFor(credential);
+      final model = effectiveModel(credential);
+      return live?[model] ?? optionsOf(credential).efforts;
+    }
+    return _listOf(credential)?[modelName(credential)] ?? optionsOf(credential).efforts;
+  }
 
   /// The model and effort of the provider in use, and what it may switch to.
   Map<String, Object?> _options() {
     final credential = _credentials[_agent];
     if (credential == null) return const {};
+    final efforts = effortChoices(credential);
+    final effort = chosenEffort(credential);
     return {
-      'model': modelName(credential),
+      'model': effectiveModel(credential),
       'models': modelChoices(credential),
-      'effort': chosenEffort(credential) ?? 'auto',
-      'efforts': effortChoices(credential),
+      'effort': effort != null && efforts.contains(effort) ? effort : 'auto',
+      'efforts': efforts,
+      if (credential.provider == DirectProvider.openAiApi) 'modelListState': openAiCatalogState,
     };
   }
 
@@ -1355,7 +1580,14 @@ class DirectAssistantService extends ChangeNotifier {
         return select(body['agent']);
       case 'options':
         final provider = _agent;
+        final key = _key;
+        final openAiGen = _openAiAuthGeneration;
         if (provider != null) await listModels(provider);
+        if (key != _key ||
+            _agent != provider ||
+            (provider == DirectProvider.openAiApi && _openAiAuthGeneration != openAiGen)) {
+          return _refuse('assistant-changed');
+        }
         return _ok(null);
       case 'setOptions':
         return _setOptions(body);
@@ -1585,10 +1817,11 @@ class DirectAssistantService extends ChangeNotifier {
     final model = body['model'];
     final effort = body['effort'];
     if (model == null && effort == null ||
-        model != null && !modelChoices(credential).contains(model) ||
+        model != null && (model is! String || !modelChoices(credential).contains(model)) ||
         effort != null &&
-            effort != 'auto' &&
-            !effortChoices(credential.copyWith(model: model as String?)).contains(effort)) {
+            (effort is! String ||
+                effort != 'auto' &&
+                    !effortChoices(credential.copyWith(model: model as String?)).contains(effort))) {
       return _invalid;
     }
     await setOptions(provider, model: model as String?, effort: effort as String?);
@@ -2117,9 +2350,22 @@ class DirectAssistantService extends ChangeNotifier {
     if (!identical(current, credential)) return null;
     await _store.save(fresh);
     if ((_authEpoch[provider] ?? 0) != epoch) return null;
+    if (provider == DirectProvider.openAiApi && fresh.accountId != credential.accountId) {
+      _resetOpenAiCatalog();
+    }
     _credentials = {..._credentials, provider: fresh};
     notifyListeners();
     return fresh;
+  }
+
+  OAuthCredential _resolvedCredential(OAuthCredential credential) {
+    if (credential.provider != DirectProvider.openAiApi) return credential;
+    final model = effectiveModel(credential);
+    final efforts = effortChoices(credential);
+    final chosen = chosenEffort(credential);
+    final clearEffort = chosen != null && !efforts.contains(chosen);
+    if (model == credential.modelOrDefault && !clearEffort) return credential;
+    return credential.copyWith(model: model, effort: clearEffort ? 'auto' : null);
   }
 
   Future<LlmReply> _ask(int run, DirectProvider provider, {bool refreshed = false}) async {
@@ -2131,7 +2377,7 @@ class DirectAssistantService extends ChangeNotifier {
     final offered = tools.offered();
     try {
       return await _client.complete(
-        credential: credential,
+        credential: _resolvedCredential(credential),
         system: _systemFor(offered),
         turns: List.of(_history),
         tools: offered,

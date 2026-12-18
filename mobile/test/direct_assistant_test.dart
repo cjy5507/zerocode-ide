@@ -1560,15 +1560,15 @@ void main() {
       expect((await direct.apply({'key': 'old-key', 'action': 'setOptions', 'effort': 'low'})).status, 409);
       expect(direct.describe()['model'], 'claude-sonnet-5-5');
 
-      // An OpenAI key's road offers no effort, so none is taken.
+      // An OpenAI key's road offers no effort, so none is taken, and without a
+      // live list it keeps only its default compatibility choice (no fake secondary).
       await direct.connect(const OAuthCredential(provider: DirectProvider.openAiApi, accessToken: secret));
       expect(direct.select('direct:openai').status, 200);
       expect(direct.describe()['efforts'], isEmpty);
+      expect(direct.describe()['models'], [DirectProvider.openAiApi.defaultModel]);
+      expect(direct.describe()['modelListState'], openAiCatalogIdle);
       expect((await direct.apply({'key': direct.key, 'action': 'setOptions', 'effort': 'high'})).status, 400);
-      expect(
-        (await post(direct, {'action': 'setOptions', 'model': 'gpt-6.2-astra'}))['model'],
-        'gpt-6.2-astra',
-      );
+      expect((await direct.apply({'key': direct.key, 'action': 'setOptions', 'model': 'gpt-6.2-astra'})).status, 400);
     });
 
     test('a Code Assist effort looks its id up again at that rung, and a registry out of reach keeps the id', () async {
@@ -1734,11 +1734,466 @@ void main() {
         'gemini-registry',
         'gemini-other',
       ]);
-      // An OpenAI key's road lists nothing live: its row stays, and nothing is asked.
+      // OpenAI API key fetches GET /v1/models on demand and keeps only valid chat models.
       await direct.connect(const OAuthCredential(provider: DirectProvider.openAiApi, accessToken: secret));
+      expect(direct.openAiCatalogState, openAiCatalogIdle);
+      expect(direct.modelChoices(direct.credentials[DirectProvider.openAiApi]!), [DirectProvider.openAiApi.defaultModel]);
       await direct.listModels(DirectProvider.openAiApi);
-      expect(direct.modelChoices(direct.credentials[DirectProvider.openAiApi]!), ['gpt-6.2-sol', 'gpt-6.2-astra']);
-      expect(paths, ['GET /v1/models?limit=100', 'POST /v1internal:fetchAvailableModels']);
+      expect(direct.openAiCatalogState, openAiCatalogLive);
+      expect(direct.modelChoices(direct.credentials[DirectProvider.openAiApi]!), [
+        'claude-listed-1',
+        'claude-no-effort',
+        'claude-no-capabilities',
+      ]);
+      expect(paths, [
+        'GET /v1/models?limit=100',
+        'POST /v1internal:fetchAvailableModels',
+        'GET /v1/models',
+      ]);
+    });
+
+    test('signed-in ChatGPT OAuth loads real Codex models with headers, efforts, and dynamic selection', () async {
+      final requests = <({String method, String uri, Map<String, String> headers})>[];
+      var codexModels = <Map<String, Object?>>[
+        {
+          'slug': 'gpt-9-omega',
+          'visibility': 'list',
+          'priority': 2,
+          'supported_reasoning_levels': [
+            {'effort': 'low'},
+            {'effort': 'high'},
+          ],
+        },
+        {
+          'slug': 'gpt-9-alpha',
+          'visibility': 'list',
+          'priority': 1,
+          'supported_reasoning_levels': [
+            {'effort': 'low'},
+            {'effort': 'medium'},
+            {'effort': 'high'},
+            {'effort': 'xhigh'},
+          ],
+        },
+        {'slug': 'gpt-9-hidden', 'visibility': 'hide', 'priority': 0},
+        {'slug': 'text-embedding-3-large', 'visibility': 'list', 'priority': 0},
+      ];
+      final responsesBodies = <Map<String, dynamic>>[];
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      server.listen((request) async {
+        final headers = <String, String>{};
+        request.headers.forEach((name, values) => headers[name] = values.join(','));
+        requests.add((method: request.method, uri: request.uri.toString(), headers: headers));
+        if (request.method == 'GET' && request.uri.path == '/backend-api/codex/models') {
+          request.response
+            ..statusCode = HttpStatus.ok
+            ..headers.contentType = ContentType.json
+            ..write(jsonEncode({'models': codexModels}));
+          await request.response.close();
+          return;
+        }
+        if (request.method == 'POST' && request.uri.path == '/backend-api/codex/responses') {
+          responsesBodies.add(jsonDecode(await utf8.decoder.bind(request).join()) as Map<String, dynamic>);
+          request.response
+            ..statusCode = HttpStatus.ok
+            ..headers.contentType = ContentType('text', 'event-stream')
+            ..write(
+              'data: ${responses('response.output_item.done', {
+                'output_index': 0,
+                'item': {
+                  'type': 'message',
+                  'content': [
+                    {'type': 'output_text', 'text': 'Done.'},
+                  ],
+                },
+              })}\n\n'
+              'data: ${responses('response.completed')}\n\n',
+            );
+          await request.response.close();
+          return;
+        }
+        request.response.statusCode = HttpStatus.notFound;
+        await request.response.close();
+      });
+      addTearDown(() => server.close(force: true));
+
+      final base = 'http://127.0.0.1:${server.port}';
+      final client = DirectLlmClient(
+        endpoints: DirectEndpoints(chatGpt: '$base/backend-api/codex', openAi: '$base/v1'),
+        allow: (uri) => uri.host == '127.0.0.1',
+      );
+      final direct = DirectAssistantService(store: OAuthCredentialStore(FakeVault()), client: client);
+      const oauthCred = OAuthCredential(
+        provider: DirectProvider.openAiApi,
+        accessToken: 'sub-access-token-1',
+        refreshToken: 'sub-refresh-1',
+        expiresAtMs: later,
+        accountId: 'acct-chatgpt-1',
+      );
+      await direct.connect(oauthCred);
+      expect(direct.select(DirectProvider.openAiApi.id).status, 200);
+
+      // Before live fetch: idle state, offline compatibility fallback only (no fake secondary).
+      expect(direct.openAiCatalogState, openAiCatalogIdle);
+      expect(direct.describe()['modelListState'], openAiCatalogIdle);
+      expect(direct.describe()['models'], [DirectProvider.openAiApi.defaultModel]);
+
+      // Non-OpenAI providers do not emit modelListState.
+      await direct.connect(const OAuthCredential(provider: DirectProvider.openRouter, accessToken: secret));
+      expect(direct.select(DirectProvider.openRouter.id).status, 200);
+      expect(direct.describe().containsKey('modelListState'), isFalse);
+      expect(direct.select(DirectProvider.openAiApi.id).status, 200);
+
+      // Web `options` triggers on-demand Codex fetch.
+      final listed = await post(direct, {'action': 'options'});
+      expect(direct.openAiCatalogState, openAiCatalogLive);
+      expect(listed['modelListState'], openAiCatalogLive);
+      expect(listed['model'], 'gpt-9-alpha', reason: 'unset default advances to first live model');
+      expect(listed['models'], ['gpt-9-alpha', 'gpt-9-omega']);
+      expect(listed['efforts'], ['low', 'medium', 'high', 'xhigh']);
+
+      final getReq = requests.single;
+      expect(getReq.method, 'GET');
+      expect(getReq.uri, '/backend-api/codex/models?client_version=$openAiCodexClientVersion');
+      expect(getReq.headers['authorization'], 'Bearer sub-access-token-1');
+      expect(getReq.headers['originator'], 'codex_cli_rs');
+      expect(getReq.headers['user-agent'], chatGptUserAgent);
+      expect(getReq.headers['chatgpt-account-id'], 'acct-chatgpt-1');
+
+      // Sending a message uses the effective live model rather than the static fallback default.
+      await post(direct, {'action': 'send', 'text': 'hello'});
+      await settled(direct);
+      expect(responsesBodies.single['model'], 'gpt-9-alpha');
+
+      // Selecting gpt-9-omega narrows efforts to [low, high] and keeps the fresh list intact.
+      await post(direct, {'action': 'setOptions', 'effort': 'xhigh'});
+      final switched = await post(direct, {'action': 'setOptions', 'model': 'gpt-9-omega'});
+      expect(direct.openAiCatalogState, openAiCatalogLive, reason: 'setOptions must not flush fresh list');
+      expect(switched['model'], 'gpt-9-omega');
+      expect(switched['models'], ['gpt-9-omega', 'gpt-9-alpha']);
+      expect(switched['effort'], 'auto', reason: 'xhigh is unsupported on gpt-9-omega');
+      expect(switched['efforts'], ['low', 'high']);
+      expect(switched['modelListState'], openAiCatalogLive);
+      expect((await direct.apply({'key': direct.key, 'action': 'setOptions', 'effort': 'xhigh'})).status, 400);
+      expect((await direct.apply({'key': direct.key, 'action': 'setOptions', 'model': 'gpt-9-hidden'})).status, 400);
+
+      // Refresh with gpt-9-omega still listed preserves selection; removing it drops stale selection.
+      final refreshedSame = await post(direct, {'action': 'options'});
+      expect(refreshedSame['model'], 'gpt-9-omega');
+      expect(refreshedSame['models'], ['gpt-9-omega', 'gpt-9-alpha']);
+
+      codexModels = [
+        {'slug': 'gpt-10-fresh', 'visibility': 'list', 'priority': 1},
+      ];
+      final refreshedMoved = await post(direct, {'action': 'options'});
+      expect(refreshedMoved['model'], 'gpt-10-fresh');
+      expect(refreshedMoved['models'], ['gpt-10-fresh']);
+      expect((await direct.apply({'key': direct.key, 'action': 'setOptions', 'model': 'gpt-9-omega'})).status, 400);
+    });
+
+    test('OpenAI API key uses /v1/models without Codex headers and keeps subscription/key hosts separate', () async {
+      final seen = <({String path, Map<String, String> headers})>[];
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      server.listen((request) async {
+        final headers = <String, String>{};
+        request.headers.forEach((name, values) => headers[name] = values.join(','));
+        seen.add((path: request.uri.toString(), headers: headers));
+        request.response
+          ..statusCode = HttpStatus.ok
+          ..headers.contentType = ContentType.json
+          ..write(
+            jsonEncode({
+              'object': 'list',
+              'data': [
+                {'id': 'gpt-key-old', 'created': 100},
+                {'id': 'gpt-key-new-arbitrary', 'created': 200},
+                {'id': 'text-embedding-3-large', 'created': 300},
+                {'id': 'whisper-1', 'created': 300},
+                {'id': 'gpt-key-hidden', 'hidden': true, 'created': 300},
+              ],
+            }),
+          );
+        await request.response.close();
+      });
+      addTearDown(() => server.close(force: true));
+
+      final base = 'http://127.0.0.1:${server.port}';
+      final client = DirectLlmClient(
+        endpoints: DirectEndpoints(chatGpt: '$base/backend-api/codex', openAi: '$base/v1'),
+        allow: (uri) => uri.host == '127.0.0.1',
+      );
+      final direct = DirectAssistantService(store: OAuthCredentialStore(FakeVault()), client: client);
+      await direct.connect(const OAuthCredential(provider: DirectProvider.openAiApi, accessToken: 'sk-key-test'));
+      expect(direct.select(DirectProvider.openAiApi.id).status, 200);
+
+      final listed = await post(direct, {'action': 'options'});
+      expect(listed['modelListState'], openAiCatalogLive);
+      expect(listed['models'], ['gpt-key-new-arbitrary', 'gpt-key-old']);
+      expect(listed['model'], 'gpt-key-new-arbitrary');
+      expect(listed['efforts'], isEmpty);
+      expect(seen.single.path, '/v1/models');
+      expect(seen.single.headers['authorization'], 'Bearer sk-key-test');
+      expect(seen.single.headers.containsKey('chatgpt-account-id'), isFalse);
+      expect(seen.single.headers.containsKey('originator'), isFalse);
+
+      // Even under default isProviderUri, a subscription token cannot be sent to api.openai.com
+      // and an API key cannot be sent to chatgpt.com.
+      final wrongHostClient = DirectLlmClient(
+        endpoints: const DirectEndpoints(
+          chatGpt: 'https://api.openai.com/v1',
+          openAi: 'https://chatgpt.com/backend-api/codex',
+        ),
+      );
+      const subCred = OAuthCredential(
+        provider: DirectProvider.openAiApi,
+        accessToken: 'sub-tok',
+        refreshToken: 'rt-1',
+        expiresAtMs: later,
+        accountId: 'acc-1',
+      );
+      const keyCred = OAuthCredential(provider: DirectProvider.openAiApi, accessToken: 'sk-key-only');
+      expect((await wrongHostClient.fetchOpenAiModels(subCred)).models, isNull);
+      expect((await wrongHostClient.fetchOpenAiModels(keyCred)).models, isNull);
+      await expectLater(
+        wrongHostClient.complete(
+          credential: subCred,
+          system: '',
+          turns: const [ChatTurn.user('hi')],
+          tools: const [],
+          onText: (_) {},
+          abort: StreamAbort(),
+        ),
+        throwsA(isA<LlmError>().having((e) => e.reason, 'reason', 'host')),
+      );
+      await expectLater(
+        wrongHostClient.complete(
+          credential: keyCred,
+          system: '',
+          turns: const [ChatTurn.user('hi')],
+          tools: const [],
+          onText: (_) {},
+          abort: StreamAbort(),
+        ),
+        throwsA(isA<LlmError>().having((e) => e.reason, 'reason', 'host')),
+      );
+    });
+
+    test('OpenAI catalog retries after failure, deduplicates in-flight, and enters cached on later failure', () async {
+      var status = HttpStatus.serviceUnavailable;
+      var models = <Map<String, Object?>>[
+        {'id': 'gpt-recovered-1', 'created': 10},
+        {'id': 'gpt-recovered-2', 'created': 20},
+      ];
+      var requestCount = 0;
+      Completer<void>? gate;
+      Completer<void>? hit;
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      server.listen((request) async {
+        requestCount++;
+        hit?.complete();
+        hit = null;
+        if (gate case final wait?) await wait.future;
+        request.response
+          ..statusCode = status
+          ..headers.contentType = ContentType.json
+          ..write(jsonEncode(status == HttpStatus.ok ? {'data': models} : {'error': 'down'}));
+        await request.response.close();
+      });
+      addTearDown(() => server.close(force: true));
+
+      final client = DirectLlmClient(
+        endpoints: DirectEndpoints(openAi: 'http://127.0.0.1:${server.port}/v1'),
+        allow: (uri) => uri.host == '127.0.0.1',
+      );
+      final direct = DirectAssistantService(store: OAuthCredentialStore(FakeVault()), client: client);
+      await direct.connect(
+        const OAuthCredential(provider: DirectProvider.openAiApi, accessToken: 'sk-retry-test', model: 'gpt-offline-kept'),
+      );
+      expect(direct.select(DirectProvider.openAiApi.id).status, 200);
+
+      // First failure -> unavailable, preserves current valid selection without fake secondary list.
+      final failed = await post(direct, {'action': 'options'});
+      expect(direct.openAiCatalogState, openAiCatalogUnavailable);
+      expect(failed['modelListState'], openAiCatalogUnavailable);
+      expect(failed['models'], ['gpt-offline-kept']);
+      expect(requestCount, 1);
+
+      // Recovery with concurrent in-flight dedup (native listModels + web options share 1 HTTP request).
+      status = HttpStatus.ok;
+      final retryGate = gate = Completer<void>();
+      final retryHit = hit = Completer<void>();
+      final firstCall = direct.listModels(DirectProvider.openAiApi);
+      final secondCall = post(direct, {'action': 'options'});
+      await retryHit.future;
+      retryGate.complete();
+      gate = null;
+      await firstCall;
+      final recovered = await secondCall;
+      expect(requestCount, 2, reason: 'concurrent refreshes share one in-flight request');
+      expect(direct.openAiCatalogState, openAiCatalogLive);
+      expect(recovered['modelListState'], openAiCatalogLive);
+      expect(recovered['models'], ['gpt-recovered-2', 'gpt-recovered-1']);
+
+      // Subsequent refresh failure preserves the previous good list and reports cached.
+      status = HttpStatus.internalServerError;
+      final cached = await post(direct, {'action': 'options'});
+      expect(requestCount, 3);
+      expect(direct.openAiCatalogState, openAiCatalogCached);
+      expect(cached['modelListState'], openAiCatalogCached);
+      expect(cached['models'], ['gpt-recovered-2', 'gpt-recovered-1']);
+
+      // Next refresh succeeds with new arbitrary IDs -> live again.
+      status = HttpStatus.ok;
+      models = [
+        {'id': 'gpt-brand-new-2027', 'created': 30},
+      ];
+      final updated = await post(direct, {'action': 'options'});
+      expect(requestCount, 4);
+      expect(direct.openAiCatalogState, openAiCatalogLive);
+      expect(updated['modelListState'], openAiCatalogLive);
+      expect(updated['models'], ['gpt-brand-new-2027']);
+    });
+
+    test('OpenAI catalog refreshes expired/401 OAuth token once and guards account switches & disconnect', () async {
+      var authTokenSeen = <String>[];
+      var codexGate = Completer<void>()..complete();
+      Completer<void>? codexStarted;
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      server.listen((request) async {
+        final auth = request.headers.value('authorization') ?? '';
+        authTokenSeen.add(auth);
+        if (request.uri.path == '/backend-api/codex/models') {
+          codexStarted?.complete();
+          codexStarted = null;
+          await codexGate.future;
+          if (auth == 'Bearer sub-expired') {
+            request.response.statusCode = HttpStatus.unauthorized;
+            await request.response.close();
+            return;
+          }
+          final account = request.headers.value('chatgpt-account-id');
+          request.response
+            ..statusCode = HttpStatus.ok
+            ..headers.contentType = ContentType.json
+            ..write(
+              jsonEncode({
+                'models': [
+                  {'slug': account == 'acc-B' ? 'gpt-account-b-only' : 'gpt-account-a-only', 'visibility': 'list', 'priority': 1},
+                ],
+              }),
+            );
+          await request.response.close();
+          return;
+        }
+        if (request.uri.path == '/v1/models') {
+          request.response
+            ..statusCode = HttpStatus.ok
+            ..headers.contentType = ContentType.json
+            ..write(
+              jsonEncode({
+                'data': [
+                  {'id': 'gpt-apikey-only'},
+                ],
+              }),
+            );
+          await request.response.close();
+          return;
+        }
+        request.response.statusCode = HttpStatus.notFound;
+        await request.response.close();
+      });
+      addTearDown(() => server.close(force: true));
+
+      final flows = _RefreshOpenAiFlows((current) async => current.copyWith(accessToken: 'sub-refreshed', expiresAtMs: later));
+      final base = 'http://127.0.0.1:${server.port}';
+      final client = DirectLlmClient(
+        endpoints: DirectEndpoints(chatGpt: '$base/backend-api/codex', openAi: '$base/v1'),
+        allow: (uri) => uri.host == '127.0.0.1',
+      );
+      final direct = DirectAssistantService(store: OAuthCredentialStore(FakeVault()), flows: flows, client: client);
+
+      // 401 on Codex models refreshes token once and succeeds.
+      const accountA = OAuthCredential(
+        provider: DirectProvider.openAiApi,
+        accessToken: 'sub-expired',
+        refreshToken: 'rt-a',
+        expiresAtMs: later,
+        accountId: 'acc-A',
+      );
+      await direct.connect(accountA);
+      expect(direct.select(DirectProvider.openAiApi.id).status, 200);
+      await direct.listModels(DirectProvider.openAiApi);
+      expect(flows.refreshCount, 1);
+      expect(authTokenSeen, ['Bearer sub-expired', 'Bearer sub-refreshed']);
+      expect(direct.openAiCatalogState, openAiCatalogLive);
+      expect(direct.modelChoices(direct.credentials[DirectProvider.openAiApi]!), ['gpt-account-a-only']);
+
+      // In-flight refresh for Account A must never populate Account B after switching accounts,
+      // and a concurrent web `options` call refuses with 409 assistant-changed.
+      codexGate = Completer<void>();
+      final accountAHit = codexStarted = Completer<void>();
+      final staleFetchA = direct.listModels(DirectProvider.openAiApi);
+      final staleOptionsA = direct.apply({'key': direct.key, 'action': 'options'});
+      await accountAHit.future;
+
+      const accountB = OAuthCredential(
+        provider: DirectProvider.openAiApi,
+        accessToken: 'sub-account-b',
+        refreshToken: 'rt-b',
+        expiresAtMs: later,
+        accountId: 'acc-B',
+      );
+      await direct.connect(accountB);
+      expect(direct.openAiCatalogState, openAiCatalogIdle);
+      expect(direct.modelChoices(direct.credentials[DirectProvider.openAiApi]!), [DirectProvider.openAiApi.defaultModel]);
+      // Stale choice from Account A is refused on Account B by both native setOptions and web _setOptions.
+      await direct.setOptions(DirectProvider.openAiApi, model: 'gpt-account-a-only');
+      expect(direct.credentials[DirectProvider.openAiApi]!.model, isNull);
+      expect((await direct.apply({'key': direct.key, 'action': 'setOptions', 'model': 'gpt-account-a-only'})).status, 400);
+
+      codexGate.complete();
+      await staleFetchA;
+      expect((await staleOptionsA).status, 409);
+      expect(direct.openAiCatalogState, openAiCatalogIdle, reason: 'stale Account A fetch must be ignored');
+      expect(direct.modelChoices(direct.credentials[DirectProvider.openAiApi]!), [DirectProvider.openAiApi.defaultModel]);
+
+      // Account B loads its own models.
+      await direct.listModels(DirectProvider.openAiApi);
+      expect(direct.openAiCatalogState, openAiCatalogLive);
+      expect(direct.modelChoices(direct.credentials[DirectProvider.openAiApi]!), ['gpt-account-b-only']);
+
+      // Switching from ChatGPT OAuth to OpenAI API key resets and loads /v1/models.
+      await direct.connect(const OAuthCredential(provider: DirectProvider.openAiApi, accessToken: 'sk-key-switch'));
+      expect(direct.openAiCatalogState, openAiCatalogIdle);
+      expect(direct.modelChoices(direct.credentials[DirectProvider.openAiApi]!), [DirectProvider.openAiApi.defaultModel]);
+      await direct.listModels(DirectProvider.openAiApi);
+      expect(direct.openAiCatalogState, openAiCatalogLive);
+      expect(direct.modelChoices(direct.credentials[DirectProvider.openAiApi]!), ['gpt-apikey-only']);
+
+      // Disconnect mid-flight discards late results and resets state to idle.
+      await direct.connect(accountB);
+      codexGate = Completer<void>();
+      codexStarted = Completer<void>();
+      final beforeDisconnect = direct.listModels(DirectProvider.openAiApi);
+      await codexStarted!.future;
+      await direct.disconnect(DirectProvider.openAiApi);
+      codexGate.complete();
+      await beforeDisconnect;
+      expect(direct.openAiCatalogState, openAiCatalogIdle);
+      expect(direct.credentials.containsKey(DirectProvider.openAiApi), isFalse);
     });
   });
+}
+
+class _RefreshOpenAiFlows extends OAuthFlows {
+  _RefreshOpenAiFlows(this._onRefresh) : super(googleSecret: '');
+
+  final Future<OAuthCredential> Function(OAuthCredential current) _onRefresh;
+  int refreshCount = 0;
+
+  @override
+  Future<OAuthCredential> refresh(OAuthCredential current) {
+    refreshCount++;
+    return _onRefresh(current);
+  }
 }
