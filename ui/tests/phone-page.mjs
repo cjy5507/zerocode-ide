@@ -6060,7 +6060,7 @@ export async function testPhonePage(browser, ok) {
         nameMax: 32,
         maxTextBytes: 120,
         automation: false,
-        appAccess: "ios",
+        appPlatform: "ios",
         gmail: "connected",
         tools: [{
           group: "comms",
@@ -6126,6 +6126,8 @@ export async function testPhonePage(browser, ok) {
         const iosOn = {
           ...baseIos,
           automation: true,
+          appPlatform: "ios",
+          appAccess: "ios",
           gmail: "off",
           tools: [{
             group: "comms",
@@ -6136,19 +6138,53 @@ export async function testPhonePage(browser, ok) {
         ok("one-tap switch opens phone access settings with visible '앱 연결' entry and toggles automation on",
           accessHasConnect && (await sheet.getByRole("switch").getAttribute("aria-checked")) === "true");
 
-        // 3. Re-enter App Connect while ON: test unconfigured Gmail first? First test Gmail off -> connect -> inbox -> hostile read!
+        // 3. Re-enter App Connect while ON (with no subsequent /api/panes poll): actions and Gmail connect are enabled immediately.
         await page.clock.runFor(400);
         await sheet.locator('[data-app-action="open"]').click();
-        ok("opening App Connect while access is on makes zero automatic requests",
-          (await appReqs()).length === 1 && (await sheet.locator('[data-app-action="gmailConnect"]').count()) === 1);
+        ok("opening App Connect right after setAutomation(true) without a panes poll enables app actions and makes zero automatic requests",
+          (await appReqs()).length === 1 &&
+          (await sheet.locator('[data-app-action="takeAppInput"]').count()) === 1 &&
+          !(await sheet.locator('[data-app-action="takeAppInput"]').isDisabled()) &&
+          (await sheet.locator('[data-app-action="gmailConnect"]').count()) === 1);
+
+        // 409 gmail-cancelled shows localized cancellation (not error, no raw error text); other 409 shows generic failure without raw error text.
+        await page.clock.runFor(400);
+        await sheet.locator('[data-app-action="gmailConnect"]').click();
+        await answer(endpoint, 409, { error: "gmail-cancelled" });
+        const gmailCancelStatus = await sheet.evaluate(() => {
+          const box = document.querySelector('[data-app-status="cancelled"]');
+          return {
+            text: box?.innerText ?? "",
+            hasErrorAttr: !!box?.querySelector('[data-error="true"]'),
+            sheetText: document.querySelector("dialog.work-sheet")?.innerText ?? "",
+          };
+        });
+        await page.clock.runFor(400);
+        await sheet.locator('[data-app-action="retry"]').click();
+        await answer(endpoint, 409, { error: "gmail-raw-backend-fault <script>window.__xssErr=1</script>" });
+        const gmailRawErrStatus = await sheet.evaluate(() => {
+          const box = document.querySelector('[data-app-status="error"]');
+          return {
+            text: box?.innerText ?? "",
+            hasErrorAttr: !!box?.querySelector('[data-error="true"]'),
+            sheetText: document.querySelector("dialog.work-sheet")?.innerText ?? "",
+            xss: Boolean(window.__xssErr),
+          };
+        });
+        ok("409 gmail-cancelled shows localized cancellation while other 409 errors show generic failure without raw error text",
+          gmailCancelStatus.text.includes(await said(page, "apps.cancelled")) && !gmailCancelStatus.hasErrorAttr &&
+          !gmailCancelStatus.sheetText.includes("gmail-cancelled") &&
+          gmailRawErrStatus.text.includes(await said(page, "apps.error")) && gmailRawErrStatus.hasErrorAttr &&
+          !gmailRawErrStatus.sheetText.includes("gmail-raw-backend-fault") && !gmailRawErrStatus.xss,
+          JSON.stringify({ gmailCancelStatus, gmailRawErrStatus }));
 
         // Connect Gmail manually -> does NOT auto-fetch inbox.
         await page.clock.runFor(400);
-        await sheet.locator('[data-app-action="gmailConnect"]').click();
+        await sheet.locator('[data-app-action="retry"]').click();
         await answer(endpoint, 200, { key: "ios-k1", gmail: "connected" });
         const afterConnect = await appReqs();
         ok("explicit gmailConnect updates state without auto-loading inbox",
-          afterConnect.length === 2 && JSON.stringify(afterConnect[1].body) === '{"action":"gmailConnect","key":"ios-k1"}' &&
+          afterConnect.length === 4 && JSON.stringify(afterConnect[3].body) === '{"action":"gmailConnect","key":"ios-k1"}' &&
           (await sheet.locator('[data-app-action="gmailInbox"]').count()) === 1);
 
         // Explicit gmailInbox: first test empty + retry, then hostile subjects/senders + hostile multiline body + UTF-8 8000 truncation.
@@ -6305,11 +6341,24 @@ export async function testPhonePage(browser, ok) {
         await sheet.locator('[data-app-id="netflix"]').click();
         await answer(endpoint, 503, { error: "unavailable" });
         const unavailText = await sheet.locator('[data-app-status="unavailable"]').innerText();
-        ok("iOS app list opens on separate tap with all 17 fixed IDs, distinguishes app/web/unavailable",
+        await page.clock.runFor(400);
+        await sheet.locator('[data-app-id="youtube"]').click();
+        await answer(endpoint, 409, { error: "cancelled" });
+        const cancelOpenStatus = await sheet.evaluate(() => {
+          const box = document.querySelector('[data-app-status="cancelled"]');
+          return {
+            text: box?.innerText ?? "",
+            hasErrorAttr: !!box?.querySelector('[data-error="true"]'),
+            sheetText: document.querySelector("dialog.work-sheet")?.innerText ?? "",
+          };
+        });
+        ok("iOS app list opens on separate tap with all 17 fixed IDs, distinguishes app/web/unavailable/409 cancelled",
           mainHasGrid && JSON.stringify(iosAppIds) === JSON.stringify(expectedIosIds) &&
           openedWebText.includes("Google 지도") && openedWebText.includes("웹") &&
-          openedAppText.includes("Gmail") && unavailText.includes(await said(page, "apps.unavailable")),
-          JSON.stringify({ iosAppIds, openedWebText, openedAppText, unavailText }));
+          openedAppText.includes("Gmail") && unavailText.includes(await said(page, "apps.unavailable")) &&
+          cancelOpenStatus.text.includes(await said(page, "apps.cancelled")) && !cancelOpenStatus.hasErrorAttr &&
+          !cancelOpenStatus.sheetText.includes("cancelled"),
+          JSON.stringify({ iosAppIds, openedWebText, openedAppText, unavailText, cancelOpenStatus }));
 
         // 7. iOS Shortcut runner: Enter never runs/sends, explicit confirm required on exact typed name, edit resets confirm.
         await page.clock.runFor(400);
@@ -6393,10 +6442,10 @@ export async function testPhonePage(browser, ok) {
         "gmailConnect", "gmailDisconnect", "gmailInbox", "gmailRead",
       ]);
 
-      // 1. PC assistant (direct: false) and missing appAccess hide '앱 연결' completely.
+      // 1. PC assistant (direct: false) and missing appPlatform/appAccess hide '앱 연결' completely.
       for (const variant of [
-        { label: "PC assistant", assistant: { direct: false, providers: [{ id: "claude", name: "Claude" }], key: "pc-1", scope: "pc-s", agent: "claude", automation: true, appAccess: "ios", gmail: "connected" } },
-        { label: "missing appAccess", assistant: { direct: true, providers: [{ id: "direct:claude", name: "Claude" }], key: "na-1", scope: "na-s", agent: "direct:claude", automation: true } },
+        { label: "PC assistant", assistant: { direct: false, providers: [{ id: "claude", name: "Claude" }], key: "pc-1", scope: "pc-s", agent: "claude", automation: true, appPlatform: "ios", appAccess: "ios", gmail: "connected" } },
+        { label: "missing appPlatform/appAccess", assistant: { direct: true, providers: [{ id: "direct:claude", name: "Claude" }], key: "na-1", scope: "na-s", agent: "direct:claude", automation: true } },
       ]) {
         const phone = await appPhone(browser, { bundle, viewport: { width: 390, height: 844 }, colorScheme: "dark", locale: "ko-KR" });
         const { page, answer, sent } = phone;
@@ -6431,6 +6480,7 @@ export async function testPhonePage(browser, ok) {
         nameMax: 32,
         maxTextBytes: 16384,
         automation: true,
+        appPlatform: "android",
         appAccess: "android",
         gmail: "connected",
         tools: [],
@@ -6510,7 +6560,7 @@ export async function testPhonePage(browser, ok) {
           !reopenedText.includes("DISMISSED_LEAK") &&
           (await sheet.locator('[data-app-preview]').count()) === 0);
 
-        // Race 3: Revoke access via sync while gmailInbox is in flight -> dropped, access-off shown; removing appAccess dismisses sheet.
+        // Race 3: Revoke access via sync while gmailInbox is in flight -> dropped, access-off shown; removing appPlatform & appAccess dismisses sheet.
         await page.clock.runFor(400);
         await sheet.locator('[data-app-action="gmailInbox"]').click();
         await page.clock.runFor(15_000);
@@ -6518,7 +6568,7 @@ export async function testPhonePage(browser, ok) {
           ...listOf(NOW, false, []),
           workVersion: 2,
           mobileAccess: false,
-          assistant: { ...baseAndroid, automation: false },
+          assistant: { ...baseAndroid, automation: false, appAccess: undefined },
         });
         await answer(endpoint, 200, {
           key: "and-k1",
@@ -6526,20 +6576,299 @@ export async function testPhonePage(browser, ok) {
         });
         const afterRevokeText = await sheet.innerText();
         const revokedOff = (await sheet.locator('[data-app-access="off"]').count()) === 1;
-        // Now remove appAccess via sync -> dialog is dismissed immediately.
+        const unlinkReadyAfterRevoke = (await sheet.locator('[data-app-action="gmailDisconnect"]').count()) === 1 &&
+          !(await sheet.locator('[data-app-action="gmailDisconnect"]').isDisabled());
+        // Now remove both appPlatform and appAccess via sync -> dialog is dismissed immediately.
         await page.clock.runFor(15_000);
         await answer("/api/panes", 200, {
           ...listOf(NOW, false, []),
           workVersion: 2,
           mobileAccess: false,
-          assistant: { ...baseAndroid, automation: false, appAccess: undefined },
+          assistant: { ...baseAndroid, automation: false, appPlatform: undefined, appAccess: undefined },
         });
         const dismissedAfterRemoval = (await page.locator("dialog.work-sheet[open]").count()) === 0;
-        ok("revoking access drops in-flight Gmail response and shows access-off; removing appAccess dismisses the dialog",
-          revokedOff && !afterRevokeText.includes("REVOKED_SECRET") && dismissedAfterRemoval &&
+        ok("revoking access drops in-flight Gmail response and shows access-off with unblocked unlink; removing platform dismisses the dialog",
+          revokedOff && unlinkReadyAfterRevoke && !afterRevokeText.includes("REVOKED_SECRET") && dismissedAfterRemoval &&
           (await sendReqs()).length === 0 && !phone.faults.length,
-          JSON.stringify({ revokedOff, dismissedAfterRemoval, faults: phone.faults }));
+          JSON.stringify({ revokedOff, unlinkReadyAfterRevoke, dismissedAfterRemoval, faults: phone.faults }));
       } finally { await phone.close(); }
+    });
+
+    await scene(ok, "App contract fail-closed guards, pending gmailRead revoke, applyAccess immediate grant, legacy fixtures, and appPlatform transitions", async () => {
+      const endpoint = "/api/assistant";
+      const appActions = new Set([
+        "takeAppInput", "pasteAppText", "runShortcut", "openApp",
+        "gmailConnect", "gmailDisconnect", "gmailInbox", "gmailRead",
+      ]);
+
+      // 1. Platform alone with automation=true (no appAccess) AND inconsistent appPlatform/appAccess fail closed; only gmailDisconnect is legal.
+      for (const variant of [
+        { label: "appPlatform only without appAccess", assistant: { direct: true, providers: [{ id: "direct:claude", name: "Claude" }], key: "po-1", scope: "po-s", agent: "direct:claude", automation: true, appPlatform: "ios", gmail: "connected", tools: [] } },
+        { label: "inconsistent appPlatform/appAccess", assistant: { direct: true, providers: [{ id: "direct:claude", name: "Claude" }], key: "inc-1", scope: "inc-s", agent: "direct:claude", automation: true, appPlatform: "ios", appAccess: "android", gmail: "connected", tools: [] } },
+      ]) {
+        const phone = await appPhone(browser, { bundle, viewport: { width: 390, height: 844 }, colorScheme: "dark", locale: "ko-KR" });
+        const { page, answer, sent } = phone;
+        const sheet = page.locator("dialog.work-sheet[open]");
+        try {
+          await answer("/api/status", 200, { name: "desk" });
+          await answer("/api/panes", 200, { ...listOf(NOW, false, []), workVersion: 2, mobileAccess: false, assistant: variant.assistant });
+          await page.locator('.work-nav button[data-tab="assistant"]').click();
+          await answer(endpoint, 200, { ...variant.assistant, page: { next: 0, events: [], status: "idle", skipped: false, live: "" } });
+          await page.locator(".work-private .work-editor .work-icon").first().click();
+          await sheet.locator('[data-app-action="open"]').click();
+          const offCount = await sheet.locator('[data-app-access="off"]').count();
+          const blockedActions = await sheet.locator('[data-app-action="takeAppInput"], [data-app-action="pasteAppText"], [data-app-action="openAppList"], [data-app-action="openShortcut"], [data-app-action="gmailConnect"], [data-app-action="gmailInbox"]').count();
+          await page.clock.runFor(400);
+          await sheet.locator('[data-app-action="gmailDisconnect"]').click();
+          await answer(endpoint, 200, { key: variant.assistant.key, gmail: "off" });
+          const reqs = (await sent()).filter((m) => m.path === endpoint && appActions.has(m.body?.action));
+          ok(`${variant.label} fails closed for access while still allowing gmailDisconnect`,
+            offCount === 1 && blockedActions === 0 &&
+            reqs.length === 1 && reqs[0].body?.action === "gmailDisconnect" &&
+            (await sheet.innerText()).includes(await said(page, "apps.gmailDisconnected")) && !phone.faults.length,
+            JSON.stringify({ offCount, blockedActions, reqs, faults: phone.faults }));
+        } finally { await phone.close(); }
+      }
+
+      // 2. applyAccess (banner grant from automation=null, appPlatform only) enables app input immediately without a /api/panes poll;
+      //    then setAutomation(false) clears appAccess while keeping appPlatform unlink visible, and setAutomation(true) with inconsistent/missing appAccess fails closed.
+      {
+        const promptIos = {
+          direct: true,
+          providers: [{ id: "direct:claude", name: "Claude" }],
+          key: "ap-k1",
+          scope: "ap-s1",
+          agent: "direct:claude",
+          maxTextBytes: 512,
+          automation: null,
+          appPlatform: "ios",
+          gmail: "connected",
+          tools: [],
+        };
+        const phone = await appPhone(browser, { bundle, viewport: { width: 390, height: 844 }, colorScheme: "dark", locale: "ko-KR" });
+        const { page, answer } = phone;
+        const sheet = page.locator("dialog.work-sheet[open]");
+        try {
+          await answer("/api/status", 200, { name: "desk" });
+          await answer("/api/panes", 200, { ...listOf(NOW, false, []), workVersion: 2, mobileAccess: false, assistant: promptIos });
+          await page.locator('.work-nav button[data-tab="assistant"]').click();
+          await answer(endpoint, 200, { ...promptIos, page: { next: 0, events: [], status: "idle", skipped: false, live: "" } });
+
+          // Grant directly from banner (applyAccess) -> reply carries appPlatform, appAccess, gmail; NO subsequent panes poll.
+          await page.locator('.work-private [data-access="prompt"]').getByRole("button", { name: await said(page, "device.allow") }).click();
+          await answer(endpoint, 200, {
+            ...promptIos,
+            automation: true,
+            appPlatform: "ios",
+            appAccess: "ios",
+            gmail: "connected",
+            tools: [],
+            page: null,
+          });
+          await page.locator(".work-private .work-editor .work-icon").first().click();
+          await sheet.locator('[data-app-action="open"]').click();
+          await page.clock.runFor(400);
+          await sheet.locator('[data-app-action="takeAppInput"]').click();
+          await answer(endpoint, 200, { key: "ap-k1", text: "즉시 허용 텍스트" });
+          await page.clock.runFor(400);
+          await sheet.locator('[data-app-action="addToDraft"]').click();
+          const immediateDraft = await page.locator(".work-private .work-editor .work-entry").inputValue();
+          ok("applyAccess grant from off/prompt state enables app input immediately without a panes poll",
+            immediateDraft === "즉시 허용 텍스트", JSON.stringify({ immediateDraft }));
+
+          // Toggle automation OFF via access switch -> clears appAccess immediately, keeps appPlatform unlink visible.
+          await page.locator(`.work-chat-head button[aria-label="${await said(page, "device.settings")}"]`).click();
+          await page.clock.runFor(400);
+          await sheet.getByRole("switch").click();
+          await answer(endpoint, 200, {
+            ...promptIos,
+            automation: false,
+            appPlatform: "ios",
+            gmail: "connected",
+            tools: [],
+            page: null,
+          });
+          await page.clock.runFor(400);
+          await sheet.locator('[data-app-action="open"]').click();
+          const offAfterToggle = (await sheet.locator('[data-app-access="off"]').count()) === 1 &&
+            (await sheet.locator('[data-app-action="takeAppInput"]').count()) === 0 &&
+            (await sheet.locator('[data-app-action="gmailDisconnect"]').count()) === 1;
+
+          // Toggle automation ON with inconsistent appAccess ('android' on 'ios') -> fails closed (no poll).
+          await page.clock.runFor(400);
+          await sheet.locator('[data-app-action="openAccess"]').click();
+          await page.clock.runFor(400);
+          await sheet.getByRole("switch").click();
+          await answer(endpoint, 200, {
+            ...promptIos,
+            automation: true,
+            appPlatform: "ios",
+            appAccess: "android",
+            gmail: "connected",
+            tools: [],
+            page: null,
+          });
+          await page.clock.runFor(400);
+          await sheet.locator('[data-app-action="open"]').click();
+          const failClosedInconsistent = (await sheet.locator('[data-app-access="off"]').count()) === 1 &&
+            (await sheet.locator('[data-app-action="takeAppInput"]').count()) === 0;
+          ok("setAutomation clears appAccess on off while keeping unlink visible, and fails closed on inconsistent platform grant",
+            offAfterToggle && failClosedInconsistent && !phone.faults.length,
+            JSON.stringify({ offAfterToggle, failClosedInconsistent, faults: phone.faults }));
+        } finally { await phone.close(); }
+      }
+
+      // 3. Pending gmailRead revoked via sync drops response and unblocks busy UI;
+      //    appChanged on gmail state / inconsistent appAccess unblocks busy UI; appPlatform change dismisses sheet.
+      {
+        const base = {
+          direct: true,
+          providers: [{ id: "direct:claude", name: "Claude" }],
+          key: "rd-k1",
+          scope: "rd-s1",
+          agent: "direct:claude",
+          maxTextBytes: 16384,
+          automation: true,
+          appPlatform: "android",
+          appAccess: "android",
+          gmail: "connected",
+          tools: [],
+        };
+        const phone = await appPhone(browser, { bundle, viewport: { width: 390, height: 844 }, colorScheme: "dark", locale: "ko-KR" });
+        const { page, answer } = phone;
+        const sheet = page.locator("dialog.work-sheet[open]");
+        try {
+          await answer("/api/status", 200, { name: "desk" });
+          await answer("/api/panes", 200, { ...listOf(NOW, false, []), workVersion: 2, mobileAccess: false, assistant: base });
+          await page.locator('.work-nav button[data-tab="assistant"]').click();
+          await answer(endpoint, 200, { ...base, page: { next: 0, events: [], status: "idle", skipped: false, live: "" } });
+
+          await page.locator(".work-private .work-editor .work-icon").first().click();
+          await sheet.locator('[data-app-action="open"]').click();
+          await page.clock.runFor(400);
+          await sheet.locator('[data-app-action="gmailInbox"]').click();
+          await answer(endpoint, 200, {
+            key: "rd-k1",
+            messages: [{ id: "m-1", from: "a@example.com", subject: "Secret Mail", date: "12/18" }],
+          });
+          await page.clock.runFor(400);
+          await sheet.locator('[data-mail-id="m-1"]').click();
+          const busyBeforeRevoke = (await sheet.locator('[data-app-status="loading"]').count()) === 1;
+          // Revoke via sync while gmailRead is still pending (actual off binding: no appAccess, only appPlatform).
+          await page.clock.runFor(15_000);
+          await answer("/api/panes", 200, {
+            ...listOf(NOW, false, []),
+            workVersion: 2,
+            mobileAccess: false,
+            assistant: { ...base, automation: false, appAccess: undefined },
+          });
+          // Now deliver the old gmailRead response.
+          await answer(endpoint, 200, { key: "rd-k1", text: "REVOKED_READ_SECRET_BODY" });
+          const afterReadRevoke = await sheet.evaluate(() => ({
+            off: document.querySelectorAll('dialog.work-sheet[open] [data-app-access="off"]').length,
+            loading: document.querySelectorAll('dialog.work-sheet[open] [data-app-status="loading"]').length,
+            preview: document.querySelectorAll('dialog.work-sheet[open] [data-app-preview]').length,
+            addBtn: document.querySelectorAll('dialog.work-sheet[open] [data-app-action="addToDraft"]').length,
+            unlinkDisabled: document.querySelector('dialog.work-sheet[open] [data-app-action="gmailDisconnect"]')?.disabled ?? true,
+            text: document.querySelector("dialog.work-sheet[open]")?.innerText ?? "",
+          }));
+          ok("revoking access during pending gmailRead unblocks busy UI, drops old body, and prevents preview or draft add",
+            busyBeforeRevoke && afterReadRevoke.off === 1 && afterReadRevoke.loading === 0 &&
+            afterReadRevoke.preview === 0 && afterReadRevoke.addBtn === 0 && !afterReadRevoke.unlinkDisabled &&
+            !afterReadRevoke.text.includes("REVOKED_READ_SECRET_BODY") &&
+            (await page.locator(".work-private .work-editor .work-entry").inputValue()) === "",
+            JSON.stringify({ busyBeforeRevoke, afterReadRevoke }));
+
+          // Restore ON, start gmailInbox, then transition to inconsistent appAccess ('ios' on 'android') while busy -> unblocks busy UI and fails closed.
+          await page.clock.runFor(15_000);
+          await answer("/api/panes", 200, { ...listOf(NOW, false, []), workVersion: 2, mobileAccess: false, assistant: base });
+          await page.clock.runFor(400);
+          await sheet.locator('[data-app-action="gmailInbox"]').click();
+          await page.clock.runFor(15_000);
+          await answer("/api/panes", 200, {
+            ...listOf(NOW, false, []),
+            workVersion: 2,
+            mobileAccess: false,
+            assistant: { ...base, appPlatform: "android", appAccess: "ios" },
+          });
+          await answer(endpoint, 200, {
+            key: "rd-k1",
+            messages: [{ id: "m-2", from: "b@example.com", subject: "INCONSISTENT_LEAK", date: "12/18" }],
+          });
+          const afterInconsistentSync = await sheet.evaluate(() => ({
+            off: document.querySelectorAll('dialog.work-sheet[open] [data-app-access="off"]').length,
+            loading: document.querySelectorAll('dialog.work-sheet[open] [data-app-status="loading"]').length,
+            unlinkDisabled: document.querySelector('dialog.work-sheet[open] [data-app-action="gmailDisconnect"]')?.disabled ?? true,
+            text: document.querySelector("dialog.work-sheet[open]")?.innerText ?? "",
+          }));
+          ok("inconsistent appAccess transition during pending request unblocks busy UI, fails closed, and drops late response",
+            afterInconsistentSync.off === 1 && afterInconsistentSync.loading === 0 &&
+            !afterInconsistentSync.unlinkDisabled && !afterInconsistentSync.text.includes("INCONSISTENT_LEAK"),
+            JSON.stringify(afterInconsistentSync));
+
+          // Restore ON, start pasteAppText, then change appPlatform ('android' -> 'ios') via sync -> appChanged notices appPlatform and dismisses sheet.
+          await page.clock.runFor(15_000);
+          await answer("/api/panes", 200, { ...listOf(NOW, false, []), workVersion: 2, mobileAccess: false, assistant: base });
+          await page.clock.runFor(400);
+          await sheet.locator('[data-app-action="pasteAppText"]').click();
+          await page.clock.runFor(15_000);
+          await answer("/api/panes", 200, {
+            ...listOf(NOW, false, []),
+            workVersion: 2,
+            mobileAccess: false,
+            assistant: { ...base, appPlatform: "ios", appAccess: "ios" },
+          });
+          await answer(endpoint, 200, { key: "rd-k1", text: "PLATFORM_CHANGED_LEAK" });
+          const dismissedOnPlatformChange = (await page.locator("dialog.work-sheet[open]").count()) === 0;
+          await page.locator(".work-private .work-editor .work-icon").first().click();
+          await sheet.locator('[data-app-action="open"]').click();
+          const iosAfterChange = (await sheet.locator('[data-app-action="openShortcut"]').count()) === 1 &&
+            !(await sheet.innerText()).includes("PLATFORM_CHANGED_LEAK");
+          ok("appChanged notices appPlatform change, dismisses open sheet, drops late reply, and reopens on the new platform",
+            dismissedOnPlatformChange && iosAfterChange && !phone.faults.length,
+            JSON.stringify({ dismissedOnPlatformChange, iosAfterChange, faults: phone.faults }));
+        } finally { await phone.close(); }
+      }
+
+      // 4. Legacy appAccess-only fixture without appPlatform still discovers off-state and fails closed when appAccess disappears.
+      {
+        const legacyOff = {
+          direct: true,
+          providers: [{ id: "direct:claude", name: "Claude" }],
+          key: "leg-1",
+          scope: "leg-s1",
+          agent: "direct:claude",
+          automation: false,
+          appAccess: "ios",
+          gmail: "connected",
+          tools: [],
+        };
+        const phone = await appPhone(browser, { bundle, viewport: { width: 390, height: 844 }, colorScheme: "dark", locale: "ko-KR" });
+        const { page, answer } = phone;
+        const sheet = page.locator("dialog.work-sheet[open]");
+        try {
+          await answer("/api/status", 200, { name: "desk" });
+          await answer("/api/panes", 200, { ...listOf(NOW, false, []), workVersion: 2, mobileAccess: false, assistant: legacyOff });
+          await page.locator('.work-nav button[data-tab="assistant"]').click();
+          await answer(endpoint, 200, { ...legacyOff, page: { next: 0, events: [], status: "idle", skipped: false, live: "" } });
+          await page.locator(".work-private .work-editor .work-icon").first().click();
+          await sheet.locator('[data-app-action="open"]').click();
+          const legacyDiscoveredOff = (await sheet.locator('[data-app-access="off"]').count()) === 1 &&
+            (await sheet.locator('[data-app-action="gmailDisconnect"]').count()) === 1 &&
+            (await sheet.locator('[data-app-action="takeAppInput"]').count()) === 0;
+          await page.clock.runFor(15_000);
+          await answer("/api/panes", 200, {
+            ...listOf(NOW, false, []),
+            workVersion: 2,
+            mobileAccess: false,
+            assistant: { ...legacyOff, appAccess: undefined },
+          });
+          const legacyDismissed = (await page.locator("dialog.work-sheet[open]").count()) === 0;
+          ok("legacy appAccess-only off fixture remains discoverable and dismisses cleanly when appAccess disappears",
+            legacyDiscoveredOff && legacyDismissed && !phone.faults.length,
+            JSON.stringify({ legacyDiscoveredOff, legacyDismissed, faults: phone.faults }));
+        } finally { await phone.close(); }
+      }
     });
 
     await scene(ok, "App Connect sheet fits 320px dark and light across all five locales with 44px targets and zero overflow", async () => {
