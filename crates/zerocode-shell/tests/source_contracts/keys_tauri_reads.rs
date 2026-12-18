@@ -19,7 +19,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use super::quiet_children::shell_sources;
-use super::support::strip_rust_comments;
+use super::support::{strip_comments, strip_rust_comments, window_source};
 
 /// One argument a command reads from the window: its Rust name, and whether
 /// the call must send it (anything but an `Option`).
@@ -345,6 +345,61 @@ fn every_invoke_key_is_an_argument_its_command_reads_in_camel_case() {
         "{opaque} of {checked} invoke sites hide their keys behind variables or spreads — teach this \
          walk to follow them before trusting it further"
     );
+}
+
+/// Every command the backend declares is one a window calls: a command no
+/// script names ships for nobody, and both the Jira sync commands and eight
+/// device commands sat that way unnoticed. A command counts as called when its
+/// name stands quoted in a window's code — an `invoke("…")`, or the table a
+/// call reads its name from — or, for a device command, when the window builds
+/// its verb onto the platform: `${prefix}_tap`, or `sendEmulatorInput(tab,
+/// "text")` through `${prefix}_${verb}`.
+#[test]
+fn every_backend_command_is_one_a_window_calls() {
+    let code = [
+        strip_comments(window_source()),
+        strip_comments(include_str!("../../../../ui/bots/bots.js")),
+    ]
+    .concat();
+    // The native terminal window's door, which the person keeps for it.
+    let kept = ["open_native_term"];
+    let templated = code.contains("invoke(`${prefix}_${verb}`");
+    let called = |name: &str| {
+        ['"', '\'', '`']
+            .iter()
+            .any(|quote| code.contains(&format!("{quote}{name}{quote}")))
+            || ["android_", "ios_"]
+                .iter()
+                .filter_map(|platform| name.strip_prefix(platform))
+                .any(|verb| {
+                    code.contains(&format!("}}_{verb}`"))
+                        || (templated
+                            && code.contains(&format!("sendEmulatorInput(tab, \"{verb}\"")))
+                })
+    };
+    let commands = backend_commands();
+    assert!(
+        commands.len() >= 600,
+        "the backend command parse collapsed ({} found) — the gate is guarding a stub",
+        commands.len()
+    );
+    let mut uncalled: Vec<&str> = commands
+        .keys()
+        .map(String::as_str)
+        .filter(|name| !kept.contains(name) && !called(name))
+        .collect();
+    uncalled.sort_unstable();
+    assert!(
+        uncalled.is_empty(),
+        "backend commands no window calls — call them or delete them:\n{}",
+        uncalled.join("\n")
+    );
+    for name in kept {
+        assert!(
+            commands.contains_key(name) && !called(name),
+            "`{name}` is kept as uncalled, but it is gone or a window calls it now — drop it from `kept`"
+        );
+    }
 }
 
 #[test]
