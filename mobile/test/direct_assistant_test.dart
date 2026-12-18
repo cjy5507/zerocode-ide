@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:zeroide_mobile/src/bridge.dart';
 import 'package:zeroide_mobile/src/controller.dart';
@@ -188,6 +189,9 @@ Future<Map<String, dynamic>> settled(DirectAssistantService direct) =>
     readUntil(direct, (page) => page['status'] != 'working');
 
 void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+  HttpOverrides.global = null;
+
   late FakeProvider provider;
 
   setUp(() async => provider = await FakeProvider.start());
@@ -1299,6 +1303,52 @@ void main() {
       link.calls.last.answer.complete((status: 200, value: {'roots': [], 'agents': []}));
       await settle();
       expect(answer(rig, 6)[1], 200);
+    });
+
+    test('paired device_storage and storageOverview stay phone-only, never reach PC or vault, and stop when bridge closes', () async {
+      const channel = MethodChannel('zeroide/assistant_native');
+      final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(
+        channel,
+        (call) async => call.method == 'storageOverview'
+            ? {'totalBytes': 512000111222, 'freeBytes': 123000444555, 'cacheBytes': 777888, 'extra': 'never'}
+            : null,
+      );
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+
+      final rig = await paired();
+      final direct = rig.controller.direct!;
+      final bridge = rig.controller.attachPage((rig.controller.phase as Paired).session, rig.run);
+      final link = rig.links.single;
+
+      expect(direct.select('direct:openrouter').status, 200);
+      await post(direct, {'action': 'setAutomation', 'on': true});
+
+      // Manual storageOverview stays local on the phone.
+      ask(bridge, 1, 'POST', '/api/assistant', {'action': 'storageOverview', 'key': direct.key});
+      await settle();
+      expect(answer(rig, 1)[1], 200);
+      expect((answer(rig, 1)[2]! as Map)['storage'], {
+        'totalBytes': 512000111222,
+        'freeBytes': 123000444555,
+        'cacheBytes': 777888,
+      });
+
+      // Model-triggered device_storage exposes page.storage locally while sending only fixed status to model.
+      provider.replies
+        ..add(chatCall('st1', 'device_storage', {}))
+        ..add(chatText('Shown on screen.'));
+      await post(direct, {'action': 'send', 'text': 'check storage'});
+      final page = await settled(direct);
+      expect(page['storage'], {'totalBytes': 512000111222, 'freeBytes': 123000444555, 'cacheBytes': 777888});
+      expect(link.calls, isEmpty, reason: 'storage never reaches the PC');
+      expect(jsonEncode(provider.asked.map((a) => a.body).toList()), isNot(contains('512000111222')));
+      expect(jsonEncode(rig.vault.data), isNot(contains('512000111222')));
+
+      // Closing the bridge clears/blocks storage exposure and refuses manual storageOverview.
+      bridge.close();
+      expect(((await post(direct, {'action': 'read', 'after': 0}))['page'] as Map).containsKey('storage'), isFalse);
+      expect((await direct.apply({'action': 'storageOverview', 'key': direct.key})).status, 409);
     });
   });
 
