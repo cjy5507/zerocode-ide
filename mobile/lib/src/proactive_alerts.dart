@@ -268,6 +268,7 @@ class GmailSync {
 
   static const key = 'zeroide.gmail_sync.v1';
   static const previewKey = 'zeroide.gmail_preview.v1';
+  static const _revokedTombstone = '{"v":0,"revoked":true}';
   static const maxSeen = 50;
   static const maxNew = 10;
   static const maxInbox = gmailPreviewMaxInbox;
@@ -318,10 +319,21 @@ class GmailSync {
     return next;
   }
 
-  Future<void> _bestEffortDelete(String vaultKey) async {
+  Future<bool> _purgeKey(String vaultKey) async {
     try {
       await _vault.delete(vaultKey);
+      return true;
     } catch (_) {}
+    try {
+      final existing = await _vault.read(vaultKey);
+      if (existing == null || existing == _revokedTombstone) return true;
+    } catch (_) {}
+    try {
+      await _vault.write(vaultKey, _revokedTombstone);
+      return true;
+    } catch (_) {
+      return false;
+    }
   }
 
   Future<T> _awaitCancellable<T>(
@@ -377,20 +389,26 @@ class GmailSync {
     _cancelOps();
     _google.cancelPending();
 
-    try {
-      await _record(legacyEpoch);
-    } catch (_) {
-      if (legacyEpoch == _legacyEpoch) _legacyConnected = false;
-    }
-
-    try {
-      final raw = await _vault.read(previewKey);
-      if (previewEpoch == _previewAuthEpoch) {
-        _preview = GmailPreviewGrant.tryParse(raw);
+    await _vaultOp(() async {
+      if (legacyEpoch == _legacyEpoch) {
+        try {
+          await _record(legacyEpoch);
+        } catch (_) {
+          if (legacyEpoch == _legacyEpoch) _legacyConnected = false;
+        }
       }
-    } catch (_) {
-      if (previewEpoch == _previewAuthEpoch) _preview = null;
-    }
+
+      if (previewEpoch == _previewAuthEpoch) {
+        try {
+          final raw = await _vault.read(previewKey);
+          if (previewEpoch == _previewAuthEpoch) {
+            _preview = GmailPreviewGrant.tryParse(raw);
+          }
+        } catch (_) {
+          if (previewEpoch == _previewAuthEpoch) _preview = null;
+        }
+      }
+    });
   }
 
   /// Legacy opt-in with [token]; the mailbox's place is read on the first check.
@@ -449,14 +467,12 @@ class GmailSync {
         if (!active()) return;
         await _vault.write(previewKey, jsonEncode(grant.toJson()));
         if (!active()) {
-          if (authEpoch == _previewAuthEpoch) {
-            if (previous == null) {
-              await _bestEffortDelete(previewKey);
-            } else {
-              try {
-                await _vault.write(previewKey, jsonEncode(previous.toJson()));
-              } catch (_) {}
-            }
+          if (previous == null || _preview == null) {
+            await _purgeKey(previewKey);
+          } else {
+            try {
+              await _vault.write(previewKey, jsonEncode(previous.toJson()));
+            } catch (_) {}
           }
           return;
         }
@@ -478,8 +494,10 @@ class GmailSync {
     _google.cancelPending();
   }
 
-  /// Clears local state and Vault records immediately, then best-effort evicts
-  /// only the Gmail access token without SDK-wide `signOut` or `disconnect`.
+  /// Clears local state and Vault records immediately (falling back to a
+  /// non-secret tombstone if deletion fails), then best-effort evicts only the
+  /// Gmail access token without SDK-wide `signOut` or `disconnect`. Throws a
+  /// generic [StateError] if Vault revocation cannot be persisted.
   Future<void> disconnect() async {
     final previous = _preview;
     _previewAuthEpoch++;
@@ -492,13 +510,18 @@ class GmailSync {
     _cancelOps();
     _google.cancelPending();
 
-    await _vaultOp(() async {
-      await _bestEffortDelete(previewKey);
-      await _bestEffortDelete(key);
+    final revoked = await _vaultOp(() async {
+      final previewCleared = await _purgeKey(previewKey);
+      final legacyCleared = await _purgeKey(key);
+      return previewCleared && legacyCleared;
     });
 
     if (previous != null && previous.accessToken.isNotEmpty) {
       await _google.clearToken(accountId: previous.accountId, accessToken: previous.accessToken);
+    }
+
+    if (!revoked) {
+      throw StateError('gmail disconnect failed');
     }
   }
 
@@ -714,7 +737,7 @@ class GmailSync {
   /// Legacy unread mail that came since the last check, newest Gmail lists first.
   Future<List<MailSummary>> recent() async {
     final legacyEpoch = _legacyEpoch;
-    final record = await _record(legacyEpoch);
+    final record = await _vaultOp(() => _record(legacyEpoch));
     if (legacyEpoch != _legacyEpoch) throw StateError('not connected');
     final token = record['token'];
     if (token is! String) throw StateError('not connected');
