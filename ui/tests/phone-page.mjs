@@ -6040,6 +6040,557 @@ export async function testPhonePage(browser, ok) {
       ok("assistant user bubbles stay clean and accessible across normal/small viewports, light/dark themes and all five locales",
         !bad.length, JSON.stringify(bad));
     });
+
+    await scene(ok, "Korean iOS app integration and read-only Gmail sheet is preview-first, explicit, honest, and safe", async () => {
+      const endpoint = "/api/assistant";
+      const appActions = new Set([
+        "takeAppInput", "pasteAppText", "runShortcut", "openApp",
+        "gmailConnect", "gmailDisconnect", "gmailInbox", "gmailRead",
+      ]);
+      const baseIos = {
+        direct: true,
+        providers: [{ id: "direct:claude", name: "Claude" }],
+        key: "ios-k1",
+        scope: "ios-scope-1",
+        agent: "direct:claude",
+        voice: null,
+        inCall: false,
+        hasCall: false,
+        name: "",
+        nameMax: 32,
+        maxTextBytes: 120,
+        automation: false,
+        appAccess: "ios",
+        gmail: "connected",
+        tools: [{
+          group: "comms",
+          tools: [{ wire: "shortcut_run", label: "tool.name.shortcut_run", tier: 3, available: true, on: false }],
+        }],
+        memories: 0,
+      };
+      const phone = await appPhone(browser, { bundle, viewport: { width: 390, height: 844 }, colorScheme: "dark", locale: "ko-KR" });
+      const { page, answer, sent } = phone;
+      const appReqs = async () => (await sent()).filter((m) => m.path === endpoint && appActions.has(m.body?.action));
+      const sendReqs = async () => (await sent()).filter((m) => m.path === endpoint && m.body?.action === "send");
+      const sheet = page.locator("dialog.work-sheet[open]");
+      try {
+        await answer("/api/status", 200, { name: "desk" });
+        await answer("/api/panes", 200, {
+          ...instructList(NOW, [running(12)], { canAnswer: true }),
+          workVersion: 2, mobileAccess: false, assistant: baseIos,
+        });
+        await page.locator('.work-nav button[data-tab="assistant"]').click();
+        await answer(endpoint, 200, { ...baseIos, page: { next: 0, events: [], status: "idle", skipped: false, live: "" } });
+
+        // 1. Visible '앱 연결' entry in + menu while keeping existing manual actions untouched.
+        await page.locator(".work-private .work-editor .work-icon").first().click();
+        const plusLabels = await sheet.locator("button.work-choice").allInnerTexts();
+        const hasConnectInPlus = plusLabels.some((label) => label.trim() === "앱 연결");
+        const [photoWord, todayWord, locationWord] = await Promise.all([
+          said(page, "assistant.photo"),
+          said(page, "assistant.today"),
+          said(page, "assistant.location"),
+        ]);
+        const keepsManual = plusLabels.some((label) => label.includes(photoWord)) &&
+          plusLabels.some((label) => label.includes(todayWord)) &&
+          plusLabels.some((label) => label.includes(locationWord));
+        ok("installed DIRECT iOS assistant + menu shows visible '앱 연결' entry and keeps manual photo/calendar/location actions",
+          hasConnectInPlus && keepsManual && (await appReqs()).length === 0, JSON.stringify(plusLabels));
+
+        // 2. Open App Connect while access is OFF: honest wording, no actions, one tap to switch, and Gmail unlink still allowed.
+        await sheet.locator('[data-app-action="open"]').click();
+        const offText = await sheet.innerText();
+        const offNoActions = (await sheet.locator('[data-app-action="takeAppInput"], [data-app-action="pasteAppText"], [data-app-action="openAppList"], [data-app-action="openShortcut"], [data-app-action="gmailInbox"]').count()) === 0;
+        const hasSwitchBtn = (await sheet.locator('[data-app-action="openAccess"]').count()) === 1;
+        const hasUnlinkOff = (await sheet.locator('[data-app-action="gmailDisconnect"]').count()) === 1;
+        ok("access-off sheet explains supported-actions scope honestly, runs zero calls, offers one-tap switch, and allows Gmail unlink while off",
+          offNoActions && hasSwitchBtn && hasUnlinkOff &&
+          offText.includes("지원하는 앱 동작") && offText.includes("비공개 데이터") &&
+          offText.includes("단축어") && (await appReqs()).length === 0, offText);
+
+        // Unlink Gmail while phone access is OFF.
+        await page.clock.runFor(400);
+        await sheet.locator('[data-app-action="gmailDisconnect"]').click();
+        await answer(endpoint, 200, { key: "ios-k1", gmail: "off" });
+        const afterUnlink = await appReqs();
+        ok("Gmail unlink succeeds even when phone access is off",
+          afterUnlink.length === 1 && JSON.stringify(afterUnlink[0].body) === '{"action":"gmailDisconnect","key":"ios-k1"}' &&
+          (await sheet.innerText()).includes(await said(page, "apps.gmailDisconnected")), JSON.stringify(afterUnlink));
+
+        // One-tap switch button opens phone access settings, which ALSO shows '앱 연결'.
+        await page.clock.runFor(400);
+        await sheet.locator('[data-app-action="openAccess"]').click();
+        const accessHasConnect = (await sheet.locator('[data-app-action="open"]').innerText()).trim() === "앱 연결";
+        await page.clock.runFor(400);
+        await sheet.getByRole("switch").click();
+        const iosOn = {
+          ...baseIos,
+          automation: true,
+          gmail: "off",
+          tools: [{
+            group: "comms",
+            tools: [{ wire: "shortcut_run", label: "tool.name.shortcut_run", tier: 3, available: true, on: true }],
+          }],
+        };
+        await answer(endpoint, 200, { ...iosOn, page: null });
+        ok("one-tap switch opens phone access settings with visible '앱 연결' entry and toggles automation on",
+          accessHasConnect && (await sheet.getByRole("switch").getAttribute("aria-checked")) === "true");
+
+        // 3. Re-enter App Connect while ON: test unconfigured Gmail first? First test Gmail off -> connect -> inbox -> hostile read!
+        await page.clock.runFor(400);
+        await sheet.locator('[data-app-action="open"]').click();
+        ok("opening App Connect while access is on makes zero automatic requests",
+          (await appReqs()).length === 1 && (await sheet.locator('[data-app-action="gmailConnect"]').count()) === 1);
+
+        // Connect Gmail manually -> does NOT auto-fetch inbox.
+        await page.clock.runFor(400);
+        await sheet.locator('[data-app-action="gmailConnect"]').click();
+        await answer(endpoint, 200, { key: "ios-k1", gmail: "connected" });
+        const afterConnect = await appReqs();
+        ok("explicit gmailConnect updates state without auto-loading inbox",
+          afterConnect.length === 2 && JSON.stringify(afterConnect[1].body) === '{"action":"gmailConnect","key":"ios-k1"}' &&
+          (await sheet.locator('[data-app-action="gmailInbox"]').count()) === 1);
+
+        // Explicit gmailInbox: first test empty + retry, then hostile subjects/senders + hostile multiline body + UTF-8 8000 truncation.
+        await page.clock.runFor(400);
+        await sheet.locator('[data-app-action="gmailInbox"]').click();
+        await answer(endpoint, 200, { key: "ios-k1", messages: [] });
+        const emptyInboxStatus = await sheet.locator('[data-app-status="empty"]').innerText();
+        await page.clock.runFor(400);
+        await sheet.locator('[data-app-action="retry"]').click();
+        const hostileSubject = '<img src=x onerror="window.__xssMail=1">회의 안내';
+        const hostileFrom = 'sender@example.com <script>window.__xssFrom=1</script>';
+        await answer(endpoint, 200, {
+          key: "ios-k1",
+          messages: [
+            { id: "m-hostile", from: hostileFrom, subject: hostileSubject, date: "12/18" },
+            { id: "m-long", from: "alerts@example.com", subject: "긴 메일", date: "12/18" },
+          ],
+        });
+        const inboxCheck = await sheet.evaluate(() => ({
+          injected: document.querySelectorAll("dialog.work-sheet img, dialog.work-sheet script").length,
+          text: document.querySelector('[data-app-inbox="list"]')?.innerText ?? "",
+          xss: Boolean(window.__xssMail || window.__xssFrom),
+        }));
+        ok("gmailInbox handles empty+retry and renders hostile subject/sender as literal text with zero injected elements",
+          emptyInboxStatus.includes(await said(page, "apps.gmailEmpty")) &&
+          inboxCheck.injected === 0 && !inboxCheck.xss &&
+          inboxCheck.text.includes(hostileSubject) && inboxCheck.text.includes(hostileFrom),
+          JSON.stringify({ emptyInboxStatus, inboxCheck }));
+
+        // Tap long mail -> verify UTF-8 <= 8000 byte truncation without splitting multibyte characters.
+        await page.clock.runFor(400);
+        await sheet.locator('[data-mail-id="m-long"]').click();
+        const bigBody = "가나다라".repeat(800); // 9600 UTF-8 bytes
+        await answer(endpoint, 200, { key: "ios-k1", text: bigBody });
+        const longCheck = await sheet.evaluate(() => {
+          const text = document.querySelector('[data-app-preview="text"]')?.textContent ?? "";
+          return {
+            bytes: new TextEncoder().encode(text).length,
+            hasReplacement: text.includes("\uFFFD"),
+            sheetText: document.querySelector("dialog.work-sheet")?.innerText ?? "",
+          };
+        });
+        ok("gmailRead enforces 8000-byte UTF-8 preview cap cleanly without splitting multibyte chars",
+          longCheck.bytes > 0 && longCheck.bytes <= 8000 && !longCheck.hasReplacement &&
+          longCheck.sheetText.includes(await said(page, "apps.gmailTruncated")), JSON.stringify(longCheck));
+
+        // Go back to inbox, tap hostile multiline mail -> verify literal text, target AI revealed, and safe draft import.
+        await page.clock.runFor(400);
+        await sheet.locator('[data-app-action="back"]').click();
+        await page.clock.runFor(400);
+        await sheet.locator('[data-mail-id="m-hostile"]').click();
+        const hostileBody = '첫 줄 <script>window.__xssBody=1</script>\r\n둘째 줄\t<img src=x onerror=alert(1)>\u202e끝';
+        await answer(endpoint, 200, { key: "ios-k1", text: hostileBody });
+        const previewState = await sheet.evaluate(() => ({
+          preText: document.querySelector('[data-app-preview="text"]')?.textContent ?? "",
+          injected: document.querySelectorAll('[data-app-preview="text"] script, [data-app-preview="text"] img').length,
+          xss: Boolean(window.__xssBody),
+          sheetText: document.querySelector("dialog.work-sheet")?.innerText ?? "",
+        }));
+        ok("hostile Gmail body renders as legible literal multiline plain text, reveals target AI, and runs zero scripts",
+          previewState.injected === 0 && !previewState.xss &&
+          previewState.preText.includes('<script>window.__xssBody=1</script>\n둘째 줄\t<img src=x onerror=alert(1)>') &&
+          previewState.sheetText.includes("Claude") &&
+          previewState.sheetText.includes(await said(page, "apps.gmailPreviewNote")), JSON.stringify(previewState));
+
+        // Cancel preview leaves draft empty and sends nothing.
+        await page.clock.runFor(400);
+        await sheet.locator('[data-app-action="cancelPreview"]').click();
+        ok("canceling preview leaves draft untouched and never auto-sends",
+          (await page.locator(".work-private .work-editor .work-entry").inputValue()) === "" &&
+          (await sendReqs()).length === 0);
+
+        // 4. Typed draft retained + pasteAppText multiline/ctrl normalization + byte limit guard.
+        const editor = page.locator(".work-private .work-editor .work-entry");
+        await editor.fill("기존 메모:");
+        await page.locator(".work-private .work-editor .work-icon").first().click();
+        await sheet.locator('[data-app-action="open"]').click();
+        await page.clock.runFor(400);
+        await sheet.locator('[data-app-action="pasteAppText"]').click();
+        await answer(endpoint, 200, { key: "ios-k1", text: "가".repeat(60) }); // > 120 maxTextBytes with existing draft
+        await page.clock.runFor(400);
+        await sheet.locator('[data-app-action="addToDraft"]').click();
+        const overLimitErr = await sheet.locator('[data-error="true"]').innerText();
+        const keptDraftAfterOver = await editor.inputValue();
+        ok("over-limit imported text shows byte error and never replaces original typed draft",
+          overLimitErr.includes("120") && keptDraftAfterOver === "기존 메모:" && (await sendReqs()).length === 0,
+          JSON.stringify({ overLimitErr, keptDraftAfterOver }));
+
+        // Now paste a valid multiline + tab + bidi text and add to draft.
+        await page.clock.runFor(400);
+        await sheet.locator('[data-app-action="back"]').click();
+        await page.clock.runFor(400);
+        await sheet.locator('[data-app-action="pasteAppText"]').click();
+        await answer(endpoint, 200, { key: "ios-k1", text: "안건 1\r\n안건 2\t확인\u202e!" });
+        await page.clock.runFor(400);
+        await sheet.locator('[data-app-action="addToDraft"]').click();
+        const mergedDraft = await editor.inputValue();
+        const ctrlFree = !/[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]/u.test(mergedDraft);
+        ok("Add to draft normalizes newlines/tabs/bidi controls, retains original draft, and never auto-sends",
+          mergedDraft === "기존 메모: 안건 1 안건 2 확인!" && ctrlFree && (await sendReqs()).length === 0,
+          JSON.stringify({ mergedDraft, ctrlFree }));
+
+        // 5. takeAppInput photo preview -> add to draft (keeps typed draft) -> second photo never overwrites attached photo.
+        await page.locator(".work-private .work-editor .work-icon").first().click();
+        await sheet.locator('[data-app-action="open"]').click();
+        await page.clock.runFor(400);
+        await sheet.locator('[data-app-action="takeAppInput"]').click();
+        await answer(endpoint, 200, { key: "ios-k1", photo: "/9j/AAAA" });
+        const photoPreviewShown = await sheet.locator('[data-app-preview="photo"] img').evaluate((img) =>
+          img.src === "data:image/jpeg;base64,/9j/AAAA");
+        await page.clock.runFor(400);
+        await sheet.locator('[data-app-action="addToDraft"]').click();
+        const draftAfterPhoto = await editor.inputValue();
+        const attachedSrc1 = await page.locator(".work-private .work-attachment img").getAttribute("src");
+        ok("takeAppInput photo preview attaches photo while keeping typed draft and never auto-sending",
+          photoPreviewShown && draftAfterPhoto === "기존 메모: 안건 1 안건 2 확인!" &&
+          attachedSrc1 === "data:image/jpeg;base64,/9j/AAAA" && (await sendReqs()).length === 0);
+
+        // Attempt a second photo import while first photo is attached -> blocked, never overwrites.
+        await page.locator(".work-private .work-editor .work-icon").first().click();
+        await sheet.locator('[data-app-action="open"]').click();
+        await page.clock.runFor(400);
+        await sheet.locator('[data-app-action="takeAppInput"]').click();
+        await answer(endpoint, 200, { key: "ios-k1", photo: "/9j/BBBB" });
+        const secondDisabled = await sheet.locator('[data-app-action="addToDraft"]').isDisabled();
+        const secondNotice = await sheet.innerText();
+        await sheet.locator('[data-app-action="cancelPreview"]').click();
+        const attachedSrcStill1 = await page.locator(".work-private .work-attachment img").getAttribute("src");
+        ok("photo preview refuses to overwrite an already-attached photo",
+          secondDisabled && secondNotice.includes(await said(page, "apps.photoExists")) &&
+          attachedSrcStill1 === "data:image/jpeg;base64,/9j/AAAA");
+
+        // 6. Supported App List sub-view (separate tap) on iOS: all 17 apps + opened app / opened web + unavailable/cancel.
+        await page.locator(".work-private .work-editor .work-icon").first().click();
+        await sheet.locator('[data-app-action="open"]').click();
+        const mainHasGrid = (await sheet.locator('[data-app-list]').count()) === 0;
+        await page.clock.runFor(400);
+        await sheet.locator('[data-app-action="openAppList"]').click();
+        const iosAppIds = await sheet.locator("[data-app-id]").evaluateAll((els) => els.map((el) => el.dataset.appId));
+        const expectedIosIds = [
+          "baemin", "coupangeats", "kakaot", "nmap", "kakaomap", "applemaps",
+          "kakaotalk", "shortcuts", "youtube", "spotify",
+          "gmail", "googlemaps", "whatsapp", "telegram", "instagram", "naver", "netflix",
+        ];
+        await page.clock.runFor(400);
+        await sheet.locator('[data-app-id="googlemaps"]').click();
+        await answer(endpoint, 200, { key: "ios-k1", opened: true, web: true });
+        const openedWebText = await sheet.locator('[data-app-status="ok"]').innerText();
+        await page.clock.runFor(400);
+        await sheet.locator('[data-app-id="gmail"]').click();
+        await answer(endpoint, 200, { key: "ios-k1", opened: true, web: false });
+        const openedAppText = await sheet.locator('[data-app-status="ok"]').innerText();
+        await page.clock.runFor(400);
+        await sheet.locator('[data-app-id="netflix"]').click();
+        await answer(endpoint, 503, { error: "unavailable" });
+        const unavailText = await sheet.locator('[data-app-status="unavailable"]').innerText();
+        ok("iOS app list opens on separate tap with all 17 fixed IDs, distinguishes app/web/unavailable",
+          mainHasGrid && JSON.stringify(iosAppIds) === JSON.stringify(expectedIosIds) &&
+          openedWebText.includes("Google 지도") && openedWebText.includes("웹") &&
+          openedAppText.includes("Gmail") && unavailText.includes(await said(page, "apps.unavailable")),
+          JSON.stringify({ iosAppIds, openedWebText, openedAppText, unavailText }));
+
+        // 7. iOS Shortcut runner: Enter never runs/sends, explicit confirm required on exact typed name, edit resets confirm.
+        await page.clock.runFor(400);
+        await sheet.locator('[data-app-action="openShortcut"]').click();
+        const shortcutField = sheet.locator('[data-app-field="shortcutName"]');
+        const beforeShortcut = (await appReqs()).length;
+        await shortcutField.fill("Open Slack");
+        await shortcutField.press("Enter");
+        const afterEnter = (await appReqs()).length;
+        await page.clock.runFor(400);
+        await sheet.locator('[data-app-action="shortcutReview"]').click();
+        const confirmName = await sheet.locator('[data-app-shortcut-name]').innerText();
+        const afterReview = (await appReqs()).length;
+        // Editing the name clears confirmation.
+        await shortcutField.fill("Open Notion");
+        const clearedOnEdit = (await sheet.locator('[data-app-confirm="shortcut"]').count()) === 0;
+        await page.clock.runFor(400);
+        await sheet.locator('[data-app-action="shortcutReview"]').click();
+        await page.clock.runFor(400);
+        await sheet.locator('[data-app-action="shortcutConfirm"]').click();
+        await answer(endpoint, 200, { key: "ios-k1", opened: true });
+        const shortcutReqs = (await appReqs()).filter((m) => m.body?.action === "runShortcut");
+        const shortcutStatus = await sheet.locator('[data-app-status="ok"]').innerText();
+        ok("iOS runShortcut ignores Enter, requires explicit confirmation on exact typed name, resets on edit, and executes once",
+          afterEnter === beforeShortcut && afterReview === beforeShortcut &&
+          confirmName === "Open Slack" && clearedOnEdit &&
+          shortcutReqs.length === 1 && JSON.stringify(shortcutReqs[0].body) === '{"action":"runShortcut","key":"ios-k1","name":"Open Notion"}' &&
+          shortcutStatus.includes("Open Notion") && (await sendReqs()).length === 0,
+          JSON.stringify({ shortcutReqs, shortcutStatus, clearedOnEdit }));
+
+        // 8. Existing model shortcut_run confirmation card stays intact, and unconfigured Gmail shows publisher notice without client fields.
+        await page.keyboard.press("Escape");
+        await page.locator("dialog.work-sheet").waitFor({ state: "detached" });
+        await page.locator(".work-private .work-send").click();
+        await answer(endpoint, 200, { ...iosOn, key: "ios-k2" });
+        await answer(endpoint, 200, {
+          ...iosOn,
+          key: "ios-k2",
+          gmail: "unconfigured",
+          page: {
+            next: 1,
+            events: [{ role: "user", text: "기존 메모: 안건 1 안건 2 확인!" }],
+            status: "asking",
+            skipped: false,
+            live: "",
+            pendingAction: {
+              actionId: "sc-1",
+              tool: "shortcut_run",
+              label: "tool.name.shortcut_run",
+              target: "Open Notion",
+              reason: "앱 열기",
+            },
+          },
+        });
+        const askText = await page.locator('.work-ask[data-tool="shortcut_run"]').innerText();
+        // Also verify unconfigured Gmail shows publisher registration notice and zero client input fields.
+        await page.locator(".work-private .work-editor .work-icon").first().click();
+        await sheet.locator('[data-app-action="open"]').click();
+        await page.clock.runFor(400);
+        // Sync unconfigured gmail via /api/panes poll
+        await page.clock.runFor(15_000);
+        await answer("/api/panes", 200, {
+          ...instructList(NOW, [running(12)], { canAnswer: true }),
+          workVersion: 2,
+          mobileAccess: false,
+          assistant: { ...iosOn, key: "ios-k2", gmail: "unconfigured" },
+        });
+        const unconfText = await sheet.locator('[data-app-gmail="unconfigured"]').innerText();
+        const unconfInputs = await sheet.locator('[data-app-gmail="unconfigured"] input, [data-app-gmail="unconfigured"] textarea, [data-app-gmail="unconfigured"] button').count();
+        ok("existing model shortcut_run card stays intact and unconfigured Gmail requires publisher registration with zero client fields",
+          askText.includes(await said(page, "tool.name.shortcut_run")) &&
+          unconfText.includes(await said(page, "apps.gmailUnconfigured")) &&
+          unconfInputs === 0 && !phone.faults.length, JSON.stringify({ askText, unconfText, unconfInputs, faults: phone.faults }));
+      } finally { await phone.close(); }
+    });
+
+    await scene(ok, "Android app connect, PC/missing gating, Settings-tab safe route, revocation/dismiss/stale races, and no auto-send", async () => {
+      const endpoint = "/api/assistant";
+      const appActions = new Set([
+        "takeAppInput", "pasteAppText", "runShortcut", "openApp",
+        "gmailConnect", "gmailDisconnect", "gmailInbox", "gmailRead",
+      ]);
+
+      // 1. PC assistant (direct: false) and missing appAccess hide '앱 연결' completely.
+      for (const variant of [
+        { label: "PC assistant", assistant: { direct: false, providers: [{ id: "claude", name: "Claude" }], key: "pc-1", scope: "pc-s", agent: "claude", automation: true, appAccess: "ios", gmail: "connected" } },
+        { label: "missing appAccess", assistant: { direct: true, providers: [{ id: "direct:claude", name: "Claude" }], key: "na-1", scope: "na-s", agent: "direct:claude", automation: true } },
+      ]) {
+        const phone = await appPhone(browser, { bundle, viewport: { width: 390, height: 844 }, colorScheme: "dark", locale: "ko-KR" });
+        const { page, answer, sent } = phone;
+        try {
+          await answer("/api/status", 200, { name: "desk" });
+          await answer("/api/panes", 200, { ...listOf(NOW, false, []), workVersion: 2, mobileAccess: true, assistant: variant.assistant });
+          await page.locator('.work-nav button[data-tab="assistant"]').click();
+          await answer(endpoint, 200, { ...variant.assistant, page: { next: 0, events: [], status: "idle", skipped: false, live: "" } });
+          await page.locator(".work-private .work-editor .work-icon").first().click();
+          const plusCount = await page.locator('dialog.work-sheet[open] [data-app-action="open"]').count();
+          await page.keyboard.press("Escape");
+          await page.locator("dialog.work-sheet").waitFor({ state: "detached" });
+          await page.locator(`.work-chat-head button[aria-label="${await said(page, "device.settings")}"]`).click();
+          const settingsCount = await page.locator('dialog.work-sheet[open] [data-app-action="open"]').count();
+          const leaked = (await sent()).filter((m) => m.path === endpoint && appActions.has(m.body?.action));
+          ok(`'앱 연결' stays hidden on ${variant.label} with zero app requests`,
+            plusCount === 0 && settingsCount === 0 && leaked.length === 0 && !phone.faults.length);
+        } finally { await phone.close(); }
+      }
+
+      // 2. Korean Android flow + Settings-tab safe route + navigation/swipe no auto-send + stale/dismiss/revoke races.
+      const baseAndroid = {
+        direct: true,
+        providers: [{ id: "direct:claude", name: "Claude" }],
+        key: "and-k1",
+        scope: "and-scope-1",
+        agent: "direct:claude",
+        voice: null,
+        inCall: false,
+        hasCall: false,
+        name: "",
+        nameMax: 32,
+        maxTextBytes: 16384,
+        automation: true,
+        appAccess: "android",
+        gmail: "connected",
+        tools: [],
+        memories: 0,
+      };
+      const phone = await appPhone(browser, { bundle, viewport: { width: 390, height: 844 }, colorScheme: "light", locale: "ko-KR" });
+      const { page, answer, sent } = phone;
+      const sheet = page.locator("dialog.work-sheet[open]");
+      const sendReqs = async () => (await sent()).filter((m) => m.path === endpoint && m.body?.action === "send");
+      try {
+        await answer("/api/status", 200, { name: "desk" });
+        await answer("/api/panes", 200, { ...listOf(NOW, false, []), workVersion: 2, mobileAccess: false, assistant: baseAndroid });
+        await page.locator('.work-nav button[data-tab="assistant"]').click();
+        await answer(endpoint, 200, { ...baseAndroid, page: { next: 0, events: [], status: "idle", skipped: false, live: "" } });
+
+        // Type an existing draft on Assistant, blur keyboard, then switch to Settings tab (assistant hidden, editor === null).
+        const androidEditor = page.locator(".work-private .work-editor .work-entry");
+        await androidEditor.fill("기존 초안");
+        await androidEditor.blur();
+        await page.locator('.work-nav button[data-tab="settings"]').click();
+        await page.locator('[data-setting="assistant-access"]').click();
+        await sheet.locator('[data-app-action="open"]').click();
+        const androidMainText = await sheet.innerText();
+        const noShortcutBtn = (await sheet.locator('[data-app-action="openShortcut"]').count()) === 0;
+        // Check Android app list omits `shortcuts` (16 apps).
+        await page.clock.runFor(400);
+        await sheet.locator('[data-app-action="openAppList"]').click();
+        const androidAppIds = await sheet.locator("[data-app-id]").evaluateAll((els) => els.map((el) => el.dataset.appId));
+        ok("Android sheet explains sharing one item, omits runShortcut, and skips shortcuts in the 16-app list",
+          androidMainText.includes("공유") && noShortcutBtn &&
+          androidAppIds.length === 16 && !androidAppIds.includes("shortcuts") && androidAppIds.includes("gmail"),
+          JSON.stringify({ noShortcutBtn, androidAppIds }));
+
+        // Still opened from Settings (assistant hidden): takeAppInput multiline text -> safe route to Assistant without auto-send!
+        await page.clock.runFor(400);
+        await sheet.locator('[data-app-action="back"]').click();
+        await page.clock.runFor(400);
+        await sheet.locator('[data-app-action="takeAppInput"]').click();
+        await answer(endpoint, 200, { key: "and-k1", text: "공유 첫줄\n공유 둘째줄\t메모" });
+        const routeBtnLabel = await sheet.locator('[data-app-action="addToDraft"]').innerText();
+        await page.clock.runFor(400);
+        await sheet.locator('[data-app-action="addToDraft"]').click();
+        await answer(endpoint, 200, { ...baseAndroid, page: { next: 0, events: [], status: "idle", skipped: false, live: "" } });
+        const afterRouteView = await page.evaluate(() => document.body.dataset.view);
+        const afterRouteDraft = await page.locator(".work-private .work-editor .work-entry").inputValue();
+        // Blur editor (keyboard fold hides .work-nav while composer is focused), then navigate away and back.
+        await page.locator(".work-private .work-editor .work-entry").blur();
+        await page.locator('.work-nav button[data-tab="settings"]').click();
+        await page.locator('.work-nav button[data-tab="assistant"]').click();
+        await answer(endpoint, 200, { ...baseAndroid, page: { next: 0, events: [], status: "idle", skipped: false, live: "" } });
+        ok("opened from Settings safely routes to Assistant to import multiline text, preserves prior draft, and never auto-sends on import or navigation",
+          routeBtnLabel.includes(await said(page, "apps.openAssistantAdd")) &&
+          afterRouteView === "assistant" && afterRouteDraft === "기존 초안 공유 첫줄 공유 둘째줄 메모" &&
+          (await sendReqs()).length === 0, JSON.stringify({ routeBtnLabel, afterRouteView, afterRouteDraft }));
+
+        // Race 1: Stale key reply is rejected and never displayed.
+        await page.locator(".work-private .work-editor .work-icon").first().click();
+        await sheet.locator('[data-app-action="open"]').click();
+        await page.clock.runFor(400);
+        await sheet.locator('[data-app-action="pasteAppText"]').click();
+        await answer(endpoint, 200, { key: "stale-old-key", text: "SECRET_STALE_TEXT" });
+        const staleText = await sheet.innerText();
+        ok("stale key response is rejected and never leaks secret text",
+          !staleText.includes("SECRET_STALE_TEXT") &&
+          (await sheet.locator('[data-app-status="stale"]').count()) === 1);
+
+        // Race 2: Dialog dismissed while takeAppInput is in flight -> late response dropped and never leaks on reopen.
+        await page.clock.runFor(400);
+        await sheet.locator('[data-app-action="takeAppInput"]').click();
+        await page.keyboard.press("Escape");
+        await page.locator("dialog.work-sheet").waitFor({ state: "detached" });
+        await answer(endpoint, 200, { key: "and-k1", text: "DISMISSED_LEAK" });
+        await page.locator(".work-private .work-editor .work-icon").first().click();
+        await sheet.locator('[data-app-action="open"]').click();
+        const reopenedText = await sheet.innerText();
+        ok("in-flight response arriving after dialog dismissal is dropped and never leaks into reopened sheet",
+          !reopenedText.includes("DISMISSED_LEAK") &&
+          (await sheet.locator('[data-app-preview]').count()) === 0);
+
+        // Race 3: Revoke access via sync while gmailInbox is in flight -> dropped, access-off shown; removing appAccess dismisses sheet.
+        await page.clock.runFor(400);
+        await sheet.locator('[data-app-action="gmailInbox"]').click();
+        await page.clock.runFor(15_000);
+        await answer("/api/panes", 200, {
+          ...listOf(NOW, false, []),
+          workVersion: 2,
+          mobileAccess: false,
+          assistant: { ...baseAndroid, automation: false },
+        });
+        await answer(endpoint, 200, {
+          key: "and-k1",
+          messages: [{ id: "m-rev", from: "a@example.com", subject: "REVOKED_SECRET", date: "12/18" }],
+        });
+        const afterRevokeText = await sheet.innerText();
+        const revokedOff = (await sheet.locator('[data-app-access="off"]').count()) === 1;
+        // Now remove appAccess via sync -> dialog is dismissed immediately.
+        await page.clock.runFor(15_000);
+        await answer("/api/panes", 200, {
+          ...listOf(NOW, false, []),
+          workVersion: 2,
+          mobileAccess: false,
+          assistant: { ...baseAndroid, automation: false, appAccess: undefined },
+        });
+        const dismissedAfterRemoval = (await page.locator("dialog.work-sheet[open]").count()) === 0;
+        ok("revoking access drops in-flight Gmail response and shows access-off; removing appAccess dismisses the dialog",
+          revokedOff && !afterRevokeText.includes("REVOKED_SECRET") && dismissedAfterRemoval &&
+          (await sendReqs()).length === 0 && !phone.faults.length,
+          JSON.stringify({ revokedOff, dismissedAfterRemoval, faults: phone.faults }));
+      } finally { await phone.close(); }
+    });
+
+    await scene(ok, "App Connect sheet fits 320px dark and light across all five locales with 44px targets and zero overflow", async () => {
+      const endpoint = "/api/assistant";
+      const assistant = {
+        direct: true,
+        providers: [{ id: "direct:claude", name: "Claude" }],
+        key: "loc-k1",
+        scope: "loc-s1",
+        agent: "direct:claude",
+        automation: true,
+        appAccess: "ios",
+        gmail: "connected",
+        tools: [],
+      };
+      const cases = [
+        { locale: "ko-KR", colorScheme: "dark", expectConnect: "앱 연결" },
+        { locale: "en-US", colorScheme: "light", expectConnect: "Connect apps" },
+        { locale: "ja-JP", colorScheme: "dark", expectConnect: "アプリ連携" },
+        { locale: "zh-CN", colorScheme: "light", expectConnect: "连接应用" },
+        { locale: "es-ES", colorScheme: "dark", expectConnect: "Conectar apps" },
+      ];
+      const bad = [];
+      for (const cfg of cases) {
+        const phone = await appPhone(browser, { bundle, viewport: { width: 320, height: 640 }, ...cfg });
+        const { page, answer } = phone;
+        try {
+          await answer("/api/status", 200, { name: "desk" });
+          await answer("/api/panes", 200, { ...listOf(NOW, false, []), workVersion: 2, mobileAccess: false, assistant });
+          await page.locator('.work-nav button[data-tab="assistant"]').click();
+          await answer(endpoint, 200, { ...assistant, page: { next: 0, events: [], status: "idle", skipped: false, live: "" } });
+          await page.locator(".work-private .work-editor .work-icon").first().click();
+          const connectBtn = page.locator('dialog.work-sheet[open] [data-app-action="open"]');
+          const connectLabel = (await connectBtn.innerText()).trim();
+          await connectBtn.click();
+          const mainSmall = await smallControls(page);
+          const mainSideways = await sideways(page);
+          await page.clock.runFor(400);
+          await page.locator('dialog.work-sheet[open] [data-app-action="openAppList"]').click();
+          const listSmall = await smallControls(page);
+          const listSideways = await sideways(page);
+          const appCount = await page.locator('dialog.work-sheet[open] [data-app-id]').count();
+          if (connectLabel !== cfg.expectConnect || appCount !== 17 ||
+              mainSmall.length || mainSideways || listSmall.length || listSideways || phone.faults.length) {
+            bad.push({ ...cfg, connectLabel, appCount, mainSmall, mainSideways, listSmall, listSideways, faults: phone.faults });
+          }
+        } finally { await phone.close(); }
+      }
+      ok("App Connect main sheet and 17-app list render cleanly at 320px dark/light in all five locales",
+        !bad.length, JSON.stringify(bad));
+    });
   } finally {
     await rm(bundle, { recursive: true, force: true });
   }
