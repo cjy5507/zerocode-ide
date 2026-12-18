@@ -144,7 +144,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     pause(true);
     dismissToast?.();
     visible = false;
-    root = log = sticky = note = caption = editor = send = mic = talk = callView = optionsPill = title = null;
+    root = log = sticky = note = caption = editor = send = mic = talk = callView = optionsPill = title = attachment = null;
   }
 
   function clear() {
@@ -1467,5 +1467,11 @@ self.phoneAssistant = function phoneAssistant(context) {
     }
   }
 
-  return { open, hide, sync, pause, resume, reset, inCall: () => !!binding?.inCall };
+  return {
+    open, hide, sync, pause, resume, reset,
+    inCall: () => !!binding?.inCall,
+    canAccess: () => !!(device && chosen()),
+    openAccess: () => { if (device && chosen()) access(); },
+    isAutomated: () => automated(),
+  };
 };
