@@ -2617,7 +2617,8 @@ fn unix_date_ordinal(secs: i64) -> u64 {
 /// The reasoning-tier suffixes the Antigravity registry folds into a model id,
 /// longest first so `-extra-low` is not read as `-low` and `-xhigh` not as
 /// `-high`.
-const ANTIGRAVITY_TIERS: [(&str, &str); 7] = [
+const ANTIGRAVITY_TIERS: [(&str, &str); 8] = [
+    ("-extra-high", "xhigh"),
     ("-extra-low", "extra-low"),
     ("-tiered", "tiered"),
     ("-medium", "medium"),
@@ -2627,19 +2628,19 @@ const ANTIGRAVITY_TIERS: [(&str, &str); 7] = [
     ("-max", "max"),
 ];
 
-/// `gemini-3.7-flash-tiered` → `("tiered", "gemini-3.7-flash")`. Only a
-/// versioned Gemini id qualifies: the registry's unversioned agent aliases
-/// (`gemini-pro-agent`, `gemini-3-flash-agent`) and its non-Google rows are
-/// not releases a selection id can be folded from.
+/// A Gemini release may start with a name or a version. An agent id is
+/// only a wire alias: its display label must name the release it serves.
+fn is_gemini_release(id: &str) -> bool {
+    !id.ends_with("-agent") && id.strip_prefix("gemini-").is_some_and(|rest| {
+        rest.split(['-', '.']).all(|word| !word.is_empty() && word.bytes().all(|b| b.is_ascii_alphanumeric()))
+    })
+}
+
 fn split_antigravity_tier(lower: &str) -> Option<(&'static str, String)> {
-    let rest = lower.strip_prefix("gemini-")?;
-    if !rest.chars().next().is_some_and(|first| first.is_ascii_digit()) {
-        return None;
-    }
     ANTIGRAVITY_TIERS.iter().find_map(|(suffix, tier)| {
         lower
             .strip_suffix(suffix)
-            .filter(|base| base.len() > "gemini-".len())
+            .filter(|base| is_gemini_release(base))
             .map(|base| (*tier, base.to_string()))
     })
 }
@@ -2648,47 +2649,31 @@ fn split_antigravity_tier(lower: &str) -> Option<(&'static str, String)> {
 /// A label is the only place the registry spells the rung of an id that
 /// carries none in itself: `gemini-pro-agent` is `Gemini 3.1 Pro (High)`.
 const ANTIGRAVITY_TIER_LABELS: [(&str, &str); 7] = [
-    ("(Extra High)", "xhigh"),
-    ("(Extra Low)", "low"),
-    ("(Xhigh)", "xhigh"),
-    ("(Medium)", "medium"),
-    ("(High)", "high"),
-    ("(Low)", "low"),
-    ("(Max)", "max"),
+    ("Extra High", "xhigh"),
+    ("Extra Low", "low"),
+    ("XHigh", "xhigh"),
+    ("Medium", "medium"),
+    ("High", "high"),
+    ("Low", "low"),
+    ("Max", "max"),
 ];
 
-/// `Gemini 3.6 Flash (High)` → `Gemini 3.6 Flash`.
-fn strip_tier_label(name: &str) -> String {
+/// The same case-insensitive suffix determines both the visible name and
+/// the effort of a wire id with no tier of its own.
+fn split_tier_label(name: &str) -> (&str, Option<&'static str>) {
     let trimmed = name.trim();
-    ANTIGRAVITY_TIER_LABELS
-        .iter()
-        .find_map(|(label, _)| trimmed.strip_suffix(label))
-        .unwrap_or(trimmed)
-        .trim()
-        .to_string()
+    let Some((base, suffix)) = trimmed.strip_suffix(')').and_then(|text| text.rsplit_once('(')) else {
+        return (trimmed, None);
+    };
+    ANTIGRAVITY_TIER_LABELS.iter()
+        .find(|(label, _)| label.eq_ignore_ascii_case(suffix))
+        .map_or((trimmed, None), |(_, rung)| (base.trim_end(), Some(*rung)))
 }
 
-/// `Gemini 3.1 Pro (High)` → `("Gemini 3.1 Pro", "high")`.
-fn split_tier_label(name: &str) -> Option<(String, &'static str)> {
-    let trimmed = name.trim();
-    ANTIGRAVITY_TIER_LABELS.iter().find_map(|(label, rung)| {
-        trimmed
-            .strip_suffix(label)
-            .map(str::trim)
-            .filter(|base| !base.is_empty())
-            .map(|base| (base.to_string(), *rung))
-    })
-}
-
-/// A release id spelled from its registry name: `Gemini 3.5 Pro` →
-/// `gemini-3.5-pro`. Only a versioned Gemini name qualifies, as for a tiered
-/// id.
+/// A release id spelled from its registry name.
 fn release_id_from_name(name: &str) -> Option<String> {
     let id = name.split_whitespace().collect::<Vec<_>>().join("-").to_ascii_lowercase();
-    let versioned = id
-        .strip_prefix("gemini-")
-        .is_some_and(|rest| rest.starts_with(|first: char| first.is_ascii_digit()));
-    (versioned && id.chars().all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-'))).then_some(id)
+    is_gemini_release(&id).then_some(id)
 }
 
 /// One release's tier rungs: `tier` → (wire id, its registry entry).
@@ -2724,12 +2709,11 @@ impl<'a> Release<'a> {
     }
 
     /// The registry's name for the release, without a tier label.
-    fn name(&self) -> String {
+    fn name(&self) -> Option<&str> {
         self.entries()
             .filter_map(|(_, entry)| entry.get("displayName").and_then(Value::as_str))
-            .map(strip_tier_label)
+            .map(|name| split_tier_label(name).0)
             .find(|name| !name.is_empty())
-            .unwrap_or_else(|| api::display_name_from_id(api::ProviderKind::Google, &self.id))
     }
 
     /// The wire map an effort resolves through: the tiered ids' rungs, a
@@ -2800,38 +2784,46 @@ fn registry_row(id: String, display_name: String, entry: &Value, wire: Value, so
 /// resolves an effort through. An id with no tier of its own joins the
 /// release its display label names, on the rung the label names
 /// (`gemini-pro-agent`, `Gemini 3.1 Pro (High)`, is 3.1 Pro's high), or
-/// founds that release when no tiered id did. An untiered id the shipped
-/// catalog carries is served under its own name.
+/// founds that release when no tiered id did. A public, untiered Gemini id
+/// stands on its own unless it is an alias for a shipped release.
 #[must_use]
 pub fn antigravity_rows(document: &Value, source: &str) -> Vec<DiscoveredModel> {
     let Some(models) = document.get("models").and_then(Value::as_object) else {
         return Vec::new();
     };
     let shipped = shipped_canonicals("google");
+    let known = |id: &str| shipped.iter().any(|shipped| shipped.eq_ignore_ascii_case(id));
     let mut releases: Vec<Release<'_>> = Vec::new();
-    let mut labelled: Vec<(&String, &Value, String, &'static str)> = Vec::new();
-    let mut own_names: Vec<(&String, &Value)> = Vec::new();
+    let mut labelled = Vec::new();
+    let mut own_names = Vec::new();
     for (wire_id, entry) in models {
         let foreign = entry
             .get("modelProvider")
             .and_then(Value::as_str)
             .is_some_and(|provider| provider != "MODEL_PROVIDER_GOOGLE");
-        if foreign {
+        if foreign || entry.get("isInternal").and_then(Value::as_bool) == Some(true) {
             continue;
         }
         let lower = wire_id.to_ascii_lowercase();
+        if lower.starts_with("chat_") || lower.starts_with("tab_") || lower.starts_with("rev") {
+            continue;
+        }
+        let (name, label) = split_tier_label(entry.get("displayName").and_then(Value::as_str).unwrap_or_default());
         if let Some((tier, base)) = split_antigravity_tier(&lower) {
             let at = Release::at(&mut releases, base);
             releases[at].tiers.entry(tier).or_insert((wire_id.clone(), entry));
-        } else if let Some((name, rung)) = entry.get("displayName").and_then(Value::as_str).and_then(split_tier_label) {
+        } else if let Some(rung) = label {
             labelled.push((wire_id, entry, name, rung));
-        } else if shipped.iter().any(|id| id.eq_ignore_ascii_case(&lower)) {
-            own_names.push((wire_id, entry));
+        } else if known(&lower) || (is_gemini_release(&lower)
+            && !name.is_empty()
+            && !release_id_from_name(name).is_some_and(|id| known(&id)))
+        {
+            own_names.push((wire_id, entry, name));
         }
     }
     for (wire_id, entry, name, rung) in labelled {
-        let named = releases.iter().position(|release| release.name().eq_ignore_ascii_case(&name));
-        let Some(at) = named.or_else(|| release_id_from_name(&name).map(|id| Release::at(&mut releases, id))) else {
+        let named = releases.iter().position(|release| release.name().is_some_and(|base| base.eq_ignore_ascii_case(name)));
+        let Some(at) = named.or_else(|| release_id_from_name(name).map(|id| Release::at(&mut releases, id))) else {
             continue;
         };
         releases[at].labelled.entry(rung).or_insert((wire_id.clone(), entry));
@@ -2839,21 +2831,28 @@ pub fn antigravity_rows(document: &Value, source: &str) -> Vec<DiscoveredModel> 
     let mut rows: Vec<DiscoveredModel> = releases
         .iter()
         .filter_map(|release| {
+            let name = match release.name() {
+                Some(name) => name.to_string(),
+                // The registry also serves standalone `-tiered` ids without names.
+                None if known(&release.id) || release.tiers.contains_key("tiered") => {
+                    api::display_name_from_id(api::ProviderKind::Google, &release.id)
+                }
+                None => return None,
+            };
             let wire = release.wire()?;
             let (_, entry) = release.entries().next()?;
-            Some(registry_row(release.id.clone(), release.name(), entry, wire, source))
+            Some(registry_row(release.id.clone(), name, entry, wire, source))
         })
         .collect();
-    for (wire_id, entry) in own_names {
+    for (wire_id, entry, name) in own_names {
         if rows.iter().any(|row| row.id.eq_ignore_ascii_case(wire_id)) {
             continue;
         }
-        let name = entry
-            .get("displayName")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|name| !name.is_empty())
-            .map_or_else(|| api::display_name_from_id(api::ProviderKind::Google, wire_id), str::to_string);
+        let name = if name.is_empty() {
+            api::display_name_from_id(api::ProviderKind::Google, wire_id)
+        } else {
+            name.to_string()
+        };
         rows.push(registry_row(wire_id.clone(), name, entry, json!(wire_id), source));
     }
     for (index, row) in rows.iter_mut().enumerate() {
@@ -3603,7 +3602,7 @@ pub fn effort_ceilings_json(catalog: &DiscoveredCatalog, policy: UpdatePolicy) -
         return None;
     }
     let mut ceilings = Map::new();
-    for model in new_models(catalog) {
+    for model in listed_models(catalog) {
         if let Some(ceiling) = model.effort_ceiling() {
             ceilings.insert(model.id.clone(), json!(ceiling));
         }
@@ -6400,8 +6399,8 @@ mod tests {
         ids.sort_unstable();
         // `gemini-pro-agent` carries no tier of its own; its label names 3.1
         // Pro's high rung, and with no tiered 3.1 Pro id here it founds that
-        // release (t-71998). An untiered id the shipped catalog does not carry
-        // (`gemini-2.5-flash`) is still no release.
+        // release (t-71998). The untiered id labelled as the shipped 3.1
+        // Flash Lite is an alias, not a second release.
         assert_eq!(ids, vec!["gemini-3.1-pro", "gemini-3.5-flash", "gemini-3.6-flash", "gemini-3.7-flash"]);
         assert_eq!(by_id["gemini-3.1-pro"].wire, Some(json!({"high": "gemini-pro-agent"})));
 
@@ -6426,6 +6425,78 @@ mod tests {
             Some(json!({"low": "gemini-3.5-flash-extra-low", "medium": "gemini-3.5-flash-low", "high": "gemini-3-flash-agent"})),
             "extra-low is the low rung and low the medium; the high is the id the registry labels `Gemini 3.5 Flash (High)`"
         );
+    }
+
+    #[test]
+    fn antigravity_lists_named_and_untiered_releases_with_their_exact_wire_ids() {
+        let document = json!({"models": {
+            "gemini-solstice": {"displayName": " Gemini Solstice ", "maxTokens": 65536, "modelProvider": "MODEL_PROVIDER_GOOGLE"},
+            "gemini-8-dawn": {"displayName": "Gemini 8 Dawn", "modelProvider": "MODEL_PROVIDER_GOOGLE"},
+            "gemini-aurora-low": {"displayName": "Gemini Aurora (Low)", "modelProvider": "MODEL_PROVIDER_GOOGLE"},
+            "gemini-aurora-XHigh": {"displayName": "Gemini Aurora (XHigh)", "modelProvider": "MODEL_PROVIDER_GOOGLE"},
+            "gemini-bright-agent": {"displayName": "Gemini Aurora (HIGH)", "modelProvider": "MODEL_PROVIDER_GOOGLE"},
+            "gemini-night-agent": {"displayName": "Gemini Midnight Sky (XHigh)", "modelProvider": "MODEL_PROVIDER_GOOGLE"}
+        }});
+        let catalog = google_refresh(None, Ok(&document), None, 1_792_700_000);
+        let listed = super::listed_models(&catalog);
+        assert_eq!(listed.len(), 4);
+        let value = overlay_value(&catalog, UpdatePolicy::Auto);
+        for id in ["gemini-solstice", "gemini-8-dawn", "gemini-aurora", "gemini-midnight-sky"] {
+            assert!(listed.iter().any(|model| model.id == id), "{id}");
+            assert_eq!(super::antigravity_reach_in(&catalog, id), super::AntigravityReach::Listed);
+            assert_eq!(alias_target(&value, id).as_deref(), Some(id));
+            assert_eq!(model_row(&value, id).unwrap()["wire_route"], "antigravity");
+        }
+        let fixed = model_row(&value, "gemini-solstice").unwrap();
+        assert_eq!(fixed["display_name"], "Gemini Solstice");
+        assert_eq!(fixed["context_window"], 65536);
+        assert_eq!(fixed["wire"], "gemini-solstice");
+        assert_eq!(model_row(&value, "gemini-8-dawn").unwrap()["wire"], "gemini-8-dawn");
+        let tiered = model_row(&value, "gemini-aurora").unwrap();
+        assert_eq!(tiered["family"], "aurora");
+        assert_eq!(tiered["display_name"], "Gemini Aurora");
+        assert_eq!(tiered["effort_levels"], json!(["low", "high", "xhigh"]));
+        assert_eq!(tiered["wire"], json!({"low":"gemini-aurora-low", "high":"gemini-bright-agent", "xhigh":"gemini-aurora-XHigh"}));
+        let labelled = model_row(&value, "gemini-midnight-sky").unwrap();
+        assert_eq!(labelled["display_name"], "Gemini Midnight Sky");
+        assert_eq!(labelled["wire"], json!({"xhigh":"gemini-night-agent"}));
+        let ceilings: Value = serde_json::from_str(&effort_ceilings_json(&catalog, UpdatePolicy::Auto).unwrap()).unwrap();
+        assert_eq!(ceilings["gemini-aurora"], "xhigh");
+    }
+
+    #[test]
+    fn antigravity_tier_labels_ignore_case_but_preserve_other_parentheses() {
+        for (label, rung) in [
+            ("XHigh", "xhigh"), ("eXtra High", "xhigh"), ("HIGH", "high"), ("mEdium", "medium"),
+            ("LOW", "low"), ("extra LOW", "low"), ("mAx", "max"),
+        ] {
+            let name = format!(" Gemini 8 Dawn ({label}) ");
+            assert_eq!(super::split_tier_label(&name), ("Gemini 8 Dawn", Some(rung)));
+        }
+        let name = "Gemini Aurora (Preview)";
+        assert_eq!(super::split_tier_label(name), (name, None));
+    }
+
+    #[test]
+    fn antigravity_excludes_utility_internal_unnamed_and_unlabelled_agent_ids() {
+        let document = json!({"models": {
+            "gemini-hidden": {"displayName": "Gemini Hidden", "isInternal": true, "modelProvider": "MODEL_PROVIDER_GOOGLE"},
+            "gemini-hidden-high": {"displayName": "Gemini Hidden (High)", "isInternal": true},
+            "gemini-foreign-high": {"displayName": "Gemini Foreign (High)", "modelProvider": "MODEL_PROVIDER_ANTHROPIC"},
+            "gemini-unknown": {"modelProvider": "MODEL_PROVIDER_GOOGLE"},
+            "gemini-blank": {"displayName": "   ", "modelProvider": "MODEL_PROVIDER_GOOGLE"},
+            "gemini-unnamed-low": {"displayName": "", "modelProvider": "MODEL_PROVIDER_GOOGLE"},
+            "gemini-pro-agent": {"displayName": "Gemini Pro", "modelProvider": "MODEL_PROVIDER_GOOGLE"},
+            "gemini-3-flash-agent": {"displayName": "Gemini 3 Flash", "modelProvider": "MODEL_PROVIDER_GOOGLE"},
+            "chat_12": {"displayName": "Gemini Chat (High)", "modelProvider": "MODEL_PROVIDER_GOOGLE"},
+            "tab_34": {"displayName": "Gemini Tab (Low)", "modelProvider": "MODEL_PROVIDER_GOOGLE"},
+            "rev5": {"displayName": "Gemini Revision (Medium)", "modelProvider": "MODEL_PROVIDER_GOOGLE"},
+            "gemini-3.5-flash": {"modelProvider": "MODEL_PROVIDER_GOOGLE"}
+        }});
+        let rows = antigravity_rows(&document, super::ANTIGRAVITY_SOURCE);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].id, "gemini-3.5-flash");
+        assert_eq!(rows[0].display_name, "Gemini 3.5 Flash");
     }
 
     #[test]
