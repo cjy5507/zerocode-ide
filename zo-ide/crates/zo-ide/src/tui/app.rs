@@ -1512,18 +1512,22 @@ fn still_running((shells, agents): (usize, usize)) -> Option<String> {
     (!said.is_empty()).then(|| format!("{} {}", said.join(", "), super::strings::STILL_RUNNING))
 }
 
-/// Whether the run list's rows carry their links (t-167212): only where a
-/// click on one can open it — in the ZeroCode window, while a window reads
-/// this zo's channel. Another terminal would hand the address to the system,
-/// which has nothing to open it with. A worker's pane has none either: the
-/// ledger types its mail there, and an open page would take those keys.
-fn run_links_drawn() -> bool {
+/// A folded row can enter scrollback before the window subscribes at
+/// startup. Its link and lookup must survive that first draw. A worker's
+/// pane must remain free to take the ledger's input instead.
+fn tool_links_drawn() -> bool {
     static WORKER_PANE: OnceLock<bool> = OnceLock::new();
     super::palette::in_window()
-        && crate::ide::events::channel().is_some_and(crate::ide::events::EventsChannel::has_subscribers)
+        && crate::ide::events::channel().is_some()
         && !*WORKER_PANE.get_or_init(|| {
             std::env::var(crate::line_cli::WORKER_VAR).is_ok_and(|worker| !worker.trim().is_empty())
         })
+}
+
+/// The live run list redraws each tick and can wait for a reader.
+fn run_links_drawn() -> bool {
+    tool_links_drawn()
+        && crate::ide::events::channel().is_some_and(crate::ide::events::EventsChannel::has_subscribers)
 }
 
 /// `HH:MM` at `unix_secs`, `utc_offset` seconds ahead of UTC; with no offset
@@ -2521,7 +2525,7 @@ impl Ui {
         if self.compact_turns() {
             if let Some(cell) = self.tool_cell.as_ref().filter(|cell| cell.uses_turns_live_rows()) {
                 let mut rows = cell.turns_live_rows(width, elapsed, self.history_tail == HistoryTail::ToolCell);
-                if !cell.is_active() && run_links_drawn() {
+                if !cell.is_active() && tool_links_drawn() {
                     cell.link_summary(&mut rows);
                 }
                 return (Cow::Owned(rows), None);
@@ -3052,7 +3056,7 @@ impl Ui {
         };
         if lines.is_empty() { return; }
         if compact {
-            if run_links_drawn() {
+            if tool_links_drawn() {
                 group.link_summary(&mut lines);
                 if let Some((id, positions)) = group.disclosure() {
                     self.tool_details.insert(id.to_owned(), LinkedCalls { positions, replay: None });

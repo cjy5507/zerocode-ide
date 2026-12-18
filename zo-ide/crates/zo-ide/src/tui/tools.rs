@@ -1237,30 +1237,45 @@ struct KeptCall {
     running: Vec<super::turns::KeptRow>,
 }
 
-/// Only newline-terminated records can enter history. Count the frozen prefix
-/// per stream: later stdout can finish after a complete stderr row was shown.
+/// Only newline-terminated records can enter history. A progress line belongs
+/// to the live viewport until its own stream finishes it.
 #[derive(Debug, Clone, Default)]
 struct CommandPreview {
     rows: Vec<String>,
     skipped: bool,
     pinned: [usize; 2],
     latest: [String; 2],
+    partial: [String; 2],
 }
 
 impl CommandPreview {
     fn observe(&mut self, stream: usize, raw: &str) {
-        // The extra byte in the snapshot tells us whether its first line
-        // might start outside the retained window; never freeze that suffix.
-        let raw = if raw.len() > LIVE_TAIL_BYTES {
-            raw.split_once('\n').map_or("", |(_, rest)| rest)
-        } else { raw };
-        let Some((complete, _unfinished)) = raw.rsplit_once('\n') else { return };
-        let text = runtime::live_output::sanitize_live_output(complete);
-        let mut lines = text.lines().filter(|line| !line.trim().is_empty()).skip(self.pinned[stream]);
+        let clipped = raw.len() > LIVE_TAIL_BYTES;
+        let text = runtime::live_output::sanitize_live_output(raw);
+        let (complete, current) = text.rsplit_once('\n').unwrap_or(("", &text));
+        current.trim_end().clone_into(&mut self.partial[stream]);
+        // A sliding window has neither an absolute line count nor a known
+        // start for its first record. Never pin that fragment or count off
+        // the prefix again from this new origin.
         let mut fixed = self.pinned.iter().sum::<usize>();
+        if clipped {
+            self.skipped = true;
+            let Some((_, rest)) = complete.split_once('\n') else { return };
+            let mut tail = rest.lines().rev().filter(|line| !line.trim().is_empty());
+            let Some(last) = tail.next() else { return };
+            if last == self.latest[stream] { return; }
+            last.clone_into(&mut self.latest[stream]);
+            self.rows.truncate(fixed);
+            self.rows.push(last.to_owned());
+            self.rows.extend(tail.take(LIVE_TAIL_ROWS - fixed - 1).map(str::to_owned));
+            self.rows[fixed..].reverse();
+            return;
+        }
+        let mut lines = complete.lines().filter(|line| !line.trim().is_empty()).skip(self.pinned[stream]);
         while fixed + 1 < LIVE_TAIL_ROWS {
             let Some(line) = lines.next() else { return };
-            self.rows.push(line.to_owned());
+            self.rows.insert(fixed, line.to_owned());
+            self.rows.truncate(LIVE_TAIL_ROWS);
             self.pinned[stream] += 1;
             fixed += 1;
         }
@@ -1276,6 +1291,24 @@ impl CommandPreview {
             } else {
                 self.rows.push(last.to_owned());
             }
+        }
+    }
+
+    fn draw(&self, rows: &mut Vec<Line>, lead: &str, width: usize, live: bool) {
+        let partial = self.partial.iter().filter(|s| live && !s.is_empty());
+        let room = LIVE_TAIL_ROWS - partial.clone().count();
+        let skipped = self.skipped || self.rows.len() > room;
+        // A pending stderr line must not hide the latest stdout (or vice versa).
+        let head = room.min(self.rows.len()).saturating_sub(1);
+        let mut visible = self.rows.iter().take(head).chain(self.rows.last()).chain(partial).peekable();
+        while let Some(text) = visible.next() {
+            let last = visible.peek().is_none();
+            let bar = if last && skipped { "⋮ " } else { LIVE_TAIL_BAR };
+            let text = if last && live {
+                let prefix = super::ansi::str_width(lead) + super::ansi::str_width(bar);
+                super::paths::front_truncate(text, width.saturating_sub(prefix))
+            } else { text.clone() };
+            rows.push(Line::new(vec![Span::dim(lead), Span::dim(bar), Span::dim(text)]).truncated(width));
         }
     }
 }
@@ -1297,11 +1330,10 @@ impl ToolCall {
         }
     }
 
-    /// Earlier lines keep their places. At the cap only the last preview
-    /// line follows output.
+    /// Preserve completed rows while the last line is still being written.
     fn update_preview(&self) {
         let Some(tail) = runtime::live_output::snapshot(&self.id, LIVE_TAIL_BYTES + 1) else { return };
-        if !tail.stdout_tail.contains('\n') && !tail.stderr_tail.contains('\n') { return; }
+        if tail.stdout_tail.is_empty() && tail.stderr_tail.is_empty() { return; }
         let mut kept = self.preview.borrow_mut();
         let preview = kept.get_or_insert_with(Box::default);
         preview.observe(0, &tail.stdout_tail);
@@ -1609,10 +1641,7 @@ impl ToolGroup {
                 call.update_preview();
             }
             if let Some(preview) = call.preview.borrow().as_deref() {
-                rows.extend(preview.rows.iter().enumerate().map(|(at, text)| {
-                    let bar = if preview.skipped && at + 1 == preview.rows.len() { "⋮ " } else { LIVE_TAIL_BAR };
-                    Line::new(vec![Span::dim(glyphs.result_rest), Span::dim(bar), Span::dim(text.as_str())]).truncated(width)
-                }));
+                preview.draw(&mut rows, glyphs.result_rest, width, call.done.is_none());
             }
         }
         rows
@@ -5461,6 +5490,62 @@ mod row_tests {
             plain(&group.lines(WIDTH, Duration::ZERO))[0],
             edge(&done(&format!("Read(src{sep}app.py)")), "1 line", WIDTH)
         );
+    }
+
+    #[test]
+    fn compact_preview_tracks_unfinished_lines_without_committing_them() {
+        let id = "compact-progress";
+        let handle = runtime::live_output::register(Some(id));
+        let writer = handle.writer();
+        let mut group = ToolGroup::new(command(id, "cargo test"));
+        let rows = |group: &ToolGroup| plain(&group.turns_live_rows(80, Duration::ZERO, false));
+        writer.append_stdout(b"start");
+        assert!(rows(&group).last().unwrap().ends_with("│ start"));
+        writer.append_stdout(b"ed\r\n\x1b[31m10%\x1b[m\r");
+        let before = rows(&group);
+        assert!(before[1].ends_with("│ started") && before[2].ends_with("│ 10%"), "{before:?}");
+        writer.append_stdout(b"20%\r");
+        let after = rows(&group);
+        assert_eq!(before.len(), after.len());
+        assert!(after[2].ends_with("│ 20%"), "{after:?}");
+        writer.append_stderr(b"warning\n");
+        assert!(rows(&group).iter().any(|s| s.ends_with("│ warning")));
+        drop(handle);
+        assert!(group.complete(id, ok("finished")));
+        let history = plain(&group.turns_committed_rows(80, false)).join("\n");
+        assert!(history.contains("started") && history.contains("warning"), "{history}");
+        assert!(!history.contains("10%") && !history.contains("20%"), "{history}");
+    }
+
+    #[test]
+    fn compact_preview_follows_the_tail_past_the_byte_limit() {
+        let id = "compact-rolling-tail";
+        let handle = runtime::live_output::register(Some(id));
+        let writer = handle.writer();
+        let group = ToolGroup::new(command(id, "cargo test"));
+        let rows = || plain(&group.turns_live_rows(48, Duration::ZERO, false));
+        writer.append_stdout(b"one\ntwo\nthree\n");
+        let first = rows();
+        writer.append_stdout(&[b'x'; super::LIVE_TAIL_BYTES + 8]);
+        writer.append_stdout(" 진행".as_bytes());
+        let live = rows();
+        assert!(live.last().unwrap().ends_with("진행"), "{live:?}");
+        writer.append_stdout(b"\nfinished\n");
+        let tail = rows();
+        assert_eq!(&first[1..], &tail[1..4]);
+        assert!(tail.last().unwrap().ends_with("⋮ finished"), "{tail:?}");
+        assert_eq!(tail, rows());
+        assert!(tail.len() <= 1 + super::LIVE_TAIL_ROWS);
+        writer.append_stderr(b"pending");
+        writer.append_stdout(b"next\n");
+        let both = rows();
+        assert!(both.iter().any(|line| line.ends_with("next")), "{both:?}");
+        assert!(both.last().unwrap().ends_with("pending"), "{both:?}");
+        let cold = ToolGroup::new(command(id, "cargo test"));
+        writer.append_stdout(b"a\nb\nc\nd\n");
+        writer.append_stderr(b"\n");
+        let cold = plain(&cold.turns_live_rows(48, Duration::ZERO, false));
+        assert_eq!(cold.len(), 1 + super::LIVE_TAIL_ROWS, "{cold:?}");
     }
 
     #[test]

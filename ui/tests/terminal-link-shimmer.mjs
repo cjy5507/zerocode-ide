@@ -106,6 +106,61 @@ export async function testTerminalLinkShimmer(page, ok) {
     (frame) => frame.sameNodes && frame.sameLink && frame.mutations === 0);
   check("the link stays hovered, underlined, and described by its tooltip while output shimmers",
     (frame) => frame.hovered && frame.underlined && frame.tooltip);
+
+  // The triangle can have its own glyph fit, and an OSC 8 target can cross
+  // any number of ink boundaries. It is still one link, not one per span.
+  const step = "zo-task://steps-0123456789abcdef";
+  await page.evaluate(async (step) => {
+    const term = await openTermTab({ placement: "tab" });
+    setActiveTab(tabOfTerm(term).id);
+    const draw = (tick) => window.__TERM_FEED__(term, {
+      rows: [
+        { index: 0, text: "  ▸ Ran 2 commands  other", runs: [
+          [0, 4, { link: 1, dim: true }], [4, 4, { link: 1 }],
+          [8, 10, tick % 2 ? { link: 1, dim: true } : { link: 1 }], [20, 5, { link: 2 }],
+        ] },
+        { index: 1, text: `Working (${tick}s)`, runs: [] },
+        { index: 2, text: "  ▸ Ran 1 command", runs: [[0, 17, tick % 2 ? { dim: true, link: 3 } : { dim: true }]] },
+      ],
+      links: tick === 0 ? [[1, step], [2, "zo-task://steps-other"], [3, "zo-task://steps-next"]] : [],
+      size: [3, 72], cursor: [1, 0], cursor_visible: false, scrolled_lines: 0,
+      full: tick === 0, alt_screen: false, view_offset: 0, scrollback_len: 0,
+    });
+    await draw(0);
+    window.__TERM_LINK_SHIMMER__ = { row: termView(term).pre.querySelector(".term-row"), draw };
+  }, step);
+  const parts = page.locator(`.term-row .term-link[data-href="${step}"]`);
+  await parts.last().hover();
+  await page.waitForFunction(() => {
+    const span = window.__TERM_LINK_SHIMMER__.row.querySelector(".term-link:hover");
+    return span && getComputedStyle(span).textDecorationColor === getComputedStyle(span).color;
+  });
+  const seen = await page.evaluate(async (step) => {
+    const { row, draw } = window.__TERM_LINK_SHIMMER__;
+    const failed = [];
+    const flashes = [];
+    const counts = [];
+    for (let tick = 1; tick <= 8; tick += 1) {
+      await draw(tick);
+      await new Promise(requestAnimationFrame);
+      const next = row.nextElementSibling.nextElementSibling.querySelector(".term-link");
+      if (tick % 2 && (!next || getComputedStyle(next).textDecorationColor !== "rgba(0, 0, 0, 0)")) {
+        flashes.push([tick, next && getComputedStyle(next).textDecorationColor]);
+      }
+      const spans = [...row.querySelectorAll(".term-link")];
+      counts.push(spans.length);
+      for (const span of spans) {
+        const style = getComputedStyle(span);
+        const lit = style.textDecorationColor === style.color;
+        if (!span.isConnected || lit !== (span.dataset.href === step)) failed.push([tick, span.textContent]);
+      }
+    }
+    return { counts, failed, flashes };
+  }, step);
+  ok("the whole folded command link stays underlined across ticks, not the adjacent link",
+    new Set(seen.counts).size === 2 && !seen.failed.length, JSON.stringify(seen));
+  ok("a reused span does not flash an underline when it becomes a link away from the pointer",
+    seen.flashes.length === 0, JSON.stringify(seen.flashes));
 }
 
 if (startedAs(import.meta.url)) await runInBothEngines([testTerminalLinkShimmer]);

@@ -7332,6 +7332,42 @@ async fn e2e_a_click_on_a_compact_command_group_opens_only_its_evidence() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_resumed_command_rows_open_even_when_the_window_subscribes_after_replay() {
+    const ROWS: u16 = 40;
+    let layout = Layout::new();
+    let service = ScriptedAnthropicService::many_bash(
+        2, "echo saved-{n}", Duration::ZERO, "Checks saved.\n",
+    ).await.expect("command script");
+    let mut first = pty(&layout, service.base_url(), &interactive_args());
+    first.wait_for(READY, TEST_TIMEOUT);
+    first.send(b"Run saved checks\r").unwrap();
+    first.wait_for_history_row("Checks saved.", TEST_TIMEOUT);
+    first.wait_for_history_row(strings::TURN_DONE_IN, TEST_TIMEOUT);
+    let _ = first.finish();
+
+    let address = layout.root.path().join("resume-command.addr");
+    let mut run = PtyRun::spawn_sized(
+        ROWS, 120, &layout.cwd, &layout.home, &layout.sessions, &layout.state, service.base_url(),
+        &["--continue", "--permission-mode", "danger-full-access"],
+        &[WINDOW_TERMINAL, ("ZO_EVENTS_ADDR_FILE", address.to_str().unwrap()), ("ZO_SERVE_TOKEN", HELPER_STOP_TOKEN)],
+    ).expect("resume zo in PTY");
+    run.wait_for_history_row("Ran 2 commands", TEST_TIMEOUT);
+    let ids = run_link_ids(&run.snapshot_output());
+    let row = ids.iter().find(|id| id.starts_with("steps-")).expect("the saved row has a link");
+    let mut client = connect_to_addr_file(&address, HELPER_STOP_TOKEN).await;
+    let info = client.call(method::INFO, serde_json::json!({})).await.unwrap();
+    let session = info["id"].as_str().unwrap();
+    let (_frames, watcher) = watch_frames(&address, session).await;
+    let caps = client.call("session.capabilities", serde_json::json!({})).await.unwrap();
+    assert_eq!(caps["support"]["open_run"]["method"], OPEN_RUN);
+    client.call(OPEN_RUN, serde_json::json!({"id": session, "run": row})).await.unwrap();
+    let page = wait_for_rows(&mut run, ROWS, |rows| shows(rows, "Tool details"));
+    assert!(shows(&page, "echo saved-0") && shows(&page, "echo saved-1"), "{page:#?}");
+    watcher.abort();
+    let _ = run.finish();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_a_single_script_and_mixed_work_open_only_their_recorded_output() {
     const ROWS: u16 = 40;
     const COMMAND: &str = "WT=/Users/dev/workspaces/sample/project; printf 'shell-evidence'";
