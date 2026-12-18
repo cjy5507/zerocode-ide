@@ -54,7 +54,7 @@ class DirectEndpoints {
 const directEfforts = ['low', 'medium', 'high', 'xhigh'];
 
 /// One way the phone reaches a model: a provider, signed in one way.
-enum DirectRoad { chatGpt, openAiKey, openRouter, codeAssist, gemini, anthropic, ollama, custom }
+enum DirectRoad { chatGpt, openAiKey, openRouter, codeAssist, gemini, anthropic, ollama, homeServer, custom }
 
 /// How a road lists its models live, each with the efforts it takes (null:
 /// the road's own); null when the list does not answer.
@@ -104,6 +104,7 @@ const directRoads = <DirectRoad, RoadOptions>{
     list: DirectLlmClient.anthropicModels,
   ),
   DirectRoad.ollama: RoadOptions(efforts: [], list: DirectLlmClient.modelServerList),
+  DirectRoad.homeServer: RoadOptions(efforts: [], list: DirectLlmClient.modelServerList),
   DirectRoad.custom: RoadOptions(efforts: [], list: DirectLlmClient.modelServerList),
 };
 
@@ -114,6 +115,7 @@ DirectRoad roadOf(OAuthCredential credential) => switch (credential.provider) {
   DirectProvider.googleGemini => credential.isCodeAssist ? DirectRoad.codeAssist : DirectRoad.gemini,
   DirectProvider.anthropicApi => DirectRoad.anthropic,
   DirectProvider.ollama => DirectRoad.ollama,
+  DirectProvider.homeServer => DirectRoad.homeServer,
   DirectProvider.custom => DirectRoad.custom,
 };
 
@@ -334,6 +336,7 @@ class DirectLlmClient {
         _AnthropicReader(onText),
       ),
       DirectProvider.ollama ||
+      DirectProvider.homeServer ||
       DirectProvider.custom => _modelServerRequest(credential, model, system, turns, tools, onText),
     };
     if (!credential.provider.isModelServer && !_allow(uri)) throw const LlmError(0, 'host');

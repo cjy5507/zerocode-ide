@@ -17,10 +17,7 @@ const _primaryOrder = [
   DirectProvider.openRouter,
 ];
 
-const _serverOrder = [DirectProvider.ollama, DirectProvider.custom];
-
-bool _isServerProvider(DirectProvider provider) =>
-    provider == DirectProvider.ollama || provider == DirectProvider.custom;
+const _serverOrder = [DirectProvider.ollama, DirectProvider.homeServer, DirectProvider.custom];
 
 String _providerTitle(DirectProvider provider, Words words) => switch (provider) {
   DirectProvider.googleGemini => 'Gemini (Google)',
@@ -28,6 +25,7 @@ String _providerTitle(DirectProvider provider, Words words) => switch (provider)
   DirectProvider.anthropicApi => 'Claude',
   DirectProvider.openRouter => 'OpenRouter',
   DirectProvider.ollama => 'Ollama',
+  DirectProvider.homeServer => words('direct.homeServerTitle'),
   DirectProvider.custom => words('direct.customTitle'),
 };
 
@@ -38,6 +36,7 @@ String _providerVia(DirectProvider provider, DirectAssistantService direct, Word
   DirectProvider.anthropicApi => words('direct.via.anthropicApi'),
   DirectProvider.openRouter => words('direct.via.openRouter'),
   DirectProvider.ollama => words('direct.via.ollama'),
+  DirectProvider.homeServer => words('direct.via.homeServer'),
   DirectProvider.custom => words('direct.via.custom'),
 };
 
@@ -46,7 +45,10 @@ String? _displayServerHost(String? baseUrl) {
   final uri = Uri.tryParse(baseUrl);
   if (uri == null || uri.host.isEmpty) return baseUrl;
   final defaultPort = (uri.scheme == 'https' && uri.port == 443) || (uri.scheme == 'http' && uri.port == 80);
-  return uri.hasPort && !defaultPort ? '${uri.host}:${uri.port}' : uri.host;
+  final host = uri.host.contains(':') ? '[${uri.host}]' : uri.host;
+  final authority = uri.hasPort && !defaultPort ? '$host:${uri.port}' : host;
+  final path = uri.path;
+  return path.isNotEmpty && path != '/v1' ? '$authority$path' : authority;
 }
 
 String? _openRouterTargetModel(DirectProvider provider) => switch (provider) {
@@ -195,7 +197,7 @@ class _DirectConnectionsState extends State<DirectConnections> {
   late bool _hadConnectedServer = _moreExpanded;
 
   static bool _hasConnectedServer(Map<DirectProvider, OAuthCredential> credentials) =>
-      _serverOrder.any(credentials.containsKey);
+      credentials.keys.any((provider) => provider.isModelServer);
 
   @override
   void initState() {
@@ -235,7 +237,7 @@ class _DirectConnectionsState extends State<DirectConnections> {
   ) {
     final credential = credentials[provider];
     final subtitle = switch (credential) {
-      final saved? when _isServerProvider(provider) => [
+      final saved? when provider.isModelServer => [
         words('direct.connected'),
         ?_displayServerHost(saved.baseUrl),
         if ((saved.model?.trim().isNotEmpty == true ? saved.model!.trim() : modelName(saved)) case final model
@@ -250,49 +252,52 @@ class _DirectConnectionsState extends State<DirectConnections> {
       null => _providerVia(provider, widget.direct, words),
     };
     final palette = Palette.of(context);
-    return InkWell(
-      key: Key('direct-${provider.name}'),
-      onTap: () async {
-        final open = widget.openChat;
-        final DirectProvider? chosen;
-        if (open != null && credentials.containsKey(provider)) {
-          chosen = provider;
-        } else if (_isServerProvider(provider)) {
-          chosen = await ModelServerSheet.show(context, widget.direct, provider);
-        } else {
-          chosen = await DirectConnectSheet.show(context, widget.direct, provider);
-        }
-        if (chosen != null) open?.call(chosen);
-      },
-      child: ConstrainedBox(
-        constraints: const BoxConstraints(minHeight: kMinInteractiveDimension),
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
-          child: Row(
-            children: [
-              if (credential != null) ...[
-                Icon(Icons.check_circle_outline, color: palette.chalk),
-                const SizedBox(width: 12),
-              ],
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Text(_providerTitle(provider, words), style: Theme.of(context).textTheme.titleMedium),
-                    const SizedBox(height: 2),
-                    Text(
-                      subtitle,
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
-                      style: Theme.of(context).textTheme.bodyMedium?.copyWith(color: palette.mist),
-                    ),
-                  ],
+    return Semantics(
+      button: true,
+      child: InkWell(
+        key: Key('direct-${provider.name}'),
+        onTap: () async {
+          final open = widget.openChat;
+          final DirectProvider? chosen;
+          if (open != null && credentials.containsKey(provider)) {
+            chosen = provider;
+          } else if (provider.isModelServer) {
+            chosen = await ModelServerSheet.show(context, widget.direct, provider);
+          } else {
+            chosen = await DirectConnectSheet.show(context, widget.direct, provider);
+          }
+          if (chosen != null) open?.call(chosen);
+        },
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(minHeight: kMinInteractiveDimension),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+            child: Row(
+              children: [
+                if (credential != null) ...[
+                  Icon(Icons.check_circle_outline, color: palette.chalk),
+                  const SizedBox(width: 12),
+                ],
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(_providerTitle(provider, words), style: Theme.of(context).textTheme.titleMedium),
+                      const SizedBox(height: 2),
+                      Text(
+                        subtitle,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: Theme.of(context).textTheme.bodyMedium?.copyWith(color: palette.mist),
+                      ),
+                    ],
+                  ),
                 ),
-              ),
-              const SizedBox(width: 8),
-              Icon(Icons.chevron_right, color: palette.mist),
-            ],
+                const SizedBox(width: 8),
+                Icon(Icons.chevron_right, color: palette.mist),
+              ],
+            ),
           ),
         ),
       ),
@@ -334,7 +339,7 @@ class _DirectConnectionsState extends State<DirectConnections> {
                               Text(words('direct.moreConnections'), style: Theme.of(context).textTheme.titleSmall),
                               if (!expanded)
                                 Text(
-                                  'Ollama · ${words('direct.customTitle')}',
+                                  'Ollama · ${words('direct.homeServerTitle')} · ${words('direct.customTitle')}',
                                   maxLines: 1,
                                   overflow: TextOverflow.ellipsis,
                                   style: TextStyle(color: Palette.of(context).mist, fontSize: 12),
@@ -370,7 +375,7 @@ class DirectConnectSheet extends StatefulWidget {
   final DirectProvider provider;
 
   static Future<DirectProvider?> show(BuildContext context, DirectAssistantService direct, DirectProvider provider) {
-    if (_isServerProvider(provider)) return ModelServerSheet.show(context, direct, provider);
+    if (provider.isModelServer) return ModelServerSheet.show(context, direct, provider);
     return showModalBottomSheet<DirectProvider>(
       context: context,
       isScrollControlled: true,
