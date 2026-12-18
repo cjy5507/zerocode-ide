@@ -835,8 +835,8 @@ pub(super) fn check_on(road: &Road, handle: &str) -> Value {
 }
 
 /// `list`'s Android rows, told what stands: a phone is drivable once the person
-/// allowed it and `adb` lists it as up. Passive listing uses only an already-
-/// cached seal key and never triggers an interactive Keychain read.
+/// allowed it and `adb` lists it as up. Uses only an already-cached seal key
+/// and never triggers an interactive Keychain read.
 pub(in crate::emulator) fn overlay(rows: &mut [PhysicalDevice]) {
     let document = crate::emulator::wda::document();
     overlay_with(rows, document.as_ref(), crate::emulator::real_phone_seal());
@@ -850,8 +850,7 @@ pub(in crate::emulator) fn overlay_with(
     for row in rows {
         let allowed = row.state == LinkState::Connected
             && row.device.as_deref().is_some_and(|handle| {
-                is_android_phone(handle)
-                    && document.is_some_and(|doc| seal.allows_passive(doc, handle))
+                is_android_phone(handle) && document.is_some_and(|doc| seal.allows(doc, handle))
             });
         if allowed {
             row.drivable = true;
