@@ -65,14 +65,24 @@ void main() {
     expect(english.keys.toSet().difference(asked), isEmpty, reason: 'shipped but unused');
   });
 
-  test('a build without the Google secret says what ZeroCode\'s own Google login says', () {
-    final source = File('../crates/zerocode-shell/src/google_login.rs').readAsStringSync();
-    final said = RegExp(r'NO_CLIENT: &str =\s*"([^"—]+)—').firstMatch(source)![1]!.trim();
-    expect(const Words('ko')('direct.noGoogleClient'), startsWith(said));
-    for (final language in Words.languages) {
-      expect(Words(language)('direct.noGoogleClient'), contains('ZeroIDE Mobile'), reason: language);
-    }
-  });
+  test(
+    'an unconfigured Google build gives actionable API key and OpenRouter guidance without telling users to rebuild',
+    () {
+      expect(
+        const Words('ko')('direct.noGoogleClient'),
+        '이 앱에서는 Google로 로그인할 수 없습니다. Gemini API 키를 쓰거나 별도 요금의 OpenRouter로 연결하세요.',
+      );
+      for (final language in Words.languages) {
+        final notice = Words(language)('direct.noGoogleClient');
+        expect(notice, allOf(contains('Google'), contains('Gemini'), contains('OpenRouter')), reason: language);
+        expect(notice.toLowerCase(), isNot(contains('build')), reason: language);
+        expect(notice, isNot(contains('빌드')), reason: language);
+        expect(notice, isNot(contains('ビルド')), reason: language);
+        expect(notice, isNot(contains('构建')), reason: language);
+        expect(notice.toLowerCase(), isNot(contains('compila')), reason: language);
+      }
+    },
+  );
 
   test('another language reads English, and any Chinese reads the Chinese catalog', () {
     expect(Words.forLocale(const Locale('fr')).language, 'en');

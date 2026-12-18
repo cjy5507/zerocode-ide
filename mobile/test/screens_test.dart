@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -9,9 +10,11 @@ import 'package:zeroide_mobile/src/app.dart';
 import 'package:zeroide_mobile/src/bridge.dart';
 import 'package:zeroide_mobile/src/controller.dart';
 import 'package:zeroide_mobile/src/direct_assistant.dart';
+import 'package:zeroide_mobile/src/model_server.dart';
 import 'package:zeroide_mobile/src/oauth_flow.dart';
 import 'package:zeroide_mobile/src/phone_page.dart';
 import 'package:zeroide_mobile/src/scanner.dart';
+import 'package:zeroide_mobile/src/server_connect.dart';
 import 'package:zeroide_mobile/src/store.dart';
 import 'package:zeroide_mobile/src/system.dart';
 import 'package:zeroide_mobile/src/theme.dart';
@@ -673,8 +676,20 @@ void main() {
         expect(find.byKey(const Key('app-drawer')), findsOneWidget, reason: language);
         expect(tester.takeException(), isNull, reason: language);
         final list = find.descendant(of: find.byKey(const Key('app-drawer')), matching: find.byType(Scrollable));
+        final more = find.byKey(const Key('direct-more-connections'));
+        await tester.scrollUntilVisible(more, 80, scrollable: list);
+        await tester.ensureVisible(more);
+        await tester.pump();
+        await tester.tap(more);
+        await tester.pump();
         for (final provider in DirectProvider.values) {
-          await tester.scrollUntilVisible(find.byKey(Key('direct-${provider.name}')), 80, scrollable: list);
+          final target = find.byKey(Key('direct-${provider.name}'));
+          if (target.evaluate().isEmpty) {
+            await tester.scrollUntilVisible(target, -80, scrollable: list);
+          } else {
+            await tester.ensureVisible(target);
+            await tester.pump();
+          }
         }
         final forget = find.widgetWithText(TextButton, words('forget.action'));
         await tester.scrollUntilVisible(forget, 80, scrollable: list);
@@ -854,12 +869,18 @@ void main() {
     await pumpApp(tester, rig, locale: const Locale('ko'));
     await tester.tap(find.byKey(const Key('route-badge')));
     await slide(tester);
+    await tester.ensureVisible(find.byKey(const Key('direct-more-connections')));
+    await tester.tap(find.byKey(const Key('direct-more-connections')));
+    await tester.pump();
     for (final provider in DirectProvider.values) {
       final row = find.byKey(Key('direct-${provider.name}'));
       await tester.ensureVisible(row);
       await tester.pump();
+      final expectedVia = provider == DirectProvider.googleGemini
+          ? words('direct.via.googleGeminiUnconfigured')
+          : words('direct.via.${provider.name}');
       expect(
-        find.descendant(of: row, matching: find.text(words('direct.via.${provider.name}'))),
+        find.descendant(of: row, matching: find.text(expectedVia)),
         findsOneWidget,
         reason: provider.name,
       );
@@ -942,6 +963,15 @@ void main() {
     await slide(tester);
     await tester.ensureVisible(find.byKey(const Key('direct-googleGemini')));
     await tester.pump();
+    expect(
+      find.descendant(
+        of: find.byKey(const Key('direct-googleGemini')),
+        matching: find.text(words('direct.via.googleGeminiUnconfigured')),
+      ),
+      findsOneWidget,
+      reason: 'unconfigured build does not advertise Google OAuth in the list row',
+    );
+    expect(find.text(words('direct.via.googleGemini')), findsNothing);
     await tester.tap(find.byKey(const Key('direct-googleGemini')));
     await slide(tester);
 
@@ -969,6 +999,14 @@ void main() {
     );
     await readyRig.controller.start();
     await pumpApp(tester, readyRig, locale: const Locale('en'));
+    expect(
+      find.descendant(
+        of: find.byKey(const Key('direct-googleGemini')),
+        matching: find.text(words('direct.via.googleGemini')),
+      ),
+      findsOneWidget,
+      reason: 'configured build advertises Google OAuth in the list row',
+    );
     await tester.tap(find.byKey(const Key('direct-googleGemini')));
     await tester.pumpAndSettle();
 
@@ -1146,6 +1184,339 @@ void main() {
     await fresh.controller.start();
     await pumpApp(tester, fresh);
     expect(find.byKey(const Key('start-direct')), findsNothing);
+  });
+
+  testWidgets('long OpenRouter model-switch dialog scrolls cleanly at small height and large text scale', (
+    tester,
+  ) async {
+    final flows = _SignInFlows(configured: false);
+    final rig = Rig(
+      direct: (vault) => DirectAssistantService(store: OAuthCredentialStore(vault), flows: flows),
+    );
+    await rig.controller.start();
+    final direct = rig.controller.direct!;
+    await direct.connect(
+      const OAuthCredential(
+        provider: DirectProvider.openRouter,
+        accessToken: 'sk-or-test-fake',
+        model: 'organization/very-long-openrouter-model-identifier-for-small-screen-scroll-test',
+      ),
+    );
+    direct.select(DirectProvider.openRouter.id);
+    await pumpApp(tester, rig, locale: const Locale('ko'), size: const Size(320, 420), textScale: 1.6);
+
+    final gemini = find.byKey(const Key('direct-googleGemini'));
+    await tester.ensureVisible(gemini);
+    await tester.pump();
+    await tester.tap(gemini);
+    await tester.pumpAndSettle();
+    expect(find.text('OpenRouter로 연결 (별도 요금)'), findsOneWidget);
+    await tester.ensureVisible(find.byKey(const Key('direct-via-openrouter')));
+    await tester.pump();
+    await tester.tap(find.byKey(const Key('direct-via-openrouter')));
+    await tester.pumpAndSettle();
+
+    expect(find.byKey(const Key('direct-openrouter-switch-dialog')), findsOneWidget);
+    expect(tester.takeException(), isNull);
+    await tester.ensureVisible(find.byKey(const Key('direct-openrouter-switch-confirm')));
+    await tester.pump();
+    await tester.tap(find.byKey(const Key('direct-openrouter-switch-confirm')));
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    expect(direct.credentials[DirectProvider.openRouter]!.model, 'google/gemini-3.8-flash');
+  });
+
+  testWidgets('More connections expands via keyboard on welcome and accounts list, and Ollama enforces reachable host, '
+      'keyless plain-HTTP consent, Check connection discovery, and chat routing', (tester) async {
+    addTearDown(() => serverModelFetcher = modelServerModels);
+    final fetched = <(String, String)>[];
+    serverModelFetcher = (baseUrl, apiKey) async {
+      fetched.add((baseUrl, apiKey));
+      return ['llama3.2', 'qwen2.5'];
+    };
+
+    final words = Words('en');
+    final rig = Rig(direct: phoneAssistant);
+    await rig.controller.start();
+    await pumpApp(tester, rig, locale: const Locale('en'), size: const Size(360, 640));
+
+    // Compact More connections starts collapsed on welcome screen.
+    expect(find.byKey(const Key('direct-more-connections')), findsOneWidget);
+    expect(find.byKey(const Key('direct-ollama')), findsNothing);
+    expect(find.byKey(const Key('direct-custom')), findsNothing);
+
+    // Keyboard activation expands More connections cleanly.
+    final moreTile = find.byKey(const Key('direct-more-connections'));
+    await tester.ensureVisible(moreTile);
+    await tester.pump();
+    final focusNode = Focus.of(tester.element(find.text(words('direct.moreConnections'))));
+    focusNode.requestFocus();
+    await tester.pump();
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('direct-ollama')), findsOneWidget);
+    expect(find.byKey(const Key('direct-custom')), findsOneWidget);
+
+    await tester.ensureVisible(find.byKey(const Key('direct-ollama')));
+    await tester.tap(find.byKey(const Key('direct-ollama')));
+    await tester.pumpAndSettle();
+
+    expect(find.byKey(const Key('server-host-hint')), findsOneWidget);
+    expect(find.text(words('server.hostHint')), findsOneWidget);
+    expect(find.byKey(const Key('server-data-warning')), findsOneWidget);
+    expect(find.text(words('server.dataWarning')), findsOneWidget);
+
+    // PC localhost is rejected with actionable guidance and never probed.
+    await tester.enterText(find.byKey(const Key('server-address')), 'http://localhost:11434');
+    await tester.pump();
+    await tester.ensureVisible(find.byKey(const Key('server-check')));
+    await tester.tap(find.byKey(const Key('server-check')));
+    await tester.pump();
+    expect(find.text(words('server.errorLocalhost')), findsOneWidget);
+    expect(fetched, isEmpty);
+
+    // Plain HTTP to a hostname (not private literal IP) is rejected.
+    await tester.enterText(find.byKey(const Key('server-address')), 'http://ollama.example.com:11434');
+    await tester.pump();
+    await tester.tap(find.byKey(const Key('server-check')));
+    await tester.pump();
+    expect(find.text(words('server.errorHttpHost')), findsOneWidget);
+    expect(fetched, isEmpty);
+
+    // Private literal IP plain HTTP shows keyless warning + explicit consent, hides key input,
+    // and blocks both Check connection and Save until consent is toggled on.
+    await tester.enterText(find.byKey(const Key('server-address')), '192.168.1.10:11434');
+    await tester.pump();
+    expect(find.byKey(const Key('server-http-card')), findsOneWidget);
+    expect(find.byKey(const Key('server-http-consent')), findsOneWidget);
+    expect(find.byKey(const Key('server-key')), findsNothing, reason: 'plain HTTP is keyless only');
+
+    await tester.ensureVisible(find.byKey(const Key('server-check')));
+    await tester.tap(find.byKey(const Key('server-check')));
+    await tester.pump();
+    expect(find.text(words('server.errorHttpConsent')), findsOneWidget);
+    expect(fetched, isEmpty);
+
+    await tester.ensureVisible(find.byKey(const Key('server-save')));
+    await tester.tap(find.byKey(const Key('server-save')));
+    await tester.pump();
+    expect(find.text(words('server.errorHttpConsent')), findsOneWidget);
+    expect(rig.controller.direct!.credentials, isEmpty);
+
+    // Consent on -> Check connection queries normalized baseUrl with empty key, shows chips.
+    await tester.ensureVisible(find.byKey(const Key('server-http-consent')));
+    await tester.tap(find.byKey(const Key('server-http-consent')));
+    await tester.pump();
+    await tester.ensureVisible(find.byKey(const Key('server-check')));
+    await tester.tap(find.byKey(const Key('server-check')));
+    await tester.pumpAndSettle();
+
+    expect(fetched, [('http://192.168.1.10:11434/v1', '')]);
+    expect(find.byKey(const Key('server-model-llama3.2')), findsOneWidget);
+    expect(find.byKey(const Key('server-model-qwen2.5')), findsOneWidget);
+    expect(tester.widget<TextField>(find.byKey(const Key('server-model'))).controller!.text, 'llama3.2');
+
+    // Switching to another private IP resets consent and discovered models.
+    await tester.enterText(find.byKey(const Key('server-address')), '192.168.1.11:11434');
+    await tester.pump();
+    expect(tester.widget<SwitchListTile>(find.byKey(const Key('server-http-consent'))).value, isFalse);
+    expect(find.byKey(const Key('server-model-qwen2.5')), findsNothing);
+
+    // Back to 192.168.1.10, consent, check, pick qwen2.5, save -> routes straight to direct:ollama.
+    await tester.enterText(find.byKey(const Key('server-address')), 'http://192.168.1.10:11434');
+    await tester.pump();
+    await tester.ensureVisible(find.byKey(const Key('server-http-consent')));
+    await tester.tap(find.byKey(const Key('server-http-consent')));
+    await tester.pump();
+    await tester.ensureVisible(find.byKey(const Key('server-check')));
+    await tester.tap(find.byKey(const Key('server-check')));
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.byKey(const Key('server-model-qwen2.5')));
+    await tester.tap(find.byKey(const Key('server-model-qwen2.5')));
+    await tester.pump();
+    await tester.ensureVisible(find.byKey(const Key('server-save')));
+    await tester.tap(find.byKey(const Key('server-save')));
+    await tester.pumpAndSettle();
+
+    final direct = rig.controller.direct!;
+    final saved = direct.credentials[DirectProvider.ollama]!;
+    expect(saved.baseUrl, 'http://192.168.1.10:11434/v1');
+    expect(saved.model, 'qwen2.5');
+    expect(saved.accessToken, isEmpty);
+    expect(direct.agent, DirectProvider.ollama.id);
+    expect(rig.controller.phase, isA<Standalone>());
+    expect(find.byKey(const Key('fake-page')), findsOneWidget);
+
+    // Accounts modal auto-expands More connections when Ollama is connected and can disconnect it.
+    final bridge = pageBridge(tester);
+    bridge.receive('{"id":1,"method":"DEVICE","path":"accounts"}');
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('direct-ollama')), findsOneWidget);
+    expect(find.textContaining('192.168.1.10:11434'), findsOneWidget);
+    await tester.ensureVisible(find.byKey(const Key('direct-ollama')));
+    await tester.tap(find.byKey(const Key('direct-ollama')));
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.byKey(const Key('server-disconnect')));
+    await tester.tap(find.byKey(const Key('server-disconnect')));
+    await tester.pumpAndSettle();
+    expect(direct.credentials.containsKey(DirectProvider.ollama), isFalse);
+    expect(direct.agent, isNull);
+  });
+
+  testWidgets('Custom server supports optional HTTPS key, manual model entry, actionable check errors, '
+      'never prefills visible secrets, never reuses stored key on address change, and blocks typed key on plain HTTP', (
+    tester,
+  ) async {
+    addTearDown(() => serverModelFetcher = modelServerModels);
+    final words = Words('en');
+    final calls = <(String, String)>[];
+    Object? nextError;
+    List<String> nextModels = const [];
+    serverModelFetcher = (baseUrl, apiKey) async {
+      calls.add((baseUrl, apiKey));
+      if (nextError case final error?) throw error;
+      return nextModels;
+    };
+
+    final rig = Rig(direct: phoneAssistant);
+    await rig.controller.start();
+    await pumpApp(tester, rig, locale: const Locale('en'));
+
+    await tester.tap(find.byKey(const Key('direct-more-connections')));
+    await tester.pump();
+    await tester.ensureVisible(find.byKey(const Key('direct-custom')));
+    await tester.tap(find.byKey(const Key('direct-custom')));
+    await tester.pumpAndSettle();
+
+    // Typed key + switching to plain HTTP is rejected and never sent.
+    await tester.enterText(find.byKey(const Key('server-key')), 'sk-typed-secret-test');
+    await tester.enterText(find.byKey(const Key('server-address')), 'http://192.168.1.10:8080/v1');
+    await tester.pump();
+    await tester.ensureVisible(find.byKey(const Key('server-http-consent')));
+    await tester.tap(find.byKey(const Key('server-http-consent')));
+    await tester.pump();
+    await tester.ensureVisible(find.byKey(const Key('server-check')));
+    await tester.tap(find.byKey(const Key('server-check')));
+    await tester.pump();
+    expect(find.text(words('server.errorHttpKey')), findsOneWidget);
+    expect(calls, isEmpty);
+
+    // Clear key, enter HTTPS address (key optional), test actionable check errors.
+    await tester.enterText(find.byKey(const Key('server-key')), '');
+    await tester.enterText(find.byKey(const Key('server-address')), 'https://llm.example.com/v1');
+    await tester.pump();
+
+    nextError = const SocketException('Connection refused');
+    await tester.ensureVisible(find.byKey(const Key('server-check')));
+    await tester.tap(find.byKey(const Key('server-check')));
+    await tester.pumpAndSettle();
+    expect(find.text(words('server.errorUnreachable')), findsOneWidget);
+
+    nextError = TimeoutException('timed out');
+    await tester.tap(find.byKey(const Key('server-check')));
+    await tester.pumpAndSettle();
+    expect(find.text(words('server.errorTimeout')), findsOneWidget);
+
+    nextError = const HandshakeException('bad cert');
+    await tester.tap(find.byKey(const Key('server-check')));
+    await tester.pumpAndSettle();
+    expect(find.text(words('server.errorTls')), findsOneWidget);
+
+    nextError = Exception('HTTP 401 unauthorized');
+    await tester.tap(find.byKey(const Key('server-check')));
+    await tester.pumpAndSettle();
+    expect(find.text(words('server.errorAuth')), findsOneWidget);
+
+    // Empty model list -> actionable guidance + manual model entry saves keyless HTTPS and routes to chat.
+    nextError = null;
+    nextModels = const [];
+    await tester.tap(find.byKey(const Key('server-check')));
+    await tester.pumpAndSettle();
+    expect(find.text(words('server.checkEmpty')), findsOneWidget);
+    expect(calls.last, ('https://llm.example.com/v1', ''));
+
+    await tester.ensureVisible(find.byKey(const Key('server-model')));
+    await tester.enterText(find.byKey(const Key('server-model')), 'manual-model-1');
+    await tester.ensureVisible(find.byKey(const Key('server-save')));
+    await tester.tap(find.byKey(const Key('server-save')));
+    await tester.pumpAndSettle();
+
+    final direct = rig.controller.direct!;
+    expect(direct.credentials[DirectProvider.custom]!.baseUrl, 'https://llm.example.com/v1');
+    expect(direct.credentials[DirectProvider.custom]!.model, 'manual-model-1');
+    expect(direct.credentials[DirectProvider.custom]!.accessToken, isEmpty);
+    expect(direct.agent, DirectProvider.custom.id);
+    expect(rig.controller.phase, isA<Standalone>());
+
+    // Pre-save a keyed HTTPS custom server; verify no prefilled visible secret and no key reuse on address change.
+    await direct.connect(
+      const OAuthCredential(
+        provider: DirectProvider.custom,
+        baseUrl: 'https://a.example.com/v1',
+        model: 'model-a',
+        accessToken: 'sk-server-a-secret-test',
+      ),
+    );
+    final bridge = pageBridge(tester);
+    bridge.receive('{"id":2,"method":"DEVICE","path":"accounts"}');
+    await tester.pumpAndSettle();
+    expect(find.textContaining('sk-server-a-secret-test'), findsNothing);
+    await tester.ensureVisible(find.byKey(const Key('direct-custom')));
+    await tester.tap(find.byKey(const Key('direct-custom')));
+    await tester.pumpAndSettle();
+
+    expect(tester.widget<TextField>(find.byKey(const Key('server-key'))).controller!.text, isEmpty);
+    expect(find.textContaining('sk-server-a-secret-test'), findsNothing);
+    expect(find.byKey(const Key('server-key-saved-hint')), findsOneWidget);
+
+    // Checking the exact same HTTPS address reuses the stored key internally.
+    calls.clear();
+    nextModels = ['model-a', 'model-b'];
+    await tester.ensureVisible(find.byKey(const Key('server-check')));
+    await tester.tap(find.byKey(const Key('server-check')));
+    await tester.pumpAndSettle();
+    expect(calls, [('https://a.example.com/v1', 'sk-server-a-secret-test')]);
+
+    // Changing address to a different host never sends or saves the old key.
+    calls.clear();
+    await tester.enterText(find.byKey(const Key('server-address')), 'https://b.example.com/v1');
+    await tester.pump();
+    expect(find.byKey(const Key('server-key-reset-hint')), findsOneWidget);
+    await tester.ensureVisible(find.byKey(const Key('server-check')));
+    await tester.tap(find.byKey(const Key('server-check')));
+    await tester.pumpAndSettle();
+    expect(calls, [('https://b.example.com/v1', '')]);
+
+    await tester.ensureVisible(find.byKey(const Key('server-save')));
+    await tester.tap(find.byKey(const Key('server-save')));
+    await tester.pumpAndSettle();
+    expect(direct.credentials[DirectProvider.custom]!.baseUrl, 'https://b.example.com/v1');
+    expect(direct.credentials[DirectProvider.custom]!.accessToken, isEmpty);
+  });
+
+  testWidgets('model server sheet fits a 320 by 480 screen with large text and keyboard up', (tester) async {
+    final rig = Rig(direct: phoneAssistant);
+    await rig.controller.start();
+    await pumpApp(tester, rig, locale: const Locale('ko'), size: const Size(320, 480), textScale: 1.3);
+
+    final more = find.byKey(const Key('direct-more-connections'));
+    await tester.ensureVisible(more);
+    await tester.pump();
+    await tester.tap(more);
+    await tester.pump();
+    final ollama = find.byKey(const Key('direct-ollama'));
+    await tester.ensureVisible(ollama);
+    await tester.pump();
+    await tester.tap(ollama);
+    await tester.pumpAndSettle();
+
+    tester.view.viewInsets = const FakeViewPadding(bottom: 200);
+    addTearDown(tester.view.resetViewInsets);
+    await tester.pump();
+    await tester.enterText(find.byKey(const Key('server-address')), 'http://192.168.1.10:11434');
+    await tester.pump();
+    expect(find.byKey(const Key('server-http-consent')), findsOneWidget);
+    expect(tester.takeException(), isNull);
   });
 }
 
