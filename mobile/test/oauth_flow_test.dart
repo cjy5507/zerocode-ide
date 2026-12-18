@@ -323,8 +323,9 @@ void main() {
       expect(const OAuthEndpoints().claudeToken, 'https://platform.claude.com/v1/oauth/token');
       expect('${auth.origin}${auth.path}', 'https://claude.ai/oauth/authorize');
       final random = Random(17);
-      final pkce = PkcePair.generate(random);
-      final state = randomToken(16, random);
+      final pkce = PkcePair(randomToken(96, random));
+      final state = randomToken(32, random);
+      expect(pkce.verifier.length, 128);
       expect(auth.queryParameters, {
         'code': 'true',
         'client_id': client,
@@ -521,7 +522,8 @@ void main() {
       );
 
       final fresh = await flows(browser()).refresh(credential);
-      expect(Uri.splitQueryString(server.bodies.last), {
+      final refreshed = server.bodies.lastWhere((one) => one.contains('grant_type=refresh_token'));
+      expect(Uri.splitQueryString(refreshed), {
         'client_id': googleClientId,
         'client_secret': fakeSecret,
         'refresh_token': 'rt-test',
@@ -627,14 +629,24 @@ void main() {
         [own, 'own-secret-test', 'proj-test-1'],
       );
       await flows(browser()).refresh(credential);
-      expect(Uri.splitQueryString(server.bodies.last)['client_secret'], 'own-secret-test');
+      expect(
+        Uri.splitQueryString(
+          server.bodies.lastWhere((one) => one.contains('grant_type=refresh_token')),
+        )['client_secret'],
+        'own-secret-test',
+      );
 
       server.bodies.clear();
       final public = await flows(browser()).google(clientId: own);
       expect(Uri.splitQueryString(server.bodies.first).containsKey('client_secret'), isFalse);
       expect(public.clientSecret, isNull);
       await flows(browser()).refresh(public);
-      expect(Uri.splitQueryString(server.bodies.last).containsKey('client_secret'), isFalse);
+      expect(
+        Uri.splitQueryString(
+          server.bodies.lastWhere((one) => one.contains('grant_type=refresh_token')),
+        ).containsKey('client_secret'),
+        isFalse,
+      );
     });
 
     test('signing out revokes only the person\'s own client; the built-in grant is shared with the PC', () async {

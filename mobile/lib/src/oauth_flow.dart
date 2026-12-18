@@ -775,8 +775,9 @@ class OAuthFlows {
   }
 
   Future<OAuthCredential> claude() async {
-    final pkce = PkcePair.generate(_random);
-    final state = randomToken(16, _random);
+    // Claude Code's own client uses a 128-character verifier and a long state.
+    final pkce = PkcePair(randomToken(96, _random));
+    final state = randomToken(32, _random);
     final (code, redirect) = await _loopback(
       port: endpoints.claudeCallbackPort,
       host: 'localhost',
@@ -969,7 +970,14 @@ class OAuthFlows {
         'grant_type': 'refresh_token',
       },
     );
-    return _googleCredential(status, value, current);
+    final refreshed = _googleCredential(status, value, current);
+    final project = current.project;
+    if (!refreshed.isCodeAssist || project == null) return refreshed;
+    // A saved id the registry stopped serving would fail every request; the
+    // refresh moves it to one Code Assist actually serves.
+    return refreshed.copyWith(
+      model: await codeAssistModel(refreshed.accessToken, project, refreshed.modelOrDefault),
+    );
   }
 
   /// Google omits the refresh token and the scope when they do not change,
@@ -1058,12 +1066,22 @@ class OAuthFlows {
       const rungs = ['low', 'medium', 'high'];
       final at = rungs.contains(rung) ? rungs.indexOf(rung) : rungs.length - 1;
       final order = [...rungs.skip(at), ...rungs.take(at).toList().reversed];
-      return [
+      final served = models.keys.whereType<String>().toList();
+      final asked = [
         model,
         '$model-${order.first}',
         '$model-tiered',
         for (final other in order.skip(1)) '$model-$other',
-      ].firstWhere(models.containsKey, orElse: () => keep ?? model);
+      ].where(served.contains).firstOrNull;
+      if (asked != null) return asked;
+      // A release the registry does not serve leaves no usable request, so a
+      // fresh sign-in picks a chat model it does serve instead of the default.
+      const families = ['gemini-4-neon', 'gemini-4-pro', 'gemini-3-pro', 'gemini-3-flash'];
+      for (final family in families) {
+        final hit = served.where((id) => id.startsWith(family)).firstOrNull;
+        if (hit != null) return hit;
+      }
+      return keep ?? model;
     } on OAuthError {
       return keep ?? model;
     }
