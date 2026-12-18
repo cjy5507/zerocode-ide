@@ -10,6 +10,11 @@ AI accounts and the PC connection before signing in. To allow phone tools,
 choose an assistant, then use **Phone access**. Opening settings does not
 grant access. A PC connection adds **Work**; it is not required for chat.
 
+Tap a tab or swipe across the middle of a top-level screen. Swipe left for
+the next tab and right for the previous one. The tabs stop at either end.
+When entering text, selecting a message or using a sheet, use its controls
+instead. Switching tabs keeps the draft and stops live voice capture.
+
 ## Pair and review work
 
 1. Click the QR icon in the PC sidebar, enable the mobile app link and scan
