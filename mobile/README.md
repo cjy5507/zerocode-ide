@@ -168,6 +168,34 @@ files or deletes anything. The figures are displayed locally, not included
 in model requests, read-aloud text or saved conversations. The model gets
 only the result of the action, not the measurements.
 
+### Bring content from another app
+
+Opening an app does not give the assistant access to its private messages.
+For example, to ask about a KakaoTalk conversation, copy just the lines you
+want to discuss. In the phone assistant, open **+**, choose the app connection
+controls, and paste the text. Review it before adding it to the draft. You
+can also attach a screenshot manually without granting tool access.
+
+- **iPhone:** In Shortcuts, use **Open App** to choose an app that is not
+  listed. Give the shortcut a distinct name. Enter that name in the assistant
+  and check it before running it. The shortcut runs as configured in Shortcuts;
+  it may perform more than one action. To share a screen instead, give the
+  ZeroIDE image action the output of **Take Screenshot**. Run that shortcut
+  on the screen you want to share, then import the result in ZeroIDE. There
+  is no continuous capture. Protected screens may not appear.
+- **Android:** Share one image or a selection of plain text to ZeroIDE Mobile
+  from the source app. Open the import control in the assistant. This does
+  not grant access to the rest of the app or the photo library.
+- **Gmail:** Connect a Google account separately for read-only access, even
+  if another provider answers your chats. Choose a message to preview its
+  plain text. The assistant does not open attachments or render HTML mail.
+  Disconnecting the mailbox locally is distinct from withdrawing the app's
+  authorization in your Google Account.
+
+Opening a preview is not a request to the AI. Check the selected provider,
+remove private details and press **Send** only when ready. Sent text becomes
+part of the conversation. The PC Work connection is not required.
+
 ### If something stops working
 
 | Symptom | What to check |
@@ -476,6 +504,13 @@ account selection, retry, grant Gemini access, send a message, restart,
 and disconnect. Verify that the phone access switch did not change and
 that the Work connection stayed separate. In an unconfigured build, the
 Gemini sheet should instead explain the available alternatives.
+
+For Gmail, enable the Gmail API and configure consent for the restricted
+[`gmail.readonly` scope](https://developers.google.com/workspace/gmail/api/auth/scopes).
+Complete Google's applicable verification requirements before distribution.
+Test with a dedicated mailbox, including cancellation, a different Google
+account for Gemini, disconnect during a read, and revocation of phone access.
+Never include mailbox data or credentials in a bug report.
 
 ## Android
 
