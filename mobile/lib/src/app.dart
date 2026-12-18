@@ -68,6 +68,7 @@ class ZeroIdeApp extends StatelessWidget {
             direct: controller.direct,
             onScan: controller.scan,
             onStandalone: controller.direct == null ? null : controller.openStandalone,
+            onSettings: controller.direct == null ? null : () => controller.openStandalone(startInSettings: true),
             onRetryLoad: controller.retryLoad,
             onErase: controller.eraseSaved,
           ),
@@ -91,9 +92,10 @@ class ZeroIdeApp extends StatelessWidget {
             onShow: controller.showPage,
             page: (context, onReload) => _chat(context, session, onReload),
           ),
-          Standalone(:final session) => StandaloneScreen(
+          Standalone(:final session, :final startInSettings) => StandaloneScreen(
             key: ValueKey(session),
             direct: controller.direct!,
+            startInSettings: startInSettings,
             onClose: controller.closeStandalone,
             page: (context, onReload) => _chat(context, session, onReload),
           ),
@@ -132,22 +134,24 @@ class _Sheet extends StatelessWidget {
       alignment: Alignment.topCenter,
       child: ConstrainedBox(
         constraints: const BoxConstraints(maxWidth: 520),
-        child: CustomScrollView(
-          slivers: [
-            SliverFillRemaining(
-              hasScrollBody: false,
-              child: Padding(
-                padding: const EdgeInsets.all(16),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    if (intro case final intro?) ...[const Spacer(), intro, const Spacer()],
-                    ...children,
-                  ],
-                ),
-              ),
+        child: LayoutBuilder(
+          builder: (context, constraints) => SingleChildScrollView(
+            padding: const EdgeInsets.all(16),
+            child: ConstrainedBox(
+              constraints: BoxConstraints(minHeight: (constraints.maxHeight - 32).clamp(0, double.infinity)),
+              child: intro == null
+                  ? Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: children)
+                  : Column(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        const SizedBox.shrink(),
+                        intro!,
+                        Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: children),
+                      ],
+                    ),
             ),
-          ],
+          ),
         ),
       ),
     ),
@@ -248,6 +252,7 @@ class StartScreen extends StatelessWidget {
     this.direct,
     required this.onScan,
     this.onStandalone,
+    this.onSettings,
     required this.onRetryLoad,
     required this.onErase,
   });
@@ -258,6 +263,9 @@ class StartScreen extends StatelessWidget {
 
   /// The phone's own assistant, with no PC; null when this build has none.
   final VoidCallback? onStandalone;
+
+  /// Opens the standalone surface on Settings; null when this build has none.
+  final VoidCallback? onSettings;
   final Future<void> Function() onRetryLoad;
   final Future<void> Function() onErase;
 
@@ -267,6 +275,7 @@ class StartScreen extends StatelessWidget {
     final palette = Palette.of(context);
     final phone = direct;
     final open = onStandalone;
+    final settings = onSettings;
     if (phone != null && open != null && notice == null) {
       // Put both paths on the first screen. A saved account is a direct
       // way back into chat, and the camera only opens on the QR action.
@@ -274,11 +283,34 @@ class StartScreen extends StatelessWidget {
         body: _Sheet(
           intro: Column(
             children: [
-              DecoratedBox(
-                decoration: BoxDecoration(color: palette.chalk, shape: BoxShape.circle),
-                child: Padding(
-                  padding: const EdgeInsets.all(16),
-                  child: Icon(Icons.graphic_eq_rounded, size: 32, color: palette.abyss),
+              SizedBox(
+                width: double.infinity,
+                child: Stack(
+                  alignment: Alignment.center,
+                  children: [
+                    DecoratedBox(
+                      key: const Key('start-emblem'),
+                      decoration: BoxDecoration(color: palette.chalk, shape: BoxShape.circle),
+                      child: Padding(
+                        padding: const EdgeInsets.all(16),
+                        child: Icon(Icons.graphic_eq_rounded, size: 32, color: palette.abyss),
+                      ),
+                    ),
+                    if (settings != null)
+                      Align(
+                        alignment: AlignmentDirectional.centerEnd,
+                        child: IconButton(
+                          key: const Key('start-settings'),
+                          onPressed: settings,
+                          tooltip: words('start.settings'),
+                          constraints: const BoxConstraints(
+                            minWidth: kMinInteractiveDimension,
+                            minHeight: kMinInteractiveDimension,
+                          ),
+                          icon: Icon(Icons.settings_outlined, color: palette.chalk),
+                        ),
+                      ),
+                  ],
                 ),
               ),
               const SizedBox(height: 16),
@@ -311,12 +343,14 @@ class StartScreen extends StatelessWidget {
               ),
             ),
             const SizedBox(height: 20),
-            FilledButton.icon(
+            Semantics(header: true, child: Text(words('drawer.pc'), style: Theme.of(context).textTheme.titleSmall)),
+            const SizedBox(height: 8),
+            OutlinedButton.icon(
               onPressed: onScan,
               icon: const Icon(Icons.qr_code_scanner),
               label: Text(words('start.scan')),
             ),
-            const SizedBox(height: 12),
+            const SizedBox(height: 8),
             Text(
               words('start.help'),
               textAlign: TextAlign.center,
@@ -327,7 +361,22 @@ class StartScreen extends StatelessWidget {
       );
     }
     return Scaffold(
-      appBar: AppBar(title: Text(words('app.title'))),
+      appBar: AppBar(
+        title: Text(words('app.title')),
+        actions: [
+          if (settings != null)
+            IconButton(
+              key: const Key('start-settings'),
+              onPressed: settings,
+              tooltip: words('start.settings'),
+              constraints: const BoxConstraints(
+                minWidth: kMinInteractiveDimension,
+                minHeight: kMinInteractiveDimension,
+              ),
+              icon: const Icon(Icons.settings_outlined),
+            ),
+        ],
+      ),
       body: _Sheet(
         children: [
           _Heading(words('start.heading')),
@@ -657,9 +706,16 @@ class _PairedScreenState extends State<PairedScreen> {
 /// The standalone conversation has one header, inside the page. Back
 /// returns to the provider list and the QR button without signing out.
 class StandaloneScreen extends StatelessWidget {
-  const StandaloneScreen({super.key, required this.direct, required this.onClose, required this.page});
+  const StandaloneScreen({
+    super.key,
+    required this.direct,
+    this.startInSettings = false,
+    required this.onClose,
+    required this.page,
+  });
 
   final DirectAssistantService direct;
+  final bool startInSettings;
   final VoidCallback onClose;
   final Widget Function(BuildContext context, VoidCallback onReload) page;
 
@@ -673,7 +729,7 @@ class StandaloneScreen extends StatelessWidget {
       },
       child: ListenableBuilder(
         listenable: direct,
-        builder: (context, _) => direct.available
+        builder: (context, _) => direct.available || startInSettings
             ? Scaffold(
                 body: SafeArea(child: _Reloading(page: page)),
               )

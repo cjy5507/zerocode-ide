@@ -16,6 +16,17 @@ self.phoneAssistant = function phoneAssistant(context) {
   const SENTENCE = /[.!?](?=\s)|[。？！\n]/g;
   const endpoint = "/api/assistant";
   const CALL_REFRESH_MS = 5000; // OpenClaw batches final utterances at this cadence.
+  const APP_IDS = Object.freeze([
+    "baemin", "coupangeats", "kakaot", "nmap", "kakaomap", "applemaps",
+    "kakaotalk", "shortcuts", "youtube", "spotify",
+    "gmail", "googlemaps", "whatsapp", "telegram", "instagram", "naver", "netflix",
+  ]);
+  const SHORTCUT_MAX = 100;
+  const GMAIL_PREVIEW_BYTES = 8000;
+  // Matches DirectAssistantService._send and phone.js CONTROL.
+  const FORBIDDEN_CTRL = /[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]/gu;
+  const HAS_CTRL = /[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]/u;
+  const BASE64_PATTERN = /^[A-Za-z0-9+/]+={0,2}$/;
   const attachments = {
     today: ["assistant.today", "calendar", today],
     addEvent: ["assistant.addEvent", "edit", addEvent],
@@ -34,7 +45,12 @@ self.phoneAssistant = function phoneAssistant(context) {
   // A local override belongs to this conversation, not the next assistant.
   let quick = null;
   let pairedAccess = false;
-  const automated = () => binding?.direct ? binding.automation === true : quick ?? pairedAccess;
+  let pcOffline = false;
+  const isDirectId = (id) => String(id ?? "").startsWith("direct:");
+  const isPairedIdeId = (id) => String(id ?? "").startsWith("ide:");
+  const isPairedIde = (target = binding) => !!(target?.pairedIde === true && !target?.direct);
+  const pcUnavailable = () => isOffline() || pcOffline;
+  const automated = () => isPairedIde() ? false : (binding?.direct ? binding.automation === true : quick ?? pairedAccess);
   let photo;
   let attachment;
   let binding;
@@ -53,6 +69,7 @@ self.phoneAssistant = function phoneAssistant(context) {
   let mic;
   let talk;
   let optionsPill;
+  let accessBanner;
   let cursor = 0;
   let timer;
   let callTimer;
@@ -82,15 +99,65 @@ self.phoneAssistant = function phoneAssistant(context) {
   // The phone tool running now, and a call waiting for the person's press.
   let tool = "";
   let card = null;
+  let storage = null;
+  let storageNode = null;
+  let storageSeq = 0;
+  let syncSheetStorage = null;
+  let appSeq = 0;
+  let appSheet = null;
+  const MODEL_LIST_STATES = new Set(["idle", "live", "unavailable", "cached"]);
+  let optionsSeq = 0;
+  let optionsDialog = null;
+  let pickerSeq = 0;
+  let pickerDialog = null;
   let standalone = false;
   let title = null;
   // The undo bar on screen goes with its timer and its sheet's listener.
   let dismissToast = null;
   const chosen = () => binding?.providers?.find((agent) => agent.id === binding.agent);
+  const hasIdeProviders = (target = binding) => (target?.providers ?? []).some((p) => isPairedIdeId(p.id));
+  const providerMode = (id) => isDirectId(id) ? "phone" : isPairedIdeId(id) ? "ide" : "pc";
+  const providerModeLabel = (id) => t(isDirectId(id) ? "assistant.onPhone"
+    : isPairedIdeId(id) ? "assistant.onIde" : "instruct.pc");
+  const providerDisplayName = (provider) => {
+    if (!provider) return t("assistant.end");
+    if (isPairedIdeId(provider.id) || (isDirectId(provider.id) && (hasIdeProviders() || isPairedIde()))) {
+      return `${provider.name} · ${providerModeLabel(provider.id)}`;
+    }
+    return provider.name;
+  };
+  function closePickerSheet() {
+    pickerSeq++;
+    const dialog = pickerDialog;
+    pickerDialog = null;
+    if (dialog?.isConnected) {
+      dialog.close();
+      dialog.remove();
+    }
+  }
+  const validAppPlatform = (value) => value === "ios" || value === "android" ? value : "";
+  const appPlatform = () => {
+    if (!device || !binding?.direct || isPairedIde() || !chosen() || !binding.key) return "";
+    if (binding.appPlatform !== undefined) return validAppPlatform(binding.appPlatform);
+    return validAppPlatform(binding.appAccess);
+  };
+  const appAccessPlatform = () => {
+    const platform = appPlatform();
+    if (!platform || binding?.automation !== true) return "";
+    return validAppPlatform(binding.appAccess) === platform ? platform : "";
+  };
+  const gmailState = () => {
+    if (isPairedIde()) return "";
+    const state = binding?.gmail;
+    return state === "connected" || state === "off" || state === "unconfigured" ? state : "";
+  };
+  const appIdsFor = (platform) => platform === "android"
+    ? APP_IDS.filter((id) => id !== "shortcuts")
+    : APP_IDS;
   // The name is the phone's: a reply with no name for it (a PC's null) keeps it.
   const named = (value) => typeof value?.name === "string" ? value.name : binding?.name;
   // The phone's own assistant answers with the PC out of reach.
-  const ready = () => !!chosen() && !!binding.key && (!isOffline() || !!binding.direct);
+  const ready = () => !!chosen() && !!binding.key && (!!binding.direct || !pcUnavailable());
   const canTalk = () => visible && ready() && !photo && !binding.inCall && checking !== "call" && !document.hidden;
   const say = (key) => {
     if (!note) return;
@@ -134,6 +201,10 @@ self.phoneAssistant = function phoneAssistant(context) {
     timer = callTimer = null;
     if (picking && !leaving) return;
     generation++;
+    storageSeq++;
+    appSeq++;
+    optionsSeq++;
+    pickerSeq++;
     reading = false;
     checking = "";
     pending = choosing = false;
@@ -142,9 +213,14 @@ self.phoneAssistant = function phoneAssistant(context) {
 
   function hide() {
     pause(true);
+    closeOptionsSheet();
+    closePickerSheet();
     dismissToast?.();
     visible = false;
-    root = log = sticky = note = caption = editor = send = mic = talk = callView = optionsPill = title = null;
+    storageNode = null;
+    syncSheetStorage = null;
+    appSheet = null;
+    root = log = sticky = note = caption = editor = send = mic = talk = callView = optionsPill = accessBanner = title = attachment = null;
   }
 
   function clear() {
@@ -159,6 +235,12 @@ self.phoneAssistant = function phoneAssistant(context) {
     drawn = new WeakMap();
     live = text = failure = tool = "";
     card = null;
+    storage = null;
+    storageNode = null;
+    syncSheetStorage = null;
+    appSheet = null;
+    optionsDialog = null;
+    pickerDialog = null;
     waiting = false;
     dismiss();
   }
@@ -171,33 +253,58 @@ self.phoneAssistant = function phoneAssistant(context) {
 
   function sync(board) {
     standalone = !!board.standalone;
+    pcOffline = board.pcOffline === true;
     pairedAccess = board.mobileAccess === true && !board.pcOffline;
     const next = board.assistant;
     // A busy handshake deliberately withholds the key; it does not select
     // another assistant or empty the conversation.
     if (next && !next.key) return;
-    if (next?.scope !== binding?.scope || next?.agent !== binding?.agent) {
+    if (next?.scope !== binding?.scope || next?.agent !== binding?.agent ||
+        isPairedIde(next) !== isPairedIde(binding)) {
       clear();
       binding = next;
       if (visible) {
         render();
         void read();
-        if (binding?.hasCall) void callAction("callStatus");
+        if (binding?.hasCall && !isPairedIde()) void callAction("callStatus");
       }
     } else if (!pending && !checking && next?.key) {
       const moved = next.key !== binding?.key;
-      const refreshPicker = !chosen() && JSON.stringify(next.providers) !== JSON.stringify(binding?.providers);
+      const providersChanged = JSON.stringify(next.providers) !== JSON.stringify(binding?.providers);
+      const hadChosen = !!chosen();
       const accessChanged = next.automation !== binding?.automation;
+      const appChanged = next.appPlatform !== binding?.appPlatform ||
+        next.appAccess !== binding?.appAccess || next.gmail !== binding?.gmail ||
+        next.direct !== binding?.direct;
+      const hadStorage = canShowStorage();
       binding = next;
-      if (visible && refreshPicker) render();
-      if (visible && accessChanged && !turns.length && chosen()) draw();
-      if (moved && visible) void read();
+      const hasChosen = !!chosen();
+      const hasStorage = canShowStorage();
+      if (moved || providersChanged || appChanged) closePickerSheet();
+      if (!hasStorage) clearStorage(true);
+      else if (moved) storageSeq++;
+      if (hadStorage !== hasStorage || moved || appChanged) syncSheetStorage?.(moved);
+      if (moved || accessChanged || appChanged) {
+        appSeq++;
+        appSheet?.sync({ moved, accessChanged, appChanged });
+      }
+      if (hadChosen && !hasChosen) {
+        clear();
+        if (visible) render();
+      } else if (visible && !hadChosen && (providersChanged || hasChosen)) {
+        render();
+      }
+      if (visible && accessChanged && chosen()) {
+        paintAccess();
+        if (!turns.length) draw();
+      }
+      if (moved && visible && ready()) void read();
     }
     if (visible) {
       if (liveVoice && !canTalk()) stopAudio();
       paintInput();
       if (ready() && waiting && !reading && !timer) void read();
-      if (ready() && binding.inCall && !checking && !callTimer) void callAction("callStatus");
+      if (ready() && binding.inCall && !checking && !callTimer && !isPairedIde()) void callAction("callStatus");
     }
   }
 
@@ -213,47 +320,152 @@ self.phoneAssistant = function phoneAssistant(context) {
 
   const accountChoice = () => button("work-choice", t("assistant.accounts"), accounts, "plus");
 
-  function providerChoices() {
+  function providerChoices(snapshot = null) {
+    const snap = snapshot ?? {
+      key: binding?.key,
+      agent: binding?.agent,
+      scope: binding?.scope,
+      pairedIde: isPairedIde(),
+      gen: generation,
+    };
+    const showBadge = !standalone || hasIdeProviders();
     return (binding?.providers ?? []).map((provider) => {
-      const local = String(provider.id).startsWith("direct:");
+      const mode = providerMode(provider.id);
+      const badge = providerModeLabel(provider.id);
       const label = node("span", "work-line", context.agentMark(provider.id, provider.name), provider.name);
-      if (!standalone) label.append(node("span", "work-sub", t(local ? "assistant.onPhone" : "instruct.pc")));
-      return button("work-choice", label, () => {
-        if (provider.id === binding.agent) dismiss();
-        else if (!chosen()) void select(provider.id);
-        else confirmSwitch(provider);
+      if (showBadge) {
+        const tag = node("span", "work-sub", badge);
+        tag.dataset.providerBadge = mode;
+        label.append(tag);
+      }
+      const item = button("work-choice", label, () => {
+        if (!binding || snap.gen !== generation || binding.key !== snap.key ||
+            binding.agent !== snap.agent || binding.scope !== snap.scope ||
+            isPairedIde() !== snap.pairedIde ||
+            !(binding.providers ?? []).some((one) => one.id === provider.id)) {
+          closePickerSheet();
+          say("assistant.changed");
+          return;
+        }
+        if (provider.id === binding.agent) {
+          dismiss();
+          return;
+        }
+        if (isPairedIdeId(provider.id) || chosen()) confirmSwitch(provider, snap);
+        else void select(provider.id, snap);
       }, provider.id === binding.agent ? "ok" : null);
+      item.dataset.providerId = provider.id;
+      item.dataset.providerMode = mode;
+      if (showBadge) item.setAttribute("aria-label", `${provider.name}, ${badge}`);
+      return item;
     });
   }
 
   function picker() {
     if (binding?.inCall || checking === "call") return say("call.active");
-    sheet(t("assistant.pick"), node("p", "work-sub", t("assistant.separate")),
-      ...providerChoices(), ...(device ? [accountChoice()] : []),
-      ...(chosen() ? [button("work-choice", t("assistant.end"), () => confirmSwitch(null), "close")] : []));
+    const snap = {
+      key: binding?.key,
+      agent: binding?.agent,
+      scope: binding?.scope,
+      pairedIde: isPairedIde(),
+      gen: generation,
+    };
+    const seq = ++pickerSeq;
+    const intro = node("p", "work-sub", t("assistant.separate"));
+    sheet(t("assistant.pick"), intro,
+      ...providerChoices(snap), ...(device ? [accountChoice()] : []),
+      ...(chosen() ? [button("work-choice", t("assistant.end"), () => confirmSwitch(null, snap), "close")] : []));
+    const dialog = intro.closest("dialog");
+    pickerDialog = dialog;
+    dialog?.addEventListener("close", () => {
+      if (pickerDialog === dialog) pickerDialog = null;
+      if (seq === pickerSeq) pickerSeq++;
+    }, { once: true });
   }
 
-  function confirmSwitch(provider) {
-    sheet(t("assistant.switch"), node("p", "work-sub", t("assistant.switchNote")),
-      button("work-primary", provider?.name || t("assistant.end"), () => select(provider?.id ?? null)),
+  function confirmSwitch(provider, snapshot = null) {
+    const snap = snapshot ?? {
+      key: binding?.key,
+      agent: binding?.agent,
+      scope: binding?.scope,
+      pairedIde: isPairedIde(),
+      gen: generation,
+    };
+    const toIde = !!provider && isPairedIdeId(provider.id);
+    const hadChat = !!chosen();
+    const headingKey = toIde
+      ? (hadChat ? "assistant.switchIdeTitle" : "assistant.useIdeTitle")
+      : "assistant.switch";
+    const noteText = toIde
+      ? t(hadChat ? "assistant.switchIdeNote" : "assistant.useIdeNote", { name: provider.name })
+      : t("assistant.switchNote");
+    const seq = ++pickerSeq;
+    const confirmBtn = button("work-primary", providerDisplayName(provider), () => {
+      if (seq !== pickerSeq || !binding || snap.gen !== generation ||
+          binding.key !== snap.key || binding.agent !== snap.agent || binding.scope !== snap.scope ||
+          isPairedIde() !== snap.pairedIde ||
+          (provider && !(binding.providers ?? []).some((one) => one.id === provider.id))) {
+        closePickerSheet();
+        say("assistant.changed");
+        return;
+      }
+      void select(provider?.id ?? null, snap);
+    });
+    if (toIde) confirmBtn.dataset.confirmDestination = "ide";
+    sheet(t(headingKey), node("p", "work-sub", noteText),
+      confirmBtn,
       button("work-choice", t("work.cancel"), dismiss));
+    const dialog = confirmBtn.closest("dialog");
+    pickerDialog = dialog;
+    dialog?.addEventListener("close", () => {
+      if (pickerDialog === dialog) pickerDialog = null;
+      if (seq === pickerSeq) pickerSeq++;
+    }, { once: true });
   }
 
-  async function select(agent) {
+  async function select(agent, snapshot = null) {
     // The phone's own conversation starts and ends on the phone, the PC away.
-    const local = String(agent).startsWith("direct:") || agent === null && !!binding?.direct;
-    if (pending || !binding || (isOffline() && !local)) return;
+    const local = isDirectId(agent) || (agent === null && !!binding?.direct);
+    if (pending || !binding) return;
+    if (snapshot && (snapshot.gen !== generation || binding.key !== snapshot.key ||
+        binding.agent !== snapshot.agent || binding.scope !== snapshot.scope ||
+        isPairedIde() !== snapshot.pairedIde)) {
+      closePickerSheet();
+      say("assistant.changed");
+      return;
+    }
+    if (!local && pcUnavailable()) {
+      closePickerSheet();
+      say("assistant.unavailable");
+      return;
+    }
+    closePickerSheet();
     dismiss();
     const start = generation;
+    const expectedKey = binding.key;
+    const expectedAgent = binding.agent;
+    const expectedScope = binding.scope;
     pending = true;
     paintInput();
-    const { status, value } = await request(endpoint, { action: "select", key: binding.key, agent });
+    const { status, value } = await request(endpoint, { action: "select", key: expectedKey, agent });
     if (start !== generation) return;
     pending = false;
-    if (status === 200 && value.agent === agent) {
+    if (!binding || binding.key !== expectedKey || binding.agent !== expectedAgent || binding.scope !== expectedScope) {
+      say("assistant.changed");
+      paintInput();
+      return;
+    }
+    if (status === 200 && value?.agent === agent) {
       clear();
-      // The name is the phone's: it stays across a switch of provider.
-      binding = { providers: binding.providers, nameMax: binding.nameMax, ...value, name: named(value) };
+      // The name is the phone's: it stays across a switch of provider,
+      // except on a paired IDE session which carries no local phone name.
+      const nextPairedIde = isPairedIde(value);
+      binding = {
+        providers: Array.isArray(value.providers) ? value.providers : binding.providers,
+        ...(nextPairedIde ? {} : { nameMax: binding.nameMax }),
+        ...value,
+        ...(nextPairedIde ? { name: null, nameMax: 0 } : { name: named(value) }),
+      };
       render();
     } else {
       say("assistant.changed");
@@ -264,7 +476,32 @@ self.phoneAssistant = function phoneAssistant(context) {
 
   // Whether the assistant names any model or effort to pick from.
   const some = (values) => Array.isArray(values) && values.length > 0;
-  const offersOptions = () => some(binding?.models) || some(binding?.efforts);
+  const hasModelId = (value) => typeof value === "string" && value.trim().length > 0;
+  const validModelListState = (value) => MODEL_LIST_STATES.has(value) ? value : "";
+  const isPhoneDirectOpenAI = (target = binding) => !!(device && target?.direct && target?.agent === "direct:openai");
+  const modelChoicesOf = (values) => {
+    const seen = new Set();
+    const out = [];
+    if (!Array.isArray(values)) return out;
+    for (const one of values) {
+      if (typeof one === "string" && one.length > 0 && !seen.has(one)) {
+        seen.add(one);
+        out.push(one);
+      }
+    }
+    return out;
+  };
+  function closeOptionsSheet() {
+    optionsSeq++;
+    const dialog = optionsDialog;
+    optionsDialog = null;
+    if (dialog?.isConnected) {
+      dialog.close();
+      dialog.remove();
+    }
+  }
+  const offersOptions = () => some(binding?.models) || some(binding?.efforts)
+    || (isPhoneDirectOpenAI() && (!!validModelListState(binding?.modelListState) || hasModelId(binding?.model)));
 
   // An effort in words; a rung this page has no word for shows as it is named.
   function effortLabel(effort) {
@@ -277,57 +514,233 @@ self.phoneAssistant = function phoneAssistant(context) {
   // with none picked the provider's own default answers, and a road that
   // takes no effort shows only its model.
   function optionsLabel() {
-    const model = typeof binding.model === "string" && binding.model ? binding.model : t("effort.auto");
+    const model = hasModelId(binding.model) ? binding.model : t("effort.auto");
     return some(binding.efforts) ? `${model} · ${effortLabel(binding.effort)}` : model;
   }
 
   // What the phone says it offers now: a list it read live replaces its own.
-  function adopt(value) {
-    if (!Array.isArray(value?.models) && !Array.isArray(value?.efforts) || value.key !== binding?.key) return false;
-    const { model, models, effort, efforts } = value;
-    Object.assign(binding, { model, models, effort, efforts });
+  function adopt(value, expected = null) {
+    if (!value || !binding || value.key !== binding.key) return false;
+    if (expected && (binding.key !== expected.key || binding.scope !== expected.scope ||
+        binding.agent !== expected.agent || !!binding.direct !== expected.direct)) {
+      return false;
+    }
+    if ("agent" in value && value.agent !== undefined && value.agent !== binding.agent) return false;
+    if ("scope" in value && value.scope !== undefined && value.scope !== binding.scope) return false;
+    const phoneOpenAI = isPhoneDirectOpenAI();
+    const state = phoneOpenAI ? validModelListState(value.modelListState) : "";
+    const hasLists = Array.isArray(value.models) || Array.isArray(value.efforts);
+    const hasDirectModel = phoneOpenAI && "model" in value && hasModelId(value.model);
+    if (!hasLists && !state && !hasDirectModel) return false;
+    if ("model" in value) binding.model = value.model;
+    if (Array.isArray(value.models)) binding.models = value.models;
+    if ("effort" in value) binding.effort = value.effort;
+    if (Array.isArray(value.efforts)) binding.efforts = value.efforts;
+    if (phoneOpenAI && "modelListState" in value) {
+      if (state) binding.modelListState = state;
+      else delete binding.modelListState;
+    }
     return true;
   }
 
   // The sheet opens on what the page holds; a list the phone reads live
   // fills it in when it lands.
   async function chooseOptions() {
-    if (choosing || pending || waiting) return;
-    const list = node("div");
-    const fill = () => {
-      const choices = (field, values, label) => values.map((one) => button("work-choice", label(one),
-        () => setOptions({ [field]: one }), one === binding[field] ? "ok" : null));
-      list.replaceChildren(...(some(binding.models) ? [node("p", "work-sub", t("assistant.model")),
-        ...choices("model", binding.models, (model) => model)] : []),
-        ...(some(binding.efforts) ? [node("p", "work-sub", t("assistant.effort")),
-          ...choices("effort", ["auto", ...binding.efforts], effortLabel)] : []));
+    if (choosing || pending || waiting || !binding) return;
+    const expected = {
+      key: binding.key,
+      agent: binding.agent,
+      scope: binding.scope,
+      direct: !!binding.direct,
     };
-    fill();
-    sheet(t("assistant.options"), list);
-    const key = binding.key;
-    const { status, value } = await request(endpoint, { action: "options", key });
-    if (status === 200 && binding?.key === key && adopt(value)) {
-      if (list.isConnected) fill();
-      paintInput();
+    const start = generation;
+    const phoneOpenAI = isPhoneDirectOpenAI();
+    const list = node("div", phoneOpenAI ? "work-options-body" : "");
+    let dialog = null;
+    let loading = false;
+    let viewState = phoneOpenAI ? (validModelListState(binding.modelListState) || "idle") : "";
+    let activeSeq = 0;
+
+    const sameContext = () => !!(binding && start === generation &&
+      binding.key === expected.key && binding.agent === expected.agent &&
+      binding.scope === expected.scope && !!binding.direct === expected.direct);
+    const isSheetLive = () => !!(dialog && optionsDialog === dialog && dialog.isConnected &&
+      dialog.open && !dialog.classList.contains("work-leaving") && list.isConnected);
+
+    const pickOption = (field, value) => {
+      if (!sameContext()) {
+        closeOptionsSheet();
+        return;
+      }
+      void setOptions({ [field]: value });
+    };
+
+    const fillPlain = () => {
+      const choices = (field, values, label) => values.map((one) => button("work-choice", label(one),
+        () => pickOption(field, one), one === binding[field] ? "ok" : null));
+      list.replaceChildren(
+        ...(some(binding.models) ? [node("p", "work-sub", t("assistant.model")),
+          ...choices("model", binding.models, (model) => model)] : []),
+        ...(some(binding.efforts) ? [node("p", "work-sub", t("assistant.effort")),
+          ...choices("effort", ["auto", ...binding.efforts], effortLabel)] : []),
+      );
+    };
+
+    const modelSection = phoneOpenAI ? node("section", "work-options-section") : null;
+    const modelHeadingId = phoneOpenAI ? `work-models-heading-${optionsSeq + 1}` : "";
+    const modelHeading = phoneOpenAI ? node("p", "work-group", t("assistant.model")) : null;
+    if (modelHeading) modelHeading.id = modelHeadingId;
+    const statusLine = phoneOpenAI ? node("p", "work-sub work-model-status") : null;
+    if (statusLine) {
+      statusLine.setAttribute("role", "status");
+      statusLine.setAttribute("aria-live", "polite");
     }
+    const modelListHost = phoneOpenAI ? node("div") : null;
+    const effortSection = phoneOpenAI ? node("section", "work-options-section") : null;
+    if (phoneOpenAI) {
+      modelSection.append(modelHeading, statusLine, modelListHost);
+      list.append(modelSection, effortSection);
+    }
+
+    const fillPhoneOpenAI = () => {
+      const listed = modelChoicesOf(binding.models);
+      const shownModels = listed.length ? listed : (hasModelId(binding.model) ? [binding.model] : []);
+      const state = loading ? "loading" : viewState;
+      modelSection.dataset.modelListState = state;
+      modelSection.setAttribute("aria-busy", String(loading));
+
+      let statusText = "";
+      if (loading) {
+        statusText = t("assistant.modelsLoading");
+      } else if (state === "live") {
+        statusText = shownModels.length ? "" : t("assistant.modelsEmpty");
+      } else if (state === "cached") {
+        statusText = shownModels.length ? t("assistant.modelsCached") : t("assistant.modelsEmpty");
+      } else {
+        statusText = shownModels.length ? t("assistant.modelsUnavailable") : t("assistant.modelsEmpty");
+      }
+      statusLine.dataset.state = state;
+      statusLine.textContent = statusText;
+      statusLine.hidden = !statusText;
+
+      if (shownModels.length) {
+        const ul = node("ul", "work-model-list");
+        ul.setAttribute("aria-labelledby", modelHeadingId);
+        for (const modelId of shownModels) {
+          const selected = modelId === binding.model;
+          const label = node("span", "work-model-id", modelId);
+          const btn = button("work-choice work-model-option", label, () => pickOption("model", modelId));
+          btn.dataset.modelId = modelId;
+          btn.setAttribute("aria-pressed", String(selected));
+          if (selected) btn.append(icon("ok"));
+          ul.append(node("li", "", btn));
+        }
+        modelListHost.replaceChildren(ul);
+      } else {
+        modelListHost.replaceChildren();
+      }
+
+      if (!loading && (state !== "live" || !shownModels.length)) {
+        const retry = button("work-choice work-model-retry", t("assistant.modelsRetry"), () => {
+          if (loading) return;
+          if (!sameContext()) {
+            closeOptionsSheet();
+            return;
+          }
+          void fetchOptions();
+        });
+        retry.dataset.modelRetry = "true";
+        modelListHost.append(retry);
+      }
+
+      if (some(binding.efforts)) {
+        effortSection.hidden = false;
+        const effortButtons = ["auto", ...binding.efforts].map((one) => {
+          const selected = one === (binding.effort || "auto");
+          const btn = button("work-choice", effortLabel(one), () => pickOption("effort", one), selected ? "ok" : null);
+          btn.setAttribute("aria-pressed", String(selected));
+          return btn;
+        });
+        effortSection.replaceChildren(node("p", "work-group", t("assistant.effort")), ...effortButtons);
+      } else {
+        effortSection.hidden = true;
+        effortSection.replaceChildren();
+      }
+    };
+
+    const fill = phoneOpenAI ? fillPhoneOpenAI : fillPlain;
+
+    async function fetchOptions() {
+      if (!sameContext()) return;
+      const seq = ++optionsSeq;
+      activeSeq = seq;
+      if (phoneOpenAI) {
+        loading = true;
+        fill();
+      }
+      const { status, value } = await request(endpoint, { action: "options", key: expected.key });
+      if (seq !== optionsSeq || !sameContext() || !isSheetLive()) return;
+      if (phoneOpenAI) {
+        loading = false;
+        if (status === 200 && adopt(value, expected)) {
+          const nextState = validModelListState(value?.modelListState);
+          viewState = nextState || (modelChoicesOf(binding.models).length ? "live" : "unavailable");
+          fill();
+          paintInput();
+        } else {
+          viewState = "unavailable";
+          fill();
+        }
+        return;
+      }
+      if (status === 200 && adopt(value, expected)) {
+        fill();
+        paintInput();
+      }
+    }
+
+    sheet(t("assistant.options"), list);
+    dialog = list.closest("dialog");
+    optionsDialog = dialog;
+    dialog?.addEventListener("close", () => {
+      if (optionsDialog === dialog) optionsDialog = null;
+      if (activeSeq && activeSeq === optionsSeq) optionsSeq++;
+    }, { once: true });
+
+    if (!phoneOpenAI) fill();
+    void fetchOptions();
   }
 
   async function setOptions(change) {
-    dismiss();
+    if (choosing || pending || waiting || !binding) return;
+    const expected = {
+      key: binding.key,
+      agent: binding.agent,
+      scope: binding.scope,
+      direct: !!binding.direct,
+    };
+    closeOptionsSheet();
     const start = generation;
+    const seq = ++optionsSeq;
     choosing = true;
     paintInput();
-    const { status, value } = await request(endpoint, { action: "setOptions", key: binding.key, ...change });
+    const { status, value } = await request(endpoint, { action: "setOptions", key: expected.key, ...change });
     if (start !== generation) return;
-    choosing = false;
-    failure = status === 200 && adopt(value) ? "" : "assistant.optionsFailed";
+    if (seq === optionsSeq) choosing = false;
+    if (seq !== optionsSeq || !binding || binding.key !== expected.key ||
+        binding.agent !== expected.agent || binding.scope !== expected.scope ||
+        !!binding.direct !== expected.direct) {
+      paintInput();
+      return;
+    }
+    failure = status === 200 && adopt(value, expected) ? "" : "assistant.optionsFailed";
     paintInput();
   }
 
   // The title is the name the person gave their assistant on this phone,
   // whichever provider answers; a tap renames it. A binding with no name
   // from the phone keeps the tab's own.
-  const nameable = () => typeof binding?.name === "string" && binding.nameMax > 0;
+  const nameable = () => !isPairedIde() && typeof binding?.name === "string" && binding.nameMax > 0;
   function heading() {
     const name = nameable() && binding.name || t("work.assistant");
     if (!nameable()) return node("h2", "work-subheading", name);
@@ -339,12 +752,22 @@ self.phoneAssistant = function phoneAssistant(context) {
   function render() {
     root.replaceChildren();
     const agent = chosen();
-    const pick = agent ? button("work-picker", node("span", "work-options-label", agent.name), picker) : null;
+    const paired = isPairedIde();
+    const showPickMode = !!agent && (paired || (binding.direct && hasIdeProviders()));
+    const pickMode = agent ? providerMode(agent.id) : "";
+    const pickModeText = agent ? providerModeLabel(agent.id) : "";
+    const pick = agent ? button("work-picker",
+      node("span", "work-options-label", showPickMode ? `${agent.name} · ${pickModeText}` : agent.name),
+      picker) : null;
     if (pick) {
       pick.prepend(context.agentMark(agent.id, agent.name));
       pick.append(icon("down"));
+      if (showPickMode) {
+        pick.dataset.destination = pickMode;
+        pick.setAttribute("aria-label", `${t("assistant.pick")}: ${agent.name} (${pickModeText})`);
+      }
     }
-    const controls = device && agent ? ["device.settings", access] : ["work.permissions", permissions];
+    const controls = device && agent && !paired ? ["device.settings", access] : ["work.permissions", permissions];
     // One row for one hand: a new conversation, and the ones the phone keeps,
     // sit by the title. A PC keeps no list the phone could show.
     const threading = agent ? [
@@ -358,8 +781,12 @@ self.phoneAssistant = function phoneAssistant(context) {
     header.append(heading());
     if (pick && !binding.direct) header.append(pick);
     header.append(...threading);
-    if (!standalone || agent) header.append(button("work-icon", t(controls[0]), controls[1], "settings", true));
+    if (agent || (!standalone && !binding?.direct)) {
+      header.append(button("work-icon", t(controls[0]), controls[1], "settings", true));
+    }
     root.append(header);
+    accessBanner = node("div", "");
+    accessBanner.hidden = true;
     callView = node("section", "work-call");
     callView.hidden = true;
     log = node("div", "work-log");
@@ -370,12 +797,13 @@ self.phoneAssistant = function phoneAssistant(context) {
     note.setAttribute("role", "status");
     caption = node("p", "work-caption");
     caption.hidden = true;
-    root.append(callView, node("div", "work-log-wrap", log, sticky.down), caption, note);
+    root.append(accessBanner, callView, node("div", "work-log-wrap", log, sticky.down), caption, note);
     if (!chosen()) {
       editor = send = mic = talk = null;
       const available = !!binding?.providers?.length;
-      const explanation = binding ? t(available ? "assistant.separate" : "assistant.none")
-        : context.accessHint("assistant.grant");
+      const explanation = binding
+        ? t(available ? "assistant.separate" : binding.direct ? "assistant.phoneNone" : "assistant.none")
+        : device ? t("assistant.phoneNone") : context.accessHint("assistant.grant");
       // Offer each account directly and keep sign-in local to the phone.
       log.append(node("div", "work-greeting", voiceMark(),
         node("h3", "", t("assistant.pick")), empty(explanation)),
@@ -385,7 +813,8 @@ self.phoneAssistant = function phoneAssistant(context) {
       return;
     }
     // Enter sends; it never stops a reply being written.
-    editor = entry(t("assistant.placeholder", { name: agent.name }),
+    const placeholderName = paired ? `${agent.name} (${t("assistant.onIde")})` : agent.name;
+    editor = entry(t("assistant.placeholder", { name: placeholderName }),
       () => send?.dataset.stop !== "true" && submit(), 1);
     editor.value = text;
     editor.enterKeyHint = "send";
@@ -422,14 +851,192 @@ self.phoneAssistant = function phoneAssistant(context) {
     root.append(attachment, modelRow, compose);
     paintPhoto();
     paintCall();
+    paintAccess();
     draw();
     paintInput();
   }
 
+  function paintAccess() {
+    if (!accessBanner) return;
+    if (!device || !binding?.direct || !chosen() || binding.automation === true) {
+      accessBanner.hidden = true;
+      accessBanner.replaceChildren();
+      return;
+    }
+    accessBanner.hidden = false;
+    if (binding.automation === false) {
+      const allow = button("work-info", t("device.allowBanner"), access, "settings");
+      allow.dataset.access = "off";
+      accessBanner.replaceChildren(allow);
+      return;
+    }
+    const allow = button("work-primary", t("device.allow"), once(() => applyAccess(true, [allow, later])), "ok");
+    const later = button("work-choice", t("device.notNow"), once(() => applyAccess(false, [allow, later])));
+    const box = node("section", "work-call",
+      node("p", "", node("strong", "", t("device.grantTitle"))),
+      node("p", "work-sub", t("device.grantBody")),
+      node("div", "work-line work-ask-actions", allow, later));
+    box.dataset.access = "prompt";
+    accessBanner.replaceChildren(box);
+  }
+
+  function applyAutomationState(value, on) {
+    binding.automation = on;
+    binding.tools = value.tools;
+    if ("appPlatform" in value) {
+      if (value.appPlatform === undefined) delete binding.appPlatform;
+      else binding.appPlatform = value.appPlatform;
+    }
+    const grantedAccess = on ? validAppPlatform(value.appAccess) : "";
+    if (grantedAccess) binding.appAccess = grantedAccess;
+    else delete binding.appAccess;
+    if ("gmail" in value) {
+      if (value.gmail === "connected" || value.gmail === "off" || value.gmail === "unconfigured") {
+        binding.gmail = value.gmail;
+      } else {
+        delete binding.gmail;
+      }
+    }
+  }
+
+  async function applyAccess(on, buttons) {
+    if (!binding || buttons.some((one) => one.disabled)) return;
+    const start = generation;
+    storageSeq++;
+    appSeq++;
+    haptic?.();
+    for (const one of buttons) {
+      one.disabled = true;
+      one.setAttribute("aria-busy", "true");
+    }
+    const key = binding.key;
+    const answer = await request(endpoint, { action: "setAutomation", key, on });
+    for (const one of buttons) {
+      one.disabled = false;
+      one.removeAttribute("aria-busy");
+    }
+    if (start !== generation || !binding) return;
+    const value = answer.value;
+    if (answer.status !== 200 || value?.key !== key || key !== binding.key ||
+        value.automation !== on || !Array.isArray(value.tools)) {
+      say("device.changeFailed");
+      syncSheetStorage?.(true);
+      void refresh();
+      return;
+    }
+    applyAutomationState(value, on);
+    if (!canShowStorage()) clearStorage(true);
+    else storageSeq++;
+    syncSheetStorage?.();
+    appSheet?.sync({ moved: false, accessChanged: true, appChanged: true });
+    paintAccess();
+    if (value.saved === false) say("device.unsaved");
+    if (!on) {
+      stopAudio(true);
+      if (photo) removePhoto();
+      if (card) void read();
+    }
+    if (!turns.length) draw();
+    paintInput();
+  }
+
+  const CHART_EXCHANGES = Object.freeze(["NASDAQ", "NYSE", "AMEX", "KRX"]);
+
+  function chartUrl(exchange, rawSymbol) {
+    if (!CHART_EXCHANGES.includes(exchange) || typeof rawSymbol !== "string" || HAS_CTRL.test(rawSymbol)) return null;
+    const symbol = rawSymbol.trim().replace(/[a-z]/g, (ch) => ch.toUpperCase());
+    const valid = exchange === "KRX"
+      ? /^[0-9][0-9A-Z]{5}$/.test(symbol)
+      : /^[A-Z]{1,6}(?:\.[A-Z]{1,2})?$/.test(symbol);
+    return valid ? `https://www.tradingview.com/symbols/${exchange}-${symbol}/` : null;
+  }
+
+  function chartChoice() {
+    const item = button("work-choice", t("assistant.chart"), openChartSheet, "search");
+    item.dataset.chartAction = "open";
+    return item;
+  }
+
+  function openChartSheet() {
+    if (!device || !chosen()) return;
+    const exchangeId = "work-chart-exchange";
+    const exchangeLabel = node("label", "", t("assistant.chartExchange"));
+    exchangeLabel.htmlFor = exchangeId;
+    const exchange = node("select", "work-entry");
+    exchange.id = exchangeId;
+    exchange.dataset.chartField = "exchange";
+    for (const market of CHART_EXCHANGES) exchange.append(new Option(market, market));
+
+    const symbolId = "work-chart-symbol";
+    const symbolLabel = node("label", "", t("assistant.chartSymbol"));
+    symbolLabel.htmlFor = symbolId;
+    const symbol = entry(t("assistant.chartPlaceholder"), () => { if (!open.disabled) open.focus(); });
+    symbol.id = symbolId;
+    symbol.dataset.chartField = "symbol";
+    symbol.setAttribute("aria-label", t("assistant.chartSymbol"));
+    symbol.autocapitalize = "characters";
+    symbol.spellcheck = false;
+    symbol.maxLength = 12;
+
+    const status = node("p", "work-sub");
+    status.setAttribute("role", "status");
+    status.dataset.chartStatus = "true";
+    status.hidden = true;
+
+    const setStatus = (key, isError) => {
+      status.textContent = key ? t(key) : "";
+      status.hidden = !key;
+      if (isError && key) status.dataset.error = "true";
+      else delete status.dataset.error;
+    };
+
+    const source = node("p", "work-sub", t("assistant.chartSource"));
+    source.dataset.chartSource = "tradingview";
+
+    const open = button("work-primary", t("assistant.chartOpen"), async (event) => {
+      if (!event?.isTrusted || open.disabled) return;
+      const url = chartUrl(exchange.value, symbol.value);
+      if (!url) {
+        setStatus("assistant.chartInvalid", true);
+        return;
+      }
+      open.disabled = true;
+      const res = await context.openLink(url, event, (key) => {
+        if (status.isConnected) setStatus(key, !!key);
+      });
+      if (!open.isConnected) return;
+      open.disabled = false;
+      if (res.ok) dismiss();
+    }, "next");
+    open.dataset.chartAction = "submit";
+
+    exchange.addEventListener("change", () => setStatus("", false));
+    symbol.addEventListener("input", () => setStatus("", false));
+
+    sheet(
+      t("assistant.chart"),
+      node("p", "work-group", exchangeLabel),
+      exchange,
+      node("p", "work-group", symbolLabel),
+      symbol,
+      source,
+      status,
+      open,
+    );
+    symbol.focus();
+  }
+
   function deviceMenu() {
-    const items = device ? [...numbers(), ...Object.keys(attachments).map(choice)]
+    const items = device
+      ? [...numbers(), ...Object.keys(attachments).map(choice), chartChoice(), ...(appPlatform() ? [appConnectChoice()] : [])]
       : [empty(t("assistant.appOnly"))];
     sheet(t("assistant.actions"), ...items);
+  }
+
+  function appConnectChoice() {
+    const item = button("work-choice", t("apps.connect"), () => openAppSheet(), "work");
+    item.dataset.appAction = "open";
+    return item;
   }
 
   function choice(name) {
@@ -439,7 +1046,85 @@ self.phoneAssistant = function phoneAssistant(context) {
 
   // The phone's own assistant: what the model may use, drawn from the
   // phone's one table of tools, in its sections, each with its tier.
-  const toolRows = () => Array.isArray(binding?.tools) ? binding.tools.flatMap((group) => group.tools) : [];
+  const toolRows = () => !isPairedIde() && Array.isArray(binding?.tools) ? binding.tools.flatMap((group) => group.tools) : [];
+  const storageTool = () => toolRows().find((row) => row.wire === "device_storage");
+  const canShowStorage = () => !!(device && binding?.direct && !isPairedIde() && chosen() && binding.key &&
+    binding.automation === true && storageTool()?.available === true && storageTool()?.on === true);
+
+  function storageTitle() {
+    const key = "tool.name.device_storage";
+    const label = t(key);
+    return label !== key ? label : t("device.storageTitle");
+  }
+
+  function toolLabel(row) {
+    const label = t(row.label);
+    if (label !== row.label) return label;
+    if (row.wire === "device_storage") return t("device.storageTitle");
+    return label;
+  }
+
+  function parseStorage(raw) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+    const { totalBytes, freeBytes, cacheBytes } = raw;
+    if (typeof totalBytes !== "number" || !Number.isFinite(totalBytes) || totalBytes <= 0) return null;
+    if (typeof freeBytes !== "number" || !Number.isFinite(freeBytes) || freeBytes < 0 || freeBytes > totalBytes) return null;
+    if (cacheBytes == null) return { totalBytes, freeBytes, cacheBytes: null };
+    if (typeof cacheBytes !== "number" || !Number.isFinite(cacheBytes) || cacheBytes < 0 || cacheBytes > totalBytes) return null;
+    return { totalBytes, freeBytes, cacheBytes };
+  }
+
+  const storageKey = (data) => data ? `${data.totalBytes}:${data.freeBytes}:${data.cacheBytes ?? ""}` : "";
+
+  function formatBytes(bytes) {
+    const units = ["B", "KB", "MB", "GB", "TB"];
+    let value = bytes;
+    let index = 0;
+    while (value >= 1000 && index < units.length - 1) {
+      value /= 1000;
+      index++;
+    }
+    let rounded = index === 0 ? Math.round(value) : Math.round(value * 10) / 10;
+    if (rounded >= 1000 && index < units.length - 1) {
+      value /= 1000;
+      index++;
+      rounded = Math.round(value * 10) / 10;
+    }
+    const maxFrac = index === 0 ? 0 : 1;
+    let formatted;
+    try {
+      formatted = new Intl.NumberFormat(lang || undefined, { maximumFractionDigits: maxFrac }).format(rounded);
+    } catch {
+      formatted = String(rounded);
+    }
+    return `${formatted} ${units[index]}`;
+  }
+
+  function storageCard(data, source) {
+    const headingText = storageTitle();
+    const freeTotal = t("device.storageFreeTotal", {
+      free: formatBytes(data.freeBytes),
+      total: formatBytes(data.totalBytes),
+    });
+    const cacheValue = data.cacheBytes == null
+      ? t("device.storageCacheUnavailable")
+      : formatBytes(data.cacheBytes);
+    const box = node("section", "work-call",
+      node("div", "work-line", node("strong", "", headingText), node("span", "", freeTotal)),
+      node("div", "work-line work-sub", node("span", "", t("device.storageCache")), node("span", "", cacheValue)),
+      node("p", "work-sub", t("device.storageLocalNote")));
+    box.dataset.storage = source;
+    box.setAttribute("aria-label", headingText);
+    return box;
+  }
+
+  function clearStorage(redraw = false) {
+    storageSeq++;
+    const had = !!storage;
+    storage = null;
+    storageNode = null;
+    if (redraw && had && visible) draw();
+  }
 
   // Details are explanatory, never a second list of permission controls.
   function toolList(expanded = false) {
@@ -456,7 +1141,7 @@ self.phoneAssistant = function phoneAssistant(context) {
   function fillTools(list) {
     for (const group of binding?.tools ?? []) {
       const rows = group.tools.filter((row) => row.available).map((row) => {
-        const item = node("div", "work-line work-tool-row", node("span", "work-body", t(row.label)),
+        const item = node("div", "work-line work-tool-row", node("span", "work-body", toolLabel(row)),
           node("span", "work-tier", t(row.on ? `tool.tier.${row.tier}` : "work.off")));
         item.dataset.tool = row.wire;
         return item;
@@ -471,6 +1156,8 @@ self.phoneAssistant = function phoneAssistant(context) {
     const start = generation;
     const on = !automated();
     let saved = true;
+    storageSeq++;
+    appSeq++;
     haptic();
     if (binding.direct) {
       toggle.disabled = true;
@@ -484,13 +1171,18 @@ self.phoneAssistant = function phoneAssistant(context) {
       if (answer.status !== 200 || value?.key !== key || key !== binding.key ||
           value.automation !== on || !Array.isArray(value.tools)) {
         status.textContent = t("device.changeFailed");
+        syncSheetStorage?.(true);
         void refresh();
         return;
       }
-      binding.automation = on;
-      binding.tools = value.tools;
+      applyAutomationState(value, on);
       saved = value.saved !== false;
       details.replaceChildren(toolList(details.firstChild?.open));
+      if (!canShowStorage()) clearStorage(true);
+      else storageSeq++;
+      syncSheetStorage?.();
+      appSheet?.sync({ moved: false, accessChanged: true, appChanged: true });
+      paintAccess();
     } else quick = on;
     toggle.setAttribute("aria-checked", String(on));
     status.textContent = saved ? policy() : t("device.unsaved");
@@ -521,26 +1213,890 @@ self.phoneAssistant = function phoneAssistant(context) {
     forget.replaceWith(node("p", "work-sub", t("memory.cleared")));
   }
 
+  async function checkStorage(check, result, storageBox) {
+    if (check.disabled || !canShowStorage()) return;
+    const start = generation;
+    const seq = ++storageSeq;
+    const key = binding.key;
+    const scope = binding.scope;
+    check.disabled = true;
+    check.setAttribute("aria-busy", "true");
+    const answer = await request(endpoint, { action: "storageOverview", key });
+    const dialog = storageBox.closest("dialog");
+    if (start !== generation || seq !== storageSeq || !storageBox.isConnected ||
+        !dialog?.open || dialog.classList.contains("work-leaving") ||
+        !canShowStorage() || binding.key !== key || binding.scope !== scope) {
+      return;
+    }
+    check.disabled = false;
+    check.removeAttribute("aria-busy");
+    const parsed = answer.status === 200 && answer.value?.key === key
+      ? parseStorage(answer.value?.storage)
+      : null;
+    result.hidden = false;
+    if (parsed) result.replaceChildren(storageCard(parsed, "access"));
+    else result.replaceChildren(node("p", "work-sub", t("device.storageUnavailable")));
+  }
+
+  function truncateUtf8(raw, maxBytes = GMAIL_PREVIEW_BYTES) {
+    const encoder = new TextEncoder();
+    if (encoder.encode(raw).length <= maxBytes) return { text: raw, truncated: false };
+    let bytes = 0;
+    let out = "";
+    for (const ch of raw) {
+      const size = encoder.encode(ch).length;
+      if (bytes + size > maxBytes) return { text: out, truncated: true };
+      out += ch;
+      bytes += size;
+    }
+    return { text: out, truncated: false };
+  }
+
+  function normalizeForDraft(raw) {
+    return String(raw ?? "")
+      .replace(/\r\n|[\r\n\t\v\f\u2028\u2029]+/g, " ")
+      .replace(FORBIDDEN_CTRL, "")
+      .replace(/ {2,}/g, " ")
+      .trim();
+  }
+
+  function validPhotoData(raw) {
+    if (typeof raw !== "string") return "";
+    const clean = raw.replace(/\s+/g, "");
+    return clean && BASE64_PATTERN.test(clean) ? clean : "";
+  }
+
+  function openAssistantView() {
+    if (visible && editor) return true;
+    if (typeof self.zeroideShow === "function") self.zeroideShow("assistant");
+    else document.querySelector('.work-nav button[data-tab="assistant"]')?.click();
+    return !!(visible && editor);
+  }
+
+  function importTextToDraft(rawText, expectedKey, expectedScope, expectedAgent, expectedPlatform) {
+    if (!binding || !chosen() || binding.key !== expectedKey || binding.scope !== expectedScope ||
+        binding.agent !== expectedAgent || appAccessPlatform() !== expectedPlatform) {
+      return { ok: false, error: t("assistant.changed") };
+    }
+    const added = normalizeForDraft(rawText);
+    if (!added) return { ok: false, error: t("apps.emptyResult") };
+    const existing = text.trim();
+    const merged = existing ? `${existing} ${added}` : added;
+    const problem = issue(merged, binding.maxTextBytes);
+    if (problem) return { ok: false, error: problem };
+    if (!visible || !editor) {
+      if (!openAssistantView()) return { ok: false, error: t("apps.routeAssistantFailed") };
+    }
+    if (!visible || !editor || !ready() || binding.key !== expectedKey ||
+        binding.scope !== expectedScope || binding.agent !== expectedAgent ||
+        appAccessPlatform() !== expectedPlatform) {
+      return { ok: false, error: t("apps.routeAssistantFailed") };
+    }
+    if (liveVoice || listening) stopAudio();
+    dismiss();
+    text = editor.value = merged;
+    failure = "";
+    paintInput();
+    editor.focus();
+    return { ok: true };
+  }
+
+  function importPhotoToDraft(photoData, expectedKey, expectedScope, expectedAgent, expectedPlatform) {
+    if (!binding || !chosen() || binding.key !== expectedKey || binding.scope !== expectedScope ||
+        binding.agent !== expectedAgent || appAccessPlatform() !== expectedPlatform) {
+      return { ok: false, error: t("assistant.changed") };
+    }
+    if (photo) return { ok: false, error: t("apps.photoExists") };
+    if (!visible || !editor) {
+      if (!openAssistantView()) return { ok: false, error: t("apps.routeAssistantFailed") };
+    }
+    if (!visible || !editor || !ready() || binding.key !== expectedKey ||
+        binding.scope !== expectedScope || binding.agent !== expectedAgent ||
+        appAccessPlatform() !== expectedPlatform) {
+      return { ok: false, error: t("apps.routeAssistantFailed") };
+    }
+    if (photo) return { ok: false, error: t("apps.photoExists") };
+    if (liveVoice || listening) stopAudio();
+    dismiss();
+    photo = { source: "appPhoto", data: photoData };
+    paintPhoto();
+    paintInput();
+    editor.focus();
+    return { ok: true };
+  }
+
+  function openAppSheet() {
+    const initialPlatform = appPlatform();
+    if (!initialPlatform) return;
+    if (liveVoice) {
+      stopAudio();
+      paintInput();
+    }
+    appSeq++;
+    const body = node("div", "work-app-sheet");
+    body.dataset.appSheet = initialPlatform;
+    let view = "main";
+    let busy = false;
+    let activeRequestSeq = 0;
+    let status = null;
+    let inbox = null;
+    let previewData = null;
+    let shortcutInput = "";
+    let shortcutPending = "";
+    let shortcutError = "";
+    let dialog = null;
+
+    const isSheetLive = () => !!(dialog && dialog.isConnected && dialog.open &&
+      !dialog.classList.contains("work-leaving") && body.isConnected);
+
+    const setHeading = (label) => {
+      if (!dialog) return;
+      const headingEl = dialog.querySelector("header h2");
+      if (headingEl) headingEl.textContent = label;
+      dialog.setAttribute("aria-label", label);
+    };
+
+    const setView = (next) => {
+      view = next;
+      status = null;
+      if (next !== "shortcut") {
+        shortcutPending = "";
+        shortcutError = "";
+      }
+      if (next !== "preview") previewData = null;
+      renderView();
+      if (dialog) dialog.scrollTop = 0;
+    };
+
+    async function runAppRequest(action, payload = {}, opts = {}) {
+      const { requireAccess = true, requireGmailConnected = false } = opts;
+      if (busy || !isSheetLive()) return { ignored: true };
+      const platform = appPlatform();
+      if (!platform || platform !== initialPlatform || !binding?.direct || !binding.key) return { ignored: true };
+      if (requireAccess && appAccessPlatform() !== initialPlatform) return { ignored: true };
+      if (requireGmailConnected && gmailState() !== "connected") return { ignored: true };
+      const start = generation;
+      const seq = ++appSeq;
+      const key = binding.key;
+      const scope = binding.scope;
+      const agent = binding.agent;
+      activeRequestSeq = seq;
+      busy = true;
+      status = null;
+      renderView();
+      let answer;
+      try {
+        answer = await request(endpoint, { action, key, ...payload });
+      } catch {
+        answer = { status: 0, value: null };
+      }
+      const isCurrent = activeRequestSeq === seq;
+      if (isCurrent) activeRequestSeq = 0;
+      const stillValid = start === generation && seq === appSeq && isSheetLive() &&
+        appPlatform() === initialPlatform && binding?.direct === true &&
+        binding.key === key && binding.scope === scope && binding.agent === agent &&
+        (!requireAccess || appAccessPlatform() === initialPlatform) &&
+        (!requireGmailConnected || gmailState() === "connected");
+      if (!stillValid) {
+        if (isCurrent && busy) {
+          busy = false;
+          if (isSheetLive()) renderView();
+        }
+        return { ignored: true };
+      }
+      busy = false;
+      if (answer.status === 204) return { state: "cancelled" };
+      if (answer.status === 409 &&
+          (answer.value?.error === "cancelled" || answer.value?.error === "gmail-cancelled")) {
+        return { state: "cancelled" };
+      }
+      if (answer.status === 501 || answer.status === 503) return { state: "unavailable" };
+      if (answer.status !== 200 || !answer.value || typeof answer.value !== "object") {
+        return { state: "error" };
+      }
+      if (answer.value.key !== key) return { state: "stale" };
+      if (answer.value.cancelled === true || answer.value.canceled === true) return { state: "cancelled" };
+      if (answer.value.unavailable === true) return { state: "unavailable" };
+      return { state: "ok", value: answer.value, key, scope, agent };
+    }
+
+    function handleOutcome(res, retryFn) {
+      if (res.ignored) return false;
+      if (res.state === "ok") return true;
+      const messageKey = res.state === "cancelled" ? "apps.cancelled"
+        : res.state === "unavailable" ? "apps.unavailable" : "apps.error";
+      status = {
+        kind: res.state,
+        text: t(messageKey),
+        tone: res.state === "cancelled" ? "info" : "error",
+        retry: retryFn,
+      };
+      renderView();
+      return false;
+    }
+
+    async function doTakeAppInput() {
+      const res = await runAppRequest("takeAppInput");
+      if (!handleOutcome(res, doTakeAppInput)) return;
+      const { value, key, scope, agent } = res;
+      const img = validPhotoData(value.photo);
+      if (img) {
+        previewData = { kind: "photo", photo: img, key, scope, agent };
+        status = null;
+        view = "preview";
+        renderView();
+        return;
+      }
+      if (typeof value.text === "string" && value.text.trim()) {
+        previewData = { kind: "text", text: value.text.replace(/\r\n?/g, "\n"), truncated: false, key, scope, agent };
+        status = null;
+        view = "preview";
+        renderView();
+        return;
+      }
+      if (value.empty === true || value.text === "" || (value.text == null && value.photo == null)) {
+        status = { kind: "empty", text: t("apps.emptyResult"), tone: "info", retry: doTakeAppInput };
+        renderView();
+        return;
+      }
+      status = { kind: "error", text: t("apps.error"), tone: "error", retry: doTakeAppInput };
+      renderView();
+    }
+
+    async function doPasteAppText() {
+      const res = await runAppRequest("pasteAppText");
+      if (!handleOutcome(res, doPasteAppText)) return;
+      const { value, key, scope, agent } = res;
+      if (typeof value.text === "string" && value.text.trim()) {
+        previewData = { kind: "text", text: value.text.replace(/\r\n?/g, "\n"), truncated: false, key, scope, agent };
+        status = null;
+        view = "preview";
+        renderView();
+        return;
+      }
+      if (value.empty === true || value.text === "" || value.text == null) {
+        status = { kind: "empty", text: t("apps.emptyResult"), tone: "info", retry: doPasteAppText };
+        renderView();
+        return;
+      }
+      status = { kind: "error", text: t("apps.error"), tone: "error", retry: doPasteAppText };
+      renderView();
+    }
+
+    async function doOpenApp(appId) {
+      if (!appIdsFor(initialPlatform).includes(appId)) return;
+      const res = await runAppRequest("openApp", { app: appId });
+      if (!handleOutcome(res, () => doOpenApp(appId))) return;
+      const { value } = res;
+      if (value.opened === true) {
+        const appName = t(`app.${appId}`);
+        status = {
+          kind: "ok",
+          text: t(value.web === true ? "apps.openedWeb" : "apps.openedApp", { app: appName }),
+          tone: "info",
+        };
+        renderView();
+        return;
+      }
+      if (value.opened === false) {
+        status = { kind: "unavailable", text: t("apps.unavailable"), tone: "error", retry: () => doOpenApp(appId) };
+        renderView();
+        return;
+      }
+      status = { kind: "error", text: t("apps.error"), tone: "error", retry: () => doOpenApp(appId) };
+      renderView();
+    }
+
+    async function doRunShortcut(exactName) {
+      if (initialPlatform !== "ios") return;
+      if (!exactName || exactName.length > SHORTCUT_MAX || [...exactName].length > SHORTCUT_MAX || HAS_CTRL.test(exactName)) return;
+      const res = await runAppRequest("runShortcut", { name: exactName });
+      if (!handleOutcome(res, () => doRunShortcut(exactName))) return;
+      const { value } = res;
+      if (value.opened === true) {
+        shortcutPending = "";
+        status = { kind: "ok", text: t("apps.shortcutOpened", { name: exactName }), tone: "info" };
+        renderView();
+        return;
+      }
+      if (value.opened === false) {
+        status = { kind: "unavailable", text: t("apps.unavailable"), tone: "error", retry: () => doRunShortcut(exactName) };
+        renderView();
+        return;
+      }
+      status = { kind: "error", text: t("apps.error"), tone: "error", retry: () => doRunShortcut(exactName) };
+      renderView();
+    }
+
+    async function doGmailConnect() {
+      if (gmailState() !== "off" || appAccessPlatform() !== initialPlatform) return;
+      const res = await runAppRequest("gmailConnect");
+      if (!handleOutcome(res, doGmailConnect)) return;
+      const { value } = res;
+      if (value.gmail === "connected") {
+        binding.gmail = "connected";
+        status = { kind: "ok", text: t("apps.gmailConnected"), tone: "info" };
+        renderView();
+        return;
+      }
+      if (value.gmail === "off") {
+        binding.gmail = "off";
+        status = { kind: "cancelled", text: t("apps.cancelled"), tone: "info", retry: doGmailConnect };
+        renderView();
+        return;
+      }
+      status = { kind: "error", text: t("apps.error"), tone: "error", retry: doGmailConnect };
+      renderView();
+    }
+
+    async function doGmailDisconnect() {
+      if (gmailState() !== "connected") return;
+      const res = await runAppRequest("gmailDisconnect", {}, { requireAccess: false, requireGmailConnected: true });
+      if (!handleOutcome(res, doGmailDisconnect)) return;
+      const { value } = res;
+      if (value.gmail === "off") {
+        binding.gmail = "off";
+        inbox = null;
+        if (previewData?.kind === "gmail") previewData = null;
+        view = "main";
+        status = { kind: "ok", text: t("apps.gmailDisconnected"), tone: "info" };
+        renderView();
+        return;
+      }
+      if (value.gmail === "connected") {
+        binding.gmail = "connected";
+        status = { kind: "error", text: t("apps.error"), tone: "error", retry: doGmailDisconnect };
+        renderView();
+        return;
+      }
+      status = { kind: "error", text: t("apps.error"), tone: "error", retry: doGmailDisconnect };
+      renderView();
+    }
+
+    async function doGmailInbox() {
+      if (busy || gmailState() !== "connected" || appAccessPlatform() !== initialPlatform) return;
+      view = "gmailInbox";
+      const res = await runAppRequest("gmailInbox", {}, { requireAccess: true, requireGmailConnected: true });
+      if (!handleOutcome(res, doGmailInbox)) return;
+      const { value } = res;
+      if (!Array.isArray(value.messages)) {
+        inbox = null;
+        status = { kind: "error", text: t("apps.error"), tone: "error", retry: doGmailInbox };
+        renderView();
+        return;
+      }
+      inbox = value.messages
+        .filter((m) => m && typeof m === "object" && typeof m.id === "string" && m.id)
+        .map((m) => ({
+          id: m.id,
+          from: typeof m.from === "string" ? m.from : "",
+          subject: typeof m.subject === "string" ? m.subject : "",
+          date: typeof m.date === "string" ? m.date : "",
+        }));
+      status = inbox.length ? null : { kind: "empty", text: t("apps.gmailEmpty"), tone: "info", retry: doGmailInbox };
+      renderView();
+    }
+
+    async function doGmailRead(msg) {
+      if (gmailState() !== "connected" || !msg?.id || appAccessPlatform() !== initialPlatform) return;
+      const res = await runAppRequest("gmailRead", { id: msg.id }, { requireAccess: true, requireGmailConnected: true });
+      if (!handleOutcome(res, () => doGmailRead(msg))) return;
+      const { value, key, scope, agent } = res;
+      if (typeof value.text === "string" && value.text.trim()) {
+        const bounded = truncateUtf8(value.text.replace(/\r\n?/g, "\n"), GMAIL_PREVIEW_BYTES);
+        previewData = {
+          kind: "gmail",
+          text: bounded.text,
+          truncated: bounded.truncated,
+          meta: msg,
+          key,
+          scope,
+          agent,
+        };
+        status = null;
+        view = "preview";
+        renderView();
+        return;
+      }
+      if (value.empty === true || value.text === "") {
+        status = { kind: "empty", text: t("apps.emptyResult"), tone: "info", retry: () => doGmailRead(msg) };
+        renderView();
+        return;
+      }
+      status = { kind: "error", text: t("apps.error"), tone: "error", retry: () => doGmailRead(msg) };
+      renderView();
+    }
+
+    function statusBlock() {
+      if (busy) {
+        const loading = node("p", "work-sub", t("apps.loading"));
+        loading.setAttribute("role", "status");
+        loading.setAttribute("aria-live", "polite");
+        loading.dataset.appStatus = "loading";
+        return loading;
+      }
+      if (!status) return null;
+      const line = node("p", "work-sub", status.text);
+      if (status.tone === "error") line.dataset.error = "true";
+      const box = node("div", "work-app-status", line);
+      box.setAttribute("role", "status");
+      box.setAttribute("aria-live", "polite");
+      box.dataset.appStatus = status.kind;
+      if (status.retry) {
+        const retryBtn = button("work-choice", t("apps.retry"), once(() => {
+          const fn = status.retry;
+          status = null;
+          void fn();
+        }));
+        retryBtn.dataset.appAction = "retry";
+        box.append(retryBtn);
+      }
+      return box;
+    }
+
+    function gmailSection(accessOn) {
+      const state = gmailState();
+      if (!state) return null;
+      const section = node("section", "work-app-section", node("h3", "work-group", t("apps.sectionGmail")));
+      section.dataset.appGmail = state;
+      if (state === "unconfigured") {
+        section.append(node("p", "work-sub", t("apps.gmailUnconfigured")));
+        return section;
+      }
+      if (!accessOn) {
+        if (state === "connected") {
+          section.append(node("p", "work-sub", t("apps.gmailConnectedOff")));
+          const unlink = button("work-choice", t("apps.gmailDisconnect"), once(() => void doGmailDisconnect()), "close");
+          unlink.dataset.appAction = "gmailDisconnect";
+          unlink.disabled = busy;
+          section.append(unlink);
+        } else {
+          section.append(node("p", "work-sub", t("apps.gmailOffNeedsAccess")));
+        }
+        return section;
+      }
+      section.append(node("p", "work-sub", t("apps.gmailReadOnlyNote")));
+      if (state === "off") {
+        const connect = button("work-choice", t("apps.gmailConnect"), once(() => void doGmailConnect()), "plus");
+        connect.dataset.appAction = "gmailConnect";
+        connect.disabled = busy;
+        section.append(connect);
+      } else if (state === "connected") {
+        const openInbox = button("work-choice", t("apps.gmailInbox"), once(() => void doGmailInbox()), "next");
+        openInbox.dataset.appAction = "gmailInbox";
+        openInbox.disabled = busy;
+        const unlink = button("work-choice", t("apps.gmailDisconnect"), once(() => void doGmailDisconnect()), "close");
+        unlink.dataset.appAction = "gmailDisconnect";
+        unlink.disabled = busy;
+        section.append(openInbox, unlink);
+      }
+      return section;
+    }
+
+    function renderMain() {
+      setHeading(t("apps.connect"));
+      const accessOn = appAccessPlatform() === initialPlatform;
+      const nodes = [
+        node("p", "work-sub", t("apps.scopeNote")),
+        node("p", "work-sub", t(initialPlatform === "ios" ? "apps.iosHow" : "apps.androidHow")),
+      ];
+      if (!accessOn) {
+        const switchBtn = button("work-primary", t("apps.openAccessSwitch"), () => access(), "settings");
+        switchBtn.dataset.appAction = "openAccess";
+        const box = node("section", "work-call",
+          node("p", "", node("strong", "", t("apps.accessOffTitle"))),
+          node("p", "work-sub", t("apps.accessOffBody")),
+          switchBtn);
+        box.dataset.appAccess = "off";
+        nodes.push(box);
+      } else {
+        const takeBtn = button("work-choice", t(initialPlatform === "ios" ? "apps.takeInputIos" : "apps.takeInputAndroid"),
+          once(() => void doTakeAppInput()), "photo");
+        takeBtn.dataset.appAction = "takeAppInput";
+        takeBtn.disabled = busy;
+        const pasteBtn = button("work-choice", t("apps.pasteText"), once(() => void doPasteAppText()), "edit");
+        pasteBtn.dataset.appAction = "pasteAppText";
+        pasteBtn.disabled = busy;
+        nodes.push(node("section", "work-app-section",
+          node("h3", "work-group", t("apps.sectionInput")), takeBtn, pasteBtn));
+
+        const listBtn = button("work-choice", t("apps.openAppList"), () => setView("apps"), "next");
+        listBtn.dataset.appAction = "openAppList";
+        listBtn.disabled = busy;
+        const openSection = node("section", "work-app-section",
+          node("h3", "work-group", t("apps.sectionOpen")), listBtn);
+        if (initialPlatform === "ios") {
+          const shortcutBtn = button("work-choice", t("apps.shortcutOpen"), () => setView("shortcut"), "terminal");
+          shortcutBtn.dataset.appAction = "openShortcut";
+          shortcutBtn.disabled = busy;
+          openSection.append(shortcutBtn);
+        }
+        nodes.push(openSection);
+      }
+      const mail = gmailSection(accessOn);
+      if (mail) nodes.push(mail);
+      const feedback = statusBlock();
+      if (feedback) nodes.push(feedback);
+      body.replaceChildren(...nodes);
+    }
+
+    function renderApps() {
+      setHeading(t("apps.openAppList"));
+      const back = button("work-link", t("apps.back"), () => setView("main"), "back");
+      back.dataset.appAction = "back";
+      const nodes = [
+        back,
+        node("p", "work-sub", t(initialPlatform === "ios" ? "apps.iosOtherAppTip" : "apps.androidAppListNote")),
+      ];
+      if (initialPlatform === "ios") {
+        const toShortcut = button("work-choice", t("apps.shortcutOpen"), () => setView("shortcut"), "terminal");
+        toShortcut.dataset.appAction = "openShortcut";
+        toShortcut.disabled = busy;
+        nodes.push(toShortcut);
+      }
+      const grid = node("div", "work-app-grid");
+      grid.dataset.appList = initialPlatform;
+      for (const id of appIdsFor(initialPlatform)) {
+        const item = button("work-choice", t(`app.${id}`), once(() => void doOpenApp(id)));
+        item.dataset.appId = id;
+        item.disabled = busy;
+        grid.append(item);
+      }
+      nodes.push(grid);
+      const feedback = statusBlock();
+      if (feedback) nodes.push(feedback);
+      body.replaceChildren(...nodes);
+    }
+
+    function renderShortcut() {
+      setHeading(t("apps.shortcutOpen"));
+      const back = button("work-link", t("apps.back"), () => setView("main"), "back");
+      back.dataset.appAction = "back";
+      // Enter never executes the shortcut and never sends any assistant draft.
+      const field = entry(t("apps.shortcutPlaceholder"), () => field.blur());
+      field.maxLength = SHORTCUT_MAX;
+      field.value = shortcutInput;
+      field.disabled = busy;
+      field.dataset.appField = "shortcutName";
+      const errNote = node("p", "work-sub", shortcutError);
+      errNote.setAttribute("role", "status");
+      errNote.dataset.error = "true";
+      errNote.hidden = !shortcutError;
+      const confirmSlot = node("div");
+
+      const paintConfirm = () => {
+        if (!shortcutPending) {
+          confirmSlot.replaceChildren();
+          return;
+        }
+        const nameEl = node("strong", "", shortcutPending);
+        nameEl.dataset.appShortcutName = "true";
+        const confirmBtn = button("work-primary", t("apps.shortcutConfirmRun"),
+          once(() => void doRunShortcut(shortcutPending)), "ok");
+        confirmBtn.dataset.appAction = "shortcutConfirm";
+        confirmBtn.disabled = busy;
+        const cancelBtn = button("work-choice", t("work.cancel"), () => {
+          shortcutPending = "";
+          paintConfirm();
+        });
+        cancelBtn.dataset.appAction = "shortcutCancel";
+        cancelBtn.disabled = busy;
+        const box = node("section", "work-call",
+          node("p", "", node("strong", "", t("apps.shortcutConfirmTitle"))),
+          node("p", "work-sub", t("apps.shortcutConfirmBody")),
+          node("p", "", nameEl),
+          node("div", "work-line work-ask-actions", confirmBtn, cancelBtn));
+        box.dataset.appConfirm = "shortcut";
+        confirmSlot.replaceChildren(box);
+      };
+
+      field.addEventListener("input", () => {
+        shortcutInput = field.value;
+        shortcutError = "";
+        errNote.textContent = "";
+        errNote.hidden = true;
+        if (shortcutPending && shortcutInput.trim() !== shortcutPending) {
+          shortcutPending = "";
+          paintConfirm();
+        }
+      });
+
+      const reviewBtn = button("work-primary", t("apps.shortcutReview"), () => {
+        if (busy) return;
+        const candidate = field.value.trim();
+        if (!candidate || candidate.length > SHORTCUT_MAX || [...candidate].length > SHORTCUT_MAX || HAS_CTRL.test(candidate)) {
+          shortcutPending = "";
+          shortcutError = t("apps.shortcutInvalid");
+          errNote.textContent = shortcutError;
+          errNote.hidden = false;
+          paintConfirm();
+          return;
+        }
+        shortcutInput = candidate;
+        field.value = candidate;
+        shortcutError = "";
+        errNote.textContent = "";
+        errNote.hidden = true;
+        shortcutPending = candidate;
+        paintConfirm();
+      }, "ok");
+      reviewBtn.dataset.appAction = "shortcutReview";
+      reviewBtn.disabled = busy;
+
+      paintConfirm();
+      const nodes = [
+        back,
+        node("p", "work-sub", t("apps.shortcutNote")),
+        field,
+        errNote,
+        reviewBtn,
+        confirmSlot,
+      ];
+      const feedback = statusBlock();
+      if (feedback) nodes.push(feedback);
+      body.replaceChildren(...nodes);
+    }
+
+    function renderGmailInbox() {
+      setHeading(t("apps.gmailInboxTitle"));
+      const back = button("work-link", t("apps.back"), () => setView("main"), "back");
+      back.dataset.appAction = "back";
+      const nodes = [
+        back,
+        node("p", "work-sub", t("apps.gmailReadOnlyNote")),
+      ];
+      if (Array.isArray(inbox) && inbox.length) {
+        const list = node("div", "work-app-inbox");
+        list.dataset.appInbox = "list";
+        for (const msg of inbox) {
+          const subject = msg.subject.trim() || t("apps.gmailNoSubject");
+          const meta = [msg.from.trim(), msg.date.trim()].filter(Boolean).join(" · ");
+          const row = button("work-choice work-app-mail",
+            node("span", "", subject),
+            once(() => void doGmailRead(msg)));
+          if (meta) row.append(node("span", "work-sub", meta));
+          row.dataset.mailId = msg.id;
+          row.disabled = busy;
+          list.append(row);
+        }
+        nodes.push(list);
+      }
+      const feedback = statusBlock();
+      if (feedback) nodes.push(feedback);
+      const refreshBtn = button("work-choice", t("apps.retry"), once(() => void doGmailInbox()));
+      refreshBtn.dataset.appAction = "gmailRefresh";
+      refreshBtn.disabled = busy;
+      const unlinkBtn = button("work-choice", t("apps.gmailDisconnect"), once(() => void doGmailDisconnect()), "close");
+      unlinkBtn.dataset.appAction = "gmailDisconnect";
+      unlinkBtn.disabled = busy;
+      if (!status?.retry) nodes.push(refreshBtn);
+      nodes.push(unlinkBtn);
+      body.replaceChildren(...nodes);
+    }
+
+    function renderPreview() {
+      if (!previewData) {
+        view = "main";
+        return renderMain();
+      }
+      setHeading(t("apps.previewTitle"));
+      const backTarget = previewData.kind === "gmail" ? "gmailInbox" : "main";
+      const back = button("work-link", t(backTarget === "gmailInbox" ? "apps.backInbox" : "apps.back"),
+        () => setView(backTarget), "back");
+      back.dataset.appAction = "back";
+      const agent = chosen();
+      const nodes = [
+        back,
+        node("p", "work-sub", t("apps.previewTarget", { name: agent?.name || t("work.assistant") })),
+      ];
+      if (!visible) nodes.push(node("p", "work-sub", t("apps.previewRouteNote")));
+      if (previewData.kind === "gmail") {
+        nodes.push(node("p", "work-sub", t("apps.gmailPreviewNote")));
+        const subject = previewData.meta?.subject?.trim() || t("apps.gmailNoSubject");
+        const metaLine = [previewData.meta?.from?.trim(), previewData.meta?.date?.trim()].filter(Boolean).join(" · ");
+        const headerBox = node("div", "work-call", node("p", "", node("strong", "", subject)));
+        if (metaLine) headerBox.append(node("p", "work-sub", metaLine));
+        headerBox.dataset.appPreview = "mailHeader";
+        nodes.push(headerBox);
+      }
+
+      const errorBox = node("p", "work-sub");
+      errorBox.setAttribute("role", "status");
+      errorBox.setAttribute("aria-live", "polite");
+      errorBox.dataset.error = "true";
+      errorBox.hidden = true;
+
+      let canAdd = true;
+      if (previewData.kind === "photo") {
+        const img = node("img", "");
+        img.alt = t("apps.photoAlt");
+        img.src = `data:image/jpeg;base64,${previewData.photo}`;
+        const media = node("div", "work-app-preview-media", img);
+        media.dataset.appPreview = "photo";
+        nodes.push(media);
+        if (photo) {
+          canAdd = false;
+          errorBox.textContent = t("apps.photoExists");
+          errorBox.hidden = false;
+        }
+      } else {
+        const pre = node("pre", "work-app-preview-text", previewData.text);
+        pre.dataset.appPreview = "text";
+        nodes.push(pre);
+        if (previewData.truncated) nodes.push(node("p", "work-sub", t("apps.gmailTruncated")));
+      }
+      nodes.push(errorBox);
+
+      const addBtn = button("work-primary", t(visible ? "apps.addToDraft" : "apps.openAssistantAdd"), once(() => {
+        if (!previewData) return;
+        const result = previewData.kind === "photo"
+          ? importPhotoToDraft(previewData.photo, previewData.key, previewData.scope, previewData.agent, initialPlatform)
+          : importTextToDraft(previewData.text, previewData.key, previewData.scope, previewData.agent, initialPlatform);
+        if (!result.ok) {
+          errorBox.textContent = result.error;
+          errorBox.hidden = false;
+        }
+      }), "ok");
+      addBtn.dataset.appAction = "addToDraft";
+      addBtn.disabled = busy || !canAdd;
+
+      const cancelBtn = button("work-choice", t("work.cancel"), () => dismiss(), "close");
+      cancelBtn.dataset.appAction = "cancelPreview";
+
+      nodes.push(node("div", "work-line work-ask-actions", addBtn, cancelBtn));
+      body.replaceChildren(...nodes);
+    }
+
+    function renderView() {
+      if (!isSheetLive() && dialog) return;
+      const accessOn = appAccessPlatform() === initialPlatform;
+      body.dataset.appView = view;
+      if (view === "apps" && accessOn) renderApps();
+      else if (view === "shortcut" && accessOn && initialPlatform === "ios") renderShortcut();
+      else if (view === "gmailInbox" && accessOn && gmailState() === "connected") renderGmailInbox();
+      else if (view === "preview" && previewData && accessOn) renderPreview();
+      else {
+        view = "main";
+        body.dataset.appView = "main";
+        renderMain();
+      }
+    }
+
+    renderView();
+    sheet(t("apps.connect"), body);
+    dialog = body.closest("dialog");
+    dialog?.addEventListener("close", () => {
+      appSeq++;
+      busy = false;
+      activeRequestSeq = 0;
+      inbox = null;
+      previewData = null;
+      shortcutInput = "";
+      shortcutPending = "";
+      status = null;
+      if (appSheet?.dialog === dialog) appSheet = null;
+    }, { once: true });
+    appSheet = {
+      dialog,
+      sync({ moved, accessChanged, appChanged }) {
+        if (!isSheetLive()) {
+          if (appSheet?.dialog === dialog) appSheet = null;
+          return;
+        }
+        busy = false;
+        activeRequestSeq = 0;
+        if (!appPlatform() || appPlatform() !== initialPlatform) {
+          dismiss();
+          return;
+        }
+        const accessOn = appAccessPlatform() === initialPlatform;
+        if (moved || !accessOn) {
+          previewData = null;
+          inbox = null;
+          shortcutPending = "";
+          status = null;
+          if (!accessOn) view = "main";
+        }
+        if (appChanged && gmailState() !== "connected") {
+          inbox = null;
+          if (previewData?.kind === "gmail") {
+            previewData = null;
+            view = "main";
+          }
+          if (view === "gmailInbox") view = "main";
+        }
+        renderView();
+      },
+    };
+  }
+
   function access() {
+    if (isPairedIde()) return;
+    storageSeq++;
     const details = node("div");
     const note = node("p", "work-sub", policy());
     note.setAttribute("role", "status");
+    const appBox = node("div");
+    appBox.hidden = true;
+    const storageBox = node("div");
+    storageBox.hidden = true;
+    let checkButton = null;
+    const syncStorage = (resetBusy = false) => {
+      if (!storageBox.isConnected) {
+        if (syncSheetStorage === syncStorage) syncSheetStorage = null;
+        return;
+      }
+      if (!appPlatform()) {
+        appBox.hidden = true;
+        appBox.replaceChildren();
+      } else if (appBox.hidden || !appBox.firstChild) {
+        appBox.replaceChildren(appConnectChoice());
+        appBox.hidden = false;
+      }
+      if (!canShowStorage()) {
+        storageBox.hidden = true;
+        storageBox.replaceChildren();
+        checkButton = null;
+        return;
+      }
+      if (storageBox.hidden || !checkButton) {
+        const result = node("div");
+        result.setAttribute("role", "status");
+        result.setAttribute("aria-live", "polite");
+        result.hidden = true;
+        const check = button("work-choice", t("device.storageCheck"), once(() => {
+          void checkStorage(check, result, storageBox);
+        }));
+        check.dataset.storageAction = "check";
+        checkButton = check;
+        storageBox.replaceChildren(check, result);
+        storageBox.hidden = false;
+      } else if (resetBusy && checkButton.disabled) {
+        checkButton.disabled = false;
+        checkButton.removeAttribute("aria-busy");
+      }
+    };
     const toggle = button("work-choice", t(binding.direct ? "device.automation" : "device.quick"),
       once(() => setAutomation(toggle, note, details)));
     toggle.setAttribute("role", "switch");
     toggle.setAttribute("aria-checked", String(automated()));
     const rows = [toggle, note];
-    if (binding.direct && Array.isArray(binding.tools)) {
-      details.append(toolList());
-      rows.push(details);
-      if (binding.memories > 0) {
-        const forget = button("work-choice", node("span", "work-body", t("memory.clear"),
-          node("span", "work-sub", t("memory.count", { n: binding.memories }))), () => void forgetAll(forget), "close");
-        rows.push(forget);
+    if (binding.direct) {
+      rows.push(appBox, storageBox);
+      if (Array.isArray(binding.tools)) {
+        details.append(toolList());
+        rows.push(details);
+        if (binding.memories > 0) {
+          const forget = button("work-choice", node("span", "work-body", t("memory.clear"),
+            node("span", "work-sub", t("memory.count", { n: binding.memories }))), () => void forgetAll(forget), "close");
+          rows.push(forget);
+        }
       }
     }
-    if (!standalone) rows.push(button("work-choice", t("work.permissions"), permissions, "settings"));
+    if (!standalone && !binding.direct) rows.push(button("work-choice", t("work.permissions"), permissions, "settings"));
     sheet(t("device.settings"), ...rows);
+    syncSheetStorage = syncStorage;
+    syncStorage();
   }
 
   /* ---- the phone's own conversations ------------------------------------- */
@@ -585,6 +2141,7 @@ self.phoneAssistant = function phoneAssistant(context) {
   async function newChat() {
     if (pending) return;
     haptic?.("light");
+    clearStorage(true);
     await threadAction(binding.direct ? { action: "newThread" } : { action: "reset" });
   }
 
@@ -655,6 +2212,7 @@ self.phoneAssistant = function phoneAssistant(context) {
   async function clearChat() {
     if (pending) return;
     haptic?.("light");
+    clearStorage(true);
     await threadAction({ action: "clearThread" });
   }
 
@@ -713,7 +2271,9 @@ self.phoneAssistant = function phoneAssistant(context) {
     sheet(t(live ? "assistant.liveVoice" : label), node("p", "work-sub",
       t(live ? "device.live" : `device.${name === "camera" ? "photo" : name}`)),
       button("work-primary", t("device.once"), proceed, symbol),
-      button("work-choice", t("device.settings"), access, "settings"));
+      isPairedIde()
+        ? button("work-choice", t("work.cancel"), dismiss)
+        : button("work-choice", t("device.settings"), access, "settings"));
   }
 
   function draw() {
@@ -749,10 +2309,15 @@ self.phoneAssistant = function phoneAssistant(context) {
       if (drawn.has(item)) return drawn.get(item);
       arrived++;
       const mine = item.role === "user";
-      const head = node("div", "work-sub", mine ? t("work.me") : chosen().name);
-      if (!mine && device) head.append(button("work-link", t("assistant.play"), () => speak(item.text), "voice"));
-      const message = node("article", "work-message", head,
-        mine ? node("p", "", item.text) : prose(node("div", "work-prose"), item.text));
+      let message;
+      if (mine) {
+        message = node("article", "work-message", node("p", "", item.text));
+        message.setAttribute("aria-label", t("work.me"));
+      } else {
+        const head = node("div", "work-sub", chosen().name);
+        if (device) head.append(button("work-link", t("assistant.play"), () => speak(item.text), "voice"));
+        message = node("article", "work-message", head, prose(node("div", "work-prose"), item.text));
+      }
       message.dataset.role = item.role;
       drawn.set(item, message);
       return message;
@@ -771,6 +2336,11 @@ self.phoneAssistant = function phoneAssistant(context) {
       smooth(stream.lastElementChild, live || (tool ? "" : t("assistant.thinking")), waiting, sticky);
       parts.push(stream);
     }
+    if (storage && canShowStorage()) {
+      const sig = storageKey(storage);
+      if (storageNode?.sig !== sig) storageNode = { sig, node: storageCard(storage, "chat") };
+      parts.push(storageNode.node);
+    }
     if (card) parts.push(card.node);
     place(log, parts);
     sticky.settle(pinned, arrived);
@@ -780,8 +2350,10 @@ self.phoneAssistant = function phoneAssistant(context) {
   function progress(wire) {
     const row = toolRows().find((one) => one.wire === wire);
     if (row?.progress) return t(row.progress);
-    const name = t(row?.label || `tool.name.${wire}`);
-    return name.startsWith("tool.") ? t("assistant.thinking") : t("tool.working", { tool: name });
+    const key = row?.label || `tool.name.${wire}`;
+    const name = t(key);
+    const resolved = name !== key ? name : wire === "device_storage" ? t("device.storageTitle") : name;
+    return resolved.startsWith("tool.") ? t("assistant.thinking") : t("tool.working", { tool: resolved });
   }
 
   function paintInput() {
@@ -836,7 +2408,8 @@ self.phoneAssistant = function phoneAssistant(context) {
     if (problem) {
       note.textContent = problem;
       note.hidden = false;
-    } else say(failure || (liveVoice ? "assistant.liveOn" : listening ? "assistant.listening" : pending ? "instruct.sending"
+    } else say(failure || (isPairedIde() && pcOffline ? "assistant.unavailable"
+      : liveVoice ? "assistant.liveOn" : listening ? "assistant.listening" : pending ? "instruct.sending"
       : checking === "call" ? "call.starting" : ""));
   }
 
@@ -856,6 +2429,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     timer = null;
     reading = false;
     pending = true;
+    clearStorage(true);
     paintInput();
     const { status, value } = await request(endpoint, { action: "cancel", key: binding.key });
     if (start !== generation) return;
@@ -876,6 +2450,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     pending = true;
     clearTimeout(timer);
     failure = "";
+    clearStorage(true);
     paintInput();
     const { status, value } = await request(endpoint, {
       action: "send", key: binding.key, text: words, ...(photo ? { photo: photo.data } : {}),
@@ -893,7 +2468,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     } else {
       failure = value?.error === "photo-unsupported" ? "assistant.photoUnsupported"
         : value?.error === "photo-invalid" ? "assistant.noPhoto"
-        : value?.error === "assistant-unavailable" ? "assistant.unavailable"
+        : value?.error === "assistant-unavailable" ? (binding?.direct ? "assistant.phoneUnavailable" : "assistant.unavailable")
         : value?.error === "assistant-busy" ? "assistant.busy"
           : value?.error === "real-device-in-use" ? "instruct.busy" : "assistant.unknown";
       // A heard request that did not go stays on screen to send again.
@@ -932,11 +2507,14 @@ self.phoneAssistant = function phoneAssistant(context) {
       return;
     }
     if (status === 200 && value?.page) {
-      adopt(value);
+      if (!optionsDialog?.isConnected) adopt(value);
       const page = value.page;
       const ask = page.status === "asking" ? page.pendingAction ?? null : null;
+      const nextStorage = canShowStorage() && (value.key == null || value.key === key)
+        ? parseStorage(page.storage) : null;
       const changed = page.next !== cursor || live !== (page.live || "") || waiting !== (page.status === "working")
-        || tool !== (page.tool || "") || (card?.action.actionId ?? "") !== (ask?.actionId ?? "");
+        || tool !== (page.tool || "") || (card?.action.actionId ?? "") !== (ask?.actionId ?? "")
+        || storageKey(storage) !== storageKey(nextStorage);
       tool = page.tool || "";
       if (!ask) card = null;
       else if (card?.action.actionId !== ask.actionId) card = { action: ask, node: askCard(ask) };
@@ -951,10 +2529,14 @@ self.phoneAssistant = function phoneAssistant(context) {
       turns.push(...page.events);
       live = page.live || "";
       waiting = page.status === "working";
+      storage = nextStorage;
+      if (!storage) storageNode = null;
       if (page.status === "asking" && !ask) failure = "assistant.blocked";
       else if (["failed", "ended"].includes(page.status)) {
         const known = ["auth", "rate", "network"];
-        failure = binding.direct && known.includes(page.failure) ? `assistant.${page.failure}` : "assistant.unavailable";
+        failure = binding.direct
+          ? (known.includes(page.failure) ? `assistant.${page.failure}` : "assistant.phoneUnavailable")
+          : "assistant.unavailable";
       }
       else if (page.skipped) failure = "work.skipped";
       else if (failure === "assistant.unknown") failure = "";
@@ -1208,13 +2790,15 @@ self.phoneAssistant = function phoneAssistant(context) {
   }
 
   function paintPhoto() {
-    if (!attachment) return;
+    if (!attachment || !editor) return;
     attachment.hidden = !photo;
     attachment.replaceChildren();
-    editor.placeholder = photo ? t("assistant.photoRequest") : t("assistant.placeholder", { name: chosen().name });
+    const targetName = isPairedIde() ? `${chosen().name} (${t("assistant.onIde")})` : chosen().name;
+    editor.placeholder = photo ? t("assistant.photoRequest") : t("assistant.placeholder", { name: targetName });
+    editor.setAttribute("aria-label", editor.placeholder);
     if (!photo) return;
     const preview = node("img", "");
-    preview.alt = t(actions[photo.source][0]);
+    preview.alt = t(actions[photo.source]?.[0] ?? "apps.photoAlt");
     preview.src = "data:image/jpeg;base64," + photo.data;
     attachment.append(preview, button("work-link", t("assistant.removePhoto"), removePhoto, "close"));
   }
@@ -1265,11 +2849,12 @@ self.phoneAssistant = function phoneAssistant(context) {
   function numbers() {
     return [
       choice("contact"),
-      ...binding.direct ? [] : [button("work-choice", t("call.type"), typeNumber, "edit")],
+      ...(binding.direct || isPairedIde()) ? [] : [button("work-choice", t("call.type"), typeNumber, "edit")],
     ];
   }
 
   function typeNumber() {
+    if (isPairedIde()) return;
     if (!binding?.voice || binding.inCall) return callUnavailable();
     // Nothing heard while a number is typed may be sent.
     if (liveVoice) {
@@ -1313,7 +2898,7 @@ self.phoneAssistant = function phoneAssistant(context) {
         const reply = await device("dial", { number });
         if (start === generation && reply.status !== 200) say("assistant.noDial");
       }, "call"),
-      ...binding.direct ? [] : [button("work-choice", t("call.delegate"), () => confirmCall(name, international), "voice")],
+      ...(binding.direct || isPairedIde()) ? [] : [button("work-choice", t("call.delegate"), () => confirmCall(name, international), "voice")],
       button("work-choice", t("assistant.planCall"), () => preview(t("assistant.callDraft")), "assistant"));
   }
 
@@ -1325,6 +2910,7 @@ self.phoneAssistant = function phoneAssistant(context) {
   // Selecting a contact never transmits it. The number, service and exact
   // purpose must all be visible at the press that spends a single PC grant.
   function confirmCall(name, number) {
+    if (isPairedIde()) return;
     if (!binding?.voice || binding.inCall) return callUnavailable();
     if (!number) return typeNumber();
     const key = binding.key;
@@ -1405,6 +2991,7 @@ self.phoneAssistant = function phoneAssistant(context) {
   }
 
   async function callAction(action, data = {}) {
+    if (isPairedIde()) return;
     const ending = action === "hangUp" && binding?.inCall;
     if ((!ready() && !ending) || (checking && !(ending && checking === "callStatus")) || pending || !visible) return;
     const start = generation;
@@ -1455,7 +3042,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     root = node("section", "work-private");
     render();
     void read();
-    if (binding?.hasCall) void callAction("callStatus");
+    if (binding?.hasCall && !isPairedIde()) void callAction("callStatus");
     return root;
   }
 
@@ -1463,9 +3050,15 @@ self.phoneAssistant = function phoneAssistant(context) {
     if (visible) {
       paintInput();
       void read();
-      if (binding?.inCall) void callAction("callStatus");
+      if (binding?.inCall && !isPairedIde()) void callAction("callStatus");
     }
   }
 
-  return { open, hide, sync, pause, resume, reset, inCall: () => !!binding?.inCall };
+  return {
+    open, hide, sync, pause, resume, reset,
+    inCall: () => !!binding?.inCall && !isPairedIde(),
+    canAccess: () => !!(device && chosen() && !isPairedIde()),
+    openAccess: () => { if (device && chosen() && !isPairedIde()) access(); },
+    isAutomated: () => automated(),
+  };
 };

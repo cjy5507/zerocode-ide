@@ -106,6 +106,56 @@ void main() {
     expect(rig.outcomes, isEmpty);
   });
 
+  test('openLink is local, enforces strict {url: String}, works with writes off, and returns status only', () async {
+    final rig = BridgeRig(writes: false);
+    final seen = <(DeviceAction, Map<String, dynamic>)>[];
+    rig.bridge.onDevice = (action, body) async {
+      seen.add((action, body));
+      // Even if a handler returns a value, the bridge never echoes anything for openLink.
+      return (status: 200, value: {'echo': body['url']});
+    };
+
+    const chart = 'https://www.tradingview.com/chart/?symbol=NASDAQ%3AAAPL';
+    rig.post({
+      'id': 1,
+      'method': 'DEVICE',
+      'path': 'openLink',
+      'body': {'url': chart},
+    });
+    // Malformed / non-strict bodies are refused at the bridge without calling onDevice.
+    rig.post({'id': 2, 'method': 'DEVICE', 'path': 'openLink'});
+    rig.post({'id': 3, 'method': 'DEVICE', 'path': 'openLink', 'body': <String, Object?>{}});
+    rig.post({
+      'id': 4,
+      'method': 'DEVICE',
+      'path': 'openLink',
+      'body': {'url': 123},
+    });
+    rig.post({
+      'id': 5,
+      'method': 'DEVICE',
+      'path': 'openLink',
+      'body': {'url': chart, 'extra': true},
+    });
+    rig.post({
+      'id': 6,
+      'method': 'POST',
+      'path': 'openLink',
+      'body': {'url': chart},
+    });
+    await settle();
+
+    expect(seen, hasLength(1));
+    expect(seen.single.$1, DeviceAction.openLink);
+    expect(seen.single.$2, {'url': chart});
+    expect(rig.sent, isEmpty);
+    expect(rig.outcomes, isEmpty);
+    expect(
+      {for (final [id, status, value] in replies(rig.scripts)) id: (status, value)},
+      {1: (200, null), 2: (0, null), 3: (0, null), 4: (0, null), 5: (0, null), 6: (0, null)},
+    );
+  });
+
   test('a request the phone answers itself skips the PC, its write gate and its route, even on a 401', () async {
     final asked = <(String, String)>[];
     final rig = BridgeRig(
@@ -113,7 +163,9 @@ void main() {
       local: (method, path, body) {
         asked.add((method, path));
         if (path != '/api/assistant') return null;
-        return Future.value(body?['action'] == 'read' ? (status: 401, value: null) : (status: 200, value: {'ok': true}));
+        return Future.value(
+          body?['action'] == 'read' ? (status: 401, value: null) : (status: 200, value: {'ok': true}),
+        );
       },
     );
     rig.post({

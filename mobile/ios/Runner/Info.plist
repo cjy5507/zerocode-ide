@@ -18,7 +18,19 @@
 				<string>dev.zerocode.mobile</string>
 			</array>
 		</dict>
+		<dict>
+			<key>CFBundleURLName</key>
+			<string>dev.zerocode.mobile.google</string>
+			<key>CFBundleTypeRole</key>
+			<string>Editor</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>com.googleusercontent.apps.$(ZEROCODE_GOOGLE_IOS_CLIENT_PREFIX)</string>
+			</array>
+		</dict>
 	</array>
+	<key>ZeroCodeGoogleIosClientPrefix</key>
+	<string>$(ZEROCODE_GOOGLE_IOS_CLIENT_PREFIX)</string>
 	<key>CFBundleExecutable</key>
 	<string>$(EXECUTABLE_NAME)</string>
 	<key>CFBundleIdentifier</key>
@@ -66,7 +78,7 @@
 	<key>NSRemindersUsageDescription</key>
 	<string>List your open reminders, or add one you confirm, when you ask your assistant.</string>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>ZeroIDE Mobile connects to your PC directly on the same network.</string>
+	<string>ZeroIDE Mobile connects to the PC or model server you choose on your local network.</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>

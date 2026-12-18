@@ -85,13 +85,13 @@ class ToolAuthorizationError implements Exception {
   const ToolAuthorizationError(this.wire);
   final String wire;
   String get message =>
-      'Not allowed: the person turned $wire off on this phone. Do not call it again; '
-      'tell them they can allow automation under phone access if they want it.';
+      'Not allowed: $wire is off until the person allows phone access on this phone. Do not call it again; '
+      'tell them they can allow phone access in this chat if they want it.';
   @override
   String toString() => message;
 }
 
-/// The phone, the person or the PC could not do it now: a permission off,
+/// The phone or the person could not do it now: a permission off,
 /// nothing installed, nothing in reach.
 class ToolUnavailableError implements Exception {
   const ToolUnavailableError([this.detail = 'The phone could not do this: permission off or unavailable.']);
@@ -100,10 +100,12 @@ class ToolUnavailableError implements Exception {
   String toString() => detail;
 }
 
-/// What a tool says back to the model, with a photo it saw.
-typedef ToolOutput = ({String text, String? photo});
+/// What a tool says back to the model, with an optional photo it saw and
+/// optional local-only storage figures kept on this phone's screen.
+typedef ToolOutput = ({String text, String? photo, Map<String, int>? storage});
 
-ToolOutput say(String text, {String? photo}) => (text: text, photo: photo);
+ToolOutput say(String text, {String? photo, Map<String, int>? storage}) =>
+    (text: text, photo: photo, storage: storage);
 
 /// What the person sees on a confirmation card before the tool runs: the
 /// exact target, a name beside it, the detail it carries, and what the run
@@ -138,28 +140,26 @@ abstract interface class ToolRuntime {
   /// The public web, bounded.
   SafeHttp get web;
 
-  /// One allowed request to the paired PC: status 0 when none answered.
-  Future<Reply> pc(String method, String path, Map<String, dynamic>? body);
-
   DateTime now();
 
   /// The contact the person just picked, the only number a dial may use.
   ({String? name, String number})? get picked;
   set picked(({String? name, String number})? value);
 
-  /// A fresh v4 UUID for a PC write.
-  String requestId();
+  /// Whether this tool run is still authorized on the same active page and
+  /// grant epoch.
+  bool get allowed;
 }
 
 typedef ToolRun = Future<ToolOutput> Function(Map<String, dynamic> args, ToolRuntime rt, ToolCard? card);
 typedef ToolPrepare = Future<ToolCard> Function(Map<String, dynamic> args, ToolRuntime rt);
 
-/// What decides, per conversation, which tools exist: the platform, a
-/// paired PC, an opted-in mailbox, a notes store, and the person's switches.
+/// What decides, per conversation, which tools exist: the platform, an
+/// opted-in mailbox, a notes store, and the person's explicit phone access
+/// grant (`automation == true`).
 class ToolSession {
   const ToolSession({
     this.platform = TargetPlatform.android,
-    this.pcPaired = false,
     this.mailConnected = false,
     this.memory = false,
     this.enabled = const {},
@@ -167,29 +167,34 @@ class ToolSession {
   });
 
   final TargetPlatform platform;
-  final bool pcPaired;
   final bool mailConnected;
   final bool memory;
 
-  /// An explicit choice covers every supported tool. Until then preserve
-  /// the earlier per-tool choices and conservative defaults on this phone.
+  /// Explicit phone access grant: true only after the person allows phone
+  /// access on this phone, false when declined or revoked, null before any
+  /// choice. Earlier per-tool entries never grant access by themselves.
   final bool? automation;
   final Map<String, bool> enabled;
 
   bool get ios => platform == TargetPlatform.iOS;
 
-  bool isOn(ToolSpec spec) => automation ?? enabled[spec.wire] ?? spec.defaultEnabled;
+  bool isOn(ToolSpec spec) =>
+      automation == true &&
+      (enabled[spec.wire] ?? true) &&
+      (spec.needs == null || _needOn(spec.needs!));
 
-  /// Usable now, whatever the switch says.
-  bool isAvailable(ToolSpec spec) =>
-      (!spec.requiresPairedPc || pcPaired) &&
-      spec.checkAvailable(this) &&
-      _needMet(spec.needs);
+  bool _needOn(String wire) {
+    final need = toolByWire(wire);
+    return need != null && isOn(need);
+  }
 
-  bool _needMet(String? wire) {
+  /// Usable now on this phone, whatever the grant switch says.
+  bool isAvailable(ToolSpec spec) => spec.checkAvailable(this) && _needAvailable(spec.needs);
+
+  bool _needAvailable(String? wire) {
     if (wire == null) return true;
     final need = toolByWire(wire);
-    return need != null && isOn(need) && isAvailable(need);
+    return need != null && isAvailable(need);
   }
 
   /// What the model is offered in this conversation.
@@ -201,14 +206,16 @@ class ToolSession {
 
 bool _always(ToolSession _) => true;
 bool _iosOnly(ToolSession session) => session.ios;
+bool _mobileOnly(ToolSession session) =>
+    session.platform == TargetPlatform.iOS || session.platform == TargetPlatform.android;
 bool _mailbox(ToolSession session) => session.mailConnected;
 bool _notes(ToolSession session) => session.memory;
 
 /// One thing the model may ask the phone to do, declared once: its wire
 /// name, its section and tier, its words for the model and the person, its
-/// parameters, its defaults and gates, and how it runs. Tier 1 only reads
-/// and runs at once; tier 2 opens the system's own picker or draft, or asks
-/// on a card first when it has none; tier 3 always waits for a card.
+/// parameters, its gates, and how it runs. Tier 1 only reads and runs at
+/// once; tier 2 opens the system's own picker or draft, or asks on a card
+/// first when it has none; tier 3 always waits for a card.
 class ToolSpec {
   const ToolSpec({
     required this.wire,
@@ -218,8 +225,6 @@ class ToolSpec {
     required this.run,
     this.deviceAction,
     this.params = const [],
-    this.defaultEnabled = true,
-    this.requiresPairedPc = false,
     this.checkAvailable = _always,
     this.confirm = false,
     this.prepare,
@@ -240,8 +245,6 @@ class ToolSpec {
   /// The page's phone action it runs on, when it runs on one.
   final DeviceAction? deviceAction;
   final List<ToolParam> params;
-  final bool defaultEnabled;
-  final bool requiresPairedPc;
   final bool Function(ToolSession session) checkAvailable;
 
   /// A tier 2 tool with no system picker of its own asks on a card.
@@ -456,7 +459,7 @@ Future<ToolOutput> _dial(Map<String, dynamic> args, ToolRuntime rt, ToolCard? _)
 /// app answers.
 Future<ToolOutput> _launch(Map<String, dynamic> _, ToolRuntime rt, ToolCard? card) async {
   final launch = card!.data! as AppLaunch;
-  final opened = await launch.open(rt.phone.launch);
+  final opened = await launch.open(rt.phone.launch, allow: () => rt.allowed);
   if (opened == null) throw const ToolUnavailableError('Nothing on the phone could open it.');
   return say(opened == launch.app ? 'Opened it for the person.' : 'The app is not installed: opened its website instead.');
 }
@@ -593,74 +596,18 @@ Future<ToolOutput> _context(Map<String, dynamic> _, ToolRuntime rt, ToolCard? _)
   }));
 }
 
-Future<ToolOutput> _pcWork(Map<String, dynamic> _, ToolRuntime rt, ToolCard? _) async {
-  final reply = await rt.pc('GET', '/api/panes', null);
-  final value = reply.value;
-  if (reply.status != 200 || value is! Map || value['panes'] is! List) {
-    throw const ToolUnavailableError('The PC did not answer.');
-  }
-  final panes = (value['panes'] as List).whereType<Map>().toList();
-  final counts = <String, int>{};
-  for (final pane in panes) {
-    counts.update('${pane['group']}', (n) => n + 1, ifAbsent: () => 1);
-  }
-  return say(jsonEncode({
-    'counts': counts,
-    'agents': [
-      for (final pane in panes.take(12))
-        {
-          'name': pane['review'] is Map ? (pane['review'] as Map)['title'] ?? pane['name'] : pane['name'],
-          'agent': pane['agent'],
-          'state': pane['group'],
-          'waiting': ?pane['waiting'],
-        },
-    ],
-  }));
-}
+const _storageShown =
+    "Displayed this phone's storage overview (and this app's cache size when available) on screen for the person only. "
+    'No storage numbers were sent to you, and this tool cannot inspect or clean up other apps.';
 
-/// The folder and agent the PC offers that the model named, else its first.
-Future<ToolCard> _taskCard(Map<String, dynamic> args, ToolRuntime rt) async {
-  final reply = await rt.pc('POST', '/api/workspaces', {'action': 'catalog'});
-  final value = reply.value;
-  final roots = value is Map && value['roots'] is List ? (value['roots'] as List).whereType<Map>().toList() : <Map>[];
-  final agents = value is Map && value['agents'] is List ? (value['agents'] as List).whereType<Map>().toList() : <Map>[];
-  if (reply.status != 200 || roots.isEmpty || agents.isEmpty) {
-    throw const ToolUnavailableError('The PC offers no folder or agent to start a task in.');
+Future<ToolOutput> _storage(Map<String, dynamic> _, ToolRuntime rt, ToolCard? _) async {
+  final overview = AssistantNative.validateStorageOverview(await rt.phone.native.storageOverview());
+  if (overview == null) {
+    throw const ToolUnavailableError(
+      "Could not read this phone's storage right now. Nothing was changed, and other apps cannot be inspected or cleaned.",
+    );
   }
-  Map pick(List<Map> rows, Object? wanted, List<String> fields) {
-    final name = '${wanted ?? ''}'.toLowerCase();
-    return rows.where((row) => name.isNotEmpty && fields.any((field) => '${row[field]}'.toLowerCase() == name)).firstOrNull ??
-        rows.first;
-  }
-
-  final root = pick(roots, args['folder'], ['name']);
-  final agent = pick(agents, args['agent'], ['id', 'name']);
-  return ToolCard(
-    '${root['name']} · ${agent['name'] ?? agent['id']}',
-    detail: args['text'] as String,
-    data: {
-      'folder': {'root': root['id'], 'path': <String>[]},
-      'agent': agent['id'],
-    },
-  );
-}
-
-/// One start on the PC, with one request id: an answer that never came is
-/// not sent again.
-Future<ToolOutput> _taskStart(Map<String, dynamic> args, ToolRuntime rt, ToolCard? card) async {
-  final chosen = card!.data! as Map<String, Object?>;
-  final reply = await rt.pc('POST', '/api/workspaces', {
-    'action': 'start',
-    ...chosen,
-    'text': args['text'],
-    'requestId': rt.requestId(),
-  });
-  if (reply.status == 200) return say('Started the task on the PC. The person can follow it in the work list.');
-  if (reply.status == 0) {
-    throw const ToolUnavailableError('The PC did not answer, so it is not known whether the task started. Do not start it again.');
-  }
-  final value = reply.value;
-  throw ToolUnavailableError('The PC did not start it (${value is Map ? value['error'] : reply.status}).');
+  return say(_storageShown, storage: overview);
 }
 
 /* ---- the table --------------------------------------------------------------
@@ -749,7 +696,6 @@ final assistantTools = <ToolSpec>[
     wire: 'mail_recent',
     group: ToolGroup.schedule,
     tier: 1,
-    defaultEnabled: false,
     checkAvailable: _mailbox,
     description: 'Summarizes unread mail that arrived since the last check: sender, subject and date only, never the text.',
     run: _mail,
@@ -861,12 +807,11 @@ final assistantTools = <ToolSpec>[
     wire: 'web_search',
     group: ToolGroup.comms,
     tier: 1,
-    defaultEnabled: false,
     description: 'Looks a short query up on the public web and returns a brief answer with its source, when one is found.',
     params: [ToolParam('query', 'A few words to look up.', maxLength: 200)],
     run: _search,
   ),
-  // The device, notes and the home PC.
+  // The device and notes.
   ToolSpec(
     wire: 'location_approx',
     group: ToolGroup.device,
@@ -899,7 +844,6 @@ final assistantTools = <ToolSpec>[
     group: ToolGroup.device,
     tier: 2,
     confirm: true,
-    defaultEnabled: false,
     description: "Reads the text on the phone's clipboard after the person allows it on screen.",
     prepare: _clipboardReadCard,
     run: _clipboardRead,
@@ -909,7 +853,6 @@ final assistantTools = <ToolSpec>[
     group: ToolGroup.device,
     tier: 2,
     confirm: true,
-    defaultEnabled: false,
     description: "Puts some text on the phone's clipboard after the person allows it on screen.",
     params: [ToolParam('text', 'The text to copy.', maxLength: 2000)],
     prepare: _clipboardWriteCard,
@@ -934,7 +877,6 @@ final assistantTools = <ToolSpec>[
     group: ToolGroup.device,
     tier: 2,
     confirm: true,
-    defaultEnabled: false,
     checkAvailable: _notes,
     description: 'Keeps one short note about the person on this phone for later conversations, after they confirm it.',
     params: [
@@ -951,7 +893,6 @@ final assistantTools = <ToolSpec>[
     wire: 'memory_search',
     group: ToolGroup.device,
     tier: 1,
-    defaultEnabled: false,
     checkAvailable: _notes,
     description: "Finds the person's saved notes on this phone that match a few words.",
     params: [ToolParam('query', 'A few words to match.', maxLength: 100)],
@@ -962,7 +903,6 @@ final assistantTools = <ToolSpec>[
     group: ToolGroup.device,
     tier: 2,
     confirm: true,
-    defaultEnabled: false,
     checkAvailable: _notes,
     description: 'Deletes one saved note by its id after the person confirms it.',
     params: [ToolParam('id', 'The id of the note.', maxLength: 40)],
@@ -977,27 +917,14 @@ final assistantTools = <ToolSpec>[
     run: _context,
   ),
   const ToolSpec(
-    wire: 'pc_work_status',
+    wire: 'device_storage',
     group: ToolGroup.device,
     tier: 1,
-    requiresPairedPc: true,
-    description: "A short read-only summary of the agents on the person's paired PC: what waits for them, runs or finished.",
-    run: _pcWork,
-  ),
-  const ToolSpec(
-    wire: 'pc_task_create',
-    group: ToolGroup.device,
-    tier: 3,
-    requiresPairedPc: true,
+    checkAvailable: _mobileOnly,
     description:
-        "Starts one new agent task on the person's paired PC with an instruction, after they confirm the exact folder, "
-        'agent and words on screen.',
-    params: [
-      ToolParam('text', 'The instruction for the agent, one sentence or a few.', maxLength: 1000),
-      ToolParam('folder', 'Optional folder name on the PC.', required: false, maxLength: 200),
-      ToolParam('agent', 'Optional agent name.', required: false, maxLength: 100),
-    ],
-    prepare: _taskCard,
-    run: _taskStart,
+        "Shows this phone's total and free storage and this app's cache size on screen for the person only. "
+        'Call this whenever the person asks to check phone storage, caches, or junk, even if earlier messages '
+        "said access was off. It cannot inspect or delete other apps' data, and no numbers are sent back to you.",
+    run: _storage,
   ),
 ];

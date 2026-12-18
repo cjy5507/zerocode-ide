@@ -7,6 +7,7 @@ import 'package:webview_flutter/webview_flutter.dart';
 import 'package:webview_flutter_android/webview_flutter_android.dart';
 import 'package:webview_flutter_wkwebview/webview_flutter_wkwebview.dart';
 
+import 'answer_link.dart';
 import 'bridge.dart';
 import 'device_actions.dart';
 import 'words.dart';
@@ -23,10 +24,13 @@ typedef AttachPage = PhoneBridge Function(RunScript run);
 /// stay one: any navigation after it starts, or a second start, stops the
 /// page and its bridge, and only a new page asks the PC anything again.
 class PhonePage extends StatefulWidget {
-  const PhonePage({super.key, required this.attach, required this.onReload});
+  const PhonePage({super.key, required this.attach, required this.onReload, @visibleForTesting this.launchLink});
 
   final AttachPage attach;
   final VoidCallback onReload;
+
+  @visibleForTesting
+  final AnswerLinkLauncher? launchLink;
 
   @override
   State<PhonePage> createState() => _PhonePageState();
@@ -35,6 +39,10 @@ class PhonePage extends StatefulWidget {
 /// The document webview_flutter's loadHtmlString makes: about:blank, or no
 /// URL at all where the platform reports none.
 bool isPageUrl(String? url) => url == null || url.isEmpty || url == 'about:blank';
+
+/// Navigation remains locked to the initial local `about:blank` document.
+bool allowPageNavigation(NavigationRequest request, {required int starts}) =>
+    starts == 0 && request.isMainFrame && isPageUrl(request.url);
 
 class _PhonePageState extends State<PhonePage> {
   late final WebViewController _web;
@@ -45,6 +53,7 @@ class _PhonePageState extends State<PhonePage> {
   bool _loading = false;
   bool _shown = false;
   bool _stopped = false;
+  bool _openingLink = false;
   VoidCallback? _home;
 
   @override
@@ -58,11 +67,21 @@ class _PhonePageState extends State<PhonePage> {
     _web = WebViewController.fromPlatformCreationParams(params, onPermissionRequest: (request) => request.deny());
     _bridge = widget.attach(_web.runJavaScript);
     _home = _bridge.onHome;
-    _device = DeviceActions(previewSpeech: _bridge.previewSpeech);
+    _device = DeviceActions(previewSpeech: _bridge.previewSpeech, openAnswerLink: _openAnswerLink);
     _bridge.onDevice = _device.run;
     // A native contact picker can temporarily background the WebView.
     _lifecycle = AppLifecycleListener(onPause: _device.stopAudio);
     unawaited(_device.warmUpSpeech());
+  }
+
+  Future<AnswerLinkOutcome> _openAnswerLink(VerifiedAnswerLink link, {required Future<void> cancelled}) async {
+    if (!mounted || _stopped || _openingLink) return AnswerLinkOutcome.cancelled;
+    _openingLink = true;
+    try {
+      return await openVerifiedAnswerLink(context, link, cancelled: cancelled, launch: widget.launchLink);
+    } finally {
+      _openingLink = false;
+    }
   }
 
   @override
@@ -92,9 +111,8 @@ class _PhonePageState extends State<PhonePage> {
     await _web.setBackgroundColor(background);
     await _web.setNavigationDelegate(
       NavigationDelegate(
-        onNavigationRequest: (request) => _starts == 0 && request.isMainFrame && isPageUrl(request.url)
-            ? NavigationDecision.navigate
-            : NavigationDecision.prevent,
+        onNavigationRequest: (request) =>
+            allowPageNavigation(request, starts: _starts) ? NavigationDecision.navigate : NavigationDecision.prevent,
         onPageStarted: (url) {
           _starts++;
           if (_starts > 1 || !isPageUrl(url)) _stop();

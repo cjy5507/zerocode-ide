@@ -1,6 +1,8 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/semantics.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -9,9 +11,12 @@ import 'package:zeroide_mobile/src/app.dart';
 import 'package:zeroide_mobile/src/bridge.dart';
 import 'package:zeroide_mobile/src/controller.dart';
 import 'package:zeroide_mobile/src/direct_assistant.dart';
+import 'package:zeroide_mobile/src/direct_connect.dart';
+import 'package:zeroide_mobile/src/model_server.dart';
 import 'package:zeroide_mobile/src/oauth_flow.dart';
 import 'package:zeroide_mobile/src/phone_page.dart';
 import 'package:zeroide_mobile/src/scanner.dart';
+import 'package:zeroide_mobile/src/server_connect.dart';
 import 'package:zeroide_mobile/src/store.dart';
 import 'package:zeroide_mobile/src/system.dart';
 import 'package:zeroide_mobile/src/theme.dart';
@@ -673,8 +678,20 @@ void main() {
         expect(find.byKey(const Key('app-drawer')), findsOneWidget, reason: language);
         expect(tester.takeException(), isNull, reason: language);
         final list = find.descendant(of: find.byKey(const Key('app-drawer')), matching: find.byType(Scrollable));
+        final more = find.byKey(const Key('direct-more-connections'));
+        await tester.scrollUntilVisible(more, 80, scrollable: list);
+        await tester.ensureVisible(more);
+        await tester.pump();
+        await tester.tap(more);
+        await tester.pump();
         for (final provider in DirectProvider.values) {
-          await tester.scrollUntilVisible(find.byKey(Key('direct-${provider.name}')), 80, scrollable: list);
+          final target = find.byKey(Key('direct-${provider.name}'));
+          if (target.evaluate().isEmpty) {
+            await tester.scrollUntilVisible(target, -80, scrollable: list);
+          } else {
+            await tester.ensureVisible(target);
+            await tester.pump();
+          }
         }
         final forget = find.widgetWithText(TextButton, words('forget.action'));
         await tester.scrollUntilVisible(forget, 80, scrollable: list);
@@ -702,10 +719,12 @@ void main() {
 
         await tester.tap(find.byKey(const Key('route-badge')));
         await slide(tester);
-        // The PC's card stands above the phone's own connections.
+        // The misleading PC-agents-in-assistant card is gone; PC agents live under PC / Work.
+        expect(find.byKey(const Key('drawer-pc-linked')), findsNothing, reason: language);
         await tester.scrollUntilVisible(find.text(words('drawer.aiAlone')), 80, scrollable: list);
-        expect(find.byKey(const Key('drawer-pc-linked')), findsOneWidget, reason: language);
-        await tester.scrollUntilVisible(find.byKey(const Key('direct-anthropicApi')), 80, scrollable: list);
+        await tester.scrollUntilVisible(find.byKey(const Key('drawer-pc-work')), 80, scrollable: list);
+        expect(find.byKey(const Key('drawer-pc-work')), findsOneWidget, reason: language);
+        await tester.scrollUntilVisible(find.byKey(const Key('direct-anthropicApi')), -80, scrollable: list);
         await tester.pump();
         await tester.tap(find.byKey(const Key('direct-anthropicApi')));
         await slide(tester);
@@ -785,9 +804,18 @@ void main() {
     final words = Words('ko');
     final rig = Rig(
       saved: {PairingStore.key: savedRecord()},
-      // No live list reaches a network here: each road shows its own row.
-      direct: (vault) =>
-          DirectAssistantService(store: OAuthCredentialStore(vault), client: DirectLlmClient(allow: (_) => false)),
+      direct: (vault) => DirectAssistantService(
+        store: OAuthCredentialStore(vault),
+        client: _FakeOpenAiCatalogClient(
+          (_) async => (
+            status: 200,
+            models: <String, List<String>?>{
+              'gpt-live-alpha': null,
+              'gpt-arbitrary-2026': null,
+            },
+          ),
+        ),
+      ),
     );
     await rig.controller.start();
     final direct = rig.controller.direct!;
@@ -820,14 +848,315 @@ void main() {
     await slide(tester);
     final saved = direct.credentials[DirectProvider.anthropicApi]!;
     expect([saved.model, saved.effort], ['claude-sonnet-5-5', 'high']);
-    expect(find.text('${words('direct.connected')} · claude-sonnet-5-5 · ${words('direct.effort.high')}'), findsOneWidget);
+    expect(
+      find.text('${words('direct.connected')} · claude-sonnet-5-5 · ${words('direct.effort.high')}'),
+      findsOneWidget,
+    );
 
     await open(DirectProvider.openAiApi);
-    expect(find.byKey(const Key('direct-model-gpt-6.2-astra')), findsOneWidget);
+    expect(find.byKey(const Key('direct-model')), findsNothing, reason: 'OpenAI uses live catalog, not free-form input');
+    expect(find.byKey(const Key('direct-model-list')), findsOneWidget);
+    expect(
+      tester.widget<Text>(find.byKey(const Key('direct-model-summary'))).data,
+      'gpt-live-alpha',
+    );
+    expect(find.byKey(const Key('direct-model-gpt-live-alpha')), findsOneWidget);
+    expect(find.byKey(const Key('direct-model-gpt-arbitrary-2026')), findsOneWidget);
     expect(find.text(words('direct.effort')), findsNothing, reason: "an OpenAI key's road takes no effort");
     expect(find.byKey(const Key('direct-effort-auto')), findsNothing);
+    expect(
+      tester.widget<FilledButton>(find.byKey(const Key('direct-save-options'))).onPressed,
+      isNull,
+      reason: 'save stays disabled until the person explicitly taps a real model choice',
+    );
+
+    await tester.tap(find.byKey(const Key('direct-model-gpt-arbitrary-2026')));
+    await tester.pump();
+    expect(
+      tester.widget<Text>(find.byKey(const Key('direct-model-summary'))).data,
+      'gpt-arbitrary-2026',
+    );
+    expect(tester.widget<FilledButton>(find.byKey(const Key('direct-save-options'))).onPressed, isNotNull);
+    await tester.ensureVisible(find.byKey(const Key('direct-save-options')));
+    await tester.tap(find.byKey(const Key('direct-save-options')));
+    await slide(tester);
+    expect(direct.credentials[DirectProvider.openAiApi]!.model, 'gpt-arbitrary-2026');
+    expect(find.text('${words('direct.connected')} · gpt-arbitrary-2026'), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
+
+  testWidgets(
+    'connected OpenAI sheet shows loading, localized unavailable and cached states with retry, keeps valid choice offline, and updates per-model efforts',
+    (tester) async {
+      final words = Words('en');
+      var pending = Completer<({int? status, Map<String, List<String>?>? models})>();
+      var calls = 0;
+      final rig = Rig(
+        saved: {PairingStore.key: savedRecord()},
+        direct: (vault) => DirectAssistantService(
+          store: OAuthCredentialStore(vault),
+          client: _FakeOpenAiCatalogClient((_) {
+            calls++;
+            return pending.future;
+          }),
+        ),
+      );
+      await rig.controller.start();
+      final direct = rig.controller.direct!;
+      await direct.connect(
+        const OAuthCredential(
+          provider: DirectProvider.openAiApi,
+          accessToken: 'at-codex-1',
+          refreshToken: 'rt-codex-1',
+          expiresAtMs: 9999999999999,
+          accountId: 'acc-codex-1',
+          model: 'gpt-saved-explicit',
+          effort: 'high',
+        ),
+      );
+      await pumpApp(tester, rig, locale: const Locale('en'));
+
+      Future<void> openOpenAi() async {
+        if (find.byKey(const Key('app-drawer')).evaluate().isEmpty) {
+          await tester.tap(find.byKey(const Key('route-badge')));
+          await slide(tester);
+        }
+        await tester.ensureVisible(find.byKey(const Key('direct-openAiApi')));
+        await tester.pump();
+        await tester.tap(find.byKey(const Key('direct-openAiApi')));
+        await slide(tester);
+      }
+
+      // 1. Loading state while fetch is in flight; current saved choice stays visible and save is disabled.
+      await openOpenAi();
+      expect(calls, 1);
+      expect(find.byKey(const Key('direct-models-loading')), findsOneWidget);
+      expect(find.text(words('direct.modelsLoading')), findsOneWidget);
+      expect(tester.widget<Text>(find.byKey(const Key('direct-model-summary'))).data, 'gpt-saved-explicit');
+      expect(tester.widget<FilledButton>(find.byKey(const Key('direct-save-options'))).onPressed, isNull);
+
+      // 2. Fetch fails -> unavailable state + retry, current model kept offline, save still disabled.
+      pending.complete((status: 503, models: null));
+      await tester.pump();
+      await tester.pump();
+      expect(direct.openAiCatalogState, openAiCatalogUnavailable);
+      expect(find.byKey(const Key('direct-models-loading')), findsNothing);
+      expect(find.text(words('direct.modelsUnavailable')), findsOneWidget);
+      expect(find.byKey(const Key('direct-models-retry')), findsOneWidget);
+      expect(tester.widget<Text>(find.byKey(const Key('direct-model-summary'))).data, 'gpt-saved-explicit');
+      expect(tester.widget<FilledButton>(find.byKey(const Key('direct-save-options'))).onPressed, isNull);
+
+      // 3. Retry succeeds -> live catalog keeps valid explicit choice and updates effort choices per selected model.
+      pending = Completer<({int? status, Map<String, List<String>?>? models})>();
+      await tester.tap(find.byKey(const Key('direct-models-retry')));
+      await tester.pump();
+      expect(calls, 2);
+      expect(find.byKey(const Key('direct-models-loading')), findsOneWidget);
+      pending.complete((
+        status: 200,
+        models: <String, List<String>?>{
+          'gpt-codex-first': ['low', 'medium'],
+          'gpt-saved-explicit': ['low', 'high'],
+          'gpt-codex-no-effort': <String>[],
+        },
+      ));
+      await tester.pump();
+      await tester.pump();
+      expect(direct.openAiCatalogState, openAiCatalogLive);
+      expect(find.byKey(const Key('direct-models-status')), findsNothing);
+      expect(tester.widget<Text>(find.byKey(const Key('direct-model-summary'))).data, 'gpt-saved-explicit');
+      expect(find.byKey(const Key('direct-effort-high')), findsOneWidget);
+      expect(find.byKey(const Key('direct-effort-xhigh')), findsNothing);
+
+      // Selecting a model without 'high' resets effort to 'auto' and updates the visible effort chips.
+      await tester.tap(find.byKey(const Key('direct-model-gpt-codex-first')));
+      await tester.pump();
+      expect(tester.widget<Text>(find.byKey(const Key('direct-model-summary'))).data, 'gpt-codex-first');
+      expect(find.byKey(const Key('direct-effort-high')), findsNothing);
+      expect(find.byKey(const Key('direct-effort-medium')), findsOneWidget);
+      expect(tester.widget<ChoiceChip>(find.byKey(const Key('direct-effort-auto'))).selected, isTrue);
+
+      // Selecting a model with zero efforts hides the effort section.
+      await tester.tap(find.byKey(const Key('direct-model-gpt-codex-no-effort')));
+      await tester.pump();
+      expect(find.text(words('direct.effort')), findsNothing);
+
+      // Pick gpt-codex-first + medium effort and save -> drawer summary stays synchronized.
+      await tester.tap(find.byKey(const Key('direct-model-gpt-codex-first')));
+      await tester.pump();
+      await tester.ensureVisible(find.byKey(const Key('direct-effort-medium')));
+      await tester.pump();
+      await tester.tap(find.byKey(const Key('direct-effort-medium')));
+      await tester.pump();
+      await tester.ensureVisible(find.byKey(const Key('direct-save-options')));
+      await tester.tap(find.byKey(const Key('direct-save-options')));
+      await slide(tester);
+      final saved = direct.credentials[DirectProvider.openAiApi]!;
+      expect([saved.model, saved.effort], ['gpt-codex-first', 'medium']);
+      expect(
+        find.text('${words('direct.connected')} · gpt-codex-first · ${words('direct.effort.medium')}'),
+        findsOneWidget,
+      );
+
+      // 4. Reopen when refresh fails -> cached notice + retry, cached models stay selectable.
+      pending = Completer<({int? status, Map<String, List<String>?>? models})>();
+      await openOpenAi();
+      pending.complete((status: 500, models: null));
+      await tester.pump();
+      await tester.pump();
+      expect(direct.openAiCatalogState, openAiCatalogCached);
+      expect(find.text(words('direct.modelsCached')), findsOneWidget);
+      expect(find.byKey(const Key('direct-models-retry')), findsOneWidget);
+      expect(find.byKey(const Key('direct-model-gpt-saved-explicit')), findsOneWidget);
+
+      // Retry from cached recovers to live.
+      pending = Completer<({int? status, Map<String, List<String>?>? models})>();
+      await tester.tap(find.byKey(const Key('direct-models-retry')));
+      await tester.pump();
+      pending.complete((
+        status: 200,
+        models: <String, List<String>?>{'gpt-codex-first': ['low', 'medium']},
+      ));
+      await tester.pump();
+      await tester.pump();
+      expect(direct.openAiCatalogState, openAiCatalogLive);
+      expect(find.byKey(const Key('direct-models-status')), findsNothing);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'connected OpenAI sheet ignores late results after disposal or account switch, blocks stale save, and scrolls 200 long models cleanly',
+    (tester) async {
+      final fetches = <String, Completer<({int? status, Map<String, List<String>?>? models})>>{};
+      final rig = Rig(
+        saved: {PairingStore.key: savedRecord()},
+        direct: (vault) => DirectAssistantService(
+          store: OAuthCredentialStore(vault),
+          client: _FakeOpenAiCatalogClient((credential) {
+            final key = credential.accountId ?? credential.accessToken;
+            final completer = Completer<({int? status, Map<String, List<String>?>? models})>();
+            fetches[key] = completer;
+            return completer.future;
+          }),
+        ),
+      );
+      await rig.controller.start();
+      final direct = rig.controller.direct!;
+      const accountA = OAuthCredential(
+        provider: DirectProvider.openAiApi,
+        accessToken: 'at-a',
+        refreshToken: 'rt-a',
+        expiresAtMs: 9999999999999,
+        accountId: 'acc-a',
+      );
+      const accountB = OAuthCredential(
+        provider: DirectProvider.openAiApi,
+        accessToken: 'at-b',
+        refreshToken: 'rt-b',
+        expiresAtMs: 9999999999999,
+        accountId: 'acc-b',
+      );
+      await direct.connect(accountA);
+      await pumpApp(tester, rig, locale: const Locale('en'), size: const Size(320, 480), textScale: 1.4);
+
+      Future<void> openOpenAi() async {
+        if (find.byKey(const Key('app-drawer')).evaluate().isEmpty) {
+          await tester.tap(find.byKey(const Key('route-badge')));
+          await slide(tester);
+        }
+        await tester.ensureVisible(find.byKey(const Key('direct-openAiApi')));
+        await tester.pump();
+        await tester.tap(find.byKey(const Key('direct-openAiApi')));
+        await slide(tester);
+      }
+
+      // 1. Disposal mid-flight: late result is ignored without throwing.
+      await openOpenAi();
+      final disposedFetch = fetches['acc-a']!;
+      Navigator.of(tester.element(find.byType(DirectConnectSheet))).pop();
+      await slide(tester);
+      disposedFetch.complete((status: 200, models: <String, List<String>?>{'gpt-late-disposed': null}));
+      await tester.pump();
+      expect(tester.takeException(), isNull);
+
+      // 2. Account switch while Account A fetch is in-flight: late Account A result is ignored.
+      await openOpenAi();
+      final inFlightAccountA = fetches['acc-a']!;
+      expect(inFlightAccountA.isCompleted, isFalse);
+      await direct.connect(accountB);
+      await tester.pump();
+      expect(find.byKey(const Key('direct-models-loading')), findsOneWidget);
+      inFlightAccountA.complete((
+        status: 200,
+        models: <String, List<String>?>{'gpt-stale-account-a': null},
+      ));
+      await tester.pump();
+      expect(find.byKey(const Key('direct-model-gpt-stale-account-a')), findsNothing);
+      expect(find.byKey(const Key('direct-models-loading')), findsOneWidget);
+
+      // 3. Switch back to Account A, select a model (draft), then switch to Account B: stale draft cannot be saved.
+      await direct.connect(accountA);
+      await tester.pump();
+      fetches['acc-a']!.complete((
+        status: 200,
+        models: <String, List<String>?>{'gpt-a-1': null, 'gpt-a-2': null},
+      ));
+      await tester.pump();
+      await tester.pump();
+      await tester.tap(find.byKey(const Key('direct-model-gpt-a-2')));
+      await tester.pump();
+      expect(tester.widget<FilledButton>(find.byKey(const Key('direct-save-options'))).onPressed, isNotNull);
+
+      await direct.connect(accountB);
+      await tester.pump();
+      expect(
+        tester.widget<FilledButton>(find.byKey(const Key('direct-save-options'))).onPressed,
+        isNull,
+        reason: 'switching accounts clears Account A selection so stale model cannot be saved onto Account B',
+      );
+      expect(direct.credentials[DirectProvider.openAiApi]!.model, isNull);
+      expect(find.byKey(const Key('direct-models-loading')), findsOneWidget);
+
+      // Account B returns 200 models including a very long fine-tuned ID; no 200-chip wall and zero overflow at 320x480 @ 1.4x.
+      const longId = 'ft:gpt-5.4-preview-2026-12-18:acme-org:very-long-model-identifier-for-mobile-settings-0123456789';
+      final manyModels = <String, List<String>?>{
+        longId: null,
+        for (var i = 1; i < 200; i++) 'gpt-account-b-model-$i': null,
+      };
+      fetches['acc-b']!.complete((status: 200, models: manyModels));
+      await tester.pump();
+      await tester.pump();
+      expect(tester.takeException(), isNull);
+      expect(tester.widget<Text>(find.byKey(const Key('direct-model-summary'))).data, longId);
+      expect(find.byKey(const Key('direct-model-gpt-a-2')), findsNothing);
+      expect(find.byKey(const Key('direct-model-gpt-stale-account-a')), findsNothing);
+      final listBox = tester.getSize(find.byKey(const Key('direct-model-list')));
+      expect(listBox.height, lessThanOrEqualTo(221), reason: '200 models stay inside a bounded scrollable viewport');
+
+      // Scroll inside the bounded list to pick a deeper model and save it onto Account B.
+      await tester.ensureVisible(find.byKey(const Key('direct-model-list')));
+      await tester.pump();
+      final modelScrollable = find.descendant(
+        of: find.byKey(const Key('direct-model-list')),
+        matching: find.byType(Scrollable),
+      );
+      await tester.scrollUntilVisible(
+        find.byKey(const Key('direct-model-gpt-account-b-model-25')),
+        120,
+        scrollable: modelScrollable,
+      );
+      await tester.tap(find.byKey(const Key('direct-model-gpt-account-b-model-25')));
+      await tester.pump();
+      expect(tester.widget<Text>(find.byKey(const Key('direct-model-summary'))).data, 'gpt-account-b-model-25');
+      await tester.ensureVisible(find.byKey(const Key('direct-save-options')));
+      await tester.tap(find.byKey(const Key('direct-save-options')));
+      await slide(tester);
+      expect(direct.credentials[DirectProvider.openAiApi]!.accountId, 'acc-b');
+      expect(direct.credentials[DirectProvider.openAiApi]!.model, 'gpt-account-b-model-25');
+      expect(tester.takeException(), isNull);
+    },
+  );
 
   testWidgets('the drawer names how each AI signs in, the Claude sheet says where a subscription goes, '
       'and OpenAI shows a device code only once the person turns it on', (tester) async {
@@ -847,21 +1176,46 @@ void main() {
     await pumpApp(tester, rig, locale: const Locale('ko'));
     await tester.tap(find.byKey(const Key('route-badge')));
     await slide(tester);
+    await tester.ensureVisible(find.byKey(const Key('direct-more-connections')));
+    await tester.tap(find.byKey(const Key('direct-more-connections')));
+    await tester.pump();
     for (final provider in DirectProvider.values) {
       final row = find.byKey(Key('direct-${provider.name}'));
       await tester.ensureVisible(row);
       await tester.pump();
+      final expectedVia = provider == DirectProvider.googleGemini
+          ? words('direct.via.googleGeminiUnconfigured')
+          : words('direct.via.${provider.name}');
       expect(
-        find.descendant(of: row, matching: find.text(words('direct.via.${provider.name}'))),
+        find.descendant(of: row, matching: find.text(expectedVia)),
         findsOneWidget,
         reason: provider.name,
       );
     }
-    expect(find.text('OAuth 원탭 로그인 (Claude·GPT·Gemini)'), findsOneWidget);
+    expect(
+      tester.getTopLeft(find.byKey(const Key('direct-googleGemini'))).dy,
+      lessThan(tester.getTopLeft(find.byKey(const Key('direct-openAiApi'))).dy),
+    );
+    expect(
+      tester.getTopLeft(find.byKey(const Key('direct-openAiApi'))).dy,
+      lessThan(tester.getTopLeft(find.byKey(const Key('direct-anthropicApi'))).dy),
+    );
+    expect(
+      tester.getTopLeft(find.byKey(const Key('direct-anthropicApi'))).dy,
+      lessThan(tester.getTopLeft(find.byKey(const Key('direct-openRouter'))).dy),
+    );
 
     await tester.tap(find.byKey(const Key('direct-anthropicApi')));
     await slide(tester);
     expect(find.text(words('direct.claudeNote')), findsOneWidget);
+    expect(find.byKey(const Key('direct-key')), findsOneWidget);
+    expect(find.byKey(const Key('direct-via-openrouter')), findsNothing);
+    expect(find.byKey(const Key('direct-openrouter-alt')), findsNothing);
+    expect(find.byKey(const Key('direct-openrouter-note')), findsNothing);
+    expect(
+      find.descendant(of: find.byType(DirectConnectSheet), matching: find.textContaining('OpenRouter')),
+      findsNothing,
+    );
     Navigator.of(tester.element(find.byKey(const Key('direct-claude-note')))).pop();
     await slide(tester);
 
@@ -875,6 +1229,7 @@ void main() {
     await tester.pump();
     await tester.tap(find.byKey(const Key('direct-device')));
     await tester.pump();
+    expect(find.byKey(const Key('direct-device-card')), findsOneWidget);
     expect(find.text('ABCD-1234'), findsOneWidget);
     await tester.tap(find.byKey(const Key('direct-device-copy')));
     await tester.pump();
@@ -891,52 +1246,121 @@ void main() {
 
     await tester.tap(find.byKey(const Key('direct-device')));
     await tester.pump();
-    flows.next.complete(const OAuthCredential(provider: DirectProvider.openAiApi, accessToken: 'sk-from-device'));
+    flows.next.complete(
+      const OAuthCredential(
+        provider: DirectProvider.openAiApi,
+        accessToken: 'at-from-device',
+        refreshToken: 'rt-from-device',
+        expiresAtMs: 9,
+        accountId: 'acc-device-1',
+      ),
+    );
     await slide(tester);
     expect(tester.takeException(), isNull);
-    expect(rig.controller.direct!.credentials[DirectProvider.openAiApi]!.accessToken, 'sk-from-device');
+    final savedOpenAi = rig.controller.direct!.credentials[DirectProvider.openAiApi]!;
+    expect(savedOpenAi.accessToken, 'at-from-device');
+    expect(savedOpenAi.accountId, 'acc-device-1');
     expect(find.byType(BottomSheet), findsNothing);
   });
 
-  testWidgets('Google signs in with ZeroCode\'s client on any phone and a build without its secret says so; '
-      'the person\'s own client goes with its secret; ChatGPT signs in once turned on', (tester) async {
-    final words = Words('ko');
-    final flows = _SignInFlows();
-    final rig = Rig(
+  testWidgets('unconfigured Google shows an actionable notice with no broken button or desktop client fields, '
+      'while configured Google signs in natively without args and ChatGPT signs in once turned on', (tester) async {
+    final words = Words('en');
+    final missingFlows = _SignInFlows(configured: false);
+    final missingRig = Rig(
       saved: {PairingStore.key: savedRecord()},
-      direct: (vault) => DirectAssistantService(store: OAuthCredentialStore(vault), flows: flows),
+      direct: (vault) => DirectAssistantService(store: OAuthCredentialStore(vault), flows: missingFlows),
     );
-    await rig.controller.start();
-    await pumpApp(tester, rig, locale: const Locale('ko'));
+    await missingRig.controller.start();
+    await pumpApp(tester, missingRig, locale: const Locale('en'));
     await tester.tap(find.byKey(const Key('route-badge')));
     await slide(tester);
     await tester.ensureVisible(find.byKey(const Key('direct-googleGemini')));
     await tester.pump();
+    expect(
+      find.descendant(
+        of: find.byKey(const Key('direct-googleGemini')),
+        matching: find.text(words('direct.via.googleGeminiUnconfigured')),
+      ),
+      findsOneWidget,
+      reason: 'unconfigured build does not advertise Google OAuth in the list row',
+    );
+    expect(find.text(words('direct.via.googleGemini')), findsNothing);
     await tester.tap(find.byKey(const Key('direct-googleGemini')));
     await slide(tester);
 
-    await tester.tap(find.byKey(const Key('direct-google')));
-    await tester.pump();
-    await tester.pump();
+    expect(find.byKey(const Key('direct-google-unconfigured')), findsOneWidget);
     expect(find.text(words('direct.noGoogleClient')), findsOneWidget);
-    expect(flows.asked, isEmpty);
+    expect(find.byKey(const Key('direct-google')), findsNothing, reason: 'no broken Google button when unconfigured');
+    expect(find.byKey(const Key('direct-client-id')), findsNothing);
+    expect(find.byKey(const Key('direct-client-secret')), findsNothing);
+    expect(find.byKey(const Key('direct-via-openrouter')), findsNothing);
+    expect(find.byKey(const Key('direct-openrouter-alt')), findsNothing);
+    expect(
+      find.descendant(of: find.byType(DirectConnectSheet), matching: find.textContaining('OpenRouter')),
+      findsNothing,
+      reason: 'unconfigured Gemini never redirects or suggests OpenRouter',
+    );
+    expect(find.byKey(const Key('direct-key')), findsOneWidget);
+    expect(missingFlows.googleCalls, 0);
+    expect(missingFlows.openRouterCalls, 0);
 
-    for (final (key, text) in [
-      ('direct-client-id', '1234-abcd.apps.googleusercontent.com'),
-      ('direct-client-secret', 'own-secret-test'),
-    ]) {
-      await tester.ensureVisible(find.byKey(Key(key)));
-      await tester.pump();
-      await tester.enterText(find.byKey(Key(key)), text);
-    }
-    await tester.ensureVisible(find.byKey(const Key('direct-google')));
-    await tester.pump();
-    await tester.tap(find.byKey(const Key('direct-google')));
+    await tester.ensureVisible(find.byKey(const Key('direct-key')));
+    await tester.enterText(find.byKey(const Key('direct-key')), 'gemini-api-key-test');
+    await tester.ensureVisible(find.byKey(const Key('direct-save-key')));
+    await tester.tap(find.byKey(const Key('direct-save-key')));
     await slide(tester);
-    expect(flows.asked, [('1234-abcd.apps.googleusercontent.com', 'own-secret-test')]);
-    expect(rig.controller.direct!.credentials[DirectProvider.googleGemini]!.project, 'proj-test-1');
+    expect(missingRig.controller.direct!.credentials[DirectProvider.googleGemini]!.accessToken, 'gemini-api-key-test');
     expect(find.byType(BottomSheet), findsNothing);
+    await tester.pumpWidget(const SizedBox.shrink());
 
+    final readyFlows = _SignInFlows(configured: true);
+    final readyRig = Rig(
+      direct: (vault) => DirectAssistantService(store: OAuthCredentialStore(vault), flows: readyFlows),
+    );
+    await readyRig.controller.start();
+    await pumpApp(tester, readyRig, locale: const Locale('en'));
+    expect(
+      find.descendant(
+        of: find.byKey(const Key('direct-googleGemini')),
+        matching: find.text(words('direct.via.googleGemini')),
+      ),
+      findsOneWidget,
+      reason: 'configured build advertises Google OAuth in the list row',
+    );
+    await tester.tap(find.byKey(const Key('direct-googleGemini')));
+    await tester.pumpAndSettle();
+
+    expect(find.byKey(const Key('direct-google-unconfigured')), findsNothing);
+    expect(find.byKey(const Key('direct-google')), findsOneWidget);
+    expect(tester.widget(find.byKey(const Key('direct-google'))), isA<FilledButton>());
+    expect(find.byKey(const Key('direct-via-openrouter')), findsNothing);
+    expect(find.byKey(const Key('direct-openrouter-alt')), findsNothing);
+    expect(
+      find.descendant(of: find.byType(DirectConnectSheet), matching: find.textContaining('OpenRouter')),
+      findsNothing,
+      reason: 'configured Gemini never offers an OpenRouter shortcut',
+    );
+    expect(find.byKey(const Key('direct-client-id')), findsNothing);
+    expect(find.byKey(const Key('direct-client-secret')), findsNothing);
+    await tester.tap(find.byKey(const Key('direct-google')));
+    await tester.pumpAndSettle();
+    expect(readyFlows.googleCalls, 1);
+    expect(readyFlows.openRouterCalls, 0);
+    expect(readyRig.controller.direct!.credentials[DirectProvider.googleGemini]!.project, 'proj-test-1');
+    expect(readyRig.controller.direct!.agent, DirectProvider.googleGemini.id);
+    expect(readyRig.controller.phase, isA<Standalone>());
+    expect(find.byType(BottomSheet), findsNothing);
+    await tester.pumpWidget(const SizedBox.shrink());
+
+    final codexRig = Rig(
+      saved: {PairingStore.key: savedRecord()},
+      direct: (vault) => DirectAssistantService(store: OAuthCredentialStore(vault), flows: readyFlows),
+    );
+    await codexRig.controller.start();
+    await pumpApp(tester, codexRig, locale: const Locale('en'));
+    await tester.tap(find.byKey(const Key('route-badge')));
+    await slide(tester);
     await tester.ensureVisible(find.byKey(const Key('direct-openAiApi')));
     await tester.pump();
     await tester.tap(find.byKey(const Key('direct-openAiApi')));
@@ -947,8 +1371,149 @@ void main() {
     await tester.tap(find.byKey(const Key('direct-chatgpt')));
     await slide(tester);
     expect(tester.takeException(), isNull);
-    expect(rig.controller.direct!.credentials[DirectProvider.openAiApi]!.accountId, 'acc-test-1');
+    expect(codexRig.controller.direct!.credentials[DirectProvider.openAiApi]!.accountId, 'acc-test-1');
     expect(find.byType(BottomSheet), findsNothing);
+  });
+
+  testWidgets('Claude and Gemini sheets stay strictly native with or without OpenRouter credentials, '
+      'while standalone OpenRouter works independently', (tester) async {
+    final words = Words('en');
+    final flows = _SignInFlows(configured: false);
+    final rig = Rig(
+      direct: (vault) => DirectAssistantService(store: OAuthCredentialStore(vault), flows: flows),
+    );
+    await rig.controller.start();
+    await pumpApp(tester, rig, locale: const Locale('en'));
+
+    void expectNoOpenRouterInSheet(String reason) {
+      expect(find.byKey(const Key('direct-via-openrouter')), findsNothing, reason: reason);
+      expect(find.byKey(const Key('direct-openrouter-alt')), findsNothing, reason: reason);
+      expect(find.byKey(const Key('direct-openrouter-note')), findsNothing, reason: reason);
+      expect(find.byKey(const Key('direct-openrouter-switch-dialog')), findsNothing, reason: reason);
+      expect(
+        find.descendant(of: find.byType(DirectConnectSheet), matching: find.textContaining('OpenRouter')),
+        findsNothing,
+        reason: reason,
+      );
+    }
+
+    // Welcome screen shows native providers and a distinct explicitly billed OpenRouter entry.
+    expect(find.text('Gemini (Google)'), findsOneWidget);
+    expect(find.text('OpenAI (Codex)'), findsOneWidget);
+    expect(find.text('Claude'), findsOneWidget);
+    expect(find.text('OpenRouter'), findsOneWidget);
+    expect(
+      find.descendant(
+        of: find.byKey(const Key('direct-openRouter')),
+        matching: find.text(words('direct.via.openRouter')),
+      ),
+      findsOneWidget,
+    );
+
+    // Without OpenRouter credentials: signed-out Claude offers only direct Anthropic API key.
+    await tester.tap(find.byKey(const Key('direct-anthropicApi')));
+    await tester.pumpAndSettle();
+    expect(find.text(words('direct.claudeNote')), findsOneWidget);
+    expect(find.byKey(const Key('direct-key')), findsOneWidget);
+    expect(find.byKey(const Key('direct-sign-in')), findsNothing);
+    expectNoOpenRouterInSheet('signed-out Claude without OpenRouter');
+    Navigator.of(tester.element(find.byType(DirectConnectSheet))).pop();
+    await tester.pumpAndSettle();
+
+    // Without OpenRouter credentials: signed-out unconfigured Gemini offers only publisher notice + API key.
+    await tester.tap(find.byKey(const Key('direct-googleGemini')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('direct-google-unconfigured')), findsOneWidget);
+    expect(find.text(words('direct.noGoogleClient')), findsOneWidget);
+    expect(find.byKey(const Key('direct-google')), findsNothing);
+    expect(find.byKey(const Key('direct-client-id')), findsNothing);
+    expect(find.byKey(const Key('direct-key')), findsOneWidget);
+    expectNoOpenRouterInSheet('signed-out unconfigured Gemini without OpenRouter');
+    Navigator.of(tester.element(find.byType(DirectConnectSheet))).pop();
+    await tester.pumpAndSettle();
+
+    // Standalone OpenRouter signs in under its own entry with explicit separate billing notice.
+    await tester.ensureVisible(find.byKey(const Key('direct-openRouter')));
+    await tester.tap(find.byKey(const Key('direct-openRouter')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('direct-openrouter-note')), findsOneWidget);
+    expect(find.text(words('direct.openRouterNote')), findsOneWidget);
+    expect(find.byKey(const Key('direct-sign-in')), findsOneWidget);
+    await tester.tap(find.byKey(const Key('direct-sign-in')));
+    await tester.pumpAndSettle();
+
+    final direct = rig.controller.direct!;
+    expect(flows.openRouterCalls, 1);
+    expect(direct.credentials.keys, [DirectProvider.openRouter]);
+    expect(direct.credentials[DirectProvider.openRouter]!.modelOrDefault, DirectProvider.openRouter.defaultModel);
+    expect(direct.agent, DirectProvider.openRouter.id);
+    expect(rig.controller.phase, isA<Standalone>());
+    expect(find.byKey(const Key('fake-page')), findsOneWidget);
+
+    // Customize OpenRouter's saved model directly through the standalone OpenRouter sheet.
+    final bridge = pageBridge(tester);
+    bridge.receive('{"id":1,"method":"DEVICE","path":"accounts"}');
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.byKey(const Key('direct-openRouter')));
+    await tester.tap(find.byKey(const Key('direct-openRouter')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('direct-openrouter-note')), findsOneWidget);
+    await tester.enterText(find.byKey(const Key('direct-model')), 'openrouter/custom-model');
+    await tester.ensureVisible(find.byKey(const Key('direct-save-options')));
+    await tester.tap(find.byKey(const Key('direct-save-options')));
+    await tester.pumpAndSettle();
+    expect(direct.credentials[DirectProvider.openRouter]!.model, 'openrouter/custom-model');
+
+    // With OpenRouter connected and active: signed-out Gemini stays strictly native and never reuses or switches OpenRouter.
+    await tester.ensureVisible(find.byKey(const Key('direct-googleGemini')));
+    await tester.tap(find.byKey(const Key('direct-googleGemini')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('direct-google-unconfigured')), findsOneWidget);
+    expectNoOpenRouterInSheet('signed-out Gemini with existing OpenRouter');
+    await tester.ensureVisible(find.byKey(const Key('direct-key')));
+    await tester.enterText(find.byKey(const Key('direct-key')), 'gemini-api-key-test');
+    await tester.ensureVisible(find.byKey(const Key('direct-save-key')));
+    await tester.tap(find.byKey(const Key('direct-save-key')));
+    await tester.pumpAndSettle();
+    expect(direct.credentials[DirectProvider.googleGemini]!.accessToken, 'gemini-api-key-test');
+    expect(direct.credentials[DirectProvider.openRouter]!.model, 'openrouter/custom-model');
+    expect(flows.openRouterCalls, 1);
+
+    // Connected Gemini sheet stays native and keeps OpenRouter untouched.
+    await tester.ensureVisible(find.byKey(const Key('direct-googleGemini')));
+    await tester.tap(find.byKey(const Key('direct-googleGemini')));
+    await tester.pumpAndSettle();
+    expectNoOpenRouterInSheet('connected Gemini with existing OpenRouter');
+    expect(find.byKey(const Key('direct-model')), findsOneWidget);
+    Navigator.of(tester.element(find.byType(DirectConnectSheet))).pop();
+    await tester.pumpAndSettle();
+
+    // With OpenRouter connected and active: signed-out Claude stays strictly native and saves only Anthropic API key.
+    await tester.ensureVisible(find.byKey(const Key('direct-anthropicApi')));
+    await tester.tap(find.byKey(const Key('direct-anthropicApi')));
+    await tester.pumpAndSettle();
+    expect(find.text(words('direct.claudeNote')), findsOneWidget);
+    expectNoOpenRouterInSheet('signed-out Claude with existing OpenRouter');
+    await tester.ensureVisible(find.byKey(const Key('direct-key')));
+    await tester.enterText(find.byKey(const Key('direct-key')), 'sk-ant-test-key');
+    await tester.ensureVisible(find.byKey(const Key('direct-save-key')));
+    await tester.tap(find.byKey(const Key('direct-save-key')));
+    await tester.pumpAndSettle();
+    expect(direct.credentials[DirectProvider.anthropicApi]!.accessToken, 'sk-ant-test-key');
+    expect(direct.credentials[DirectProvider.openRouter]!.model, 'openrouter/custom-model');
+    expect(flows.openRouterCalls, 1);
+
+    // Connected Claude sheet stays native and leaves OpenRouter untouched.
+    await tester.ensureVisible(find.byKey(const Key('direct-anthropicApi')));
+    await tester.tap(find.byKey(const Key('direct-anthropicApi')));
+    await tester.pumpAndSettle();
+    expectNoOpenRouterInSheet('connected Claude with existing OpenRouter');
+    expect(find.byKey(const Key('direct-model')), findsOneWidget);
+    Navigator.of(tester.element(find.byType(DirectConnectSheet))).pop();
+    await tester.pumpAndSettle();
+    expect(direct.credentials[DirectProvider.openRouter]!.model, 'openrouter/custom-model');
+    expect(direct.credentials[DirectProvider.openRouter]!.accessToken, 'sk-or-test-fake');
+    expect(flows.openRouterCalls, 1);
   });
 
   testWidgets('a build with no phone assistant keeps the start and paired screens as they were', (tester) async {
@@ -962,30 +1527,1024 @@ void main() {
     await fresh.controller.start();
     await pumpApp(tester, fresh);
     expect(find.byKey(const Key('start-direct')), findsNothing);
+    expect(find.byKey(const Key('start-settings')), findsNothing);
   });
+
+  testWidgets(
+    'welcome opens standalone Settings in the same web surface with zero credentials, supports AI connections '
+    'and Home/Back without PC or grants, and leaves ordinary standalone unchanged',
+    (tester) async {
+      final rig = Rig(direct: phoneAssistant);
+      await rig.controller.start();
+      await pumpApp(tester, rig, locale: const Locale('en'));
+
+      // Accessible 48px-minimum settings entry beside the top emblem without adding vertical height.
+      final settingsButton = find.byKey(const Key('start-settings'));
+      final emblem = find.byKey(const Key('start-emblem'));
+      expect(settingsButton, findsOneWidget);
+      expect(find.byTooltip('Settings'), findsOneWidget);
+      final buttonRect = tester.getRect(settingsButton);
+      final emblemRect = tester.getRect(emblem);
+      expect(buttonRect.width, greaterThanOrEqualTo(kMinInteractiveDimension));
+      expect(buttonRect.height, greaterThanOrEqualTo(kMinInteractiveDimension));
+      expect(buttonRect.left, greaterThanOrEqualTo(emblemRect.right));
+      expect(buttonRect.top, greaterThanOrEqualTo(emblemRect.top));
+      expect(buttonRect.bottom, lessThanOrEqualTo(emblemRect.bottom));
+      expect(find.byType(BottomSheet), findsNothing);
+      expect(find.byKey(const Key('fake-camera')), findsNothing);
+      expect(rig.links, isEmpty);
+
+      // Tapping Settings opens Standalone(startInSettings: true) directly in the web surface even with 0 credentials.
+      await tester.tap(settingsButton);
+      await tester.pumpAndSettle();
+      expect(rig.controller.phase, isA<Standalone>().having((p) => p.startInSettings, 'startInSettings', isTrue));
+      expect(rig.controller.direct!.available, isFalse);
+      expect(rig.controller.direct!.credentials, isEmpty);
+      expect(rig.controller.direct!.agent, isNull);
+      expect(rig.links, isEmpty, reason: 'no PC session');
+      expect(find.byKey(const Key('fake-page')), findsOneWidget);
+      expect(find.byType(AppBar), findsNothing, reason: 'uses the same standalone surface, no duplicate panel');
+      expect(find.byType(BottomSheet), findsNothing, reason: 'no auto-opening native sheet');
+      expect(find.byKey(const Key('fake-camera')), findsNothing, reason: 'no scanner unless user chooses it');
+
+      // Bridge answers status and panes locally with startInSettings: true and no permission grants.
+      final bridge = pageBridge(tester);
+      bridge.receive('{"id":1,"method":"GET","path":"/api/status"}');
+      bridge.receive('{"id":2,"method":"GET","path":"/api/panes"}');
+      await tester.pump();
+      await tester.pump();
+      final answered = replies(rig.scripts);
+      expect(answered, hasLength(2));
+      expect(answered[0], [
+        1,
+        200,
+        {'appProtocol': appProtocol, 'standalone': true},
+      ]);
+      expect(answered[1][0], 2);
+      expect(answered[1][1], 200);
+      final board = answered[1][2] as Map<String, dynamic>;
+      expect(board['standalone'], isTrue);
+      expect(board['startInSettings'], isTrue);
+      expect(board['panes'], isEmpty);
+      expect(board.containsKey('mobileAccess'), isFalse, reason: 'not a permission grant');
+      expect(board.containsKey('canReview'), isFalse);
+      expect(board.containsKey('canInstruct'), isFalse);
+      expect(board.containsKey('canStart'), isFalse);
+      expect(board.containsKey('canAnswer'), isFalse);
+      final assistant = board['assistant'] as Map<String, dynamic>;
+      expect(assistant['direct'], isTrue);
+      expect(assistant['providers'], isEmpty);
+      expect(assistant['agent'], isNull);
+      expect(assistant['automation'], isNull, reason: 'no auto grant');
+
+      // Settings -> AI connections opens native accounts sheet with no PC or auth, and dismissing keeps the surface.
+      bridge.receive('{"id":3,"method":"DEVICE","path":"accounts"}');
+      await tester.pumpAndSettle();
+      expect(find.byType(BottomSheet), findsOneWidget);
+      expect(find.byKey(const Key('direct-googleGemini')), findsOneWidget);
+      expect(rig.links, isEmpty);
+      expect(rig.controller.direct!.credentials, isEmpty);
+      Navigator.of(tester.element(find.byType(BottomSheet))).pop();
+      await tester.pumpAndSettle();
+      expect(find.byType(BottomSheet), findsNothing);
+      expectSameBridge(tester, bridge, 'dismissing AI connections keeps the standalone page');
+
+      // Home returns to Welcome cleanly.
+      bridge.receive('{"id":4,"method":"DEVICE","path":"home"}');
+      await tester.pumpAndSettle();
+      expect(bridge.isClosed, isTrue);
+      expect(rig.controller.phase, isA<Start>());
+      expect(find.byKey(const Key('start-settings')), findsOneWidget);
+      expect(rig.links, isEmpty);
+
+      // System Back also returns from standalone Settings to Welcome cleanly.
+      await tester.tap(find.byKey(const Key('start-settings')));
+      await tester.pumpAndSettle();
+      final secondBridge = pageBridge(tester);
+      await tester.binding.handlePopRoute();
+      await tester.pumpAndSettle();
+      expect(secondBridge.isClosed, isTrue);
+      expect(rig.controller.phase, isA<Start>());
+      expect(find.byKey(const Key('start-settings')), findsOneWidget);
+
+      // Ordinary standalone with 0 credentials still shows the native connect fallback (unchanged).
+      rig.controller.openStandalone();
+      await tester.pumpAndSettle();
+      expect(rig.controller.phase, isA<Standalone>().having((p) => p.startInSettings, 'startInSettings', isFalse));
+      expect(find.byKey(const Key('fake-page')), findsNothing);
+      expect(find.text('Connect an AI directly'), findsOneWidget);
+
+      // Ordinary standalone with a saved credential omits startInSettings on GET /api/panes (unchanged).
+      await rig.controller.direct!.connect(
+        const OAuthCredential(provider: DirectProvider.openAiApi, accessToken: 'sk-test-fake-key'),
+      );
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('fake-page')), findsOneWidget);
+      rig.scripts.clear();
+      pageBridge(tester).receive('{"id":1,"method":"GET","path":"/api/panes"}');
+      await tester.pump();
+      await tester.pump();
+      final ordinaryBoard = replies(rig.scripts).single[2] as Map<String, dynamic>;
+      expect(ordinaryBoard['standalone'], isTrue);
+      expect(ordinaryBoard.containsKey('startInSettings'), isFalse);
+    },
+  );
+
+  testWidgets('welcome Settings entry fits narrow screens in dark and light themes across all five languages', (
+    tester,
+  ) async {
+    for (final language in Words.languages) {
+      for (final theme in [ThemeMode.dark, ThemeMode.light]) {
+        final words = Words(language);
+        final reason = '$language $theme';
+        final rig = Rig(direct: phoneAssistant);
+        await rig.controller.start();
+        await pumpApp(tester, rig, locale: Locale(language), theme: theme, size: const Size(320, 480), textScale: 1.3);
+        expect(tester.takeException(), isNull, reason: reason);
+        final background = Theme.of(tester.element(find.byType(Scaffold))).scaffoldBackgroundColor;
+        expect(background, theme == ThemeMode.dark ? Palette.dark.abyss : Palette.light.abyss, reason: reason);
+        final settings = find.byKey(const Key('start-settings'));
+        final emblem = find.byKey(const Key('start-emblem'));
+        expect(settings, findsOneWidget, reason: reason);
+        expect(find.byTooltip(words('start.settings')), findsOneWidget, reason: reason);
+        final buttonRect = tester.getRect(settings);
+        final emblemRect = tester.getRect(emblem);
+        expect(buttonRect.width, greaterThanOrEqualTo(kMinInteractiveDimension), reason: reason);
+        expect(buttonRect.height, greaterThanOrEqualTo(kMinInteractiveDimension), reason: reason);
+        expect(buttonRect.left, greaterThanOrEqualTo(emblemRect.right), reason: reason);
+        expect(buttonRect.right, lessThanOrEqualTo(320), reason: reason);
+
+        await tester.tap(settings);
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull, reason: '$reason open');
+        expect(find.byKey(const Key('fake-page')), findsOneWidget, reason: '$reason web surface');
+        expect(rig.links, isEmpty, reason: '$reason no PC');
+        await tester.pumpWidget(const SizedBox.shrink());
+      }
+    }
+  });
+
+  testWidgets(
+    'start screen with a storeBusy notice keeps Settings accessible alongside retry and forget without erasing PC data',
+    (tester) async {
+      final words = Words('en');
+      final rig = Rig(saved: {PairingStore.key: savedRecord()}, direct: phoneAssistant);
+      rig.vault.failRead = true;
+      await rig.controller.start();
+      await pumpApp(tester, rig, locale: const Locale('en'), size: const Size(320, 480), textScale: 1.3);
+
+      expect(tester.takeException(), isNull);
+      expect(rig.controller.phase, isA<Start>().having((p) => p.notice, 'notice', Notice.storeBusy));
+      expect(find.text(words('notice.storeBusy')), findsOneWidget);
+      expect(find.text(words('common.retry')), findsOneWidget);
+      expect(find.text(words('forget.action')), findsOneWidget);
+      expect(rig.vault.data[PairingStore.key], savedRecord(), reason: 'PC pairing stays untouched');
+
+      final settings = find.byKey(const Key('start-settings'));
+      expect(settings, findsOneWidget);
+      expect(find.byTooltip(words('start.settings')), findsOneWidget);
+      final rect = tester.getRect(settings);
+      expect(rect.width, greaterThanOrEqualTo(kMinInteractiveDimension));
+      expect(rect.height, greaterThanOrEqualTo(kMinInteractiveDimension));
+      expect(rect.right, lessThanOrEqualTo(320));
+
+      // Retry and Forget stay intact and never erase PC data without confirmation.
+      await tester.ensureVisible(find.text(words('common.retry')));
+      await tester.tap(find.text(words('common.retry')));
+      await tester.pumpAndSettle();
+      expect(rig.controller.phase, isA<Start>().having((p) => p.notice, 'notice', Notice.storeBusy));
+      expect(rig.vault.data[PairingStore.key], savedRecord());
+
+      await tester.ensureVisible(find.text(words('forget.action')));
+      await tester.tap(find.text(words('forget.action')));
+      await tester.pumpAndSettle();
+      expect(find.text(words('forget.title')), findsOneWidget);
+      await tester.tap(find.widgetWithText(TextButton, words('common.cancel')));
+      await tester.pumpAndSettle();
+      expect(rig.vault.data[PairingStore.key], savedRecord());
+
+      await tester.tap(settings);
+      await tester.pumpAndSettle();
+      expect(rig.controller.phase, isA<Standalone>().having((p) => p.startInSettings, 'startInSettings', isTrue));
+      expect(find.byKey(const Key('fake-page')), findsOneWidget);
+      expect(rig.links, isEmpty, reason: 'no PC session opened');
+      expect(rig.vault.data[PairingStore.key], savedRecord(), reason: 'opening Settings does not erase PC data');
+
+      final bridge = pageBridge(tester);
+      bridge.receive('{"id":1,"method":"GET","path":"/api/panes"}');
+      await tester.pump();
+      await tester.pump();
+      final board = replies(rig.scripts).single[2] as Map<String, dynamic>;
+      expect(board['standalone'], isTrue);
+      expect(board['startInSettings'], isTrue);
+      expect(board.containsKey('mobileAccess'), isFalse);
+
+      bridge.receive('{"id":2,"method":"DEVICE","path":"home"}');
+      await tester.pumpAndSettle();
+      expect(rig.controller.phase, isA<Start>());
+      expect(rig.vault.data[PairingStore.key], savedRecord(), reason: 'returning home still preserves PC data');
+    },
+  );
+
+  testWidgets('Gemini, Claude, and standalone OpenRouter sheets scroll cleanly at small height and large text scale', (
+    tester,
+  ) async {
+    for (final language in ['ko', 'en']) {
+      final words = Words(language);
+      final flows = _SignInFlows(configured: false);
+      final rig = Rig(
+        direct: (vault) => DirectAssistantService(store: OAuthCredentialStore(vault), flows: flows),
+      );
+      await rig.controller.start();
+      await pumpApp(tester, rig, locale: Locale(language), size: const Size(320, 420), textScale: 1.6);
+
+      for (final (provider, expectedWidgetKey) in [
+        (DirectProvider.googleGemini, const Key('direct-google-unconfigured')),
+        (DirectProvider.anthropicApi, const Key('direct-claude-note')),
+        (DirectProvider.openRouter, const Key('direct-openrouter-note')),
+      ]) {
+        final row = find.byKey(Key('direct-${provider.name}'));
+        await tester.ensureVisible(row);
+        await tester.pump();
+        await tester.tap(row);
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull, reason: '$language ${provider.name}');
+        expect(find.byKey(expectedWidgetKey), findsOneWidget, reason: '$language ${provider.name}');
+        if (provider == DirectProvider.openRouter) {
+          expect(find.text(words('direct.openRouterNote')), findsOneWidget, reason: language);
+          expect(find.byKey(const Key('direct-sign-in')), findsOneWidget, reason: language);
+        } else {
+          expect(
+            find.descendant(of: find.byType(DirectConnectSheet), matching: find.textContaining('OpenRouter')),
+            findsNothing,
+            reason: '$language ${provider.name} must not mention OpenRouter',
+          );
+          await tester.ensureVisible(find.byKey(const Key('direct-save-key')));
+          await tester.pump();
+        }
+        Navigator.of(tester.element(find.byType(DirectConnectSheet))).pop();
+        await tester.pumpAndSettle();
+      }
+      await tester.pumpWidget(const SizedBox.shrink());
+    }
+  });
+
+  testWidgets('More connections expands via keyboard on welcome and accounts list, and Ollama enforces reachable host, '
+      'keyless plain-HTTP consent, Check connection discovery, and chat routing', (tester) async {
+    addTearDown(() => serverModelFetcher = modelServerModels);
+    final fetched = <(String, String)>[];
+    serverModelFetcher = (baseUrl, apiKey) async {
+      fetched.add((baseUrl, apiKey));
+      return ['llama3.2', 'qwen2.5'];
+    };
+
+    final words = Words('en');
+    final rig = Rig(direct: phoneAssistant);
+    await rig.controller.start();
+    await pumpApp(tester, rig, locale: const Locale('en'), size: const Size(360, 640));
+
+    // Compact More connections starts collapsed on welcome screen and previews all three server options.
+    expect(find.byKey(const Key('direct-more-connections')), findsOneWidget);
+    expect(find.text('Ollama · ${words('direct.homeServerTitle')} · ${words('direct.customTitle')}'), findsOneWidget);
+    expect(find.byKey(const Key('direct-ollama')), findsNothing);
+    expect(find.byKey(const Key('direct-homeServer')), findsNothing);
+    expect(find.byKey(const Key('direct-custom')), findsNothing);
+
+    // Keyboard activation expands More connections cleanly.
+    final moreTile = find.byKey(const Key('direct-more-connections'));
+    await tester.ensureVisible(moreTile);
+    await tester.pump();
+    final focusNode = Focus.of(tester.element(find.text(words('direct.moreConnections'))));
+    focusNode.requestFocus();
+    await tester.pump();
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('direct-ollama')), findsOneWidget);
+    expect(find.byKey(const Key('direct-homeServer')), findsOneWidget);
+    expect(find.byKey(const Key('direct-custom')), findsOneWidget);
+
+    await tester.ensureVisible(find.byKey(const Key('direct-ollama')));
+    await tester.tap(find.byKey(const Key('direct-ollama')));
+    await tester.pumpAndSettle();
+
+    expect(find.byKey(const Key('server-host-hint')), findsOneWidget);
+    expect(find.text(words('server.hostHint')), findsOneWidget);
+    expect(find.byKey(const Key('server-data-warning')), findsOneWidget);
+    expect(find.text(words('server.dataWarning')), findsOneWidget);
+
+    // PC localhost is rejected with actionable guidance and never probed.
+    await tester.enterText(find.byKey(const Key('server-address')), 'http://localhost:11434');
+    await tester.pump();
+    await tester.ensureVisible(find.byKey(const Key('server-check')));
+    await tester.tap(find.byKey(const Key('server-check')));
+    await tester.pump();
+    expect(find.text(words('server.errorLocalhost')), findsOneWidget);
+    expect(fetched, isEmpty);
+
+    // Plain HTTP to a hostname (not private literal IP) is rejected.
+    await tester.enterText(find.byKey(const Key('server-address')), 'http://ollama.example.com:11434');
+    await tester.pump();
+    await tester.tap(find.byKey(const Key('server-check')));
+    await tester.pump();
+    expect(find.text(words('server.errorHttpHost')), findsOneWidget);
+    expect(fetched, isEmpty);
+
+    // Private literal IP plain HTTP shows keyless warning + explicit consent, hides key input,
+    // and blocks both Check connection and Save until consent is toggled on.
+    await tester.enterText(find.byKey(const Key('server-address')), '192.168.1.10:11434');
+    await tester.pump();
+    expect(find.byKey(const Key('server-http-card')), findsOneWidget);
+    expect(find.byKey(const Key('server-http-consent')), findsOneWidget);
+    expect(find.byKey(const Key('server-key')), findsNothing, reason: 'plain HTTP is keyless only');
+
+    await tester.ensureVisible(find.byKey(const Key('server-check')));
+    await tester.tap(find.byKey(const Key('server-check')));
+    await tester.pump();
+    expect(find.text(words('server.errorHttpConsent')), findsOneWidget);
+    expect(fetched, isEmpty);
+
+    await tester.ensureVisible(find.byKey(const Key('server-save')));
+    await tester.tap(find.byKey(const Key('server-save')));
+    await tester.pump();
+    expect(find.text(words('server.errorHttpConsent')), findsOneWidget);
+    expect(rig.controller.direct!.credentials, isEmpty);
+
+    // Consent on -> Check connection queries normalized baseUrl with empty key, shows chips.
+    await tester.ensureVisible(find.byKey(const Key('server-http-consent')));
+    await tester.tap(find.byKey(const Key('server-http-consent')));
+    await tester.pump();
+    await tester.ensureVisible(find.byKey(const Key('server-check')));
+    await tester.tap(find.byKey(const Key('server-check')));
+    await tester.pumpAndSettle();
+
+    expect(fetched, [('http://192.168.1.10:11434/v1', '')]);
+    expect(find.byKey(const Key('server-model-llama3.2')), findsOneWidget);
+    expect(find.byKey(const Key('server-model-qwen2.5')), findsOneWidget);
+    expect(tester.widget<TextField>(find.byKey(const Key('server-model'))).controller!.text, 'llama3.2');
+
+    // Switching to another private IP resets consent and discovered models.
+    await tester.enterText(find.byKey(const Key('server-address')), '192.168.1.11:11434');
+    await tester.pump();
+    expect(tester.widget<SwitchListTile>(find.byKey(const Key('server-http-consent'))).value, isFalse);
+    expect(find.byKey(const Key('server-model-qwen2.5')), findsNothing);
+
+    // Back to 192.168.1.10, consent, check, pick qwen2.5, save -> routes straight to direct:ollama.
+    await tester.enterText(find.byKey(const Key('server-address')), 'http://192.168.1.10:11434');
+    await tester.pump();
+    await tester.ensureVisible(find.byKey(const Key('server-http-consent')));
+    await tester.tap(find.byKey(const Key('server-http-consent')));
+    await tester.pump();
+    await tester.ensureVisible(find.byKey(const Key('server-check')));
+    await tester.tap(find.byKey(const Key('server-check')));
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.byKey(const Key('server-model-qwen2.5')));
+    await tester.tap(find.byKey(const Key('server-model-qwen2.5')));
+    await tester.pump();
+    await tester.ensureVisible(find.byKey(const Key('server-save')));
+    await tester.tap(find.byKey(const Key('server-save')));
+    await tester.pumpAndSettle();
+
+    final direct = rig.controller.direct!;
+    final saved = direct.credentials[DirectProvider.ollama]!;
+    expect(saved.baseUrl, 'http://192.168.1.10:11434/v1');
+    expect(saved.model, 'qwen2.5');
+    expect(saved.accessToken, isEmpty);
+    expect(direct.agent, DirectProvider.ollama.id);
+    expect(rig.controller.phase, isA<Standalone>());
+    expect(find.byKey(const Key('fake-page')), findsOneWidget);
+
+    // Accounts modal auto-expands More connections when Ollama is connected and can disconnect it.
+    final bridge = pageBridge(tester);
+    bridge.receive('{"id":1,"method":"DEVICE","path":"accounts"}');
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('direct-ollama')), findsOneWidget);
+    expect(find.textContaining('192.168.1.10:11434'), findsOneWidget);
+    await tester.ensureVisible(find.byKey(const Key('direct-ollama')));
+    await tester.tap(find.byKey(const Key('direct-ollama')));
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.byKey(const Key('server-disconnect')));
+    await tester.tap(find.byKey(const Key('server-disconnect')));
+    await tester.pumpAndSettle();
+    expect(direct.credentials.containsKey(DirectProvider.ollama), isFalse);
+    expect(direct.agent, isNull);
+  });
+
+  testWidgets('Custom server supports optional HTTPS key, manual model entry, actionable check errors, '
+      'never prefills visible secrets, never reuses stored key on address change, and blocks typed key on plain HTTP', (
+    tester,
+  ) async {
+    addTearDown(() => serverModelFetcher = modelServerModels);
+    final words = Words('en');
+    final calls = <(String, String)>[];
+    Object? nextError;
+    List<String> nextModels = const [];
+    serverModelFetcher = (baseUrl, apiKey) async {
+      calls.add((baseUrl, apiKey));
+      if (nextError case final error?) throw error;
+      return nextModels;
+    };
+
+    final rig = Rig(direct: phoneAssistant);
+    await rig.controller.start();
+    await pumpApp(tester, rig, locale: const Locale('en'));
+
+    await tester.tap(find.byKey(const Key('direct-more-connections')));
+    await tester.pump();
+    await tester.ensureVisible(find.byKey(const Key('direct-custom')));
+    await tester.tap(find.byKey(const Key('direct-custom')));
+    await tester.pumpAndSettle();
+
+    // Typed key + switching to plain HTTP is rejected and never sent.
+    await tester.enterText(find.byKey(const Key('server-key')), 'sk-typed-secret-test');
+    await tester.enterText(find.byKey(const Key('server-address')), 'http://192.168.1.10:8080/v1');
+    await tester.pump();
+    await tester.ensureVisible(find.byKey(const Key('server-http-consent')));
+    await tester.tap(find.byKey(const Key('server-http-consent')));
+    await tester.pump();
+    await tester.ensureVisible(find.byKey(const Key('server-check')));
+    await tester.tap(find.byKey(const Key('server-check')));
+    await tester.pump();
+    expect(find.text(words('server.errorHttpKey')), findsOneWidget);
+    expect(calls, isEmpty);
+
+    // Clear key, enter HTTPS address (key optional), test actionable check errors.
+    await tester.enterText(find.byKey(const Key('server-key')), '');
+    await tester.enterText(find.byKey(const Key('server-address')), 'https://llm.example.com/v1');
+    await tester.pump();
+
+    nextError = const SocketException('Connection refused');
+    await tester.ensureVisible(find.byKey(const Key('server-check')));
+    await tester.tap(find.byKey(const Key('server-check')));
+    await tester.pumpAndSettle();
+    expect(find.text(words('server.errorUnreachable')), findsOneWidget);
+
+    nextError = TimeoutException('timed out');
+    await tester.tap(find.byKey(const Key('server-check')));
+    await tester.pumpAndSettle();
+    expect(find.text(words('server.errorTimeout')), findsOneWidget);
+
+    nextError = const HandshakeException('bad cert');
+    await tester.tap(find.byKey(const Key('server-check')));
+    await tester.pumpAndSettle();
+    expect(find.text(words('server.errorTls')), findsOneWidget);
+
+    nextError = const ModelServerError('http', 401);
+    await tester.tap(find.byKey(const Key('server-check')));
+    await tester.pumpAndSettle();
+    expect(find.text(words('server.errorAuth')), findsOneWidget);
+
+    nextError = const ModelServerError('http', 404);
+    await tester.tap(find.byKey(const Key('server-check')));
+    await tester.pumpAndSettle();
+    expect(find.text(words('server.errorNotFound')), findsOneWidget);
+
+    nextError = const ModelServerError('timeout');
+    await tester.tap(find.byKey(const Key('server-check')));
+    await tester.pumpAndSettle();
+    expect(find.text(words('server.errorTimeout')), findsOneWidget);
+
+    nextError = const ModelServerError('network');
+    await tester.tap(find.byKey(const Key('server-check')));
+    await tester.pumpAndSettle();
+    expect(find.text(words('server.errorUnreachable')), findsOneWidget);
+
+    nextError = const ModelServerError('format');
+    await tester.tap(find.byKey(const Key('server-check')));
+    await tester.pumpAndSettle();
+    expect(find.text(words('server.errorFormat')), findsOneWidget);
+
+    // Empty model list -> actionable guidance + manual model entry saves keyless HTTPS and routes to chat.
+    nextError = null;
+    nextModels = const [];
+    await tester.tap(find.byKey(const Key('server-check')));
+    await tester.pumpAndSettle();
+    expect(find.text(words('server.checkEmpty')), findsOneWidget);
+    expect(calls.last, ('https://llm.example.com/v1', ''));
+
+    await tester.ensureVisible(find.byKey(const Key('server-model')));
+    await tester.enterText(find.byKey(const Key('server-model')), 'manual-model-1');
+    await tester.ensureVisible(find.byKey(const Key('server-save')));
+    await tester.tap(find.byKey(const Key('server-save')));
+    await tester.pumpAndSettle();
+
+    final direct = rig.controller.direct!;
+    expect(direct.credentials[DirectProvider.custom]!.baseUrl, 'https://llm.example.com/v1');
+    expect(direct.credentials[DirectProvider.custom]!.model, 'manual-model-1');
+    expect(direct.credentials[DirectProvider.custom]!.accessToken, isEmpty);
+    expect(direct.agent, DirectProvider.custom.id);
+    expect(rig.controller.phase, isA<Standalone>());
+
+    // Pre-save a keyed HTTPS custom server; verify no prefilled visible secret and no key reuse on address change.
+    await direct.connect(
+      const OAuthCredential(
+        provider: DirectProvider.custom,
+        baseUrl: 'https://a.example.com/v1',
+        model: 'model-a',
+        accessToken: 'sk-server-a-secret-test',
+      ),
+    );
+    final bridge = pageBridge(tester);
+    bridge.receive('{"id":2,"method":"DEVICE","path":"accounts"}');
+    await tester.pumpAndSettle();
+    expect(find.textContaining('sk-server-a-secret-test'), findsNothing);
+    await tester.ensureVisible(find.byKey(const Key('direct-custom')));
+    await tester.tap(find.byKey(const Key('direct-custom')));
+    await tester.pumpAndSettle();
+
+    expect(tester.widget<TextField>(find.byKey(const Key('server-key'))).controller!.text, isEmpty);
+    expect(find.textContaining('sk-server-a-secret-test'), findsNothing);
+    expect(find.byKey(const Key('server-key-saved-hint')), findsOneWidget);
+
+    // Checking the exact same HTTPS address reuses the stored key internally.
+    calls.clear();
+    nextModels = ['model-a', 'model-b'];
+    await tester.ensureVisible(find.byKey(const Key('server-check')));
+    await tester.tap(find.byKey(const Key('server-check')));
+    await tester.pumpAndSettle();
+    expect(calls, [('https://a.example.com/v1', 'sk-server-a-secret-test')]);
+
+    // Changing address to a different host never sends or saves the old key.
+    calls.clear();
+    await tester.enterText(find.byKey(const Key('server-address')), 'https://b.example.com/v1');
+    await tester.pump();
+    expect(find.byKey(const Key('server-key-reset-hint')), findsOneWidget);
+    await tester.ensureVisible(find.byKey(const Key('server-check')));
+    await tester.tap(find.byKey(const Key('server-check')));
+    await tester.pumpAndSettle();
+    expect(calls, [('https://b.example.com/v1', '')]);
+
+    await tester.ensureVisible(find.byKey(const Key('server-save')));
+    await tester.tap(find.byKey(const Key('server-save')));
+    await tester.pumpAndSettle();
+    expect(direct.credentials[DirectProvider.custom]!.baseUrl, 'https://b.example.com/v1');
+    expect(direct.credentials[DirectProvider.custom]!.accessToken, isEmpty);
+  });
+
+  testWidgets('model server sheet fits a 320 by 480 screen with large text and keyboard up', (tester) async {
+    final rig = Rig(direct: phoneAssistant);
+    await rig.controller.start();
+    await pumpApp(tester, rig, locale: const Locale('ko'), size: const Size(320, 480), textScale: 1.3);
+
+    final more = find.byKey(const Key('direct-more-connections'));
+    await tester.ensureVisible(more);
+    await tester.pump();
+    await tester.tap(more);
+    await tester.pump();
+    final ollama = find.byKey(const Key('direct-ollama'));
+    await tester.ensureVisible(ollama);
+    await tester.pump();
+    await tester.tap(ollama);
+    await tester.pumpAndSettle();
+
+    tester.view.viewInsets = const FakeViewPadding(bottom: 200);
+    addTearDown(tester.view.resetViewInsets);
+    await tester.pump();
+    await tester.enterText(find.byKey(const Key('server-address')), 'http://192.168.1.10:11434');
+    await tester.pump();
+    expect(find.byKey(const Key('server-http-consent')), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets(
+    'typed server key stays bound to host A across cursor moves, clears on first address edit away from A so host B '
+    'receives no key, clears discovered models on key edit, and keeps key while typing the first address',
+    (tester) async {
+      addTearDown(() => serverModelFetcher = modelServerModels);
+      final words = Words('en');
+      final calls = <(String, String)>[];
+      serverModelFetcher = (baseUrl, apiKey) async {
+        calls.add((baseUrl, apiKey));
+        return ['model-a', 'model-b'];
+      };
+
+      final rig = Rig(direct: phoneAssistant);
+      await rig.controller.start();
+      await pumpApp(tester, rig, locale: const Locale('en'));
+
+      await tester.tap(find.byKey(const Key('direct-more-connections')));
+      await tester.pump();
+      await tester.ensureVisible(find.byKey(const Key('direct-custom')));
+      await tester.tap(find.byKey(const Key('direct-custom')));
+      await tester.pumpAndSettle();
+
+      TextEditingController addressController() =>
+          tester.widget<TextField>(find.byKey(const Key('server-address'))).controller!;
+      TextEditingController keyController() =>
+          tester.widget<TextField>(find.byKey(const Key('server-key'))).controller!;
+
+      // Typing key first, then typing the FIRST address char-by-char across valid host prefixes keeps the key.
+      await tester.enterText(find.byKey(const Key('server-key')), 'sk-first-host-key');
+      await tester.pump();
+      for (final partial in ['https://a.ex', 'https://a.exa', 'https://a.example.com', 'https://a.example.com/v1']) {
+        await tester.enterText(find.byKey(const Key('server-address')), partial);
+        await tester.pump();
+        expect(keyController().text, 'sk-first-host-key', reason: 'must not clear key while typing first address');
+      }
+
+      // Cursor movement in address does not clear the key.
+      addressController().selection = const TextSelection.collapsed(offset: 10);
+      await tester.pump();
+      expect(keyController().text, 'sk-first-host-key');
+
+      // Checking host A sends the typed key and binds it to host A.
+      await tester.ensureVisible(find.byKey(const Key('server-check')));
+      await tester.tap(find.byKey(const Key('server-check')));
+      await tester.pumpAndSettle();
+      expect(calls, [('https://a.example.com/v1', 'sk-first-host-key')]);
+      expect(find.byKey(const Key('server-model-model-a')), findsOneWidget);
+
+      // Editing the key clears the previous check-success model list.
+      await tester.enterText(find.byKey(const Key('server-key')), 'sk-host-a-updated');
+      await tester.pump();
+      expect(find.byKey(const Key('server-model-model-a')), findsNothing);
+      expect(find.byKey(const Key('server-check-status')), findsNothing);
+
+      // Cursor movement in address after entering key on A still preserves the key.
+      addressController().selection = const TextSelection.collapsed(offset: 8);
+      await tester.pump();
+      expect(keyController().text, 'sk-host-a-updated');
+
+      // Re-check on A so model discovery is populated before editing address.
+      calls.clear();
+      await tester.ensureVisible(find.byKey(const Key('server-check')));
+      await tester.tap(find.byKey(const Key('server-check')));
+      await tester.pumpAndSettle();
+      expect(calls, [('https://a.example.com/v1', 'sk-host-a-updated')]);
+      expect(find.byKey(const Key('server-model-model-a')), findsOneWidget);
+
+      // First edit leaving valid host A (even to an invalid/empty intermediate address) clears key and discovery.
+      await tester.enterText(find.byKey(const Key('server-address')), 'https://');
+      await tester.pump();
+      expect(keyController().text, isEmpty);
+      expect(find.byKey(const Key('server-model-model-a')), findsNothing);
+      expect(find.byKey(const Key('server-key-reset-hint')), findsOneWidget);
+
+      // Completing switch to host B -> check and save send NO key to B.
+      calls.clear();
+      await tester.enterText(find.byKey(const Key('server-address')), 'https://b.example.com/v1');
+      await tester.pump();
+      expect(keyController().text, isEmpty);
+      await tester.ensureVisible(find.byKey(const Key('server-check')));
+      await tester.tap(find.byKey(const Key('server-check')));
+      await tester.pumpAndSettle();
+      expect(calls, [('https://b.example.com/v1', '')]);
+
+      // Direct switch from host B with a new typed key to host C also clears the key immediately.
+      await tester.enterText(find.byKey(const Key('server-key')), 'sk-host-b-key');
+      await tester.pump();
+      calls.clear();
+      await tester.enterText(find.byKey(const Key('server-address')), 'https://c.example.com/v1');
+      await tester.pump();
+      expect(keyController().text, isEmpty);
+      await tester.ensureVisible(find.byKey(const Key('server-check')));
+      await tester.tap(find.byKey(const Key('server-check')));
+      await tester.pumpAndSettle();
+      expect(calls, [('https://c.example.com/v1', '')]);
+
+      // Switching from plain HTTP with consent after typing a key still preserves HTTP key safety when key entered first.
+      await tester.enterText(find.byKey(const Key('server-address')), '');
+      await tester.pump();
+      await tester.enterText(find.byKey(const Key('server-key')), 'sk-plain-http-blocked');
+      await tester.enterText(find.byKey(const Key('server-address')), 'http://192.168.1.10:8080/v1');
+      await tester.pump();
+      await tester.ensureVisible(find.byKey(const Key('server-http-consent')));
+      await tester.tap(find.byKey(const Key('server-http-consent')));
+      await tester.pump();
+      calls.clear();
+      await tester.ensureVisible(find.byKey(const Key('server-check')));
+      await tester.tap(find.byKey(const Key('server-check')));
+      await tester.pump();
+      expect(find.text(words('server.errorHttpKey')), findsOneWidget);
+      expect(calls, isEmpty);
+    },
+  );
+
+  testWidgets(
+    'Home server saves and reopens independently from Custom without leaking keys, enforces no-11434 HTTPS/LAN rules, '
+    'and disconnects without touching Custom or PC pairing',
+    (tester) async {
+      addTearDown(() => serverModelFetcher = modelServerModels);
+      final words = Words('en');
+      final calls = <(String, String)>[];
+      serverModelFetcher = (baseUrl, apiKey) async {
+        calls.add((baseUrl, apiKey));
+        return baseUrl.contains('home') ? ['home-llama'] : ['custom-model'];
+      };
+
+      final rig = Rig(direct: phoneAssistant);
+      await rig.controller.start();
+      // Keep a saved PC pairing record in the vault to confirm Home server actions never touch it.
+      rig.vault.data[PairingStore.key] = savedRecord();
+      final direct = rig.controller.direct!;
+      await direct.connect(
+        const OAuthCredential(
+          provider: DirectProvider.custom,
+          baseUrl: 'https://custom.example.com/openai/v1',
+          model: 'custom-model',
+          accessToken: 'sk-custom-only-secret-test',
+        ),
+      );
+      await pumpApp(tester, rig, locale: const Locale('en'));
+
+      // Saved Custom auto-expands More connections; Home server row is distinct and unconnected.
+      expect(find.byKey(const Key('direct-custom')), findsOneWidget);
+      expect(find.byKey(const Key('direct-homeServer')), findsOneWidget);
+      expect(find.textContaining('custom.example.com/openai/v1'), findsOneWidget);
+
+      await tester.ensureVisible(find.byKey(const Key('direct-homeServer')));
+      await tester.tap(find.byKey(const Key('direct-homeServer')));
+      await tester.pumpAndSettle();
+
+      // Home server sheet shows dedicated home helper and does not prefill Custom's address or secret.
+      expect(find.text(words('server.hostHintHome')), findsOneWidget);
+      expect(find.textContaining('sk-custom-only-secret-test'), findsNothing);
+      expect(tester.widget<TextField>(find.byKey(const Key('server-address'))).controller!.text, isEmpty);
+
+      // Bare private IP does NOT assume Ollama's port 11434 or cleartext HTTP.
+      await tester.enterText(find.byKey(const Key('server-address')), '192.168.1.50');
+      await tester.pump();
+      expect(find.byKey(const Key('server-http-card')), findsNothing);
+      await tester.ensureVisible(find.byKey(const Key('server-check')));
+      await tester.tap(find.byKey(const Key('server-check')));
+      await tester.pumpAndSettle();
+      expect(calls.last, ('https://192.168.1.50/v1', ''));
+
+      // Phone localhost is rejected.
+      calls.clear();
+      await tester.enterText(find.byKey(const Key('server-address')), 'http://localhost:8000/v1');
+      await tester.pump();
+      await tester.tap(find.byKey(const Key('server-check')));
+      await tester.pump();
+      expect(find.text(words('server.errorLocalhost')), findsOneWidget);
+      expect(calls, isEmpty);
+
+      // Save an HTTPS Home server with custom base path and its own bearer key.
+      await tester.enterText(find.byKey(const Key('server-address')), 'https://home-ai.example.com/home/v1');
+      await tester.enterText(find.byKey(const Key('server-key')), 'sk-home-only-secret-test');
+      await tester.pump();
+      await tester.ensureVisible(find.byKey(const Key('server-check')));
+      await tester.tap(find.byKey(const Key('server-check')));
+      await tester.pumpAndSettle();
+      expect(calls, [('https://home-ai.example.com/home/v1', 'sk-home-only-secret-test')]);
+      expect(find.byKey(const Key('server-model-home-llama')), findsOneWidget);
+      await tester.ensureVisible(find.byKey(const Key('server-model-home-llama')));
+      await tester.tap(find.byKey(const Key('server-model-home-llama')));
+      await tester.pump();
+
+      await tester.ensureVisible(find.byKey(const Key('server-save')));
+      await tester.tap(find.byKey(const Key('server-save')));
+      await tester.pumpAndSettle();
+
+      expect(direct.credentials[DirectProvider.homeServer]!.baseUrl, 'https://home-ai.example.com/home/v1');
+      expect(direct.credentials[DirectProvider.homeServer]!.accessToken, 'sk-home-only-secret-test');
+      expect(direct.credentials[DirectProvider.homeServer]!.model, 'home-llama');
+      expect(direct.credentials[DirectProvider.custom]!.baseUrl, 'https://custom.example.com/openai/v1');
+      expect(direct.credentials[DirectProvider.custom]!.accessToken, 'sk-custom-only-secret-test');
+      expect(direct.agent, DirectProvider.homeServer.id);
+
+      // Reopen accounts modal: both profiles are distinguishable with no visible secrets.
+      final bridge = pageBridge(tester);
+      bridge.receive('{"id":1,"method":"DEVICE","path":"accounts"}');
+      await tester.pumpAndSettle();
+      expect(find.text(words('direct.homeServerTitle')), findsOneWidget);
+      expect(find.text(words('direct.customTitle')), findsOneWidget);
+      expect(find.textContaining('home-ai.example.com/home/v1'), findsOneWidget);
+      expect(find.textContaining('custom.example.com/openai/v1'), findsOneWidget);
+      expect(find.textContaining('sk-home-only-secret-test'), findsNothing);
+      expect(find.textContaining('sk-custom-only-secret-test'), findsNothing);
+
+      // Reopen Home server sheet, verify saved-key check sends only Home's key, then disconnect Home server.
+      calls.clear();
+      await tester.ensureVisible(find.byKey(const Key('direct-homeServer')));
+      await tester.tap(find.byKey(const Key('direct-homeServer')));
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(find.byKey(const Key('server-check')));
+      await tester.tap(find.byKey(const Key('server-check')));
+      await tester.pumpAndSettle();
+      expect(calls, [('https://home-ai.example.com/home/v1', 'sk-home-only-secret-test')]);
+
+      await tester.ensureVisible(find.byKey(const Key('server-disconnect')));
+      await tester.tap(find.byKey(const Key('server-disconnect')));
+      await tester.pumpAndSettle();
+
+      expect(direct.credentials.containsKey(DirectProvider.homeServer), isFalse);
+      expect(direct.credentials[DirectProvider.custom]!.baseUrl, 'https://custom.example.com/openai/v1');
+      expect(direct.credentials[DirectProvider.custom]!.accessToken, 'sk-custom-only-secret-test');
+      expect(rig.vault.data[PairingStore.key], savedRecord(), reason: 'PC pairing stays untouched');
+    },
+  );
+
+  testWidgets('provider rows expose button semantics with combined title and subtitle across primary and server rows', (
+    tester,
+  ) async {
+    final semantics = tester.ensureSemantics();
+    try {
+      final words = Words('en');
+      final rig = Rig(direct: phoneAssistant);
+      await rig.controller.start();
+      await pumpApp(tester, rig, locale: const Locale('en'));
+
+      void expectProviderButton(Key key, String title, String subtitle) {
+        final node = tester.getSemantics(find.byKey(key));
+        final data = node.getSemanticsData();
+        expect(data.flagsCollection.isButton, isTrue, reason: '$key should be a button');
+        expect(data.hasAction(SemanticsAction.tap), isTrue, reason: '$key should be tappable');
+        expect(
+          data.label,
+          allOf(contains(title), contains(subtitle)),
+          reason: '$key label combines title and subtitle',
+        );
+        expect(node.childrenCount, 0, reason: '$key should expose one accessible node');
+      }
+
+      expectProviderButton(
+        const Key('direct-googleGemini'),
+        'Gemini (Google)',
+        words('direct.via.googleGeminiUnconfigured'),
+      );
+      expectProviderButton(const Key('direct-openAiApi'), 'OpenAI (Codex)', words('direct.via.openAiApi'));
+      expectProviderButton(const Key('direct-anthropicApi'), 'Claude', words('direct.via.anthropicApi'));
+      expectProviderButton(const Key('direct-openRouter'), 'OpenRouter', words('direct.via.openRouter'));
+
+      await tester.ensureVisible(find.byKey(const Key('direct-more-connections')));
+      await tester.tap(find.byKey(const Key('direct-more-connections')));
+      await tester.pumpAndSettle();
+
+      expectProviderButton(const Key('direct-ollama'), 'Ollama', words('direct.via.ollama'));
+      expectProviderButton(
+        const Key('direct-homeServer'),
+        words('direct.homeServerTitle'),
+        words('direct.via.homeServer'),
+      );
+      expectProviderButton(const Key('direct-custom'), words('direct.customTitle'), words('direct.via.custom'));
+    } finally {
+      semantics.dispose();
+    }
+  });
+
+  testWidgets(
+    'Korean and English provider sheets keep Gemini and Claude strictly native, disable standalone OpenRouter while busy '
+    'with cancel fallback, and preserve saved OpenRouter credentials across native logins',
+    (tester) async {
+      // Korean: unconfigured Google and Claude sheets, standalone OpenRouter busy/cancel fallback, and narrow fit.
+      final ko = Words('ko');
+      final koMissingFlows = _SignInFlows(configured: false);
+      final koMissingRig = Rig(
+        direct: (vault) => DirectAssistantService(store: OAuthCredentialStore(vault), flows: koMissingFlows),
+      );
+      await koMissingRig.controller.start();
+      await pumpApp(tester, koMissingRig, locale: const Locale('ko'), size: const Size(320, 480), textScale: 1.3);
+
+      expect(
+        find.descendant(
+          of: find.byKey(const Key('direct-googleGemini')),
+          matching: find.text(ko('direct.via.googleGeminiUnconfigured')),
+        ),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(
+          of: find.byKey(const Key('direct-anthropicApi')),
+          matching: find.text(ko('direct.via.anthropicApi')),
+        ),
+        findsOneWidget,
+      );
+
+      // Unconfigured Google sheet in Korean: publisher registration notice, API key only, zero OpenRouter affordance.
+      await tester.ensureVisible(find.byKey(const Key('direct-googleGemini')));
+      await tester.tap(find.byKey(const Key('direct-googleGemini')));
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      expect(find.byKey(const Key('direct-google')), findsNothing);
+      expect(find.byKey(const Key('direct-client-id')), findsNothing);
+      expect(find.text(ko('direct.noGoogleClient')), findsOneWidget);
+      expect(find.byKey(const Key('direct-via-openrouter')), findsNothing);
+      expect(find.byKey(const Key('direct-openrouter-alt')), findsNothing);
+      expect(
+        find.descendant(of: find.byType(DirectConnectSheet), matching: find.textContaining('OpenRouter')),
+        findsNothing,
+      );
+      Navigator.of(tester.element(find.byKey(const Key('direct-google-unconfigured')))).pop();
+      await tester.pumpAndSettle();
+
+      // Claude sheet in Korean: subscription-not-API-key notice, direct API key only, zero OpenRouter affordance.
+      await tester.ensureVisible(find.byKey(const Key('direct-anthropicApi')));
+      await tester.tap(find.byKey(const Key('direct-anthropicApi')));
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      expect(find.text(ko('direct.claudeNote')), findsOneWidget);
+      expect(find.byKey(const Key('direct-key')), findsOneWidget);
+      expect(find.byKey(const Key('direct-via-openrouter')), findsNothing);
+      expect(find.byKey(const Key('direct-openrouter-alt')), findsNothing);
+      expect(
+        find.descendant(of: find.byType(DirectConnectSheet), matching: find.textContaining('OpenRouter')),
+        findsNothing,
+      );
+      Navigator.of(tester.element(find.byKey(const Key('direct-claude-note')))).pop();
+      await tester.pumpAndSettle();
+
+      // Standalone OpenRouter sheet in Korean: separate billing note, busy disable, cancel fallback, then sign-in.
+      await tester.ensureVisible(find.byKey(const Key('direct-openRouter')));
+      await tester.tap(find.byKey(const Key('direct-openRouter')));
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      expect(find.text(ko('direct.openRouterNote')), findsOneWidget);
+      expect(tester.widget(find.byKey(const Key('direct-sign-in'))), isA<FilledButton>());
+
+      final pending = Completer<OAuthCredential>();
+      koMissingFlows.nextOpenRouter = pending;
+      await tester.ensureVisible(find.byKey(const Key('direct-sign-in')));
+      await tester.tap(find.byKey(const Key('direct-sign-in')));
+      await tester.pump();
+      expect(tester.widget<FilledButton>(find.byKey(const Key('direct-sign-in'))).onPressed, isNull);
+      expect(find.byType(LinearProgressIndicator), findsOneWidget);
+
+      pending.completeError(const OAuthError('cancelled'));
+      await tester.pumpAndSettle();
+      expect(find.text(ko('direct.cancelled')), findsOneWidget);
+      expect(koMissingRig.controller.direct!.credentials, isEmpty);
+      expect(tester.widget<FilledButton>(find.byKey(const Key('direct-sign-in'))).onPressed, isNotNull);
+
+      await tester.ensureVisible(find.byKey(const Key('direct-sign-in')));
+      await tester.tap(find.byKey(const Key('direct-sign-in')));
+      await tester.pumpAndSettle();
+      expect(koMissingRig.controller.direct!.credentials.keys, [DirectProvider.openRouter]);
+      expect(koMissingRig.controller.direct!.agent, DirectProvider.openRouter.id);
+
+      // Korean and English configured Google sheets with OpenRouter already connected:
+      // Google native sign-in works without any OpenRouter shortcut or mutation to existing OpenRouter state.
+      for (final language in ['ko', 'en']) {
+        await tester.pumpWidget(const SizedBox.shrink());
+        final readyFlows = _SignInFlows(configured: true);
+        final readyRig = Rig(
+          direct: (vault) => DirectAssistantService(store: OAuthCredentialStore(vault), flows: readyFlows),
+        );
+        await readyRig.controller.start();
+        await readyRig.controller.direct!.connect(
+          const OAuthCredential(
+            provider: DirectProvider.openRouter,
+            accessToken: 'sk-or-test-fake',
+            model: 'openrouter/saved-model',
+          ),
+        );
+        await pumpApp(tester, readyRig, locale: Locale(language));
+        await tester.tap(find.byKey(const Key('direct-googleGemini')));
+        await tester.pumpAndSettle();
+
+        expect(tester.widget(find.byKey(const Key('direct-google'))), isA<FilledButton>(), reason: language);
+        expect(find.byKey(const Key('direct-via-openrouter')), findsNothing, reason: language);
+        expect(find.byKey(const Key('direct-openrouter-alt')), findsNothing, reason: language);
+        expect(
+          find.descendant(of: find.byType(DirectConnectSheet), matching: find.textContaining('OpenRouter')),
+          findsNothing,
+          reason: language,
+        );
+
+        await tester.tap(find.byKey(const Key('direct-google')));
+        await tester.pumpAndSettle();
+        expect(readyFlows.googleCalls, 1, reason: language);
+        expect(readyFlows.openRouterCalls, 0, reason: language);
+        expect(readyRig.controller.direct!.credentials[DirectProvider.googleGemini]!.project, 'proj-test-1');
+        expect(readyRig.controller.direct!.credentials[DirectProvider.openRouter]!.model, 'openrouter/saved-model');
+        expect(readyRig.controller.direct!.agent, DirectProvider.googleGemini.id, reason: language);
+      }
+    },
+  );
 }
 
-/// A build without the Google secret: the built-in sign-in refuses as the real
-/// one does, while the person's own client and ChatGPT sign in at once.
+/// Configurable Google native sign-in, OpenRouter OAuth, and ChatGPT sign-in for widget tests.
 class _SignInFlows extends OAuthFlows {
-  _SignInFlows() : super(googleSecret: '');
+  _SignInFlows({required bool configured}) : googleConfigured = configured;
 
-  final asked = <(String, String)>[];
+  @override
+  final bool googleConfigured;
+
+  int googleCalls = 0;
+  int openRouterCalls = 0;
+  Completer<OAuthCredential>? nextOpenRouter;
 
   @override
   Future<OAuthCredential> google({String clientId = '', String clientSecret = ''}) async {
-    if (clientId.trim().isEmpty) return super.google(clientId: clientId, clientSecret: clientSecret);
-    asked.add((clientId, clientSecret));
-    return OAuthCredential(
+    if (!googleConfigured) throw const OAuthError('no-client');
+    googleCalls++;
+    return const OAuthCredential(
       provider: DirectProvider.googleGemini,
       accessToken: 'ya-test',
       refreshToken: 'rt-test',
       expiresAtMs: 9,
-      clientId: clientId.trim(),
-      clientSecret: clientSecret,
       scopes: googleCodeAssistScopes,
       project: 'proj-test-1',
     );
+  }
+
+  @override
+  Future<OAuthCredential> openRouter() async {
+    openRouterCalls++;
+    if (nextOpenRouter case final completer?) {
+      nextOpenRouter = null;
+      return completer.future;
+    }
+    return const OAuthCredential(provider: DirectProvider.openRouter, accessToken: 'sk-or-test-fake');
   }
 
   @override
@@ -1012,4 +2571,15 @@ class _DeviceFlows extends OAuthFlows {
     this.cancel = cancel;
     return (next = Completer<OAuthCredential>()).future;
   }
+}
+
+/// Mocked live OpenAI model catalog client for widget tests.
+class _FakeOpenAiCatalogClient extends DirectLlmClient {
+  _FakeOpenAiCatalogClient(this._fetch) : super(allow: (_) => false);
+
+  final Future<({int? status, Map<String, List<String>?>? models})> Function(OAuthCredential credential) _fetch;
+
+  @override
+  Future<({int? status, Map<String, List<String>?>? models})> fetchOpenAiModels(OAuthCredential credential) =>
+      _fetch(credential);
 }

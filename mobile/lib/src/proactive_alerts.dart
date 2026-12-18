@@ -7,15 +7,21 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:url_launcher/url_launcher.dart';
 
+import 'device_actions.dart' show CalendarPermissionGate;
+import 'gmail_preview.dart';
+import 'native_google.dart';
+import 'oauth_flow.dart' show OAuthError;
 import 'store.dart';
+
+export 'gmail_preview.dart' show gmailPreviewMaxInbox, gmailPreviewMaxUtf8Bytes, gmailReadOnlyScope;
 
 /// How a local notification went.
 enum AlertResult { scheduled, full, refused }
 
 /// The app's own native calls for the assistant (AppDelegate.swift,
 /// MainActivity.kt), with no plugin: local notifications, Reminders, the
-/// share sheet and the battery. A call the platform does not answer is a
-/// refusal, never an error the model sees raw.
+/// share sheet, the battery and local storage. A call the platform does not
+/// answer is a refusal, never an error the model sees raw.
 class AssistantNative {
   const AssistantNative([this._channel = const MethodChannel('zeroide/assistant_native')]);
 
@@ -71,6 +77,29 @@ class AssistantNative {
     final level = await _call<int>('batteryState');
     return level != null && level >= 0 && level <= 100 ? level : null;
   }
+
+  /// Validates a local storage overview reply: requires `totalBytes > 0`,
+  /// `0 <= freeBytes <= totalBytes`, optional `cacheBytes >= 0`, drops any
+  /// extra keys, and returns null on any error or malformed value.
+  static Map<String, int>? validateStorageOverview(Object? raw) {
+    if (raw is! Map) return null;
+    final total = raw['totalBytes'];
+    final free = raw['freeBytes'];
+    if (total is! int || total <= 0) return null;
+    if (free is! int || free < 0 || free > total) return null;
+    final cache = raw['cacheBytes'];
+    if (cache != null && (cache is! int || cache < 0)) return null;
+    return {
+      'totalBytes': total,
+      'freeBytes': free,
+      if (cache is int) 'cacheBytes': cache,
+    };
+  }
+
+  /// This phone's total and free storage and this app's cache size in bytes,
+  /// for local on-screen display only; null when unavailable or malformed.
+  Future<Map<String, int>?> storageOverview() async =>
+      validateStorageOverview(await _call<Object?>('storageOverview'));
 }
 
 /// The phone's own services a tool reaches beside the page's actions.
@@ -86,7 +115,15 @@ abstract interface class PhoneServices {
 }
 
 class SystemPhoneServices implements PhoneServices {
-  const SystemPhoneServices();
+  const SystemPhoneServices({
+    @visibleForTesting DeviceCalendar? calendar,
+    @visibleForTesting CalendarPermissionGate? calendarAccess,
+  }) : assert(calendar == null || calendarAccess != null),
+       _calendar = calendar,
+       _calendarAccess = calendarAccess;
+
+  final DeviceCalendar? _calendar;
+  final CalendarPermissionGate? _calendarAccess;
 
   @override
   TargetPlatform get platform => defaultTargetPlatform;
@@ -106,12 +143,17 @@ class SystemPhoneServices implements PhoneServices {
 
   @override
   Future<List<Map<String, Object?>>?> calendarRange(DateTime start, DateTime end) async {
-    final calendar = DeviceCalendar.instance;
-    if (await calendar.requestPermissions() != CalendarPermissionStatus.granted) return null;
-    return [
-      for (final event in await calendar.listEvents(start, end))
-        {'title': event.title, 'at': event.isAllDay ? null : event.startDate.millisecondsSinceEpoch},
-    ];
+    final calendar = _calendar ?? DeviceCalendar.instance;
+    final gate = _calendarAccess ?? CalendarPermissionGate.shared;
+    try {
+      if (!await gate.ensureFullAccess(calendar)) return null;
+      return [
+        for (final event in await calendar.listEvents(start, end))
+          {'title': event.title, 'at': event.isAllDay ? null : event.startDate.millisecondsSinceEpoch},
+      ];
+    } on Exception {
+      return null;
+    }
   }
 }
 
@@ -119,7 +161,8 @@ class SystemPhoneServices implements PhoneServices {
 /// over HTTPS on 443.
 const lookupHosts = {'api.duckduckgo.com', 'gmail.googleapis.com'};
 
-bool isLookupUri(Uri uri) => uri.scheme == 'https' && uri.port == 443 && lookupHosts.contains(uri.host);
+bool isLookupUri(Uri uri) =>
+    uri.scheme == 'https' && uri.port == 443 && uri.userInfo.isEmpty && lookupHosts.contains(uri.host);
 
 /// A bounded JSON read from an allowed host: no redirect, a time limit and a
 /// size cap, so a tool never reaches a private address or waits forever.
@@ -134,18 +177,33 @@ class SafeHttp {
   /// The status and the JSON body: status 0 when nothing usable came back.
   Future<({int status, Object? value})> getJson(Uri uri, {Map<String, String> headers = const {}}) async {
     if (!_allow(uri)) return (status: 0, value: null);
+    final deadline = DateTime.now().add(timeout);
+    Duration remaining() => deadline.difference(DateTime.now());
     final client = HttpClient()..connectionTimeout = timeout;
     try {
-      final request = await client.getUrl(uri).timeout(timeout);
+      final connectLeft = remaining();
+      if (connectLeft <= Duration.zero) return (status: 0, value: null);
+      final request = await client.getUrl(uri).timeout(connectLeft);
       request.followRedirects = false;
       headers.forEach(request.headers.set);
-      final response = await request.close().timeout(timeout);
-      final bytes = <int>[];
-      await for (final chunk in response.timeout(timeout)) {
-        bytes.addAll(chunk);
-        if (bytes.length > maxBytes) return (status: 0, value: null);
-      }
+      final responseLeft = remaining();
+      if (responseLeft <= Duration.zero) return (status: 0, value: null);
+      final response = await request.close().timeout(responseLeft);
       if (response.statusCode != 200) return (status: response.statusCode, value: null);
+      if (response.contentLength > maxBytes) return (status: 0, value: null);
+      final bytes = <int>[];
+      final iter = StreamIterator<List<int>>(response);
+      try {
+        while (true) {
+          final chunkLeft = remaining();
+          if (chunkLeft <= Duration.zero) return (status: 0, value: null);
+          if (!await iter.moveNext().timeout(chunkLeft)) break;
+          bytes.addAll(iter.current);
+          if (bytes.length > maxBytes) return (status: 0, value: null);
+        }
+      } finally {
+        unawaited(iter.cancel().catchError((_) {}));
+      }
       return (status: 200, value: jsonDecode(utf8.decode(bytes)));
     } catch (_) {
       return (status: 0, value: null);
@@ -189,59 +247,498 @@ class MailSummary {
   Map<String, String> toJson() => {'from': from, 'subject': subject, 'date': date};
 }
 
-/// The person's opted-in unread-mail check (`gmail.readonly`). The phone
-/// keeps only the mailbox's last `historyId` and the ids it already told of,
-/// in a device-only Keychain entry of its own; no mail text ever reaches
-/// disk. A `historyId` Gmail no longer knows (404) falls back to the unread
-/// mail of the last day.
+/// The phone's Gmail access:
+/// 1. Separate native Google read-only preview grant (`previewKey`, local-only):
+///    explicitly requests only `gmail.readonly` through its own [NativeGoogleAuth],
+///    never signs out Gemini, never exposes `mail_recent` to the model, and never
+///    persists mail data.
+/// 2. Isolated legacy unread-mail cursor (`key`, used by `mail_recent` tests):
+///    keeps only the mailbox's last `historyId` and seen ids; no mail text ever
+///    reaches disk.
 class GmailSync {
-  GmailSync(this._vault, {SafeHttp? http, this.base = 'https://gmail.googleapis.com/gmail/v1/users/me'})
-    : _http = http ?? SafeHttp();
+  GmailSync(
+    this._vault, {
+    SafeHttp? http,
+    this.base = 'https://gmail.googleapis.com/gmail/v1/users/me',
+    NativeGoogleAuth? google,
+    int Function()? nowMs,
+  }) : _http = http ?? SafeHttp(),
+       _google = google ?? NativeGoogleAuth(),
+       _nowMs = nowMs ?? (() => DateTime.now().millisecondsSinceEpoch);
 
   static const key = 'zeroide.gmail_sync.v1';
+  static const previewKey = 'zeroide.gmail_preview.v1';
+  static const _revokedTombstone = '{"v":0,"revoked":true}';
   static const maxSeen = 50;
   static const maxNew = 10;
+  static const maxInbox = gmailPreviewMaxInbox;
+  static const maxPreviewBytes = gmailPreviewMaxUtf8Bytes;
 
   final Vault _vault;
   final SafeHttp _http;
+  final NativeGoogleAuth _google;
+  final int Function() _nowMs;
   final String base;
 
-  /// Whether the person has opted in: a token is kept.
-  bool connected = false;
+  bool _legacyConnected = false;
+  GmailPreviewGrant? _preview;
+  final Set<String> _selectableIds = <String>{};
 
-  Future<Map<String, dynamic>> _record() async {
+  int _legacyEpoch = 0;
+  int _previewAuthEpoch = 0;
+  int _opEpoch = 0;
+  int _inboxEpoch = 0;
+  Completer<void> _opCancel = Completer<void>();
+  Future<void> _vaultQueue = Future<void>.value();
+
+  /// Whether the native Gmail read-only preview account is connected (local-only).
+  bool get previewConnected => _preview != null;
+
+  /// Whether a legacy `mail_recent` token is stored in [key].
+  bool get legacyConnected => _legacyConnected;
+
+  /// Legacy `mail_recent` connection state only (never true for native Gmail
+  /// preview, so `DirectAssistantService` does not offer `mail_recent` for
+  /// preview accounts).
+  bool get connected => _legacyConnected;
+
+  /// Signed-in Google account email for the native Gmail preview grant, or null.
+  String? get accountEmail => _preview?.accountEmail;
+
+  /// Resolves only whether native Google Sign-In client registration is present.
+  Future<bool> configured() => _google.resolveConfigured();
+
+  void _cancelOps() {
+    if (!_opCancel.isCompleted) _opCancel.complete();
+    _opCancel = Completer<void>();
+  }
+
+  Future<T> _vaultOp<T>(Future<T> Function() action) {
+    final next = _vaultQueue.then((_) => action());
+    _vaultQueue = next.then<void>((_) {}, onError: (_) {});
+    return next;
+  }
+
+  Future<bool> _purgeKey(String vaultKey) async {
+    try {
+      await _vault.delete(vaultKey);
+      return true;
+    } catch (_) {}
+    try {
+      final existing = await _vault.read(vaultKey);
+      if (existing == null || existing == _revokedTombstone) return true;
+    } catch (_) {}
+    try {
+      await _vault.write(vaultKey, _revokedTombstone);
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<T> _awaitCancellable<T>(
+    Future<T> work,
+    Future<void> cancelSignal,
+    bool Function() active,
+  ) async {
+    if (!active()) {
+      work.then<void>((_) {}, onError: (_) {});
+      throw const OAuthError('cancelled');
+    }
+    final done = Completer<T>();
+    cancelSignal.then<void>((_) {
+      if (!done.isCompleted) done.completeError(const OAuthError('cancelled'));
+    });
+    work.then<void>(
+      (value) {
+        if (done.isCompleted) return;
+        if (!active()) {
+          done.completeError(const OAuthError('cancelled'));
+        } else {
+          done.complete(value);
+        }
+      },
+      onError: (Object error, StackTrace stack) {
+        if (done.isCompleted) return;
+        if (!active()) {
+          done.completeError(const OAuthError('cancelled'));
+        } else {
+          done.completeError(error, stack);
+        }
+      },
+    );
+    return done.future;
+  }
+
+  Future<Map<String, dynamic>> _record(int legacyEpoch) async {
     final text = await _vault.read(key);
     final record = text == null ? null : jsonDecode(text);
     final usable = record is Map<String, dynamic> && record['v'] == 1;
-    connected = usable && record['token'] is String;
+    if (legacyEpoch == _legacyEpoch) {
+      _legacyConnected = usable && record['token'] is String;
+    }
     return usable ? record : {'v': 1};
   }
 
   Future<void> load() async {
-    try {
-      await _record();
-    } catch (_) {
-      connected = false;
-    }
+    final legacyEpoch = ++_legacyEpoch;
+    final previewEpoch = ++_previewAuthEpoch;
+    _opEpoch++;
+    _inboxEpoch++;
+    _selectableIds.clear();
+    _cancelOps();
+    _google.cancelPending();
+
+    await _vaultOp(() async {
+      if (legacyEpoch == _legacyEpoch) {
+        try {
+          await _record(legacyEpoch);
+        } catch (_) {
+          if (legacyEpoch == _legacyEpoch) _legacyConnected = false;
+        }
+      }
+
+      if (previewEpoch == _previewAuthEpoch) {
+        try {
+          final raw = await _vault.read(previewKey);
+          if (previewEpoch == _previewAuthEpoch) {
+            _preview = GmailPreviewGrant.tryParse(raw);
+          }
+        } catch (_) {
+          if (previewEpoch == _previewAuthEpoch) _preview = null;
+        }
+      }
+    });
   }
 
-  /// Opts in with [token]; the mailbox's place is read on the first check.
+  /// Legacy opt-in with [token]; the mailbox's place is read on the first check.
   Future<void> connect(String token) async {
-    await _vault.write(key, jsonEncode({'v': 1, 'token': token, 'seen': <String>[]}));
-    connected = true;
+    final legacyEpoch = ++_legacyEpoch;
+    await _vaultOp(() async {
+      if (legacyEpoch != _legacyEpoch) return;
+      await _vault.write(key, jsonEncode({'v': 1, 'token': token, 'seen': <String>[]}));
+      if (legacyEpoch == _legacyEpoch) _legacyConnected = true;
+    });
   }
 
+  /// Explicit interactive native Google sign-in requesting only `gmail.readonly`.
+  Future<void> connectGoogle({required bool Function() current}) async {
+    if (!current()) throw const OAuthError('cancelled');
+    final authEpoch = ++_previewAuthEpoch;
+    final opEpoch = ++_opEpoch;
+    _inboxEpoch++;
+    _selectableIds.clear();
+    _cancelOps();
+    final cancelSignal = _opCancel.future;
+    bool active() => authEpoch == _previewAuthEpoch && opEpoch == _opEpoch && current();
+
+    final ready = await _awaitCancellable(_google.resolveConfigured(), cancelSignal, active);
+    if (!ready) throw const OAuthError('no-client');
+
+    final ({NativeGoogleUser account, String accessToken}) signedIn;
+    try {
+      signedIn = await _awaitCancellable(
+        _google.signIn(const [gmailReadOnlyScope], signOutOnFailure: false),
+        cancelSignal,
+        active,
+      );
+    } on OAuthError {
+      rethrow;
+    } catch (_) {
+      throw const OAuthError('denied');
+    }
+
+    if (!active()) throw const OAuthError('cancelled');
+    final accountId = signedIn.account.id.trim();
+    final email = signedIn.account.email.trim();
+    if (accountId.isEmpty || email.isEmpty || !GmailPreviewGrant.isUsableToken(signedIn.accessToken)) {
+      throw const OAuthError('denied');
+    }
+    final grant = GmailPreviewGrant(
+      accountId: accountId,
+      accountEmail: email,
+      accessToken: signedIn.accessToken,
+      expiresAtMs: _nowMs() + nativeGoogleTokenLifetime.inMilliseconds,
+    );
+
+    final previous = _preview;
+    await _awaitCancellable(
+      _vaultOp(() async {
+        if (!active()) return;
+        await _vault.write(previewKey, jsonEncode(grant.toJson()));
+        if (!active()) {
+          if (previous == null || _preview == null) {
+            await _purgeKey(previewKey);
+          } else {
+            try {
+              await _vault.write(previewKey, jsonEncode(previous.toJson()));
+            } catch (_) {}
+          }
+          return;
+        }
+        _preview = grant;
+        _selectableIds.clear();
+      }),
+      cancelSignal,
+      active,
+    );
+  }
+
+  /// Cancels outstanding operations (including interactive connect) and clears
+  /// selectable message ids without disconnecting an existing account.
+  void invalidate() {
+    _opEpoch++;
+    _inboxEpoch++;
+    _selectableIds.clear();
+    _cancelOps();
+    _google.cancelPending();
+  }
+
+  /// Clears local state and Vault records immediately (falling back to a
+  /// non-secret tombstone if deletion fails), then best-effort evicts only the
+  /// Gmail access token without SDK-wide `signOut` or `disconnect`. Throws a
+  /// generic [StateError] if Vault revocation cannot be persisted.
   Future<void> disconnect() async {
-    await _vault.delete(key);
-    connected = false;
+    final previous = _preview;
+    _previewAuthEpoch++;
+    _legacyEpoch++;
+    _opEpoch++;
+    _inboxEpoch++;
+    _preview = null;
+    _legacyConnected = false;
+    _selectableIds.clear();
+    _cancelOps();
+    _google.cancelPending();
+
+    final revoked = await _vaultOp(() async {
+      final previewCleared = await _purgeKey(previewKey);
+      final legacyCleared = await _purgeKey(key);
+      return previewCleared && legacyCleared;
+    });
+
+    if (previous != null && previous.accessToken.isNotEmpty) {
+      await _google.clearToken(accountId: previous.accountId, accessToken: previous.accessToken);
+    }
+
+    if (!revoked) {
+      throw StateError('gmail disconnect failed');
+    }
   }
 
   Future<({int status, Object? value})> _get(String path, String token, [Map<String, dynamic>? query]) =>
       _http.getJson(Uri.parse('$base$path').replace(queryParameters: query), headers: {'authorization': 'Bearer $token'});
 
-  /// Unread mail that came since the last check, newest Gmail lists first.
+  Future<GmailPreviewGrant> _refreshPreviewGrant({
+    required GmailPreviewGrant stale,
+    required int authEpoch,
+    required int opEpoch,
+    required Future<void> cancelSignal,
+    required bool Function() current,
+  }) async {
+    bool active() =>
+        authEpoch == _previewAuthEpoch && opEpoch == _opEpoch && _preview?.accountId == stale.accountId && current();
+    if (!active()) throw const OAuthError('cancelled');
+
+    final freshToken = await _awaitCancellable(
+      _google.refresh(
+        accountId: stale.accountId,
+        accountEmail: stale.accountEmail,
+        accessToken: stale.accessToken,
+        scopes: const [gmailReadOnlyScope],
+      ),
+      cancelSignal,
+      active,
+    );
+    if (!active()) throw const OAuthError('cancelled');
+    if (!GmailPreviewGrant.isUsableToken(freshToken)) throw const OAuthError('invalid_grant');
+
+    final updated = stale.withAccessToken(freshToken, _nowMs() + nativeGoogleTokenLifetime.inMilliseconds);
+    await _awaitCancellable(
+      _vaultOp(() async {
+        if (!active()) return;
+        await _vault.write(previewKey, jsonEncode(updated.toJson()));
+        if (active()) _preview = updated;
+      }),
+      cancelSignal,
+      active,
+    );
+    if (!active()) throw const OAuthError('cancelled');
+    return updated;
+  }
+
+  Future<({int status, Object? value, GmailPreviewGrant grant, bool refreshed})> _previewGet({
+    required String path,
+    Map<String, dynamic>? query,
+    required GmailPreviewGrant grant,
+    required bool refreshed,
+    required int authEpoch,
+    required int opEpoch,
+    required Future<void> cancelSignal,
+    required bool Function() current,
+    required bool Function() active,
+  }) async {
+    if (!active()) throw const OAuthError('cancelled');
+    var currentGrant = grant;
+    var didRefresh = refreshed;
+
+    if (!didRefresh && currentGrant.expiresSoon(_nowMs())) {
+      didRefresh = true;
+      currentGrant = await _refreshPreviewGrant(
+        stale: currentGrant,
+        authEpoch: authEpoch,
+        opEpoch: opEpoch,
+        cancelSignal: cancelSignal,
+        current: current,
+      );
+      if (!active()) throw const OAuthError('cancelled');
+    }
+
+    var reply = await _awaitCancellable(_get(path, currentGrant.accessToken, query), cancelSignal, active);
+    if (reply.status == 401 && !didRefresh) {
+      didRefresh = true;
+      currentGrant = await _refreshPreviewGrant(
+        stale: currentGrant,
+        authEpoch: authEpoch,
+        opEpoch: opEpoch,
+        cancelSignal: cancelSignal,
+        current: current,
+      );
+      if (!active()) throw const OAuthError('cancelled');
+      reply = await _awaitCancellable(_get(path, currentGrant.accessToken, query), cancelSignal, active);
+    }
+
+    if (reply.status == 401) throw const OAuthError('invalid_grant');
+    if (reply.status == 403) throw const OAuthError('denied');
+    return (status: reply.status, value: reply.value, grant: currentGrant, refreshed: didRefresh);
+  }
+
+  /// Latest [maxInbox] INBOX headers (`id`, `from`, `subject`, `date`) for
+  /// local-only preview. Updates the selectable id set only on completion while
+  /// still active.
+  Future<List<Map<String, String>>> inbox({required bool Function() current}) async {
+    if (!current()) throw const OAuthError('cancelled');
+    final initial = _preview;
+    if (initial == null) throw const OAuthError('invalid_grant');
+
+    final authEpoch = _previewAuthEpoch;
+    final opEpoch = _opEpoch;
+    final inboxEpoch = ++_inboxEpoch;
+    final cancelSignal = _opCancel.future;
+    bool active() =>
+        authEpoch == _previewAuthEpoch && opEpoch == _opEpoch && inboxEpoch == _inboxEpoch && current();
+
+    var grant = initial;
+    var refreshed = false;
+
+    final listReply = await _previewGet(
+      path: '/messages',
+      query: {'labelIds': 'INBOX', 'maxResults': '$maxInbox'},
+      grant: grant,
+      refreshed: refreshed,
+      authEpoch: authEpoch,
+      opEpoch: opEpoch,
+      cancelSignal: cancelSignal,
+      current: current,
+      active: active,
+    );
+    grant = listReply.grant;
+    refreshed = listReply.refreshed;
+
+    final listed = listReply.value;
+    if (listReply.status != 200 || listed is! Map) throw StateError('mail unavailable');
+
+    final ids = <String>[];
+    final rawMessages = listed['messages'];
+    if (rawMessages is List) {
+      for (final one in rawMessages) {
+        if (ids.length >= maxInbox) break;
+        if (one is! Map) continue;
+        final id = one['id'];
+        if (isValidGmailMessageId(id) && !ids.contains(id)) ids.add(id as String);
+      }
+    }
+
+    final rows = <Map<String, String>>[];
+    final nextSelectable = <String>{};
+    for (final id in ids) {
+      if (!active()) throw const OAuthError('cancelled');
+      final messageReply = await _previewGet(
+        path: '/messages/${Uri.encodeComponent(id)}',
+        query: {
+          'format': 'metadata',
+          'metadataHeaders': ['From', 'Subject', 'Date'],
+        },
+        grant: grant,
+        refreshed: refreshed,
+        authEpoch: authEpoch,
+        opEpoch: opEpoch,
+        cancelSignal: cancelSignal,
+        current: current,
+        active: active,
+      );
+      grant = messageReply.grant;
+      refreshed = messageReply.refreshed;
+
+      if (messageReply.status == 404) continue;
+      final value = messageReply.value;
+      if (messageReply.status != 200 || value is! Map) throw StateError('mail unavailable');
+      rows.add(parseGmailInboxHeader(id, value));
+      nextSelectable.add(id);
+    }
+
+    if (!active()) throw const OAuthError('cancelled');
+    _selectableIds
+      ..clear()
+      ..addAll(nextSelectable);
+    return rows;
+  }
+
+  /// Bounded UTF-8 `text/plain` preview (`<= 8000` UTF-8 bytes) for a message
+  /// [id] returned by the most recent [inbox] call. Never returns HTML,
+  /// attachments, or external resources.
+  Future<String> readText(String id, {required bool Function() current}) async {
+    if (!current()) throw const OAuthError('cancelled');
+    final initial = _preview;
+    if (initial == null) throw const OAuthError('invalid_grant');
+    if (!isValidGmailMessageId(id) || !_selectableIds.contains(id)) {
+      throw StateError('preview unavailable');
+    }
+
+    final authEpoch = _previewAuthEpoch;
+    final opEpoch = _opEpoch;
+    final inboxEpoch = _inboxEpoch;
+    final cancelSignal = _opCancel.future;
+    bool active() => authEpoch == _previewAuthEpoch && opEpoch == _opEpoch && current();
+
+    final reply = await _previewGet(
+      path: '/messages/${Uri.encodeComponent(id)}',
+      query: const {'format': 'full'},
+      grant: initial,
+      refreshed: false,
+      authEpoch: authEpoch,
+      opEpoch: opEpoch,
+      cancelSignal: cancelSignal,
+      current: current,
+      active: active,
+    );
+
+    if (!active()) throw const OAuthError('cancelled');
+    if (inboxEpoch != _inboxEpoch && !_selectableIds.contains(id)) {
+      throw StateError('preview unavailable');
+    }
+    if (reply.status != 200 || reply.value is! Map) {
+      throw StateError('preview unavailable');
+    }
+    final text = extractGmailPlainTextPreview(reply.value, maxBytes: maxPreviewBytes);
+    if (text == null) throw StateError('plain text unavailable');
+    return text;
+  }
+
+  /// Legacy unread mail that came since the last check, newest Gmail lists first.
   Future<List<MailSummary>> recent() async {
-    final record = await _record();
+    final legacyEpoch = _legacyEpoch;
+    final record = await _vaultOp(() => _record(legacyEpoch));
+    if (legacyEpoch != _legacyEpoch) throw StateError('not connected');
     final token = record['token'];
     if (token is! String) throw StateError('not connected');
     final seen = [for (final id in record['seen'] is List ? record['seen'] as List : const []) '$id'];
@@ -254,6 +751,7 @@ class GmailSync {
         'historyTypes': 'messageAdded',
         'labelId': 'UNREAD',
       });
+      if (legacyEpoch != _legacyEpoch) throw StateError('not connected');
       final value = history.value;
       if (history.status == 404) {
         fresh = true;
@@ -272,6 +770,7 @@ class GmailSync {
     if (fresh) {
       final profile = await _get('/profile', token);
       final list = await _get('/messages', token, {'q': 'is:unread newer_than:1d', 'maxResults': '$maxNew'});
+      if (legacyEpoch != _legacyEpoch) throw StateError('not connected');
       final listed = list.value;
       if (list.status != 200 || listed is! Map) throw StateError('messages ${list.status}');
       final place = profile.value;
@@ -283,10 +782,12 @@ class GmailSync {
     }
     final out = <MailSummary>[];
     for (final id in ids.where((id) => !seen.contains(id)).take(maxNew)) {
+      if (legacyEpoch != _legacyEpoch) throw StateError('not connected');
       final message = await _get('/messages/${Uri.encodeComponent(id)}', token, {
         'format': 'metadata',
         'metadataHeaders': ['From', 'Subject', 'Date'],
       });
+      if (legacyEpoch != _legacyEpoch) throw StateError('not connected');
       final value = message.value;
       if (message.status != 200 || value is! Map) continue;
       final headers = value['payload'] is Map && (value['payload'] as Map)['headers'] is List
@@ -299,15 +800,20 @@ class GmailSync {
       out.add(MailSummary(from: header('From'), subject: header('Subject'), date: header('Date')));
       seen.add(id);
     }
-    await _vault.write(
-      key,
-      jsonEncode({
-        'v': 1,
-        'token': token,
-        'historyId': ?historyId,
-        'seen': seen.sublist(seen.length > maxSeen ? seen.length - maxSeen : 0),
-      }),
-    );
+    if (legacyEpoch != _legacyEpoch) throw StateError('not connected');
+    await _vaultOp(() async {
+      if (legacyEpoch != _legacyEpoch) return;
+      await _vault.write(
+        key,
+        jsonEncode({
+          'v': 1,
+          'token': token,
+          'historyId': ?historyId,
+          'seen': seen.sublist(seen.length > maxSeen ? seen.length - maxSeen : 0),
+        }),
+      );
+    });
+    if (legacyEpoch != _legacyEpoch) throw StateError('not connected');
     return out;
   }
 }

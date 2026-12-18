@@ -5,6 +5,16 @@ assistant on the phone, or scan the QR code to continue work on a PC.
 The app keeps credentials in the phone’s Keychain or Keystore. The bundled
 page (`ui/phone`) receives neither the credentials nor direct network access.
 
+Open **Settings** from the welcome screen or the bottom tab. You can review
+AI accounts and the PC connection before signing in. To allow phone tools,
+choose an assistant, then use **Phone access**. Opening settings does not
+grant access. A PC connection adds **Work**; it is not required for chat.
+
+Tap a tab or swipe across the middle of a top-level screen. Swipe left for
+the next tab and right for the previous one. The tabs stop at either end.
+When entering text, selecting a message or using a sheet, use its controls
+instead. Switching tabs keeps the draft and stops live voice capture.
+
 ## Pair and review work
 
 1. Click the QR icon in the PC sidebar, enable the mobile app link and scan
@@ -20,12 +30,11 @@ page (`ui/phone`) receives neither the credentials nor direct network access.
    Other sessions keep a draft until you send it. Selecting a different
    device is explicit. Stopping Computer Use leaves the agents running.
 
-Full access includes work history, answers, individual bot approvals,
-instructions, stopping Computer Use, new tasks, a separate PC assistant and
-supported phone automation. History may contain private project information.
-Agent activity may incur charges. A configured voice gateway also permits
-one delegated call attempt. Each sensitive action still requires its own
-confirmation or system picker. The phone never receives a terminal screen.
+The PC grant covers work history, answers, individual bot approvals,
+instructions, stopping Computer Use, new tasks and available IDE assistants. History may contain
+private project information. Agent activity may incur charges. The installed
+app does not use a PC assistant or a PC grant to operate the phone.
+The phone never receives a terminal screen.
 
 Uncheck to withdraw the session grant and any added folders. Turning off the
 link or quitting the PC app also ends the grant. A previously authorized
@@ -79,22 +88,62 @@ the file after two missed updates.
 - On the welcome screen, choose a provider. A successful sign-in opens
   the conversation. A saved account opens in one tap. **Back to start**
   leaves the credentials on this phone.
-- On a paired phone, open **Assistant**. Pick a PC agent or choose
-  **Sign in to AI on this phone**. The picker distinguishes PC sessions
-  from phone accounts. A PC agent may need sign-in on the PC. Selecting
-  another assistant clears the draft and attachments. It leaves each
-  existing IDE session with its own agent.
+- **On this phone:** sign in or add an API key. These accounts work even
+  when the paired PC is offline. Use **Work** to control PC tasks.
+- **On the paired PC:** after QR pairing and approval on the PC, open the
+  account picker in **Assistant**. The IDE's available agents appear beside
+  phone accounts. Select one to send a new request through that PC. The
+  agent uses the login on the PC and may still need you to sign in there.
+  Pairing alone does not select an agent or send it your conversation.
+  If the PC goes offline, messages are not rerouted to a phone account.
 - Use the account and model controls above the phone composer to change
   the provider or its available settings. Use **Chat history** for saved
   phone conversations. Provider quotas and retention policies apply.
 
-OpenRouter supports browser sign-in. Google sign-in requires a configured
-client in the build or your own client. OpenAI’s optional ChatGPT paths
-show their limitations and require explicit opt-in. OpenAI, Gemini and
-Claude also accept their respective API keys. Use a Claude subscription
-through the PC CLI. OpenRouter usage is billed separately. A phone sign-in
-uses separate credentials from the PC. Forgetting the PC leaves those
-credentials in place.
+Sign-in and phone access are separate. Forgetting a PC does not sign the
+phone out. The app never imports the PC's rotating tokens.
+
+- **Gemini:** Google sign-in needs a registered client for this app. A Google
+  account alone does not grant a project access to the Gemini API. If the
+  phone says Google sign-in is not enabled in this version, changing phone
+  permissions will not help. The publisher must configure the signed build.
+- **Codex:** the ChatGPT browser and device-code options require explicit
+  opt-in. Both use the ChatGPT session, not a second API key exchange.
+  Only enter a device code you requested yourself, on the OpenAI page.
+  Open the model control above the composer to see the account's choices.
+  ChatGPT uses the Codex catalog. An OpenAI API key uses the OpenAI API
+  catalog instead. Selecting a model does not send a chat message.
+- **Claude:** use an Anthropic API key on the phone. [Signing in with
+  Claude](https://platform.claude.com/docs/en/manage-claude/oauth-apps/sign-in-with-claude)
+  identifies a person, but does not authorize model calls. A [Claude Code
+  subscription](https://code.claude.com/docs/en/legal-and-compliance) does
+  not pay for calls made by this app. Use **Work** for a PC session.
+- **OpenRouter:** [browser sign-in](https://openrouter.ai/docs/use-cases/oauth-pkce)
+  is available only from the separate **OpenRouter** entry. Its account
+  and credits are independent of Claude and Google. Neither the Claude nor
+  the Gemini sign-in screen switches you to OpenRouter.
+
+### Connect your own model server
+
+In **Settings**, open AI connections and expand **More connections**. Choose
+**Home server** for a self-hosted OpenAI-compatible AI service, **Ollama**
+for Ollama, or the custom option for another compatible endpoint. Each
+connection keeps its own address, model and credential on this phone.
+
+For a home server, first join its Wi-Fi or trusted VPN. Enter its address
+**as seen from the phone**. `localhost` means the phone, not the host running
+the model. Pairing the PC in Work does not forward traffic to your server.
+This connects an AI service, not a desktop session or a file share.
+
+Use an HTTPS API base such as `https://models.example.com/v1`, not the full
+chat endpoint. Check the connection and pick a model, or enter its exact ID
+if the server does not publish a list. Use a key issued for that server only.
+[Ollama's compatibility API](https://docs.ollama.com/api/openai-compatibility)
+uses port `11434` by default. Do not expose an unauthenticated server to the
+internet. Only use keyless HTTP with a literal local IP on a trusted network:
+it leaves messages and tool results unencrypted in transit. Use HTTPS for
+private data. Whether a model can use tools or images depends on the model
+and server.
 
 ### Voice and phone actions
 
@@ -112,15 +161,62 @@ card identifies the action and target. **Open draft** leaves final delivery
 to the system app. Cancel discards the request. A photo or a location
 you attach manually stays in the draft until sent.
 
-**Phone access** contains one automation switch with expandable details.
-The default preserves existing tool choices. With no prior customization, a
-current full PC grant enables all supported tools for the session. A local
-choice takes precedence. Turning automation off blocks tool calls and
-cancels pending confirmations. Manual attachments remain available.
-The OS decides access to the microphone, camera, calendar, location and
-other protected resources. Only supported actions are listed. A paired PC
-assistant uses the phone’s manual actions. The phone’s own assistant also
-supports model-requested tools, including iOS Shortcuts on a compatible phone.
+**Phone access** is off until you allow the assistant to use tools on this
+phone. Expand the list to review the supported actions. Neither signing in
+nor granting full access on a PC turns this on. Turn it off to stop new tool
+calls and cancel pending confirmations. Chat and manual attachments remain
+available. The OS still controls access to the microphone, camera, calendar,
+location and other protected resources when you use those features. The
+app does not request all OS permissions at sign-in.
+
+With access on, ask the assistant to check storage, or choose **Settings →
+Phone access → Check storage** to read it without asking a model. The phone
+shows free and total space and, when measurable, the size of ZeroIDE's own
+cache. A cache is not necessarily junk. Neither action inspects other apps'
+files or deletes anything. The figures are displayed locally, not included
+in model requests, read-aloud text or saved conversations. The model gets
+only the result of the action, not the measurements.
+
+### Open an answer link or a stock chart
+
+Tap an HTTPS link in an answer and check the destination before opening it.
+The system browser shows the site separately from the conversation. Close
+the browser to return to your draft. A site never gets the app's device
+bridge. Opening a link is a manual action, not an assistant permission.
+
+For a stock chart, open **+** in Assistant, choose the stock chart action,
+select the exchange, and enter the symbol. Check the exchange, symbol and
+time on the TradingView chart. Quotes may be delayed or differ from the
+primary exchange. Choosing a symbol doesn't send the conversation to the
+chart provider, and viewing the chart doesn't give the AI a live price feed.
+
+### Bring content from another app
+
+Opening an app does not give the assistant access to its private messages.
+For example, to ask about a KakaoTalk conversation, copy just the lines you
+want to discuss. In the phone assistant, open **+**, choose the app connection
+controls, and paste the text. Review it before adding it to the draft. You
+can also attach a screenshot manually without granting tool access.
+
+- **iPhone:** In Shortcuts, use **Open App** to choose an app that is not
+  listed. Give the shortcut a distinct name. Enter that name in the assistant
+  and check it before running it. The shortcut runs as configured in Shortcuts;
+  it may perform more than one action. To share a screen instead, give the
+  ZeroIDE image action the output of **Take Screenshot**. Run that shortcut
+  on the screen you want to share, then import the result in ZeroIDE. There
+  is no continuous capture. Protected screens may not appear.
+- **Android:** Share one image or a selection of plain text to ZeroIDE Mobile
+  from the source app. Open the import control in the assistant. This does
+  not grant access to the rest of the app or the photo library.
+- **Gmail:** Connect a Google account separately for read-only access, even
+  if another provider answers your chats. Choose a message to preview its
+  plain text. The assistant does not open attachments or render HTML mail.
+  Disconnecting the mailbox locally is distinct from withdrawing the app's
+  authorization in your Google Account.
+
+Opening a preview is not a request to the AI. Check the selected provider,
+remove private details and press **Send** only when ready. Sent text becomes
+part of the conversation. The PC Work connection is not required.
 
 ### If something stops working
 
@@ -135,7 +231,11 @@ supports model-requested tools, including iOS Shortcuts on a compatible phone.
 For support, use the failure category and the step that failed. Keep
 credentials, phone numbers, message text and transcripts out of reports.
 
-### Optional delegated calls
+### Optional delegated calls on the PC link
+
+This section applies to clients using a **PC assistant**. It is not a
+capability of the installed app's phone assistant. The phone can still open
+its own dialer for a number you confirm.
 
 An external phone call uses an existing
 [OpenClaw voice-call gateway](https://docs.openclaw.ai/plugins/voice-call)
@@ -190,7 +290,9 @@ flowchart LR
   Native[Flutter app: lib/] -->|POST /api/pair, then the token| Store[(Keychain / Keystore)]
   Page[Bundled phone page in a WebView] -->|ZeroIDEApp.postMessage| Native
   Native -->|zeroideReply| Page
-  Native -->|lib/connection.dart: pinned TLS, direct, tailnet or relay| PC[PC phone listener]
+  Native -->|Work or selected IDE assistant: pinned TLS| PC[PC phone listener]
+  Native -->|Assistant: phone account| AI[Selected AI provider]
+  Native -->|Assistant: phone grant and OS checks| Phone[Phone actions]
 ```
 
 - `lib/connection.dart` reads the QR code and talks to the PC.
@@ -198,9 +300,12 @@ flowchart LR
   paired, and held until the PC approves the phone again. It saves, restores
   and forgets the pairing.
 - `lib/src/protocol.dart` holds the request allowlist shared by the bridge
-  and transport. The PC advertises history and assistant support with `workVersion: 2` in
-  `GET /api/panes`. History and the assistant use `POST /api/panes/history`
-  and `POST /api/assistant`. The installed app keeps its current layout
+  and transport. Work history uses `POST /api/panes/history`. The app handles
+  `POST /api/assistant` locally by default. A compatible, authorized
+  `GET /api/panes` can add IDE agents to the picker. Only an explicit
+  selection enables the corresponding PC conversation. Phone credentials,
+  tool permissions and local previews never become part of that selection.
+  The installed app keeps its current layout
   with older PCs. It shows status and previously allowed actions while the
   PC waits for an update or restart.
 - `lib/src/bridge.dart` keeps local `DEVICE` actions on the phone.
@@ -229,8 +334,8 @@ page as `JSON.parse` of a string, never as an object literal. Status 0 with
 value null means that no answer came, or that the app did not send the
 request (a path off the list, a write before the PC confirmed
 `appProtocol: 1`, more than 8 requests waiting, or a body over 8 KiB).
-Only an authenticated app with an assistant grant can include up to
-512 KiB of additional base64 data for one JPEG in an assistant send.
+Only an assistant message can include up to 512 KiB of additional base64
+data for one JPEG. The app sends that message to the selected AI, not the PC.
 
 A reply that arrives after the page closed goes nowhere. The PC confirms a new pairing at its first
 authorized status, and until then it answers 401 to every other request of
@@ -396,6 +501,41 @@ them is not enough. To check that refusal without a build:
 FLUTTER_BUILD_MODE=release dart run zeroide_mobile:bundle_web --output=/tmp/phone_page.html
 ```
 
+## Configure Google sign-in at build time
+
+This is a publisher task. A person signing in should never have to enter a
+client ID or client secret. In one Google Cloud project, enable the Gemini
+API, configure consent and test users, and register the app for each OS.
+Account selection is not proof of Gemini access: check the first reply too.
+
+- **iOS:** register `dev.zerocode.mobile` as an iOS OAuth client. Put
+  `ZEROCODE_GOOGLE_IOS_CLIENT_PREFIX = <prefix>` in the ignored
+  `ios/Flutter/Signing.xcconfig`. Use just the part of the client ID before
+  `.apps.googleusercontent.com`. The build registers its reversed URL
+  scheme alongside the app's existing OAuth callback.
+- **Android:** register `dev.zerocode.mobile` and the signing certificate's
+  SHA-1 for each signing identity you ship (debug, release, Play App Signing).
+  Create a **Web** OAuth client in that project as well. Pass its full public
+  client ID, **not** the Android ID or a secret, to `flutter run` or
+  `flutter build` with `--dart-define=ZEROCODE_GOOGLE_ANDROID_SERVER_CLIENT_ID=<id>`.
+- **Both:** `--dart-define=ZEROCODE_GOOGLE_PROJECT_ID=<project-id>` sets the
+  optional quota project for native OAuth Gemini requests. Only use a project
+  the account is allowed to charge. Do not distribute desktop credentials or
+  a PC session with the app.
+
+Before distributing, test the signed build on both platforms: cancel at
+account selection, retry, grant Gemini access, send a message, restart,
+and disconnect. Verify that the phone access switch did not change and
+that the Work connection stayed separate. In an unconfigured build, the
+Gemini sheet should instead explain the available alternatives.
+
+For Gmail, enable the Gmail API and configure consent for the restricted
+[`gmail.readonly` scope](https://developers.google.com/workspace/gmail/api/auth/scopes).
+Complete Google's applicable verification requirements before distribution.
+Test with a dedicated mailbox, including cancellation, a different Google
+account for Gemini, disconnect during a read, and revocation of phone access.
+Never include mailbox data or credentials in a bug report.
+
 ## Android
 
 A debug build installs with Flutter's debug key:
@@ -457,6 +597,12 @@ with the debug key.
 
 The bundle ID is `dev.zerocode.mobile` on both platforms.
 
+For an Apple Silicon simulator, select the simulator in Xcode and use the
+default signing settings. If Flutter's universal simulator build fails at
+`lipo -verify_arch` even though `lipo -info` lists both slices, build the
+active simulator architecture alone. Do not disable code signing: the
+simulator needs a signed application identity for Keychain access.
+
 ## Privacy and storage
 
 - The token is saved with `flutter_secure_storage`: iOS Keychain
@@ -466,7 +612,8 @@ The bundle ID is `dev.zerocode.mobile` on both platforms.
 - The page is a local document. Its CSP allows only its own inline blocks
   by hash. It blocks every connection, frame, worker and form target. The
   WebView denies camera, microphone and location requests. Navigation away
-  from the page closes it.
+  from the page is blocked. An unexpected page load stops the session's
+  bridge. Confirmed answer links open outside this WebView.
 - WebView debugging is on in debug builds only.
 - A record the app cannot parse is erased. A store that fails to answer
   keeps the record, and the start screen offers "Try again" and "Forget this

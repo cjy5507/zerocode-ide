@@ -5,14 +5,28 @@ import 'dart:math';
 
 import 'package:flutter/foundation.dart';
 
+import 'app_catalog.dart';
+import 'app_input.dart';
 import 'assistant_memory.dart';
 import 'assistant_tools.dart';
 import 'bridge.dart';
+import 'gmail_preview.dart' show isValidGmailMessageId;
+import 'model_server.dart';
 import 'oauth_flow.dart';
+import 'openai_models.dart';
 import 'proactive_alerts.dart';
 import 'protocol.dart';
 
 export 'assistant_tools.dart' show ToolSpec, assistantTools, toolByWire;
+export 'openai_models.dart'
+    show
+        isChatCapableOpenAiModel,
+        isValidOpenAiModelId,
+        openAiCatalogCached,
+        openAiCatalogIdle,
+        openAiCatalogLive,
+        openAiCatalogUnavailable,
+        openAiCodexClientVersion;
 export 'protocol.dart' show maxAssistantTextBytes;
 
 /// The only hosts the phone streams a reply from, and only over HTTPS.
@@ -53,7 +67,7 @@ class DirectEndpoints {
 const directEfforts = ['low', 'medium', 'high', 'xhigh'];
 
 /// One way the phone reaches a model: a provider, signed in one way.
-enum DirectRoad { chatGpt, openAiKey, openRouter, codeAssist, gemini, anthropic }
+enum DirectRoad { chatGpt, openAiKey, openRouter, codeAssist, gemini, anthropic, ollama, homeServer, custom }
 
 /// How a road lists its models live, each with the efforts it takes (null:
 /// the road's own); null when the list does not answer.
@@ -88,9 +102,9 @@ const _geminiLevels = {'xhigh': 'high'};
 /// Every road's models and efforts, one row each: a new model, effort or
 /// road is an edit here, and the page and the connect sheet follow it.
 const directRoads = <DirectRoad, RoadOptions>{
-  DirectRoad.chatGpt: RoadOptions(models: ['gpt-6.2-astra']),
+  DirectRoad.chatGpt: RoadOptions(list: DirectLlmClient.chatGptModels),
   // Chat completions refuse an effort beside function tools.
-  DirectRoad.openAiKey: RoadOptions(models: ['gpt-6.2-astra'], efforts: []),
+  DirectRoad.openAiKey: RoadOptions(efforts: [], list: DirectLlmClient.openAiKeyModels),
   DirectRoad.openRouter: RoadOptions(),
   // A Code Assist request always names a level.
   DirectRoad.codeAssist: RoadOptions(levels: _geminiLevels, unset: 'high', list: DirectLlmClient.codeAssistModels),
@@ -102,6 +116,9 @@ const directRoads = <DirectRoad, RoadOptions>{
     unset: 'medium',
     list: DirectLlmClient.anthropicModels,
   ),
+  DirectRoad.ollama: RoadOptions(efforts: [], list: DirectLlmClient.modelServerList),
+  DirectRoad.homeServer: RoadOptions(efforts: [], list: DirectLlmClient.modelServerList),
+  DirectRoad.custom: RoadOptions(efforts: [], list: DirectLlmClient.modelServerList),
 };
 
 /// The road [credential] travels.
@@ -110,6 +127,9 @@ DirectRoad roadOf(OAuthCredential credential) => switch (credential.provider) {
   DirectProvider.openRouter => DirectRoad.openRouter,
   DirectProvider.googleGemini => credential.isCodeAssist ? DirectRoad.codeAssist : DirectRoad.gemini,
   DirectProvider.anthropicApi => DirectRoad.anthropic,
+  DirectProvider.ollama => DirectRoad.ollama,
+  DirectProvider.homeServer => DirectRoad.homeServer,
+  DirectProvider.custom => DirectRoad.custom,
 };
 
 /// [credential]'s row in [directRoads].
@@ -129,7 +149,7 @@ String? chosenEffort(OAuthCredential credential) =>
 
 /// The Codex client's identity on the ChatGPT backend (`chatgpt_backend.rs`
 /// USER_AGENT): some models answer only a `codex_cli_rs` user agent.
-const chatGptUserAgent = 'codex_cli_rs/0.144.1 (Mac OS; arm64) zo';
+const chatGptUserAgent = 'codex_cli_rs/$openAiCodexClientVersion (Mac OS; arm64) zo';
 
 class ToolCall {
   const ToolCall(this.id, this.name, this.args, {this.sentId = true});
@@ -225,14 +245,20 @@ Stream<String> sseData(Stream<List<int>> bytes) async* {
 /// Streams one reply from a provider with dart:io, which keeps no response
 /// cache. Each request has its own client, so a cancel cuts it mid-stream.
 class DirectLlmClient {
-  DirectLlmClient({this.endpoints = const DirectEndpoints(), bool Function(Uri uri)? allow})
-    : _allow = allow ?? isProviderUri;
+  DirectLlmClient({
+    this.endpoints = const DirectEndpoints(),
+    bool Function(Uri uri)? allow,
+    this.modelsTimeout = openAiModelsTimeout,
+  }) : _allow = allow ?? isProviderUri,
+       _customAllow = allow != null;
 
   static const idle = Duration(seconds: 90);
   static const _fallbackModels = {'claude-fable-5-2', 'claude-fable-5-1', 'claude-opus-5-5', 'claude-opus-5', 'claude-sonnet-5-5'};
 
   final DirectEndpoints endpoints;
   final bool Function(Uri uri) _allow;
+  final bool _customAllow;
+  final Duration modelsTimeout;
 
   /// The ChatGPT backend's `session_id`, one for this client's life.
   final _session = randomToken(16);
@@ -328,8 +354,17 @@ class DirectLlmClient {
         },
         _AnthropicReader(onText),
       ),
+      DirectProvider.ollama ||
+      DirectProvider.homeServer ||
+      DirectProvider.custom => _modelServerRequest(credential, model, system, turns, tools, onText),
     };
-    if (!_allow(uri)) throw const LlmError(0, 'host');
+    if (!credential.provider.isModelServer && !_allow(uri)) throw const LlmError(0, 'host');
+    if (credential.provider == DirectProvider.openAiApi) {
+      final allowedHost = credential.isOAuth
+          ? (_customAllow ? uri.userInfo.isEmpty && uri.host.toLowerCase() != 'api.openai.com' : isCodexHostUri(uri))
+          : (_customAllow ? uri.userInfo.isEmpty && uri.host.toLowerCase() != 'chatgpt.com' : isOpenAiApiHostUri(uri));
+      if (!allowedHost) throw const LlmError(0, 'host');
+    }
     if (abort.cancelled) throw const LlmError(0, 'cancelled');
     final client = HttpClient()..connectionTimeout = const Duration(seconds: 20);
     abort._client = client;
@@ -340,10 +375,11 @@ class DirectLlmClient {
       request.headers.contentType = ContentType.json;
       request.headers.set(HttpHeaders.acceptHeader, 'text/event-stream');
       headers.forEach(request.headers.set);
-      request.add(utf8.encode(jsonEncode(body)));
+      final bytes = utf8.encode(jsonEncode(body));
+      if (credential.provider.isModelServer) request.contentLength = bytes.length;
+      request.add(bytes);
       final response = await request.close().timeout(idle);
       if (response.statusCode != 200) {
-        await response.drain<void>().catchError((Object _) {});
         throw LlmError(response.statusCode, 'http');
       }
       await for (final data in sseData(response).timeout(idle)) {
@@ -419,12 +455,81 @@ class DirectLlmClient {
     return rung != null && rung != 'tiered' ? rung : level;
   }
 
-  static Map<String, String> _geminiHeaders(OAuthCredential credential) => {
-    if (credential.isOAuth)
-      'authorization': 'Bearer ${credential.accessToken}'
-    else
-      'x-goog-api-key': credential.accessToken,
-  };
+  static Map<String, String> _geminiHeaders(OAuthCredential credential) {
+    if (!credential.isOAuth) return {'x-goog-api-key': credential.accessToken};
+    final project = (credential.project ?? googleProjectId).trim();
+    return {
+      'authorization': 'Bearer ${credential.accessToken}',
+      if (credential.isNativeGoogle && project.isNotEmpty) 'x-goog-user-project': project,
+    };
+  }
+
+  static (Uri, Map<String, String>, Map<String, dynamic>, _Reader) _modelServerRequest(
+    OAuthCredential credential,
+    String model,
+    String system,
+    List<ChatTurn> turns,
+    List<ToolSpec> tools,
+    void Function(String text) onText,
+  ) {
+    if (!credential.isValid) throw const LlmError(0, 'host');
+    final uri = modelServerEndpoint(credential.baseUrl!, '/chat/completions', apiKey: credential.accessToken);
+    if (uri == null) throw const LlmError(0, 'host');
+    return (
+      uri,
+      {if (credential.accessToken.isNotEmpty) 'authorization': 'Bearer ${credential.accessToken}'},
+      {
+        'model': model,
+        'stream': true,
+        'messages': chatMessages(system, turns),
+        if (tools.isNotEmpty) 'tools': [for (final tool in tools) tool.openAiChat],
+      },
+      _ChatReader(onText),
+    );
+  }
+
+  /// Signed-in ChatGPT/Codex account models (`GET /backend-api/codex/models`).
+  static Future<Map<String, List<String>?>?> chatGptModels(DirectLlmClient client, OAuthCredential credential) async =>
+      (await client.fetchOpenAiModels(credential)).models;
+
+  /// OpenAI API-key models (`GET /v1/models`).
+  static Future<Map<String, List<String>?>?> openAiKeyModels(DirectLlmClient client, OAuthCredential credential) async =>
+      (await client.fetchOpenAiModels(credential)).models;
+
+  /// Fetches live models for an OpenAI credential, strictly separating
+  /// ChatGPT subscription OAuth tokens (`chatgpt.com`) from API keys
+  /// (`api.openai.com`).
+  Future<OpenAiModelsFetchResult> fetchOpenAiModels(OAuthCredential credential) async {
+    if (credential.provider != DirectProvider.openAiApi) return (status: null, models: null);
+    if (credential.isOAuth) {
+      return fetchCodexModels(
+        chatGptBase: endpoints.chatGpt,
+        accessToken: credential.accessToken,
+        userAgent: chatGptUserAgent,
+        accountId: credential.accountId,
+        allow: _allow,
+        customAllow: _customAllow,
+        allowedEfforts: directEfforts,
+        timeout: modelsTimeout,
+      );
+    }
+    return fetchOpenAiApiKeyModels(
+      openAiBase: endpoints.openAi,
+      apiKey: credential.accessToken,
+      allow: _allow,
+      customAllow: _customAllow,
+      timeout: modelsTimeout,
+    );
+  }
+
+  /// A self-hosted or custom OpenAI-compatible server's `GET /models`, reusing
+  /// [modelServerModels] so discovery and live listing share one contract.
+  static Future<Map<String, List<String>?>?> modelServerList(DirectLlmClient client, OAuthCredential credential) async {
+    final baseUrl = credential.baseUrl;
+    if (!credential.provider.isModelServer || baseUrl == null || !credential.isValid) return null;
+    final ids = await modelServerModels(baseUrl, credential.accessToken);
+    return ids.isEmpty ? null : {for (final id in ids) id: null};
+  }
 
   /// Anthropic's `GET /v1/models`: the models that take an effort, as this
   /// road always sends one, each with the levels its `capabilities` support.
@@ -945,6 +1050,7 @@ class DirectAssistantService extends ChangeNotifier {
     GmailSync? mail,
     PhoneServices? phone,
     SafeHttp? web,
+    AppInputBridge? appInput,
   }) : _store = store,
        flows = flows ?? OAuthFlows(),
        _client = client ?? DirectLlmClient(),
@@ -955,7 +1061,8 @@ class DirectAssistantService extends ChangeNotifier {
        _memory = memory,
        _mail = mail,
        _phone = phone ?? const SystemPhoneServices(),
-       _web = web ?? SafeHttp() {
+       _web = web ?? SafeHttp(),
+       _appInput = appInput ?? const AppInputBridge() {
     _scope = _token();
     _key = _token();
     _thread = AssistantThread(id: _token(), at: _now);
@@ -980,25 +1087,33 @@ class DirectAssistantService extends ChangeNotifier {
   final GmailSync? _mail;
   final PhoneServices _phone;
   final SafeHttp _web;
+  final AppInputBridge _appInput;
+
+  OnDevice? _device;
 
   /// The page's phone actions (DeviceActions.run) of the page on screen,
   /// one at a time, with its single-use dial number; null with no page.
-  OnDevice? device;
+  OnDevice? get device => _device;
+  set device(OnDevice? value) {
+    if (!identical(_device, value)) {
+      _clearStorage();
+      _invalidateAppAccess();
+    }
+    _device = value;
+  }
+
+  bool Function() _pageOpen = () => true;
 
   /// Whether that page is still open: [device] may stay set after its page
   /// closed, and no tool runs then.
-  bool Function() pageOpen = () => true;
-
-  /// One allowed request to the paired PC; status 0 when none answered or
-  /// no PC is paired.
-  Future<Reply> Function(String method, String path, Map<String, dynamic>? body)? pc;
-
-  /// Whether a PC is paired now: its tools exist only then.
-  bool Function() pcPaired = () => false;
-
-  /// True only while this pairing has a current full grant. It is never
-  /// saved as a local choice, and cannot widen an older custom policy.
-  bool Function() mobileAccess = () => false;
+  bool Function() get pageOpen => _pageOpen;
+  set pageOpen(bool Function() value) {
+    if (!identical(_pageOpen, value)) {
+      _clearStorage();
+      _invalidateAppAccess();
+    }
+    _pageOpen = value;
+  }
 
   Map<DirectProvider, OAuthCredential> _credentials = {};
   late String _scope;
@@ -1015,6 +1130,11 @@ class DirectAssistantService extends ChangeNotifier {
   String _status = 'idle';
   String? _failure;
   String? _tool;
+  Map<String, int>? _storage;
+  int _storageEpoch = 0;
+  int _appAccessEpoch = 0;
+  bool _mailConfigured = false;
+  Object? _activeGmailConnect;
   PendingAction? _pending;
   List<ToolCall> _queue = [];
   List<ToolResult> _results = [];
@@ -1054,14 +1174,18 @@ class DirectAssistantService extends ChangeNotifier {
   /// What decides the tools of this conversation now.
   ToolSession get tools => ToolSession(
     platform: _phone.platform,
-    pcPaired: pc != null && pcPaired(),
     mailConnected: _mail?.connected ?? false,
     memory: _memory != null,
     enabled: _book.tools,
-    automation: _book.automation ?? (_book.tools.isEmpty && mobileAccess() ? true : null),
+    automation: _book.automation,
   );
 
   Future<void> load() async {
+    _clearStorage();
+    _invalidateAppAccess();
+    _resetOpenAiCatalog();
+    await flows.resolveGoogleConfigured();
+    await _resolveMailConfigured();
     try {
       _credentials = await _store.load();
     } catch (_) {
@@ -1081,18 +1205,91 @@ class DirectAssistantService extends ChangeNotifier {
     if (threads != null) unawaited(threads.save(_book));
   }
 
+  final _authEpoch = <DirectProvider, int>{};
+
+  int _bumpAuthEpoch(DirectProvider provider) => _authEpoch[provider] = (_authEpoch[provider] ?? 0) + 1;
+
+  int _openAiAuthGeneration = 0;
+  String _openAiCatalogState = openAiCatalogIdle;
+  Map<String, List<String>?>? _openAiModels;
+  Future<void>? _openAiInFlight;
+  int _openAiInFlightGeneration = -1;
+
+  /// Live catalog state for OpenAI: `'idle'`, `'live'`, `'cached'`, or
+  /// `'unavailable'`.
+  String get openAiCatalogState =>
+      _credentials.containsKey(DirectProvider.openAiApi) ? _openAiCatalogState : openAiCatalogIdle;
+
+  static bool _sameOpenAiAuth(OAuthCredential a, OAuthCredential b) =>
+      a.provider == DirectProvider.openAiApi &&
+      b.provider == DirectProvider.openAiApi &&
+      roadOf(a) == roadOf(b) &&
+      a.accessToken == b.accessToken &&
+      a.refreshToken == b.refreshToken &&
+      a.accountId == b.accountId;
+
+  void _resetOpenAiCatalog() {
+    _openAiAuthGeneration++;
+    _openAiCatalogState = openAiCatalogIdle;
+    _openAiModels = null;
+    _openAiInFlight = null;
+    _openAiInFlightGeneration = -1;
+  }
+
   Future<void> connect(OAuthCredential credential) async {
-    // Another sign-in may see another list.
-    if (_credentials[credential.provider]?.accessToken != credential.accessToken) _listed.remove(roadOf(credential));
+    if (!credential.isValid) throw const FormatException('invalid-credential');
+    final epoch = _bumpAuthEpoch(credential.provider);
+    final beforeSave = _credentials[credential.provider];
+    if (credential.provider == DirectProvider.openAiApi &&
+        (beforeSave == null || !_sameOpenAiAuth(beforeSave, credential))) {
+      _resetOpenAiCatalog();
+    }
     await _store.save(credential);
-    _credentials = {..._credentials, credential.provider: credential};
+    if ((_authEpoch[credential.provider] ?? 0) != epoch) return;
+    final previous = _credentials[credential.provider];
+    final saved = credential.provider.isModelServer ? credential.copyWith(model: credential.model!.trim()) : credential;
+    final switchedEndpoint = previous != null && previous.baseUrl != saved.baseUrl;
+    final road = roadOf(saved);
+    if (saved.provider == DirectProvider.openAiApi) {
+      if (previous == null || !_sameOpenAiAuth(previous, saved)) {
+        _resetOpenAiCatalog();
+      }
+    } else {
+      // Another sign-in or endpoint may see another list.
+      if (previous != null && roadOf(previous) != road) {
+        _listed.remove(roadOf(previous));
+      }
+      if (previous == null ||
+          previous.accessToken != saved.accessToken ||
+          switchedEndpoint ||
+          _listed[road]?.isEmpty == true) {
+        _listed.remove(road);
+      }
+    }
+    _credentials = {..._credentials, saved.provider: saved};
+    // Switching endpoints ends the open conversation so nothing replays to the
+    // new server before explicit selection.
+    if (switchedEndpoint && _agent == saved.provider) {
+      select(null);
+    } else if (_agent == saved.provider && (previous == null || previous.accessToken != saved.accessToken)) {
+      _clearStorage();
+      _invalidateAppAccess();
+    }
     notifyListeners();
   }
 
   Future<void> disconnect(DirectProvider provider) async {
+    final epoch = _bumpAuthEpoch(provider);
+    if (provider == DirectProvider.openAiApi) _resetOpenAiCatalog();
     final credential = _credentials[provider];
     await _store.remove(provider);
+    if ((_authEpoch[provider] ?? 0) != epoch) return;
     _credentials = {..._credentials}..remove(provider);
+    if (provider == DirectProvider.openAiApi) {
+      _resetOpenAiCatalog();
+    } else if (credential != null) {
+      _listed.remove(roadOf(credential));
+    }
     if (_agent == provider) select(null);
     if (credential != null) unawaited(flows.revoke(credential));
     notifyListeners();
@@ -1106,7 +1303,15 @@ class DirectAssistantService extends ChangeNotifier {
     if (credential == null) return;
     // The model in use, named again, keeps the id it is served as.
     final named = model?.trim();
-    final changed = named != null && named.isNotEmpty && named != modelName(credential);
+    if (provider.isModelServer && named != null && !isValidModelId(named)) return;
+    if (provider == DirectProvider.openAiApi && named != null && named.isNotEmpty) {
+      if (!isChatCapableOpenAiModel(named) || !modelChoices(credential).contains(named)) return;
+    }
+    final currentModel = provider == DirectProvider.openAiApi ? effectiveModel(credential) : modelName(credential);
+    final changed =
+        named != null &&
+        named.isNotEmpty &&
+        (named != modelName(credential) || (provider == DirectProvider.openAiApi && named != currentModel));
     var next = credential.copyWith(model: changed ? named : null, effort: effort);
     // A model that does not take the effort chosen goes back to its own.
     if (chosenEffort(next) case final chosen? when !effortChoices(next).contains(chosen)) {
@@ -1135,17 +1340,106 @@ class DirectAssistantService extends ChangeNotifier {
   /// so a road is asked once per sign-in.
   final _listed = <DirectRoad, Map<String, List<String>?>>{};
 
-  /// Reads [provider]'s live model list, once; a road without one, or one
-  /// that does not answer, keeps its row in [directRoads].
+  /// Reads [provider]'s live model list. OpenAI asks on demand with in-flight
+  /// deduplication and retry-after-failure; other roads keep their once-per-
+  /// sign-in behavior and [directRoads] fallback.
   Future<void> listModels(DirectProvider provider) async {
+    if (provider == DirectProvider.openAiApi) return _listOpenAiModels();
+    final epoch = _authEpoch[provider] ?? 0;
     final credential = _credentials[provider];
     final list = credential == null ? null : optionsOf(credential).list;
-    if (credential == null || list == null || _listed.containsKey(roadOf(credential))) return;
-    _listed[roadOf(credential)] = const {};
+    if (credential == null || list == null) return;
+    final road = roadOf(credential);
+    if (_listed.containsKey(road)) return;
+    _listed[road] = const {};
     try {
-      final models = await list(_client, await _usable(provider) ?? credential);
-      if (models != null) _listed[roadOf(credential)] = models;
+      final usable = await _usable(provider);
+      if (usable == null || (_authEpoch[provider] ?? 0) != epoch) return;
+      final models = await list(_client, usable);
+      if ((_authEpoch[provider] ?? 0) != epoch) return;
+      final current = _credentials[provider];
+      if (current == null ||
+          roadOf(current) != road ||
+          current.baseUrl != usable.baseUrl ||
+          (provider.isModelServer && !identical(current, usable))) {
+        return;
+      }
+      if (models != null) _listed[road] = models;
     } catch (_) {}
+  }
+
+  Future<void> _listOpenAiModels() {
+    final credential = _credentials[DirectProvider.openAiApi];
+    if (credential == null) return Future.value();
+    final generation = _openAiAuthGeneration;
+    final existing = _openAiInFlight;
+    if (existing != null && _openAiInFlightGeneration == generation) {
+      return existing;
+    }
+    var settled = false;
+    final run = _fetchOpenAiModelsForGeneration(generation, roadOf(credential)).whenComplete(() {
+      settled = true;
+    });
+    if (!settled) {
+      _openAiInFlight = run;
+      _openAiInFlightGeneration = generation;
+    }
+    return run;
+  }
+
+  Future<void> _fetchOpenAiModelsForGeneration(int generation, DirectRoad road) async {
+    try {
+      var usable = await _usable(DirectProvider.openAiApi);
+      if (usable == null || _openAiAuthGeneration != generation || roadOf(usable) != road) return;
+      var result = await _client.fetchOpenAiModels(usable);
+      if (_openAiAuthGeneration != generation) return;
+      if (result.status == 401 && usable.canRefresh) {
+        final refreshed = await _usable(DirectProvider.openAiApi, force: true);
+        if (refreshed == null || _openAiAuthGeneration != generation || roadOf(refreshed) != road) return;
+        usable = refreshed;
+        result = await _client.fetchOpenAiModels(usable);
+        if (_openAiAuthGeneration != generation) return;
+      }
+      final current = _credentials[DirectProvider.openAiApi];
+      if (current == null ||
+          roadOf(current) != road ||
+          current.accountId != usable.accountId ||
+          (road == DirectRoad.openAiKey && current.accessToken != usable.accessToken)) {
+        return;
+      }
+      final models = result.models;
+      if (models != null && models.isNotEmpty) {
+        _openAiModels = Map.unmodifiable({
+          for (final MapEntry(:key, :value) in models.entries)
+            key: value == null ? null : List<String>.unmodifiable(value),
+        });
+        _openAiCatalogState = openAiCatalogLive;
+      } else {
+        _openAiCatalogState = _openAiModels != null && _openAiModels!.isNotEmpty
+            ? openAiCatalogCached
+            : openAiCatalogUnavailable;
+      }
+      notifyListeners();
+    } catch (_) {
+      if (_openAiAuthGeneration != generation || !_credentials.containsKey(DirectProvider.openAiApi)) return;
+      _openAiCatalogState = _openAiModels != null && _openAiModels!.isNotEmpty
+          ? openAiCatalogCached
+          : openAiCatalogUnavailable;
+      notifyListeners();
+    } finally {
+      if (_openAiInFlightGeneration == generation) {
+        _openAiInFlight = null;
+        _openAiInFlightGeneration = -1;
+      }
+    }
+  }
+
+  Map<String, List<String>?>? _openAiListFor(OAuthCredential credential) {
+    if (credential.provider != DirectProvider.openAiApi) return null;
+    final active = _credentials[DirectProvider.openAiApi];
+    if (active == null || !_sameOpenAiAuth(active, credential)) return null;
+    final models = _openAiModels;
+    return models == null || models.isEmpty ? null : models;
   }
 
   Map<String, List<String>?>? _listOf(OAuthCredential credential) {
@@ -1153,27 +1447,73 @@ class DirectAssistantService extends ChangeNotifier {
     return models == null || models.isEmpty ? null : models;
   }
 
+  /// The active model for [credential]: for OpenAI, preserves an explicit
+  /// choice when present in the loaded catalog (or while offline), and falls
+  /// forward to the first live model when unset or no longer listed.
+  String effectiveModel(OAuthCredential credential) {
+    if (credential.provider != DirectProvider.openAiApi) return modelName(credential);
+    final live = _openAiListFor(credential);
+    final explicit = credential.model?.trim();
+    if (live != null) {
+      if (explicit != null && explicit.isNotEmpty && live.containsKey(explicit)) {
+        return explicit;
+      }
+      return live.keys.first;
+    }
+    if (explicit != null && explicit.isNotEmpty && isChatCapableOpenAiModel(explicit)) {
+      return explicit;
+    }
+    return credential.provider.defaultModel;
+  }
+
   /// The models [credential] may switch to, the one in use first: its
   /// road's live list once read, else its row.
-  List<String> modelChoices(OAuthCredential credential) => {
-    modelName(credential),
-    ...(_listOf(credential)?.keys ?? [credential.provider.defaultModel, ...optionsOf(credential).models]),
-  }.toList();
+  List<String> modelChoices(OAuthCredential credential) {
+    if (credential.provider == DirectProvider.openAiApi) {
+      final live = _openAiListFor(credential);
+      if (live != null) {
+        final selected = effectiveModel(credential);
+        return [
+          if (live.containsKey(selected)) selected,
+          for (final id in live.keys)
+            if (id != selected) id,
+        ];
+      }
+      return [effectiveModel(credential)];
+    }
+    return {
+      if (modelName(credential).isNotEmpty) modelName(credential),
+      ...(_listOf(credential)?.keys ??
+          [
+            if (credential.provider.defaultModel.isNotEmpty) credential.provider.defaultModel,
+            ...optionsOf(credential).models,
+          ]),
+    }.toList();
+  }
 
   /// The efforts [credential]'s model takes: what its live list says, else
   /// its road's row.
-  List<String> effortChoices(OAuthCredential credential) =>
-      _listOf(credential)?[modelName(credential)] ?? optionsOf(credential).efforts;
+  List<String> effortChoices(OAuthCredential credential) {
+    if (credential.provider == DirectProvider.openAiApi) {
+      final live = _openAiListFor(credential);
+      final model = effectiveModel(credential);
+      return live?[model] ?? optionsOf(credential).efforts;
+    }
+    return _listOf(credential)?[modelName(credential)] ?? optionsOf(credential).efforts;
+  }
 
   /// The model and effort of the provider in use, and what it may switch to.
   Map<String, Object?> _options() {
     final credential = _credentials[_agent];
     if (credential == null) return const {};
+    final efforts = effortChoices(credential);
+    final effort = chosenEffort(credential);
     return {
-      'model': modelName(credential),
+      'model': effectiveModel(credential),
       'models': modelChoices(credential),
-      'effort': chosenEffort(credential) ?? 'auto',
-      'efforts': effortChoices(credential),
+      'effort': effort != null && efforts.contains(effort) ? effort : 'auto',
+      'efforts': efforts,
+      if (credential.provider == DirectProvider.openAiApi) 'modelListState': openAiCatalogState,
     };
   }
 
@@ -1181,10 +1521,15 @@ class DirectAssistantService extends ChangeNotifier {
   /// notes the phone keeps.
   Map<String, Object?> _access() {
     final session = tools;
+    final appPlatform = _appAccessRefusal(requireGrant: false) == null ? _appAccessPlatform() : null;
+    final appAccess = appPlatform != null && _book.automation == true ? appPlatform : null;
     return {
       'automation': session.automation,
       'tools': permissionGroups(session),
       if (_memory != null) 'memories': _memory.count,
+      'appAccess': ?appAccess,
+      'appPlatform': ?appPlatform,
+      if (appPlatform != null) 'gmail': _gmailState(),
     };
   }
 
@@ -1235,7 +1580,14 @@ class DirectAssistantService extends ChangeNotifier {
         return select(body['agent']);
       case 'options':
         final provider = _agent;
+        final key = _key;
+        final openAiGen = _openAiAuthGeneration;
         if (provider != null) await listModels(provider);
+        if (key != _key ||
+            _agent != provider ||
+            (provider == DirectProvider.openAiApi && _openAiAuthGeneration != openAiGen)) {
+          return _refuse('assistant-changed');
+        }
         return _ok(null);
       case 'setOptions':
         return _setOptions(body);
@@ -1247,6 +1599,24 @@ class DirectAssistantService extends ChangeNotifier {
         return _cancel();
       case 'tools':
         return _ok(null, _access());
+      case 'storageOverview':
+        return _storageOverview();
+      case 'takeAppInput':
+        return _takeAppInput();
+      case 'pasteAppText':
+        return _pasteAppText();
+      case 'openApp':
+        return _openApp(body);
+      case 'runShortcut':
+        return _runShortcut(body);
+      case 'gmailConnect':
+        return _gmailConnect(body);
+      case 'gmailDisconnect':
+        return _gmailDisconnect(body);
+      case 'gmailInbox':
+        return _gmailInbox(body);
+      case 'gmailRead':
+        return _gmailRead(body);
       case 'setAutomation':
         return _setAutomation(body);
       case 'forgetAll':
@@ -1287,9 +1657,16 @@ class DirectAssistantService extends ChangeNotifier {
     if (_agent == null || on is! bool) return _invalid;
     _book.automation = on;
     _book.tools.clear();
+    _invalidateAppAccess();
     if (!on) {
       _picked = null;
-      if (_pending != null) _cancel(persist: false);
+      _clearStorage();
+      unawaited(_appInput.discardAppInput());
+      if (_pending != null || _queue.isNotEmpty || _tool != null) {
+        _cancel(persist: false);
+      } else {
+        _bump();
+      }
     }
     // Apply a withdrawal immediately and report a failed save. No
     // credential, keychain error or permission state leaks to a new chat.
@@ -1361,7 +1738,8 @@ class DirectAssistantService extends ChangeNotifier {
   }
 
   /// The words a conversation begins with, fixed at its first message: the
-  /// assistant's name then, and how to use the tools then on.
+  /// assistant's name then, and phone tool rules without promising tools
+  /// before explicit consent.
   String _frozenSystem() {
     final now = _clock();
     final name = _book.name;
@@ -1369,13 +1747,65 @@ class DirectAssistantService extends ChangeNotifier {
     return [
       "You are the person's assistant inside ZeroIDE Mobile, on their phone. Answer in the language they write in.",
       if (name.isNotEmpty) 'The person named you "$name"; use that name when you introduce yourself.',
-      'Keep replies short and plain: they may be read aloud. You can use the phone through tools; use one only when it helps.',
+      'Keep replies short and plain: they may be read aloud.',
+      if (offered.isNotEmpty)
+        'Use only the phone tools provided in this request, and only when they help; if no phone tools are provided, '
+            'phone access is off and you cannot access phone data or actions — tell the person they can allow phone access on this phone.'
+      else
+        "Phone access requires the person's permission on this phone. Use phone tools only if they are provided in this request; "
+            'when no phone tools are provided, do not claim to access phone data or actions and tell the person they can allow phone access on this phone.',
       if (offered.containsAll(const {'contact_pick', 'phone_dial'}))
         'To phone someone, first call contact_pick so the person chooses the contact, then phone_dial with the number '
             'it returned; the person confirms on screen.',
       'Local time when this conversation began: ${now.toIso8601String()} '
           '(UTC offset ${now.timeZoneOffset.inMinutes} minutes).',
     ].join(' ');
+  }
+
+  static const _storageSystemHint =
+      'When asked about phone storage, caches, or junk, call device_storage even if earlier messages said access was off; '
+      'it displays figures on this phone only and cannot inspect or clean other apps.';
+
+  static const _iosAppAccessSystemHint =
+      'Opening an app with app_open only launches it and does not read private chats or data inside other apps; '
+      'do not claim universal access to other apps. '
+      'In the + menu under App connections, the person can import selected text or a photo, run a named iOS Shortcut, '
+      'or—when publisher-configured and separately consented—preview recent Gmail headers or plain text locally; '
+      'nothing from those local previews is shared with you unless the person sends it.';
+
+  static const _androidAppAccessSystemHint =
+      'Opening an app with app_open only launches it and does not read private chats or data inside other apps; '
+      'do not claim universal access to other apps. '
+      'In the + menu under App connections, the person can bring selected text or a photo via Android Share or paste, '
+      'or—when publisher-configured and separately consented—preview recent Gmail headers or plain text locally; '
+      'nothing from those local previews is shared with you unless the person sends it.';
+
+  /// Keeps a conversation's frozen system prompt byte-for-byte as its prefix,
+  /// clarifies when a prompt frozen earlier predates a revocation or older
+  /// wording, and appends short dynamic notes only while their tools are
+  /// currently offered on an active phone.
+  String _systemFor(List<ToolSpec> offered) {
+    final frozen = _thread.system ??= _frozenSystem();
+    if (offered.isEmpty) {
+      final staleToolHint =
+          frozen.contains('You can use the phone through tools') ||
+          frozen.contains('contact_pick') ||
+          frozen.contains('device_storage') ||
+          frozen.contains('app_open');
+      return staleToolHint
+          ? '$frozen Phone access is currently off on this phone; no phone tools are available in this request.'
+          : frozen;
+    }
+    final hints = <String>[];
+    final offersStorage = offered.any((spec) => spec.wire == 'device_storage');
+    if (offersStorage && !frozen.contains('device_storage')) {
+      hints.add(_storageSystemHint);
+    }
+    final offersAppOpen = offered.any((spec) => spec.wire == 'app_open');
+    if (offersAppOpen && _appAccessRefusal() == null) {
+      hints.add(_phone.platform == TargetPlatform.iOS ? _iosAppAccessSystemHint : _androidAppAccessSystemHint);
+    }
+    return hints.isEmpty ? frozen : '$frozen ${hints.join(' ')}';
   }
 
   /// The page picks the model or effort of the conversation in use, from
@@ -1387,18 +1817,397 @@ class DirectAssistantService extends ChangeNotifier {
     final model = body['model'];
     final effort = body['effort'];
     if (model == null && effort == null ||
-        model != null && !modelChoices(credential).contains(model) ||
+        model != null && (model is! String || !modelChoices(credential).contains(model)) ||
         effort != null &&
-            effort != 'auto' &&
-            !effortChoices(credential.copyWith(model: model as String?)).contains(effort)) {
+            (effort is! String ||
+                effort != 'auto' &&
+                    !effortChoices(credential.copyWith(model: model as String?)).contains(effort))) {
       return _invalid;
     }
     await setOptions(provider, model: model as String?, effort: effort as String?);
     return _ok(null);
   }
 
+  void _clearStorage() {
+    _storageEpoch++;
+    _storage = null;
+  }
+
+  void _invalidateAppAccess() {
+    _appAccessEpoch++;
+    _activeGmailConnect = null;
+    _mail?.invalidate();
+  }
+
+  Future<bool> _resolveMailConfigured() async {
+    final mail = _mail;
+    if (mail == null) return _mailConfigured = false;
+    try {
+      return _mailConfigured = await mail.configured();
+    } catch (_) {
+      return _mailConfigured = false;
+    }
+  }
+
+  String _gmailState() {
+    final mail = _mail;
+    if (mail == null || !_mailConfigured) return 'unconfigured';
+    return mail.previewConnected ? 'connected' : 'off';
+  }
+
+  String? _appAccessPlatform() => switch (_phone.platform) {
+    TargetPlatform.iOS => 'ios',
+    TargetPlatform.android => 'android',
+    _ => null,
+  };
+
+  String? _appAccessRefusal({bool iosOnly = false, bool requireGrant = true}) {
+    final provider = _agent;
+    if (provider == null || !_credentials.containsKey(provider)) return 'assistant-unavailable';
+    if (requireGrant && _book.automation != true) return 'phone-access-off';
+    if (device == null || !pageOpen()) return 'app-access-unavailable';
+    final platform = _appAccessPlatform();
+    if (platform == null || (iosOnly && platform != 'ios')) return 'app-access-unavailable';
+    return null;
+  }
+
+  String? _appAccessStaleRefusal({
+    required String key,
+    required String scope,
+    required int epoch,
+    bool iosOnly = false,
+    bool requireGrant = true,
+  }) {
+    final refusal = _appAccessRefusal(iosOnly: iosOnly, requireGrant: requireGrant);
+    if (refusal != null) return refusal;
+    if (key != _key || scope != _scope || epoch != _appAccessEpoch) return 'assistant-changed';
+    return null;
+  }
+
+  String? _gmailEntryRefusal({required bool requireGrant}) {
+    final refusal = _appAccessRefusal(requireGrant: requireGrant);
+    if (refusal != null) {
+      if (device == null || !pageOpen()) _mail?.invalidate();
+      return refusal;
+    }
+    return null;
+  }
+
+  String? _gmailStaleRefusal({
+    required String key,
+    required String scope,
+    required int epoch,
+    required GmailSync mail,
+    required bool requireGrant,
+  }) {
+    final stale = _appAccessStaleRefusal(key: key, scope: scope, epoch: epoch, requireGrant: requireGrant);
+    if (stale != null) {
+      if (device == null || !pageOpen()) mail.invalidate();
+      return stale;
+    }
+    if (!identical(_mail, mail)) return 'assistant-changed';
+    return null;
+  }
+
+  bool _isGmailActionCurrent({
+    required String key,
+    required String scope,
+    required int epoch,
+    required GmailSync mail,
+    required bool requireGrant,
+  }) =>
+      identical(_mail, mail) &&
+      _mailConfigured &&
+      _appAccessStaleRefusal(key: key, scope: scope, epoch: epoch, requireGrant: requireGrant) == null;
+
+  static String _gmailError(Object error) => switch (error) {
+    OAuthError(code: 'no-client') => 'no-client',
+    OAuthError(code: 'cancelled') => 'cancelled',
+    _ => 'gmail-unavailable',
+  };
+
+  /// Explicit local-only Gmail read-only preview sign-in; never touches legacy
+  /// `mail_recent`, provider requests, chat history, or the paired PC.
+  Future<Reply> _gmailConnect(Map<String, dynamic> body) async {
+    final refusal = _gmailEntryRefusal(requireGrant: true);
+    if (refusal != null) return _refuse(refusal);
+    if (body.keys.any((k) => k != 'action' && k != 'key')) {
+      return _refuse('gmail-unavailable');
+    }
+    final mail = _mail;
+    if (mail == null) return _refuse('no-client');
+    if (_activeGmailConnect != null) return _refuse('gmail-unavailable');
+    final key = _key;
+    final scope = _scope;
+    final epoch = _appAccessEpoch;
+    final connectToken = Object();
+    _activeGmailConnect = connectToken;
+    try {
+      final configured = await _resolveMailConfigured();
+      final staleBefore = _gmailStaleRefusal(key: key, scope: scope, epoch: epoch, mail: mail, requireGrant: true);
+      if (staleBefore != null) return _refuse(staleBefore);
+      if (!configured) return _refuse('no-client');
+      await mail.connectGoogle(
+        current: () => _isGmailActionCurrent(key: key, scope: scope, epoch: epoch, mail: mail, requireGrant: true),
+      );
+      final staleAfter = _gmailStaleRefusal(key: key, scope: scope, epoch: epoch, mail: mail, requireGrant: true);
+      if (staleAfter != null) return _refuse(staleAfter);
+      if (!_mailConfigured) return _refuse('no-client');
+      return _ok(null, {'gmail': _gmailState()});
+    } catch (error) {
+      final stale = _gmailStaleRefusal(key: key, scope: scope, epoch: epoch, mail: mail, requireGrant: true);
+      if (stale != null) return _refuse(stale);
+      return _refuse(_gmailError(error));
+    } finally {
+      if (identical(_activeGmailConnect, connectToken)) _activeGmailConnect = null;
+    }
+  }
+
+  /// Disconnects local Gmail preview on the active signed-in mobile page,
+  /// allowed even when phone automation is off.
+  Future<Reply> _gmailDisconnect(Map<String, dynamic> body) async {
+    final refusal = _gmailEntryRefusal(requireGrant: false);
+    if (refusal != null) return _refuse(refusal);
+    if (body.keys.any((k) => k != 'action' && k != 'key')) {
+      return _refuse('gmail-unavailable');
+    }
+    final mail = _mail;
+    if (mail == null) return _refuse('no-client');
+    final key = _key;
+    final scope = _scope;
+    final epoch = _appAccessEpoch;
+    try {
+      final configured = await _resolveMailConfigured();
+      final staleBefore = _gmailStaleRefusal(key: key, scope: scope, epoch: epoch, mail: mail, requireGrant: false);
+      if (staleBefore != null) return _refuse(staleBefore);
+      if (!configured && !mail.previewConnected) return _refuse('no-client');
+      _activeGmailConnect = null;
+      await mail.disconnect();
+      final staleAfter = _gmailStaleRefusal(key: key, scope: scope, epoch: epoch, mail: mail, requireGrant: false);
+      if (staleAfter != null) return _refuse(staleAfter);
+      return _ok(null, {'gmail': _gmailState()});
+    } catch (error) {
+      final stale = _gmailStaleRefusal(key: key, scope: scope, epoch: epoch, mail: mail, requireGrant: false);
+      if (stale != null) return _refuse(stale);
+      return _refuse(_gmailError(error));
+    }
+  }
+
+  /// Lists latest INBOX headers for local preview only; never persists or
+  /// shares mail metadata with models, voice, logs, or the paired PC.
+  Future<Reply> _gmailInbox(Map<String, dynamic> body) async {
+    final refusal = _gmailEntryRefusal(requireGrant: true);
+    if (refusal != null) return _refuse(refusal);
+    if (body.keys.any((k) => k != 'action' && k != 'key')) {
+      return _refuse('gmail-unavailable');
+    }
+    final mail = _mail;
+    if (mail == null) return _refuse('no-client');
+    final key = _key;
+    final scope = _scope;
+    final epoch = _appAccessEpoch;
+    try {
+      final configured = await _resolveMailConfigured();
+      final staleBefore = _gmailStaleRefusal(key: key, scope: scope, epoch: epoch, mail: mail, requireGrant: true);
+      if (staleBefore != null) return _refuse(staleBefore);
+      if (!configured) return _refuse('no-client');
+      if (!mail.previewConnected) return _refuse('gmail-unavailable');
+      final rows = await mail.inbox(
+        current: () => _isGmailActionCurrent(key: key, scope: scope, epoch: epoch, mail: mail, requireGrant: true),
+      );
+      final staleAfter = _gmailStaleRefusal(key: key, scope: scope, epoch: epoch, mail: mail, requireGrant: true);
+      if (staleAfter != null) return _refuse(staleAfter);
+      if (!_mailConfigured || !mail.previewConnected) return _refuse('gmail-unavailable');
+      return _ok(null, {
+        'messages': [
+          for (final row in rows)
+            {
+              'id': row['id'] ?? '',
+              'from': row['from'] ?? '',
+              'subject': row['subject'] ?? '',
+              'date': row['date'] ?? '',
+            },
+        ],
+      });
+    } catch (error) {
+      final stale = _gmailStaleRefusal(key: key, scope: scope, epoch: epoch, mail: mail, requireGrant: true);
+      if (stale != null) return _refuse(stale);
+      return _refuse(_gmailError(error));
+    }
+  }
+
+  /// Reads one bounded plain-text preview for an id returned by the current
+  /// page's most recent `gmailInbox`; never persists or shares it.
+  Future<Reply> _gmailRead(Map<String, dynamic> body) async {
+    final refusal = _gmailEntryRefusal(requireGrant: true);
+    if (refusal != null) return _refuse(refusal);
+    if (body.keys.any((k) => k != 'action' && k != 'key' && k != 'id')) {
+      return _refuse('gmail-unavailable');
+    }
+    final rawId = body['id'];
+    if (!isValidGmailMessageId(rawId)) return _refuse('gmail-unavailable');
+    final id = rawId as String;
+    final mail = _mail;
+    if (mail == null) return _refuse('no-client');
+    final key = _key;
+    final scope = _scope;
+    final epoch = _appAccessEpoch;
+    try {
+      final configured = await _resolveMailConfigured();
+      final staleBefore = _gmailStaleRefusal(key: key, scope: scope, epoch: epoch, mail: mail, requireGrant: true);
+      if (staleBefore != null) return _refuse(staleBefore);
+      if (!configured) return _refuse('no-client');
+      if (!mail.previewConnected) return _refuse('gmail-unavailable');
+      final text = await mail.readText(
+        id,
+        current: () => _isGmailActionCurrent(key: key, scope: scope, epoch: epoch, mail: mail, requireGrant: true),
+      );
+      final staleAfter = _gmailStaleRefusal(key: key, scope: scope, epoch: epoch, mail: mail, requireGrant: true);
+      if (staleAfter != null) return _refuse(staleAfter);
+      if (!_mailConfigured || !mail.previewConnected || text.trim().isEmpty) return _refuse('gmail-unavailable');
+      return _ok(null, {'text': text});
+    } catch (error) {
+      final stale = _gmailStaleRefusal(key: key, scope: scope, epoch: epoch, mail: mail, requireGrant: true);
+      if (stale != null) return _refuse(stale);
+      return _refuse(_gmailError(error));
+    }
+  }
+
+  /// Takes one validated text or JPEG payload handed in from another app via
+  /// the native assistant channel; never sends to a model or persists it.
+  Future<Reply> _takeAppInput() async {
+    final refusal = _appAccessRefusal();
+    if (refusal != null) return _refuse(refusal);
+    final key = _key;
+    final scope = _scope;
+    final epoch = _appAccessEpoch;
+    final raw = await _appInput.takeAppInput();
+    final stale = _appAccessStaleRefusal(key: key, scope: scope, epoch: epoch);
+    if (stale != null) return _refuse(stale);
+    final valid = validateAppInputPayload(raw);
+    if (valid == null) return _refuse('app-input-unavailable');
+    return valid.text != null ? _ok(null, {'text': valid.text}) : _ok(null, {'photo': valid.photo});
+  }
+
+  /// Reads bounded text from the system clipboard on explicit tap; never
+  /// auto-sends, persists, or shares with a model or paired PC.
+  Future<Reply> _pasteAppText() async {
+    final refusal = _appAccessRefusal();
+    if (refusal != null) return _refuse(refusal);
+    final key = _key;
+    final scope = _scope;
+    final epoch = _appAccessEpoch;
+    String? raw;
+    try {
+      raw = await _phone.clipboardRead();
+    } catch (_) {
+      raw = null;
+    }
+    final stale = _appAccessStaleRefusal(key: key, scope: scope, epoch: epoch);
+    if (stale != null) return _refuse(stale);
+    final text = validateAppInputText(raw);
+    if (text == null) return _refuse('app-input-unavailable');
+    return _ok(null, {'text': text});
+  }
+
+  /// Opens one app from the fixed catalog with no implicit query or arbitrary
+  /// URL, rechecking authorization and active page before website fallback.
+  Future<Reply> _openApp(Map<String, dynamic> body) async {
+    final refusal = _appAccessRefusal();
+    if (refusal != null) return _refuse(refusal);
+    final id = body['app'];
+    if (id is! String || body.keys.any((k) => k != 'action' && k != 'key' && k != 'app')) {
+      return _refuse('app-access-unavailable');
+    }
+    final app = appById(id);
+    if (app == null) return _refuse('app-access-unavailable');
+    final iosOnly = app.id == 'shortcuts';
+    if (iosOnly && _phone.platform != TargetPlatform.iOS) return _refuse('app-access-unavailable');
+    final key = _key;
+    final scope = _scope;
+    final epoch = _appAccessEpoch;
+    final launch = app.launch(null);
+    final opened = await launch.open(
+      _phone.launch,
+      allow: () => _appAccessStaleRefusal(key: key, scope: scope, epoch: epoch, iosOnly: iosOnly) == null,
+    );
+    final stale = _appAccessStaleRefusal(key: key, scope: scope, epoch: epoch, iosOnly: iosOnly);
+    if (stale != null) return _refuse(stale);
+    if (opened == null) return _refuse('app-access-unavailable');
+    return _ok(null, {'opened': true, 'web': opened == launch.web});
+  }
+
+  /// Launches one exact iOS Shortcut by name with no extra input and no
+  /// browser fallback.
+  Future<Reply> _runShortcut(Map<String, dynamic> body) async {
+    final refusal = _appAccessRefusal(iosOnly: true);
+    if (refusal != null) return _refuse(refusal);
+    if (body.keys.any((k) => k != 'action' && k != 'key' && k != 'name')) {
+      return _refuse('app-access-unavailable');
+    }
+    final name = validateShortcutName(body['name']);
+    if (name == null) return _refuse('app-access-unavailable');
+    final key = _key;
+    final scope = _scope;
+    final epoch = _appAccessEpoch;
+    final launch = shortcutLaunch(name, null);
+    var opened = false;
+    try {
+      opened = await _phone.launch(launch.app);
+    } catch (_) {
+      opened = false;
+    }
+    final stale = _appAccessStaleRefusal(key: key, scope: scope, epoch: epoch, iosOnly: true);
+    if (stale != null) return _refuse(stale);
+    if (!opened) return _refuse('app-access-unavailable');
+    return _ok(null, {'opened': true});
+  }
+
+  String? _storageRefusal() {
+    final provider = _agent;
+    if (provider == null || !_credentials.containsKey(provider)) return 'assistant-unavailable';
+    final spec = toolByWire('device_storage');
+    if (spec == null || device == null || !pageOpen()) return 'storage-unavailable';
+    final session = tools;
+    if (!session.isOn(spec)) return 'phone-access-off';
+    if (!session.isAvailable(spec)) return 'storage-unavailable';
+    return null;
+  }
+
+  /// Reads validated local storage figures for manual on-screen display under
+  /// the same authorization and active-page guards as `device_storage`; never
+  /// sends values to a model or persists them.
+  Future<Reply> _storageOverview() async {
+    final refusal = _storageRefusal();
+    if (refusal != null) {
+      _clearStorage();
+      return _refuse(refusal);
+    }
+    final key = _key;
+    final scope = _scope;
+    final epoch = _storageEpoch;
+    final overview = AssistantNative.validateStorageOverview(await _phone.native.storageOverview());
+    if (key != _key || scope != _scope) return _refuse('assistant-changed');
+    final afterRefusal = _storageRefusal();
+    if (afterRefusal != null) {
+      _clearStorage();
+      return _refuse(afterRefusal);
+    }
+    if (epoch != _storageEpoch) return _refuse('assistant-changed');
+    if (overview == null) {
+      _clearStorage();
+      return _refuse('storage-unavailable');
+    }
+    final clean = Map<String, int>.unmodifiable(overview);
+    _storage = clean;
+    _bump();
+    return _ok(null, {'storage': Map<String, int>.of(clean)});
+  }
+
   void _stopRun() {
     _run++;
+    _clearStorage();
+    _invalidateAppAccess();
     _abort?.cancel();
     _abort = null;
   }
@@ -1412,15 +2221,7 @@ class DirectAssistantService extends ChangeNotifier {
 
   static final _control = RegExp(r'[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]');
 
-  static bool _isJpeg(String photo) {
-    if (photo.length > maxPhotoBase64) return false;
-    try {
-      final bytes = base64Decode(photo);
-      return bytes.length > 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF;
-    } on FormatException {
-      return false;
-    }
-  }
+  static bool _isJpeg(String photo) => isValidJpegBase64(photo);
 
   Future<Reply> _send(Map<String, dynamic> body) async {
     final provider = _agent;
@@ -1436,6 +2237,8 @@ class DirectAssistantService extends ChangeNotifier {
     // A new message passes over a card still waiting: the model hears it
     // was not confirmed.
     if (_pending != null) _closeTools(cancelled);
+    _clearStorage();
+    _invalidateAppAccess();
     _key = _token();
     // Turn 1 fixes the conversation's words; it joins the kept list.
     _thread.system ??= _frozenSystem();
@@ -1470,6 +2273,8 @@ class DirectAssistantService extends ChangeNotifier {
       await (_changed ??= Completer<void>()).future.timeout(Duration(milliseconds: wait), onTimeout: () {});
     }
     _served = _version;
+    if (_storage != null && _storageRefusal() != null) _clearStorage();
+    final storage = _storage;
     final from = after < 0 || after > _log.length ? 0 : after;
     final pending = _pending;
     return _ok({
@@ -1480,6 +2285,7 @@ class DirectAssistantService extends ChangeNotifier {
       'next': _log.length,
       'skipped': false,
       'tool': ?_tool,
+      if (storage != null) 'storage': Map<String, int>.of(storage),
       if (pending != null)
         'pendingAction': {
           'actionId': pending.actionId,
@@ -1533,25 +2339,48 @@ class DirectAssistantService extends ChangeNotifier {
   }
 
   Future<OAuthCredential?> _usable(DirectProvider provider, {bool force = false}) async {
+    final epoch = _authEpoch[provider] ?? 0;
     final credential = _credentials[provider];
     if (credential == null) return null;
-    if (credential.refreshToken == null || (!force && !credential.expiresSoon(_now))) return credential;
+    if (!credential.canRefresh || (!force && !credential.expiresSoon(_now))) return credential;
     final fresh = await _gate.refresh(credential, flows.refresh);
-    await connect(fresh);
+    if ((_authEpoch[provider] ?? 0) != epoch) return null;
+    final current = _credentials[provider];
+    if (identical(current, fresh)) return fresh;
+    if (!identical(current, credential)) return null;
+    await _store.save(fresh);
+    if ((_authEpoch[provider] ?? 0) != epoch) return null;
+    if (provider == DirectProvider.openAiApi && fresh.accountId != credential.accountId) {
+      _resetOpenAiCatalog();
+    }
+    _credentials = {..._credentials, provider: fresh};
+    notifyListeners();
     return fresh;
   }
 
+  OAuthCredential _resolvedCredential(OAuthCredential credential) {
+    if (credential.provider != DirectProvider.openAiApi) return credential;
+    final model = effectiveModel(credential);
+    final efforts = effortChoices(credential);
+    final chosen = chosenEffort(credential);
+    final clearEffort = chosen != null && !efforts.contains(chosen);
+    if (model == credential.modelOrDefault && !clearEffort) return credential;
+    return credential.copyWith(model: model, effort: clearEffort ? 'auto' : null);
+  }
+
   Future<LlmReply> _ask(int run, DirectProvider provider, {bool refreshed = false}) async {
+    final epoch = _authEpoch[provider] ?? 0;
     final credential = await _usable(provider, force: refreshed);
     if (credential == null) throw const LlmError(0, 'signed-out');
     final abort = _abort = StreamAbort();
     if (run != _run) abort.cancel();
+    final offered = tools.offered();
     try {
       return await _client.complete(
-        credential: credential,
-        system: _thread.system ??= _frozenSystem(),
+        credential: _resolvedCredential(credential),
+        system: _systemFor(offered),
         turns: List.of(_history),
-        tools: tools.offered(),
+        tools: offered,
         onText: (text) {
           if (run != _run) return;
           _live += text;
@@ -1561,7 +2390,12 @@ class DirectAssistantService extends ChangeNotifier {
       );
     } on LlmError catch (error) {
       // An access token the provider refused is refreshed once.
-      if (error.status == 401 && !refreshed && credential.refreshToken != null && _live.isEmpty) {
+      if (error.status == 401 &&
+          !refreshed &&
+          credential.canRefresh &&
+          (_authEpoch[provider] ?? 0) == epoch &&
+          identical(_credentials[provider], credential) &&
+          _live.isEmpty) {
         return _ask(run, provider, refreshed: true);
       }
       rethrow;
@@ -1659,6 +2493,10 @@ class DirectAssistantService extends ChangeNotifier {
       }
       if (run != _run) return;
       _tool = null;
+      if (card != null && spec != null && (!tools.isOn(spec) || !tools.isAvailable(spec))) {
+        refusal = ToolAuthorizationError(spec.wire).message;
+        card = null;
+      }
       if (refusal != null || spec == null) {
         _queue.removeAt(0);
         _results.add(ToolResult(call, refusal ?? '', error: true));
@@ -1690,6 +2528,7 @@ class DirectAssistantService extends ChangeNotifier {
     if (!session.isOn(spec) || !session.isAvailable(spec)) {
       return ToolResult(call, ToolAuthorizationError(spec.wire).message, error: true);
     }
+    final storageEpoch = _storageEpoch;
     _tool = spec.wire;
     _bump();
     ToolOutput? output;
@@ -1702,19 +2541,29 @@ class DirectAssistantService extends ChangeNotifier {
     // A run cancelled or replaced meanwhile leaves the new one's state alone.
     if (run != _run) return ToolResult(call, 'Not run: the conversation moved on.', error: true);
     _tool = null;
+    final storage = output?.storage;
+    if (storage != null) {
+      final validated = AssistantNative.validateStorageOverview(storage);
+      final refusal = _storageRefusal();
+      if (validated == null || storageEpoch != _storageEpoch || refusal != null) {
+        _clearStorage();
+        _bump();
+        return ToolResult(
+          call,
+          refusal == 'phone-access-off'
+              ? ToolAuthorizationError(spec.wire).message
+              : 'The phone cannot do this right now.',
+          error: true,
+        );
+      }
+      _storage = Map<String, int>.unmodifiable(validated);
+    } else if (spec.wire == 'device_storage') {
+      _clearStorage();
+    }
     _bump();
     return output == null
         ? ToolResult(call, failure ?? '', error: true)
         : ToolResult(call, output.text, photo: output.photo);
-  }
-
-  /// A v4 UUID, as the PC checks a request id.
-  String _uuid() {
-    final bytes = [for (var i = 0; i < 16; i++) _random.nextInt(256)];
-    bytes[6] = (bytes[6] & 0x0f) | 0x40;
-    bytes[8] = (bytes[8] & 0x3f) | 0x80;
-    final hex = [for (final byte in bytes) byte.toRadixString(16).padLeft(2, '0')].join();
-    return '${hex.substring(0, 8)}-${hex.substring(8, 12)}-${hex.substring(12, 16)}-${hex.substring(16, 20)}-${hex.substring(20)}';
   }
 
   @override
@@ -1724,25 +2573,43 @@ class DirectAssistantService extends ChangeNotifier {
   }
 }
 
-/// What one run's tools reach: the service's page, stores and PC, and the
-/// run it belongs to, so a busy phone is retried only while it lasts.
+/// What one run's tools reach: the service's page and stores, and the run it
+/// belongs to, so a busy phone is retried only while it lasts.
 class _Runtime implements ToolRuntime {
-  _Runtime(this._service, this._run);
+  _Runtime(this._service, this._run)
+    : _appAccessEpoch = _service._appAccessEpoch,
+      _device = _service.device;
 
   final DirectAssistantService _service;
   final int _run;
+  final int _appAccessEpoch;
+  final OnDevice? _device;
+
+  @override
+  bool get allowed {
+    final provider = _service._agent;
+    return _run == _service._run &&
+        _appAccessEpoch == _service._appAccessEpoch &&
+        provider != null &&
+        _service._credentials.containsKey(provider) &&
+        _service._book.automation == true &&
+        _device != null &&
+        identical(_service.device, _device) &&
+        _service.pageOpen();
+  }
 
   @override
   Future<Reply> device(DeviceAction action, Map<String, dynamic> body) async {
-    final device = _service.device;
-    if (device == null) return (status: 503, value: null);
+    if (!allowed) return (status: 503, value: null);
+    final device = _device!;
     try {
       // The phone runs one action at a time: a reply read aloud holds it,
       // a dial pressed during it included. A refusal with a reason is final:
       // only a plain 409, busy, is tried again.
       for (var tries = 0; ; tries++) {
+        if (!allowed) return (status: 503, value: null);
         final reply = await device(action, body);
-        if (reply.status != 409 || reply.value != null || _run != _service._run || tries >= 60) return reply;
+        if (reply.status != 409 || reply.value != null || !allowed || tries >= 60) return reply;
         await Future<void>.delayed(_service.busyRetry);
       }
     } catch (_) {
@@ -1763,17 +2630,6 @@ class _Runtime implements ToolRuntime {
   SafeHttp get web => _service._web;
 
   @override
-  Future<Reply> pc(String method, String path, Map<String, dynamic>? body) async {
-    final send = _service.pc;
-    if (send == null || !_service.pcPaired()) return (status: 0, value: null);
-    try {
-      return await send(method, path, body);
-    } catch (_) {
-      return (status: 0, value: null);
-    }
-  }
-
-  @override
   DateTime now() => _service._clock();
 
   @override
@@ -1781,7 +2637,4 @@ class _Runtime implements ToolRuntime {
 
   @override
   set picked(({String? name, String number})? value) => _service._picked = value;
-
-  @override
-  String requestId() => _service._uuid();
 }

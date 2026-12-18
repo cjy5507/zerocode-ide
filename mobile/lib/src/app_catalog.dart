@@ -6,6 +6,8 @@ class AppEntry {
     required this.category,
     required this.schemeTemplate,
     required this.webFallbackTemplate,
+    this.homeScheme,
+    this.homeWebFallback,
   });
 
   final String id;
@@ -15,10 +17,21 @@ class AppEntry {
   /// An https page that serves when the app is not installed.
   final String webFallbackTemplate;
 
+  /// Fixed app and https addresses used when opening the app with no query.
+  final String? homeScheme;
+  final String? homeWebFallback;
+
   String get labelKey => 'app.$id';
 
   AppLaunch launch(String? query) {
-    String fill(String template) => template.replaceAll('{q}', Uri.encodeComponent(query?.trim() ?? ''));
+    final trimmed = query?.trim() ?? '';
+    if (trimmed.isEmpty && (homeScheme != null || homeWebFallback != null)) {
+      return AppLaunch(
+        Uri.parse(homeScheme ?? schemeTemplate),
+        web: Uri.parse(homeWebFallback ?? webFallbackTemplate),
+      );
+    }
+    String fill(String template) => template.replaceAll('{q}', Uri.encodeComponent(trimmed));
     return AppLaunch(Uri.parse(fill(schemeTemplate)), web: Uri.parse(fill(webFallbackTemplate)));
   }
 }
@@ -50,18 +63,24 @@ const appCatalog = <AppEntry>[
     category: 'maps',
     schemeTemplate: 'nmap://search?query={q}&appname=dev.zerocode.mobile',
     webFallbackTemplate: 'https://map.naver.com/p/search/{q}',
+    homeScheme: 'nmap://',
+    homeWebFallback: 'https://map.naver.com/',
   ),
   AppEntry(
     id: 'kakaomap',
     category: 'maps',
     schemeTemplate: 'kakaomap://search?q={q}',
     webFallbackTemplate: 'https://map.kakao.com/?q={q}',
+    homeScheme: 'kakaomap://',
+    homeWebFallback: 'https://map.kakao.com/',
   ),
   AppEntry(
     id: 'applemaps',
     category: 'maps',
     schemeTemplate: 'maps://?q={q}',
     webFallbackTemplate: 'https://maps.apple.com/?q={q}',
+    homeScheme: 'maps://',
+    homeWebFallback: 'https://maps.apple.com/',
   ),
   AppEntry(
     id: 'kakaotalk',
@@ -80,12 +99,62 @@ const appCatalog = <AppEntry>[
     category: 'media',
     schemeTemplate: 'youtube://results?search_query={q}',
     webFallbackTemplate: 'https://www.youtube.com/results?search_query={q}',
+    homeScheme: 'youtube://',
+    homeWebFallback: 'https://www.youtube.com/',
   ),
   AppEntry(
     id: 'spotify',
     category: 'media',
     schemeTemplate: 'spotify:search:{q}',
     webFallbackTemplate: 'https://open.spotify.com/search/{q}',
+    homeScheme: 'spotify://',
+    homeWebFallback: 'https://open.spotify.com/',
+  ),
+  AppEntry(
+    id: 'gmail',
+    category: 'mail',
+    schemeTemplate: 'googlegmail://',
+    webFallbackTemplate: 'https://mail.google.com/',
+  ),
+  AppEntry(
+    id: 'googlemaps',
+    category: 'maps',
+    schemeTemplate: 'comgooglemaps://?q={q}',
+    webFallbackTemplate: 'https://maps.google.com/?q={q}',
+    homeScheme: 'comgooglemaps://',
+    homeWebFallback: 'https://maps.google.com/',
+  ),
+  AppEntry(
+    id: 'whatsapp',
+    category: 'chat',
+    schemeTemplate: 'whatsapp://',
+    webFallbackTemplate: 'https://www.whatsapp.com/',
+  ),
+  AppEntry(
+    id: 'telegram',
+    category: 'chat',
+    schemeTemplate: 'tg://',
+    webFallbackTemplate: 'https://web.telegram.org/',
+  ),
+  AppEntry(
+    id: 'instagram',
+    category: 'media',
+    schemeTemplate: 'instagram://',
+    webFallbackTemplate: 'https://www.instagram.com/',
+  ),
+  AppEntry(
+    id: 'naver',
+    category: 'tools',
+    schemeTemplate: 'naversearchapp://keywordsearch?query={q}&version=1',
+    webFallbackTemplate: 'https://search.naver.com/search.naver?query={q}',
+    homeScheme: 'naversearchapp://',
+    homeWebFallback: 'https://www.naver.com/',
+  ),
+  AppEntry(
+    id: 'netflix',
+    category: 'media',
+    schemeTemplate: 'nflx://',
+    webFallbackTemplate: 'https://www.netflix.com/',
   ),
 ];
 
@@ -102,10 +171,16 @@ class AppLaunch {
   final Uri? web;
 
   /// The address that opened, or null when neither did.
-  Future<Uri?> open(Launcher launch) async {
+  /// When [allow] is given, stops before trying the app or its website
+  /// fallback if authorization or the active page was lost.
+  Future<Uri?> open(Launcher launch, {bool Function()? allow}) async {
+    if (allow != null && !allow()) return null;
     if (await _try(launch, app)) return app;
+    if (allow != null && !allow()) return null;
     final web = this.web;
-    if (web != null && web.scheme == 'https' && await _try(launch, web)) return web;
+    if (web != null && web.scheme == 'https' && web.host.isNotEmpty && web.userInfo.isEmpty && await _try(launch, web)) {
+      return web;
+    }
     return null;
   }
 

@@ -30,6 +30,10 @@ enum DeviceAction {
   camera,
   location,
 
+  /// Opens one verified public HTTPS answer link natively after explicit
+  /// confirmation. Accepts only `{url: String}` and returns only a status.
+  openLink,
+
   /// A light tap the person feels: `selection` or `light`. It runs beside
   /// whatever action is in flight.
   haptic,
@@ -162,6 +166,7 @@ class PhoneBridge {
         (action == null && !allowedRequests.contains((method, path))) ||
         (method == 'GET' && body != null) ||
         (body != null && body is! Map<String, dynamic>) ||
+        (action == DeviceAction.openLink && !_isOpenLinkBody(body)) ||
         (body != null && !bodyFits((method, path), body, utf8.encode(jsonEncode(body)).length)) ||
         _inFlight.length >= maxInFlight) {
       _answer(id, 0, null);
@@ -209,7 +214,7 @@ class PhoneBridge {
     if (_listening == id) _listening = null;
     if (_closed || !_inFlight.remove(id)) return;
     if (action != null || local != null) {
-      _answer(id, reply?.status ?? 0, reply?.value);
+      _answer(id, reply?.status ?? 0, action == DeviceAction.openLink ? null : reply?.value);
       return;
     }
     _onOutcome?.call(failure);
@@ -231,6 +236,9 @@ class PhoneBridge {
     if (_closed || !const {'list', 'assistant', 'new'}.contains(tab)) return;
     _run('typeof window.zeroideShow==="function"&&window.zeroideShow("$tab");').catchError((Object _) {});
   }
+
+  static bool _isOpenLinkBody(Object? body) =>
+      body is Map<String, dynamic> && body.length == 1 && body['url'] is String;
 
   void _answer(int id, int status, Object? value) {
     if (_closed) return;

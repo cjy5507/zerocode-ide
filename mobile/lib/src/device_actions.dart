@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:ui' show PlatformDispatcher;
 
 import 'package:device_calendar_plus/device_calendar_plus.dart';
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:flutter/services.dart' show HapticFeedback;
 import 'package:flutter_image_compress/flutter_image_compress.dart';
 import 'package:flutter_native_contact_picker/flutter_native_contact_picker.dart';
@@ -13,6 +14,7 @@ import 'package:phone_numbers_parser/phone_numbers_parser.dart';
 import 'package:speech_to_text/speech_to_text.dart';
 import 'package:url_launcher/url_launcher.dart';
 
+import 'answer_link.dart';
 import 'bridge.dart';
 import 'protocol.dart';
 
@@ -38,7 +40,7 @@ String? internationalNumber(String number, String? region) {
 /// The recognizer is a process singleton. It installs status listeners only
 /// on its first initialize(). A page loses its pending result on disposal.
 class _Dictation {
-  static final speech = SpeechToText();
+  static SpeechToText speech = SpeechToText();
   static Completer<String?>? pending;
   static const maxUtterance = Duration(seconds: 30);
 
@@ -47,10 +49,20 @@ class _Dictation {
     if (request != null && !request.isCompleted) request.complete(words);
   }
 
-  static Future<String?> listen(void Function(String)? preview) async {
+  static Future<String?> listen(
+    void Function(String)? preview, {
+    required bool allowPrompt,
+    required void Function() onPrompted,
+  }) async {
     if (pending != null) return null;
     final request = pending = Completer<String?>();
     try {
+      var permitted = await speech.hasPermission;
+      if (request.isCompleted) return null;
+      if (!permitted) {
+        if (!allowPrompt || speech.isAvailable) return null;
+        onPrompted();
+      }
       final ok = await speech.initialize(
         onError: (_) => finish(null),
         onStatus: (status) {
@@ -59,6 +71,10 @@ class _Dictation {
         options: [SpeechToText.androidNoBluetooth],
       );
       if (!ok || request.isCompleted) return null;
+      if (!permitted) {
+        permitted = await speech.hasPermission;
+        if (!permitted || request.isCompleted) return null;
+      }
       await speech.listen(
         onResult: (result) {
           if (request.isCompleted || pending != request) return;
@@ -91,28 +107,93 @@ class _Dictation {
   }
 }
 
-/// Native-only actions for the current local page. Never forwards a recording,
-/// the contact list or calendar metadata to the PC. Sending text is a
-/// separate action through the paired bridge.
+/// Shares one in-process full-access calendar prompt decision across every
+/// calendar tool on the phone. Rechecks OS status on every call so enabling
+/// access in Settings recovers, guards concurrent first calls, and avoids
+/// prompting again in the same session after a refusal.
+class CalendarPermissionGate {
+  CalendarPermissionGate();
+
+  /// Process-wide gate shared by installed-app calendar callers.
+  static final CalendarPermissionGate shared = CalendarPermissionGate();
+
+  bool _prompted = false;
+  Future<bool>? _pending;
+
+  Future<bool> ensureFullAccess(DeviceCalendar calendar) {
+    final pending = _pending;
+    if (pending != null) return pending;
+    late final Future<bool> check;
+    check = _check(calendar).whenComplete(() {
+      if (identical(_pending, check)) _pending = null;
+    });
+    return _pending = check;
+  }
+
+  Future<bool> _check(DeviceCalendar calendar) async {
+    var access = await calendar.hasPermissions();
+    if (access == CalendarPermissionStatus.granted) return true;
+    if ((access == CalendarPermissionStatus.notDetermined || access == CalendarPermissionStatus.writeOnly) &&
+        !_prompted) {
+      _prompted = true;
+      access = await calendar.requestPermissions();
+    }
+    return access == CalendarPermissionStatus.granted;
+  }
+}
+
+/// Native actions on the phone for the current local page. Returns only narrow
+/// results (recognized text, one picked contact, event titles and times, a
+/// metadata-stripped photo, coarse coordinates) to the local caller; never
+/// reads raw audio recordings or the full contact list, and does not send data
+/// over the network or to a paired PC itself.
 class DeviceActions {
-  DeviceActions({this.previewSpeech});
+  DeviceActions({
+    this.previewSpeech,
+    @visibleForTesting DeviceCalendar? calendar,
+    @visibleForTesting CalendarPermissionGate? calendarAccess,
+    OpenAnswerLink? openAnswerLink,
+  }) : _calendar = calendar,
+       _calendarAccess =
+           calendarAccess ?? (calendar == null ? CalendarPermissionGate.shared : CalendarPermissionGate()),
+       _openAnswerLink = openAnswerLink;
+
   final void Function(String)? previewSpeech;
+  final DeviceCalendar? _calendar;
+  final CalendarPermissionGate _calendarAccess;
+  final OpenAnswerLink? _openAnswerLink;
 
   FlutterTts? _speaker;
   String? _voice;
   String? _number;
   bool _disposed = false;
   bool _busy = false;
+  bool _openingLink = false;
   int _generation = 0;
+  // Location and speech are prompted at most once per page session after a
+  // refusal: Android folds a soft denial back into an askable status.
+  bool _locationPrompted = false;
+  bool _speechPrompted = false;
   // Completes once the action in flight has let go of [_busy].
   Future<void> _released = Future.value();
+  // Completes once an in-flight answer-link confirmation has let go.
+  Future<void> _linkReleased = Future.value();
+  // Signals an in-flight answer-link confirmation to dismiss without opening.
+  Completer<void>? _linkCancelled;
   // The system voice being set up, shared by whoever needs it meanwhile.
   Future<void>? _settingUp;
   // Ends a piece read aloud when it is stopped: iOS never answers a speak it
   // was told to stop.
   Completer<Object?>? _silenced;
 
+  @visibleForTesting
+  static void setSpeechForTest(SpeechToText speech) {
+    _Dictation.speech = speech;
+    _Dictation.pending = null;
+  }
+
   static const _unavailable = (status: 503, value: null);
+  static const _badRequest = (status: 400, value: null);
   static const _cancelled = (status: 204, value: null);
   static const _ok = (status: 200, value: null);
   static const _photoEdge = 1024.0;
@@ -159,9 +240,15 @@ class DeviceActions {
     if (silenced != null && !silenced.isCompleted) silenced.complete();
   }
 
+  void _cancelLink() {
+    final pending = _linkCancelled;
+    if (pending != null && !pending.isCompleted) pending.complete();
+  }
+
   Future<void> cancel() async {
     _generation++;
     _number = null;
+    _cancelLink();
     await stopAudio();
   }
 
@@ -175,7 +262,7 @@ class DeviceActions {
     if (action == DeviceAction.cancel) {
       await cancel();
       // The page sends its next action as soon as it hears this one.
-      await _released;
+      await Future.wait<void>([_released, _linkReleased]);
       return _ok;
     }
     if (action == DeviceAction.finish) {
@@ -189,6 +276,9 @@ class DeviceActions {
       await feel();
       return _ok;
     }
+    if (action == DeviceAction.openLink) {
+      return _runOpenLink(body);
+    }
     if (_busy) return (status: 409, value: null);
     _busy = true;
     final released = Completer<void>();
@@ -197,18 +287,56 @@ class DeviceActions {
     try {
       final reply = await _handle(action, body, issued);
       return issued == _generation ? reply : _cancelled;
+    } on Exception {
+      return issued == _generation ? _unavailable : _cancelled;
     } finally {
       _busy = false;
       released.complete();
     }
   }
 
+  Future<Reply> _runOpenLink(Map<String, dynamic> body) async {
+    if (body.length != 1) return _badRequest;
+    final link = parseAnswerLink(body['url']);
+    if (link == null) return _badRequest;
+    if (_openingLink) return (status: 409, value: null);
+    final opener = _openAnswerLink;
+    if (opener == null) return _unavailable;
+
+    _openingLink = true;
+    final released = Completer<void>();
+    _linkReleased = released.future;
+    final cancelled = _linkCancelled = Completer<void>();
+    final issued = _generation;
+    try {
+      final outcome = await opener(link, cancelled: cancelled.future);
+      if (issued != _generation || _disposed) return _cancelled;
+      return switch (outcome) {
+        AnswerLinkOutcome.opened => _ok,
+        AnswerLinkOutcome.cancelled => _cancelled,
+        AnswerLinkOutcome.failed => _unavailable,
+      };
+    } on Exception {
+      return issued == _generation && !_disposed ? _unavailable : _cancelled;
+    } finally {
+      if (identical(_linkCancelled, cancelled)) _linkCancelled = null;
+      _openingLink = false;
+      released.complete();
+    }
+  }
+
+  DeviceCalendar get _deviceCalendar => _calendar ?? DeviceCalendar.instance;
+
   Future<Reply> _handle(DeviceAction action, Map<String, dynamic> body, int issued) async {
     switch (action) {
       case DeviceAction.listen:
         await _speaker?.stop();
         if (issued != _generation) return _cancelled;
-        final words = (await _Dictation.listen(previewSpeech))?.trim();
+        final words = (await _Dictation.listen(
+          previewSpeech,
+          allowPrompt: !_speechPrompted,
+          onPrompted: () => _speechPrompted = true,
+        ))?.trim();
         if (words == null || words.isEmpty) return _unavailable;
         return (status: 200, value: {'text': words});
       case DeviceAction.speak:
@@ -249,9 +377,10 @@ class DeviceActions {
         );
         return opened ? _ok : _unavailable;
       case DeviceAction.today:
-        final calendar = DeviceCalendar.instance;
-        final access = await calendar.requestPermissions();
-        if (access != CalendarPermissionStatus.granted || issued != _generation) return _unavailable;
+        final calendar = _deviceCalendar;
+        final granted = await _calendarAccess.ensureFullAccess(calendar);
+        if (issued != _generation) return _cancelled;
+        if (!granted) return _unavailable;
         final now = DateTime.now();
         final start = DateTime(now.year, now.month, now.day);
         final end = DateTime(now.year, now.month, now.day + 1);
@@ -264,7 +393,16 @@ class DeviceActions {
           ],
         );
       case DeviceAction.addEvent:
-        await DeviceCalendar.instance.showCreateEventModal(title: body['title'] as String?);
+        final calendar = _deviceCalendar;
+        final title = body['title'] as String?;
+        try {
+          await calendar.showCreateEventModal(title: title);
+        } on DeviceCalendarException catch (error) {
+          if (error.errorCode != DeviceCalendarError.permissionDenied) return _unavailable;
+          if (!await _calendarAccess.ensureFullAccess(calendar)) return _unavailable;
+          if (issued != _generation) return _cancelled;
+          await calendar.showCreateEventModal(title: title);
+        }
         return _ok;
       case DeviceAction.photo:
       case DeviceAction.camera:
@@ -287,9 +425,12 @@ class DeviceActions {
         return (status: 200, value: base64Encode(bytes));
       case DeviceAction.location:
         var permission = await Geolocator.checkPermission();
-        if (permission == LocationPermission.denied) permission = await Geolocator.requestPermission();
-        if (issued != _generation ||
-            (permission != LocationPermission.whileInUse && permission != LocationPermission.always)) {
+        if (permission == LocationPermission.denied && !_locationPrompted) {
+          _locationPrompted = true;
+          permission = await Geolocator.requestPermission();
+        }
+        if (issued != _generation) return _cancelled;
+        if (permission != LocationPermission.whileInUse && permission != LocationPermission.always) {
           return _unavailable;
         }
         final position = await Geolocator.getCurrentPosition(locationSettings: _locationSettings);
@@ -300,6 +441,7 @@ class DeviceActions {
       case DeviceAction.cancel:
       case DeviceAction.finish:
       case DeviceAction.haptic:
+      case DeviceAction.openLink:
         return _cancelled;
     }
   }

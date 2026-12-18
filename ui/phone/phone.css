@@ -727,8 +727,8 @@ body[data-view="assistant"] .phone-cu-state:not([hidden]) + .phone-cu-dismiss:no
 /* A task's own header names the task, and the assistant's names it, so the
  * PC's bar steps aside in both; the stop brings back only itself whenever it
  * may be pressed. On their own: a browser without :has() drops only these. */
-body.work-mode:has(:is(.work-detail, .work-private)):has(#phone-cu[hidden]) .phone-bar { display: none; }
-body.work-mode:has(:is(.work-detail, .work-private)) .phone-machine { display: none; }
+body.work-mode:has(:is(.work-detail, .work-private, .work-settings)):has(#phone-cu[hidden]) .phone-bar { display: none; }
+body.work-mode:has(:is(.work-detail, .work-private, .work-settings)) .phone-machine { display: none; }
 .work-mode .phone-title, .work-mode .phone-updated { display: none; }
 .work-mode .phone-machine {
   justify-content: flex-start;
@@ -774,7 +774,7 @@ body.work-mode:has(:is(.work-detail, .work-private)) .phone-machine { display: n
   max-width: var(--work-max);
   padding: 0;
 }
-.work-mode :is(.phone-main, .phone-list, #phone-groups, .work-list, .work-detail, .work-private) {
+.work-mode :is(.phone-main, .phone-list, #phone-groups, .work-list, .work-detail, .work-private, .work-settings) {
   min-height: 0;
   display: flex;
   flex: 1;
@@ -794,8 +794,8 @@ body.work-mode:has(:is(.work-detail, .work-private)) .phone-machine { display: n
   fill: none;
   flex: none;
 }
-.work-mode :is(.work-list, .work-detail, .work-private) { padding-inline: var(--work-gap); }
-.work-mode :is(.work-list, .work-detail, .work-private, .work-log-wrap) {
+.work-mode :is(.work-list, .work-detail, .work-private, .work-settings) { padding-inline: var(--work-gap); }
+.work-mode :is(.work-list, .work-detail, .work-private, .work-settings, .work-log-wrap) {
   max-width: 100%;
   overflow-x: clip;
   overscroll-behavior-x: none;
@@ -987,13 +987,84 @@ body.work-mode:has(:is(.work-detail, .work-private)) .phone-machine { display: n
   -webkit-backdrop-filter: blur(18px) saturate(1.4);
   backdrop-filter: blur(18px) saturate(1.4);
 }
+.work-nav[data-tabs="3"] {
+  width: min(360px, calc(100% - 2 * var(--work-gap)));
+}
 .work-nav button {
   flex: 1;
   border-radius: var(--radius-pill);
   color: var(--ink-mist);
   font: var(--type-heading-14);
+  padding-inline: var(--space-2);
+  transition: color var(--motion-fast) var(--ease-standard), background-color var(--motion-fast) var(--ease-standard), transform 120ms ease-out;
+}
+.work-nav[data-tabs="3"] button {
+  flex-direction: column;
+  gap: var(--space-1);
+  padding: var(--space-1) var(--space-2);
+  font: var(--type-label-12);
+  line-height: 1.15;
+  --work-icon: var(--space-4);
+}
+.work-nav button > span {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .work-nav button[aria-current] { color: var(--ink-chalk); background: var(--work-track); }
+.work-settings-head { flex: none; min-height: var(--work-hit); }
+.work-settings-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  padding-block: var(--space-2) var(--space-4);
+}
+.work-settings-section + .work-settings-section { margin-top: var(--space-3); }
+.work-settings-section > .work-group { margin-top: var(--space-1); }
+.work-settings-group {
+  border: var(--work-keyline);
+  border-radius: var(--radius);
+  background: var(--surface-deck);
+  overflow: hidden;
+}
+.work-setting {
+  width: 100%;
+  min-height: var(--work-hit);
+  padding: var(--space-3) var(--space-4);
+  justify-content: flex-start;
+  gap: var(--space-3);
+  border-radius: 0;
+  --work-icon: var(--space-4);
+  transition: background-color var(--motion-fast) var(--ease-standard), transform 120ms ease-out;
+}
+.work-setting + .work-setting { border-top: var(--work-keyline); }
+.work-setting:active:not(:disabled) { opacity: 1; transform: none; background: var(--work-track); }
+.work-setting > svg:first-child, .work-setting > svg:last-child { color: var(--ink-mist); }
+.work-setting > svg:first-child { align-self: flex-start; margin-top: 2px; }
+.work-setting-top {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+}
+.work-setting-label { font: var(--type-heading-14); color: var(--ink-chalk); }
+.work-setting-state {
+  flex: none;
+  padding: 0 var(--space-2);
+  border: var(--work-keyline);
+  border-radius: var(--radius-pill);
+  font: var(--type-label-12);
+  color: var(--ink-mist);
+}
+.work-setting-state[data-tone="ready"] { color: var(--signal-ready-ink); }
+.work-setting-state[data-tone="warn"] { color: var(--signal-wait-ink); }
+.work-setting-state[data-tone="halt"] { color: var(--signal-halt-ink); }
+.work-settings-note:not([hidden]) { flex: none; padding-block: var(--space-1); }
 .work-info, .work-choice, .work-permission {
   width: 100%;
   border-radius: var(--radius);
@@ -1110,7 +1181,9 @@ body.work-mode:has(:is(.work-detail, .work-private)) .phone-machine { display: n
 .work-md-list { display: grid; gap: var(--space-1); padding-inline-start: 1.4em; }
 .work-md-quote { padding-inline-start: var(--space-3); border-inline-start: 3px solid var(--edge-rule); color: var(--ink-mist); }
 .work-md-rule { width: 100%; margin: 0; border: 0; border-top: var(--work-keyline); }
-.work-prose a { color: var(--signal-you-ink); }
+.work-prose a { color: var(--signal-you-ink); text-underline-offset: 2px; overflow-wrap: anywhere; }
+.work-prose a:focus-visible { outline: var(--focus-ring); outline-offset: var(--focus-ring-offset); border-radius: var(--radius-xs); }
+.work-link-status { padding-block: var(--space-1); }
 .work-inline-code {
   padding: 1px 5px;
   border: var(--work-keyline);
@@ -1578,7 +1651,136 @@ body.work-mode:has(:is(.work-detail, .work-private)) .phone-machine { display: n
 .work-sheet h2, .work-number { font: var(--type-heading-20); }
 .work-sheet textarea { resize: vertical; }
 .work-sheet .work-sub { margin-block: var(--space-2); }
+.work-app-section { margin-top: var(--space-3); }
+.work-app-section > .work-group { margin-top: 0; }
+.work-app-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-2);
+  margin-top: var(--space-2);
+}
+.work-app-grid .work-choice {
+  margin-top: 0;
+  padding: var(--space-2) var(--space-3);
+  font: var(--type-heading-14);
+}
+.work-app-preview-text {
+  max-height: 36vh;
+  overflow: auto;
+  margin-block: var(--space-2);
+  padding: var(--space-3);
+  border: var(--work-keyline);
+  border-radius: var(--radius);
+  background: var(--surface-well);
+  color: var(--ink-chalk);
+  font: var(--type-label-14);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  -webkit-user-select: text;
+  user-select: text;
+}
+.work-app-preview-media {
+  margin-block: var(--space-2);
+  padding: var(--space-2);
+  border: var(--work-keyline);
+  border-radius: var(--radius);
+  background: var(--surface-well);
+  text-align: center;
+}
+.work-app-preview-media img {
+  display: block;
+  max-width: 100%;
+  max-height: 32vh;
+  margin-inline: auto;
+  object-fit: contain;
+  border-radius: var(--radius);
+}
+.work-app-mail {
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--space-1);
+}
+.work-app-mail .work-sub {
+  margin: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .work-choice svg:first-child { color: var(--ink-chalk); }
+/* Native grouped model list for direct OpenAI accounts in the options sheet. */
+.work-options-section + .work-options-section { margin-top: var(--space-3); }
+.work-options-section > .work-group { margin-top: var(--space-1); }
+.work-model-status {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-2);
+}
+.work-model-status[data-state="loading"]::before {
+  content: "";
+  flex: none;
+  width: var(--space-3);
+  height: var(--space-3);
+  margin-top: var(--space-1);
+  border-radius: var(--radius-pill);
+  border: var(--focus-ring-offset) solid currentColor;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .work-model-status[data-state="loading"]::before {
+    border-top-color: transparent;
+    animation: var(--agent-working-spin);
+  }
+}
+.work-model-list {
+  margin: var(--space-2) 0 0;
+  padding: 0;
+  list-style: none;
+  border: var(--work-keyline);
+  border-radius: var(--radius);
+  background: var(--surface-deck);
+  overflow: hidden;
+}
+.work-model-list > li + li { border-top: var(--work-keyline); }
+.work-model-list .work-choice {
+  margin-top: 0;
+  min-height: var(--work-hit);
+  padding: var(--space-2) var(--space-3);
+  border-radius: 0;
+  background: transparent;
+  justify-content: space-between;
+  gap: var(--space-3);
+  font: var(--type-heading-14);
+  letter-spacing: normal;
+  transition: background-color var(--motion-fast) var(--ease-standard), transform 120ms ease-out;
+}
+.work-model-list .work-choice:active:not(:disabled) {
+  opacity: 1;
+  transform: none;
+  background: var(--work-track);
+}
+.work-model-list .work-choice[aria-pressed="true"] {
+  background: var(--work-track);
+}
+.work-model-id {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: normal;
+  color: var(--ink-chalk);
+}
+.work-model-list .work-choice > svg {
+  flex: none;
+  color: var(--ink-chalk);
+}
+.work-model-retry {
+  justify-content: center;
+  margin-top: var(--space-2);
+  border: var(--work-keyline);
+  background: var(--work-track);
+  color: var(--ink-chalk);
+  font: var(--type-heading-14);
+  letter-spacing: normal;
+}
 /* The keyboard is up: the tabs, the hints, the dock and an empty page's mark
    fold away, the edges tighten, and the composer stays one row. While words
    are typed to this conversation, the line naming it folds too; any other

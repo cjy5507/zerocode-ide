@@ -54,6 +54,30 @@ self.phoneWork = function phoneWork(context) {
   // A drag on a sheet follows the finger 1:1 and lets go past a quarter of
   // the sheet or a flick (emilkowalski/vaul); its curve and times are CSS's.
   const SHEET = Object.freeze({ dismissShare: 0.25, flickPxPerMs: 0.4, slopPx: 8 });
+  // Intentional horizontal swipes between adjacent rendered top-level tabs:
+  // edge-guarded for native back gestures, direction-locked, passive-only.
+  const SWIPE = Object.freeze({
+    edgePx: 28,
+    slopPx: 12,
+    minPx: 64,
+    minShare: 0.18,
+    maxMinPx: 96,
+    lockRatio: 1.5,
+    maxVerticalPx: 64,
+    maxScrollDriftPx: 4,
+    longPressMs: 350,
+    maxDurationMs: 700,
+    ghostMs: 400,
+    ghostRadiusPx: 32,
+  });
+  const SWIPE_BLOCKED = [
+    "button", "a", "input", "textarea", "select", "option", "label", "summary",
+    "[role='button']", "[role='link']", "[role='switch']", "[role='checkbox']",
+    "[role='radio']", "[role='slider']", "[role='tab']", "[role='menuitem']",
+    "[role='textbox']", "[contenteditable]:not([contenteditable='false'])",
+    "dialog", "[role='dialog']", "[role='alertdialog']", "[aria-modal='true']",
+    ".work-sheet", ".work-toast", ".work-nav", ".work-editor", ".work-compose",
+  ].join(", ");
   // The keyboard counts as up below 85% of the full height, and down again
   // only within 60px of it, so a bar that jitters never flaps the fold.
   const KEYBOARD_BACK_PX = 60;
@@ -207,6 +231,66 @@ self.phoneWork = function phoneWork(context) {
     return text.slice(0, start) + tail.replace(/\[([^\]\n]*)\](?:\([^)\s]*)?$/, "$1");
   }
 
+  const UNSAFE_URL = /[\s\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069\\]/u;
+  function safeHttpsUrl(raw) {
+    if (typeof raw !== "string" || !raw || raw.length > 2048 || UNSAFE_URL.test(raw) || !/^https:\/\//i.test(raw)) {
+      return null;
+    }
+    const rest = raw.slice(8);
+    const end = rest.search(/[/?#]/);
+    const authority = end < 0 ? rest : rest.slice(0, end);
+    if (!authority || authority.includes("@")) return null;
+    let parsed;
+    try {
+      parsed = new URL(raw);
+    } catch {
+      return null;
+    }
+    if (parsed.protocol !== "https:" || parsed.username || parsed.password || !parsed.hostname) return null;
+    return parsed.href;
+  }
+
+  function showLinkStatus(anchor, key) {
+    const wrap = anchor.closest(".work-log-wrap");
+    const host = wrap?.parentElement;
+    if (!host) return;
+    let status = host.querySelector(":scope > .work-link-status");
+    if (!key) {
+      if (status) {
+        status.textContent = "";
+        status.hidden = true;
+        delete status.dataset.error;
+      }
+      return;
+    }
+    if (!status) {
+      status = node("p", "work-sub work-link-status");
+      status.setAttribute("role", "status");
+      wrap.after(status);
+    }
+    status.textContent = t(key);
+    status.dataset.error = "true";
+    status.hidden = false;
+  }
+
+  async function openLink(raw, event, report) {
+    if (!device || !event?.isTrusted) return { ok: false, status: 0, key: "" };
+    const url = safeHttpsUrl(raw);
+    if (!url) {
+      report?.("link.unsupported");
+      return { ok: false, status: 400, key: "link.unsupported" };
+    }
+    report?.("");
+    const { status } = await device("openLink", { url });
+    if (status === 200 || status === 204 || status === 409) {
+      report?.("");
+      return { ok: status === 200, status, key: "" };
+    }
+    const key = status === 400 ? "link.unsupported" : "link.failed";
+    report?.(key);
+    return { ok: false, status, key };
+  }
+
   function inline(text) {
     const out = [];
     let at = 0;
@@ -226,9 +310,19 @@ self.phoneWork = function phoneWork(context) {
       else if (em != null) out.push(node("em", "", ...inline(em)));
       else {
         const link = node("a", "", words);
-        link.href = href;
+        link.setAttribute("href", href);
         link.target = "_blank";
         link.rel = "noopener noreferrer";
+        if (device) {
+          link.addEventListener("click", (event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            void openLink(link.getAttribute("href"), event, (key) => {
+              if (link.isConnected) showLinkStatus(link, key);
+            });
+          });
+          link.addEventListener("auxclick", (event) => event.preventDefault());
+        }
         out.push(link);
       }
       at = hit.index + whole.length;
@@ -420,7 +514,7 @@ self.phoneWork = function phoneWork(context) {
   }
   const agentName = (pane) => markOf(pane.agent?.toLowerCase())?.name || pane.agent;
   function agentMark(agent, fallback = "") {
-    const name = String(agent || fallback || "?").replace(/^direct:/, "");
+    const name = String(agent || fallback || "?").replace(/^(?:direct|ide):/, "");
     const mark = node("span", "work-symbol");
     mark.setAttribute("aria-hidden", "true");
     const lookup = (id) => {
@@ -606,6 +700,8 @@ self.phoneWork = function phoneWork(context) {
   let source = "";
   let query = "";
   let scrollTop = 0;
+  let settingsScroll = 0;
+  let settingsNote = "";
   let selected = null;
   let opening = null;
   let flow;
@@ -629,7 +725,7 @@ self.phoneWork = function phoneWork(context) {
   const current = () => panes().find((p) => identity(p) === selected);
   const canRead = () => context.supportsWork(board) && board.canReview === true;
   const accessHint = (key) => {
-    if (!context.supportsWork(board)) return t("work.updatePc");
+    if (!context.supportsWork(board)) return t(device ? "work.updatePcWork" : "work.updatePc");
     return t(typeof board.mobileAccess === "boolean" && key !== "work.statusOnly" ? "work.pcGrant" : key);
   };
   const empty = (s) => node("p", "work-empty", s);
@@ -642,6 +738,7 @@ self.phoneWork = function phoneWork(context) {
   }
 
   function reset() {
+    cancelSwipe(true);
     clearTimer();
     dismiss();
     assistant.reset();
@@ -653,6 +750,8 @@ self.phoneWork = function phoneWork(context) {
     source = "";
     stamp = query = "";
     scrollTop = 0;
+    settingsScroll = 0;
+    settingsNote = "";
     activity.clear();
     root.replaceChildren();
     document.body.classList.remove("work-mode");
@@ -663,22 +762,32 @@ self.phoneWork = function phoneWork(context) {
   function permissions() {
     const permission = (what, allowed) => node("div", "work-line work-permission",
       node("span", "", t(what)), node("strong", allowed ? "work-ready" : "", t(allowed ? "work.on" : "work.off")));
+    const directApp = !!(device && board.assistant?.direct);
     sheet(t("work.permissions"),
       node("p", "work-sub", document.getElementById("phone-machine").textContent),
       ...(typeof board.mobileAccess === "boolean" && (board.mobileAccess || !board.canAnswer)
         ? [permission("work.mobileAccess", board.mobileAccess)]
         : [permission("work.history", canRead()), permission("instruct.open", board.canInstruct),
           permission("task.new", board.canStart), permission("work.answer", board.canAnswer),
-          permission("work.assistant", board.assistant && !board.assistant.direct)]),
-      ...(device && board.assistant ? [permission("call.delegate", board.assistant.voice)] : []),
+          ...(directApp ? [] : [permission("work.assistant", board.assistant && !board.assistant.direct)])]),
+      ...(device && board.assistant && !board.assistant.direct ? [permission("call.delegate", board.assistant.voice)] : []),
       ...board.mobileAccess ? [] : [node("p", "work-sub", accessHint("work.pcGrant"))], node("p", "work-sub", t("cu.help")),
       node("p", "work-sub", t("list.updated", { time: clock(board.now) })));
   }
 
   function nav() {
     const tabs = node("nav", "work-nav");
-    for (const [id, text, glyph] of [["list", "work.title", "work"], ["assistant", "work.assistant", "assistant"]]) {
-      const tab = button("", t(text), () => { if (mode !== id) go(id); }, glyph);
+    const items = board?.standalone
+      ? (device ? [["assistant", "work.assistant", "assistant"], ["settings", "settings.tab", "settings"]] : [])
+      : [
+          ["list", "work.title", "work"],
+          ["assistant", "work.assistant", "assistant"],
+          ...(device ? [["settings", "settings.tab", "settings"]] : []),
+        ];
+    tabs.dataset.tabs = String(items.length);
+    for (const [id, text, glyph] of items) {
+      const tab = button("", node("span", "", t(text)), once(() => { if (mode !== id) go(id); }), glyph);
+      tab.dataset.tab = id;
       if (mode === id) tab.setAttribute("aria-current", "page");
       tabs.append(tab);
     }
@@ -693,10 +802,17 @@ self.phoneWork = function phoneWork(context) {
 
   function go(next, pane, anchor) {
     if (!board) return;
+    if (next === "settings" && !device) return;
+    if (board.standalone && next !== "assistant" && next !== "settings") return;
+    cancelSwipe();
     clearTimer();
     opening = null;
     dismiss();
     if (mode === "list") scrollTop = root.querySelector(".work-items")?.scrollTop ?? scrollTop;
+    if (mode === "settings") {
+      settingsScroll = root.querySelector(".work-settings-body")?.scrollTop ?? settingsScroll;
+      settingsNote = "";
+    }
     if (mode === "assistant" && next !== mode) assistant.hide();
     mode = next;
     document.body.dataset.view = next;
@@ -706,21 +822,25 @@ self.phoneWork = function phoneWork(context) {
     if (next === "detail") {
       showDetail(pane, anchor);
     } else if (next === "assistant") {
-      // With no PC there is nothing else to go to.
-      root.replaceChildren(assistant.open(board), ...(board.standalone ? [] : [nav()]));
+      root.replaceChildren(assistant.open(board), ...(!board.standalone || device ? [nav()] : []));
+    } else if (next === "settings") {
+      showSettings();
     } else {
       showList();
     }
     callShortcut();
+    keyboard();
   }
 
-  // The app's drawer shows one of the two places, or starts a task on the PC.
+  // The app's drawer shows one of the places, or starts a task on the PC.
   self.zeroideShow = (tab) => {
-    if (!board || (board.standalone && tab !== "assistant")) return;
+    if (!board) return;
+    if (tab === "settings" && !device) return;
+    if (board.standalone && tab !== "assistant" && tab !== "settings") return;
     if (tab === "new") {
       if (mode !== "list") go("list");
       newTask();
-    } else if (mode !== tab && (tab === "assistant" || tab === "list")) go(tab);
+    } else if (mode !== tab && (tab === "assistant" || tab === "list" || tab === "settings")) go(tab);
   };
 
   // The keyboard is up while the composer's field has focus, or any field has
@@ -768,6 +888,181 @@ self.phoneWork = function phoneWork(context) {
   for (const end of ["click", "pointercancel"]) addEventListener(end, release, true);
   keyboard();
 
+  /* Guarded horizontal touch swipe between adjacent rendered top-level tabs.
+   * Listeners stay passive so vertical scrolling and native edge back gestures
+   * never block; committed swipes reuse go() and swallow any post-touchend
+   * compatibility click near the gesture endpoints. */
+  let swipe = null;
+  let ghost = null;
+  let ghostTimer = 0;
+
+  function clearGhost() {
+    clearTimeout(ghostTimer);
+    ghostTimer = 0;
+    ghost = null;
+  }
+
+  function cancelSwipe(dropGhost = false) {
+    swipe = null;
+    if (dropGhost) clearGhost();
+  }
+
+  function armGhost(startX, startY, endX, endY, at) {
+    clearGhost();
+    ghost = { startX, startY, endX, endY, at };
+    ghostTimer = setTimeout(clearGhost, SWIPE.ghostMs);
+  }
+
+  const activeInput = (target) => typing(target) || target instanceof HTMLSelectElement || !!target?.isContentEditable;
+  const hasOpenDialog = () => !!document.querySelector(
+    "dialog[open], [role='dialog']:not([hidden]), [role='alertdialog']:not([hidden]), [aria-modal='true']:not([hidden])"
+  );
+  const hasSelection = () => {
+    const sel = self.getSelection?.();
+    return !!sel && !sel.isCollapsed && sel.toString().length > 0;
+  };
+
+  function renderedTabs() {
+    if (!board || !document.body.classList.contains("work-mode")) return [];
+    if (mode !== "list" && mode !== "assistant" && mode !== "settings") return [];
+    const bar = root.querySelector(":scope > .work-nav");
+    if (!bar || getComputedStyle(bar).display === "none") return [];
+    const list = [...bar.querySelectorAll(":scope > button[data-tab]")].map((tab) => tab.dataset.tab);
+    return list.length >= 2 && list.includes(mode) ? list : [];
+  }
+
+  function horizontalScroller(target) {
+    for (let el = target; el && el !== root; el = el.parentElement) {
+      const overflowX = getComputedStyle(el).overflowX;
+      if ((overflowX === "auto" || overflowX === "scroll" || overflowX === "overlay") && el.scrollWidth > el.clientWidth + 1) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function scrollAncestors(target) {
+    const list = [];
+    for (let el = target; el && el !== document.documentElement; el = el.parentElement) {
+      if (el.scrollHeight > el.clientHeight + 1) list.push([el, el.scrollTop]);
+    }
+    return list;
+  }
+
+  const scrolledVertically = (ancestors) => ancestors.some(([el, top]) => Math.abs(el.scrollTop - top) > SWIPE.maxScrollDriftPx);
+  const swipeBlockedByState = () => document.body.classList.contains("kb-open") || hasOpenDialog() ||
+    activeInput(document.activeElement) || hasSelection();
+
+  addEventListener("touchstart", (event) => {
+    clearGhost();
+    if (event.touches.length !== 1 || event.changedTouches.length !== 1) {
+      swipe = null;
+      return;
+    }
+    swipe = null;
+    if (!renderedTabs().length || swipeBlockedByState()) return;
+    if ((self.visualViewport?.scale ?? 1) > 1.05) return;
+    const target = event.target instanceof Element ? event.target : event.target?.parentElement;
+    if (!target || !root.contains(target) || target.isContentEditable ||
+        target.closest(SWIPE_BLOCKED) || horizontalScroller(target)) return;
+    const touch = event.changedTouches[0];
+    const vw = self.visualViewport?.width ?? innerWidth;
+    if (touch.clientX < SWIPE.edgePx || touch.clientX > vw - SWIPE.edgePx) return;
+    swipe = {
+      id: touch.identifier,
+      startX: touch.clientX,
+      startY: touch.clientY,
+      startAt: performance.now(),
+      startMode: mode,
+      axis: null,
+      scrollers: scrollAncestors(target),
+    };
+  }, { passive: true });
+
+  addEventListener("touchmove", (event) => {
+    if (!swipe) return;
+    if (event.touches.length !== 1 || mode !== swipe.startMode || swipeBlockedByState() ||
+        scrolledVertically(swipe.scrollers)) {
+      swipe = null;
+      return;
+    }
+    const touch = [...event.touches].find((one) => one.identifier === swipe.id);
+    if (!touch) {
+      swipe = null;
+      return;
+    }
+    const dx = touch.clientX - swipe.startX;
+    const dy = touch.clientY - swipe.startY;
+    const absX = Math.abs(dx);
+    const absY = Math.abs(dy);
+    const elapsed = performance.now() - swipe.startAt;
+    if (elapsed > SWIPE.maxDurationMs || absY > SWIPE.maxVerticalPx) {
+      swipe = null;
+      return;
+    }
+    if (!swipe.axis) {
+      if (elapsed >= SWIPE.longPressMs) {
+        swipe = null;
+        return;
+      }
+      if (Math.max(absX, absY) < SWIPE.slopPx) return;
+      if (absX >= absY * SWIPE.lockRatio) {
+        swipe.axis = "x";
+      } else {
+        swipe = null;
+      }
+    } else if (absY > SWIPE.slopPx && absX < absY * SWIPE.lockRatio) {
+      swipe = null;
+    }
+  }, { passive: true });
+
+  addEventListener("touchend", (event) => {
+    if (!swipe) return;
+    const currentSwipe = swipe;
+    swipe = null;
+    if (event.touches.length !== 0 || mode !== currentSwipe.startMode || swipeBlockedByState() ||
+        scrolledVertically(currentSwipe.scrollers)) return;
+    const touch = [...event.changedTouches].find((one) => one.identifier === currentSwipe.id);
+    if (!touch) return;
+    const dx = touch.clientX - currentSwipe.startX;
+    const dy = touch.clientY - currentSwipe.startY;
+    const absX = Math.abs(dx);
+    const absY = Math.abs(dy);
+    const elapsed = performance.now() - currentSwipe.startAt;
+    if (currentSwipe.axis !== "x" && elapsed >= SWIPE.longPressMs) return;
+    if (elapsed > SWIPE.maxDurationMs || absY > SWIPE.maxVerticalPx) return;
+    const vw = self.visualViewport?.width ?? innerWidth;
+    const minDistance = Math.max(SWIPE.minPx, Math.min(SWIPE.maxMinPx, Math.round(vw * SWIPE.minShare)));
+    if (absX < minDistance || absX < absY * SWIPE.lockRatio) return;
+    const tabs = renderedTabs();
+    const index = tabs.indexOf(mode);
+    if (index < 0) return;
+    const nextTab = tabs[index + (dx < 0 ? 1 : -1)];
+    if (!nextTab || nextTab === mode) return;
+    go(nextTab);
+    if (mode === nextTab) {
+      armGhost(currentSwipe.startX, currentSwipe.startY, touch.clientX, touch.clientY, performance.now());
+    }
+  }, { passive: true });
+
+  addEventListener("touchcancel", () => { swipe = null; }, { passive: true });
+  addEventListener("contextmenu", () => { swipe = null; }, { passive: true });
+  document.addEventListener("selectionchange", () => { if (swipe && hasSelection()) swipe = null; });
+  for (const kind of ["pointerdown", "keydown"]) addEventListener(kind, clearGhost, true);
+  addEventListener("click", (event) => {
+    if (!ghost) return;
+    const pending = ghost;
+    clearGhost();
+    if (event.detail === 0 || performance.now() - pending.at > SWIPE.ghostMs) return;
+    const nearEnd = Math.hypot(event.clientX - pending.endX, event.clientY - pending.endY) <= SWIPE.ghostRadiusPx;
+    const nearStart = Math.hypot(event.clientX - pending.startX, event.clientY - pending.startY) <= SWIPE.ghostRadiusPx;
+    if (nearEnd || nearStart) {
+      taps = [null, null];
+      event.preventDefault();
+      event.stopPropagation();
+    }
+  }, true);
+
   function update(answer, wanted) {
     if (board && context.supportsWork(board) !== context.supportsWork(answer)) reset();
     const first = !board;
@@ -785,13 +1080,16 @@ self.phoneWork = function phoneWork(context) {
       machine.disabled = false;
       if (!machine.textContent) machine.textContent = t("work.permissions");
       machine.onclick = permissions;
-      go(answer.standalone ? "assistant" : "list");
+      const start = device && answer.standalone === true && answer.startInSettings === true
+        ? "settings"
+        : answer.standalone ? "assistant" : "list";
+      go(start);
     }
     if (lost) {
       activity.clear();
       query = "";
       if (!canRead()) filter = "active";
-      if (mode !== "assistant") go("list");
+      if (mode !== "assistant" && mode !== "settings") go("list");
     }
     if (opening && !wanted) wanted = { pane: opening };
     if (wanted) {
@@ -803,6 +1101,9 @@ self.phoneWork = function phoneWork(context) {
       paintList();
       // A streamed answer need not change the state or time of its pane.
       if (filter === "timeline" && !query.trim()) void readActivity();
+    }
+    if (mode === "settings") {
+      paintSettings();
     }
     if (mode === "detail") {
       const pane = current();
@@ -842,6 +1143,231 @@ self.phoneWork = function phoneWork(context) {
     root.replaceChildren(content, nav());
     paintList();
     list.scrollTop = scrollTop;
+  }
+
+  async function openAccounts() {
+    if (!device) return;
+    const start = generation;
+    settingsNote = "";
+    paintSettingsNote();
+    const { status } = await device("accounts");
+    if (start === generation && mode === "settings" && status !== 200) {
+      settingsNote = "assistant.accountsFailed";
+      paintSettingsNote();
+    }
+  }
+
+  function assistantAccessInfo() {
+    const info = board?.assistant;
+    const providers = Array.isArray(info?.providers) ? info.providers : [];
+    const directProviders = providers.filter((p) => String(p.id).startsWith("direct:"));
+    const hasIdeProviders = providers.some((p) => String(p.id).startsWith("ide:"));
+    const hasAgent = assistant.canAccess();
+    if (info?.pairedIde === true && !info?.direct) {
+      const sub = directProviders.length
+        ? t("settings.assistantAccessPickPhone")
+        : t("settings.assistantAccessSignIn");
+      return { state: t("settings.pcMode"), tone: "neutral", sub };
+    }
+    if (info?.direct) {
+      const on = hasAgent ? assistant.isAutomated() : info.automation === true;
+      const sub = hasAgent ? t("settings.assistantAccessSub")
+        : directProviders.length ? t("settings.assistantAccessPick") : t("settings.assistantAccessSignIn");
+      return { state: t(on ? "work.on" : "work.off"), tone: on ? "ready" : "neutral", sub };
+    }
+    if (hasAgent) {
+      const on = assistant.isAutomated();
+      return { state: t(on ? "work.on" : "work.off"), tone: on ? "ready" : "neutral", sub: t("settings.assistantAccessSub") };
+    }
+    if (hasIdeProviders) {
+      if (directProviders.length) {
+        return { state: t("settings.notSelected"), tone: "neutral", sub: t("settings.assistantAccessPickPhone") };
+      }
+      return { state: t("work.off"), tone: "neutral", sub: t("settings.assistantAccessSignIn") };
+    }
+    if (providers.length) {
+      return { state: t("settings.notSelected"), tone: "neutral", sub: t("settings.assistantAccessPick") };
+    }
+    return { state: t("work.off"), tone: "neutral", sub: t("settings.assistantAccessSignIn") };
+  }
+
+  function openAssistantAccess() {
+    if (assistant.canAccess()) {
+      assistant.openAccess();
+      document.querySelector("dialog.work-sheet[open]")?.addEventListener("close", () => {
+        if (mode === "settings") paintSettings();
+      }, { once: true });
+      return;
+    }
+    const info = board?.assistant;
+    const providers = Array.isArray(info?.providers) ? info.providers : [];
+    const directProviders = providers.filter((p) => String(p.id).startsWith("direct:"));
+    const hasIdeProviders = providers.some((p) => String(p.id).startsWith("ide:"));
+    if (info?.pairedIde === true && !info?.direct) {
+      const summary = assistantAccessInfo();
+      sheet(t("device.settings"),
+        node("p", "work-sub", t("settings.phoneState", { state: summary.state })),
+        node("p", "work-sub", t("settings.pcModeNote")),
+        node("p", "work-sub", summary.sub),
+        ...(directProviders.length ? [button("work-primary", t("settings.selectPhoneAccount"), () => {
+          dismiss();
+          go("assistant");
+        }, "assistant")] : []),
+        button(directProviders.length ? "work-choice" : "work-primary", t("assistant.accounts"), () => {
+          dismiss();
+          void openAccounts();
+        }, "plus"));
+      return;
+    }
+    if (providers.length && (!hasIdeProviders || directProviders.length)) {
+      go("assistant");
+      return;
+    }
+    const summary = assistantAccessInfo();
+    sheet(t("device.settings"),
+      node("p", "work-sub", t("settings.phoneState", { state: summary.state })),
+      node("p", "work-sub", summary.sub),
+      button("work-primary", t("assistant.accounts"), () => {
+        dismiss();
+        void openAccounts();
+      }, "plus"));
+  }
+
+  function pcConnectionInfo() {
+    const rawMachine = document.getElementById("phone-machine")?.textContent?.trim() || "";
+    const pcName = rawMachine && rawMachine !== t("work.permissions") ? rawMachine : "";
+    if (board.standalone) {
+      return {
+        key: "connect-pc",
+        label: t("settings.connectPc"),
+        state: t("settings.notConnected"),
+        tone: "neutral",
+        sub: t("settings.connectPcSub"),
+        run: () => { void device("home"); },
+      };
+    }
+    if (board.pcOffline === true || isOffline()) {
+      return {
+        key: "pc-permissions",
+        label: t("work.permissions"),
+        state: t("settings.offline"),
+        tone: "halt",
+        sub: [pcName, t("settings.pcOfflineSub")].filter(Boolean).join(" · "),
+        run: permissions,
+      };
+    }
+    if (!context.supportsWork(board)) {
+      return {
+        key: "pc-permissions",
+        label: t("work.permissions"),
+        state: t("settings.updateNeeded"),
+        tone: "warn",
+        sub: [pcName, t(device ? "work.updatePcWork" : "work.updatePc")].filter(Boolean).join(" · "),
+        run: permissions,
+      };
+    }
+    const grant = typeof board.mobileAccess === "boolean"
+      ? `${t("work.mobileAccess")}: ${t(board.mobileAccess ? "work.on" : "work.off")}`
+      : (canRead() || board.canInstruct || board.canStart || board.canAnswer ? t("work.on") : t("work.statusOnly"));
+    return {
+      key: "pc-permissions",
+      label: t("work.permissions"),
+      state: t("settings.connected"),
+      tone: "ready",
+      sub: [pcName, grant].filter(Boolean).join(" · "),
+      run: permissions,
+    };
+  }
+
+  function settingRow({ key, glyph, label, state, tone, sub, run }) {
+    const badge = node("span", "work-setting-state", state);
+    if (tone) badge.dataset.tone = tone;
+    const top = node("span", "work-setting-top", node("span", "work-setting-label", label), badge);
+    const body = node("span", "work-body", top, ...(sub ? [node("span", "work-sub", sub)] : []));
+    const row = button("work-setting", body, run, glyph);
+    row.dataset.setting = key;
+    row.append(icon("next"));
+    return row;
+  }
+
+  function settingSection(titleKey, ...rows) {
+    return node("section", "work-settings-section",
+      node("h3", "work-group", t(titleKey)),
+      node("div", "work-settings-group", ...rows));
+  }
+
+  function paintSettingsNote() {
+    const note = root.querySelector(".work-settings-note");
+    if (!note) return;
+    note.textContent = settingsNote ? t(settingsNote) : "";
+    note.hidden = !settingsNote;
+  }
+
+  function showSettings() {
+    const header = node("header", "work-line work-settings-head", node("h2", "work-heading", t("settings.tab")));
+    const body = node("div", "work-settings-body");
+    body.tabIndex = 0;
+    body.setAttribute("aria-label", t("settings.tab"));
+    const note = node("p", "work-sub work-settings-note");
+    note.setAttribute("role", "status");
+    note.hidden = true;
+    const screen = node("section", "work-settings", header, body, note);
+    root.replaceChildren(screen, nav());
+    paintSettings();
+    body.scrollTop = settingsScroll;
+  }
+
+  function paintSettings() {
+    const body = root.querySelector(".work-settings-body");
+    if (!body || !board) return;
+    const directProviders = (board.assistant?.providers ?? []).filter((p) => String(p.id).startsWith("direct:"));
+    const accessInfo = assistantAccessInfo();
+    const pcInfo = pcConnectionInfo();
+    const mark = JSON.stringify([
+      !!board.standalone,
+      directProviders.map((p) => [p.id, p.name]),
+      accessInfo,
+      { key: pcInfo.key, label: pcInfo.label, state: pcInfo.state, tone: pcInfo.tone, sub: pcInfo.sub },
+    ]);
+    paintSettingsNote();
+    if (stamp === mark) return;
+    stamp = mark;
+    const focused = document.activeElement?.closest?.(".work-setting")?.dataset?.setting;
+    const y = body.scrollTop;
+    const accountsRow = settingRow({
+      key: "accounts",
+      glyph: "assistant",
+      label: t("settings.accounts"),
+      state: t(directProviders.length ? "settings.connected" : "settings.notSignedIn"),
+      tone: directProviders.length ? "ready" : "neutral",
+      sub: directProviders.length ? directProviders.map((p) => p.name).join(" · ") : t("settings.accountsNone"),
+      run: () => void openAccounts(),
+    });
+    const accessRow = settingRow({
+      key: "assistant-access",
+      glyph: "settings",
+      label: t("device.settings"),
+      state: accessInfo.state,
+      tone: accessInfo.tone,
+      sub: accessInfo.sub,
+      run: openAssistantAccess,
+    });
+    const pcRow = settingRow({
+      key: pcInfo.key,
+      glyph: "work",
+      label: pcInfo.label,
+      state: pcInfo.state,
+      tone: pcInfo.tone,
+      sub: pcInfo.sub,
+      run: pcInfo.run,
+    });
+    body.replaceChildren(
+      settingSection("settings.sectionAi", accountsRow),
+      settingSection("settings.sectionAssistant", accessRow),
+      settingSection("settings.sectionPc", pcRow),
+    );
+    body.scrollTop = y;
+    if (focused) body.querySelector(`.work-setting[data-setting="${focused}"]`)?.focus({ preventScroll: true });
   }
 
   function newTask() {
@@ -1125,6 +1651,13 @@ self.phoneWork = function phoneWork(context) {
     const help = node("span", "work-sub");
     const note = node("p", "work-sub");
     note.setAttribute("role", "status");
+    note.setAttribute("aria-live", "polite");
+    const canRefresh = typeof context.refresh === "function";
+    let checking = false;
+    let wasPending = false;
+    let becameReady = false;
+    const check = button("work-link", t("work.draftCheck"), recheck);
+    check.hidden = true;
     const editor = node("div", "work-editor", box, send);
     const suggestions = node("div", "work-suggestions");
     for (const key of ["work.test", "work.summarize"]) {
@@ -1135,23 +1668,42 @@ self.phoneWork = function phoneWork(context) {
       }));
     }
     flow.controls.replaceChildren(node("div", "work-compose",
-      node("div", "work-line work-target-row", destination, help), editor, note, suggestions));
+      node("div", "work-line work-target-row", destination, help), editor, note, check, suggestions));
 
     function deliver() {
       if (draft.sending || send.disabled || isOffline()) return;
       void sendOrder(pane.id, draft.seat);
     }
 
+    async function recheck() {
+      if (checking || !canRefresh || isOffline() || draft.sending) return;
+      checking = true;
+      paint(current());
+      try {
+        await context.refresh();
+      } finally {
+        checking = false;
+        const active = current();
+        paint(active);
+        if (becameReady && active && draft === orders.get(active.id) &&
+            (document.activeElement === check || document.activeElement === document.body)) {
+          box.focus({ preventScroll: true });
+        }
+      }
+    }
+
     function sync() {
       draft.text = box.value;
       draft.target = destination.value;
       draft.note = "";
+      becameReady = false;
       paint(current());
     }
 
     function paint(active) {
       if (!active || draft !== orders.get(active.id)) return;
       const ready = !!keyOf(active);
+      const pending = !ready && !!active.review;
       const devices = cuTargets(board);
       const mark = JSON.stringify([active.review?.seat, active.review?.steer, devices]);
       if (destination.dataset.options !== mark) {
@@ -1171,15 +1723,27 @@ self.phoneWork = function phoneWork(context) {
       if (box.value !== draft.text) box.value = draft.text;
       box.readOnly = draft.sending;
       const error = issue(draft.text.trim());
+      if (pending) {
+        wasPending = true;
+        becameReady = false;
+      } else if (ready && wasPending) {
+        wasPending = false;
+        becameReady = true;
+      }
+      if (draft.sending || draft.note || error) becameReady = false;
       suggestions.hidden = !!draft.text || draft.target !== "follow" || !!draft.note;
       const state = active.review?.steer ? "work.steer" : "work.ready";
       help.textContent = ready ? t(state) : t("work.draft");
       send.disabled = draft.sending || !draft.target || !draft.text.trim() || !!error || !ready || isOffline();
-      // The help beside the destination already says when only a draft is
-      // possible; this line is for problems, receipts and where an order acts.
-      note.textContent = error || (draft.note ? t(`instruct.${draft.note}`, { time: clock(draft.at) })
+      check.hidden = !pending || !canRefresh;
+      check.disabled = checking || draft.sending || isOffline();
+      check.setAttribute("aria-busy", String(checking));
+      const message = error || (draft.note ? t(`instruct.${draft.note}`, { time: clock(draft.at) })
+        : pending ? t("work.draftHelp")
+        : becameReady ? t("work.draftReady")
         : ready && draft.target && draft.target !== "follow" ? t("instruct.targetHelp") : "");
-      note.hidden = !note.textContent;
+      if (note.textContent !== message) note.textContent = message;
+      note.hidden = !message;
       note.dataset.error = String(!!error || !!draft.note && draft.note !== "accepted");
     }
     box.addEventListener("input", sync);
@@ -1404,7 +1968,7 @@ self.phoneWork = function phoneWork(context) {
 
   const assistant = self.phoneAssistant({
     ...context, node, icon, agentMark, button, entry, issue, sheet, dismiss, empty, permissions, accessHint, pace: PACE,
-    place, prose, smooth, follower, haptic, once,
+    place, prose, smooth, follower, haptic, once, openLink,
     seeWork: () => go("list"),
   });
   document.addEventListener("visibilitychange", () => {
