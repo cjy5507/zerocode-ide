@@ -54,6 +54,30 @@ self.phoneWork = function phoneWork(context) {
   // A drag on a sheet follows the finger 1:1 and lets go past a quarter of
   // the sheet or a flick (emilkowalski/vaul); its curve and times are CSS's.
   const SHEET = Object.freeze({ dismissShare: 0.25, flickPxPerMs: 0.4, slopPx: 8 });
+  // Intentional horizontal swipes between adjacent rendered top-level tabs:
+  // edge-guarded for native back gestures, direction-locked, passive-only.
+  const SWIPE = Object.freeze({
+    edgePx: 28,
+    slopPx: 12,
+    minPx: 64,
+    minShare: 0.18,
+    maxMinPx: 96,
+    lockRatio: 1.5,
+    maxVerticalPx: 64,
+    maxScrollDriftPx: 4,
+    longPressMs: 350,
+    maxDurationMs: 700,
+    ghostMs: 400,
+    ghostRadiusPx: 32,
+  });
+  const SWIPE_BLOCKED = [
+    "button", "a", "input", "textarea", "select", "option", "label", "summary",
+    "[role='button']", "[role='link']", "[role='switch']", "[role='checkbox']",
+    "[role='radio']", "[role='slider']", "[role='tab']", "[role='menuitem']",
+    "[role='textbox']", "[contenteditable]:not([contenteditable='false'])",
+    "dialog", "[role='dialog']", "[role='alertdialog']", "[aria-modal='true']",
+    ".work-sheet", ".work-toast", ".work-nav", ".work-editor", ".work-compose",
+  ].join(", ");
   // The keyboard counts as up below 85% of the full height, and down again
   // only within 60px of it, so a bar that jitters never flaps the fold.
   const KEYBOARD_BACK_PX = 60;
@@ -644,6 +668,7 @@ self.phoneWork = function phoneWork(context) {
   }
 
   function reset() {
+    cancelSwipe(true);
     clearTimer();
     dismiss();
     assistant.reset();
@@ -708,6 +733,7 @@ self.phoneWork = function phoneWork(context) {
     if (!board) return;
     if (next === "settings" && !device) return;
     if (board.standalone && next !== "assistant" && next !== "settings") return;
+    cancelSwipe();
     clearTimer();
     opening = null;
     dismiss();
@@ -789,6 +815,181 @@ self.phoneWork = function phoneWork(context) {
   addEventListener("pointerup", () => { letGo = setTimeout(release, 500); }, true);
   for (const end of ["click", "pointercancel"]) addEventListener(end, release, true);
   keyboard();
+
+  /* Guarded horizontal touch swipe between adjacent rendered top-level tabs.
+   * Listeners stay passive so vertical scrolling and native edge back gestures
+   * never block; committed swipes reuse go() and swallow any post-touchend
+   * compatibility click near the gesture endpoints. */
+  let swipe = null;
+  let ghost = null;
+  let ghostTimer = 0;
+
+  function clearGhost() {
+    clearTimeout(ghostTimer);
+    ghostTimer = 0;
+    ghost = null;
+  }
+
+  function cancelSwipe(dropGhost = false) {
+    swipe = null;
+    if (dropGhost) clearGhost();
+  }
+
+  function armGhost(startX, startY, endX, endY, at) {
+    clearGhost();
+    ghost = { startX, startY, endX, endY, at };
+    ghostTimer = setTimeout(clearGhost, SWIPE.ghostMs);
+  }
+
+  const activeInput = (target) => typing(target) || target instanceof HTMLSelectElement || !!target?.isContentEditable;
+  const hasOpenDialog = () => !!document.querySelector(
+    "dialog[open], [role='dialog']:not([hidden]), [role='alertdialog']:not([hidden]), [aria-modal='true']:not([hidden])"
+  );
+  const hasSelection = () => {
+    const sel = self.getSelection?.();
+    return !!sel && !sel.isCollapsed && sel.toString().length > 0;
+  };
+
+  function renderedTabs() {
+    if (!board || !document.body.classList.contains("work-mode")) return [];
+    if (mode !== "list" && mode !== "assistant" && mode !== "settings") return [];
+    const bar = root.querySelector(":scope > .work-nav");
+    if (!bar || getComputedStyle(bar).display === "none") return [];
+    const list = [...bar.querySelectorAll(":scope > button[data-tab]")].map((tab) => tab.dataset.tab);
+    return list.length >= 2 && list.includes(mode) ? list : [];
+  }
+
+  function horizontalScroller(target) {
+    for (let el = target; el && el !== root; el = el.parentElement) {
+      const overflowX = getComputedStyle(el).overflowX;
+      if ((overflowX === "auto" || overflowX === "scroll" || overflowX === "overlay") && el.scrollWidth > el.clientWidth + 1) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function scrollAncestors(target) {
+    const list = [];
+    for (let el = target; el && el !== document.documentElement; el = el.parentElement) {
+      if (el.scrollHeight > el.clientHeight + 1) list.push([el, el.scrollTop]);
+    }
+    return list;
+  }
+
+  const scrolledVertically = (ancestors) => ancestors.some(([el, top]) => Math.abs(el.scrollTop - top) > SWIPE.maxScrollDriftPx);
+  const swipeBlockedByState = () => document.body.classList.contains("kb-open") || hasOpenDialog() ||
+    activeInput(document.activeElement) || hasSelection();
+
+  addEventListener("touchstart", (event) => {
+    clearGhost();
+    if (event.touches.length !== 1 || event.changedTouches.length !== 1) {
+      swipe = null;
+      return;
+    }
+    swipe = null;
+    if (!renderedTabs().length || swipeBlockedByState()) return;
+    if ((self.visualViewport?.scale ?? 1) > 1.05) return;
+    const target = event.target instanceof Element ? event.target : event.target?.parentElement;
+    if (!target || !root.contains(target) || target.isContentEditable ||
+        target.closest(SWIPE_BLOCKED) || horizontalScroller(target)) return;
+    const touch = event.changedTouches[0];
+    const vw = self.visualViewport?.width ?? innerWidth;
+    if (touch.clientX < SWIPE.edgePx || touch.clientX > vw - SWIPE.edgePx) return;
+    swipe = {
+      id: touch.identifier,
+      startX: touch.clientX,
+      startY: touch.clientY,
+      startAt: performance.now(),
+      startMode: mode,
+      axis: null,
+      scrollers: scrollAncestors(target),
+    };
+  }, { passive: true });
+
+  addEventListener("touchmove", (event) => {
+    if (!swipe) return;
+    if (event.touches.length !== 1 || mode !== swipe.startMode || swipeBlockedByState() ||
+        scrolledVertically(swipe.scrollers)) {
+      swipe = null;
+      return;
+    }
+    const touch = [...event.touches].find((one) => one.identifier === swipe.id);
+    if (!touch) {
+      swipe = null;
+      return;
+    }
+    const dx = touch.clientX - swipe.startX;
+    const dy = touch.clientY - swipe.startY;
+    const absX = Math.abs(dx);
+    const absY = Math.abs(dy);
+    const elapsed = performance.now() - swipe.startAt;
+    if (elapsed > SWIPE.maxDurationMs || absY > SWIPE.maxVerticalPx) {
+      swipe = null;
+      return;
+    }
+    if (!swipe.axis) {
+      if (elapsed >= SWIPE.longPressMs) {
+        swipe = null;
+        return;
+      }
+      if (Math.max(absX, absY) < SWIPE.slopPx) return;
+      if (absX >= absY * SWIPE.lockRatio) {
+        swipe.axis = "x";
+      } else {
+        swipe = null;
+      }
+    } else if (absY > SWIPE.slopPx && absX < absY * SWIPE.lockRatio) {
+      swipe = null;
+    }
+  }, { passive: true });
+
+  addEventListener("touchend", (event) => {
+    if (!swipe) return;
+    const currentSwipe = swipe;
+    swipe = null;
+    if (event.touches.length !== 0 || mode !== currentSwipe.startMode || swipeBlockedByState() ||
+        scrolledVertically(currentSwipe.scrollers)) return;
+    const touch = [...event.changedTouches].find((one) => one.identifier === currentSwipe.id);
+    if (!touch) return;
+    const dx = touch.clientX - currentSwipe.startX;
+    const dy = touch.clientY - currentSwipe.startY;
+    const absX = Math.abs(dx);
+    const absY = Math.abs(dy);
+    const elapsed = performance.now() - currentSwipe.startAt;
+    if (currentSwipe.axis !== "x" && elapsed >= SWIPE.longPressMs) return;
+    if (elapsed > SWIPE.maxDurationMs || absY > SWIPE.maxVerticalPx) return;
+    const vw = self.visualViewport?.width ?? innerWidth;
+    const minDistance = Math.max(SWIPE.minPx, Math.min(SWIPE.maxMinPx, Math.round(vw * SWIPE.minShare)));
+    if (absX < minDistance || absX < absY * SWIPE.lockRatio) return;
+    const tabs = renderedTabs();
+    const index = tabs.indexOf(mode);
+    if (index < 0) return;
+    const nextTab = tabs[index + (dx < 0 ? 1 : -1)];
+    if (!nextTab || nextTab === mode) return;
+    go(nextTab);
+    if (mode === nextTab) {
+      armGhost(currentSwipe.startX, currentSwipe.startY, touch.clientX, touch.clientY, performance.now());
+    }
+  }, { passive: true });
+
+  addEventListener("touchcancel", () => { swipe = null; }, { passive: true });
+  addEventListener("contextmenu", () => { swipe = null; }, { passive: true });
+  document.addEventListener("selectionchange", () => { if (swipe && hasSelection()) swipe = null; });
+  for (const kind of ["pointerdown", "keydown"]) addEventListener(kind, clearGhost, true);
+  addEventListener("click", (event) => {
+    if (!ghost) return;
+    const pending = ghost;
+    clearGhost();
+    if (event.detail === 0 || performance.now() - pending.at > SWIPE.ghostMs) return;
+    const nearEnd = Math.hypot(event.clientX - pending.endX, event.clientY - pending.endY) <= SWIPE.ghostRadiusPx;
+    const nearStart = Math.hypot(event.clientX - pending.startX, event.clientY - pending.startY) <= SWIPE.ghostRadiusPx;
+    if (nearEnd || nearStart) {
+      taps = [null, null];
+      event.preventDefault();
+      event.stopPropagation();
+    }
+  }, true);
 
   function update(answer, wanted) {
     if (board && context.supportsWork(board) !== context.supportsWork(answer)) reset();
