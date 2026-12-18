@@ -82,8 +82,10 @@ class Words {
       'direct.code': '코드로 연결',
       'direct.codeHint': '브라우저에 표시된 코드',
       'direct.google': 'Google로 로그인',
-      'direct.noGoogleClient': '이 앱에서는 Google로 로그인할 수 없습니다. Gemini API 키를 쓰거나 별도 요금의 OpenRouter로 연결하세요.',
+      'direct.noGoogleClient':
+          '이 버전에서는 Google 로그인이 켜져 있지 않습니다(계정이나 권한 문제가 아닙니다). 여기서는 Gemini API 키나 별도 요금의 OpenRouter만 사용할 수 있습니다.',
       'direct.openRouterAltNote': 'OpenRouter는 별도 요금이 청구되는 외부 서비스이며, 기존 구독과 무관합니다.',
+      'direct.openRouterSignInButton': 'OpenRouter로 로그인 (별도 요금)',
       'direct.openRouterAltButton': 'OpenRouter로 연결 (별도 요금)',
       'direct.openRouterSwitchTitle': 'OpenRouter 모델을 바꿀까요?',
       'direct.openRouterSwitchBody': '이미 연결된 OpenRouter 세션의 모델이 아래와 같이 바뀝니다.',
@@ -107,9 +109,9 @@ class Words {
       'direct.failed': '연결하지 못했습니다. 다시 시도하세요.',
       'direct.via.openRouter': '별도 요금 OAuth 원탭 로그인 (Claude·GPT·Gemini)',
       'direct.via.googleGemini': 'Google OAuth · OpenRouter(별도 요금) · API 키',
-      'direct.via.googleGeminiUnconfigured': 'API 키 · OpenRouter(별도 요금)',
+      'direct.via.googleGeminiUnconfigured': 'OpenRouter OAuth(별도 요금) · API 키',
       'direct.via.openAiApi': 'ChatGPT(Codex) OAuth · 기기 코드 · API 키',
-      'direct.via.anthropicApi': 'API 키 · OpenRouter(별도 요금)',
+      'direct.via.anthropicApi': 'OpenRouter OAuth(별도 요금) · API 키',
       'direct.via.ollama': '로컬·사설망 Ollama 서버',
       'direct.via.homeServer': '집 네트워크·VPN의 OpenAI 호환 서버',
       'direct.via.custom': 'OpenAI 호환 HTTPS·로컬 서버',
@@ -150,7 +152,7 @@ class Words {
       'server.errorFormat': '서버 응답이 OpenAI 호환 모델 목록 형식이 아닙니다. 주소를 확인하거나 모델 이름을 직접 입력하세요.',
       'server.errorCheckFailed': '서버를 확인하지 못했습니다. 주소와 네트워크를 확인하거나 모델 이름을 직접 입력하세요.',
       'direct.claudeNote':
-          'Claude Code 구독은 PC를 연결한 뒤 작업 탭에서 쓸 수 있습니다. 이 폰에서는 Anthropic API 키 또는 별도 요금의 OpenRouter를 사용하세요.',
+          '이 폰에서는 Claude Code 구독으로 직접 로그인할 수 없습니다. PC에 있는 기존 Claude Code는 작업 탭에서 쓸 수 있습니다. 이 폰에서는 별도 요금의 OpenRouter 또는 Anthropic API 키를 따로 연결하세요.',
       'direct.deviceRisk':
           'ChatGPT(Codex) 로그인은 PC 없이 이 폰에서 Codex CLI 공개 클라이언트를 사용합니다. OpenAI 약관에 어긋날 수 있습니다. 브라우저 로그인과 기기 코드 모두 API 키가 아니라 ChatGPT 구독으로 로그인합니다.',
       'direct.deviceOn': '위험을 알고 ChatGPT(Codex) 로그인 켜기',
@@ -242,8 +244,9 @@ class Words {
       'direct.codeHint': 'Code the browser shows',
       'direct.google': 'Sign in with Google',
       'direct.noGoogleClient':
-          'Google sign-in is not available in this app. Use a Gemini API key or connect with separately billed OpenRouter.',
+          'Google sign-in is not enabled in this version (this is not an account or permission issue). Here you can use only a Gemini API key or separately billed OpenRouter.',
       'direct.openRouterAltNote': 'OpenRouter is billed separately and does not use your existing subscription.',
+      'direct.openRouterSignInButton': 'Sign in with OpenRouter (billed separately)',
       'direct.openRouterAltButton': 'Connect with OpenRouter (billed separately)',
       'direct.openRouterSwitchTitle': 'Switch OpenRouter model?',
       'direct.openRouterSwitchBody':
@@ -269,9 +272,9 @@ class Words {
       'direct.failed': 'Could not connect. Try again.',
       'direct.via.openRouter': 'Separately billed one-tap OAuth (Claude·GPT·Gemini)',
       'direct.via.googleGemini': 'Google OAuth · OpenRouter (billed separately) · API key',
-      'direct.via.googleGeminiUnconfigured': 'API key · OpenRouter (billed separately)',
+      'direct.via.googleGeminiUnconfigured': 'OpenRouter OAuth (billed separately) · API key',
       'direct.via.openAiApi': 'ChatGPT (Codex) OAuth · device code · API key',
-      'direct.via.anthropicApi': 'API key · OpenRouter (billed separately)',
+      'direct.via.anthropicApi': 'OpenRouter OAuth (billed separately) · API key',
       'direct.via.ollama': 'Local or private network Ollama server',
       'direct.via.homeServer': 'OpenAI-compatible server on your home network or VPN',
       'direct.via.custom': 'OpenAI-compatible HTTPS or local server',
@@ -325,7 +328,7 @@ class Words {
       'server.errorCheckFailed':
           'Could not check the server. Verify the address and network, or enter a model name manually.',
       'direct.claudeNote':
-          'Use your Claude Code subscription in Work after pairing your PC. On this phone, use an Anthropic API key or separately billed OpenRouter.',
+          'Direct Claude Code subscription sign-in is not available on this phone. You can use your existing Claude Code on your PC in Work. On this phone, separately billed OpenRouter and an Anthropic API key are separate options.',
       'direct.deviceRisk':
           'ChatGPT (Codex) sign-in uses the Codex CLI public client on this phone with no PC. OpenAI\'s terms may restrict it. Both browser sign-in and device code sign in to your ChatGPT subscription, not an API key.',
       'direct.deviceOn': 'I understand the risk: enable ChatGPT (Codex) sign-in',
@@ -415,8 +418,10 @@ class Words {
       'direct.code': 'コードで接続',
       'direct.codeHint': 'ブラウザに表示されたコード',
       'direct.google': 'Google でログイン',
-      'direct.noGoogleClient': 'このアプリでは Google でログインできません。Gemini API キーを使うか、別料金の OpenRouter で接続してください。',
+      'direct.noGoogleClient':
+          'このバージョンでは Google ログインが有効になっていません（アカウントや権限の問題ではありません）。ここでは Gemini API キーまたは別料金の OpenRouter のみ使えます。',
       'direct.openRouterAltNote': 'OpenRouterは別料金の外部サービスであり、既存のサブスクリプションとは無関係です。',
+      'direct.openRouterSignInButton': 'OpenRouter でログイン（別料金）',
       'direct.openRouterAltButton': 'OpenRouterで接続（別料金）',
       'direct.openRouterSwitchTitle': 'OpenRouterのモデルを切り替えますか？',
       'direct.openRouterSwitchBody': '接続済みのOpenRouterセッションのモデルが次のように切り替わります。',
@@ -440,9 +445,9 @@ class Words {
       'direct.failed': '接続できませんでした。もう一度お試しください。',
       'direct.via.openRouter': '別料金のワンタップ OAuth ログイン（Claude·GPT·Gemini）',
       'direct.via.googleGemini': 'Google OAuth · OpenRouter（別料金）· APIキー',
-      'direct.via.googleGeminiUnconfigured': 'APIキー · OpenRouter（別料金）',
+      'direct.via.googleGeminiUnconfigured': 'OpenRouter OAuth（別料金）· APIキー',
       'direct.via.openAiApi': 'ChatGPT（Codex）OAuth · デバイスコード · APIキー',
-      'direct.via.anthropicApi': 'APIキー · OpenRouter（別料金）',
+      'direct.via.anthropicApi': 'OpenRouter OAuth（別料金）· APIキー',
       'direct.via.ollama': 'ローカル・プライベート網の Ollama サーバー',
       'direct.via.homeServer': '自宅ネットワーク・VPN の OpenAI 互換サーバー',
       'direct.via.custom': 'OpenAI互換の HTTPS・ローカルサーバー',
@@ -482,7 +487,8 @@ class Words {
       'server.errorNotFound': 'モデル一覧の経路（/models）が見つかりません。URL を確認するかモデル名を直接入力してください。',
       'server.errorFormat': 'サーバー応答が OpenAI 互換のモデル一覧形式ではありません。URL を確認するかモデル名を直接入力してください。',
       'server.errorCheckFailed': 'サーバーを確認できませんでした。アドレスとネットワークを確認するか、モデル名を直接入力してください。',
-      'direct.claudeNote': 'Claude CodeサブスクリプションはPC接続後の作業タブで使えます。この端末ではAnthropic APIキーか別料金のOpenRouterを使ってください。',
+      'direct.claudeNote':
+          'この端末では Claude Code サブスクリプションで直接ログインできません。PC にある既存の Claude Code は作業タブで使えます。この端末では別料金の OpenRouter と Anthropic API キーをそれぞれ別々に使えます。',
       'direct.deviceRisk':
           'ChatGPT（Codex）ログインはPCなしでこの端末からCodex CLIの公開クライアントを使います。OpenAIの規約に反するおそれがあります。ブラウザログインもデバイスコードもAPIキーではなくChatGPTサブスクリプションでログインします。',
       'direct.deviceOn': 'リスクを理解してChatGPT（Codex）ログインをオンにする',
@@ -566,8 +572,9 @@ class Words {
       'direct.code': '用代码连接',
       'direct.codeHint': '浏览器显示的代码',
       'direct.google': '使用 Google 登录',
-      'direct.noGoogleClient': '此应用暂不支持 Google 登录。请使用 Gemini API 密钥，或连接单独计费的 OpenRouter。',
+      'direct.noGoogleClient': '此版本未启用 Google 登录（并非账号或权限问题）。此处仅可使用 Gemini API 密钥或单独计费的 OpenRouter。',
       'direct.openRouterAltNote': 'OpenRouter 单独计费，与你现有的订阅无关。',
+      'direct.openRouterSignInButton': '使用 OpenRouter 登录（单独计费）',
       'direct.openRouterAltButton': '通过 OpenRouter 连接（单独计费）',
       'direct.openRouterSwitchTitle': '要切换 OpenRouter 模型吗？',
       'direct.openRouterSwitchBody': '已连接的 OpenRouter 会话将从当前模型切换到所选模型：',
@@ -591,9 +598,9 @@ class Words {
       'direct.failed': '无法连接，请重试。',
       'direct.via.openRouter': '单独计费的一键 OAuth 登录（Claude·GPT·Gemini）',
       'direct.via.googleGemini': 'Google OAuth · OpenRouter（单独计费）· API 密钥',
-      'direct.via.googleGeminiUnconfigured': 'API 密钥 · OpenRouter（单独计费）',
+      'direct.via.googleGeminiUnconfigured': 'OpenRouter OAuth（单独计费）· API 密钥',
       'direct.via.openAiApi': 'ChatGPT（Codex）OAuth · 设备代码 · API 密钥',
-      'direct.via.anthropicApi': 'API 密钥 · OpenRouter（单独计费）',
+      'direct.via.anthropicApi': 'OpenRouter OAuth（单独计费）· API 密钥',
       'direct.via.ollama': '本地或私网 Ollama 服务器',
       'direct.via.homeServer': '家庭网络或 VPN 上的 OpenAI 兼容服务器',
       'direct.via.custom': '兼容 OpenAI 的 HTTPS 或本地服务器',
@@ -633,7 +640,8 @@ class Words {
       'server.errorNotFound': '未找到模型列表接口（/models）。请检查地址或手动输入模型名称。',
       'server.errorFormat': '服务器返回的内容不是兼容 OpenAI 的模型列表格式。请检查地址或手动输入模型名称。',
       'server.errorCheckFailed': '无法检查服务器。请核对地址和网络，或手动输入模型名称。',
-      'direct.claudeNote': 'Claude Code 订阅可在配对电脑后的工作标签页中使用。在本机请使用 Anthropic API 密钥或单独计费的 OpenRouter。',
+      'direct.claudeNote':
+          '此手机不支持直接登录 Claude Code 订阅。你可以在“工作”标签页中使用电脑上现有的 Claude Code。在此手机上，单独计费的 OpenRouter 与 Anthropic API 密钥是彼此独立的连接方式。',
       'direct.deviceRisk':
           'ChatGPT（Codex）登录无需电脑，直接在本机使用 Codex CLI 公开客户端。这可能违反 OpenAI 条款。浏览器登录和设备代码都登录你的 ChatGPT 订阅，而不是 API 密钥。',
       'direct.deviceOn': '我了解风险，开启 ChatGPT（Codex）登录',
@@ -727,8 +735,9 @@ class Words {
       'direct.codeHint': 'Código que muestra el navegador',
       'direct.google': 'Iniciar sesión con Google',
       'direct.noGoogleClient':
-          'El inicio de sesión con Google no está disponible en esta app. Usa una clave de API de Gemini o conéctate con OpenRouter (facturación aparte).',
+          'El inicio de sesión con Google no está habilitado en esta versión (no es un problema de cuenta ni de permisos). Aquí solo puedes usar una clave de API de Gemini o OpenRouter (facturación aparte).',
       'direct.openRouterAltNote': 'OpenRouter se factura aparte y no usa tu suscripción existente.',
+      'direct.openRouterSignInButton': 'Iniciar sesión con OpenRouter (pago aparte)',
       'direct.openRouterAltButton': 'Conectar con OpenRouter (facturación aparte)',
       'direct.openRouterSwitchTitle': '¿Cambiar el modelo de OpenRouter?',
       'direct.openRouterSwitchBody':
@@ -754,9 +763,9 @@ class Words {
       'direct.failed': 'No se pudo conectar. Inténtalo de nuevo.',
       'direct.via.openRouter': 'OAuth en un toque con facturación aparte (Claude·GPT·Gemini)',
       'direct.via.googleGemini': 'OAuth de Google · OpenRouter (pago aparte) · clave de API',
-      'direct.via.googleGeminiUnconfigured': 'Clave de API · OpenRouter (pago aparte)',
+      'direct.via.googleGeminiUnconfigured': 'OAuth de OpenRouter (pago aparte) · clave de API',
       'direct.via.openAiApi': 'OAuth de ChatGPT (Codex) · código de dispositivo · clave de API',
-      'direct.via.anthropicApi': 'Clave de API · OpenRouter (pago aparte)',
+      'direct.via.anthropicApi': 'OAuth de OpenRouter (pago aparte) · clave de API',
       'direct.via.ollama': 'Servidor Ollama local o de red privada',
       'direct.via.homeServer': 'Servidor compatible con OpenAI en tu red doméstica o VPN',
       'direct.via.custom': 'Servidor HTTPS o local compatible con OpenAI',
@@ -811,7 +820,7 @@ class Words {
       'server.errorCheckFailed':
           'No se pudo comprobar el servidor. Verifica la dirección y la red, o escribe el modelo manualmente.',
       'direct.claudeNote':
-          'Puedes usar tu suscripción de Claude Code en Trabajo tras vincular tu PC. En este teléfono, usa una clave de API de Anthropic o OpenRouter (facturación aparte).',
+          'En este teléfono no hay acceso directo con tu suscripción de Claude Code. Puedes usar tu Claude Code del PC en Trabajo. En este teléfono, OpenRouter (facturación aparte) y una clave de API de Anthropic son opciones distintas.',
       'direct.deviceRisk':
           'El acceso con ChatGPT (Codex) usa el cliente público de la CLI de Codex en este teléfono sin PC. Los términos de OpenAI pueden restringirlo. Tanto el acceso en navegador como el código de dispositivo inician sesión con tu suscripción de ChatGPT, no con una clave de API.',
       'direct.deviceOn': 'Entiendo el riesgo: activar acceso con ChatGPT (Codex)',
