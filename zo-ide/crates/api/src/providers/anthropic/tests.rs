@@ -1357,7 +1357,7 @@ async fn committed_stream_propagates_instead_of_restarting() {
 
 // --- Wire thinking/effort normalization (adaptive vs legacy) ---------------
 
-use super::normalize_thinking_for_wire;
+use super::{normalize_thinking_for_wire, WireRequest};
 use crate::types::{OutputConfig, ThinkingConfig};
 
 fn req(model: &str, thinking: Option<ThinkingConfig>) -> MessageRequest {
@@ -1398,7 +1398,7 @@ fn adaptive_model_translates_budget_to_output_config_effort() {
     assert_eq!(thinking.display.as_deref(), Some("summarized"));
 
     // And the serialized JSON proves the wire shape.
-    let body = serde_json::to_value(normalized.as_ref()).unwrap();
+    let body = serde_json::to_value(&normalized).unwrap();
     assert_eq!(body["output_config"]["effort"], "xhigh");
     assert_eq!(body["thinking"]["type"], "adaptive");
     assert!(body["thinking"].get("budget_tokens").is_none());
@@ -1446,7 +1446,7 @@ fn thinking_blocks_stripped_when_request_has_thinking_disabled() {
     let mut request = req("claude-opus-4-8", None);
     request.messages.push(assistant_with_thinking());
 
-    let normalized = strip_thinking_blocks_when_disabled(std::borrow::Cow::Borrowed(&request));
+    let normalized = strip_thinking_blocks_when_disabled(WireRequest::from(&request));
 
     let assistant = normalized.messages.last().expect("assistant message");
     assert!(
@@ -1471,7 +1471,7 @@ fn thinking_blocks_kept_when_thinking_enabled() {
     let mut request = req("claude-opus-4-8", Some(ThinkingConfig::enabled(16_000)));
     request.messages.push(assistant_with_thinking());
 
-    let normalized = strip_thinking_blocks_when_disabled(std::borrow::Cow::Borrowed(&request));
+    let normalized = strip_thinking_blocks_when_disabled(WireRequest::from(&request));
 
     let assistant = normalized.messages.last().expect("assistant message");
     assert!(
@@ -1482,7 +1482,7 @@ fn thinking_blocks_kept_when_thinking_enabled() {
         "thinking block must survive when thinking is enabled"
     );
     assert!(
-        matches!(normalized, std::borrow::Cow::Borrowed(_)),
+        matches!(normalized.messages, std::borrow::Cow::Borrowed(_)),
         "no clone when nothing is stripped"
     );
 }
@@ -1515,7 +1515,7 @@ fn reasoning_only_message_is_dropped_when_thinking_disabled() {
     });
     let before = request.messages.len();
 
-    let normalized = strip_thinking_blocks_when_disabled(std::borrow::Cow::Borrowed(&request));
+    let normalized = strip_thinking_blocks_when_disabled(WireRequest::from(&request));
 
     assert_eq!(
         normalized.messages.len(),
@@ -1541,25 +1541,25 @@ fn strip_thinking_blocks_when_disabled_is_deterministic_and_idempotent() {
     let mut request = req("claude-opus-4-8", None);
     request.messages.push(assistant_with_thinking());
 
-    let once = strip_thinking_blocks_when_disabled(std::borrow::Cow::Borrowed(&request));
-    let twice_same_input = strip_thinking_blocks_when_disabled(std::borrow::Cow::Borrowed(&request));
+    let once = strip_thinking_blocks_when_disabled(WireRequest::from(&request));
+    let twice_same_input = strip_thinking_blocks_when_disabled(WireRequest::from(&request));
     assert_eq!(
-        once.as_ref(),
-        twice_same_input.as_ref(),
+        once.messages,
+        twice_same_input.messages,
         "same input -> same output (deterministic)"
     );
 
     // Idempotent: feeding the ALREADY-stripped request back in must change
     // nothing further.
-    let stripped_request = once.into_owned();
-    let reapplied = strip_thinking_blocks_when_disabled(std::borrow::Cow::Borrowed(&stripped_request));
+    let stripped_request = MessageRequest { messages: once.messages.into_owned(), ..request };
+    let reapplied = strip_thinking_blocks_when_disabled(WireRequest::from(&stripped_request));
     assert_eq!(
-        reapplied.as_ref(),
-        &stripped_request,
+        reapplied.messages.as_ref(),
+        &stripped_request.messages,
         "re-stripping an already-stripped request is a no-op"
     );
     assert!(
-        matches!(reapplied, std::borrow::Cow::Borrowed(_)),
+        matches!(reapplied.messages, std::borrow::Cow::Borrowed(_)),
         "no clone when there is nothing left to strip"
     );
 }
@@ -1606,10 +1606,10 @@ fn strip_thinking_blocks_when_disabled_does_not_guard_empty_signature_blocks_whe
         reasoning_replay: None,
     });
 
-    let normalized = strip_thinking_blocks_when_disabled(std::borrow::Cow::Borrowed(&request));
+    let normalized = strip_thinking_blocks_when_disabled(WireRequest::from(&request));
 
     assert!(
-        matches!(normalized, std::borrow::Cow::Borrowed(_)),
+        matches!(normalized.messages, std::borrow::Cow::Borrowed(_)),
         "thinking enabled -> function is a pure no-op, no defense-in-depth here"
     );
     let assistant = normalized.messages.last().expect("assistant message");
@@ -1639,7 +1639,7 @@ fn adaptive_sonnet_clamps_xhigh_budget_to_high_on_wire() {
         "Sonnet 4.6 must clamp xhigh → high"
     );
     // The serialized JSON proves the wire never carries the rejected tier.
-    let body = serde_json::to_value(normalized.as_ref()).unwrap();
+    let body = serde_json::to_value(&normalized).unwrap();
     assert_eq!(body["output_config"]["effort"], "high");
     // Gating guard: Sonnet keeps PLAIN adaptive — no `display` field — because
     // its acceptance of `display:"summarized"` is unconfirmed (avoid a 400).
@@ -1673,7 +1673,7 @@ fn adaptive_anthropic_never_serializes_ultra() {
         let mut request = req(model, Some(ThinkingConfig::enabled(20_000)));
         request.effort = Some(crate::types::EffortLevel::Ultra);
         let normalized = normalize_thinking_for_wire(&request);
-        let body = serde_json::to_value(normalized.as_ref()).unwrap();
+        let body = serde_json::to_value(&normalized).unwrap();
         assert_eq!(body["output_config"]["effort"], expected, "{model}");
         assert_ne!(body["output_config"]["effort"], "ultra", "{model}");
     }
@@ -1689,7 +1689,7 @@ fn prepopulated_anthropic_output_config_never_serializes_ultra() {
         let mut request = req(model, None);
         request.output_config = Some(OutputConfig::new(crate::types::EffortLevel::Ultra));
         let normalized = normalize_thinking_for_wire(&request);
-        let body = serde_json::to_value(normalized.as_ref()).unwrap();
+        let body = serde_json::to_value(&normalized).unwrap();
         assert_eq!(body["output_config"]["effort"], expected, "{model}");
         assert_ne!(body["output_config"]["effort"], "ultra", "{model}");
     }
@@ -1717,7 +1717,7 @@ fn banded_request_escalates_fable_all_the_way_to_max() {
     heavy.effort = Some(crate::types::EffortLevel::Xhigh);
     heavy.effort_band_ceiling = Some(crate::types::EffortLevel::Ultra);
     let normalized = normalize_thinking_for_wire(&heavy);
-    let body = serde_json::to_value(normalized.as_ref()).unwrap();
+    let body = serde_json::to_value(&normalized).unwrap();
     assert_eq!(
         body["output_config"]["effort"], "max",
         "a heavy-intent Smart-mode turn must reach fable's true ceiling, not clamp to xhigh"
@@ -1751,11 +1751,11 @@ fn haiku_keeps_legacy_thinking_and_never_carries_display() {
     // path — the request passes through untouched with no `display` key.
     let request = req("claude-haiku-4-5", Some(ThinkingConfig::enabled(8_000)));
     let normalized = normalize_thinking_for_wire(&request);
-    assert!(matches!(normalized, std::borrow::Cow::Borrowed(_)));
+    assert!(matches!(normalized.messages, std::borrow::Cow::Borrowed(_)));
     let thinking = normalized.thinking.as_ref().expect("thinking kept");
     assert_eq!(thinking.kind, "enabled");
     assert!(thinking.display.is_none(), "Haiku must not carry display");
-    let body = serde_json::to_value(normalized.as_ref()).unwrap();
+    let body = serde_json::to_value(&normalized).unwrap();
     assert!(body["thinking"].get("display").is_none());
 }
 
@@ -1776,7 +1776,7 @@ fn haiku_5_5_uses_adaptive_thinking_not_manual_budget() {
     let mut legacy = req("claude-haiku-4-5-20251001", Some(ThinkingConfig::enabled(4_096)));
     legacy.effort = Some(crate::types::EffortLevel::Medium);
     let legacy_norm = normalize_thinking_for_wire(&legacy);
-    assert!(matches!(legacy_norm, std::borrow::Cow::Borrowed(_)));
+    assert!(matches!(legacy_norm.messages, std::borrow::Cow::Borrowed(_)));
     let legacy_thinking = legacy_norm.thinking.as_ref().expect("legacy thinking kept");
     assert_eq!(legacy_thinking.kind, "enabled");
     assert_eq!(legacy_thinking.budget_tokens, Some(4_096));
@@ -1806,14 +1806,14 @@ fn legacy_model_keeps_budget_thinking_untouched() {
     // unchanged (borrowed, no clone) with budget_tokens intact.
     let request = req("claude-opus-4-5", Some(ThinkingConfig::enabled(12_000)));
     let normalized = normalize_thinking_for_wire(&request);
-    assert!(matches!(normalized, std::borrow::Cow::Borrowed(_)));
+    assert!(matches!(normalized.messages, std::borrow::Cow::Borrowed(_)));
     assert_eq!(
         normalized.thinking.as_ref().unwrap().budget_tokens,
         Some(12_000)
     );
     assert!(normalized.output_config.is_none());
 
-    let body = serde_json::to_value(normalized.as_ref()).unwrap();
+    let body = serde_json::to_value(&normalized).unwrap();
     assert_eq!(body["thinking"]["type"], "enabled");
     assert_eq!(body["thinking"]["budget_tokens"], 12_000);
     assert!(body["thinking"].get("display").is_none(), "legacy budget thinking carries no display");
@@ -1824,7 +1824,7 @@ fn legacy_model_keeps_budget_thinking_untouched() {
 fn adaptive_model_without_thinking_is_left_untouched() {
     let request = req("claude-opus-4-8", None);
     let normalized = normalize_thinking_for_wire(&request);
-    assert!(matches!(normalized, std::borrow::Cow::Borrowed(_)));
+    assert!(matches!(normalized.messages, std::borrow::Cow::Borrowed(_)));
     assert!(normalized.thinking.is_none());
     assert!(normalized.output_config.is_none());
 }
@@ -1842,7 +1842,7 @@ fn adaptive_model_drops_legacy_enabled_shape_even_without_budget() {
     );
     let normalized = normalize_thinking_for_wire(&request);
 
-    assert!(matches!(normalized, std::borrow::Cow::Owned(_)));
+    assert!(matches!(normalized.messages, std::borrow::Cow::Borrowed(_)));
     let thinking = normalized.thinking.as_ref().expect("thinking kept");
     assert_eq!(thinking.kind, "adaptive");
     assert!(thinking.budget_tokens.is_none());
@@ -1926,9 +1926,9 @@ fn an_always_thinking_model_keeps_its_replayed_thinking_blocks() {
         thought_signature: None,
         reasoning_replay: None,
     });
-    let kept = strip_thinking_blocks_when_disabled(std::borrow::Cow::Borrowed(&request));
+    let kept = strip_thinking_blocks_when_disabled(WireRequest::from(&request));
     assert!(
-        matches!(kept, std::borrow::Cow::Borrowed(_)),
+        matches!(kept.messages, std::borrow::Cow::Borrowed(_)),
         "a Fable request was rewritten"
     );
     assert_eq!(kept.messages[1].content.len(), 2);
@@ -1936,7 +1936,7 @@ fn an_always_thinking_model_keeps_its_replayed_thinking_blocks() {
     // Opus 4.8 with thinking off is the case the strip exists for.
     let mut legacy = req("claude-opus-4-8", None);
     legacy.messages.clone_from(&request.messages);
-    let stripped = strip_thinking_blocks_when_disabled(std::borrow::Cow::Borrowed(&legacy));
+    let stripped = strip_thinking_blocks_when_disabled(WireRequest::from(&legacy));
     assert_eq!(
         stripped.messages[1].content.len(),
         1,
@@ -1954,20 +1954,20 @@ fn a_forced_tool_choice_never_reaches_fable_5_1() {
     request.tool_choice = Some(ToolChoice::Tool {
         name: "StructuredOutput".to_string(),
     });
-    let wire = normalize_tool_choice_for_wire(std::borrow::Cow::Borrowed(&request));
+    let wire = normalize_tool_choice_for_wire(WireRequest::from(&request));
     assert_eq!(wire.tool_choice, Some(ToolChoice::Auto));
 
     request.tool_choice = Some(ToolChoice::Any);
-    let wire = normalize_tool_choice_for_wire(std::borrow::Cow::Borrowed(&request));
+    let wire = normalize_tool_choice_for_wire(WireRequest::from(&request));
     assert_eq!(wire.tool_choice, Some(ToolChoice::Auto));
 
     // `none` is unaffected, and so is every other model.
     request.tool_choice = Some(ToolChoice::None);
-    let wire = normalize_tool_choice_for_wire(std::borrow::Cow::Borrowed(&request));
-    assert!(matches!(wire, std::borrow::Cow::Borrowed(_)));
+    let wire = normalize_tool_choice_for_wire(WireRequest::from(&request));
+    assert_eq!(wire.tool_choice, Some(ToolChoice::None));
     let mut opus = req("claude-opus-5", None);
     opus.tool_choice = Some(ToolChoice::Any);
-    let wire = normalize_tool_choice_for_wire(std::borrow::Cow::Borrowed(&opus));
+    let wire = normalize_tool_choice_for_wire(WireRequest::from(&opus));
     assert_eq!(wire.tool_choice, Some(ToolChoice::Any));
 }
 
@@ -1979,20 +1979,14 @@ fn a_forced_tool_choice_never_reaches_fable_5_1() {
 #[test]
 fn fable_5_1_binds_its_thinking_on_first_party_requests_only() {
     let request = req("claude-fable-5-1", None);
-    let bound = bind_thinking_for_wire(std::borrow::Cow::Borrowed(&request), true);
+    let bound = bind_thinking_for_wire(WireRequest::from(&request), true);
     let thinking = bound.thinking.as_ref().expect("thinking attached");
     assert_eq!(thinking.kind, "adaptive");
     assert_eq!(thinking.block_binding, Some(BlockBinding::drop_block()));
-    assert!(matches!(
-        bind_thinking_for_wire(std::borrow::Cow::Borrowed(&request), false),
-        std::borrow::Cow::Borrowed(_)
-    ));
+    assert!(bind_thinking_for_wire(WireRequest::from(&request), false).thinking.is_none());
     // Fable 5 has no such control.
     let fable_5 = req("claude-fable-5", None);
-    assert!(matches!(
-        bind_thinking_for_wire(std::borrow::Cow::Borrowed(&fable_5), true),
-        std::borrow::Cow::Borrowed(_)
-    ));
+    assert!(bind_thinking_for_wire(WireRequest::from(&fable_5), true).thinking.is_none());
 }
 
 /// Opus 5.5 refuses a forced tool choice as Fable 5.1 does: the wire carries
@@ -2003,11 +1997,11 @@ fn a_forced_tool_choice_never_reaches_opus_5_5() {
     request.tool_choice = Some(ToolChoice::Tool {
         name: "StructuredOutput".to_string(),
     });
-    let wire = normalize_tool_choice_for_wire(std::borrow::Cow::Borrowed(&request));
+    let wire = normalize_tool_choice_for_wire(WireRequest::from(&request));
     assert_eq!(wire.tool_choice, Some(ToolChoice::Auto));
 
     request.tool_choice = Some(ToolChoice::Any);
-    let wire = normalize_tool_choice_for_wire(std::borrow::Cow::Borrowed(&request));
+    let wire = normalize_tool_choice_for_wire(WireRequest::from(&request));
     assert_eq!(wire.tool_choice, Some(ToolChoice::Auto));
 }
 
@@ -2031,9 +2025,9 @@ fn opus_5_5_keeps_its_replayed_thinking_blocks() {
         thought_signature: None,
         reasoning_replay: None,
     });
-    let kept = strip_thinking_blocks_when_disabled(std::borrow::Cow::Borrowed(&request));
+    let kept = strip_thinking_blocks_when_disabled(WireRequest::from(&request));
     assert!(
-        matches!(kept, std::borrow::Cow::Borrowed(_)),
+        matches!(kept.messages, std::borrow::Cow::Borrowed(_)),
         "an Opus 5.5 request was rewritten"
     );
     assert_eq!(kept.messages[1].content.len(), 2);
@@ -2044,14 +2038,11 @@ fn opus_5_5_keeps_its_replayed_thinking_blocks() {
 #[test]
 fn opus_5_5_binds_its_thinking_on_first_party_requests_only() {
     let request = req("claude-opus-5-5", None);
-    let bound = bind_thinking_for_wire(std::borrow::Cow::Borrowed(&request), true);
+    let bound = bind_thinking_for_wire(WireRequest::from(&request), true);
     let thinking = bound.thinking.as_ref().expect("thinking attached");
     assert_eq!(thinking.kind, "adaptive");
     assert_eq!(thinking.block_binding, Some(BlockBinding::drop_block()));
-    assert!(matches!(
-        bind_thinking_for_wire(std::borrow::Cow::Borrowed(&request), false),
-        std::borrow::Cow::Borrowed(_)
-    ));
+    assert!(bind_thinking_for_wire(WireRequest::from(&request), false).thinking.is_none());
 }
 
 #[test]
@@ -2060,11 +2051,11 @@ fn a_forced_tool_choice_never_reaches_sonnet_5_5() {
     request.tool_choice = Some(ToolChoice::Tool {
         name: "StructuredOutput".to_string(),
     });
-    let wire = normalize_tool_choice_for_wire(std::borrow::Cow::Borrowed(&request));
+    let wire = normalize_tool_choice_for_wire(WireRequest::from(&request));
     assert_eq!(wire.tool_choice, Some(ToolChoice::Auto));
 
     request.tool_choice = Some(ToolChoice::Any);
-    let wire = normalize_tool_choice_for_wire(std::borrow::Cow::Borrowed(&request));
+    let wire = normalize_tool_choice_for_wire(WireRequest::from(&request));
     assert_eq!(wire.tool_choice, Some(ToolChoice::Auto));
 }
 
@@ -2088,9 +2079,9 @@ fn sonnet_5_5_keeps_its_replayed_thinking_blocks() {
         thought_signature: None,
         reasoning_replay: None,
     });
-    let kept = strip_thinking_blocks_when_disabled(std::borrow::Cow::Borrowed(&request));
+    let kept = strip_thinking_blocks_when_disabled(WireRequest::from(&request));
     assert!(
-        matches!(kept, std::borrow::Cow::Borrowed(_)),
+        matches!(kept.messages, std::borrow::Cow::Borrowed(_)),
         "a Sonnet 5.5 request was rewritten"
     );
     assert_eq!(kept.messages[1].content.len(), 2);
@@ -2102,7 +2093,7 @@ fn sonnet_5_5_keeps_its_replayed_thinking_blocks() {
 #[test]
 fn sonnet_5_5_binds_its_thinking_on_first_party_requests_only() {
     let request = req("claude-sonnet-5-5", None);
-    let bound = bind_thinking_for_wire(std::borrow::Cow::Borrowed(&request), true);
+    let bound = bind_thinking_for_wire(WireRequest::from(&request), true);
     let thinking = bound.thinking.as_ref().expect("thinking attached");
     assert_eq!(thinking.kind, "adaptive");
     assert_eq!(thinking.block_binding, Some(BlockBinding::drop_block()));
@@ -2111,8 +2102,8 @@ fn sonnet_5_5_binds_its_thinking_on_first_party_requests_only() {
         "direct request must carry thinking-binding beta header"
     );
 
-    let gateway = bind_thinking_for_wire(std::borrow::Cow::Borrowed(&request), false);
-    assert!(matches!(gateway, std::borrow::Cow::Borrowed(_)));
+    let gateway = bind_thinking_for_wire(WireRequest::from(&request), false);
+    assert!(matches!(gateway.messages, std::borrow::Cow::Borrowed(_)));
     assert!(gateway.thinking.is_none(), "gateway must not attach block_binding");
     assert!(
         !super::wire_beta_header("", false).contains(THINKING_BINDING_BETA),
@@ -2123,7 +2114,7 @@ fn sonnet_5_5_binds_its_thinking_on_first_party_requests_only() {
 #[test]
 fn haiku_5_5_binds_thinking_on_first_party_requests_and_keeps_forced_tool_choice() {
     let mut request = req("claude-haiku-5-5", None);
-    let bound = bind_thinking_for_wire(std::borrow::Cow::Borrowed(&request), true);
+    let bound = bind_thinking_for_wire(WireRequest::from(&request), true);
     let thinking = bound.thinking.as_ref().expect("thinking attached");
     assert_eq!(thinking.kind, "adaptive");
     assert_eq!(thinking.block_binding, Some(BlockBinding::drop_block()));
@@ -2132,8 +2123,8 @@ fn haiku_5_5_binds_thinking_on_first_party_requests_and_keeps_forced_tool_choice
         "direct request must carry thinking-binding beta header"
     );
 
-    let gateway = bind_thinking_for_wire(std::borrow::Cow::Borrowed(&request), false);
-    assert!(matches!(gateway, std::borrow::Cow::Borrowed(_)));
+    let gateway = bind_thinking_for_wire(WireRequest::from(&request), false);
+    assert!(matches!(gateway.messages, std::borrow::Cow::Borrowed(_)));
     assert!(gateway.thinking.is_none(), "gateway must not attach block_binding");
     assert!(
         !super::wire_beta_header("", false).contains(THINKING_BINDING_BETA),
@@ -2143,8 +2134,8 @@ fn haiku_5_5_binds_thinking_on_first_party_requests_and_keeps_forced_tool_choice
     request.tool_choice = Some(ToolChoice::Tool {
         name: "StructuredOutput".to_string(),
     });
-    let wire_tool = normalize_tool_choice_for_wire(std::borrow::Cow::Borrowed(&request));
-    assert!(matches!(wire_tool, std::borrow::Cow::Borrowed(_)));
+    let wire_tool = normalize_tool_choice_for_wire(WireRequest::from(&request));
+    assert!(matches!(wire_tool.messages, std::borrow::Cow::Borrowed(_)));
     assert_eq!(
         wire_tool.tool_choice,
         Some(ToolChoice::Tool {
@@ -2153,8 +2144,8 @@ fn haiku_5_5_binds_thinking_on_first_party_requests_and_keeps_forced_tool_choice
     );
 
     request.tool_choice = Some(ToolChoice::Any);
-    let wire_any = normalize_tool_choice_for_wire(std::borrow::Cow::Borrowed(&request));
-    assert!(matches!(wire_any, std::borrow::Cow::Borrowed(_)));
+    let wire_any = normalize_tool_choice_for_wire(WireRequest::from(&request));
+    assert!(matches!(wire_any.messages, std::borrow::Cow::Borrowed(_)));
     assert_eq!(wire_any.tool_choice, Some(ToolChoice::Any));
 }
 
@@ -2180,13 +2171,13 @@ fn haiku_5_5_keeps_its_replayed_thinking_blocks() {
         },
         InputMessage::user_text("next"),
     ];
-    let kept = strip_thinking_blocks_when_disabled(std::borrow::Cow::Borrowed(&request));
-    assert!(matches!(kept, std::borrow::Cow::Borrowed(_)));
+    let kept = strip_thinking_blocks_when_disabled(WireRequest::from(&request));
+    assert!(matches!(kept.messages, std::borrow::Cow::Borrowed(_)));
     assert_eq!(kept.messages[1].content.len(), 2);
 
     let mut legacy = request.clone();
     legacy.model = "claude-haiku-4-5-20251001".to_string();
-    let stripped = strip_thinking_blocks_when_disabled(std::borrow::Cow::Borrowed(&legacy));
+    let stripped = strip_thinking_blocks_when_disabled(WireRequest::from(&legacy));
     assert_eq!(stripped.messages[1].content.len(), 1);
 }
 
@@ -3445,5 +3436,201 @@ mod retry_ladder {
             "the retry dropped the per-message effort beta: {}",
             requests[2].0
         );
+    }
+}
+
+mod wire_bytes {
+    use super::*;
+    use crate::providers::cloud_gateway::{BedrockAuth, CloudGateway};
+    use crate::types::{
+        CacheControl, DocumentSource, EffortLevel, ImageSource, SystemBlock, ToolDefinition,
+        ToolResultContentBlock,
+    };
+    use serde_json::{json, Value};
+
+    fn image(data: String) -> ImageSource {
+        ImageSource { kind: "base64".into(), media_type: "image/png".into(), data }
+    }
+
+    fn rich_request() -> MessageRequest {
+        let mut request = req("claude-opus-4-8", Some(ThinkingConfig::enabled(16_000)));
+        request.system = Some(vec![SystemBlock::Text {
+            text: "instructions".into(), cache_control: Some(CacheControl::ephemeral_1h()),
+        }, SystemBlock::text("more")]);
+        request.tools = Some(vec![ToolDefinition {
+            name: "inspect".into(), description: Some("Inspect a file".into()),
+            input_schema: json!({"type":"object", "properties":{"path":{"type":"string"}}}),
+        }]);
+        request.tool_choice = Some(ToolChoice::Tool { name: "inspect".into() });
+        let mut assistant = assistant_with_thinking();
+        assistant.content.extend([
+            InputContentBlock::RedactedThinking { data: "opaque".into() },
+            InputContentBlock::ToolUse {
+                id: "tool".into(), name: "inspect".into(), input: json!({"path":"abc", "a":1.5}),
+                cache_control: None,
+            },
+        ]);
+        let mut user = InputMessage::user_with_images("quotes \"\n Ω", vec![image("AAAA".into())]);
+        user.content.extend([
+            InputContentBlock::Document {
+                source: DocumentSource::Base64 { media_type: "application/pdf".into(), data: "BBBB".into() },
+                cache_control: None,
+            },
+            InputContentBlock::ToolResult {
+                tool_use_id: "tool".into(), is_error: true, cache_control: None,
+                content: vec![
+                    ToolResultContentBlock::Image { source: image("CCCC".into()) },
+                    ToolResultContentBlock::Text { text: "result".into() },
+                    ToolResultContentBlock::Json { value: json!({"z":[true,null],"a":1}) },
+                ],
+            },
+        ]);
+        request.messages.extend([assistant, user]);
+        request
+    }
+
+    // Materialize the original owned request and use the pre-optimization
+    // profile, effort insertion and gateway path as a byte oracle.
+    fn reference(client: &AnthropicClient, request: &MessageRequest, gateway: Option<&CloudGateway>) -> Vec<u8> {
+        let mut owned = request.clone();
+        let wire = normalize_thinking_for_wire(request);
+        let wire = strip_thinking_blocks_when_disabled(wire);
+        let wire = bind_thinking_for_wire(normalize_tool_choice_for_wire(wire), gateway.is_none());
+        owned.thinking = wire.thinking;
+        owned.tool_choice = wire.tool_choice;
+        owned.output_config = wire.output_config;
+        if let std::borrow::Cow::Owned(messages) = wire.messages {
+            owned.messages = messages;
+        }
+        let mut body = client.request_profile.render_json_body(&owned).unwrap();
+        let model = crate::providers::wire_model_for_request(&request.model, request.reasoning_request());
+        if model != request.model {
+            body["model"] = Value::String(model);
+        }
+        client.mark_effort_changes(&request.model, gateway.is_some(), &mut body);
+        if let Some(gateway) = gateway {
+            gateway.adapt_body(&mut body);
+        }
+        serde_json::to_vec(&body).unwrap()
+    }
+
+    #[test]
+    fn count_tokens_matches_the_original_map_with_and_without_optional_fields() {
+        for mut request in [req("claude-haiku-4-5", None), rich_request()] {
+            request.messages[0].content.push(InputContentBlock::Text {
+                text: "marked".into(), cache_control: Some(CacheControl::ephemeral()),
+            });
+            let mut expected = json!({"model":crate::wire_model_id(&request.model), "messages":request.messages});
+            if let Some(system) = &request.system {
+                expected["system"] = json!(system);
+            }
+            if let Some(tools) = &request.tools {
+                expected["tools"] = json!(tools);
+            }
+            let actual = super::super::wire::count_tokens_body(&request).unwrap();
+            assert_eq!(actual, serde_json::to_vec(&expected).unwrap());
+        }
+    }
+
+    #[test]
+    fn wire_body_matches_the_original_tree_including_cache_defaults_and_both_gateways() {
+        static BEDROCK: std::sync::LazyLock<CloudGateway> = std::sync::LazyLock::new(|| CloudGateway::Bedrock {
+            base_url: "https://example.test".into(), auth: BedrockAuth::Bearer(String::new()),
+        });
+        static VERTEX: std::sync::LazyLock<CloudGateway> = std::sync::LazyLock::new(|| CloudGateway::Vertex {
+            base_url: "https://example.test".into(), project: "example".into(), region: "test".into(),
+        });
+        let mut stripped = rich_request();
+        stripped.model = "claude-haiku-4-5".into();
+        stripped.thinking = None;
+        stripped.stream = false;
+        let mut forced = rich_request();
+        forced.model = "claude-fable-5-1".into();
+        forced.messages[0].content.push(InputContentBlock::Text {
+            text: "cached".into(), cache_control: Some(CacheControl::ephemeral_1h()),
+        });
+        let mut legacy = req("claude-haiku-4-5", Some(ThinkingConfig::enabled(1024)));
+        legacy.stream = false;
+        for request in [legacy, rich_request(), stripped, forced] {
+            for gateway in [None, Some(&*VERTEX), Some(&*BEDROCK)] {
+                let client = || AnthropicClient::new("test").with_extra_body_param("metadata", json!({"example":true}));
+                let expected = reference(&client(), &request, gateway);
+                let wire = client().wire_body_for(&request, gateway).unwrap();
+                assert_eq!(&wire.payload[..], expected, "{} {gateway:?}", request.model);
+            }
+        }
+    }
+
+    #[test]
+    fn wire_body_matches_the_original_effort_changes_and_profile_overrides() {
+        for override_messages in [false, true] {
+            let client = || {
+                let client = AnthropicClient::new("test");
+                if override_messages {
+                    client.with_extra_body_param("messages", json!([{"role":"user", "content":"override"}]))
+                } else {
+                    client
+                }
+            };
+            let old = client();
+            let new = client();
+            let mut request = req("claude-opus-5-5", None);
+            for effort in [EffortLevel::Low, EffortLevel::High, EffortLevel::Medium] {
+                request.effort = Some(effort);
+                let expected = reference(&old, &request, None);
+                let wire = new.wire_body(&request).unwrap();
+                assert_eq!(&wire.payload[..], expected);
+                assert_eq!(wire.effort_marked, effort != EffortLevel::Low);
+                assert_eq!(wire.effort.as_deref(), Some("low"));
+                request.messages.extend([assistant_with_thinking(), InputMessage::user_text("again")]);
+            }
+        }
+    }
+
+    fn large_fields(messages: &[InputMessage]) -> [&str; 2] {
+        let InputContentBlock::Image { source, .. } = &messages[1].content[0] else { panic!("image") };
+        let InputContentBlock::ToolResult { content, .. } = &messages[2].content[0] else { panic!("result") };
+        let ToolResultContentBlock::Text { text } = &content[0] else { panic!("result text") };
+        [&source.data, text]
+    }
+
+    #[test]
+    fn large_history_clone_bytes() {
+        // Count backing bytes of the two large strings, not allocator metadata,
+        // the caller's input, or the identical final output buffer.
+        let mut request = req("claude-opus-4-8", Some(ThinkingConfig::enabled(16_000)));
+        request.messages.push(InputMessage::user_with_images("look", vec![image("A".repeat(3 * 1024 * 1024))]));
+        request.messages.push(InputMessage::user_tool_result("tool", "x".repeat(1024 * 1024), false));
+        let client = AnthropicClient::new("test");
+        let start = std::time::Instant::now();
+        let old_bytes = reference(&client, &request, None);
+        let old_elapsed = start.elapsed();
+        let start = std::time::Instant::now();
+        let wire = client.wire_body(&request).unwrap();
+        let elapsed = start.elapsed();
+        assert!(wire.payload == old_bytes);
+
+        let old = request.clone();
+        let tree = client.request_profile.render_json_body(&old).unwrap();
+        let normalized = normalize_thinking_for_wire(&request);
+        let original = large_fields(&request.messages);
+        let cloned = large_fields(&old.messages);
+        let current = large_fields(&normalized.messages);
+        let values = [
+            tree["messages"][1]["content"][0]["source"]["data"].as_str().unwrap(),
+            tree["messages"][2]["content"][0]["content"][0]["text"].as_str().unwrap(),
+        ];
+        let mut copied = 0;
+        let mut borrowed = 0;
+        for index in 0..original.len() {
+            assert_ne!(cloned[index].as_ptr(), original[index].as_ptr());
+            assert_ne!(values[index].as_ptr(), cloned[index].as_ptr());
+            copied += cloned[index].len() + values[index].len();
+            if current[index].as_ptr() != original[index].as_ptr() {
+                borrowed += current[index].len();
+            }
+        }
+        assert_eq!((copied, borrowed), (8 * 1024 * 1024, 0));
+        eprintln!("large backing strings: request clone + tree = {copied} bytes, borrowed = {borrowed} bytes; wire = {} bytes; old {old_elapsed:?}, new {elapsed:?}", wire.payload.len());
     }
 }

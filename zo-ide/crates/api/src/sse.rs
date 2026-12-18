@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// Anthropic parser here plus the OpenAI-compatible and Responses/Gemini parsers,
 /// which call [`guard_sse_buffer_push`] with it — so the policy is defined once.
 pub(crate) const MAX_SSE_BUFFER_BYTES: usize = 16 * 1024 * 1024;
+const RETAINED_FRAME_BYTES: usize = 64 * 1024;
 
 /// Reject a chunk that would push the retained (unparsed) SSE buffer past
 /// [`MAX_SSE_BUFFER_BYTES`]. `retained` is the number of bytes already held for
@@ -84,6 +85,11 @@ impl SseParser {
         if self.cursor > 0 {
             self.buffer.drain(..self.cursor);
             self.cursor = 0;
+            // A large tool delta must not pin its allocation for the rest
+            // of a long stream. Keep the partial next frame, if any.
+            if self.buffer.capacity() > RETAINED_FRAME_BYTES && self.buffer.len() <= RETAINED_FRAME_BYTES {
+                self.buffer.shrink_to(RETAINED_FRAME_BYTES);
+            }
         }
 
         Ok(())
@@ -105,6 +111,7 @@ impl SseParser {
             parse_frame_noting(&owned, seen)
         };
         self.buffer.clear();
+        self.buffer.shrink_to(RETAINED_FRAME_BYTES);
         self.cursor = 0;
         match result? {
             Some(event) => Ok(vec![event]),
@@ -330,26 +337,30 @@ fn dropped_thinking_summary_of(entries: &[Value]) -> Option<String> {
     ))
 }
 
+#[derive(Deserialize)]
+struct EventKind {
+    #[serde(rename = "type")]
+    kind: Option<String>,
+}
+
 fn parse_error_payload(payload: &str) -> Result<Option<ApiError>, ApiError> {
     // 이 함수는 매 SSE 이벤트(=매 토큰 델타)마다 호출되는데, 정상 델타가
     // 압도적 다수이고 error envelope 은 사실상 스트림 종단 1회 미만이다.
     // error 페이로드는 반드시 `"error"` 토큰(`"type":"error"` 또는 envelope
     // 의 `"error"` 키)을 포함하므로, 값싼 SIMD substring prefilter 로
-    // 비-error 페이로드는 full `Value` 파싱 없이 즉시 통과시킨다. false
-    // positive(텍스트 델타에 "error" 가 우연히 포함)는 아래 full-parse 가
+    // 비-error 페이로드는 추가 파싱 없이 즉시 통과시킨다. false
+    // positive(텍스트 델타에 "error" 가 우연히 포함)는 아래 `EventKind` 가
     // `type != "error"` 로 재확인하므로 동작은 완전히 보존된다.
     if memmem::find(payload.as_bytes(), b"error").is_none() {
         return Ok(None);
     }
-    let value = serde_json::from_str::<Value>(payload)?;
-    let Some(kind) = value.get("type").and_then(Value::as_str) else {
-        return Ok(None);
-    };
-    if kind != "error" {
+    // A tool result can itself contain "error". Ignore its potentially
+    // multi-megabyte delta instead of parsing it into a second JSON tree.
+    if serde_json::from_str::<EventKind>(payload)?.kind.as_deref() != Some("error") {
         return Ok(None);
     }
 
-    let parsed = serde_json::from_value::<StreamErrorEnvelope>(value).map_err(ApiError::from)?;
+    let parsed = serde_json::from_str::<StreamErrorEnvelope>(payload)?;
     let retryable = matches!(
         parsed.error.error_type.as_deref(),
         Some("rate_limit_error" | "overloaded_error" | "api_error")
@@ -425,6 +436,20 @@ mod tests {
                 }
             )]
         );
+    }
+
+    #[test]
+    fn oversized_delta_releases_its_buffer_and_keeps_the_next_partial_frame() {
+        let mut parser = SseParser::new();
+        let text = "error".repeat(super::RETAINED_FRAME_BYTES);
+        let chunk = format!(
+            "data: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"text_delta\",\"text\":\"{text}\"}}}}\n\ndata: {{\"type\":\"message_"
+        );
+        let events = parser.push(chunk.as_bytes()).unwrap();
+        assert!(matches!(&events[..], [StreamEvent::ContentBlockDelta(event)]
+            if matches!(&event.delta, ContentBlockDelta::TextDelta { text: actual } if actual == &text)));
+        assert!(parser.buffer.capacity() <= super::RETAINED_FRAME_BYTES);
+        assert!(matches!(&parser.push(b"stop\"}\n\n").unwrap()[..], [StreamEvent::MessageStop(_)]));
     }
 
     #[test]

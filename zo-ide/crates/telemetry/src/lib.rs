@@ -322,6 +322,18 @@ impl AnthropicRequestProfile {
     }
 
     pub fn render_json_body<T: Serialize>(&self, request: &T) -> Result<Value, serde_json::Error> {
+        self.render_with_message_breakpoints(request, 0).map(|(body, _)| body)
+    }
+
+    /// For a separately serialized history, reserve its existing breakpoints
+    /// before filling system and tool slots. The flag tells the writer whether
+    /// it may still mark the last user block. A profile override replaces the
+    /// history and its budget together.
+    pub fn render_with_message_breakpoints<T: Serialize>(
+        &self,
+        request: &T,
+        message_breakpoints: usize,
+    ) -> Result<(Value, bool), serde_json::Error> {
         let mut body = serde_json::to_value(request)?;
         let object = body.as_object_mut().ok_or_else(|| {
             serde_json::Error::io(std::io::Error::new(
@@ -355,11 +367,14 @@ impl AnthropicRequestProfile {
         // only for the newest exchange). Already-cached blocks cost no budget.
         let mut budget =
             MAX_CACHE_BREAKPOINTS.saturating_sub(count_cache_control_breakpoints(object));
+        if !self.extra_body.contains_key("messages") {
+            budget = budget.saturating_sub(message_breakpoints);
+        }
         attach_cache_control_to_last_block(object, "system", &mut budget);
         attach_cache_control_to_last_block(object, "tools", &mut budget);
         attach_cache_control_to_last_user_message(object, &mut budget);
         // betas are sent via anthropic-beta header, not in the request body.
-        Ok(body)
+        Ok((body, budget > 0))
     }
 }
 

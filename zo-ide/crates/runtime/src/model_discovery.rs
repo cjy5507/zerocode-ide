@@ -2011,12 +2011,10 @@ pub fn fetch_chatgpt_models(
     let account_id = tokens.account_id.clone();
     let etag_sent = etag.clone();
     let (status, body, answered_etag) = api::sync_bridge::run_blocking(async move {
-        let client = reqwest::Client::builder()
-            .timeout(HTTP_TIMEOUT)
-            .build()
-            .map_err(|error| Fault::transport(&error))?;
+        let client = api::sync_bridge::http_client().map_err(|error| Fault::transport(&error))?;
         let mut request = client
             .get(&request_url)
+            .timeout(HTTP_TIMEOUT)
             .header("accept", "application/json")
             .header("originator", api::CHATGPT_ORIGINATOR)
             .header("user-agent", api::CHATGPT_USER_AGENT)
@@ -2267,12 +2265,10 @@ fn anthropic_models() -> SourceAnswer {
     let url = anthropic_models_url();
     let bearer = auth.bearer_token().is_some();
     let body = api::sync_bridge::run_blocking(async move {
-        let client = reqwest::Client::builder()
-            .timeout(HTTP_TIMEOUT)
-            .build()
-            .map_err(|error| Fault::transport(&error))?;
+        let client = api::sync_bridge::http_client().map_err(|error| Fault::transport(&error))?;
         let mut request = client
             .get(&url)
+            .timeout(HTTP_TIMEOUT)
             .header("anthropic-version", api::DEFAULT_ANTHROPIC_VERSION)
             .header("accept", "application/json");
         if bearer {
@@ -2397,12 +2393,10 @@ fn google_models() -> SourceAnswer {
     let key = google_api_key().map_err(|miss| row(GOOGLE_API_SOURCE).miss(miss))?;
     let url = google_models_url();
     let body = api::sync_bridge::run_blocking(async move {
-        let client = reqwest::Client::builder()
-            .timeout(HTTP_TIMEOUT)
-            .build()
-            .map_err(|error| Fault::transport(&error))?;
+        let client = api::sync_bridge::http_client().map_err(|error| Fault::transport(&error))?;
         let response = client
             .get(&url)
+            .timeout(HTTP_TIMEOUT)
             .header("x-goog-api-key", key)
             .header("accept", "application/json")
             .send()
@@ -2547,12 +2541,10 @@ fn kimi_code_models() -> SourceAnswer {
 fn bearer_models(row: &'static Source, bearer: String) -> SourceAnswer {
     let url = (row.models_url)();
     let (status, body) = api::sync_bridge::run_blocking(async move {
-        let client = reqwest::Client::builder()
-            .timeout(HTTP_TIMEOUT)
-            .build()
-            .map_err(|error| Fault::transport(&error))?;
+        let client = api::sync_bridge::http_client().map_err(|error| Fault::transport(&error))?;
         let response = client
             .get(&url)
+            .timeout(HTTP_TIMEOUT)
             .bearer_auth(bearer)
             .header("accept", "application/json")
             .send()

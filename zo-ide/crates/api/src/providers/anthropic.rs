@@ -1,4 +1,5 @@
-use std::collections::{HashMap, VecDeque};
+use std::borrow::Cow;
+use std::collections::HashMap;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
@@ -11,7 +12,7 @@ use core_types::{
 };
 
 use crate::oauth_store::{load_oauth_credentials, save_zo_minted_oauth_credentials};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use telemetry::{AnalyticsEvent, AnthropicRequestProfile, ClientIdentity, SessionTracer};
 use tokio::sync::oneshot;
@@ -27,10 +28,50 @@ use crate::types::{
     MessageStartEvent, ReasoningRequest, StreamEvent, Usage,
 };
 
-/// Rewrite a request's thinking/effort shape to match what the target model's
-/// Anthropic endpoint expects, returning a borrowed `Cow` (no clone) when the
-/// request is already correct — the common legacy path.
-///
+mod wire;
+
+#[derive(Deserialize)]
+struct CountTokensResponse {
+    input_tokens: u32,
+}
+
+/// Keep the field order of `MessageRequest` for builds with insertion-ordered JSON.
+/// Only removing replayed thinking can require an owned history.
+#[derive(Serialize)]
+struct WireRequest<'a> {
+    model: &'a str,
+    max_tokens: u32,
+    messages: Cow<'a, [crate::types::InputMessage]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    system: Option<&'a [crate::types::SystemBlock]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tools: Option<&'a [crate::types::ToolDefinition]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_choice: Option<crate::types::ToolChoice>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    stream: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    thinking: Option<crate::types::ThinkingConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    output_config: Option<crate::types::OutputConfig>,
+}
+
+impl<'a> From<&'a MessageRequest> for WireRequest<'a> {
+    fn from(request: &'a MessageRequest) -> Self {
+        Self {
+            model: &request.model,
+            max_tokens: request.max_tokens,
+            messages: Cow::Borrowed(&request.messages),
+            system: request.system.as_deref(),
+            tools: request.tools.as_deref(),
+            tool_choice: request.tool_choice.clone(),
+            stream: request.stream,
+            thinking: request.thinking.clone(),
+            output_config: request.output_config.clone(),
+        }
+    }
+}
+
 /// Adaptive-thinking models (Opus 4.6+/Fable) take `output_config.effort` plus
 /// `thinking:{type:"adaptive"}` and reject/ignore the deprecated
 /// `thinking.budget_tokens`. So when such a model still carries a legacy budget
@@ -40,22 +81,13 @@ use crate::types::{
 /// thinking to adaptive. Legacy models and requests with no thinking are
 /// returned untouched unless a pre-populated `output_config` needs a
 /// provider-specific clamp.
-fn normalize_thinking_for_wire(request: &MessageRequest) -> std::borrow::Cow<'_, MessageRequest> {
-    use std::borrow::Cow;
-
+fn normalize_thinking_for_wire(request: &MessageRequest) -> WireRequest<'_> {
+    let mut rewritten = WireRequest::from(request);
+    if let Some(config) = &mut rewritten.output_config {
+        config.effort = config.effort.anthropic_for_model(&request.model);
+    }
     if !super::uses_adaptive_thinking(&request.model) {
-        // `output_config` is not expected on legacy Anthropic models, but if a
-        // caller pre-populates it, provider-neutral Ultra must still never
-        // reach the Anthropic wire literally.
-        if let Some(output_config) = request.output_config.as_ref() {
-            let clamped = output_config.effort.anthropic_for_model(&request.model);
-            if clamped != output_config.effort {
-                let mut rewritten = request.clone();
-                rewritten.output_config = Some(crate::types::OutputConfig::new(clamped));
-                return Cow::Owned(rewritten);
-            }
-        }
-        return Cow::Borrowed(request);
+        return rewritten;
     }
 
     // Decide the effort for an adaptive model. Priority: an explicit
@@ -82,17 +114,6 @@ fn normalize_thinking_for_wire(request: &MessageRequest) -> std::borrow::Cow<'_,
         ReasoningRequest::Auto => None,
     };
 
-    let already_adaptive = request
-        .thinking
-        .as_ref()
-        .is_none_or(|t| t.kind == "adaptive");
-    // Nothing to translate: no effort to apply and thinking is already in the
-    // adaptive shape (or absent) → leave the request untouched.
-    if effort.is_none() && already_adaptive && request.output_config.is_none() {
-        return Cow::Borrowed(request);
-    }
-
-    let mut rewritten = request.clone();
     if let Some(level) = effort {
         // Clamp the effort to what this specific model accepts before it reaches
         // the wire: adaptive Sonnet/Haiku reject `xhigh` (400 `This model does
@@ -104,20 +125,12 @@ fn normalize_thinking_for_wire(request: &MessageRequest) -> std::borrow::Cow<'_,
         // Keep thinking enabled (adaptive) so the model still reasons; the budget
         // is now governed by effort, not an explicit token count.
         rewritten.thinking = Some(adaptive_thinking_for_model(&request.model));
-    } else {
-        // A caller may provide the Anthropic wire block directly without the
-        // provider-neutral effort field. Clamp that path too: EffortLevel has a
-        // provider-neutral `Ultra` variant, but Anthropic must never serialize it.
-        if let Some(output_config) = rewritten.output_config.as_mut() {
-            output_config.effort = output_config.effort.anthropic_for_model(&request.model);
-        }
-        if let Some(thinking) = rewritten.thinking.as_mut() {
-            // No derived effort, but a legacy enabled-thinking block on an
-            // adaptive model: drop its budget by switching to the adaptive shape.
+    } else if let Some(thinking) = &mut rewritten.thinking {
+        if thinking.kind != "adaptive" || request.output_config.is_some() {
             *thinking = adaptive_thinking_for_model(&request.model);
         }
     }
-    Cow::Owned(rewritten)
+    rewritten
 }
 
 /// The effort a rendered request body carries (`output_config.effort`), as
@@ -142,13 +155,13 @@ fn sent_effort(body: &Value) -> Option<&str> {
 /// are kept verbatim. Runs after [`normalize_thinking_for_wire`] so it sees the
 /// final wire thinking state for every model (adaptive or legacy).
 fn strip_thinking_blocks_when_disabled(
-    request: std::borrow::Cow<'_, MessageRequest>,
-) -> std::borrow::Cow<'_, MessageRequest> {
+    mut request: WireRequest<'_>,
+) -> WireRequest<'_> {
     // Fable, Mythos and Opus 5.5 cannot turn thinking off, so a request to them with no
     // `thinking` field is still a thinking request and its replayed blocks are
     // valid — and on the 5.1 generation, taking them out would edit the
     // history every later block is bound to.
-    if request.thinking.is_some() || super::thinking_always_on(&request.model) {
+    if request.thinking.is_some() || super::thinking_always_on(request.model) {
         return request;
     }
     let is_thinking_block = |block: &crate::types::InputContentBlock| {
@@ -165,8 +178,8 @@ fn strip_thinking_blocks_when_disabled(
     if !carries_thinking {
         return request;
     }
-    let mut owned = request.into_owned();
-    for message in &mut owned.messages {
+    let messages = request.messages.to_mut();
+    for message in &mut *messages {
         message.content.retain(|block| !is_thinking_block(block));
     }
     // A reasoning-only assistant turn (a signed thinking block, or a
@@ -174,8 +187,8 @@ fn strip_thinking_blocks_when_disabled(
     // max_tokens/refusal edge) is now empty. An empty-content message is itself a
     // 400, so drop it rather than trade one rejection for another. Safe: such a
     // turn carries no tool_use, so removing it orphans no tool_result.
-    owned.messages.retain(|message| !message.content.is_empty());
-    std::borrow::Cow::Owned(owned)
+    messages.retain(|message| !message.content.is_empty());
+    request
 }
 
 /// Beta that enables `thinking.block_binding` and adds `input_transformations`
@@ -192,18 +205,17 @@ const THINKING_BINDING_BETA: &str = "thinking-binding-controls-2026-08-01";
 /// guard, so no path — sub-agent, workflow, gateway — can 400 on it. `auto`
 /// and `none` are unchanged.
 fn normalize_tool_choice_for_wire(
-    request: std::borrow::Cow<'_, MessageRequest>,
-) -> std::borrow::Cow<'_, MessageRequest> {
+    mut request: WireRequest<'_>,
+) -> WireRequest<'_> {
     let forced = matches!(
         request.tool_choice,
         Some(crate::types::ToolChoice::Any | crate::types::ToolChoice::Tool { .. })
     );
-    if !forced || !super::rejects_forced_tool_choice(&request.model) {
+    if !forced || !super::rejects_forced_tool_choice(request.model) {
         return request;
     }
-    let mut rewritten = request.into_owned();
-    rewritten.tool_choice = Some(crate::types::ToolChoice::Auto);
-    std::borrow::Cow::Owned(rewritten)
+    request.tool_choice = Some(crate::types::ToolChoice::Auto);
+    request
 }
 
 /// Preserved thinking (the 5.1 generation and Opus 5.5): bind the request's thinking so a
@@ -217,18 +229,17 @@ fn normalize_tool_choice_for_wire(
 /// gateway, which rejects the beta header; the sender attaches the header
 /// beside this field, never one without the other.
 fn bind_thinking_for_wire(
-    request: std::borrow::Cow<'_, MessageRequest>,
+    mut request: WireRequest<'_>,
     first_party: bool,
-) -> std::borrow::Cow<'_, MessageRequest> {
-    if !first_party || !super::preserved_thinking_generation(&request.model) {
+) -> WireRequest<'_> {
+    if !first_party || !super::preserved_thinking_generation(request.model) {
         return request;
     }
-    let mut rewritten = request.into_owned();
-    let thinking = rewritten
+    let thinking = request
         .thinking
-        .get_or_insert_with(|| adaptive_thinking_for_model(&rewritten.model));
+        .get_or_insert_with(|| adaptive_thinking_for_model(request.model));
     thinking.block_binding = Some(crate::types::BlockBinding::drop_block());
-    std::borrow::Cow::Owned(rewritten)
+    request
 }
 
 /// The adaptive [`ThinkingConfig`] to send to an adaptive Anthropic `model`.
@@ -632,6 +643,10 @@ struct ConversationEfforts {
     marks: Vec<(usize, String)>,
 }
 
+fn effort_message(effort: &str) -> Value {
+    serde_json::json!({ "role": "system", "content": [], "output_config": { "effort": effort } })
+}
+
 impl EffortMarks {
     /// Keep `body`'s top-level effort at its conversation's anchor and carry
     /// every change as an effort-only message. A change is added only when
@@ -653,6 +668,17 @@ impl EffortMarks {
         let Some(first_message) = messages.first().map(message_digest) else {
             return false;
         };
+        let conversation = self.record(first_message, effort, messages.len(), ends_with_new_user_input(messages));
+        for (at, word) in conversation.marks.iter().rev() {
+            messages.insert(*at, effort_message(word));
+        }
+        if let Some(top_level) = body.pointer_mut("/output_config/effort") {
+            *top_level = Value::String(conversation.anchor.clone());
+        }
+        !conversation.marks.is_empty()
+    }
+
+    fn record(&mut self, first_message: u64, effort: String, length: usize, new_user_input: bool) -> &ConversationEfforts {
         let known = self
             .conversations
             .iter()
@@ -667,29 +693,19 @@ impl EffortMarks {
         };
         // A rewind keeps the history before a mark; a mark past the end
         // belonged to messages that are gone.
-        conversation.marks.retain(|(at, _)| *at <= messages.len());
+        conversation.marks.retain(|(at, _)| *at <= length);
         let current = conversation
             .marks
             .last()
             .map_or(conversation.anchor.as_str(), |(_, word)| word.as_str());
-        if effort != current && ends_with_new_user_input(messages) {
-            conversation.marks.push((messages.len(), effort));
+        if effort != current && new_user_input {
+            conversation.marks.push((length, effort));
         }
-        for (at, word) in conversation.marks.iter().rev() {
-            messages.insert(
-                *at,
-                serde_json::json!({ "role": "system", "content": [], "output_config": { "effort": word } }),
-            );
-        }
-        if let Some(top_level) = body.pointer_mut("/output_config/effort") {
-            *top_level = Value::String(conversation.anchor.clone());
-        }
-        let marked = !conversation.marks.is_empty();
         self.conversations.push(conversation);
         if self.conversations.len() > EFFORT_MARK_CONVERSATIONS {
             self.conversations.remove(0);
         }
-        marked
+        self.conversations.last().expect("just recorded the conversation")
     }
 }
 
@@ -867,28 +883,7 @@ impl AnthropicClient {
         // and streaming describe the completion, which is not being counted.
         // Absent, not null: the endpoint rejects `"tools": null`, and sending
         // it is how the tools-excluded half of the calibration silently failed.
-        let mut payload = serde_json::Map::new();
-        payload.insert(
-            "model".to_string(),
-            serde_json::Value::from(crate::wire_model_id(&request.model)),
-        );
-        payload.insert(
-            "messages".to_string(),
-            serde_json::to_value(&request.messages).unwrap_or_default(),
-        );
-        if let Some(system) = &request.system {
-            payload.insert(
-                "system".to_string(),
-                serde_json::to_value(system).unwrap_or_default(),
-            );
-        }
-        if let Some(tools) = &request.tools {
-            payload.insert(
-                "tools".to_string(),
-                serde_json::to_value(tools).unwrap_or_default(),
-            );
-        }
-        let payload = serde_json::Value::Object(payload);
+        let payload = wire::count_tokens_body(request)?;
         let mut builder = self
             .http
             .post(&url)
@@ -901,7 +896,7 @@ impl AnthropicClient {
             builder = builder.header(header_name, header_value);
         }
         let response = builder
-            .body(serde_json::to_vec(&payload).unwrap_or_default())
+            .body(payload)
             .send()
             .await
             .map_err(ApiError::Http)?;
@@ -917,11 +912,9 @@ impl AnthropicClient {
                 retry_after: None,
             });
         }
-        serde_json::from_str::<serde_json::Value>(&body)
-            .ok()
-            .and_then(|value| value.get("input_tokens")?.as_u64())
-            .and_then(|tokens| u32::try_from(tokens).ok())
-            .ok_or_else(|| ApiError::Auth(format!(
+        serde_json::from_str::<CountTokensResponse>(&body)
+            .map(|response| response.input_tokens)
+            .map_err(|_| ApiError::Auth(format!(
                 "count_tokens returned no input_tokens: {}",
                 body.chars().take(200).collect::<String>()
             )))
@@ -1268,8 +1261,7 @@ impl AnthropicClient {
             rate_limit,
             response,
             parser: SseParser::new(),
-            pending: VecDeque::new(),
-            scratch: Vec::new(),
+            pending: Vec::new(),
             done: false,
             request,
             prompt_cache: self.prompt_cache.clone(),
@@ -1724,15 +1716,15 @@ impl AnthropicClient {
     /// per-message effort on this surface ([`EffortMarks`]). Returns whether
     /// the body now carries one.
     fn mark_effort_changes(&self, model: &str, through_gateway: bool, body: &mut Value) -> bool {
+        Self::can_mark_effort(model, through_gateway, body)
+            && self.effort_marks.lock().unwrap_or_else(PoisonError::into_inner).apply(body)
+    }
+
+    fn can_mark_effort(model: &str, through_gateway: bool, body: &Value) -> bool {
         !PER_MESSAGE_EFFORT_REFUSED.load(Ordering::Relaxed)
             && !through_gateway
             && super::model_has_capability(model, PER_MESSAGE_EFFORT_CAPABILITY)
             && Self::body_has_thinking_on(body)
-            && self
-                .effort_marks
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .apply(body)
     }
 
     /// Every header of the request profile, its `anthropic-beta` cut to what
@@ -1779,8 +1771,8 @@ impl AnthropicClient {
 
     /// Build `request`'s body as the wire carries it: thinking and tool
     /// choice normalized for the model, the served model id, an effort change
-    /// marked, a gateway's rewrite — then serialized. The JSON tree goes with
-    /// this function; only the bytes are kept, for every attempt to send.
+    /// marked, a gateway's rewrite — then serialized. Only the bytes are
+    /// kept, for every attempt to send.
     fn wire_body(&self, request: &MessageRequest) -> Result<WireBody, ApiError> {
         #[cfg(test)]
         WIRE_BODIES_BUILT.with(|built| built.set(built.get() + 1));
@@ -1794,6 +1786,14 @@ impl AnthropicClient {
             Some(Err(message)) => return Err(ApiError::Auth(message.clone())),
             None => None,
         };
+        self.wire_body_for(request, gateway)
+    }
+
+    fn wire_body_for(
+        &self,
+        request: &MessageRequest,
+        gateway: Option<&'static super::cloud_gateway::CloudGateway>,
+    ) -> Result<WireBody, ApiError> {
         let url = gateway.map_or_else(
             || format!("{}/v1/messages", self.base_url.trim_end_matches('/')),
             |gateway| gateway.request_url(&request.model, request.stream),
@@ -1803,8 +1803,7 @@ impl AnthropicClient {
         // adaptive-thinking models (Opus 4.6+/Fable) must receive
         // `output_config.effort` + `thinking:{type:"adaptive"}`, never the
         // deprecated `thinking.budget_tokens`. This one chokepoint covers every
-        // path (foreground, stream, sub-agent, gateway). `Cow` avoids cloning
-        // the (large) request when no rewrite is needed — the legacy case.
+        // path (foreground, stream, sub-agent, gateway).
         let normalized = normalize_thinking_for_wire(request);
         // With the final thinking state now known, drop any replayed reasoning
         // blocks if this request has thinking disabled — a thinking block with no
@@ -1815,12 +1814,19 @@ impl AnthropicClient {
         // travel together — see `bind_thinking_for_wire` and `wire_beta_header`.
         let bind_thinking =
             gateway.is_none() && super::preserved_thinking_generation(&request.model);
-        let normalized = bind_thinking_for_wire(normalized, bind_thinking);
+        let mut normalized = bind_thinking_for_wire(normalized, bind_thinking);
 
         // The body must be finalized (gateway rewrites applied) *before* auth,
         // because SigV4 signs over the exact bytes. Serialize once and send the
         // same bytes so the signature matches the wire payload.
-        let mut request_body = self.request_profile.render_json_body(normalized.as_ref())?;
+        // Leave an empty array at the original key position. The profile still
+        // allocates cache slots in system/tools/user order, including explicit
+        // cache markers in the borrowed history.
+        let history = std::mem::take(&mut normalized.messages);
+        let mut messages = wire::Messages::new(&history);
+        let (mut request_body, cache_last_user) = self.request_profile
+            .render_with_message_breakpoints(&normalized, messages.breakpoints())?;
+        messages.cache_last_user = cache_last_user;
         // Apply the catalog's served id, if it declares one. Placed here rather
         // than on the request struct so it lands before both the gateway rewrite
         // and serialization — SigV4 signs these exact bytes, so the model must
@@ -1837,11 +1843,37 @@ impl AnthropicClient {
         }
         // An effort change rides in the conversation instead of moving the
         // top-level effort, which the cached messages are keyed on.
-        let effort_marked = self.mark_effort_changes(&request.model, gateway.is_some(), &mut request_body);
+        let overridden = self.request_profile.extra_body.contains_key("messages");
+        let effort_marked = if overridden {
+            self.mark_effort_changes(&request.model, gateway.is_some(), &mut request_body)
+        } else {
+            if Self::can_mark_effort(&request.model, gateway.is_some(), &request_body) {
+                if let (Some(effort), Some(first)) = (sent_effort(&request_body), history.first()) {
+                    let digest = message_digest(&serde_json::to_value(first)?);
+                    let new_input = history.last().is_some_and(|message| {
+                        message.role == "user" && message.content.iter().any(|block| {
+                            !matches!(block, crate::types::InputContentBlock::ToolResult { .. })
+                        })
+                    });
+                    let mut state = self.effort_marks.lock().unwrap_or_else(PoisonError::into_inner);
+                    let conversation = state.record(digest, effort.to_owned(), history.len(), new_input);
+                    request_body["output_config"]["effort"] = Value::String(conversation.anchor.clone());
+                    messages.marks.clone_from(&conversation.marks);
+                }
+            }
+            !messages.marks.is_empty()
+        };
         if let Some(gateway) = gateway {
             gateway.adapt_body(&mut request_body);
         }
-        let payload = serde_json::to_vec(&request_body).map_err(ApiError::Json)?;
+        let payload = if overridden {
+            serde_json::to_vec(&request_body)?
+        } else {
+            serde_json::to_vec(&wire::Body {
+                fields: request_body.as_object().expect("profile requires an object"),
+                messages,
+            })?
+        };
         Ok(WireBody {
             gateway,
             url,
@@ -2753,12 +2785,9 @@ pub struct MessageStream {
     rate_limit: Option<RateLimitSnapshot>,
     response: reqwest::Response,
     parser: SseParser,
-    pending: VecDeque<StreamEvent>,
-    /// Reused scratch for [`SseParser::push_into`] so each chunk parse appends
-    /// into one buffer instead of allocating a fresh `Vec` per network read.
-    /// Drained into `pending` after every push, so it is empty between chunks
-    /// (and across a restart).
-    scratch: Vec<StreamEvent>,
+    /// A chunk is parsed only when empty. Reverse it once for FIFO `pop`
+    /// without a second event buffer; failed chunks must never be published.
+    pending: Vec<StreamEvent>,
     done: bool,
     request: Arc<MessageRequest>,
     prompt_cache: Option<PromptCache>,
@@ -2806,7 +2835,7 @@ impl MessageStream {
     pub async fn next_event(&mut self) -> Result<Option<StreamEvent>, ApiError> {
         let idle_timeout = super::stream_idle_timeout();
         loop {
-            if let Some(mut event) = self.pending.pop_front() {
+            if let Some(mut event) = self.pending.pop() {
                 self.observe_event(&mut event);
                 // Past this point the caller has seen output, so a later drop
                 // must propagate rather than restart (a fresh stream would
@@ -2817,6 +2846,9 @@ impl MessageStream {
                 return Ok(Some(event));
             }
 
+            if self.pending.capacity() > 128 {
+                self.pending = Vec::new();
+            }
             if self.done {
                 let remaining = match self.parser.finish() {
                     Ok(remaining) => remaining,
@@ -2828,7 +2860,7 @@ impl MessageStream {
                     }
                     Err(error) => return Err(error),
                 };
-                self.pending.extend(remaining);
+                self.pending.extend(remaining.into_iter().rev());
                 if self.pending.is_empty() {
                     return Ok(None);
                 }
@@ -2873,18 +2905,15 @@ impl MessageStream {
                 // and `!committed`, so a malformed-JSON or buffer-guard failure
                 // still propagates, and a frame that arrives after visible
                 // output still propagates rather than duplicating it.
-                Some(chunk) => match self.parser.push_into(&chunk, &mut self.scratch) {
-                    Ok(()) => self.pending.extend(self.scratch.drain(..)),
-                    Err(error) if self.can_restart(&error) => {
-                        // Events parsed out of this chunk before the error frame
-                        // were never handed to the caller (they are still in
-                        // `scratch`, not `pending`), which is exactly why
-                        // `committed` is still false — `restart` clears both.
-                        // No `continue` needed: this match is the tail of the loop
-                        // body, so the fresh stream is polled on the next pass.
+                Some(chunk) => match self.parser.push_into(&chunk, &mut self.pending) {
+                    Ok(()) => self.pending.reverse(),
+                    Err(error) => {
+                        self.pending.clear();
+                        if !self.can_restart(&error) {
+                            return Err(error);
+                        }
                         self.restart(&error).await?;
                     }
-                    Err(error) => return Err(error),
                 },
                 None => {
                     self.done = true;
@@ -2948,7 +2977,6 @@ impl MessageStream {
         self.response = response;
         self.parser = SseParser::new();
         self.pending.clear();
-        self.scratch.clear();
         self.done = false;
         // `latest_usage` / `usage_recorded` / `committed` are intentionally NOT
         // reset: a restart only happens pre-commit, so `committed` is still false
