@@ -66,33 +66,35 @@ void main() {
   });
 
   test(
-    'an unconfigured Google build gives specific non-account guidance with API key and OpenRouter without telling users to rebuild',
+    'an unconfigured Google build reports missing publisher registration with Gemini API key guidance and no OpenRouter suggestion',
     () {
       expect(
         const Words('ko')('direct.noGoogleClient'),
-        '이 버전에서는 Google 로그인이 켜져 있지 않습니다(계정이나 권한 문제가 아닙니다). 여기서는 Gemini API 키나 별도 요금의 OpenRouter만 사용할 수 있습니다.',
+        '이 버전에는 앱 배포자의 Google 로그인 등록이 빠져 있어 Google 로그인을 사용할 수 없습니다(계정이나 권한 문제가 아닙니다). 아래에 Gemini API 키를 입력해 연결하세요.',
       );
-      const versionAndAccountHints = {
-        'ko': ('버전', '계정'),
-        'en': ('version', 'account'),
-        'ja': ('バージョン', 'アカウント'),
-        'zh': ('版本', '账号'),
-        'es': ('versión', 'cuenta'),
+      const hints = {
+        'ko': ('버전', '계정', '배포자'),
+        'en': ('version', 'account', 'publisher'),
+        'ja': ('バージョン', 'アカウント', '配布元'),
+        'zh': ('版本', '账号', '发布方'),
+        'es': ('versión', 'cuenta', 'editor'),
       };
       for (final language in Words.languages) {
         final notice = Words(language)('direct.noGoogleClient');
-        final (versionHint, accountHint) = versionAndAccountHints[language]!;
+        final (versionHint, accountHint, publisherHint) = hints[language]!;
         expect(
           notice,
           allOf(
             contains('Google'),
             contains('Gemini'),
-            contains('OpenRouter'),
+            contains('API'),
             contains(versionHint),
             contains(accountHint),
+            contains(publisherHint),
           ),
           reason: language,
         );
+        expect(notice.toLowerCase(), isNot(contains('openrouter')), reason: language);
         expect(notice.toLowerCase(), isNot(contains('build')), reason: language);
         expect(notice, isNot(contains('빌드')), reason: language);
         expect(notice, isNot(contains('ビルド')), reason: language);
@@ -103,63 +105,59 @@ void main() {
   );
 
   test(
-    'OpenRouter OAuth subtitles lead ahead of API key and sign-in vs connected OpenRouter buttons stay distinct across all five locales',
+    'native Claude and Gemini subtitles stay free of OpenRouter while standalone OpenRouter stays explicitly billed across all five locales',
     () {
-      const billingHints = {'ko': '별도 요금', 'en': 'billed separately', 'ja': '別料金', 'zh': '单独计费', 'es': 'aparte'};
-      const signInHints = {'ko': '로그인', 'en': 'Sign in', 'ja': 'ログイン', 'zh': '登录', 'es': 'Iniciar sesión'};
-      expect(const Words('ko')('direct.openRouterSignInButton'), 'OpenRouter로 로그인 (별도 요금)');
+      const viaBillingHints = {'ko': '별도 요금', 'en': 'separately billed', 'ja': '別料金', 'zh': '单独计费', 'es': 'aparte'};
+      const noteBillingHints = {'ko': '별도 요금', 'en': 'billed separately', 'ja': '別料金', 'zh': '单独计费', 'es': 'aparte'};
+      for (final removed in [
+        'direct.openRouterAltNote',
+        'direct.openRouterSignInButton',
+        'direct.openRouterAltButton',
+        'direct.openRouterSwitchTitle',
+        'direct.openRouterSwitchBody',
+        'direct.openRouterSwitchActive',
+        'direct.openRouterSwitchConfirm',
+      ]) {
+        expect(english.containsKey(removed), isFalse, reason: '$removed should be removed as unused');
+      }
       for (final language in Words.languages) {
         final words = Words(language);
-        final billing = billingHints[language]!;
-        final signIn = signInHints[language]!;
+        final viaBilling = viaBillingHints[language]!;
+        final noteBilling = noteBillingHints[language]!;
 
-        for (final key in ['direct.via.googleGeminiUnconfigured', 'direct.via.anthropicApi']) {
-          final subtitle = words(key);
-          expect(
-            subtitle,
-            allOf(contains('OpenRouter'), contains('OAuth'), contains(billing)),
-            reason: '$language $key',
-          );
-          expect(
-            subtitle.indexOf('OpenRouter'),
-            lessThan(subtitle.indexOf('API')),
-            reason: '$language $key must lead with OpenRouter OAuth ahead of API key',
-          );
-        }
+        final configuredGemini = words('direct.via.googleGemini');
+        expect(configuredGemini, allOf(contains('Google'), contains('API')), reason: language);
+        expect(configuredGemini.toLowerCase(), isNot(contains('openrouter')), reason: language);
+
+        final unconfiguredGemini = words('direct.via.googleGeminiUnconfigured');
+        expect(unconfiguredGemini, allOf(contains('Gemini'), contains('API')), reason: language);
         expect(
-          words('direct.via.googleGemini').indexOf('Google'),
-          lessThan(words('direct.via.googleGemini').indexOf('OpenRouter')),
-          reason: '$language configured Gemini must keep Google OAuth first',
+          unconfiguredGemini.toLowerCase(),
+          allOf(isNot(contains('openrouter')), isNot(contains('google')), isNot(contains('oauth'))),
+          reason: language,
         );
 
-        final signInButton = words('direct.openRouterSignInButton');
-        expect(signInButton, allOf(contains('OpenRouter'), contains(signIn), contains(billing)), reason: language);
+        final claude = words('direct.via.anthropicApi');
+        expect(claude, allOf(contains('Anthropic'), contains('API')), reason: language);
         expect(
-          signInButton.toLowerCase(),
+          claude.toLowerCase(),
           allOf(
-            isNot(contains('claude')),
-            isNot(contains('gemini')),
-            isNot(contains('google')),
+            isNot(contains('openrouter')),
+            isNot(contains('oauth')),
             isNot(contains('subscription')),
             isNot(contains('구독')),
+            isNot(contains('サブスクリプション')),
+            isNot(contains('订阅')),
+            isNot(contains('suscripción')),
           ),
-          reason: '$language sign-in button must not present OpenRouter as provider or subscription login',
+          reason: language,
         );
 
-        final connectedButton = words('direct.openRouterAltButton');
-        expect(connectedButton, allOf(contains('OpenRouter'), contains(billing)), reason: language);
-        expect(
-          connectedButton.toLowerCase(),
-          allOf(
-            isNot(contains('sign in')),
-            isNot(contains('login')),
-            isNot(contains('로그인')),
-            isNot(contains('ログイン')),
-            isNot(contains('登录')),
-            isNot(contains('iniciar sesión')),
-          ),
-          reason: '$language connected OpenRouter shortcut must not say login',
-        );
+        final openRouterVia = words('direct.via.openRouter');
+        expect(openRouterVia.toLowerCase(), allOf(contains('oauth'), contains(viaBilling)), reason: language);
+
+        final openRouterNote = words('direct.openRouterNote');
+        expect(openRouterNote.toLowerCase(), allOf(contains('openrouter'), contains(noteBilling)), reason: language);
       }
     },
   );
@@ -189,14 +187,31 @@ void main() {
     }
   });
 
-  test('Claude and Codex disclosures name Claude Code, Anthropic, and OpenRouter without comparing to Codex', () {
+  test('Claude disclosure states Claude Code subscription is not an API key with no OpenRouter or Codex mention', () {
+    const subscriptionHints = {
+      'ko': ('구독', '작업'),
+      'en': ('subscription', 'Work'),
+      'ja': ('サブスクリプション', '作業'),
+      'zh': ('订阅', '工作'),
+      'es': ('suscripción', 'Trabajo'),
+    };
     for (final language in Words.languages) {
       final words = Words(language);
+      final (subscriptionHint, workHint) = subscriptionHints[language]!;
+      final note = words('direct.claudeNote');
       expect(
-        words('direct.claudeNote'),
-        allOf(contains('Claude Code'), contains('Anthropic'), contains('OpenRouter'), isNot(contains('Codex'))),
+        note,
+        allOf(
+          contains('Claude Code'),
+          contains('Anthropic'),
+          contains('API'),
+          contains(subscriptionHint),
+          contains(workHint),
+          isNot(contains('Codex')),
+        ),
         reason: language,
       );
+      expect(note.toLowerCase(), allOf(isNot(contains('openrouter')), isNot(contains('oauth'))), reason: language);
       expect(words('direct.deviceRisk'), allOf(contains('ChatGPT'), contains('Codex')), reason: language);
       expect(words('drawer.pcWork'), contains('Claude Code'), reason: language);
     }
