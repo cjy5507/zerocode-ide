@@ -841,9 +841,11 @@ async fn a_tool_cell_that_fills_the_pane_leaves_no_blank_band_before_the_answer(
     screen.feed(&capture);
     let visible = screen.visible();
     let shown = visible.join("\n");
+    assert!(find_bytes(&capture[prompt_at..], b"output line").is_some(), "the live preview must have grown");
+    assert!(!shown.contains("seq 1 60") && !shown.contains("output line"), "{shown}");
     let cell = visible
         .iter()
-        .rposition(|row| row.contains("seq 1 60") || row.contains("output line"))
+        .rposition(|row| row.contains("▸ Ran 1 command"))
         .unwrap_or_else(|| panic!("the tool cell is on screen:\n{shown}"));
     let answer = visible
         .iter()
