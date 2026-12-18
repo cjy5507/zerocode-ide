@@ -71,7 +71,8 @@ class Words {
       'drawer.assistant': '개인 비서',
       'drawer.ai': '이 폰의 AI 연결',
       'drawer.aiAlone': '이 폰에서 로그인',
-      'drawer.pcWork': 'Claude Code 같은 PC 에이전트와 PC 제어는 작업 탭에서 사용합니다. 개인 비서는 이 폰에 로그인한 AI를 씁니다.',
+      'drawer.pcWork':
+          'PC 작업 제어는 작업 탭에서 사용합니다. 이 폰을 PC와 연결해 허용하면 개인 비서에서도 Claude Code 같은 IDE 에이전트를 선택할 수 있으며, PC 연결이 필요하고 활성 계정은 PC에 그대로 남습니다.',
       'drawer.pc': 'PC 연결',
       'drawer.newTask': '새 작업',
       'drawer.open': '메뉴 열기',
@@ -88,6 +89,9 @@ class Words {
       'direct.key': 'API 키',
       'direct.keyHint': '키는 이 폰의 키체인에만 저장됩니다.',
       'direct.model': '모델',
+      'direct.modelsLoading': '이 계정에서 쓸 수 있는 모델 목록을 불러오는 중입니다…',
+      'direct.modelsUnavailable': '모델 목록을 불러오지 못했습니다. 오프라인 상태에서는 현재 모델을 유지합니다.',
+      'direct.modelsCached': '모델 목록을 새로고침하지 못해 이전에 불러온 목록을 표시하고 있습니다.',
       'direct.effort': '추론 노력',
       'direct.effort.auto': '자동',
       'direct.effort.low': '낮음',
@@ -146,7 +150,7 @@ class Words {
       'server.errorFormat': '서버 응답이 OpenAI 호환 모델 목록 형식이 아닙니다. 주소를 확인하거나 모델 이름을 직접 입력하세요.',
       'server.errorCheckFailed': '서버를 확인하지 못했습니다. 주소와 네트워크를 확인하거나 모델 이름을 직접 입력하세요.',
       'direct.claudeNote':
-          '이 폰의 직접 Claude 연결은 Anthropic API 키만 지원합니다. Claude Code 구독은 API 키가 아니며 여기에서 직접 로그인할 수 없습니다. PC의 Claude Code는 작업 탭에서 사용하세요.',
+          '이 폰의 직접 Claude 연결은 Anthropic API 키만 지원합니다. Claude Code 구독은 API 키가 아니며 여기에서 직접 로그인할 수 없습니다. PC와 연결해 허용하면 개인 비서에서 PC의 Claude Code를 선택하거나(PC가 필요하며 활성 계정은 PC에 남음) 작업 탭에서 PC 작업을 제어할 수 있습니다.',
       'direct.deviceRisk':
           'ChatGPT(Codex) 로그인은 PC 없이 이 폰에서 Codex CLI 공개 클라이언트를 사용합니다. OpenAI 약관에 어긋날 수 있습니다. 브라우저 로그인과 기기 코드 모두 API 키가 아니라 ChatGPT 구독으로 로그인합니다.',
       'direct.deviceOn': '위험을 알고 ChatGPT(Codex) 로그인 켜기',
@@ -225,7 +229,7 @@ class Words {
       'drawer.ai': 'AI on this phone',
       'drawer.aiAlone': 'Sign in on this phone',
       'drawer.pcWork':
-          'PC agents (such as Claude Code) and PC control live in Work. The personal assistant uses AI signed in on this phone.',
+          'Use Work to control PC tasks. Once this phone is paired and allowed on the PC, you can also select IDE agents (such as Claude Code) in Assistant; they require the PC and keep their active account there.',
       'drawer.pc': 'PC connection',
       'drawer.newTask': 'New task',
       'drawer.open': 'Open menu',
@@ -243,6 +247,9 @@ class Words {
       'direct.key': 'API key',
       'direct.keyHint': 'The key is kept only in this phone\'s keychain.',
       'direct.model': 'Model',
+      'direct.modelsLoading': 'Loading models available for this account…',
+      'direct.modelsUnavailable': 'Could not load the model list. Keeping the current model while offline.',
+      'direct.modelsCached': 'Could not refresh the model list. Showing the previously loaded list.',
       'direct.effort': 'Reasoning effort',
       'direct.effort.auto': 'Auto',
       'direct.effort.low': 'Low',
@@ -314,7 +321,7 @@ class Words {
       'server.errorCheckFailed':
           'Could not check the server. Verify the address and network, or enter a model name manually.',
       'direct.claudeNote':
-          'Direct Claude on this phone uses an Anthropic API key only. A Claude Code subscription is not an API key and cannot sign in directly here; use your PC\'s Claude Code in Work.',
+          'Direct Claude on this phone uses an Anthropic API key only. A Claude Code subscription is not an API key and cannot sign in directly here. Once paired and allowed on the PC, select your PC\'s Claude Code in Assistant (requires the PC; the active account stays there) or control PC tasks in Work.',
       'direct.deviceRisk':
           'ChatGPT (Codex) sign-in uses the Codex CLI public client on this phone with no PC. OpenAI\'s terms may restrict it. Both browser sign-in and device code sign in to your ChatGPT subscription, not an API key.',
       'direct.deviceOn': 'I understand the risk: enable ChatGPT (Codex) sign-in',
@@ -393,7 +400,8 @@ class Words {
       'drawer.assistant': 'アシスタント',
       'drawer.ai': 'この端末の AI 接続',
       'drawer.aiAlone': 'この端末でログイン',
-      'drawer.pcWork': 'Claude CodeなどのPCエージェントとPC操作は作業タブで使います。個人アシスタントはこの端末でログインしたAIを使います。',
+      'drawer.pcWork':
+          'PC のタスク操作は作業タブで使います。この端末を PC とペアリングして許可すると、アシスタントでも Claude Code などの IDE エージェントを選択できます（PC が必要で、有効なアカウントは PC 側に残ります）。',
       'drawer.pc': 'PC 接続',
       'drawer.newTask': '新しい作業',
       'drawer.open': 'メニューを開く',
@@ -410,6 +418,9 @@ class Words {
       'direct.key': 'API キー',
       'direct.keyHint': 'キーはこの端末のキーチェーンにだけ保存されます。',
       'direct.model': 'モデル',
+      'direct.modelsLoading': 'このアカウントで利用できるモデル一覧を読み込んでいます…',
+      'direct.modelsUnavailable': 'モデル一覧を読み込めませんでした。オフライン中は現在のモデルを維持します。',
+      'direct.modelsCached': 'モデル一覧を更新できなかったため、前回読み込んだ一覧を表示しています。',
       'direct.effort': '推論の深さ',
       'direct.effort.auto': '自動',
       'direct.effort.low': '低',
@@ -468,7 +479,7 @@ class Words {
       'server.errorFormat': 'サーバー応答が OpenAI 互換のモデル一覧形式ではありません。URL を確認するかモデル名を直接入力してください。',
       'server.errorCheckFailed': 'サーバーを確認できませんでした。アドレスとネットワークを確認するか、モデル名を直接入力してください。',
       'direct.claudeNote':
-          'この端末の Claude 直接接続は Anthropic API キーのみ対応しています。Claude Code サブスクリプションは API キーではなく、ここからは直接ログインできません。PC の Claude Code は作業タブで使えます。',
+          'この端末の Claude 直接接続は Anthropic API キーのみ対応しています。Claude Code サブスクリプションは API キーではなく、ここからは直接ログインできません。PC とペアリングして許可すると、アシスタントで PC の Claude Code を選択できるほか（PC が必要で、有効なアカウントは PC 側に残ります）、作業タブで PC タスクを操作できます。',
       'direct.deviceRisk':
           'ChatGPT（Codex）ログインはPCなしでこの端末からCodex CLIの公開クライアントを使います。OpenAIの規約に反するおそれがあります。ブラウザログインもデバイスコードもAPIキーではなくChatGPTサブスクリプションでログインします。',
       'direct.deviceOn': 'リスクを理解してChatGPT（Codex）ログインをオンにする',
@@ -541,7 +552,8 @@ class Words {
       'drawer.assistant': '助手',
       'drawer.ai': '本机的 AI 连接',
       'drawer.aiAlone': '在此手机上登录',
-      'drawer.pcWork': 'Claude Code 等电脑代理和电脑控制位于工作标签页。个人助理使用本机登录的 AI。',
+      'drawer.pcWork':
+          '电脑任务控制位于“工作”标签页。与电脑配对并获批后，也可在“助手”中选择 Claude Code 等 IDE 代理（需要连接电脑，当前账号仍留在电脑端）。',
       'drawer.pc': 'PC 连接',
       'drawer.newTask': '新任务',
       'drawer.open': '打开菜单',
@@ -557,6 +569,9 @@ class Words {
       'direct.key': 'API 密钥',
       'direct.keyHint': '密钥只保存在本机钥匙串中。',
       'direct.model': '模型',
+      'direct.modelsLoading': '正在加载此账号可用的模型列表…',
+      'direct.modelsUnavailable': '无法加载模型列表。离线时将保留当前模型。',
+      'direct.modelsCached': '无法刷新模型列表，当前显示上次加载的列表。',
       'direct.effort': '推理强度',
       'direct.effort.auto': '自动',
       'direct.effort.low': '低',
@@ -615,7 +630,7 @@ class Words {
       'server.errorFormat': '服务器返回的内容不是兼容 OpenAI 的模型列表格式。请检查地址或手动输入模型名称。',
       'server.errorCheckFailed': '无法检查服务器。请核对地址和网络，或手动输入模型名称。',
       'direct.claudeNote':
-          '此手机上的 Claude 直连仅支持 Anthropic API 密钥。Claude Code 订阅不是 API 密钥，不能在此直接登录；电脑上的 Claude Code 请在“工作”标签页中使用。',
+          '此手机上的 Claude 直连仅支持 Anthropic API 密钥。Claude Code 订阅不是 API 密钥，不能在此直接登录。与电脑配对并获批后，可在“助手”中选择电脑上的 Claude Code（需要连接电脑，当前账号留在电脑端），或在“工作”标签页控制电脑任务。',
       'direct.deviceRisk':
           'ChatGPT（Codex）登录无需电脑，直接在本机使用 Codex CLI 公开客户端。这可能违反 OpenAI 条款。浏览器登录和设备代码都登录你的 ChatGPT 订阅，而不是 API 密钥。',
       'direct.deviceOn': '我了解风险，开启 ChatGPT（Codex）登录',
@@ -696,7 +711,7 @@ class Words {
       'drawer.ai': 'IA en este teléfono',
       'drawer.aiAlone': 'Iniciar sesión en el teléfono',
       'drawer.pcWork':
-          'Los agentes del PC (como Claude Code) y el control del PC están en Trabajo. El asistente personal usa la IA conectada en este teléfono.',
+          'Usa Trabajo para controlar las tareas del PC. Al emparejar y permitir este teléfono en el PC, también puedes elegir agentes del IDE (como Claude Code) en Asistente; requieren el PC y la cuenta activa permanece allí.',
       'drawer.pc': 'Conexión con el PC',
       'drawer.newTask': 'Nueva tarea',
       'drawer.open': 'Abrir menú',
@@ -714,6 +729,9 @@ class Words {
       'direct.key': 'Clave de API',
       'direct.keyHint': 'La clave se guarda solo en el llavero de este teléfono.',
       'direct.model': 'Modelo',
+      'direct.modelsLoading': 'Cargando los modelos disponibles para esta cuenta…',
+      'direct.modelsUnavailable': 'No se pudo cargar la lista de modelos. Se mantiene el modelo actual sin conexión.',
+      'direct.modelsCached': 'No se pudo actualizar la lista de modelos. Se muestra la lista cargada anteriormente.',
       'direct.effort': 'Esfuerzo de razonamiento',
       'direct.effort.auto': 'Automático',
       'direct.effort.low': 'Bajo',
@@ -786,7 +804,7 @@ class Words {
       'server.errorCheckFailed':
           'No se pudo comprobar el servidor. Verifica la dirección y la red, o escribe el modelo manualmente.',
       'direct.claudeNote':
-          'La conexión directa de Claude en este teléfono solo usa una clave de API de Anthropic. Una suscripción de Claude Code no es una clave de API ni permite iniciar sesión directamente aquí; usa el Claude Code de tu PC en Trabajo.',
+          'La conexión directa de Claude en este teléfono solo usa una clave de API de Anthropic. Una suscripción de Claude Code no es una clave de API ni permite iniciar sesión directamente aquí. Al emparejar y permitir el teléfono en el PC, puedes elegir el Claude Code del PC en Asistente (requiere el PC y la cuenta activa permanece allí) o controlar las tareas del PC en Trabajo.',
       'direct.deviceRisk':
           'El acceso con ChatGPT (Codex) usa el cliente público de la CLI de Codex en este teléfono sin PC. Los términos de OpenAI pueden restringirlo. Tanto el acceso en navegador como el código de dispositivo inician sesión con tu suscripción de ChatGPT, no con una clave de API.',
       'direct.deviceOn': 'Entiendo el riesgo: activar acceso con ChatGPT (Codex)',
