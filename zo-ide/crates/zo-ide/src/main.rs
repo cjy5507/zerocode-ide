@@ -66,13 +66,14 @@ fn main() -> ExitCode {
     let mut json_output = argv_requests_json(&argv);
     match run(&argv, &mut process_exit, &mut json_output) {
         Ok((reason, code)) => {
-            process_exit.finish(reason, None);
+            process_exit.finish(reason);
             ExitCode::from(code)
         }
         Err(error) => {
-            process_exit.finish("error", Some(&error.to_string()));
+            process_exit.finish("error");
+            let error = error.to_string();
             let _ = writeln!(std::io::stderr().lock(), "{error}");
-            say_on_the_terminal(&error.to_string(), json_output);
+            say_on_the_terminal(&error, json_output);
             ExitCode::FAILURE
         }
     }
@@ -177,6 +178,7 @@ fn run(
         return answered;
     }
     let mut launch = args::parse(argv)?;
+    process_exit.verbose_stderr = launch.render.verbose_stderr;
     *json_output = launch.render.json || launch.action == Action::OrchestrationAccuracy;
     for &entry in &launch.retired { eprintln!("{}", args::retired_notice(entry)); }
     install_settings_file(&launch);

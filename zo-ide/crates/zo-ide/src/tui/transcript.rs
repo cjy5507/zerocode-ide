@@ -1,8 +1,8 @@
 //! Ctrl+T — the session transcript, unfolded.
 //!
 //! Native scrollback already carries what the screen showed. This carries what
-//! it did **not**: a tool cell commits folded (its body lives behind an OSC 7788
-//! marker, collapsed), and compaction evicts whole turns out of the window
+//! it did **not**: a compact tool row leaves its result here, and
+//! compaction evicts whole turns out of the window
 //! entirely. Neither is reachable by scrolling the terminal. `session_recall`
 //! is the model's door back to those originals; this is the person's.
 //!
@@ -21,7 +21,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use super::ansi::{Line, Span, Style};
+use super::ansi::{Hyperlink, Line, Span, Style};
 use super::cells::{prefixed, Prefix};
 use super::markdown;
 use super::palette;
@@ -79,6 +79,8 @@ pub(super) fn item_bytes(item: &ReplayItem) -> usize {
 #[derive(Debug)]
 pub(crate) struct Transcript {
     title: &'static str,
+    /// A second click on the same group closes this page.
+    details: Option<Hyperlink>,
     /// Source items retained so a terminal resize can rebuild every wrap.
     items: Arc<Vec<Entry>>,
     recent: Arc<Vec<Entry>>,
@@ -131,6 +133,7 @@ impl Transcript {
         let (lines, entry_lines, turn_lines) = render_items(&items, width);
         let mut transcript = Self {
             title: "Transcript",
+            details: None,
             recent: Arc::clone(&items),
             items,
             lines,
@@ -158,6 +161,19 @@ impl Transcript {
         // reason.
         transcript.offset = usize::MAX;
         transcript
+    }
+
+    /// A clicked group starts at its first command, even when a later
+    /// result fills the entire page. Search stays within that group.
+    pub(super) fn tool_details(items: Vec<Entry>, width: usize, id: &str) -> Self {
+        let mut view = Self::from_shared_entries(Arc::new(items), width).with_title("▾ Tool details");
+        view.details = Hyperlink::run_row(id);
+        view.offset = 0;
+        view
+    }
+
+    pub(super) fn shows_details(&self, id: &str) -> bool {
+        self.details.as_ref().and_then(|link| link.as_str().strip_prefix(zerocode_core::run_link::SCHEME)) == Some(id)
     }
 
     pub(crate) fn with_title(mut self, title: &'static str) -> Self { self.title = title; self }
@@ -398,9 +414,9 @@ impl Transcript {
             Line::new(vec![
                 Span::raw("  "),
                 Span::new(
-                    self.title.to_string(),
+                    self.title,
                     Style::new().bold().fg(palette::COMMAND_TOKEN),
-                ),
+                ).linked(self.details.clone()),
             ])
             .truncated(width),
         );
@@ -446,6 +462,8 @@ impl Transcript {
                 Span::raw("  "),
                 Span::dim(if self.finding {
                     "type to find · enter/esc finish · ctrl+t close"
+                } else if self.details.is_some() {
+                    "esc close · ↑↓ scroll · / find · n/N matches"
                 } else {
                     "/ find · n/N matches · [/] turns · ↑↓ scroll · ctrl+t/esc close"
                 }),
@@ -544,12 +562,20 @@ fn render_item(item: &Entry, width: usize, out: &mut Vec<Line>) {
             is_error, outcome,
         }) => {
             let glyphs = super::style::glyphs();
+            // The command can be longer than its compact preview, including
+            // a multi-line script. The transcript is where it must fit.
+            let mut args = input.lines().map(crate::util::ansi::sanitize_inline);
             let head = Line::new(vec![
                 Span::new(glyphs.answer, palette::cell_marker()),
-                Span::new(name.clone(), Style::new().bold()),
-                Span::dim(format!(" {}", one_line(input))),
+                Span::bold(crate::util::ansi::sanitize_inline(name)),
+                Span::dim(format!(" {}", args.next().unwrap_or_default())),
             ]);
-            out.extend(wrap_line(&head, width, &Span::raw("  ")));
+            let indent = Span::raw("  ");
+            out.extend(wrap_line(&head, width, &indent));
+            for line in args {
+                let row = Line::new(vec![indent.clone(), Span::dim(line)]);
+                out.extend(wrap_line(&row, width, &indent));
+            }
             // The reason this overlay exists: the committed cell folds this
             // body away, so print it whole.
             let (kind, body) = match output {
@@ -566,7 +592,8 @@ fn render_item(item: &Entry, width: usize, out: &mut Vec<Line>) {
                 ToolOutcomeKind::Succeeded => ("", Style::new().dim()),
             };
             let marker = Span::new(format!("{}{label}", glyphs.result_first), style);
-            push_body(out, marker, body, width, Style::new().dim());
+            let visible = runtime::live_output::sanitize_live_output(body);
+            push_body(out, marker, &visible, width, Style::new().dim());
         }
     }
     out.push(Line::empty());
@@ -620,17 +647,6 @@ fn push_body(out: &mut Vec<Line>, marker: Span, text: &str, width: usize, style:
         // silently disappears from the transcript.
         out.push(Line::new(vec![marker]));
     }
-}
-
-/// Collapse a tool's argument JSON to one readable line.
-fn one_line(text: &str) -> String {
-    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if flat.chars().count() <= 60 {
-        return flat;
-    }
-    let mut cut: String = flat.chars().take(59).collect();
-    cut.push('…');
-    cut
 }
 
 #[cfg(test)]
@@ -741,6 +757,20 @@ mod tests {
     /// The whole point: a tool body the committed cell folds away is printed in
     /// full here. A transcript that also truncated would leave the person with
     /// no way to read it at all.
+    #[test]
+    fn command_details_show_the_last_argument_and_never_execute_result_escapes() {
+        let mut call = tool("\x1b]0;private-title\x07ready\r\n\x1b[31mfailed\x1b[0m");
+        if let ReplayItem::ToolCall { input, .. } = &mut call {
+            *input = format!("echo {}\nprintf final-argument", "long ".repeat(24));
+        }
+        let mut view = Transcript::tool_details(vec![super::Entry::Replay(call)], 42, "steps-test");
+        let text = plain_text(&view.lines(42, 24)).join("\n");
+        for expected in ["final-argument", "ready", "failed", "esc close"] {
+            assert!(text.contains(expected), "{text}");
+        }
+        assert!(!text.contains("private-title") && !text.contains('\x1b'), "{text:?}");
+    }
+
     #[test]
     fn a_folded_tool_body_is_printed_whole() {
         let body = (0..40)

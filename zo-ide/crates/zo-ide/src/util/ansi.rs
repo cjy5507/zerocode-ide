@@ -1,85 +1,28 @@
-//! Single source of truth for ANSI escape handling.
-//!
-//! Two flavours of caller need slightly different post-processing:
-//!
-//! - [`strip_ansi`] — used by the markdown renderer to measure the
-//!   *visible* width of a styled string. Drops every CSI sequence and
-//!   leaves the remaining characters intact, including control bytes.
-//! - [`sanitize_inline`] — used by the widget layer before handing a
-//!   free-form descriptor (tool summary, system text, etc.) to a
-//!   `ratatui::Span`. Drops CSI sequences *and* replaces any other
-//!   control character with a space, since `Span` is a single-line
-//!   primitive and embedded `\n`/`\r` would staircase the cursor in
-//!   alt-screen + raw-mode terminals.
-//!
-//! Both functions share the `skip_csi` helper so the CSI grammar
-//! lives in exactly one place — fix it here and both call sites benefit.
+//! Presentation helpers for complete records. Streaming escape state and
+//! the shared terminal grammar live in the runtime.
 
-use std::iter::Peekable;
-use std::str::Chars;
-
-/// Remove ANSI CSI escape sequences (`ESC '[' ... letter`) from `input`,
-/// leaving every other character — including non-CSI control bytes —
-/// untouched.
+/// Strip terminal escapes from a complete record.
 #[must_use]
 pub fn strip_ansi(input: &str) -> String {
-    if !input.contains('\u{1b}') {
-        return input.to_string();
-    }
-    let mut out = String::with_capacity(input.len());
-    let mut chars = input.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == '\u{1b}' {
-            skip_csi(&mut chars);
-            continue;
-        }
-        out.push(ch);
-    }
-    out
+    runtime::live_output::strip_ansi(input).into_owned()
 }
 
-/// Drop ANSI CSI escape sequences *and* replace any remaining control
-/// character with a single space, producing a string that is safe to
-/// feed into a single-line `ratatui::Span`.
-///
-/// Fast path: if no control or escape byte is present at all, the
-/// input is cheap-cloned without scanning the codepoint stream — keeps
-/// the per-frame allocation budget low on clean ASCII rows.
+/// A UI label fits on a single line. Preserve the character after an
+/// isolated ESC in a plain label, and remove whole CSI and OSC sequences.
 #[must_use]
 pub fn sanitize_inline(text: &str) -> String {
+    let stripped;
+    let text = if text.contains("\x1b[") || text.contains("\x1b]") {
+        stripped = strip_ansi(text);
+        stripped.as_str()
+    } else { text };
     if text.bytes().all(|b| b >= 0x20 && b != 0x7f) {
         return text.to_string();
     }
-    let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == '\u{1b}' {
-            skip_csi(&mut chars);
-            continue;
-        }
-        if ch.is_control() {
-            out.push(' ');
-        } else {
-            out.push(ch);
-        }
-    }
-    out
-}
-
-/// After consuming an `ESC`, advance `chars` past the rest of a CSI
-/// sequence (`[` followed by parameter bytes terminated by an ASCII
-/// letter). Tolerates the degenerate case of a lone `ESC` by leaving
-/// `chars` untouched.
-fn skip_csi(chars: &mut Peekable<Chars<'_>>) {
-    if !matches!(chars.peek(), Some('[')) {
-        return;
-    }
-    chars.next();
-    for next in chars.by_ref() {
-        if next.is_ascii_alphabetic() {
-            break;
-        }
-    }
+    text.chars()
+        .filter(|&ch| ch != '\x1b')
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect()
 }
 
 #[cfg(test)]

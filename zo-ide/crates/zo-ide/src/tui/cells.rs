@@ -273,6 +273,7 @@ struct Segment {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MarkdownStreamKind {
     Answer,
+    CompactAnswer,
     Reasoning,
 }
 
@@ -356,7 +357,7 @@ fn user_cell_for_palette(
     // The full view centers the message on a tinted band. Without a
     // measured palette only the leading gap separates it from history.
     let mut out = vec![Line::empty().styled(band)];
-    out.extend(user_words(text, width, band));
+    out.extend(user_words(text, width, band, &Prefix::user()));
     if terminal_palette.is_some() {
         out.push(Line::empty().styled(band));
     }
@@ -364,7 +365,12 @@ fn user_cell_for_palette(
 }
 
 /// Compact turns separate the question with its prompt mark, not padding.
-pub(super) fn user_words(text: &str, width: usize, band: Style) -> Vec<Line> {
+pub(super) fn compact_question(text: &str, width: usize) -> Vec<Line> {
+    let prefix = Prefix::new(Span::new("› ", palette::user_marker()), Span::raw("  "));
+    user_words(text, width, user_message_style(), &prefix)
+}
+
+fn user_words(text: &str, width: usize, band: Style, prefix: &Prefix) -> Vec<Line> {
     // What was said, without the blank lines before and after it: a message
     // handed over with a newline on either side — the window's pointer while
     // a turn works — is its words, not a band a row taller for each.
@@ -382,7 +388,7 @@ pub(super) fn user_words(text: &str, width: usize, band: Style) -> Vec<Line> {
     } else {
         body
     };
-    let mut out = prefixed_prose(&body, width, &Prefix::user(), true);
+    let mut out = prefixed_prose(&body, width, prefix, true);
     // A blank line inside the message carries the band's tint too.
     for line in &mut out {
         line.style = band;
@@ -799,56 +805,10 @@ pub fn card(rows: Vec<Line>, ceiling: usize) -> Vec<Line> {
     out
 }
 
-/// 스트리밍 마크다운 셀 — codex 의 **두 영역 모델**을 그대로 돌린다.
-///
-/// codex `tui/src/streaming/controller.rs` 머리말: 스트림을 "a *stable region*
-/// (committed to scrollback via the animation queue in `StreamState`)" 과
-/// "a *tail region* (mutable, displayed in the active-cell slot as a transient
-/// stream-tail cell)" 으로 나눈다. 우리도 그 둘을 갖는다 —
-/// [`Self::tick`] 이 확정 영역을 히스토리로 흘려보내고, [`Self::tail`] 이
-/// 미확정 영역을 뷰포트의 활성 셀 칸에 그린다. 히스토리는 여전히 append-only 다
-/// (뷰포트는 매 프레임 다시 그리는 자리이므로 꼬리를 고쳐도 계약을 깨지 않는다).
-///
-/// 확정 경계는 **원문 개행**이다 — codex
-/// `markdown_stream.rs::commit_complete_source`: "Calling it after a delta
-/// without a newline returns `None`, which prevents the live stream from
-/// rendering incomplete markdown blocks that may change meaning when the rest
-/// of the line arrives."
-///
-/// 개행이 오면 확정 원문을 증분 렌더하고, 새로 안정된 **표시 행**을
-/// 큐에 넣어 다음 프레임의 [`Self::tick`] 에서 스크롤백으로 비운다.
-///
-/// # 꼬리에는 확정된 것만 들어간다
-///
-/// codex 의 꼬리 셀에는 **개행 안 온 원문이 들어가지 않는다**. 두 군데가 그
-/// 말을 한다:
-///
-/// - `chatwidget/streaming.rs:485` — "Unterminated source is buffered by the
-///   controller and cannot change the visible tail."
-/// - `streaming/controller.rs::has_tail` 은 `enqueued_stable_len <
-///   render.lines.len()` 이고, 그 `render` 는 `push_delta` 가 **개행이 온
-///   델타에서만** `committed_source` 로 키운다. 미확정 원문은 어느 렌더에도
-///   들어가지 않는다.
-///
-/// 그러니 개행 없는 긴 문단은 codex 에서 침묵한다 — 그 침묵이 원본의 모양이다.
-/// 4라운드는 그 자리를 갈라 미확정 줄까지 꼬리에 그렸는데, 5라운드의 기준은
-/// 바이트라 되돌렸다. 꼬리가 담는 것은 codex 와 같이 **확정됐지만 아직 큐에서
-/// 안 빠진 행**뿐이다.
-///
-/// # 표 홀드백
-///
-/// 꼬리가 실제로 사는 자리는 **표**다. codex `streaming/controller.rs` 머리말:
-/// "Table rendering is inherently non-incremental: adding a new row can change
-/// every column's width and reshape all prior rows. The holdback mechanism
-/// (`table_holdback_state`) detects pipe-table patterns (header + delimiter
-/// pair) in the accumulated source and keeps content from the table header
-/// onward as mutable tail until the stream finalizes."
-///
-/// [`super::holdback::Scanner`] 가 확정 원문을 훑어 `Confirmed`/`PendingHeader`
-/// 를 내고, `Self::active_tail_budget_lines` 가 그 바이트 오프셋을 렌더 행 수로
-/// 옮긴다(codex `tail_budget_from_source_start` — "the only place where those
-/// coordinate systems are bridged"). 표가 없으면 예산은 0 이고 지난 라운드와
-/// 같이 꼬리는 늘 빈다.
+/// A streaming Markdown cell. Complete lines are rendered once and live in
+/// `rendered`. Rows from `emitted` to `enqueued` are ready for the next frame.
+/// Table widths can still change, so their rows wait in the live tail.
+/// An unfinished line is a disposable preview and never enters scrollback.
 ///
 /// # 렌더는 증분이다
 ///
@@ -883,8 +843,6 @@ pub struct MarkdownStream {
     enqueued: usize,
     /// 스크롤백으로 나간 행 수 — codex `emitted_stable_len`.
     emitted: usize,
-    /// 확정됐지만 아직 스크롤백으로 나가지 않은 행들.
-    queue: VecDeque<Line>,
     width: usize,
     style: Option<Style>,
     started: bool,
@@ -906,6 +864,9 @@ pub struct MarkdownStream {
     stable_pad: Vec<Line>,
     /// 확정 접두어가 이미 `• ` 마커를 가져갔는지.
     stable_marker: bool,
+    /// A nonempty tail with no deferred padding can become the next stable
+    /// prefix in place. Remember whether it used the answer mark.
+    reusable_tail_marker: Option<bool>,
     /// Retained Syntect state for an append-only top-level code fence.
     open_code_fence: Option<markdown::OpenCodeFence>,
     /// Blank lines at the open fence's mutable tail. Canonical rendering
@@ -950,7 +911,6 @@ impl MarkdownStream {
             dropped_logical: 0,
             enqueued: 0,
             emitted: 0,
-            queue: VecDeque::new(),
             width: width.max(1),
             style: None,
             started: false,
@@ -961,6 +921,7 @@ impl MarkdownStream {
             stable_lines: 0,
             stable_pad: Vec::new(),
             stable_marker: false,
+            reusable_tail_marker: None,
             open_code_fence: None,
             open_fence_pad: Vec::new(),
             kind: MarkdownStreamKind::Answer,
@@ -968,6 +929,10 @@ impl MarkdownStream {
             headerless_thinking: false,
             unfinished: None,
         }
+    }
+
+    pub(super) fn compact_answer(width: usize) -> Self {
+        Self { kind: MarkdownStreamKind::CompactAnswer, ..Self::answer(width) }
     }
 
     /// reasoning 셀 — 본문 전체에 dim+italic 을 덧입힌다.
@@ -986,15 +951,15 @@ impl MarkdownStream {
         !self.started
     }
 
-    /// Pending rendered lines, read only by the opt-in frame probe.
+    /// Rows ready to commit. A second queue would copy every span twice.
     pub(super) fn queued_lines(&self) -> usize {
-        self.queue.len()
+        self.enqueued.saturating_sub(self.emitted)
     }
 
     /// 큐에 대기 중인 행이 있는지 — 커밋 틱을 돌릴 이유가 있는지의 판단.
     #[must_use]
     pub fn is_draining(&self) -> bool {
-        !self.queue.is_empty()
+        self.queued_lines() != 0
     }
 
     /// 델타를 먹인다. 개행이 왔으면 확정 원문을 다시 렌더하고 큐를 채운다.
@@ -1003,17 +968,16 @@ impl MarkdownStream {
             self.pending.push_str(text);
             return;
         }
-        self.pending.push_str(text);
-        if !text.contains('\n') {
-            return;
-        }
-        let Some(cut) = self.pending.rfind('\n') else {
+        let Some(cut) = text.rfind('\n') else {
+            self.pending.push_str(text);
             return;
         };
-        let cut_end = cut + 1;
         let start = self.committed.len();
-        self.committed.push_str(&self.pending[..cut_end]);
-        self.pending.drain(..cut_end);
+        let (complete, rest) = text.split_at(cut + 1);
+        self.committed.push_str(&self.pending);
+        self.committed.push_str(complete);
+        self.pending.clear();
+        self.pending.push_str(rest);
         self.unfinished = None;
         self.overflow = None;
         if self.pending.is_empty() && self.pending.capacity() > PENDING_SHRINK_THRESHOLD {
@@ -1057,8 +1021,6 @@ impl MarkdownStream {
         // 접두어를 한 번, 꼬리를 한 번 세우면 끝이다.
         self.rebuild_render();
         self.emitted = rows_of_first_lines(&self.rendered, lines_out);
-        self.queue.clear();
-        self.enqueued = self.emitted;
         self.sync_stable_queue();
     }
 
@@ -1130,7 +1092,14 @@ impl MarkdownStream {
 
     /// 확정되어 큐에 대기 중인 행을 모두 꺼내 스크롤백으로 넘긴다.
     pub fn tick(&mut self) -> Vec<Line> {
-        self.drain(self.queue.len())
+        let ready = self.at(self.emitted)..self.at(self.enqueued);
+        if ready.is_empty() {
+            return Vec::new();
+        }
+        let out = self.rendered[ready].to_vec();
+        self.emitted = self.enqueued;
+        self.forget_emitted();
+        self.opened(out)
     }
 
     /// 남은 원문까지 확정하고 큐를 비운다 — codex `finalize_remaining` 은
@@ -1155,23 +1124,17 @@ impl MarkdownStream {
             self.kind = MarkdownStreamKind::Answer;
             self.pending = content;
         }
-        let mut source = std::mem::take(&mut self.committed);
-        source.push_str(&std::mem::take(&mut self.pending));
-        if source.is_empty() {
-            return Vec::new();
-        }
-        if !source.ends_with('\n') {
-            source.push('\n');
-        }
-        self.committed = source;
-        // 경계 스캐너에 아직 안 준 꼬리를 마저 준다 — 오프셋이 `committed` 와
-        // 어긋나면 다음 경계가 엉뚱한 자리를 가리킨다.
-        let seen = self.restarts.offset();
-        if seen < self.committed.len() {
+        // A terminating newline already committed and rendered the source.
+        // Only an unterminated line (or a reasoning body) still needs work.
+        if !self.pending.is_empty() {
+            self.committed.push_str(&std::mem::take(&mut self.pending));
+            if !self.committed.ends_with('\n') {
+                self.committed.push('\n');
+            }
+            let seen = self.restarts.offset();
             self.restarts.push_source_chunk(&self.committed[seen..]);
+            self.sync_render(None);
         }
-        self.sync_render(None);
-        self.queue.clear();
         let out = self.rendered[self.at(self.emitted)..].to_vec();
         self.emitted = self.total_rows();
         self.enqueued = self.total_rows();
@@ -1205,11 +1168,7 @@ impl MarkdownStream {
         self.headerless_thinking
     }
 
-    /// 뷰포트의 활성 셀 칸에 그릴 꼬리 — **확정 렌더**에서 큐에 들어간 만큼을
-    /// 뺀 나머지다. codex `StreamCore::has_tail` 이 `enqueued_stable_len <
-    /// render.lines.len()` 인 것과 같은 경계다(`emitted` 에서 시작하면 큐에
-    /// 있는 행이 꼬리에도 나와 두 번 보인다).
-    ///
+    /// The live viewport can show every row that has not yet gone out.
     /// An unfinished line lives only here, never in the scrollback queue.
     #[must_use]
     pub fn tail(&self) -> Vec<Line> {
@@ -1354,6 +1313,11 @@ impl MarkdownStream {
             return Vec::new();
         }
         let pending = close_unfinished_inline_spans(pending);
+        if let Some(marker) = self.reusable_tail_marker.filter(|_| self.restarts.independent_preview(&pending)) {
+            let mut rows = self.segment(&pending, !marker && !self.stable_marker).lines;
+            if !rows.is_empty() { rows.insert(0, Line::empty()); }
+            return rows;
+        }
         let block = &self.committed[self.stable_cut..];
         if block.len() + pending.len() >= UNFINISHED_MAX_SOURCE {
             // The committed rows are already on screen. Replaying them here
@@ -1364,23 +1328,19 @@ impl MarkdownStream {
         source.push_str(block);
         source.push_str(&pending);
         source.push('\n');
-        let written = self.segment(&source, !self.stable_marker);
-        let mut rows = Vec::new();
+        let mut rows = self.segment(&source, !self.stable_marker).lines;
         // The rows from the stable prefix on, built as `render_mutable_tail`
         // builds them, so the count that stands lines up with these.
-        if !written.lines.is_empty() {
-            if self.stable_cut > 0 {
-                rows.extend(self.stable_pad.iter().cloned());
-                rows.push(Line::empty());
-            }
-            rows.extend(written.lines);
-        }
         let standing = self.total_rows().saturating_sub(self.stable_lines);
-        if rows.len() > standing {
-            rows.split_off(standing)
-        } else {
-            Vec::new()
+        if !rows.is_empty() && self.stable_cut > 0 && standing == 0 {
+            let mut joined = self.stable_pad.clone();
+            joined.push(Line::empty());
+            joined.append(&mut rows);
+            return joined;
         }
+        let gap = if self.stable_cut > 0 { self.stable_pad.len() + 1 } else { 0 };
+        rows.drain(..standing.saturating_sub(gap).min(rows.len()));
+        rows
     }
 
     /// A first delta or a resize may cover several windows. Feed those
@@ -1412,36 +1372,11 @@ impl MarkdownStream {
         }
     }
 
-    /// 확정 영역의 경계를 밀고 새 행을 큐에 넣는다 — codex
-    /// `sync_stable_queue` + `compute_target_stable_len`. 목표는 렌더 전체에서
-    /// **꼬리 예산**을 뺀 것이고, 이미 나간 만큼보다는 내려가지 않는다.
-    ///
-    /// 구조가 다시 쓰이면(표 하나가 확정되며 경계가 뒤로 밀리면) 목표가
-    /// `enqueued` 보다 작아진다 — 그때는 큐를 버리고 지금 스냅숏에서 다시
-    /// 세운다. 이미 스크롤백으로 나간 행은 건드릴 수 없으므로 `emitted` 가
-    /// 바닥이다.
+    /// The next frame reads directly from the latest render. A table or
+    /// setext heading may have changed rows since the previous delta.
     fn sync_stable_queue(&mut self) {
         let budget = self.active_tail_budget_lines();
-        let target = self.total_rows().saturating_sub(budget).max(self.emitted);
-        if target < self.enqueued {
-            self.queue.clear();
-            if self.emitted < target {
-                let (from, to) = (self.at(self.emitted), self.at(target));
-                for line in &self.rendered[from..to] {
-                    self.queue.push_back(line.clone());
-                }
-            }
-            self.enqueued = target;
-            return;
-        }
-        if target == self.enqueued {
-            return;
-        }
-        let (from, to) = (self.at(self.enqueued), self.at(target));
-        for line in &self.rendered[from..to] {
-            self.queue.push_back(line.clone());
-        }
-        self.enqueued = target;
+        self.enqueued = self.total_rows().saturating_sub(budget).max(self.emitted);
     }
 
     /// Rows drawn so far, counting those already let go.
@@ -1474,17 +1409,6 @@ impl MarkdownStream {
         self.dropped += gone;
     }
 
-    fn drain(&mut self, rows: usize) -> Vec<Line> {
-        let take = rows.min(self.queue.len());
-        if take == 0 {
-            return Vec::new();
-        }
-        let out: Vec<Line> = self.queue.drain(..take).collect();
-        self.emitted += out.len();
-        self.forget_emitted();
-        self.opened(out)
-    }
-
     /// 셀의 첫 방출에는 앞 빈 줄을 하나 붙인다 — 캡처의 답변 셀도 그렇다.
     fn opened(&mut self, out: Vec<Line>) -> Vec<Line> {
         if out.is_empty() {
@@ -1499,11 +1423,14 @@ impl MarkdownStream {
         with_gap
     }
 
-    /// Reasoning keeps its bullet — its dim style marks it even once `finish`
-    /// hands its body on as an answer; an answer hangs two columns in without
-    /// one.
     fn prefix(&self) -> Prefix {
-        if self.style.is_some() { Prefix::bullet() } else { Prefix::hang() }
+        if self.kind == MarkdownStreamKind::CompactAnswer {
+            Prefix::new(Span::new("• ", palette::cell_marker()), Span::raw("  "))
+        } else if self.style.is_some() {
+            Prefix::bullet()
+        } else {
+            Prefix::hang()
+        }
     }
 
     /// 원문을 지금 폭의 표시 행으로. 마커(`• `)는 내용이 있는 첫 행이 가져가고
@@ -1534,9 +1461,11 @@ impl MarkdownStream {
             .iter()
             .rposition(|line| line.spans.iter().any(|span| !span.text.trim().is_empty()))
             .map_or(0, |at| at + 1);
-        let trailing = md.split_off(keep);
-        let (lines, marker) = prefixed_marking(&md, self.width, measure, prefix, first);
-        let (pad, _) = prefixed_marking(&trailing, self.width, measure, prefix, first && !marker);
+        let (body, trailing) = md.split_at(keep);
+        let (lines, marker) = prefixed_marking(body, self.width, measure, prefix, first);
+        let pad = if trailing.is_empty() { Vec::new() } else {
+            prefixed_marking(trailing, self.width, measure, prefix, first && !marker).0
+        };
         Segment { lines, pad, marker }
     }
 
@@ -1545,6 +1474,7 @@ impl MarkdownStream {
     fn sync_render(&mut self, chunk_start: Option<usize>) {
         if let Some(start) = chunk_start {
             if self.append_open_code_fence(start) {
+                self.reusable_tail_marker = None;
                 return;
             }
         }
@@ -1553,7 +1483,7 @@ impl MarkdownStream {
             // 앞줄의 뜻까지 바꾼다. 접두어 보존을 버리고 처음부터 다시 세운다.
             self.forget_stable();
         }
-        self.advance_stable();
+        self.advance_stable(chunk_start);
         self.render_mutable_tail();
         self.open_code_fence = markdown::OpenCodeFence::detect_final(
             &self.committed[self.stable_cut..],
@@ -1619,6 +1549,7 @@ impl MarkdownStream {
         self.stable_lines = 0;
         self.stable_pad.clear();
         self.stable_marker = false;
+        self.reusable_tail_marker = None;
         self.rendered.clear();
         self.dropped = 0;
         self.dropped_logical = 0;
@@ -1626,7 +1557,7 @@ impl MarkdownStream {
 
     /// 경계를 지금 놓을 수 있는 데까지 민다. 새로 확정된 구간은 딱 한 번
     /// 렌더돼 `rendered` 앞쪽에 눌러앉는다.
-    fn advance_stable(&mut self) {
+    fn advance_stable(&mut self, chunk_start: Option<usize>) {
         // 표가 잡히면 그 시작이 천장이다 — codex 가 표 구역을 통째로 미확정
         // 꼬리로 붙잡는 것과 같은 이유로, 증분도 그 앞에서 멈춰야 한다.
         let ceiling = match self.holdback.state() {
@@ -1638,6 +1569,13 @@ impl MarkdownStream {
             return;
         };
         if cut <= self.stable_cut {
+            return;
+        }
+        if let Some(marker) = self.reusable_tail_marker.filter(|_| Some(cut) == chunk_start) {
+            self.stable_cut = cut;
+            self.stable_lines = self.total_rows();
+            self.stable_marker |= marker;
+            self.stable_pad.clear();
             return;
         }
         let mut fresh = self.segment(&self.committed[self.stable_cut..cut], !self.stable_marker);
@@ -1668,6 +1606,7 @@ impl MarkdownStream {
     fn render_mutable_tail(&mut self) {
         let tail = self.segment(&self.committed[self.stable_cut..], !self.stable_marker);
         self.rendered.truncate(self.at(self.stable_lines));
+        self.reusable_tail_marker = (!tail.lines.is_empty() && tail.pad.is_empty()).then_some(tail.marker);
         if tail.lines.is_empty() {
             return;
         }
@@ -2235,7 +2174,7 @@ mod tests {
 
         let terminal = TerminalPalette::new((255, 255, 255), (0, 0, 0), ColorLevel::TrueColor);
         let band = super::user_message_style_for_palette(Some(terminal));
-        let rows = super::user_words("\nfix the parser\n", 40, band);
+        let rows = super::user_words("\nfix the parser\n", 40, band, &super::Prefix::user());
         assert_eq!(rows.len(), 1, "{rows:#?}");
         assert_eq!(rows[0].plain(), format!("{}fix the parser", glyphs().user));
         assert!(rows[0].style.bg.is_some(), "the words stand on the band: {rows:#?}");
@@ -3086,6 +3025,21 @@ mod tests {
         assert!(thinking.tail().is_empty());
     }
 
+    #[test]
+    fn an_independent_preview_and_its_commit_do_not_reparse_the_previous_paragraph() {
+        let mut stream = MarkdownStream::answer(60);
+        stream.push(&("앞의 문단입니다. ".repeat(220) + "\n\n"));
+        let _ = stream.tick();
+        crate::tui::markdown::probe::reset();
+        stream.push("다음 **문단**입니다.");
+        stream.refresh_unfinished();
+        let preview = plain_tail(&stream);
+        stream.push("\n");
+        assert_eq!(preview, plain_tail(&stream));
+        assert!(crate::tui::markdown::probe::read().1 < 100);
+        assert_eq!(stream.disagreement_with_a_full_render(), None);
+    }
+
     /// What a growing line costs: each frame renders the block being written
     /// and the line, never the answer before it — and a frame with no new
     /// text renders nothing.
@@ -3548,6 +3502,35 @@ mod tests {
             "원문 {} 바이트에 파싱 {bytes} 바이트 — 접두어 셈이 매번 처음부터 돈다",
             source.len()
         );
+    }
+
+    #[test]
+    fn a_heading_or_link_resolved_before_the_next_frame_uses_the_new_render() {
+        for (first, rest) in [("Title\n", "====\n"), ("[item]\n\n", "[item]: https://example.test\n")] {
+            let mut streamed = MarkdownStream::answer(40);
+            streamed.push(first);
+            streamed.push(rest);
+            let mut whole = MarkdownStream::answer(40);
+            whole.push(&format!("{first}{rest}"));
+            assert_eq!(streamed.tick(), whole.finish(), "{first}");
+            assert!(streamed.finish().is_empty());
+        }
+    }
+
+    #[test]
+    fn a_terminated_answer_finishes_without_reparsing_or_repeating_its_rows() {
+        for text in ["hello **there**\n", "a | b\n--|--\n1 | 2\n", "~~~rust\nlet a = 1;\n"] {
+            let mut stream = MarkdownStream::answer(44);
+            stream.push(text);
+            let expected = stream.render(text);
+            let mut rows = stream.tick();
+            crate::tui::markdown::probe::reset();
+            rows.extend(stream.finish());
+            assert_eq!(crate::tui::markdown::probe::read().0, 0, "{text}");
+            assert_eq!(&rows[1..], expected, "{text}");
+            assert!(stream.finish().is_empty());
+            assert!(!stream.is_draining());
+        }
     }
 
     /// 증분 렌더의 **계약**: 어느 커밋에서 멈춰 봐도 누적 원문을 통째로 렌더한

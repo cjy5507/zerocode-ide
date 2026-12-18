@@ -507,6 +507,39 @@ impl AsyncApiClient for SlowButUnsteeredAsyncApi {
 }
 
 #[tokio::test]
+async fn cancelling_an_in_flight_stream_does_not_wait_for_a_stalled_renderer() {
+    crate::trace_root::isolate();
+    let _serial = ATTEST_SERIAL.lock().await;
+    // One slot blocks the forwarder. With room to spare it is the provider
+    // that stays silent, after the first text reached the renderer.
+    for capacity in [1, DEFAULT_STREAMING_CHANNEL_CAPACITY] {
+        let abort = runtime::HookAbortSignal::new();
+        let client = Arc::new(SlowButUnsteeredAsyncApi {
+            calls: AtomicUsize::new(0),
+            ran_to_completion: Arc::new(AtomicBool::new(false)),
+        });
+        let mut runtime = test_runtime(StaticToolExecutor::new())
+            .with_hook_abort_signal(abort.clone())
+            .with_async_api_client(client.clone());
+        let (tx, _stalled) = mpsc::channel(capacity);
+        let turn = Box::pin(runtime.run_turn_streaming("hi", tx, Arc::new(DenyPrompter)));
+        let stop = async {
+            while client.calls.load(Ordering::SeqCst) == 0 {
+                tokio::task::yield_now().await;
+            }
+            if capacity == 1 { abort.abort(); } else { abort.abort_host(); }
+        };
+        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            tokio::join!(turn, stop)
+        }).await.expect("a stalled provider or renderer must not hold a cancelled turn");
+        assert!(matches!(result, Err(runtime::StreamingTurnError::Cancelled)));
+        assert!(abort.is_handled());
+        assert_eq!(client.calls.load(Ordering::SeqCst), 1);
+        assert!(!client.ran_to_completion.load(Ordering::SeqCst));
+    }
+}
+
+#[tokio::test]
 async fn an_empty_steering_queue_leaves_a_slow_generation_untouched() {
     crate::trace_root::isolate();
     let _serial = ATTEST_SERIAL.lock().await;

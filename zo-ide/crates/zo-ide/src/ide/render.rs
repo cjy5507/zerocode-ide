@@ -52,7 +52,8 @@ use runtime::message_stream::{
 
 use crate::render::no_color_env;
 use crate::tui::ansi::RESET;
-use crate::util::ansi::{sanitize_inline, strip_ansi};
+use crate::util::ansi::sanitize_inline;
+use runtime::live_output::{strip_ansi, AnsiFilter};
 
 // ============================================================================
 // 측정된 SGR 어휘 (docs/codex-capture-v0.149.1.txt)
@@ -291,6 +292,13 @@ impl Clock for MonotonicClock {
 // 렌더러
 // ============================================================================
 
+/// The hot JSON records borrow the delta or completed answer directly.
+#[derive(serde::Serialize)]
+struct TextEvent<'a> {
+    text: &'a str,
+    r#type: &'static str,
+}
+
 /// 한 번 announce 된 툴콜. 결과 줄이 시작 시각을 여기서 되찾는다.
 #[derive(Debug)]
 struct AnnouncedCall {
@@ -313,6 +321,8 @@ pub struct Renderer<W: Write> {
     /// 지금 열려 있는 어시스턴트 텍스트 세그먼트의 블록 id. 세그먼트가 바뀔
     /// 때마다 `codex` 라벨을 새로 찍는다.
     open_text: Option<u64>,
+    /// An escape sequence may cross multiple answer deltas.
+    text_filter: AnsiFilter,
     /// 지금 열려 있는 reasoning 세그먼트의 블록 id.
     open_reasoning: Option<u64>,
     /// 마지막 [`RenderBlock::Usage`] 의 누적 토큰 — 턴말 푸터 재료.
@@ -348,6 +358,7 @@ impl<W: Write> Renderer<W> {
             clock,
             announced: HashMap::new(),
             open_text: None,
+            text_filter: AnsiFilter::default(),
             open_reasoning: None,
             usage_total: None,
             answer_so_far: String::new(),
@@ -488,14 +499,12 @@ impl<W: Write> Renderer<W> {
             }
             RenderBlock::TextDelta { text, done, .. } => {
                 if !text.is_empty() {
-                    self.json_line(
-                        &serde_json::json!({"type": "assistant_delta", "text": text}),
-                    );
+                    self.json_line(&TextEvent { text: &text, r#type: "assistant_delta" });
                 }
                 if done {
                     // `push` 머리가 이미 옮겨 담았다.
-                    let answer = self.last_answer.clone();
-                    self.json_line(&serde_json::json!({"type": "assistant", "text": answer}));
+                    let line = TextEvent { text: &self.last_answer, r#type: "assistant" };
+                    self.json_bytes(serde_json::to_vec(&line));
                 }
             }
             RenderBlock::Reasoning { text, done, .. } => {
@@ -625,11 +634,17 @@ impl<W: Write> Renderer<W> {
     }
 
     /// 한 줄, 개행으로 끝난다. 색은 절대 섞지 않는다 — 이건 사람 것이 아니다.
-    fn json_line(&mut self, value: &serde_json::Value) {
-        let mut line = value.to_string();
-        line.push('\n');
-        let _ = self.out.write_all(line.as_bytes());
-        let _ = self.out.flush();
+    fn json_line(&mut self, value: &impl serde::Serialize) {
+        self.json_bytes(serde_json::to_vec(value));
+    }
+
+    fn json_bytes(&mut self, bytes: serde_json::Result<Vec<u8>>) {
+        let Ok(mut line) = bytes else {
+            self.write_failed = true;
+            return;
+        };
+        line.push(b'\n');
+        self.write_chunk(&line);
     }
 
     /// Machine-facing boundary record for one headless loop iteration.
@@ -717,16 +732,14 @@ impl<W: Write> Renderer<W> {
 
     fn text_delta(&mut self, id: u64, text: &str, done: bool) {
         if self.open_text != Some(id) {
+            if text.is_empty() { return; }
             self.close_segments();
             self.label(AGENT_FG_ITALIC, LABEL_AGENT, true);
             self.open_text = Some(id);
         }
-        if !text.is_empty() {
-            self.emit(text);
-        }
+        self.emit(text);
         if done {
-            self.ensure_line_start();
-            self.open_text = None;
+            self.close_segments();
         }
     }
 
@@ -740,12 +753,13 @@ impl<W: Write> Renderer<W> {
         }
         // 라벨은 없다 — 캡처에 reasoning 라벨이 없어서 지어내지 않는다. dim 만
         // 입힌다(문법표: "기본 숨김, --show-thinking 시 dim").
-        if !text.is_empty() {
+        if self.options.color && !text.is_empty() {
             self.emit(&format!("{DIM}{text}{RESET}"));
+        } else {
+            self.emit(text);
         }
         if done {
-            self.ensure_line_start();
-            self.open_reasoning = None;
+            self.close_segments();
         }
     }
 
@@ -904,6 +918,7 @@ impl<W: Write> Renderer<W> {
 
     /// 열린 텍스트/reasoning 세그먼트를 닫고 줄을 맞춘다.
     fn close_segments(&mut self) {
+        self.text_filter = AnsiFilter::default();
         self.open_text = None;
         self.open_reasoning = None;
         self.ensure_line_start();
@@ -921,35 +936,24 @@ impl<W: Write> Renderer<W> {
         self.ensure_line_start();
     }
 
-    /// 유일한 쓰기 문. `color == false` 면 여기서 SGR 을 걷어내므로 출력에
-    /// 이스케이프가 한 바이트도 나가지 않는다.
-    ///
-    /// 제로 카피 최적화: `color == true` 일 때는 스트리밍 청크를 힙에 `to_string`으로
-    /// 복제하지 않고 원문 바이트 슬라이스를 즉시 기록하여 토큰마다 발생하는 할당을 제거한다.
     fn emit(&mut self, chunk: &str) {
-        if chunk.is_empty() {
-            return;
-        }
-        let ends_with_newline = chunk.ends_with('\n');
         if self.options.color {
-            if self.out.write_all(chunk.as_bytes()).is_err() {
-                self.write_failed = true;
-                return;
-            }
+            self.write_chunk(chunk.as_bytes());
+        } else if self.open_text.is_some() || self.open_reasoning.is_some() {
+            let visible = self.text_filter.strip(chunk);
+            self.write_chunk(visible.as_bytes());
         } else {
-            let stripped = strip_ansi(chunk);
-            if stripped.is_empty() {
-                return;
-            }
-            if self.out.write_all(stripped.as_bytes()).is_err() {
-                self.write_failed = true;
-                return;
-            }
+            self.write_chunk(strip_ansi(chunk).as_bytes());
         }
-        if self.out.flush().is_err() {
+    }
+
+    /// Plain and JSON output share the same delivery and failure contract.
+    fn write_chunk(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() { return; }
+        if self.out.write_all(bytes).and_then(|()| self.out.flush()).is_err() {
             self.write_failed = true;
         }
-        self.at_line_start = ends_with_newline;
+        self.at_line_start = bytes.ends_with(b"\n");
     }
 }
 
@@ -1083,8 +1087,9 @@ mod tests {
         let source = include_str!("render.rs");
         let body = &source[..source.find("#[cfg(test)]").expect("tests live at the end")];
         let mut emitted: Vec<&str> = Vec::new();
+        let body = body.replace("r#type: ", "\"type\": ");
         let needle = "\"type\": \"";
-        let mut rest = body;
+        let mut rest = body.as_str();
         while let Some(at) = rest.find(needle) {
             rest = &rest[at + needle.len()..];
             let end = rest.find('"').expect("a type literal closes");
@@ -1107,6 +1112,41 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn no_color_handles_split_escape_codes_without_printing_an_empty_label() {
+        use runtime::message_stream::BlockId;
+        let mut out = Vec::new();
+        let mut r = Renderer::new(&mut out, RenderOptions { color: false, show_thinking: true, ..RenderOptions::default() });
+        for (part, done) in [("note\x1b]0;title", false), (" hidden\x07.", true)] {
+            let _ = r.push(RenderBlock::Reasoning { id: BlockId(0), text: part.into(), signature: None, done });
+        }
+        let _ = r.push(RenderBlock::TextDelta { id: BlockId(1), text: String::new(), done: true });
+        for text in ["한\x1b[3", "2m글\x1b[0m\x1b]8;;https:", "//example.com\x1b\\link\x1b]8;;\x07\n"] {
+            let _ = r.push(RenderBlock::TextDelta { id: BlockId(2), text: text.into(), done: false });
+        }
+        let _ = r.push(RenderBlock::TextDelta { id: BlockId(2), text: String::new(), done: true });
+        assert_eq!(String::from_utf8(out).unwrap(), "note.\ncodex\n한글link\n");
+    }
+
+    #[test]
+    fn json_and_plain_output_report_a_broken_writer() {
+        struct Broken;
+        impl std::io::Write for Broken {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+            fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+        }
+        for json in [true, false] {
+            let mut renderer = Renderer::new(Broken, RenderOptions { json, ..RenderOptions::default() });
+            let _ = renderer.push(RenderBlock::TextDelta {
+                id: runtime::message_stream::BlockId(1), text: "answer".into(), done: true,
+            });
+            assert!(renderer.write_failed());
+            assert_eq!(renderer.last_assistant_message(), "answer");
+        }
+    }
 
     #[test]
     fn thousands_separator_matches_capture() {

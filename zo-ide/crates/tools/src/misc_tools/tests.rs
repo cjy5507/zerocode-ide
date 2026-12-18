@@ -1525,6 +1525,8 @@ fn closing_a_session_clears_only_its_background_delivery_marks() {
 
 #[test]
 fn drain_background_task_completion_waits_for_its_session() {
+    // This publishes to the same process-wide channel the timeout test owns.
+    let _guard = env_lock();
     let unique = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .expect("time should be after epoch")

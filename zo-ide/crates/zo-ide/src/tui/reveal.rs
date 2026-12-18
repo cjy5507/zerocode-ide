@@ -57,6 +57,9 @@ pub(super) fn set_test_now(now: Instant) {
 #[derive(Debug)]
 pub struct Reveal {
     held: String,
+    /// The first byte not yet drawn. A frame borrows its words without
+    /// copying the rest of a large response into a fresh string.
+    shown: usize,
     /// When the last piece came.
     last_piece: Option<Instant>,
     /// The gap the model has been leaving between its pieces.
@@ -72,7 +75,7 @@ pub struct Reveal {
 impl Reveal {
     #[must_use]
     pub fn new(now: Instant) -> Self {
-        Self { held: String::new(), last_piece: None, gap: None, due: now, last_out: now, longest: LONGEST_WAIT }
+        Self { held: String::new(), shown: 0, last_piece: None, gap: None, due: now, last_out: now, longest: LONGEST_WAIT }
     }
 
     /// One that draws every piece as it comes — the screen the tests drive,
@@ -105,9 +108,14 @@ impl Reveal {
                 self.gap = Some(gap);
             }
         }
-        if self.held.is_empty() {
+        if !self.holds() {
+            self.held.clear();
+            self.shown = 0;
             self.due = now;
             self.last_out = now;
+        } else if self.shown > self.held.len() / 2 {
+            self.held.drain(..self.shown);
+            self.shown = 0;
         }
         self.held.push_str(text);
         let spread = self.gap.filter(|gap| *gap >= STEADY_GAP).unwrap_or_default();
@@ -116,24 +124,25 @@ impl Reveal {
 
     /// What is due by `now`, in whole words: the held text's share of the
     /// time since text last came out, at least one word.
-    pub fn take(&mut self, now: Instant) -> String {
-        if self.held.is_empty() {
-            return String::new();
+    pub fn take(&mut self, now: Instant) -> &str {
+        let held = &self.held[self.shown..];
+        if held.is_empty() {
+            return "";
         }
         let end = if now >= self.due {
-            self.held.len()
+            held.len()
         } else {
             let gone = now.saturating_duration_since(self.last_out).as_nanos();
             if gone == 0 {
-                return String::new();
+                return "";
             }
             let left = self.due.saturating_duration_since(self.last_out).as_nanos();
-            let share = (self.held.len() as u128 * gone).div_ceil(left);
-            word_end(&self.held, usize::try_from(share).unwrap_or(usize::MAX))
+            let share = (held.len() as u128 * gone).div_ceil(left);
+            word_end(held, usize::try_from(share).unwrap_or(usize::MAX))
         };
         self.last_out = now;
-        let rest = self.held.split_off(end);
-        std::mem::replace(&mut self.held, rest)
+        self.shown += end;
+        &held[..end]
     }
 
     /// The answer has ended: what is held is out within [`END_WAIT`].
@@ -143,12 +152,14 @@ impl Reveal {
 
     /// All that is held, now — the text closes, or something is said after it.
     pub fn flush(&mut self) -> String {
-        std::mem::take(&mut self.held)
+        let mut rest = std::mem::take(&mut self.held);
+        rest.drain(..std::mem::take(&mut self.shown));
+        rest
     }
 
     #[must_use]
     pub fn holds(&self) -> bool {
-        !self.held.is_empty()
+        self.shown < self.held.len()
     }
 }
 
@@ -212,6 +223,22 @@ mod tests {
         assert!(most <= 5, "at most {most} words a frame");
         assert!(frames_with_words >= 5 * 15, "five pieces over {frames_with_words} frames");
         assert!(longest <= ms(600) + FRAME, "a word waited {longest:?}");
+    }
+
+    #[test]
+    fn new_text_during_a_partial_draw_and_a_flush_preserve_every_word() {
+        let start = Instant::now();
+        let mut reveal = Reveal::after_gap(ms(600), start);
+        let first = "한글 테스트 one two three four five";
+        reveal.push(first, start);
+        let mut drawn = reveal.take(start + ms(440)).to_owned();
+        assert!(reveal.holds());
+        reveal.push(" six", start + ms(480));
+        drawn.push_str(reveal.take(start + ms(520)));
+        drawn.push_str(&reveal.flush());
+        assert_eq!(drawn, format!("{first} six"));
+        assert!(!reveal.holds());
+        assert!(reveal.flush().is_empty());
     }
 
     /// A Claude-like stream: two words every 24 ms, each drawn as it comes.

@@ -1,10 +1,10 @@
-[1m[2m> [22m[22mGive me the deterministic heading and two bullets
+[1m[2m› [22m[22mGive me the deterministic heading and two bullets
 
-⏺ [1mDeterministic answer
+[2m• [22m[1mDeterministic answer
 
   • first item
   • second item
 
-[1m[38;5;2;49m✓ [22m[2m[2m[39;49mWorked for {ELAPSED} · done {CLOCK}[22m                                                                     [1m/find[22m[2m[2m · [22m[1m/diff[22m[2m[2m · [22m[1m/rewind
+[1m[38;5;2;49m✓ [22m[2m[2m[39;49mWorked for {ELAPSED} · done {CLOCK}[22m                                                                                       [1m/find
 
-[1m[2m> [22m[22m/exit
+[1m[2m› [22m[22m/exit

@@ -632,6 +632,13 @@ enum HistoryTail {
     Other,
 }
 
+/// Positions belong to the record that drew the row. A redraw can use
+/// a shorter history than Ctrl+T, omitting local commands and reasoning.
+struct LinkedCalls {
+    positions: Vec<usize>,
+    replay: Option<Arc<Vec<transcript::Entry>>>,
+}
+
 // Its booleans are separate facts about the session — work was done, the
 // usage is known, fast mode is on, thinking is one row — not states of one
 // machine.
@@ -802,6 +809,7 @@ struct Ui {
     /// 그런데 트랜스크립트가 가장 필요한 때가 바로 그때다. `/resume` 은
     /// 재생하면서 같은 자리들을 지나가므로 이어붙기도 저절로 맞는다.
     transcript_items: Arc<Vec<transcript::Entry>>,
+    tool_details: HashMap<String, LinkedCalls>,
     /// 스트리밍 중인 답변의 원문 — `done` 에서 한 항목으로 앉는다.
     transcript_answer: String,
     /// In-flight reasoning text accumulated for `Ctrl+T` even when `Turns` view hides it on scrollback.
@@ -1473,8 +1481,15 @@ fn turn_separator(
             .map(|checks| format!("{} {}", super::strings::VERIFIED_BY, checks.join(", "))),
         outcomes,
         roles: tally.roles.clone(),
-        // A refused turn has no work to find, diff or rewind.
-        actions: if not_run > 0 && not_run == tally.calls { Box::default() } else { actions.into() },
+        // Keep search available after an answer, and show edit shortcuts
+        // only alongside a change in compact view.
+        actions: if not_run > 0 && not_run == tally.calls {
+            Box::default()
+        } else if full_view_checks.is_none() && tally.added == 0 && tally.removed == 0 {
+            actions.iter().copied().filter(|word| *word == "/find").collect()
+        } else {
+            actions.into()
+        },
         compact: full_view_checks.is_none(),
     };
     let mut row = end.render(width);
@@ -2000,7 +2015,7 @@ impl Ui {
             if !out.is_empty() {
                 #[cfg(test)]
                 TEST_STREAM_PUSHES.with(|cell| cell.set(cell.get() + 1));
-                stream.push(&out);
+                stream.push(out);
             }
         }
     }
@@ -2377,6 +2392,7 @@ impl Ui {
             self.overlay = None;
         }
         self.transcript_items = Arc::default();
+        self.tool_details.clear();
         self.transcript_bytes = 0;
         self.transcript_evict_cursor = 0;
         self.transcript_answer.clear();
@@ -2404,6 +2420,7 @@ impl Ui {
         self.cancel_theme_picker();
         self.overlay = None;
         self.transcript_items = Arc::default();
+        self.tool_details.clear();
         self.transcript_bytes = 0;
         self.transcript_evict_cursor = 0;
         self.redraw_takes_the_record = false;
@@ -2481,7 +2498,10 @@ impl Ui {
         let elapsed = self.status.as_ref().map_or(Duration::ZERO, |status| status.elapsed);
         if self.compact_turns() {
             if let Some(cell) = self.tool_cell.as_ref().filter(|cell| cell.uses_turns_live_rows()) {
-                let rows = cell.turns_live_rows(width, elapsed, self.history_tail == HistoryTail::ToolCell);
+                let mut rows = cell.turns_live_rows(width, elapsed, self.history_tail == HistoryTail::ToolCell);
+                if !cell.is_active() && run_links_drawn() {
+                    cell.link_summary(&mut rows);
+                }
                 return (Cow::Owned(rows), None);
             }
         }
@@ -3010,6 +3030,12 @@ impl Ui {
         };
         if lines.is_empty() { return; }
         if compact {
+            if run_links_drawn() {
+                group.link_summary(&mut lines);
+                if let Some((id, positions)) = group.disclosure() {
+                    self.tool_details.insert(id.to_owned(), LinkedCalls { positions, replay: None });
+                }
+            }
             if self.history_tail == HistoryTail::Other {
                 self.history(&[Line::empty()]);
             }
@@ -3072,21 +3098,21 @@ impl Ui {
     /// times it does anyway. The first bytes of a cell are held until they
     /// are longer than the label or stop matching it — at most nineteen
     /// characters, a fraction of a frame — so nothing is drawn twice.
-    fn absorb_passport_label(&mut self, delta: &str, done: bool) -> String {
+    fn absorb_passport_label<'a>(&mut self, delta: &'a str, done: bool) -> Cow<'a, str> {
         let label = runtime::REASONING_PASSPORT_LABEL;
         let held = match &mut self.passport_gate {
             PassportGate::Passed => {
                 if done {
                     self.passport_gate = PassportGate::default();
                 }
-                return delta.to_string();
+                return Cow::Borrowed(delta);
             }
             PassportGate::Holding(held) => {
                 held.push_str(delta);
                 let undecided =
                     !done && held.len() < label.len() && label.starts_with(held.as_str());
                 if undecided {
-                    return String::new();
+                    return Cow::Borrowed("");
                 }
                 std::mem::take(held)
             }
@@ -3096,7 +3122,8 @@ impl Ui {
         } else {
             PassportGate::Passed
         };
-        runtime::strip_reasoning_passport_label(&held).to_string()
+        let stripped = runtime::strip_reasoning_passport_label(&held);
+        Cow::Owned(if stripped.len() == held.len() { held } else { stripped.to_owned() })
     }
 
     fn flush_history(&mut self) -> bool {
@@ -3179,7 +3206,7 @@ impl Ui {
         let cell = if compact {
             // A band one row high, under a plain gap row between turns.
             if !first { self.history(&[Line::empty()]); }
-            cells::user_words(text, width, cells::user_message_style())
+            cells::compact_question(text, width)
         } else {
             cells::user_cell(text, width)
         };
@@ -3927,12 +3954,37 @@ impl Ui {
         ))));
     }
 
+    fn linked_tool_items(&self, id: &str) -> Option<Vec<transcript::Entry>> {
+        let live;
+        let (source, positions) = if let Some(row) = self.tool_details.get(id) {
+            (row.replay.as_ref().unwrap_or(&self.transcript_items), &row.positions)
+        } else {
+            let (key, positions) = self.tool_cell.as_ref()?.disclosure()?;
+            if key != id { return None; }
+            live = positions;
+            (&self.transcript_items, &live)
+        };
+        positions.iter().map(|&at| match source.get(at)? {
+            call @ transcript::Entry::Replay(ReplayItem::ToolCall { .. }) => Some(call.clone()),
+            _ => None,
+        }).collect()
+    }
+
     /// Alt+A's list opened straight on row `id`'s page, as Enter opens it
     /// (t-167212: the window's click on that row of the run list). Nothing
     /// moves when a box or another page is in front, or when the list no
     /// longer holds `id` — a row that ended, or one another session drew.
     fn open_run(&mut self, progress: Vec<SubagentProgress>, id: &str) {
-        if self.parked.is_some() || self.overlay.is_some() {
+        if self.parked.is_some() { return; }
+        if self.transcript().is_some_and(|view| view.shows_details(id)) {
+            self.overlay = None;
+            return;
+        }
+        if self.overlay.is_some() { return; }
+        if id.starts_with(super::tools::STEP_LINK_PREFIX) {
+            let Some(items) = self.linked_tool_items(id) else { return };
+            let view = transcript::Transcript::tool_details(items, self.width(), id);
+            self.set_overlay(ViewportOverlay::Transcript(view));
             return;
         }
         self.open_agents(progress);
@@ -6162,8 +6214,9 @@ impl Ui {
         if repeats_call_row {
             return;
         }
+        let changes_steps = matches!(block, RenderBlock::ToolCall { .. } | RenderBlock::ToolResult { .. } | RenderBlock::AgentResult { .. });
         self.take_block(block);
-        self.count_steps();
+        if changes_steps { self.count_steps(); }
     }
 
     /// Count completed calls and the announced calls still waiting for a result.
@@ -6436,13 +6489,17 @@ impl Ui {
                 } else {
                     ToolOutcomeKind::from_body(is_error, &body, &raw)
                 };
+                let transcript_at = self.transcript_items.len();
                 self.record_transcript(ReplayItem::ToolCall {
                     name: announced
                         .as_ref()
                         .map_or_else(|| "tool".to_string(), |pending| pending.name.clone()),
                     input: announced
                         .as_ref()
-                        .map_or_else(String::new, |pending| pending.detail.clone()),
+                        .map_or_else(String::new, |pending| match &pending.kind {
+                            ToolKind::Command { command, .. } => command.clone(),
+                            _ => pending.detail.clone(),
+                        }),
                     // 셀이 접기 전의 원문 — 색도 잘라내기도 얹기 전.
                     output: Some(raw),
                     is_error: verdict != ToolOutcomeKind::Succeeded, outcome: Some(verdict),
@@ -6509,7 +6566,7 @@ impl Ui {
                     self.turn_tally.mode_hint_shown = true;
                     self.displayed_mode_notice = Some((id.0.saturating_add(1), notice));
                 }
-                write_tool_profile(format_args!(
+                write_tool_profile(|file| writeln!(file,
                     "session=ui block=Outcome id={} ok={} change={}",
                     tool_call_id.0,
                     outcome.ok,
@@ -6530,6 +6587,7 @@ impl Ui {
                     announced.as_ref(),
                     result_kind,
                     retried,
+                    transcript_at,
                 );
             }
             RenderBlock::AgentResult {
@@ -6710,8 +6768,12 @@ impl Ui {
         // 이므로 답변 행이 그 앞을 지나가면 순서가 뒤집힌다. 아직 도는 셀은
         // 그대로 둔다(codex 도 활성 칸은 하나지만 도는 exec 을 버리지 않는다).
         self.flush_tool_cell();
-        self.segment =
-            Segment::Text(id, MarkdownStream::answer(self.width()));
+        let stream = if self.compact_turns() {
+            MarkdownStream::compact_answer(self.width())
+        } else {
+            MarkdownStream::answer(self.width())
+        };
+        self.segment = Segment::Text(id, stream);
         self.segment_drawn = 0;
     }
 
@@ -6865,16 +6927,20 @@ impl Ui {
         announced: Option<&PendingTool>,
         result_kind: Option<ToolKind>,
         retried: bool,
+        transcript_at: usize,
     ) {
         if self.compact_turns() {
             if let Some(waiting) = self.unseated.iter_mut().find(|call| call.id == id && call.done.is_none()) {
+                waiting.transcript_at = Some(transcript_at);
                 waiting.complete(outcome, result_kind, retried);
                 self.seat_waiting_tools();
                 return;
             }
         }
         if let Some(cell) = self.tool_cell.as_mut().filter(|cell| cell.contains_call(id)) {
-            cell.complete_as(id, outcome, result_kind, retried);
+            if let Some(call) = cell.complete_as(id, outcome, result_kind, retried) {
+                call.transcript_at = Some(transcript_at);
+            }
         } else {
             if announced.is_none() && self.committed_tool_calls.contains(id) { return; }
             // The open cell is only retired when nothing in it is still
@@ -6895,8 +6961,7 @@ impl Ui {
             self.seat_waiting_tools();
             return;
         }
-        // Only an uninterrupted successful read/search needs its finished
-        // row to remain mutable for the next announcement.
+        // A successful run stays mutable until the next announcement.
         let close = self.tool_cell.as_ref().is_some_and(|cell| {
             if self.compact_turns() {
                 !cell.is_active() && !cell.can_extend_count()
@@ -6957,7 +7022,9 @@ impl Ui {
         }
         self.committed_tool_calls
             .extend(cell.call_ids().map(str::to_string));
+        let separate = if self.compact_turns() { cell.take_separate_result() } else { None };
         self.commit_group(&cell);
+        if let Some(last) = separate { self.commit_group(&last); }
     }
 
     /// Account for announced calls that were never seated and never received a
@@ -7102,7 +7169,7 @@ impl Ui {
                 status,
                 ..
             } => {
-                write_tool_profile(format_args!(
+                write_tool_profile(|file| writeln!(file,
                     "session={session_id} block=ToolCall id={} name={name} status={status:?} announced={}",
                     tool_call_id.0,
                     self.tools.contains_key(&tool_call_id.0),
@@ -7114,7 +7181,7 @@ impl Ui {
                 body,
                 ..
             } => {
-                write_tool_profile(format_args!(
+                write_tool_profile(|file| writeln!(file,
                     "session={session_id} block=ToolResult id={} is_error={is_error} body={} announced={}",
                     tool_call_id.0,
                     tool_result_profile(body),
@@ -7126,7 +7193,8 @@ impl Ui {
     }
 }
 
-fn write_tool_profile(args: std::fmt::Arguments<'_>) {
+/// Defer formatting a tool result until the opt-in profile has a writer.
+fn write_tool_profile(write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>) {
     let Some(file) = PROFILE_TOOL_RESULTS
         .get_or_init(|| {
             let path = std::env::var_os(PROFILE_TOOL_RESULTS_ENV)?;
@@ -7144,7 +7212,7 @@ fn write_tool_profile(args: std::fmt::Arguments<'_>) {
     let Ok(mut file) = file.lock() else {
         return;
     };
-    let _ = writeln!(file, "{args}");
+    let _ = write(&mut file);
 }
 
 fn tool_result_profile(body: &ToolResultBody) -> String {
@@ -7284,6 +7352,7 @@ impl App {
                 overlay: None,
                 warnings: warnings::Retained::default(),
                 transcript_items: Arc::default(),
+                tool_details: HashMap::new(),
                 transcript_answer: String::new(),
                 transcript_reasoning: None,
                 transcript_bytes: 0,
@@ -7369,7 +7438,7 @@ impl App {
     /// The window's click on a run list row while idle (t-167212), read
     /// against the same on-demand scan as Alt+A.
     fn open_run(&mut self, id: &str) {
-        let progress = self.scanned_agents();
+        let progress = if id.starts_with(super::tools::STEP_LINK_PREFIX) { Vec::new() } else { self.scanned_agents() };
         self.ui.open_run(progress, id);
     }
 
@@ -7992,6 +8061,11 @@ impl App {
         self.replay_history();
         if std::mem::take(&mut self.ui.redraw_takes_the_record) {
             return;
+        }
+        // Keep one shared replay for the links just drawn. The next redraw
+        // or session change drops it along with those links.
+        for row in self.ui.tool_details.values_mut() {
+            row.replay = Some(Arc::clone(&self.ui.transcript_items));
         }
         self.ui.transcript_items = record;
         self.ui.transcript_bytes = bytes;
@@ -9663,7 +9737,6 @@ impl Ui {
     fn block_deferred_text_delta(&mut self, id: u64, text: &str) {
         self.displayed_mode_notice = None;
         self.take_text_delta(id, text, false, false);
-        self.count_steps();
     }
 
     fn flush_deferred_text_let_out(&mut self, deferred: &mut bool) {
@@ -10548,17 +10621,12 @@ fn process_turn_block_batch(
                 active_text_id = Some(id.0);
             }
         } else {
-            let check_closed_first_text = matches!(
-                &block,
-                RenderBlock::TextDelta { id, done: true, .. }
-                    if ui.segment_drawn == 0
-                        || !matches!(&ui.segment, Segment::Text(open, _) if *open == id.0)
-            );
+            // After the final delta there may be no next wake until the
+            // session finishes its bookkeeping. Flush newly committed rows now.
+            let closes_text = matches!(&block, RenderBlock::TextDelta { done: true, .. });
             let history_before = ui.pending_history.len();
             ui.block(block);
-            if check_closed_first_text && ui.pending_history.len() > history_before {
-                first_visible_text = true;
-            }
+            urgent |= closes_text && ui.pending_history.len() > history_before;
         }
         ui.tag_parked(published);
         if ctx.autonomous_writes && (is_permission || is_question) {
@@ -10938,6 +11006,7 @@ fn test_ui() -> Ui {
         said_while_redraw_waits: Vec::new(),
         warnings: warnings::Retained::default(),
         transcript_items: Arc::default(),
+        tool_details: HashMap::new(),
         transcript_answer: String::new(),
         transcript_reasoning: None,
         last_answer: String::new(),
@@ -12625,6 +12694,63 @@ mod tests {
     }
 
     #[test]
+    fn compact_commands_fold_only_adjacent_clean_exits_and_keep_the_evidence() {
+        let mut ui = marks_turn();
+        ui.view = super::super::style::ConversationView::Turns;
+        let ids = BlockIdGen::default();
+        let ok = json!({"stdout":"test passed\n","stderr":"","exitCode":0});
+        let fail = json!({"stdout":"","stderr":"bad input","exitCode":3});
+        shell_step(&mut ui, &ids, "one", "cargo check", &ok);
+        shell_step(&mut ui, &ids, "two", "cargo test", &ok);
+        let before = work_screen(&ui, 80);
+        assert_eq!(before.iter().filter(|row| row.contains("Ran 2 commands")).count(), 1, "{before:?}");
+        assert!(!before.iter().any(|row| row.contains("Run(cargo")));
+        shell_step(&mut ui, &ids, "failure", "cargo fmt", &fail);
+        says(&mut ui, &ids, "First result.");
+        shell_step(&mut ui, &ids, "retry", "cargo fmt", &ok);
+        ui.retire_tool_cell();
+        let rows = history(&ui);
+        let at = |needle: &str| rows.iter().position(|r| r.contains(needle)).unwrap_or_else(|| panic!("{needle}: {rows:?}"));
+        assert!(at("Ran 2 commands") < at("bad input"));
+        assert!(at("exit 3") < at("First result."));
+        assert!(at("First result.") < at("retried"));
+        assert_eq!(ui.turn_tally.calls, 4);
+        assert_eq!(ui.transcript_items.iter().filter(|item| matches!(item,
+            transcript::Entry::Replay(ReplayItem::ToolCall { output: Some(_), .. }))).count(), 4);
+        ui.open_transcript();
+        let transcript = ui.transcript_mut().unwrap().lines(100, 30);
+        for needle in ["cargo check", "cargo test", "test passed", "bad input"] {
+            assert!(transcript.iter().any(|row| row.plain().contains(needle)), "{needle}");
+        }
+    }
+
+    #[test]
+    fn a_click_follows_announcement_order_and_cannot_reopen_a_previous_session() {
+        let mut ui = marks_turn();
+        ui.view = super::super::style::ConversationView::Turns;
+        let ids = BlockIdGen::default();
+        for id in ["alpha", "beta"] {
+            ui.block(tool_call(&ids, id, "read_file", &json!({ "path": format!("{id}.rs") })));
+        }
+        for id in ["beta", "alpha"] {
+            ui.block(review_result(&ids, id, false, &format!("body-{id}")));
+        }
+        let group = ui.tool_cell.as_ref().expect("counted reads");
+        let mut rows = group.turns_live_rows(80, Duration::ZERO, false);
+        group.link_summary(&mut rows);
+        let key = group.disclosure().unwrap().0.to_string();
+        ui.open_run(Vec::new(), &key);
+        let page = ui.transcript_mut().unwrap().lines(80, 24);
+        let position = |needle: &str| page.iter().position(|line| line.plain().contains(needle)).unwrap();
+        assert!(position("body-alpha") < position("body-beta"));
+        ui.open_run(Vec::new(), &key);
+        assert!(ui.overlay.is_none());
+        ui.reset_conversation();
+        ui.open_run(Vec::new(), &key);
+        assert!(ui.overlay.is_none());
+    }
+
+    #[test]
     fn compact_command_folds_only_a_confirmed_success_and_keeps_the_transcript() {
         use runtime::message_stream::{BashResult, ToolResultBody};
 
@@ -12645,7 +12771,10 @@ mod tests {
                     exit_code, stdout: stdout.into(), stderr: String::new(), truncated: false,
                 }),
             });
+            let visible = work_screen(&ui, 80);
+            ui.flush_tool_cell();
             let rows = history(&ui);
+            assert_eq!(visible, rows, "committing a finished row should not move it");
             let at = before.iter().position(|row| row.contains("cargo test")).unwrap();
             assert!(rows[at].contains("cargo test"), "{rows:?}");
             if exit_code == 0 && !error {
@@ -13943,7 +14072,7 @@ mod tests {
     }
 
     #[test]
-    fn first_visible_text_exempts_last_draw_gate_only_until_first_draw() {
+    fn first_and_last_visible_text_draw_immediately_and_middle_deltas_coalesce() {
         let ids = BlockIdGen::default();
         let label = runtime::REASONING_PASSPORT_LABEL;
         let t0 = std::time::Instant::now();
@@ -14005,8 +14134,12 @@ mod tests {
         assert!(!fixture.run_batch_at(&mut rx, false, t0, t0).should_draw);
         tx.try_send(RenderBlock::TextDelta { id, text: " 대기".into(), done: false }).unwrap();
         assert!(!fixture.run_batch_at(&mut rx, false, t0, before_gate).should_draw);
-        tx.try_send(RenderBlock::TextDelta { id, text: " 끝".into(), done: true }).unwrap();
+        tx.try_send(RenderBlock::TextDelta { id, text: " 중간".into(), done: false }).unwrap();
         assert!(fixture.run_batch_at(&mut rx, false, t0, at_gate).should_draw);
+        fixture.painted();
+        tx.try_send(RenderBlock::TextDelta { id, text: " 끝".into(), done: true }).unwrap();
+        assert!(fixture.run_batch_at(&mut rx, false, at_gate, at_gate).should_draw);
+        assert!(fixture.full_rows().iter().any(|row| row.contains("중간 끝")));
 
         // Single-chunk done:true answer also bypasses 16ms gate on first visible text.
         let mut single = StreamFixture::new(test_ui());
@@ -19260,7 +19393,7 @@ mod tests {
         for (cols, rows) in [(80, 24), (100, 30), (140, 40)] {
             let frames = leap_year_turn_frames(cols, rows, true, "All checks passed.");
             for prefix in ["I will", "February", "All chec"] {
-                let marked = format!("{}{prefix}", super::super::style::glyphs().answer);
+                let marked = format!("• {prefix}");
                 let (first, row) = rows_of(&frames, &marked)[0];
                 for (offset, frame) in frames[first..].iter().enumerate() {
                     let copies = frame.iter().filter(|line| line.trim_start().starts_with(&marked)).count();

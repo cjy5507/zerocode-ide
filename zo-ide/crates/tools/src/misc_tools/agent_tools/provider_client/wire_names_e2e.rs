@@ -325,6 +325,8 @@ fn finish_the_task(wire: Wire, names: Names) {
     // Gemini Code Assist finds its endpoint in the environment; the guard
     // holds the crate's environment lock for the whole task either way.
     let _environment = crate::tests::EnvGuard::set("CODE_ASSIST_ENDPOINT", &base_url);
+    // The real streaming client also observes process-wide Retry-After.
+    let _quota = crate::tests::isolated_quota();
     let driver = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
         .enable_all()

@@ -1,6 +1,6 @@
-[1m[2m> [22m[22mPrint the deterministic table exactly
+[1m[2m› [22m[22mPrint the deterministic table exactly
 
-[1m⏺  Name     Count    Status
+[1m[2m• [22m Name     Count    Status
   [2m━━━━━━━  ━━━━━━━  ━━━━━━━━━
    alpha    1        ok
   [2m───────  ───────  ─────────
@@ -10,6 +10,6 @@
   [2m───────  ───────  ─────────
    delta    4444     ok
 
-[1m[38;5;2;49m✓ [22m[2m[2m[39;49mWorked for {ELAPSED} · done {CLOCK}[22m                                                                     [1m/find[22m[2m[2m · [22m[1m/diff[22m[2m[2m · [22m[1m/rewind
+[1m[38;5;2;49m✓ [22m[2m[2m[39;49mWorked for {ELAPSED} · done {CLOCK}[22m                                                                                       [1m/find
 
-[1m[2m> [22m[22m/exit
+[1m[2m› [22m[22m/exit

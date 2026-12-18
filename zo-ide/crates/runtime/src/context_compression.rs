@@ -37,6 +37,7 @@ use std::sync::{Mutex, OnceLock};
 use core_types::tool_names::{CoreTool, ADVISOR, APPLY_PATCH};
 
 use crate::bash::BashCommandOutput;
+use crate::live_output::strip_ansi;
 use crate::file_ops::{GlobSearchOutput, GrepSearchOutput, ReadFileOutput};
 
 /// Minimum chars a rewrite must save before we prefer it over the original.
@@ -1323,55 +1324,6 @@ fn cargo_failures_section(lines: &[&str]) -> Option<String> {
         out.push('\n');
     }
     (!out.trim().is_empty()).then_some(out)
-}
-
-/// Remove ANSI/VT escape sequences (CSI, OSC, and two-byte ESC sequences).
-/// These are styling noise by the time output reaches the model.
-fn strip_ansi(text: &str) -> String {
-    if !text.contains('\u{1b}') {
-        return text.to_string();
-    }
-    let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c != '\u{1b}' {
-            out.push(c);
-            continue;
-        }
-        match chars.peek() {
-            // CSI: ESC '[' …params… final byte in @-~
-            Some('[') => {
-                chars.next();
-                for c in chars.by_ref() {
-                    if ('\u{40}'..='\u{7e}').contains(&c) {
-                        break;
-                    }
-                }
-            }
-            // OSC: ESC ']' … terminated by BEL or ESC '\'
-            Some(']') => {
-                chars.next();
-                let mut prev_esc = false;
-                for c in chars.by_ref() {
-                    if c == '\u{7}' || (prev_esc && c == '\\') {
-                        break;
-                    }
-                    prev_esc = c == '\u{1b}';
-                }
-            }
-            // Charset designation: ESC '(' / ')' plus one designator char.
-            Some('(' | ')') => {
-                chars.next();
-                chars.next();
-            }
-            // Two-byte sequences (ESC + single char), e.g. ESC= ESC>
-            Some(_) => {
-                chars.next();
-            }
-            None => {}
-        }
-    }
-    out
 }
 
 /// Collapse runs of > [`REPEAT_COLLAPSE_THRESHOLD`] identical lines into the
