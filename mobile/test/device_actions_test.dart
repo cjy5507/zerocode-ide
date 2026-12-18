@@ -1,9 +1,59 @@
 import 'dart:async';
+import 'dart:convert';
 
+import 'package:device_calendar_plus/device_calendar_plus.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:geolocator/geolocator.dart';
+import 'package:image_picker/image_picker.dart';
+import 'package:speech_to_text/speech_to_text.dart';
 import 'package:zeroide_mobile/src/bridge.dart';
 import 'package:zeroide_mobile/src/device_actions.dart';
+
+class _FakeCalendar implements DeviceCalendar {
+  CalendarPermissionStatus status = CalendarPermissionStatus.notDetermined;
+  CalendarPermissionStatus Function()? onRequest;
+  List<Event> events = const [];
+  Future<void> Function(String? title)? onShowCreateModal;
+  final calls = <String>[];
+
+  @override
+  Future<CalendarPermissionStatus> hasPermissions() async {
+    calls.add('hasPermissions');
+    return status;
+  }
+
+  @override
+  Future<CalendarPermissionStatus> requestPermissions({CalendarAccessLevel level = CalendarAccessLevel.full}) async {
+    calls.add('requestPermissions:${level.name}');
+    status = onRequest?.call() ?? status;
+    return status;
+  }
+
+  @override
+  Future<List<Event>> listEvents(DateTime startDate, DateTime endDate, {List<String>? calendarIds}) async {
+    calls.add('listEvents');
+    return events;
+  }
+
+  @override
+  Future<void> showCreateEventModal({
+    String? title,
+    DateTime? startDate,
+    DateTime? endDate,
+    String? description,
+    String? location,
+    bool? isAllDay,
+    RecurrenceRule? recurrenceRule,
+    EventAvailability? availability,
+  }) async {
+    calls.add('showCreateEventModal');
+    if (onShowCreateModal != null) await onShowCreateModal!(title);
+  }
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -106,6 +156,371 @@ void main() {
     expect((await device.run(DeviceAction.cancel, {})).status, 200);
     expect((await device.run(DeviceAction.international, number)).status, 200);
     expect((await speaking).status, 204);
+    await device.dispose();
+  });
+
+  test('warmUpSpeech only prepares TTS and never triggers OS permission channels', () async {
+    final touched = <String>[];
+    final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    const channels = [
+      'flutter_tts',
+      'flutter.baseflow.com/geolocator',
+      'plugin.csdcorp.com/speech_to_text',
+      'flutter_native_contact_picker',
+      'plugins.flutter.io/image_picker',
+    ];
+    for (final name in channels) {
+      messenger.setMockMethodCallHandler(MethodChannel(name), (call) async {
+        touched.add('$name:${call.method}');
+        return 1;
+      });
+    }
+    addTearDown(() {
+      for (final name in channels) {
+        messenger.setMockMethodCallHandler(MethodChannel(name), null);
+      }
+    });
+    final calendar = _FakeCalendar();
+    final device = DeviceActions(calendar: calendar);
+    await device.warmUpSpeech();
+    expect(touched, ['flutter_tts:awaitSpeakCompletion', 'flutter_tts:setLanguage']);
+    expect(calendar.calls, isEmpty);
+    await device.dispose();
+  });
+
+  test(
+    'location prompts once on first use, fails closed on refusal without re-prompting, and recovers after Settings',
+    () async {
+      const channel = MethodChannel('flutter.baseflow.com/geolocator');
+      final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      final calls = <String>[];
+      var check = LocationPermission.denied;
+      var request = LocationPermission.denied;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        calls.add(call.method);
+        switch (call.method) {
+          case 'checkPermission':
+            return check.index;
+          case 'requestPermission':
+            return request.index;
+          case 'getCurrentPosition':
+            return {
+              'latitude': 37.5665,
+              'longitude': 126.9780,
+              'timestamp': 1700000000000,
+              'accuracy': 100.0,
+              'altitude': 0.0,
+              'altitude_accuracy': 0.0,
+              'heading': 0.0,
+              'heading_accuracy': 0.0,
+              'speed': 0.0,
+              'speed_accuracy': 0.0,
+            };
+        }
+        return null;
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+
+      final device = DeviceActions();
+      // First use prompts once and fails closed when denied.
+      expect((await device.run(DeviceAction.location, {})).status, 503);
+      expect(calls, ['checkPermission', 'requestPermission']);
+
+      // Second use while Android still reports denied fails closed without re-prompting.
+      calls.clear();
+      expect((await device.run(DeviceAction.location, {})).status, 503);
+      expect(calls, ['checkPermission']);
+
+      // Enabling location in OS Settings succeeds without prompting again.
+      calls.clear();
+      check = LocationPermission.whileInUse;
+      final granted = await device.run(DeviceAction.location, {});
+      expect(granted.status, 200);
+      expect(granted.value, '37.566, 126.978');
+      expect(calls, ['checkPermission', 'getCurrentPosition']);
+
+      // Disabled location services fail closed cleanly.
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        if (call.method == 'checkPermission') return LocationPermission.whileInUse.index;
+        throw PlatformException(code: 'LOCATION_SERVICES_DISABLED');
+      });
+      expect((await device.run(DeviceAction.location, {})).status, 503);
+      await device.dispose();
+
+      // Permanently denied never prompts.
+      calls.clear();
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        calls.add(call.method);
+        return LocationPermission.deniedForever.index;
+      });
+      final fresh = DeviceActions();
+      expect((await fresh.run(DeviceAction.location, {})).status, 503);
+      expect(calls, ['checkPermission']);
+      await fresh.dispose();
+    },
+  );
+
+  test(
+    'calendar today prompts once on notDetermined, never re-prompts after refusal, and recovers after Settings',
+    () async {
+      final calendar = _FakeCalendar()
+        ..status = CalendarPermissionStatus.notDetermined
+        ..onRequest = () => CalendarPermissionStatus.denied;
+      final device = DeviceActions(calendar: calendar);
+
+      expect((await device.run(DeviceAction.today, {})).status, 503);
+      expect(calendar.calls, ['hasPermissions', 'requestPermissions:full']);
+
+      // Android folds soft-deny back to notDetermined: must not re-prompt.
+      calendar.calls.clear();
+      calendar.status = CalendarPermissionStatus.notDetermined;
+      expect((await device.run(DeviceAction.today, {})).status, 503);
+      expect(calendar.calls, ['hasPermissions']);
+
+      // After user enables access in Settings, today succeeds without prompting.
+      calendar.calls.clear();
+      calendar.status = CalendarPermissionStatus.granted;
+      final now = DateTime.now();
+      calendar.events = [
+        Event(
+          calendarId: '1',
+          eventId: 'e1',
+          instanceId: 'i1',
+          title: 'Standup',
+          startDate: DateTime(now.year, now.month, now.day, 10),
+          endDate: DateTime(now.year, now.month, now.day, 10, 30),
+          isAllDay: false,
+          availability: EventAvailability.busy,
+          status: EventStatus.confirmed,
+          isRecurring: false,
+        ),
+      ];
+      final reply = await device.run(DeviceAction.today, {});
+      expect(reply.status, 200);
+      expect(reply.value, [
+        {'title': 'Standup', 'at': DateTime(now.year, now.month, now.day, 10).millisecondsSinceEpoch},
+      ]);
+      expect(calendar.calls, ['hasPermissions', 'listEvents']);
+      await device.dispose();
+
+      // Already denied/restricted never prompts.
+      for (final status in [CalendarPermissionStatus.denied, CalendarPermissionStatus.restricted]) {
+        final blocked = _FakeCalendar()..status = status;
+        final one = DeviceActions(calendar: blocked);
+        expect((await one.run(DeviceAction.today, {})).status, 503);
+        expect(blocked.calls, ['hasPermissions']);
+        await one.dispose();
+      }
+    },
+  );
+
+  test(
+    'calendar addEvent opens the OS editor without prompting, and prompts once only if pre-iOS 17 requires it',
+    () async {
+      final modern = _FakeCalendar();
+      final device = DeviceActions(calendar: modern);
+      expect((await device.run(DeviceAction.addEvent, {'title': 'Lunch'})).status, 200);
+      expect(modern.calls, ['showCreateEventModal']);
+      await device.dispose();
+
+      // Pre-iOS 17 throws permissionDenied from the modal: request once and retry on grant.
+      var opened = 0;
+      final legacy = _FakeCalendar();
+      legacy.status = CalendarPermissionStatus.notDetermined;
+      legacy.onRequest = () => CalendarPermissionStatus.granted;
+      legacy.onShowCreateModal = (_) async {
+        opened++;
+        if (opened == 1) {
+          throw const DeviceCalendarException(
+            errorCode: DeviceCalendarError.permissionDenied,
+            message: 'Calendar permission denied.',
+          );
+        }
+      };
+      final legacyDevice = DeviceActions(calendar: legacy);
+      expect((await legacyDevice.run(DeviceAction.addEvent, {'title': 'Lunch'})).status, 200);
+      expect(legacy.calls, [
+        'showCreateEventModal',
+        'hasPermissions',
+        'requestPermissions:full',
+        'showCreateEventModal',
+      ]);
+      await legacyDevice.dispose();
+
+      // Refusal on pre-iOS 17 fails closed and never re-prompts.
+      final refused = _FakeCalendar();
+      refused.status = CalendarPermissionStatus.notDetermined;
+      refused.onRequest = () => CalendarPermissionStatus.denied;
+      refused.onShowCreateModal = (_) async {
+        throw const DeviceCalendarException(
+          errorCode: DeviceCalendarError.permissionDenied,
+          message: 'Calendar permission denied.',
+        );
+      };
+      final refusedDevice = DeviceActions(calendar: refused);
+      expect((await refusedDevice.run(DeviceAction.addEvent, {'title': 'Lunch'})).status, 503);
+      expect(refused.calls, ['showCreateEventModal', 'hasPermissions', 'requestPermissions:full']);
+      refused.calls.clear();
+      refused.status = CalendarPermissionStatus.notDetermined;
+      expect((await refusedDevice.run(DeviceAction.addEvent, {'title': 'Lunch'})).status, 503);
+      expect(refused.calls, ['showCreateEventModal', 'hasPermissions']);
+      await refusedDevice.dispose();
+    },
+  );
+
+  test(
+    'speech prompts once without Bluetooth, fails closed on refusal without re-prompting, and recovers after Settings',
+    () async {
+      const channel = MethodChannel('plugin.csdcorp.com/speech_to_text');
+      final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      final calls = <String>[];
+      Map<Object?, Object?>? initArgs;
+      var hasPermission = false;
+      var initResult = false;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        calls.add(call.method);
+        switch (call.method) {
+          case 'has_permission':
+            return hasPermission;
+          case 'initialize':
+            initArgs = call.arguments as Map<Object?, Object?>?;
+            return initResult;
+          case 'listen':
+            scheduleMicrotask(() {
+              final payload = jsonEncode({
+                'alternates': [
+                  {'recognizedWords': 'hello world', 'confidence': 1.0},
+                ],
+                'resultType': 2,
+              });
+              messenger.handlePlatformMessage(
+                channel.name,
+                const StandardMethodCodec().encodeMethodCall(MethodCall('textRecognition', payload)),
+                (_) {},
+              );
+            });
+            return true;
+          case 'cancel':
+          case 'stop':
+            return true;
+        }
+        return null;
+      });
+      DeviceActions.setSpeechForTest(SpeechToText.withMethodChannel());
+      addTearDown(() {
+        messenger.setMockMethodCallHandler(channel, null);
+        DeviceActions.setSpeechForTest(SpeechToText());
+      });
+
+      final device = DeviceActions();
+      // First use prompts once (with noBluetooth) and fails closed on denial.
+      expect((await device.run(DeviceAction.listen, {})).status, 503);
+      expect(calls, ['has_permission', 'initialize']);
+      expect(initArgs?['noBluetooth'], isTrue);
+
+      // Second use after refusal fails closed without re-prompting initialize.
+      calls.clear();
+      expect((await device.run(DeviceAction.listen, {})).status, 503);
+      expect(calls, ['has_permission']);
+
+      // Enabling mic/speech in Settings recovers and listens cleanly.
+      calls.clear();
+      hasPermission = true;
+      initResult = true;
+      final reply = await device.run(DeviceAction.listen, {});
+      expect(reply.status, 200);
+      expect(reply.value, {'text': 'hello world'});
+      expect(calls, containsAllInOrder(['has_permission', 'initialize', 'listen']));
+
+      // Revoking permission later fails closed even after prior initialization.
+      calls.clear();
+      hasPermission = false;
+      expect((await device.run(DeviceAction.listen, {})).status, 503);
+      expect(calls, ['has_permission']);
+      await device.dispose();
+    },
+  );
+
+  test('speech fails closed when initialize returns true but mic permission is still off', () async {
+    const channel = MethodChannel('plugin.csdcorp.com/speech_to_text');
+    final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    final calls = <String>[];
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      calls.add(call.method);
+      if (call.method == 'has_permission') return false;
+      if (call.method == 'initialize') return true;
+      return null;
+    });
+    DeviceActions.setSpeechForTest(SpeechToText.withMethodChannel());
+    addTearDown(() {
+      messenger.setMockMethodCallHandler(channel, null);
+      DeviceActions.setSpeechForTest(SpeechToText());
+    });
+
+    final device = DeviceActions();
+    expect((await device.run(DeviceAction.listen, {})).status, 503);
+    expect(calls, ['has_permission', 'initialize', 'has_permission']);
+    await device.dispose();
+  });
+
+  test('contact picker cancels cleanly and fails closed on OS error without authorizing dial', () async {
+    const channel = MethodChannel('flutter_native_contact_picker');
+    final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+
+    final device = DeviceActions();
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      expect(call.method, 'selectPhoneNumber');
+      return null;
+    });
+    expect((await device.run(DeviceAction.contact, {})).status, 204);
+
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      throw PlatformException(code: 'intent_error', message: 'No contacts app');
+    });
+    expect((await device.run(DeviceAction.contact, {})).status, 503);
+    expect((await device.run(DeviceAction.dial, {'number': '+12025550101'})).status, 409);
+
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      return {
+        'fullName': 'Alex',
+        'selectedPhoneNumber': '+1 (202) 555-0101',
+        'phoneNumbers': ['+1 (202) 555-0101'],
+      };
+    });
+    final picked = await device.run(DeviceAction.contact, {});
+    expect(picked.status, 200);
+    expect((picked.value as Map)['number'], '+12025550101');
+    await device.dispose();
+  });
+
+  test('photo picker and camera avoid full metadata, cancel cleanly, and fail closed on denial', () async {
+    const channel = MethodChannel('plugins.flutter.io/image_picker');
+    final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    final calls = <Map<Object?, Object?>>[];
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+
+    final device = DeviceActions();
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      calls.add(Map<Object?, Object?>.from(call.arguments as Map));
+      return null;
+    });
+    expect((await device.run(DeviceAction.photo, {})).status, 204);
+    expect((await device.run(DeviceAction.camera, {})).status, 204);
+    expect(calls[0]['source'], ImageSource.gallery.index);
+    expect(calls[0]['requestFullMetadata'], isFalse);
+    expect(calls[1]['source'], ImageSource.camera.index);
+    expect(calls[1]['requestFullMetadata'], isFalse);
+
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      throw PlatformException(code: 'camera_access_denied', message: 'Denied');
+    });
+    expect((await device.run(DeviceAction.camera, {})).status, 503);
+
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      throw PlatformException(code: 'photo_access_denied', message: 'Denied');
+    });
+    expect((await device.run(DeviceAction.photo, {})).status, 503);
     await device.dispose();
   });
 }
