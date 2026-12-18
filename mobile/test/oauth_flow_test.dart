@@ -581,7 +581,7 @@ void main() {
   group('OpenAI device code', () {
     const device = DeviceCode(id: 'dev-1', userCode: 'ABCD-1234', interval: Duration(seconds: 5));
 
-    test('the code is polled until entered, then traded for an API key; the ChatGPT tokens are never kept', () async {
+    test('the code is polled until entered, then exchanged once for ChatGPT OAuth tokens like openAi()', () async {
       var polls = 0;
       final server = await TokenServer.start((body) async {
         if (body.contains('device_auth_id')) {
@@ -590,15 +590,22 @@ void main() {
               : (200, {'authorization_code': 'auth-code', 'code_challenge': 'challenge', 'code_verifier': 'verifier'});
         }
         if (body.startsWith('{')) return (200, {'device_auth_id': 'dev-1', 'user_code': 'ABCD-1234', 'interval': '5'});
-        if (body.contains('grant_type=authorization_code')) {
-          return (200, {'id_token': 'id-token', 'access_token': 'chatgpt-access', 'refresh_token': 'chatgpt-refresh'});
-        }
-        return (200, {'access_token': 'sk-from-exchange'});
+        return (
+          200,
+          {
+            'id_token': idToken({'chatgpt_account_id': 'acc-device-1'}),
+            'access_token': 'at-device-1',
+            'refresh_token': 'rt-device-1',
+            'expires_in': 3600,
+            'scope': openAiScopes,
+          },
+        );
       });
       addTearDown(server.close);
       final waits = <Duration>[];
       final flows = OAuthFlows(
         endpoints: OAuthEndpoints(openAiIssuer: server.origin),
+        nowMs: () => 2000,
         sleep: (wait) async => waits.add(wait),
       );
       final code = await flows.openAiDeviceCode();
@@ -608,14 +615,17 @@ void main() {
 
       final credential = await flows.openAiDevice(code, SignInCancel());
       expect(credential.provider, DirectProvider.openAiApi);
-      expect(credential.accessToken, 'sk-from-exchange');
-      expect(credential.isOAuth, isFalse);
-      expect(jsonEncode(credential.toJson()), isNot(contains('chatgpt')));
+      expect(
+        [credential.accessToken, credential.refreshToken, credential.accountId],
+        ['at-device-1', 'rt-device-1', 'acc-device-1'],
+      );
+      expect(credential.expiresAtMs, 2000 + 3600 * 1000);
+      expect(credential.scopes, openAiScopes.split(' '));
+      expect(credential.isOAuth, isTrue);
       expect(waits, [const Duration(seconds: 5), const Duration(seconds: 5)]);
       expect(server.paths, [
         '/api/accounts/deviceauth/usercode',
         for (var i = 0; i < 3; i++) '/api/accounts/deviceauth/token',
-        '/oauth/token',
         '/oauth/token',
       ]);
       expect(jsonDecode(server.bodies[1]), {'device_auth_id': 'dev-1', 'user_code': 'ABCD-1234'});
@@ -626,27 +636,19 @@ void main() {
         'redirect_uri': '${server.origin}/deviceauth/callback',
         'code_verifier': 'verifier',
       });
-      expect(Uri.splitQueryString(server.bodies[5]), {
-        'grant_type': 'urn:ietf:params:oauth:grant-type:token-exchange',
-        'client_id': openAiCodexClient,
-        'requested_token': 'openai-api-key',
-        'subject_token': 'id-token',
-        'subject_token_type': 'urn:ietf:params:oauth:token-type:id_token',
-      });
     });
 
-    test('an account the key exchange refuses gets no credential', () async {
+    test('a token exchange failure or missing access token returns no credential', () async {
       final server = await TokenServer.start((body) async {
         if (body.contains('device_auth_id')) return (200, {'authorization_code': 'c', 'code_verifier': 'v'});
-        if (body.contains('grant_type=authorization_code')) return (200, {'id_token': 'id-token'});
-        return (401, {'error': 'no_api_organization'});
+        return (401, {'error': 'invalid_grant'});
       });
       addTearDown(server.close);
       final flows = OAuthFlows(endpoints: OAuthEndpoints(openAiIssuer: server.origin));
-      await expectLater(flows.openAiDevice(device, SignInCancel()), refused('http'));
+      await expectLater(flows.openAiDevice(device, SignInCancel()), refused('invalid_grant'));
     });
 
-    test('cancel ends the wait at once, and nothing more is asked', () async {
+    test('cancel ends the wait at once, and cancel during token exchange discards the credential', () async {
       final server = await TokenServer.start((body) async => (403, {'error': 'authorization_pending'}));
       addTearDown(server.close);
       final asleep = Completer<void>();
@@ -663,6 +665,83 @@ void main() {
       cancel.cancel();
       await expectLater(waiting, refused('cancelled'));
       expect(server.paths, ['/api/accounts/deviceauth/token']);
+
+      final exchangeStarted = Completer<void>();
+      final releaseExchange = Completer<void>();
+      final exchangeServer = await TokenServer.start((body) async {
+        if (body.contains('device_auth_id')) return (200, {'authorization_code': 'c', 'code_verifier': 'v'});
+        exchangeStarted.complete();
+        await releaseExchange.future;
+        return (200, {'access_token': 'at-cancelled', 'refresh_token': 'rt-cancelled', 'expires_in': 3600});
+      });
+      addTearDown(exchangeServer.close);
+      final cancelMid = SignInCancel();
+      final pending = OAuthFlows(
+        endpoints: OAuthEndpoints(openAiIssuer: exchangeServer.origin),
+      ).openAiDevice(device, cancelMid);
+      await exchangeStarted.future;
+      cancelMid.cancel();
+      releaseExchange.complete();
+      await expectLater(pending, refused('cancelled'));
+    });
+
+    test('first transient network break while app is in browser recovers, bounded by 15-min expiry', () async {
+      var attempt = 0;
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => server.close(force: true));
+      server.listen((request) async {
+        await request.drain<void>();
+        if (request.uri.path == '/api/accounts/deviceauth/token') {
+          attempt++;
+          if (attempt == 1) {
+            // Simulate socket reset when app backgrounds to browser.
+            final socket = await request.response.detachSocket(writeHeaders: false);
+            socket.destroy();
+            return;
+          }
+          request.response
+            ..statusCode = 200
+            ..headers.contentType = ContentType.json
+            ..write(jsonEncode({'authorization_code': 'auth-code', 'code_verifier': 'verifier'}));
+          await request.response.close();
+          return;
+        }
+        request.response
+          ..statusCode = 200
+          ..headers.contentType = ContentType.json
+          ..write(jsonEncode({'access_token': 'at-recovered', 'refresh_token': 'rt-recovered', 'expires_in': 3600}));
+        await request.response.close();
+      });
+
+      var now = 0;
+      final flows = OAuthFlows(
+        endpoints: OAuthEndpoints(openAiIssuer: 'http://127.0.0.1:${server.port}'),
+        nowMs: () => now,
+        sleep: (wait) async => now += wait.inMilliseconds,
+      );
+      final credential = await flows.openAiDevice(device, SignInCancel());
+      expect(credential.accessToken, 'at-recovered');
+      expect(credential.refreshToken, 'rt-recovered');
+      expect(attempt, 2);
+
+      // Returning from browser past 15-min expiry after a transient break fails with timeout, no retry.
+      var expiredAttempts = 0;
+      final expiredServer = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => expiredServer.close(force: true));
+      expiredServer.listen((request) async {
+        await request.drain<void>();
+        expiredAttempts++;
+        final socket = await request.response.detachSocket(writeHeaders: false);
+        socket.destroy();
+      });
+      var clock = 0;
+      final expiredFlows = OAuthFlows(
+        endpoints: OAuthEndpoints(openAiIssuer: 'http://127.0.0.1:${expiredServer.port}'),
+        nowMs: () => clock,
+        sleep: (_) async => clock += const Duration(minutes: 16).inMilliseconds,
+      );
+      await expectLater(expiredFlows.openAiDevice(device, SignInCancel()), refused('timeout'));
+      expect(expiredAttempts, 1);
     });
 
     test('a code never entered expires after fifteen minutes of polls', () async {
@@ -685,6 +764,24 @@ void main() {
       final flows = OAuthFlows(endpoints: OAuthEndpoints(openAiIssuer: server.origin));
       await expectLater(flows.openAiDevice(device, SignInCancel()), refused('http'));
     });
+  });
+
+  test('refresh() exhaustively rejects API-key-only providers without touching Google or OpenAI', () async {
+    final server = await TokenServer.start((_) async => (200, {'access_token': 'unexpected'}));
+    addTearDown(server.close);
+    final flows = OAuthFlows(
+      endpoints: OAuthEndpoints(googleToken: server.url, openAiIssuer: server.origin),
+      googleSecret: 'fake-secret',
+    );
+    await expectLater(
+      flows.refresh(const OAuthCredential(provider: DirectProvider.openRouter, accessToken: 'or-key')),
+      refused('retired'),
+    );
+    await expectLater(
+      flows.refresh(const OAuthCredential(provider: DirectProvider.anthropicApi, accessToken: 'sk-ant-key')),
+      refused('retired'),
+    );
+    expect(server.bodies, isEmpty);
   });
 
   group('TokenRefreshGate', () {

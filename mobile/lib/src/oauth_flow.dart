@@ -6,7 +6,19 @@ import 'dart:math';
 import 'package:crypto/crypto.dart';
 import 'package:flutter/services.dart';
 
+import 'native_google.dart';
 import 'store.dart';
+
+export 'native_google.dart'
+    show
+        GoogleSignInSdk,
+        NativeGoogleAuth,
+        NativeGooglePlatform,
+        NativeGoogleUser,
+        googleAndroidServerClientId,
+        googleProjectId,
+        isValidGoogleClientId,
+        nativeGoogleTokenLifetime;
 
 /// The phone's own AI sign-ins, each the phone's alone: nothing here is ever
 /// copied from the paired PC, whose rotating refresh tokens would break the
@@ -197,7 +209,9 @@ class OAuthCredential {
     this.model,
     this.effort,
     this.accountId,
+    this.accountEmail,
     this.project,
+    this.nativeGoogle = false,
   });
 
   final DirectProvider provider;
@@ -218,13 +232,25 @@ class OAuthCredential {
   /// (or none) for what the phone asked before it could choose.
   final String? effort;
 
-  /// The ChatGPT account, sent as `chatgpt-account-id`.
+  /// The ChatGPT account, sent as `chatgpt-account-id`, or the Google account
+  /// ID binding native Google Sign-In refreshes.
   final String? accountId;
 
-  /// The Code Assist project the Google account answered with.
+  /// The Google account email binding native Android token refreshes.
+  final String? accountEmail;
+
+  /// The Code Assist project or optional Gemini `x-goog-user-project`.
   final String? project;
 
-  bool get isOAuth => refreshToken != null || expiresAtMs != null;
+  /// Whether this credential came from the native mobile Google Sign-In SDK
+  /// (refreshed by the SDK without storing a refresh token).
+  final bool nativeGoogle;
+
+  bool get isNativeGoogle => provider == DirectProvider.googleGemini && nativeGoogle;
+
+  bool get isOAuth => refreshToken != null || expiresAtMs != null || isNativeGoogle;
+
+  bool get canRefresh => refreshToken != null || isNativeGoogle;
 
   /// A Google sign-in that reaches Code Assist, as ZeroCode's does; an
   /// older one with the Generative Language scope keeps that road.
@@ -252,7 +278,9 @@ class OAuthCredential {
     model: model ?? this.model,
     effort: effort ?? this.effort,
     accountId: accountId,
+    accountEmail: accountEmail,
     project: project ?? this.project,
+    nativeGoogle: nativeGoogle,
   );
 
   Map<String, dynamic> toJson() => {
@@ -265,7 +293,9 @@ class OAuthCredential {
     'model': ?model,
     'effort': ?effort,
     'accountId': ?accountId,
+    'accountEmail': ?accountEmail,
     'project': ?project,
+    if (nativeGoogle) 'nativeGoogle': true,
   };
 
   static OAuthCredential? fromJson(DirectProvider provider, Object? json) {
@@ -287,7 +317,9 @@ class OAuthCredential {
       model: text('model'),
       effort: text('effort'),
       accountId: text('accountId'),
+      accountEmail: text('accountEmail'),
       project: text('project'),
+      nativeGoogle: json['nativeGoogle'] == true,
     );
   }
 }
@@ -368,14 +400,22 @@ class TokenRefreshGate {
 
   static String _hash(String token) => sha256.convert(utf8.encode(token)).toString();
 
+  static String? _retirementKey(OAuthCredential current) {
+    final token = current.refreshToken;
+    if (token != null) return _hash(token);
+    if (!current.isNativeGoogle) return null;
+    if ((current.accountId ?? '').isEmpty && (current.accountEmail ?? '').isEmpty) return null;
+    return _hash('native:${current.accountId ?? ''}:${current.accessToken}');
+  }
+
   bool isRetired(String refreshToken) => _retired.contains(_hash(refreshToken));
 
   Future<OAuthCredential> refresh(OAuthCredential current, RunRefresh run) {
     final provider = current.provider;
     final running = _inFlight[provider];
     if (running != null) return running;
-    final token = current.refreshToken;
-    if (token == null || isRetired(token)) return Future.error(const OAuthError('retired'));
+    final retirementKey = _retirementKey(current);
+    if (retirementKey == null || _retired.contains(retirementKey)) return Future.error(const OAuthError('retired'));
     final until = _coolingUntil[provider];
     if (until != null && _clock().isBefore(until)) return Future.error(const OAuthError('cooling'));
     final done = run(current).then<OAuthCredential>(
@@ -385,7 +425,7 @@ class TokenRefreshGate {
       },
       onError: (Object error) {
         if (error is OAuthError && error.code == 'invalid_grant') {
-          _retired.add(_hash(token));
+          _retired.add(retirementKey);
         } else {
           _coolingUntil[provider] = _clock().add(cooldown);
         }
@@ -440,10 +480,13 @@ class OAuthFlows {
     this.callbackTimeout = const Duration(seconds: 180),
     this.deviceTimeout = const Duration(minutes: 15),
     this.googleSecret = googleBuildSecret,
+    this.googleProject = googleProjectId,
+    NativeGoogleAuth? nativeGoogle,
     Random? random,
     int Function()? nowMs,
     Future<void> Function(Duration)? sleep,
-  }) : _random = random ?? Random.secure(),
+  }) : _nativeGoogle = nativeGoogle ?? NativeGoogleAuth(),
+       _random = random ?? Random.secure(),
        _nowMs = nowMs ?? (() => DateTime.now().millisecondsSinceEpoch),
        _sleep = sleep ?? Future<void>.delayed;
 
@@ -454,11 +497,26 @@ class OAuthFlows {
   /// The built-in Google client's secret: this build's, or a test's.
   final String googleSecret;
 
+  /// Optional Google Cloud project sent as `x-goog-user-project` on native
+  /// Gemini API OAuth requests.
+  final String googleProject;
+
   /// How long a device code stays good, as the Codex CLI waits for it.
   final Duration deviceTimeout;
+  final NativeGoogleAuth _nativeGoogle;
   final Random _random;
   final int Function() _nowMs;
   final Future<void> Function(Duration) _sleep;
+
+  /// Whether a no-argument [google] sign-in can be attempted on this build:
+  /// native iOS/Android Google Sign-In is configured, or the legacy Antigravity
+  /// build secret is explicitly present.
+  bool get googleConfigured => _nativeGoogle.isConfigured || googleSecret.trim().isNotEmpty;
+
+  /// Awaits any in-flight iOS native configuration check, then reports whether
+  /// a no-argument [google] sign-in is configured on this build.
+  Future<bool> resolveGoogleConfigured() async =>
+      await _nativeGoogle.resolveConfigured() || googleSecret.trim().isNotEmpty;
 
   /// One sign-in through a one-request loopback listener on [port] (0: any
   /// free one): the auth sheet comes back to `http://[host]:<port>[path]`,
@@ -643,17 +701,32 @@ class OAuthFlows {
     return OAuthCredential(provider: DirectProvider.openRouter, accessToken: key);
   }
 
-  /// Google's sign-in as ZeroCode makes it (`resolve_client` in
-  /// `gemini_code_assist.rs`, `Flow` in `google_login.rs`). A client id the
-  /// person enters is their own Desktop client, sent with its own secret or
-  /// none, never the built-in one, on any loopback port. With none entered,
-  /// Antigravity's client and this build's secret sign in on the
-  /// `localhost:51121/oauth-callback` seat it is registered for; a build
-  /// given no secret says so before any page opens. Then the account's Code
-  /// Assist project is resolved, and the sign-in fails without one.
+  /// Google sign-in on this phone: with no explicit client arguments, uses the
+  /// official native `google_sign_in` SDK when configured for iOS/Android
+  /// (requesting only [googleGeminiScope], with no embedded client secret), or
+  /// falls back to the optional explicitly configured Antigravity Desktop route
+  /// when [googleSecret] is provided at build time. When the person enters a
+  /// Desktop [clientId], runs the legacy explicit loopback flow with its own
+  /// optional [clientSecret].
   Future<OAuthCredential> google({String clientId = '', String clientSecret = ''}) async {
     final own = clientId.trim();
-    final secret = own.isEmpty ? googleSecret.trim() : clientSecret.trim();
+    final ownSecret = clientSecret.trim();
+    if (own.isEmpty && ownSecret.isNotEmpty) throw const OAuthError('no-client');
+    if (own.isEmpty && await _nativeGoogle.resolveConfigured()) {
+      final signedIn = await _nativeGoogle.signIn(const [googleGeminiScope]);
+      final project = googleProject.trim();
+      return OAuthCredential(
+        provider: DirectProvider.googleGemini,
+        accessToken: signedIn.accessToken,
+        expiresAtMs: _nowMs() + nativeGoogleTokenLifetime.inMilliseconds,
+        scopes: const [googleGeminiScope],
+        accountId: signedIn.account.id,
+        accountEmail: signedIn.account.email,
+        project: project.isEmpty ? null : project,
+        nativeGoogle: true,
+      );
+    }
+    final secret = own.isEmpty ? googleSecret.trim() : ownSecret;
     if (own.isEmpty && secret.isEmpty) throw const OAuthError('no-client');
     final id = own.isEmpty ? googleClientId : own;
     final scopes = [...googleCodeAssistScopes, if (own.isEmpty) googleAgentScope];
@@ -712,6 +785,18 @@ class OAuthFlows {
   }
 
   Future<OAuthCredential> refreshGoogle(OAuthCredential current) async {
+    if (current.isNativeGoogle) {
+      final token = await _nativeGoogle.refresh(
+        accountId: current.accountId ?? '',
+        accountEmail: current.accountEmail ?? '',
+        accessToken: current.accessToken,
+        scopes: current.scopes.isEmpty ? const [googleGeminiScope] : current.scopes,
+      );
+      return current.copyWith(
+        accessToken: token,
+        expiresAtMs: _nowMs() + nativeGoogleTokenLifetime.inMilliseconds,
+      );
+    }
     final secret = current.clientId == googleClientId ? googleSecret.trim() : current.clientSecret ?? '';
     if (current.clientId == googleClientId && secret.isEmpty) throw const OAuthError('no-client');
     final (status, value) = await _send(
@@ -823,9 +908,13 @@ class OAuthFlows {
     }
   }
 
-  /// Renews [current] with the provider that issued it.
-  Future<OAuthCredential> refresh(OAuthCredential current) =>
-      current.provider == DirectProvider.openAiApi ? refreshOpenAi(current) : refreshGoogle(current);
+  /// Renews [current] with the provider that issued it; API-key-only providers
+  /// never fall through to another provider's refresh endpoint.
+  Future<OAuthCredential> refresh(OAuthCredential current) => switch (current.provider) {
+    DirectProvider.openAiApi => refreshOpenAi(current),
+    DirectProvider.googleGemini => refreshGoogle(current),
+    DirectProvider.openRouter || DirectProvider.anthropicApi => Future.error(const OAuthError('retired')),
+  };
 
   /// Where the person types a device code.
   Uri get openAiVerification => Uri.parse('${endpoints.openAiIssuer}/codex/device');
@@ -847,20 +936,34 @@ class OAuthFlows {
     return DeviceCode(id: id, userCode: code, interval: Duration(seconds: max(seconds, 1)));
   }
 
-  /// Waits for the person to enter [device]'s code, then trades the grant
-  /// for an OpenAI API key, which the phone keeps like a typed one. The
-  /// ChatGPT tokens themselves are never stored. An account with no API
-  /// organization gets no key, and the sign-in fails.
+  /// Waits for the person to enter [device]'s code (bounded by [deviceTimeout]),
+  /// then exchanges the authorization code once for ChatGPT OAuth tokens via
+  /// [_openAiCredential], matching `codex` device-code auth and [openAi].
   Future<OAuthCredential> openAiDevice(DeviceCode device, SignInCancel cancel) async {
     final issuer = endpoints.openAiIssuer;
     final deadline = _nowMs() + deviceTimeout.inMilliseconds;
+    var transientNetworkErrors = 0;
     Map<dynamic, dynamic> grant;
     while (true) {
       if (cancel.isCancelled) throw const OAuthError('cancelled');
-      final (status, value) = await _send(
-        Uri.parse('$issuer/api/accounts/deviceauth/token'),
-        json: {'device_auth_id': device.id, 'user_code': device.userCode},
-      );
+      final int status;
+      final Object? value;
+      try {
+        (status, value) = await _send(
+          Uri.parse('$issuer/api/accounts/deviceauth/token'),
+          json: {'device_auth_id': device.id, 'user_code': device.userCode},
+        );
+      } on OAuthError catch (error) {
+        if (cancel.isCancelled) throw const OAuthError('cancelled');
+        if (error.code != 'network') rethrow;
+        if (_nowMs() >= deadline) throw const OAuthError('timeout');
+        if (++transientNetworkErrors > 3) rethrow;
+        await Future.any([_sleep(device.interval), cancel._done.future]);
+        if (cancel.isCancelled) throw const OAuthError('cancelled');
+        if (_nowMs() > deadline) throw const OAuthError('timeout');
+        continue;
+      }
+      transientNetworkErrors = 0;
       if (cancel.isCancelled) throw const OAuthError('cancelled');
       if (status == 200 && value is Map) {
         grant = value;
@@ -870,10 +973,14 @@ class OAuthFlows {
       if (status != 403 && status != 404) throw OAuthError('http', status);
       if (_nowMs() >= deadline) throw const OAuthError('timeout');
       await Future.any([_sleep(device.interval), cancel._done.future]);
+      if (cancel.isCancelled) throw const OAuthError('cancelled');
+      if (_nowMs() > deadline) throw const OAuthError('timeout');
     }
     final code = grant['authorization_code'];
     final verifier = grant['code_verifier'];
-    if (code is! String || verifier is! String) throw const OAuthError('http', 200);
+    if (code is! String || code.isEmpty || verifier is! String || verifier.isEmpty) {
+      throw const OAuthError('http', 200);
+    }
     final (status, tokens) = await _send(
       Uri.parse('$issuer/oauth/token'),
       form: {
@@ -884,28 +991,18 @@ class OAuthFlows {
         'code_verifier': verifier,
       },
     );
-    final idToken = tokens is Map ? tokens['id_token'] : null;
-    if (status != 200 || idToken is! String) throw OAuthError('http', status);
-    final (keyStatus, key) = await _send(
-      Uri.parse('$issuer/oauth/token'),
-      form: {
-        'grant_type': 'urn:ietf:params:oauth:grant-type:token-exchange',
-        'client_id': openAiCodexClient,
-        'requested_token': 'openai-api-key',
-        'subject_token': idToken,
-        'subject_token_type': 'urn:ietf:params:oauth:token-type:id_token',
-      },
-    );
-    final apiKey = key is Map ? key['access_token'] : null;
-    if (keyStatus != 200 || apiKey is! String || apiKey.isEmpty) throw OAuthError('http', keyStatus);
-    return OAuthCredential(provider: DirectProvider.openAiApi, accessToken: apiKey);
+    if (cancel.isCancelled) throw const OAuthError('cancelled');
+    return _openAiCredential(status, tokens, null);
   }
 
-  /// Best effort: Google forgets the grant of the person's own client too.
-  /// The built-in client's grant is shared with ZeroCode on the PC, which
-  /// never revokes it either, so only the key goes. Other providers' keys are
-  /// revoked by the person in their own dashboard.
+  /// Best effort: native Google disconnects its matching SDK account; legacy
+  /// Google revokes only the person's own client (never Antigravity's shared
+  /// grant). Other providers' keys are revoked by the person in their dashboard.
   Future<void> revoke(OAuthCredential credential) async {
+    if (credential.isNativeGoogle) {
+      await _nativeGoogle.disconnect(accountId: credential.accountId, accessToken: credential.accessToken);
+      return;
+    }
     if (credential.provider != DirectProvider.googleGemini || credential.clientId == googleClientId) return;
     try {
       await _send(Uri.parse(endpoints.googleRevoke), form: {'token': credential.refreshToken ?? credential.accessToken});

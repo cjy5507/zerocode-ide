@@ -40,12 +40,20 @@ import UserNotifications
       }
     }
     // lib/src/oauth_flow.dart: the phone's own AI sign-in in the system's
-    // sheet, which closes on the callback scheme it was given.
+    // sheet, which closes on the callback scheme it was given, plus validated
+    // iOS native Google Sign-In client configuration from Info.plist.
     let oauth = FlutterMethodChannel(
       name: "zeroide/oauth", binaryMessenger: engineBridge.applicationRegistrar.messenger())
     oauth.setMethodCallHandler { [weak self] call, result in
-      guard call.method == "authorize", let self else { return result(FlutterMethodNotImplemented) }
-      self.authorize(call.arguments, result: result)
+      guard let self else { return result(FlutterMethodNotImplemented) }
+      switch call.method {
+      case "authorize":
+        self.authorize(call.arguments, result: result)
+      case "googleIosConfig":
+        result(self.googleIosClientId())
+      default:
+        result(FlutterMethodNotImplemented)
+      }
     }
     // lib/src/proactive_alerts.dart: the assistant's own reach on the phone,
     // with no plugin.
@@ -81,6 +89,34 @@ import UserNotifications
       signIn = nil
       result(FlutterError(code: "FAILED", message: "start", details: nil))
     }
+  }
+
+  /// Returns the validated iOS Google OAuth client ID only when Info.plist
+  /// carries a real client prefix (from Signing.xcconfig or GIDClientID) and
+  /// the matching reversed URL scheme is registered in CFBundleURLTypes.
+  private func googleIosClientId() -> String? {
+    let info = Bundle.main.infoDictionary ?? [:]
+    let rawPrefix = (info["ZeroCodeGoogleIosClientPrefix"] as? String)?
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+    let rawClientId = (info["GIDClientID"] as? String)?
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+    let suffix = ".apps.googleusercontent.com"
+    let prefix: String
+    if let rawPrefix, !rawPrefix.isEmpty, rawPrefix.lowercased() != "unconfigured" {
+      prefix = rawPrefix
+    } else if let rawClientId, rawClientId.hasSuffix(suffix) {
+      prefix = String(rawClientId.dropLast(suffix.count))
+    } else {
+      return nil
+    }
+    guard prefix.lowercased() != "unconfigured",
+      prefix.range(of: #"^[A-Za-z0-9]+-[A-Za-z0-9_-]+$"#, options: .regularExpression) != nil
+    else { return nil }
+    let expectedScheme = "com.googleusercontent.apps.\(prefix)"
+    let urlTypes = info["CFBundleURLTypes"] as? [[String: Any]] ?? []
+    let schemes = urlTypes.flatMap { $0["CFBundleURLSchemes"] as? [String] ?? [] }
+    guard schemes.contains(expectedScheme) else { return nil }
+    return "\(prefix)\(suffix)"
   }
 }
 
