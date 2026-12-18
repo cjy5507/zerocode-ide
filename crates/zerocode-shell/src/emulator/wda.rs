@@ -1183,7 +1183,7 @@ fn cached_apps_put(handle: &str, apps: Vec<(String, String)>) {
         .insert(handle, apps, std::time::Instant::now());
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 fn parse_apps_in_devicectl_json(raw: &str) -> Vec<(String, String)> {
     let Ok(parsed) = serde_json::from_str::<Value>(raw) else {
         return Vec::new();
@@ -1252,7 +1252,7 @@ fn filter_and_sort_apps(apps: &[(String, String)], query: Option<&str>) -> Vec<(
 
 /// Pure parser/matcher for `devicectl device info apps --json-output`, keeping
 /// exact matches before prefix and substring matches and capping at 40 rows.
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 pub(crate) fn match_app_in_devicectl_json(raw: &str, query: Option<&str>) -> Vec<(String, String)> {
     let apps = parse_apps_in_devicectl_json(raw);
     filter_and_sort_apps(&apps, query)
