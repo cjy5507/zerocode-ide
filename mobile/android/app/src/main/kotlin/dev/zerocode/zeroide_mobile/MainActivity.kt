@@ -3,6 +3,7 @@ package dev.zerocode.zeroide_mobile
 import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.BatteryManager
 import android.os.Build
@@ -10,6 +11,7 @@ import android.os.Bundle
 import android.os.Environment
 import android.os.Handler
 import android.os.Looper
+import android.os.Process
 import android.os.StatFs
 import android.os.SystemClock
 import android.provider.Settings
@@ -22,13 +24,41 @@ import io.flutter.plugin.common.MethodChannel
 import java.io.File
 import java.util.ArrayDeque
 import java.util.concurrent.Executors
+import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 class MainActivity : FlutterActivity() {
     /** The app left for the browser while a sign-in waits. */
     private var signInLeft = false
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val activityId = nextActivityId.incrementAndGet()
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        val incoming = extractAndScrubSendIntent(intent, isRecreated = savedInstanceState != null)
+        if (incoming != null) {
+            setIntent(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER))
+        }
+        super.onCreate(savedInstanceState)
+        if (incoming != null) {
+            ingestSendIntent(incoming)
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        val incoming = extractAndScrubSendIntent(intent, isRecreated = false)
+        if (incoming != null) {
+            val cleanIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+            setIntent(cleanIntent)
+            super.onNewIntent(cleanIntent)
+            ingestSendIntent(incoming)
+        } else {
+            super.onNewIntent(intent)
+        }
+    }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -108,6 +138,11 @@ class MainActivity : FlutterActivity() {
                         result.success(battery?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY) ?: -1)
                     }
                     "storageOverview" -> storageOverview(result)
+                    "takeAppInput" -> takeAppInput(result)
+                    "discardAppInput" -> {
+                        sharedInputStore.discard()
+                        result.success(null)
+                    }
                     "scheduleAlert" -> result.success("refused")
                     "listReminders" -> result.success(null)
                     "createReminder" -> result.success(false)
@@ -150,6 +185,222 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    private fun takeAppInput(result: MethodChannel.Result) {
+        val replied = AtomicBoolean(false)
+        fun replyOnce(payload: SharedPayload?) {
+            if (!replied.compareAndSet(false, true)) return
+            val wire = payload?.toChannelMap()
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                result.success(wire)
+            } else {
+                mainHandler.post { result.success(wire) }
+            }
+        }
+        sharedInputStore.take(::replyOnce)
+    }
+
+    private data class PendingSend(
+        val candidate: SendCandidate,
+        val rawUri: Uri?,
+    )
+
+    private fun extractAndScrubSendIntent(intent: Intent?, isRecreated: Boolean): PendingSend? {
+        if (intent == null || intent.action != Intent.ACTION_SEND) return null
+        val flags = intent.flags
+        val mimeType = intent.type
+        val extraText = try {
+            intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()
+        } catch (_: Throwable) {
+            null
+        }
+        val extraStreamUri = try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+            } else {
+                @Suppress("DEPRECATION")
+                intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)
+            }
+        } catch (_: Throwable) {
+            null
+        }
+        val clip = try {
+            intent.clipData
+        } catch (_: Throwable) {
+            null
+        }
+        val clipCount = clip?.itemCount ?: 0
+        val firstClipItem = if (clipCount == 1) {
+            try {
+                clip?.getItemAt(0)
+            } catch (_: Throwable) {
+                null
+            }
+        } else {
+            null
+        }
+        val clipText = firstClipItem?.text?.toString()
+        val clipUri = firstClipItem?.uri
+
+        // Strip all share payload and extras before Flutter sees the Intent.
+        intent.action = Intent.ACTION_MAIN
+        intent.setDataAndType(null, null)
+        intent.clipData = null
+        intent.replaceExtras(null as Bundle?)
+
+        val candidate = SendCandidate(
+            action = Intent.ACTION_SEND,
+            mimeType = mimeType,
+            flags = flags,
+            isRecreated = isRecreated,
+            extraText = extraText,
+            extraStream = extraStreamUri?.let(SharedAppInput::uriPartsFrom),
+            clipItemCount = clipCount,
+            clipText = clipText,
+            clipUri = clipUri?.let(SharedAppInput::uriPartsFrom),
+        )
+        return PendingSend(candidate = candidate, rawUri = extraStreamUri ?: clipUri)
+    }
+
+    private fun ingestSendIntent(pending: PendingSend) {
+        when (val parsed = SharedAppInput.parseSendCandidate(pending.candidate)) {
+            ParsedSend.Ignored -> return
+            ParsedSend.Rejected -> {
+                sharedInputStore.discard()
+                return
+            }
+            is ParsedSend.ValidText -> {
+                val gen = sharedInputStore.putText(parsed.text, owner = activityId)
+                scheduleInputExpiry(gen)
+            }
+            is ParsedSend.ValidImage -> {
+                val rawUri = pending.rawUri
+                val authority = parsed.uri.authority
+                if (rawUri == null || authority == null) {
+                    sharedInputStore.discard()
+                    return
+                }
+                val ownAuthorities = resolveOwnAuthorities()
+                val resolvedProvider = resolveProviderInfo(authority)
+                val hasExplicitReadGrant = try {
+                    checkUriPermission(
+                        rawUri,
+                        Process.myPid(),
+                        Process.myUid(),
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION,
+                    ) == PackageManager.PERMISSION_GRANTED
+                } catch (_: Throwable) {
+                    false
+                }
+                val allowed = SharedAppInput.validateImageUri(
+                    uri = parsed.uri,
+                    ownPackageName = packageName,
+                    ownAuthorities = ownAuthorities,
+                    resolvedProviderPackage = resolvedProvider?.packageName,
+                    resolvedProviderUid = resolvedProvider?.applicationInfo?.uid,
+                    myUid = Process.myUid(),
+                    intentFlags = pending.candidate.flags,
+                    hasExplicitReadGrant = hasExplicitReadGrant,
+                )
+                if (!allowed) {
+                    sharedInputStore.discard()
+                    return
+                }
+                startBoundedImageLoad(rawUri)
+            }
+        }
+    }
+
+    private fun startBoundedImageLoad(rawUri: Uri) {
+        val cancelHandle = CancelHandle()
+        val gen = sharedInputStore.beginLoading(cancelHandle, owner = activityId)
+        val timeoutRunnable = Runnable {
+            cancelHandle.cancel()
+            sharedInputStore.completeLoading(gen, null)
+        }
+        mainHandler.postDelayed(timeoutRunnable, SharedAppInput.MAX_IMAGE_PROCESSING_MS)
+
+        val appContext = applicationContext
+        val deadlineMs = SystemClock.elapsedRealtime() + SharedAppInput.MAX_IMAGE_PROCESSING_MS
+        try {
+            sharedInputExecutor.execute {
+                val worker = Thread.currentThread()
+                var payload: SharedPayload.Photo? = null
+                try {
+                    if (cancelHandle.attachThread(worker)) {
+                        payload = SharedAppInput.loadSanitizedImage(
+                            context = appContext,
+                            uri = rawUri,
+                            cancelHandle = cancelHandle,
+                            deadlineMs = deadlineMs,
+                            nowMs = SystemClock::elapsedRealtime,
+                        )
+                    }
+                } catch (_: Throwable) {
+                    payload = null
+                } finally {
+                    cancelHandle.detachThread()
+                    Thread.interrupted()
+                    mainHandler.removeCallbacks(timeoutRunnable)
+                }
+                sharedInputStore.completeLoading(gen, payload)
+                if (payload != null) {
+                    scheduleInputExpiry(gen)
+                }
+            }
+        } catch (_: RejectedExecutionException) {
+            mainHandler.removeCallbacks(timeoutRunnable)
+            cancelHandle.cancel()
+            sharedInputStore.completeLoading(gen, null)
+        }
+    }
+
+    private fun scheduleInputExpiry(gen: Long) {
+        mainHandler.postDelayed(
+            { sharedInputStore.expireIfCurrent(gen) },
+            SharedAppInput.MAX_LIFETIME_MS + 1L,
+        )
+    }
+
+    private fun resolveOwnAuthorities(): Set<String> {
+        val out = LinkedHashSet<String>()
+        val info = try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                packageManager.getPackageInfo(
+                    packageName,
+                    PackageManager.PackageInfoFlags.of(PackageManager.GET_PROVIDERS.toLong()),
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                packageManager.getPackageInfo(packageName, PackageManager.GET_PROVIDERS)
+            }
+        } catch (_: Throwable) {
+            null
+        }
+        val providers = info?.providers ?: return out
+        for (provider in providers) {
+            val raw = provider?.authority ?: continue
+            for (part in raw.split(';')) {
+                val trimmed = part.trim()
+                if (trimmed.isNotEmpty()) out.add(trimmed)
+            }
+        }
+        return out
+    }
+
+    private fun resolveProviderInfo(authority: String) = try {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            packageManager.resolveContentProvider(
+                authority,
+                PackageManager.ComponentInfoFlags.of(0L),
+            )
+        } else {
+            @Suppress("DEPRECATION")
+            packageManager.resolveContentProvider(authority, 0)
+        }
+    } catch (_: Throwable) {
+        null
+    }
+
     override fun onPause() {
         super.onPause()
         if (signIn != null) signInLeft = true
@@ -170,6 +421,9 @@ class MainActivity : FlutterActivity() {
         // it in the process, and a new activity could never start another.
         signIn?.error("CANCELED", null, null)
         signIn = null
+        if (isFinishing) {
+            sharedInputStore.discardIfOwner(activityId)
+        }
         super.onDestroy()
     }
 
@@ -178,9 +432,25 @@ class MainActivity : FlutterActivity() {
         private const val MAX_CACHE_ENTRIES = 2_000
         private const val MAX_CACHE_MS = 500L
 
+        private val nextActivityId = AtomicInteger(0)
+
         private val storageExecutor = Executors.newSingleThreadExecutor { task ->
             Thread(task, "zeroide-storage").apply { isDaemon = true }
         }
+
+        private val sharedInputExecutor = ThreadPoolExecutor(
+            2,
+            2,
+            30L,
+            TimeUnit.SECONDS,
+            LinkedBlockingQueue(4),
+        ) { task ->
+            Thread(task, "zeroide-shared-input").apply { isDaemon = true }
+        }.apply {
+            allowCoreThreadTimeOut(true)
+        }
+
+        private val sharedInputStore = SharedInputStore(clockMs = SystemClock::elapsedRealtime)
 
         /** The sign-in waiting for the browser to come back. */
         private var signIn: MethodChannel.Result? = null
