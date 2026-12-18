@@ -850,6 +850,170 @@ void main() {
       expect(fresh.accessToken, 'after');
       expect(runs, 3);
     });
+
+    test('simultaneous native Google accounts refresh independently while same login shares one future', () async {
+      final gate = TokenRefreshGate();
+      const accountA = OAuthCredential(
+        provider: DirectProvider.googleGemini,
+        accessToken: 'ya-a-1',
+        expiresAtMs: 0,
+        scopes: [googleGeminiScope],
+        accountId: 'acct-a',
+        accountEmail: 'a@example.test',
+        nativeGoogle: true,
+      );
+      const accountB = OAuthCredential(
+        provider: DirectProvider.googleGemini,
+        accessToken: 'ya-b-1',
+        expiresAtMs: 0,
+        scopes: [googleGeminiScope],
+        accountId: 'acct-b',
+        accountEmail: 'b@example.test',
+        nativeGoogle: true,
+      );
+      final releaseA = Completer<OAuthCredential>();
+      final releaseB = Completer<OAuthCredential>();
+      var runsA = 0;
+      var runsB = 0;
+
+      final firstA = gate.refresh(accountA, (_) {
+        runsA++;
+        return releaseA.future;
+      });
+      final secondA = gate.refresh(accountA, (_) {
+        runsA++;
+        return Future.error(StateError('same login must reuse in-flight future'));
+      });
+      final firstB = gate.refresh(accountB, (_) {
+        runsB++;
+        return releaseB.future;
+      });
+
+      expect(runsA, 1);
+      expect(runsB, 1);
+
+      releaseB.complete(accountB.copyWith(accessToken: 'ya-b-2'));
+      expect((await firstB).accessToken, 'ya-b-2');
+
+      releaseA.complete(accountA.copyWith(accessToken: 'ya-a-2'));
+      final gotA = await Future.wait([firstA, secondA]);
+      expect(gotA.map((one) => one.accessToken).toList(), ['ya-a-2', 'ya-a-2']);
+      expect(runsA, 1);
+      expect(runsB, 1);
+    });
+
+    test('rotated refresh token does not join an older in-flight refresh on the same provider', () async {
+      final gate = TokenRefreshGate();
+      final credA = google;
+      final credB = google.copyWith(accessToken: 'old-b', refreshToken: 'rt-two');
+      final releaseA = Completer<OAuthCredential>();
+      final releaseB = Completer<OAuthCredential>();
+      final started = <String>[];
+
+      final pendingA = gate.refresh(credA, (current) {
+        started.add(current.refreshToken!);
+        return releaseA.future;
+      });
+      final pendingB = gate.refresh(credB, (current) {
+        started.add(current.refreshToken!);
+        return releaseB.future;
+      });
+
+      expect(started, ['rt-one', 'rt-two']);
+
+      releaseB.complete(credB.copyWith(accessToken: 'fresh-b'));
+      expect((await pendingB).accessToken, 'fresh-b');
+
+      releaseA.completeError(const OAuthError('invalid_grant', 400));
+      await expectLater(pendingA, refused('invalid_grant'));
+      expect(gate.isRetired('rt-one'), isTrue);
+      expect(gate.isRetired('rt-two'), isFalse);
+    });
+
+    test('failure and success cooldowns stay isolated across accounts and rotated credentials', () async {
+      var now = DateTime(2026, 12, 18, 9);
+      final gate = TokenRefreshGate(clock: () => now);
+      const nativeA = OAuthCredential(
+        provider: DirectProvider.googleGemini,
+        accessToken: 'ya-a',
+        expiresAtMs: 0,
+        scopes: [googleGeminiScope],
+        accountId: 'acct-a',
+        accountEmail: 'a@example.test',
+        nativeGoogle: true,
+      );
+      const nativeB = OAuthCredential(
+        provider: DirectProvider.googleGemini,
+        accessToken: 'ya-b',
+        expiresAtMs: 0,
+        scopes: [googleGeminiScope],
+        accountId: 'acct-b',
+        accountEmail: 'b@example.test',
+        nativeGoogle: true,
+      );
+
+      // Account A hits a transient network error and enters cooldown.
+      await expectLater(gate.refresh(nativeA, (_) async => throw const OAuthError('network')), refused('network'));
+      await expectLater(gate.refresh(nativeA, (_) async => throw StateError('A must cool')), refused('cooling'));
+
+      // Account B refreshes immediately without being blocked by A, and B's success does not clear A's cooldown.
+      final freshB = await gate.refresh(nativeB, (current) async => current.copyWith(accessToken: 'ya-b-fresh'));
+      expect(freshB.accessToken, 'ya-b-fresh');
+      await expectLater(
+        gate.refresh(nativeA, (_) async => throw StateError('A must stay cooling')),
+        refused('cooling'),
+      );
+
+      // B later fails transiently at t+30s; at t+60s A recovers while B is still cooling until t+90s.
+      now = now.add(const Duration(seconds: 30));
+      await expectLater(gate.refresh(nativeB, (_) async => throw const OAuthError('http', 503)), refused('http'));
+      now = now.add(const Duration(seconds: 30));
+      final freshA = await gate.refresh(nativeA, (current) async => current.copyWith(accessToken: 'ya-a-fresh'));
+      expect(freshA.accessToken, 'ya-a-fresh');
+      await expectLater(gate.refresh(nativeB, (_) async => throw StateError('B must still cool')), refused('cooling'));
+
+      now = now.add(const Duration(seconds: 30));
+      final recoveredB = await gate.refresh(nativeB, (current) async => current.copyWith(accessToken: 'ya-b-2'));
+      expect(recoveredB.accessToken, 'ya-b-2');
+
+      // Same isolation holds for rotated OAuth refresh tokens on the same provider.
+      final rotatedA = google;
+      final rotatedB = google.copyWith(refreshToken: 'rt-rotated');
+      await expectLater(gate.refresh(rotatedA, (_) async => throw const OAuthError('network')), refused('network'));
+      final freshRotatedB = await gate.refresh(
+        rotatedB,
+        (current) async => current.copyWith(accessToken: 'rotated-ok'),
+      );
+      expect(freshRotatedB.accessToken, 'rotated-ok');
+      await expectLater(
+        gate.refresh(rotatedA, (_) async => throw StateError('rotatedA must stay cooling')),
+        refused('cooling'),
+      );
+    });
+
+    test('unrefreshable API key does not join an in-flight OAuth refresh on the same provider', () async {
+      final gate = TokenRefreshGate();
+      final releaseOAuth = Completer<OAuthCredential>();
+      var runs = 0;
+
+      final pendingOAuth = gate.refresh(google, (_) {
+        runs++;
+        return releaseOAuth.future;
+      });
+
+      const apiKey = OAuthCredential(provider: DirectProvider.googleGemini, accessToken: 'api-key-test');
+      await expectLater(
+        gate.refresh(apiKey, (_) async {
+          runs++;
+          throw StateError('API key must not invoke refresh');
+        }),
+        refused('retired'),
+      );
+      expect(runs, 1);
+
+      releaseOAuth.complete(google.copyWith(accessToken: 'oauth-fresh'));
+      expect((await pendingOAuth).accessToken, 'oauth-fresh');
+    });
   });
 
   test('the phone sign-ins and the PC pairing live under their own keys and never erase each other', () async {

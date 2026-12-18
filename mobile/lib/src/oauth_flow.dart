@@ -384,19 +384,20 @@ class OAuthCredentialStore {
 
 typedef RunRefresh = Future<OAuthCredential> Function(OAuthCredential current);
 
-/// One refresh per provider at a time (lib's twin of the PC's
-/// refresh_gate.rs): concurrent callers share it. A refresh token the
-/// provider refused with `invalid_grant` is never sent again, until a new
-/// sign-in brings another; any other failure waits a minute first.
+/// One refresh per provider credential at a time (lib's twin of the PC's
+/// refresh_gate.rs): concurrent callers for the same sign-in share it, while
+/// another account or rotated credential refreshes and cools independently. A
+/// credential the provider refused with `invalid_grant` is never sent again,
+/// until a new sign-in brings another; any other failure waits a minute first.
 class TokenRefreshGate {
   TokenRefreshGate({DateTime Function()? clock}) : _clock = clock ?? DateTime.now;
 
   static const cooldown = Duration(seconds: 60);
 
   final DateTime Function() _clock;
-  final _inFlight = <DirectProvider, Future<OAuthCredential>>{};
+  final _inFlight = <(DirectProvider, String), Future<OAuthCredential>>{};
   final _retired = <String>{};
-  final _coolingUntil = <DirectProvider, DateTime>{};
+  final _coolingUntil = <(DirectProvider, String), DateTime>{};
 
   static String _hash(String token) => sha256.convert(utf8.encode(token)).toString();
 
@@ -405,38 +406,52 @@ class TokenRefreshGate {
     if (token != null) return _hash(token);
     if (!current.isNativeGoogle) return null;
     if ((current.accountId ?? '').isEmpty && (current.accountEmail ?? '').isEmpty) return null;
-    return _hash('native:${current.accountId ?? ''}:${current.accessToken}');
+    return _hash('native:${current.accountId ?? ''}:${current.accountEmail ?? ''}:${current.accessToken}');
   }
 
   bool isRetired(String refreshToken) => _retired.contains(_hash(refreshToken));
 
+  void _pruneCooldowns(DateTime now) {
+    _coolingUntil.removeWhere((_, until) => !now.isBefore(until));
+  }
+
   Future<OAuthCredential> refresh(OAuthCredential current, RunRefresh run) {
-    final provider = current.provider;
-    final running = _inFlight[provider];
-    if (running != null) return running;
     final retirementKey = _retirementKey(current);
-    if (retirementKey == null || _retired.contains(retirementKey)) return Future.error(const OAuthError('retired'));
-    final until = _coolingUntil[provider];
-    if (until != null && _clock().isBefore(until)) return Future.error(const OAuthError('cooling'));
+    if (retirementKey == null || _retired.contains(retirementKey)) {
+      return Future.error(const OAuthError('retired'));
+    }
+    final key = (current.provider, retirementKey);
+    final running = _inFlight[key];
+    if (running != null) return running;
+    final now = _clock();
+    _pruneCooldowns(now);
+    final until = _coolingUntil[key];
+    if (until != null && now.isBefore(until)) {
+      return Future.error(const OAuthError('cooling'));
+    }
+    var settled = false;
     final done = run(current).then<OAuthCredential>(
       (fresh) {
-        _coolingUntil.remove(provider);
+        settled = true;
+        _inFlight.remove(key);
+        _coolingUntil.remove(key);
         return fresh;
       },
-      onError: (Object error) {
+      onError: (Object error, StackTrace stack) {
+        settled = true;
+        _inFlight.remove(key);
         if (error is OAuthError && error.code == 'invalid_grant') {
           _retired.add(retirementKey);
+          _coolingUntil.remove(key);
         } else {
-          _coolingUntil[provider] = _clock().add(cooldown);
+          final failedAt = _clock();
+          _pruneCooldowns(failedAt);
+          _coolingUntil[key] = failedAt.add(cooldown);
         }
-        throw error;
+        Error.throwWithStackTrace(error, stack);
       },
     );
-    _inFlight[provider] = done;
-    // The removed future is not returned: whenComplete would wait on it.
-    done.then((_) {}, onError: (Object _) {}).whenComplete(() {
-      _inFlight.remove(provider);
-    });
+    if (!settled) _inFlight[key] = done;
     return done;
   }
 }
