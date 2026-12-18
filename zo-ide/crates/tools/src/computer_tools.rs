@@ -1836,7 +1836,7 @@ fn present_observation(
 // A response loss is not a pre-input refusal. Never echo the command's text
 // or a partial response (which can contain the person's input).
 fn unanswered(reason: String) -> ToolError {
-    Refusal { code: error_code::UNANSWERED.into(), message: reason, delivery: "unverified" }.input_error(Value::Null)
+    Refusal { code: error_code::UNANSWERED.into(), message: reason, delivery: "unverified" }.input_error(&Value::Null)
 }
 
 struct Refusal {
@@ -1847,7 +1847,7 @@ struct Refusal {
 
 impl Refusal {
     // Keep ToolError's refusal prefix for the tally and existing callers.
-    fn input_error(self, step: Value) -> ToolError {
+    fn input_error(self, step: &Value) -> ToolError {
         let (next, advice) = refusal_next(self.delivery);
         let detail = json!({"ran":0, "step":step, "delivery":self.delivery, "next":next});
         let advice = if self.message.contains(advice) { String::new() } else { format!("; {advice}") };
@@ -2577,7 +2577,7 @@ fn run_computer_batch(mut input: ComputerInput, ctx: &ToolContext, road: &Comput
         .unwrap_or_default();
     let ran = reports.iter().filter(|report| report["ok"] == Value::Bool(true)).count();
     if let Some(refused) = refusal(&answer).filter(|_| ran == 0) {
-        return Err(refused.input_error(answer["result"]["refusedAt"].clone()));
+        return Err(refused.input_error(&answer["result"]["refusedAt"]));
     }
     let refused = refusal(&answer).map(|refused| {
         let at = answer.pointer("/result/refusedAt").cloned().unwrap_or(Value::Null);
@@ -3565,7 +3565,7 @@ fn rest_unless_stopped(pause: Duration, stopped: &impl Fn() -> bool) -> bool {
 /// Keep the original turn's stop across a look and a late reply.
 fn check_turn(stop: Option<&runtime::HookAbortSignal>) -> Result<(), ToolError> {
     if stop.is_some_and(runtime::HookAbortSignal::is_aborted) {
-        return Err(Refusal { code: error_code::STOPPED.into(), message: "turn stopped".into(), delivery: NOT_DELIVERED }.input_error(Value::Null));
+        return Err(Refusal { code: error_code::STOPPED.into(), message: "turn stopped".into(), delivery: NOT_DELIVERED }.input_error(&Value::Null));
     }
     Ok(())
 }
@@ -3584,15 +3584,19 @@ fn check_turn(stop: Option<&runtime::HookAbortSignal>) -> Result<(), ToolError> 
 /// document, or one whose identity only one side gave, is named by its word
 /// with the look to take next (t-70459). One read, one press — never a loop.
 fn repick(input: &ComputerInput, refused: Refusal, ctx: &ToolContext, road: &ComputerRoad, stop: Option<&runtime::HookAbortSignal>) -> Result<(Value, Value), ToolError> {
+    // Uncertain input and a person's stop need recovery guidance even for a single action.
+    if refused.delivery != NOT_DELIVERED || matches!(refused.code.as_str(), error_code::STOPPED | error_code::PERSON_TOOK_CONTROL) {
+        return Err(refused.input_error(&json!(1)));
+    }
     let reading = (input.label.is_some() || input.role.is_some()) && input.ocr != Some(true);
     let (Some(app), Some(window_id)) = (input.app.as_deref(), input.window_id) else {
-        return Err(refused.input_error(json!(1)));
+        return Err(refused.into());
     };
-    if !reading || input.action.trim() != ELEMENT_CLICK || refused.code != error_code::ELEMENT_NOT_FOUND || refused.delivery != NOT_DELIVERED {
-        return Err(refused.input_error(json!(1)));
+    if !reading || input.action.trim() != ELEMENT_CLICK || refused.code != error_code::ELEMENT_NOT_FOUND {
+        return Err(refused.into());
     }
     let Some(looked) = ctx.computer_window_look(window_id).filter(|looked| looked.title.as_ref().is_some_and(|title| !title.trim().is_empty())) else {
-        return Err(refused.input_error(json!(1)));
+        return Err(refused.into());
     };
     check_turn(stop)?;
     let lookup = ComputerInput {
@@ -3609,16 +3613,16 @@ fn repick(input: &ComputerInput, refused: Refusal, ctx: &ToolContext, road: &Com
         .and_then(|argv| call_shim(road, &argv, ctx.cwd.as_deref()).ok())
         .filter(|found| refusal(found).is_none() && checked_window(found, Some(window_id)).is_ok())
     else {
-        return Err(refused.input_error(json!(1)));
+        return Err(refused.input_error(&json!(1)));
     };
     let Some(name) = result_app_name(&found["result"]) else {
-        return Err(refused.input_error(json!(1)));
+        return Err(refused.input_error(&json!(1)));
     };
     let bundle = found.pointer("/result/appBundleId").and_then(Value::as_str)
         .or_else(|| found.pointer("/result/app/bundleId").and_then(Value::as_str));
     let same_app = |asked: &str| zerocode_core::computer_use_protocol::identity::matches(asked, name, bundle, None);
     if !same_app(app) || !looked.app.as_deref().is_some_and(same_app) {
-        return Err(refused.input_error(json!(1)));
+        return Err(refused.input_error(&json!(1)));
     }
     let document = window_document(&found);
     let kept = if window_title(&found) != looked.title || (document.is_some() && looked.document.is_some() && document != looked.document) {
@@ -3634,14 +3638,14 @@ fn repick(input: &ComputerInput, refused: Refusal, ctx: &ToolContext, road: &Com
             look["background"] = json!(true);
         }
         let message = format!("{}; {word}: {why} — no other control was chosen; observe it again with {look}", refused.message);
-        return Err(Refusal { message, ..refused }.input_error(json!(1)));
+        return Err(Refusal { message, ..refused }.input_error(&json!(1)));
     }
     let matches = found.pointer("/result/matches").and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
     let more = found.pointer("/result/truncated") != Some(&Value::Bool(false))
         || found.pointer("/result/treeTruncated") == Some(&Value::Bool(true));
     let only = match matches {
         [only] if !more => only,
-        [] => return Err(refused.input_error(json!(1))),
+        [] => return Err(refused.input_error(&json!(1))),
         several => {
             let named = several.iter().map(candidate).collect::<Vec<_>>().join("; ");
             let message = format!(
@@ -3650,17 +3654,17 @@ fn repick(input: &ComputerInput, refused: Refusal, ctx: &ToolContext, road: &Com
                 several.len(),
                 if more { " or more" } else { "" }
             );
-            return Err(Refusal { message, ..refused }.input_error(json!(1)));
+            return Err(Refusal { message, ..refused }.input_error(&json!(1)));
         }
     };
     let argv = argv_for(input)?;
     if !ctx.has_computer_observation(&looked) {
-        return Err(refused.input_error(json!(1)));
+        return Err(refused.input_error(&json!(1)));
     }
     check_turn(stop)?;
     let pressed = call_shim(road, &argv, ctx.cwd.as_deref())?;
     if let Some(refused) = refusal(&pressed) {
-        return Err(refused.input_error(json!(1)));
+        return Err(refused.input_error(&json!(1)));
     }
     super::computer_tally::note(super::computer_tally::REPICKED);
     Ok((pressed, json!({ "label": only.get("label"), "role": only.get("role"), "compared": REPICK_COMPARED_DOCUMENT })))
@@ -4297,13 +4301,16 @@ pub(crate) mod tests {
             if let Some(stopping) = stopping { stopping.join().unwrap(); }
             assert_eq!(received(path), if case == "lost" { "Continue\n" } else { "" });
             assert_eq!(clicks(path), 1, "{case}: {reason}");
+            let detail: Value = serde_json::from_str(reason.lines().last().unwrap()).unwrap();
+            assert_eq!(detail["ran"], 0);
             if matches!(case, "lost" | "uncertain") {
-                let detail: Value = serde_json::from_str(reason.lines().last().unwrap()).unwrap();
-                assert_eq!(detail["ran"], 0);
                 assert_eq!(detail["delivery"], "unverified");
                 assert_eq!(detail["next"], "observe_current_window_only");
                 assert!(reason.contains("only observe the current window"));
                 assert_eq!(calls(path), ["observe", "click"]);
+            } else {
+                assert_eq!(detail["delivery"], NOT_DELIVERED);
+                assert_eq!(detail["next"], "stop");
             }
         }
     }
