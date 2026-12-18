@@ -750,10 +750,21 @@ pub(crate) fn open_run_session(state: &AppState, term: TermId) -> Option<String>
         .and_then(|record| record.session.clone())
 }
 
+/// Unlike a hand-over, an overlay leaves the coordinator's CLI running.
+/// A live worker still needs its input line free for ledger deliveries.
+pub(crate) fn open_run_refusal(term: TermId) -> Option<&'static str> {
+    let Some(workers) = crate::orchestration::seated_live_workers_read() else {
+        return Some("cannot verify whether this is a live worker's pane");
+    };
+    workers
+        .iter()
+        .any(|worker| worker.term == term)
+        .then_some(crate::cmd::wire::WORKER_PANE_STAYS)
+}
+
 /// The session a click on run list row `run` is sent to, or why it is sent
-/// nowhere (t-167212): the pane runs zo, it is no seated worker's or
-/// coordinator's pane (`ledger`), its zo says it takes the click (`session`),
-/// and `run` is a row's id.
+/// nowhere (t-167212): the pane runs zo, it is not a live worker's pane
+/// (`ledger`), its zo takes the click (`session`), and `run` is a row's id.
 pub(crate) fn open_run_route(
     agent: Option<&str>,
     ledger: Option<&str>,
@@ -1011,7 +1022,7 @@ mod tests {
     }
 
     /// A click goes only to a zo pane whose zo says it takes one, never to a
-    /// seated worker's or coordinator's pane, and only with a row's id
+    /// live worker's pane, and only with a row's id
     /// (t-167212). Everything else is sent nowhere.
     #[test]
     fn a_run_list_click_goes_only_to_the_zo_that_takes_it() {

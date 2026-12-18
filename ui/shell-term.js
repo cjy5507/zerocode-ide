@@ -3015,6 +3015,40 @@ function makeTermView(host, pre, caret, owner = { address: () => null }) {
     return marks;
   }
 
+  // Ink, glyph fit and selection can split a link under a stationary pointer.
+  // Track the address and cell, not the lifetime of the span under it.
+  let linkHover = null;
+  function paintLinkHover(node, runs) {
+    const { col, href } = linkHover;
+    let first = runs.findIndex((run) => run.from <= col && col < run.to && run.href === href);
+    if (first < 0) {
+      clearLinkHover();
+      return;
+    }
+    let last = first;
+    while (runs[first - 1]?.href === href) first -= 1;
+    while (runs[last + 1]?.href === href) last += 1;
+    for (let i = 0; i < runs.length; i += 1) {
+      node.childNodes[i].toggleAttribute("data-link-hover", i >= first && i <= last);
+    }
+  }
+
+  function clearLinkHover() {
+    if (!linkHover) return;
+    for (const span of linkHover.node.querySelectorAll("[data-link-hover]")) span.removeAttribute("data-link-hover");
+    linkHover = null;
+  }
+  pre.addEventListener("mouseover", (event) => {
+    clearLinkHover();
+    const href = event.target?.dataset?.href;
+    if (!href) return;
+    const row = rowUnder(event);
+    if (!row) return;
+    linkHover = { node: row.node, col: row.col, href };
+    paintLinkHover(row.node, painted[row.index]);
+  });
+  pre.addEventListener("mouseout", clearLinkHover);
+
   function paintRow(index) {
     const line = rows[index];
     const node = nodes[index];
@@ -3051,6 +3085,7 @@ function makeTermView(host, pre, caret, owner = { address: () => null }) {
         kids[prefix + i].remove();
       }
       painted[index] = runs;
+      if (linkHover?.node === node) paintLinkHover(node, runs);
       return;
     }
 
@@ -3078,6 +3113,7 @@ function makeTermView(host, pre, caret, owner = { address: () => null }) {
     // Whatever the row used to be longer by.
     while (kids.length > runs.length) node.lastChild.remove();
     painted[index] = runs;
+    if (linkHover?.node === node) paintLinkHover(node, runs);
   }
 
   /* Move the nodes whose rows scrolled off down to the bottom, so `nodes[i]`
@@ -3097,6 +3133,7 @@ function makeTermView(host, pre, caret, owner = { address: () => null }) {
    * Moving n elements rather than repainting the screen is the point: a shell
    * printing at speed does this on every frame. */
   function shiftNodes(count) {
+    clearLinkHover();
     // Sound only while the DOM's order still matches the array's: the move is
     // an `appendChild`, which lands at the very END, so a node the same breath
     // added below would be jumped over. The contract says that cannot happen —
@@ -3128,6 +3165,7 @@ function makeTermView(host, pre, caret, owner = { address: () => null }) {
    * still draws `rows[i]` and the exposed top rows are painted in place. The
    * dress memory travels with the nodes for the reason `shiftNodes` gives. */
   function shiftNodesBack(count) {
+    clearLinkHover();
     if (nodes.length > 0 && pre.firstElementChild !== nodes[0]) {
       behindAll = true;
       repaint();
@@ -3427,6 +3465,7 @@ function makeTermView(host, pre, caret, owner = { address: () => null }) {
   }
 
   function reset() {
+    clearLinkHover();
     rows.length = 0;
     logicalLines.clear();
     nodes.forEach((node) => node.remove());

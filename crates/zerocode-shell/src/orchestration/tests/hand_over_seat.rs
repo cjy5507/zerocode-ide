@@ -43,3 +43,39 @@ fn a_pane_the_ledger_seated_a_worker_in_is_refused_and_a_persons_pane_is_not() {
     crate::agent_teams::forget_term(WORKER);
     crate::agent_teams::forget_term(LEADER);
 }
+
+#[test]
+fn pane_open_run_accepts_coordinators_and_ordinary_panes_but_not_live_workers() {
+    use crate::zo_integration_runtime::{open_run_refusal, open_run_route};
+
+    const LEADER: u32 = 296_153;
+    const WORKER: u32 = 296_154;
+    const PERSON: u32 = 296_155;
+    let (_window, _store) = PrivateWindow::boot();
+    let checkout = tempfile::tempdir().expect("the worker's checkout");
+    let host = Restoring::new(checkout.path(), WORKER, (0, test_actor(LEADER)));
+    let (team, _run) = a_run(&host, LEADER, "open-run");
+    let (_task, _worker, term) = a_worker(&host, &team, "--agent claude", None);
+
+    assert_eq!(ledger_pane_refusal(LEADER), Some(COORDINATOR_PANE_STAYS));
+    for row in [
+        "steps-0123456789abcdef",
+        "step-1",
+        "task_6757a1b2_2",
+        "agent-12",
+    ] {
+        let open = |pane| {
+            open_run_route(
+                Some("zo"),
+                open_run_refusal(pane),
+                Some("session".into()),
+                row,
+            )
+        };
+        assert_eq!(open(LEADER), Ok("session".into()), "{row}");
+        assert_eq!(open(PERSON), Ok("session".into()), "{row}");
+        assert_eq!(open(term), Err(WORKER_PANE_STAYS.into()), "{row}");
+    }
+    crate::agent_teams::forget_term(WORKER);
+    crate::agent_teams::forget_term(LEADER);
+}

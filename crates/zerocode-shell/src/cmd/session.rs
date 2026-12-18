@@ -90,7 +90,7 @@ pub(crate) async fn pane_open_run(
     let agent = state.agent_terms().get(&term).copied();
     let session = crate::zo_integration_runtime::open_run_route(
         agent,
-        crate::cmd::wire::ledger_pane_refusal(term),
+        crate::zo_integration_runtime::open_run_refusal(term),
         crate::zo_integration_runtime::open_run_session(&state, term),
         &run,
     )?;

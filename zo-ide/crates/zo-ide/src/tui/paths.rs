@@ -21,7 +21,7 @@ fn display_width(text: &str) -> usize {
 }
 
 /// 한 조각을 **앞에서** 잘라 `…` 를 머리에 붙인다 — 원본 `front_truncate`.
-fn front_truncate(original: &str, allowed_width: usize) -> String {
+pub(super) fn front_truncate(original: &str, allowed_width: usize) -> String {
     if allowed_width == 0 {
         return String::new();
     }

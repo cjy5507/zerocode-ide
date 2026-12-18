@@ -17146,6 +17146,7 @@ body.is-dragging-pane {
  * a URL an agent printed can be reached at all — the whole of the report
  * "orca처럼 url 클릭하면 보여야함". The modifier half stays because ⌘ is
  * what opens a PATH, which no hover can say. */
+.term-link[data-link-hover],
 body.mod-held .term-link,
 .term-link:hover {
   text-decoration-color: currentColor;
