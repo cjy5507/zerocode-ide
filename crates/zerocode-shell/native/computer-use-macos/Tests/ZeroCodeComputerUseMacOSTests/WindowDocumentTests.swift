@@ -60,6 +60,29 @@ final class WindowDocumentTests: XCTestCase {
         }
     }
 
+    func testOnlyLiveFocusOnTheSameEmptyFieldCanReplaceAFocusPress() {
+        let window = Self.window(41, "Search", page: Self.inboxOne)
+        let focused = window.standing(windowBounds: window.windowBounds, focusedElementId: 7, elements: [:])
+        func confirmed(_ index: Int = 7, windowId: Int = 41, page: String? = Self.inboxOne,
+                       value: String? = "", sameElement: Bool = true) -> Bool {
+            focused.confirmsEmptyFocus(index: index, requestedWindow: windowId,
+                liveDocument: WindowDocument.identity(document: nil, webAreaURL: page),
+                value: value, sameElement: sameElement)
+        }
+        XCTAssertTrue(confirmed())
+        XCTAssertFalse(confirmed(8))
+        XCTAssertFalse(confirmed(windowId: 42))
+        XCTAssertFalse(confirmed(page: Self.inboxTwo))
+        XCTAssertFalse(confirmed(page: nil))
+        XCTAssertFalse(confirmed(value: nil))
+        XCTAssertFalse(confirmed(value: "한ㄱ"))
+        XCTAssertFalse(confirmed(sameElement: false))
+        var incomplete = focused
+        incomplete.cutShort = "deadline"
+        XCTAssertFalse(incomplete.confirmsEmptyFocus(index: 7, requestedWindow: 41,
+            liveDocument: focused.document, value: "", sameElement: true))
+    }
+
     func test_a_window_that_names_its_document_is_known_by_it_before_the_page_it_shows() {
         XCTAssertEqual(
             WindowDocument.identity(document: Self.notesInA, webAreaURL: Self.inboxOne), Self.identities[Self.notesInA],

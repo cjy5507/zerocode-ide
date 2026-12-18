@@ -33,7 +33,7 @@ use runtime::ToolExecutionResult;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use zerocode_core::computer_use::{
-    computer_deadline_ms, walk_steps, walk_words, ComputerMethod, BATCH_COMMANDS_FLAG, CLICK_NEXT_KEY, COMPUTER_BATCH_MAX_STEPS,
+    computer_deadline_ms, refusal_delivery, refusal_next, walk_steps, walk_words, ComputerMethod, BATCH_COMMANDS_FLAG, CLICK_NEXT_KEY, COMPUTER_BATCH_MAX_STEPS,
     COMPUTER_BRIDGE_GRACE_MS, COMPUTER_MARKS_ENV, WALK_OVERLAP_FLAG, WALK_REPLAY_FLAG, WALK_RESCUE_FLAG, WALK_STEPS_MAX,
     WATCH_UNTIL, WINDOW_FRAME_FLAG, WINDOW_FRAME_TOLERANCE_POINTS,
 };
@@ -41,7 +41,7 @@ use zerocode_core::agent_browser::{BROWSER_CLI, WORKSPACE_REVISION_FLAG, WORKSPA
 use zerocode_core::jev::{JevMode, GOAL_CHAR_CAP};
 use zerocode_core::surface_execution::SurfaceExecution;
 use zerocode_core::screen_action::GIVE_UP;
-use zerocode_core::computer_use_protocol::error_code;
+use zerocode_core::computer_use_protocol::{error_code, NOT_DELIVERED};
 use zerocode_core::computer_use_protocol::execution::{FOREGROUND, REQUIRES_FOREGROUND};
 use zerocode_core::computer_use_protocol::frame::ShotFrame;
 use zerocode_core::computer_use_protocol::identity::{is_known_browser, AppQuery};
@@ -79,12 +79,11 @@ const MARK_CLICKS: &[&str] = &["left_click", "right_click", "middle_click", "dou
 const ELEMENT_CLICK: &str = "left_click";
 /// What a click re-picked after `element_not_found` compared to hold to the
 /// model's document, as its answer says (t-68358): the title and the
-/// document's identity, or the title alone when the window gives none.
+/// document's identity. A title alone never confirms the document.
 const REPICK_COMPARED_DOCUMENT: &str = "title and document";
-const REPICK_COMPARED_TITLE: &str = "title only";
 /// Why a re-pick kept the window's refusal, by name (t-70459): the window
-/// shows another document than the model's last look at it did, or one of
-/// the two gave the document's identity and the other did not — a web area
+/// shows another document than the model's last look at it did, or at least
+/// one look did not give the document's identity — a web area
 /// that has no address yet — so the document is not confirmed. Both lead
 /// to the same next step: observe the window again.
 const REPICK_DOCUMENT_CHANGED: &str = "document_changed";
@@ -1097,7 +1096,7 @@ fn looked_window(answer: &Value) -> Option<LookedWindow> {
 /// title can stay through a change of document (Finder, Terminal, a web app
 /// with one title per site); the identity does not.
 fn window_document(answer: &Value) -> Option<String> {
-    window_pointers("document").find_map(|pointer| answer.pointer(&pointer)?.as_str().map(str::to_string))
+    window_pointers("document").find_map(|pointer| answer.pointer(&pointer)?.as_str().filter(|id| !id.trim().is_empty()).map(str::to_string))
 }
 
 fn checked_window(answer: &Value, expected: Option<u64>) -> Result<Option<u64>, ToolError> {
@@ -1123,6 +1122,7 @@ fn unverified_action_receipt(action: &str, window_id: Option<u64>, scope_error: 
         "action": action,
         "input_dispatched": true,
         "completion_verified": false,
+        "delivery": "unverified",
         "ran": ran,
         "window_scope": { "verified": false, "requested_window_id": window_id, "reason": scope_error.to_string() },
         "do_not_repeat": true,
@@ -1721,11 +1721,7 @@ fn call_shim(road: &ComputerRoad, argv: &[String], cwd: Option<&Path>) -> Result
     let timed_out = |child: &mut std::process::Child| {
         let _ = child.kill();
         let _ = child.wait();
-        ToolError::Execution(format!(
-            "`{COMPUTER_SHIM} {}` gave no answer within {} s",
-            argv.join(" "),
-            budget.as_secs()
-        ))
+        unanswered(format!("no response within {} s", budget.as_secs()))
     };
     if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
         answered.recv_timeout(budget.saturating_sub(started.elapsed()))
@@ -1744,8 +1740,7 @@ fn call_shim(road: &ComputerRoad, argv: &[String], cwd: Option<&Path>) -> Result
     let stdout = String::from_utf8_lossy(&out_reader.join().unwrap_or_default()).into_owned();
     let stderr = String::from_utf8_lossy(&err_reader.join().unwrap_or_default()).into_owned();
     // The envelope: on stdout when the window answered, on stderr when it
-    // refused (`{"ok":false,"error":{...}}`); anything else is the shim's
-    // own words (no window, no token) and is reported as they are.
+    // refused (`{"ok":false,"error":{...}}`); a missing envelope proves nothing.
     let envelope = zerocode_core::computer_use_protocol::answer_envelope(&stdout, &stderr);
     match envelope {
         Some(mut envelope) => {
@@ -1755,12 +1750,8 @@ fn call_shim(road: &ComputerRoad, argv: &[String], cwd: Option<&Path>) -> Result
             super::computer_tally::receipt(&envelope);
             Ok(envelope)
         },
-        None => Err(ToolError::Execution(format!(
-            "`{COMPUTER_SHIM} {}` answered without an envelope (exit {}): {}",
-            argv.join(" "),
-            status.and_then(|status| status.code()).map_or("?".to_string(), |code| code.to_string()),
-            [stderr.trim(), stdout.trim()].iter().find(|text| !text.is_empty()).unwrap_or(&"(nothing)")
-        ))),
+        None => Err(unanswered(format!("no valid response (exit {})",
+            status.and_then(|status| status.code()).map_or("?".to_string(), |code| code.to_string())))),
     }
 }
 
@@ -1842,10 +1833,26 @@ fn present_observation(
     staged
 }
 
-/// A window's refusal: its code and its words.
+// A response loss is not a pre-input refusal. Never echo the command's text
+// or a partial response (which can contain the person's input).
+fn unanswered(reason: String) -> ToolError {
+    Refusal { code: error_code::UNANSWERED.into(), message: reason, delivery: "unverified" }.input_error(&Value::Null)
+}
+
 struct Refusal {
     code: String,
     message: String,
+    delivery: &'static str,
+}
+
+impl Refusal {
+    // Keep ToolError's refusal prefix for the tally and existing callers.
+    fn input_error(self, step: &Value) -> ToolError {
+        let (next, advice) = refusal_next(self.delivery);
+        let detail = json!({"ran":0, "step":step, "delivery":self.delivery, "next":next});
+        let advice = if self.message.contains(advice) { String::new() } else { format!("; {advice}") };
+        ToolError::Execution(format!("{}: {}{advice}\n{detail}", self.code, self.message))
+    }
 }
 
 impl From<Refusal> for ToolError {
@@ -1874,7 +1881,7 @@ fn refusal(answer: &Value) -> Option<Refusal> {
     (answer.get("ok").and_then(Value::as_bool) != Some(true)).then(|| {
         let code = answer.pointer("/error/code").and_then(Value::as_str).unwrap_or("error").to_string();
         let message = answer.pointer("/error/message").and_then(Value::as_str).unwrap_or("");
-        Refusal { message: refusal_words(&code, message), code }
+        Refusal { message: refusal_words(&code, message), code, delivery: refusal_delivery(answer) }
     })
 }
 
@@ -2559,10 +2566,10 @@ fn run_computer_batch(mut input: ComputerInput, ctx: &ToolContext, road: &Comput
         .collect();
     let first_look = first_look(&steps.iter().collect::<Vec<_>>(), ctx, road)?;
     let frame = ctx.computer_frame().unwrap_or(ShotFrame::UNIT);
-    // A batch the person's pointer or keys held up before its first step is
-    // the same batch once they pause; one that ran a step is not sent again.
-    let asks_again = if steps.iter().all(may_ask_again) { AskAgain::AsSent } else { AskAgain::No };
-    let (answer, stood_by) = call_once_the_person_pauses(road, &with_drive(batch_argv(&steps, frame, look)?), ctx, stop, asks_again, PERSON_BUSY_PAUSE)?;
+    // Even a batch with zero confirmed steps must never be replayed.
+    let argv = with_drive(batch_argv(&steps, frame, look)?);
+    check_turn(stop)?;
+    let answer = call_shim(road, &argv, ctx.cwd.as_deref())?;
     let mut reports = answer
         .pointer("/result/steps")
         .and_then(Value::as_array)
@@ -2570,7 +2577,7 @@ fn run_computer_batch(mut input: ComputerInput, ctx: &ToolContext, road: &Comput
         .unwrap_or_default();
     let ran = reports.iter().filter(|report| report["ok"] == Value::Bool(true)).count();
     if let Some(refused) = refusal(&answer).filter(|_| ran == 0) {
-        return Err(refused.into());
+        return Err(refused.input_error(&answer["result"]["refusedAt"]));
     }
     let refused = refusal(&answer).map(|refused| {
         let at = answer.pointer("/result/refusedAt").cloned().unwrap_or(Value::Null);
@@ -2580,7 +2587,9 @@ fn run_computer_batch(mut input: ComputerInput, ctx: &ToolContext, road: &Comput
             .and_then(|n| n.checked_sub(1))
             .and_then(|at| steps.get(at))
             .map(|step| step.action.trim().to_string());
-        json!({ "step": at, "action": action, "code": refused.code, "message": refused.message })
+        let (next, _) = refusal_next(refused.delivery);
+        json!({ "step": at, "action": action, "code": refused.code, "message": refused.message,
+            "delivery": refused.delivery, "next": next })
     });
     let ran_steps: Vec<&ComputerInput> = steps.iter().take(ran).collect();
     let acted = ran_steps.iter().any(|step| acts(step.action.trim()));
@@ -2607,7 +2616,7 @@ fn run_computer_batch(mut input: ComputerInput, ctx: &ToolContext, road: &Comput
     let settle = explicit_settle.unwrap_or(SETTLE_AFTER_ACT && !already_settled);
     let reports = shown(Value::Array(reports), ctx.computer_frame());
     let looked_after = (LOOK_AFTER_ACT && acted).then(|| look_after(road, ctx, settle, after_target.as_ref()));
-    to_pretty_json(with_stood_by(json!({
+    to_pretty_json(json!({
         "ok": refused.is_none(),
         "action": BATCH_ACTION,
         "ran": ran,
@@ -2616,7 +2625,7 @@ fn run_computer_batch(mut input: ComputerInput, ctx: &ToolContext, road: &Comput
         "steps": reports,
         "first_look": first_look,
         "looked_after": looked_after,
-    }), stood_by))
+    }))
 }
 
 /// What a walk came to, for the model to act on (docs/design/
@@ -3114,6 +3123,7 @@ fn run_computer_inner(input: &Value, ctx: &ToolContext, road: &ComputerRoad) -> 
         return Err(ToolError::InvalidInput(format!("`steps` belongs to `batch`, not `{action}`")));
     }
     if action == WALK_ACTION {
+        check_turn(stop.as_ref())?;
         return run_computer_walk(&input, ctx, road, settle).map(ToolExecutionResult::from);
     }
     // A command the tool cannot spell costs no look.
@@ -3138,7 +3148,10 @@ fn run_computer_inner(input: &Value, ctx: &ToolContext, road: &ComputerRoad) -> 
     let (mut answer, stood_by) = call_once_the_person_pauses(road, &argv, ctx, stop.as_ref(), AskAgain::for_act(&input, under.as_ref()), PERSON_BUSY_PAUSE)?;
     let mut repicked = None;
     if let Some(refused) = refusal(&answer) {
-        let (pressed, picked) = repick(&input, refused, ctx, road)?;
+        if !acts(&action) {
+            return Err(refused.into());
+        }
+        let (pressed, picked) = repick(&input, refused, ctx, road, stop.as_ref())?;
         answer = pressed;
         repicked = Some(picked);
     }
@@ -3301,18 +3314,14 @@ impl StoodBy {
 
 /// Whether the window refused because the person is using the pointer or
 /// the keys this act needs, with nothing done: the one refusal that is over
-/// as soon as they pause. A batch that ran a step before it is not one — the
-/// rest of it is the model's to send.
+/// as soon as they pause. No batch, even one refused at step one, qualifies.
 fn the_person_is_busy(answer: &Value) -> bool {
     let code = answer.pointer("/error/code").and_then(Value::as_str);
-    let nothing_ran = answer.pointer("/result/ran").and_then(Value::as_u64).unwrap_or(0) == 0;
-    // A lone act's refusal says what reached the app. A batch's carries its
-    // code and words only: the step it stopped at says it.
-    let stopped_at = answer.pointer("/result/steps").and_then(Value::as_array).and_then(|steps| steps.last());
-    let mut said = [answer.pointer("/error/delivery"), stopped_at.and_then(|step| step.pointer("/error/delivery"))].into_iter().flatten().peekable();
-    // One that does not say is not taken to have sent nothing.
-    let nothing_sent = said.peek().is_some() && said.all(|delivery| delivery.as_str() == Some(zerocode_core::computer_use_protocol::NOT_DELIVERED));
-    matches!(code, Some(error_code::PERSON_POINTING | error_code::PERSON_TYPING)) && nothing_ran && nothing_sent
+    matches!(code, Some(error_code::PERSON_POINTING | error_code::PERSON_TYPING))
+        && answer.pointer("/result/ran").is_none()
+        && answer.pointer("/result/steps").is_none()
+        && answer.pointer("/error/delivery").and_then(Value::as_str) == Some(NOT_DELIVERED)
+        && refusal_delivery(answer) == NOT_DELIVERED
 }
 
 /// One trip down the shim — and, when the window answers that the person is
@@ -3345,6 +3354,7 @@ fn call_once_the_person_pauses(
     pause: Duration,
 ) -> Result<(Value, Option<StoodBy>), ToolError> {
     let cwd = ctx.cwd.as_deref();
+    check_turn(stop)?;
     let mut answer = call_shim(road, argv, cwd)?;
     if matches!(asks_again, AskAgain::No) || !the_person_is_busy(&answer) {
         return Ok((answer, None));
@@ -3380,7 +3390,7 @@ fn call_once_the_person_pauses(
 /// Whether an act held up by the person's pointer or keys may be asked again
 /// once they pause: only a pointer act the window finds its target for again
 /// on its fresh look — a press or a scroll by an element's number, a mark,
-/// or words — and, in a batch, steps that do not act at all.
+/// or words. A batch never comes through here.
 ///
 /// Not an act at a point as it was sent: the window cannot tell that what is
 /// there changed while the person was on the pointer — a page they
@@ -3552,12 +3562,12 @@ fn rest_unless_stopped(pause: Duration, stopped: &impl Fn() -> bool) -> bool {
     }
 }
 
-/// An answer with how long its call stood by for the person, when it did.
-fn with_stood_by(mut said: Value, stood_by: Option<StoodBy>) -> Value {
-    if let Some(stood_by) = stood_by {
-        said[STOOD_BY_KEY] = stood_by.said();
+/// Keep the original turn's stop across a look and a late reply.
+fn check_turn(stop: Option<&runtime::HookAbortSignal>) -> Result<(), ToolError> {
+    if stop.is_some_and(runtime::HookAbortSignal::is_aborted) {
+        return Err(Refusal { code: error_code::STOPPED.into(), message: "turn stopped".into(), delivery: NOT_DELIVERED }.input_error(&Value::Null));
     }
-    said
+    Ok(())
 }
 
 /// A lone click by reading that the window refused `element_not_found` —
@@ -3565,7 +3575,7 @@ fn with_stood_by(mut said: Value, stood_by: Option<StoodBy>) -> Value {
 /// chooses the control before it presses — on a page that moved on (t-66760
 /// b1): the same window is read again for the same words and, while it shows
 /// the document the model's last look at it showed — the same title, and the
-/// same identity when the window gives one (t-68358) — and one control reads
+/// same confirmed identity — and one control reads
 /// them, the click is pressed once more by those words: the helper chooses
 /// the control again on the press's own tree and refuses none or several, so
 /// a tree that moved after the read is never pressed by the read's index. No
@@ -3573,7 +3583,11 @@ fn with_stood_by(mut said: Value, stood_by: Option<StoodBy>) -> Value {
 /// stands, with the candidates named when there are several. Another
 /// document, or one whose identity only one side gave, is named by its word
 /// with the look to take next (t-70459). One read, one press — never a loop.
-fn repick(input: &ComputerInput, refused: Refusal, ctx: &ToolContext, road: &ComputerRoad) -> Result<(Value, Value), ToolError> {
+fn repick(input: &ComputerInput, refused: Refusal, ctx: &ToolContext, road: &ComputerRoad, stop: Option<&runtime::HookAbortSignal>) -> Result<(Value, Value), ToolError> {
+    // Uncertain input and a person's stop need recovery guidance even for a single action.
+    if refused.delivery != NOT_DELIVERED || matches!(refused.code.as_str(), error_code::STOPPED | error_code::PERSON_TOOK_CONTROL) {
+        return Err(refused.input_error(&json!(1)));
+    }
     let reading = (input.label.is_some() || input.role.is_some()) && input.ocr != Some(true);
     let (Some(app), Some(window_id)) = (input.app.as_deref(), input.window_id) else {
         return Err(refused.into());
@@ -3581,9 +3595,10 @@ fn repick(input: &ComputerInput, refused: Refusal, ctx: &ToolContext, road: &Com
     if !reading || input.action.trim() != ELEMENT_CLICK || refused.code != error_code::ELEMENT_NOT_FOUND {
         return Err(refused.into());
     }
-    let Some(looked) = ctx.computer_window_look(window_id).filter(|looked| looked.title.is_some()) else {
+    let Some(looked) = ctx.computer_window_look(window_id).filter(|looked| looked.title.as_ref().is_some_and(|title| !title.trim().is_empty())) else {
         return Err(refused.into());
     };
+    check_turn(stop)?;
     let lookup = ComputerInput {
         action: "find".into(),
         app: Some(app.to_string()),
@@ -3598,13 +3613,22 @@ fn repick(input: &ComputerInput, refused: Refusal, ctx: &ToolContext, road: &Com
         .and_then(|argv| call_shim(road, &argv, ctx.cwd.as_deref()).ok())
         .filter(|found| refusal(found).is_none() && checked_window(found, Some(window_id)).is_ok())
     else {
-        return Err(refused.into());
+        return Err(refused.input_error(&json!(1)));
     };
+    let Some(name) = result_app_name(&found["result"]) else {
+        return Err(refused.input_error(&json!(1)));
+    };
+    let bundle = found.pointer("/result/appBundleId").and_then(Value::as_str)
+        .or_else(|| found.pointer("/result/app/bundleId").and_then(Value::as_str));
+    let same_app = |asked: &str| zerocode_core::computer_use_protocol::identity::matches(asked, name, bundle, None);
+    if !same_app(app) || !looked.app.as_deref().is_some_and(same_app) {
+        return Err(refused.input_error(&json!(1)));
+    }
     let document = window_document(&found);
     let kept = if window_title(&found) != looked.title || (document.is_some() && looked.document.is_some() && document != looked.document) {
         Some((REPICK_DOCUMENT_CHANGED, "the window's document changed since your last look at it"))
-    } else if document.is_some() != looked.document.is_some() {
-        Some((REPICK_DOCUMENT_UNCONFIRMED, "only one of your last look at the window and this read of it gave the document's identity, so it is not confirmed"))
+    } else if document.is_none() || looked.document.is_none() {
+        Some((REPICK_DOCUMENT_UNCONFIRMED, "the document's identity was not confirmed by both looks"))
     } else {
         None
     };
@@ -3613,32 +3637,37 @@ fn repick(input: &ComputerInput, refused: Refusal, ctx: &ToolContext, road: &Com
         if input.background == Some(true) {
             look["background"] = json!(true);
         }
-        let message = format!("{}; {word}: {why} — no other control was chosen; observe it again with {look}, then send the click again", refused.message);
-        return Err(Refusal { message, ..refused }.into());
+        let message = format!("{}; {word}: {why} — no other control was chosen; observe it again with {look}", refused.message);
+        return Err(Refusal { message, ..refused }.input_error(&json!(1)));
     }
     let matches = found.pointer("/result/matches").and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
-    let more = found.pointer("/result/truncated") == Some(&Value::Bool(true));
+    let more = found.pointer("/result/truncated") != Some(&Value::Bool(false))
+        || found.pointer("/result/treeTruncated") == Some(&Value::Bool(true));
     let only = match matches {
         [only] if !more => only,
-        [] => return Err(refused.into()),
+        [] => return Err(refused.input_error(&json!(1))),
         several => {
             let named = several.iter().map(candidate).collect::<Vec<_>>().join("; ");
             let message = format!(
-                "{}; {}{} controls read these words in the window now: {named} — add role or label, or press one by element_index",
+                "{}; {}{} controls read these words in the window now: {named} — narrow the role or label",
                 refused.message,
                 several.len(),
                 if more { " or more" } else { "" }
             );
-            return Err(Refusal { message, ..refused }.into());
+            return Err(Refusal { message, ..refused }.input_error(&json!(1)));
         }
     };
-    let pressed = call_shim(road, &argv_for(input)?, ctx.cwd.as_deref())?;
+    let argv = argv_for(input)?;
+    if !ctx.has_computer_observation(&looked) {
+        return Err(refused.input_error(&json!(1)));
+    }
+    check_turn(stop)?;
+    let pressed = call_shim(road, &argv, ctx.cwd.as_deref())?;
     if let Some(refused) = refusal(&pressed) {
-        return Err(refused.into());
+        return Err(refused.input_error(&json!(1)));
     }
     super::computer_tally::note(super::computer_tally::REPICKED);
-    let compared = if looked.document.is_some() { REPICK_COMPARED_DOCUMENT } else { REPICK_COMPARED_TITLE };
-    Ok((pressed, json!({ "label": only.get("label"), "role": only.get("role"), "compared": compared })))
+    Ok((pressed, json!({ "label": only.get("label"), "role": only.get("role"), "compared": REPICK_COMPARED_DOCUMENT })))
 }
 
 /// A control a read found, as a refusal names it: `12 AXButton «Save»`.
@@ -4043,7 +4072,7 @@ pub(crate) mod tests {
     /// `title` and the controls that read the words.
     #[cfg(unix)]
     pub(crate) fn photo_found(title: &str, matches: &Value) -> Value {
-        json!({"source":"accessibility","snapshotId":"fixture-snapshot-2","app":"Fixture",
+        json!({"source":"accessibility","snapshotId":"fixture-snapshot-2","app":"Fixture","appBundleId":PHOTO_APP,
             "window":{"id":PHOTO_WINDOW,"title":title},"matches":matches,"truncated":false})
     }
 
@@ -4060,6 +4089,12 @@ pub(crate) mod tests {
     /// of the same window answers `found`.
     #[cfg(unix)]
     pub(crate) fn photo_scene(dir: &Path, ctx: &ToolContext, road: &ComputerRoad, found: &Value) -> Result<String, ToolError> {
+        std::fs::write(dir.join("window-document"), PHOTO_DOCUMENT).unwrap();
+        photo_scene_as_seen(dir, ctx, road, &of_document(found.clone(), PHOTO_DOCUMENT))
+    }
+
+    #[cfg(unix)]
+    fn photo_scene_as_seen(dir: &Path, ctx: &ToolContext, road: &ComputerRoad, found: &Value) -> Result<String, ToolError> {
         std::fs::write(dir.join("window-title"), PHOTO_TITLE).unwrap();
         run_computer(&json!({"action":"observe","app":PHOTO_APP,"window_id":PHOTO_WINDOW}), ctx, road).expect("the model's look at the window");
         refuse_the_first_click(dir, "element_not_found", "no control in Fixture's window reads --role AXButton --label «Continue»; look with --marks, or find");
@@ -4101,8 +4136,7 @@ pub(crate) mod tests {
     /// Photo scene (a), t-66760 b1: the same document, one control that
     /// reads the words — pressed once, by those words (t-68358), in the
     /// same window and the same background; the answer says it was
-    /// re-picked, which control, and that only the title was compared: the
-    /// fixture's window gives no document identity.
+    /// re-picked and which control and document it compared.
     #[cfg(unix)]
     #[test]
     fn the_photo_scene_click_is_repicked_once_on_the_same_document() {
@@ -4114,8 +4148,7 @@ pub(crate) mod tests {
         let answer: Value = serde_json::from_str(&answer.unwrap()).unwrap();
         assert_eq!(
             answer["repicked"],
-            json!({"label":"Continue","role":"AXButton","compared":"title only"}),
-            "photo scene (a): the answer says it re-picked, which control, and that only the title was compared"
+            json!({"label":"Continue","role":"AXButton","compared":"title and document"})
         );
         assert_eq!(calls(dir.path()), ["observe", "click", "find", "click", "observe"], "photo scene (a): one read of the window, one press, one look after");
         let window = PHOTO_WINDOW.to_string();
@@ -4172,7 +4205,7 @@ pub(crate) mod tests {
     #[cfg(unix)]
     #[test]
     fn a_repick_whose_title_stayed_but_whose_document_changed_is_refused() {
-        for (looked, read) in [(Some(PHOTO_DOCUMENT), Some("fixture-document-b")), (Some(PHOTO_DOCUMENT), None), (None, Some(PHOTO_DOCUMENT))] {
+        for (looked, read) in [(Some(PHOTO_DOCUMENT), Some("fixture-document-b")), (Some(PHOTO_DOCUMENT), None), (None, Some(PHOTO_DOCUMENT)), (None, None)] {
             let word = if looked.is_some() && read.is_some() { "document_changed" } else { "document_unconfirmed" };
             let dir = tempfile::tempdir().unwrap();
             let (road, _) = fake_shim(dir.path());
@@ -4184,12 +4217,101 @@ pub(crate) mod tests {
             if let Some(read) = read {
                 found = of_document(found, read);
             }
-            let answer = photo_scene(dir.path(), &ctx, &road, &found);
+            let answer = photo_scene_as_seen(dir.path(), &ctx, &road, &found);
             assert!(
                 answer.as_ref().is_err_and(|error| error.to_string().contains(&format!("; {word}: "))),
                 "photo scene (d), {looked:?} → {read:?}: the same title on another or an unconfirmed document keeps the refusal, named {word}: {answer:?}"
             );
             assert_eq!(clicks(dir.path()), 1, "photo scene (d), {looked:?} → {read:?}: nothing pressed on another document");
+            assert!(received(dir.path()).is_empty());
+        }
+    }
+
+    #[cfg(unix)]
+    fn received(dir: &Path) -> String {
+        std::fs::read_to_string(dir.join("received")).unwrap_or_default()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn receiver_gets_only_the_unique_semantic_replacement() {
+        for (count, truncated, app, expected) in [
+            (0, false, PHOTO_APP, false), (1, false, PHOTO_APP, true), (2, false, PHOTO_APP, false),
+            (1, true, PHOTO_APP, false), (1, false, "Other", false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (road, _) = fake_shim(dir.path());
+            let ctx = crate::tests::tool_context_outside_cwd_windows();
+            let mut found = photo_found(PHOTO_TITLE, &json!((7..7 + count).map(continue_button).collect::<Vec<_>>()));
+            found["truncated"] = json!(truncated);
+            found["appBundleId"] = json!(app);
+            let answer = photo_scene(dir.path(), &ctx, &road, &found);
+            assert_eq!(answer.is_ok(), expected, "{found}: {answer:?}");
+            assert_eq!(received(dir.path()), if expected { "Continue\n" } else { "" });
+            assert_eq!(clicks(dir.path()), 1 + usize::from(expected));
+            if count > 1 || truncated {
+                let reason = refused_with(answer);
+                for index in 7..7 + count {
+                    assert!(reason.contains(&format!("{index} AXButton «Continue»")), "{reason}");
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn receiver_gets_no_more_input_after_a_lost_reply_or_takeover() {
+        for case in ["lost", "uncertain", "takeover", "late-find"] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path();
+            let (road, _) = fake_shim(path);
+            let ctx = crate::tests::tool_context_outside_cwd_windows();
+            let found = of_document(photo_found(PHOTO_TITLE, &json!([continue_button(7)])), PHOTO_DOCUMENT);
+            std::fs::write(path.join("window-title"), PHOTO_TITLE).unwrap();
+            std::fs::write(path.join("window-document"), PHOTO_DOCUMENT).unwrap();
+            std::fs::write(path.join("reply-find"), json!({"ok":true,"result":found}).to_string()).unwrap();
+            run_computer(&json!({"action":"observe","app":PHOTO_APP,"window_id":PHOTO_WINDOW}), &ctx, &road).unwrap();
+            let stop = runtime::HookAbortSignal::new();
+            ctx.set_turn_stop(Some(stop.clone()));
+            let mut stopping = None;
+            match case {
+                "lost" => std::fs::write(path.join("drop-click"), "").unwrap(),
+                "uncertain" => std::fs::write(path.join("reply-click.1"), json!({"ok":false,
+                    "error":{"code":"element_not_found","delivery":"uncertain"}}).to_string()).unwrap(),
+                "takeover" => refuse_the_first_click(path, error_code::PERSON_TOOK_CONTROL, "control taken"),
+                _ => {
+                    refuse_the_first_click(path, error_code::ELEMENT_NOT_FOUND, "field replaced");
+                    let hold = path.join("hold-find");
+                    std::fs::write(&hold, "").unwrap();
+                    let pending = path.join("find-pending");
+                    let next_turn = ctx.clone();
+                    stopping = Some(std::thread::spawn(move || {
+                        let start = Instant::now();
+                        while !pending.exists() {
+                            assert!(start.elapsed() < Duration::from_secs(10), "no fresh find");
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        stop.abort();
+                        next_turn.set_turn_stop(Some(runtime::HookAbortSignal::new()));
+                        std::fs::remove_file(hold).unwrap();
+                    }));
+                }
+            }
+            let reason = refused_with(run_computer(&photo_click(), &ctx, &road));
+            if let Some(stopping) = stopping { stopping.join().unwrap(); }
+            assert_eq!(received(path), if case == "lost" { "Continue\n" } else { "" });
+            assert_eq!(clicks(path), 1, "{case}: {reason}");
+            let detail: Value = serde_json::from_str(reason.lines().last().unwrap()).unwrap();
+            assert_eq!(detail["ran"], 0);
+            if matches!(case, "lost" | "uncertain") {
+                assert_eq!(detail["delivery"], "unverified");
+                assert_eq!(detail["next"], "observe_current_window_only");
+                assert!(reason.contains("only observe the current window"));
+                assert_eq!(calls(path), ["observe", "click"]);
+            } else {
+                assert_eq!(detail["delivery"], NOT_DELIVERED);
+                assert_eq!(detail["next"], "stop");
+            }
         }
     }
 
@@ -5819,9 +5941,13 @@ echo "$verb" >> '@DIR@/calls'
 asked="$(grep -cx "$verb" '@DIR@/calls')"
 for word in "$@"; do printf '%s\n' "$word"; done > '@DIR@/argv-'"$verb"'.'"$asked"
 window=''
+label=''
+count=1
 previous=''
 for word in "$@"; do
   [ "$previous" = --window-id ] && window="$word"
+  [ "$previous" = --label ] && label="$word"
+  [ "$previous" = --click-count ] && count="$word"
   previous="$word"
 done
 [ -f '@DIR@/forced-window' ] && window="$(cat '@DIR@/forced-window')"
@@ -5832,8 +5958,19 @@ title=''
 target=''
 [ -n "$window" ] && target=',"window":{"id":'"$window""$title"'},"fixture":"unrelated-window-fixture"'
 [ -f '@DIR@/delay-'"$verb"'.'"$asked" ] && sleep "$(cat '@DIR@/delay-'"$verb"'.'"$asked")"
+if [ "$verb" = find ] && [ -f '@DIR@/hold-find' ]; then
+  touch '@DIR@/find-pending'
+  while [ -f '@DIR@/hold-find' ]; do sleep 0.01; done
+fi
 [ -f '@DIR@/reply-'"$verb"'.'"$asked" ] && { cat '@DIR@/reply-'"$verb"'.'"$asked"; echo; exit 0; }
 [ -f '@DIR@/reply-'"$verb" ] && { cat '@DIR@/reply-'"$verb"; echo; exit 0; }
+if [ "$verb" = click ]; then
+  while [ "$count" -gt 0 ]; do
+    printf '%s\n' "$label" >> '@DIR@/received'
+    count=$((count - 1))
+  done
+  [ -f '@DIR@/drop-click' ] && exit 1
+fi
 [ "$verb" = batch ] && { printf '%s' "$3" > '@DIR@/batch-commands'; cat '@DIR@/batch'; echo; exit 0; }
 [ "$verb" = wait-for ] && [ -f '@DIR@/wait-for' ] && { for word in "$@"; do printf '%s\n' "$word"; done > '@DIR@/wait-for-argv'; cat '@DIR@/wait-for'; echo; exit 0; }
 [ "$verb" = list-all-windows ] && [ -f '@DIR@/list-all-windows' ] && { cat '@DIR@/list-all-windows'; echo; exit 0; }
@@ -6105,6 +6242,8 @@ printf '%s
         assert_eq!(answer["ok"], false);
         assert_eq!(answer["ran"], 1);
         assert_eq!(answer["refused"]["code"], "stopped");
+        assert_eq!(answer["refused"]["delivery"], NOT_DELIVERED);
+        assert_eq!(answer["refused"]["next"], "stop");
         assert_eq!(calls(dir.path()), ["batch", "observe"]);
         assert!(!answer["looked_after"]["screen"]["said"].as_str().unwrap().contains("--settle"));
         assert!(batch_argv(&[input(json!({ "action": "key", "text": "a", "settle": false }))], ShotFrame::UNIT, None).is_err());
@@ -6348,6 +6487,17 @@ printf '%s
         assert_eq!(answer["refused"]["action"], "left_click");
         assert_eq!(answer["refused"]["code"], "confirmation_refused");
         assert!(answer["looked_after"].is_object(), "what ran changed the screen: {answer}");
+
+        let failure = zerocode_core::computer_use::batch_answer(vec![
+            json!({"n":1,"verb":"key","ok":true,"result":{}}),
+            json!({"n":2,"verb":"key","ok":false,"error":{"code":"timeout","message":"response lost"}}),
+        ], 3, 9, false);
+        std::fs::write(dir.path().join("batch"), failure.to_string()).unwrap();
+        let answer: Value = serde_json::from_str(&run_computer(&json!({"action":"batch","steps":three}), &ctx, &road).unwrap()).unwrap();
+        assert_eq!(answer["ran"], 1);
+        assert_eq!(answer["refused"]["step"], 2);
+        assert_eq!(answer["refused"]["delivery"], "unverified");
+        assert_eq!(answer["refused"]["next"], "observe_current_window_only");
 
         std::fs::write(dir.path().join("batch"), r#"{"ok":false,"error":{"code":"stopped","message":"the operator is stopped"},"result":{"ran":0,"of":3,"steps":[]}}"#).unwrap();
         let error = run_computer(&json!({ "action": "batch", "steps": three }), &ctx, &road).expect_err("refused whole");
@@ -7796,7 +7946,7 @@ printf '%s
         let ctx = crate::tests::tool_context_outside_cwd_windows();
         refuse_the_first_click(dir.path(), PERSON_ASKED, "the person is answering a question; nothing was done.");
         let refused = refused_with(run_computer(&json!({"action": "left_click", "app": "Fixture", "label": "Continue", "ocr": true, "foreground": true}), &ctx, &road));
-        assert_eq!(refused, format!("{PERSON_ASKED}: the person is answering a question; nothing was done. Do not retry it on your own: stop and tell the person."));
+        assert!(refused.starts_with(&format!("{PERSON_ASKED}: the person is answering a question; nothing was done. Do not retry it on your own: stop and tell the person.")));
         assert_eq!(calls(dir.path()), ["click"]);
     }
 
@@ -7831,9 +7981,8 @@ printf '%s
         // about going round it; what it quotes from the screen stays.
         refuse_the_first_click(dir.path(), "element_not_found", "no control reads --role AXButton --label «--foreground»; send it with --foreground");
         let refused = refused_with(run_computer(&click, &ctx, &road));
-        assert_eq!(
-            refused,
-            format!("element_not_found: no control reads role AXButton label «--foreground»; send it with foreground: true. {NOT_ON_YOUR_OWN}"),
+        assert!(
+            refused.starts_with(&format!("element_not_found: no control reads role AXButton label «--foreground»; send it with foreground: true. {NOT_ON_YOUR_OWN}")),
             "whatever refusal sends the model to the desktop names the condition"
         );
     }
@@ -8377,7 +8526,8 @@ printf '%s
             answer
         };
         assert!(the_person_is_busy(&refusal(error_code::PERSON_POINTING, Some(NOT_DELIVERED), None)));
-        assert!(the_person_is_busy(&refusal(error_code::PERSON_TYPING, Some(NOT_DELIVERED), Some(0))));
+        assert!(!the_person_is_busy(&refusal(error_code::PERSON_TYPING, Some(NOT_DELIVERED), Some(0))));
+        assert!(the_person_is_busy(&refusal(error_code::PERSON_TYPING, Some(NOT_DELIVERED), None)));
         assert!(!the_person_is_busy(&refusal(error_code::PERSON_TYPING, None, Some(0))), "one that does not say what reached the app is not asked again");
         assert!(!the_person_is_busy(&refusal(error_code::PERSON_POINTING, None, None)), "nor a lone act's");
         assert!(!the_person_is_busy(&refusal(error_code::PERSON_POINTING, Some(DELIVERY_UNCERTAIN), None)), "it may have landed");
@@ -8392,15 +8542,14 @@ printf '%s
                 "result": {"ran": 0, "of": 2, "refusedAt": 1, "steps": [
                     {"n": 1, "verb": "click", "ok": false, "error": {"code": error_code::PERSON_POINTING, "message": "words", "delivery": delivery}}]}})
         };
-        assert!(the_person_is_busy(&batch(NOT_DELIVERED)));
+        assert!(!the_person_is_busy(&batch(NOT_DELIVERED)));
         assert!(!the_person_is_busy(&batch(DELIVERY_UNCERTAIN)), "the step it stopped at may have landed");
     }
 
-    /// A batch the person's pointer held up before its first step is sent
-    /// again once they pause; one that ran a step is answered as it stands.
+    /// No automatic replay, even for a pre-input refusal of the first step.
     #[cfg(unix)]
     #[test]
-    fn a_batch_held_up_before_its_first_step_is_sent_again_and_one_that_ran_a_step_is_not() {
+    fn a_batch_is_not_replayed_before_or_after_its_first_confirmed_step() {
         let steps = json!([{"action": "left_click", "app": "Fixture", "label": "Continue", "ocr": true, "foreground": true}, {"action": "left_click", "app": "Fixture", "label": "Done", "ocr": true, "foreground": true}]);
         // As `batch_answer` writes it: the batch's refusal is a code and words,
         // and the step it stopped at carries what the window said of it.
@@ -8419,9 +8568,9 @@ printf '%s
         let (road, _) = fake_shim(dir.path());
         let ctx = crate::tests::tool_context_outside_cwd_windows();
         std::fs::write(dir.path().join("reply-batch.1"), held_up(0)).unwrap();
-        let said: Value = serde_json::from_str(&run_computer(&json!({"action": "batch", "steps": steps}), &ctx, &road).expect("the batch goes at the second asking")).unwrap();
-        assert_eq!(said[STOOD_BY_KEY]["asked_again"], 1, "a batch's answer says it stood by, as a lone act's does: {said}");
-        assert_eq!(batches_asked(dir.path()), 2, "{:?}", calls(dir.path()));
+        let said = refused_with(run_computer(&json!({"action": "batch", "steps": steps}), &ctx, &road));
+        assert!(said.contains(NOT_DELIVERED), "{said}");
+        assert_eq!(batches_asked(dir.path()), 1, "{:?}", calls(dir.path()));
 
         let dir = tempfile::tempdir().unwrap();
         let (road, _) = fake_shim(dir.path());
@@ -8465,8 +8614,12 @@ printf '%s
             if let Some(stopping) = stopping {
                 stopping.join().unwrap();
             }
-            assert!(refused.starts_with(&format!("{}:", error_code::PERSON_POINTING)), "{stop_after:?}: {refused}");
-            assert_eq!(clicks_asked(dir.path()), 1, "{stop_after:?}: the stopped turn's press is not sent again: {:?}", calls(dir.path()));
+            if refused.starts_with("stopped:") {
+                assert_eq!(clicks_asked(dir.path()), 0);
+            } else {
+                assert!(stop_after.is_some() && refused.starts_with(&format!("{}:", error_code::PERSON_POINTING)), "{stop_after:?}: {refused}");
+                assert_eq!(clicks_asked(dir.path()), 1);
+            }
         }
         // A turn nobody stopped asks again as before.
         let dir = tempfile::tempdir().unwrap();
@@ -8546,8 +8699,7 @@ printf '%s
         assert!(!may_ask_again(&input(json!({"action": "left_click", "app": "Fixture", "label": "Pay", "ocr": true, "confirming": "payment"}))));
     }
 
-    /// A batch is asked again only when every step finds its target again:
-    /// one that types or sends a key goes back to the model as it was refused.
+    /// A batch that types or sends a key goes back to the model as refused.
     #[cfg(unix)]
     #[test]
     fn a_batch_that_sends_keys_is_not_asked_again() {

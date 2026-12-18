@@ -20,6 +20,7 @@ public enum SmoothPointerPath {
     public static func points(from start: Point, to end: Point, steps: Int) -> [Point] {
         let count = max(1, steps)
         return (1...count).map { step in
+            if step == count { return end }
             let e = share(step: step, of: count)
             return Point(x: start.x + (end.x - start.x) * e, y: start.y + (end.y - start.y) * e)
         }

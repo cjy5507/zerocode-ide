@@ -1066,6 +1066,35 @@ impl<W: Write> Painter<W> {
     // 히스토리 삽입
     // ------------------------------------------------------------------
 
+    /// An unchanged tool summary or answer can enter history where it stands.
+    /// Clearing it on shrink and then writing it back flashes a blank row on
+    /// terminals that ignore synchronized output. Only the exact live prefix
+    /// qualifies: anything that needs wrapping or scrolling goes through insertion.
+    pub(super) fn commit_visible(&mut self, lines: &[Line]) -> bool {
+        let Some(lift) = &mut self.lift else { return false };
+        let Ok(count) = u16::try_from(lines.len()) else { return false };
+        if count == 0 || count > lift.upper || count >= self.height || self.gap != 0
+            || self.popup.is_some() || self.theme_revision != super::theme::revision()
+        {
+            return false;
+        }
+        let top = usize::from(self.top);
+        let mut writer = StyleWriter::new();
+        for (i, line) in lines.iter().enumerate() {
+            let width = line.measure.map_or(self.cols, |measure| self.cols.min(measure));
+            if line.width() > usize::from(width) { return false; }
+            self.trial.clear();
+            Self::viewport_payload(self.color, line, &mut writer, &mut self.trial);
+            if self.rendered[top + i].payload != self.trial { return false; }
+        }
+        lift.upper -= count;
+        self.top += count;
+        self.height -= count;
+        self.known_above += count;
+        self.remember_history(lines);
+        true
+    }
+
     /// 완성된 줄들을 뷰포트 **위**에 넣는다 — 띠를 위에서부터 채우고, 띠가
     /// 다 차야 스크롤백으로 민다.
     pub fn insert_history(&mut self, lines: &[Line]) {
@@ -1158,6 +1187,19 @@ impl<W: Write> Painter<W> {
             self.reached = true;
         }
         self.frame.push_str(SCROLL_REGION_RESET);
+        self.remember_history(lines);
+        // 머리 위는 히스토리가 썼거나 위쪽 스크롤 영역이 통째로 밀어 올렸다 —
+        // 뷰포트가 그리는 자리는 아니지만 캐시가 화면 전체를 담으므로 낡은
+        // 값을 남기지 않는다.
+        for row in self.rendered.iter_mut().take(self.top as usize) {
+            *row = Self::unknown_row();
+        }
+        // The rows the ring can vouch for, directly above the band: at most
+        // every row from the top of the screen down to it.
+        self.known_above = self.known_above.min(self.top - self.gap);
+    }
+
+    fn remember_history(&mut self, lines: &[Line]) {
         // The ring keeps the LINE a row came from, once, not the rows cut
         // from it for this width — that is what lets a resize rebuild the
         // rows above the head at the new width instead of reprinting rows
@@ -1182,15 +1224,6 @@ impl<W: Write> Painter<W> {
             }
             self.history_tail.push_back(kept);
         }
-        // 머리 위는 히스토리가 썼거나 위쪽 스크롤 영역이 통째로 밀어 올렸다 —
-        // 뷰포트가 그리는 자리는 아니지만 캐시가 화면 전체를 담으므로 낡은
-        // 값을 남기지 않는다.
-        for row in self.rendered.iter_mut().take(self.top as usize) {
-            *row = Self::unknown_row();
-        }
-        // The rows the ring can vouch for, directly above the band: at most
-        // every row from the top of the screen down to it.
-        self.known_above = self.known_above.min(self.top - self.gap);
     }
 
     /// 히스토리 한 행 — 중간 `String` 할당 없이 프레임 버퍼에 직접 쓴다.
@@ -1285,6 +1318,16 @@ impl<W: Write> Painter<W> {
     // 뷰포트
     // ------------------------------------------------------------------
 
+    fn viewport_payload(color: bool, line: &Line, writer: &mut StyleWriter, payload: &mut String) {
+        payload.push_str("\u{1b}[0m\u{1b}[K");
+        if color {
+            super::ansi::write_spans_with(line, writer, payload);
+        } else {
+            write_plain(line, payload);
+        }
+        payload.push_str(RESET);
+    }
+
     /// 뷰포트를 그린다. `rows` 길이는 [`Painter::set_height`] 로 맞춰 둔 높이여야
     /// 한다 — 넘치면 잘리고 모자라면 빈 줄로 채운다.
     ///
@@ -1315,13 +1358,7 @@ impl<W: Write> Painter<W> {
                 payload.push_str(BLANK_PAYLOAD);
                 continue;
             };
-            payload.push_str("\u{1b}[0m\u{1b}[K");
-            if self.color {
-                super::ansi::write_spans_with(line, &mut writer, payload);
-            } else {
-                write_plain(line, payload);
-            }
-            payload.push_str(RESET);
+            Self::viewport_payload(self.color, line, &mut writer, payload);
         }
         // 이 호출에서 `ESC[0m` 이 나갔는가 — 처음 칸을 쓰는 바이트 앞에 한 번 둔다.
         // 밖에서 누가 스타일을 켜 둔 채 두었더라도 고쳐 주는 보험이다.
@@ -1657,6 +1694,8 @@ fn fit_to(line: &Line, width: usize) -> Line {
         .iter()
         .enumerate()
         .filter_map(|(index, span)| {
+            // A disclosure's unlinked indent is part of its lead, not filler.
+            if line.keeps_lead && index == 0 { return None; }
             let glyph = span.text.chars().next()?;
             let repeated = matches!(glyph, ' ' | '─') && span.text.chars().all(|ch| ch == glyph);
             (repeated && span.width() >= 2).then_some((index, glyph, span.width()))
@@ -2069,6 +2108,30 @@ mod tests {
     }
 
     #[test]
+    fn committing_a_visible_preview_writes_nothing_and_survives_resize() {
+        let mut painter = painter(24, 1);
+        painter.set_height(3);
+        painter.insert_history(&lines(["▸ Ran 2 commands"]));
+        painter.set_lifted_height(2, 5);
+        painter.paint(&lines(["", "Answer", "composer", "footer", "keys"]));
+        painter.end(None);
+        painter.out.clear();
+
+        assert!(!painter.commit_visible(&lines(["", "Changed"])));
+        assert!(painter.commit_visible(&lines(["", "Answer"])));
+        painter.set_lifted_height(0, 3);
+        painter.paint(&lines(COMPOSER));
+        painter.end(None);
+        assert!(painter.out.is_empty(), "an unchanged commit emitted a frame");
+
+        painter.resize(32, 24);
+        let rebuilt = painter.take_frame();
+        assert_eq!(rebuilt.matches("Ran 2 commands").count(), 1);
+        assert_eq!(rebuilt.matches("Answer").count(), 1);
+        assert!(!rebuilt.contains("Changed"));
+    }
+
+    #[test]
     fn unchanged_viewport_rows_are_not_repainted() {
         let mut painter = painter(24, 10);
         painter.set_height(2);
@@ -2369,6 +2432,11 @@ mod tests {
         let mut done = Line::new(vec![Span::raw("Done in 5s · verified by a long check")]);
         done.fill = true;
         assert_eq!(super::fit_to(&done, 20).plain(), "Done in 5s · verifi…");
+        // A folded row keeps its two unlinked columns even after a resize.
+        let mut folded = Line::new(vec![Span::dim("  "), Span::dim("▸ Ran 2 commands")]);
+        folded.fill = true;
+        folded.keeps_lead = true;
+        assert_eq!(super::fit_to(&folded, 10).plain(), "  ▸ Ran 2…");
     }
 
     /// The head is on the floor from its first frame, so the DSR/size

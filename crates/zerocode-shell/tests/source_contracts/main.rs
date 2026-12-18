@@ -3545,7 +3545,7 @@ mod tests {
         // The dress, as the properties the stylesheet reads.
         let dress = block_after(
             source,
-            "function wideDressVars(size, stretch, spread, rise, drop, blank) {",
+            "function wideDressVars(size, stretch, spread, rise, blank) {",
         );
         for property in [
             "--term-wide-scale",
@@ -3554,7 +3554,6 @@ mod tests {
             "--term-cell-spread",
             "--term-wide-lead",
             "--term-wide-rise",
-            "--term-wide-drop",
             "--term-wide-blank",
         ] {
             assert!(
@@ -3594,34 +3593,36 @@ mod tests {
                  line box:\n{wide}"
             );
         }
-        // A link under a wide run is underlined where a narrow link is: both
-        // against the link's one gap. An SGR 4 underline is the engine's own,
-        // as it was — a Latin screen draws its underlines where it always did
-        // — and a wide run's is that same line: a blank in the row's face,
-        // pressed back out of the run, never a gap set against the engine's.
+        // All three decorations use the row's face. The blank inherits the
+        // link's gap and hover colour, not the enlarged glyph's metrics.
         let wide_line = block_after(
             styles,
-            ".term .term-wide.underline:not(.term-link)::after {",
+            ".term .term-wide:is(.underline, .strike, .term-link)::after {",
         );
         assert!(
             styles.contains("\n.term .underline { text-decoration: underline; }\n")
-                && block_after(styles, ".term .term-wide.term-link {").contains(
-                    "text-underline-offset: calc((var(--term-underline-offset) - var(--term-wide-drop, 0px)) * var(--term-wide-stretch, 1));"
+                && block_after(styles, ".term-link {")
+                    .contains("text-underline-offset: var(--term-underline-offset);")
+                && block_after(
+                    styles,
+                    ".term .term-wide:is(.underline, .strike, .term-link) {",
                 )
-                && block_after(styles, ".term .term-wide.underline:not(.term-link) {")
-                    .contains("text-decoration-line: none;")
+                .contains("text-decoration-line: none;")
+                && styles.contains(".term .term-wide.strike::after { text-decoration-line: line-through; }")
+                && styles.contains(".term .term-wide.underline.strike::after { text-decoration-line: underline line-through; }")
                 && [
                     "font-size: var(--term-font-size);",
                     "line-height: var(--term-leading);",
                     "letter-spacing: 100vw;",
                     "text-decoration-line: underline;",
+                    "text-decoration-color: inherit;",
+                    "text-underline-offset: inherit;",
                     "transform: scaleY(var(--term-wide-stretch, 1));",
                 ]
                 .iter()
                 .all(|rule| wide_line.contains(rule))
                 && !styles.contains("--term-underline-auto-gap"),
-            "a wide link's underline is drawn off its neighbour's again, or \
-             a wide run's SGR underline is no longer the narrow run's own line"
+            "a wide run's link, underline or strike no longer uses the narrow run's line"
         );
         // The two numbers the fit turns on, as the person chose them of four
         // drawn side by side (2026-11-12): raised, Korean reads as packed and

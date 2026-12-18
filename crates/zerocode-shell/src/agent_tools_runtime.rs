@@ -3422,13 +3422,30 @@ fn computer_request_expired(deadline_ms: u64, received_at: Option<std::time::Ins
 /// Structured timeout refusal emitted when a request's arrival deadline elapsed
 /// before execution began while its caller is still waiting for a reply.
 fn expired_computer_answer(json: bool, deadline_ms: u64) -> zerocode_hookd::TeamAnswer {
-    computer_cli_error(
-        json,
-        zerocode_core::computer_use_protocol::error_code::ACTION_TIMEOUT,
-        &format!(
-            "request deadline ({deadline_ms} ms) elapsed before execution began; nothing was sent"
-        ),
-    )
+    use zerocode_core::computer_use::refusal_next;
+    use zerocode_core::computer_use_protocol::{NOT_DELIVERED, error_code::ACTION_TIMEOUT};
+
+    let message = format!(
+        "request deadline ({deadline_ms} ms) elapsed before execution began; nothing was sent"
+    );
+    if json {
+        let answer = serde_json::json!({
+            "ok": false,
+            "error": {
+                "code": ACTION_TIMEOUT,
+                "message": message,
+                "delivery": NOT_DELIVERED,
+                "retry": "safe",
+                "next": refusal_next(NOT_DELIVERED).0,
+            }
+        });
+        computer_refused(answer.to_string())
+    } else {
+        computer_refused(format!(
+            "{}: {message}",
+            zerocode_core::computer_use::COMPUTER_CLI
+        ))
+    }
 }
 
 /// Run one single-command step on the blocking pool once its turn arrives:
@@ -6325,7 +6342,7 @@ pub(super) fn door_refusal_with(
 /// card, which ZeroCode draws, so an agent working elsewhere goes on while the
 /// person answers. An act on the shared desktop could land on the card and waits.
 fn acts_away_from_the_card(command: &zerocode_core::computer_use::ComputerCommand) -> bool {
-    use zerocode_core::computer_use_protocol::execution::{FOREGROUND, METHODS};
+    use zerocode_core::computer_use_protocol::execution::{DRIVE, FOREGROUND, METHODS};
 
     let params = &command.params;
     let on = |key: &str| params.get(key) == Some(&serde_json::Value::Bool(true));
@@ -6334,6 +6351,7 @@ fn acts_away_from_the_card(command: &zerocode_core::computer_use::ComputerComman
         .provider_name()
         .is_some_and(|name| METHODS.contains(&name))
         && !on(FOREGROUND)
+        && !on(DRIVE)
         && !on("restoreWindow")
         && params
             .get("app")
@@ -10407,8 +10425,8 @@ pub(super) fn computer_cli_error(
 /// [`computer_cli_error`] with one word its error carries besides its code
 /// and message — a stopped wait's `stoppedBy` (t-66760).
 ///
-/// `delivery` is what the helper said reached the app. A refusal that never left
-/// the window reached nothing, so it may always be repeated.
+/// Keep the provider's delivery word for existing consumers. No input sent
+/// does not authorize a retry after the person took control.
 fn computer_cli_error_with(
     json: bool,
     code: &str,
@@ -10416,21 +10434,35 @@ fn computer_cli_error_with(
     besides: Option<(&str, &str)>,
     delivery: Option<&str>,
 ) -> zerocode_hookd::TeamAnswer {
+    use zerocode_core::computer_use::{refusal_delivery, refusal_next};
+    use zerocode_core::computer_use_protocol::{NOT_DELIVERED, error_code as e};
+    let receipt = delivery.unwrap_or(NOT_DELIVERED);
+    let mut answer = serde_json::json!({"ok":false, "error":{
+        "code":code, "message":message, "delivery":receipt,
+    }});
+    let state = refusal_delivery(&answer);
+    let (next, advice) = refusal_next(state);
+    let unverified = state != NOT_DELIVERED;
     if json {
-        let delivery = delivery.unwrap_or("not_delivered");
-        let mut error = serde_json::json!({
-            "code": code,
-            "message": message,
-            "delivery": delivery,
-            "retry": if delivery == "not_delivered" { "safe" } else { "unsafe" },
-        });
+        let error = &mut answer["error"];
+        if unverified && receipt == NOT_DELIVERED {
+            error["delivery"] = state.into();
+        }
+        let unsafe_retry = unverified || matches!(code, e::STOPPED | e::PERSON_TOOK_CONTROL);
+        error["retry"] = if unsafe_retry { "unsafe" } else { "safe" }.into();
+        error["next"] = next.into();
         if let Some((key, word)) = besides {
             error[key] = serde_json::Value::from(word);
         }
-        computer_refused(serde_json::json!({ "ok": false, "error": error }).to_string())
+        computer_refused(answer.to_string())
     } else {
+        let recovery = if unverified {
+            format!("; {advice}")
+        } else {
+            String::new()
+        };
         computer_refused(format!(
-            "{}: {message}",
+            "{}: {message}{recovery}",
             zerocode_core::computer_use::COMPUTER_CLI
         ))
     }

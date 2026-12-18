@@ -1579,10 +1579,9 @@ function wideSnap(value) {
  * advance is laid out as wide as it is drawn — `stretch` how much of that is
  * width alone and is pressed back out of its height, `spread` the tracking
  * still short of two columns (half of it leads the glyph), `rise` how far the
- * baseline is let down inside the run's box, `drop` how far below the narrow
- * glyphs' line that puts it (an underline is drawn back up by it), `blank`
- * what a blank between two of its glyphs gives back to stand on one cell. */
-function wideDressVars(size, stretch, spread, rise, drop, blank) {
+ * baseline is let down inside the run's box, `blank` what a blank between two
+ * of its glyphs gives back to stand on one cell. */
+function wideDressVars(size, stretch, spread, rise, blank) {
   return [
     ["--term-wide-scale", `${size}em`],
     ["--term-wide-stretch", `${stretch}`],
@@ -1590,14 +1589,13 @@ function wideDressVars(size, stretch, spread, rise, drop, blank) {
     ["--term-cell-spread", `${spread}px`],
     ["--term-wide-lead", `${spread / 2}px`],
     ["--term-wide-rise", `${rise}px`],
-    ["--term-wide-drop", `${drop}px`],
     ["--term-wide-blank", `${blank}px`],
   ];
 }
 
 /* A dress in whole steps. */
-function wideDress(size, stretch, spread, rise, drop, blank) {
-  return [size, stretch, spread, rise, drop, blank].map(wideSnap);
+function wideDress(size, stretch, spread, rise, blank) {
+  return [size, stretch, spread, rise, blank].map(wideSnap);
 }
 
 /* Whether a dress changes nothing: its face already draws the glyph across
@@ -2429,7 +2427,7 @@ function makeTermView(host, pre, caret, owner = { address: () => null }) {
     // and where its baseline lands under a box of another size is the
     // engine's (it rounds a face's ascent to whole pixels at each size).
     const [size, stretch] = wideShape(advance, false);
-    for (const [property, value] of wideDressVars(size, stretch, 0, 0, 0, 0)) wide.style.setProperty(property, value);
+    for (const [property, value] of wideDressVars(size, stretch, 0, 0, 0)) wide.style.setProperty(property, value);
     wide.className = WIDE_RUN_CLASS;
     const grownWidth = parseFloat(getComputedStyle(wide).width);
     const grown = grownWidth > 0 ? grownWidth / PROBE_RUN_GLYPHS : advance * size;
@@ -2442,7 +2440,7 @@ function makeTermView(host, pre, caret, owner = { address: () => null }) {
     // the dress is then one that changes nothing, and a run painted from
     // there on wears no class at all.
     const spread = wideSpread(grown);
-    const dress = wideDress(size, stretch, spread, ...wideSeat(size, stretch, landed), wideBlank(WIDE_PROBE_GLYPH, size, spread));
+    const dress = wideDress(size, stretch, spread, wideSeat(size, stretch, landed), wideBlank(WIDE_PROBE_GLYPH, size, spread));
     const worn = dress.join(" ");
     if (worn !== fit.worn) {
       fit.worn = worn;
@@ -2474,11 +2472,10 @@ function makeTermView(host, pre, caret, owner = { address: () => null }) {
 
   /* Where a dressed glyph's baseline goes: where its ink stands in the middle
    * of the row, as much air above the tallest syllable as below the deepest.
-   * `landed` is where the baseline stands with nothing done. Answers the
-   * dress's `rise` and `drop` (`wideDressVars`). */
+   * `landed` is where the baseline stands with nothing done. */
   function wideSeat(size, stretch, landed) {
     const wanted = (cell.height + (size / stretch) * cell.wide.lean) / 2;
-    return [Math.max((wanted - landed) * stretch, 0), wanted - cell.wide.line];
+    return Math.max((wanted - landed) * stretch, 0);
   }
 
   /* What a blank inside a dressed run of `glyph` gives back so that it stands
@@ -2528,7 +2525,7 @@ function makeTermView(host, pre, caret, owner = { address: () => null }) {
     const [size, stretch] = wideShape(advance, picture);
     const landed = fit.top + (fit.sink * size) / stretch;
     const spread = wideSpread(glyphAdvance(glyph, size));
-    return wideClass(wideDress(size, stretch, spread, ...wideSeat(size, stretch, landed), wideBlank(glyph, size, spread)));
+    return wideClass(wideDress(size, stretch, spread, wideSeat(size, stretch, landed), wideBlank(glyph, size, spread)));
   }
 
   /* The class that puts `glyph` on the columns the grid gave it — one cell, or

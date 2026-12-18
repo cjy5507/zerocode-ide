@@ -2972,6 +2972,10 @@ impl Ui {
             }
             let height = u16::try_from(rows.len()).unwrap_or(u16::MAX);
             let work = u16::try_from(work).unwrap_or(u16::MAX);
+            // Once the live rows shrink, the painter has already cleared them.
+            if self.painter.commit_visible(&self.pending_history) {
+                self.pending_history.clear();
+            }
             // The head is sized first, so a finished cell's lines push it back
             // down onto the floor — see `history`. History under a head that
             // covers the screen folds it to one row on the floor first, so the
@@ -13336,6 +13340,51 @@ mod tests {
                     .collect()
             })
             .collect()
+    }
+
+    /// A terminal without synchronized output can show any of the writes
+    /// between ticks. Committing an unchanged preview must not erase it first.
+    #[test]
+    fn streaming_after_folded_commands_never_erases_the_visible_answer() {
+        use crate::tui::test_screen::TestScreen;
+        for grouped in [false, true] {
+            let mut ui = marks_turn();
+            ui.view = super::super::style::ConversationView::Turns;
+            let mut screen = TestScreen::new(80, 24);
+            ui.user_cell("Check the build.");
+            painted(&mut ui, &mut screen);
+            let ids = BlockIdGen::default();
+            let ok = json!({"stdout":"passed\n","stderr":"","exitCode":0});
+            shell_step(&mut ui, &ids, "one", "cargo check", &ok);
+            if grouped {
+                shell_step(&mut ui, &ids, "two", "cargo test", &ok);
+            }
+            let folded = painted(&mut ui, &mut screen);
+            let ran = folded.iter().position(|row| row.contains("▸ Ran ")).expect("folded command");
+            let id = ids.next();
+            for (piece, expected) in [("", ""), ("\n", ""), ("Build", "Build"), (" passed.", "Build passed.")] {
+                ui.block(RenderBlock::TextDelta { id, text: piece.into(), done: false });
+                let rows = painted(&mut ui, &mut screen);
+                assert_eq!(rows[ran], folded[ran]);
+                assert!(rows[ran + 1].trim().is_empty());
+                if expected.is_empty() {
+                    assert_eq!(rows[ran + 2], folded[ran + 2]);
+                } else {
+                    assert!(rows[ran + 2].contains(expected), "{rows:#?}");
+                    assert_eq!(rows.iter().filter(|row| row.contains("Build")).count(), 1);
+                    assert!(!rows.iter().any(|row| row.contains("to interrupt")));
+                }
+            }
+            let answer = screen.looks(ran + 2);
+            for (piece, done) in [("\n", false), ("", true)] {
+                ui.block(RenderBlock::TextDelta { id, text: piece.into(), done });
+                ui.commit_stream();
+                let _ = ui.paint_rows();
+                let frame = ui.painter.take_frame();
+                screen.feed_watching(&frame, |shown| assert_eq!(shown.looks(ran + 2), answer));
+                assert!(!frame.contains("Build"), "rewrote an unchanged row: {frame:?}");
+            }
+        }
     }
 
     /// A big piece that comes after the gap a Gemini-like model leaves

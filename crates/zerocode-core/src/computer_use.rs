@@ -2195,8 +2195,71 @@ pub fn walk_step_report(
             .and_then(|envelope| envelope.get("error"))
             .cloned()
             .unwrap_or_else(|| json!({ "code": error_code::UNANSWERED, "message": message }));
+        // Do not lose a contradictory receipt when dropping the failed
+        // step's result (which can contain unrelated window data).
+        if let Some(delivery) = result.pointer("/action/delivery") {
+            report["result"] = json!({"action":{"delivery":delivery}});
+        }
     }
     report
+}
+
+/// The failed action alone, never a deduction from the batch's `ran` count.
+/// Retain the provider's original delivery on the step. An uncertain report
+/// takes precedence over a code that normally means a pre-input refusal.
+#[must_use]
+pub fn refusal_delivery(answer: &Value) -> &'static str {
+    use crate::computer_use_protocol::{NOT_DELIVERED, delivery_of_refusal, error_code as e};
+    let step = answer
+        .pointer("/result/steps")
+        .and_then(Value::as_array)
+        .and_then(|steps| steps.last())
+        .filter(|step| step["ok"] == false);
+    let code = answer
+        .pointer("/error/code")
+        .and_then(Value::as_str)
+        .unwrap_or(e::UNANSWERED);
+    if matches!(
+        code,
+        e::UNANSWERED | e::TIMEOUT | e::ACTION_TIMEOUT | "delivered_unverified"
+    ) {
+        return "unverified";
+    }
+    let mut explicit = false;
+    for source in std::iter::once(answer).chain(step) {
+        for path in ["/error/delivery", "/result/action/delivery"] {
+            if let Some(delivery) = source.pointer(path) {
+                if delivery != NOT_DELIVERED {
+                    return "unverified";
+                }
+                explicit = true;
+            }
+        }
+    }
+    if explicit
+        || matches!(
+            code,
+            e::STOPPED | e::PERSON_TOOK_CONTROL | e::BATCH_DEADLINE | "ambiguous"
+        )
+        || delivery_of_refusal(code) == NOT_DELIVERED
+    {
+        NOT_DELIVERED
+    } else {
+        "unverified"
+    }
+}
+
+/// Advice for a model, not authorization to retry a refused input.
+#[must_use]
+pub fn refusal_next(delivery: &str) -> (&'static str, &'static str) {
+    if delivery == "unverified" {
+        (
+            "observe_current_window_only",
+            "input may have arrived; do not repeat it; only observe the current window",
+        )
+    } else {
+        ("stop", "no input sent for this step; stop")
+    }
 }
 
 /// A batch's answer from its step lines: every step it ran, the first one
@@ -2227,6 +2290,15 @@ pub fn batch_answer(mut steps: Vec<Value>, of: usize, elapsed_ms: u64, deadline:
         .filter(|step| step["ok"] == Value::Bool(false))
         .cloned();
     let mut result = json!({ "ran": ran, "of": of, "elapsedMs": elapsed_ms, "steps": steps });
+    let failure = |result: Value, code: &str, message: String, delivery: &str| {
+        let (next, advice) = refusal_next(delivery);
+        json!({
+            "ok": false,
+            "error": {"code": code, "delivery": delivery, "next": next,
+                "message": format!("{message}; {ran} of {of} confirmed; {advice}. Do not replay the batch.")},
+            "result": result,
+        })
+    };
     if let Some(step) = refused {
         result["refusedAt"] = step["n"].clone();
         let verb = step["verb"].as_str().unwrap_or_default();
@@ -2238,21 +2310,24 @@ pub fn batch_answer(mut steps: Vec<Value>, of: usize, elapsed_ms: u64, deadline:
             .pointer("/error/message")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        return json!({
-            "ok": false,
-            "error": { "code": code, "message": format!("step {} of {of} ({verb}): {message}", step["n"]) },
-            "result": result,
-        });
+        return failure(
+            result,
+            code,
+            format!("step {} of {of} ({verb}): {message}", step["n"]),
+            refusal_delivery(&step),
+        );
     }
     if deadline && ran < of {
-        return json!({
-            "ok": false,
-            "error": {
-                "code": crate::computer_use_protocol::error_code::BATCH_DEADLINE,
-                "message": format!("stopped before step {} of {of}: the bridge's deadline was near; the rest did not run", ran + 1),
-            },
-            "result": result,
-        });
+        result["refusedAt"] = json!(ran + 1);
+        return failure(
+            result,
+            crate::computer_use_protocol::error_code::BATCH_DEADLINE,
+            format!(
+                "stopped before step {} of {of}: the bridge's deadline was near; the rest did not run",
+                ran + 1
+            ),
+            crate::computer_use_protocol::NOT_DELIVERED,
+        );
     }
     json!({ "ok": true, "result": result })
 }
@@ -4465,7 +4540,6 @@ fn parse_flags(
         ("with", "with"),
         ("program", "program"),
         ("cwd", "cwd"),
-        ("role", "role"),
         ("label", "label"),
         ("window", "window"),
         ("confirming", "confirming"),
@@ -4504,6 +4578,11 @@ fn parse_flags(
         if let Some(value) = optional_string_allowing_empty(&flags, flag)? {
             params.insert(key.into(), Value::String(value));
         }
+    }
+    if let Some(role) = optional_string_allowing_empty(&flags, "role")? {
+        let role =
+            crate::computer_use_protocol::render::resolve_role(&role).map_or(role, String::from);
+        params.insert("role".into(), Value::String(role));
     }
     for (flag, key) in [
         ("restore-window", "restoreWindow"),
@@ -7680,8 +7759,40 @@ mod tests {
         assert_eq!(wire["actions"], json!([]));
     }
 
-    /// A click by a mark's number names the look it read, and nothing the
-    /// mark already says; a look carries marks only when asked.
+    #[test]
+    fn semantic_queries_send_the_same_ax_role_without_changing_the_target() {
+        for (role, expected) in [
+            ("text field", "AXTextField"),
+            ("textfield", "AXTextField"),
+            ("Search  Field", "AXSearchField"),
+            ("button", "AXButton"),
+            ("checkbox", "AXCheckBox"),
+            ("link", "AXLink"),
+            ("field", "field"),
+            ("Custom Widget", "Custom Widget"),
+        ] {
+            for verb in ["click", "find", "wait-for"] {
+                let cmd = parse_command(&words(&[
+                    verb, "--app", "Fixture", "--role", role, "--label", "Search",
+                ]))
+                .unwrap();
+                assert_eq!(
+                    cmd.params,
+                    json!({"app":"Fixture", "role":expected, "label":"Search"})
+                );
+            }
+        }
+        let raw = parse_command(&words(&[
+            "click",
+            "--app",
+            "Fixture",
+            "--element-index",
+            "7",
+        ]))
+        .unwrap();
+        assert_eq!(raw.params, json!({"app":"Fixture", "elementIndex":7}));
+    }
+
     #[test]
     fn a_click_names_its_control_by_what_it_reads_and_a_batch_may_after_any_step() {
         let command = parse_command(&words(&[
@@ -7703,7 +7814,7 @@ mod tests {
         assert_eq!(command.method, ComputerMethod::Click);
         assert_eq!(
             command.params,
-            json!({ "app": "Mail", "text": "Send", "role": "button", "label": "Send now", "mouseButton": "right", "clickCount": 2 })
+            json!({ "app": "Mail", "text": "Send", "role": "AXButton", "label": "Send now", "mouseButton": "right", "clickCount": 2 })
         );
         assert!(parse_command(&words(&["click", "--app", "Mail", "--role", "button"])).is_ok());
         for (argv, word) in [
@@ -8127,7 +8238,7 @@ mod tests {
                 ],
                 ComputerMethod::Find,
                 Some("findElements"),
-                json!({ "app": "Safari", "role": "button", "label": "Buy" }),
+                json!({ "app": "Safari", "role": "AXButton", "label": "Buy" }),
             ),
             (
                 &[
@@ -10757,6 +10868,61 @@ mod tests {
                 .all(|flag| step.contains(flag)),
             "a batch is looked at once, after: {step:?}"
         );
+    }
+
+    #[test]
+    fn batch_refusal_distinguishes_delivery_from_the_confirmed_prefix() {
+        use crate::computer_use_protocol::{NOT_DELIVERED, error_code as e};
+        let mixed = walk_step_report(
+            1,
+            &words(&["click"]),
+            false,
+            Some(&json!({
+                "ok":false, "error":{"code":e::ELEMENT_NOT_FOUND,"delivery":NOT_DELIVERED},
+                "result":{"action":{"delivery":"delivered_unverified"},"text":"unrelated"}
+            })),
+            "",
+        );
+        assert_eq!(refusal_delivery(&mixed), "unverified");
+        assert!(!mixed.to_string().contains("unrelated"));
+        for (code, reported, expected) in [
+            (e::ELEMENT_NOT_FOUND, None, NOT_DELIVERED),
+            (e::AMBIGUOUS_TARGET, None, NOT_DELIVERED),
+            (e::PERMISSION_DENIED, None, NOT_DELIVERED),
+            (e::STOPPED, None, NOT_DELIVERED),
+            (e::STOPPED, Some("uncertain"), "unverified"),
+            (e::UNANSWERED, None, "unverified"),
+            (e::TIMEOUT, None, "unverified"),
+            (e::ACTION_TIMEOUT, Some(NOT_DELIVERED), "unverified"),
+            (
+                e::ELEMENT_NOT_FOUND,
+                Some("delivered_unverified"),
+                "unverified",
+            ),
+        ] {
+            let mut failure =
+                json!({"n":2,"verb":"click","ok":false,"error":{"code":code,"message":"halt"}});
+            if let Some(reported) = reported {
+                failure["error"]["delivery"] = json!(reported);
+            }
+            let answer = batch_answer(
+                vec![json!({"n":1,"verb":"click","ok":true}), failure.clone()],
+                3,
+                4,
+                false,
+            );
+            assert_eq!(answer["result"]["ran"], 1);
+            assert_eq!(answer["result"]["steps"][1], failure);
+            assert_eq!(answer["error"]["delivery"], expected, "{answer}");
+            let text = batch_text(&answer);
+            assert!(
+                text.contains("1 of 3 confirmed") && text.contains("step 2"),
+                "{text}"
+            );
+            if expected == "unverified" {
+                assert!(text.contains("only observe the current window"), "{text}");
+            }
+        }
     }
 
     #[test]
