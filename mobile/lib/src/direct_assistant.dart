@@ -5,6 +5,8 @@ import 'dart:math';
 
 import 'package:flutter/foundation.dart';
 
+import 'app_catalog.dart';
+import 'app_input.dart';
 import 'assistant_memory.dart';
 import 'assistant_tools.dart';
 import 'bridge.dart';
@@ -991,6 +993,7 @@ class DirectAssistantService extends ChangeNotifier {
     GmailSync? mail,
     PhoneServices? phone,
     SafeHttp? web,
+    AppInputBridge? appInput,
   }) : _store = store,
        flows = flows ?? OAuthFlows(),
        _client = client ?? DirectLlmClient(),
@@ -1001,7 +1004,8 @@ class DirectAssistantService extends ChangeNotifier {
        _memory = memory,
        _mail = mail,
        _phone = phone ?? const SystemPhoneServices(),
-       _web = web ?? SafeHttp() {
+       _web = web ?? SafeHttp(),
+       _appInput = appInput ?? const AppInputBridge() {
     _scope = _token();
     _key = _token();
     _thread = AssistantThread(id: _token(), at: _now);
@@ -1026,6 +1030,7 @@ class DirectAssistantService extends ChangeNotifier {
   final GmailSync? _mail;
   final PhoneServices _phone;
   final SafeHttp _web;
+  final AppInputBridge _appInput;
 
   OnDevice? _device;
 
@@ -1033,7 +1038,10 @@ class DirectAssistantService extends ChangeNotifier {
   /// one at a time, with its single-use dial number; null with no page.
   OnDevice? get device => _device;
   set device(OnDevice? value) {
-    if (!identical(_device, value)) _clearStorage();
+    if (!identical(_device, value)) {
+      _clearStorage();
+      _invalidateAppAccess();
+    }
     _device = value;
   }
 
@@ -1043,7 +1051,10 @@ class DirectAssistantService extends ChangeNotifier {
   /// closed, and no tool runs then.
   bool Function() get pageOpen => _pageOpen;
   set pageOpen(bool Function() value) {
-    if (!identical(_pageOpen, value)) _clearStorage();
+    if (!identical(_pageOpen, value)) {
+      _clearStorage();
+      _invalidateAppAccess();
+    }
     _pageOpen = value;
   }
 
@@ -1064,6 +1075,7 @@ class DirectAssistantService extends ChangeNotifier {
   String? _tool;
   Map<String, int>? _storage;
   int _storageEpoch = 0;
+  int _appAccessEpoch = 0;
   PendingAction? _pending;
   List<ToolCall> _queue = [];
   List<ToolResult> _results = [];
@@ -1111,6 +1123,7 @@ class DirectAssistantService extends ChangeNotifier {
 
   Future<void> load() async {
     _clearStorage();
+    _invalidateAppAccess();
     await flows.resolveGoogleConfigured();
     try {
       _credentials = await _store.load();
@@ -1161,6 +1174,7 @@ class DirectAssistantService extends ChangeNotifier {
       select(null);
     } else if (_agent == saved.provider && (previous == null || previous.accessToken != saved.accessToken)) {
       _clearStorage();
+      _invalidateAppAccess();
     }
     notifyListeners();
   }
@@ -1278,10 +1292,12 @@ class DirectAssistantService extends ChangeNotifier {
   /// notes the phone keeps.
   Map<String, Object?> _access() {
     final session = tools;
+    final appAccess = _appAccessRefusal() == null ? _appAccessPlatform() : null;
     return {
       'automation': session.automation,
       'tools': permissionGroups(session),
       if (_memory != null) 'memories': _memory.count,
+      'appAccess': ?appAccess,
     };
   }
 
@@ -1346,6 +1362,14 @@ class DirectAssistantService extends ChangeNotifier {
         return _ok(null, _access());
       case 'storageOverview':
         return _storageOverview();
+      case 'takeAppInput':
+        return _takeAppInput();
+      case 'pasteAppText':
+        return _pasteAppText();
+      case 'openApp':
+        return _openApp(body);
+      case 'runShortcut':
+        return _runShortcut(body);
       case 'setAutomation':
         return _setAutomation(body);
       case 'forgetAll':
@@ -1386,9 +1410,11 @@ class DirectAssistantService extends ChangeNotifier {
     if (_agent == null || on is! bool) return _invalid;
     _book.automation = on;
     _book.tools.clear();
+    _invalidateAppAccess();
     if (!on) {
       _picked = null;
       _clearStorage();
+      unawaited(_appInput.discardAppInput());
       if (_pending != null || _queue.isNotEmpty || _tool != null) {
         _cancel(persist: false);
       } else {
@@ -1539,6 +1565,126 @@ class DirectAssistantService extends ChangeNotifier {
     _storage = null;
   }
 
+  void _invalidateAppAccess() => _appAccessEpoch++;
+
+  String? _appAccessPlatform() => switch (_phone.platform) {
+    TargetPlatform.iOS => 'ios',
+    TargetPlatform.android => 'android',
+    _ => null,
+  };
+
+  String? _appAccessRefusal({bool iosOnly = false}) {
+    final provider = _agent;
+    if (provider == null || !_credentials.containsKey(provider)) return 'assistant-unavailable';
+    if (_book.automation != true) return 'phone-access-off';
+    if (device == null || !pageOpen()) return 'app-access-unavailable';
+    final platform = _appAccessPlatform();
+    if (platform == null || (iosOnly && platform != 'ios')) return 'app-access-unavailable';
+    return null;
+  }
+
+  String? _appAccessStaleRefusal({
+    required String key,
+    required String scope,
+    required int epoch,
+    bool iosOnly = false,
+  }) {
+    final refusal = _appAccessRefusal(iosOnly: iosOnly);
+    if (refusal != null) return refusal;
+    if (key != _key || scope != _scope || epoch != _appAccessEpoch) return 'assistant-changed';
+    return null;
+  }
+
+  /// Takes one validated text or JPEG payload handed in from another app via
+  /// the native assistant channel; never sends to a model or persists it.
+  Future<Reply> _takeAppInput() async {
+    final refusal = _appAccessRefusal();
+    if (refusal != null) return _refuse(refusal);
+    final key = _key;
+    final scope = _scope;
+    final epoch = _appAccessEpoch;
+    final raw = await _appInput.takeAppInput();
+    final stale = _appAccessStaleRefusal(key: key, scope: scope, epoch: epoch);
+    if (stale != null) return _refuse(stale);
+    final valid = validateAppInputPayload(raw);
+    if (valid == null) return _refuse('app-input-unavailable');
+    return valid.text != null ? _ok(null, {'text': valid.text}) : _ok(null, {'photo': valid.photo});
+  }
+
+  /// Reads bounded text from the system clipboard on explicit tap; never
+  /// auto-sends, persists, or shares with a model or paired PC.
+  Future<Reply> _pasteAppText() async {
+    final refusal = _appAccessRefusal();
+    if (refusal != null) return _refuse(refusal);
+    final key = _key;
+    final scope = _scope;
+    final epoch = _appAccessEpoch;
+    String? raw;
+    try {
+      raw = await _phone.clipboardRead();
+    } catch (_) {
+      raw = null;
+    }
+    final stale = _appAccessStaleRefusal(key: key, scope: scope, epoch: epoch);
+    if (stale != null) return _refuse(stale);
+    final text = validateAppInputText(raw);
+    if (text == null) return _refuse('app-input-unavailable');
+    return _ok(null, {'text': text});
+  }
+
+  /// Opens one app from the fixed catalog with no implicit query or arbitrary
+  /// URL, rechecking authorization and active page before website fallback.
+  Future<Reply> _openApp(Map<String, dynamic> body) async {
+    final refusal = _appAccessRefusal();
+    if (refusal != null) return _refuse(refusal);
+    final id = body['app'];
+    if (id is! String || body.keys.any((k) => k != 'action' && k != 'key' && k != 'app')) {
+      return _refuse('app-access-unavailable');
+    }
+    final app = appById(id);
+    if (app == null) return _refuse('app-access-unavailable');
+    final iosOnly = app.id == 'shortcuts';
+    if (iosOnly && _phone.platform != TargetPlatform.iOS) return _refuse('app-access-unavailable');
+    final key = _key;
+    final scope = _scope;
+    final epoch = _appAccessEpoch;
+    final launch = app.launch(null);
+    final opened = await launch.open(
+      _phone.launch,
+      allow: () => _appAccessStaleRefusal(key: key, scope: scope, epoch: epoch, iosOnly: iosOnly) == null,
+    );
+    final stale = _appAccessStaleRefusal(key: key, scope: scope, epoch: epoch, iosOnly: iosOnly);
+    if (stale != null) return _refuse(stale);
+    if (opened == null) return _refuse('app-access-unavailable');
+    return _ok(null, {'opened': true, 'web': opened == launch.web});
+  }
+
+  /// Launches one exact iOS Shortcut by name with no extra input and no
+  /// browser fallback.
+  Future<Reply> _runShortcut(Map<String, dynamic> body) async {
+    final refusal = _appAccessRefusal(iosOnly: true);
+    if (refusal != null) return _refuse(refusal);
+    if (body.keys.any((k) => k != 'action' && k != 'key' && k != 'name')) {
+      return _refuse('app-access-unavailable');
+    }
+    final name = validateShortcutName(body['name']);
+    if (name == null) return _refuse('app-access-unavailable');
+    final key = _key;
+    final scope = _scope;
+    final epoch = _appAccessEpoch;
+    final launch = shortcutLaunch(name, null);
+    var opened = false;
+    try {
+      opened = await _phone.launch(launch.app);
+    } catch (_) {
+      opened = false;
+    }
+    final stale = _appAccessStaleRefusal(key: key, scope: scope, epoch: epoch, iosOnly: true);
+    if (stale != null) return _refuse(stale);
+    if (!opened) return _refuse('app-access-unavailable');
+    return _ok(null, {'opened': true});
+  }
+
   String? _storageRefusal() {
     final provider = _agent;
     if (provider == null || !_credentials.containsKey(provider)) return 'assistant-unavailable';
@@ -1583,6 +1729,7 @@ class DirectAssistantService extends ChangeNotifier {
   void _stopRun() {
     _run++;
     _clearStorage();
+    _invalidateAppAccess();
     _abort?.cancel();
     _abort = null;
   }
@@ -1596,15 +1743,7 @@ class DirectAssistantService extends ChangeNotifier {
 
   static final _control = RegExp(r'[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]');
 
-  static bool _isJpeg(String photo) {
-    if (photo.length > maxPhotoBase64) return false;
-    try {
-      final bytes = base64Decode(photo);
-      return bytes.length > 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF;
-    } on FormatException {
-      return false;
-    }
-  }
+  static bool _isJpeg(String photo) => isValidJpegBase64(photo);
 
   Future<Reply> _send(Map<String, dynamic> body) async {
     final provider = _agent;
@@ -1621,6 +1760,7 @@ class DirectAssistantService extends ChangeNotifier {
     // was not confirmed.
     if (_pending != null) _closeTools(cancelled);
     _clearStorage();
+    _invalidateAppAccess();
     _key = _token();
     // Turn 1 fixes the conversation's words; it joins the kept list.
     _thread.system ??= _frozenSystem();
