@@ -594,6 +594,7 @@ impl PtyLane {
                 }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
+                    self.terminal.grid_mut().end_sync();
                     self.ended = true;
                     break;
                 }
@@ -745,7 +746,10 @@ impl PtyLane {
     /// child, which is distinct from "it is still running".
     pub fn try_wait(&mut self) -> Result<Option<u32>, PtyError> {
         match self.child.try_wait() {
-            Ok(Some(status)) => Ok(Some(status.exit_code())),
+            Ok(Some(status)) => {
+                self.terminal.grid_mut().end_sync();
+                Ok(Some(status.exit_code()))
+            }
             Ok(None) => Ok(None),
             Err(error) => Err(PtyError::Io(error)),
         }
@@ -2133,6 +2137,28 @@ mod queue_tests {
             .map(|row| row.cells.iter().map(|cell| cell.ch).collect::<String>())
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    #[test]
+    fn eof_releases_a_synchronised_last_frame() {
+        let mut lane = PtyLane::spawn(
+            "/bin/sh",
+            &["-c".into(), "printf '\\033[?2026hlast'".into()],
+            None,
+            &[],
+            4,
+            20,
+        )
+        .expect("a shell to run");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !lane.pump().ended {
+            assert!(Instant::now() < deadline, "no EOF");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let grid = lane.terminal_mut().grid_mut();
+        assert!(grid.take_delta().is_some());
+        assert_eq!(grid.line(0), "last");
+        assert!(grid.take_delta().is_none());
     }
 
     /// A flood four times the queue's whole bound, produced while nothing

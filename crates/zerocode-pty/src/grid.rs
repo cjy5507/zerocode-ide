@@ -13,7 +13,8 @@
 //! 16-colour set, 256-colour indices and truecolor), window title (`OSC 0`/
 //! `OSC 2`), bounded clipboard writes (`OSC 52`), bracketed paste, the
 //! alternate screen with save/restore
-//! (`DECSET`/`DECRST` `?2004` / `?1049`), plus a bounded scrollback.
+//! (`DECSET`/`DECRST` `?2004` / `?1049`), synchronized output (`?2026`),
+//! plus a bounded scrollback.
 //!
 //! Anything else is **swallowed**. An unsupported sequence must never reach the
 //! screen as stray glyphs — that is the failure mode that makes a terminal feel
@@ -1448,6 +1449,7 @@ pub struct TerminalGrid {
     /// hold is a courtesy and not a lock: a program that sets it and then
     /// crashes must not freeze the screen forever.
     sync_began: Option<std::time::Instant>,
+    sync_bytes: usize,
     /// Which rows' *cells* changed, parallel to `cells` and always the same
     /// length. Coarser than `dirty`, which also rises for a cursor move.
     dirty_rows: Vec<bool>,
@@ -1590,6 +1592,7 @@ impl TerminalGrid {
             taken_cursor_visible: true,
             focus_reporting: false,
             sync_began: None,
+            sync_bytes: 0,
             dirty_rows: vec![false; rows],
             sent_rows: vec![None; rows],
             scrolled_since_take: 0,
@@ -1779,7 +1782,7 @@ impl TerminalGrid {
                 1006 => known(self.mouse_sgr),
                 1049 => known(self.alt_screen),
                 2004 => known(self.bracketed_paste),
-                2026 => known(self.sync_began.is_some()),
+                2026 => known(self.holding_frame()),
                 2031 => known(self.color_scheme_subscribed),
                 _ => 0,
             }
@@ -1953,6 +1956,7 @@ impl TerminalGrid {
         if self.holding_frame() {
             return None;
         }
+        self.end_sync();
         let full = self.full_repaint;
         let cursor = (self.cursor_row, self.cursor_col);
         /* Everything EXCEPT the row flags, kept apart because the flags lie.
@@ -2239,6 +2243,9 @@ impl TerminalGrid {
     /// it. In particular, `scrolled_since_take` is already represented in the
     /// full frame and cannot cross again without scrolling the consumer twice.
     pub fn take_snapshot(&mut self) -> GridDelta {
+        if !self.holding_frame() {
+            self.end_sync();
+        }
         let snapshot = self.snapshot();
         // The consumer installs this frame, so the content gate's record has
         // to become it too. Left alone, the record still describes the last
@@ -3076,14 +3083,31 @@ impl TerminalGrid {
     /// handed over anyway. Long enough for a real repaint, short enough that a
     /// program which forgot to close one is not felt as a freeze.
     const SYNC_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(150);
+    /// Bound a fast producer too. Only changes to the grid are held, not
+    /// a second copy of the bytes.
+    const SYNC_BYTE_LIMIT: usize = 2 * 1024 * 1024;
 
     /// Is the program mid-way through a frame it asked to be shown whole?
     ///
     /// The readers ask too: a snapshot taken now would be the half-drawn
     /// screen the hold exists to keep from view.
     pub(crate) fn holding_frame(&self) -> bool {
-        self.sync_began
-            .is_some_and(|began| began.elapsed() < Self::SYNC_TIMEOUT)
+        self.sync_bytes < Self::SYNC_BYTE_LIMIT
+            && self
+                .sync_began
+                .is_some_and(|began| began.elapsed() < Self::SYNC_TIMEOUT)
+    }
+
+    /// A child can close its output or exit without ever sending DECRST.
+    pub(crate) fn end_sync(&mut self) {
+        self.sync_began = None;
+        self.sync_bytes = 0;
+    }
+
+    fn count_sync_bytes(&mut self, bytes: usize) {
+        if self.sync_began.is_some() {
+            self.sync_bytes = self.sync_bytes.saturating_add(bytes);
+        }
     }
 
     /// Give up on an unclosed frame, for the test that proves the hold is not
@@ -5021,13 +5045,12 @@ impl TerminalGrid {
                     None
                 };
             }
-            2026 => {
-                self.sync_began = if enabled {
-                    Some(std::time::Instant::now())
-                } else {
-                    None
-                };
+            2026 if enabled => {
+                // SET is idempotent, even after expiry until the next take.
+                // Otherwise repeated SETs can keep the screen frozen forever.
+                self.sync_began.get_or_insert_with(std::time::Instant::now);
             }
+            2026 => self.end_sync(),
             1049 => self.set_alt_screen(enabled),
             _ => {}
         }
@@ -5934,6 +5957,7 @@ impl Terminal {
         while !rest.is_empty() {
             if self.ground {
                 let read = self.grid.ground_text(rest);
+                self.grid.count_sync_bytes(read);
                 rest = &rest[read..];
                 if rest.is_empty() {
                     break;
@@ -5944,6 +5968,7 @@ impl Terminal {
             // happened outside this call; it then reads at least one byte.
             self.grid.reached_ground = false;
             let read = self.parser.advance_until_terminated(&mut self.grid, rest);
+            self.grid.count_sync_bytes(read);
             rest = &rest[read..];
             self.ground = std::mem::take(&mut self.grid.reached_ground);
         }
@@ -7173,13 +7198,75 @@ mod tests {
     #[test]
     fn a_frame_left_open_is_given_up_on() {
         let mut term = Terminal::new(4, 20);
-        term.feed(b"\x1b[?2026h\x1b[Hstuck");
+        term.feed(b"\x1b[?2026h\x1b[Hstuck\x1b[?2026$p");
+        assert_eq!(term.grid_mut().take_replies(), b"\x1b[?2026;1$y");
         assert!(term.grid_mut().take_delta().is_none());
         term.grid_mut().expire_sync_for_test();
+        // Another SET before the next pump must not restart the watchdog.
+        term.feed(b"\x1b[?2026h");
         assert!(
             term.grid_mut().take_delta().is_some(),
             "an unclosed frame held the screen forever"
         );
+        term.feed(b"\x1b[?2026$p");
+        assert_eq!(term.grid_mut().take_replies(), b"\x1b[?2026;2$y");
+        assert!(term.grid_mut().take_delta().is_none());
+        term.feed(b"\x1b[?2026hnext");
+        assert!(term.grid_mut().take_delta().is_none());
+    }
+
+    #[test]
+    fn a_synchronised_frame_has_a_byte_limit_even_across_reads() {
+        let mut term = Terminal::new(4, 20);
+        term.feed(b"\x1b[?2026h");
+        term.grid_mut().sync_bytes = TerminalGrid::SYNC_BYTE_LIMIT - 5;
+        term.feed(b"x\x1b[K");
+        assert!(term.grid_mut().take_delta().is_none());
+        term.feed(b"y");
+        assert!(term.grid_mut().take_delta().is_some());
+        assert_eq!(term.grid().line(0), "xy");
+        term.feed(b"\x1b[?2026$p");
+        assert_eq!(term.grid_mut().take_replies(), b"\x1b[?2026;2$y");
+    }
+
+    #[test]
+    fn a_synchronised_history_insert_reaches_the_reader_in_one_frame() {
+        use crate::readers::Look;
+        let mut term = Terminal::new(5, 20);
+        term.feed(b"Ran 2 commands\r\nWorking\r\n> draft");
+        let now = std::time::Instant::now();
+        let (readers, grid) = term.readers_mut();
+        assert_eq!(readers.pull("main", grid, now).len(), 1);
+        let mut told = Vec::new();
+        for chunk in [
+            b"\x1b[?2026h\x1b[2;5r\x1b[2;1H\x1b".as_slice(),
+            b"M",
+            b"\x1b[r\x1b[2;1HAnswer",
+            b"\x1b[K\x1b[3;1H\x1b[K\x1b[?2026",
+        ] {
+            term.feed(chunk);
+            let (readers, grid) = term.readers_mut();
+            readers.look(grid, now, Look::Chase, &mut told);
+            assert!(told.is_empty());
+            assert!(readers.pull("main", grid, now).is_empty());
+        }
+        assert_eq!(term.grid().line(1), "Answer");
+        term.feed(b"l");
+        let (readers, grid) = term.readers_mut();
+        readers.look(grid, now, Look::Beat, &mut told);
+        assert_eq!(told.len(), 1);
+        let frames = readers.pull("main", grid, now);
+        assert_eq!(frames.len(), 1);
+        let rows = &frames[0].rows;
+        for (index, expected) in [(1, "Answer"), (2, ""), (3, "> draft")] {
+            let row = rows
+                .iter()
+                .find(|row| row.index == index)
+                .expect("changed row");
+            let text: String = row.cells.iter().map(|cell| cell.ch).collect();
+            assert_eq!(text.trim_end(), expected);
+        }
+        assert!(readers.pull("main", grid, now).is_empty());
     }
 
     /// Focus reporting is remembered, so the window knows whether to send it.
