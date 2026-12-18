@@ -106,28 +106,16 @@ fn hook_cli_options(args: &[String], cwd: &Path) -> Result<HookCliOptions, Strin
 
 fn parse_hook_event_name(raw: &str) -> Result<runtime::HookEvent, String> {
     use runtime::HookEvent;
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "pretooluse" | "pre_tool_use" => Ok(HookEvent::PreToolUse),
-        "posttooluse" | "post_tool_use" => Ok(HookEvent::PostToolUse),
-        "posttoolusefailure" | "post_tool_use_failure" => Ok(HookEvent::PostToolUseFailure),
-        "sessionstart" | "session_start" => Ok(HookEvent::SessionStart),
-        "sessionend" | "session_end" => Ok(HookEvent::SessionEnd),
-        "userpromptsubmit" | "user_prompt_submit" => Ok(HookEvent::UserPromptSubmit),
-        "precompact" | "pre_compact" => Ok(HookEvent::PreCompact),
-        "postcompact" | "post_compact" => Ok(HookEvent::PostCompact),
-        "subagentstart" | "subagent_start" => Ok(HookEvent::SubagentStart),
-        "subagentstop" | "subagent_stop" => Ok(HookEvent::SubagentStop),
-        "turnstart" | "turn_start" => Ok(HookEvent::TurnStart),
-        "turnend" | "turn_end" | "stop" => Ok(HookEvent::TurnEnd),
-        "permissionrequest" | "permission_request" => Ok(HookEvent::PermissionRequest),
-        "permissiondenied" | "permission_denied" => Ok(HookEvent::PermissionDenied),
-        "cwdchanged" | "cwd_changed" => Ok(HookEvent::CwdChanged),
-        "taskcreated" | "task_created" => Ok(HookEvent::TaskCreated),
-        "taskcompleted" | "task_completed" => Ok(HookEvent::TaskCompleted),
-        "filechanged" | "file_changed" => Ok(HookEvent::FileChanged),
-        "notification" => Ok(HookEvent::Notification),
-        other => Err(format!("unknown hook event '{other}'")),
+    // `PreToolUse`, `pre_tool_use` and `pretooluse` name one event.
+    let squash = |name: &str| name.trim().replace('_', "").to_ascii_lowercase();
+    let wanted = squash(raw);
+    if wanted == squash(HookEvent::CLAUDE_CODE_STOP) {
+        return Ok(HookEvent::TurnEnd);
     }
+    HookEvent::ALL
+        .into_iter()
+        .find(|event| squash(event.as_str()) == wanted)
+        .ok_or_else(|| format!("unknown hook event '{}'", raw.trim().to_ascii_lowercase()))
 }
 
 pub fn hooks(args: &[String], cwd: &Path) -> Result<String, String> {
@@ -173,27 +161,7 @@ fn hooks_list_output(
     merged: &runtime::RuntimeHookConfig,
     as_json: bool,
 ) -> Result<String, String> {
-    let events = [
-        ("PreToolUse", merged.pre_tool_use()),
-        ("PostToolUse", merged.post_tool_use()),
-        ("PostToolUseFailure", merged.post_tool_use_failure()),
-        ("SessionStart", merged.session_start()),
-        ("SessionEnd", merged.session_end()),
-        ("UserPromptSubmit", merged.user_prompt_submit()),
-        ("PreCompact", merged.pre_compact()),
-        ("PostCompact", merged.post_compact()),
-        ("SubagentStart", merged.subagent_start()),
-        ("SubagentStop", merged.subagent_stop()),
-        ("TurnStart", merged.turn_start()),
-        ("TurnEnd", merged.turn_end()),
-        ("PermissionRequest", merged.permission_request()),
-        ("PermissionDenied", merged.permission_denied()),
-        ("CwdChanged", merged.cwd_changed()),
-        ("TaskCreated", merged.task_created()),
-        ("TaskCompleted", merged.task_completed()),
-        ("FileChanged", merged.file_changed()),
-        ("Notification", merged.notification()),
-    ];
+    let events = runtime::HookEvent::ALL.map(|event| (event.as_str(), merged.rules_for_event(event)));
     let rows: Vec<_> = events
         .into_iter()
         .flat_map(|(event, rules)| {
