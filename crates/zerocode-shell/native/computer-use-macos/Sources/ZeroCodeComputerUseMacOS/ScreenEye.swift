@@ -23,6 +23,8 @@ import ZeroCodeComputerUseMacOSCore
 final class ScreenEye: NSObject, SCStreamOutput, SCStreamDelegate, EyeFeed, @unchecked Sendable {
     private static let lock = NSLock()
     nonisolated(unsafe) private static var eyes: [CGDirectDisplayID: ScreenEye] = [:]
+    nonisolated(unsafe) private static var acting = 0
+    nonisolated(unsafe) private static var lastActNs: UInt64 = 0
     /// Every eye opened gets the next number: a reopened eye numbers its
     /// repaints from nothing again, and an object's address can be reused.
     nonisolated(unsafe) private static var opened = 0
@@ -48,10 +50,10 @@ final class ScreenEye: NSObject, SCStreamOutput, SCStreamDelegate, EyeFeed, @unc
     private var stream: SCStream?
     private var closed = false
     private var failure: String?
-    // The newest frame and the repaint it came with; its answer, once encoded.
+    // The newest frame and the repaint it came with.
     private var newest: CVPixelBuffer?
-    private var newestSeq = 0
-    private var encoded: (seq: Int, answer: [String: Any])?
+    // An idle notification updates the reflex book, not the age of these pixels.
+    private var completeNs: UInt64?
     private var sawFrame = false
     private var readGeneration = 0
     /// The repaints' units per point, learned from the first frame.
@@ -123,10 +125,13 @@ final class ScreenEye: NSObject, SCStreamOutput, SCStreamDelegate, EyeFeed, @unc
     }
 
     /// The newest frame of display `index`, as a desktop look answers it.
-    static func frame(displayIndex: Int?) throws -> [String: Any] {
+    static func frame(displayIndex: Int?, params: [String: JSONValue] = [:]) throws -> [String: Any] {
+        guard screenCaptureTrusted() else {
+            throw ProviderError.coded("permission_denied", "Screen Recording is required for the eye's frame")
+        }
         let eye = try running(displayIndex)
         eye.touch()
-        return try eye.answer()
+        return try eye.answer(params: params)
     }
 
     /// A run reads display `index` at `framesPerSecond` (the window's reflex
@@ -180,6 +185,7 @@ final class ScreenEye: NSObject, SCStreamOutput, SCStreamDelegate, EyeFeed, @unc
     /// An act begins: every open eye marks it, whichever display it changes.
     static func markAct() {
         lock.lock()
+        acting += 1
         let open = Array(eyes.values)
         lock.unlock()
         let atMs = nowMs()
@@ -188,6 +194,55 @@ final class ScreenEye: NSObject, SCStreamOutput, SCStreamDelegate, EyeFeed, @unc
             eye.ring.markAct(atMs: atMs)
             eye.stateLock.unlock()
         }
+    }
+
+    /// An act can wait or send several events after its repaint mark. A
+    /// capture made during that interval is not an observation of its result.
+    static func finishAct() {
+        lock.withLock {
+            lastActNs = DispatchTime.now().uptimeNanoseconds
+            acting -= 1
+        }
+    }
+
+    static var watching: Bool { lock.withLock { !eyes.isEmpty } }
+
+    /// Compare the window server's display time, never the callback's arrival
+    /// time: a pre-act buffer can still be queued when the act finishes.
+    static func reusable(_ capture: ReflexCapture, completeNs: UInt64?, afterNs: UInt64,
+                         actSeq: Int?, nowNs: UInt64) -> Bool {
+        guard capture.status == .ready, let completeNs, completeNs > afterNs,
+              completeNs <= nowNs, nowNs - completeNs < 100_000_000 else { return false }
+        if let actSeq, capture.repaintSeq <= UInt64(actSeq) { return false }
+        return true
+    }
+
+    /// Borrow only a current stream, without starting one or changing its rate.
+    static func live(_ display: DesktopScreen.Display, afterNs: UInt64 = 0) -> CGImage? {
+        guard let eye = lock.withLock({ eyes[display.id] }),
+              eye.display.bounds == display.bounds, eye.display.scale == display.scale,
+              let (buffer, _) = eye.ready(afterNs: afterNs) else { return nil }
+        return image(buffer)
+    }
+
+    private func ready(afterNs: UInt64) -> (CVPixelBuffer, Int)? {
+        guard let (buffer, capture) = readerCapture(), let buffer,
+              CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_32BGRA,
+              CVPixelBufferGetWidth(buffer) == size.width,
+              CVPixelBufferGetHeight(buffer) == size.height else { return nil }
+        let (complete, mark) = stateLock.withLock {
+            (book.captureSeq == capture.captureSeq && failure == nil ? completeNs : nil, ring.act?.seq)
+        }
+        guard let fence = Self.lock.withLock({ Self.eyes[display.id] === self && Self.acting == 0 ? Self.lastActNs : nil }),
+              Self.reusable(capture, completeNs: complete, afterNs: max(fence, afterNs), actSeq: mark,
+                            nowNs: DispatchTime.now().uptimeNanoseconds) else { return nil }
+        return (buffer, Int(capture.repaintSeq))
+    }
+
+    static func image(_ buffer: CVPixelBuffer) -> CGImage? {
+        var image: CGImage?
+        guard VTCreateCGImageFromCVPixelBuffer(buffer, options: nil, imageOut: &image) == noErr else { return nil }
+        return image
     }
 
     private static func chosen(_ displayIndex: Int?) throws -> (DesktopScreen.Display, Int) {
@@ -286,7 +341,10 @@ final class ScreenEye: NSObject, SCStreamOutput, SCStreamDelegate, EyeFeed, @unc
             guard let shown = content.displays.first(where: { $0.displayID == id }) else {
                 throw ProviderError.coded("unsupported_capability", "ScreenCaptureKit does not show that display")
             }
-            let filter = SCContentFilter(display: shown, excludingApplications: [], exceptingWindows: [])
+            let excluded = content.applications.filter {
+                ShareControlPanel.isHelperPID($0.processID) || DesktopSelf.isOwn($0.processID)
+            }
+            let filter = SCContentFilter(display: shown, excludingApplications: excluded, exceptingWindows: [])
             let configuration = Self.configuration(width: size.width, height: size.height, framesPerSecond: framesPerSecond, srgb: false)
             let stream = SCStream(filter: filter, configuration: configuration, delegate: self)
             try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
@@ -309,7 +367,6 @@ final class ScreenEye: NSObject, SCStreamOutput, SCStreamDelegate, EyeFeed, @unc
         closed = true
         self.stream = nil
         newest = nil
-        encoded = nil
         // A run reading this eye hears it close, and its next read is a
         // capture it refuses (`ReflexCaptureBook.read`).
         let woken = Array(wakes.values)
@@ -411,6 +468,7 @@ final class ScreenEye: NSObject, SCStreamOutput, SCStreamDelegate, EyeFeed, @unc
             // Blank, suspended, starting, stopping: the newest capture no
             // longer shows the display, and a run reading it is told now.
             stateLock.lock()
+            completeNs = nil
             let woken = book.interrupted(capturedNs: capturedNs, deliveredNs: deliveredNs) == nil ? [] : Array(wakes.values)
             stateLock.unlock()
             for wake in woken { wake() }
@@ -450,9 +508,10 @@ final class ScreenEye: NSObject, SCStreamOutput, SCStreamDelegate, EyeFeed, @unc
         }
         unitsPerPoint = per
         if repaint {
-            newestSeq = ring.note(rects: rects, atMs: atMs).seq
+            ring.note(rects: rects, atMs: atMs)
         }
         newest = pixels
+        completeNs = capturedNs
         let first = !sawFrame
         sawFrame = true
         let woken = captured(width: width, height: height, space: space, dirty: !dirty.isEmpty, capturedNs: capturedNs, deliveredNs: deliveredNs, now: now)
@@ -532,39 +591,30 @@ final class ScreenEye: NSObject, SCStreamOutput, SCStreamDelegate, EyeFeed, @unc
 
     // MARK: answers
 
-    /// The newest frame as a desktop screenshot answers it — the same shape
-    /// (`DesktopScreen.capture`), plus the repaint it shows. Encoded once per
-    /// repaint: a look at a screen that has not changed costs no encode.
-    private func answer() throws -> [String: Any] {
-        stateLock.lock()
-        let held = newest
-        let seq = newestSeq
-        let cached = encoded
-        stateLock.unlock()
-        if let cached, cached.seq == seq { return cached.answer }
-        guard let held else {
-            throw ProviderError.coded("not_watching", "the eye has no frame yet")
+    /// A stale or pre-act eye must not return an old encoded answer either.
+    /// Read the cursor before a one-shot capture, as desktop OCR does.
+    private func answer(params: [String: JSONValue]) throws -> [String: Any] {
+        let seq: Int
+        let frame: DesktopScreen.Frame
+        if let (buffer, repaint) = ready(afterNs: 0), let live = Self.image(buffer) {
+            frame = DesktopScreen.Frame(image: live, origin: display.bounds.origin,
+                                        pointsWidth: display.bounds.width, pointsHeight: display.bounds.height,
+                                        display: display, displayIndex: displayIndex)
+            seq = repaint
+        } else {
+            seq = stateLock.withLock { ring.latest }
+            guard Self.isOpen(self), alive, describes(DesktopScreen.geometry(of: display.id)) else {
+                throw ProviderError.coded("not_watching", "the eye has no current frame")
+            }
+            frame = try DesktopScreen.frame(params: ["display": .number(Double(displayIndex))])
+            guard frame.display.id == display.id else {
+                throw ProviderError.coded("not_watching", "the display changed since the eye opened")
+            }
         }
-        var image: CGImage?
-        let made = VTCreateCGImageFromCVPixelBuffer(held, options: nil, imageOut: &image)
-        guard made == noErr, let image, let png = boundedPngData(image) else {
-            throw ProviderError.coded("accessibility_error", "encoding the eye's frame failed")
-        }
-        let answer: [String: Any] = [
-            "screenshot": [
-                "data": png.data.base64EncodedString(),
-                "width": png.width,
-                "height": png.height,
-                "scale": desktopScreenshotScale(pixelWidth: png.width, pointsWidth: display.bounds.width),
-            ],
-            "origin": ["x": display.bounds.minX, "y": display.bounds.minY],
-            "display": DesktopScreen.render(display, index: displayIndex),
-            "seq": seq,
-            "streamId": streamId,
-        ]
-        stateLock.lock()
-        encoded = (seq, answer)
-        stateLock.unlock()
+        let options = params.filter { $0.key == "ownRegion" || $0.key == "ifChangedSince" }
+        var answer = try DesktopScreen.answer(frame, params: options)
+        answer["seq"] = seq
+        answer["streamId"] = streamId
         return answer
     }
 

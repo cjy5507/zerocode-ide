@@ -1,7 +1,87 @@
 import XCTest
+@testable import ZeroCodeComputerUseMacOS
 @testable import ZeroCodeComputerUseMacOSCore
 
 final class SmoothPointerPathTests: XCTestCase {
+    private typealias Point = SmoothPointerPath.Point
+
+    func testFractionalTargetOnAnotherDisplayLandsExactly() {
+        let end = Point(x: 0.1, y: -0.2)
+        let path = SmoothPointerPath.points(from: Point(x: -1920.75, y: 1080.5), to: end, steps: 24)
+        XCTAssertEqual(path.last, end)
+    }
+
+    func testShortLongAndTinyReachesAndDragsEaseWithoutReversingOrStalling() throws {
+        for (start, end) in [(Point(x: 10, y: 12), Point(x: 12, y: 11)),
+                             (Point(x: -1920, y: 1080), Point(x: 2559, y: -1400)),
+                             (Point(x: 32, y: 30), Point(x: 38.25, y: 36.25))] {
+            for fast in [false, true] {
+                let reach = SmoothPointerPath.waypoints(from: start, to: end, fast: fast)
+                let duration = SmoothPointerPath.glideSeconds(from: start, to: end, fast: fast)
+                XCTAssertLessThanOrEqual(Double(reach.count - 1) * SmoothPointerPath.defaultDriveStepSeconds, duration)
+                let bow = fast ? SmoothPointerPath.fastArcShare : SmoothPointerPath.defaultDriveBow
+                let drag = SmoothPointerPath.handPoints(from: start, to: end, steps: 24, bow: bow * 0.5)
+                for path in [reach, drag] {
+                    XCTAssertEqual(path.last, end)
+                    let target = CGRect(x: end.x - 0.5, y: end.y - 0.5, width: 1, height: 1)
+                    let last = try XCTUnwrap(path.last)
+                    XCTAssertTrue(target.contains(CGPoint(x: last.x, y: last.y)))
+                    let speed = zip([start] + path, path).map { a, b in
+                        let dx = b.x - a.x, dy = b.y - a.y
+                        XCTAssertGreaterThan(dx * (end.x - start.x) + dy * (end.y - start.y), 0)
+                        return hypot(dx, dy)
+                    }
+                    let peak = try XCTUnwrap(speed.firstIndex(of: speed.max()!))
+                    XCTAssertGreaterThan(peak, 0)
+                    XCTAssertLessThan(peak, speed.count - 1)
+                    for i in 1..<speed.count {
+                        if i <= peak { XCTAssertGreaterThanOrEqual(speed[i], speed[i - 1]) }
+                        else { XCTAssertLessThanOrEqual(speed[i], speed[i - 1]) }
+                    }
+                }
+            }
+        }
+    }
+
+    func testTakeoverCancelsTheDueMoveBeforeAnyEventIsMade() throws {
+        enum Takeover: Error { case pointing }
+        let path = PointerSchedule.steps(from: .init(x: 0, y: 0), to: .init(x: 5, y: 5),
+                                         count: 8, eased: true, stepNs: 1, startNs: 0)
+        var checks = 0
+        try OperatorHandHost.whileHeld {
+            XCTAssertThrowsError(try OperatorHandHost.walk(path, beforePost: {
+                checks += 1
+                throw Takeover.pointing
+            }) { _ in
+                XCTFail("a takeover must not make even the first event")
+                return HandEvent(.pointerMove)
+            }) { XCTAssertTrue($0 is Takeover) }
+        }
+        XCTAssertEqual(checks, 1)
+    }
+
+    func testStopReleasesADragBeforeAnotherWaypoint() throws {
+        let clock = FakeClock()
+        let sleeper = ScriptedSleeper(clock: clock)
+        let poster = RecordingPoster()
+        let hand = OperatorHand(poster: poster, clock: clock, sleeper: sleeper, tag: 1)
+        let token = try hand.acquire(.request)
+        defer { hand.relinquish(token) }
+        let path = SmoothPointerPath.handPoints(from: Point(x: 0, y: 0), to: Point(x: 300, y: 200),
+                                                steps: 24, bow: SmoothPointerPath.defaultDriveBow * 0.5)
+        try hand.post(HandEvent(.buttonDown(.left, clickState: 1)), by: token)
+        try hand.post(HandEvent(.buttonDrag(.left, clickState: 1), x: path[0].x, y: path[0].y), by: token)
+        let now = clock.nowNs()
+        sleeper.onSleep = { [weak hand] _, _ in
+            XCTAssertEqual(hand?.stop(reason: StopReason.hotkey).released, [.button(.left)])
+            XCTAssertEqual(clock.nowNs(), now)
+            XCTAssertEqual(poster.releases.count, 1)
+        }
+        XCTAssertThrowsError(try hand.sleep(untilNs: now + 8_000_000, by: token))
+        XCTAssertThrowsError(try hand.post(HandEvent(.buttonDrag(.left, clickState: 1), x: path[1].x, y: path[1].y), by: token))
+        XCTAssertEqual(poster.events.count, 3)
+    }
+
     func testAStepIsAPlainJumpToTheTarget() {
         let pts = SmoothPointerPath.points(from: .init(x: 0, y: 0), to: .init(x: 100, y: 50), steps: 1)
         XCTAssertEqual(pts, [.init(x: 100, y: 50)])

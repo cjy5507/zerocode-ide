@@ -560,13 +560,6 @@ func placedWindow(_ snapshot: Snapshot) -> [String: Any] {
     ]) { named, _ in named }
 }
 
-struct ScreenshotPayload {
-    let data: String
-    let width: Int
-    let height: Int
-    let scale: Double
-}
-
 struct CapturedImage {
     let image: CGImage
     let engine: String
@@ -860,12 +853,15 @@ final class Provider {
             guard shared else {
                 // What repaints from here on may be this act's doing (§7.1 eye).
                 ScreenEye.markAct()
+                defer { ScreenEye.finishAct() }
                 return try DesktopBorrowHost.againOnceThePersonPauses { try dispatch(method: method, params: params) }
             }
             try DesktopBorrowHost.waitForThePerson()
             RequestContext.current.asksThePerson = true
             let before = frontPidNow()
             var pointer = Input.desktopCursorPosition()
+            ScreenEye.markAct()
+            defer { ScreenEye.finishAct() }
             defer {
                 if !RequestContext.current.sent {
                     // Refused with nothing sent: a window raised on the way leaves too.
@@ -877,7 +873,6 @@ final class Provider {
                     givePointerBack(pointer)
                 }
             }
-            ScreenEye.markAct()
             return try DesktopBorrowHost.againOnceThePersonPauses {
                 // Nothing was sent before a go again: where the pointer is now
                 // is where the person left it, and where it goes back to.
@@ -914,6 +909,8 @@ final class Provider {
             var pointer = Input.desktopCursorPosition()
             let raising = try query.flatMap { $0.isEmpty ? nil : try resolveApp($0) }
             let raised = raising ?? params["app"]?.string.flatMap { try? resolveApp($0) }
+            ScreenEye.markAct()
+            defer { ScreenEye.finishAct() }
             defer {
                 // What was sent is still on its way: what the person had comes back after it.
                 if RequestContext.current.sent { Thread.sleep(forTimeInterval: Self.borrowSettleSeconds) }
@@ -935,7 +932,6 @@ final class Provider {
                 try OperatorHandHost.sleep(nanoseconds: 0)
                 try refuseACoveredPoint(method: method, params: params, target: raising)
             }
-            ScreenEye.markAct()
             return try DesktopBorrowHost.againOnceThePersonPauses {
                 // Nothing was sent before a go again: where the pointer is now
                 // is where the person left it, and where it goes back to.
@@ -1124,7 +1120,7 @@ final class Provider {
                 fromMs: try optionalInteger(params, "fromMs").map(Int64.init)
             )
         case "eyeFrame":
-            return try ScreenEye.frame(displayIndex: try optionalInteger(params, "display"))
+            return try ScreenEye.frame(displayIndex: try optionalInteger(params, "display"), params: params)
         case "soundRead":
             return try SoundListener.read(after: Int(params["after"]?.number ?? 0))
         case "reflexStart":
@@ -1163,7 +1159,7 @@ final class Provider {
             // action's answer never carries them.
             let snapshot = try observe(params: params)
             let faces = params[MarkPin.elementFramesKey]?.bool == true
-            var answer = renderSnapshot(snapshot, elementFrames: faces)
+            var answer = renderSnapshot(snapshot, elementFrames: faces, ifChangedSince: params["ifChangedSince"]?.string)
             // A marked look needs pixels for OCR when there are no controls.
             // Keep the window from this walk, without walking it a second time.
             if faces, params["captureIfEmpty"]?.bool == true,
@@ -1528,6 +1524,8 @@ final class Provider {
             app: app,
             namespace: namespace,
             includeScreenshot: params["noScreenshot"]?.bool != true,
+            foreground: !acting && params["background"]?.bool != true && params["restoreWindow"]?.bool != true,
+            leftOut: LeftOut(rects: Self.rectangles(params["ownRegion"])),
             windowId: windowId,
             windowIndex: windowIndex,
             restoreWindow: params["restoreWindow"]?.bool == true,
@@ -2261,6 +2259,8 @@ final class Provider {
         app: AppDescriptor,
         namespace: String,
         includeScreenshot: Bool,
+        foreground: Bool,
+        leftOut: LeftOut,
         windowId: CGWindowID?,
         windowIndex: Int?,
         restoreWindow: Bool,
@@ -2275,6 +2275,8 @@ final class Provider {
                 "Accessibility permission is required for ZeroCode Computer Use. Run `zerocode computer permissions` or open Settings > Computer Use, grant Accessibility to ZeroCode Computer Use, then retry."
             )
         }
+        let visible = foreground && includeScreenshot && ScreenEye.watching
+            ? ForegroundWindow.current(pid: app.pid, leftOut: leftOut) : nil
         let appElement = AXUIElementCreateApplication(app.pid)
         try requireAnswering(appElement, app: app)
         prepareWebAccessibility(appElement, app: app)
@@ -2295,13 +2297,14 @@ final class Provider {
         )
         let focusedTitle = stringAttribute(focused, kAXTitleAttribute as String) ?? app.name
         // A window the server does not list is no picture's: none is taken.
-        let canCaptureScreenshot = includeScreenshot && !throughTheTree && screenCaptureTrustedSettled()
+        let canCaptureScreenshot = includeScreenshot && !throughTheTree && !DesktopSelf.isOwn(app.pid) && screenCaptureTrustedSettled()
         guard let capture = WindowCapture.resolve(
             candidates: windowCandidates,
             titleHint: focusedTitle,
             windowId: windowId,
             windowIndex: windowIndex,
-            captureImage: canCaptureScreenshot
+            captureImage: canCaptureScreenshot,
+            foreground: visible
         ) else {
             throw ProviderError.coded("window_not_found", "app '\(app.name)' has no on-screen window")
         }
@@ -2447,25 +2450,15 @@ final class Provider {
                 DesktopScreen.windowOwnerKey: .number(Double(pid)),
             ])
             try checkWindow()
-            answer["screenshot"] = capture["screenshot"]
+            for key in ["screenshot", "frameDigest", "unchanged"] { answer[key] = capture[key] }
             answer["screenshotStatus"] = renderScreenshotStatus(.captured, snapshot: snapshot)
         } catch let error as ProviderError where error.code == "permission_denied" || error.code == "accessibility_error" {
             answer["screenshotStatus"] = renderScreenshotStatus(.failed(error.message), snapshot: snapshot)
         }
     }
 
-    private func renderSnapshot(_ snapshot: Snapshot, elementFrames: Bool = false) -> [String: Any] {
-        var screenshot: Any = NSNull()
-        if let payload = snapshot.screenshot {
-            screenshot = [
-                "data": payload.data,
-                "format": "png",
-                "width": payload.width,
-                "height": payload.height,
-                "scale": payload.scale,
-            ]
-        }
-        return [
+    private func renderSnapshot(_ snapshot: Snapshot, elementFrames: Bool = false, ifChangedSince: String? = nil) -> [String: Any] {
+        var answer: [String: Any] = [
             "snapshot": [
                 "id": snapshot.id,
                 "app": [
@@ -2486,9 +2479,11 @@ final class Provider {
                     "cutShort": jsonNullable(snapshot.cutShort),
                 ],
             ].merging(elementFrames ? ["elements": renderElementFaces(snapshot)] : [:]) { current, _ in current },
-            "screenshot": screenshot,
+            "screenshot": NSNull(),
             "screenshotStatus": renderScreenshotStatus(snapshot.screenshotStatus, snapshot: snapshot),
         ]
+        snapshot.screenshot?.attach(to: &answer, ifChangedSince: ifChangedSince, includeFormat: true)
+        return answer
     }
 
     /// Every indexed element with a frame of positive area, by index: the
@@ -6902,6 +6897,65 @@ private func jsonNullable<T>(_ value: T?) -> Any {
     value ?? NSNull()
 }
 
+/// A window-only request, OCR confirmation or background look never supplies
+/// this proof. Require the same clear foreground window on both sides of the
+/// frame's display time; a check made only after capture can see a newly raised app.
+struct ForegroundWindow {
+    let pid: pid_t
+    let id: CGWindowID
+    let bounds: CGRect
+    let checkedNs: UInt64
+
+    static func current(pid: pid_t, leftOut: LeftOut) -> ForegroundWindow? {
+        guard !DesktopSelf.isOwn(pid), !ShareControlPanel.isHelperPID(pid),
+              let rows = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]]
+        else { return nil }
+        return clear(pid: pid, front: NSWorkspace.shared.frontmostApplication?.processIdentifier, rows: rows, leftOut: leftOut)
+    }
+
+    static func clear(pid: pid_t, front: pid_t?, rows: [[String: Any]], leftOut: LeftOut) -> ForegroundWindow? {
+        guard front == pid else { return nil }
+        var above = leftOut.rects
+        for row in rows {
+            guard let layer = row[kCGWindowLayer as String] as? Int,
+                  let dictionary = row[kCGWindowBounds as String] as? NSDictionary,
+                  let bounds = CGRect(dictionaryRepresentation: dictionary) else { return nil }
+            if layer != 0 {
+                above.append(bounds)
+                continue
+            }
+            guard row[kCGWindowOwnerPID as String] as? pid_t == pid,
+                  let id = row[kCGWindowNumber as String] as? CGWindowID,
+                  row[kCGWindowIsOnscreen as String] as? Bool == true,
+                  row[kCGWindowAlpha as String] as? CGFloat == 1,
+                  let sharing = row[kCGWindowSharingState as String] as? Int, sharing > 0,
+                  !bounds.isEmpty, !above.contains(where: { $0.intersects(bounds) }) else { return nil }
+            return ForegroundWindow(pid: pid, id: id, bounds: bounds, checkedNs: DispatchTime.now().uptimeNanoseconds)
+        }
+        return nil
+    }
+
+    func image() -> CGImage? {
+        guard let display = DesktopScreen.displays().first(where: { $0.bounds.contains(bounds) }),
+              let image = ScreenEye.live(display, afterNs: checkedNs),
+              let pixels = Self.windowPixels(bounds, in: display.bounds, width: image.width, height: image.height),
+              let current = Self.current(pid: pid, leftOut: LeftOut(rects: [])),
+              current.id == id, current.bounds == bounds else { return nil }
+        return image.cropping(to: pixels)
+    }
+
+    /// Unlike a desktop region, a window must not round outwards onto a
+    /// neighbour. If an edge falls inside a stream pixel, use the window API.
+    static func windowPixels(_ bounds: CGRect, in display: CGRect, width: Int, height: Int) -> CGRect? {
+        guard display.contains(bounds), !bounds.isEmpty, width > 0, height > 0 else { return nil }
+        let pixels = CGRect(x: (bounds.minX - display.minX) * CGFloat(width) / display.width,
+                            y: (bounds.minY - display.minY) * CGFloat(height) / display.height,
+                            width: bounds.width * CGFloat(width) / display.width,
+                            height: bounds.height * CGFloat(height) / display.height)
+        return pixels == pixels.integral ? pixels : nil
+    }
+}
+
 private struct WindowCapture {
     let windowId: CGWindowID
     let layer: Int
@@ -6930,15 +6984,16 @@ private struct WindowCapture {
         titleHint: String?,
         windowId: CGWindowID?,
         windowIndex: Int?,
-        captureImage: Bool
+        captureImage: Bool,
+        foreground: ForegroundWindow? = nil
     ) -> WindowCapture? {
         if let windowId {
             guard let candidate = candidates.first(where: { $0.windowId == windowId }) else { return nil }
-            return WindowCapture(candidate: candidate, captureImage: captureImage)
+            return WindowCapture(candidate: candidate, captureImage: captureImage, foreground: foreground)
         }
         if let windowIndex {
             guard let candidate = WindowSnapshotKey.indexed(windowIndex, in: candidates) else { return nil }
-            return WindowCapture(candidate: candidate, captureImage: captureImage)
+            return WindowCapture(candidate: candidate, captureImage: captureImage, foreground: foreground)
         }
         guard let best = candidates.sorted(by: { lhs, rhs in
             if let titleHint, lhs.title == titleHint, rhs.title != titleHint { return true }
@@ -6947,10 +7002,10 @@ private struct WindowCapture {
         }).first else {
             return nil
         }
-        return WindowCapture(candidate: best, captureImage: captureImage)
+        return WindowCapture(candidate: best, captureImage: captureImage, foreground: foreground)
     }
 
-    private init(candidate: WindowCandidate, captureImage: Bool) {
+    private init(candidate: WindowCandidate, captureImage: Bool, foreground: ForegroundWindow?) {
         self.windowId = candidate.windowId
         self.layer = candidate.layer
         self.bounds = candidate.bounds
@@ -6958,7 +7013,7 @@ private struct WindowCapture {
         // Why: probing image APIs before TCC preflight can raise Screen
         // Recording prompts, even for --no-screenshot calls.
         if captureImage {
-            self.image = Self.captureImage(windowId: candidate.windowId, bounds: candidate.bounds)
+            self.image = Self.captureImage(windowId: candidate.windowId, bounds: candidate.bounds, foreground: foreground)
         } else {
             self.image = nil
         }
@@ -6973,16 +7028,14 @@ private struct WindowCapture {
     }
 
     func screenshotPayload() -> ScreenshotPayload? {
-        guard let image, let bounded = boundedPngData(image.image) else { return nil }
-        return ScreenshotPayload(
-            data: bounded.data.base64EncodedString(),
-            width: bounded.width,
-            height: bounded.height,
-            scale: Double(bounded.width) / max(Double(bounds.width), 1)
-        )
+        guard let image else { return nil }
+        return ScreenshotEncoding.shared.payload(image.image, pointsWidth: bounds.width)
     }
 
-    static func captureImage(windowId: CGWindowID, bounds: CGRect) -> CapturedImage? {
+    static func captureImage(windowId: CGWindowID, bounds: CGRect, foreground: ForegroundWindow? = nil) -> CapturedImage? {
+        if let foreground, foreground.id == windowId, foreground.bounds == bounds, let image = foreground.image() {
+            return CapturedImage(image: image, engine: "screenEye")
+        }
         if ProcessInfo.processInfo.environment["ZEROCODE_COMPUTER_USE_SCK_SCREENSHOTS"] == "1",
            let image = captureImageWithScreenCaptureKit(windowId: windowId, bounds: bounds) {
             return CapturedImage(image: image, engine: "screenCaptureKit")
@@ -7066,7 +7119,7 @@ func boundedPngData(_ image: CGImage) -> BoundedPNG? {
     return best
 }
 
-private func encodePng(_ image: CGImage) -> BoundedPNG? {
+func encodePng(_ image: CGImage) -> BoundedPNG? {
     guard let data = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]) else {
         return nil
     }
@@ -9286,30 +9339,24 @@ enum DesktopScreen {
     }
 
     static func capture(params: [String: JSONValue]) throws -> [String: Any] {
-        let frame = try frame(params: params)
-        let png: BoundedPNG
+        let frame = try frame(params: params, allowLive: params["fullRes"]?.bool != true)
+        return try answer(frame, params: params)
+    }
+
+    static func answer(_ frame: Frame, params: [String: JSONValue]) throws -> [String: Any] {
         // A region at point resolution is already small: no budget ladder.
-        if params["fullRes"]?.bool == true || params["pointScale"] != nil {
-            guard let encoded = encodePng(frame.image) else {
-                throw ProviderError.coded("accessibility_error", "encoding the screenshot failed")
-            }
-            png = encoded
-        } else {
-            guard let bounded = boundedPngData(frame.image) else {
-                throw ProviderError.coded("accessibility_error", "encoding the screenshot failed")
-            }
-            png = bounded
+        let full = params["fullRes"]?.bool == true || params["pointScale"] != nil
+        let leftOut = LeftOut(rects: Provider.rectangles(params["ownRegion"]))
+        guard let image = masked(frame, leftOut: leftOut),
+              let payload = ScreenshotEncoding.shared.payload(image, pointsWidth: frame.pointsWidth,
+                                                             mode: full ? .fullPNG : .boundedPNG) else {
+            throw ProviderError.coded("accessibility_error", "encoding the screenshot failed")
         }
         var answer: [String: Any] = [
-            "screenshot": [
-                "data": png.data.base64EncodedString(),
-                "width": png.width,
-                "height": png.height,
-                "scale": desktopScreenshotScale(pixelWidth: png.width, pointsWidth: frame.pointsWidth),
-            ],
             "origin": ["x": frame.origin.x, "y": frame.origin.y],
             "display": render(frame.display, index: frame.displayIndex),
         ]
+        payload.attach(to: &answer, ifChangedSince: params["ifChangedSince"]?.string)
         // A window pictured alone says which (I-t123731-rc1): its caller keeps
         // no picture that does not, so a picture of the screen around the
         // window is never taken for one.
@@ -9318,6 +9365,26 @@ enum DesktopScreen {
             if let started = frame.windowProcessStart { answer["windowProcessStart"] = started }
         }
         return answer
+    }
+
+    /// Exclude in screen points before hashing or resizing, rounding outwards
+    /// to cover partial pixels. Quartz draws from the bottom, screen y from the top.
+    static func masked(_ frame: Frame, leftOut: LeftOut) -> CGImage? {
+        let area = CGRect(x: frame.origin.x, y: frame.origin.y, width: frame.pointsWidth, height: frame.pointsHeight)
+        let image = frame.image
+        let covered = leftOut.rects.map { $0.intersection(area) }.filter { !$0.isEmpty }
+        guard !covered.isEmpty else { return image }
+        guard let context = CGContext(data: nil, width: image.width, height: image.height, bitsPerComponent: 8,
+                                      bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+        context.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+        let sx = CGFloat(image.width) / area.width, sy = CGFloat(image.height) / area.height
+        context.setFillColor(gray: 0, alpha: 1)
+        for rect in covered {
+            context.fill(CGRect(x: (rect.minX - area.minX) * sx, y: (area.maxY - rect.maxY) * sy,
+                                width: rect.width * sx, height: rect.height * sy).integral)
+        }
+        return context.makeImage()
     }
 
     /// `pointScale` as sent: absent is nil, a number is it, anything else is
@@ -9333,7 +9400,10 @@ enum DesktopScreen {
     /// What the screen shows in `rect` (global points), drawn at the pixel
     /// size asked — the region alone, never the whole display.
     private static func captureRegion(_ rect: CGRect, pixelWidth: Int, pixelHeight: Int) -> CGImage? {
-        guard let shown = CGWindowListCreateImage(rect, [.optionOnScreenOnly], kCGNullWindowID, [.nominalResolution]) else { return nil }
+        let shown = excludingOwnWindows(in: rect, resolution: .nominalResolution) {
+            CGWindowListCreateImage(rect, [.optionOnScreenOnly], kCGNullWindowID, [.nominalResolution])
+        }
+        guard let shown else { return nil }
         if shown.width == pixelWidth, shown.height == pixelHeight { return shown }
         guard let context = CGContext(data: nil, width: pixelWidth, height: pixelHeight, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else {
             return nil
@@ -9344,6 +9414,11 @@ enum DesktopScreen {
     }
 
     static func frame(params: [String: JSONValue]) throws -> Frame {
+        // OCR reads at native resolution; the stream is scaled for screenshots.
+        try frame(params: params, allowLive: false)
+    }
+
+    private static func frame(params: [String: JSONValue], allowLive: Bool) throws -> Frame {
         guard screenCaptureTrusted() else {
             throw ProviderError.coded(
                 "permission_denied",
@@ -9373,8 +9448,6 @@ enum DesktopScreen {
         } else {
             chosen = all[desktopDisplayIndex(showing: region, among: all.map(\.bounds))]
         }
-        // Only a request that names pointScale is planned; the rest keeps the
-        // whole-display capture below, cropped, as it was (t-10424).
         let pointScale: Double?
         switch DesktopPointCapture.pointScale(try pointScaleArgument(params)) {
         case let .success(value): pointScale = value
@@ -9386,7 +9459,13 @@ enum DesktopScreen {
             else {
                 throw ProviderError.coded("invalid_argument", "region does not touch display \(chosen.id)")
             }
-            guard let picture = captureRegion(sourceRect, pixelWidth: pixelWidth, pixelHeight: pixelHeight) else {
+            let live = allowLive ? ScreenEye.live(chosen) : nil
+            let crop = live.flatMap { image in
+                desktopRegionInPixels(region: sourceRect, displayBounds: chosen.bounds, pixelWidth: image.width)
+                    .flatMap { image.cropping(to: $0) }
+            }
+            let exact = crop.flatMap { $0.width == pixelWidth && $0.height == pixelHeight ? $0 : nil }
+            guard let picture = exact ?? captureRegion(sourceRect, pixelWidth: pixelWidth, pixelHeight: pixelHeight) else {
                 throw ProviderError.coded("accessibility_error", "capturing display \(chosen.id) failed")
             }
             return Frame(
@@ -9398,7 +9477,10 @@ enum DesktopScreen {
                 displayIndex: all.firstIndex { $0.id == chosen.id } ?? 0
             )
         }
-        guard let image = CGDisplayCreateImage(chosen.id) else {
+        let live = allowLive ? ScreenEye.live(chosen) : nil
+        guard let image = live ?? excludingOwnWindows(in: chosen.bounds, resolution: .bestResolution, otherwise: {
+            CGDisplayCreateImage(chosen.id)
+        }) else {
             throw ProviderError.coded("accessibility_error", "capturing display \(chosen.id) failed")
         }
         var picture = image
@@ -9425,6 +9507,30 @@ enum DesktopScreen {
             display: chosen,
             displayIndex: all.firstIndex { $0.id == chosen.id } ?? 0
         )
+    }
+
+    /// A one-shot fallback must exclude the same applications as the stream,
+    /// even when the caller did not supply additional `ownRegion` rectangles.
+    private static func excludingOwnWindows(in area: CGRect, resolution: CGWindowImageOption,
+                                             otherwise: () -> CGImage?) -> CGImage? {
+        guard let rows = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]],
+              let included = CFArrayCreateMutable(nil, 0, nil) else { return nil }
+        var own: [pid_t: Bool] = [:]
+        var excluded = false
+        for row in rows {
+            guard let pid = row[kCGWindowOwnerPID as String] as? pid_t,
+                  let number = row[kCGWindowNumber as String] as? CGWindowID,
+                  let bounds = row[kCGWindowBounds as String] as? NSDictionary,
+                  let rect = CGRect(dictionaryRepresentation: bounds) else { return nil }
+            guard rect.intersects(area) else { continue }
+            let omit = own[pid] ?? (ShareControlPanel.isHelperPID(pid) || DesktopSelf.isOwn(pid))
+            own[pid] = omit
+            if omit { excluded = true; continue }
+            // CGWindowList takes raw window numbers, not boxed CFNumbers.
+            CFArrayAppendValue(included, UnsafeRawPointer(bitPattern: UInt(number)))
+        }
+        guard excluded else { return otherwise() }
+        return CGImage(windowListFromArrayScreenBounds: area, windowArray: included, imageOption: resolution)
     }
 
     /// What a request names to be pictured as one window alone, by its number.
@@ -9463,6 +9569,9 @@ enum DesktopScreen {
             throw ProviderError.coded("window_not_found", "no window \(windowId) of process \(expected) on this desktop")
         }
         try ShareControlPanel.refuseHelper(pid: owner)
+        guard !DesktopSelf.isOwn(owner) else {
+            throw ProviderError.coded("app_blocked", "cannot capture ZeroCode's own window")
+        }
         let planned = try params["reflexWindow"].map { pin in
             let window = try ReflexActingScope.Window.read(pin, for: owner)
             try window.requireCapture(id: windowId, bounds: bounds)
@@ -9584,7 +9693,7 @@ extension Provider {
     }
 
     /// `[x, y, width, height]` rectangles, as the eye's answers carry them.
-    private static func rectangles(_ value: JSONValue?) -> [CGRect] {
+    static func rectangles(_ value: JSONValue?) -> [CGRect] {
         guard case let .array(rows)? = value else { return [] }
         return rows.compactMap { row in
             guard case let .array(edges) = row, edges.count == 4 else { return nil }
