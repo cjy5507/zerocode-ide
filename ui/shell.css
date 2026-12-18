@@ -29834,6 +29834,198 @@ progress:indeterminate::-webkit-progress-bar {
   font: var(--type-label-12);
 }
 
+/* 연결된 작업 공간이 Jira에 쓰는 것 — 줄은 1px 선으로 나뉘고, 쓰기의 상태는 점과 말이
+ * 함께 선다. 신호는 넷 그대로: 보내는 중은 일하는 중, 멈춤 대기는 주의, 반영은 끝남,
+ * 거절과 결과 모름은 실패. */
+.jira-item-sync {
+  display: grid;
+  gap: var(--space-2);
+}
+
+.jira-sync-outbox {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.jira-sync-outbox-state {
+  min-width: 0;
+  color: var(--ink-mist);
+  font: var(--type-label-13);
+  word-break: keep-all;
+  transition: color var(--motion-fast) var(--ease-standard);
+}
+
+.jira-sync-outbox-state.is-held {
+  color: var(--signal-wait-ink);
+}
+
+.jira-sync-links {
+  display: grid;
+}
+
+.jira-sync-link {
+  display: grid;
+  gap: var(--space-2);
+  min-width: 0;
+  padding: var(--space-2) 0;
+  border-top: var(--rule-width) solid var(--gray-alpha-100);
+}
+
+.jira-sync-link-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1) var(--space-2);
+  min-width: 0;
+}
+
+.jira-sync-workspace {
+  max-width: 100%;
+  padding: 0;
+  overflow: hidden;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: none;
+  color: var(--ink-chalk);
+  font: var(--type-label-13);
+  font-weight: 600;
+  text-decoration: underline transparent;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: text-decoration-color var(--motion-fast) var(--ease-standard);
+}
+
+.jira-sync-workspace:hover {
+  text-decoration-color: currentColor;
+}
+
+.jira-sync-workspace:focus-visible {
+  outline: var(--focus-ring);
+  outline-offset: var(--focus-ring-offset);
+}
+
+.jira-sync-policy {
+  flex: 1 1 12em;
+  min-width: 0;
+  color: var(--ink-mist);
+  font: var(--type-label-12);
+  word-break: keep-all;
+}
+
+.jira-sync-link-acts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+}
+
+.jira-sync-events {
+  display: grid;
+  gap: var(--space-1);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.jira-sync-event {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1) var(--space-2);
+  min-width: 0;
+  color: var(--ink-mist);
+  font: var(--type-label-12);
+  word-break: keep-all;
+}
+
+.jira-sync-trigger {
+  color: var(--ink-chalk);
+}
+
+.jira-sync-action {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+}
+
+.jira-sync-action-state {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  transition: color var(--motion-fast) var(--ease-standard);
+}
+
+/* 점은 상태의 색이고 말은 그 옆에 선다 — 색만으로 말하지 않는다. */
+.jira-sync-action-state::before,
+.task-jira-sync-mark::before {
+  content: "";
+  flex: none;
+  width: var(--space-2);
+  height: var(--space-2);
+  border-radius: var(--radius-pill);
+  background: currentColor;
+}
+
+.jira-sync-action.is-working .jira-sync-action-state {
+  color: var(--signal-ready-ink);
+}
+
+.jira-sync-action.is-held .jira-sync-action-state {
+  color: var(--signal-wait-ink);
+}
+
+.jira-sync-action.is-done .jira-sync-action-state {
+  color: var(--signal-done);
+}
+
+.jira-sync-action.is-failed .jira-sync-action-state {
+  color: var(--signal-halt-ink);
+}
+
+/* Jira가 한 말 — 긴 토큰(주소, 필드 이름)이 칸을 밀어내지 않게 이 줄만 끊는다. */
+.jira-sync-message {
+  flex-basis: 100%;
+  min-width: 0;
+  overflow-wrap: break-word;
+}
+
+.jira-sync-when {
+  margin-left: auto;
+}
+
+.jira-sync-editor {
+  display: grid;
+  gap: var(--space-2);
+}
+
+.jira-sync-editor-pick {
+  display: grid;
+  gap: var(--space-1);
+  color: var(--ink-mist);
+  font: var(--type-label-12);
+}
+
+.jira-sync-editor-check {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  color: var(--ink-chalk);
+  font: var(--type-label-13);
+}
+
+/* 목록 행의 표: 쓰기가 실패해 사람을 기다리는 이슈 — 점과 말. */
+.task-jira-sync-mark {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  gap: var(--space-1);
+  color: var(--signal-halt-ink);
+  font: var(--type-label-12);
+  white-space: nowrap;
+}
+
 .task-detail-talk {
   display: flex;
   flex-direction: column;
