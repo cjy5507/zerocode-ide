@@ -18,6 +18,7 @@ import 'answer_link.dart';
 import 'bridge.dart';
 import 'proactive_alerts.dart';
 import 'protocol.dart';
+import 'store.dart' show SecureVault, Vault;
 import 'system.dart';
 
 /// Only a selected phone number may reach the system dialer. In particular,
@@ -158,12 +159,16 @@ class DeviceActions {
     OpenAnswerLink? openAnswerLink,
     @visibleForTesting AssistantNative? native,
     @visibleForTesting Future<void> Function()? openSettings,
+    @visibleForTesting Vault? vault,
+    @visibleForTesting Future<List<Map<String, String>>> Function()? listVoices,
   }) : _calendar = calendar,
        _calendarAccess =
            calendarAccess ?? (calendar == null ? CalendarPermissionGate.shared : CalendarPermissionGate()),
        _openAnswerLink = openAnswerLink,
        _native = native ?? const AssistantNative(),
-       _openSettings = openSettings ?? openAppSettings;
+       _openSettings = openSettings ?? openAppSettings,
+       _vault = vault ?? const SecureVault(),
+       _listVoices = listVoices;
 
   final void Function(String)? previewSpeech;
   final DeviceCalendar? _calendar;
@@ -171,9 +176,25 @@ class DeviceActions {
   final OpenAnswerLink? _openAnswerLink;
   final AssistantNative _native;
   final Future<void> Function() _openSettings;
+  final Vault _vault;
+  final Future<List<Map<String, String>>> Function()? _listVoices;
+
+  static const _voicePrefsKey = 'zeroide.mobile.voice.v1';
+  static const _defaultRate = 0.5;
+  static const _defaultPitch = 1.0;
+  static const _minRate = 0.25;
+  static const _maxRate = 0.75;
+  static const _minPitch = 0.7;
+  static const _maxPitch = 1.4;
+  static const _maxVoices = 48;
+  static const _voiceLocalePriority = {'ko': 0, 'en': 1, 'ja': 2, 'zh': 3, 'es': 4};
+  static final _voiceControl = RegExp(r'[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]');
 
   FlutterTts? _speaker;
   String? _voice;
+  ({String? name, String? locale, double rate, double pitch})? _voicePrefs;
+  Future<({String? name, String? locale, double rate, double pitch})>? _loadingVoicePrefs;
+  bool _hasSavedVoicePrefs = false;
   String? _number;
   bool _disposed = false;
   bool _busy = false;
@@ -232,8 +253,71 @@ class DeviceActions {
     return speaker;
   }
 
+  Future<({String? name, String? locale, double rate, double pitch})> _loadVoicePrefs() {
+    final cached = _voicePrefs;
+    if (cached != null) return Future.value(cached);
+    final pending = _loadingVoicePrefs;
+    if (pending != null) return pending;
+    final load = _readVoicePrefs().whenComplete(() => _loadingVoicePrefs = null);
+    return _loadingVoicePrefs = load;
+  }
+
+  Future<({String? name, String? locale, double rate, double pitch})> _readVoicePrefs() async {
+    const defaults = (name: null, locale: null, rate: _defaultRate, pitch: _defaultPitch);
+    try {
+      final raw = await _vault.read(_voicePrefsKey);
+      if (raw != null && raw.isNotEmpty) {
+        final decoded = jsonDecode(raw);
+        if (decoded is Map) {
+          final rawName = decoded['name'];
+          final rawLocale = decoded['locale'];
+          final rawRate = decoded['rate'];
+          final rawPitch = decoded['pitch'];
+          final name = rawName is String && rawName.trim().isNotEmpty ? rawName.trim() : null;
+          final locale = rawLocale is String && rawLocale.trim().isNotEmpty ? rawLocale.trim() : null;
+          final rate = rawRate is num && rawRate.isFinite ? rawRate.toDouble().clamp(_minRate, _maxRate) : _defaultRate;
+          final pitch = rawPitch is num && rawPitch.isFinite
+              ? rawPitch.toDouble().clamp(_minPitch, _maxPitch)
+              : _defaultPitch;
+          _hasSavedVoicePrefs = true;
+          return _voicePrefs = (name: name, locale: locale, rate: rate, pitch: pitch);
+        }
+      }
+    } catch (_) {}
+    return _voicePrefs = defaults;
+  }
+
+  Map<String, Object?> _voicePrefsJson(({String? name, String? locale, double rate, double pitch}) prefs) => {
+    'name': prefs.name,
+    'locale': prefs.locale,
+    'rate': prefs.rate,
+    'pitch': prefs.pitch,
+  };
+
+  Future<void> _applyVoicePrefs(
+    FlutterTts speaker,
+    ({String? name, String? locale, double rate, double pitch}) prefs,
+    String language, {
+    bool applyRateAndPitch = true,
+  }) async {
+    if (applyRateAndPitch) {
+      await speaker.setSpeechRate(prefs.rate);
+      await speaker.setPitch(prefs.pitch);
+    }
+    final name = prefs.name;
+    final locale = prefs.locale;
+    if (name != null && name.isNotEmpty && locale != null && locale.isNotEmpty) {
+      try {
+        final res = await speaker.setVoice({'name': name, 'locale': locale});
+        if (res != 0) return;
+      } catch (_) {}
+    }
+    await speaker.setLanguage(language);
+  }
+
   Future<void> _setUp(FlutterTts speaker, String language) async {
     try {
+      final prefs = await _loadVoicePrefs();
       await speaker.awaitSpeakCompletion(true);
       if (defaultTargetPlatform == TargetPlatform.iOS) {
         try {
@@ -248,7 +332,12 @@ class DeviceActions {
           );
         } catch (_) {}
       }
-      await speaker.setLanguage(language);
+      await _applyVoicePrefs(
+        speaker,
+        prefs,
+        language,
+        applyRateAndPitch: _hasSavedVoicePrefs || prefs.rate != _defaultRate || prefs.pitch != _defaultPitch,
+      );
       _voice = language;
     } finally {
       _settingUp = null;
@@ -308,6 +397,12 @@ class DeviceActions {
       await _openSettings();
       return _ok;
     }
+    if (action == DeviceAction.voiceSettings) {
+      return _runVoiceSettings();
+    }
+    if (action == DeviceAction.setVoiceSettings) {
+      return _runSetVoiceSettings(body);
+    }
     if (_busy) return (status: 409, value: null);
     _busy = true;
     final released = Completer<void>();
@@ -322,6 +417,173 @@ class DeviceActions {
       _busy = false;
       released.complete();
     }
+  }
+
+  Future<List<Map<String, String>>> _systemVoices() async {
+    final speaker = _speaker ??= FlutterTts();
+    final raw = await speaker.getVoices;
+    if (raw is! List) return const [];
+    final out = <Map<String, String>>[];
+    for (final item in raw) {
+      if (item is Map) {
+        final name = item['name'];
+        final locale = item['locale'];
+        if (name is String && locale is String) {
+          out.add({'name': name, 'locale': locale});
+        }
+      }
+    }
+    return out;
+  }
+
+  static int _voiceLangRank(String locale) {
+    final lang = locale.toLowerCase().split(RegExp(r'[-_]')).first;
+    return _voiceLocalePriority[lang] ?? 5;
+  }
+
+  static int _voiceQualityRank(String name) {
+    final lower = name.toLowerCase();
+    return (lower.contains('enhanced') || lower.contains('premium') || lower.contains('siri')) ? 0 : 1;
+  }
+
+  Future<Reply> _runVoiceSettings() async {
+    final prefs = await _loadVoicePrefs();
+    if (_disposed) return _unavailable;
+    List<Map<String, String>> rawVoices;
+    try {
+      rawVoices = await (_listVoices?.call() ?? _systemVoices());
+    } catch (_) {
+      rawVoices = const [];
+    }
+    if (_disposed) return _unavailable;
+    final seen = <(String, String)>{};
+    final voices = <Map<String, String>>[];
+    for (final entry in rawVoices) {
+      final rawName = entry['name'];
+      final rawLocale = entry['locale'];
+      if (rawName == null || rawLocale == null) continue;
+      final name = rawName.trim();
+      final locale = rawLocale.trim();
+      if (name.isEmpty ||
+          locale.isEmpty ||
+          name.length > 120 ||
+          locale.length > 32 ||
+          _voiceControl.hasMatch(name) ||
+          _voiceControl.hasMatch(locale)) {
+        continue;
+      }
+      if (seen.add((name, locale))) {
+        voices.add({'name': name, 'locale': locale});
+      }
+    }
+    voices.sort((a, b) {
+      final lang = _voiceLangRank(a['locale']!).compareTo(_voiceLangRank(b['locale']!));
+      if (lang != 0) return lang;
+      final quality = _voiceQualityRank(a['name']!).compareTo(_voiceQualityRank(b['name']!));
+      if (quality != 0) return quality;
+      final loc = a['locale']!.toLowerCase().compareTo(b['locale']!.toLowerCase());
+      if (loc != 0) return loc;
+      return a['name']!.toLowerCase().compareTo(b['name']!.toLowerCase());
+    });
+    final capped = voices.length > _maxVoices ? voices.sublist(0, _maxVoices) : voices;
+    return (status: 200, value: {'voices': capped, 'selected': _voicePrefsJson(prefs)});
+  }
+
+  Future<Reply> _runSetVoiceSettings(Map<String, dynamic> body) async {
+    final current = await _loadVoicePrefs();
+    if (_disposed) return _unavailable;
+
+    String? nextName = current.name;
+    if (body.containsKey('name')) {
+      final raw = body['name'];
+      if (raw == null) {
+        nextName = null;
+      } else if (raw is String) {
+        final trimmed = raw.trim();
+        if (trimmed.length > 120 || _voiceControl.hasMatch(trimmed)) return _badRequest;
+        nextName = trimmed.isEmpty ? null : trimmed;
+      } else {
+        return _badRequest;
+      }
+    }
+
+    String? nextLocale = current.locale;
+    if (body.containsKey('locale')) {
+      final raw = body['locale'];
+      if (raw == null) {
+        nextLocale = null;
+      } else if (raw is String) {
+        final trimmed = raw.trim();
+        if (trimmed.length > 32 || _voiceControl.hasMatch(trimmed)) return _badRequest;
+        nextLocale = trimmed.isEmpty ? null : trimmed;
+      } else {
+        return _badRequest;
+      }
+    }
+
+    double nextRate = current.rate;
+    if (body.containsKey('rate')) {
+      final raw = body['rate'];
+      if (raw is! num || !raw.isFinite) return _badRequest;
+      nextRate = raw.toDouble().clamp(_minRate, _maxRate);
+    }
+
+    double nextPitch = current.pitch;
+    if (body.containsKey('pitch')) {
+      final raw = body['pitch'];
+      if (raw is! num || !raw.isFinite) return _badRequest;
+      nextPitch = raw.toDouble().clamp(_minPitch, _maxPitch);
+    }
+
+    String? preview;
+    if (body.containsKey('preview')) {
+      final raw = body['preview'];
+      if (raw is! String || raw.length > 160 || _voiceControl.hasMatch(raw)) return _badRequest;
+      final trimmed = raw.trim();
+      if (trimmed.isNotEmpty) preview = trimmed;
+    }
+
+    final next = (name: nextName, locale: nextLocale, rate: nextRate, pitch: nextPitch);
+    _voicePrefs = next;
+    _hasSavedVoicePrefs = true;
+    try {
+      await _vault.write(_voicePrefsKey, jsonEncode(_voicePrefsJson(next)));
+    } catch (_) {}
+    if (_disposed) return _unavailable;
+
+    final language = PlatformDispatcher.instance.locale.toLanguageTag();
+    if (preview != null) {
+      await _speaker?.stop();
+      final prevSilenced = _silenced;
+      if (prevSilenced != null && !prevSilenced.isCompleted) prevSilenced.complete();
+      if (_disposed) return _unavailable;
+      final wasInitialized = _speaker != null;
+      final speaker = await _speech();
+      if (_disposed) return _unavailable;
+      if (wasInitialized) {
+        try {
+          await _applyVoicePrefs(speaker, next, language);
+          _voice = language;
+        } catch (_) {}
+      }
+      final silenced = _silenced = Completer<Object?>();
+      try {
+        await Future.any<Object?>([speaker.speak(preview), silenced.future]);
+      } catch (_) {}
+    } else if (_speaker != null) {
+      try {
+        await _settingUp;
+      } catch (_) {}
+      final speaker = _speaker;
+      if (speaker != null && !_disposed) {
+        try {
+          await _applyVoicePrefs(speaker, next, language);
+          _voice = language;
+        } catch (_) {}
+      }
+    }
+
+    return (status: 200, value: {'selected': _voicePrefsJson(next)});
   }
 
   Future<Reply> _runOpenLink(Map<String, dynamic> body) async {
@@ -484,6 +746,8 @@ class DeviceActions {
       case DeviceAction.openLink:
       case DeviceAction.permissions:
       case DeviceAction.openSettings:
+      case DeviceAction.voiceSettings:
+      case DeviceAction.setVoiceSettings:
         return _cancelled;
     }
   }

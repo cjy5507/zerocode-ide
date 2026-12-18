@@ -9048,6 +9048,221 @@ export async function testPhonePage(browser, ok) {
           }));
       } finally { await phone.close(); }
     });
+
+    await scene(ok, "Voice Settings sheet, access & liveVoice entry points, 320px fit, and 5-locale labels (incl. pc_workspaces & start_pc_task)", async () => {
+      const endpoint = "/api/assistant";
+      const deviceCalls = async (sent, path) => (await sent()).filter((m) => m.method === "DEVICE" && m.path === path);
+
+      // 1. Verify pc_workspaces, start_pc_task, and all voice.* keys exist in all 5 locales.
+      {
+        const phone = await appPhone(browser, { bundle, viewport: { width: 320, height: 640 }, locale: "ko-KR" });
+        try {
+          const i18nMissing = await phone.page.evaluate(() => {
+            const keys = [
+              "tool.name.pc_workspaces", "tool.name.start_pc_task",
+              "voice.settings", "voice.settingsShort", "voice.settingsSub",
+              "voice.defaultVoice", "voice.rate", "voice.pitch",
+              "voice.preview", "voice.previewSample", "voice.iosTip", "voice.empty",
+            ];
+            const langs = ["ko", "en", "ja", "zh", "es"];
+            const missing = [];
+            for (const lang of langs) {
+              for (const k of keys) {
+                const v = self.PHONE_I18N.CATALOG[lang]?.[k];
+                if (typeof v !== "string" || !v.trim()) missing.push(`${lang}:${k}`);
+              }
+            }
+            return missing;
+          });
+          ok("all 5 locales define pc_workspaces, start_pc_task, and all voice.* keys",
+            i18nMissing.length === 0, JSON.stringify(i18nMissing));
+        } finally { await phone.close(); }
+      }
+
+      // 2. Access sheet zero auto-calls, Voice Settings dropdown/sliders/save/preview, 320px fit, and liveVoice gear entry.
+      const directVoice = {
+        direct: true,
+        providers: [{ id: "direct:claude", name: "Claude" }],
+        key: "vs-k1",
+        scope: "vs-s1",
+        agent: "direct:claude",
+        voice: "test",
+        inCall: false,
+        hasCall: false,
+        automation: true,
+        tools: [],
+        memories: 0,
+        name: "",
+        nameMax: 32,
+        maxTextBytes: 16384,
+      };
+      const phone = await appPhone(browser, { bundle, busy: true, viewport: { width: 320, height: 640 }, locale: "ko-KR", colorScheme: "dark" });
+      const { page, answer, sent } = phone;
+      const sheet = page.locator("dialog.work-sheet[open]");
+      const liveGear = page.locator('[data-voice-settings-live="true"]');
+      const barge = page.locator('[data-voice-barge="true"]');
+      try {
+        await answer("/api/status", 200, { name: "desk", appProtocol: 1 });
+        await answer("/api/panes", 200, {
+          ...instructList(NOW, [running(12)], { canAnswer: true }),
+          workVersion: 2,
+          mobileAccess: true,
+          assistant: directVoice,
+        });
+
+        await page.locator('.work-nav button[data-tab="assistant"]').click();
+        await answer(endpoint, 200, { ...directVoice, page: quiet() });
+
+        const gearHiddenWhenIdle = await liveGear.isHidden();
+        ok("[data-voice-settings-live] stays hidden when liveVoice is inactive",
+          gearHiddenWhenIdle, JSON.stringify({ gearHiddenWhenIdle }));
+
+        // Open access() via header settings icon: zero DEVICE voiceSettings calls on open or automation toggle.
+        await page.locator(`.work-chat-head button[aria-label="${await said(page, "device.settings")}"]`).click();
+        const nonHapticOnAccess = (await sent()).filter((m) => m.method === "DEVICE" && m.path !== "haptic");
+        await sheet.getByRole("switch").click();
+        await answer(endpoint, 200, { ...directVoice, automation: false });
+        await answer("cancel", 200, null);
+        await page.clock.runFor(400);
+        await sheet.getByRole("switch").click();
+        await answer(endpoint, 200, { ...directVoice, automation: true });
+        const voiceCallsBeforeTap = await deviceCalls(sent, "voiceSettings");
+        const voiceRowVisible = await sheet.locator('[data-voice-settings-open="true"]').isVisible();
+        ok("opening 휴대폰 접근 관리 and toggling automation emit zero DEVICE voiceSettings calls",
+          nonHapticOnAccess.length === 0 && voiceCallsBeforeTap.length === 0 && voiceRowVisible,
+          JSON.stringify({ nonHapticOnAccess, voiceCallsBeforeTap, voiceRowVisible }));
+
+        // Click [data-voice-settings-open="true"] -> calls DEVICE voiceSettings {}.
+        await sheet.locator('[data-voice-settings-open="true"]').click();
+        await page.waitForFunction(() => window.__sent.filter((m) => m.method === "DEVICE" && m.path === "voiceSettings").length === 1);
+        const voiceReq1 = (await deviceCalls(sent, "voiceSettings"))[0];
+        await answer("voiceSettings", 200, {
+          voices: [
+            { name: "Yuna", locale: "ko-KR" },
+            { name: "Samantha", locale: "en-US" },
+          ],
+          selected: { name: "Yuna", locale: "ko-KR", rate: 0.5, pitch: 1.0 },
+        });
+
+        const picker = sheet.locator("[data-voice-picker]");
+        const rateSlider = sheet.locator("[data-voice-rate]");
+        const pitchSlider = sheet.locator("[data-voice-pitch]");
+        const previewBtn = sheet.locator("[data-voice-preview]");
+        const rateReadoutInit = (await sheet.locator("[data-voice-rate-value]").innerText()).trim();
+        const pitchReadoutInit = (await sheet.locator("[data-voice-pitch-value]").innerText()).trim();
+        const optionValues = await picker.locator("option").evaluateAll((els) => els.map((o) => [o.value, o.textContent]));
+        const selectedInit = await picker.inputValue();
+
+        const dialogOverflowDark = await sheet.evaluate((el) => el.scrollWidth - el.clientWidth);
+        const pageOverflowDark = await sideways(page);
+        const smallDark = await smallControls(page);
+        await page.emulateMedia({ colorScheme: "light" });
+        const dialogOverflowLight = await sheet.evaluate((el) => el.scrollWidth - el.clientWidth);
+        const pageOverflowLight = await sideways(page);
+        const smallLight = await smallControls(page);
+        await page.emulateMedia({ colorScheme: "dark" });
+
+        // Change voice & rate -> auto-saves via DEVICE setVoiceSettings with exact { name, locale, rate, pitch }.
+        await picker.selectOption("Samantha||en-US");
+        await page.waitForFunction(() => window.__sent.filter((m) => m.method === "DEVICE" && m.path === "setVoiceSettings").length === 1);
+        const save1 = (await deviceCalls(sent, "setVoiceSettings"))[0]?.body;
+        await answer("setVoiceSettings", 200, {});
+
+        await rateSlider.evaluate((el) => {
+          el.value = "0.60";
+          el.dispatchEvent(new Event("input", { bubbles: true }));
+          el.dispatchEvent(new Event("change", { bubbles: true }));
+        });
+        await page.waitForFunction(() => window.__sent.filter((m) => m.method === "DEVICE" && m.path === "setVoiceSettings").length === 2);
+        const rateReadoutAfter = (await sheet.locator("[data-voice-rate-value]").innerText()).trim();
+        const save2 = (await deviceCalls(sent, "setVoiceSettings"))[1]?.body;
+        await answer("setVoiceSettings", 200, {});
+
+        // Click preview -> sends { name, locale, rate, pitch, preview }.
+        await previewBtn.click();
+        await page.waitForFunction(() => window.__sent.filter((m) => m.method === "DEVICE" && m.path === "setVoiceSettings").length === 3);
+        const previewSave = (await deviceCalls(sent, "setVoiceSettings"))[2]?.body;
+        await answer("setVoiceSettings", 200, {});
+
+        ok("Voice Settings sheet loads voices, fits 320px dark/light with zero overflow, auto-saves voice/rate, and sends preview text",
+          JSON.stringify(voiceReq1?.body) === "{}" &&
+          optionValues.length === 3 &&
+          optionValues[0][0] === "" &&
+          optionValues[1][0] === "Yuna||ko-KR" &&
+          optionValues[2][0] === "Samantha||en-US" &&
+          selectedInit === "Yuna||ko-KR" &&
+          rateReadoutInit === "1.00x" && pitchReadoutInit === "1.00" &&
+          dialogOverflowDark === 0 && !pageOverflowDark && smallDark.length === 0 &&
+          dialogOverflowLight === 0 && !pageOverflowLight && smallLight.length === 0 &&
+          save1?.name === "Samantha" && save1?.locale === "en-US" && save1?.rate === 0.5 && save1?.pitch === 1 &&
+          !("preview" in (save1 ?? {})) &&
+          rateReadoutAfter === "1.20x" &&
+          save2?.name === "Samantha" && save2?.locale === "en-US" && save2?.rate === 0.6 && save2?.pitch === 1 &&
+          previewSave?.name === "Samantha" && previewSave?.locale === "en-US" &&
+          previewSave?.rate === 0.6 && previewSave?.pitch === 1 &&
+          previewSave?.preview === await said(page, "voice.previewSample"),
+          JSON.stringify({
+            voiceReq1, optionValues, selectedInit, rateReadoutInit, pitchReadoutInit,
+            dialogOverflowDark, pageOverflowDark, smallDark, dialogOverflowLight, pageOverflowLight, smallLight,
+            save1, rateReadoutAfter, save2, previewSave,
+          }));
+
+        await page.keyboard.press("Escape");
+        await sheet.waitFor({ state: "detached" });
+
+        // Activate liveVoice -> [data-voice-settings-live] appears beside [data-voice-barge] cleanly at 320px and opens sheet.
+        await page.locator(".work-live-voice").click();
+        await page.waitForFunction(() => window.__sent.filter((m) => m.path === "listen").length === 1);
+        const gearVisibleListening = await liveGear.isVisible();
+        await answer("listen", 200, { text: "안녕" });
+        await page.waitForFunction(() => window.__sent.filter((m) => m.path === "/api/assistant" && m.body?.action === "send").length === 1);
+        await answer(endpoint, 200, { ...directVoice, key: "vs-k2" });
+        await answer(endpoint, 200, {
+          ...directVoice,
+          key: "vs-k2",
+          page: {
+            next: 1,
+            status: "idle",
+            skipped: false,
+            live: "",
+            events: [
+              { role: "user", text: "안녕" },
+              { role: "assistant", text: "안녕하세요! 무엇을 도와드릴까요?" },
+            ],
+          },
+        });
+        await barge.waitFor({ state: "visible" });
+        const gearVisibleSpeaking = await liveGear.isVisible();
+        const barOverflowDark = await sideways(page);
+        const barSmallDark = await smallControls(page);
+        await page.emulateMedia({ colorScheme: "light" });
+        const barOverflowLight = await sideways(page);
+        const barSmallLight = await smallControls(page);
+        await page.emulateMedia({ colorScheme: "dark" });
+
+        await liveGear.click();
+        await page.waitForFunction(() => window.__sent.filter((m) => m.method === "DEVICE" && m.path === "cancel").length === 2);
+        await answer("speak", 204, null);
+        await answer("cancel", 200, null);
+        await page.waitForFunction(() => window.__sent.filter((m) => m.method === "DEVICE" && m.path === "voiceSettings").length === 2);
+        await answer("voiceSettings", 200, { voices: [], selected: { name: "", locale: "", rate: 0.5, pitch: 1.0 } });
+        const emptyVisible = await sheet.locator("[data-voice-empty]").isVisible();
+        const liveSheetOverflow = await sheet.evaluate((el) => el.scrollWidth - el.clientWidth);
+        const refusedCount = await page.evaluate(() => window.__refused.length);
+
+        ok("liveVoice shows [data-voice-settings-live] beside [data-voice-barge] at 320px and opens Voice Settings (incl. empty voices note)",
+          gearVisibleListening && gearVisibleSpeaking &&
+          !barOverflowDark && barSmallDark.length === 0 &&
+          !barOverflowLight && barSmallLight.length === 0 &&
+          emptyVisible && liveSheetOverflow === 0 &&
+          refusedCount === 0 && !phone.faults.length,
+          JSON.stringify({
+            gearVisibleListening, gearVisibleSpeaking,
+            barOverflowDark, barSmallDark, barOverflowLight, barSmallLight,
+            emptyVisible, liveSheetOverflow, refusedCount, faults: phone.faults,
+          }));
+      } finally { await phone.close(); }
+    });
   } finally {
     await rm(bundle, { recursive: true, force: true });
   }

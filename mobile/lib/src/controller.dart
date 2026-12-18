@@ -1,10 +1,11 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:math';
 
 import 'package:flutter/foundation.dart';
 
 import '../connection.dart' show PhoneException;
-import 'assistant_tools.dart' show ToolInputError, ToolUnavailableError;
+import 'assistant_tools.dart' show ToolInputError, ToolUnavailableError, parsePcSubpath, validatePcFolderName;
 import 'bridge.dart';
 import 'direct_assistant.dart';
 import 'paired_assistant.dart';
@@ -345,6 +346,7 @@ class AppController extends ChangeNotifier {
   void openStandalone({bool startInSettings = false}) {
     if (_phase is! Start || _direct == null) return;
     _direct.setPcDelegator(null);
+    _direct.setPcTaskHandlers(workspaces: null, startTask: null);
     // There is nothing to choose when the phone has exactly one login.
     final providers = _direct.credentials.keys;
     if (providers.length == 1 && _direct.agent == null) _direct.select(providers.single.id);
@@ -511,6 +513,7 @@ class AppController extends ChangeNotifier {
     final wasBlocking = _pairedAssistant.blocksDirectTools(_direct);
     _pairedAssistant.clear();
     _direct?.setPcDelegator(null);
+    _direct?.setPcTaskHandlers(workspaces: null, startTask: null);
     if (wasBlocking != _pairedAssistant.blocksDirectTools(_direct)) _refreshPageOpen();
   }
 
@@ -632,10 +635,33 @@ class AppController extends ChangeNotifier {
         board: value,
         direct: direct,
       );
-      if (compatible && _pairedAssistant.hasPcProviders) {
-        direct.setPcDelegator((agent, task) => _delegateToPc(session, bridgeId, agent, task));
+      if (compatible && (_pairedAssistant.hasPcProviders || value['canStart'] == true)) {
+        if (_pairedAssistant.hasPcProviders) {
+          direct.setPcDelegator((agent, task) => _delegateToPc(session, bridgeId, agent, task));
+        } else {
+          direct.setPcDelegator(null);
+        }
+        direct.setPcTaskHandlers(
+          workspaces: () => _pcWorkspaces(session, bridgeId),
+          startTask: ({
+            required root,
+            required agent,
+            required prompt,
+            subpath,
+            createFolder,
+          }) => _startPcTask(
+            session,
+            bridgeId,
+            root: root,
+            agent: agent,
+            prompt: prompt,
+            subpath: subpath,
+            createFolder: createFolder,
+          ),
+        );
       } else {
         direct.setPcDelegator(null);
+        direct.setPcTaskHandlers(workspaces: null, startTask: null);
       }
       if (wasBlocking != _pairedAssistant.blocksDirectTools(direct)) _refreshPageOpen();
       return (
@@ -650,6 +676,7 @@ class AppController extends ChangeNotifier {
     // phone's own assistant running alongside the last work board.
     _pairedAssistant.clear();
     direct.setPcDelegator(null);
+    direct.setPcTaskHandlers(workspaces: null, startTask: null);
     if (wasBlocking != _pairedAssistant.blocksDirectTools(direct)) _refreshPageOpen();
     return (
       status: 200,
@@ -984,11 +1011,199 @@ class AppController extends ChangeNotifier {
     return 'The PC agent is still working (timed out after 60s); check the IDE/Work tab for progress.';
   }
 
+  String _requestId() {
+    final bytes = List<int>.generate(16, (_) => _random.nextInt(256));
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    String hex(int start, int end) => [
+      for (var i = start; i < end; i++) bytes[i].toRadixString(16).padLeft(2, '0'),
+    ].join();
+    return '${hex(0, 4)}-${hex(4, 6)}-${hex(6, 8)}-${hex(8, 10)}-${hex(10, 16)}';
+  }
+
+  Future<Reply> _sendPcWorkspaces(int session, int bridgeId, Map<String, dynamic> body) async {
+    if (!_canUsePcAssistant(session, bridgeId)) return (status: 0, value: null);
+    Reply reply;
+    try {
+      reply = await _sendFor(session, 'POST', '/api/workspaces', body);
+    } catch (error) {
+      _outcome(session, error);
+      return (status: 0, value: null);
+    }
+    if (!_isSession(session)) return (status: 0, value: null);
+    if (reply.status == 401) {
+      unawaited(_lost(session));
+      return (status: 0, value: null);
+    }
+    if (reply.status == 0) return reply;
+    _outcome(session, null);
+    return reply;
+  }
+
+  Exception _workspaceFailure(Reply reply, String prefix) {
+    final error = reply.value is Map ? (reply.value as Map)['error'] : null;
+    final code = error is String && error.isNotEmpty ? error : null;
+    if (reply.status == 0) {
+      return ToolUnavailableError('$prefix: lost connection to the paired PC.');
+    }
+    if (reply.status == 403) {
+      final detail = code == null ? '' : ' ($code)';
+      return ToolUnavailableError('$prefix: PC mobile task permission is required$detail.');
+    }
+    const inputCodes = {
+      'root-changed',
+      'folder-unavailable',
+      'folder-name',
+      'folder-exists',
+      'agent-unavailable',
+      'model-unavailable',
+      'invalid-workspace',
+    };
+    if (code != null && inputCodes.contains(code)) {
+      return ToolInputError('$prefix ($code).');
+    }
+    final detail = code != null ? ' ($code)' : ' (status ${reply.status})';
+    return ToolUnavailableError('$prefix$detail.');
+  }
+
+  Future<String> _pcWorkspaces(int session, int bridgeId) async {
+    if (!_canUsePcAssistant(session, bridgeId)) {
+      throw const ToolUnavailableError('Paired PC is not connected.');
+    }
+    final reply = await _sendPcWorkspaces(session, bridgeId, {'action': 'catalog'});
+    if (reply.status != 200 || reply.value is! Map) {
+      throw _workspaceFailure(reply, 'Could not list paired PC workspaces');
+    }
+    final map = reply.value as Map;
+    final rawRoots = map['roots'] is List ? map['roots'] as List : const [];
+    final rawAgents = map['agents'] is List ? map['agents'] as List : const [];
+    final roots = <Map<String, Object?>>[
+      for (final item in rawRoots)
+        if (item is Map && item['id'] is String && item['name'] is String)
+          {
+            'id': item['id'],
+            'name': item['name'],
+            if (item['parent'] is bool) 'parent': item['parent'],
+          },
+    ];
+    final agents = <Map<String, Object?>>[
+      for (final item in rawAgents)
+        if (item is Map && item['id'] is String)
+          {
+            'id': item['id'],
+            'name': item['name'] is String ? item['name'] : item['id'],
+          },
+    ];
+    return jsonEncode({'roots': roots, 'agents': agents});
+  }
+
+  Future<String> _startPcTask(
+    int session,
+    int bridgeId, {
+    required String root,
+    required String agent,
+    required String prompt,
+    String? subpath,
+    String? createFolder,
+  }) async {
+    if (!_canUsePcAssistant(session, bridgeId)) {
+      throw const ToolUnavailableError('Paired PC is not connected.');
+    }
+    var segments = parsePcSubpath(subpath);
+    final folderToCreate = validatePcFolderName(createFolder);
+
+    final catalogReply = await _sendPcWorkspaces(session, bridgeId, {'action': 'catalog'});
+    if (catalogReply.status != 200 || catalogReply.value is! Map) {
+      throw _workspaceFailure(catalogReply, 'Could not load paired PC workspace catalog');
+    }
+    final catalog = catalogReply.value as Map;
+    final rawRoots = catalog['roots'] is List ? catalog['roots'] as List : const [];
+    final rawAgents = catalog['agents'] is List ? catalog['agents'] as List : const [];
+
+    final rootQuery = root.trim();
+    Map? matchedRoot;
+    for (final item in rawRoots) {
+      if (item is Map && item['id'] is String && item['name'] is String && item['id'] == rootQuery) {
+        matchedRoot = item;
+        break;
+      }
+    }
+    if (matchedRoot == null) {
+      final lowerRoot = rootQuery.toLowerCase();
+      for (final item in rawRoots) {
+        if (item is Map &&
+            item['id'] is String &&
+            item['name'] is String &&
+            (item['name'] as String).toLowerCase() == lowerRoot) {
+          matchedRoot = item;
+          break;
+        }
+      }
+    }
+    if (matchedRoot == null) {
+      throw ToolInputError('Workspace folder "$root" is not approved on the paired PC.');
+    }
+    final rootId = matchedRoot['id'] as String;
+    final rootName = matchedRoot['name'] as String;
+
+    final agentQuery = agent.trim();
+    final lowerAgent = agentQuery.toLowerCase();
+    String? agentId;
+    for (final item in rawAgents) {
+      if (item is Map && item['id'] is String) {
+        final id = item['id'] as String;
+        final name = item['name'] is String ? item['name'] as String : id;
+        if (id == agentQuery || id.toLowerCase() == lowerAgent || name.toLowerCase() == lowerAgent) {
+          agentId = id;
+          break;
+        }
+      }
+    }
+    if (agentId == null) {
+      throw ToolInputError('Coding agent "$agent" is not available on the paired PC.');
+    }
+
+    if (folderToCreate != null) {
+      final createReply = await _sendPcWorkspaces(session, bridgeId, {
+        'action': 'create',
+        'folder': {'root': rootId, 'path': segments},
+        'name': folderToCreate,
+        'requestId': _requestId(),
+      });
+      if (createReply.status != 200) {
+        throw _workspaceFailure(createReply, 'Could not create folder "$folderToCreate"');
+      }
+      segments = [...segments, folderToCreate];
+    }
+
+    final startReply = await _sendPcWorkspaces(session, bridgeId, {
+      'action': 'start',
+      'folder': {'root': rootId, 'path': segments},
+      'agent': agentId,
+      'text': prompt,
+      'requestId': _requestId(),
+    });
+    if (startReply.status != 200 ||
+        startReply.value is! Map ||
+        (startReply.value as Map)['pane'] is! String ||
+        ((startReply.value as Map)['pane'] as String).isEmpty) {
+      throw _workspaceFailure(startReply, 'Could not start coding task on the paired PC');
+    }
+
+    final pane = (startReply.value as Map)['pane'] as String;
+    final label = [rootName, ...segments].join(' / ');
+    if (_isLiveBridge(session, bridgeId)) {
+      _bridge?.refresh();
+    }
+    return jsonEncode({'started': true, 'pane': pane, 'folder': label, 'agent': agentId});
+  }
+
   void _clearBoard() {
     _boardRead++;
     _lastBoard = null;
     _pairedAssistant.clear();
     _direct?.setPcDelegator(null);
+    _direct?.setPcTaskHandlers(workspaces: null, startTask: null);
     _direct?.select(null);
   }
 

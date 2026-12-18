@@ -1062,6 +1062,18 @@ typedef PendingAction = ({String actionId, ToolCall call, ToolSpec spec, Map<Str
 /// Delegates a task to a paired ZeroCode PC IDE agent (`claude`, `codex`, or `gemini`).
 typedef PcDelegator = Future<String> Function(String agent, String task);
 
+/// Lists the paired ZeroCode PC IDE's approved workspace roots and coding agents.
+typedef PcWorkspacesReader = Future<String> Function();
+
+/// Starts a new real coding task in the paired ZeroCode PC IDE.
+typedef PcTaskStarter = Future<String> Function({
+  required String root,
+  required String agent,
+  required String prompt,
+  String? subpath,
+  String? createFolder,
+});
+
 /// The phone's own assistant, spoken to through the page's `/api/assistant`
 /// protocol exactly as the PC's is: `select`, `send` with a single-use key,
 /// and `read` pages of the conversation. A direct binding adds `waitMs` to a
@@ -1146,6 +1158,8 @@ class DirectAssistantService extends ChangeNotifier {
   String? _imapPassword;
   final Set<String> _sessionAllowedMcp = <String>{};
   PcDelegator? _pcDelegator;
+  PcWorkspacesReader? _pcWorkspaces;
+  PcTaskStarter? _pcTaskStarter;
   bool _voiceTurn = false;
   String _memorySummary = '';
   String _skillIndex = '';
@@ -1259,12 +1273,24 @@ class DirectAssistantService extends ChangeNotifier {
 
   /// Wires or clears the paired PC agent delegator (`delegate_to_pc`).
   void setPcDelegator(PcDelegator? delegator) {
-    final had = _pcDelegator != null;
+    final had = _pcDelegator != null || _pcWorkspaces != null || _pcTaskStarter != null;
     _pcDelegator = delegator;
     if (delegator == null) {
       _sessionAllowedMcp.remove('delegate_to_pc');
     }
-    if (had != (delegator != null)) {
+    final has = _pcDelegator != null || _pcWorkspaces != null || _pcTaskStarter != null;
+    if (had != has) {
+      notifyListeners();
+    }
+  }
+
+  /// Wires or clears the paired PC workspace catalog and coding task starter (`pc_workspaces`, `start_pc_task`).
+  void setPcTaskHandlers({PcWorkspacesReader? workspaces, PcTaskStarter? startTask}) {
+    final had = _pcDelegator != null || _pcWorkspaces != null || _pcTaskStarter != null;
+    _pcWorkspaces = workspaces;
+    _pcTaskStarter = startTask;
+    final has = _pcDelegator != null || _pcWorkspaces != null || _pcTaskStarter != null;
+    if (had != has) {
       notifyListeners();
     }
   }
@@ -1283,7 +1309,7 @@ class DirectAssistantService extends ChangeNotifier {
     enabled: _book.tools,
     automation: _book.automation,
     mcpTools: _mcpToolSpecs(),
-    pcAvailable: _pcDelegator != null,
+    pcAvailable: _pcDelegator != null || _pcWorkspaces != null || _pcTaskStarter != null,
   );
 
   Future<void> load() async {
@@ -3386,5 +3412,31 @@ class _Runtime implements ToolRuntime {
       throw const ToolUnavailableError('No paired PC agent is currently available.');
     }
     return delegator(agent, task);
+  }
+
+  @override
+  Future<String> pcWorkspaces() async {
+    if (!allowed) throw const ToolUnavailableError();
+    final reader = _service._pcWorkspaces;
+    if (reader == null) {
+      throw const ToolUnavailableError('Paired PC workspaces are currently unavailable.');
+    }
+    return reader();
+  }
+
+  @override
+  Future<String> startPcTask({
+    required String root,
+    required String agent,
+    required String prompt,
+    String? subpath,
+    String? createFolder,
+  }) async {
+    if (!allowed) throw const ToolUnavailableError();
+    final starter = _service._pcTaskStarter;
+    if (starter == null) {
+      throw const ToolUnavailableError('Starting tasks on the paired PC is currently unavailable.');
+    }
+    return starter(root: root, agent: agent, prompt: prompt, subpath: subpath, createFolder: createFolder);
   }
 }

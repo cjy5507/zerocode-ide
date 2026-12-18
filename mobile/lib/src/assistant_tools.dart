@@ -185,6 +185,18 @@ abstract class ToolRuntime {
 
   /// Delegates a task to the paired ZeroCode PC IDE agent.
   Future<String> delegateToPc(String agent, String task) => throw const ToolUnavailableError();
+
+  /// Lists the paired ZeroCode PC IDE's approved project folders and coding agents.
+  Future<String> pcWorkspaces() => throw const ToolUnavailableError();
+
+  /// Starts a new real coding task in the paired ZeroCode PC IDE.
+  Future<String> startPcTask({
+    required String root,
+    required String agent,
+    required String prompt,
+    String? subpath,
+    String? createFolder,
+  }) => throw const ToolUnavailableError();
 }
 
 typedef ToolRun = Future<ToolOutput> Function(Map<String, dynamic> args, ToolRuntime rt, ToolCard? card);
@@ -1024,6 +1036,68 @@ Future<ToolCard> _delegateToPcCard(Map<String, dynamic> args, ToolRuntime _) asy
 Future<ToolOutput> _delegateToPc(Map<String, dynamic> args, ToolRuntime rt, ToolCard? _) async =>
     say(await rt.delegateToPc(args['agent'] as String, args['task'] as String));
 
+final _pcPathControl = RegExp(r'[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]');
+
+List<String> parsePcSubpath(String? raw) {
+  if (raw == null) return const [];
+  final trimmed = raw.trim();
+  if (trimmed.isEmpty) return const [];
+  if (trimmed.startsWith('/') || trimmed.endsWith('/') || trimmed.contains('\\') || _pcPathControl.hasMatch(trimmed)) {
+    throw const ToolInputError('subpath must be a relative subfolder path without leading or trailing slashes.');
+  }
+  final segments = trimmed.split('/');
+  for (final seg in segments) {
+    if (seg.isEmpty || seg == '.' || seg == '..') {
+      throw const ToolInputError('subpath must not contain ".", "..", or empty segments.');
+    }
+  }
+  return segments;
+}
+
+String? validatePcFolderName(String? raw) {
+  if (raw == null) return null;
+  final trimmed = raw.trim();
+  if (trimmed.isEmpty) return null;
+  if (trimmed == '.' ||
+      trimmed == '..' ||
+      trimmed.contains('/') ||
+      trimmed.contains('\\') ||
+      trimmed.startsWith('.') ||
+      trimmed.endsWith('.') ||
+      _pcPathControl.hasMatch(trimmed)) {
+    throw const ToolInputError('create_folder must be a single valid folder name without "/" or "..".');
+  }
+  return trimmed;
+}
+
+Future<ToolOutput> _pcWorkspaces(Map<String, dynamic> _, ToolRuntime rt, ToolCard? card) async =>
+    say(await rt.pcWorkspaces());
+
+Future<ToolCard> _startPcTaskCard(Map<String, dynamic> args, ToolRuntime _) async {
+  final root = args['root'] as String;
+  final agent = args['agent'] as String;
+  final prompt = args['prompt'] as String;
+  final segments = parsePcSubpath(args['subpath'] as String?);
+  final createFolder = validatePcFolderName(args['create_folder'] as String?);
+  final parts = <String>[
+    root,
+    ...segments,
+    ?createFolder,
+  ];
+  final folderLabel = parts.join(' / ');
+  return ToolCard('$folderLabel ($agent)', detail: prompt);
+}
+
+Future<ToolOutput> _startPcTask(Map<String, dynamic> args, ToolRuntime rt, ToolCard? _) async => say(
+  await rt.startPcTask(
+    root: args['root'] as String,
+    agent: args['agent'] as String,
+    prompt: args['prompt'] as String,
+    subpath: args['subpath'] as String?,
+    createFolder: args['create_folder'] as String?,
+  ),
+);
+
 /* ---- the table --------------------------------------------------------------
  * One row per tool. A new tool is one row here and its label in the page's
  * five languages (ui/phone/phone-i18n.js `tool.name.<wire>`); the schemas, the
@@ -1584,5 +1658,43 @@ final assistantTools = <ToolSpec>[
     ],
     prepare: _delegateToPcCard,
     run: _delegateToPc,
+  ),
+  const ToolSpec(
+    wire: 'pc_workspaces',
+    group: ToolGroup.comms,
+    tier: 1,
+    checkAvailable: _pc,
+    description:
+        "Lists the paired ZeroCode PC IDE's approved project folders (roots) and available coding agents (claude, codex, gemini, zo) so you can start a real coding task in the right folder.",
+    params: [],
+    run: _pcWorkspaces,
+  ),
+  const ToolSpec(
+    wire: 'start_pc_task',
+    group: ToolGroup.comms,
+    tier: 2,
+    confirm: true,
+    checkAvailable: _pc,
+    description:
+        'Starts a brand-new real coding task inside the paired ZeroCode PC IDE in a PC-approved project folder so the chosen agent actually writes code, runs tests, and streams live progress to the Work tab.',
+    params: [
+      ToolParam('root', 'Approved root id or folder name from pc_workspaces.', maxLength: 120),
+      ToolParam('agent', 'Coding agent id from pc_workspaces (e.g. claude, codex, gemini, zo).', maxLength: 32),
+      ToolParam('prompt', 'Clear coding task or idea specification to build on the PC IDE.', maxLength: 3000),
+      ToolParam(
+        'subpath',
+        'Optional relative subfolder path inside the root, e.g. my-app.',
+        maxLength: 200,
+        required: false,
+      ),
+      ToolParam(
+        'create_folder',
+        'Optional new subfolder name to create under a parent root before starting.',
+        maxLength: 80,
+        required: false,
+      ),
+    ],
+    prepare: _startPcTaskCard,
+    run: _startPcTask,
   ),
 ];

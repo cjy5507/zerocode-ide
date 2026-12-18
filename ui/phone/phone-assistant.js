@@ -81,6 +81,8 @@ self.phoneAssistant = function phoneAssistant(context) {
   let note;
   let caption;
   let barge;
+  let liveBar;
+  let voiceGear;
   let send;
   let mic;
   let talk;
@@ -126,6 +128,7 @@ self.phoneAssistant = function phoneAssistant(context) {
   let syncSheetStorage = null;
   let osPermSeq = 0;
   let osPermRefresh = null;
+  let voiceSeq = 0;
   let hubSeq = 0;
   let hubDialog = null;
   let appSeq = 0;
@@ -235,11 +238,13 @@ self.phoneAssistant = function phoneAssistant(context) {
     timer = callTimer = null;
     if (picking && !leaving) return;
     generation++;
+    osPermSeq++;
     storageSeq++;
     appSeq++;
     hubSeq++;
     optionsSeq++;
     pickerSeq++;
+    voiceSeq++;
     reading = false;
     checking = "";
     pending = choosing = false;
@@ -256,7 +261,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     storageNode = null;
     syncSheetStorage = null;
     appSheet = null;
-    root = log = sticky = note = caption = barge = editor = send = mic = talk = callView = optionsPill = accessBanner = ideHint = skillBar = hubBtn = title = attachment = null;
+    root = log = sticky = note = caption = barge = liveBar = voiceGear = editor = send = mic = talk = callView = optionsPill = accessBanner = ideHint = skillBar = hubBtn = title = attachment = null;
     skillDismissed = false;
     pickedSkill = "";
   }
@@ -869,7 +874,14 @@ self.phoneAssistant = function phoneAssistant(context) {
       barge.dataset.voiceBarge = "true";
       barge.hidden = true;
     }
-    root.append(accessBanner, callView, node("div", "work-log-wrap", log, sticky.down), caption, ...(barge ? [barge] : []), note);
+    voiceGear = device ? button("work-voice-settings-live", t("voice.settingsShort"), () => openVoiceSettings(), "settings") : null;
+    if (voiceGear) {
+      voiceGear.dataset.voiceSettingsLive = "true";
+      voiceGear.hidden = true;
+    }
+    liveBar = device ? node("div", "work-voice-live-bar", barge, voiceGear) : null;
+    if (liveBar) liveBar.hidden = true;
+    root.append(accessBanner, callView, node("div", "work-log-wrap", log, sticky.down), caption, ...(liveBar ? [liveBar] : []), note);
     if (!chosen()) {
       editor = send = mic = talk = null;
       const available = !!binding?.providers?.length;
@@ -3128,6 +3140,174 @@ self.phoneAssistant = function phoneAssistant(context) {
     osPermRefresh?.();
   }
 
+  function openVoiceSettings() {
+    if (!device) {
+      sheet(t("voice.settings"), empty(t("voice.empty")));
+      return;
+    }
+    if (liveVoice || listening || spoken === "speaking") {
+      stopAudio(true);
+      paintInput();
+    }
+    const seq = ++voiceSeq;
+    const body = node("div", "work-voice-sheet");
+    body.dataset.voiceSheet = "true";
+
+    const clamp = (val, min, max, fallback) => {
+      const num = Number(val);
+      if (!Number.isFinite(num)) return fallback;
+      return Math.round(Math.min(max, Math.max(min, num)) * 100) / 100;
+    };
+    const parseVoiceValue = (raw) => {
+      if (!raw) return { name: "", locale: "" };
+      const at = raw.indexOf("||");
+      return at < 0 ? { name: raw, locale: "" } : { name: raw.slice(0, at), locale: raw.slice(at + 2) };
+    };
+    const formatRate = (rate) => `${(rate / 0.5).toFixed(2)}x`;
+    const formatPitch = (pitch) => pitch.toFixed(2);
+
+    const pickerId = "work-voice-picker";
+    const pickerLabel = node("label", "work-voice-label", t("voice.settingsShort"));
+    pickerLabel.htmlFor = pickerId;
+    const pickerSelect = node("select", "work-voice-select");
+    pickerSelect.id = pickerId;
+    pickerSelect.dataset.voicePicker = "true";
+    pickerSelect.setAttribute("aria-label", t("voice.settingsShort"));
+    pickerSelect.append(new Option(t("voice.defaultVoice"), ""));
+
+    const emptyNote = node("p", "work-sub", t("voice.empty"));
+    emptyNote.dataset.voiceEmpty = "true";
+    emptyNote.hidden = true;
+
+    const rateId = "work-voice-rate";
+    const rateOut = node("span", "work-voice-value", formatRate(0.5));
+    rateOut.dataset.voiceRateValue = "true";
+    const rateLabel = node("label", "work-voice-label", t("voice.rate"));
+    rateLabel.htmlFor = rateId;
+    const rateInput = node("input", "work-voice-slider");
+    rateInput.id = rateId;
+    rateInput.type = "range";
+    rateInput.min = "0.25";
+    rateInput.max = "0.75";
+    rateInput.step = "0.05";
+    rateInput.value = "0.5";
+    rateInput.dataset.voiceRate = "true";
+    rateInput.setAttribute("aria-label", t("voice.rate"));
+
+    const pitchId = "work-voice-pitch";
+    const pitchOut = node("span", "work-voice-value", formatPitch(1.0));
+    pitchOut.dataset.voicePitchValue = "true";
+    const pitchLabel = node("label", "work-voice-label", t("voice.pitch"));
+    pitchLabel.htmlFor = pitchId;
+    const pitchInput = node("input", "work-voice-slider");
+    pitchInput.id = pitchId;
+    pitchInput.type = "range";
+    pitchInput.min = "0.70";
+    pitchInput.max = "1.40";
+    pitchInput.step = "0.05";
+    pitchInput.value = "1";
+    pitchInput.dataset.voicePitch = "true";
+    pitchInput.setAttribute("aria-label", t("voice.pitch"));
+
+    const currentPayload = () => {
+      const { name, locale } = parseVoiceValue(pickerSelect.value);
+      return {
+        name,
+        locale,
+        rate: clamp(rateInput.value, 0.25, 0.75, 0.5),
+        pitch: clamp(pitchInput.value, 0.70, 1.40, 1.0),
+      };
+    };
+
+    const previewBtn = button("work-primary", t("voice.preview"), () => {
+      if (!isLive()) return;
+      void device("setVoiceSettings", {
+        ...currentPayload(),
+        preview: t("voice.previewSample"),
+      });
+    }, "voice");
+    previewBtn.dataset.voicePreview = "true";
+
+    const tip = node("p", "work-sub work-voice-tip", t("voice.iosTip"));
+
+    body.append(
+      node("div", "work-voice-field", pickerLabel, pickerSelect, emptyNote),
+      node("div", "work-voice-field",
+        node("div", "work-line work-voice-row", rateLabel, rateOut), rateInput),
+      node("div", "work-voice-field",
+        node("div", "work-line work-voice-row", pitchLabel, pitchOut), pitchInput),
+      previewBtn,
+      tip,
+    );
+
+    let dialog = null;
+    const isLive = () => !!(seq === voiceSeq && dialog && dialog.isConnected &&
+      dialog.open && !dialog.classList.contains("work-leaving") && body.isConnected);
+
+    const setControlsDisabled = (disabled) => {
+      pickerSelect.disabled = disabled;
+      rateInput.disabled = disabled;
+      pitchInput.disabled = disabled;
+      previewBtn.disabled = disabled;
+    };
+
+    const saveSettings = () => {
+      if (!isLive()) return;
+      void device("setVoiceSettings", currentPayload());
+    };
+
+    rateInput.addEventListener("input", () => {
+      rateOut.textContent = formatRate(clamp(rateInput.value, 0.25, 0.75, 0.5));
+    });
+    pitchInput.addEventListener("input", () => {
+      pitchOut.textContent = formatPitch(clamp(pitchInput.value, 0.70, 1.40, 1.0));
+    });
+    pickerSelect.addEventListener("change", saveSettings);
+    rateInput.addEventListener("change", saveSettings);
+    pitchInput.addEventListener("change", saveSettings);
+
+    setControlsDisabled(true);
+    sheet(t("voice.settings"), body);
+    dialog = body.closest("dialog");
+    dialog?.addEventListener("close", () => {
+      if (seq === voiceSeq) voiceSeq++;
+    }, { once: true });
+
+    void (async () => {
+      await stopping;
+      if (!isLive()) return;
+      const { status, value } = await device("voiceSettings", {});
+      if (!isLive()) return;
+      setControlsDisabled(false);
+      const voices = status === 200 && Array.isArray(value?.voices)
+        ? value.voices.filter((v) => v && typeof v.name === "string" && v.name)
+        : [];
+      const selected = status === 200 && value?.selected && typeof value.selected === "object"
+        ? value.selected
+        : null;
+      const opts = [new Option(t("voice.defaultVoice"), "")];
+      for (const v of voices) {
+        const loc = typeof v.locale === "string" ? v.locale : "";
+        const text = loc ? `${v.name} (${loc})` : v.name;
+        opts.push(new Option(text, `${v.name}||${loc}`));
+      }
+      pickerSelect.replaceChildren(...opts);
+      const selName = typeof selected?.name === "string" ? selected.name : "";
+      const selLocale = typeof selected?.locale === "string" ? selected.locale : "";
+      const match = selName
+        ? voices.find((v) => v.name === selName && (!selLocale || v.locale === selLocale))
+        : null;
+      pickerSelect.value = match ? `${match.name}||${typeof match.locale === "string" ? match.locale : ""}` : "";
+      const rate = clamp(selected?.rate, 0.25, 0.75, 0.5);
+      const pitch = clamp(selected?.pitch, 0.70, 1.40, 1.0);
+      rateInput.value = String(rate);
+      rateOut.textContent = formatRate(rate);
+      pitchInput.value = String(pitch);
+      pitchOut.textContent = formatPitch(pitch);
+      emptyNote.hidden = voices.length > 0;
+    })();
+  }
+
   function access() {
     if (isPairedIde()) return;
     storageSeq++;
@@ -3179,6 +3359,13 @@ self.phoneAssistant = function phoneAssistant(context) {
     toggle.setAttribute("role", "switch");
     toggle.setAttribute("aria-checked", String(automated()));
     const rows = [toggle, note];
+    if (device) {
+      const voiceRow = button("work-choice",
+        node("span", "work-body", t("voice.settings"), node("span", "work-sub", t("voice.settingsSub"))),
+        () => openVoiceSettings(), "voice");
+      voiceRow.dataset.voiceSettingsOpen = "true";
+      rows.push(voiceRow);
+    }
     if (binding.direct) {
       if (device) rows.push(osPermissionsPanel({ autoLoad: false }));
       rows.push(appBox, storageBox);
@@ -3560,6 +3747,8 @@ self.phoneAssistant = function phoneAssistant(context) {
       }
       talk.disabled = !liveVoice && (!ready() || busy || waiting || active);
       if (barge) barge.hidden = !(liveVoice && spoken === "speaking");
+      if (voiceGear) voiceGear.hidden = !liveVoice;
+      if (liveBar) liveBar.hidden = !liveVoice;
     }
     if (problem) {
       note.textContent = problem;
@@ -4384,6 +4573,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     inCall: () => !!binding?.inCall && !isPairedIde(),
     canAccess: () => !!(device && chosen() && !isPairedIde()),
     openAccess: () => { if (device && chosen() && !isPairedIde()) access(); },
+    openVoiceSettings,
     osPermissionsPanel: device ? osPermissionsPanel : null,
     openOsPermissions,
     openConnectionsHub,

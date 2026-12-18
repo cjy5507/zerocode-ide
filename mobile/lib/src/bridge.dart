@@ -43,6 +43,8 @@ enum DeviceAction {
   requestPermissions,
   openSettings,
   pasteImage,
+  voiceSettings,
+  setVoiceSettings,
 }
 
 typedef OnDevice = Future<Reply> Function(DeviceAction action, Map<String, dynamic> body);
@@ -176,6 +178,8 @@ class PhoneBridge {
         (action == DeviceAction.permissions && !_isEmptyBody(body)) ||
         (action == DeviceAction.openSettings && !_isEmptyBody(body)) ||
         (action == DeviceAction.pasteImage && !_isEmptyBody(body)) ||
+        (action == DeviceAction.voiceSettings && !_isEmptyBody(body)) ||
+        (action == DeviceAction.setVoiceSettings && !_isVoiceSettingsBody(body)) ||
         (action == DeviceAction.requestPermissions && !_isRequestPermissionsBody(body)) ||
         (body != null && !bodyFits((method, path), body, utf8.encode(jsonEncode(body)).length)) ||
         _inFlight.length >= maxInFlight) {
@@ -252,10 +256,43 @@ class PhoneBridge {
     _run('typeof window.zeroideResume==="function"&&window.zeroideResume();').catchError((Object _) {});
   }
 
+  void refresh() {
+    if (_closed) return;
+    _run('typeof window.zeroideRefresh==="function"&&window.zeroideRefresh();').catchError((Object _) {});
+  }
+
+  static final _control = RegExp(r'[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]');
+
   static bool _isOpenLinkBody(Object? body) =>
       body is Map<String, dynamic> && body.length == 1 && body['url'] is String;
 
   static bool _isEmptyBody(Object? body) => body is Map<String, dynamic> && body.isEmpty;
+
+  static bool _isVoiceSettingsBody(Object? body) {
+    if (body is! Map<String, dynamic>) return false;
+    if (!body.keys.every(const {'name', 'locale', 'rate', 'pitch', 'preview'}.contains)) return false;
+    if (body.containsKey('name')) {
+      final v = body['name'];
+      if (v != null && (v is! String || v.length > 120 || _control.hasMatch(v))) return false;
+    }
+    if (body.containsKey('locale')) {
+      final v = body['locale'];
+      if (v != null && (v is! String || v.length > 32 || _control.hasMatch(v))) return false;
+    }
+    if (body.containsKey('rate')) {
+      final v = body['rate'];
+      if (v is! num || !v.isFinite) return false;
+    }
+    if (body.containsKey('pitch')) {
+      final v = body['pitch'];
+      if (v is! num || !v.isFinite) return false;
+    }
+    if (body.containsKey('preview')) {
+      final v = body['preview'];
+      if (v is! String || v.length > 160 || _control.hasMatch(v)) return false;
+    }
+    return true;
+  }
 
   static bool _isRequestPermissionsBody(Object? body) =>
       body is Map<String, dynamic> &&

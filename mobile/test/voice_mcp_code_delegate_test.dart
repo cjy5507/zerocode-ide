@@ -164,7 +164,7 @@ void main() {
       expect(isLookupUri(Uri.parse('https://registry.modelcontextprotocol.io/v0.1/servers')), isTrue);
       expect(isLookupUri(Uri.parse('http://registry.modelcontextprotocol.io/v0.1/servers')), isFalse);
       expect(isLookupUri(Uri.parse('https://registry.modelcontextprotocol.io:8443/v0.1/servers')), isFalse);
-      expect(isLookupUri(Uri.parse('https://user@registry.modelcontextprotocol.io/v0.1/servers')), isFalse);
+      expect(isLookupUri(Uri.https('registry.modelcontextprotocol.io', '/v0.1/servers').replace(userInfo: 'user')), isFalse);
     });
 
     test('searchMcpRegistry parses v0.1 wrapped and flat server shapes up to 8 entries', () async {
