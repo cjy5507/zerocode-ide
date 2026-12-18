@@ -2440,6 +2440,29 @@ class StatefulBackend {
       // 런마다 코디 자리(t-45938: 역할 칩) — 런이 없는 창은 실제 백엔드가 빈
       // 목록으로 답한다(`cmd::board::coordinator_seats`).
       case "coordinator_seats": return [];
+      // Genuine board pop-out test window (`real-phone-popout`) primes the
+      // task board's coordinator desk (`board_desk`, `machine_load`). Keep
+      // strict unknown-IPC rejection for every other window.
+      case "board_desk":
+        if (windowId !== "real-phone-popout") return this.rejectUnknown(windowId, command, args);
+        return {
+          runs: [],
+          tasks: [],
+          stages: [],
+          mail: [],
+          news: [],
+          counts: { mail: 0, news: 0, folded: 0 },
+          folded_batches: [],
+          land_batches: [],
+          left: { settle: [], look: [], unreviewed: [], press_max: 0, quiet_days: 0 },
+        };
+      case "machine_load":
+        if (windowId !== "real-phone-popout") return this.rejectUnknown(windowId, command, args);
+        return {
+          disk: null,
+          load: null,
+          devices: { ios_booted: null, android_booted: null },
+        };
       // 그래프 보드가 묻는 스냅샷 — 열 없음·주의 0·전체 0은 실제 백엔드가 카드
       // 없는 창에 답하는 그대로(`zerocode_core::board::snapshot`).
       case "board_snapshot": return { columns: [], attention_count: 0, total_count: 0 };
@@ -4075,9 +4098,13 @@ class StatefulBackend {
       case "phone_awake_phones": return [];
       case "phone_awake_sessions": return [];
       default:
-        this.unknown.push({ window_id: windowId, command, args: clone(args) });
-        throw new Error(`unknown command: ${command}`);
+        return this.rejectUnknown(windowId, command, args);
     }
+  }
+
+  rejectUnknown(windowId, command, args) {
+    this.unknown.push({ window_id: windowId, command, args: clone(args) });
+    throw new Error(`unknown command: ${command}`);
   }
 
   computerUseCapabilities() {
@@ -6743,7 +6770,20 @@ await test("진짜 폰 seal IPC는 부팅·팝아웃·숨은 설정에서 부르
     const popoutFrom = backend.calls.length;
     await popoutPage.goto(`${origin}/index.html?surface=popout`, { waitUntil: "domcontentloaded" });
     await backend.waitForCall(popoutId, "boot_report", popoutFrom);
+    await backend.waitForCall(popoutId, "board_desk", popoutFrom);
+    await backend.waitForCall(popoutId, "machine_load", popoutFrom);
+    await backend.waitForCall(popoutId, "board_snapshot", popoutFrom);
+    await popoutPage.waitForFunction(
+      () => document.documentElement.dataset.surface === "popout"
+        && document.getElementById("board-view")?.hidden === false
+        && Boolean(document.getElementById("board-view")?.dataset.said)
+        && document.querySelector("#board-view .board-now-tabs") !== null
+        && document.querySelector("#board-view .board-broken")?.hidden !== false,
+      undefined,
+      { timeout: UI_TIMEOUT },
+    );
     await renderSettled(popoutPage);
+    assertEqual(backend.count(popoutId, "open_term_tab"), 0, "popout boot must not open main-window terminal tabs");
     assertEqual(backend.count(popoutId, "emulator_real_phone_said"), 0, "popout boot must not ask emulator_real_phone_said");
     assertEqual(backend.count(popoutId, "phone_awake_phones"), 0, "popout boot must not ask phone_awake_phones");
 
