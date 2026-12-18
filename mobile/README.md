@@ -5,6 +5,11 @@ assistant on the phone, or scan the QR code to continue work on a PC.
 The app keeps credentials in the phone’s Keychain or Keystore. The bundled
 page (`ui/phone`) receives neither the credentials nor direct network access.
 
+Open **Settings** from the welcome screen or the bottom tab. You can review
+AI accounts and the PC connection before signing in. To allow phone tools,
+choose an assistant, then use **Phone access**. Opening settings does not
+grant access. A PC connection adds **Work**; it is not required for chat.
+
 ## Pair and review work
 
 1. Click the QR icon in the PC sidebar, enable the mobile app link and scan
@@ -512,6 +517,12 @@ with the debug key.
    iOS build resolves the plugins' native dependencies.
 
 The bundle ID is `dev.zerocode.mobile` on both platforms.
+
+For an Apple Silicon simulator, select the simulator in Xcode and use the
+default signing settings. If Flutter's universal simulator build fails at
+`lipo -verify_arch` even though `lipo -info` lists both slices, build the
+active simulator architecture alone. Do not disable code signing: the
+simulator needs a signed application identity for Keychain access.
 
 ## Privacy and storage
 
