@@ -224,47 +224,6 @@ pub mod commands {
     }
 
     #[tauri::command]
-    pub async fn linear_issue_options(
-        state: State<'_, AppState>,
-        team_id: Option<String>,
-    ) -> Result<zerocode_core::linear::IssueOptions, zerocode_core::linear::Failure> {
-        let (api_key, connection) = connected(state.linear())?;
-        let team_id = team_id.as_deref().or(connection.active_team_id.as_deref());
-        if let Some(id) = team_id {
-            validate_opaque_id(id)?;
-        }
-        let mut after = None;
-        let mut options: Option<zerocode_core::linear::IssueOptions> = None;
-        for _ in 0..zerocode_core::linear::MAX_PAGES {
-            let data = linear_call(LinearCall {
-                api_key: &api_key,
-                body: zerocode_core::linear::request_body(
-                    zerocode_core::linear::OPTIONS_QUERY,
-                    zerocode_core::linear::options_variables(team_id, after.as_deref()),
-                ),
-                timeout_ms: zerocode_core::linear::REQUEST_TIMEOUT_MS,
-            })
-            .await?;
-            let (page_options, page) = zerocode_core::linear::read_options(&data)?;
-            match &mut options {
-                Some(current) => current.teams.extend(page_options.teams),
-                None => options = Some(page_options),
-            }
-            if !page.has_next_page {
-                let mut options = options.unwrap_or(zerocode_core::linear::IssueOptions {
-                    teams: Vec::new(),
-                    states: Vec::new(),
-                    priorities: zerocode_core::linear::PRIORITIES.to_vec(),
-                });
-                dedupe_teams(&mut options.teams);
-                return Ok(options);
-            }
-            after = next_cursor(page)?;
-        }
-        Err(page_limit_failure("옵션"))
-    }
-
-    #[tauri::command]
     pub async fn linear_agent_context(
         state: State<'_, AppState>,
         id: String,

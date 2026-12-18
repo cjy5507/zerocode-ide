@@ -2067,7 +2067,6 @@ const stubBackend = ({ boot, pollers }) => {
     linear_comment_issue: (_window, args) => ({
       id: "comment-1", author: "Fixture", body: args.body, created: null,
     }),
-    linear_issue_options: () => ({ teams: [], states: [], priorities: [] }),
     linear_agent_context: () => null,
     ssh_hosts: () => window.__SSH_HOSTS__ ?? { hosts: [] },
     remote_workspaces: () => window.__REMOTE_WORKSPACES__ ?? { workspaces: [] },

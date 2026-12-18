@@ -576,19 +576,19 @@ use zerocode_shell_cmd_jira::{
 };
 use zerocode_shell_cmd_linear::commands::{
     linear_agent_context, linear_comment_issue, linear_connect, linear_create_issue,
-    linear_disconnect, linear_issue_comments, linear_issue_detail, linear_issue_options,
-    linear_issues, linear_search_issues, linear_status,
+    linear_disconnect, linear_issue_comments, linear_issue_detail, linear_issues,
+    linear_search_issues, linear_status,
 };
 use zerocode_shell_cmd_linear::{
     __cmd__linear_agent_context, __cmd__linear_comment_issue, __cmd__linear_connect,
     __cmd__linear_create_issue, __cmd__linear_disconnect, __cmd__linear_issue_comments,
-    __cmd__linear_issue_detail, __cmd__linear_issue_options, __cmd__linear_issues,
-    __cmd__linear_search_issues, __cmd__linear_status, __tauri_command_name_linear_agent_context,
+    __cmd__linear_issue_detail, __cmd__linear_issues, __cmd__linear_search_issues,
+    __cmd__linear_status, __tauri_command_name_linear_agent_context,
     __tauri_command_name_linear_comment_issue, __tauri_command_name_linear_connect,
     __tauri_command_name_linear_create_issue, __tauri_command_name_linear_disconnect,
     __tauri_command_name_linear_issue_comments, __tauri_command_name_linear_issue_detail,
-    __tauri_command_name_linear_issue_options, __tauri_command_name_linear_issues,
-    __tauri_command_name_linear_search_issues, __tauri_command_name_linear_status,
+    __tauri_command_name_linear_issues, __tauri_command_name_linear_search_issues,
+    __tauri_command_name_linear_status,
 };
 
 /// Pump cadence while something is moving. One display frame: fast enough
@@ -3639,7 +3639,6 @@ fn main() -> ExitCode {
             linear_issue_comments,
             linear_comment_issue,
             linear_create_issue,
-            linear_issue_options,
             linear_agent_context,
             set_panel_width,
             pane_layouts,

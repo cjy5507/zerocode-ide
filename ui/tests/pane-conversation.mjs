@@ -794,7 +794,7 @@ export async function testUniversalChatAndNarrow(browser, origin, ok) {
         inTitlebar: document.querySelector("#view-toggle-home")?.contains(toggle) === true,
         paneHeadHidden: !document.querySelector(`.pane-slot[data-term="${term}"]`)?.closest(".panes")?.querySelector(":scope > .pane-head:not([hidden])"),
         activeTermMatch: activeTerm() === term,
-        activeAgentMatch: activeAgentTerm() === null,
+        activeAgentMatch: activeTerm() === null || !paneWearsAgent(activeTerm()),
       };
       el("view-toggle-chat").click();
       await window.__PAINTED__();
