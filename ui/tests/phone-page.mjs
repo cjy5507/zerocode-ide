@@ -2640,7 +2640,7 @@ export async function testPhonePage(browser, ok) {
       try {
         await answer("/api/status", 200, { name: "PC" });
         await answer("/api/panes", 200, { ...listOf(NOW, false, []), workVersion: 2, assistant });
-        await page.locator(".work-nav button").last().click();
+        await page.locator('.work-nav button[data-tab="assistant"]').click();
         const turns = Array.from({ length: 12 }, (_, i) => ({ role: i % 2 ? "assistant" : "user", text: `${i + 1}번째 말입니다.\n\n둘째 문단입니다.` }));
         await read(12, turns, "답을 쓰는 중입니다.\n\n`코드");
         await log.evaluate((el) => {
@@ -2726,7 +2726,7 @@ export async function testPhonePage(browser, ok) {
         ok("a press that takes the focus and never clicks still unfolds the page once it lets go",
           held && !after.kb && tabs, JSON.stringify({ held, after, tabs }));
         await page.locator(".work-back").click();
-        await page.locator(".work-nav button").last().click();
+        await page.locator('.work-nav button[data-tab="assistant"]').click();
         await answer("/api/assistant", 200, { ...assistant, page: null });
         await shot("assistant-rest");
         await page.locator(".work-private .work-editor .work-entry").focus();
@@ -2887,7 +2887,7 @@ export async function testPhonePage(browser, ok) {
       try {
         await answer("/api/status", 200, { name:"PC" });
         await answer("/api/panes", 200, board(assistant));
-        await page.locator(".work-nav button").last().click();
+        await page.locator('.work-nav button[data-tab="assistant"]').click();
         await answer(endpoint, 200, {...assistant,page:null});
         await page.getByRole("button", { name: await said(page, "assistant.voice"), exact: true }).click();
         await page.locator(".work-sheet .work-primary").click();
@@ -2965,7 +2965,7 @@ export async function testPhonePage(browser, ok) {
       try {
         await answer("/api/status", 200, { name: "PC" });
         await answer("/api/panes", 200, { ...listOf(NOW, false, []), workVersion: 2, assistant: pc });
-        await page.locator(".work-nav button").last().click();
+        await page.locator('.work-nav button[data-tab="assistant"]').click();
         await answer(endpoint, 200, { ...pc, page: pageOf(0, [], "idle") });
         ok("a PC binding reads as before, with no wait the PC would refuse", !("waitMs" in (await actions("read"))[0].body));
         ok("a PC assistant offers no model or effort pill", await page.locator(".work-private .work-options").isHidden());
@@ -3033,8 +3033,10 @@ export async function testPhonePage(browser, ok) {
       try {
         await answer("/api/status", 200, { appProtocol: 1, standalone: true });
         await answer("/api/panes", 200, { workVersion: 2, now: NOW, panes: [], standalone: true, assistant: mine });
-        ok("with no PC the page opens on the assistant, with nowhere else to go",
-          await page.locator(".work-private").isVisible() && (await page.locator(".work-nav").count()) === 0);
+        const standaloneTabs = await page.locator(".work-nav button").evaluateAll((all) => all.map((one) => one.dataset.tab));
+        ok("with no PC the page opens on the assistant, offering only assistant and settings tabs",
+          await page.locator(".work-private").isVisible() && JSON.stringify(standaloneTabs) === '["assistant","settings"]',
+          JSON.stringify(standaloneTabs));
         await page.evaluate(() => window.zeroideShow("list"));
         ok("the drawer cannot show a PC list there is not", (await page.locator(".work-private").count()) === 1);
         await answer(endpoint, 200, { ...mine, page: { next: 0, events: [], status: "idle", skipped: false, live: "" } });
@@ -3178,7 +3180,7 @@ export async function testPhonePage(browser, ok) {
       try {
         await answer("/api/status", 200, { name: "PC" });
         await answer("/api/panes", 200, board(assistant));
-        await page.locator(".work-nav button").last().click();
+        await page.locator('.work-nav button[data-tab="assistant"]').click();
         await answer("/api/assistant", 200, { ...assistant, page: null });
         await gear.click();
         const switches = page.locator('.work-sheet [role="switch"]');
@@ -3235,7 +3237,7 @@ export async function testPhonePage(browser, ok) {
       try {
         await answer("/api/status", 200, { name: "PC", appProtocol: 1 });
         await answer("/api/panes", 200, { ...board, assistant: null, mobileAccess: false });
-        await page.locator(".work-nav button").last().click();
+        await page.locator('.work-nav button[data-tab="assistant"]').click();
         await (await control("assistant.accounts")).click();
         const accounts = await messages("accounts");
         ok("no PC permission needed to open the native sign-in sheet, with no secret or endpoint in the message",
@@ -3314,7 +3316,7 @@ export async function testPhonePage(browser, ok) {
       try {
         await answer("/api/status", 200, { name: "PC" });
         await answer("/api/panes", 200, { ...listOf(NOW, false, []), workVersion: 2, assistant });
-        await page.locator(".work-nav button").last().click();
+        await page.locator('.work-nav button[data-tab="assistant"]').click();
         await answer(endpoint, 200, { ...assistant, page: null });
         const plus = await editor.locator(".work-icon").first().evaluate((el) => el.querySelector("path").getAttribute("d"));
         await editor.locator(".work-icon").first().click();
@@ -3394,7 +3396,7 @@ export async function testPhonePage(browser, ok) {
       try {
         await answer("/api/status", 200, { name: "PC" });
         await answer("/api/panes", 200, board);
-        await page.locator(".work-nav button").last().click();
+        await page.locator('.work-nav button[data-tab="assistant"]').click();
         await answer(endpoint, 200, { ...assistant, page: null });
         await talk.click();
         await page.locator(".work-sheet .work-primary").click();
@@ -3421,7 +3423,7 @@ export async function testPhonePage(browser, ok) {
       const phone = await appPhone(browser, { bundle, busy: true });
       await phone.answer("/api/status", 200, { name: "PC" });
       await phone.answer("/api/panes", 200, { ...listOf(NOW, false, []), workVersion: 2, assistant: oneVoice });
-      await phone.page.locator(".work-nav button").last().click();
+      await phone.page.locator('.work-nav button[data-tab="assistant"]').click();
       await phone.answer("/api/assistant", 200, { ...oneVoice, page: first });
       const refused = () => phone.page.evaluate(() => window.__refused);
       // The actions that hold the phone; a haptic tap holds nothing.
@@ -3559,7 +3561,7 @@ export async function testPhonePage(browser, ok) {
       try {
         await answer("/api/status", 200, { name: "PC" });
         await answer("/api/panes", 200, { ...listOf(NOW, false, []), workVersion: 2, assistant });
-        await page.locator(".work-nav button").last().click();
+        await page.locator('.work-nav button[data-tab="assistant"]').click();
         await answer(endpoint, 200, { ...assistant, page: { next: 1, status: "idle", skipped: false, live: "",
           events: [{ role: "assistant", text: "```rust\nfn main() {}\n```" }] } });
         await page.locator(".work-private .work-message .work-link").click();
@@ -3581,7 +3583,7 @@ export async function testPhonePage(browser, ok) {
           try {
             await phone.answer("/api/status", 200, { name: "PC" });
             await phone.answer("/api/panes", 200, { ...listOf(NOW, false, []), workVersion: 2, assistant });
-            await phone.page.locator(".work-nav button").last().click();
+            await phone.page.locator('.work-nav button[data-tab="assistant"]').click();
             await phone.answer("/api/assistant", 200, { ...assistant, page: null });
             const fit = await phone.page.evaluate(() => {
               const pane = document.querySelector(".work-private");
@@ -3617,7 +3619,7 @@ export async function testPhonePage(browser, ok) {
       try {
         await answer("/api/status", 200, { name: "PC" });
         await answer("/api/panes", 200, board(assistant));
-        await page.locator(".work-nav button").last().click();
+        await page.locator('.work-nav button[data-tab="assistant"]').click();
         await answer(endpoint, 200, { ...assistant, page: null });
         await page.locator(".work-choices button").first().click();
         await page.locator(".work-sheet .work-choice").last().click();
@@ -3645,8 +3647,8 @@ export async function testPhonePage(browser, ok) {
         await answer("/api/panes", 200, instructList(NOW, [pane, finished(13)]));
         const warning = await said(page, "work.updatePcWork");
         if (process.env.PHONE_SHOTS) await page.screenshot({ path: join(process.env.PHONE_SHOTS, "phone-old-pc-work.png") });
-        ok("the installed UI always shows the two main tabs and the compact stop on a status-only PC",
-          await page.locator(".work-nav button").count() === 2 && await page.locator(".work-card").count() === 1 &&
+        ok("the installed UI shows Work, Assistant and Settings tabs with the compact stop on a status-only PC",
+          await page.locator(".work-nav button").count() === 3 && await page.locator(".work-card").count() === 1 &&
           await page.locator("#phone-cu-stop").innerText() === await said(page, "work.stop") &&
           await page.locator(".work-info").innerText() === warning);
         ok("a PC without work titles still distinguishes the agent and task inside its project",
@@ -3656,7 +3658,7 @@ export async function testPhonePage(browser, ok) {
         await page.locator(".work-card").click();
         ok("a status-only task explains the required PC upgrade", (await page.locator(".work-log").innerText()).includes(warning));
         await page.locator(".work-back").click();
-        await page.locator(".work-nav button").last().click();
+        await page.locator('.work-nav button[data-tab="assistant"]').click();
         if (process.env.PHONE_SHOTS) await page.screenshot({ path: join(process.env.PHONE_SHOTS, "phone-old-pc-assistant.png") });
         ok("the installed assistant points to phone sign-in instead of PC upgrade and never probes a missing PC endpoint",
           (await page.locator(".work-private").innerText()).includes(await said(page, "assistant.phoneNone")) &&
@@ -3666,7 +3668,7 @@ export async function testPhonePage(browser, ok) {
         await answer("/api/panes", 200, { ...instructList(NOW, [pane]), workVersion: 2, canReview: false });
         ok("after a PC upgrade the same pairing distinguishes a missing grant from a missing feature",
           await page.locator(".work-info").innerText() === await said(page, "work.statusOnly") &&
-          await page.locator(".work-nav button").count() === 2 && !phone.faults.length, phone.faults.join("\n"));
+          await page.locator(".work-nav button").count() === 3 && !phone.faults.length, phone.faults.join("\n"));
       } finally { await phone.close(); }
     });
 
@@ -3959,7 +3961,7 @@ export async function testPhonePage(browser, ok) {
       try {
         await answer("/api/status", 200, { name: "PC" });
         await answer("/api/panes", 200, { ...listOf(NOW, false, []), workVersion: 2, assistant: mobile });
-        await page.locator(".work-nav button").last().click();
+        await page.locator('.work-nav button[data-tab="assistant"]').click();
         await answer(endpoint, 200, { ...mobile, page: quiet() });
         await page.locator(".work-private .work-chat-name").waitFor();
         // From here on: a tap to its next frame, long tasks and layout shifts.
@@ -4112,7 +4114,7 @@ export async function testPhonePage(browser, ok) {
         await answer("/api/status", 200, { name: "PC" });
         await answer("/api/panes", 200, { ...listOf(NOW, false, []), workVersion: 2, assistant: mobile, canInstruct: true });
         await page.evaluate(() => { window.__clicks = 0; addEventListener("click", () => { window.__clicks++; }, true); });
-        const tab = page.locator(".work-nav button").last();
+        const tab = page.locator('.work-nav button[data-tab="assistant"]');
         const tabWords = (await tab.innerText()).trim();
         await tab.click();
         await answer(endpoint, 200, { ...mobile, page: quiet() });
@@ -4306,7 +4308,7 @@ export async function testPhonePage(browser, ok) {
         await page.clock.runFor(15_000);
         await page.locator(".work-nav button").first().click();
         const away = await page.locator(".work-list").isVisible();
-        await page.locator(".work-nav button").last().click();
+        await page.locator('.work-nav button[data-tab="assistant"]').click();
         const back = await page.locator(".work-private").isVisible();
         const stop = page.locator(".work-private .work-send");
         const stopState = { label: await stop.getAttribute("aria-label"), on: await stop.isEnabled(), shown: await stop.isVisible() };
@@ -4387,7 +4389,7 @@ export async function testPhonePage(browser, ok) {
       try {
         await answer("/api/status", 200, { name: "PC" });
         await answer("/api/panes", 200, { ...listOf(NOW, false, []), workVersion: 2, assistant: mobile });
-        await page.locator(".work-nav button").last().click();
+        await page.locator('.work-nav button[data-tab="assistant"]').click();
         await answer(endpoint, 200, { ...mobile, page: quiet() });
 
         await history("m1", "s1", rows);
@@ -4453,7 +4455,7 @@ export async function testPhonePage(browser, ok) {
       try {
         await answer("/api/status", 200, { name: "PC" });
         await answer("/api/panes", 200, { ...listOf(NOW, false, []), workVersion: 2, assistant: pc });
-        await page.locator(".work-nav button").last().click();
+        await page.locator('.work-nav button[data-tab="assistant"]').click();
         await answer(endpoint, 200, { ...pc, page: quiet() });
         const title = page.locator(".work-private .work-chat-name");
         ok("a PC conversation shows the phone's name and new chat; the kept list stays the phone's own",
@@ -4541,7 +4543,7 @@ export async function testPhonePage(browser, ok) {
       try {
         await answer("/api/status", 200, { name: "PC" });
         await answer("/api/panes", 200, { ...listOf(NOW, false, []), workVersion: 2, assistant: pc });
-        await page.locator(".work-nav button").last().click();
+        await page.locator('.work-nav button[data-tab="assistant"]').click();
         await answer("/api/assistant", 200, { ...pc, page: quiet() });
         const pill = page.locator(".work-private .work-options");
         const asked = (await sent()).filter((m) => m.path === "/api/assistant").map((m) => m.body.action);
@@ -4572,7 +4574,7 @@ export async function testPhonePage(browser, ok) {
       try {
         await answer("/api/status", 200, { name: "PC" });
         await answer("/api/panes", 200, { ...listOf(NOW, false, []), workVersion: 2, assistant: pc });
-        await page.locator(".work-nav button").last().click();
+        await page.locator('.work-nav button[data-tab="assistant"]').click();
         await answer(endpoint, 200, { ...pc, page: quiet() });
         const auto = await said(page, "effort.auto");
         ok("with no model picked on the PC the pill names the provider's default, never null",
@@ -4663,7 +4665,7 @@ export async function testPhonePage(browser, ok) {
         await page.locator("dialog.work-sheet").waitFor({ state: "detached" });
 
         // Paired empty direct picker shows phone sign-in (never PC grant or work.permissions header gear).
-        await page.locator(".work-nav button").last().click();
+        await page.locator('.work-nav button[data-tab="assistant"]').click();
         const emptyText = await page.locator(".work-private").innerText();
         const headerGear = page.locator(`.work-chat-head button[aria-label="${await said(page, "work.permissions")}"]`);
         ok("paired empty direct picker shows phone-only sign-in text and no PC permissions gear",
@@ -4740,6 +4742,365 @@ export async function testPhonePage(browser, ok) {
           JSON.stringify({ directAllowCalls }));
         ok("no page errors in paired phone-only assistant boundary scene", !phone.faults.length, JSON.stringify(phone.faults));
       } finally { await phone.close(); }
+    });
+
+    /* ---- installed app Settings tab ---------------------------------------- */
+
+    await scene(ok, "installed paired app: persistent Settings tab manages AI accounts, phone access and PC connection without posting to PC", async () => {
+      const phone = await appPhone(browser, { bundle });
+      const { page, answer, sent } = phone;
+      const endpoint = "/api/assistant";
+      const direct = { ...mobile, automation: true };
+      const tab = (id) => page.locator(`.work-nav button[data-tab="${id}"]`);
+      const row = (key) => page.locator(`.work-setting[data-setting="${key}"]`);
+      const stateOf = (key) => row(key).locator(".work-setting-state").innerText();
+      try {
+        await answer("/api/status", 200, { name: "desk" });
+        await answer("/api/panes", 200, {
+          ...instructList(NOW, [running(12)], { canAnswer: true, canInstruct: true }),
+          workVersion: 2, canReview: true, mobileAccess: false, assistant: direct,
+        });
+        const tabs = await page.locator(".work-nav button").evaluateAll((all) => all.map((one) => one.dataset.tab));
+        ok("paired installed app renders Work, Assistant and Settings bottom tabs",
+          JSON.stringify(tabs) === '["list","assistant","settings"]' &&
+          await tab("list").getAttribute("aria-current") === "page", JSON.stringify(tabs));
+
+        const beforeOpen = (await sent()).length;
+        await tab("settings").click();
+        const afterOpen = (await sent()).slice(beforeOpen);
+        const chrome = await page.evaluate(() => ({
+          view: document.body.dataset.view,
+          machineShown: !!document.getElementById("phone-machine")?.getClientRects().length,
+          settingsShown: !!document.querySelector(".work-settings")?.getClientRects().length,
+        }));
+        ok("opening Settings switches to settings view, hides duplicate PC header and posts nothing to the PC",
+          chrome.view === "settings" && !chrome.machineShown && chrome.settingsShown &&
+          await tab("settings").getAttribute("aria-current") === "page" &&
+          afterOpen.length === 0, JSON.stringify({ chrome, afterOpen }));
+
+        const initial = {
+          accounts: (await stateOf("accounts")).trim(),
+          access: (await stateOf("assistant-access")).trim(),
+          pc: (await stateOf("pc-permissions")).trim(),
+          pcText: await row("pc-permissions").innerText(),
+        };
+        ok("Settings shows AI accounts, independent assistant phone access (on while PC mobileAccess is off) and PC work connection in separate sections",
+          initial.accounts === await said(page, "settings.connected") &&
+          initial.access === await said(page, "work.on") &&
+          initial.pc === await said(page, "settings.connected") &&
+          initial.pcText.includes("desk") && initial.pcText.includes(await said(page, "work.off")),
+          JSON.stringify(initial));
+
+        // AI accounts row invokes existing native DEVICE accounts sheet.
+        await row("accounts").click();
+        const acctMsgs = (await sent()).filter((m) => m.method === "DEVICE" && m.path === "accounts");
+        await answer("accounts", 409, null);
+        const acctFailed = (await page.locator(".work-settings-note").innerText()).trim();
+        await row("accounts").click();
+        await answer("accounts", 200, null);
+        ok("AI accounts launches existing DEVICE accounts with null body, reports non-200 failure and clears on success",
+          acctMsgs.length === 1 && acctMsgs[0].body === null &&
+          acctFailed === await said(page, "assistant.accountsFailed") &&
+          await page.locator(".work-settings-note").isHidden(), JSON.stringify({ acctMsgs, acctFailed }));
+
+        // Assistant phone access reuses existing access() sheet and updates state on close.
+        await row("assistant-access").click();
+        const toggle = page.locator("dialog.work-sheet [role='switch']");
+        ok("assistant phone access opens the existing consent sheet without granting on open",
+          await toggle.isVisible() && await toggle.getAttribute("aria-checked") === "true");
+        await toggle.click();
+        await answer(endpoint, 200, { ...direct, key: "m1", automation: false, tools: mobileTools() });
+        await page.keyboard.press("Escape");
+        await page.locator("dialog.work-sheet").waitFor({ state: "detached" });
+        ok("toggling phone access in the sheet immediately updates the Settings state badge on close",
+          (await stateOf("assistant-access")).trim() === await said(page, "work.off"), await stateOf("assistant-access"));
+
+        // PC work connection row opens existing permissions() sheet without posting to PC.
+        const beforePerms = (await sent()).length;
+        await row("pc-permissions").click();
+        const permsTitle = (await page.locator("dialog.work-sheet h2").innerText()).trim();
+        await page.keyboard.press("Escape");
+        await page.locator("dialog.work-sheet").waitFor({ state: "detached" });
+        const permsNetwork = (await sent()).slice(beforePerms).filter((m) => m.method !== "DEVICE");
+        ok("PC work connection row opens the existing permissions sheet with no PC network call",
+          permsTitle === await said(page, "work.permissions") && permsNetwork.length === 0,
+          JSON.stringify({ permsTitle, permsNetwork }));
+
+        // Board refresh (including permission loss and PC offline) preserves selected Settings tab and updates PC state independently.
+        await page.clock.runFor(5000);
+        await answer("/api/panes", 200, {
+          ...instructList(NOW + 5000, [running(12)], { canAnswer: false, canInstruct: false }),
+          workVersion: 2, canReview: false, mobileAccess: false, pcOffline: true,
+          assistant: { ...direct, key: "m2", automation: true },
+        });
+        const afterRefresh = {
+          current: await tab("settings").getAttribute("aria-current"),
+          pcState: (await stateOf("pc-permissions")).trim(),
+          pcTone: await row("pc-permissions").locator(".work-setting-state").getAttribute("data-tone"),
+          accessState: (await stateOf("assistant-access")).trim(),
+        };
+        ok("board refresh with PC offline and revoked PC grants keeps Settings selected and keeps PC status distinct from assistant access",
+          afterRefresh.current === "page" &&
+          afterRefresh.pcState === await said(page, "settings.offline") &&
+          afterRefresh.pcTone === "halt" &&
+          afterRefresh.accessState === await said(page, "work.on") &&
+          !phone.faults.length, JSON.stringify({ afterRefresh, faults: phone.faults }));
+      } finally { await phone.close(); }
+    });
+
+    await scene(ok, "standalone installed app: startInSettings opens once, pre-login phone access is legible without PC sheet, and Connect a PC uses device home", async () => {
+      const phone = await appPhone(browser, { bundle, viewport: { width: 320, height: 640 } });
+      const { page, answer, sent } = phone;
+      const preLogin = { direct: true, providers: [], key: "d1", scope: "s-pre", agent: null,
+        automation: null, tools: [], voice: null, inCall: false, hasCall: false };
+      const tab = (id) => page.locator(`.work-nav button[data-tab="${id}"]`);
+      const row = (key) => page.locator(`.work-setting[data-setting="${key}"]`);
+      try {
+        await answer("/api/status", 200, { appProtocol: 1, standalone: true });
+        await answer("/api/panes", 200, {
+          workVersion: 2, now: NOW, panes: [], standalone: true, startInSettings: true, assistant: preLogin,
+        });
+        const tabs = await page.locator(".work-nav button").evaluateAll((all) => all.map((one) => one.dataset.tab));
+        const autoDevice = (await sent()).filter((m) => m.method === "DEVICE" || m.method === "POST");
+        ok("standalone startInSettings opens Settings once on initial render with Assistant + Settings tabs and zero automatic DEVICE or POST calls",
+          await page.locator(".work-settings").isVisible() &&
+          await tab("settings").getAttribute("aria-current") === "page" &&
+          JSON.stringify(tabs) === '["assistant","settings"]' &&
+          autoDevice.length === 0, JSON.stringify({ tabs, autoDevice }));
+
+        const states = {
+          accounts: (await row("accounts").locator(".work-setting-state").innerText()).trim(),
+          access: (await row("assistant-access").locator(".work-setting-state").innerText()).trim(),
+          pc: (await row("connect-pc").locator(".work-setting-state").innerText()).trim(),
+          pcText: await row("connect-pc").innerText(),
+        };
+        ok("pre-login direct-only standalone shows legible phone grant state, sign-in needed for AI accounts, and Connect a PC guidance",
+          states.accounts === await said(page, "settings.notSignedIn") &&
+          states.access === await said(page, "work.off") &&
+          states.pc === await said(page, "settings.notConnected") &&
+          states.pcText.includes(await said(page, "settings.connectPc")) &&
+          states.pcText.includes(await said(page, "settings.connectPcSub")), JSON.stringify(states));
+
+        // Tapping phone access before sign-in opens a local sheet with phone state and sign-in action, never a PC permissions sheet.
+        const beforeTap = (await sent()).length;
+        await row("assistant-access").click();
+        const sheetText = await page.locator("dialog.work-sheet").innerText();
+        const tapCalls = (await sent()).slice(beforeTap).filter((m) => m.path !== "haptic");
+        ok("pre-login phone access sheet stays local, states current phone access, never opens PC permissions and sends nothing",
+          sheetText.includes(await said(page, "work.off")) &&
+          !sheetText.includes(await said(page, "work.permissions")) &&
+          tapCalls.length === 0, JSON.stringify({ sheetText, tapCalls }));
+        await page.locator("dialog.work-sheet .work-primary").click();
+        const acctFromSheet = (await sent()).filter((m) => m.method === "DEVICE" && m.path === "accounts");
+        await answer("accounts", 200, null);
+        ok("pre-login phone access sheet launches DEVICE accounts from its sign-in button",
+          acctFromSheet.length === 1 && acctFromSheet[0].body === null, JSON.stringify(acctFromSheet));
+
+        // Standalone Connect a PC calls existing DEVICE home.
+        await row("connect-pc").click();
+        const homeMsgs = (await sent()).filter((m) => m.method === "DEVICE" && m.path === "home");
+        await answer("home", 204, null);
+        ok("standalone Connect a PC triggers existing DEVICE home with null body",
+          homeMsgs.length === 1 && homeMsgs[0].body === null, JSON.stringify(homeMsgs));
+
+        // Switching to Assistant stays on Assistant even if later board refreshes still carry startInSettings: true.
+        await tab("assistant").click();
+        await page.clock.runFor(5000);
+        await answer("/api/panes", 200, {
+          workVersion: 2, now: NOW + 5000, panes: [], standalone: true, startInSettings: true, assistant: preLogin,
+        });
+        await page.evaluate(() => window.zeroideShow("list"));
+        ok("startInSettings applies only once on first render and standalone blocks navigating to list",
+          await page.locator(".work-private").isVisible() &&
+          await tab("assistant").getAttribute("aria-current") === "page" &&
+          !phone.faults.length, phone.faults.join("\n"));
+      } finally { await phone.close(); }
+    });
+
+    await scene(ok, "navigating to Settings preserves assistant draft and chat, enforces voice privacy, and preserves browser-only and old-PC paths", async () => {
+      // 1. Draft, chat, and voice privacy across Settings tab round-trip.
+      const phone = await appPhone(browser, { bundle });
+      const { page, answer, sent } = phone;
+      const endpoint = "/api/assistant";
+      const direct = { ...mobile, automation: true };
+      const tab = (id) => page.locator(`.work-nav button[data-tab="${id}"]`);
+      try {
+        await answer("/api/status", 200, { name: "desk" });
+        await answer("/api/panes", 200, { ...listOf(NOW, false, []), workVersion: 2, assistant: direct });
+        await tab("assistant").click();
+        await answer(endpoint, 200, { ...direct, page: quiet(1, [{ role: "assistant", text: "지난 대화입니다." }]) });
+        const editor = page.locator(".work-private .work-editor .work-entry");
+        await editor.fill("보내기 전 초안");
+        // Start dictation so an audio session is active, then leave for Settings.
+        await page.locator(".work-private .work-editor button[aria-label]").filter({ hasText: /^$/ }).nth(1).click();
+        await page.waitForFunction(() => window.__sent.some((m) => m.method === "DEVICE" && m.path === "listen"));
+        await tab("settings").click();
+        const cancelled = (await sent()).some((m) => m.method === "DEVICE" && m.path === "cancel");
+        await page.clock.runFor(5000);
+        await answer("/api/panes", 200, { ...listOf(NOW + 5000, false, []), workVersion: 2, assistant: direct });
+        const stayedOnSettings = await page.locator(".work-settings").isVisible();
+        await tab("assistant").click();
+        await answer(endpoint, 200, { ...direct, page: quiet(1, []) });
+        const kept = {
+          draft: await page.locator(".work-private .work-editor .work-entry").inputValue(),
+          log: await page.locator(".work-private .work-log").innerText(),
+        };
+        ok("switching to Settings cancels active voice immediately, survives board refresh, and restores chat and unsent draft on return",
+          cancelled && stayedOnSettings && kept.draft === "보내기 전 초안" && kept.log.includes("지난 대화입니다.") && !phone.faults.length,
+          JSON.stringify({ cancelled, stayedOnSettings, kept, faults: phone.faults }));
+      } finally { await phone.close(); }
+
+      // 2. Browser-only (no device bridge): preserves 2 tabs, ignores startInSettings and zeroideShow('settings').
+      const web = await heldPhone(browser);
+      try {
+        await paired(web, { ...listOf(NOW, false, [running(12)]), workVersion: 2, startInSettings: true, canReview: true });
+        await web.page.evaluate(() => window.zeroideShow("settings"));
+        const webTabs = await web.page.locator(".work-nav button").evaluateAll((all) => all.map((one) => one.dataset.tab));
+        ok("browser-only page keeps Work and Assistant tabs only and ignores Settings navigation",
+          JSON.stringify(webTabs) === '["list","assistant"]' &&
+          await web.page.locator(".work-list").isVisible() &&
+          (await web.page.locator(".work-settings").count()) === 0 && !web.faults.length,
+          JSON.stringify({ webTabs, faults: web.faults }));
+      } finally { await web.close(); }
+
+      // 3. Old PC (no workVersion: 2) in installed app: Settings shows update needed and sends zero PC requests.
+      const oldPc = await appPhone(browser, { bundle });
+      try {
+        await oldPc.answer("/api/status", 200, { name: "legacy-pc" });
+        await oldPc.answer("/api/panes", 200, instructList(NOW, [running(12)]));
+        const before = (await oldPc.sent()).length;
+        await oldPc.page.locator('.work-nav button[data-tab="settings"]').click();
+        const after = (await oldPc.sent()).slice(before);
+        const pcRow = oldPc.page.locator('.work-setting[data-setting="pc-permissions"]');
+        const badge = (await pcRow.locator(".work-setting-state").innerText()).trim();
+        const text = await pcRow.innerText();
+        ok("old PC in installed app shows Update needed in Settings without probing missing PC endpoints",
+          after.length === 0 &&
+          badge === await said(oldPc.page, "settings.updateNeeded") &&
+          text.includes("legacy-pc") && text.includes(await said(oldPc.page, "work.updatePcWork")) &&
+          !oldPc.faults.length, JSON.stringify({ after, badge, text, faults: oldPc.faults }));
+      } finally { await oldPc.close(); }
+    });
+
+    await scene(ok, "Settings and revocable phone access integrate across hidden assistant, undecided grant, attached photo and draft", async () => {
+      const phone = await appPhone(browser, { bundle });
+      const { page, answer, sent } = phone;
+      const endpoint = "/api/assistant";
+      const allOff = [
+        { group: "schedule", tools: [mobileRow("schedule", "calendar_list_today", 1, false, true, "tool.today")] },
+        { group: "device", tools: [mobileRow("device", "location_approx", 1, false, true, "tool.location")] },
+      ];
+      const allOn = [
+        { group: "schedule", tools: [mobileRow("schedule", "calendar_list_today", 1, true, true, "tool.today")] },
+        { group: "device", tools: [mobileRow("device", "location_approx", 1, true, true, "tool.location")] },
+      ];
+      const undecided = { ...mobile, key: "g1", scope: "sg1", automation: null, tools: allOff };
+      const tab = (id) => page.locator(`.work-nav button[data-tab="${id}"]`);
+      const row = (key) => page.locator(`.work-setting[data-setting="${key}"]`);
+      const stateOf = (key) => row(key).locator(".work-setting-state").innerText();
+      try {
+        await answer("/api/status", 200, { name: "desk" });
+        await answer("/api/panes", 200, { ...listOf(NOW, false, [running(12)]), workVersion: 2, mobileAccess: true, assistant: undecided });
+        await tab("assistant").click();
+        await answer(endpoint, 200, { ...undecided, page: quiet(1, [{ role: "assistant", text: "먼저 묻겠습니다." }]) });
+
+        // Hold an unsent draft and an attached photo, while the undecided accessBanner is mounted.
+        const editor = page.locator(".work-private .work-editor .work-entry");
+        await editor.fill("설정 다녀와도 남을 초안");
+        await page.locator(`.work-private button[aria-label="${await said(page, "assistant.actions")}"]`).click();
+        await page.getByRole("button", { name: await said(page, "assistant.photo") }).click();
+        await page.locator("dialog.work-sheet .work-primary").click();
+        await answer("photo", 200, "AAAA");
+        const hadPhotoAndPrompt = await page.locator(".work-private .work-attachment img").isVisible() &&
+          await page.locator('.work-private [data-access="prompt"]').isVisible();
+
+        // Move to Settings via zeroideShow while composer is focused: unfolds dock, shows real automation Off (no Ask fallback), and grants nothing (only expected audio cancel).
+        const beforeSettings = (await sent()).length;
+        await page.evaluate(() => window.zeroideShow("settings"));
+        const dockShown = await page.locator(".work-nav").isVisible();
+        const afterSettings = (await sent()).slice(beforeSettings).filter((m) => !["haptic", "cancel"].includes(m.path));
+        const undecidedBadge = (await stateOf("assistant-access")).trim();
+
+        // Open access sheet from Settings (still grants nothing on open), toggle ON while assistant is hidden, then toggle OFF while photo was attached.
+        await row("assistant-access").click();
+        const sheet = page.locator("dialog.work-sheet[open]");
+        const switchEl = sheet.getByRole("switch");
+        const onOpenCalls = (await sent()).slice(beforeSettings).filter((m) => !["haptic", "cancel"].includes(m.path));
+        const openChecked = await switchEl.getAttribute("aria-checked");
+        await switchEl.click();
+        await answer(endpoint, 200, { ...undecided, key: "g1", automation: true, tools: allOn, page: null });
+        await page.clock.runFor(400);
+        await switchEl.click();
+        await answer(endpoint, 200, { ...undecided, key: "g1", automation: false, tools: allOff, page: null });
+        await page.keyboard.press("Escape");
+        await page.locator("dialog.work-sheet").waitFor({ state: "detached" });
+        const badgeAfterRevoke = (await stateOf("assistant-access")).trim();
+
+        // Board refresh while viewing Settings preserves Settings and keeps the real automation value.
+        await page.clock.runFor(5000);
+        await answer("/api/panes", 200, {
+          ...listOf(NOW + 5000, false, [running(12)]), workVersion: 2, mobileAccess: true,
+          assistant: { ...undecided, key: "g1", automation: false, tools: allOff },
+        });
+        const stayedSettings = await page.locator(".work-settings").isVisible() &&
+          await tab("settings").getAttribute("aria-current") === "page";
+
+        // Return to Assistant: fresh DOM shows collapsed off CTA (never detached node), photo cleared by revoke, draft & chat preserved.
+        await tab("assistant").click();
+        await answer(endpoint, 200, { ...undecided, key: "g1", automation: false, tools: allOff, page: quiet(1, []) });
+        const returned = {
+          draft: await page.locator(".work-private .work-editor .work-entry").inputValue(),
+          log: await page.locator(".work-private .work-log").innerText(),
+          photoShown: await page.locator(".work-private .work-attachment img").count(),
+          offCta: await page.locator('.work-private [data-access="off"]').isVisible(),
+          promptCount: await page.locator('.work-private [data-access="prompt"]').count(),
+        };
+        const toolCalls = (await sent()).slice(beforeSettings).filter((m) => m.method === "DEVICE" && !["haptic", "cancel"].includes(m.path));
+        ok("toggling in Settings with hidden assistant, undecided grant, photo and draft avoids detached DOM, shows real automation state and preserves draft",
+          hadPhotoAndPrompt && dockShown && afterSettings.length === 0 && onOpenCalls.length === 0 &&
+          undecidedBadge === await said(page, "work.off") && openChecked === "false" &&
+          badgeAfterRevoke === await said(page, "work.off") && stayedSettings &&
+          returned.draft === "설정 다녀와도 남을 초안" && returned.log.includes("먼저 묻겠습니다.") &&
+          returned.photoShown === 0 && returned.offCta && returned.promptCount === 0 &&
+          toolCalls.length === 0 && !phone.faults.length,
+          JSON.stringify({ hadPhotoAndPrompt, dockShown, afterSettings, onOpenCalls, undecidedBadge, openChecked, badgeAfterRevoke, stayedSettings, returned, toolCalls, faults: phone.faults }));
+      } finally { await phone.close(); }
+    });
+
+    await scene(ok, "Settings tab and 3-tab dock fit 320px dark and light across all five languages with 44px targets and keyboard fold", async () => {
+      const misfits = [];
+      for (const locale of ["ko-KR", "en-US", "ja-JP", "zh-CN", "es-ES"]) {
+        for (const colorScheme of ["dark", "light"]) {
+          const phone = await appPhone(browser, { bundle, viewport: { width: 320, height: 640 }, colorScheme, locale });
+          try {
+            await phone.answer("/api/status", 200, { name: "desk" });
+            await phone.answer("/api/panes", 200, {
+              ...listOf(NOW, false, [running(12)]), workVersion: 2, canReview: true, mobileAccess: true,
+              assistant: { ...mobile, automation: true },
+            });
+            await phone.page.locator('.work-nav button[data-tab="settings"]').click();
+            const fit = await phone.page.evaluate(() => {
+              const screen = document.querySelector(".work-settings");
+              const targets = [...document.querySelectorAll(".work-nav button, .work-settings .work-setting")];
+              const boxes = targets.map((one) => one.getBoundingClientRect());
+              return {
+                theme: document.documentElement.dataset.theme,
+                wide: document.scrollingElement.scrollWidth,
+                screenWide: screen ? screen.scrollWidth - screen.clientWidth : 999,
+                count: targets.length,
+                inside: boxes.every((b) => b.left >= 0 && b.right <= innerWidth),
+                tall: boxes.every((b) => b.width >= 44 && b.height >= 44),
+              };
+            });
+            if (fit.theme !== colorScheme || fit.wide > 320 || fit.screenWide > 0 || fit.count !== 6 ||
+                !fit.inside || !fit.tall || phone.faults.length) {
+              misfits.push({ locale, colorScheme, ...fit, faults: phone.faults });
+            }
+          } finally { await phone.close(); }
+        }
+      }
+      ok("Settings and the 3-tab dock fit 320px dark and light in all five languages with 44px targets and zero horizontal overflow",
+        misfits.length === 0, JSON.stringify(misfits));
     });
   } finally {
     await rm(bundle, { recursive: true, force: true });

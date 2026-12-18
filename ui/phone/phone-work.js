@@ -606,6 +606,8 @@ self.phoneWork = function phoneWork(context) {
   let source = "";
   let query = "";
   let scrollTop = 0;
+  let settingsScroll = 0;
+  let settingsNote = "";
   let selected = null;
   let opening = null;
   let flow;
@@ -653,6 +655,8 @@ self.phoneWork = function phoneWork(context) {
     source = "";
     stamp = query = "";
     scrollTop = 0;
+    settingsScroll = 0;
+    settingsNote = "";
     activity.clear();
     root.replaceChildren();
     document.body.classList.remove("work-mode");
@@ -678,8 +682,17 @@ self.phoneWork = function phoneWork(context) {
 
   function nav() {
     const tabs = node("nav", "work-nav");
-    for (const [id, text, glyph] of [["list", "work.title", "work"], ["assistant", "work.assistant", "assistant"]]) {
-      const tab = button("", t(text), () => { if (mode !== id) go(id); }, glyph);
+    const items = board?.standalone
+      ? (device ? [["assistant", "work.assistant", "assistant"], ["settings", "settings.tab", "settings"]] : [])
+      : [
+          ["list", "work.title", "work"],
+          ["assistant", "work.assistant", "assistant"],
+          ...(device ? [["settings", "settings.tab", "settings"]] : []),
+        ];
+    tabs.dataset.tabs = String(items.length);
+    for (const [id, text, glyph] of items) {
+      const tab = button("", node("span", "", t(text)), once(() => { if (mode !== id) go(id); }), glyph);
+      tab.dataset.tab = id;
       if (mode === id) tab.setAttribute("aria-current", "page");
       tabs.append(tab);
     }
@@ -694,10 +707,16 @@ self.phoneWork = function phoneWork(context) {
 
   function go(next, pane, anchor) {
     if (!board) return;
+    if (next === "settings" && !device) return;
+    if (board.standalone && next !== "assistant" && next !== "settings") return;
     clearTimer();
     opening = null;
     dismiss();
     if (mode === "list") scrollTop = root.querySelector(".work-items")?.scrollTop ?? scrollTop;
+    if (mode === "settings") {
+      settingsScroll = root.querySelector(".work-settings-body")?.scrollTop ?? settingsScroll;
+      settingsNote = "";
+    }
     if (mode === "assistant" && next !== mode) assistant.hide();
     mode = next;
     document.body.dataset.view = next;
@@ -707,21 +726,25 @@ self.phoneWork = function phoneWork(context) {
     if (next === "detail") {
       showDetail(pane, anchor);
     } else if (next === "assistant") {
-      // With no PC there is nothing else to go to.
-      root.replaceChildren(assistant.open(board), ...(board.standalone ? [] : [nav()]));
+      root.replaceChildren(assistant.open(board), ...(!board.standalone || device ? [nav()] : []));
+    } else if (next === "settings") {
+      showSettings();
     } else {
       showList();
     }
     callShortcut();
+    keyboard();
   }
 
-  // The app's drawer shows one of the two places, or starts a task on the PC.
+  // The app's drawer shows one of the places, or starts a task on the PC.
   self.zeroideShow = (tab) => {
-    if (!board || (board.standalone && tab !== "assistant")) return;
+    if (!board) return;
+    if (tab === "settings" && !device) return;
+    if (board.standalone && tab !== "assistant" && tab !== "settings") return;
     if (tab === "new") {
       if (mode !== "list") go("list");
       newTask();
-    } else if (mode !== tab && (tab === "assistant" || tab === "list")) go(tab);
+    } else if (mode !== tab && (tab === "assistant" || tab === "list" || tab === "settings")) go(tab);
   };
 
   // The keyboard is up while the composer's field has focus, or any field has
@@ -786,13 +809,16 @@ self.phoneWork = function phoneWork(context) {
       machine.disabled = false;
       if (!machine.textContent) machine.textContent = t("work.permissions");
       machine.onclick = permissions;
-      go(answer.standalone ? "assistant" : "list");
+      const start = device && answer.standalone === true && answer.startInSettings === true
+        ? "settings"
+        : answer.standalone ? "assistant" : "list";
+      go(start);
     }
     if (lost) {
       activity.clear();
       query = "";
       if (!canRead()) filter = "active";
-      if (mode !== "assistant") go("list");
+      if (mode !== "assistant" && mode !== "settings") go("list");
     }
     if (opening && !wanted) wanted = { pane: opening };
     if (wanted) {
@@ -804,6 +830,9 @@ self.phoneWork = function phoneWork(context) {
       paintList();
       // A streamed answer need not change the state or time of its pane.
       if (filter === "timeline" && !query.trim()) void readActivity();
+    }
+    if (mode === "settings") {
+      paintSettings();
     }
     if (mode === "detail") {
       const pane = current();
@@ -843,6 +872,197 @@ self.phoneWork = function phoneWork(context) {
     root.replaceChildren(content, nav());
     paintList();
     list.scrollTop = scrollTop;
+  }
+
+  async function openAccounts() {
+    if (!device) return;
+    const start = generation;
+    settingsNote = "";
+    paintSettingsNote();
+    const { status } = await device("accounts");
+    if (start === generation && mode === "settings" && status !== 200) {
+      settingsNote = "assistant.accountsFailed";
+      paintSettingsNote();
+    }
+  }
+
+  function assistantAccessInfo() {
+    const info = board?.assistant;
+    const providers = Array.isArray(info?.providers) ? info.providers : [];
+    const hasAgent = assistant.canAccess();
+    if (info?.direct) {
+      const on = hasAgent ? assistant.isAutomated() : info.automation === true;
+      const sub = hasAgent ? t("settings.assistantAccessSub")
+        : providers.length ? t("settings.assistantAccessPick") : t("settings.assistantAccessSignIn");
+      return { state: t(on ? "work.on" : "work.off"), tone: on ? "ready" : "neutral", sub };
+    }
+    if (hasAgent) {
+      const on = assistant.isAutomated();
+      return { state: t(on ? "work.on" : "work.off"), tone: on ? "ready" : "neutral", sub: t("settings.assistantAccessSub") };
+    }
+    if (providers.length) {
+      return { state: t("settings.notSelected"), tone: "neutral", sub: t("settings.assistantAccessPick") };
+    }
+    return { state: t("work.off"), tone: "neutral", sub: t("settings.assistantAccessSignIn") };
+  }
+
+  function openAssistantAccess() {
+    if (assistant.canAccess()) {
+      assistant.openAccess();
+      document.querySelector("dialog.work-sheet[open]")?.addEventListener("close", () => {
+        if (mode === "settings") paintSettings();
+      }, { once: true });
+      return;
+    }
+    if (board?.assistant?.providers?.length) {
+      go("assistant");
+      return;
+    }
+    const info = assistantAccessInfo();
+    sheet(t("device.settings"),
+      node("p", "work-sub", t("settings.phoneState", { state: info.state })),
+      node("p", "work-sub", info.sub),
+      button("work-primary", t("assistant.accounts"), () => {
+        dismiss();
+        void openAccounts();
+      }, "plus"));
+  }
+
+  function pcConnectionInfo() {
+    const rawMachine = document.getElementById("phone-machine")?.textContent?.trim() || "";
+    const pcName = rawMachine && rawMachine !== t("work.permissions") ? rawMachine : "";
+    if (board.standalone) {
+      return {
+        key: "connect-pc",
+        label: t("settings.connectPc"),
+        state: t("settings.notConnected"),
+        tone: "neutral",
+        sub: t("settings.connectPcSub"),
+        run: () => { void device("home"); },
+      };
+    }
+    if (board.pcOffline === true || isOffline()) {
+      return {
+        key: "pc-permissions",
+        label: t("work.permissions"),
+        state: t("settings.offline"),
+        tone: "halt",
+        sub: [pcName, t("settings.pcOfflineSub")].filter(Boolean).join(" · "),
+        run: permissions,
+      };
+    }
+    if (!context.supportsWork(board)) {
+      return {
+        key: "pc-permissions",
+        label: t("work.permissions"),
+        state: t("settings.updateNeeded"),
+        tone: "warn",
+        sub: [pcName, t(device ? "work.updatePcWork" : "work.updatePc")].filter(Boolean).join(" · "),
+        run: permissions,
+      };
+    }
+    const grant = typeof board.mobileAccess === "boolean"
+      ? `${t("work.mobileAccess")}: ${t(board.mobileAccess ? "work.on" : "work.off")}`
+      : (canRead() || board.canInstruct || board.canStart || board.canAnswer ? t("work.on") : t("work.statusOnly"));
+    return {
+      key: "pc-permissions",
+      label: t("work.permissions"),
+      state: t("settings.connected"),
+      tone: "ready",
+      sub: [pcName, grant].filter(Boolean).join(" · "),
+      run: permissions,
+    };
+  }
+
+  function settingRow({ key, glyph, label, state, tone, sub, run }) {
+    const badge = node("span", "work-setting-state", state);
+    if (tone) badge.dataset.tone = tone;
+    const top = node("span", "work-setting-top", node("span", "work-setting-label", label), badge);
+    const body = node("span", "work-body", top, ...(sub ? [node("span", "work-sub", sub)] : []));
+    const row = button("work-setting", body, run, glyph);
+    row.dataset.setting = key;
+    row.append(icon("next"));
+    return row;
+  }
+
+  function settingSection(titleKey, ...rows) {
+    return node("section", "work-settings-section",
+      node("h3", "work-group", t(titleKey)),
+      node("div", "work-settings-group", ...rows));
+  }
+
+  function paintSettingsNote() {
+    const note = root.querySelector(".work-settings-note");
+    if (!note) return;
+    note.textContent = settingsNote ? t(settingsNote) : "";
+    note.hidden = !settingsNote;
+  }
+
+  function showSettings() {
+    const header = node("header", "work-line work-settings-head", node("h2", "work-heading", t("settings.tab")));
+    const body = node("div", "work-settings-body");
+    body.tabIndex = 0;
+    body.setAttribute("aria-label", t("settings.tab"));
+    const note = node("p", "work-sub work-settings-note");
+    note.setAttribute("role", "status");
+    note.hidden = true;
+    const screen = node("section", "work-settings", header, body, note);
+    root.replaceChildren(screen, nav());
+    paintSettings();
+    body.scrollTop = settingsScroll;
+  }
+
+  function paintSettings() {
+    const body = root.querySelector(".work-settings-body");
+    if (!body || !board) return;
+    const directProviders = (board.assistant?.providers ?? []).filter((p) => String(p.id).startsWith("direct:"));
+    const accessInfo = assistantAccessInfo();
+    const pcInfo = pcConnectionInfo();
+    const mark = JSON.stringify([
+      !!board.standalone,
+      directProviders.map((p) => [p.id, p.name]),
+      accessInfo,
+      { key: pcInfo.key, label: pcInfo.label, state: pcInfo.state, tone: pcInfo.tone, sub: pcInfo.sub },
+    ]);
+    paintSettingsNote();
+    if (stamp === mark) return;
+    stamp = mark;
+    const focused = document.activeElement?.closest?.(".work-setting")?.dataset?.setting;
+    const y = body.scrollTop;
+    const accountsRow = settingRow({
+      key: "accounts",
+      glyph: "assistant",
+      label: t("settings.accounts"),
+      state: t(directProviders.length ? "settings.connected" : "settings.notSignedIn"),
+      tone: directProviders.length ? "ready" : "neutral",
+      sub: directProviders.length ? directProviders.map((p) => p.name).join(" · ") : t("settings.accountsNone"),
+      run: () => void openAccounts(),
+    });
+    const accessRow = settingRow({
+      key: "assistant-access",
+      glyph: "settings",
+      label: t("device.settings"),
+      state: accessInfo.state,
+      tone: accessInfo.tone,
+      sub: accessInfo.sub,
+      run: openAssistantAccess,
+    });
+    const pcRow = settingRow({
+      key: pcInfo.key,
+      glyph: "work",
+      label: pcInfo.label,
+      state: pcInfo.state,
+      tone: pcInfo.tone,
+      sub: pcInfo.sub,
+      run: pcInfo.run,
+    });
+    body.replaceChildren(
+      settingSection("settings.sectionAi", accountsRow),
+      settingSection("settings.sectionAssistant", accessRow),
+      settingSection("settings.sectionPc", pcRow),
+    );
+    body.scrollTop = y;
+    if (focused) body.querySelector(`.work-setting[data-setting="${focused}"]`)?.focus({ preventScroll: true });
   }
 
   function newTask() {
