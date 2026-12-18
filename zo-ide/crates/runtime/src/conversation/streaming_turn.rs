@@ -364,6 +364,8 @@ async fn sleep_unless_steered(delay: Duration, steering: &SteeringQueue, notices
 
 /// How a streaming provider call stopped being consumed.
 enum StreamRace {
+    /// A user or host stop while the provider or renderer was still pending.
+    Cancelled,
     /// The call ran to its own end — success or provider error. Everything
     /// downstream (retry ladder, quota escape, refusal ladder, empty-stream
     /// recovery, bookkeeping) sees exactly what it saw before this race
@@ -419,7 +421,7 @@ async fn race_stream_against_steering<F>(
     probe_rx: &mut mpsc::Receiver<RenderBlock>,
     render_tx: &mpsc::Sender<RenderBlock>,
     pending: impl Fn() -> bool,
-    abort: &std::sync::atomic::AtomicBool,
+    abort: &crate::hooks::HookAbortSignal,
     interrupt_armed: bool,
     stamps: &mut crate::request_timings::StreamStamps,
 ) -> StreamRace
@@ -473,14 +475,25 @@ where
                                 }
                                 _ => {}
                             }
-                            if forwarding && render_tx.send(block).await.is_err() {
+                            if forwarding {
+                                use mpsc::error::TrySendError;
+                                // Only a full queue needs a cancellable wait. Preserve
+                                // order and backpressure without a timer per delta.
+                                forwarding = match render_tx.try_send(block) {
+                                    Ok(()) => true,
+                                    Err(TrySendError::Closed(_)) => false,
+                                    Err(TrySendError::Full(block)) => {
+                                        let Some(sent) = until_answered_or_aborted(render_tx.send(block), abort).await
+                                        else { return StreamRace::Cancelled };
+                                        sent.is_ok()
+                                    }
+                                };
                                 // The render consumer is gone. Close the probe
                                 // so the provider's next send fails the way a
                                 // direct send would have, then keep draining so
                                 // it is never blocked on a full channel while
                                 // it unwinds.
-                                forwarding = false;
-                                probe_rx.close();
+                                if !forwarding { probe_rx.close(); }
                             }
                             ready = probe_rx.try_recv().ok();
                         }
@@ -493,11 +506,10 @@ where
         // A turn already being torn down (Ctrl+C, a hook abort, a host
         // failure) must not buy one more provider call on the way out: the
         // steering it would carry has nowhere to land.
-        if interrupt_armed
-            && !saw_tool_use
-            && !abort.load(std::sync::atomic::Ordering::SeqCst)
-            && pending()
-        {
+        if abort.is_aborted() {
+            return StreamRace::Cancelled;
+        }
+        if interrupt_armed && !saw_tool_use && pending() {
             return StreamRace::SteeringReissue {
                 open_text_block,
                 open_reasoning_block,
@@ -1865,7 +1877,7 @@ where
                         &mut probe_rx,
                         &render_tx,
                         || steering_pending(&self.steering) || self.window_notices.has_newer_than(notice.as_ref()),
-                        self.hook_abort_signal.flag(),
+                        &self.hook_abort_signal,
                         !steering_reissued,
                         &mut stream_stamps,
                     )
@@ -1878,6 +1890,10 @@ where
                     // work in both arms.
                     drop(stream_fut);
                     let stream_result = match race {
+                        StreamRace::Cancelled => {
+                            self.clear_empty_retry_reminder(empty_retries);
+                            return Err(self.settle_streaming_abort(iterations, "turn cancelled while streaming provider output"));
+                        }
                         StreamRace::Completed(outcome) => {
                             let completed_ok = outcome.is_ok();
                             if let Some(usage) = outcome.as_deref().ok().and_then(response_usage) {

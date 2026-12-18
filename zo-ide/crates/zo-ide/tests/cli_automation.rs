@@ -68,6 +68,22 @@ fn failed(output: &Output, needle: &str) { assert!(!output.status.success(), "{}
 fn events(output: &Output) -> Vec<Value> { String::from_utf8_lossy(&output.stdout).lines().map(|line| serde_json::from_str(line).unwrap()).collect() }
 const OPTIONS: &[&str] = &["--plain", "--model", "claude-sonnet-4-6", "--permission-mode", "workspace-write"];
 
+#[tokio::test]
+async fn ordinary_exits_are_quiet_and_a_bad_option_is_explained_once() {
+    let fixture = Fixture::new();
+    let version = fixture.run(&["--version"], "", None).await;
+    success(&version);
+    assert!(version.stderr.is_empty(), "{}", diagnostic(&version));
+    let verbose = fixture.run(&["--verbose-stderr", "--version"], "", None).await;
+    success(&verbose);
+    assert!(String::from_utf8_lossy(&verbose.stderr).contains("process exit reason=version"));
+    let bad = fixture.run(&["--unknown-option-for-test"], "", None).await;
+    failed(&bad, "--unknown-option-for-test");
+    let error = String::from_utf8_lossy(&bad.stderr);
+    assert_eq!(error.matches("--unknown-option-for-test").count(), 1, "{error}");
+    assert!(!error.contains("process exit reason="), "{error}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn atif_is_off_by_default_after_a_completed_turn() {
     const SESSION: &str = "atif-off-fixture";

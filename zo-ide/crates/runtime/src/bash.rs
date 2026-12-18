@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::env;
 use std::io;
 use std::path::PathBuf;
@@ -14,6 +14,7 @@ use tokio::process::Command as TokioCommand;
 use tokio::runtime::Builder;
 use tokio::time::timeout;
 
+use crate::live_output::retain_tail;
 use crate::sandbox::{
     resolve_sandbox_status_for_request_with_macos_seatbelt, sandbox_scratch_dirs,
     wrap_sandbox_command, FilesystemIsolationMode, SandboxConfig, SandboxStatus,
@@ -3796,7 +3797,7 @@ fn prune_raw_spills(dir: &std::path::Path) {
 #[derive(Debug)]
 struct CappedStream {
     head: Vec<u8>,
-    tail: Vec<u8>,
+    tail: VecDeque<u8>,
     total: usize,
     cap: usize,
     tail_cap: usize,
@@ -3808,7 +3809,7 @@ impl CappedStream {
     fn new(cap: usize, tail_cap: usize) -> Self {
         Self {
             head: Vec::with_capacity(cap.min(8192)),
-            tail: Vec::new(),
+            tail: VecDeque::new(),
             total: 0,
             cap,
             tail_cap,
@@ -3821,8 +3822,8 @@ impl CappedStream {
     }
 
     /// The stream as the result shows it ([`render_capped`]).
-    fn render(&self, whole: Option<&str>) -> String {
-        render_capped(&self.head, &self.tail, self.total, whole)
+    fn render(&mut self, whole: Option<&str>) -> String {
+        render_capped(&self.head, self.tail.make_contiguous(), self.total, whole)
     }
 }
 
@@ -3865,26 +3866,6 @@ where
         into.total = into.total.saturating_add(n);
     }
     Ok(())
-}
-
-/// Keep at most `tail_cap` trailing bytes of a stream in `tail`, chunk-wise so a
-/// multi-GB drain stays O(total) (no per-byte shifting): the common 8 KiB read
-/// is `>= tail_cap`, so it replaces the buffer outright; only a small final read
-/// drains the front.
-fn retain_tail(tail: &mut Vec<u8>, chunk: &[u8], tail_cap: usize) {
-    if tail_cap == 0 {
-        return;
-    }
-    if chunk.len() >= tail_cap {
-        tail.clear();
-        tail.extend_from_slice(&chunk[chunk.len() - tail_cap..]);
-        return;
-    }
-    let overflow = (tail.len() + chunk.len()).saturating_sub(tail_cap);
-    if overflow > 0 {
-        tail.drain(0..overflow);
-    }
-    tail.extend_from_slice(chunk);
 }
 
 /// Render the captured stream within `MAX_OUTPUT_BYTES`, preserving BOTH the head
@@ -4002,13 +3983,13 @@ mod truncation_tests {
 
     #[test]
     fn retain_tail_keeps_last_bytes_chunkwise() {
-        let mut tail = Vec::new();
+        let mut tail = VecDeque::new();
         // A chunk larger than tail_cap replaces the buffer with its own suffix.
         retain_tail(&mut tail, &b"0123456789".repeat(2), 8);
-        assert_eq!(tail, b"23456789");
+        assert_eq!(tail.make_contiguous(), b"23456789");
         // A small follow-up chunk drains the front to stay within tail_cap.
         retain_tail(&mut tail, b"AB", 8);
-        assert_eq!(tail, b"456789AB");
+        assert_eq!(tail.make_contiguous(), b"456789AB");
     }
 
     /// A run cut in the middle says so on the first line the model reads, and

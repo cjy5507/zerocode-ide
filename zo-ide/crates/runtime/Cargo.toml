@@ -13,6 +13,8 @@ publish.workspace = true
 memory-embed = ["dep:fastembed"]
 
 [dependencies]
+# Use just the ANSI state table. The input is already validated UTF-8.
+anstyle-parse = { version = "1", default-features = false }
 api = { path = "../api" }
 base64.workspace = true
 core-types = { path = "../core-types" }

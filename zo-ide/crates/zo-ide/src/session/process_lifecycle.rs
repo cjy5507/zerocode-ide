@@ -56,6 +56,7 @@ pub fn install() -> ProcessExitGuard {
     }
     ProcessExitGuard {
         finished: false,
+        verbose_stderr: false,
         events_addr_file: None,
     }
 }
@@ -65,18 +66,20 @@ pub fn install() -> ProcessExitGuard {
 /// transcript writer lease.
 pub struct ProcessExitGuard {
     finished: bool,
+    /// Include the exit reason in explicit diagnostic output.
+    pub verbose_stderr: bool,
     events_addr_file: Option<PathBuf>,
 }
 
 impl ProcessExitGuard {
-    /// Emits the process exit line and appends the final process event to the
-    /// active transcript (normal frontend teardown has its own session event).
-    pub fn finish(&mut self, reason: &str, detail: Option<&str>) {
+    /// Always record the exit in the active transcript. The caller owns
+    /// user-facing errors, so a normal exit needs no second line on stderr.
+    pub fn finish(&mut self, reason: &str) {
         if self.finished {
             return;
         }
         self.finished = true;
-        self.record_exit(reason, detail);
+        self.record_exit(reason);
     }
 
     /// Registers the app-discovery file owned by this process. Both an
@@ -87,11 +90,13 @@ impl ProcessExitGuard {
         }
     }
 
-    fn record_exit(&mut self, reason: &str, detail: Option<&str>) {
+    fn record_exit(&mut self, reason: &str) {
         #[cfg(unix)]
         runtime::end_terminal_background_groups();
         self.remove_events_addr_file();
-        emit_exit_line(reason, detail);
+        if self.verbose_stderr {
+            eprintln!("zo: process exit reason={}", single_line(reason, MAX_KIND_CHARS));
+        }
         append_terminal_event_if_open(reason);
     }
 
@@ -113,7 +118,8 @@ impl Drop for ProcessExitGuard {
         } else {
             "main_guard_dropped"
         };
-        self.record_exit(reason, None);
+        self.verbose_stderr = true;
+        self.record_exit(reason);
     }
 }
 
@@ -252,18 +258,6 @@ fn append_event_to_path(
     let mut file = OpenOptions::new().append(true).open(path)?;
     file.write_all(&line)?;
     file.sync_data()
-}
-
-fn emit_exit_line(reason: &str, detail: Option<&str>) {
-    let reason = single_line(reason, MAX_KIND_CHARS);
-    if let Some(detail) = detail.filter(|detail| !detail.trim().is_empty()) {
-        eprintln!(
-            "zo: process exit reason={reason} detail={}",
-            single_line(detail, MAX_REASON_CHARS)
-        );
-    } else {
-        eprintln!("zo: process exit reason={reason}");
-    }
 }
 
 fn single_line(value: &str, max_chars: usize) -> String {
@@ -422,7 +416,7 @@ mod tests {
         let mut exit = super::install();
         exit.track_events_addr_file(path.clone());
 
-        exit.finish("test_exit", None);
+        exit.finish("test_exit");
 
         assert!(!path.exists(), "the process exit path leaked its discovery file");
     }

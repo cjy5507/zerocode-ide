@@ -5,11 +5,14 @@
 //! registry retains only a bounded tail per stream; callers that need a
 //! lossless final result must keep their own full capture buffer.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
+
+use anstyle_parse::state::{state_change, State};
 
 const RETAINED_TAIL_BYTES: usize = 64 * 1024;
 
@@ -27,8 +30,8 @@ struct Entry {
     sequence: u64,
     started_at: Instant,
     last_output_at: Mutex<Option<Instant>>,
-    stdout: Mutex<Vec<u8>>,
-    stderr: Mutex<Vec<u8>>,
+    stdout: Mutex<VecDeque<u8>>,
+    stderr: Mutex<VecDeque<u8>>,
 }
 
 #[derive(Default)]
@@ -104,7 +107,7 @@ impl LiveOutputWriter {
         self.append(&self.entry.stderr, chunk);
     }
 
-    fn append(&self, stream: &Mutex<Vec<u8>>, chunk: &[u8]) {
+    fn append(&self, stream: &Mutex<VecDeque<u8>>, chunk: &[u8]) {
         if chunk.is_empty() {
             return;
         }
@@ -135,8 +138,8 @@ pub fn register(key: Option<&str>) -> LiveOutputHandle {
         sequence,
         started_at: Instant::now(),
         last_output_at: Mutex::new(None),
-        stdout: Mutex::new(Vec::new()),
-        stderr: Mutex::new(Vec::new()),
+        stdout: Mutex::new(VecDeque::new()),
+        stderr: Mutex::new(VecDeque::new()),
     });
     registry()
         .lock()
@@ -190,27 +193,21 @@ fn snapshot_entry(entry: &Entry, max_bytes: usize) -> LiveTailSnapshot {
     }
 }
 
-fn tail_string(stream: &Mutex<Vec<u8>>, max_bytes: usize) -> String {
-    let buffer = stream
+fn tail_string(stream: &Mutex<VecDeque<u8>>, max_bytes: usize) -> String {
+    let mut buffer = stream
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let start = buffer.len().saturating_sub(max_bytes);
-    String::from_utf8_lossy(&buffer[start..]).into_owned()
+    String::from_utf8_lossy(&buffer.make_contiguous()[start..]).into_owned()
 }
 
-fn retain_tail(buffer: &mut Vec<u8>, chunk: &[u8], cap: usize) {
-    if cap == 0 {
-        buffer.clear();
-    } else if chunk.len() >= cap {
-        buffer.clear();
-        buffer.extend_from_slice(&chunk[chunk.len() - cap..]);
-    } else {
-        let overflow = buffer.len().saturating_add(chunk.len()).saturating_sub(cap);
-        if overflow > 0 {
-            buffer.drain(..overflow);
-        }
-        buffer.extend_from_slice(chunk);
-    }
+/// Both the live preview and the final command result keep a bounded suffix.
+/// Dropping bytes from the front must not move the whole buffer on each write.
+pub(crate) fn retain_tail(buffer: &mut VecDeque<u8>, chunk: &[u8], cap: usize) {
+    let chunk = &chunk[chunk.len().saturating_sub(cap)..];
+    let discard = buffer.len().saturating_sub(cap - chunk.len());
+    buffer.drain(..discard);
+    buffer.extend(chunk);
 }
 
 thread_local! {
@@ -239,53 +236,118 @@ pub(crate) fn dispatch_key() -> Option<String> {
     DISPATCH_KEY.with(|slot| slot.borrow().clone())
 }
 
-/// Strip terminal CSI/OSC sequences and resolve carriage-return repaint lines
-/// without touching printable Unicode.
+/// The parser keeps one state across deltas, never an unfinished escape's
+/// contents. Input is valid UTF-8, so only ASCII drives the escape grammar.
+#[derive(Debug, Default)]
+pub struct AnsiFilter(State);
+
+impl AnsiFilter {
+    #[inline]
+    fn consumes(&mut self, ch: char) -> bool {
+        if self.0 == State::Ground && ch != '\x1b' {
+            return false;
+        }
+        // Ignore the payload of an OSC link or title until a terminator.
+        if self.0 == State::OscString && !matches!(ch, '\x07' | '\x1b' | '\x18' | '\x1a') {
+            return true;
+        }
+        if ch.is_ascii() {
+            let (next, _) = state_change(self.0, ch as u8);
+            if next != State::Anywhere {
+                self.0 = next;
+            }
+        }
+        true
+    }
+
+    /// Return ordinary text by reference, including on the first fragment
+    /// following a completed escape.
+    #[must_use]
+    pub fn strip<'a>(&mut self, text: &'a str) -> Cow<'a, str> {
+        if self.0 == State::Ground && !text.contains('\x1b') {
+            return Cow::Borrowed(text);
+        }
+        let mut out = String::with_capacity(text.len());
+        out.extend(text.chars().filter(|&ch| !self.consumes(ch)));
+        Cow::Owned(out)
+    }
+}
+
+#[must_use]
+pub fn strip_ansi(text: &str) -> Cow<'_, str> {
+    AnsiFilter::default().strip(text)
+}
+
+/// A CRLF ends a line. A CR inside a line replaces the preceding progress.
+/// Keep the current line until the next visible character decides which.
 #[must_use]
 pub fn sanitize_live_output(input: &str) -> String {
-    let mut visible = String::with_capacity(input.len());
-    let mut chars = input.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch != '\u{1b}' {
-            visible.push(ch);
+    if input.chars().all(|ch| ch == '\n' || !ch.is_control()) {
+        return input.to_owned();
+    }
+    let mut filter = AnsiFilter::default();
+    let mut out = String::with_capacity(input.len());
+    let mut start = 0;
+    let mut repaint = false;
+    for ch in input.chars() {
+        if filter.consumes(ch) { continue; }
+        if ch == '\r' {
+            repaint = true;
             continue;
         }
-        match chars.next() {
-            Some('[') => {
-                for next in chars.by_ref() {
-                    if ('\u{40}'..='\u{7e}').contains(&next) {
-                        break;
-                    }
-                }
-            }
-            Some(']') => {
-                while let Some(next) = chars.next() {
-                    if next == '\u{7}' {
-                        break;
-                    }
-                    if next == '\u{1b}' && matches!(chars.peek(), Some('\\')) {
-                        chars.next();
-                        break;
-                    }
-                }
-            }
-            Some(_) | None => {}
+        if ch == '\n' {
+            repaint = false;
+            out.push(ch);
+            start = out.len();
+            continue;
+        }
+        if ch != '\t' && ch.is_control() { continue; }
+        if repaint {
+            out.truncate(start);
+            repaint = false;
+        }
+        out.push(if ch == '\t' { ' ' } else { ch });
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{register, sanitize_live_output, strip_ansi, AnsiFilter, RETAINED_TAIL_BYTES};
+
+    #[test]
+    fn split_escapes_hide_the_same_payload_at_every_character_boundary() {
+        let text = "first\x1b[38;5;32m한글\x1b[0m\x1b]8;;https://example.test/링크\x1b\\link\x1b]8;;\x07!";
+        let expected = "first한글link!";
+        assert_eq!(strip_ansi(text), expected);
+        for (at, _) in text.char_indices() {
+            let mut parser = AnsiFilter::default();
+            let mut output = parser.strip(&text[..at]).into_owned();
+            output.push_str(&parser.strip(&text[at..]));
+            assert_eq!(output, expected, "at byte {at}");
         }
     }
 
-    let mut out = String::with_capacity(visible.len());
-    for (index, line) in visible.split('\n').enumerate() {
-        if index > 0 {
-            out.push('\n');
-        }
-        let repainted = line.rsplit('\r').next().unwrap_or_default();
-        for ch in repainted.chars() {
-            if ch == '\t' {
-                out.push(' ');
-            } else if !ch.is_control() {
-                out.push(ch);
-            }
-        }
+    #[test]
+    fn crlf_is_a_line_ending_and_a_bare_cr_replaces_progress() {
+        let raw = "\x1b[32mready\x1b[0m\r\npass\r\n진행 중\r완료\r\n";
+        assert_eq!(sanitize_live_output(raw), "ready\npass\n완료\n");
+        assert_eq!(sanitize_live_output("old\rnew\r"), "new");
+        assert_eq!(sanitize_live_output("a\tb\x07\n\x1b]0;title\x1b\\c"), "a b\nc");
     }
-    out
+
+    #[test]
+    fn tails_keep_the_latest_bytes_across_wraps_and_oversized_writes() {
+        let handle = register(Some("tail-wrap"));
+        let writer = handle.writer();
+        writer.append_stdout(&vec![b'a'; RETAINED_TAIL_BYTES - 1]);
+        writer.append_stderr(b"diagnostic");
+        writer.append_stdout("완".as_bytes());
+        writer.append_stdout("료".as_bytes());
+        assert_eq!(handle.tail(8).stdout_tail, "aa완료");
+        assert_eq!(handle.tail(8).stderr_tail, "agnostic");
+        assert_eq!(handle.tail(0).stdout_tail, "");
+        writer.append_stdout(&vec![b'z'; RETAINED_TAIL_BYTES + 1]);
+        assert_eq!(handle.tail(usize::MAX).stdout_tail, "z".repeat(RETAINED_TAIL_BYTES));
+    }
 }
