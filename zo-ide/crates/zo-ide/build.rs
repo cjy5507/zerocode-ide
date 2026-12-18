@@ -7,6 +7,13 @@ fn git(args: &[&str]) -> Option<String> {
 }
 
 fn main() {
+    // The unoptimized measured-plan turn overflows the default 1 MiB main
+    // stack on Windows. Reserve 8 MiB for zo alone, leaving commit unchanged.
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")
+        && std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc")
+    {
+        println!("cargo:rustc-link-arg-bin=zo=/STACK:8388608");
+    }
     for key in ["ZO_BUILD_ID", "SOURCE_DATE_EPOCH"] {
         println!("cargo:rerun-if-env-changed={key}");
     }
