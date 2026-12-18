@@ -1716,11 +1716,11 @@ impl AnthropicClient {
     /// per-message effort on this surface ([`EffortMarks`]). Returns whether
     /// the body now carries one.
     fn mark_effort_changes(&self, model: &str, through_gateway: bool, body: &mut Value) -> bool {
-        self.can_mark_effort(model, through_gateway, body)
+        Self::can_mark_effort(model, through_gateway, body)
             && self.effort_marks.lock().unwrap_or_else(PoisonError::into_inner).apply(body)
     }
 
-    fn can_mark_effort(&self, model: &str, through_gateway: bool, body: &Value) -> bool {
+    fn can_mark_effort(model: &str, through_gateway: bool, body: &Value) -> bool {
         !PER_MESSAGE_EFFORT_REFUSED.load(Ordering::Relaxed)
             && !through_gateway
             && super::model_has_capability(model, PER_MESSAGE_EFFORT_CAPABILITY)
@@ -1847,7 +1847,7 @@ impl AnthropicClient {
         let effort_marked = if overridden {
             self.mark_effort_changes(&request.model, gateway.is_some(), &mut request_body)
         } else {
-            if self.can_mark_effort(&request.model, gateway.is_some(), &request_body) {
+            if Self::can_mark_effort(&request.model, gateway.is_some(), &request_body) {
                 if let (Some(effort), Some(first)) = (sent_effort(&request_body), history.first()) {
                     let digest = message_digest(&serde_json::to_value(first)?);
                     let new_input = history.last().is_some_and(|message| {
