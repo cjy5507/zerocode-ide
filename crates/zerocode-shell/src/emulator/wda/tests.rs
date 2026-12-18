@@ -2860,8 +2860,10 @@ fn empty_unattended_or_empty_consent_avoids_keychain_reads() {
     assert_eq!(store.reads.load(Ordering::SeqCst), 0);
     assert_eq!(store.writes.load(Ordering::SeqCst), 0);
 
-    let mut orphan_unattended = crate::settings_runtime::SettingsDocument::default();
-    orphan_unattended.emulator_real_phone_unattended = "a".repeat(64);
+    let orphan_unattended = crate::settings_runtime::SettingsDocument {
+        emulator_real_phone_unattended: "a".repeat(64),
+        ..Default::default()
+    };
     assert_eq!(
         cold.said(&orphan_unattended),
         json!({ "allowedPhones": 0, "unattended": false })
