@@ -1216,7 +1216,7 @@ function showSettingsPane(pane) {
   // decision 4) and paint from the same settings answer the model pane reads.
   if (pane === "orchestration" && arriving) void refreshTypeSafe();
   if (pane === "computer-use" && arriving) {
-    void paintRealPhone();
+    void paintRealPhone({ restore: true });
     void refreshComputerUse();
   }
   // 프로필은 다른 창이 만든 것도 이 목록의 것이라, 올 때마다 파일을 다시
@@ -3898,20 +3898,47 @@ window.addEventListener("focus", () => {
  * the window what the seals say (검수 t-91811 P3-5), never whether a value stands
  * in the file. On takes the card; here it can only go off, or be removed. */
 let realPhonePaint = 0;
+let realPhoneRestoreTurn = null;
+let realPhoneDeferredSync = false;
 let phoneAwakeRefresh = 0;
 function invalidateRealPhonePaint() {
   ++realPhonePaint;
+  realPhoneRestoreTurn = null;
+  realPhoneDeferredSync = false;
   ++phoneAwakeRefresh;
 }
-async function paintRealPhone() {
+async function paintRealPhone({ restore = false } = {}) {
+  if (!restore && realPhoneRestoreTurn !== null) {
+    realPhoneDeferredSync = true;
+    return;
+  }
   const turn = ++realPhonePaint;
+  if (restore) {
+    realPhoneRestoreTurn = turn;
+    realPhoneDeferredSync = false;
+  }
   let said = { allowedPhones: 0, unattended: false };
   try {
-    said = (await invoke("emulator_real_phone_said")) ?? said;
+    said = (await invoke("emulator_real_phone_said", { restore: restore === true })) ?? said;
   } catch {
     // Unread is painted off: a switch never shows on without a seal behind it.
   }
-  if (turn !== realPhonePaint || settingsView.hidden || settingsPane !== "computer-use") return;
+  if (turn !== realPhonePaint || settingsView.hidden || settingsPane !== "computer-use") {
+    if (realPhoneRestoreTurn === turn) {
+      realPhoneRestoreTurn = null;
+      realPhoneDeferredSync = false;
+    }
+    return;
+  }
+  const drainDeferred = realPhoneRestoreTurn === turn && realPhoneDeferredSync;
+  if (realPhoneRestoreTurn === turn) {
+    realPhoneRestoreTurn = null;
+    realPhoneDeferredSync = false;
+  }
+  if (drainDeferred) {
+    void paintRealPhone();
+    return;
+  }
   const allowed = el("real-phone-allowed");
   const unattended = el("real-phone-unattended");
   const on = said.allowedPhones > 0;

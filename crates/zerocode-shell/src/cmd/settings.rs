@@ -1743,11 +1743,15 @@ pub(crate) fn set_emulator_real_phone(
 
 /// What the person's answers about real phones say now, read through their
 /// seals: the settings page paints its switches from this, not from whether a
-/// value stands in the file.
+/// value stands in the file. Passive syncs stay cached-only; only deliberate
+/// visible arrival passes `restore = true`.
 #[tauri::command(async)]
-pub(crate) fn emulator_real_phone_said(state: State<'_, AppState>) -> serde_json::Value {
+pub(crate) fn emulator_real_phone_said(
+    state: State<'_, AppState>,
+    restore: Option<bool>,
+) -> serde_json::Value {
     let document = crate::settings_runtime::load_settings_resilient(state.settings()).document;
-    crate::emulator::real_phone_said(&document)
+    crate::emulator::real_phone_said(&document, restore.unwrap_or(false))
 }
 
 /// Which last steps the operator holds for the person (docs/design/

@@ -6769,7 +6769,13 @@ await test("진짜 폰 seal IPC는 부팅·팝아웃·숨은 설정에서 부르
     );
     await renderSettled(mainPage);
     assertEqual(backend.count(mainId, "emulator_real_phone_said"), 1, "opening computer-use pane must read real-phone state once");
+    assertEqual(backend.last(mainId, "emulator_real_phone_said")?.args, { restore: true }, "opening computer-use pane must pass restore: true");
     assertEqual(backend.count(mainId, "phone_awake_phones"), 1, "opening computer-use pane must refresh awake phones once");
+
+    // Re-calling setSettingsOpen on the already-visible pane must not re-ask restore or awake phones.
+    await openSettings(mainPage, "computer-use");
+    assertEqual(backend.count(mainId, "emulator_real_phone_said"), 1, "re-focusing visible computer-use pane must not re-read real-phone state");
+    assertEqual(backend.count(mainId, "phone_awake_phones"), 1, "re-focusing visible computer-use pane must not duplicate awake phones");
 
     await mainPage.evaluate(() => showSettingsPane("general"));
     const switchFrom = backend.calls.length;
@@ -6777,11 +6783,14 @@ await test("진짜 폰 seal IPC는 부팅·팝아웃·숨은 설정에서 부르
     await backend.waitForCall(mainId, "phone_awake_phones", switchFrom);
     await renderSettled(mainPage);
     assertEqual(backend.count(mainId, "emulator_real_phone_said"), 2, "switching into computer-use pane must read real-phone state once");
+    assertEqual(backend.last(mainId, "emulator_real_phone_said")?.args, { restore: true }, "switching into computer-use pane must pass restore: true");
     assertEqual(backend.count(mainId, "phone_awake_phones"), 2, "switching into computer-use pane must refresh awake phones once");
 
     backend.realPhoneSaid = { allowedPhones: 1, unattended: false };
     const patchFrom = backend.calls.length;
     await backend.externalPatch({ "emulator.realPhoneUnattended": "" });
+    const passiveCall = await backend.waitForCall(mainId, "emulator_real_phone_said", patchFrom);
+    assertEqual(passiveCall.args, { restore: false }, "passive consent sync must pass restore: false");
     await backend.waitForCall(mainId, "phone_awake_phones", patchFrom);
     await mainPage.waitForFunction(
       () => document.getElementById("real-phone-allowed")?.checked === true
@@ -6797,6 +6806,7 @@ await test("진짜 폰 seal IPC는 부팅·팝아웃·숨은 설정에서 부르
     backend.realPhoneSaid = { allowedPhones: 0, unattended: false };
     await backend.externalPatch({ "emulator.realPhoneConsent": {} });
     await closeHold.reached;
+    assertEqual(backend.last(mainId, "emulator_real_phone_said")?.args, { restore: false }, "held passive sync must pass restore: false");
     await mainPage.evaluate(() => setSettingsOpen(false));
     const awakeBeforeCloseRelease = backend.count(mainId, "phone_awake_phones");
     closeHold.release();
@@ -6815,6 +6825,8 @@ await test("진짜 폰 seal IPC는 부팅·팝아웃·숨은 설정에서 부르
 
     const reopenFrom = backend.calls.length;
     await openSettings(mainPage, "computer-use");
+    const reopenCall = await backend.waitForCall(mainId, "emulator_real_phone_said", reopenFrom);
+    assertEqual(reopenCall.args, { restore: true }, "reopening computer-use must pass restore: true");
     await backend.waitForCall(mainId, "phone_awake_phones", reopenFrom);
     await mainPage.waitForFunction(
       () => document.getElementById("real-phone-allowed")?.checked === false
@@ -6826,14 +6838,50 @@ await test("진짜 폰 seal IPC는 부팅·팝아웃·숨은 설정에서 부르
     await renderSettled(mainPage);
     assertEqual(backend.count(mainId, "phone_awake_phones"), awakeBeforeCloseRelease + 1, "reopening computer-use must refresh awake phones once");
 
-    // Restore enabled state, then test late answer arriving after leaving via showSettingsPane('general').
+    // Denied explicit attempt followed by multiple passive updates never re-requests restore: true.
+    for (const [step, patch] of [
+      ["passive consent patch", { "emulator.realPhoneConsent": { "phone-a": "seal" } }],
+      ["passive unattended patch", { "emulator.realPhoneUnattended": "seal" }],
+    ]) {
+      const deniedPatchFrom = backend.calls.length;
+      await backend.externalPatch(patch);
+      const call = await backend.waitForCall(mainId, "emulator_real_phone_said", deniedPatchFrom);
+      assertEqual(call.args, { restore: false }, `${step} after denial must stay restore: false`);
+      await backend.waitForCall(mainId, "phone_awake_phones", deniedPatchFrom);
+      assertEqual(
+        await mainPage.evaluate(() => ({
+          checked: document.getElementById("real-phone-allowed")?.checked,
+          disabled: document.getElementById("real-phone-allowed")?.disabled,
+        })),
+        { checked: false, disabled: true },
+        `${step} after denial must keep real-phone controls off`,
+      );
+    }
+
+    // Reopening after authorization restores saved state via restore: true, and
+    // a passive patch arriving mid-restore waits instead of cancelling the restore.
+    await mainPage.evaluate(() => setSettingsOpen(false));
     backend.realPhoneSaid = { allowedPhones: 1, unattended: true };
-    const restoreFrom = backend.calls.length;
-    await backend.externalPatch({ "emulator.realPhoneConsent": { "phone-a": "seal" }, "emulator.realPhoneUnattended": "seal" });
-    await backend.waitForCall(mainId, "phone_awake_phones", restoreFrom);
+    const openHold = backend.holdBeforeNext("emulator_real_phone_said");
+    pendingRelease = openHold.release;
+    const heldOpenFrom = backend.calls.length;
+    await mainPage.evaluate(() => setSettingsOpen(true, "computer-use"));
+    await openHold.reached;
+    assertEqual(backend.last(mainId, "emulator_real_phone_said")?.args, { restore: true }, "held open must pass restore: true");
+    await backend.externalPatch({ "emulator.realPhoneUnattended": "seal" });
+    await renderSettled(mainPage);
+    assertEqual(
+      backend.calls.slice(heldOpenFrom).filter((call) => call.window_id === mainId && call.command === "emulator_real_phone_said").length,
+      1,
+      "passive sync during in-flight restore must wait instead of issuing a second read",
+    );
+    openHold.release();
+    pendingRelease = null;
+    await backend.waitForCall(mainId, "phone_awake_phones", heldOpenFrom);
     await mainPage.waitForFunction(
       () => document.getElementById("real-phone-allowed")?.checked === true
-        && document.getElementById("real-phone-allowed")?.disabled === false,
+        && document.getElementById("real-phone-allowed")?.disabled === false
+        && document.getElementById("real-phone-unattended")?.checked === true,
       undefined,
       { timeout: UI_TIMEOUT },
     );
@@ -6843,6 +6891,7 @@ await test("진짜 폰 seal IPC는 부팅·팝아웃·숨은 설정에서 부르
     backend.realPhoneSaid = { allowedPhones: 0, unattended: false };
     await backend.externalPatch({ "emulator.realPhoneConsent": {} });
     await leaveHold.reached;
+    assertEqual(backend.last(mainId, "emulator_real_phone_said")?.args, { restore: false }, "held leave sync must pass restore: false");
     await mainPage.evaluate(() => showSettingsPane("general"));
     const awakeBeforeLeaveRelease = backend.count(mainId, "phone_awake_phones");
     leaveHold.release();
@@ -6861,6 +6910,8 @@ await test("진짜 폰 seal IPC는 부팅·팝아웃·숨은 설정에서 부르
 
     const returnFrom = backend.calls.length;
     await mainPage.evaluate(() => showSettingsPane("computer-use"));
+    const returnCall = await backend.waitForCall(mainId, "emulator_real_phone_said", returnFrom);
+    assertEqual(returnCall.args, { restore: true }, "returning to computer-use must pass restore: true");
     await backend.waitForCall(mainId, "phone_awake_phones", returnFrom);
     await mainPage.waitForFunction(
       () => document.getElementById("real-phone-allowed")?.checked === false
@@ -6884,6 +6935,282 @@ await test("진짜 폰 seal IPC는 부팅·팝아웃·숨은 설정에서 부르
     await backend.externalPatch({ "emulator.realPhoneConsent": {}, "emulator.realPhoneUnattended": "" });
     await mainPage.close().catch(() => {});
     await popoutPage.close().catch(() => {});
+  }
+});
+
+await test("진짜 폰 닫힌 화면의 미완료 restore가 새 화면의 철회 동기화를 막거나 해제 뒤 재동기화하지 않는다", async () => {
+  const page = await context.newPage();
+  const pageId = "real-phone-stale-restore";
+  let pendingRelease = null;
+  try {
+    backend.realPhoneSaid = { allowedPhones: 0, unattended: false };
+    if (PLATFORM_OVERRIDE) await addReportedPlatform(page, PLATFORM_OVERRIDE);
+    await installTauri(page, pageId);
+    attachFaultRecorder(page, pageId);
+    await bootPage(page, pageId);
+    assertEqual(backend.count(pageId, "emulator_real_phone_said"), 0, "boot must not ask emulator_real_phone_said while settings is closed");
+
+    // Superseded restore must not paint prior on-state while the coalesced deferred sync is still pending.
+    backend.realPhoneSaid = { allowedPhones: 1, unattended: true };
+    const first = backend.holdBeforeNext("emulator_real_phone_said");
+    pendingRelease = first.release;
+    const supersededFrom = backend.calls.length;
+    await page.evaluate(() => setSettingsOpen(true, "computer-use"));
+    await first.reached;
+    await backend.externalPatch({ "emulator.realPhoneConsent": {}, "emulator.realPhoneUnattended": "" });
+    await backend.externalPatch({ "emulator.realPhoneConsent": {} });
+    const second = backend.holdBeforeNext("emulator_real_phone_said");
+    pendingRelease = () => {
+      first.release();
+      second.release();
+    };
+    first.release();
+    await second.reached;
+    await renderSettled(page);
+    assertEqual(
+      backend.calls
+        .slice(supersededFrom)
+        .filter((call) => call.window_id === pageId && call.command === "emulator_real_phone_said")
+        .map((call) => call.args?.restore),
+      [true, false],
+      "superseded restore must coalesce passive patches into one restore: false sync",
+    );
+    assertEqual(
+      backend.calls
+        .slice(supersededFrom)
+        .filter((call) => call.window_id === pageId && call.command === "phone_awake_phones")
+        .length,
+      0,
+      "superseded restore must not refresh awake phones while deferred sync is pending",
+    );
+    assertEqual(
+      await page.evaluate(() => ({
+        checked: document.getElementById("real-phone-allowed")?.checked,
+        unattendedChecked: document.getElementById("real-phone-unattended")?.checked,
+      })),
+      { checked: false, unattendedChecked: false },
+      "superseded restore must not paint prior on-state while deferred sync is pending",
+    );
+
+    backend.realPhoneSaid = { allowedPhones: 0, unattended: false };
+    second.release();
+    pendingRelease = null;
+    await backend.waitForCall(pageId, "phone_awake_phones", supersededFrom);
+    await page.waitForFunction(
+      () => document.getElementById("real-phone-allowed")?.checked === false
+        && document.getElementById("real-phone-allowed")?.disabled === true
+        && document.getElementById("real-phone-allowed-off")?.hidden === false
+        && document.getElementById("real-phone-unattended")?.checked === false
+        && document.getElementById("real-phone-unattended")?.disabled === true,
+      undefined,
+      { timeout: UI_TIMEOUT },
+    );
+    await renderSettled(page);
+    assertEqual(
+      backend.calls
+        .slice(supersededFrom)
+        .filter((call) => call.window_id === pageId && call.command === "emulator_real_phone_said")
+        .map((call) => call.args?.restore),
+      [true, false],
+      "deferred sync after superseded restore must not retry after settling",
+    );
+    assertEqual(
+      backend.calls
+        .slice(supersededFrom)
+        .filter((call) => call.window_id === pageId && call.command === "phone_awake_phones")
+        .length,
+      1,
+      "deferred sync must refresh awake phones once after final reply",
+    );
+    await page.evaluate(() => setSettingsOpen(false));
+    backend.realPhoneSaid = { allowedPhones: 0, unattended: false };
+
+    // Deny first explicit open, then 3 passive externalPatch calls stay restore: false.
+    const firstOpenFrom = backend.calls.length;
+    await openSettings(page, "computer-use");
+    const firstOpenCall = await backend.waitForCall(pageId, "emulator_real_phone_said", firstOpenFrom);
+    assertEqual(firstOpenCall.args, { restore: true }, "first explicit open must pass restore: true");
+    await backend.waitForCall(pageId, "phone_awake_phones", firstOpenFrom);
+    for (const [step, patch] of [
+      ["passive consent patch 1", { "emulator.realPhoneConsent": { "phone-a": "seal" } }],
+      ["passive unattended patch 2", { "emulator.realPhoneUnattended": "seal" }],
+      ["passive consent patch 3", { "emulator.realPhoneConsent": {} }],
+    ]) {
+      const from = backend.calls.length;
+      await backend.externalPatch(patch);
+      const call = await backend.waitForCall(pageId, "emulator_real_phone_said", from);
+      assertEqual(call.args, { restore: false }, `${step} must stay restore: false`);
+      await backend.waitForCall(pageId, "phone_awake_phones", from);
+    }
+    await page.evaluate(() => setSettingsOpen(false));
+
+    // Hold explicit restore on first open, close before it replies, then reopen authorized while held.
+    const staleRestoreHold = backend.holdBeforeNext("emulator_real_phone_said");
+    pendingRelease = staleRestoreHold.release;
+    await page.evaluate(() => setSettingsOpen(true, "computer-use"));
+    await staleRestoreHold.reached;
+    assertEqual(backend.last(pageId, "emulator_real_phone_said")?.args, { restore: true }, "held stale open must pass restore: true");
+    await page.evaluate(() => setSettingsOpen(false));
+
+    backend.realPhoneSaid = { allowedPhones: 1, unattended: true };
+    const reopenFrom = backend.calls.length;
+    await openSettings(page, "computer-use");
+    const reopenCall = await backend.waitForCall(pageId, "emulator_real_phone_said", reopenFrom);
+    assertEqual(reopenCall.args, { restore: true }, "reopened view must pass restore: true");
+    await backend.waitForCall(pageId, "phone_awake_phones", reopenFrom);
+    await page.waitForFunction(
+      () => document.getElementById("real-phone-allowed")?.checked === true
+        && document.getElementById("real-phone-allowed")?.disabled === false
+        && document.getElementById("real-phone-unattended")?.checked === true,
+      undefined,
+      { timeout: UI_TIMEOUT },
+    );
+
+    // While the stale restore is still held, revoke consent passively: current view must paint off/disabled immediately.
+    backend.realPhoneSaid = { allowedPhones: 0, unattended: false };
+    const revokeFrom = backend.calls.length;
+    await backend.externalPatch({ "emulator.realPhoneConsent": {} });
+    const revokeCall = await backend.waitForCall(pageId, "emulator_real_phone_said", revokeFrom);
+    assertEqual(revokeCall.args, { restore: false }, "passive revocation in new view must pass restore: false");
+    await backend.waitForCall(pageId, "phone_awake_phones", revokeFrom);
+    await page.waitForFunction(
+      () => document.getElementById("real-phone-allowed")?.checked === false
+        && document.getElementById("real-phone-allowed")?.disabled === true
+        && document.getElementById("real-phone-allowed-off")?.hidden === false
+        && document.getElementById("real-phone-unattended")?.checked === false
+        && document.getElementById("real-phone-unattended")?.disabled === true,
+      undefined,
+      { timeout: UI_TIMEOUT },
+    );
+    await renderSettled(page);
+    assertEqual(
+      backend.calls.slice(revokeFrom).filter((call) => call.window_id === pageId && call.command === "emulator_real_phone_said").length,
+      1,
+      "passive revocation before stale release must issue one restore: false read",
+    );
+    assertEqual(
+      backend.calls.slice(revokeFrom).filter((call) => call.window_id === pageId && call.command === "phone_awake_phones").length,
+      1,
+      "passive revocation before stale release must refresh awake phones once",
+    );
+
+    // Releasing the stale restore must not trigger a follow-up read, awake refresh, or obsolete switch paint.
+    backend.realPhoneSaid = { allowedPhones: 1, unattended: true };
+    const releaseFrom = backend.calls.length;
+    staleRestoreHold.release();
+    pendingRelease = null;
+    await renderSettled(page);
+    assertEqual(
+      backend.calls.slice(releaseFrom).filter((call) => call.window_id === pageId && call.command === "emulator_real_phone_said").length,
+      0,
+      "releasing stale restore must not trigger a follow-up emulator_real_phone_said",
+    );
+    assertEqual(
+      backend.calls.slice(releaseFrom).filter((call) => call.window_id === pageId && call.command === "phone_awake_phones").length,
+      0,
+      "releasing stale restore must not refresh awake phones",
+    );
+    assertEqual(
+      await page.evaluate(() => ({
+        checked: document.getElementById("real-phone-allowed")?.checked,
+        disabled: document.getElementById("real-phone-allowed")?.disabled,
+        hintHidden: document.getElementById("real-phone-allowed-off")?.hidden,
+        unattendedChecked: document.getElementById("real-phone-unattended")?.checked,
+        unattendedDisabled: document.getElementById("real-phone-unattended")?.disabled,
+      })),
+      {
+        checked: false,
+        disabled: true,
+        hintHidden: false,
+        unattendedChecked: false,
+        unattendedDisabled: true,
+      },
+      "releasing stale restore must not repaint revoked real-phone controls",
+    );
+
+    // Closing while the deferred sync is held must discard it and reopen cleanly.
+    await page.evaluate(() => setSettingsOpen(false));
+    backend.realPhoneSaid = { allowedPhones: 1, unattended: true };
+    const closeFirst = backend.holdBeforeNext("emulator_real_phone_said");
+    pendingRelease = closeFirst.release;
+    const closeCycleFrom = backend.calls.length;
+    await page.evaluate(() => setSettingsOpen(true, "computer-use"));
+    await closeFirst.reached;
+    await backend.externalPatch({ "emulator.realPhoneConsent": {}, "emulator.realPhoneUnattended": "" });
+    const closeSecond = backend.holdBeforeNext("emulator_real_phone_said");
+    pendingRelease = () => {
+      closeFirst.release();
+      closeSecond.release();
+    };
+    closeFirst.release();
+    await closeSecond.reached;
+    await renderSettled(page);
+    assertEqual(
+      backend.calls
+        .slice(closeCycleFrom)
+        .filter((call) => call.window_id === pageId && call.command === "phone_awake_phones")
+        .length,
+      0,
+      "superseded restore must not refresh awake phones before deferred sync closes",
+    );
+    assertEqual(
+      await page.evaluate(() => ({
+        checked: document.getElementById("real-phone-allowed")?.checked,
+        disabled: document.getElementById("real-phone-allowed")?.disabled,
+        hintHidden: document.getElementById("real-phone-allowed-off")?.hidden,
+        unattendedChecked: document.getElementById("real-phone-unattended")?.checked,
+        unattendedDisabled: document.getElementById("real-phone-unattended")?.disabled,
+      })),
+      {
+        checked: false,
+        disabled: true,
+        hintHidden: false,
+        unattendedChecked: false,
+        unattendedDisabled: true,
+      },
+      "superseded restore must keep prior off-state while deferred sync is held",
+    );
+    await page.evaluate(() => setSettingsOpen(false));
+    closeSecond.release();
+    pendingRelease = null;
+    await renderSettled(page);
+    assertEqual(
+      backend.calls
+        .slice(closeCycleFrom)
+        .filter((call) => call.window_id === pageId && call.command === "emulator_real_phone_said")
+        .map((call) => call.args?.restore),
+      [true, false],
+      "closing while deferred sync is pending must not trigger retries",
+    );
+    assertEqual(
+      backend.calls
+        .slice(closeCycleFrom)
+        .filter((call) => call.window_id === pageId && call.command === "phone_awake_phones")
+        .length,
+      0,
+      "releasing closed deferred sync must not refresh awake phones",
+    );
+    backend.realPhoneSaid = { allowedPhones: 0, unattended: false };
+    const finalReopenFrom = backend.calls.length;
+    await openSettings(page, "computer-use");
+    const finalReopenCall = await backend.waitForCall(pageId, "emulator_real_phone_said", finalReopenFrom);
+    assertEqual(finalReopenCall.args, { restore: true }, "reopening after closed deferred sync must pass restore: true");
+    await backend.waitForCall(pageId, "phone_awake_phones", finalReopenFrom);
+    await renderSettled(page);
+    assertEqual(
+      backend.calls
+        .slice(finalReopenFrom)
+        .filter((call) => call.window_id === pageId && call.command === "phone_awake_phones")
+        .length,
+      1,
+      "reopening after closed deferred sync must refresh awake phones once",
+    );
+  } finally {
+    backend.beforeHolds.delete("emulator_real_phone_said");
+    pendingRelease?.();
+    backend.realPhoneSaid = null;
+    await backend.externalPatch({ "emulator.realPhoneConsent": {}, "emulator.realPhoneUnattended": "" });
+    await page.close().catch(() => {});
   }
 });
 
