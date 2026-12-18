@@ -286,6 +286,7 @@ void main() {
 
   group('Claude Code', () {
     const client = '9d1c250a-e61b-44d9-88ed-5944d1962f5e';
+    const redirect = 'https://platform.claude.com/oauth/code/callback';
     const refreshScopes = 'user:profile user:inference user:sessions:claude_code user:mcp_servers user:file_upload';
     const scopes = 'org:create_api_key $refreshScopes';
     late TokenServer server;
@@ -303,7 +304,7 @@ void main() {
         },
       );
       server = await TokenServer.start((_) async => reply);
-      endpoints = OAuthEndpoints(claudeToken: '${server.origin}/v1/oauth/token', claudeCallbackPort: 0);
+      endpoints = OAuthEndpoints(claudeToken: '${server.origin}/v1/oauth/token');
     });
     tearDown(() => server.close());
 
@@ -313,38 +314,40 @@ void main() {
       expect(headers['user-agent'], 'axios/1.15.2');
     }
 
-    test('uses the public client, localhost callback and PKCE verifier for a JSON code exchange', () async {
-      final launcher = browser('claude-code');
-      final flows = OAuthFlows(launcher: launcher, endpoints: endpoints, random: Random(17), nowMs: () => 1000);
-      final credential = await flows.claude();
-      final auth = launcher.opened.single;
-      final redirect = Uri.parse(auth.queryParameters['redirect_uri']!);
-      expect(const OAuthEndpoints().claudeCallbackPort, 54545);
-      expect(const OAuthEndpoints().claudeToken, 'https://platform.claude.com/v1/oauth/token');
+    test('opens the Claude Code display page with the public client, PKCE challenge and state', () {
+      final start = OAuthFlows(endpoints: endpoints, random: Random(17)).claudeCodeStart();
+      final auth = start.authorize;
       expect('${auth.origin}${auth.path}', 'https://claude.ai/oauth/authorize');
       final random = Random(17);
-      final pkce = PkcePair(randomToken(96, random));
-      final state = randomToken(32, random);
-      expect(pkce.verifier.length, 128);
+      expect(start.pkce.verifier, hasLength(128));
+      expect(start.pkce.verifier, randomToken(96, random));
+      expect(start.state, randomToken(32, random));
       expect(auth.queryParameters, {
         'code': 'true',
         'client_id': client,
         'response_type': 'code',
-        'redirect_uri': 'http://localhost:${redirect.port}/callback',
+        'redirect_uri': redirect,
         'scope': scopes,
-        'code_challenge': pkce.challenge,
+        'code_challenge': PkcePair.challengeOf(start.pkce.verifier),
         'code_challenge_method': 'S256',
-        'state': state,
+        'state': start.state,
       });
+    });
+
+    test('posts only the pasted code with the original state and verifier as JSON', () async {
+      final flows = OAuthFlows(endpoints: endpoints, nowMs: () => 1000);
+      final start = flows.claudeCodeStart();
+      final credential = await flows.claudeCodeExchange('  claude-code#pasted-state  ', start);
+      expect(const OAuthEndpoints().claudeToken, 'https://platform.claude.com/v1/oauth/token');
       expect(server.paths, ['/v1/oauth/token']);
       expectJsonHeaders(server.heads.single);
       expect(jsonDecode(server.bodies.single), {
         'grant_type': 'authorization_code',
         'client_id': client,
         'code': 'claude-code',
-        'redirect_uri': '$redirect',
-        'code_verifier': pkce.verifier,
-        'state': state,
+        'redirect_uri': redirect,
+        'code_verifier': start.pkce.verifier,
+        'state': start.state,
       });
       expect(credential.provider, DirectProvider.anthropicApi);
       expect(credential.isOAuth, isTrue);
@@ -388,21 +391,20 @@ void main() {
       await expectLater(flows.refresh(rotated), refused('invalid_grant'));
     });
 
-    test('refuses a mismatched state before the exchange', () async {
-      final launcher = FakeLauncher((auth, _) async {
-        final redirect = Uri.parse(auth.queryParameters['redirect_uri']!);
-        await visit(redirect.replace(host: '127.0.0.1', queryParameters: {'code': 'ignored', 'state': 'wrong'}));
-        return Uri.parse(signInDone);
-      });
-      await expectLater(OAuthFlows(launcher: launcher, endpoints: endpoints).claude(), refused('state'));
+    test('refuses an empty code before the exchange', () async {
+      final flows = OAuthFlows(endpoints: endpoints);
+      await expectLater(flows.claudeCodeExchange('  #state', flows.claudeCodeStart()), refused('denied'));
       expect(server.bodies, isEmpty);
     });
 
-    test('reports a blocked exchange without retrying', () async {
+    test('trims a plain code and reports a blocked exchange without retrying', () async {
       reply = (403, null);
-      final flows = OAuthFlows(launcher: browser(), endpoints: endpoints);
-      await expectLater(flows.claude(), throwsA(isA<OAuthError>().having((error) => error.status, 'status', 403)));
-      expect(server.bodies, hasLength(1));
+      final flows = OAuthFlows(endpoints: endpoints);
+      await expectLater(
+        flows.claudeCodeExchange('  plain-code  ', flows.claudeCodeStart()),
+        throwsA(isA<OAuthError>().having((error) => error.status, 'status', 403)),
+      );
+      expect(jsonDecode(server.bodies.single)['code'], 'plain-code');
     });
   });
 

@@ -204,10 +204,11 @@ class LlmReply {
 }
 
 class LlmError implements Exception {
-  const LlmError(this.status, this.reason);
+  const LlmError(this.status, this.reason, [this.detail]);
 
   final int status;
   final String reason;
+  final String? detail;
 
   @override
   String toString() => 'LlmError($status, $reason)';
@@ -379,7 +380,15 @@ class DirectLlmClient {
       final response = await request.close().timeout(idle);
       if (response.statusCode != 200) {
         debugPrint('llm ${credential.provider.name} ${response.statusCode} $model');
-        throw LlmError(response.statusCode, 'http');
+        String? detail;
+        if (credential.provider == DirectProvider.googleGemini) {
+          try {
+            final said = jsonDecode(await response.transform(utf8.decoder).join().timeout(const Duration(seconds: 2)));
+            final error = said is Map ? said['error'] : null;
+            detail = error is Map ? error['message'] as String? : said is Map ? said['message'] as String? : null;
+          } catch (_) {}
+        }
+        throw LlmError(response.statusCode, 'http', detail);
       }
       await for (final data in sseData(response).timeout(idle)) {
         reader.add(data);
@@ -2451,6 +2460,9 @@ class DirectAssistantService extends ChangeNotifier {
         LlmError(status: 401) || LlmError(reason: 'signed-out') || OAuthError(status: 401) => 'auth',
         LlmError(status: 429) || OAuthError(status: 429) || OAuthError(code: 'cooling') => 'rate',
         LlmError(reason: 'network') || OAuthError(code: 'network' || 'timeout') => 'network',
+        LlmError(status: 403, :final detail) when _agent == DirectProvider.googleGemini && (detail ?? '').contains('disabled in this account') => 'disabled',
+        LlmError(:final status, :final detail) when status > 0 => 'http:$status${detail == null ? '' : '|$detail'}',
+        LlmError(:final reason) when reason == 'stream' => 'stream',
         _ => null,
       };
       if (_live.trim().isNotEmpty) _log.add({'role': 'assistant', 'text': _live.trim(), 'at': _now});

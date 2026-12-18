@@ -2533,9 +2533,13 @@ self.phoneAssistant = function phoneAssistant(context) {
       if (!storage) storageNode = null;
       if (page.status === "asking" && !ask) failure = "assistant.blocked";
       else if (["failed", "ended"].includes(page.status)) {
-        const known = ["auth", "rate", "network"];
+        const known = ["auth", "rate", "network", "disabled"];
+        const reason = String(page.failure || "");
+        const code = reason.startsWith("http:") ? reason.slice(5).split("|")[0] : "";
         failure = binding.direct
-          ? (known.includes(page.failure) ? `assistant.${page.failure}` : "assistant.phoneUnavailable")
+          ? (reason.startsWith("http:") ? t("assistant.http", { status: code })
+            : reason === "stream" ? t("assistant.stream")
+            : known.includes(reason) ? `assistant.${reason}` : "assistant.phoneUnavailable")
           : "assistant.unavailable";
       }
       else if (page.skipped) failure = "work.skipped";

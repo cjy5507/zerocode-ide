@@ -401,6 +401,7 @@ class _DirectConnectSheetState extends State<DirectConnectSheet> {
   String _lastOpenAiCatalogState = openAiCatalogIdle;
   late String _effort = _initialConnected == null ? 'auto' : chosenEffort(_initialConnected) ?? 'auto';
   PkcePair? _headless;
+  ClaudeCodeStart? _claudeStart;
   bool _busy = false;
   String? _problem;
   bool _deviceOn = false;
@@ -855,6 +856,34 @@ class _DirectConnectSheetState extends State<DirectConnectSheet> {
     );
   }
 
+  Future<void> _startClaudeSignIn() async {
+    if (_busy) return;
+    final start = widget.direct.flows.claudeCodeStart();
+    setState(() {
+      _claudeStart = start;
+      _busy = true;
+      _problem = null;
+    });
+    final opened = await launchUrl(start.authorize, mode: LaunchMode.externalApplication).onError((_, _) => false);
+    if (!mounted) return;
+    setState(() {
+      _busy = false;
+      if (!opened) {
+        _claudeStart = null;
+        _problem = Words.of(context)('direct.failed');
+      }
+    });
+  }
+
+  Future<void> _submitClaudeCode(ClaudeCodeStart start) => _run(() async {
+    try {
+      return await _signedIn(widget.direct.flows.claudeCodeExchange(_code.text, start));
+    } finally {
+      _claudeStart = null;
+      if (mounted) _code.clear();
+    }
+  });
+
   /// OpenAI's device code: the code shows here to copy, the page opens on a
   /// tap, and the phone waits until it is entered, cancelled or expired.
   void _deviceSignIn() {
@@ -1138,12 +1167,22 @@ class _DirectConnectSheetState extends State<DirectConnectSheet> {
                       ),
                   ],
                   if (_isClaude) ...[
-                    const SizedBox(height: 12),
-                    FilledButton(
-                      key: const Key('direct-claude'),
-                      onPressed: enabled ? () => _run(() => _signedIn(direct.flows.claude())) : null,
-                      child: Text(words('direct.claude')),
-                    ),
+                    if (_claudeStart case final start?) ...[
+                      field(_code, words('direct.codeHint'), key: const Key('direct-code')),
+                      const SizedBox(height: 12),
+                      FilledButton(
+                        key: const Key('direct-claude-exchange'),
+                        onPressed: enabled ? () => _submitClaudeCode(start) : null,
+                        child: Text(words('direct.code')),
+                      ),
+                    ] else ...[
+                      const SizedBox(height: 12),
+                      FilledButton(
+                        key: const Key('direct-claude'),
+                        onPressed: enabled ? _startClaudeSignIn : null,
+                        child: Text(words('direct.claude')),
+                      ),
+                    ],
                   ],
                   field(_key, words('direct.key'), secret: true, key: const Key('direct-key')),
                   Padding(

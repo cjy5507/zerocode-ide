@@ -72,6 +72,7 @@ const openAiScopes = 'openid profile email offline_access';
 const openAiAuthClaim = 'https://api.openai.com/auth';
 
 const claudeCodeClient = '9d1c250a-e61b-44d9-88ed-5944d1962f5e';
+const _claudeCodeRedirect = 'https://platform.claude.com/oauth/code/callback';
 const claudeRefreshScopes = 'user:profile user:inference user:sessions:claude_code user:mcp_servers user:file_upload';
 const claudeScopes = 'org:create_api_key $claudeRefreshScopes';
 
@@ -200,6 +201,15 @@ class PkcePair {
 
   static String challengeOf(String verifier) =>
       base64Url.encode(sha256.convert(ascii.encode(verifier)).bytes).replaceAll('=', '');
+}
+
+/// Claude shows a code in the browser. Keep the verifier and state on the phone until the person pastes it.
+class ClaudeCodeStart {
+  const ClaudeCodeStart({required this.pkce, required this.state, required this.authorize});
+
+  final PkcePair pkce;
+  final String state;
+  final Uri authorize;
 }
 
 /// [bytes] random bytes as unpadded base64url.
@@ -545,7 +555,6 @@ class OAuthEndpoints {
     this.claudeAuth = 'https://claude.ai/oauth/authorize',
     this.claudeToken = 'https://platform.claude.com/v1/oauth/token',
     this.openAiCallbackPort = 1455,
-    this.claudeCallbackPort = 54545,
     this.googleCallbackPort = 51121,
     this.codeAssist = 'https://daily-cloudcode-pa.googleapis.com/v1internal',
   });
@@ -561,7 +570,6 @@ class OAuthEndpoints {
 
   /// Each provider checks the redirect against its client's registered port.
   final int openAiCallbackPort;
-  final int claudeCallbackPort;
   final int googleCallbackPort;
 
   /// The Code Assist backend Antigravity calls (`gemini_code_assist.rs`).
@@ -774,34 +782,35 @@ class OAuthFlows {
     );
   }
 
-  Future<OAuthCredential> claude() async {
+  ClaudeCodeStart claudeCodeStart() {
     // Claude Code's own client uses a 128-character verifier and a long state.
     final pkce = PkcePair(randomToken(96, _random));
     final state = randomToken(32, _random);
-    final (code, redirect) = await _loopback(
-      port: endpoints.claudeCallbackPort,
-      host: 'localhost',
-      path: '/callback',
-      state: state,
-      page: (redirect) => Uri.parse(endpoints.claudeAuth).replace(
-        queryParameters: {
-          'code': 'true',
-          'client_id': claudeCodeClient,
-          'response_type': 'code',
-          'redirect_uri': redirect,
-          'scope': claudeScopes,
-          'code_challenge': pkce.challenge,
-          'code_challenge_method': 'S256',
-          'state': state,
-        },
-      ),
+    final authorize = Uri.parse(endpoints.claudeAuth).replace(
+      queryParameters: {
+        'code': 'true',
+        'client_id': claudeCodeClient,
+        'response_type': 'code',
+        'redirect_uri': _claudeCodeRedirect,
+        'scope': claudeScopes,
+        'code_challenge': pkce.challenge,
+        'code_challenge_method': 'S256',
+        'state': state,
+      },
     );
+    return ClaudeCodeStart(pkce: pkce, state: state, authorize: authorize);
+  }
+
+  Future<OAuthCredential> claudeCodeExchange(String pasted, ClaudeCodeStart start) async {
+    // The display page may append #state. Only use the state from this sign-in.
+    final code = pasted.split('#').first.trim();
+    if (code.isEmpty) throw const OAuthError('denied');
     return _claudeToken({
       'grant_type': 'authorization_code',
       'code': code,
-      'redirect_uri': redirect,
-      'code_verifier': pkce.verifier,
-      'state': state,
+      'redirect_uri': _claudeCodeRedirect,
+      'code_verifier': start.pkce.verifier,
+      'state': start.state,
     });
   }
 

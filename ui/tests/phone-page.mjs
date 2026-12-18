@@ -5200,7 +5200,6 @@ export async function testPhonePage(browser, ok) {
         const statusText = await page.locator('.work-private > p[role="status"]').innerText();
         ok("direct assistant unavailable error tells user to check this phone, not PC",
           statusText === await said(page, "assistant.phoneUnavailable") && !statusText.includes("PC"), statusText);
-
         // Also test direct Allow CTA button from undecided state (automation: null).
         await page.clock.runFor(5000);
         await answer("/api/panes", 200, {
