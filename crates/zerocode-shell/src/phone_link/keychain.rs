@@ -108,7 +108,7 @@ fn listed(description: &str, expected: &str) -> Option<bool> {
         // SAFETY: the array is from a property list and retains its elements.
         unsafe { CFType::wrap_under_get_rule(*item) }
             .downcast_into::<CFString>()
-            .is_some_and(|entry| entry.to_string() == expected)
+            .is_some_and(|entry| entry == expected)
     }))
 }
 
