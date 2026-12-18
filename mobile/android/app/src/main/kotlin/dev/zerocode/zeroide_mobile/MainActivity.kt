@@ -5,16 +5,30 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.BatteryManager
+import android.os.Build
 import android.os.Bundle
+import android.os.Environment
+import android.os.Handler
+import android.os.Looper
+import android.os.StatFs
+import android.os.SystemClock
 import android.provider.Settings
+import android.system.Os
+import android.system.OsConstants
 import android.view.WindowManager
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
+import java.io.File
+import java.util.ArrayDeque
+import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.atomic.AtomicBoolean
 
 class MainActivity : FlutterActivity() {
     /** The app left for the browser while a sign-in waits. */
     private var signInLeft = false
+    private val mainHandler = Handler(Looper.getMainLooper())
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -93,6 +107,7 @@ class MainActivity : FlutterActivity() {
                         val battery = getSystemService(Context.BATTERY_SERVICE) as BatteryManager?
                         result.success(battery?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY) ?: -1)
                     }
+                    "storageOverview" -> storageOverview(result)
                     "scheduleAlert" -> result.success("refused")
                     "listReminders" -> result.success(null)
                     "createReminder" -> result.success(false)
@@ -100,6 +115,39 @@ class MainActivity : FlutterActivity() {
                     else -> result.notImplemented()
                 }
             }
+    }
+
+    /**
+     * App-volume capacity and this app's cacheDir size, measured read-only off
+     * the main thread and answered once on the main looper.
+     */
+    private fun storageOverview(result: MethodChannel.Result) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.LOLLIPOP) {
+            result.success(null)
+            return
+        }
+        val appContext = applicationContext
+        val replied = AtomicBoolean(false)
+        fun replyOnce(value: Map<String, Long>?) {
+            if (!replied.compareAndSet(false, true)) return
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                result.success(value)
+            } else {
+                mainHandler.post { result.success(value) }
+            }
+        }
+        try {
+            storageExecutor.execute {
+                val overview = try {
+                    measureStorageOverview(appContext)
+                } catch (_: Throwable) {
+                    null
+                }
+                replyOnce(overview)
+            }
+        } catch (_: RejectedExecutionException) {
+            replyOnce(null)
+        }
     }
 
     override fun onPause() {
@@ -127,6 +175,12 @@ class MainActivity : FlutterActivity() {
 
     companion object {
         const val OAUTH_SCHEME = "dev.zerocode.mobile"
+        private const val MAX_CACHE_ENTRIES = 2_000
+        private const val MAX_CACHE_MS = 500L
+
+        private val storageExecutor = Executors.newSingleThreadExecutor { task ->
+            Thread(task, "zeroide-storage").apply { isDaemon = true }
+        }
 
         /** The sign-in waiting for the browser to come back. */
         private var signIn: MethodChannel.Result? = null
@@ -135,6 +189,96 @@ class MainActivity : FlutterActivity() {
         fun signedIn(back: Uri) {
             signIn?.success(back.toString())
             signIn = null
+        }
+
+        private fun measureStorageOverview(context: Context): Map<String, Long>? {
+            val cacheRoot: File? = context.cacheDir
+            val cacheRootStat = cacheRoot?.let {
+                try {
+                    Os.lstat(it.path)
+                } catch (_: Exception) {
+                    null
+                }
+            }
+            val validCacheRoot = if (
+                cacheRoot != null &&
+                cacheRootStat != null &&
+                !OsConstants.S_ISLNK(cacheRootStat.st_mode) &&
+                OsConstants.S_ISDIR(cacheRootStat.st_mode)
+            ) {
+                cacheRoot
+            } else {
+                null
+            }
+            val volumePath = validCacheRoot?.path ?: Environment.getDataDirectory().path
+            val stat = try {
+                StatFs(volumePath)
+            } catch (_: Exception) {
+                return null
+            }
+            val totalBytes = stat.totalBytes
+            val freeBytes = stat.availableBytes
+            if (totalBytes <= 0L || freeBytes < 0L) {
+                return null
+            }
+            val overview = HashMap<String, Long>(3)
+            overview["totalBytes"] = totalBytes
+            overview["freeBytes"] = freeBytes
+            val cacheBytes = validCacheRoot?.let(::measureAppCacheBytes)
+            if (cacheBytes != null) {
+                overview["cacheBytes"] = cacheBytes
+            }
+            return overview
+        }
+
+        private fun measureAppCacheBytes(root: File): Long? {
+            val deadlineMs = SystemClock.elapsedRealtime() + MAX_CACHE_MS
+            val stack = ArrayDeque<File>()
+            stack.addLast(root)
+            var visited = 0
+            var totalBytes = 0L
+
+            while (stack.isNotEmpty()) {
+                if (SystemClock.elapsedRealtime() >= deadlineMs) {
+                    return null
+                }
+                val directory = stack.removeLast()
+                val children = try {
+                    directory.listFiles()
+                } catch (_: SecurityException) {
+                    return null
+                } ?: return null
+
+                if (children.size > MAX_CACHE_ENTRIES - visited) {
+                    return null
+                }
+                for (child in children) {
+                    visited += 1
+                    if (SystemClock.elapsedRealtime() >= deadlineMs) {
+                        return null
+                    }
+                    val stat = try {
+                        Os.lstat(child.path)
+                    } catch (_: Exception) {
+                        return null
+                    }
+                    if (OsConstants.S_ISLNK(stat.st_mode)) {
+                        continue
+                    }
+                    if (OsConstants.S_ISDIR(stat.st_mode)) {
+                        stack.addLast(child)
+                        continue
+                    }
+                    if (OsConstants.S_ISREG(stat.st_mode)) {
+                        val size = stat.st_size
+                        if (size < 0L || size > Long.MAX_VALUE - totalBytes) {
+                            return null
+                        }
+                        totalBytes += size
+                    }
+                }
+            }
+            return totalBytes
         }
     }
 }
