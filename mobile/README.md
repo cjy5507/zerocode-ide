@@ -20,12 +20,11 @@ page (`ui/phone`) receives neither the credentials nor direct network access.
    Other sessions keep a draft until you send it. Selecting a different
    device is explicit. Stopping Computer Use leaves the agents running.
 
-Full access includes work history, answers, individual bot approvals,
-instructions, stopping Computer Use, new tasks, a separate PC assistant and
-supported phone automation. History may contain private project information.
-Agent activity may incur charges. A configured voice gateway also permits
-one delegated call attempt. Each sensitive action still requires its own
-confirmation or system picker. The phone never receives a terminal screen.
+The PC grant covers work history, answers, individual bot approvals,
+instructions, stopping Computer Use and new tasks. History may contain
+private project information. Agent activity may incur charges. The installed
+app does not use a PC assistant or a PC grant to operate the phone.
+The phone never receives a terminal screen.
 
 Uncheck to withdraw the session grant and any added folders. Turning off the
 link or quitting the PC app also ends the grant. A previously authorized
@@ -79,22 +78,29 @@ the file after two missed updates.
 - On the welcome screen, choose a provider. A successful sign-in opens
   the conversation. A saved account opens in one tap. **Back to start**
   leaves the credentials on this phone.
-- On a paired phone, open **Assistant**. Pick a PC agent or choose
-  **Sign in to AI on this phone**. The picker distinguishes PC sessions
-  from phone accounts. A PC agent may need sign-in on the PC. Selecting
-  another assistant clears the draft and attachments. It leaves each
-  existing IDE session with its own agent.
+- On a paired phone, open **Assistant** and sign in on the phone. This
+  works without the PC being online. The assistant cannot inspect PC tasks
+  or start them. Use **Work** to control the PC. Selecting another assistant
+  clears the draft and attachments, not the agent in an IDE session.
 - Use the account and model controls above the phone composer to change
   the provider or its available settings. Use **Chat history** for saved
   phone conversations. Provider quotas and retention policies apply.
 
-OpenRouter supports browser sign-in. Google sign-in requires a configured
-client in the build or your own client. OpenAI’s optional ChatGPT paths
-show their limitations and require explicit opt-in. OpenAI, Gemini and
-Claude also accept their respective API keys. Use a Claude subscription
-through the PC CLI. OpenRouter usage is billed separately. A phone sign-in
-uses separate credentials from the PC. Forgetting the PC leaves those
-credentials in place.
+Sign-in and phone access are separate. Forgetting a PC does not sign the
+phone out. The app never imports the PC's rotating tokens.
+
+- **Gemini:** Google sign-in needs a registered client for this app. A Google
+  account alone does not grant a project access to the Gemini API.
+- **Codex:** the ChatGPT browser and device-code options require explicit
+  opt-in. Both use the ChatGPT session, not a second API key exchange.
+  Only enter a device code you requested yourself, on the OpenAI page.
+- **Claude:** [Anthropic does not offer Claude.ai subscription login to
+  third-party apps](https://code.claude.com/docs/en/legal-and-compliance).
+  Use Claude Code in **Work** for an existing PC session.
+- **OpenRouter:** [browser sign-in](https://openrouter.ai/docs/use-cases/oauth-pkce)
+  can connect Claude or Gemini instead. This uses a separate OpenRouter
+  account and credits, not a Claude or Google subscription. The app does not
+  silently switch providers. Direct API keys remain an alternative.
 
 ### Voice and phone actions
 
@@ -112,15 +118,13 @@ card identifies the action and target. **Open draft** leaves final delivery
 to the system app. Cancel discards the request. A photo or a location
 you attach manually stays in the draft until sent.
 
-**Phone access** contains one automation switch with expandable details.
-The default preserves existing tool choices. With no prior customization, a
-current full PC grant enables all supported tools for the session. A local
-choice takes precedence. Turning automation off blocks tool calls and
-cancels pending confirmations. Manual attachments remain available.
-The OS decides access to the microphone, camera, calendar, location and
-other protected resources. Only supported actions are listed. A paired PC
-assistant uses the phone’s manual actions. The phone’s own assistant also
-supports model-requested tools, including iOS Shortcuts on a compatible phone.
+**Phone access** is off until you allow the assistant to use tools on this
+phone. Expand the list to review the supported actions. Neither signing in
+nor granting full access on a PC turns this on. Turn it off to stop new tool
+calls and cancel pending confirmations. Chat and manual attachments remain
+available. The OS still controls access to the microphone, camera, calendar,
+location and other protected resources when you use those features. The
+app does not request all OS permissions at sign-in.
 
 ### If something stops working
 
@@ -135,7 +139,11 @@ supports model-requested tools, including iOS Shortcuts on a compatible phone.
 For support, use the failure category and the step that failed. Keep
 credentials, phone numbers, message text and transcripts out of reports.
 
-### Optional delegated calls
+### Optional delegated calls on the PC link
+
+This section applies to clients using a **PC assistant**. It is not a
+capability of the installed app's phone assistant. The phone can still open
+its own dialer for a number you confirm.
 
 An external phone call uses an existing
 [OpenClaw voice-call gateway](https://docs.openclaw.ai/plugins/voice-call)
@@ -190,7 +198,9 @@ flowchart LR
   Native[Flutter app: lib/] -->|POST /api/pair, then the token| Store[(Keychain / Keystore)]
   Page[Bundled phone page in a WebView] -->|ZeroIDEApp.postMessage| Native
   Native -->|zeroideReply| Page
-  Native -->|lib/connection.dart: pinned TLS, direct, tailnet or relay| PC[PC phone listener]
+  Native -->|Work: pinned TLS, direct, tailnet or relay| PC[PC phone listener]
+  Native -->|Assistant: phone account| AI[Selected AI provider]
+  Native -->|Assistant: phone grant and OS checks| Phone[Phone actions]
 ```
 
 - `lib/connection.dart` reads the QR code and talks to the PC.
@@ -198,9 +208,10 @@ flowchart LR
   paired, and held until the PC approves the phone again. It saves, restores
   and forgets the pairing.
 - `lib/src/protocol.dart` holds the request allowlist shared by the bridge
-  and transport. The PC advertises history and assistant support with `workVersion: 2` in
-  `GET /api/panes`. History and the assistant use `POST /api/panes/history`
-  and `POST /api/assistant`. The installed app keeps its current layout
+  and transport. Work history uses `POST /api/panes/history`. The installed
+  app answers `POST /api/assistant` locally, even without a signed-in phone
+  account. It replaces any PC assistant in `GET /api/panes` with the phone's
+  own accounts and settings. The installed app keeps its current layout
   with older PCs. It shows status and previously allowed actions while the
   PC waits for an update or restart.
 - `lib/src/bridge.dart` keeps local `DEVICE` actions on the phone.
@@ -229,8 +240,8 @@ page as `JSON.parse` of a string, never as an object literal. Status 0 with
 value null means that no answer came, or that the app did not send the
 request (a path off the list, a write before the PC confirmed
 `appProtocol: 1`, more than 8 requests waiting, or a body over 8 KiB).
-Only an authenticated app with an assistant grant can include up to
-512 KiB of additional base64 data for one JPEG in an assistant send.
+Only an assistant message can include up to 512 KiB of additional base64
+data for one JPEG. The app sends that message to the selected AI, not the PC.
 
 A reply that arrives after the page closed goes nowhere. The PC confirms a new pairing at its first
 authorized status, and until then it answers 401 to every other request of
