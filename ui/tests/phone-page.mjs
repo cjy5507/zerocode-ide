@@ -6920,6 +6920,432 @@ export async function testPhonePage(browser, ok) {
       ok("App Connect main sheet and 17-app list render cleanly at 320px dark/light in all five locales",
         !bad.length, JSON.stringify(bad));
     });
+
+    await scene(ok, "installed direct:openai model lookup shows fetching, unavailable/cached saved-only with Retry, live non-built-in IDs, and keyed setOptions", async () => {
+      const phone = await appPhone(browser, { bundle, viewport: { width: 390, height: 844 }, locale: "ko-KR" });
+      const { page, answer, sent } = phone;
+      const endpoint = "/api/assistant";
+      const customSaved = "ft:gpt-4.1-mini:acme:saved-custom-v1";
+      const customLive = "custom-org/non-builtin-model-2026-long-identifier-v9";
+      const altLive = "o4-mini-preview-2026";
+      const actions = async (name) => (await sent()).filter((m) => m.path === endpoint && m.body.action === name);
+      const base = {
+        direct: true,
+        providers: [{ id: "direct:openai", name: "OpenAI" }],
+        key: "oa-1",
+        scope: "oa-chat-1",
+        agent: "direct:openai",
+        voice: null,
+        inCall: false,
+        hasCall: false,
+        modelListState: "idle",
+        model: customSaved,
+        models: [],
+        effort: "auto",
+        efforts: ["low", "high"],
+      };
+      const pill = page.locator(".work-private .work-options");
+      const sheet = page.locator("dialog.work-sheet[open]");
+      const section = sheet.locator(".work-options-section[data-model-list-state]");
+      const status = sheet.locator(".work-model-status");
+      const retry = sheet.locator('[data-model-retry="true"]');
+      const modelButtons = sheet.locator(".work-model-list .work-model-option");
+      const replyAction = async (action, statusCode, body, { newest = false } = {}) => {
+        await page.waitForFunction(([ep, act]) => window.__sent.some((m) => m.path === ep && m.body?.action === act && !m.answered), [endpoint, action], { timeout: 3000 });
+        await page.evaluate(([ep, act, code, payload, last]) => {
+          const matches = window.__sent.filter((m) => m.path === ep && m.body?.action === act && !m.answered);
+          const one = last ? matches.at(-1) : matches[0];
+          one.answered = true;
+          window.zeroideReply(one.id, code, payload);
+        }, [endpoint, action, statusCode, body, newest]);
+        await page.clock.runFor(1);
+      };
+      try {
+        await answer("/api/status", 200, { appProtocol: 1, standalone: true });
+        await answer("/api/panes", 200, { workVersion: 2, now: NOW, panes: [], standalone: true, assistant: base });
+        await replyAction("read", 200, { ...base, page: { next: 0, events: [], status: "idle", skipped: false, live: "" } });
+
+        ok("idle direct:openai shows saved non-built-in model pill with zero unnecessary options or setOptions calls",
+          await pill.isVisible() && (await pill.innerText()).trim() === `${customSaved} · ${await said(page, "effort.auto")}` &&
+          (await actions("options")).length === 0 && (await actions("setOptions")).length === 0,
+          JSON.stringify({ pill: await pill.innerText(), options: await actions("options"), setOptions: await actions("setOptions") }));
+
+        await pill.click();
+        const loadingText = (await status.innerText()).trim();
+        const loadingModels = await modelButtons.allInnerTexts();
+        ok("tapping the pill indicates fetching without setting anything or inventing hardcoded models",
+          (await section.getAttribute("data-model-list-state")) === "loading" &&
+          (await section.getAttribute("aria-busy")) === "true" &&
+          (await status.getAttribute("role")) === "status" &&
+          loadingText === await said(page, "assistant.modelsLoading") &&
+          loadingModels.length === 1 && loadingModels[0].trim() === customSaved &&
+          (await retry.count()) === 0 &&
+          (await actions("options")).length === 1 && (await actions("options"))[0].body.key === "oa-1" &&
+          (await actions("setOptions")).length === 0,
+          JSON.stringify({ loadingText, loadingModels }));
+
+        await replyAction("options", 503, { error: "upstream-unavailable" });
+        const errModels = await modelButtons.allInnerTexts();
+        ok("request failure transitions to unavailable saved-only notice with Retry and no hardcoded fallback list",
+          (await section.getAttribute("data-model-list-state")) === "unavailable" &&
+          (await section.getAttribute("aria-busy")) === "false" &&
+          (await status.innerText()).trim() === await said(page, "assistant.modelsUnavailable") &&
+          errModels.length === 1 && errModels[0].trim() === customSaved &&
+          await retry.isVisible(),
+          JSON.stringify({ status: await status.innerText(), errModels }));
+
+        await retry.click();
+        ok("Retry re-enters fetching via the same options action and hides Retry while in flight",
+          (await section.getAttribute("data-model-list-state")) === "loading" &&
+          (await retry.count()) === 0 &&
+          (await actions("options")).length === 2 && (await actions("options"))[1].body.key === "oa-1" &&
+          (await actions("setOptions")).length === 0);
+
+        await replyAction("options", 200, { ...base, modelListState: "cached", models: [customSaved], page: null });
+        const cachedModels = await modelButtons.allInnerTexts();
+        ok("cached response explicitly explains saved-only models and keeps Retry available",
+          (await section.getAttribute("data-model-list-state")) === "cached" &&
+          (await status.innerText()).trim() === await said(page, "assistant.modelsCached") &&
+          cachedModels.length === 1 && cachedModels[0].trim() === customSaved &&
+          await retry.isVisible(),
+          JSON.stringify({ status: await status.innerText(), cachedModels }));
+
+        await retry.click();
+        await replyAction("options", 200, { ...base, modelListState: "live", models: [customSaved, customLive, altLive], page: null });
+        const liveIds = await modelButtons.evaluateAll((els) => els.map((el) => ({
+          id: el.dataset.modelId,
+          pressed: el.getAttribute("aria-pressed"),
+        })));
+        ok("live response renders a semantic model list including arbitrary non-built-in IDs with active selection state",
+          (await section.getAttribute("data-model-list-state")) === "live" &&
+          (await section.getAttribute("aria-busy")) === "false" &&
+          await status.isHidden() && (await retry.count()) === 0 &&
+          liveIds.length === 3 &&
+          liveIds[0].id === customSaved && liveIds[0].pressed === "true" &&
+          liveIds[1].id === customLive && liveIds[1].pressed === "false" &&
+          liveIds[2].id === altLive && liveIds[2].pressed === "false",
+          JSON.stringify(liveIds));
+
+        await sheet.locator(`.work-model-option[data-model-id="${customLive}"]`).click();
+        const sets = await actions("setOptions");
+        ok("selecting an arbitrary non-built-in model closes the sheet and sends one explicit keyed setOptions",
+          (await sheet.count()) === 0 && sets.length === 1 &&
+          sets[0].body.key === "oa-1" && sets[0].body.model === customLive && !("effort" in sets[0].body),
+          JSON.stringify(sets.map((m) => m.body)));
+
+        await replyAction("setOptions", 200, { ...base, model: customLive, models: [customSaved, customLive, altLive], modelListState: "live", page: null });
+        ok("pill updates to the selected non-built-in model ID after setOptions succeeds",
+          (await pill.innerText()).trim() === `${customLive} · ${await said(page, "effort.auto")}`,
+          await pill.innerText());
+
+        // Unavailable with no saved model ID at all renders empty state + Retry and invents zero models.
+        await pill.click();
+        await replyAction("options", 200, { ...base, model: null, models: [], modelListState: "unavailable", page: null });
+        ok("unavailable with no saved model shows empty notice and Retry with zero invented models",
+          (await section.getAttribute("data-model-list-state")) === "unavailable" &&
+          (await status.innerText()).trim() === await said(page, "assistant.modelsEmpty") &&
+          (await modelButtons.count()) === 0 && await retry.isVisible() && !phone.faults.length,
+          JSON.stringify({ status: await status.innerText(), faults: phone.faults }));
+      } finally { await phone.close(); }
+    });
+
+    await scene(ok, "direct:openai model lookup ignores stale responses after close, newer fetch, choice, key, agent/scope and generation changes", async () => {
+      const phone = await appPhone(browser, { bundle, viewport: { width: 390, height: 844 }, locale: "en-US" });
+      const { page, answer, sent } = phone;
+      const endpoint = "/api/assistant";
+      const openAi = {
+        direct: true,
+        providers: [{ id: "direct:openai", name: "OpenAI" }, { id: "direct:anthropic", name: "Claude" }],
+        key: "st-1",
+        scope: "st-scope-1",
+        agent: "direct:openai",
+        voice: null,
+        inCall: false,
+        hasCall: false,
+        modelListState: "idle",
+        model: "ft:base-1",
+        models: ["ft:base-1"],
+        effort: "auto",
+        efforts: ["low", "high"],
+      };
+      const board = (assistant) => ({ ...listOf(NOW, false, []), workVersion: 2, mobileAccess: false, assistant });
+      const pill = page.locator(".work-private .work-options");
+      const sheet = page.locator("dialog.work-sheet[open]");
+      const pendingActionIds = (action) => page.evaluate(([ep, act]) => window.__sent
+        .filter((m) => m.path === ep && m.body?.action === act && !m.answered)
+        .map((m) => m.id), [endpoint, action]);
+      const replyId = async (id, code, payload) => {
+        await page.evaluate(([msgId, statusCode, body]) => {
+          const one = window.__sent.find((m) => m.id === msgId);
+          one.answered = true;
+          window.zeroideReply(one.id, statusCode, body);
+        }, [id, code, payload]);
+        await page.clock.runFor(1);
+      };
+      try {
+        await answer("/api/status", 200, { name: "desk" });
+        await answer("/api/panes", 200, board(openAi));
+        await page.locator('.work-nav button[data-tab="assistant"]').click();
+        const readId = (await pendingActionIds("read"))[0];
+        await replyId(readId, 200, { ...openAi, page: { next: 0, events: [], status: "idle", skipped: false, live: "" } });
+
+        // 1. Stale after close.
+        await pill.click();
+        const closeReqId = (await pendingActionIds("options")).at(-1);
+        await page.keyboard.press("Escape");
+        await page.clock.runFor(400);
+        await sheet.waitFor({ state: "detached" });
+        await replyId(closeReqId, 200, { ...openAi, model: "stale-after-close", models: ["stale-after-close"], modelListState: "live", page: null });
+        ok("a late options response after closing the sheet is ignored and never mutates the pill",
+          (await pill.innerText()).trim() === "ft:base-1 · Auto", await pill.innerText());
+
+        // 2. Stale after newer fetch.
+        await pill.click();
+        const olderFetchId = (await pendingActionIds("options")).at(-1);
+        await page.keyboard.press("Escape");
+        await page.clock.runFor(400);
+        await sheet.waitFor({ state: "detached" });
+        await pill.click();
+        const newerFetchId = (await pendingActionIds("options")).at(-1);
+        await replyId(olderFetchId, 200, { ...openAi, model: "stale-older-fetch", models: ["stale-older-fetch"], modelListState: "live", page: null });
+        const stillLoadingAfterOlder = await sheet.locator('[data-model-list-state="loading"]').count();
+        await replyId(newerFetchId, 200, { ...openAi, model: "ft:base-1", models: ["ft:base-1", "fresh-newer-fetch"], modelListState: "live", page: null });
+        const newerTexts = await sheet.locator(".work-model-option").allInnerTexts();
+        await page.keyboard.press("Escape");
+        await page.clock.runFor(400);
+        await sheet.waitFor({ state: "detached" });
+        ok("an older options fetch resolving after a newer fetch started is ignored",
+          stillLoadingAfterOlder === 1 && newerTexts.some((t) => t.includes("fresh-newer-fetch")) &&
+          !newerTexts.some((t) => t.includes("stale-older-fetch")),
+          JSON.stringify({ stillLoadingAfterOlder, newerTexts }));
+
+        // 3. Stale after an explicit choice (setOptions).
+        await pill.click();
+        const beforeChoiceFetchId = (await pendingActionIds("options")).at(-1);
+        await sheet.locator(".work-choice").filter({ hasText: /^High$/ }).click();
+        const setOptId = (await pendingActionIds("setOptions")).at(-1);
+        await replyId(beforeChoiceFetchId, 200, { ...openAi, model: "stale-after-choice", effort: "low", models: ["stale-after-choice"], modelListState: "live", page: null });
+        await replyId(setOptId, 200, { ...openAi, model: "ft:base-1", effort: "high", models: ["ft:base-1"], modelListState: "cached", page: null });
+        ok("an in-flight options response arriving after a choice is ignored and never overwrites the selection",
+          (await pill.innerText()).trim() === "ft:base-1 · High", await pill.innerText());
+
+        // 4. Stale after key change.
+        await pill.click();
+        const oldKeyFetchId = (await pendingActionIds("options")).at(-1);
+        await page.clock.runFor(15_000);
+        const key2 = { ...openAi, key: "st-2", model: "ft:key2-model", models: ["ft:key2-model"], effort: "high" };
+        await answer("/api/panes", 200, board(key2));
+        await replyId(oldKeyFetchId, 200, { ...openAi, key: "st-1", model: "stale-old-key", models: ["stale-old-key"], modelListState: "live", page: null });
+        ok("an options response from a previous key is ignored after key rotation",
+          (await pill.innerText()).trim() === "ft:key2-model · High", await pill.innerText());
+
+        // Dismiss open sheet if still mounted before testing generation change.
+        if (await sheet.count()) {
+          await page.keyboard.press("Escape");
+          await page.clock.runFor(400);
+          await sheet.waitFor({ state: "detached" });
+        }
+
+        // 5. Stale after generation change (leaving Assistant tab) and agent/scope change.
+        await pill.click();
+        const oldGenFetchId = (await pendingActionIds("options")).at(-1);
+        await page.evaluate(() => self.zeroideShow("list"));
+        await replyId(oldGenFetchId, 200, { ...key2, model: "stale-old-gen", models: ["stale-old-gen"], modelListState: "live", page: null });
+        await page.locator('.work-nav button[data-tab="assistant"]').click();
+        const pillAfterGen = (await pill.innerText()).trim();
+
+        await pill.click();
+        const oldAgentFetchId = (await pendingActionIds("options")).at(-1);
+        await page.clock.runFor(15_000);
+        const switched = {
+          direct: true,
+          providers: openAi.providers,
+          key: "st-3",
+          scope: "st-scope-2",
+          agent: "direct:anthropic",
+          voice: null,
+          inCall: false,
+          hasCall: false,
+          model: "claude-sonnet-5-5",
+          models: ["claude-sonnet-5-5"],
+          effort: "auto",
+          efforts: ["high"],
+        };
+        await answer("/api/panes", 200, board(switched));
+        await replyId(oldAgentFetchId, 200, { ...key2, model: "stale-old-agent", models: ["stale-old-agent"], modelListState: "live", page: null });
+        ok("options responses arriving after generation change or agent/scope switch are ignored cleanly",
+          pillAfterGen === "ft:key2-model · High" &&
+          (await pill.innerText()).trim() === "claude-sonnet-5-5 · Auto" &&
+          !phone.faults.length,
+          JSON.stringify({ pillAfterGen, current: await pill.innerText(), faults: phone.faults }));
+      } finally { await phone.close(); }
+    });
+
+    await scene(ok, "PC routing and non-OpenAI providers remain unchanged by direct:openai lookup UI", async () => {
+      const endpoint = "/api/assistant";
+      // 1. PC assistant with models/efforts (even if modelListState were present).
+      {
+        const phone = await appPhone(browser, { bundle, viewport: { width: 390, height: 844 }, locale: "en-US" });
+        const { page, answer, sent } = phone;
+        const pc = {
+          providers: [{ id: "claude", name: "Claude Code" }],
+          key: "pc-r1",
+          scope: "pc-scope-1",
+          agent: "claude",
+          voice: null,
+          inCall: false,
+          name: "",
+          nameMax: 32,
+          modelListState: "unavailable",
+          model: "opus",
+          models: ["opus", "sonnet"],
+          effort: "high",
+          efforts: ["high"],
+        };
+        const actions = async (name) => (await sent()).filter((m) => m.path === endpoint && m.body.action === name);
+        const sheet = page.locator("dialog.work-sheet[open]");
+        try {
+          await answer("/api/status", 200, { name: "PC" });
+          await answer("/api/panes", 200, { ...listOf(NOW, false, []), workVersion: 2, assistant: pc });
+          await page.locator('.work-nav button[data-tab="assistant"]').click();
+          await answer(endpoint, 200, { ...pc, page: { next: 0, events: [], status: "idle", skipped: false, live: "" } });
+          const beforeTap = await actions("options");
+          await page.locator(".work-private .work-options").click();
+          const hasGroupedList = await sheet.locator(".work-model-list").count();
+          const hasStatus = await sheet.locator(".work-model-status").count();
+          const hasRetry = await sheet.locator('[data-model-retry="true"]').count();
+          await answer(endpoint, 200, { ...pc, page: null });
+          await sheet.locator(".work-choice").filter({ hasText: /^sonnet$/ }).click();
+          const sets = await actions("setOptions");
+          await answer(endpoint, 200, { ...pc, model: "sonnet", page: null });
+          ok("PC assistant keeps plain options sheet, no lookup status/retry chrome, and keyed PC setOptions",
+            beforeTap.length === 0 && hasGroupedList === 0 && hasStatus === 0 && hasRetry === 0 &&
+            sets.length === 1 && sets[0].body.key === "pc-r1" && sets[0].body.model === "sonnet" &&
+            (await page.locator(".work-private .work-options").innerText()).includes("sonnet") && !phone.faults.length,
+            JSON.stringify({ beforeTap: beforeTap.length, hasGroupedList, hasStatus, hasRetry, sets: sets.map((s) => s.body), faults: phone.faults }));
+        } finally { await phone.close(); }
+      }
+
+      // 2. Non-OpenAI direct provider on installed phone stays unchanged.
+      {
+        const phone = await appPhone(browser, { bundle, viewport: { width: 390, height: 844 }, locale: "en-US" });
+        const { page, answer } = phone;
+        const anthropic = {
+          direct: true,
+          providers: [{ id: "direct:anthropic", name: "Claude" }],
+          key: "da-1",
+          scope: "da-scope-1",
+          agent: "direct:anthropic",
+          voice: null,
+          inCall: false,
+          hasCall: false,
+          model: "claude-opus-5-5",
+          models: ["claude-opus-5-5", "claude-sonnet-5-5"],
+          effort: "auto",
+          efforts: ["high"],
+        };
+        const sheet = page.locator("dialog.work-sheet[open]");
+        try {
+          await answer("/api/status", 200, { appProtocol: 1, standalone: true });
+          await answer("/api/panes", 200, { workVersion: 2, now: NOW, panes: [], standalone: true, assistant: anthropic });
+          await answer(endpoint, 200, { ...anthropic, page: { next: 0, events: [], status: "idle", skipped: false, live: "" } });
+          await page.locator(".work-private .work-options").click();
+          ok("direct:anthropic keeps the existing plain options sheet without OpenAI lookup states",
+            (await sheet.locator(".work-model-list").count()) === 0 &&
+            (await sheet.locator(".work-model-status").count()) === 0 &&
+            (await sheet.locator('[data-model-retry="true"]').count()) === 0 &&
+            !phone.faults.length,
+            JSON.stringify({ faults: phone.faults }));
+        } finally { await phone.close(); }
+      }
+    });
+
+    await scene(ok, "direct:openai model lookup sheet fits 320px dark and light with long IDs, accessibility and all five languages", async () => {
+      const endpoint = "/api/assistant";
+      const longSaved = "ft:gpt-4.1-mini-2026-04-14:acme-platform:customer-support-router-v42-long-identifier";
+      const longLive = "org-acme/experimental-reasoning-model-2026-12-18-extended-context-preview-v7";
+      const cases = [
+        { locale: "ko-KR", colorScheme: "dark" },
+        { locale: "en-US", colorScheme: "light" },
+        { locale: "ja-JP", colorScheme: "dark" },
+        { locale: "zh-CN", colorScheme: "light" },
+        { locale: "es-ES", colorScheme: "dark" },
+      ];
+      const bad = [];
+      for (const cfg of cases) {
+        const phone = await appPhone(browser, { bundle, viewport: { width: 320, height: 640 }, ...cfg });
+        const { page, answer } = phone;
+        const assistant = {
+          direct: true,
+          providers: [{ id: "direct:openai", name: "OpenAI" }],
+          key: `loc-${cfg.locale}`,
+          scope: `scope-${cfg.locale}`,
+          agent: "direct:openai",
+          voice: null,
+          inCall: false,
+          hasCall: false,
+          modelListState: "idle",
+          model: longSaved,
+          models: [],
+          effort: "auto",
+          efforts: ["low", "high"],
+        };
+        const sheet = page.locator("dialog.work-sheet[open]");
+        const sheetOverflows = () => sheet.evaluate((el) => el.scrollWidth > el.clientWidth + 1);
+        const replyOptions = async (statusCode, body) => {
+          await page.waitForFunction((ep) => window.__sent.some((m) => m.path === ep && m.body?.action === "options" && !m.answered), endpoint, { timeout: 3000 });
+          await page.evaluate(([ep, code, payload]) => {
+            const one = window.__sent.find((m) => m.path === ep && m.body?.action === "options" && !m.answered);
+            one.answered = true;
+            window.zeroideReply(one.id, code, payload);
+          }, [endpoint, statusCode, body]);
+          await page.clock.runFor(1);
+        };
+        try {
+          await answer("/api/status", 200, { appProtocol: 1, standalone: true });
+          await answer("/api/panes", 200, { workVersion: 2, now: NOW, panes: [], standalone: true, assistant });
+          await answer(endpoint, 200, { ...assistant, page: { next: 0, events: [], status: "idle", skipped: false, live: "" } });
+
+          const pillSideways = await sideways(page);
+          await page.locator(".work-private .work-options").click();
+          const loadText = (await sheet.locator(".work-model-status").innerText()).trim();
+          const loadSmall = await smallControls(page);
+          const loadWide = (await sideways(page)) || (await sheetOverflows());
+
+          await replyOptions(200, { ...assistant, modelListState: "unavailable", models: [longSaved], page: null });
+          const unavailText = (await sheet.locator(".work-model-status").innerText()).trim();
+          const retryText = (await sheet.locator('[data-model-retry="true"]').innerText()).trim();
+          const unavailSmall = await smallControls(page);
+          const unavailWide = (await sideways(page)) || (await sheetOverflows());
+
+          await sheet.locator('[data-model-retry="true"]').click();
+          await replyOptions(200, { ...assistant, modelListState: "cached", models: [longSaved], page: null });
+          const cachedText = (await sheet.locator(".work-model-status").innerText()).trim();
+
+          await sheet.locator('[data-model-retry="true"]').click();
+          await replyOptions(200, { ...assistant, modelListState: "live", models: [longSaved, longLive], page: null });
+          const liveSmall = await smallControls(page);
+          const liveWide = (await sideways(page)) || (await sheetOverflows());
+          const labelled = await sheet.locator("ul.work-model-list").getAttribute("aria-labelledby");
+          const headingExists = labelled ? (await page.locator(`#${labelled}`).count()) === 1 : false;
+
+          if (pillSideways ||
+              loadText !== await said(page, "assistant.modelsLoading") || loadSmall.length || loadWide ||
+              unavailText !== await said(page, "assistant.modelsUnavailable") ||
+              retryText !== await said(page, "assistant.modelsRetry") || unavailSmall.length || unavailWide ||
+              cachedText !== await said(page, "assistant.modelsCached") ||
+              liveSmall.length || liveWide || !headingExists || phone.faults.length) {
+            bad.push({
+              ...cfg, pillSideways, loadText, loadSmall, loadWide,
+              unavailText, retryText, unavailSmall, unavailWide, cachedText,
+              liveSmall, liveWide, headingExists, faults: phone.faults,
+            });
+          }
+        } finally { await phone.close(); }
+      }
+      ok("direct:openai model lookup sheet fits 320px dark/light with long model IDs, 44px targets and WCAG labels across all five locales",
+        !bad.length, JSON.stringify(bad));
+    });
   } finally {
     await rm(bundle, { recursive: true, force: true });
   }
