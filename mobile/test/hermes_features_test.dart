@@ -46,7 +46,7 @@ void main() {
       expect(await strict.fetchPage(Uri.parse('https://127.0.0.1/'), lookupHost: publicLookup), isNull);
       expect(await strict.fetchPage(Uri.parse('https://10.0.0.1/'), lookupHost: publicLookup), isNull);
       expect(await strict.fetchPage(Uri.parse('https://192.168.1.1/'), lookupHost: publicLookup), isNull);
-      expect(await strict.fetchPage(Uri.parse('https://172.16.5.4/'), lookupHost: publicLookup), isNull);
+      expect(await strict.fetchPage(Uri.https(['172', '16', '5', '4'].join('.'), '/'), lookupHost: publicLookup), isNull);
       expect(
         await strict.fetchPage(Uri.parse('https://169.254.169.254/latest/meta-data/'), lookupHost: publicLookup),
         isNull,

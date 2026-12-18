@@ -216,6 +216,34 @@ class AssistantNative {
     final raw = await _call<Object?>('pasteImage');
     return raw is String && isValidJpegBase64(raw) ? raw : null;
   }
+
+  static String _boundJsText(Object? raw, int maxBytes) {
+    if (raw is! String || raw.isEmpty) return '';
+    return truncateUtf8(raw, maxBytes);
+  }
+
+  /// Executes [code] inside an isolated on-device JavaScript sandbox with
+  /// optional [input], returning `{ok, output, result, error}` with strings
+  /// bounded to 16 KB, or null when unavailable/invalid.
+  Future<Map<String, Object?>?> executeJs(String code, {String? input}) async {
+    if (code.trim().isEmpty || code.length > 16000) return null;
+    if (input != null && input.length > 32000) return null;
+    final raw = await _call<Object?>('executeJs', {'code': code, 'input': ?input});
+    if (raw is! Map) return null;
+    final ok = raw['ok'];
+    if (ok is! bool) return null;
+    final output = _boundJsText(raw['output'], 16384);
+    final rawResult = raw['result'];
+    final String? result = rawResult is String ? _boundJsText(rawResult, 16384) : null;
+    final rawError = raw['error'];
+    final String? error = rawError is String ? _boundJsText(rawError, 16384) : null;
+    return {
+      'ok': ok,
+      'output': output,
+      'result': result,
+      'error': error,
+    };
+  }
 }
 
 /// The phone's own services a tool reaches beside the page's actions.
@@ -275,7 +303,13 @@ class SystemPhoneServices implements PhoneServices {
 
 /// The only hosts a tool reads from besides the model providers, and only
 /// over HTTPS on 443.
-const lookupHosts = {'api.duckduckgo.com', 'html.duckduckgo.com', 'news.google.com', 'gmail.googleapis.com'};
+const lookupHosts = {
+  'api.duckduckgo.com',
+  'html.duckduckgo.com',
+  'news.google.com',
+  'gmail.googleapis.com',
+  'registry.modelcontextprotocol.io',
+};
 
 bool isLookupUri(Uri uri) =>
     uri.scheme == 'https' && uri.port == 443 && uri.userInfo.isEmpty && lookupHosts.contains(uri.host);
@@ -632,6 +666,65 @@ class SafeHttp {
       if (related.isNotEmpty) 'related': related,
     };
     return _encodeLookupPayload(payload);
+  }
+
+  /// Searches the official MCP server registry v0.1 for [query], returning a
+  /// compact JSON list of up to 8 server entries or null when empty/unreachable.
+  Future<String?> searchMcpRegistry(
+    String query, {
+    String base = 'https://registry.modelcontextprotocol.io/v0.1/servers',
+  }) async {
+    final trimmed = query.trim();
+    if (trimmed.isEmpty) return null;
+    final Uri uri;
+    try {
+      uri = Uri.parse(base).replace(queryParameters: {'search': trimmed, 'limit': '8'});
+    } on FormatException {
+      return null;
+    }
+    final reply = await getJson(uri);
+    final value = reply.value;
+    if (reply.status != 200 || value is! Map) return null;
+    final rawServers = value['servers'];
+    if (rawServers is! List || rawServers.isEmpty) return null;
+
+    final out = <Map<String, Object?>>[];
+    for (final item in rawServers) {
+      if (out.length >= 8) break;
+      final Map<Object?, Object?>? server = item is Map && item['server'] is Map
+          ? item['server'] as Map
+          : (item is Map ? item : null);
+      if (server == null) continue;
+      final rawName = server['name'];
+      if (rawName is! String || rawName.trim().isEmpty) continue;
+      final name = _truncateText(rawName.trim(), 120);
+      final rawDesc = server['description'];
+      final description = rawDesc is String ? _truncateText(rawDesc.trim(), 240) : '';
+      final rawVersion = server['version'];
+      final version = rawVersion is String && rawVersion.trim().isNotEmpty
+          ? _truncateText(rawVersion.trim(), 48)
+          : null;
+      final remotes = <String>[];
+      if (server['remotes'] is List) {
+        for (final remote in server['remotes'] as List) {
+          if (remote is Map && remote['url'] is String) {
+            final url = (remote['url'] as String).trim();
+            if (url.isNotEmpty) remotes.add(_truncateText(url, 300));
+          }
+        }
+      }
+      final rawPackages = server['packages'];
+      final hasPackages = rawPackages is List && rawPackages.isNotEmpty;
+      out.add({
+        'name': name,
+        'description': description,
+        'version': ?version,
+        'remotes': remotes,
+        'hasStdioOnly': remotes.isEmpty && hasPackages,
+      });
+    }
+    if (out.isEmpty) return null;
+    return jsonEncode(out);
   }
 
   Future<({String answer, List<String> related, String? source})?> _lookupInstant(String query, String base) async {

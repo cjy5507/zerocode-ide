@@ -8891,6 +8891,163 @@ export async function testPhonePage(browser, ok) {
           }));
       } finally { await phone.close(); }
     });
+
+    await scene(ok, "hands-free liveVoice sends voiceTurn, supports barge-in and stop phrases, and defines 5-locale tool labels", async () => {
+      const endpoint = "/api/assistant";
+      const actions = async (sent, name) => (await sent()).filter((m) => m.path === endpoint && m.body?.action === name);
+      const devices = async (sent, path) => (await sent()).filter((m) => m.method === "DEVICE" && m.path === path);
+
+      // 1. All 4 new tool.name.* keys + assistant.bargeIn + assistant.liveReady exist in all 5 locales.
+      {
+        const phone = await appPhone(browser, { bundle, viewport: { width: 320, height: 640 }, locale: "ko-KR" });
+        try {
+          const i18nMissing = await phone.page.evaluate(() => {
+            const keys = [
+              "tool.name.execute_js", "tool.name.mcp_registry_search",
+              "tool.name.mcp_manage", "tool.name.delegate_to_pc",
+              "assistant.bargeIn", "assistant.liveReady",
+            ];
+            const langs = ["ko", "en", "ja", "zh", "es"];
+            const missing = [];
+            for (const lang of langs) {
+              for (const k of keys) {
+                const v = self.PHONE_I18N.CATALOG[lang]?.[k];
+                if (typeof v !== "string" || !v.trim()) missing.push(`${lang}:${k}`);
+              }
+            }
+            return missing;
+          });
+          ok("all 5 locales define execute_js, mcp_registry_search, mcp_manage, delegate_to_pc, assistant.bargeIn, and assistant.liveReady",
+            i18nMissing.length === 0, JSON.stringify(i18nMissing));
+        } finally { await phone.close(); }
+      }
+
+      // 2. Direct liveVoice: voiceTurn: true send, barge-in while speaking, non-stop multi-word phrase, standalone stop phrase.
+      const directVoice = {
+        direct: true,
+        providers: [{ id: "direct:claude", name: "Claude" }],
+        key: "lv-k1",
+        scope: "lv-s1",
+        agent: "direct:claude",
+        voice: "test",
+        inCall: false,
+        hasCall: false,
+        automation: true,
+      };
+      const phone = await appPhone(browser, { bundle, busy: true, viewport: { width: 320, height: 640 }, locale: "ko-KR", colorScheme: "dark" });
+      const { page, answer, sent } = phone;
+      const talk = page.locator(".work-live-voice");
+      const barge = page.locator('[data-voice-barge="true"]');
+      const refused = () => page.evaluate(() => window.__refused);
+      try {
+        await answer("/api/status", 200, { name: "desk", appProtocol: 1 });
+        await answer("/api/panes", 200, {
+          ...instructList(NOW, [running(12)], { canAnswer: true }),
+          workVersion: 2,
+          mobileAccess: true,
+          assistant: directVoice,
+        });
+
+        await page.locator('.work-nav button[data-tab="assistant"]').click();
+        await answer(endpoint, 200, { ...directVoice, page: null });
+
+        await talk.click();
+        await page.waitForFunction(() => window.__sent.filter((m) => m.path === "listen").length === 1);
+        const liveReadyNote = (await page.locator('.work-private > p[role="status"]').innerText()).trim();
+        const bargeHiddenWhileListening = await barge.isHidden();
+
+        await answer("listen", 200, { text: "오늘 날씨 알려줘" });
+        await page.waitForFunction(() => window.__sent.filter((m) => m.path === "/api/assistant" && m.body?.action === "send").length === 1);
+        const send1 = (await actions(sent, "send"))[0]?.body;
+
+        await answer(endpoint, 200, { ...directVoice, key: "lv-k2" });
+        await answer(endpoint, 200, {
+          ...directVoice,
+          key: "lv-k2",
+          page: {
+            next: 1,
+            status: "idle",
+            skipped: false,
+            live: "",
+            events: [
+              { role: "user", text: "오늘 날씨 알려줘" },
+              { role: "assistant", text: "오늘은 맑고 선선합니다." },
+            ],
+          },
+        });
+
+        await barge.waitFor({ state: "visible" });
+        const bargeBoxDark = await barge.boundingBox();
+        const bargeOverflowDark = await sideways(page);
+        const bargeSmallDark = await smallControls(page);
+        await page.emulateMedia({ colorScheme: "light" });
+        const bargeOverflowLight = await sideways(page);
+        const bargeSmallLight = await smallControls(page);
+        await page.emulateMedia({ colorScheme: "dark" });
+
+        await barge.click();
+        await page.waitForFunction(() => window.__sent.filter((m) => m.method === "DEVICE" && m.path === "cancel").length === 1);
+        await answer("speak", 204, null);
+        await answer("cancel", 200, null);
+        await page.waitForFunction(() => window.__sent.filter((m) => m.path === "listen").length === 2);
+
+        const pressedAfterBarge = await talk.getAttribute("aria-pressed");
+        const bargeHiddenAfterBarge = await barge.isHidden();
+        const cancelCountAfterBarge = (await devices(sent, "cancel")).length;
+        const listenCountAfterBarge = (await devices(sent, "listen")).length;
+
+        // Multi-word sentence containing "멈춰" is NOT a standalone stop phrase and sends normally with voiceTurn: true.
+        await answer("listen", 200, { text: "멈춰 있지 말고 날씨 알려줘" });
+        await page.waitForFunction(() => window.__sent.filter((m) => m.path === "/api/assistant" && m.body?.action === "send").length === 2);
+        const send2 = (await actions(sent, "send"))[1]?.body;
+        await answer(endpoint, 200, { ...directVoice, key: "lv-k3" });
+        await answer(endpoint, 200, {
+          ...directVoice,
+          key: "lv-k3",
+          page: {
+            next: 2,
+            status: "idle",
+            skipped: false,
+            live: "",
+            events: [
+              { role: "user", text: "멈춰 있지 말고 날씨 알려줘" },
+              { role: "assistant", text: "내일도 맑겠습니다." },
+            ],
+          },
+        });
+        await answer("speak", 200, null);
+        await page.waitForFunction(() => window.__sent.filter((m) => m.path === "listen").length === 3);
+
+        // Standalone stop phrase "멈춰" stops liveVoice without sending to /api/assistant.
+        const sendsBeforeStop = (await actions(sent, "send")).length;
+        await answer("listen", 200, { text: "멈춰" });
+        await page.waitForFunction(() => document.querySelector(".work-live-voice")?.getAttribute("aria-pressed") === "false");
+        const sendsAfterStop = (await actions(sent, "send")).length;
+        const bargeHiddenAfterStop = await barge.isHidden();
+
+        ok("direct liveVoice sends voiceTurn: true, shows 320px-safe barge-in button that cancels speak and listens again, and stops cleanly on standalone stop phrase",
+          liveReadyNote === await said(page, "assistant.liveReady") &&
+          bargeHiddenWhileListening &&
+          send1?.action === "send" && send1?.text === "오늘 날씨 알려줘" && send1?.voiceTurn === true &&
+          (bargeBoxDark?.height ?? 0) >= 40 &&
+          !bargeOverflowDark && bargeSmallDark.length === 0 &&
+          !bargeOverflowLight && bargeSmallLight.length === 0 &&
+          pressedAfterBarge === "true" && bargeHiddenAfterBarge &&
+          cancelCountAfterBarge === 1 && listenCountAfterBarge === 2 &&
+          send2?.text === "멈춰 있지 말고 날씨 알려줘" && send2?.voiceTurn === true &&
+          sendsBeforeStop === 2 && sendsAfterStop === 2 &&
+          bargeHiddenAfterStop &&
+          (await refused()).length === 0 &&
+          !phone.faults.length,
+          JSON.stringify({
+            liveReadyNote, bargeHiddenWhileListening, send1, bargeBoxDark,
+            bargeOverflowDark, bargeSmallDark, bargeOverflowLight, bargeSmallLight,
+            pressedAfterBarge, bargeHiddenAfterBarge, cancelCountAfterBarge, listenCountAfterBarge,
+            send2, sendsBeforeStop, sendsAfterStop, bargeHiddenAfterStop,
+            refused: await refused(), faults: phone.faults,
+          }));
+      } finally { await phone.close(); }
+    });
   } finally {
     await rm(bundle, { recursive: true, force: true });
   }

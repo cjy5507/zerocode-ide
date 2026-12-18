@@ -1462,6 +1462,22 @@ body.work-mode:has(:is(.work-detail, .work-private, .work-settings)) .phone-mach
   font: var(--type-heading-16);
   padding-block: var(--space-2);
 }
+.work-voice-barge {
+  flex: none;
+  align-self: flex-start;
+  max-width: 100%;
+  min-width: var(--work-hit);
+  min-height: var(--work-hit);
+  margin-block: var(--space-1);
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-pill);
+  background: var(--work-fill);
+  color: var(--work-on-fill);
+  font: var(--type-heading-14);
+  white-space: normal;
+  overflow-wrap: anywhere;
+  --work-icon: var(--space-4);
+}
 .work-private[data-audio="listening"] .work-orb { color: var(--signal-you-ink); }
 .work-private[data-audio="speaking"] .work-orb { color: var(--signal-ready-ink); }
 .work-private .work-log { display: flex; flex-direction: column; }
@@ -1482,7 +1498,7 @@ body.work-mode:has(:is(.work-detail, .work-private, .work-settings)) .phone-mach
 .work-call-log p { margin-bottom: var(--space-2); }
 .work-ongoing { flex: 1; min-height: 0; display: flex; flex-direction: column; }
 .work-ongoing .work-call-log { max-height: none; flex: 1; font: var(--work-text); }
-.work-ongoing ~ :is(.work-log-wrap, .work-attachment, .work-editor) { display: none; }
+.work-ongoing ~ :is(.work-log-wrap, .work-attachment, .work-editor, .work-voice-barge) { display: none; }
 .work-end { color: var(--signal-halt-ink); }
 .work-return { flex: none; font: var(--type-heading-14); background: var(--work-track); color: var(--ink-chalk); }
 .work-thinking .work-prose { color: var(--ink-mist); }

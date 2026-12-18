@@ -4,6 +4,7 @@ import 'dart:math';
 import 'package:flutter/foundation.dart';
 
 import '../connection.dart' show PhoneException;
+import 'assistant_tools.dart' show ToolInputError, ToolUnavailableError;
 import 'bridge.dart';
 import 'direct_assistant.dart';
 import 'paired_assistant.dart';
@@ -192,12 +193,16 @@ class AppController extends ChangeNotifier {
     required String deviceName,
     Random? random,
     DirectAssistantService? direct,
+    Duration delegatePollInterval = const Duration(milliseconds: 800),
+    Duration delegateTimeout = const Duration(seconds: 60),
   }) : _store = store,
        _readInvite = readInvite,
        _openLink = openLink,
        _deviceName = deviceName,
        _random = random ?? Random.secure(),
-       _direct = direct {
+       _direct = direct,
+       _delegatePollInterval = delegatePollInterval,
+       _delegateTimeout = delegateTimeout {
     // The model's phone tools run on the page's own phone actions: one at a
     // time with the page's, and a dial only to the number a pick returned.
     direct?.device = (action, body) =>
@@ -214,6 +219,8 @@ class AppController extends ChangeNotifier {
   final String _deviceName;
   final Random _random;
   final DirectAssistantService? _direct;
+  final Duration _delegatePollInterval;
+  final Duration _delegateTimeout;
   late final PairedAssistantRouter _pairedAssistant = PairedAssistantRouter(random: _random);
 
   /// The phone's own assistant, when this build has one.
@@ -337,6 +344,7 @@ class AppController extends ChangeNotifier {
   /// The phone's own assistant with no PC, from the start.
   void openStandalone({bool startInSettings = false}) {
     if (_phase is! Start || _direct == null) return;
+    _direct.setPcDelegator(null);
     // There is nothing to choose when the phone has exactly one login.
     final providers = _direct.credentials.keys;
     if (providers.length == 1 && _direct.agent == null) _direct.select(providers.single.id);
@@ -502,6 +510,7 @@ class AppController extends ChangeNotifier {
   void _clearPairedAssistant() {
     final wasBlocking = _pairedAssistant.blocksDirectTools(_direct);
     _pairedAssistant.clear();
+    _direct?.setPcDelegator(null);
     if (wasBlocking != _pairedAssistant.blocksDirectTools(_direct)) _refreshPageOpen();
   }
 
@@ -623,6 +632,11 @@ class AppController extends ChangeNotifier {
         board: value,
         direct: direct,
       );
+      if (compatible && _pairedAssistant.hasPcProviders) {
+        direct.setPcDelegator((agent, task) => _delegateToPc(session, bridgeId, agent, task));
+      } else {
+        direct.setPcDelegator(null);
+      }
       if (wasBlocking != _pairedAssistant.blocksDirectTools(direct)) _refreshPageOpen();
       return (
         status: 200,
@@ -635,6 +649,7 @@ class AppController extends ChangeNotifier {
     // The PC did not answer: drop any cached PC assistant grant and keep the
     // phone's own assistant running alongside the last work board.
     _pairedAssistant.clear();
+    direct.setPcDelegator(null);
     if (wasBlocking != _pairedAssistant.blocksDirectTools(direct)) _refreshPageOpen();
     return (
       status: 200,
@@ -875,10 +890,105 @@ class AppController extends ChangeNotifier {
     _enter(await _erase(token) ? const Start() : const Start(Notice.eraseFailed));
   }
 
+  Future<String> _delegateToPc(int session, int bridgeId, String agent, String task) async {
+    final normalized = agent.trim().toLowerCase();
+    if (normalized != 'claude' && normalized != 'codex' && normalized != 'gemini') {
+      throw ToolInputError('Unknown PC agent "$agent". Choose claude, codex, or gemini.');
+    }
+    if (!_canUsePcAssistant(session, bridgeId)) {
+      throw const ToolUnavailableError('Paired PC is not connected.');
+    }
+    final initialKey = _pairedAssistant.pcKey;
+    if (initialKey == null) {
+      throw const ToolUnavailableError('Paired PC assistant is unavailable.');
+    }
+
+    final selectReply = await _sendPcAssistant(session, bridgeId, {
+      'action': 'select',
+      'key': initialKey,
+      'agent': normalized,
+    });
+    if (selectReply.status != 200 || selectReply.value is! Map) {
+      return 'Could not select PC agent $normalized (status ${selectReply.status}).';
+    }
+    final selectedKey = (selectReply.value as Map)['key'];
+    if (selectedKey is! String || selectedKey.isEmpty) {
+      return 'Paired PC returned an invalid assistant key.';
+    }
+    _pairedAssistant.syncPcKey(selectedKey);
+
+    final sendReply = await _sendPcAssistant(session, bridgeId, {
+      'action': 'send',
+      'key': selectedKey,
+      'text': task,
+    });
+    if (sendReply.status != 200 || sendReply.value is! Map) {
+      return 'PC agent $normalized rejected the task (status ${sendReply.status}).';
+    }
+    var readKey = ((sendReply.value as Map)['key'] as String?) ?? selectedKey;
+    _pairedAssistant.syncPcKey(readKey);
+
+    final deadline = DateTime.now().add(_delegateTimeout);
+    while (DateTime.now().isBefore(deadline)) {
+      await Future<void>.delayed(_delegatePollInterval);
+      if (!_canUsePcAssistant(session, bridgeId)) {
+        return 'Lost connection to the paired PC.';
+      }
+      final readReply = await _sendPcAssistant(session, bridgeId, {
+        'action': 'read',
+        'key': readKey,
+        'after': 0,
+      });
+      if (readReply.status != 200 || readReply.value is! Map) {
+        return 'Failed while reading reply from PC agent $normalized (status ${readReply.status}).';
+      }
+      final body = readReply.value as Map;
+      if (body['key'] case final String updatedKey when updatedKey.isNotEmpty) {
+        readKey = updatedKey;
+        _pairedAssistant.syncPcKey(readKey);
+      }
+      final page = body['page'];
+      if (page is! Map) continue;
+      final status = page['status'];
+      if (status == 'idle') {
+        String? replyText;
+        final events = page['events'];
+        if (events is List) {
+          for (var i = events.length - 1; i >= 0; i--) {
+            final ev = events[i];
+            if (ev is Map && ev['role'] == 'assistant' && ev['text'] is String) {
+              final trimmed = (ev['text'] as String).trim();
+              if (trimmed.isNotEmpty) {
+                replyText = trimmed;
+                break;
+              }
+            }
+          }
+        }
+        if (replyText == null && page['live'] is String) {
+          final liveTrimmed = (page['live'] as String).trim();
+          if (liveTrimmed.isNotEmpty) replyText = liveTrimmed;
+        }
+        if (replyText == null) return 'The PC agent finished without a text reply.';
+        return replyText.length > 6000 ? replyText.substring(0, 6000) : replyText;
+      }
+      if (status == 'asking') {
+        return 'The PC agent is waiting for tool approval in the IDE/Work tab.';
+      }
+      if (status == 'failed' || status == 'ended') {
+        final failure = page['failure'];
+        final detail = failure is String && failure.isNotEmpty ? ' ($failure)' : '';
+        return 'The PC agent failed to complete the task$detail.';
+      }
+    }
+    return 'The PC agent is still working (timed out after 60s); check the IDE/Work tab for progress.';
+  }
+
   void _clearBoard() {
     _boardRead++;
     _lastBoard = null;
     _pairedAssistant.clear();
+    _direct?.setPcDelegator(null);
     _direct?.select(null);
   }
 

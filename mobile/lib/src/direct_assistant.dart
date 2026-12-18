@@ -1059,6 +1059,9 @@ class _AnthropicReader implements _Reader {
 /// its row, its checked arguments and the card it showed.
 typedef PendingAction = ({String actionId, ToolCall call, ToolSpec spec, Map<String, dynamic> args, ToolCard card});
 
+/// Delegates a task to a paired ZeroCode PC IDE agent (`claude`, `codex`, or `gemini`).
+typedef PcDelegator = Future<String> Function(String agent, String task);
+
 /// The phone's own assistant, spoken to through the page's `/api/assistant`
 /// protocol exactly as the PC's is: `select`, `send` with a single-use key,
 /// and `read` pages of the conversation. A direct binding adds `waitMs` to a
@@ -1142,6 +1145,8 @@ class DirectAssistantService extends ChangeNotifier {
   ImapAccountConfig? _imapConfig;
   String? _imapPassword;
   final Set<String> _sessionAllowedMcp = <String>{};
+  PcDelegator? _pcDelegator;
+  bool _voiceTurn = false;
   String _memorySummary = '';
   String _skillIndex = '';
   List<AssistantSkill> _cachedSkills = const [];
@@ -1252,6 +1257,23 @@ class DirectAssistantService extends ChangeNotifier {
     return out;
   }
 
+  /// Wires or clears the paired PC agent delegator (`delegate_to_pc`).
+  void setPcDelegator(PcDelegator? delegator) {
+    final had = _pcDelegator != null;
+    _pcDelegator = delegator;
+    if (delegator == null) {
+      _sessionAllowedMcp.remove('delegate_to_pc');
+    }
+    if (had != (delegator != null)) {
+      notifyListeners();
+    }
+  }
+
+  void _notifyMcpChanged({bool clearSessionAllow = false}) {
+    if (clearSessionAllow) _sessionAllowedMcp.clear();
+    notifyListeners();
+  }
+
   /// What decides the tools of this conversation now.
   ToolSession get tools => ToolSession(
     platform: _phone.platform,
@@ -1261,6 +1283,7 @@ class DirectAssistantService extends ChangeNotifier {
     enabled: _book.tools,
     automation: _book.automation,
     mcpTools: _mcpToolSpecs(),
+    pcAvailable: _pcDelegator != null,
   );
 
   Future<void> load() async {
@@ -1727,7 +1750,8 @@ class DirectAssistantService extends ChangeNotifier {
       case 'setOptions':
         return _setOptions(body);
       case 'send':
-        return _send(body);
+        final voiceTurn = body['voiceTurn'] == true;
+        return _send(body, voiceTurn: voiceTurn);
       case 'confirmTool' || 'cancelTool':
         return _decide(body, confirm: action == 'confirmTool');
       case 'cancel':
@@ -2609,6 +2633,7 @@ class DirectAssistantService extends ChangeNotifier {
 
   void _stopRun() {
     _run++;
+    _voiceTurn = false;
     _clearStorage();
     _invalidateAppAccess();
     _abort?.cancel();
@@ -2623,10 +2648,12 @@ class DirectAssistantService extends ChangeNotifier {
   }
 
   static final _control = RegExp(r'[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]');
+  static const _voiceTurnSuffix =
+      '\n\n[Voice reply mode: the person is listening aloud. Reply in 1 to 3 short plain sentences with no markdown, bullet lists, tables, or raw URLs.]';
 
   static bool _isJpeg(String photo) => isValidJpegBase64(photo);
 
-  Future<Reply> _send(Map<String, dynamic> body) async {
+  Future<Reply> _send(Map<String, dynamic> body, {bool voiceTurn = false}) async {
     final provider = _agent;
     if (provider == null || !_credentials.containsKey(provider)) return _refuse('assistant-unavailable');
     if (_status == 'working') return _refuse('assistant-busy');
@@ -2668,6 +2695,7 @@ class DirectAssistantService extends ChangeNotifier {
     _history.add(ChatTurn.user(words, photo: photo as String?));
     _status = 'working';
     _steps = 0;
+    _voiceTurn = voiceTurn;
     _bump();
     _persist();
     final run = ++_run;
@@ -2723,7 +2751,7 @@ class DirectAssistantService extends ChangeNotifier {
             'kind': 'clarify',
             'options': pending.card.data! as List<String>,
           },
-          if (pending.spec.wire.startsWith('mcp_')) 'allowAlways': true,
+          if (pending.spec.wire.startsWith('mcp_') || pending.spec.wire == 'delegate_to_pc') 'allowAlways': true,
         },
     });
   }
@@ -2764,7 +2792,9 @@ class DirectAssistantService extends ChangeNotifier {
       }());
       return _ok(null);
     }
-    if (confirm && pending.spec.wire.startsWith('mcp_') && body['mode'] == 'always') {
+    if (confirm &&
+        (pending.spec.wire.startsWith('mcp_') || pending.spec.wire == 'delegate_to_pc') &&
+        body['mode'] == 'always') {
       _sessionAllowedMcp.add(pending.spec.wire);
     }
     // One use: a second press, or a replay of this one, finds nothing.
@@ -2815,6 +2845,19 @@ class DirectAssistantService extends ChangeNotifier {
     return credential.copyWith(model: model, effort: clearEffort ? 'auto' : null);
   }
 
+  List<ChatTurn> _turnsForRequest() {
+    final copy = List<ChatTurn>.of(_history);
+    if (!_voiceTurn) return copy;
+    for (var i = copy.length - 1; i >= 0; i--) {
+      final turn = copy[i];
+      if (turn.role == 'user') {
+        copy[i] = ChatTurn.user('${turn.text}$_voiceTurnSuffix', photo: turn.photo);
+        break;
+      }
+    }
+    return copy;
+  }
+
   Future<LlmReply> _ask(int run, DirectProvider provider, {bool refreshed = false}) async {
     final epoch = _authEpoch[provider] ?? 0;
     final credential = await _usable(provider, force: refreshed);
@@ -2826,7 +2869,7 @@ class DirectAssistantService extends ChangeNotifier {
       return await _client.complete(
         credential: _resolvedCredential(credential),
         system: _systemFor(offered),
-        turns: List.of(_history),
+        turns: _turnsForRequest(),
         tools: offered,
         onText: (text) {
           if (run != _run) return;
@@ -2854,6 +2897,7 @@ class DirectAssistantService extends ChangeNotifier {
     final provider = _agent;
     if (provider == null || run != _run) return;
     if (_steps++ >= maxSteps) {
+      _voiceTurn = false;
       _status = 'idle';
       _bump();
       _persist();
@@ -2869,7 +2913,7 @@ class DirectAssistantService extends ChangeNotifier {
       _failure = switch (error) {
         OAuthError(:final code) when const {'invalid_grant', 'retired', 'denied', 'no-client'}.contains(code) => 'auth',
         LlmError(status: 401) || LlmError(reason: 'signed-out') || OAuthError(status: 401) => 'auth',
-        LlmError(status: 429) || OAuthError(status: 429) || OAuthError(code: 'cooling') => 'rate',
+        LlmError(status: 429) || LlmError(status: 429) || OAuthError(status: 429) || OAuthError(code: 'cooling') => 'rate',
         LlmError(reason: 'network') || OAuthError(code: 'network' || 'timeout') => 'network',
         LlmError(status: 403, :final detail) when _agent == DirectProvider.googleGemini && (detail ?? '').contains('disabled in this account') => 'disabled',
         LlmError(:final status, :final detail) when status > 0 => 'http:$status${detail == null ? '' : '|$detail'}',
@@ -2878,6 +2922,7 @@ class DirectAssistantService extends ChangeNotifier {
       };
       if (_live.trim().isNotEmpty) _log.add({'role': 'assistant', 'text': _live.trim(), 'at': _now});
       _live = '';
+      _voiceTurn = false;
       _status = 'failed';
       _bump();
       _persist();
@@ -2895,6 +2940,7 @@ class DirectAssistantService extends ChangeNotifier {
     _results = [];
     if (_queue.isEmpty || !reply.runTools) {
       _closeTools('Not run: the reply was cut short.');
+      _voiceTurn = false;
       _status = 'idle';
       _bump();
       _persist();
@@ -2936,7 +2982,9 @@ class DirectAssistantService extends ChangeNotifier {
       String? refusal;
       try {
         (spec, args) = _check(call);
-        final allowAlwaysMcp = spec.wire.startsWith('mcp_') && _sessionAllowedMcp.contains(spec.wire);
+        final allowAlwaysMcp =
+            (spec.wire.startsWith('mcp_') || spec.wire == 'delegate_to_pc') &&
+            _sessionAllowedMcp.contains(spec.wire);
         if (spec.wire == 'clarify') {
           _tool = spec.wire;
           _bump();
@@ -3163,5 +3211,180 @@ class _Runtime implements ToolRuntime {
     } on McpError catch (error) {
       throw ToolUnavailableError('MCP tool failed (${error.code}).');
     }
+  }
+
+  @override
+  Future<String> mcpManage({
+    required String action,
+    String? name,
+    String? url,
+    bool allowLanHttp = false,
+  }) async {
+    if (!allowed) throw const ToolUnavailableError();
+    if (action == 'status') {
+      final enabledMcpCount = _service._mcpServers.where((s) => s.enabled).length;
+      final activeMcpToolCount = _service._mcpServers
+          .where((s) => s.enabled)
+          .fold<int>(0, (sum, s) => sum + s.tools.length);
+      return jsonEncode({
+        'mcpCount': enabledMcpCount,
+        'mcpToolCount': activeMcpToolCount,
+        'servers': [
+          for (final s in _service._mcpServers)
+            {
+              'id': s.id,
+              'name': s.name,
+              'url': s.url,
+              'enabled': s.enabled,
+              'tools': [for (final t in s.tools) t.name],
+            },
+        ],
+      });
+    }
+
+    if (action == 'install') {
+      if (url == null || url.isEmpty) {
+        throw const ToolInputError('url is required for install.');
+      }
+      final String normalized;
+      try {
+        normalized = normalizeMcpUrl(url, allowLanHttp: allowLanHttp, hasAuth: false);
+      } on McpError catch (error) {
+        throw ToolInputError('Invalid or disallowed MCP URL (${error.code}).');
+      }
+      final List<McpToolSpec> discovered;
+      try {
+        discovered = await _service._mcpClient.discover(normalized);
+      } on McpError catch (error) {
+        throw ToolUnavailableError('MCP discovery failed (${error.code}).');
+      }
+      if (!allowed) throw const ToolUnavailableError();
+
+      final existing = _service._mcpServers.where((s) => s.url == normalized).firstOrNull;
+      final serverId = existing?.id ?? 'mcp_${_service._token()}';
+      final rawName = (name ?? '').replaceAll(DirectAssistantService._control, ' ').trim();
+      final cleanName = rawName.isNotEmpty
+          ? (rawName.length <= 64 ? rawName : rawName.substring(0, 64))
+          : (existing?.name ?? Uri.parse(normalized).host);
+
+      final profile = McpServerProfile(
+        id: serverId,
+        name: cleanName,
+        url: normalized,
+        enabled: true,
+        allowLanHttp: allowLanHttp,
+        tools: List<McpToolSpec>.unmodifiable(discovered),
+        hasAuth: existing?.hasAuth ?? false,
+      );
+      final next = <McpServerProfile>[
+        for (final s in _service._mcpServers)
+          if (s.id == serverId) profile else s,
+        if (existing == null) profile,
+      ];
+      if (next.length > 16) {
+        throw const ToolUnavailableError('Too many MCP servers configured (maximum 16).');
+      }
+      await _service._mcpStore.save(next);
+      _service._mcpServers = next;
+      _service._notifyMcpChanged(clearSessionAllow: true);
+      return jsonEncode({
+        'ok': true,
+        'action': 'install',
+        'server': {
+          'id': profile.id,
+          'name': profile.name,
+          'url': profile.url,
+          'enabled': profile.enabled,
+          'tools': [for (final t in profile.tools) t.name],
+        },
+      });
+    }
+
+    final needle = name?.trim() ?? '';
+    if (needle.isEmpty) throw ToolInputError('name is required for $action.');
+    final idx = _service._mcpServers.indexWhere(
+      (s) => s.id == needle || s.name.toLowerCase() == needle.toLowerCase(),
+    );
+    if (idx < 0) {
+      throw ToolInputError('No configured MCP server matched "$needle".');
+    }
+    final existing = _service._mcpServers[idx];
+
+    switch (action) {
+      case 'enable':
+      case 'disable':
+        final nextEnabled = action == 'enable';
+        final updated = existing.copyWith(enabled: nextEnabled);
+        final next = [..._service._mcpServers]..[idx] = updated;
+        await _service._mcpStore.save(next);
+        _service._mcpServers = next;
+        _service._notifyMcpChanged(clearSessionAllow: !nextEnabled);
+        return jsonEncode({
+          'ok': true,
+          'action': action,
+          'server': {
+            'id': updated.id,
+            'name': updated.name,
+            'enabled': updated.enabled,
+            'tools': [for (final t in updated.tools) t.name],
+          },
+        });
+
+      case 'refresh':
+        final token = await _service._mcpStore.readAuth(existing.id);
+        final List<McpToolSpec> discovered;
+        try {
+          normalizeMcpUrl(existing.url, allowLanHttp: existing.allowLanHttp, hasAuth: token != null);
+          discovered = await _service._mcpClient.discover(existing.url, authToken: token);
+        } on McpError catch (error) {
+          throw ToolUnavailableError('MCP refresh failed (${error.code}).');
+        }
+        if (!allowed) throw const ToolUnavailableError();
+        final currentIdx = _service._mcpServers.indexWhere((s) => s.id == existing.id);
+        if (currentIdx < 0) throw ToolInputError('MCP server "${existing.name}" was removed.');
+        final updated = _service._mcpServers[currentIdx].copyWith(
+          tools: List<McpToolSpec>.unmodifiable(discovered),
+          hasAuth: token != null,
+        );
+        final next = [..._service._mcpServers]..[currentIdx] = updated;
+        await _service._mcpStore.save(next);
+        _service._mcpServers = next;
+        _service._notifyMcpChanged();
+        return jsonEncode({
+          'ok': true,
+          'action': 'refresh',
+          'server': {
+            'id': updated.id,
+            'name': updated.name,
+            'enabled': updated.enabled,
+            'tools': [for (final t in updated.tools) t.name],
+          },
+        });
+
+      case 'remove':
+        final next = _service._mcpServers.where((s) => s.id != existing.id).toList();
+        await _service._mcpStore.deleteServer(existing.id);
+        _service._mcpServers = next;
+        _service._notifyMcpChanged(clearSessionAllow: true);
+        return jsonEncode({
+          'ok': true,
+          'action': 'remove',
+          'id': existing.id,
+          'name': existing.name,
+        });
+
+      default:
+        throw ToolInputError('Unknown mcp_manage action: $action.');
+    }
+  }
+
+  @override
+  Future<String> delegateToPc(String agent, String task) async {
+    if (!allowed) throw const ToolUnavailableError();
+    final delegator = _service._pcDelegator;
+    if (delegator == null) {
+      throw const ToolUnavailableError('No paired PC agent is currently available.');
+    }
+    return delegator(agent, task);
   }
 }

@@ -40,6 +40,20 @@ self.phoneAssistant = function phoneAssistant(context) {
     contact: ["assistant.dial", "call", pickContact],
     ...attachments,
   };
+  const LIVE_STOP_PHRASES = new Set([
+    "멈춰", "그만", "종료", "취소", "보이스 종료", "음성 종료",
+    "stop", "cancel", "goodbye", "end voice",
+    "止めて", "やめて", "終了",
+    "停止", "结束",
+    "parar", "detener",
+  ]);
+  const isLiveStopPhrase = (words) => {
+    const norm = String(words || "")
+      .trim()
+      .toLowerCase()
+      .replace(/^[.!?,~。！？\s]+|[.!?,~。！？\s]+$/g, "");
+    return LIVE_STOP_PHRASES.has(norm);
+  };
   // A deleted conversation can come back this long.
   const UNDO_MS = 5000;
   // Manual actions still go through the OS picker and never send a draft.
@@ -66,6 +80,7 @@ self.phoneAssistant = function phoneAssistant(context) {
   let drawn = new WeakMap();
   let note;
   let caption;
+  let barge;
   let send;
   let mic;
   let talk;
@@ -241,7 +256,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     storageNode = null;
     syncSheetStorage = null;
     appSheet = null;
-    root = log = sticky = note = caption = editor = send = mic = talk = callView = optionsPill = accessBanner = ideHint = skillBar = hubBtn = title = attachment = null;
+    root = log = sticky = note = caption = barge = editor = send = mic = talk = callView = optionsPill = accessBanner = ideHint = skillBar = hubBtn = title = attachment = null;
     skillDismissed = false;
     pickedSkill = "";
   }
@@ -849,7 +864,12 @@ self.phoneAssistant = function phoneAssistant(context) {
     note.setAttribute("role", "status");
     caption = node("p", "work-caption");
     caption.hidden = true;
-    root.append(accessBanner, callView, node("div", "work-log-wrap", log, sticky.down), caption, note);
+    barge = device ? button("work-voice-barge", t("assistant.bargeIn"), bargeIn, "mic") : null;
+    if (barge) {
+      barge.dataset.voiceBarge = "true";
+      barge.hidden = true;
+    }
+    root.append(accessBanner, callView, node("div", "work-log-wrap", log, sticky.down), caption, ...(barge ? [barge] : []), note);
     if (!chosen()) {
       editor = send = mic = talk = null;
       const available = !!binding?.providers?.length;
@@ -3539,12 +3559,13 @@ self.phoneAssistant = function phoneAssistant(context) {
         mic.hidden = liveVoice;
       }
       talk.disabled = !liveVoice && (!ready() || busy || waiting || active);
+      if (barge) barge.hidden = !(liveVoice && spoken === "speaking");
     }
     if (problem) {
       note.textContent = problem;
       note.hidden = false;
     } else say(failure || (isPairedIde() && pcOffline ? "assistant.unavailable"
-      : liveVoice ? "assistant.liveOn" : listening ? "assistant.listening" : pending ? "instruct.sending"
+      : liveVoice ? "assistant.liveReady" : listening ? "assistant.listening" : pending ? "instruct.sending"
       : checking === "call" ? "call.starting" : ""));
     const switchBtn = ideHint?.querySelector("[data-switch-phone]");
     if (switchBtn) switchBtn.disabled = pending || !!binding?.inCall;
@@ -3581,7 +3602,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     void read();
   }
 
-  async function post(words) {
+  async function post(words, options = {}) {
     if (pending || waiting || !ready() || !words || issue(words, binding?.maxTextBytes)) return;
     const start = generation;
     pending = true;
@@ -3590,7 +3611,11 @@ self.phoneAssistant = function phoneAssistant(context) {
     clearStorage(true);
     paintInput();
     const { status, value } = await request(endpoint, {
-      action: "send", key: binding.key, text: words, ...(photo ? { photo: photo.data } : {}),
+      action: "send",
+      key: binding.key,
+      text: words,
+      ...(photo ? { photo: photo.data } : {}),
+      ...(options.voiceTurn === true && binding?.direct ? { voiceTurn: true } : {}),
     });
     if (start !== generation) return;
     pending = false;
@@ -3880,6 +3905,20 @@ self.phoneAssistant = function phoneAssistant(context) {
     void hear();
   }
 
+  async function bargeIn() {
+    if (!liveVoice || spoken !== "speaking" || !device || !canTalk()) return;
+    const run = ++audio;
+    queue = [];
+    spoken = false;
+    reply = null;
+    paintInput();
+    const cancel = device("cancel");
+    stopping = cancel;
+    await cancel;
+    if (run !== audio || !liveVoice || !visible || !canTalk() || pending || waiting) return;
+    void hear();
+  }
+
   function clearCaption() {
     if (!caption || caption.hidden) return;
     caption.textContent = "";
@@ -3916,8 +3955,13 @@ self.phoneAssistant = function phoneAssistant(context) {
       paintInput();
       return;
     }
+    if (isLiveStopPhrase(words)) {
+      stopAudio();
+      paintInput();
+      return;
+    }
     spoken = "reply";
-    void post(words);
+    void post(words, { voiceTurn: true });
   }
 
   async function dictate() {

@@ -3,7 +3,7 @@ import 'dart:convert';
 import 'dart:ui' show PlatformDispatcher;
 
 import 'package:device_calendar_plus/device_calendar_plus.dart';
-import 'package:flutter/foundation.dart' show visibleForTesting;
+import 'package:flutter/foundation.dart' show TargetPlatform, defaultTargetPlatform, visibleForTesting;
 import 'package:flutter/services.dart' show HapticFeedback;
 import 'package:flutter_image_compress/flutter_image_compress.dart';
 import 'package:flutter_native_contact_picker/flutter_native_contact_picker.dart';
@@ -91,6 +91,7 @@ class _Dictation {
           partialResults: true,
           cancelOnError: true,
           listenFor: maxUtterance,
+          pauseFor: const Duration(milliseconds: 2200),
         ),
       );
       return await request.future.timeout(
@@ -234,6 +235,19 @@ class DeviceActions {
   Future<void> _setUp(FlutterTts speaker, String language) async {
     try {
       await speaker.awaitSpeakCompletion(true);
+      if (defaultTargetPlatform == TargetPlatform.iOS) {
+        try {
+          await speaker.setIosAudioCategory(
+            IosTextToSpeechAudioCategory.playAndRecord,
+            [
+              IosTextToSpeechAudioCategoryOptions.defaultToSpeaker,
+              IosTextToSpeechAudioCategoryOptions.allowBluetooth,
+              IosTextToSpeechAudioCategoryOptions.allowBluetoothA2DP,
+            ],
+            IosTextToSpeechAudioMode.spokenAudio,
+          );
+        } catch (_) {}
+      }
       await speaker.setLanguage(language);
       _voice = language;
     } finally {

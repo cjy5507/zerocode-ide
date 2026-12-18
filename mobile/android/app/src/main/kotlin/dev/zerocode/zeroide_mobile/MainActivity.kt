@@ -27,6 +27,10 @@ import android.system.Os
 import android.system.OsConstants
 import android.util.Base64
 import android.view.WindowManager
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebView
+import android.webkit.WebViewClient
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
@@ -161,6 +165,7 @@ class MainActivity : FlutterActivity() {
                         sharedInputStore.discard()
                         result.success(null)
                     }
+                    "executeJs" -> executeJs(call.arguments, result)
                     "scheduleAlert" -> result.success("refused")
                     "listReminders" -> result.success(null)
                     "createReminder" -> result.success(false)
@@ -1008,6 +1013,207 @@ class MainActivity : FlutterActivity() {
                 }
             }
             return totalBytes
+        }
+    }
+
+    private fun executeJs(rawArgs: Any?, result: MethodChannel.Result) {
+        val args = rawArgs as? Map<*, *>
+        val code = args?.get("code") as? String
+        if (code == null || code.trim().isEmpty() || code.length > 16_000) {
+            result.success(
+                mapOf(
+                    "ok" to false,
+                    "output" to "",
+                    "result" to null,
+                    "error" to "Invalid code.",
+                ),
+            )
+            return
+        }
+        val rawInput = args["input"]
+        val input = when (rawInput) {
+            null -> null
+            is String -> if (rawInput.length <= 32_000) rawInput else null
+            else -> null
+        }
+        if (rawInput != null && input == null) {
+            result.success(
+                mapOf(
+                    "ok" to false,
+                    "output" to "",
+                    "result" to null,
+                    "error" to "Invalid input.",
+                ),
+            )
+            return
+        }
+
+        val executeRunnable = Runnable {
+            val webView = try {
+                WebView(applicationContext)
+            } catch (_: Throwable) {
+                result.success(
+                    mapOf(
+                        "ok" to false,
+                        "output" to "",
+                        "result" to null,
+                        "error" to "WebView unavailable.",
+                    ),
+                )
+                return@Runnable
+            }
+
+            webView.settings.apply {
+                javaScriptEnabled = true
+                allowFileAccess = false
+                allowContentAccess = false
+                blockNetworkLoads = true
+                domStorageEnabled = false
+                databaseEnabled = false
+                javaScriptCanOpenWindowsAutomatically = false
+                setSupportMultipleWindows(false)
+            }
+
+            val replied = AtomicBoolean(false)
+            val evaluated = AtomicBoolean(false)
+            lateinit var timeoutRunnable: Runnable
+
+            fun cleanupAndReply(payload: Map<String, Any?>) {
+                if (!replied.compareAndSet(false, true)) return
+                mainHandler.removeCallbacks(timeoutRunnable)
+                try {
+                    webView.stopLoading()
+                    webView.webViewClient = WebViewClient()
+                    webView.destroy()
+                } catch (_: Throwable) {
+                }
+                result.success(payload)
+            }
+
+            timeoutRunnable = Runnable {
+                cleanupAndReply(
+                    mapOf(
+                        "ok" to false,
+                        "output" to "",
+                        "result" to null,
+                        "error" to "Execution timed out after 3 seconds.",
+                    ),
+                )
+            }
+            mainHandler.postDelayed(timeoutRunnable, 3_000L)
+
+            val codeJson = org.json.JSONObject.quote(code)
+            val inputJson = if (!input.isNullOrEmpty()) org.json.JSONObject.quote(input) else "null"
+            val wrappedScript = """
+                (function() {
+                  var __logs = [];
+                  var __logBytes = 0;
+                  var __truncated = false;
+                  function __emit() {
+                    if (__truncated || __logs.length >= 200) { __truncated = true; return; }
+                    var parts = [];
+                    for (var i = 0; i < arguments.length; i++) {
+                      var a = arguments[i];
+                      if (typeof a === 'object' && a !== null) {
+                        try { parts.push(JSON.stringify(a)); } catch (_) { parts.push(String(a)); }
+                      } else {
+                        parts.push(String(a));
+                      }
+                    }
+                    var line = parts.join(' ');
+                    var sep = __logs.length > 0 ? 1 : 0;
+                    if (__logBytes + sep + line.length > 16384) {
+                      var remain = Math.max(0, 16384 - __logBytes - sep);
+                      if (remain > 0) __logs.push(line.slice(0, remain));
+                      __truncated = true;
+                      return;
+                    }
+                    __logBytes += sep + line.length;
+                    __logs.push(line);
+                  }
+                  var print = __emit;
+                  var console = { log: __emit, warn: __emit, error: __emit, info: __emit };
+                  var INPUT;
+                  var __rawIn = $inputJson;
+                  if (typeof __rawIn === 'string' && __rawIn.length > 0) {
+                    try { INPUT = JSON.parse(__rawIn); } catch (_) { INPUT = __rawIn; }
+                  }
+                  try {
+                    var __fn = new Function('INPUT', 'print', 'console', $codeJson);
+                    var __res = __fn(INPUT, print, console);
+                    var __resStr = null;
+                    if (__res !== undefined) {
+                      if (typeof __res === 'string') {
+                        __resStr = __res;
+                      } else if (typeof __res === 'object' && __res !== null) {
+                        try { __resStr = JSON.stringify(__res); } catch (_) { __resStr = String(__res); }
+                      } else {
+                        __resStr = String(__res);
+                      }
+                      if (__resStr.length > 16384) __resStr = __resStr.slice(0, 16384);
+                    }
+                    return JSON.stringify({ ok: true, output: __logs.join('\n'), result: __resStr, error: null });
+                  } catch (err) {
+                    var msg = (err && err.message) ? ((err.name ? err.name + ': ' : '') + err.message) : String(err);
+                    if (msg.length > 2000) msg = msg.slice(0, 2000);
+                    return JSON.stringify({ ok: false, output: __logs.join('\n'), result: null, error: msg });
+                  }
+                })();
+            """.trimIndent()
+
+            webView.webViewClient = object : WebViewClient() {
+                override fun shouldOverrideUrlLoading(
+                    view: WebView?,
+                    request: WebResourceRequest?,
+                ): Boolean = true
+
+                override fun shouldInterceptRequest(
+                    view: WebView?,
+                    request: WebResourceRequest?,
+                ): WebResourceResponse? = WebResourceResponse("text/plain", "utf-8", null)
+
+                override fun onPageFinished(view: WebView?, url: String?) {
+                    if (replied.get() || !evaluated.compareAndSet(false, true)) return
+                    webView.evaluateJavascript(wrappedScript) { raw ->
+                        if (replied.get()) return@evaluateJavascript
+                        val payload = parseJsEvalResult(raw)
+                        cleanupAndReply(payload)
+                    }
+                }
+            }
+            webView.loadUrl("about:blank")
+        }
+
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            executeRunnable.run()
+        } else {
+            mainHandler.post(executeRunnable)
+        }
+    }
+
+    private fun parseJsEvalResult(raw: String?): Map<String, Any?> {
+        if (raw == null || raw == "null") {
+            return mapOf("ok" to false, "output" to "", "result" to null, "error" to "JavaScript returned no result.")
+        }
+        return try {
+            val decoded = org.json.JSONTokener(raw).nextValue()
+            val json = when (decoded) {
+                is String -> org.json.JSONObject(decoded)
+                is org.json.JSONObject -> decoded
+                else -> null
+            } ?: return mapOf(
+                "ok" to false,
+                "output" to "",
+                "result" to null,
+                "error" to "Malformed JavaScript response.",
+            )
+            val ok = json.optBoolean("ok", false)
+            val output = json.optString("output", "").take(16_384)
+            val resVal = if (json.isNull("result")) null else json.optString("result", "").take(16_384)
+            val errVal = if (json.isNull("error")) null else json.optString("error", "").take(16_384)
+            mapOf("ok" to ok, "output" to output, "result" to resVal, "error" to errVal)
+        } catch (_: Throwable) {
+            mapOf("ok" to false, "output" to "", "result" to null, "error" to "Failed to parse JavaScript result.")
         }
     }
 }

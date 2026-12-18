@@ -107,7 +107,7 @@ void main() {
     test('every row is whole: one wire name, a tier, its label in five languages, a schema, and no other tool named', () {
       final wires = [for (final spec in assistantTools) spec.wire];
       expect(wires.toSet(), hasLength(wires.length));
-      expect(wires, hasLength(42));
+      expect(wires, hasLength(46));
       expect(wires, isNot(contains('pc_work_status')));
       expect(wires, isNot(contains('pc_task_create')));
       for (final spec in assistantTools) {
@@ -132,7 +132,7 @@ void main() {
         final properties = schema['properties'] as Map<String, dynamic>;
         expect((schema['required'] as List).every(properties.containsKey), isTrue, reason: spec.wire);
         for (final property in properties.values) {
-          expect(const ['string', 'integer'], contains(property['type']));
+          expect(const ['string', 'integer', 'boolean'], contains(property['type']));
           expect(property['description'], isNotEmpty);
         }
         // A card stands before every tier 3 tool and every tier 2 one with

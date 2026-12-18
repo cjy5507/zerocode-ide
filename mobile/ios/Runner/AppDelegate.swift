@@ -6,6 +6,7 @@ import CoreLocation
 import EventKit
 import Flutter
 import ImageIO
+import JavaScriptCore
 import Photos
 import Speech
 import UIKit
@@ -155,6 +156,8 @@ final class AssistantNative {
     label: "dev.zerocode.mobile.storageOverview", qos: .utility)
   private let contactsQueue = DispatchQueue(
     label: "dev.zerocode.mobile.contactsSearch", qos: .utility)
+  private let jsQueue = DispatchQueue(
+    label: "dev.zerocode.mobile.jsSandbox", qos: .utility, attributes: .concurrent)
   private var isRequestingPermissions = false
   private var locationRequester: LocationPermissionRequester?
 
@@ -186,6 +189,7 @@ final class AssistantNative {
         StagedAppInputStore.shared.discard()
       }
       result(nil)
+    case "executeJs": executeJs(args, result: result)
     default: result(FlutterMethodNotImplemented)
     }
   }
@@ -851,6 +855,180 @@ final class AssistantNative {
         return
       }
       DispatchQueue.main.async { result(matches) }
+    }
+  }
+
+  private static func truncateUtf8(_ text: String, maxBytes: Int) -> String {
+    guard text.utf8.count > maxBytes else { return text }
+    var end = text.startIndex
+    var count = 0
+    for idx in text.indices {
+      let next = text.index(after: idx)
+      let bytes = text[idx..<next].utf8.count
+      if count + bytes > maxBytes { break }
+      count += bytes
+      end = next
+    }
+    return String(text[..<end])
+  }
+
+  private func executeJs(_ args: [String: Any], result: @escaping FlutterResult) {
+    guard let code = args["code"] as? String,
+      !code.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+      code.count <= 16_000
+    else {
+      result([
+        "ok": false,
+        "output": "",
+        "result": NSNull(),
+        "error": "Invalid code.",
+      ])
+      return
+    }
+    let rawInput = args["input"]
+    let inputString: String?
+    if rawInput == nil || rawInput is NSNull {
+      inputString = nil
+    } else if let text = rawInput as? String, text.count <= 32_000 {
+      inputString = text
+    } else {
+      result([
+        "ok": false,
+        "output": "",
+        "result": NSNull(),
+        "error": "Invalid input.",
+      ])
+      return
+    }
+
+    let lock = NSLock()
+    var replied = false
+    var timeoutWork: DispatchWorkItem?
+    func replyOnce(_ ok: Bool, _ output: String, _ jsResult: String?, _ error: String?) {
+      lock.lock()
+      if replied {
+        lock.unlock()
+        return
+      }
+      replied = true
+      let work = timeoutWork
+      timeoutWork = nil
+      lock.unlock()
+      work?.cancel()
+      let payload: [String: Any] = [
+        "ok": ok,
+        "output": Self.truncateUtf8(output, maxBytes: 16_384),
+        "result": jsResult.map { Self.truncateUtf8($0, maxBytes: 16_384) } ?? NSNull(),
+        "error": error.map { Self.truncateUtf8($0, maxBytes: 16_384) } ?? NSNull(),
+      ]
+      DispatchQueue.main.async {
+        result(payload)
+      }
+    }
+
+    let work = DispatchWorkItem {
+      replyOnce(false, "", nil, "Execution timed out after 3 seconds.")
+    }
+    lock.lock()
+    timeoutWork = work
+    lock.unlock()
+    DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 3.0, execute: work)
+
+    jsQueue.async {
+      guard let context = JSContext() else {
+        replyOnce(false, "", nil, "JavaScript context unavailable.")
+        return
+      }
+      var outputLines: [String] = []
+      var outputBytes = 0
+      var outputTruncated = false
+      let maxOutputBytes = 16_384
+      let maxOutputLines = 200
+
+      let emit: @convention(block) (String) -> Void = { line in
+        if outputTruncated || outputLines.count >= maxOutputLines {
+          outputTruncated = true
+          return
+        }
+        let separator = outputLines.isEmpty ? 0 : 1
+        let lineBytes = line.utf8.count
+        if outputBytes + separator + lineBytes > maxOutputBytes {
+          let budget = max(0, maxOutputBytes - outputBytes - separator)
+          if budget > 0 {
+            let clipped = Self.truncateUtf8(line, maxBytes: budget)
+            outputLines.append(clipped)
+            outputBytes += separator + clipped.utf8.count
+          }
+          outputTruncated = true
+          return
+        }
+        outputBytes += separator + lineBytes
+        outputLines.append(line)
+      }
+
+      var unhandledError: String?
+      context.exceptionHandler = { _, exception in
+        unhandledError = exception?.toString()
+      }
+      context.setObject(emit, forKeyedSubscript: "__zcEmit" as NSString)
+      context.setObject(code, forKeyedSubscript: "__zcCode" as NSString)
+      if let inputString, !inputString.isEmpty {
+        context.setObject(inputString, forKeyedSubscript: "__zcInput" as NSString)
+      }
+
+      let runner = """
+      (function() {
+        var print = function() {
+          var parts = [];
+          for (var i = 0; i < arguments.length; i++) {
+            var a = arguments[i];
+            if (typeof a === 'object' && a !== null) {
+              try { parts.push(JSON.stringify(a)); } catch (_) { parts.push(String(a)); }
+            } else {
+              parts.push(String(a));
+            }
+          }
+          __zcEmit(parts.join(' '));
+        };
+        this.print = print;
+        this.console = { log: print, warn: print, error: print, info: print };
+        var INPUT;
+        if (typeof __zcInput === 'string' && __zcInput.length > 0) {
+          try { INPUT = JSON.parse(__zcInput); } catch (_) { INPUT = __zcInput; }
+        }
+        this.INPUT = INPUT;
+        delete this.__zcInput;
+        var __source = __zcCode;
+        delete this.__zcCode;
+        delete this.__zcEmit;
+        try {
+          var __fn = new Function(__source);
+          var __res = __fn();
+          if (__res === undefined) return { ok: true, result: null, error: null };
+          if (typeof __res === 'string') return { ok: true, result: __res, error: null };
+          if (typeof __res === 'object' && __res !== null) {
+            try { return { ok: true, result: JSON.stringify(__res), error: null }; }
+            catch (_) { return { ok: true, result: String(__res), error: null }; }
+          }
+          return { ok: true, result: String(__res), error: null };
+        } catch (e) {
+          var msg = (e && e.message) ? ((e.name ? e.name + ': ' : '') + e.message) : String(e);
+          return { ok: false, result: null, error: msg };
+        }
+      })()
+      """
+
+      let value = context.evaluateScript(runner)
+      let output = outputLines.joined(separator: "\n")
+      if let dict = value?.toDictionary() as? [String: Any],
+        let ok = dict["ok"] as? Bool
+      {
+        let jsResult = dict["result"] as? String
+        let error = dict["error"] as? String
+        replyOnce(ok, output, jsResult, error)
+      } else {
+        replyOnce(false, output, nil, unhandledError ?? "JavaScript execution failed.")
+      }
     }
   }
 }

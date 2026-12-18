@@ -159,6 +159,16 @@ class PairedAssistantRouter {
 
   int get pcStateVersion => _pcStateVersion;
   bool get hasActivePc => _active != null;
+  bool get hasPcProviders => _pcKey != null && _pcProviders.isNotEmpty;
+  String? get pcKey => _pcKey;
+
+  /// Updates the cached PC key when a background delegation rotates it while
+  /// no full PC chat binding is active.
+  void syncPcKey(String nextKey) {
+    if (_active == null && _pcKey != null) {
+      _pcKey = nextKey;
+    }
+  }
 
   /// Records the initial credential snapshot so subsequent account changes can
   /// invalidate in-flight PC operations.
@@ -710,7 +720,8 @@ class PairedAssistantRouter {
         return (request: {'action': 'read', 'key': active.rawKey, 'after': after}, isWrite: false);
 
       case 'send':
-        if (!body.keys.every(const {'action', 'key', 'text', 'photo'}.contains)) return null;
+        if (!body.keys.every(const {'action', 'key', 'text', 'photo', 'voiceTurn'}.contains)) return null;
+        if (body['voiceTurn'] != null && body['voiceTurn'] is! bool) return null;
         final text = body['text'];
         final words = text is String ? text.trim() : '';
         if (words.isEmpty || utf8.encode(words).length > active.maxTextBytes || _control.hasMatch(words)) {
@@ -778,7 +789,8 @@ class PairedAssistantRouter {
   }
 
   Reply _validateSendFailure(Map<String, dynamic> body, _ActivePcBinding active) {
-    if (!body.keys.every(const {'action', 'key', 'text', 'photo'}.contains)) return _invalid;
+    if (!body.keys.every(const {'action', 'key', 'text', 'photo', 'voiceTurn'}.contains)) return _invalid;
+    if (body['voiceTurn'] != null && body['voiceTurn'] is! bool) return _invalid;
     final text = body['text'];
     final words = text is String ? text.trim() : '';
     if (words.isEmpty || utf8.encode(words).length > active.maxTextBytes || _control.hasMatch(words)) {

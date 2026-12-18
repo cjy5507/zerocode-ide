@@ -7,6 +7,7 @@ import 'assistant_memory.dart';
 import 'assistant_skills.dart';
 import 'bridge.dart';
 import 'device_actions.dart' show dialNumber;
+import 'mcp_client.dart';
 import 'proactive_alerts.dart';
 
 /// The three calm sections of the phone's access sheet, in their order.
@@ -48,6 +49,10 @@ class ToolParam {
     if (value == null || value is String && value.trim().isEmpty) {
       if (required) throw ToolInputError('$name is required.');
       return null;
+    }
+    if (type == 'boolean') {
+      if (value is! bool) throw ToolInputError('$name must be true or false.');
+      return value;
     }
     if (type == 'integer') {
       final number = value is num && value == value.roundToDouble() ? value.toInt() : null;
@@ -169,6 +174,17 @@ abstract class ToolRuntime {
   /// Invokes a tool on a configured and enabled MCP server.
   Future<String> callMcpTool(String serverId, String toolName, Map<String, dynamic> args) =>
       throw const ToolUnavailableError();
+
+  /// Lists or manages remote MCP servers configured on this phone.
+  Future<String> mcpManage({
+    required String action,
+    String? name,
+    String? url,
+    bool allowLanHttp = false,
+  }) => throw const ToolUnavailableError();
+
+  /// Delegates a task to the paired ZeroCode PC IDE agent.
+  Future<String> delegateToPc(String agent, String task) => throw const ToolUnavailableError();
 }
 
 typedef ToolRun = Future<ToolOutput> Function(Map<String, dynamic> args, ToolRuntime rt, ToolCard? card);
@@ -186,6 +202,7 @@ class ToolSession {
     this.enabled = const {},
     this.automation,
     this.mcpTools = const [],
+    this.pcAvailable = false,
   });
 
   final TargetPlatform platform;
@@ -199,6 +216,7 @@ class ToolSession {
   final bool? automation;
   final Map<String, bool> enabled;
   final List<ToolSpec> mcpTools;
+  final bool pcAvailable;
 
   bool get ios => platform == TargetPlatform.iOS;
 
@@ -238,6 +256,7 @@ bool _mobileOnly(ToolSession session) =>
 bool _mailbox(ToolSession session) => session.mailConnected;
 bool _imap(ToolSession session) => session.imapConnected;
 bool _notes(ToolSession session) => session.memory;
+bool _pc(ToolSession session) => session.pcAvailable;
 
 /// One thing the model may ask the phone to do, declared once: its wire
 /// name, its section and tier, its words for the model and the person, its
@@ -944,6 +963,67 @@ Future<ToolOutput> _storage(Map<String, dynamic> _, ToolRuntime rt, ToolCard? _)
   return say(_storageShown, storage: overview);
 }
 
+Future<ToolOutput> _executeJs(Map<String, dynamic> args, ToolRuntime rt, ToolCard? _) async {
+  final res = await rt.phone.native.executeJs(args['code'] as String, input: args['input'] as String?);
+  if (res == null) {
+    throw const ToolUnavailableError('On-device JavaScript execution is unavailable right now.');
+  }
+  return say(jsonEncode(res));
+}
+
+Future<ToolOutput> _mcpRegistrySearch(Map<String, dynamic> args, ToolRuntime rt, ToolCard? _) async {
+  final answer = await rt.web.searchMcpRegistry(args['query'] as String);
+  return say(answer ?? 'No matching MCP servers were found in the official registry.');
+}
+
+Future<ToolCard> _mcpManageCard(Map<String, dynamic> args, ToolRuntime _) async {
+  final action = args['action'] as String;
+  final name = args['name'] as String?;
+  final url = args['url'] as String?;
+  final allowLanHttp = args['allow_lan_http'] == true;
+  if (action == 'install') {
+    if (url == null || url.isEmpty) {
+      throw const ToolInputError('url is required for install.');
+    }
+    final String normalized;
+    try {
+      normalized = normalizeMcpUrl(url, allowLanHttp: allowLanHttp, hasAuth: false);
+    } on McpError catch (error) {
+      throw ToolInputError('Invalid or disallowed MCP URL (${error.code}).');
+    }
+    final target = (name != null && name.isNotEmpty) ? name : Uri.parse(normalized).host;
+    return ToolCard(
+      target,
+      detail: 'install · $normalized',
+      data: (action: action, name: name, url: normalized, allowLanHttp: allowLanHttp),
+    );
+  }
+  if (action == 'status') {
+    return ToolCard('MCP servers', detail: 'status', data: (action: action, name: name, url: null, allowLanHttp: false));
+  }
+  if (name == null || name.isEmpty) {
+    throw ToolInputError('name is required for $action.');
+  }
+  return ToolCard(name, detail: action, data: (action: action, name: name, url: null, allowLanHttp: false));
+}
+
+Future<ToolOutput> _mcpManage(Map<String, dynamic> _, ToolRuntime rt, ToolCard? card) async {
+  final data = card!.data! as ({String action, String? name, String? url, bool allowLanHttp});
+  final out = await rt.mcpManage(
+    action: data.action,
+    name: data.name,
+    url: data.url,
+    allowLanHttp: data.allowLanHttp,
+  );
+  return say(out);
+}
+
+Future<ToolCard> _delegateToPcCard(Map<String, dynamic> args, ToolRuntime _) async =>
+    ToolCard(args['agent'] as String, detail: args['task'] as String);
+
+Future<ToolOutput> _delegateToPc(Map<String, dynamic> args, ToolRuntime rt, ToolCard? _) async =>
+    say(await rt.delegateToPc(args['agent'] as String, args['task'] as String));
+
 /* ---- the table --------------------------------------------------------------
  * One row per tool. A new tool is one row here and its label in the page's
  * five languages (ui/phone/phone-i18n.js `tool.name.<wire>`); the schemas, the
@@ -1429,5 +1509,80 @@ final assistantTools = <ToolSpec>[
     ],
     prepare: _clarifyCard,
     run: _clarifyUnreachable,
+  ),
+  const ToolSpec(
+    wire: 'execute_js',
+    group: ToolGroup.device,
+    tier: 1,
+    checkAvailable: _mobileOnly,
+    description:
+        'Runs pure JavaScript code in an isolated on-device sandbox with no network, file, or device access, and returns console output and the return value.',
+    params: [
+      ToolParam(
+        'code',
+        'JavaScript code to execute inside a function body (use return for a value and console.log or print for output).',
+        maxLength: 16000,
+      ),
+      ToolParam(
+        'input',
+        'Optional JSON string or raw text bound to global INPUT.',
+        required: false,
+        maxLength: 32000,
+      ),
+    ],
+    run: _executeJs,
+  ),
+  const ToolSpec(
+    wire: 'mcp_registry_search',
+    group: ToolGroup.comms,
+    tier: 1,
+    description: 'Searches the official Model Context Protocol server registry for remote HTTP servers and package metadata.',
+    params: [ToolParam('query', 'Keywords to search official MCP servers.', maxLength: 100)],
+    run: _mcpRegistrySearch,
+  ),
+  const ToolSpec(
+    wire: 'mcp_manage',
+    group: ToolGroup.comms,
+    tier: 2,
+    confirm: true,
+    description: 'Lists, installs, enables, disables, refreshes, or removes remote HTTP MCP servers on this phone after confirmation.',
+    params: [
+      ToolParam(
+        'action',
+        'status, install, enable, disable, refresh, or remove.',
+        maxLength: 16,
+        choices: ['status', 'install', 'enable', 'disable', 'refresh', 'remove'],
+      ),
+      ToolParam('name', 'Server name or id.', maxLength: 64, required: false),
+      ToolParam('url', 'Remote https (or explicit LAN http) MCP endpoint URL for install.', maxLength: 400, required: false),
+      ToolParam(
+        'allow_lan_http',
+        'Set true only for a trusted private LAN IP HTTP server.',
+        type: 'boolean',
+        required: false,
+      ),
+    ],
+    prepare: _mcpManageCard,
+    run: _mcpManage,
+  ),
+  const ToolSpec(
+    wire: 'delegate_to_pc',
+    group: ToolGroup.comms,
+    tier: 2,
+    confirm: true,
+    checkAvailable: _pc,
+    description:
+        'Delegates a coding, shell, Python, file, or local-MCP task to the paired ZeroCode PC IDE agent and returns its summary reply so you can report or speak it back to the person.',
+    params: [
+      ToolParam(
+        'agent',
+        'PC agent to delegate to: claude, codex, or gemini.',
+        maxLength: 24,
+        choices: ['claude', 'codex', 'gemini'],
+      ),
+      ToolParam('task', 'Clear task or command for the paired ZeroCode PC agent.', maxLength: 2000),
+    ],
+    prepare: _delegateToPcCard,
+    run: _delegateToPc,
   ),
 ];
