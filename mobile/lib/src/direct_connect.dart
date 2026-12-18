@@ -51,12 +51,6 @@ String? _displayServerHost(String? baseUrl) {
   return path.isNotEmpty && path != '/v1' ? '$authority$path' : authority;
 }
 
-String? _openRouterTargetModel(DirectProvider provider) => switch (provider) {
-  DirectProvider.anthropicApi => 'anthropic/claude-sonnet-5.5',
-  DirectProvider.googleGemini => 'google/gemini-3.8-flash',
-  _ => null,
-};
-
 /// The side drawer of the page: the phone-first assistant, Work on the PC,
 /// the phone's AI connections, and the PC link. It opens by a swipe from the
 /// left edge or a tap on the route badge, and takes nothing from the bar above
@@ -463,70 +457,6 @@ class _DirectConnectSheetState extends State<DirectConnectSheet> {
     return _connected == null ? widget.provider : null;
   }
 
-  Future<bool> _confirmOpenRouterSwitch(String currentModel, String targetModel, {required bool activeChat}) async {
-    final words = Words.of(context);
-    final palette = Palette.of(context);
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (context) => AlertDialog(
-        key: const Key('direct-openrouter-switch-dialog'),
-        scrollable: true,
-        title: Text(words('direct.openRouterSwitchTitle')),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(words('direct.openRouterSwitchBody')),
-            const SizedBox(height: 8),
-            Text('$currentModel → $targetModel', style: const TextStyle(fontWeight: FontWeight.w600)),
-            if (activeChat) ...[
-              const SizedBox(height: 8),
-              Text(words('direct.openRouterSwitchActive'), style: TextStyle(color: palette.mist, fontSize: 13)),
-            ],
-          ],
-        ),
-        actions: [
-          TextButton(onPressed: () => Navigator.of(context).pop(false), child: Text(words('common.cancel'))),
-          FilledButton(
-            key: const Key('direct-openrouter-switch-confirm'),
-            onPressed: () => Navigator.of(context).pop(true),
-            child: Text(words('direct.openRouterSwitchConfirm')),
-          ),
-        ],
-      ),
-    );
-    return confirmed == true;
-  }
-
-  Future<void> _useViaOpenRouter(String targetModel) async {
-    if (_busy) return;
-    final direct = widget.direct;
-    final existing = direct.credentials[DirectProvider.openRouter];
-    if (existing != null) {
-      final currentModel = modelName(existing);
-      if (currentModel == targetModel) {
-        if (mounted && ModalRoute.of(context)?.isCurrent == true) {
-          Navigator.of(context).pop(DirectProvider.openRouter);
-        }
-        return;
-      }
-      final activeChat = direct.agent == DirectProvider.openRouter.id;
-      if (!await _confirmOpenRouterSwitch(currentModel, targetModel, activeChat: activeChat)) return;
-      if (!mounted || ModalRoute.of(context)?.isCurrent != true) return;
-      await _run(() async {
-        await direct.setOptions(DirectProvider.openRouter, model: targetModel);
-        return DirectProvider.openRouter;
-      });
-      return;
-    }
-    await _run(() async {
-      final credential = await direct.flows.openRouter();
-      if (!mounted || ModalRoute.of(context)?.isCurrent != true) return null;
-      await direct.connect(credential.copyWith(model: targetModel));
-      return DirectProvider.openRouter;
-    });
-  }
-
   /// OpenAI's device code: the code shows here to copy, the page opens on a
   /// tap, and the phone waits until it is entered, cancelled or expired.
   void _deviceSignIn() {
@@ -589,6 +519,15 @@ class _DirectConnectSheetState extends State<DirectConnectSheet> {
                   child: Text(
                     words('direct.claudeNote'),
                     key: const Key('direct-claude-note'),
+                    style: TextStyle(color: palette.mist, fontSize: 13, height: 1.5),
+                  ),
+                ),
+              if (provider == DirectProvider.openRouter)
+                Padding(
+                  padding: const EdgeInsets.only(top: 8),
+                  child: Text(
+                    words('direct.openRouterNote'),
+                    key: const Key('direct-openrouter-note'),
                     style: TextStyle(color: palette.mist, fontSize: 13, height: 1.5),
                   ),
                 ),
@@ -797,54 +736,6 @@ class _DirectConnectSheetState extends State<DirectConnectSheet> {
                           ),
                         ),
                       ),
-                  ],
-                  if (_openRouterTargetModel(provider) case final targetModel?) ...[
-                    const SizedBox(height: 12),
-                    Builder(
-                      builder: (context) {
-                        final hasNativeOAuth = provider == DirectProvider.googleGemini && direct.flows.googleConfigured;
-                        final openRouterConnected = direct.credentials.containsKey(DirectProvider.openRouter);
-                        final openRouterLabel = openRouterConnected
-                            ? words('direct.openRouterAltButton')
-                            : words('direct.openRouterSignInButton');
-                        final onOpenRouter = enabled ? () => _useViaOpenRouter(targetModel) : null;
-                        final label = Text(openRouterLabel, textAlign: TextAlign.center);
-                        return DecoratedBox(
-                          key: const Key('direct-openrouter-alt'),
-                          decoration: BoxDecoration(
-                            color: palette.deck,
-                            borderRadius: const BorderRadius.all(Radius.circular(12)),
-                            border: Border.all(color: palette.edge),
-                          ),
-                          child: Padding(
-                            padding: const EdgeInsets.all(12),
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.stretch,
-                              children: [
-                                Text(
-                                  '${words('direct.openRouterAltNote')} ($targetModel)',
-                                  key: const Key('direct-via-openrouter-note'),
-                                  style: TextStyle(color: palette.mist, fontSize: 12, height: 1.45),
-                                ),
-                                const SizedBox(height: 10),
-                                if (hasNativeOAuth)
-                                  OutlinedButton(
-                                    key: const Key('direct-via-openrouter'),
-                                    onPressed: onOpenRouter,
-                                    child: label,
-                                  )
-                                else
-                                  FilledButton(
-                                    key: const Key('direct-via-openrouter'),
-                                    onPressed: onOpenRouter,
-                                    child: label,
-                                  ),
-                              ],
-                            ),
-                          ),
-                        );
-                      },
-                    ),
                   ],
                   field(_key, words('direct.key'), secret: true, key: const Key('direct-key')),
                   Padding(
