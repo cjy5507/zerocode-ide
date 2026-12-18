@@ -201,6 +201,7 @@ mod tests {
         assert_eq!(
             tool_result_body_text(
                 &ToolResultBody::Bash(BashResult {
+                    backgrounded: false,
                     exit_code: 0,
                     stdout: String::new(),
                     stderr: String::new(),
@@ -213,6 +214,7 @@ mod tests {
         assert_eq!(
             tool_result_body_text(
                 &ToolResultBody::Bash(BashResult {
+                    backgrounded: false,
                     exit_code: 1,
                     stdout: "\n".to_string(),
                     stderr: "\n\n".to_string(),
@@ -225,6 +227,7 @@ mod tests {
         assert_eq!(
             tool_result_body_text(
                 &ToolResultBody::Bash(BashResult {
+                    backgrounded: false,
                     exit_code: 1,
                     stdout: String::new(),
                     stderr: "boom\n\n".to_string(),
@@ -237,6 +240,7 @@ mod tests {
         assert_eq!(
             tool_result_body_text(
                 &ToolResultBody::Bash(BashResult {
+                    backgrounded: false,
                     exit_code: 0,
                     stdout: "out\n".to_string(),
                     stderr: "warn\n".to_string(),

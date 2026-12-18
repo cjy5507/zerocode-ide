@@ -163,7 +163,7 @@ fn compact_target(tool: &str, cleaned: &str) -> Option<String> {
 }
 
 // The window's leading-cd rule, so the Working line names the word the window does.
-fn command_word_source(command: &str) -> &str {
+pub(super) fn command_word_source(command: &str) -> &str {
     let mut rest = command;
     while let Some(after) = cd_lead(rest) {
         if after.is_empty() {
@@ -204,7 +204,7 @@ fn unquoted_arg_len(arg: &str) -> Option<usize> {
     (len > 0).then_some(len)
 }
 
-fn path_tail(path: &str) -> String {
+pub(super) fn path_tail(path: &str) -> String {
     let mut parts = path
         .split(['/', '\\'])
         .filter(|part| !part.is_empty())

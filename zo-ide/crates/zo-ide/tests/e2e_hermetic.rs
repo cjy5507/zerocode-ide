@@ -2807,7 +2807,7 @@ async fn e2e_fresh_pane_ignores_quit_noise_then_accepts_composer_input() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn e2e_tool_turn_runs_bash_and_read_and_compacts_to_two_commands() {
+async fn e2e_tool_turn_runs_bash_and_read_and_commits_one_activity_row() {
     let layout = Layout::new();
     layout.fixture("fixture content for the deterministic read\n");
     let service = ScriptedAnthropicService::bash_read(
@@ -2821,8 +2821,7 @@ async fn e2e_tool_turn_runs_bash_and_read_and_compacts_to_two_commands() {
     run.wait_for(READY, TEST_TIMEOUT);
     run.send(b"Run Bash once and Read fixture.txt once, then summarize\r")
         .expect("send tool prompt");
-    // The committed call includes its target. The prompt mentions the file too.
-    run.wait_for_screen("Read(fixture.txt)", 40, TEST_TIMEOUT);
+    run.wait_for_screen("2 tool calls · 1 command, 1 read", 40, TEST_TIMEOUT);
     run.wait_for_history_row("fixture read", TEST_TIMEOUT);
     run.wait_for_history_row(strings::TURN_DONE_IN, TEST_TIMEOUT);
     let capture = run.finish();
@@ -3579,6 +3578,23 @@ async fn e2e_a_delegation_cell_shows_its_task_not_its_arguments() {
             "result envelope keys reached the screen ({syntax:?})"
         );
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_compact_thinking_stays_out_of_the_pty_until_ctrl_t() {
+    let layout = Layout::new();
+    let service = ScriptedAnthropicService::thinking(
+        &THINKING_SENTENCES, Duration::from_millis(120), THINKING_ANSWER,
+    ).await.expect("thinking script");
+    let mut run = pty(&layout, service.base_url(), &interactive_args());
+    run.wait_for(READY, TEST_TIMEOUT);
+    run.send(format!("{THINKING_PROMPT}\r").as_bytes()).unwrap();
+    run.wait_for_history_row(strings::TURN_DONE_IN, Duration::from_secs(20));
+    let raw = run.snapshot_output();
+    assert!(!raw.windows(THINKING_SENTENCES[0].len()).any(|w| w == THINKING_SENTENCES[0].as_bytes()));
+    assert!(!String::from_utf8_lossy(&raw).contains("Thought for"));
+    assert_the_record_holds_the_turn(&ctrl_t_record(&mut run, 40), "compact view");
+    let _ = run.finish();
 }
 
 /// Anthropic thinking has no bold heading, so the status row said `Working`
@@ -5822,28 +5838,22 @@ async fn e2e_a_running_turn_footer_says_what_enter_and_tab_do() {
     assert!(idle.iter().any(|row| row.contains("also check the tests")), "the draft waits: {idle:#?}");
 }
 
-/// The line ctrl+o says when it turns the view to turns.
-const TURNS_VIEW_SAID: &str = "turns view · work stays under each message";
+/// During work the footer reflects the view immediately. Switching views
+/// must not add a row to the conversation, even during a deferred redraw.
+const COMPACT_HINT: &str = "ctrl+o details";
 
-/// Ctrl+O during a turn draws the conversation again in the view it chose
-/// once the turn has ended, whatever started the turn (t-166830). The redraw
-/// clears the screen and its scrollback, draws the conversation, then says
-/// the view's line under it — so the line stands once, under the turn's last
-/// answer. Left to the next key, it stood where ctrl+o said it, over that
-/// answer, with the rows around it in two views.
+fn assert_no_view_notices(transcript: &[String]) {
+    for row in transcript {
+        assert!(!row.contains("turns view ·") && !row.contains("full view ·"), "{row}");
+    }
+}
+
 fn assert_drawn_again_when_the_turn_ended(capture: &[u8], rows: u16, answer: &str, scenario: &str) {
     let transcript = settled_screen(capture, rows).transcript();
-    let said: Vec<usize> = transcript
-        .iter()
-        .enumerate()
-        .filter(|(_, row)| row.contains(TURNS_VIEW_SAID))
-        .map(|(at, _)| at)
-        .collect();
-    let answered = transcript.iter().rposition(|row| row.contains(answer));
-    assert!(
-        said.len() == 1 && answered.is_some_and(|answered| answered < said[0]),
-        "{scenario}: the conversation is drawn again once the turn has ended, without waiting for a key: {transcript:#?}"
-    );
+    assert_no_view_notices(&transcript);
+    assert_eq!(times_cleared(capture), 1, "{scenario}: redraw once at turn end");
+    assert!(transcript.iter().any(|row| row.contains(answer)), "{scenario}: {transcript:#?}");
+    assert!(transcript.iter().any(|row| row.starts_with('›')), "{scenario}: compact question after replay: {transcript:#?}");
 }
 
 /// The prompt given on the command line runs its turn before the idle loop
@@ -5873,7 +5883,7 @@ async fn e2e_ctrl_o_during_the_command_lines_turn_draws_the_conversation_again_w
     .expect("spawn zo in PTY");
     run.wait_for("sleep 3", TEST_TIMEOUT);
     run.send(b"\x0f").expect("turn the view mid-turn");
-    run.wait_for_screen(TURNS_VIEW_SAID, usize::from(ROWS), TEST_TIMEOUT);
+    run.wait_for_screen(COMPACT_HINT, usize::from(ROWS), TEST_TIMEOUT);
     run.wait_for_history_row(ANSWER, TEST_TIMEOUT);
     wait_until_quiet(&run, Duration::from_millis(500), TEST_TIMEOUT);
     // Read before `finish` types `/exit`: that key would draw it again.
@@ -5922,7 +5932,7 @@ async fn e2e_ctrl_o_during_a_background_commands_follow_up_turn_draws_the_conver
     run.wait_for_screen("esc stop", usize::from(ROWS), TEST_TIMEOUT);
     let toggled_at = run.output_len();
     run.send(b"\x0f").expect("turn the view mid-turn");
-    run.wait_for_screen(TURNS_VIEW_SAID, usize::from(ROWS), TEST_TIMEOUT);
+    run.wait_for_screen(COMPACT_HINT, usize::from(ROWS), TEST_TIMEOUT);
     run.wait_until(toggled_at, TEST_TIMEOUT, |bytes| find_bytes(bytes, ANSWER.as_bytes()).is_some());
     wait_until_quiet(&run, Duration::from_millis(500), TEST_TIMEOUT);
     // Read before `finish` types `/exit`: that key would draw it again.
@@ -5940,22 +5950,16 @@ fn times_cleared(bytes: &[u8]) -> usize {
     bytes.windows(SCREEN_CLEARED.len()).filter(|window| *window == SCREEN_CLEARED).count()
 }
 
-/// What was said while the conversation waited to be drawn again in the view
-/// chosen during the work stands once, under the view's line, on the screen
-/// the redraw left (t-167039) — and the one request drew it again once.
-/// Before, the redraw cleared the screen and drew only the saved turns: a line
-/// said just before it was gone the moment it was said.
+/// A failure, interruption or compaction result survives a redraw once,
+/// even though switching views no longer appends a history row.
 fn assert_said_once_under_the_redraw(capture: &[u8], rows: u16, toggled_at: usize, said: &str, scenario: &str) {
     let transcript = settled_screen(capture, rows).transcript();
-    let rows_with = |needle: &str| -> Vec<usize> {
-        transcript.iter().enumerate().filter(|(_, row)| row.contains(needle)).map(|(at, _)| at).collect()
-    };
-    let view = rows_with(TURNS_VIEW_SAID);
-    let lines = rows_with(said);
-    assert!(
-        view.len() == 1 && lines.len() == 1 && view[0] < lines[0],
-        "{scenario}: `{said}` stands once under the conversation drawn again, without another key: {transcript:#?}"
-    );
+    assert_no_view_notices(&transcript);
+    let matching = transcript.iter().filter(|row| row.contains(said)).count();
+    assert_eq!(matching, 1, "{scenario}: {transcript:#?}");
+    let cleared = capture.windows(SCREEN_CLEARED.len()).rposition(|part| part == SCREEN_CLEARED).expect("redraw");
+    let replay = settled_screen(&capture[cleared..], rows).transcript();
+    assert!(replay.iter().any(|row| row.contains(said)), "{scenario}: notice after redraw: {replay:#?}");
     assert_eq!(times_cleared(&capture[toggled_at..]), 1, "{scenario}: one request draws the conversation again once");
 }
 
@@ -5993,7 +5997,7 @@ async fn e2e_a_turn_that_fails_after_ctrl_o_says_why_under_the_conversation_draw
     run.wait_for_screen("esc stop", usize::from(ROWS), TEST_TIMEOUT);
     let toggled_at = run.output_len();
     run.send(b"\x0f").expect("turn the view mid-turn");
-    run.wait_for_screen(TURNS_VIEW_SAID, usize::from(ROWS), TEST_TIMEOUT);
+    run.wait_for_screen(COMPACT_HINT, usize::from(ROWS), TEST_TIMEOUT);
     run.send(b"then say what you found").expect("type the next prompt");
     run.wait_for_screen("tab to queue next turn", usize::from(ROWS), TEST_TIMEOUT);
     run.send(b"\t").expect("queue it behind the turn");
@@ -6045,7 +6049,7 @@ async fn e2e_a_turn_stopped_after_ctrl_o_says_so_under_the_conversation_drawn_ag
     run.wait_for_screen("esc stop", usize::from(ROWS), TEST_TIMEOUT);
     let toggled_at = run.output_len();
     run.send(b"\x0f").expect("turn the view mid-turn");
-    run.wait_for_screen(TURNS_VIEW_SAID, usize::from(ROWS), TEST_TIMEOUT);
+    run.wait_for_screen(COMPACT_HINT, usize::from(ROWS), TEST_TIMEOUT);
     run.send(b"\x1b").expect("press Esc");
     run.wait_until(toggled_at, TEST_TIMEOUT, |after| times_cleared(after) > 0);
     wait_until_quiet(&run, Duration::from_millis(500), TEST_TIMEOUT);
@@ -6087,7 +6091,7 @@ async fn e2e_compact_after_ctrl_o_says_what_it_did_under_the_conversation_drawn_
     wait_for_summary_request(&service).await;
     let toggled_at = run.output_len();
     run.send(b"\x0f").expect("turn the view while it works");
-    run.wait_for_screen(TURNS_VIEW_SAID, usize::from(ROWS), C10956_TIMEOUT);
+    run.wait_for_screen(COMPACT_HINT, usize::from(ROWS), C10956_TIMEOUT);
     run.wait_until(toggled_at, C10956_TIMEOUT, |after| times_cleared(after) > 0);
     wait_until_quiet(&run, Duration::from_millis(500), C10956_TIMEOUT);
     // Read before `finish` types `/exit`: that key would draw it again.
@@ -6150,18 +6154,16 @@ async fn context_typed_mid_turn(rows: u16, turn_the_view: bool) -> (Vec<u8>, usi
     let keys_at = run.output_len();
     if turn_the_view {
         run.send(b"\x0f").expect("turn the view mid-turn");
-        run.wait_for_screen(TURNS_VIEW_SAID, usize::from(rows), TEST_TIMEOUT);
+        run.wait_for_screen(COMPACT_HINT, usize::from(rows), TEST_TIMEOUT);
     }
     run.send(b"/context\r").expect("ask for the breakdown mid-turn");
     run.wait_for_screen(CONTEXT_WAITS, usize::from(rows), TEST_TIMEOUT);
     fs::write(hold.join("release"), "").expect("let the held command end");
-    // The turn's end row and, when a redraw was asked for, the line it says
-    // once it has drawn — not the breakdown: a redraw after it threw it away
-    // before it reached the screen.
+    // The replay must include the end row before the deferred breakdown.
     run.wait_until(0, TEST_TIMEOUT, |bytes| {
         let transcript = settled_screen(bytes, rows).transcript();
         let said = |needle: &str| transcript.iter().any(|row| row.contains(needle));
-        said(strings::TURN_DONE_IN) && (!turn_the_view || (times_cleared(&bytes[keys_at..]) > 0 && said(TURNS_VIEW_SAID)))
+        said(strings::TURN_DONE_IN) && (!turn_the_view || times_cleared(&bytes[keys_at..]) > 0)
     });
     wait_until_quiet(&run, Duration::from_millis(500), TEST_TIMEOUT);
     // Read before `finish` types `/exit`: that key would draw it again.
@@ -6229,12 +6231,11 @@ async fn e2e_context_typed_after_ctrl_o_is_answered_under_the_conversation_drawn
     let (capture, toggled_at) = context_typed_mid_turn(ROWS, true).await;
     dump_capture(&capture, "ctrl-o-context");
     let transcript = settled_screen(&capture, ROWS).transcript();
-    let rows = rows_holding(&transcript, &[TURNS_VIEW_SAID, "the held command settled", CONTEXT_WAITS]);
-    let (view, answered, waits) = (&rows[0], &rows[1], &rows[2]);
+    assert_no_view_notices(&transcript);
+    let rows = rows_holding(&transcript, &["the held command settled", CONTEXT_WAITS]);
+    let (answered, waits) = (&rows[0], &rows[1]);
     assert!(
-        view.len() == 1
-            && answered.last().is_some_and(|answered| *answered < view[0])
-            && breakdown_at(&transcript).is_some_and(|title| view[0] < title),
+        answered.last().is_some_and(|answer| breakdown_at(&transcript).is_some_and(|title| *answer < title)),
         "the breakdown stands whole and once under the conversation drawn again: {transcript:#?}"
     );
     assert!(waits.is_empty(), "the line that said `/context` waited is not said again once it has run: {transcript:#?}");
@@ -6339,7 +6340,7 @@ async fn e2e_ctrl_t_keeps_a_thought_the_view_turned_under_once_the_turn_has_ende
     }
     let toggled_at = run.output_len();
     run.send(b"\x0f").expect("turn the view inside the thought");
-    run.wait_for_screen(TURNS_VIEW_SAID, usize::from(ROWS), TEST_TIMEOUT);
+    run.wait_for_screen(COMPACT_HINT, usize::from(ROWS), TEST_TIMEOUT);
     run.wait_until(toggled_at, Duration::from_secs(30), |after| times_cleared(after) > 0);
     wait_until_quiet(&run, Duration::from_millis(500), TEST_TIMEOUT);
     let record = ctrl_t_record(&mut run, ROWS);
@@ -7313,10 +7314,11 @@ async fn e2e_a_click_on_a_compact_command_group_opens_only_its_evidence() {
     wait_for_rows(&mut run, ROWS, |rows| shows(rows, "Ran 3 commands") && !shows(rows, "Tool details"));
     assert_eq!(before, still_screen(&run, ROWS));
     run.send(b"\x0f").unwrap();
-    run.wait_for_screen("full view · every step", usize::from(ROWS), TEST_TIMEOUT);
+    run.wait_for_screen("Run(echo check-2)", usize::from(ROWS), TEST_TIMEOUT);
     let at = run.output_len();
     run.send(b"\x0f").unwrap();
-    run.wait_for_screen(TURNS_VIEW_SAID, usize::from(ROWS), TEST_TIMEOUT);
+    run.wait_for_screen("Ran 3 commands", usize::from(ROWS), TEST_TIMEOUT);
+    assert_no_view_notices(&settled_screen(&run.snapshot_output(), ROWS).transcript());
     let redrawn = run_link_ids(&run.snapshot_output()[at..]);
     let row = redrawn.last().expect("a redrawn command link");
     client.call(OPEN_RUN, serde_json::json!({"id": session, "run": row})).await.unwrap();
@@ -7327,6 +7329,44 @@ async fn e2e_a_click_on_a_compact_command_group_opens_only_its_evidence() {
     dump_capture(&run.snapshot_output(), "command-group-click");
     watcher.abort();
     let _ = run.finish();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_a_single_script_and_mixed_work_open_only_their_recorded_output() {
+    const ROWS: u16 = 40;
+    const COMMAND: &str = "WT=/Users/dev/workspaces/sample/project; printf 'shell-evidence'";
+    for mixed in [false, true] {
+        let layout = Layout::new();
+        layout.fixture("file-evidence\n");
+        let mut calls = vec![("bash", serde_json::json!({"command": COMMAND}))];
+        if mixed {
+            calls.push(("Read", serde_json::json!({"file_path": "fixture.txt"})));
+        }
+        let service = ScriptedAnthropicService::tool_calls(&calls, "All settled.\n").await.unwrap();
+        let address = layout.root.path().join("tools.addr");
+        let (mut run, mut client, session) =
+            window_pane(&layout, service.base_url(), ROWS, &address, &[WINDOW_TERMINAL]).await;
+        let (_frames, watcher) = watch_frames(&address, &session).await;
+        run.send(b"Check the project\r").unwrap();
+        run.wait_for_history_row(strings::TURN_DONE_IN, TEST_TIMEOUT);
+        let before = still_screen(&run, ROWS);
+        let summary = if mixed { "▸ 2 tool calls · 1 command, 1 read" } else { "▸ Ran 1 command" };
+        assert!(shows(&before, summary), "{before:#?}");
+        assert!(!shows(&before, "WT=") && !shows(&before, "shell-evidence"), "{before:#?}");
+        let links = run_link_ids(&run.snapshot_output());
+        let row = links.last().expect("an inspectable summary");
+        client.call(OPEN_RUN, serde_json::json!({"id": session, "run": row})).await.unwrap();
+        let page = wait_for_rows(&mut run, ROWS, |rows| shows(rows, "Tool details"));
+        assert!(shows(&page, COMMAND) && !shows(&page, "All settled."), "{page:#?}");
+        assert!(page.iter().any(|r| r.contains("shell-evidence") && !r.contains("printf")), "{page:#?}");
+        assert_eq!(shows(&page, "file-evidence"), mixed);
+        run.send(b"\x1b").unwrap();
+        wait_for_rows(&mut run, ROWS, |rows| shows(rows, summary) && !shows(rows, "Tool details"));
+        assert_eq!(before, still_screen(&run, ROWS));
+        assert_eq!(service.request_bodies().await.len(), calls.len() + 1);
+        watcher.abort();
+        let _ = run.finish();
+    }
 }
 
 /// The code a call the channel refused came back with.
@@ -10379,7 +10419,7 @@ async fn e2e_marks_counted_reads_keep_their_row_through_turn_end() {
         screen.visible()
     };
     let row_of = |visible: &[String], words: &str| visible.iter().position(|row| row.contains(words));
-    let count = format!("Read {FILES} files");
+    let count = format!("{FILES} reads");
     run.wait_for_screen(COMPOSER, ROWS, TEST_TIMEOUT);
     run.send(b"Read the six files and then wait\r").expect("send the prompt");
     wait_for_path(&hold.join("started"), TEST_TIMEOUT);
@@ -10398,6 +10438,7 @@ async fn e2e_marks_counted_reads_keep_their_row_through_turn_end() {
     run.wait_for_screen("Worked for", ROWS, TEST_TIMEOUT);
     let visible = screen_of(&run.snapshot_output());
     assert_eq!(row_of(&visible, &count), Some(read), "{visible:#?}");
+    assert!(visible[read].contains("7 tool calls · 1 command, 6 reads"), "{visible:#?}");
     let words = row_of(&visible, "Read the six files").expect("the person's words");
     let worked = read;
     let answer = row_of(&visible, "the stack landed").expect("the answer");
@@ -10462,7 +10503,7 @@ async fn e2e_marks_work_in_progress_stands_under_the_words_and_the_composer_on_t
     // row. The preceding frame already has the prompt and working indicator.
     run.wait_until(0, TEST_TIMEOUT, |bytes| {
         let visible = screen_of(bytes);
-        ["Run the held command", "Run(", "esc to interrupt", COMPOSER]
+        ["Run the held command", "Running command", "esc to interrupt", COMPOSER]
             .iter()
             .all(|words| row_of(&visible, words).is_some())
     });
@@ -10476,7 +10517,7 @@ async fn e2e_marks_work_in_progress_stands_under_the_words_and_the_composer_on_t
         working.saturating_sub(words)
     );
     assert!(
-        visible[words + 1].trim().is_empty() && row_of(&visible, "Run(") == Some(words + 2),
+        visible[words + 1].trim().is_empty() && row_of(&visible, "Running command") == Some(words + 2),
         "one blank row stands between the prompt and the command: {visible:#?}"
     );
     assert!(
@@ -10497,7 +10538,7 @@ async fn e2e_marks_work_in_progress_stands_under_the_words_and_the_composer_on_t
     });
     let visible = screen_of(&run.snapshot_output());
     let words = row_of(&visible, "Run the held command").expect("the person's words");
-    let worked = row_of(&visible, "Run(").expect("the completed command");
+    let worked = row_of(&visible, "▸ Ran 1 command").expect("the completed command");
     let answer = row_of(&visible, "the held command landed").expect("the answer");
     let composer = row_of(&visible, COMPOSER).expect("the composer");
     assert!(
