@@ -509,18 +509,32 @@ void main() {
       final beforeGrant = systemOf(provider.asked.last);
       expect(beforeGrant, isNot(contains('You can use the phone through tools')));
       expect(beforeGrant, isNot(contains('contact_pick')));
+      expect(beforeGrant, isNot(contains('device_storage')));
       expect(beforeGrant, contains('Phone access requires'));
       expect(provider.asked.last.body['tools'] ?? const [], isEmpty);
 
-      // Grant mid-thread: next turn offers tools while frozen prompt stays consistent.
+      // Grant mid-thread: next turn preserves the frozen prefix byte-for-byte and adds the current storage hint once.
       await post(direct, {'action': 'setAutomation', 'on': true});
       provider.replies.add(chatText('Ready.'));
       await post(direct, {'action': 'send', 'text': 'check calendar'});
       await settled(direct);
+      final afterGrant = systemOf(provider.asked.last);
+      expect(afterGrant, startsWith('$beforeGrant '));
+      expect('device_storage'.allMatches(afterGrant), hasLength(1));
+      expect(offeredNames(provider), containsAll(['calendar_list_today', 'device_storage']));
+      expect((await AssistantThreadStore(vault).load()).threads.single.system, beforeGrant);
+
+      // Revoke within the same thread: no storage hint or tools, and the original frozen prefix stays unchanged.
+      await post(direct, {'action': 'setAutomation', 'on': false});
+      provider.replies.add(chatText('Access is off again.'));
+      await post(direct, {'action': 'send', 'text': 'check storage'});
+      await settled(direct);
+      expect(provider.asked.last.body['tools'] ?? const [], isEmpty);
       expect(systemOf(provider.asked.last), beforeGrant);
-      expect(offeredNames(provider), contains('calendar_list_today'));
+      expect(systemOf(provider.asked.last), isNot(contains('device_storage')));
 
       // Start a new thread while granted, then revoke mid-thread: prompt clarifies phone access is off.
+      await post(direct, {'action': 'setAutomation', 'on': true});
       await post(direct, {'action': 'newThread'});
       provider.replies.add(chatText('Sure.'));
       await post(direct, {'action': 'send', 'text': 'call someone'});
