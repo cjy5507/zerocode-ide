@@ -1570,7 +1570,7 @@ pub(crate) fn write_keychain_service(service: &str, credentials: &str) -> Result
     }
 }
 
-#[allow(dead_code)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn read_keychain_service(service: &str) -> Result<String, String> {
     #[cfg(target_os = "macos")]
     {

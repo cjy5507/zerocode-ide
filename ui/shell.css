@@ -26157,11 +26157,6 @@ button.integration-context-action:hover {
   word-break: keep-all;
 }
 
-.judgment-setup-hint {
-  margin: var(--space-3) var(--space-4);
-  overflow-wrap: anywhere;
-}
-
 .settings-jev-features {
   margin: var(--space-4);
 }
@@ -26624,14 +26619,6 @@ progress::-moz-progress-bar {
 progress:indeterminate,
 progress:indeterminate::-webkit-progress-bar {
   background: repeating-linear-gradient(90deg, var(--edge-mark) 0 20%, var(--ink-chalk) 20% 30%);
-}
-
-#judgment-local-mode {
-  flex-wrap: wrap;
-}
-
-#judgment-local-mode [aria-pressed="true"] {
-  border-color: var(--ink-chalk);
 }
 
 .settings-steps {
@@ -64784,8 +64771,6 @@ body.sftp-active #ask-scrim { z-index: var(--sftp-confirm-layer); }
 .model-change-key { font: var(--type-label-12-mono); }
 .model-advanced { margin-block-start: var(--space-2); }
 .model-advanced > .model-advanced-item :is(.settings-row-desc, .settings-action-row, .settings-notice, .settings-status) { margin-inline: 0; padding-inline: 0; }
-.model-formats { display: grid; gap: var(--space-2); margin-block-end: var(--space-3); }
-.model-formats > .model-format { padding: 0; }
 .model-advanced > .model-advanced-item { max-width: none; color: inherit; font-size: inherit; padding-block: var(--space-4) 0; border-block-start: var(--rule-width) solid var(--edge-rule); }
 /* 연결: a short head and the four groups under it. */
 .model-sources { display: grid; gap: var(--space-3); min-width: 0; }

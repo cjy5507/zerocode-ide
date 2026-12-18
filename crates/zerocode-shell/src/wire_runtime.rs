@@ -3938,34 +3938,6 @@ pub(crate) fn history_of(session: &WireSession) -> Option<std::path::PathBuf> {
     session.state.lock().ok()?.history.clone()
 }
 
-/// Snapshot of a wire's working directory, active tuning, and settled turns,
-/// taken under one short lock before any mid-chat agent switch I/O begins.
-pub(crate) struct WireSwitchSnapshot {
-    pub(crate) cwd: String,
-    pub(crate) model: Option<String>,
-    pub(crate) effort: Option<String>,
-    pub(crate) turns: Vec<TranscriptTurn>,
-}
-
-pub(crate) fn snapshot_for_switch(session: &WireSession) -> Result<WireSwitchSnapshot, String> {
-    let state = session
-        .state
-        .lock()
-        .map_err(|_| "wire state lock".to_string())?;
-    let cwd = state
-        .cwd
-        .clone()
-        .filter(|path| !path.trim().is_empty())
-        .ok_or_else(|| format!("wire {} has no working directory", session.id))?;
-    let (turns, _, _) = state.log_from(0);
-    Ok(WireSwitchSnapshot {
-        cwd,
-        model: state.model.clone(),
-        effort: state.effort.clone(),
-        turns,
-    })
-}
-
 /// Record requested startup model/effort on a newly stood wire without
 /// overwriting a model or effort already reported by the protocol handshake.
 pub(crate) fn remember_tuning(session: &WireSession, model: Option<&str>, effort: Option<&str>) {
