@@ -667,9 +667,9 @@
   }
 
   /* What keeps a sentence from going: the PC takes one short line of words. */
-  function orderFault(text, limit = INSTRUCT_BYTES) {
+  function orderFault(text, limit = INSTRUCT_BYTES, { allowSlash = false } = {}) {
     if (CONTROL.test(text)) return "control";
-    if (/^[/!]/.test(text)) return "slash";
+    if (/^!/.test(text) || (!allowSlash && /^\//.test(text))) return "slash";
     if (new TextEncoder().encode(text).length > limit) return "long";
     return "";
   }
@@ -1273,9 +1273,9 @@
       }
       void refresh();
     },
-    request: async (path, body) => {
+    request: async (path, body, method = "POST") => {
       const asked = session;
-      const reply = await api("POST", path, body).catch(() => ({ status: 0 }));
+      const reply = await api(method, path, body).catch(() => ({ status: 0 }));
       if (asked !== session) return { status: 0 };
       if (reply.status === 401) {
         writeToken(null);

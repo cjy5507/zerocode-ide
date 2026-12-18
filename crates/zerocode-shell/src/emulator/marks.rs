@@ -938,6 +938,27 @@ impl Seen {
             read,
         }
     }
+
+    pub(crate) fn screen_size(&self) -> (f64, f64) {
+        (self.snapshot.screen.width, self.snapshot.screen.height)
+    }
+
+    pub(crate) fn foreground_app(&self, platform: EmulatorPlatform) -> Option<String> {
+        match platform {
+            EmulatorPlatform::Ios => self
+                .snapshot
+                .raw
+                .as_array()
+                .and_then(|roots| roots.first())
+                .and_then(|root| root.get("AXUniqueId"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_string),
+            EmulatorPlatform::Android => {
+                super::checks::foreground_package(&self.snapshot.raw).map(str::to_string)
+            }
+        }
+    }
 }
 
 /// Number a tree and keep it as a look a click can press by: what `marks`

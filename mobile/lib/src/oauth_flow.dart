@@ -25,8 +25,8 @@ export 'native_google.dart'
 /// copied from the paired PC, whose rotating refresh tokens would break the
 /// moment two clients used one. ChatGPT and Google sign in as ZeroCode's own
 /// do (`openai_oauth.rs`, `google_login.rs`, `gemini_code_assist.rs`).
-/// `claude.ai` consumer sign-in is not offered: ZeroCode has none of its own
-/// (`sign_in.rs`) and leaves it to the `claude` CLI on the PC.
+/// Claude subscription sign-in uses Claude Code's public client, not a
+/// registration issued to ZeroCode.
 enum DirectProvider {
   openRouter('direct:openrouter', 'OpenRouter', 'openrouter/auto'),
   googleGemini('direct:gemini', 'Gemini', 'gemini-3.8-flash'),
@@ -70,6 +70,11 @@ const openAiScopes = 'openid profile email offline_access';
 
 /// The `id_token` claim that holds the ChatGPT account.
 const openAiAuthClaim = 'https://api.openai.com/auth';
+
+const claudeCodeClient = '9d1c250a-e61b-44d9-88ed-5944d1962f5e';
+const _claudeCodeRedirect = 'https://platform.claude.com/oauth/code/callback';
+const claudeRefreshScopes = 'user:profile user:inference user:sessions:claude_code user:mcp_servers user:file_upload';
+const claudeScopes = 'org:create_api_key $claudeRefreshScopes';
 
 /// Antigravity's installed-app client, the one ZeroCode signs in with
 /// (`google_login.rs` CLIENT_ID).
@@ -198,6 +203,15 @@ class PkcePair {
       base64Url.encode(sha256.convert(ascii.encode(verifier)).bytes).replaceAll('=', '');
 }
 
+/// Claude shows a code in the browser. Keep the verifier and state on the phone until the person pastes it.
+class ClaudeCodeStart {
+  const ClaudeCodeStart({required this.pkce, required this.state, required this.authorize});
+
+  final PkcePair pkce;
+  final String state;
+  final Uri authorize;
+}
+
 /// [bytes] random bytes as unpadded base64url.
 String randomToken([int bytes = 32, Random? random]) {
   final source = random ?? Random.secure();
@@ -246,7 +260,7 @@ class OAuthCredential {
   /// ID binding native Google Sign-In refreshes.
   final String? accountId;
 
-  /// The Google account email binding native Android token refreshes.
+  /// The Claude account email or the Google email binding native Android token refreshes.
   final String? accountEmail;
 
   /// The Code Assist project or optional Gemini `x-goog-user-project`.
@@ -400,6 +414,7 @@ class OAuthCredentialStore {
   static const key = 'zeroide.direct_auth.v1';
 
   final Vault _vault;
+  Vault get vault => _vault;
   Future<void> _turn = Future.value();
 
   Future<T> _locked<T>(Future<T> Function() step) {
@@ -538,6 +553,8 @@ class OAuthEndpoints {
     this.googleToken = 'https://oauth2.googleapis.com/token',
     this.googleRevoke = 'https://oauth2.googleapis.com/revoke',
     this.openAiIssuer = 'https://auth.openai.com',
+    this.claudeAuth = 'https://claude.ai/oauth/authorize',
+    this.claudeToken = 'https://platform.claude.com/v1/oauth/token',
     this.openAiCallbackPort = 1455,
     this.googleCallbackPort = 51121,
     this.codeAssist = 'https://daily-cloudcode-pa.googleapis.com/v1internal',
@@ -549,9 +566,10 @@ class OAuthEndpoints {
   final String googleToken;
   final String googleRevoke;
   final String openAiIssuer;
+  final String claudeAuth;
+  final String claudeToken;
 
-  /// The loopback seats the two borrowed clients are registered for: fixed,
-  /// so the provider accepts the redirect.
+  /// Each provider checks the redirect against its client's registered port.
   final int openAiCallbackPort;
   final int googleCallbackPort;
 
@@ -765,6 +783,74 @@ class OAuthFlows {
     );
   }
 
+  ClaudeCodeStart claudeCodeStart() {
+    // Claude Code's own client uses a 128-character verifier and a long state.
+    final pkce = PkcePair(randomToken(96, _random));
+    final state = randomToken(32, _random);
+    final authorize = Uri.parse(endpoints.claudeAuth).replace(
+      queryParameters: {
+        'code': 'true',
+        'client_id': claudeCodeClient,
+        'response_type': 'code',
+        'redirect_uri': _claudeCodeRedirect,
+        'scope': claudeScopes,
+        'code_challenge': pkce.challenge,
+        'code_challenge_method': 'S256',
+        'state': state,
+      },
+    );
+    return ClaudeCodeStart(pkce: pkce, state: state, authorize: authorize);
+  }
+
+  Future<OAuthCredential> claudeCodeExchange(String pasted, ClaudeCodeStart start) async {
+    // The display page may append #state. Only use the state from this sign-in.
+    final code = pasted.split('#').first.trim();
+    if (code.isEmpty) throw const OAuthError('denied');
+    return _claudeToken({
+      'grant_type': 'authorization_code',
+      'code': code,
+      'redirect_uri': _claudeCodeRedirect,
+      'code_verifier': start.pkce.verifier,
+      'state': start.state,
+    });
+  }
+
+  Future<OAuthCredential> refreshClaude(OAuthCredential current) async {
+    final token = current.refreshToken;
+    if (token == null || token.isEmpty) throw const OAuthError('retired');
+    return _claudeToken({'grant_type': 'refresh_token', 'refresh_token': token, 'scope': claudeRefreshScopes}, current);
+  }
+
+  Future<OAuthCredential> _claudeToken(Map<String, String> grant, [OAuthCredential? before]) async {
+    final (status, value) = await _send(
+      Uri.parse(endpoints.claudeToken),
+      headers: const {'accept': 'application/json', 'content-type': 'application/json', 'user-agent': 'axios/1.15.2'},
+      json: {'client_id': claudeCodeClient, ...grant},
+    );
+    final body = value is Map ? value : const {};
+    if (status != 200) throw OAuthError(_spent(body) ? 'invalid_grant' : 'http', status);
+    final access = body['access_token'];
+    if (access is! String || access.isEmpty) throw OAuthError('http', status);
+    final refresh = body['refresh_token'];
+    final seconds = body['expires_in'];
+    final scope = body['scope'];
+    final requested = before == null ? claudeScopes : claudeRefreshScopes;
+    final account = body['account'];
+    final email = account is Map ? account['email_address'] : null;
+    final accountUuid = account is Map ? account['uuid'] : null;
+    return OAuthCredential(
+      provider: DirectProvider.anthropicApi,
+      accessToken: access,
+      refreshToken: refresh is String && refresh.isNotEmpty ? refresh : before?.refreshToken,
+      expiresAtMs: _nowMs() + (seconds is int ? seconds : 3600) * 1000,
+      scopes: (scope is String && scope.isNotEmpty ? scope : requested).split(' '),
+      accountId: accountUuid is String && accountUuid.isNotEmpty ? accountUuid : before?.accountId,
+      accountEmail: email is String && email.isNotEmpty ? email : before?.accountEmail,
+      model: before?.model,
+      effort: before?.effort,
+    );
+  }
+
   /// Whether the provider refused the refresh token itself: OAuth's
   /// `invalid_grant`, or OpenAI's `refresh_token_*` codes.
   static bool _spent(Map<dynamic, dynamic> body) {
@@ -896,7 +982,14 @@ class OAuthFlows {
         'grant_type': 'refresh_token',
       },
     );
-    return _googleCredential(status, value, current);
+    final refreshed = _googleCredential(status, value, current);
+    final project = current.project;
+    if (!refreshed.isCodeAssist || project == null) return refreshed;
+    // A saved id the registry stopped serving would fail every request; the
+    // refresh moves it to one Code Assist actually serves.
+    return refreshed.copyWith(
+      model: await codeAssistModel(refreshed.accessToken, project, refreshed.modelOrDefault),
+    );
   }
 
   /// Google omits the refresh token and the scope when they do not change,
@@ -932,11 +1025,10 @@ class OAuthFlows {
       headers: headers,
     );
     if (status != 200 || load is! Map) throw OAuthError('http', status);
-    if (load['currentTier'] != null) {
-      final project = load['cloudaicompanionProject'];
-      if (project is String && project.isNotEmpty) return project;
-      throw const OAuthError('ineligible');
-    }
+    // The release accepts a project before it looks at the tier; requiring a
+    // tier here dropped projects that Code Assist had already granted.
+    final found = _projectId(load);
+    if (found != null) return found;
     final tiers = load['allowedTiers'] is List ? (load['allowedTiers'] as List).whereType<Map>() : const <Map>[];
     final tier = tiers.where((one) => one['isDefault'] == true).firstOrNull ?? tiers.firstOrNull;
     // Any other tier needs a project the person names, which the phone has no place for.
@@ -954,10 +1046,21 @@ class OAuthFlows {
     }
     if (onboarded != 200) throw OAuthError('http', onboarded);
     final response = operation is Map ? operation['response'] : null;
-    final project = response is Map ? response['cloudaicompanionProject'] : null;
-    final id = project is Map ? project['id'] : null;
-    if (id is String && id.isNotEmpty) return id;
+    final id = response is Map ? _projectId(response) : null;
+    if (id != null) return id;
     throw const OAuthError('ineligible');
+  }
+
+  String? _projectId(Map<dynamic, dynamic> body) {
+    for (final key in ['cloudaicompanionProject', 'projectId', 'project']) {
+      final value = body[key];
+      if (value is String && value.isNotEmpty) return value;
+      if (value is Map) {
+        final id = value['id'];
+        if (id is String && id.isNotEmpty) return id;
+      }
+    }
+    return null;
   }
 
   /// The id Code Assist serves [model] under, from its registry
@@ -985,12 +1088,22 @@ class OAuthFlows {
       const rungs = ['low', 'medium', 'high'];
       final at = rungs.contains(rung) ? rungs.indexOf(rung) : rungs.length - 1;
       final order = [...rungs.skip(at), ...rungs.take(at).toList().reversed];
-      return [
+      final served = models.keys.whereType<String>().toList();
+      final asked = [
         model,
         '$model-${order.first}',
         '$model-tiered',
         for (final other in order.skip(1)) '$model-$other',
-      ].firstWhere(models.containsKey, orElse: () => keep ?? model);
+      ].where(served.contains).firstOrNull;
+      if (asked != null) return asked;
+      // A release the registry does not serve leaves no usable request, so a
+      // fresh sign-in picks a chat model it does serve instead of the default.
+      const families = ['gemini-4-neon', 'gemini-4-pro', 'gemini-3-pro', 'gemini-3-flash'];
+      for (final family in families) {
+        final hit = served.where((id) => id.startsWith(family)).firstOrNull;
+        if (hit != null) return hit;
+      }
+      return keep ?? model;
     } on OAuthError {
       return keep ?? model;
     }
@@ -1002,6 +1115,7 @@ class OAuthFlows {
   Future<OAuthCredential> refresh(OAuthCredential current) => switch (current.provider) {
     DirectProvider.openAiApi => refreshOpenAi(current),
     DirectProvider.googleGemini => refreshGoogle(current),
+    DirectProvider.anthropicApi when current.isOAuth => refreshClaude(current),
     DirectProvider.openRouter ||
     DirectProvider.anthropicApi ||
     DirectProvider.ollama ||
@@ -1122,7 +1236,7 @@ class OAuthFlows {
         request.headers.contentType = ContentType('application', 'x-www-form-urlencoded', charset: 'utf-8');
         request.write(Uri(queryParameters: form).query);
       } else {
-        request.headers.contentType = ContentType.json;
+        request.headers.contentType ??= ContentType.json;
         request.write(jsonEncode(json));
       }
       final response = await request.close().timeout(const Duration(seconds: 30));

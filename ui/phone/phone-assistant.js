@@ -33,11 +33,26 @@ self.phoneAssistant = function phoneAssistant(context) {
     photo: ["assistant.photo", "photo", addPhoto],
     camera: ["assistant.camera", "camera", addPhoto],
     location: ["assistant.location", "pin", addLocation],
+    pasteImage: ["assistant.pasteImage", "photo", pasteClipboardImage],
   };
   const actions = {
     listen: ["assistant.voice", "mic", dictate],
     contact: ["assistant.dial", "call", pickContact],
     ...attachments,
+  };
+  const LIVE_STOP_PHRASES = new Set([
+    "멈춰", "그만", "종료", "취소", "보이스 종료", "음성 종료",
+    "stop", "cancel", "goodbye", "end voice",
+    "止めて", "やめて", "終了",
+    "停止", "结束",
+    "parar", "detener",
+  ]);
+  const isLiveStopPhrase = (words) => {
+    const norm = String(words || "")
+      .trim()
+      .toLowerCase()
+      .replace(/^[.!?,~。！？\s]+|[.!?,~。！？\s]+$/g, "");
+    return LIVE_STOP_PHRASES.has(norm);
   };
   // A deleted conversation can come back this long.
   const UNDO_MS = 5000;
@@ -65,11 +80,19 @@ self.phoneAssistant = function phoneAssistant(context) {
   let drawn = new WeakMap();
   let note;
   let caption;
+  let barge;
+  let liveBar;
+  let voiceGear;
   let send;
   let mic;
   let talk;
   let optionsPill;
   let accessBanner;
+  let ideHint;
+  let skillBar;
+  let skillDismissed = false;
+  let pickedSkill = "";
+  let hubBtn;
   let cursor = 0;
   let timer;
   let callTimer;
@@ -103,6 +126,11 @@ self.phoneAssistant = function phoneAssistant(context) {
   let storageNode = null;
   let storageSeq = 0;
   let syncSheetStorage = null;
+  let osPermSeq = 0;
+  let osPermRefresh = null;
+  let voiceSeq = 0;
+  let hubSeq = 0;
+  let hubDialog = null;
   let appSeq = 0;
   let appSheet = null;
   const MODEL_LIST_STATES = new Set(["idle", "live", "unavailable", "cached"]);
@@ -126,6 +154,15 @@ self.phoneAssistant = function phoneAssistant(context) {
     }
     return provider.name;
   };
+  function closeHubSheet() {
+    hubSeq++;
+    const dialog = hubDialog;
+    hubDialog = null;
+    if (dialog?.isConnected) {
+      dialog.close();
+      dialog.remove();
+    }
+  }
   function closePickerSheet() {
     pickerSeq++;
     const dialog = pickerDialog;
@@ -201,10 +238,13 @@ self.phoneAssistant = function phoneAssistant(context) {
     timer = callTimer = null;
     if (picking && !leaving) return;
     generation++;
+    osPermSeq++;
     storageSeq++;
     appSeq++;
+    hubSeq++;
     optionsSeq++;
     pickerSeq++;
+    voiceSeq++;
     reading = false;
     checking = "";
     pending = choosing = false;
@@ -215,12 +255,15 @@ self.phoneAssistant = function phoneAssistant(context) {
     pause(true);
     closeOptionsSheet();
     closePickerSheet();
+    closeHubSheet();
     dismissToast?.();
     visible = false;
     storageNode = null;
     syncSheetStorage = null;
     appSheet = null;
-    root = log = sticky = note = caption = editor = send = mic = talk = callView = optionsPill = accessBanner = title = attachment = null;
+    root = log = sticky = note = caption = barge = liveBar = voiceGear = editor = send = mic = talk = callView = optionsPill = accessBanner = ideHint = skillBar = hubBtn = title = attachment = null;
+    skillDismissed = false;
+    pickedSkill = "";
   }
 
   function clear() {
@@ -234,11 +277,14 @@ self.phoneAssistant = function phoneAssistant(context) {
     stream = null;
     drawn = new WeakMap();
     live = text = failure = tool = "";
+    skillDismissed = false;
+    pickedSkill = "";
     card = null;
     storage = null;
     storageNode = null;
     syncSheetStorage = null;
     appSheet = null;
+    hubDialog = null;
     optionsDialog = null;
     pickerDialog = null;
     waiting = false;
@@ -246,6 +292,8 @@ self.phoneAssistant = function phoneAssistant(context) {
   }
 
   function reset() {
+    osPermSeq++;
+    osPermRefresh = null;
     clear();
     hide();
     binding = null;
@@ -276,6 +324,7 @@ self.phoneAssistant = function phoneAssistant(context) {
       const appChanged = next.appPlatform !== binding?.appPlatform ||
         next.appAccess !== binding?.appAccess || next.gmail !== binding?.gmail ||
         next.direct !== binding?.direct;
+      const hubChanged = next.mcpCount !== binding?.mcpCount || next.imapEmail !== binding?.imapEmail;
       const hadStorage = canShowStorage();
       binding = next;
       const hasChosen = !!chosen();
@@ -298,6 +347,8 @@ self.phoneAssistant = function phoneAssistant(context) {
         paintAccess();
         if (!turns.length) draw();
       }
+      if (visible && (providersChanged || moved) && chosen()) paintIdeHint();
+      if (visible && hubChanged) updateHubBadge();
       if (moved && visible && ready()) void read();
     }
     if (visible) {
@@ -749,6 +800,20 @@ self.phoneAssistant = function phoneAssistant(context) {
     return node("h2", "work-subheading", title);
   }
 
+  function updateHubBadge() {
+    if (!hubBtn) return;
+    const active = (binding?.mcpCount ?? 0) > 0 || !!binding?.imapEmail;
+    hubBtn.dataset.hubActive = active ? "true" : "false";
+    let badge = hubBtn.querySelector(".work-hub-badge");
+    if (active && !badge) {
+      badge = node("span", "work-hub-badge");
+      badge.setAttribute("aria-hidden", "true");
+      hubBtn.append(badge);
+    } else if (!active && badge) {
+      badge.remove();
+    }
+  }
+
   function render() {
     root.replaceChildren();
     const agent = chosen();
@@ -781,12 +846,19 @@ self.phoneAssistant = function phoneAssistant(context) {
     header.append(heading());
     if (pick && !binding.direct) header.append(pick);
     header.append(...threading);
+    hubBtn = device ? button("work-icon work-hub-btn", t("hub.title"), () => openConnectionsHub("mcp"), "hub", true) : null;
+    if (hubBtn) {
+      hubBtn.dataset.openHub = "true";
+      updateHubBadge();
+      header.append(hubBtn);
+    }
     if (agent || (!standalone && !binding?.direct)) {
       header.append(button("work-icon", t(controls[0]), controls[1], "settings", true));
     }
     root.append(header);
     accessBanner = node("div", "");
     accessBanner.hidden = true;
+    ideHint = null;
     callView = node("section", "work-call");
     callView.hidden = true;
     log = node("div", "work-log");
@@ -797,7 +869,19 @@ self.phoneAssistant = function phoneAssistant(context) {
     note.setAttribute("role", "status");
     caption = node("p", "work-caption");
     caption.hidden = true;
-    root.append(accessBanner, callView, node("div", "work-log-wrap", log, sticky.down), caption, note);
+    barge = device ? button("work-voice-barge", t("assistant.bargeIn"), bargeIn, "mic") : null;
+    if (barge) {
+      barge.dataset.voiceBarge = "true";
+      barge.hidden = true;
+    }
+    voiceGear = device ? button("work-voice-settings-live", t("voice.settingsShort"), () => openVoiceSettings(), "settings") : null;
+    if (voiceGear) {
+      voiceGear.dataset.voiceSettingsLive = "true";
+      voiceGear.hidden = true;
+    }
+    liveBar = device ? node("div", "work-voice-live-bar", barge, voiceGear) : null;
+    if (liveBar) liveBar.hidden = true;
+    root.append(accessBanner, callView, node("div", "work-log-wrap", log, sticky.down), caption, ...(liveBar ? [liveBar] : []), note);
     if (!chosen()) {
       editor = send = mic = talk = null;
       const available = !!binding?.providers?.length;
@@ -828,8 +912,40 @@ self.phoneAssistant = function phoneAssistant(context) {
         editor.setSelectionRange(caret, caret);
       }
       text = editor.value;
+      if (pickedSkill && !text.startsWith(pickedSkill)) pickedSkill = "";
+      skillDismissed = false;
       failure = "";
       paintInput();
+    });
+    editor.addEventListener("keydown", (event) => {
+      if (event.key === "Escape" && skillBar && !skillBar.hidden) {
+        event.preventDefault();
+        skillDismissed = true;
+        skillBar.hidden = true;
+        skillBar.dataset.sig = "";
+        skillBar.replaceChildren();
+      }
+    });
+    editor.addEventListener("paste", (event) => {
+      const file = findClipboardImageFile(event.clipboardData);
+      if (!file) return;
+      event.preventDefault();
+      if (photo) {
+        failure = "apps.photoExists";
+        paintInput();
+        return;
+      }
+      const start = generation;
+      const expectedKey = binding?.key;
+      void encodePastedImage(file).then((base64) => {
+        if (start !== generation || !visible || !editor || binding?.key !== expectedKey) return;
+        if (!base64) {
+          failure = "assistant.noPhoto";
+          paintInput();
+          return;
+        }
+        attach("photo", base64);
+      });
     });
     send = button("work-send", t("assistant.send"), once(submit), "up", true);
     mic = button("work-icon", t("assistant.voice"), voice, "mic", true);
@@ -843,17 +959,43 @@ self.phoneAssistant = function phoneAssistant(context) {
     const compose = node("div", "work-editor", options, editor);
     if (device) compose.append(mic, talk);
     compose.append(send);
+    ideHint = node("div", "work-ide-hint");
+    ideHint.dataset.idePhoneHint = "true";
+    ideHint.hidden = true;
     attachment = node("div", "work-line work-attachment");
     optionsPill = button("work-options", "", chooseOptions);
     // Put a phone account beside its model. One thumb reaches both, and
     // neither competes with the conversation name or history in the header.
     const modelRow = binding.direct ? node("div", "work-line work-models", pick, optionsPill) : optionsPill;
-    root.append(attachment, modelRow, compose);
+    skillBar = node("div", "work-skill-bar");
+    skillBar.hidden = true;
+    skillBar.setAttribute("role", "listbox");
+    skillBar.setAttribute("aria-label", t("assistant.skillsHint"));
+    root.append(ideHint, attachment, modelRow, skillBar, compose);
     paintPhoto();
     paintCall();
     paintAccess();
+    paintIdeHint();
     draw();
     paintInput();
+  }
+
+  function paintIdeHint() {
+    if (!ideHint) return;
+    const directPhone = isPairedIde() ? (binding?.providers ?? []).find((p) => isDirectId(p.id)) : null;
+    if (!directPhone) {
+      ideHint.hidden = true;
+      ideHint.replaceChildren();
+      return;
+    }
+    ideHint.hidden = false;
+    const switchBtn = button("work-ide-switch", t("assistant.switchToPhone"), once(() => {
+      const target = (binding?.providers ?? []).find((p) => isDirectId(p.id));
+      if (target) void select(target.id);
+    }));
+    switchBtn.dataset.switchPhone = directPhone.id;
+    switchBtn.disabled = pending || !!binding?.inCall;
+    ideHint.replaceChildren(node("p", "work-sub", t("assistant.ideToolsNote")), switchBtn);
   }
 
   function paintAccess() {
@@ -1041,6 +1183,16 @@ self.phoneAssistant = function phoneAssistant(context) {
 
   function choice(name) {
     const [label, symbol] = actions[name];
+    if (name === "pasteImage") {
+      return button("work-choice", t(label), () => {
+        if (liveVoice) {
+          stopAudio();
+          paintInput();
+        }
+        dismiss();
+        void pasteClipboardImage();
+      }, symbol);
+    }
     return button("work-choice", t(label), () => use(name), symbol);
   }
 
@@ -1273,6 +1425,1558 @@ self.phoneAssistant = function phoneAssistant(context) {
     return !!(visible && editor);
   }
 
+  function insertDraftText(rawText) {
+    if (!binding || !chosen() || !ready()) {
+      return { ok: false, error: t("settings.assistantAccessPick") };
+    }
+    const added = normalizeForDraft(rawText);
+    if (!added) return { ok: false, error: t("apps.emptyResult") };
+    const existing = text.trim();
+    const merged = existing ? `${existing} ${added}` : added;
+    const problem = issue(merged, binding.maxTextBytes, { allowSlash: binding?.direct === true });
+    if (problem) return { ok: false, error: problem };
+    if (!visible || !editor) {
+      if (!openAssistantView()) return { ok: false, error: t("apps.routeAssistantFailed") };
+    }
+    if (!visible || !editor || !ready()) {
+      return { ok: false, error: t("apps.routeAssistantFailed") };
+    }
+    if (liveVoice || listening) stopAudio();
+    dismiss();
+    text = editor.value = merged;
+    failure = "";
+    paintInput();
+    editor.focus();
+    return { ok: true };
+  }
+
+  const EMAIL_PRESETS = Object.freeze([
+    { id: "gmail", label: "Gmail", host: "imap.gmail.com", port: 993, domain: "gmail.com", helpUrl: "https://myaccount.google.com/apppasswords" },
+    { id: "naver", label: "Naver", host: "imap.naver.com", port: 993, domain: "naver.com", helpUrl: "https://mail.naver.com" },
+    { id: "icloud", label: "iCloud", host: "imap.mail.me.com", port: 993, domain: "icloud.com", helpUrl: "https://account.apple.com" },
+    { id: "outlook", label: "Outlook", host: "outlook.office365.com", port: 993, domain: "outlook.com", helpUrl: null },
+    { id: "daum", label: "Daum", host: "imap.daum.net", port: 993, domain: "daum.net", helpUrl: null },
+    { id: "custom", label: null, host: "", port: 993, domain: "", helpUrl: null },
+  ]);
+
+  const MCP_PRESETS = Object.freeze([
+    { slug: "exa", label: "Exa", url: "https://mcp.exa.ai/mcp", keyless: true },
+    { slug: "context7", label: "Context7", url: "https://mcp.context7.com/mcp", keyless: true },
+    { slug: "deepwiki", label: "DeepWiki", url: "https://mcp.deepwiki.com/mcp", keyless: true },
+    { slug: "huggingface", label: "Hugging Face", url: "https://huggingface.co/mcp", keyless: true },
+    { slug: "github", label: "GitHub", url: "https://api.githubcopilot.com/mcp/", keyless: false },
+    { slug: "notion", label: "Notion", url: "https://mcp.notion.com/mcp", keyless: false },
+    { slug: "linear", label: "Linear", url: "https://mcp.linear.app/mcp", keyless: false },
+  ]);
+
+  const STARTER_SKILLS_FALLBACK = Object.freeze([
+    { slug: "nearby", name: "근처 카페·맛집 빠른 찾기", trigger: "현재 위치 기준 근처 영업 중인 장소 추천" },
+    { slug: "morning", name: "아침 브리핑", trigger: "오늘 일정·알림·주요 뉴스 요약" },
+    { slug: "market", name: "주식·시장 빠른 체크", trigger: "주요 지수·종목 뉴스와 차트 확인" },
+    { slug: "brief", name: "뉴스·웹 3줄 요약", trigger: "웹 문서나 최신 뉴스 핵심 3줄 요약" },
+    { slug: "plan", name: "말로 일정·루틴 정리", trigger: "말한 계획을 일정과 루틴으로 등록" },
+    { slug: "miniapp", name: "미니앱 바로 만들기", trigger: "오프라인 단일 파일 미니앱 코딩 및 저장" },
+  ]);
+
+  const MINIAPP_CSP_META = '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; script-src \'unsafe-inline\'; style-src \'unsafe-inline\'; img-src data:; font-src data:;">';
+
+  const MINIAPP_STARTER_HTML = [
+    "<!doctype html>",
+    '<html lang="ko"><head><meta charset="utf-8">',
+    '<meta name="viewport" content="width=device-width,initial-scale=1">',
+    "<title>Mini-App</title>",
+    "<style>",
+    "body{margin:0;padding:16px;font:15px/1.5 system-ui,sans-serif;background:#f8fafc;color:#0f172a}",
+    ".card{padding:16px;border-radius:12px;background:#fff;border:1px solid #e2e8f0}",
+    "h1{margin:0 0 8px;font-size:18px}",
+    ".row{display:flex;gap:8px;margin-top:12px}",
+    "button{flex:1;min-height:44px;border:1px solid #cbd5e1;border-radius:8px;background:#0f172a;color:#fff;font:600 15px system-ui,sans-serif;cursor:pointer}",
+    "button.alt{background:#fff;color:#0f172a}",
+    "<\/style><\/head><body>",
+    '<div class="card"><h1>Count: <span id="n">0<\/span><\/h1>',
+    '<div class="row"><button class="alt" id="dec">-1<\/button><button id="inc">+1<\/button><\/div><\/div>',
+    "<script>",
+    "let n=0;const el=document.getElementById('n');",
+    "document.getElementById('inc').onclick=()=>{el.textContent=String(++n)};",
+    "document.getElementById('dec').onclick=()=>{el.textContent=String(--n)};",
+    "<\/script><\/body><\/html>",
+  ].join("\n");
+
+  function buildMiniappSrcdoc(rawHtml) {
+    const markup = String(rawHtml ?? "");
+    const headMatch = /<head(?:\s[^>]*)?>/i.exec(markup);
+    if (headMatch) {
+      const at = headMatch.index + headMatch[0].length;
+      return `${markup.slice(0, at)}${MINIAPP_CSP_META}${markup.slice(at)}`;
+    }
+    return `${MINIAPP_CSP_META}${markup}`;
+  }
+
+  function openConnectionsHub(initialTab = "mcp") {
+    if (liveVoice) {
+      stopAudio();
+      paintInput();
+    }
+    closeHubSheet();
+    const seq = ++hubSeq;
+    const body = node("div", "work-hub");
+    body.dataset.hub = "true";
+    const sub = node("p", "work-sub", t("hub.sub"));
+    const tabBar = node("div", "work-hub-tabs");
+    tabBar.setAttribute("role", "tablist");
+    const panel = node("div", "work-hub-panel");
+    panel.setAttribute("role", "tabpanel");
+    body.append(sub, tabBar, panel);
+
+    let activeTab = ["mcp", "skills", "miniapps", "email"].includes(initialTab) ? initialTab : "mcp";
+    let dialog = null;
+
+    let mcpLoaded = false;
+    let mcpLoading = false;
+    let mcpBusy = false;
+    let mcpServers = [];
+    let mcpFormOpen = false;
+    let mcpName = "";
+    let mcpUrl = "";
+    let mcpAuth = "";
+    let mcpAllowLan = false;
+    let mcpError = "";
+    let mcpSelectedPreset = "";
+    let mcpFocusAuth = false;
+
+    let skillsLoaded = false;
+    let skillsLoading = false;
+    let skillsBusy = false;
+    let skillsError = "";
+    let skillsInstalled = [];
+    let skillsCatalog = [];
+    let skillCreateOpen = false;
+    let skillSlug = "";
+    let skillName = "";
+    let skillTrigger = "";
+    let skillSteps = "";
+
+    let miniappsLoaded = false;
+    let miniappsLoading = false;
+    let miniappsBusy = false;
+    let miniappsError = "";
+    let miniApps = [];
+    let miniappEditorOpen = false;
+    let miniappSlug = "";
+    let miniappName = "";
+    let miniappDesc = "";
+    let miniappHtml = "";
+    let miniappFocusCode = false;
+    let runningMiniapp = null;
+    let runnerShowCode = false;
+
+    let emailLoaded = false;
+    let emailLoading = false;
+    let emailBusy = false;
+    let emailView = "status";
+    let imapState = { connected: false, email: "", host: "", port: 993 };
+    let emailPreset = "gmail";
+    let emailAddress = "";
+    let emailPassword = "";
+    let emailHost = "";
+    let emailPort = "993";
+    let emailError = "";
+    let emailInbox = null;
+    let emailPreview = null;
+
+    let appsBusy = false;
+    let appsStatus = null;
+
+    const skillsEndpoint = "/api/assistant/skills";
+    const skillsDeleteEndpoint = "/api/assistant/skills/delete";
+    const miniappsEndpoint = "/api/assistant/miniapps";
+    const miniappsDeleteEndpoint = "/api/assistant/miniapps/delete";
+
+    const hubKey = () => binding?.key || "";
+    const isHubLive = () => !!(dialog && hubDialog === dialog && dialog.isConnected &&
+      dialog.open && !dialog.classList.contains("work-leaving") && body.isConnected);
+    const sameHub = (s) => s === seq && isHubLive();
+
+    const syncCounts = ({ mcpCount, imapEmail }) => {
+      if (!binding) return;
+      if (typeof mcpCount === "number") binding.mcpCount = mcpCount;
+      if (typeof imapEmail === "string") binding.imapEmail = imapEmail;
+      if (visible) updateHubBadge();
+    };
+
+    const syncBindingSkills = (list) => {
+      if (!binding || !binding.direct || !Array.isArray(list)) return;
+      binding.skills = list
+        .filter((s) => s && typeof s.slug === "string" && s.slug)
+        .map((s) => ({
+          slug: s.slug,
+          name: typeof s.name === "string" ? s.name : "",
+          trigger: typeof s.trigger === "string" ? s.trigger : "",
+        }));
+    };
+
+    const normMcpUrl = (u) => String(u || "").trim().replace(/\/+$/, "").toLowerCase();
+    const findConnectedPreset = (preset) =>
+      mcpServers.find((srv) => normMcpUrl(srv?.url) === normMcpUrl(preset.url));
+
+    const mcpToolNames = (srv) => Array.isArray(srv?.tools)
+      ? srv.tools.map((one) => typeof one === "string" ? one : (one?.name || "")).filter(Boolean)
+      : [];
+
+    const mcpErrorMessage = (code) => {
+      if (code === "invalid-url" || code === "mcp-invalid-url") return t("hub.mcpErrInvalidUrl");
+      if (code === "lan-consent" || code === "mcp-lan-consent") return t("hub.mcpErrLanConsent");
+      if (code === "auth-https" || code === "mcp-auth-https") return t("hub.mcpErrAuthHttps");
+      return t("hub.mcpErrConnect");
+    };
+
+    const emailErrorMessage = (code) => {
+      if (code === "invalid" || code === "imap-invalid") return t("hub.emailErrInvalid");
+      if (code === "auth-failed" || code === "imap-auth-failed") return t("hub.emailErrAuth");
+      return t("hub.emailErrConnect");
+    };
+
+    const TABS = [
+      ["mcp", "hub.tabMcp"],
+      ["skills", "hub.tabSkills"],
+      ["miniapps", "hub.tabMiniapps"],
+      ["email", "hub.tabEmail"],
+    ];
+
+    function paintTabs() {
+      tabBar.replaceChildren(...TABS.map(([id, labelKey]) => {
+        const tabBtn = button("work-hub-tab", t(labelKey), () => {
+          if (activeTab === id) return;
+          activeTab = id;
+          renderHub();
+        });
+        tabBtn.setAttribute("role", "tab");
+        tabBtn.setAttribute("aria-selected", String(activeTab === id));
+        tabBtn.dataset.hubTab = id;
+        return tabBtn;
+      }));
+    }
+
+    async function loadMcp() {
+      if (mcpLoading) return;
+      mcpLoading = true;
+      mcpError = "";
+      renderPanel();
+      let res;
+      try {
+        res = await request(endpoint, { action: "mcpList", key: hubKey() });
+      } catch {
+        res = { status: 0, value: null };
+      }
+      if (!sameHub(seq)) return;
+      mcpLoading = false;
+      if (res.status === 200 && Array.isArray(res.value?.servers)) {
+        mcpLoaded = true;
+        mcpServers = res.value.servers;
+        syncCounts({ mcpCount: mcpServers.filter((s) => s.enabled !== false).length });
+      } else {
+        mcpLoaded = true;
+        mcpError = mcpErrorMessage(res.value?.error);
+      }
+      renderPanel();
+    }
+
+    async function saveMcp() {
+      if (mcpBusy) return;
+      const url = mcpUrl.trim();
+      const name = mcpName.trim();
+      const token = mcpAuth.trim();
+      if (!url) {
+        mcpError = t("hub.mcpErrInvalidUrl");
+        renderPanel();
+        return;
+      }
+      mcpBusy = true;
+      mcpError = "";
+      renderPanel();
+      let res;
+      try {
+        res = await request(endpoint, {
+          action: "mcpSave",
+          key: hubKey(),
+          name,
+          url,
+          allowLanHttp: mcpAllowLan,
+          ...(token ? { authToken: token } : {}),
+        });
+      } catch {
+        res = { status: 0, value: null };
+      }
+      if (!sameHub(seq)) return;
+      mcpBusy = false;
+      if (res.status === 200 && res.value) {
+        mcpLoaded = true;
+        if (Array.isArray(res.value.servers)) mcpServers = res.value.servers;
+        else if (res.value.server) mcpServers = [...mcpServers.filter((s) => s.id !== res.value.server.id), res.value.server];
+        mcpName = "";
+        mcpUrl = "";
+        mcpAuth = "";
+        mcpAllowLan = false;
+        mcpFormOpen = false;
+        mcpError = "";
+        syncCounts({ mcpCount: mcpServers.filter((s) => s.enabled !== false).length });
+      } else {
+        mcpError = mcpErrorMessage(res.value?.error);
+      }
+      renderPanel();
+    }
+
+    async function toggleMcp(srv) {
+      if (mcpBusy || !srv?.id) return;
+      const nextEnabled = srv.enabled === false;
+      mcpBusy = true;
+      mcpError = "";
+      renderPanel();
+      let res;
+      try {
+        res = await request(endpoint, { action: "mcpToggle", key: hubKey(), id: srv.id, enabled: nextEnabled });
+      } catch {
+        res = { status: 0, value: null };
+      }
+      if (!sameHub(seq)) return;
+      mcpBusy = false;
+      if (res.status === 200 && res.value) {
+        if (Array.isArray(res.value.servers)) mcpServers = res.value.servers;
+        else mcpServers = mcpServers.map((one) => one.id === srv.id ? { ...one, ...(res.value.server || {}), enabled: nextEnabled } : one);
+        syncCounts({ mcpCount: mcpServers.filter((s) => s.enabled !== false).length });
+      } else {
+        mcpError = mcpErrorMessage(res.value?.error);
+      }
+      renderPanel();
+    }
+
+    async function refreshMcp(srv) {
+      if (mcpBusy || !srv?.id) return;
+      mcpBusy = true;
+      mcpError = "";
+      renderPanel();
+      let res;
+      try {
+        res = await request(endpoint, { action: "mcpRefresh", key: hubKey(), id: srv.id });
+      } catch {
+        res = { status: 0, value: null };
+      }
+      if (!sameHub(seq)) return;
+      mcpBusy = false;
+      if (res.status === 200 && res.value) {
+        if (Array.isArray(res.value.servers)) mcpServers = res.value.servers;
+        else if (res.value.server) mcpServers = mcpServers.map((one) => one.id === srv.id ? res.value.server : one);
+        else if (Array.isArray(res.value.tools)) mcpServers = mcpServers.map((one) => one.id === srv.id ? { ...one, tools: res.value.tools } : one);
+        syncCounts({ mcpCount: mcpServers.filter((s) => s.enabled !== false).length });
+      } else {
+        mcpError = mcpErrorMessage(res.value?.error);
+      }
+      renderPanel();
+    }
+
+    async function deleteMcp(srv) {
+      if (mcpBusy || !srv?.id) return;
+      mcpBusy = true;
+      mcpError = "";
+      renderPanel();
+      let res;
+      try {
+        res = await request(endpoint, { action: "mcpDelete", key: hubKey(), id: srv.id });
+      } catch {
+        res = { status: 0, value: null };
+      }
+      if (!sameHub(seq)) return;
+      mcpBusy = false;
+      if (res.status === 200) {
+        if (Array.isArray(res.value?.servers)) mcpServers = res.value.servers;
+        else mcpServers = mcpServers.filter((one) => one.id !== srv.id);
+        syncCounts({ mcpCount: mcpServers.filter((s) => s.enabled !== false).length });
+      } else {
+        mcpError = mcpErrorMessage(res.value?.error);
+      }
+      renderPanel();
+    }
+
+    async function loadImapStatus() {
+      if (emailLoading) return;
+      emailLoading = true;
+      emailError = "";
+      renderPanel();
+      let res;
+      try {
+        res = await request(endpoint, { action: "imapStatus", key: hubKey() });
+      } catch {
+        res = { status: 0, value: null };
+      }
+      if (!sameHub(seq)) return;
+      emailLoading = false;
+      emailLoaded = true;
+      if (res.status === 200 && res.value) {
+        const connected = !!(res.value.connected ?? res.value.email);
+        imapState = connected
+          ? {
+              connected: true,
+              email: typeof res.value.email === "string" ? res.value.email : "",
+              host: typeof res.value.host === "string" ? res.value.host : "",
+              port: typeof res.value.port === "number" ? res.value.port : 993,
+            }
+          : { connected: false, email: "", host: "", port: 993 };
+        syncCounts({ imapEmail: imapState.connected ? imapState.email : "" });
+      } else {
+        emailError = emailErrorMessage(res.value?.error);
+      }
+      renderPanel();
+    }
+
+    async function connectImap() {
+      if (emailBusy) return;
+      const presetObj = EMAIL_PRESETS.find((p) => p.id === emailPreset) || EMAIL_PRESETS[0];
+      const rawAddr = emailAddress.trim();
+      const addr = (!rawAddr || rawAddr.includes("@") || !presetObj.domain) ? rawAddr : `${rawAddr}@${presetObj.domain}`;
+      const pass = (emailPreset === "gmail" || emailPreset === "icloud")
+        ? emailPassword.replace(/\s+/g, "").trim()
+        : emailPassword;
+      const host = emailPreset === "custom" ? emailHost.trim() : presetObj.host;
+      const port = emailPreset === "custom" ? (parseInt(emailPort, 10) || 993) : presetObj.port;
+      if (!addr || !pass || !host) {
+        emailError = t("hub.emailErrInvalid");
+        renderPanel();
+        return;
+      }
+      emailBusy = true;
+      emailError = "";
+      renderPanel();
+      let res;
+      try {
+        res = await request(endpoint, {
+          action: "imapConnect",
+          key: hubKey(),
+          preset: emailPreset,
+          email: addr,
+          password: pass,
+          host,
+          port,
+        });
+      } catch {
+        res = { status: 0, value: null };
+      }
+      if (!sameHub(seq)) return;
+      emailBusy = false;
+      if (res.status === 200) {
+        const connectedEmail = typeof res.value?.email === "string" && res.value.email ? res.value.email : addr;
+        const connectedHost = typeof res.value?.host === "string" && res.value.host ? res.value.host : host;
+        const connectedPort = typeof res.value?.port === "number" ? res.value.port : port;
+        imapState = { connected: true, email: connectedEmail, host: connectedHost, port: connectedPort };
+        emailPassword = "";
+        emailView = "status";
+        emailError = "";
+        syncCounts({ imapEmail: connectedEmail });
+      } else {
+        emailError = emailErrorMessage(res.value?.error);
+      }
+      renderPanel();
+    }
+
+    async function disconnectImap() {
+      if (emailBusy) return;
+      emailBusy = true;
+      emailError = "";
+      renderPanel();
+      let res;
+      try {
+        res = await request(endpoint, { action: "imapDisconnect", key: hubKey() });
+      } catch {
+        res = { status: 0, value: null };
+      }
+      if (!sameHub(seq)) return;
+      emailBusy = false;
+      if (res.status === 200) {
+        imapState = { connected: false, email: "", host: "", port: 993 };
+        emailView = "status";
+        emailInbox = null;
+        emailPreview = null;
+        emailError = "";
+        syncCounts({ imapEmail: "" });
+      } else {
+        emailError = emailErrorMessage(res.value?.error);
+      }
+      renderPanel();
+    }
+
+    async function loadImapInbox() {
+      if (emailBusy) return;
+      emailBusy = true;
+      emailError = "";
+      emailView = "inbox";
+      renderPanel();
+      let res;
+      try {
+        res = await request(endpoint, { action: "imapInbox", key: hubKey() });
+      } catch {
+        res = { status: 0, value: null };
+      }
+      if (!sameHub(seq)) return;
+      emailBusy = false;
+      if (res.status === 200 && Array.isArray(res.value?.messages)) {
+        emailInbox = res.value.messages
+          .filter((m) => m && typeof m === "object")
+          .map((m) => {
+            const msgId = typeof m.uid === "string" && m.uid ? m.uid : (typeof m.id === "string" ? m.id : "");
+            return {
+              id: msgId,
+              uid: msgId,
+              from: typeof m.from === "string" ? m.from : "",
+              subject: typeof m.subject === "string" ? m.subject : "",
+              date: typeof m.date === "string" ? m.date : "",
+            };
+          })
+          .filter((m) => m.id);
+      } else {
+        emailInbox = [];
+        emailError = emailErrorMessage(res.value?.error);
+      }
+      renderPanel();
+    }
+
+    async function readImapMessage(msg) {
+      const msgUid = msg?.uid || msg?.id;
+      if (emailBusy || !msgUid) return;
+      emailBusy = true;
+      emailError = "";
+      renderPanel();
+      let res;
+      try {
+        res = await request(endpoint, { action: "imapRead", key: hubKey(), uid: msgUid, id: msgUid });
+      } catch {
+        res = { status: 0, value: null };
+      }
+      if (!sameHub(seq)) return;
+      emailBusy = false;
+      if (res.status === 200 && typeof res.value?.text === "string") {
+        const bounded = truncateUtf8(res.value.text.replace(/\r\n?/g, "\n"), GMAIL_PREVIEW_BYTES);
+        emailPreview = {
+          text: bounded.text,
+          truncated: bounded.truncated || res.value.truncated === true,
+          meta: msg,
+        };
+        emailView = "read";
+      } else {
+        emailError = emailErrorMessage(res.value?.error);
+      }
+      renderPanel();
+    }
+
+    function appendQuickDeviceActions(targetNodes) {
+      if (!device) return;
+      const pasteImgBtn = button("work-choice", t("assistant.pasteImage"), once(async () => {
+        if (appsBusy) return;
+        appsBusy = true;
+        appsStatus = null;
+        renderPanel();
+        await pasteClipboardImage((msg, isErr) => {
+          if (!sameHub(seq)) return;
+          appsStatus = { text: msg, error: isErr };
+        });
+        if (!sameHub(seq)) return;
+        appsBusy = false;
+        renderPanel();
+      }), "photo");
+      pasteImgBtn.dataset.hubAction = "pasteImage";
+      pasteImgBtn.disabled = appsBusy;
+      targetNodes.push(pasteImgBtn);
+
+      if (binding?.direct && binding?.automation === true && !isPairedIde()) {
+        const pasteTextBtn = button("work-choice", t("apps.pasteText"), once(async () => {
+          if (appsBusy) return;
+          appsBusy = true;
+          appsStatus = null;
+          renderPanel();
+          let res;
+          try {
+            res = await request(endpoint, { action: "pasteAppText", key: hubKey() });
+          } catch {
+            res = { status: 0, value: null };
+          }
+          if (!sameHub(seq)) return;
+          appsBusy = false;
+          if (res.status === 200 && typeof res.value?.text === "string" && res.value.text.trim()) {
+            const out = insertDraftText(res.value.text);
+            if (!out.ok) appsStatus = { text: out.error, error: true };
+            else return;
+          } else if (res.status === 204 || res.value?.empty === true || res.value?.text === "") {
+            appsStatus = { text: t("apps.emptyResult"), error: false };
+          } else {
+            appsStatus = { text: t("apps.error"), error: true };
+          }
+          renderPanel();
+        }), "edit");
+        pasteTextBtn.dataset.hubAction = "pasteText";
+        pasteTextBtn.disabled = appsBusy;
+        targetNodes.push(pasteTextBtn);
+      }
+
+      if (appPlatform()) {
+        const appsBtn = button("work-choice", t("apps.connect"), () => openAppSheet(), "work");
+        appsBtn.dataset.hubAction = "openApps";
+        appsBtn.disabled = appsBusy;
+        targetNodes.push(appsBtn);
+      }
+
+      if (appsStatus) {
+        const statusEl = node("p", "work-sub", appsStatus.text);
+        statusEl.setAttribute("role", "status");
+        statusEl.dataset.hubAppsStatus = "true";
+        if (appsStatus.error) statusEl.dataset.error = "true";
+        targetNodes.push(statusEl);
+      }
+    }
+
+    function renderMcpTab() {
+      if (!mcpLoaded && !mcpLoading) void loadMcp();
+      const nodes = [];
+      if (binding?.pcAvailable === true) {
+        const statusPill = node("span", "work-tier work-hub-status-connected", t("settings.connected"));
+        statusPill.dataset.hubStatus = "connected";
+        const head = node("div", "work-hub-card-head",
+          node("strong", "", t("hub.mobileCuTitle")), statusPill);
+        const desc = node("p", "work-sub", t("hub.mobileCuActive"));
+        const cuCard = node("section", "work-hub-card", head, desc);
+        cuCard.dataset.hubMobileCu = "true";
+        nodes.push(cuCard);
+      }
+      if (mcpLoading) nodes.push(node("p", "work-sub", t("apps.loading")));
+      if (mcpError) {
+        const err = node("p", "work-sub", mcpError);
+        err.setAttribute("role", "status");
+        err.dataset.error = "true";
+        err.dataset.mcpError = "true";
+        nodes.push(err);
+      }
+      if (mcpLoaded && !mcpServers.length && !mcpLoading) {
+        const emptyNote = node("p", "work-sub", t("hub.mcpEmpty"));
+        emptyNote.dataset.mcpEmpty = "true";
+        nodes.push(emptyNote);
+      }
+      for (const srv of mcpServers) {
+        const tools = mcpToolNames(srv);
+        const toolCount = typeof srv.toolCount === "number" ? srv.toolCount : tools.length;
+        const enabled = srv.enabled !== false;
+        const countPill = node("span", "work-tier", t("hub.mcpToolsCount", { count: toolCount }));
+        countPill.dataset.mcpCount = String(toolCount);
+        const head = node("div", "work-hub-card-head", node("strong", "", srv.name || srv.url || ""), countPill);
+        const urlEl = node("p", "work-sub work-hub-url", srv.url || "");
+        const toggleBtn = button("work-choice", t(enabled ? "work.on" : "work.off"),
+          () => void toggleMcp(srv));
+        toggleBtn.setAttribute("role", "switch");
+        toggleBtn.setAttribute("aria-checked", String(enabled));
+        toggleBtn.dataset.mcpAction = "toggle";
+        toggleBtn.dataset.mcpId = String(srv.id || "");
+        toggleBtn.disabled = mcpBusy;
+        const refreshBtn = button("work-choice", t("hub.mcpRefresh"), () => void refreshMcp(srv));
+        refreshBtn.dataset.mcpAction = "refresh";
+        refreshBtn.dataset.mcpId = String(srv.id || "");
+        refreshBtn.disabled = mcpBusy;
+        const deleteBtn = button("work-choice", t("hub.mcpDelete"), () => void deleteMcp(srv));
+        deleteBtn.dataset.mcpAction = "delete";
+        deleteBtn.dataset.mcpId = String(srv.id || "");
+        deleteBtn.disabled = mcpBusy;
+        const cardEl = node("section", "work-hub-card", head, urlEl, toggleBtn,
+          node("div", "work-hub-card-actions", refreshBtn, deleteBtn));
+        cardEl.dataset.mcpServer = String(srv.id || "");
+        if (tools.length) {
+          const summary = node("summary", "work-line", t("hub.mcpToolsCount", { count: toolCount }), icon("down"));
+          const details = node("details", "work-tool-list", summary,
+            ...tools.map((name) => node("div", "work-line work-tool-row", node("span", "work-body", name))));
+          cardEl.append(details);
+        }
+        nodes.push(cardEl);
+      }
+
+      const presetsLabel = node("p", "work-group", t("hub.mcpPresets"));
+      const presetsBox = node("div", "work-hub-presets", ...MCP_PRESETS.map((preset) => {
+        const connectedSrv = findConnectedPreset(preset);
+        const isConnected = !!connectedSrv;
+        const isSelected = isConnected || (mcpFormOpen && normMcpUrl(mcpUrl) === normMcpUrl(preset.url)) || mcpSelectedPreset === preset.slug;
+        const chip = button(
+          `work-hub-preset${isConnected ? " work-hub-preset-connected" : ""}`,
+          isConnected ? `✓ ${preset.label}` : preset.label,
+          () => {
+            if (mcpBusy) return;
+            mcpSelectedPreset = preset.slug;
+            mcpError = "";
+            const already = findConnectedPreset(preset);
+            if (already) {
+              renderPanel();
+              return;
+            }
+            mcpName = preset.label;
+            mcpUrl = preset.url;
+            mcpAllowLan = false;
+            mcpFormOpen = true;
+            if (preset.keyless) {
+              mcpAuth = "";
+              void saveMcp();
+            } else {
+              mcpFocusAuth = true;
+              renderPanel();
+            }
+          },
+        );
+        chip.dataset.mcpPreset = preset.slug;
+        chip.dataset.mcpKeyless = String(preset.keyless);
+        if (isConnected) chip.dataset.mcpConnected = "true";
+        chip.setAttribute("aria-pressed", String(isSelected));
+        chip.disabled = mcpBusy;
+        return chip;
+      }));
+      presetsBox.dataset.mcpPresets = "true";
+      nodes.push(presetsLabel, presetsBox);
+
+      const addBtn = button("work-choice", t("hub.mcpAdd"), () => {
+        mcpFormOpen = !mcpFormOpen;
+        if (!mcpFormOpen) mcpSelectedPreset = "";
+        mcpError = "";
+        renderPanel();
+      }, mcpFormOpen ? "close" : "plus");
+      addBtn.dataset.mcpAction = "openAdd";
+      addBtn.disabled = mcpBusy;
+      nodes.push(addBtn);
+
+      let authInputToFocus = null;
+      if (mcpFormOpen) {
+        const nameField = entry(t("hub.mcpName"), () => urlField.focus());
+        nameField.value = mcpName;
+        nameField.dataset.mcpField = "name";
+        nameField.disabled = mcpBusy;
+        nameField.addEventListener("input", () => { mcpName = nameField.value; });
+
+        const urlField = entry(t("hub.mcpUrl"), () => saveBtn.click());
+        urlField.type = "url";
+        urlField.value = mcpUrl;
+        urlField.dataset.mcpField = "url";
+        urlField.disabled = mcpBusy;
+        urlField.addEventListener("input", () => { mcpUrl = urlField.value; });
+
+        const authField = entry(t("hub.mcpAuth"), () => saveBtn.click());
+        authField.type = "password";
+        authField.value = mcpAuth;
+        authField.dataset.mcpField = "authToken";
+        authField.disabled = mcpBusy;
+        authField.addEventListener("input", () => { mcpAuth = authField.value; });
+        authInputToFocus = authField;
+
+        const lanSwitch = button("work-choice", t("hub.mcpLanHttp"), () => {
+          mcpAllowLan = !mcpAllowLan;
+          lanSwitch.setAttribute("aria-checked", String(mcpAllowLan));
+        });
+        lanSwitch.setAttribute("role", "switch");
+        lanSwitch.setAttribute("aria-checked", String(mcpAllowLan));
+        lanSwitch.dataset.mcpField = "allowLanHttp";
+        lanSwitch.disabled = mcpBusy;
+
+        const saveBtn = button("work-primary", t("hub.mcpSave"), once(() => void saveMcp()), "ok");
+        saveBtn.dataset.mcpAction = "save";
+        saveBtn.disabled = mcpBusy;
+
+        const form = node("div", "work-hub-form", nameField, urlField, authField, lanSwitch, saveBtn);
+        form.dataset.mcpForm = "true";
+        nodes.push(form);
+      }
+
+      appendQuickDeviceActions(nodes);
+      panel.replaceChildren(...nodes);
+      if (mcpFocusAuth && authInputToFocus) {
+        mcpFocusAuth = false;
+        authInputToFocus.focus();
+      }
+    }
+
+    async function loadSkills() {
+      if (skillsLoading) return;
+      skillsLoading = true;
+      skillsError = "";
+      renderPanel();
+      let res;
+      try {
+        res = await request(skillsEndpoint, undefined, "GET");
+      } catch {
+        res = { status: 0, value: null };
+      }
+      if (!sameHub(seq)) return;
+      skillsLoading = false;
+      skillsLoaded = true;
+      if (res.status === 200 && res.value && typeof res.value === "object") {
+        skillsInstalled = Array.isArray(res.value.installed)
+          ? res.value.installed
+          : (Array.isArray(res.value.skills) ? res.value.skills : []);
+        skillsCatalog = Array.isArray(res.value.catalog)
+          ? res.value.catalog
+          : [...STARTER_SKILLS_FALLBACK];
+        syncBindingSkills(skillsInstalled);
+      } else {
+        skillsInstalled = Array.isArray(binding?.skills) ? [...binding.skills] : [];
+        skillsCatalog = [...STARTER_SKILLS_FALLBACK];
+      }
+      renderPanel();
+    }
+
+    function applySkillsPayload(val, fallbackAdded = null, removedSlug = "") {
+      if (Array.isArray(val?.installed)) {
+        skillsInstalled = val.installed;
+      } else if (Array.isArray(val?.skills)) {
+        skillsInstalled = val.skills;
+      } else if (removedSlug) {
+        skillsInstalled = skillsInstalled.filter((s) => s?.slug !== removedSlug);
+      } else {
+        const item = (val?.skill && typeof val.skill === "object") ? val.skill : fallbackAdded;
+        if (item?.slug) {
+          skillsInstalled = [...skillsInstalled.filter((s) => s?.slug !== item.slug), item];
+        }
+      }
+      if (Array.isArray(val?.catalog)) skillsCatalog = val.catalog;
+      syncBindingSkills(skillsInstalled);
+    }
+
+    async function installStarterSkill(slug) {
+      if (skillsBusy || !slug) return;
+      skillsBusy = true;
+      skillsError = "";
+      renderPanel();
+      let res;
+      try {
+        res = await request(skillsEndpoint, { starterSlug: slug });
+      } catch {
+        res = { status: 0, value: null };
+      }
+      if (!sameHub(seq)) return;
+      skillsBusy = false;
+      if (res.status === 200) {
+        const catItem = skillsCatalog.find((c) => c?.slug === slug) || { slug, name: slug, trigger: "" };
+        applySkillsPayload(res.value, catItem);
+      } else {
+        skillsError = t("hub.skillErrSave");
+      }
+      renderPanel();
+    }
+
+    async function saveCustomSkill() {
+      if (skillsBusy) return;
+      const slug = skillSlug.trim().toLowerCase();
+      const name = skillName.trim();
+      const trigger = skillTrigger.trim();
+      const steps = skillSteps.trim();
+      if (!/^[a-z0-9][a-z0-9_-]{0,31}$/.test(slug) || !name || !trigger || !steps) {
+        skillsError = t("hub.skillErrSave");
+        renderPanel();
+        return;
+      }
+      skillsBusy = true;
+      skillsError = "";
+      renderPanel();
+      let res;
+      try {
+        res = await request(skillsEndpoint, { slug, name, trigger, steps });
+      } catch {
+        res = { status: 0, value: null };
+      }
+      if (!sameHub(seq)) return;
+      skillsBusy = false;
+      if (res.status === 200) {
+        applySkillsPayload(res.value, { slug, name, trigger, steps });
+        skillSlug = "";
+        skillName = "";
+        skillTrigger = "";
+        skillSteps = "";
+        skillCreateOpen = false;
+      } else {
+        skillsError = t("hub.skillErrSave");
+      }
+      renderPanel();
+    }
+
+    async function deleteSkill(slug) {
+      if (skillsBusy || !slug) return;
+      skillsBusy = true;
+      skillsError = "";
+      renderPanel();
+      let res;
+      try {
+        res = await request(skillsDeleteEndpoint, { slug });
+      } catch {
+        res = { status: 0, value: null };
+      }
+      if (!sameHub(seq)) return;
+      skillsBusy = false;
+      if (res.status === 200) {
+        applySkillsPayload(res.value, null, slug);
+      } else {
+        skillsError = t("hub.skillErrSave");
+      }
+      renderPanel();
+    }
+
+    function useSkillInComposer(slug) {
+      const clean = String(slug || "").trim();
+      if (!clean) return;
+      if (!visible || !editor) {
+        if (!openAssistantView()) return;
+      }
+      if (!visible || !editor) return;
+      if (liveVoice || listening) stopAudio();
+      dismiss();
+      const prefix = `/${clean} `;
+      pickedSkill = prefix;
+      skillDismissed = true;
+      text = editor.value = prefix;
+      failure = "";
+      paintInput();
+      editor.focus();
+    }
+
+    function renderSkillsTab() {
+      if (!skillsLoaded && !skillsLoading) void loadSkills();
+      const nodes = [];
+      if (skillsLoading) nodes.push(node("p", "work-sub", t("apps.loading")));
+      if (skillsError) {
+        const err = node("p", "work-hub-alert", skillsError);
+        err.setAttribute("role", "status");
+        err.dataset.error = "true";
+        err.dataset.skillsError = "true";
+        nodes.push(err);
+      }
+
+      const installedSlugs = new Set(
+        skillsInstalled.map((s) => String(s?.slug || "").trim()).filter(Boolean),
+      );
+
+      const installedTitle = node("p", "work-group", t("hub.skillsInstalled"));
+      const voiceHint = node("p", "work-sub", t("hub.skillsVoiceHint"));
+      voiceHint.dataset.skillsVoiceHint = "true";
+      const installedBox = node("div", "work-hub-list");
+      installedBox.dataset.skillsInstalled = "true";
+
+      if (!skillsInstalled.length && !skillsLoading) {
+        installedBox.append(node("p", "work-sub", t("hub.skillsEmpty")));
+      } else {
+        for (const sk of skillsInstalled) {
+          const slug = String(sk?.slug || "").trim();
+          if (!slug) continue;
+          const slugPill = node("span", "work-tier", `/${slug}`);
+          const head = node("div", "work-hub-card-head",
+            node("strong", "", sk.name || slug), slugPill);
+          const useBtn = button("work-primary", t("hub.skillUse"), () => useSkillInComposer(slug));
+          useBtn.dataset.skillUse = slug;
+          useBtn.dataset.skillAction = "use";
+          useBtn.disabled = skillsBusy;
+          const delBtn = button("work-choice", t("hub.mcpDelete"), () => void deleteSkill(slug));
+          delBtn.dataset.skillDelete = slug;
+          delBtn.dataset.skillAction = "delete";
+          delBtn.disabled = skillsBusy;
+          const card = node("section", "work-hub-card",
+            head,
+            ...(sk.trigger ? [node("p", "work-sub", sk.trigger)] : []),
+            node("div", "work-hub-card-actions", useBtn, delBtn));
+          card.dataset.skillCard = slug;
+          installedBox.append(card);
+        }
+      }
+      nodes.push(installedTitle, voiceHint, installedBox);
+
+      const catalogTitle = node("p", "work-group", t("hub.skillsCatalog"));
+      const catalogBox = node("div", "work-hub-list");
+      catalogBox.dataset.skillsCatalog = "true";
+      for (const item of skillsCatalog) {
+        const slug = String(item?.slug || "").trim();
+        if (!slug) continue;
+        const isInstalled = installedSlugs.has(slug);
+        const rightPill = isInstalled
+          ? node("span", "work-tier work-hub-status-connected", t("hub.skillInstalled"))
+          : node("span", "work-tier", `/${slug}`);
+        if (isInstalled) rightPill.dataset.skillInstalled = slug;
+        const head = node("div", "work-hub-card-head",
+          node("strong", "", item.name || slug), rightPill);
+        const descText = item.trigger || item.description || "";
+        const cardChildren = [head, ...(descText ? [node("p", "work-sub", descText)] : [])];
+        if (!isInstalled) {
+          const installBtn = button("work-choice", t("hub.skillInstall"),
+            () => void installStarterSkill(slug));
+          installBtn.dataset.skillInstall = slug;
+          installBtn.dataset.skillAction = "install";
+          installBtn.disabled = skillsBusy;
+          cardChildren.push(installBtn);
+        }
+        const card = node("section", "work-hub-card", ...cardChildren);
+        card.dataset.catalogSkill = slug;
+        catalogBox.append(card);
+      }
+      nodes.push(catalogTitle, catalogBox);
+
+      const slugField = entry(t("hub.skillSlug"), () => nameField.focus());
+      slugField.value = skillSlug;
+      slugField.autocapitalize = "none";
+      slugField.spellcheck = false;
+      slugField.dataset.skillField = "slug";
+      slugField.disabled = skillsBusy;
+      slugField.addEventListener("input", () => { skillSlug = slugField.value; });
+
+      const nameField = entry(t("hub.skillName"), () => triggerField.focus());
+      nameField.value = skillName;
+      nameField.dataset.skillField = "name";
+      nameField.disabled = skillsBusy;
+      nameField.addEventListener("input", () => { skillName = nameField.value; });
+
+      const triggerField = entry(t("hub.skillTrigger"), () => stepsField.focus());
+      triggerField.value = skillTrigger;
+      triggerField.dataset.skillField = "trigger";
+      triggerField.disabled = skillsBusy;
+      triggerField.addEventListener("input", () => { skillTrigger = triggerField.value; });
+
+      const stepsField = node("textarea", "work-entry work-hub-textarea");
+      stepsField.placeholder = t("hub.skillSteps");
+      stepsField.setAttribute("aria-label", t("hub.skillSteps"));
+      stepsField.rows = 3;
+      stepsField.value = skillSteps;
+      stepsField.dataset.skillField = "steps";
+      stepsField.disabled = skillsBusy;
+      stepsField.addEventListener("input", () => { skillSteps = stepsField.value; });
+
+      const saveSkillBtn = button("work-primary", t("hub.skillSave"), once(() => void saveCustomSkill()), "ok");
+      saveSkillBtn.dataset.skillAction = "save";
+      saveSkillBtn.disabled = skillsBusy;
+
+      const createForm = node("div", "work-hub-form", slugField, nameField, triggerField, stepsField, saveSkillBtn);
+      const summary = node("summary", "work-line work-hub-details-summary",
+        node("span", "", t("hub.skillCreate")), icon("down"));
+      const details = node("details", "work-hub-details", summary, createForm);
+      details.dataset.skillCreate = "true";
+      details.open = skillCreateOpen;
+      details.addEventListener("toggle", () => { skillCreateOpen = details.open; });
+      nodes.push(details);
+
+      panel.replaceChildren(...nodes);
+    }
+
+    async function loadMiniapps() {
+      if (miniappsLoading) return;
+      miniappsLoading = true;
+      miniappsError = "";
+      renderPanel();
+      let res;
+      try {
+        res = await request(miniappsEndpoint, undefined, "GET");
+      } catch {
+        res = { status: 0, value: null };
+      }
+      if (!sameHub(seq)) return;
+      miniappsLoading = false;
+      miniappsLoaded = true;
+      if (res.status === 200 && Array.isArray(res.value?.apps)) {
+        miniApps = res.value.apps;
+      } else {
+        miniApps = [];
+      }
+      renderPanel();
+    }
+
+    function openNewMiniapp() {
+      runningMiniapp = null;
+      runnerShowCode = false;
+      miniappSlug = "quick-counter";
+      miniappName = "Quick Counter";
+      miniappDesc = "Interactive offline counter";
+      miniappHtml = MINIAPP_STARTER_HTML;
+      miniappEditorOpen = true;
+      miniappsError = "";
+      miniappFocusCode = true;
+      renderPanel();
+    }
+
+    function editMiniapp(app) {
+      runningMiniapp = null;
+      runnerShowCode = false;
+      miniappSlug = String(app?.slug || "");
+      miniappName = String(app?.name || "");
+      miniappDesc = String(app?.description || "");
+      miniappHtml = String(app?.html || MINIAPP_STARTER_HTML);
+      miniappEditorOpen = true;
+      miniappsError = "";
+      miniappFocusCode = true;
+      renderPanel();
+    }
+
+    function runMiniapp(app) {
+      runningMiniapp = {
+        slug: String(app?.slug || ""),
+        name: String(app?.name || app?.slug || ""),
+        description: String(app?.description || ""),
+        html: String(app?.html || ""),
+      };
+      runnerShowCode = false;
+      miniappSlug = runningMiniapp.slug;
+      miniappName = runningMiniapp.name;
+      miniappDesc = runningMiniapp.description;
+      miniappHtml = runningMiniapp.html;
+      miniappsError = "";
+      renderPanel();
+    }
+
+    async function saveAndRunMiniapp() {
+      if (miniappsBusy) return;
+      const slug = miniappSlug.trim().toLowerCase();
+      const name = miniappName.trim();
+      const description = miniappDesc.trim() || name;
+      const html = miniappHtml;
+      if (!/^[a-z0-9][a-z0-9_-]{0,31}$/.test(slug) || !name || !html.trim()) {
+        miniappsError = t("hub.miniappErrSave");
+        renderPanel();
+        return;
+      }
+      miniappsBusy = true;
+      miniappsError = "";
+      renderPanel();
+      let res;
+      try {
+        res = await request(miniappsEndpoint, { slug, name, description, html });
+      } catch {
+        res = { status: 0, value: null };
+      }
+      if (!sameHub(seq)) return;
+      miniappsBusy = false;
+      if (res.status === 200) {
+        const savedObj = (res.value?.app && typeof res.value.app === "object")
+          ? { slug, name, description, html, ...res.value.app }
+          : { slug, name, description, html };
+        if (!savedObj.html) savedObj.html = html;
+        if (Array.isArray(res.value?.apps)) {
+          miniApps = res.value.apps.map((a) => (a?.slug === slug && !a.html ? { ...a, html } : a));
+          if (!miniApps.some((a) => a?.slug === slug)) miniApps = [...miniApps, savedObj];
+        } else {
+          miniApps = [...miniApps.filter((a) => a?.slug !== slug), savedObj];
+        }
+        miniappEditorOpen = false;
+        runningMiniapp = savedObj;
+        runnerShowCode = false;
+      } else {
+        miniappsError = t("hub.miniappErrSave");
+      }
+      renderPanel();
+    }
+
+    async function deleteMiniapp(slug) {
+      if (miniappsBusy || !slug) return;
+      miniappsBusy = true;
+      miniappsError = "";
+      renderPanel();
+      let res;
+      try {
+        res = await request(miniappsDeleteEndpoint, { slug });
+      } catch {
+        res = { status: 0, value: null };
+      }
+      if (!sameHub(seq)) return;
+      miniappsBusy = false;
+      if (res.status === 200) {
+        if (Array.isArray(res.value?.apps)) miniApps = res.value.apps;
+        else miniApps = miniApps.filter((a) => a?.slug !== slug);
+        if (runningMiniapp?.slug === slug) {
+          runningMiniapp = null;
+          runnerShowCode = false;
+        }
+      } else {
+        miniappsError = t("hub.miniappErrSave");
+      }
+      renderPanel();
+    }
+
+    function renderMiniappsTab() {
+      if (!miniappsLoaded && !miniappsLoading) void loadMiniapps();
+      const nodes = [];
+
+      if (miniappsError) {
+        const err = node("p", "work-hub-alert", miniappsError);
+        err.setAttribute("role", "status");
+        err.dataset.error = "true";
+        err.dataset.miniappsError = "true";
+        nodes.push(err);
+      }
+
+      if (runningMiniapp) {
+        const titleEl = node("strong", "work-miniapp-runner-title", runningMiniapp.name || runningMiniapp.slug);
+        const codeToggleBtn = button("work-choice", t("hub.miniappCode"), () => {
+          runnerShowCode = !runnerShowCode;
+          renderPanel();
+        });
+        codeToggleBtn.dataset.miniappAction = "toggleCode";
+        codeToggleBtn.setAttribute("aria-pressed", String(runnerShowCode));
+        codeToggleBtn.disabled = miniappsBusy;
+
+        const closeRunnerBtn = button("work-choice", t("hub.miniappBack"), () => {
+          runningMiniapp = null;
+          runnerShowCode = false;
+          renderPanel();
+        });
+        closeRunnerBtn.dataset.miniappAction = "closeRunner";
+        closeRunnerBtn.disabled = miniappsBusy;
+
+        const headBar = node("div", "work-miniapp-runner-head",
+          titleEl,
+          node("div", "work-miniapp-runner-actions", codeToggleBtn, closeRunnerBtn));
+
+        const runnerChildren = [headBar];
+        if (runnerShowCode) {
+          const inlineCode = node("textarea", "work-entry work-miniapp-code");
+          inlineCode.placeholder = t("hub.miniappCodeHint");
+          inlineCode.setAttribute("aria-label", t("hub.miniappCodeHint"));
+          inlineCode.spellcheck = false;
+          inlineCode.autocapitalize = "none";
+          inlineCode.rows = 8;
+          inlineCode.value = miniappHtml;
+          inlineCode.dataset.miniappCode = "true";
+          inlineCode.dataset.miniappField = "html";
+          inlineCode.disabled = miniappsBusy;
+          inlineCode.addEventListener("input", () => { miniappHtml = inlineCode.value; });
+
+          const rerunBtn = button("work-primary", t("hub.miniappSaveRun"), once(() => void saveAndRunMiniapp()), "ok");
+          rerunBtn.dataset.miniappAction = "saveRun";
+          rerunBtn.disabled = miniappsBusy;
+          runnerChildren.push(inlineCode, rerunBtn);
+        }
+
+        const frame = document.createElement("iframe");
+        frame.className = "work-miniapp-frame";
+        frame.dataset.miniappFrame = runningMiniapp.slug || "true";
+        frame.setAttribute("sandbox", "allow-scripts");
+        frame.setAttribute("referrerpolicy", "no-referrer");
+        frame.setAttribute("title", runningMiniapp.name || runningMiniapp.slug || t("hub.tabMiniapps"));
+        frame.srcdoc = buildMiniappSrcdoc(runningMiniapp.html);
+        runnerChildren.push(frame, node("p", "work-sub", t("hub.miniappSandboxHint")));
+
+        const runner = node("section", "work-miniapp-runner", ...runnerChildren);
+        runner.dataset.miniappRunner = "true";
+        nodes.push(runner);
+        panel.replaceChildren(...nodes);
+        return;
+      }
+
+      if (miniappsLoading) nodes.push(node("p", "work-sub", t("apps.loading")));
+      nodes.push(
+        node("p", "work-group", t("hub.miniappsTitle")),
+        node("p", "work-sub", t("hub.miniappSandboxHint")),
+      );
+
+      const listBox = node("div", "work-hub-list");
+      listBox.dataset.miniappsList = "true";
+      if (!miniApps.length && !miniappsLoading) {
+        listBox.append(node("p", "work-sub", t("hub.miniappsEmpty")));
+      } else {
+        for (const app of miniApps) {
+          const slug = String(app?.slug || "").trim();
+          if (!slug) continue;
+          const head = node("div", "work-hub-card-head",
+            node("strong", "", app.name || slug),
+            node("span", "work-tier", slug));
+          const runBtn = button("work-primary", t("hub.miniappRun"), () => runMiniapp(app));
+          runBtn.dataset.miniappRun = slug;
+          runBtn.disabled = miniappsBusy;
+          const editBtn = button("work-choice", t("hub.miniappEdit"), () => editMiniapp(app));
+          editBtn.dataset.miniappEdit = slug;
+          editBtn.disabled = miniappsBusy;
+          const delBtn = button("work-choice", t("hub.mcpDelete"), () => void deleteMiniapp(slug));
+          delBtn.dataset.miniappDelete = slug;
+          delBtn.disabled = miniappsBusy;
+          const card = node("section", "work-hub-card",
+            head,
+            ...(app.description ? [node("p", "work-sub", app.description)] : []),
+            node("div", "work-hub-card-actions", runBtn, editBtn, delBtn));
+          card.dataset.miniappCard = slug;
+          listBox.append(card);
+        }
+      }
+      nodes.push(listBox);
+
+      const newBtn = button("work-choice", t("hub.miniappNew"), () => {
+        if (miniappEditorOpen) {
+          miniappEditorOpen = false;
+          renderPanel();
+        } else {
+          openNewMiniapp();
+        }
+      }, miniappEditorOpen ? "close" : "plus");
+      newBtn.dataset.miniappAction = "new";
+      newBtn.disabled = miniappsBusy;
+      nodes.push(newBtn);
+
+      let codeAreaToFocus = null;
+      if (miniappEditorOpen) {
+        const slugField = entry(t("hub.miniappSlug"), () => nameField.focus());
+        slugField.value = miniappSlug;
+        slugField.autocapitalize = "none";
+        slugField.spellcheck = false;
+        slugField.dataset.miniappField = "slug";
+        slugField.disabled = miniappsBusy;
+        slugField.addEventListener("input", () => { miniappSlug = slugField.value; });
+
+        const nameField = entry(t("hub.miniappName"), () => descField.focus());
+        nameField.value = miniappName;
+        nameField.dataset.miniappField = "name";
+        nameField.disabled = miniappsBusy;
+        nameField.addEventListener("input", () => { miniappName = nameField.value; });
+
+        const descField = entry(t("hub.miniappDesc"), () => codeField.focus());
+        descField.value = miniappDesc;
+        descField.dataset.miniappField = "description";
+        descField.disabled = miniappsBusy;
+        descField.addEventListener("input", () => { miniappDesc = descField.value; });
+
+        const codeField = node("textarea", "work-entry work-miniapp-code");
+        codeField.placeholder = t("hub.miniappCodeHint");
+        codeField.setAttribute("aria-label", t("hub.miniappCodeHint"));
+        codeField.spellcheck = false;
+        codeField.autocapitalize = "none";
+        codeField.rows = 8;
+        codeField.value = miniappHtml;
+        codeField.dataset.miniappCode = "true";
+        codeField.dataset.miniappField = "html";
+        codeField.disabled = miniappsBusy;
+        codeField.addEventListener("input", () => { miniappHtml = codeField.value; });
+        codeAreaToFocus = codeField;
+
+        const saveRunBtn = button("work-primary", t("hub.miniappSaveRun"),
+          once(() => void saveAndRunMiniapp()), "ok");
+        saveRunBtn.dataset.miniappAction = "saveRun";
+        saveRunBtn.disabled = miniappsBusy;
+
+        const form = node("div", "work-hub-form", slugField, nameField, descField, codeField, saveRunBtn);
+        form.dataset.miniappForm = "true";
+        nodes.push(form);
+      }
+
+      panel.replaceChildren(...nodes);
+      if (miniappFocusCode && codeAreaToFocus) {
+        miniappFocusCode = false;
+        codeAreaToFocus.focus();
+      }
+    }
+
+    let emailShowPass = false;
+
+    function renderEmailTab() {
+      if (!emailLoaded && !emailLoading) void loadImapStatus();
+      const nodes = [];
+      if (emailLoading) nodes.push(node("p", "work-sub", t("apps.loading")));
+
+      const makeEmailAlert = () => {
+        if (!emailError) return null;
+        const err = node("p", "work-hub-alert", emailError);
+        err.setAttribute("role", "status");
+        err.dataset.error = "true";
+        err.dataset.emailError = "true";
+        return err;
+      };
+
+      if (emailLoaded || !emailLoading) {
+        if (!imapState.connected) {
+          const presetObj = EMAIL_PRESETS.find((p) => p.id === emailPreset) || EMAIL_PRESETS[0];
+          const presetsLabel = node("p", "work-group", t("hub.emailPresets"));
+          const presetsBox = node("div", "work-hub-presets", ...EMAIL_PRESETS.map((preset) => {
+            const chip = button("work-hub-preset", preset.label || t("hub.emailPresetCustom"), () => {
+              emailPreset = preset.id;
+              emailError = "";
+              renderPanel();
+            });
+            chip.dataset.emailPreset = preset.id;
+            chip.setAttribute("aria-pressed", String(emailPreset === preset.id));
+            chip.disabled = emailBusy;
+            return chip;
+          }));
+
+          const hasDomain = Boolean(presetObj.domain);
+          const addrLabel = node("span", "work-hub-field-label", hasDomain ? t("hub.emailId") : t("hub.emailAddress"));
+          const addrField = entry(hasDomain ? t("hub.emailId") : t("hub.emailAddress"), () => passField.focus());
+          addrField.type = hasDomain ? "text" : "email";
+          addrField.autocomplete = "username";
+          addrField.autocapitalize = "none";
+          addrField.spellcheck = false;
+          addrField.value = emailAddress;
+          addrField.dataset.emailField = "address";
+          addrField.disabled = emailBusy;
+
+          const domainSuffix = node("span", "work-email-suffix", hasDomain ? `@${presetObj.domain}` : "");
+          domainSuffix.dataset.emailSuffix = presetObj.domain || "";
+          const syncSuffix = () => {
+            domainSuffix.hidden = !hasDomain || emailAddress.includes("@");
+          };
+          syncSuffix();
+          addrField.addEventListener("input", () => {
+            emailAddress = addrField.value;
+            syncSuffix();
+          });
+          const addrWrap = node("div", "work-email-input-wrap", addrField, domainSuffix);
+          const addrGroup = node("label", "work-email-field-group", addrLabel, addrWrap);
+
+          const passHeader = node("div", "work-email-label-row", node("span", "work-hub-field-label", t("hub.emailPassword")));
+          if (presetObj.helpUrl && context.openLink) {
+            const helpBtn = button("work-email-help", t("hub.emailOpenAppPass"), (ev) => {
+              void context.openLink(presetObj.helpUrl, ev);
+            });
+            helpBtn.dataset.emailHelp = presetObj.id;
+            passHeader.append(helpBtn);
+          }
+
+          const passField = entry(t("hub.emailPassword"), () => connectBtn.click());
+          passField.type = emailShowPass ? "text" : "password";
+          passField.autocomplete = "current-password";
+          passField.value = emailPassword;
+          passField.dataset.emailField = "password";
+          passField.disabled = emailBusy;
+          passField.addEventListener("input", () => { emailPassword = passField.value; });
+
+          const togglePass = button("work-email-pass-toggle", emailShowPass ? t("hub.emailHidePass") : t("hub.emailShowPass"), () => {
+            emailShowPass = !emailShowPass;
+            passField.type = emailShowPass ? "text" : "password";
+            togglePass.textContent = emailShowPass ? t("hub.emailHidePass") : t("hub.emailShowPass");
+            togglePass.setAttribute("aria-pressed", String(emailShowPass));
+          });
+          togglePass.dataset.emailTogglePass = "true";
+          togglePass.setAttribute("aria-pressed", String(emailShowPass));
+          togglePass.disabled = emailBusy;
+
+          const passWrap = node("div", "work-email-input-wrap", passField, togglePass);
+          const passGroup = node("div", "work-email-field-group", passHeader, passWrap);
+
+          const formChildren = [addrGroup, passGroup];
+          if (emailPreset === "custom") {
+            const hostField = entry(t("hub.emailHost"), () => portField.focus());
+            hostField.value = emailHost;
+            hostField.dataset.emailField = "host";
+            hostField.disabled = emailBusy;
+            hostField.addEventListener("input", () => { emailHost = hostField.value; });
+
+            const portField = entry(t("hub.emailPort"), () => connectBtn.click());
+            portField.type = "number";
+            portField.value = emailPort;
+            portField.dataset.emailField = "port";
+            portField.disabled = emailBusy;
+            portField.addEventListener("input", () => { emailPort = portField.value; });
+            formChildren.push(hostField, portField);
+          }
+
+          const errNode = makeEmailAlert();
+          if (errNode) formChildren.push(errNode);
+
+          const connectBtn = button("work-primary", t("hub.emailConnect"), once(() => void connectImap()), "ok");
+          connectBtn.dataset.emailAction = "connect";
+          connectBtn.disabled = emailBusy;
+          formChildren.push(connectBtn);
+
+          const form = node("div", "work-hub-form work-hub-form-flat", ...formChildren);
+          form.dataset.emailForm = "true";
+          nodes.push(presetsLabel, presetsBox, form, node("p", "work-sub", t("hub.emailHint")));
+        } else if (emailView === "inbox") {
+          const errNode = makeEmailAlert();
+          if (errNode) nodes.push(errNode);
+          const backBtn = button("work-link", t("hub.emailBack"), () => {
+            emailView = "status";
+            emailError = "";
+            renderPanel();
+          }, "back");
+          backBtn.dataset.emailAction = "backStatus";
+          nodes.push(backBtn);
+
+          if (Array.isArray(emailInbox) && emailInbox.length) {
+            const list = node("div", "work-app-inbox");
+            list.dataset.emailInbox = "list";
+            for (const msg of emailInbox) {
+              const subject = msg.subject.trim() || t("apps.gmailNoSubject");
+              const meta = [msg.from.trim(), msg.date.trim()].filter(Boolean).join(" · ");
+              const row = button("work-choice work-app-mail", node("span", "", subject),
+                () => void readImapMessage(msg));
+              if (meta) row.append(node("span", "work-sub", meta));
+              row.dataset.emailMsgId = msg.id;
+              row.disabled = emailBusy;
+              list.append(row);
+            }
+            nodes.push(list);
+          } else if (!emailBusy) {
+            nodes.push(node("p", "work-sub", t("hub.emailEmpty")));
+          }
+          const disconnectBtn = button("work-choice", t("hub.emailDisconnect"), () => void disconnectImap(), "close");
+          disconnectBtn.dataset.emailAction = "disconnect";
+          disconnectBtn.disabled = emailBusy;
+          nodes.push(disconnectBtn);
+        } else if (emailView === "read" && emailPreview) {
+          const errNode = makeEmailAlert();
+          if (errNode) nodes.push(errNode);
+          const backBtn = button("work-link", t("hub.emailBack"), () => {
+            emailView = "inbox";
+            emailError = "";
+            renderPanel();
+          }, "back");
+          backBtn.dataset.emailAction = "backInbox";
+          const subject = emailPreview.meta?.subject?.trim() || t("apps.gmailNoSubject");
+          const metaLine = [emailPreview.meta?.from?.trim(), emailPreview.meta?.date?.trim()].filter(Boolean).join(" · ");
+          const card = node("section", "work-hub-card", node("strong", "", subject),
+            ...(metaLine ? [node("p", "work-sub", metaLine)] : []));
+          const pre = node("pre", "work-app-preview-text", emailPreview.text);
+          pre.dataset.emailPreview = "text";
+          const draftBtn = button("work-primary", t("apps.addToDraft"), () => {
+            const summaryText = [subject, metaLine, emailPreview.text].filter(Boolean).join(" — ");
+            const out = insertDraftText(summaryText);
+            if (!out.ok) {
+              emailError = out.error;
+              renderPanel();
+            }
+          }, "ok");
+          draftBtn.dataset.emailAction = "addToDraft";
+          nodes.push(backBtn, card, pre,
+            ...(emailPreview.truncated ? [node("p", "work-sub", t("apps.gmailTruncated"))] : []),
+            draftBtn);
+        } else {
+          const errNode = makeEmailAlert();
+          if (errNode) nodes.push(errNode);
+          const hostLine = imapState.host ? `${imapState.host}${imapState.port ? `:${imapState.port}` : ""}` : "";
+          const statusCard = node("section", "work-hub-card",
+            node("strong", "", imapState.email),
+            ...(hostLine ? [node("p", "work-sub", hostLine)] : []),
+            node("p", "work-sub", t("hub.emailConnectedNote")));
+          statusCard.dataset.emailConnected = "true";
+          const inboxBtn = button("work-primary", t("hub.emailInbox"), () => void loadImapInbox(), "next");
+          inboxBtn.dataset.emailAction = "inbox";
+          inboxBtn.disabled = emailBusy;
+          const disconnectBtn = button("work-choice", t("hub.emailDisconnect"), () => void disconnectImap(), "close");
+          disconnectBtn.dataset.emailAction = "disconnect";
+          disconnectBtn.disabled = emailBusy;
+          nodes.push(statusCard, inboxBtn, disconnectBtn);
+        }
+      }
+
+      panel.replaceChildren(...nodes);
+    }
+
+    function renderPanel() {
+      if (!isHubLive() && dialog) return;
+      panel.dataset.hubPanel = activeTab;
+      if (activeTab === "skills") renderSkillsTab();
+      else if (activeTab === "miniapps") renderMiniappsTab();
+      else if (activeTab === "email") renderEmailTab();
+      else renderMcpTab();
+    }
+
+    function renderHub() {
+      paintTabs();
+      renderPanel();
+    }
+
+    renderHub();
+    sheet(t("hub.title"), body);
+    dialog = body.closest("dialog");
+    hubDialog = dialog;
+    dialog?.addEventListener("close", () => {
+      if (hubDialog === dialog) hubDialog = null;
+      if (seq === hubSeq) hubSeq++;
+    }, { once: true });
+  }
+
   function importTextToDraft(rawText, expectedKey, expectedScope, expectedAgent, expectedPlatform) {
     if (!binding || !chosen() || binding.key !== expectedKey || binding.scope !== expectedScope ||
         binding.agent !== expectedAgent || appAccessPlatform() !== expectedPlatform) {
@@ -1282,7 +2986,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     if (!added) return { ok: false, error: t("apps.emptyResult") };
     const existing = text.trim();
     const merged = existing ? `${existing} ${added}` : added;
-    const problem = issue(merged, binding.maxTextBytes);
+    const problem = issue(merged, binding.maxTextBytes, { allowSlash: binding?.direct === true });
     if (problem) return { ok: false, error: problem };
     if (!visible || !editor) {
       if (!openAssistantView()) return { ok: false, error: t("apps.routeAssistantFailed") };
@@ -2030,6 +3734,425 @@ self.phoneAssistant = function phoneAssistant(context) {
     };
   }
 
+  const OS_PERM_TONES = Object.freeze({
+    granted: "ready",
+    limited: "warn",
+    notDetermined: "warn",
+    denied: "halt",
+    restricted: "halt",
+  });
+
+  function osPermLabel(id) {
+    const key = `perm.${id}`;
+    const word = t(key);
+    return word !== key ? word : String(id || "");
+  }
+
+  function osPermStatusLabel(status) {
+    const key = `perm.status.${status}`;
+    const word = t(key);
+    return word !== key ? word : String(status || "");
+  }
+
+  function osPermissionsPanel({ autoLoad = false } = {}) {
+    if (!device) return empty(t("device.osPermissionsEmpty"));
+    const block = node("section", "work-os-perm-block");
+    block.dataset.osPermBlock = "1";
+    const summary = node("p", "work-sub", "");
+    summary.dataset.osPermSummary = "1";
+    summary.hidden = true;
+    const requestAll = button("work-primary", t("device.requestAllPermissions"),
+      once(() => void runRequest(null)), "ok");
+    requestAll.dataset.osPermRequestAll = "1";
+    requestAll.hidden = !!autoLoad;
+    requestAll.disabled = !!autoLoad;
+    const settingsBtn = button("work-choice", t("device.openSystemSettings"),
+      once(() => void openDeviceSettings()), "settings");
+    settingsBtn.dataset.osPermSettings = "1";
+    const actionsBox = node("div", "work-os-perm-actions", requestAll, settingsBtn);
+
+    const detailsSummary = node("summary", "work-line", t("device.osPermissionsDetails"), icon("down"));
+    const note = node("p", "work-sub", t("device.osPermissionsNote"));
+    const list = node("div", "work-os-perm-list");
+    list.dataset.osPermList = "1";
+    const details = node("details", "work-os-perm-details", detailsSummary, note, list);
+    details.dataset.osPermDetails = "1";
+    block.append(summary, actionsBox, details);
+
+    let busy = false;
+    let requesting = false;
+    let loaded = false;
+    let interacted = !!autoLoad;
+    let rows = [];
+
+    const getDialog = () => block.closest("dialog");
+    const isLive = () => {
+      const dialog = getDialog();
+      return !!(block.isConnected && dialog && dialog.open && !dialog.classList.contains("work-leaving"));
+    };
+
+    function syncRequestAll() {
+      const show = loaded ? rows.some((one) => one.status === "notDetermined") : !autoLoad;
+      requestAll.hidden = !show;
+      requestAll.disabled = busy || !show;
+    }
+
+    function setBusy(nextBusy, nextRequesting = false) {
+      busy = nextBusy;
+      requesting = nextRequesting;
+      if (busy) {
+        list.setAttribute("aria-busy", "true");
+        requestAll.setAttribute("aria-busy", "true");
+      } else {
+        list.removeAttribute("aria-busy");
+        requestAll.removeAttribute("aria-busy");
+      }
+      syncRequestAll();
+      for (const btn of list.querySelectorAll(".work-os-perm-row")) btn.disabled = busy;
+    }
+
+    function paint(rawPermissions) {
+      loaded = true;
+      const valid = Array.isArray(rawPermissions)
+        ? rawPermissions.filter((one) => one && typeof one.id === "string" && one.id && typeof one.status === "string" && one.status)
+        : [];
+      rows = valid;
+      if (!rows.length) {
+        summary.textContent = "";
+        summary.hidden = true;
+        list.replaceChildren(empty(t("device.osPermissionsEmpty")));
+        syncRequestAll();
+        return;
+      }
+      const granted = rows.filter((one) => one.status === "granted").length;
+      summary.textContent = t("device.osPermissionsSummary", { granted, total: rows.length });
+      summary.hidden = false;
+      syncRequestAll();
+      list.replaceChildren(...rows.map((perm) => {
+        const status = perm.status;
+        const badge = node("span", "work-setting-state", osPermStatusLabel(status));
+        badge.dataset.tone = OS_PERM_TONES[status] ?? "warn";
+        const rowBtn = button("work-os-perm-row",
+          node("span", "work-os-perm-label", osPermLabel(perm.id)),
+          () => {
+            if (busy || !isLive()) return;
+            if (status === "notDetermined") void runRequest(perm.id);
+            else if (status === "denied" || status === "limited") void openDeviceSettings();
+          });
+        rowBtn.dataset.osPerm = perm.id;
+        rowBtn.dataset.osPermStatus = status;
+        rowBtn.disabled = busy;
+        rowBtn.append(badge);
+        return rowBtn;
+      }));
+    }
+
+    async function loadPermissions() {
+      if (!isLive()) return;
+      interacted = true;
+      const seq = ++osPermSeq;
+      setBusy(true, false);
+      const { status, value } = await device("permissions", {});
+      if (seq !== osPermSeq || !isLive()) return;
+      setBusy(false, false);
+      if (status === 200 && Array.isArray(value?.permissions)) paint(value.permissions);
+      else if (!rows.length) paint([]);
+    }
+
+    async function runRequest(id) {
+      if (busy || !isLive()) return;
+      interacted = true;
+      const seq = ++osPermSeq;
+      setBusy(true, true);
+      const body = id ? { id } : {};
+      const { status, value } = await device("requestPermissions", body);
+      if (seq !== osPermSeq || !isLive()) return;
+      setBusy(false, false);
+      if (status === 200 && Array.isArray(value?.permissions)) paint(value.permissions);
+      else void loadPermissions();
+    }
+
+    async function openDeviceSettings() {
+      if (!isLive()) return;
+      await device("openSettings", {});
+    }
+
+    details.addEventListener("toggle", () => {
+      if (!details.open || !isLive()) return;
+      interacted = true;
+      if (!loaded && !busy) void loadPermissions();
+    });
+
+    const refreshList = () => {
+      if (!isLive()) {
+        if (osPermRefresh === refreshList) osPermRefresh = null;
+        return;
+      }
+      if (requesting || !interacted) return;
+      void loadPermissions();
+    };
+    osPermRefresh = refreshList;
+    queueMicrotask(() => {
+      const dialog = getDialog();
+      if (!dialog) {
+        if (osPermRefresh === refreshList) osPermRefresh = null;
+        return;
+      }
+      dialog.addEventListener("close", () => {
+        osPermSeq++;
+        if (osPermRefresh === refreshList) osPermRefresh = null;
+      }, { once: true });
+      if (autoLoad && isLive()) void loadPermissions();
+    });
+
+    return block;
+  }
+
+  function openOsPermissions() {
+    if (!device) {
+      sheet(t("device.osPermissions"), empty(t("device.osPermissionsEmpty")));
+      return;
+    }
+    sheet(t("device.osPermissions"), osPermissionsPanel({ autoLoad: true }));
+  }
+
+  function onResume() {
+    osPermRefresh?.();
+  }
+
+  function openVoiceSettings() {
+    if (!device) {
+      sheet(t("voice.settings"), empty(t("voice.empty")));
+      return;
+    }
+    if (liveVoice || listening || spoken === "speaking") {
+      stopAudio(true);
+      paintInput();
+    }
+    const seq = ++voiceSeq;
+    const body = node("div", "work-voice-sheet");
+    body.dataset.voiceSheet = "true";
+
+    const clamp = (val, min, max, fallback) => {
+      const num = Number(val);
+      if (!Number.isFinite(num)) return fallback;
+      return Math.round(Math.min(max, Math.max(min, num)) * 100) / 100;
+    };
+    const parseVoiceValue = (raw) => {
+      if (!raw) return { name: "", locale: "" };
+      const at = raw.indexOf("||");
+      return at < 0 ? { name: raw, locale: "" } : { name: raw.slice(0, at), locale: raw.slice(at + 2) };
+    };
+    const formatRate = (rate) => `${(rate / 0.5).toFixed(2)}x`;
+    const formatPitch = (pitch) => pitch.toFixed(2);
+    const normalizeVoices = (raw) => Array.isArray(raw)
+      ? raw.filter((v) => v && typeof v.name === "string" && v.name)
+      : [];
+    const voiceOptionText = (v) => {
+      const loc = typeof v.locale === "string" ? v.locale : "";
+      const label = typeof v.label === "string" && v.label.trim() ? v.label.trim() : v.name;
+      return loc && !label.endsWith(`(${loc})`) ? `${label} (${loc})` : label;
+    };
+
+    let currentEngine = "system";
+    let systemVoices = [];
+    let neuralVoices = [];
+    const remembered = {
+      system: { name: "", locale: "" },
+      neural: { name: "", locale: "" },
+    };
+
+    const engineLabel = node("span", "work-voice-label", t("voice.engine"));
+    const systemEngineBtn = button("work-voice-engine", t("voice.engineSystem"), () => switchEngine("system"));
+    systemEngineBtn.dataset.voiceEngine = "system";
+    systemEngineBtn.setAttribute("aria-pressed", "true");
+    const neuralEngineBtn = button("work-voice-engine", t("voice.engineNeural"), () => switchEngine("neural"));
+    neuralEngineBtn.dataset.voiceEngine = "neural";
+    neuralEngineBtn.setAttribute("aria-pressed", "false");
+    const engineGroup = node("div", "work-voice-engines", systemEngineBtn, neuralEngineBtn);
+    engineGroup.setAttribute("role", "group");
+    engineGroup.setAttribute("aria-label", t("voice.engine"));
+
+    const pickerId = "work-voice-picker";
+    const pickerLabel = node("label", "work-voice-label", t("voice.settingsShort"));
+    pickerLabel.htmlFor = pickerId;
+    const pickerSelect = node("select", "work-voice-select");
+    pickerSelect.id = pickerId;
+    pickerSelect.dataset.voicePicker = "true";
+    pickerSelect.setAttribute("aria-label", t("voice.settingsShort"));
+    pickerSelect.append(new Option(t("voice.defaultVoice"), ""));
+
+    const emptyNote = node("p", "work-sub", t("voice.empty"));
+    emptyNote.dataset.voiceEmpty = "true";
+    emptyNote.hidden = true;
+
+    const rateId = "work-voice-rate";
+    const rateOut = node("span", "work-voice-value", formatRate(0.5));
+    rateOut.dataset.voiceRateValue = "true";
+    const rateLabel = node("label", "work-voice-label", t("voice.rate"));
+    rateLabel.htmlFor = rateId;
+    const rateInput = node("input", "work-voice-slider");
+    rateInput.id = rateId;
+    rateInput.type = "range";
+    rateInput.min = "0.25";
+    rateInput.max = "0.75";
+    rateInput.step = "0.05";
+    rateInput.value = "0.5";
+    rateInput.dataset.voiceRate = "true";
+    rateInput.setAttribute("aria-label", t("voice.rate"));
+
+    const pitchId = "work-voice-pitch";
+    const pitchOut = node("span", "work-voice-value", formatPitch(1.0));
+    pitchOut.dataset.voicePitchValue = "true";
+    const pitchLabel = node("label", "work-voice-label", t("voice.pitch"));
+    pitchLabel.htmlFor = pitchId;
+    const pitchInput = node("input", "work-voice-slider");
+    pitchInput.id = pitchId;
+    pitchInput.type = "range";
+    pitchInput.min = "0.70";
+    pitchInput.max = "1.40";
+    pitchInput.step = "0.05";
+    pitchInput.value = "1";
+    pitchInput.dataset.voicePitch = "true";
+    pitchInput.setAttribute("aria-label", t("voice.pitch"));
+
+    const currentPayload = () => {
+      const { name, locale } = parseVoiceValue(pickerSelect.value);
+      return {
+        engine: currentEngine,
+        name,
+        locale,
+        rate: clamp(rateInput.value, 0.25, 0.75, 0.5),
+        pitch: clamp(pitchInput.value, 0.70, 1.40, 1.0),
+      };
+    };
+
+    const previewBtn = button("work-primary", t("voice.preview"), () => {
+      if (!isLive()) return;
+      void device("setVoiceSettings", {
+        ...currentPayload(),
+        preview: t("voice.previewSample"),
+      });
+    }, "voice");
+    previewBtn.dataset.voicePreview = "true";
+
+    const tip = node("p", "work-sub work-voice-tip", t("voice.iosTip"));
+    tip.dataset.voiceTip = "true";
+
+    body.append(
+      node("div", "work-voice-field", engineLabel, engineGroup),
+      node("div", "work-voice-field", pickerLabel, pickerSelect, emptyNote),
+      node("div", "work-voice-field",
+        node("div", "work-line work-voice-row", rateLabel, rateOut), rateInput),
+      node("div", "work-voice-field",
+        node("div", "work-line work-voice-row", pitchLabel, pitchOut), pitchInput),
+      previewBtn,
+      tip,
+    );
+
+    let dialog = null;
+    const isLive = () => !!(seq === voiceSeq && dialog && dialog.isConnected &&
+      dialog.open && !dialog.classList.contains("work-leaving") && body.isConnected);
+
+    const setControlsDisabled = (disabled) => {
+      systemEngineBtn.disabled = disabled;
+      neuralEngineBtn.disabled = disabled;
+      pickerSelect.disabled = disabled;
+      rateInput.disabled = disabled;
+      pitchInput.disabled = disabled;
+      previewBtn.disabled = disabled;
+    };
+
+    const applyEngine = (engine, preferred = null) => {
+      currentEngine = engine === "neural" ? "neural" : "system";
+      systemEngineBtn.setAttribute("aria-pressed", String(currentEngine === "system"));
+      neuralEngineBtn.setAttribute("aria-pressed", String(currentEngine === "neural"));
+      const isNeural = currentEngine === "neural";
+      const list = isNeural ? neuralVoices : systemVoices;
+      const opts = (!isNeural || list.length === 0) ? [new Option(t("voice.defaultVoice"), "")] : [];
+      for (const v of list) {
+        const loc = typeof v.locale === "string" ? v.locale : "";
+        opts.push(new Option(voiceOptionText(v), `${v.name}||${loc}`));
+      }
+      pickerSelect.replaceChildren(...opts);
+      const wantName = typeof preferred?.name === "string" ? preferred.name : "";
+      const wantLocale = typeof preferred?.locale === "string" ? preferred.locale : "";
+      const match = wantName
+        ? list.find((v) => v.name === wantName && (!wantLocale || v.locale === wantLocale))
+        : null;
+      if (match) {
+        pickerSelect.value = `${match.name}||${typeof match.locale === "string" ? match.locale : ""}`;
+      } else if (isNeural && list.length > 0) {
+        const first = list[0];
+        pickerSelect.value = `${first.name}||${typeof first.locale === "string" ? first.locale : ""}`;
+      } else {
+        pickerSelect.value = "";
+      }
+      remembered[currentEngine] = parseVoiceValue(pickerSelect.value);
+      emptyNote.textContent = t(isNeural ? "voice.neuralEmpty" : "voice.empty");
+      emptyNote.hidden = list.length > 0;
+      tip.textContent = t(isNeural ? "voice.neuralHint" : "voice.iosTip");
+    };
+
+    const saveSettings = () => {
+      if (!isLive()) return;
+      void device("setVoiceSettings", currentPayload());
+    };
+
+    function switchEngine(nextEngine) {
+      if (!isLive()) return;
+      const normalized = nextEngine === "neural" ? "neural" : "system";
+      if (normalized === currentEngine) return;
+      remembered[currentEngine] = parseVoiceValue(pickerSelect.value);
+      applyEngine(normalized, remembered[normalized]);
+      saveSettings();
+    }
+
+    rateInput.addEventListener("input", () => {
+      rateOut.textContent = formatRate(clamp(rateInput.value, 0.25, 0.75, 0.5));
+    });
+    pitchInput.addEventListener("input", () => {
+      pitchOut.textContent = formatPitch(clamp(pitchInput.value, 0.70, 1.40, 1.0));
+    });
+    pickerSelect.addEventListener("change", () => {
+      remembered[currentEngine] = parseVoiceValue(pickerSelect.value);
+      saveSettings();
+    });
+    rateInput.addEventListener("change", saveSettings);
+    pitchInput.addEventListener("change", saveSettings);
+
+    setControlsDisabled(true);
+    sheet(t("voice.settings"), body);
+    dialog = body.closest("dialog");
+    dialog?.addEventListener("close", () => {
+      if (seq === voiceSeq) voiceSeq++;
+    }, { once: true });
+
+    void (async () => {
+      await stopping;
+      if (!isLive()) return;
+      const { status, value } = await device("voiceSettings", {});
+      if (!isLive()) return;
+      setControlsDisabled(false);
+      systemVoices = status === 200 ? normalizeVoices(value?.voices) : [];
+      neuralVoices = status === 200 ? normalizeVoices(value?.neuralVoices) : [];
+      const selected = status === 200 && value?.selected && typeof value.selected === "object"
+        ? value.selected
+        : null;
+      const initialEngine = selected?.engine === "neural" ? "neural" : "system";
+      applyEngine(initialEngine, {
+        name: typeof selected?.name === "string" ? selected.name : "",
+        locale: typeof selected?.locale === "string" ? selected.locale : "",
+      });
+      const rate = clamp(selected?.rate, 0.25, 0.75, 0.5);
+      const pitch = clamp(selected?.pitch, 0.70, 1.40, 1.0);
+      rateInput.value = String(rate);
+      rateOut.textContent = formatRate(rate);
+      pitchInput.value = String(pitch);
+      pitchOut.textContent = formatPitch(pitch);
+    })();
+  }
+
   function access() {
     if (isPairedIde()) return;
     storageSeq++;
@@ -2081,7 +4204,15 @@ self.phoneAssistant = function phoneAssistant(context) {
     toggle.setAttribute("role", "switch");
     toggle.setAttribute("aria-checked", String(automated()));
     const rows = [toggle, note];
+    if (device) {
+      const voiceRow = button("work-choice",
+        node("span", "work-body", t("voice.settings"), node("span", "work-sub", t("voice.settingsSub"))),
+        () => openVoiceSettings(), "voice");
+      voiceRow.dataset.voiceSettingsOpen = "true";
+      rows.push(voiceRow);
+    }
     if (binding.direct) {
+      if (device) rows.push(osPermissionsPanel({ autoLoad: false }));
       rows.push(appBox, storageBox);
       if (Array.isArray(binding.tools)) {
         details.append(toolList());
@@ -2356,8 +4487,64 @@ self.phoneAssistant = function phoneAssistant(context) {
     return resolved.startsWith("tool.") ? t("assistant.thinking") : t("tool.working", { tool: resolved });
   }
 
+  function paintSkills() {
+    if (!skillBar) return;
+    if (pickedSkill && text.startsWith(pickedSkill)) {
+      skillBar.hidden = true;
+      skillBar.dataset.sig = "";
+      skillBar.replaceChildren();
+      return;
+    }
+    if (!text.startsWith("/")) {
+      pickedSkill = "";
+      skillDismissed = false;
+    }
+    if (skillDismissed || binding?.direct !== true || !Array.isArray(binding.skills) || !binding.skills.length || !text.startsWith("/")) {
+      skillBar.hidden = true;
+      skillBar.dataset.sig = "";
+      skillBar.replaceChildren();
+      return;
+    }
+    const q = text.slice(1).trim().toLowerCase();
+    const matches = binding.skills.filter((skill) => {
+      const slug = String(skill?.slug ?? "").toLowerCase();
+      const name = String(skill?.name ?? "").toLowerCase();
+      const trigger = String(skill?.trigger ?? "").toLowerCase();
+      return slug && (!q || slug.includes(q) || name.includes(q) || trigger.includes(q));
+    }).slice(0, 6);
+    if (!matches.length) {
+      skillBar.hidden = true;
+      skillBar.dataset.sig = "";
+      skillBar.replaceChildren();
+      return;
+    }
+    const sig = matches.map((skill) => `${skill.slug}\0${skill.name ?? ""}`).join("\n");
+    if (skillBar.dataset.sig !== sig) {
+      skillBar.dataset.sig = sig;
+      skillBar.replaceChildren(...matches.map((skill) => {
+        const label = skill.name ? `/${skill.slug} · ${skill.name}` : `/${skill.slug}`;
+        const chip = button("work-skill-chip", label, () => {
+          if (liveVoice) stopAudio();
+          pickedSkill = `/${skill.slug} `;
+          skillDismissed = true;
+          text = editor.value = pickedSkill;
+          failure = "";
+          skillBar.hidden = true;
+          skillBar.dataset.sig = "";
+          skillBar.replaceChildren();
+          paintInput();
+          editor.focus();
+        });
+        chip.dataset.skillChip = skill.slug;
+        return chip;
+      }));
+    }
+    skillBar.hidden = false;
+  }
+
   function paintInput() {
     if (!editor) return;
+    paintSkills();
     // Any provider that names its models and efforts offers the same pill.
     optionsPill.hidden = !offersOptions();
     if (!optionsPill.hidden) {
@@ -2370,7 +4557,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     }
     const starters = log.querySelector(".work-starters");
     if (starters) starters.hidden = !!text.trim() || !!photo || listening || liveVoice;
-    const problem = issue(text.trim(), binding?.maxTextBytes);
+    const problem = issue(text.trim(), binding?.maxTextBytes, { allowSlash: binding?.direct === true });
     const busy = pending || binding?.inCall || checking === "call";
     // While the assistant writes, on the phone or on a PC, the send button stops it.
     const stoppable = !!binding && waiting && !liveVoice;
@@ -2404,13 +4591,18 @@ self.phoneAssistant = function phoneAssistant(context) {
         mic.hidden = liveVoice;
       }
       talk.disabled = !liveVoice && (!ready() || busy || waiting || active);
+      if (barge) barge.hidden = !(liveVoice && spoken === "speaking");
+      if (voiceGear) voiceGear.hidden = !liveVoice;
+      if (liveBar) liveBar.hidden = !liveVoice;
     }
     if (problem) {
       note.textContent = problem;
       note.hidden = false;
     } else say(failure || (isPairedIde() && pcOffline ? "assistant.unavailable"
-      : liveVoice ? "assistant.liveOn" : listening ? "assistant.listening" : pending ? "instruct.sending"
+      : liveVoice ? "assistant.liveReady" : listening ? "assistant.listening" : pending ? "instruct.sending"
       : checking === "call" ? "call.starting" : ""));
+    const switchBtn = ideHint?.querySelector("[data-switch-phone]");
+    if (switchBtn) switchBtn.disabled = pending || !!binding?.inCall;
   }
 
   function submit() {
@@ -2444,8 +4636,8 @@ self.phoneAssistant = function phoneAssistant(context) {
     void read();
   }
 
-  async function post(words) {
-    if (pending || waiting || !ready() || !words || issue(words, binding?.maxTextBytes)) return;
+  async function post(words, options = {}) {
+    if (pending || waiting || !ready() || !words || issue(words, binding?.maxTextBytes, { allowSlash: binding?.direct === true })) return;
     const start = generation;
     pending = true;
     clearTimeout(timer);
@@ -2453,7 +4645,11 @@ self.phoneAssistant = function phoneAssistant(context) {
     clearStorage(true);
     paintInput();
     const { status, value } = await request(endpoint, {
-      action: "send", key: binding.key, text: words, ...(photo ? { photo: photo.data } : {}),
+      action: "send",
+      key: binding.key,
+      text: words,
+      ...(photo ? { photo: photo.data } : {}),
+      ...(options.voiceTurn === true && binding?.direct ? { voiceTurn: true } : {}),
     });
     if (start !== generation) return;
     pending = false;
@@ -2533,9 +4729,16 @@ self.phoneAssistant = function phoneAssistant(context) {
       if (!storage) storageNode = null;
       if (page.status === "asking" && !ask) failure = "assistant.blocked";
       else if (["failed", "ended"].includes(page.status)) {
-        const known = ["auth", "rate", "network"];
+        const known = ["auth", "rate", "network", "disabled"];
+        const reason = String(page.failure || "");
+        const httpParts = reason.startsWith("http:") ? reason.slice(5).split("|") : [];
+        const code = httpParts[0] || "";
+        const httpDetail = httpParts.slice(1).join("|").trim().slice(0, 180);
         failure = binding.direct
-          ? (known.includes(page.failure) ? `assistant.${page.failure}` : "assistant.phoneUnavailable")
+          ? (reason.startsWith("http:")
+            ? (httpDetail ? `${t("assistant.http", { status: code })}\n${httpDetail}` : t("assistant.http", { status: code }))
+            : reason === "stream" ? t("assistant.stream")
+            : known.includes(reason) ? `assistant.${reason}` : "assistant.phoneUnavailable")
           : "assistant.unavailable";
       }
       else if (page.skipped) failure = "work.skipped";
@@ -2557,27 +4760,52 @@ self.phoneAssistant = function phoneAssistant(context) {
   // Its heading, icon and words come with it from the phone's table.
   function askCard(action) {
     const target = action.targetKey ? t(action.target) : action.target;
+    if (action.kind === "clarify" && Array.isArray(action.options) && action.options.length > 0) {
+      const box = node("article", "work-message work-ask",
+        node("div", "work-sub", t(action.ask || "tool.clarifyTitle")),
+        ...(target ? [node("p", "", node("strong", "", target))] : []));
+      box.dataset.role = "ask";
+      box.dataset.tool = action.tool || "clarify";
+      if (action.reason) box.append(node("p", "work-sub", action.reason));
+      const optionsBox = node("div", "work-clarify-options");
+      for (const opt of action.options) {
+        const label = String(opt ?? "");
+        const btn = button("work-choice work-clarify-option", label, once(() => decide(action, true, undefined, label)));
+        btn.dataset.clarifyOption = label;
+        optionsBox.append(btn);
+      }
+      box.append(optionsBox, node("div", "work-line work-ask-actions",
+        button("work-choice", t("tool.cancel"), () => decide(action, false), "close")));
+      return box;
+    }
     const what = [t(action.label || `tool.name.${action.tool}`), action.name, target].filter(Boolean).join(" · ");
     const box = node("article", "work-message work-ask", node("div", "work-sub", t(action.ask || "tool.confirmTitle")),
       node("p", "", node("strong", "", what)));
     box.dataset.role = "ask";
     box.dataset.tool = action.tool;
     if (action.reason) box.append(node("p", "work-sub", action.reason));
+    const allowAlwaysBtn = action.allowAlways === true
+      ? button("work-choice", t("tool.allowAlways"), once(() => decide(action, true, "always")), action.icon || "ok")
+      : null;
+    if (allowAlwaysBtn) allowAlwaysBtn.dataset.allowAlways = "true";
     box.append(node("div", "work-line work-ask-actions",
       button("work-primary", t(action.runLabel || "tool.run"), once(() => decide(action, true)), action.icon || "ok"),
+      ...(allowAlwaysBtn ? [allowAlwaysBtn] : []),
       button("work-choice", t("tool.cancel"), () => decide(action, false), "close")));
     return box;
   }
 
-  async function decide(action, run) {
+  async function decide(action, run, mode, choice) {
     if (pending || card?.action.actionId !== action.actionId) return;
     if (run) haptic?.("light");
     const start = generation;
     pending = true;
     for (const one of card.node.querySelectorAll("button")) one.disabled = true;
     paintInput();
-    const { status, value } = await request(endpoint,
-      { action: run ? "confirmTool" : "cancelTool", key: binding.key, actionId: action.actionId });
+    const payload = { action: run ? "confirmTool" : "cancelTool", key: binding.key, actionId: action.actionId };
+    if (run && mode) payload.mode = mode;
+    if (run && choice !== undefined) payload.choice = choice;
+    const { status, value } = await request(endpoint, payload);
     if (start !== generation) return;
     pending = false;
     card = null;
@@ -2714,6 +4942,20 @@ self.phoneAssistant = function phoneAssistant(context) {
     void hear();
   }
 
+  async function bargeIn() {
+    if (!liveVoice || spoken !== "speaking" || !device || !canTalk()) return;
+    const run = ++audio;
+    queue = [];
+    spoken = false;
+    reply = null;
+    paintInput();
+    const cancel = device("cancel");
+    stopping = cancel;
+    await cancel;
+    if (run !== audio || !liveVoice || !visible || !canTalk() || pending || waiting) return;
+    void hear();
+  }
+
   function clearCaption() {
     if (!caption || caption.hidden) return;
     caption.textContent = "";
@@ -2743,15 +4985,20 @@ self.phoneAssistant = function phoneAssistant(context) {
     if (run !== audio || start !== generation || !visible) return;
     listening = false;
     const words = status === 200 ? value?.text?.trim() : "";
-    if (!words || issue(words, binding?.maxTextBytes) || !canTalk() || pending || waiting) {
+    if (!words || issue(words, binding?.maxTextBytes, { allowSlash: binding?.direct === true }) || !canTalk() || pending || waiting) {
       stopAudio();
       if (words) text = editor.value = words;
       else if (status === 503) failure = "assistant.noAudio";
       paintInput();
       return;
     }
+    if (isLiveStopPhrase(words)) {
+      stopAudio();
+      paintInput();
+      return;
+    }
     spoken = "reply";
-    void post(words);
+    void post(words, { voiceTurn: true });
   }
 
   async function dictate() {
@@ -2801,6 +5048,121 @@ self.phoneAssistant = function phoneAssistant(context) {
     preview.alt = t(actions[photo.source]?.[0] ?? "apps.photoAlt");
     preview.src = "data:image/jpeg;base64," + photo.data;
     attachment.append(preview, button("work-link", t("assistant.removePhoto"), removePhoto, "close"));
+  }
+
+  function findClipboardImageFile(clipboardData) {
+    if (!clipboardData) return null;
+    const items = clipboardData.items ? [...clipboardData.items] : [];
+    for (const item of items) {
+      if (item.type && item.type.startsWith("image/")) {
+        const file = item.getAsFile?.();
+        if (file) return file;
+      }
+    }
+    const files = clipboardData.files ? [...clipboardData.files] : [];
+    for (const file of files) {
+      if (file.type && file.type.startsWith("image/")) return file;
+    }
+    return null;
+  }
+
+  async function encodePastedImage(file) {
+    const url = URL.createObjectURL(file);
+    try {
+      const img = await new Promise((resolve, reject) => {
+        const el = new Image();
+        el.onload = () => resolve(el);
+        el.onerror = () => reject(new Error("image-decode-failed"));
+        el.src = url;
+      });
+      const w = img.naturalWidth || img.width;
+      const h = img.naturalHeight || img.height;
+      if (!w || !h) return "";
+      const maxEdge = 1024;
+      const scale = Math.max(w, h) > maxEdge ? maxEdge / Math.max(w, h) : 1;
+      const targetW = Math.max(1, Math.round(w * scale));
+      const targetH = Math.max(1, Math.round(h * scale));
+      const canvas = document.createElement("canvas");
+      canvas.width = targetW;
+      canvas.height = targetH;
+      const ctx = canvas.getContext("2d");
+      if (!ctx) return "";
+      ctx.drawImage(img, 0, 0, targetW, targetH);
+      const dataUrl = canvas.toDataURL("image/jpeg", 0.82);
+      const prefix = "data:image/jpeg;base64,";
+      if (!dataUrl.startsWith(prefix)) return "";
+      return dataUrl.slice(prefix.length);
+    } catch {
+      return "";
+    } finally {
+      URL.revokeObjectURL(url);
+    }
+  }
+
+  function attach(source, data) {
+    const clean = validPhotoData(data);
+    if (!clean) {
+      failure = "assistant.noPhoto";
+      paintInput();
+      return false;
+    }
+    if (photo) {
+      failure = "apps.photoExists";
+      paintInput();
+      return false;
+    }
+    if (liveVoice) stopAudio();
+    photo = { source, data: clean };
+    failure = "";
+    paintPhoto();
+    paintInput();
+    editor?.focus();
+    return true;
+  }
+
+  async function pasteClipboardImage(report = null) {
+    if (!device) return;
+    if (photo) {
+      failure = "apps.photoExists";
+      paintInput();
+      report?.(t("apps.photoExists"), true);
+      return;
+    }
+    const start = generation;
+    const expectedKey = binding?.key;
+    const { status, value } = await device("pasteImage", {});
+    if (start !== generation || (expectedKey !== undefined && binding?.key !== expectedKey)) return;
+    if (status === 204) {
+      failure = "assistant.noClipboardImage";
+      paintInput();
+      report?.(t("assistant.noClipboardImage"), true);
+      return;
+    }
+    if (status !== 200) {
+      failure = "assistant.noPhoto";
+      paintInput();
+      report?.(t("assistant.noPhoto"), true);
+      return;
+    }
+    const clean = validPhotoData(value?.photo);
+    if (!clean) {
+      failure = "assistant.noPhoto";
+      paintInput();
+      report?.(t("assistant.noPhoto"), true);
+      return;
+    }
+    if (!binding || !chosen() || !ready()) {
+      report?.(t("settings.assistantAccessPick"), true);
+      return;
+    }
+    if (!visible || !editor) {
+      if (!openAssistantView()) {
+        report?.(t("apps.routeAssistantFailed"), true);
+        return;
+      }
+    }
+    if (attach("photo", clean)) dismiss();
+    else if (failure) report?.(t(failure), true);
   }
 
   async function addPhoto(source) {
@@ -3059,6 +5421,12 @@ self.phoneAssistant = function phoneAssistant(context) {
     inCall: () => !!binding?.inCall && !isPairedIde(),
     canAccess: () => !!(device && chosen() && !isPairedIde()),
     openAccess: () => { if (device && chosen() && !isPairedIde()) access(); },
+    openVoiceSettings,
+    osPermissionsPanel: device ? osPermissionsPanel : null,
+    openOsPermissions,
+    openConnectionsHub,
+    openToolsHub: openConnectionsHub,
+    onResume,
     isAutomated: () => automated(),
   };
 };

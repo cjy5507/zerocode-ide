@@ -53,6 +53,8 @@ class MemoryNote {
   final String text;
   final int at;
 
+  int get savedAtMs => at;
+
   Map<String, Object> toJson() => {'id': id, 'text': text, 'at': at};
 
   static MemoryNote? fromJson(Object? json) {
@@ -60,6 +62,8 @@ class MemoryNote {
     return MemoryNote(json['id'] as String, json['text'] as String, json['at'] as int);
   }
 }
+
+typedef AssistantNote = MemoryNote;
 
 /// Runs writes to one vault key in order, each on the record the one
 /// before it left.
@@ -127,6 +131,39 @@ class AssistantMemoryStore {
       for (final note in notes.reversed)
         if (words.every(note.text.toLowerCase().contains)) note,
     ].take(limit).toList();
+  }
+
+  Future<MemoryNote?> patch(String id, String raw) => _serial.run(() async {
+    final text = sanitizeNote(raw);
+    if (text.isEmpty) throw const FormatException('empty note');
+    final notes = await load();
+    final idx = notes.indexWhere((note) => note.id == id);
+    if (idx < 0) return null;
+    final updated = MemoryNote(id, text, _clock().millisecondsSinceEpoch);
+    final next = [...notes]..[idx] = updated;
+    await _write(next);
+    return updated;
+  });
+
+  /// Compact bulleted summary of saved notes newest-first, capped at [maxChars].
+  Future<String> frozenSummary({int maxChars = 2000}) async {
+    final notes = await load();
+    if (notes.isEmpty || maxChars <= 0) return '';
+    final buffer = StringBuffer();
+    for (final note in notes.reversed) {
+      final line = '- [${note.id}] ${note.text}';
+      final needed = (buffer.isEmpty ? 0 : 1) + line.length;
+      if (buffer.length + needed > maxChars) {
+        if (buffer.isEmpty) {
+          final take = maxChars <= 1 ? maxChars : maxChars - 1;
+          return maxChars <= 1 ? line.substring(0, take) : '${line.substring(0, take)}…';
+        }
+        break;
+      }
+      if (buffer.isNotEmpty) buffer.write('\n');
+      buffer.write(line);
+    }
+    return buffer.toString();
   }
 
   Future<bool> delete(String id) => _serial.run(() async {
@@ -284,4 +321,91 @@ class AssistantThreadStore {
       return false;
     }
   });
+
+  /// Searches saved threads by case-insensitive query tokens against thread
+  /// titles and turn texts, returning up to [limit] hits with 240-char excerpts.
+  Future<List<Map<String, String>>> search(String query, {int limit = 8}) async {
+    final tokens = query
+        .trim()
+        .toLowerCase()
+        .split(RegExp(r'\s+'))
+        .where((token) => token.isNotEmpty)
+        .toList();
+    if (tokens.isEmpty || limit <= 0) return const [];
+    final book = await load();
+    final sorted = [...book.threads]..sort((a, b) => b.at.compareTo(a.at));
+    final hits = <Map<String, String>>[];
+    for (final thread in sorted) {
+      final title = thread.title;
+      final titleLower = title.toLowerCase();
+      var threadMatched = false;
+      for (final entry in thread.log.reversed) {
+        final role = entry['role'];
+        final text = entry['text'];
+        if (role is! String || text is! String) continue;
+        final textLower = text.toLowerCase();
+        if (tokens.every((tok) => textLower.contains(tok) || titleLower.contains(tok))) {
+          final atMs = entry['at'] is int && (entry['at'] as int) > 0 ? entry['at'] as int : thread.at;
+          hits.add({
+            'threadId': thread.id,
+            'title': title,
+            'role': role,
+            'excerpt': _excerptAround(text, tokens, maxChars: 240),
+            'at': DateTime.fromMillisecondsSinceEpoch(atMs).toIso8601String(),
+          });
+          threadMatched = true;
+          if (hits.length >= limit) return hits;
+          break;
+        }
+      }
+      if (!threadMatched && tokens.every(titleLower.contains) && thread.log.isNotEmpty) {
+        final first = thread.log.first;
+        final role = first['role'] as String? ?? 'user';
+        final text = first['text'] as String? ?? '';
+        final atMs = first['at'] is int && (first['at'] as int) > 0 ? first['at'] as int : thread.at;
+        hits.add({
+          'threadId': thread.id,
+          'title': title,
+          'role': role,
+          'excerpt': _excerptAround(text, tokens, maxChars: 240),
+          'at': DateTime.fromMillisecondsSinceEpoch(atMs).toIso8601String(),
+        });
+        if (hits.length >= limit) return hits;
+      }
+    }
+    return hits;
+  }
+
+  static String _excerptAround(String raw, List<String> tokens, {int maxChars = 240}) {
+    final cleaned = raw.replaceAll(RegExp(r'\s+'), ' ').trim();
+    if (cleaned.length <= maxChars) return cleaned;
+    final lower = cleaned.toLowerCase();
+    var matchIdx = -1;
+    for (final token in tokens) {
+      final idx = lower.indexOf(token);
+      if (idx >= 0 && (matchIdx < 0 || idx < matchIdx)) {
+        matchIdx = idx;
+      }
+    }
+    if (matchIdx < 0) matchIdx = 0;
+    var start = max(0, matchIdx - 80);
+    var end = min(cleaned.length, start + maxChars);
+    if (end == cleaned.length) {
+      start = max(0, end - maxChars);
+    }
+    if (start > 0 && cleaned.codeUnitAt(start) >= 0xDC00 && cleaned.codeUnitAt(start) <= 0xDFFF) {
+      start++;
+    }
+    if (end < cleaned.length && cleaned.codeUnitAt(end - 1) >= 0xD800 && cleaned.codeUnitAt(end - 1) <= 0xDBFF) {
+      end--;
+    }
+    var snippet = cleaned.substring(start, end);
+    if (start > 0) {
+      snippet = '…${snippet.substring(1)}';
+    }
+    if (end < cleaned.length && snippet.length > 1) {
+      snippet = '${snippet.substring(0, snippet.length - 1)}…';
+    }
+    return snippet;
+  }
 }

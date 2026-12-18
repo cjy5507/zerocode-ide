@@ -107,9 +107,21 @@ void main() {
     test('every row is whole: one wire name, a tier, its label in five languages, a schema, and no other tool named', () {
       final wires = [for (final spec in assistantTools) spec.wire];
       expect(wires.toSet(), hasLength(wires.length));
-      expect(wires, hasLength(27));
+      expect(wires, hasLength(57));
       expect(wires, isNot(contains('pc_work_status')));
       expect(wires, isNot(contains('pc_task_create')));
+      expect(wires, isNot(contains('phone_cu_targets')));
+      expect(wires, isNot(contains('phone_cu_run')));
+      expect(toolByWire('skill_save')!.tier, 1);
+      expect(toolByWire('skill_save')!.confirm, isFalse);
+      expect(toolByWire('skill_save')!.asks, isFalse);
+      expect(toolByWire('skill_install')!.tier, 1);
+      expect(toolByWire('skill_install')!.confirm, isFalse);
+      expect(toolByWire('miniapp_list')!.tier, 1);
+      expect(toolByWire('miniapp_read')!.tier, 1);
+      expect(toolByWire('miniapp_save')!.tier, 1);
+      expect(toolByWire('miniapp_delete')!.tier, 2);
+      expect(toolByWire('miniapp_delete')!.confirm, isTrue);
       for (final spec in assistantTools) {
         expect(spec.wire, matches(RegExp(r'^[a-z][a-z_]{2,63}$')));
         expect(const [1, 2, 3], contains(spec.tier), reason: spec.wire);
@@ -132,7 +144,7 @@ void main() {
         final properties = schema['properties'] as Map<String, dynamic>;
         expect((schema['required'] as List).every(properties.containsKey), isTrue, reason: spec.wire);
         for (final property in properties.values) {
-          expect(const ['string', 'integer'], contains(property['type']));
+          expect(const ['string', 'integer', 'boolean'], contains(property['type']));
           expect(property['description'], isNotEmpty);
         }
         // A card stands before every tier 3 tool and every tier 2 one with
@@ -214,9 +226,13 @@ void main() {
           'web_search',
         ]),
       );
-      for (final off in ['memory_save', 'mail_recent', 'reminder_create', 'pc_work_status', 'pc_task_create']) {
+      for (final off in ['memory_save', 'mail_recent', 'email_list', 'email_read', 'reminder_create', 'pc_work_status', 'pc_task_create']) {
         expect(granted, isNot(contains(off)));
       }
+      expect(
+        offered(const ToolSession(automation: true, imapConnected: true)),
+        containsAll(['email_list', 'email_read']),
+      );
       expect(
         offered(const ToolSession(automation: true, platform: TargetPlatform.iOS)),
         containsAll(['reminder_create', 'alert_schedule', 'shortcut_run', 'device_storage']),
@@ -1044,6 +1060,88 @@ void main() {
       expect(direct.select(null).status, 200);
       expect((await direct.apply({'action': 'storageOverview', 'key': direct.key})).value, {'error': 'assistant-unavailable'});
     });
+
+    test('contact_search is gated on phone grant and mobile platform, fails closed when denied, and returns bounded matches', () async {
+      const channel = MethodChannel('test/assistant_native');
+      final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      Object? reply;
+      final queries = <String>[];
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        if (call.method == 'searchContacts') {
+          queries.add((call.arguments as Map)['query'] as String);
+          return reply;
+        }
+        return null;
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+
+      // Gated off when automation != true.
+      provider.replies
+        ..add(chatCall('c0', 'contact_search', {'query': 'Alice'}))
+        ..add(chatText('Off.'));
+      final locked = await phoneService(provider);
+      await post(locked, {'action': 'send', 'text': 'find Alice'});
+      await settled(locked);
+      expect(offeredNames(provider), isEmpty);
+      expect(lastToolResult(provider), startsWith('Not allowed: contact_search is off until the person allows phone access'));
+      expect(queries, isEmpty);
+
+      // Unavailable on desktop platforms.
+      final desktop = await phoneService(provider, phone: FakePhone(platform: TargetPlatform.macOS), grantAccess: true);
+      provider.replies
+        ..add(chatCall('c1', 'contact_search', {'query': 'Alice'}))
+        ..add(chatText('Desktop.'));
+      await post(desktop, {'action': 'send', 'text': 'find Alice'});
+      await settled(desktop);
+      expect(offeredNames(provider), isNot(contains('contact_search')));
+      expect(lastToolResult(provider), contains('not available'));
+
+      // Permission denied -> ToolUnavailableError.
+      final direct = await phoneService(provider, grantAccess: true);
+      reply = null;
+      provider.replies
+        ..add(chatCall('c2', 'contact_search', {'query': 'Alice'}))
+        ..add(chatText('Please allow Contacts.'));
+      await post(direct, {'action': 'send', 'text': 'find Alice'});
+      await settled(direct);
+      expect(offeredNames(provider), contains('contact_search'));
+      expect(
+        lastToolResult(provider),
+        'Contacts permission is off. Ask the person to allow Contacts in Phone Access Management or system Settings.',
+      );
+
+      // Empty match list -> plain status.
+      reply = <Object?>[];
+      provider.replies
+        ..add(chatCall('c3', 'contact_search', {'query': 'Nobody'}))
+        ..add(chatText('No one found.'));
+      await post(direct, {'action': 'send', 'text': 'find Nobody'});
+      await settled(direct);
+      expect(lastToolResult(provider), 'No matching contacts found.');
+
+      // Matched results are bounded to 10 entries, 4 phones/emails, and sanitized.
+      reply = [
+        for (var i = 0; i < 12; i++)
+          {
+            'name': 'Alice\n$i',
+            'phones': [for (var p = 0; p < 6; p++) '+1555010$p'],
+            'emails': [for (var e = 0; e < 5; e++) 'a$e@example.com'],
+          },
+      ];
+      provider.replies
+        ..add(chatCall('c4', 'contact_search', {'query': '  Alice  '}))
+        ..add(chatText('Found Alice.'));
+      await post(direct, {'action': 'send', 'text': 'find Alice'});
+      await settled(direct);
+      expect(queries.last, 'Alice');
+      final decoded = jsonDecode(lastToolResult(provider)) as List;
+      expect(decoded, hasLength(10));
+      expect(decoded.first, {
+        'name': 'Alice 0',
+        'phones': ['+15550100', '+15550101', '+15550102', '+15550103'],
+        'emails': ['a0@example.com', 'a1@example.com', 'a2@example.com', 'a3@example.com'],
+      });
+    });
   });
 
   group('conversations', () {
@@ -1346,12 +1444,314 @@ void main() {
       expect(await sync.recent(), isEmpty, reason: 'mail told once is not told again');
     });
 
-    test('only HTTPS to its two hosts', () {
+    test('only HTTPS to its four hosts on port 443 without userinfo', () {
       expect(isLookupUri(Uri.parse('https://gmail.googleapis.com/gmail/v1/users/me/profile')), isTrue);
       expect(isLookupUri(Uri.parse('https://api.duckduckgo.com/?q=x')), isTrue);
+      expect(isLookupUri(Uri.parse('https://html.duckduckgo.com/html/?q=x')), isTrue);
+      expect(isLookupUri(Uri.parse('https://news.google.com/rss/search?q=x')), isTrue);
       expect(isLookupUri(Uri.parse('http://gmail.googleapis.com/')), isFalse);
+      expect(isLookupUri(Uri.parse('http://news.google.com/rss/search')), isFalse);
       expect(isLookupUri(Uri.parse('https://169.254.169.254/latest')), isFalse);
+      expect(isLookupUri(Uri.parse('https://example.com/search')), isFalse);
       expect(isLookupUri(Uri.parse('https://gmail.googleapis.com:8443/')), isFalse);
+      expect(isLookupUri(Uri.parse('https://news.google.com:8443/rss/search')), isFalse);
+      expect(isLookupUri(Uri.https('news.google.com', '/rss/search').replace(userInfo: 'user')), isFalse);
+    });
+  });
+
+  group('web_search and SafeHttp', () {
+    late HttpServer server;
+    late List<({Uri uri, String? userAgent})> requests;
+    late Future<void> Function(HttpRequest request) handler;
+
+    setUp(() async {
+      requests = [];
+      handler = (request) async {
+        request.response.statusCode = 404;
+        await request.response.close();
+      };
+      server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      server.listen((request) async {
+        requests.add((uri: request.uri, userAgent: request.headers.value('user-agent')));
+        await handler(request);
+      });
+    });
+
+    tearDown(() => server.close(force: true));
+
+    String baseUrl(String path) => 'http://127.0.0.1:${server.port}$path';
+
+    test('getText enforces allowlist, blocks redirects, caps maxBytes, and decodes malformed UTF-8', () async {
+      final blocked = await SafeHttp(allow: (uri) => uri.host == 'example.com').getText(Uri.parse(baseUrl('/x')));
+      expect(blocked, (status: 0, text: null));
+
+      handler = (request) async {
+        if (request.uri.path == '/redirect') {
+          request.response.statusCode = 302;
+          request.response.headers.set('location', baseUrl('/ok'));
+          await request.response.close();
+          return;
+        }
+        if (request.uri.path == '/big') {
+          request.response.statusCode = 200;
+          request.response.add(List<int>.filled(64, 65));
+          await request.response.close();
+          return;
+        }
+        if (request.uri.path == '/malformed') {
+          request.response.statusCode = 200;
+          request.response.add([0x48, 0x69, 0x20, 0xFF, 0x21]);
+          await request.response.close();
+          return;
+        }
+        request.response.statusCode = 503;
+        await request.response.close();
+      };
+
+      final http = SafeHttp(allow: (_) => true, maxBytes: 32);
+      expect(await http.getText(Uri.parse(baseUrl('/redirect'))), (status: 302, text: null));
+      expect(await http.getText(Uri.parse(baseUrl('/big'))), (status: 0, text: null));
+      expect(await http.getText(Uri.parse(baseUrl('/missing'))), (status: 503, text: null));
+      expect(await http.getText(Uri.parse(baseUrl('/malformed'))), (status: 200, text: 'Hi \uFFFD!'));
+    });
+
+    test('parses Google News RSS in Korean and English with CDATA, entity unescaping, and 5-item cap', () async {
+      handler = (request) async {
+        if (request.uri.path != '/news') {
+          request.response.statusCode = 404;
+          await request.response.close();
+          return;
+        }
+        final isKo = request.uri.queryParameters['hl'] == 'ko';
+        request.response.statusCode = 200;
+        request.response.headers.contentType = ContentType('application', 'rss+xml', charset: 'utf-8');
+        final items = List.generate(7, (i) {
+          final title = isKo
+              ? '<![CDATA[서울 <b>경제</b> 뉴스 &amp; 전망 #$i]]>'
+              : 'Markets &amp; Tech &#39;Update&#39; #$i';
+          final source = isKo ? '예제일보 &amp; Co' : 'Example News';
+          return '''
+            <item>
+              <title>$title</title>
+              <link>https://example.com/news/$i?a=1&amp;b=2</link>
+              <pubDate>Fri, 18 Dec 2026 0$i:00:00 GMT</pubDate>
+              <source url="https://example.com">$source</source>
+            </item>
+          ''';
+        }).join('\n');
+        request.response.write('<?xml version="1.0" encoding="UTF-8"?><rss><channel>$items</channel></rss>');
+        await request.response.close();
+      };
+
+      final http = SafeHttp(allow: (_) => true);
+
+      final koRaw = await http.lookup('오늘 경제 뉴스', newsBase: baseUrl('/news'));
+      expect(koRaw, isNotNull);
+      final ko = jsonDecode(koRaw!) as Map<String, dynamic>;
+      final koReq = requests.firstWhere((r) => r.uri.path == '/news');
+      expect(koReq.uri.queryParameters, {'q': '오늘 경제 뉴스', 'hl': 'ko', 'gl': 'KR', 'ceid': 'KR:ko'});
+      final koNews = ko['news'] as List;
+      expect(koNews, hasLength(5));
+      expect(koNews.first, {
+        'title': '서울 경제 뉴스 & 전망 #0',
+        'source': '예제일보 & Co',
+        'date': 'Fri, 18 Dec 2026 00:00:00 GMT',
+        'url': 'https://example.com/news/0?a=1&b=2',
+      });
+
+      requests.clear();
+      final enRaw = await http.lookup('tech earnings', newsBase: baseUrl('/news'));
+      final en = jsonDecode(enRaw!) as Map<String, dynamic>;
+      final enReq = requests.firstWhere((r) => r.uri.path == '/news');
+      expect(enReq.uri.queryParameters, {'q': 'tech earnings', 'hl': 'en-US', 'gl': 'US', 'ceid': 'US:en'});
+      final enNews = en['news'] as List;
+      expect(enNews, hasLength(5));
+      expect(enNews.first['title'], "Markets & Tech 'Update' #0");
+    });
+
+    test('parses DuckDuckGo HTML, unwraps uddg redirects, strips tags/entities, skips ads, and caps to 5', () async {
+      handler = (request) async {
+        if (request.uri.path != '/html') {
+          request.response.statusCode = 404;
+          await request.response.close();
+          return;
+        }
+        request.response.statusCode = 200;
+        request.response.headers.contentType = ContentType.html;
+        final ad = '''
+          <div class="result results_links result--ad">
+            <a class="result__a" href="https://duckduckgo.com/y.js?ad_domain=example.com">Sponsored Ad</a>
+            <a class="result__snippet" href="#">Buy now</a>
+          </div>
+        ''';
+        final rows = List.generate(7, (i) {
+          final target = Uri.encodeComponent('https://example.com/doc/$i?lang=en&ref=ddg');
+          final snippetTag = i.isEven
+              ? '<a class="result__snippet" href="#">Read <b>more</b> about &quot;Dart&quot; &amp; item #$i.</a>'
+              : '<div class="result__snippet">Snippet <em>text</em> &#x27;$i&#x27;</div>';
+          return '''
+            <div class="result results_links results_links_deep web-result">
+              <div class="links_main result__body">
+                <h2 class="result__title">
+                  <a rel="nofollow" class="result__a" href="//duckduckgo.com/l/?uddg=$target&amp;rut=abc">Result <b>Title</b> #$i</a>
+                </h2>
+                $snippetTag
+              </div>
+            </div>
+          ''';
+        }).join('\n');
+        request.response.write('<html><body>$ad$rows</body></html>');
+        await request.response.close();
+      };
+
+      final http = SafeHttp(allow: (_) => true);
+      final raw = await http.lookup('dart search', htmlBase: baseUrl('/html'));
+      expect(raw, isNotNull);
+      final htmlReq = requests.firstWhere((r) => r.uri.path == '/html');
+      expect(htmlReq.userAgent, contains('Mozilla/5.0'));
+
+      final decoded = jsonDecode(raw!) as Map<String, dynamic>;
+      final results = decoded['results'] as List;
+      expect(results, hasLength(5));
+      expect(results[0], {
+        'title': 'Result Title #0',
+        'snippet': 'Read more about "Dart" & item #0.',
+        'url': 'https://example.com/doc/0?lang=en&ref=ddg',
+      });
+      expect(results[1], {
+        'title': 'Result Title #1',
+        'snippet': "Snippet text '1'",
+        'url': 'https://example.com/doc/1?lang=en&ref=ddg',
+      });
+    });
+
+    test('handles partial source failure, instant-answer legacy mode, total failure, and 6000-char cap', () async {
+      handler = (request) async {
+        if (request.uri.path == '/html-fail') {
+          request.response.statusCode = 403;
+          await request.response.close();
+          return;
+        }
+        if (request.uri.path == '/html-slow') {
+          await Future<void>.delayed(const Duration(milliseconds: 250));
+          request.response.statusCode = 200;
+          request.response.write('<a class="result__a" href="https://example.com/slow">Slow</a>');
+          await request.response.close();
+          return;
+        }
+        if (request.uri.path == '/news-ok') {
+          request.response.statusCode = 200;
+          request.response.write(
+            '<rss><channel><item><title>Live Headline</title><link>https://example.com/h1</link>'
+            '<pubDate>Fri, 18 Dec 2026 09:00:00 GMT</pubDate><source>Example Press</source></item></channel></rss>',
+          );
+          await request.response.close();
+          return;
+        }
+        if (request.uri.path == '/instant') {
+          request.response.statusCode = 200;
+          request.response.write(
+            jsonEncode({
+              'AbstractText': 'A concise summary.',
+              'AbstractURL': 'https://example.com/wiki',
+              'RelatedTopics': [
+                {'Text': 'Related one'},
+              ],
+            }),
+          );
+          await request.response.close();
+          return;
+        }
+        if (request.uri.path == '/huge-html') {
+          request.response.statusCode = 200;
+          final rows = List.generate(
+            5,
+            (i) =>
+                '<div class="result"><a class="result__a" href="https://example.com/$i">${'T' * 400} #$i</a>'
+                '<div class="result__snippet">${'S' * 1600} #$i</div></div>',
+          ).join();
+          request.response.write(rows);
+          await request.response.close();
+          return;
+        }
+        request.response.statusCode = 500;
+        await request.response.close();
+      };
+
+      final http = SafeHttp(allow: (_) => true, timeout: const Duration(milliseconds: 120));
+
+      // HTML 403 + slow timeout -> news still returns cleanly.
+      final partial403 = jsonDecode(
+        (await http.lookup('headline', htmlBase: baseUrl('/html-fail'), newsBase: baseUrl('/news-ok')))!,
+      ) as Map<String, dynamic>;
+      expect(partial403.containsKey('results'), isFalse);
+      expect((partial403['news'] as List).single['title'], 'Live Headline');
+
+      final partialTimeout = jsonDecode(
+        (await http.lookup('headline', htmlBase: baseUrl('/html-slow'), newsBase: baseUrl('/news-ok')))!,
+      ) as Map<String, dynamic>;
+      expect((partialTimeout['news'] as List).single['title'], 'Live Headline');
+
+      // Legacy custom-base mode (without htmlBase/newsBase) preserves old JSON shape.
+      final legacy = jsonDecode((await http.lookup('dart', base: baseUrl('/instant')))!) as Map<String, dynamic>;
+      expect(legacy, {
+        'answer': 'A concise summary.',
+        'related': ['Related one'],
+        'source': 'https://example.com/wiki',
+      });
+
+      // Combined mode with all three sources + 6000-char output cap.
+      final huge = await http.lookup(
+        'huge query',
+        base: baseUrl('/instant'),
+        htmlBase: baseUrl('/huge-html'),
+        newsBase: baseUrl('/news-ok'),
+      );
+      expect(huge, isNotNull);
+      expect(huge!.length, lessThanOrEqualTo(6000));
+      final hugeDecoded = jsonDecode(huge) as Map<String, dynamic>;
+      expect(hugeDecoded['query'], 'huge query');
+      expect(hugeDecoded['answer'], 'A concise summary.');
+      expect(hugeDecoded['results'], isNotEmpty);
+      expect(hugeDecoded['news'], isNotEmpty);
+
+      // All sources fail -> null.
+      expect(
+        await http.lookup(
+          'nothing',
+          base: baseUrl('/missing'),
+          htmlBase: baseUrl('/html-fail'),
+          newsBase: baseUrl('/missing'),
+        ),
+        isNull,
+      );
+    });
+
+    test('web_search tool advertises live web + news search and uses updated fallback on empty lookup', () async {
+      final spec = toolByWire('web_search')!;
+      expect(spec.description, contains('live web'));
+      expect(spec.description, contains('news headlines'));
+
+      final direct = DirectAssistantService(
+        store: OAuthCredentialStore(FakeVault()),
+        client: provider.client(),
+        busyRetry: const Duration(milliseconds: 5),
+        threads: AssistantThreadStore(FakeVault()),
+        phone: FakePhone(),
+        web: SafeHttp(allow: (_) => false),
+      );
+      await direct.load();
+      await direct.connect(const OAuthCredential(provider: DirectProvider.openRouter, accessToken: secret));
+      expect(direct.select('direct:openrouter').status, 200);
+      await post(direct, {'action': 'setAutomation', 'on': true});
+      direct.device = FakeDevice((_, _) => (status: 200, value: null)).call;
+
+      provider.replies
+        ..add(chatCall('w1', 'web_search', {'query': 'today headlines'}))
+        ..add(chatText('Nothing found.'));
+      await post(direct, {'action': 'send', 'text': 'search today headlines'});
+      await settled(direct);
+      expect(lastToolResult(provider), 'No live search results were found for this query.');
     });
   });
 

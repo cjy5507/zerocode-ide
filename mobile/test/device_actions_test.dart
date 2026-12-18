@@ -814,4 +814,221 @@ void main() {
     expect(await disposing.run(DeviceAction.openLink, {'url': chart}), (status: 503, value: null));
     await device.dispose();
   });
+
+  test('permissions and openSettings are non-blocking, and requestPermissions resets location and speech prompt guards', () async {
+    const nativeChannel = MethodChannel('test/assistant_native_perms');
+    const geoChannel = MethodChannel('flutter.baseflow.com/geolocator');
+    const speechChannel = MethodChannel('plugin.csdcorp.com/speech_to_text');
+    const ttsChannel = MethodChannel('flutter_tts');
+    final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+
+    final nativeCalls = <(String, Object?)>[];
+    final geoCalls = <String>[];
+    final speechCalls = <String>[];
+    var geoCheck = LocationPermission.denied;
+    var speechPermitted = false;
+    var speechInit = false;
+    final speakGate = Completer<int>();
+    var settingsOpened = 0;
+
+    messenger.setMockMethodCallHandler(nativeChannel, (call) async {
+      nativeCalls.add((call.method, call.arguments));
+      if (call.method == 'permissionStatuses') {
+        return [
+          {'id': 'calendar', 'status': 'granted'},
+          {'id': 'camera', 'status': 'notDetermined'},
+          {'id': 'camera', 'status': 'denied'},
+          {'id': 'bogus', 'status': 'granted'},
+          {'id': 'location', 'status': 'bad'},
+        ];
+      }
+      if (call.method == 'requestPermissions') {
+        final args = call.arguments as Map?;
+        if (args?['id'] == 'location') {
+          geoCheck = LocationPermission.whileInUse;
+        } else {
+          speechPermitted = true;
+          speechInit = true;
+        }
+        return [
+          {'id': 'calendar', 'status': 'granted'},
+          {'id': 'location', 'status': 'granted'},
+          {'id': 'speech', 'status': 'granted'},
+        ];
+      }
+      return null;
+    });
+
+    messenger.setMockMethodCallHandler(geoChannel, (call) async {
+      geoCalls.add(call.method);
+      switch (call.method) {
+        case 'checkPermission':
+          return geoCheck.index;
+        case 'requestPermission':
+          return geoCheck.index;
+        case 'getCurrentPosition':
+          return {
+            'latitude': 37.5665,
+            'longitude': 126.9780,
+            'timestamp': 1700000000000,
+            'accuracy': 100.0,
+            'altitude': 0.0,
+            'altitude_accuracy': 0.0,
+            'heading': 0.0,
+            'heading_accuracy': 0.0,
+            'speed': 0.0,
+            'speed_accuracy': 0.0,
+          };
+      }
+      return null;
+    });
+
+    messenger.setMockMethodCallHandler(speechChannel, (call) async {
+      speechCalls.add(call.method);
+      switch (call.method) {
+        case 'has_permission':
+          return speechPermitted;
+        case 'initialize':
+          return speechInit;
+        case 'listen':
+          scheduleMicrotask(() {
+            final payload = jsonEncode({
+              'alternates': [
+                {'recognizedWords': 'ready now', 'confidence': 1.0},
+              ],
+              'resultType': 2,
+            });
+            messenger.handlePlatformMessage(
+              speechChannel.name,
+              const StandardMethodCodec().encodeMethodCall(MethodCall('textRecognition', payload)),
+              (_) {},
+            );
+          });
+          return true;
+        case 'cancel':
+        case 'stop':
+          return true;
+      }
+      return null;
+    });
+
+    messenger.setMockMethodCallHandler(ttsChannel, (call) async {
+      if (call.method == 'speak') return speakGate.future;
+      return 1;
+    });
+    DeviceActions.setSpeechForTest(SpeechToText.withMethodChannel());
+    addTearDown(() {
+      messenger.setMockMethodCallHandler(nativeChannel, null);
+      messenger.setMockMethodCallHandler(geoChannel, null);
+      messenger.setMockMethodCallHandler(speechChannel, null);
+      messenger.setMockMethodCallHandler(ttsChannel, null);
+      DeviceActions.setSpeechForTest(SpeechToText());
+    });
+
+    final device = DeviceActions(
+      native: const AssistantNative(nativeChannel),
+      openSettings: () async => settingsOpened++,
+    );
+
+    // Exhaust initial location and speech prompt guards via refusal.
+    expect((await device.run(DeviceAction.location, {})).status, 503);
+    expect((await device.run(DeviceAction.location, {})).status, 503);
+    expect(geoCalls, ['checkPermission', 'requestPermission', 'checkPermission']);
+
+    expect((await device.run(DeviceAction.listen, {})).status, 503);
+    expect((await device.run(DeviceAction.listen, {})).status, 503);
+    expect(speechCalls, ['has_permission', 'initialize', 'has_permission']);
+
+    // While a busy action (speak) is in flight, permissions and openSettings still run immediately.
+    final speaking = device.run(DeviceAction.speak, {'text': 'busy'});
+    await Future<void>.delayed(Duration.zero);
+    final permsReply = await device.run(DeviceAction.permissions, {});
+    expect(permsReply.status, 200);
+    expect(permsReply.value, {
+      'permissions': [
+        {'id': 'calendar', 'status': 'granted'},
+        {'id': 'camera', 'status': 'notDetermined'},
+      ],
+    });
+    expect((await device.run(DeviceAction.openSettings, {})).status, 200);
+    expect(settingsOpened, 1);
+    expect((await device.run(DeviceAction.requestPermissions, {})).status, 409);
+
+    speakGate.complete(1);
+    expect((await speaking).status, 200);
+
+    // requestPermissions with and without id resets location and speech prompt guards.
+    final reqById = await device.run(DeviceAction.requestPermissions, {'id': 'location'});
+    expect(reqById.status, 200);
+    expect(nativeCalls.last.$1, 'requestPermissions');
+    expect(nativeCalls.last.$2, {'id': 'location'});
+
+    geoCalls.clear();
+    final located = await device.run(DeviceAction.location, {});
+    expect(located.status, 200);
+    expect(located.value, '37.566, 126.978');
+
+    // Deny speech again, then verify requestPermissions without id resets _speechPrompted.
+    speechPermitted = false;
+    speechInit = false;
+    speechCalls.clear();
+    expect((await device.run(DeviceAction.listen, {})).status, 503);
+    expect(speechCalls, ['has_permission', 'initialize']);
+
+    final reqAll = await device.run(DeviceAction.requestPermissions, {});
+    expect(reqAll.status, 200);
+    expect(nativeCalls.last.$1, 'requestPermissions');
+    expect(nativeCalls.last.$2, <String, Object?>{});
+
+    speechCalls.clear();
+    final listened = await device.run(DeviceAction.listen, {});
+    expect(listened.status, 200);
+    expect(listened.value, {'text': 'ready now'});
+
+    await device.dispose();
+  });
+
+  test('pasteImage returns 200 with valid JPEG base64 or 204 when clipboard has no valid image', () async {
+    const nativeChannel = MethodChannel('test/assistant_native_paste');
+    final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    final validJpeg = base64Encode(const [
+      0xFF,
+      0xD8,
+      0xFF,
+      0xE0,
+      0x00,
+      0x10,
+      0x4A,
+      0x46,
+      0x49,
+      0x46,
+      0x00,
+      0x01,
+      0xFF,
+      0xD9,
+    ]);
+    String? nextReply = validJpeg;
+    messenger.setMockMethodCallHandler(nativeChannel, (call) async {
+      if (call.method == 'pasteImage') return nextReply;
+      return null;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(nativeChannel, null));
+
+    final device = DeviceActions(native: const AssistantNative(nativeChannel));
+    final ok = await device.run(DeviceAction.pasteImage, {});
+    expect(ok.status, 200);
+    expect(ok.value, {'photo': validJpeg});
+
+    nextReply = null;
+    final empty = await device.run(DeviceAction.pasteImage, {});
+    expect(empty.status, 204);
+    expect(empty.value, isNull);
+
+    nextReply = 'not-a-valid-jpeg';
+    final invalid = await device.run(DeviceAction.pasteImage, {});
+    expect(invalid.status, 204);
+    expect(invalid.value, isNull);
+
+    await device.dispose();
+  });
 }

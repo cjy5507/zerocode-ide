@@ -8,3 +8,6 @@
 "NSCalendarsUsageDescription" = "Show today's schedule or open an event for your review.";
 "NSCalendarsFullAccessUsageDescription" = "Show today's schedule or open an event for your review.";
 "NSCalendarsWriteOnlyAccessUsageDescription" = "Open a calendar entry for you to review and save.";
+"NSRemindersFullAccessUsageDescription" = "List your open reminders, or add one you confirm, when you ask your assistant.";
+"NSRemindersUsageDescription" = "List your open reminders, or add one you confirm, when you ask your assistant.";
+"NSContactsUsageDescription" = "Search a contact by name or number when you ask your assistant.";

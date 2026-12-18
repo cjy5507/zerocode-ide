@@ -70,6 +70,15 @@ const SIGNATURE_DAYS_FLOOR: i64 = 2;
 /// How long `devicectl` may take to say whether a phone is locked before the lock
 /// is called unread and the runner is asked instead.
 const LOCK_READ_SECS: u64 = 5;
+/// How long `devicectl device info apps` may take before timing out.
+const APPS_READ_SECS: u64 = 20;
+const APPS_WAIT: Duration = Duration::from_secs(APPS_READ_SECS + 2);
+/// How long an installed-apps listing is cached per device handle in memory.
+const APP_CACHE_TTL: Duration = Duration::from_secs(10 * 60);
+/// Maximum number of app rows returned by `list_apps`.
+const APPS_MAX: usize = 40;
+/// Pause after WDA activates an app so the foreground transition finishes.
+const LAUNCH_SETTLE_WAIT: Duration = Duration::from_millis(350);
 /// The longest a verb waits on `devicectl` before a runner stands — to find the
 /// phone and to hear its lock (t-93450 항목 8). A warm answer took 0.15–0.2 s; the
 /// first one after the window started took 15.67 s (2026-11-04). Past this the
@@ -420,6 +429,10 @@ trait Road: Send + Sync {
     fn lock_wait(&self) -> Duration {
         DEVICECTL_WAIT
     }
+    /// Hardware identifier for `devicectl` queries when this road drives a real phone.
+    fn udid(&self) -> Option<&str> {
+        None
+    }
 }
 
 pub(super) struct Phone {
@@ -486,6 +499,10 @@ impl Road for RealRoad {
 
     fn locked_now(&self) -> Option<bool> {
         read_lock(&self.udid)
+    }
+
+    fn udid(&self) -> Option<&str> {
+        Some(&self.udid)
     }
 }
 
@@ -1190,6 +1207,274 @@ pub(crate) async fn foreground(handle: &str, app: &str) -> Result<Value, Provide
     Ok(json!({
         super::checks::COUNT_KEY: usize::from(bundle.as_deref() == Some(app)),
         "app": { "package": bundle },
+    }))
+}
+
+struct CachedApps {
+    fetched_at: std::time::Instant,
+    apps: Vec<(String, String)>,
+}
+
+struct AppListCache {
+    ttl: Duration,
+    entries: HashMap<String, CachedApps>,
+}
+
+impl AppListCache {
+    fn new(ttl: Duration) -> Self {
+        Self {
+            ttl,
+            entries: HashMap::new(),
+        }
+    }
+
+    fn get(&self, handle: &str, now: std::time::Instant) -> Option<&[(String, String)]> {
+        let entry = self.entries.get(handle)?;
+        (now.saturating_duration_since(entry.fetched_at) < self.ttl)
+            .then_some(entry.apps.as_slice())
+    }
+
+    fn insert(&mut self, handle: &str, apps: Vec<(String, String)>, now: std::time::Instant) {
+        self.entries.insert(
+            handle.to_string(),
+            CachedApps {
+                fetched_at: now,
+                apps,
+            },
+        );
+    }
+}
+
+static APP_CACHE: Mutex<Option<AppListCache>> = Mutex::new(None);
+
+fn cached_apps_get(handle: &str) -> Option<Vec<(String, String)>> {
+    let guard = APP_CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard
+        .as_ref()
+        .and_then(|cache| cache.get(handle, std::time::Instant::now()))
+        .map(|apps| apps.to_vec())
+}
+
+fn cached_apps_put(handle: &str, apps: Vec<(String, String)>) {
+    let mut guard = APP_CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard
+        .get_or_insert_with(|| AppListCache::new(APP_CACHE_TTL))
+        .insert(handle, apps, std::time::Instant::now());
+}
+
+#[cfg(target_os = "macos")]
+fn parse_apps_in_devicectl_json(raw: &str) -> Vec<(String, String)> {
+    let Ok(parsed) = serde_json::from_str::<Value>(raw) else {
+        return Vec::new();
+    };
+    let Some(entries) = parsed.pointer("/result/apps").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut seen = std::collections::HashSet::new();
+    let mut apps = Vec::new();
+    for entry in entries {
+        let name = entry
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or_default();
+        let bundle_id = entry
+            .get("bundleIdentifier")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or_default();
+        if name.is_empty() || bundle_id.is_empty() {
+            continue;
+        }
+        if seen.insert(bundle_id.to_string()) {
+            apps.push((name.to_string(), bundle_id.to_string()));
+        }
+    }
+    apps
+}
+
+fn filter_and_sort_apps(apps: &[(String, String)], query: Option<&str>) -> Vec<(String, String)> {
+    let needle = query
+        .map(str::trim)
+        .filter(|q| !q.is_empty())
+        .map(str::to_lowercase);
+
+    let mut ranked: Vec<(u8, String, String, (String, String))> = apps
+        .iter()
+        .filter_map(|(name, bundle_id)| {
+            let name_lower = name.to_lowercase();
+            let bundle_lower = bundle_id.to_lowercase();
+            let rank = match needle.as_deref() {
+                None => 0_u8,
+                Some(q) if name_lower == q || bundle_lower == q => 0_u8,
+                Some(q) if name_lower.starts_with(q) || bundle_lower.starts_with(q) => 1_u8,
+                Some(q) if name_lower.contains(q) || bundle_lower.contains(q) => 2_u8,
+                Some(_) => return None,
+            };
+            Some((
+                rank,
+                name_lower,
+                bundle_lower,
+                (name.clone(), bundle_id.clone()),
+            ))
+        })
+        .collect();
+
+    ranked.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+    ranked.truncate(APPS_MAX);
+    ranked.into_iter().map(|(_, _, _, pair)| pair).collect()
+}
+
+/// Pure parser/matcher for `devicectl device info apps --json-output`, keeping
+/// exact matches before prefix and substring matches and capping at 40 rows.
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) fn match_app_in_devicectl_json(raw: &str, query: Option<&str>) -> Vec<(String, String)> {
+    let apps = parse_apps_in_devicectl_json(raw);
+    filter_and_sort_apps(&apps, query)
+}
+
+fn looks_like_bundle_id(value: &str) -> bool {
+    value.contains('.')
+        && !value.starts_with('.')
+        && !value.ends_with('.')
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+}
+
+fn read_apps_from_devicectl(udid: &str) -> Result<Vec<(String, String)>, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let directory = super::scratch_directory();
+        std::fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
+        let file = directory.join(format!("devicectl-apps-{}.json", uuid::Uuid::new_v4()));
+        let mut command = super::ios::devicectl_command();
+        command
+            .args([
+                "device",
+                "info",
+                "apps",
+                "--device",
+                udid,
+                "--include-all-apps",
+                "--quiet",
+                "--timeout",
+            ])
+            .arg(APPS_READ_SECS.to_string())
+            .arg("--json-output")
+            .arg(&file);
+        let ran = super::process::run_bounded(
+            command,
+            Duration::from_secs(APPS_READ_SECS + 1),
+            8 * 1024 * 1024,
+        )
+        .and_then(|out| out.ensure_success("devicectl"));
+        let text = std::fs::read_to_string(&file);
+        let _ = std::fs::remove_file(&file);
+        ran.map_err(|_| "Xcode's devicectl could not list installed apps".to_string())?;
+        let raw = text.map_err(|error| error.to_string())?;
+        Ok(parse_apps_in_devicectl_json(&raw))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (udid, APPS_READ_SECS);
+        Err("a real iPhone can be driven from a Mac only".to_string())
+    }
+}
+
+async fn apps_for_phone(
+    handle: &str,
+    phone: &Phone,
+) -> Result<Vec<(String, String)>, ProviderError> {
+    if let Some(cached) = cached_apps_get(handle) {
+        return Ok(cached);
+    }
+    let udid = if let Some(udid) = phone.road.udid() {
+        udid.to_string()
+    } else {
+        let handle_owned = handle.to_string();
+        within(DEVICECTL_WAIT, not_found_yet, move || {
+            read_phone(&handle_owned).map(|facts| facts.udid)
+        })
+        .await?
+        .map_err(ProviderError::invalid_argument)?
+    };
+    let fetched = within(
+        APPS_WAIT,
+        |wait| {
+            phone_error(
+                PHONE_UNREACHABLE,
+                format!(
+                    "{PHONE_UNREACHABLE}: devicectl did not return installed apps within {} s",
+                    wait.as_secs()
+                ),
+            )
+        },
+        move || read_apps_from_devicectl(&udid),
+    )
+    .await?
+    .map_err(|why| phone_error(PHONE_UNREACHABLE, why))?;
+    cached_apps_put(handle, fetched.clone());
+    Ok(fetched)
+}
+
+pub(crate) async fn list_apps(handle: &str, query: Option<&str>) -> Result<Value, ProviderError> {
+    let found = handle.to_string();
+    let phone = within(DEVICECTL_WAIT, not_found_yet, move || phone(&found)).await??;
+    let road = Arc::clone(&phone.road);
+    let allowed = on_a_worker(move || road.allowed()).await?;
+    if !allowed {
+        return Err(phone_error(
+            PHONE_NOT_ALLOWED,
+            words::not_allowed_sentence(handle),
+        ));
+    }
+    let all_apps = apps_for_phone(handle, &phone).await?;
+    let rows: Vec<Value> = filter_and_sort_apps(&all_apps, query)
+        .into_iter()
+        .map(|(name, bundle_id)| json!({ "name": name, "bundleId": bundle_id }))
+        .collect();
+    Ok(json!({ "apps": rows }))
+}
+
+pub(crate) async fn launch_app(handle: &str, app: &str) -> Result<Value, ProviderError> {
+    let asked = app.trim();
+    if asked.is_empty() {
+        return Err(ProviderError::invalid_argument(
+            "app name or bundleId is required",
+        ));
+    }
+    let (phone, mut wda) = driven(handle).await?;
+    let (bundle_id, resolved_name) = if looks_like_bundle_id(asked) {
+        (asked.to_string(), asked.to_string())
+    } else {
+        let all_apps = apps_for_phone(handle, &phone).await?;
+        let matched = filter_and_sort_apps(&all_apps, Some(asked));
+        match matched.into_iter().next() {
+            Some((name, bundle_id)) => (bundle_id, name),
+            None => {
+                return Err(ProviderError::invalid_argument(format!(
+                    "App '{asked}' not found on this iPhone."
+                )));
+            }
+        }
+    };
+    if let Err(error) = wda.activate_app(&bundle_id).await {
+        return Err(after_failed_act(&phone, &mut wda, error).await);
+    }
+    tokio::time::sleep(LAUNCH_SETTLE_WAIT).await;
+    Ok(json!({
+        "launched": true,
+        "bundleId": bundle_id,
+        "name": resolved_name,
     }))
 }
 

@@ -69,8 +69,9 @@ class _PhonePageState extends State<PhonePage> {
     _home = _bridge.onHome;
     _device = DeviceActions(previewSpeech: _bridge.previewSpeech, openAnswerLink: _openAnswerLink);
     _bridge.onDevice = _device.run;
-    // A native contact picker can temporarily background the WebView.
-    _lifecycle = AppLifecycleListener(onPause: _device.stopAudio);
+    // Keep active voice playback alive across app switches (UIBackgroundModes:
+    // audio); dispose() still stops all audio when the page closes.
+    _lifecycle = AppLifecycleListener(onResume: _bridge.notifyResume);
     unawaited(_device.warmUpSpeech());
   }
 

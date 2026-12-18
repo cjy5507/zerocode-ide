@@ -1,8 +1,14 @@
+import AVFoundation
 import AppIntents
 import AuthenticationServices
+import Contacts
+import CoreLocation
 import EventKit
 import Flutter
 import ImageIO
+import JavaScriptCore
+import Photos
+import Speech
 import UIKit
 import UniformTypeIdentifiers
 import UserNotifications
@@ -138,24 +144,46 @@ final class SignInAnchor: NSObject, ASWebAuthenticationPresentationContextProvid
 /// refusal is a plain value, never a thrown error.
 final class AssistantNative {
   private static let prefix = "zeroide.alert."
+  private static let statusBannerId = "zeroide.status.banner"
+  private static let maxAudioBytes = 2 * 1024 * 1024
   private static let maxCacheEntries = 2_000
   private static let maxCacheSeconds: TimeInterval = 0.5
+  private static let permissionOrder = [
+    "calendar", "reminders", "notifications", "contacts", "location",
+    "photos", "camera", "microphone", "speech",
+  ]
+  private static let permissionIdSet = Set(permissionOrder)
   private let reminders = EKEventStore()
   private let storageQueue = DispatchQueue(
     label: "dev.zerocode.mobile.storageOverview", qos: .utility)
+  private let contactsQueue = DispatchQueue(
+    label: "dev.zerocode.mobile.contactsSearch", qos: .utility)
+  private let jsQueue = DispatchQueue(
+    label: "dev.zerocode.mobile.jsSandbox", qos: .utility, attributes: .concurrent)
+  private var isRequestingPermissions = false
+  private var locationRequester: LocationPermissionRequester?
+  private var audioPlayer: AVAudioPlayer?
+  private var audioPlayerResult: FlutterResult?
+  private var audioPlayerDelegate: AudioPlayerDelegate?
+  private var cuBackgroundTask: UIBackgroundTaskIdentifier = .invalid
 
   func handle(_ method: String, _ args: [String: Any], result: @escaping FlutterResult) {
     switch method {
+    case "permissionStatuses": permissionStatuses(result: result)
+    case "requestPermissions": requestPermissions(args, result: result)
+    case "searchContacts": searchContacts(args, result: result)
     case "scheduleAlert": scheduleAlert(args, result: result)
     case "cancelAlerts": cancelAlerts(result: result)
     case "listReminders": listReminders(result: result)
     case "createReminder": createReminder(args, result: result)
+    case "completeReminder": completeReminder(args, result: result)
     case "shareSheet": share(args, result: result)
     case "batteryState":
       UIDevice.current.isBatteryMonitoringEnabled = true
       let level = UIDevice.current.batteryLevel
       result(level < 0 ? -1 : Int((level * 100).rounded()))
     case "storageOverview": storageOverview(result: result)
+    case "pasteImage": pasteImage(result: result)
     case "takeAppInput":
       if #available(iOS 16.0, *) {
         result(StagedAppInputStore.shared.takeDictionary())
@@ -167,16 +195,94 @@ final class AssistantNative {
         StagedAppInputStore.shared.discard()
       }
       result(nil)
+    case "executeJs": executeJs(args, result: result)
+    case "playAudio": playAudio(args, result: result)
+    case "stopAudio": stopAudio(result: result)
+    case "showStatusBanner": showStatusBanner(args, result: result)
+    case "beginBackgroundTask":
+      let startTask = {
+        if self.cuBackgroundTask != .invalid {
+          let previous = self.cuBackgroundTask
+          self.cuBackgroundTask = .invalid
+          UIApplication.shared.endBackgroundTask(previous)
+        }
+        var taskId: UIBackgroundTaskIdentifier = .invalid
+        taskId = UIApplication.shared.beginBackgroundTask(withName: "zeroide.assistant.cu") { [weak self] in
+          DispatchQueue.main.async {
+            guard let self else { return }
+            let expiring = taskId != .invalid ? taskId : self.cuBackgroundTask
+            if expiring != .invalid {
+              if self.cuBackgroundTask == expiring {
+                self.cuBackgroundTask = .invalid
+              }
+              UIApplication.shared.endBackgroundTask(expiring)
+            }
+          }
+        }
+        self.cuBackgroundTask = taskId
+        result(true)
+      }
+      if Thread.isMainThread {
+        startTask()
+      } else {
+        DispatchQueue.main.async(execute: startTask)
+      }
+    case "endBackgroundTask":
+      let finishTask = {
+        if self.cuBackgroundTask != .invalid {
+          let active = self.cuBackgroundTask
+          self.cuBackgroundTask = .invalid
+          UIApplication.shared.endBackgroundTask(active)
+        }
+        result(true)
+      }
+      if Thread.isMainThread {
+        finishTask()
+      } else {
+        DispatchQueue.main.async(execute: finishTask)
+      }
     default: result(FlutterMethodNotImplemented)
     }
   }
 
-  /// One notification at a future time, while fewer than `max` of this app's wait.
+  /// One notification at a future time (or repeating daily/weekly routine),
+  /// while fewer than `max` of this app's wait.
   private func scheduleAlert(_ args: [String: Any], result: @escaping FlutterResult) {
-    guard let title = args["title"] as? String, let at = args["at"] as? Int, let max = args["max"] as? Int
+    guard let title = args["title"] as? String, let max = args["max"] as? Int
     else { return result("refused") }
-    let wait = Double(at) / 1000 - Date().timeIntervalSince1970
-    guard wait > 0 else { return result("refused") }
+    let repeatMode = args["repeat"] as? String
+    let hour = args["hour"] as? Int
+    let minute = args["minute"] as? Int
+    let weekday = args["weekday"] as? Int
+    let body = args["body"] as? String
+    let customId = (args["id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+
+    let trigger: UNNotificationTrigger
+    if repeatMode == "daily",
+      let hour, let minute,
+      (0...23).contains(hour), (0...59).contains(minute)
+    {
+      trigger = UNCalendarNotificationTrigger(
+        dateMatching: DateComponents(hour: hour, minute: minute), repeats: true)
+    } else if repeatMode == "weekly",
+      let hour, let minute, let weekday,
+      (0...23).contains(hour), (0...59).contains(minute), (1...7).contains(weekday)
+    {
+      trigger = UNCalendarNotificationTrigger(
+        dateMatching: DateComponents(hour: hour, minute: minute, weekday: weekday), repeats: true)
+    } else {
+      let wait: Double
+      if let at = args["at"] as? Int {
+        wait = Double(at) / 1000 - Date().timeIntervalSince1970
+      } else if let inSeconds = args["inSeconds"] as? Int {
+        wait = Double(inSeconds)
+      } else {
+        return result("refused")
+      }
+      guard wait > 0 else { return result("refused") }
+      trigger = UNTimeIntervalNotificationTrigger(timeInterval: wait, repeats: false)
+    }
+
     let center = UNUserNotificationCenter.current()
     center.requestAuthorization(options: [.alert, .sound]) { granted, _ in
       guard granted else { return DispatchQueue.main.async { result("refused") } }
@@ -186,10 +292,16 @@ final class AssistantNative {
         }
         let content = UNMutableNotificationContent()
         content.title = title
+        if let body, !body.isEmpty {
+          content.body = body
+        }
         content.sound = .default
-        let trigger = UNTimeIntervalNotificationTrigger(timeInterval: wait, repeats: false)
+        let identifier =
+          (customId != nil && !customId!.isEmpty)
+          ? Self.prefix + customId!
+          : Self.prefix + UUID().uuidString
         let request = UNNotificationRequest(
-          identifier: Self.prefix + UUID().uuidString, content: content, trigger: trigger)
+          identifier: identifier, content: content, trigger: trigger)
         center.add(request) { error in
           DispatchQueue.main.async { result(error == nil ? "scheduled" : "refused") }
         }
@@ -226,6 +338,9 @@ final class AssistantNative {
           DispatchQueue.main.async {
             let list: [[String: Any]] = (found ?? []).prefix(50).map { one in
               var row: [String: Any] = ["title": one.title ?? ""]
+              if !one.calendarItemIdentifier.isEmpty {
+                row["id"] = one.calendarItemIdentifier
+              }
               // Components with no calendar of their own have no `date`.
               if let due = one.dueDateComponents.flatMap({ Calendar.current.date(from: $0) }) {
                 row["due"] = Int(due.timeIntervalSince1970 * 1000)
@@ -262,6 +377,26 @@ final class AssistantNative {
     }
   }
 
+  private func completeReminder(_ args: [String: Any], result: @escaping FlutterResult) {
+    guard let rawId = args["id"] as? String else { return result(false) }
+    let id = rawId.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !id.isEmpty else { return result(false) }
+    access { granted in
+      DispatchQueue.main.async {
+        guard granted,
+          let reminder = self.reminders.calendarItem(withIdentifier: id) as? EKReminder
+        else { return result(false) }
+        reminder.isCompleted = true
+        do {
+          try self.reminders.save(reminder, commit: true)
+          result(true)
+        } catch {
+          result(false)
+        }
+      }
+    }
+  }
+
   /// The system share sheet over the app's key window, or its first window
   /// when none is key, with one text.
   private func share(_ args: [String: Any], result: @escaping FlutterResult) {
@@ -277,6 +412,46 @@ final class AssistantNative {
       x: top.view.bounds.midX, y: top.view.bounds.maxY, width: 0, height: 0)
     top.present(sheet, animated: true)
     result(true)
+  }
+
+  private func pasteImage(result: @escaping FlutterResult) {
+    DispatchQueue.main.async {
+      guard let image = UIPasteboard.general.image else {
+        return result(nil)
+      }
+      let pixelWidth = image.size.width * image.scale
+      let pixelHeight = image.size.height * image.scale
+      guard pixelWidth > 0, pixelHeight > 0 else {
+        return result(nil)
+      }
+      let longest = max(pixelWidth, pixelHeight)
+      let scaleRatio = longest > 1024 ? (1024.0 / longest) : 1.0
+      let targetSize = CGSize(
+        width: max(1, (pixelWidth * scaleRatio).rounded()),
+        height: max(1, (pixelHeight * scaleRatio).rounded()))
+      let format = UIGraphicsImageRendererFormat()
+      format.scale = 1.0
+      format.opaque = true
+      let renderer = UIGraphicsImageRenderer(size: targetSize, format: format)
+      let rendered = renderer.image { ctx in
+        UIColor.white.setFill()
+        ctx.fill(CGRect(origin: .zero, size: targetSize))
+        image.draw(in: CGRect(origin: .zero, size: targetSize))
+      }
+      guard var data = rendered.jpegData(compressionQuality: 0.82) else {
+        return result(nil)
+      }
+      if data.count > 2 * 1024 * 1024 {
+        guard let fallback = rendered.jpegData(compressionQuality: 0.6) else {
+          return result(nil)
+        }
+        data = fallback
+      }
+      if data.count > 2_621_440 {
+        return result(nil)
+      }
+      result(data.base64EncodedString())
+    }
   }
 
   /// App-volume capacity and this app's Caches size, read-only off the main
@@ -394,6 +569,690 @@ final class AssistantNative {
       return false
     }
     return (now - started) >= maxCacheSeconds
+  }
+
+  private func permissionStatuses(result: @escaping FlutterResult) {
+    fetchPermissionStatuses { rows in
+      result(rows)
+    }
+  }
+
+  private func fetchPermissionStatuses(_ done: @escaping ([[String: String]]) -> Void) {
+    UNUserNotificationCenter.current().getNotificationSettings { settings in
+      let notifStatus: String
+      switch settings.authorizationStatus {
+      case .authorized, .provisional, .ephemeral:
+        notifStatus = "granted"
+      case .notDetermined:
+        notifStatus = "notDetermined"
+      case .denied:
+        notifStatus = "denied"
+      @unknown default:
+        notifStatus = "denied"
+      }
+      DispatchQueue.main.async {
+        let rows: [[String: String]] = [
+          ["id": "calendar", "status": self.eventKitStatus(for: .event)],
+          ["id": "reminders", "status": self.eventKitStatus(for: .reminder)],
+          ["id": "notifications", "status": notifStatus],
+          ["id": "contacts", "status": self.contactsStatus()],
+          ["id": "location", "status": self.locationStatus()],
+          ["id": "photos", "status": self.photosStatus()],
+          ["id": "camera", "status": self.cameraStatus()],
+          ["id": "microphone", "status": self.microphoneStatus()],
+          ["id": "speech", "status": self.speechStatus()],
+        ]
+        done(rows)
+      }
+    }
+  }
+
+  private func eventKitStatus(for type: EKEntityType) -> String {
+    let status = EKEventStore.authorizationStatus(for: type)
+    if #available(iOS 17.0, *) {
+      switch status {
+      case .fullAccess, .authorized: return "granted"
+      case .writeOnly: return "limited"
+      case .notDetermined: return "notDetermined"
+      case .denied: return "denied"
+      case .restricted: return "restricted"
+      @unknown default: return "denied"
+      }
+    }
+    switch status {
+    case .authorized: return "granted"
+    case .notDetermined: return "notDetermined"
+    case .denied: return "denied"
+    case .restricted: return "restricted"
+    default: return "denied"
+    }
+  }
+
+  private func contactsStatus() -> String {
+    let status = CNContactStore.authorizationStatus(for: .contacts)
+    if #available(iOS 18.0, *), status == .limited {
+      return "limited"
+    }
+    switch status {
+    case .authorized: return "granted"
+    case .notDetermined: return "notDetermined"
+    case .denied: return "denied"
+    case .restricted: return "restricted"
+    @unknown default: return "denied"
+    }
+  }
+
+  private func isContactsGranted(_ status: CNAuthorizationStatus) -> Bool {
+    if status == .authorized { return true }
+    if #available(iOS 18.0, *) {
+      return status == .limited
+    }
+    return false
+  }
+
+  private func locationStatus() -> String {
+    switch CLLocationManager().authorizationStatus {
+    case .authorizedWhenInUse, .authorizedAlways: return "granted"
+    case .notDetermined: return "notDetermined"
+    case .denied: return "denied"
+    case .restricted: return "restricted"
+    @unknown default: return "denied"
+    }
+  }
+
+  private func photosStatus() -> String {
+    switch PHPhotoLibrary.authorizationStatus(for: .readWrite) {
+    case .authorized: return "granted"
+    case .limited: return "limited"
+    case .notDetermined: return "notDetermined"
+    case .denied: return "denied"
+    case .restricted: return "restricted"
+    @unknown default: return "denied"
+    }
+  }
+
+  private func cameraStatus() -> String {
+    switch AVCaptureDevice.authorizationStatus(for: .video) {
+    case .authorized: return "granted"
+    case .notDetermined: return "notDetermined"
+    case .denied: return "denied"
+    case .restricted: return "restricted"
+    @unknown default: return "denied"
+    }
+  }
+
+  private func microphoneStatus() -> String {
+    if #available(iOS 17.0, *) {
+      switch AVAudioApplication.shared.recordPermission {
+      case .granted: return "granted"
+      case .undetermined: return "notDetermined"
+      case .denied: return "denied"
+      @unknown default: return "denied"
+      }
+    }
+    switch AVAudioSession.sharedInstance().recordPermission {
+    case .granted: return "granted"
+    case .undetermined: return "notDetermined"
+    case .denied: return "denied"
+    @unknown default: return "denied"
+    }
+  }
+
+  private func speechStatus() -> String {
+    switch SFSpeechRecognizer.authorizationStatus() {
+    case .authorized: return "granted"
+    case .notDetermined: return "notDetermined"
+    case .denied: return "denied"
+    case .restricted: return "restricted"
+    @unknown default: return "denied"
+    }
+  }
+
+  private func requestPermissions(_ args: [String: Any], result: @escaping FlutterResult) {
+    DispatchQueue.main.async {
+      guard !self.isRequestingPermissions else {
+        self.fetchPermissionStatuses { result($0) }
+        return
+      }
+      let rawId = args["id"]
+      let explicitId: String?
+      let targets: [String]
+      if rawId == nil || rawId is NSNull {
+        explicitId = nil
+        targets = Self.permissionOrder
+      } else if let id = rawId as? String {
+        if id.isEmpty {
+          explicitId = nil
+          targets = Self.permissionOrder
+        } else if Self.permissionIdSet.contains(id) {
+          explicitId = id
+          targets = [id]
+        } else {
+          self.fetchPermissionStatuses { result($0) }
+          return
+        }
+      } else {
+        self.fetchPermissionStatuses { result($0) }
+        return
+      }
+
+      self.isRequestingPermissions = true
+      self.fetchPermissionStatuses { statuses in
+        let statusById = Dictionary(
+          uniqueKeysWithValues: statuses.compactMap { row -> (String, String)? in
+            guard let id = row["id"], let status = row["status"] else { return nil }
+            return (id, status)
+          })
+        let pending = targets.filter { id in
+          if statusById[id] == "notDetermined" { return true }
+          if explicitId == id && (id == "calendar" || id == "reminders") {
+            if #available(iOS 17.0, *) {
+              let entity: EKEntityType = id == "calendar" ? .event : .reminder
+              return EKEventStore.authorizationStatus(for: entity) == .writeOnly
+            }
+          }
+          return false
+        }
+        guard !pending.isEmpty else {
+          self.isRequestingPermissions = false
+          result(statuses)
+          return
+        }
+        self.requestNextPermission(pending, index: 0) {
+          self.fetchPermissionStatuses { fresh in
+            self.isRequestingPermissions = false
+            result(fresh)
+          }
+        }
+      }
+    }
+  }
+
+  private func requestNextPermission(_ ids: [String], index: Int, done: @escaping () -> Void) {
+    guard index < ids.count else {
+      DispatchQueue.main.async { done() }
+      return
+    }
+    requestSinglePermission(ids[index]) {
+      DispatchQueue.main.async {
+        self.requestNextPermission(ids, index: index + 1, done: done)
+      }
+    }
+  }
+
+  private func requestSinglePermission(_ id: String, done: @escaping () -> Void) {
+    switch id {
+    case "calendar":
+      if #available(iOS 17.0, *) {
+        reminders.requestFullAccessToEvents { _, _ in done() }
+      } else {
+        reminders.requestAccess(to: .event) { _, _ in done() }
+      }
+    case "reminders":
+      access { _ in done() }
+    case "notifications":
+      UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge]) { _, _ in
+        done()
+      }
+    case "contacts":
+      CNContactStore().requestAccess(for: .contacts) { _, _ in done() }
+    case "location":
+      let requester = LocationPermissionRequester()
+      locationRequester = requester
+      requester.request { [weak self] in
+        self?.locationRequester = nil
+        done()
+      }
+    case "photos":
+      PHPhotoLibrary.requestAuthorization(for: .readWrite) { _ in done() }
+    case "camera":
+      AVCaptureDevice.requestAccess(for: .video) { _ in done() }
+    case "microphone":
+      if #available(iOS 17.0, *) {
+        AVAudioApplication.requestRecordPermission { _ in done() }
+      } else {
+        AVAudioSession.sharedInstance().requestRecordPermission { _ in done() }
+      }
+    case "speech":
+      SFSpeechRecognizer.requestAuthorization { _ in done() }
+    default:
+      done()
+    }
+  }
+
+  private func searchContacts(_ args: [String: Any], result: @escaping FlutterResult) {
+    let query = (args["query"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    guard !query.isEmpty else {
+      DispatchQueue.main.async { result([[String: Any]]()) }
+      return
+    }
+    let status = CNContactStore.authorizationStatus(for: .contacts)
+    if status == .notDetermined {
+      CNContactStore().requestAccess(for: .contacts) { _, _ in
+        DispatchQueue.main.async {
+          if self.isContactsGranted(CNContactStore.authorizationStatus(for: .contacts)) {
+            self.runContactSearch(query: query, result: result)
+          } else {
+            result(nil)
+          }
+        }
+      }
+      return
+    }
+    guard isContactsGranted(status) else {
+      DispatchQueue.main.async { result(nil) }
+      return
+    }
+    runContactSearch(query: query, result: result)
+  }
+
+  private func runContactSearch(query: String, result: @escaping FlutterResult) {
+    contactsQueue.async {
+      let keys: [CNKeyDescriptor] = [
+        CNContactFormatter.descriptorForRequiredKeys(for: .fullName),
+        CNContactGivenNameKey as CNKeyDescriptor,
+        CNContactFamilyNameKey as CNKeyDescriptor,
+        CNContactMiddleNameKey as CNKeyDescriptor,
+        CNContactOrganizationNameKey as CNKeyDescriptor,
+        CNContactPhoneNumbersKey as CNKeyDescriptor,
+        CNContactEmailAddressesKey as CNKeyDescriptor,
+      ]
+      let request = CNContactFetchRequest(keysToFetch: keys)
+      let queryDigits = query.filter(\.isNumber)
+      let matchDigits = !queryDigits.isEmpty && query.rangeOfCharacter(from: .letters) == nil
+      var matches: [[String: Any]] = []
+      let store = CNContactStore()
+      do {
+        try store.enumerateContacts(with: request) { contact, stop in
+          let formatted = (CNContactFormatter.string(from: contact, style: .fullName) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+          let fallbackName = [contact.givenName, contact.middleName, contact.familyName]
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+          let org = contact.organizationName.trimmingCharacters(in: .whitespacesAndNewlines)
+          let fullName = !formatted.isEmpty ? formatted : fallbackName
+          let phones = contact.phoneNumbers
+            .map { $0.value.stringValue.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+          let emails = contact.emailAddresses
+            .map { ($0.value as String).trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+
+          let nameMatch = !fullName.isEmpty && fullName.localizedCaseInsensitiveContains(query)
+          let orgMatch = !org.isEmpty && org.localizedCaseInsensitiveContains(query)
+          let phoneMatch = phones.contains { phone in
+            phone.localizedCaseInsensitiveContains(query)
+              || (matchDigits && phone.filter(\.isNumber).contains(queryDigits))
+          }
+          let emailMatch = emails.contains { $0.localizedCaseInsensitiveContains(query) }
+
+          if nameMatch || orgMatch || phoneMatch || emailMatch {
+            let displayName = !fullName.isEmpty
+              ? fullName
+              : (!org.isEmpty ? org : (phones.first ?? emails.first ?? ""))
+            matches.append([
+              "name": displayName,
+              "phones": Array(phones.prefix(4)),
+              "emails": Array(emails.prefix(4)),
+            ])
+            if matches.count >= 10 {
+              stop.pointee = true
+            }
+          }
+        }
+      } catch {
+        DispatchQueue.main.async { result(nil) }
+        return
+      }
+      DispatchQueue.main.async { result(matches) }
+    }
+  }
+
+  private static func truncateUtf8(_ text: String, maxBytes: Int) -> String {
+    guard text.utf8.count > maxBytes else { return text }
+    var end = text.startIndex
+    var count = 0
+    for idx in text.indices {
+      let next = text.index(after: idx)
+      let bytes = text[idx..<next].utf8.count
+      if count + bytes > maxBytes { break }
+      count += bytes
+      end = next
+    }
+    return String(text[..<end])
+  }
+
+  private func executeJs(_ args: [String: Any], result: @escaping FlutterResult) {
+    guard let code = args["code"] as? String,
+      !code.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+      code.count <= 16_000
+    else {
+      result([
+        "ok": false,
+        "output": "",
+        "result": NSNull(),
+        "error": "Invalid code.",
+      ])
+      return
+    }
+    let rawInput = args["input"]
+    let inputString: String?
+    if rawInput == nil || rawInput is NSNull {
+      inputString = nil
+    } else if let text = rawInput as? String, text.count <= 32_000 {
+      inputString = text
+    } else {
+      result([
+        "ok": false,
+        "output": "",
+        "result": NSNull(),
+        "error": "Invalid input.",
+      ])
+      return
+    }
+
+    let lock = NSLock()
+    var replied = false
+    var timeoutWork: DispatchWorkItem?
+    func replyOnce(_ ok: Bool, _ output: String, _ jsResult: String?, _ error: String?) {
+      lock.lock()
+      if replied {
+        lock.unlock()
+        return
+      }
+      replied = true
+      let work = timeoutWork
+      timeoutWork = nil
+      lock.unlock()
+      work?.cancel()
+      let payload: [String: Any] = [
+        "ok": ok,
+        "output": Self.truncateUtf8(output, maxBytes: 16_384),
+        "result": jsResult.map { Self.truncateUtf8($0, maxBytes: 16_384) } ?? NSNull(),
+        "error": error.map { Self.truncateUtf8($0, maxBytes: 16_384) } ?? NSNull(),
+      ]
+      DispatchQueue.main.async {
+        result(payload)
+      }
+    }
+
+    let work = DispatchWorkItem {
+      replyOnce(false, "", nil, "Execution timed out after 3 seconds.")
+    }
+    lock.lock()
+    timeoutWork = work
+    lock.unlock()
+    DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 3.0, execute: work)
+
+    jsQueue.async {
+      guard let context = JSContext() else {
+        replyOnce(false, "", nil, "JavaScript context unavailable.")
+        return
+      }
+      var outputLines: [String] = []
+      var outputBytes = 0
+      var outputTruncated = false
+      let maxOutputBytes = 16_384
+      let maxOutputLines = 200
+
+      let emit: @convention(block) (String) -> Void = { line in
+        if outputTruncated || outputLines.count >= maxOutputLines {
+          outputTruncated = true
+          return
+        }
+        let separator = outputLines.isEmpty ? 0 : 1
+        let lineBytes = line.utf8.count
+        if outputBytes + separator + lineBytes > maxOutputBytes {
+          let budget = max(0, maxOutputBytes - outputBytes - separator)
+          if budget > 0 {
+            let clipped = Self.truncateUtf8(line, maxBytes: budget)
+            outputLines.append(clipped)
+            outputBytes += separator + clipped.utf8.count
+          }
+          outputTruncated = true
+          return
+        }
+        outputBytes += separator + lineBytes
+        outputLines.append(line)
+      }
+
+      var unhandledError: String?
+      context.exceptionHandler = { _, exception in
+        unhandledError = exception?.toString()
+      }
+      context.setObject(emit, forKeyedSubscript: "__zcEmit" as NSString)
+      context.setObject(code, forKeyedSubscript: "__zcCode" as NSString)
+      if let inputString, !inputString.isEmpty {
+        context.setObject(inputString, forKeyedSubscript: "__zcInput" as NSString)
+      }
+
+      let runner = """
+      (function() {
+        var print = function() {
+          var parts = [];
+          for (var i = 0; i < arguments.length; i++) {
+            var a = arguments[i];
+            if (typeof a === 'object' && a !== null) {
+              try { parts.push(JSON.stringify(a)); } catch (_) { parts.push(String(a)); }
+            } else {
+              parts.push(String(a));
+            }
+          }
+          __zcEmit(parts.join(' '));
+        };
+        this.print = print;
+        this.console = { log: print, warn: print, error: print, info: print };
+        var INPUT;
+        if (typeof __zcInput === 'string' && __zcInput.length > 0) {
+          try { INPUT = JSON.parse(__zcInput); } catch (_) { INPUT = __zcInput; }
+        }
+        this.INPUT = INPUT;
+        delete this.__zcInput;
+        var __source = __zcCode;
+        delete this.__zcCode;
+        delete this.__zcEmit;
+        try {
+          var __fn = new Function(__source);
+          var __res = __fn();
+          if (__res === undefined) return { ok: true, result: null, error: null };
+          if (typeof __res === 'string') return { ok: true, result: __res, error: null };
+          if (typeof __res === 'object' && __res !== null) {
+            try { return { ok: true, result: JSON.stringify(__res), error: null }; }
+            catch (_) { return { ok: true, result: String(__res), error: null }; }
+          }
+          return { ok: true, result: String(__res), error: null };
+        } catch (e) {
+          var msg = (e && e.message) ? ((e.name ? e.name + ': ' : '') + e.message) : String(e);
+          return { ok: false, result: null, error: msg };
+        }
+      })()
+      """
+
+      let value = context.evaluateScript(runner)
+      let output = outputLines.joined(separator: "\n")
+      if let dict = value?.toDictionary() as? [String: Any],
+        let ok = dict["ok"] as? Bool
+      {
+        let jsResult = dict["result"] as? String
+        let error = dict["error"] as? String
+        replyOnce(ok, output, jsResult, error)
+      } else {
+        replyOnce(false, output, nil, unhandledError ?? "JavaScript execution failed.")
+      }
+    }
+  }
+
+  private func stopActiveAudioPlayer(resolvedValue: Bool) {
+    let pending = audioPlayerResult
+    let player = audioPlayer
+    audioPlayerResult = nil
+    audioPlayer = nil
+    audioPlayerDelegate = nil
+    player?.delegate = nil
+    player?.stop()
+    if let pending {
+      if Thread.isMainThread {
+        pending(resolvedValue)
+      } else {
+        DispatchQueue.main.async { pending(resolvedValue) }
+      }
+    }
+  }
+
+  private func playAudio(_ args: [String: Any], result: @escaping FlutterResult) {
+    let work = { [weak self] in
+      guard let self else { return result(false) }
+      guard
+        let typed = args["bytes"] as? FlutterStandardTypedData,
+        !typed.data.isEmpty,
+        typed.data.count <= Self.maxAudioBytes
+      else {
+        return result(false)
+      }
+      self.stopActiveAudioPlayer(resolvedValue: false)
+      let session = AVAudioSession.sharedInstance()
+      try? session.setCategory(
+        .playAndRecord,
+        mode: .spokenAudio,
+        options: [.defaultToSpeaker, .allowBluetooth, .allowBluetoothA2DP]
+      )
+      try? session.setActive(true)
+
+      do {
+        let player = try AVAudioPlayer(data: typed.data)
+        let delegate = AudioPlayerDelegate { [weak self] finishedPlayer, ok in
+          DispatchQueue.main.async {
+            guard let self, self.audioPlayer === finishedPlayer else { return }
+            let pending = self.audioPlayerResult
+            self.audioPlayerResult = nil
+            self.audioPlayer = nil
+            self.audioPlayerDelegate = nil
+            finishedPlayer.delegate = nil
+            pending?(ok)
+          }
+        }
+        self.audioPlayer = player
+        self.audioPlayerDelegate = delegate
+        self.audioPlayerResult = result
+        player.delegate = delegate
+        player.prepareToPlay()
+        if !player.play() {
+          self.audioPlayerResult = nil
+          self.audioPlayer = nil
+          self.audioPlayerDelegate = nil
+          player.delegate = nil
+          result(false)
+        }
+      } catch {
+        result(false)
+      }
+    }
+    if Thread.isMainThread {
+      work()
+    } else {
+      DispatchQueue.main.async(execute: work)
+    }
+  }
+
+  private func stopAudio(result: @escaping FlutterResult) {
+    let work = { [weak self] in
+      self?.stopActiveAudioPlayer(resolvedValue: false)
+      result(true)
+    }
+    if Thread.isMainThread {
+      work()
+    } else {
+      DispatchQueue.main.async(execute: work)
+    }
+  }
+
+  private func showStatusBanner(_ args: [String: Any], result: @escaping FlutterResult) {
+    guard
+      let rawTitle = args["title"] as? String,
+      let rawBody = args["body"] as? String
+    else {
+      return result(false)
+    }
+    let title = String(rawTitle.trimmingCharacters(in: .whitespacesAndNewlines).prefix(80))
+    let body = String(rawBody.trimmingCharacters(in: .whitespacesAndNewlines).prefix(200))
+    guard !title.isEmpty || !body.isEmpty else {
+      return result(true)
+    }
+    let center = UNUserNotificationCenter.current()
+    center.getNotificationSettings { settings in
+      let status = settings.authorizationStatus
+      if status == .authorized || status == .provisional || status == .ephemeral {
+        let content = UNMutableNotificationContent()
+        content.title = title
+        content.body = body
+        content.sound = nil
+        let request = UNNotificationRequest(
+          identifier: Self.statusBannerId,
+          content: content,
+          trigger: nil
+        )
+        center.add(request, withCompletionHandler: nil)
+      }
+      DispatchQueue.main.async { result(true) }
+    }
+  }
+}
+
+private final class AudioPlayerDelegate: NSObject, AVAudioPlayerDelegate {
+  private let onDone: (AVAudioPlayer, Bool) -> Void
+
+  init(onDone: @escaping (AVAudioPlayer, Bool) -> Void) {
+    self.onDone = onDone
+  }
+
+  func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
+    onDone(player, flag)
+  }
+
+  func audioPlayerDecodeErrorDidOccur(_ player: AVAudioPlayer, error: Error?) {
+    onDone(player, false)
+  }
+}
+
+private final class LocationPermissionRequester: NSObject, CLLocationManagerDelegate {
+  private var manager: CLLocationManager?
+  private var completion: (() -> Void)?
+  private var timeoutWork: DispatchWorkItem?
+
+  func request(completion: @escaping () -> Void) {
+    self.completion = completion
+    let manager = CLLocationManager()
+    self.manager = manager
+    manager.delegate = self
+
+    let timeout = DispatchWorkItem { [weak self] in
+      self?.finish()
+    }
+    timeoutWork = timeout
+    DispatchQueue.main.asyncAfter(deadline: .now() + 15, execute: timeout)
+
+    if manager.authorizationStatus != .notDetermined {
+      finish()
+      return
+    }
+    manager.requestWhenInUseAuthorization()
+  }
+
+  func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
+    if manager.authorizationStatus != .notDetermined {
+      finish()
+    }
+  }
+
+  private func finish() {
+    timeoutWork?.cancel()
+    timeoutWork = nil
+    manager?.delegate = nil
+    manager = nil
+    let done = completion
+    completion = nil
+    done?()
   }
 }
 

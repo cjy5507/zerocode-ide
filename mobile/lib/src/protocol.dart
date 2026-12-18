@@ -11,16 +11,30 @@ const allowedRequests = <(String, String)>{
   ('POST', '/api/panes/answer'),
   ('POST', '/api/bots/approvals/resolve'),
   ('POST', '/api/cu/instruct'),
+  ('POST', '/api/cu/device'),
   stopRequest,
   assistantRequest,
+  assistantSkillsRequest,
+  assistantSkillsSaveRequest,
+  assistantSkillsDeleteRequest,
+  assistantMiniAppsRequest,
+  assistantMiniAppsSaveRequest,
+  assistantMiniAppsDeleteRequest,
 };
 
 const pairingRequest = ('POST', '/api/pair');
 const statusRequest = ('GET', '/api/status');
 const stopRequest = ('POST', '/api/cu/stop');
 const assistantRequest = ('POST', '/api/assistant');
+const assistantSkillsRequest = ('GET', '/api/assistant/skills');
+const assistantSkillsSaveRequest = ('POST', '/api/assistant/skills');
+const assistantSkillsDeleteRequest = ('POST', '/api/assistant/skills/delete');
+const assistantMiniAppsRequest = ('GET', '/api/assistant/miniapps');
+const assistantMiniAppsSaveRequest = ('POST', '/api/assistant/miniapps');
+const assistantMiniAppsDeleteRequest = ('POST', '/api/assistant/miniapps/delete');
 const maxRequestBody = 8 * 1024; // phone_link/server.rs MAX_BODY
 const maxPhotoBase64 = 512 * 1024; // phone_link/assistant.rs MAX_PHOTO_BASE64
+const maxMiniAppHtmlBytes = 128 * 1024;
 
 /// The longest message the phone's own assistant takes, in UTF-8 bytes. The
 /// page reads it from the binding (`maxTextBytes`); a PC binding names its own.
@@ -31,8 +45,21 @@ const maxAssistantTextBytes = 16 * 1024;
 const maxAssistantTextWire = 2 * maxAssistantTextBytes + 2;
 
 /// Only an assistant message can carry one bounded JPEG and one long text
-/// beside the usual small request. No other field can borrow either allowance.
+/// beside the usual small request (plus local skill and mini-app saves).
+/// No other field can borrow either allowance.
 bool bodyFits((String, String) call, Map<String, dynamic>? body, int bytes) {
+  if (call == assistantMiniAppsSaveRequest) {
+    final html = body?['html'];
+    final htmlBytes = html is String ? utf8.encode(html).length : 0;
+    final htmlShare = html is String ? utf8.encode(jsonEncode(html)).length : 0;
+    return htmlBytes <= 2 * maxMiniAppHtmlBytes && bytes - htmlShare <= maxRequestBody;
+  }
+  if (call == assistantSkillsSaveRequest) {
+    final steps = body?['steps'];
+    final stepsBytes = steps is String ? utf8.encode(steps).length : 0;
+    final stepsShare = steps is String ? utf8.encode(jsonEncode(steps)).length : 0;
+    return stepsBytes <= 32 * 1024 && bytes - stepsShare <= maxRequestBody;
+  }
   if (call != assistantRequest || body?['action'] != 'send') return bytes <= maxRequestBody;
   final photo = body?['photo'];
   final text = body?['text'];

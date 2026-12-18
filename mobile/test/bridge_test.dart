@@ -150,10 +150,77 @@ void main() {
     expect(seen.single.$2, {'url': chart});
     expect(rig.sent, isEmpty);
     expect(rig.outcomes, isEmpty);
-    expect(
-      {for (final [id, status, value] in replies(rig.scripts)) id: (status, value)},
-      {1: (200, null), 2: (0, null), 3: (0, null), 4: (0, null), 5: (0, null), 6: (0, null)},
-    );
+    expect({for (final [id, status, value] in replies(rig.scripts)) id: (status, value)}, {
+      1: (200, null),
+      2: (0, null),
+      3: (0, null),
+      4: (0, null),
+      5: (0, null),
+      6: (0, null),
+    });
+  });
+
+  test('permissions, requestPermissions, and openSettings validate bodies strictly and notifyResume stops after close', () async {
+    final rig = BridgeRig(writes: false);
+    final seen = <(DeviceAction, Map<String, dynamic>)>[];
+    rig.bridge.onDevice = (action, body) async {
+      seen.add((action, body));
+      return (status: 200, value: {'action': action.name});
+    };
+
+    rig.post({'id': 1, 'method': 'DEVICE', 'path': 'permissions', 'body': <String, Object?>{}});
+    rig.post({'id': 2, 'method': 'DEVICE', 'path': 'openSettings', 'body': <String, Object?>{}});
+    rig.post({'id': 3, 'method': 'DEVICE', 'path': 'requestPermissions', 'body': <String, Object?>{}});
+    rig.post({'id': 4, 'method': 'DEVICE', 'path': 'requestPermissions', 'body': {'id': 'camera'}});
+
+    // Invalid bodies are refused at the bridge with status 0 without invoking onDevice.
+    rig.post({'id': 5, 'method': 'DEVICE', 'path': 'permissions'});
+    rig.post({'id': 6, 'method': 'DEVICE', 'path': 'permissions', 'body': {'extra': true}});
+    rig.post({'id': 7, 'method': 'DEVICE', 'path': 'openSettings'});
+    rig.post({'id': 8, 'method': 'DEVICE', 'path': 'openSettings', 'body': {'extra': true}});
+    rig.post({'id': 9, 'method': 'DEVICE', 'path': 'requestPermissions'});
+    rig.post({'id': 10, 'method': 'DEVICE', 'path': 'requestPermissions', 'body': {'id': 'unknown'}});
+    rig.post({'id': 11, 'method': 'DEVICE', 'path': 'requestPermissions', 'body': {'id': 123}});
+    rig.post({'id': 12, 'method': 'DEVICE', 'path': 'requestPermissions', 'body': {'id': 'camera', 'extra': true}});
+    rig.post({'id': 13, 'method': 'DEVICE', 'path': 'pasteImage', 'body': <String, Object?>{}});
+    rig.post({'id': 14, 'method': 'DEVICE', 'path': 'pasteImage'});
+    rig.post({'id': 15, 'method': 'DEVICE', 'path': 'pasteImage', 'body': {'extra': true}});
+    await settle();
+
+    expect([for (final (action, body) in seen) [action, body]], [
+      [DeviceAction.permissions, <String, dynamic>{}],
+      [DeviceAction.openSettings, <String, dynamic>{}],
+      [DeviceAction.requestPermissions, <String, dynamic>{}],
+      [DeviceAction.requestPermissions, <String, dynamic>{'id': 'camera'}],
+      [DeviceAction.pasteImage, <String, dynamic>{}],
+    ]);
+    expect({for (final [id, status, _] in replies(rig.scripts)) id: status}, {
+      1: 200,
+      2: 200,
+      3: 200,
+      4: 200,
+      5: 0,
+      6: 0,
+      7: 0,
+      8: 0,
+      9: 0,
+      10: 0,
+      11: 0,
+      12: 0,
+      13: 200,
+      14: 0,
+      15: 0,
+    });
+
+    rig.scripts.clear();
+    rig.bridge.notifyResume();
+    await settle();
+    expect(rig.scripts, ['typeof window.zeroideResume==="function"&&window.zeroideResume();']);
+
+    rig.bridge.close();
+    rig.bridge.notifyResume();
+    await settle();
+    expect(rig.scripts, hasLength(1));
   });
 
   test('a request the phone answers itself skips the PC, its write gate and its route, even on a 401', () async {
@@ -220,10 +287,17 @@ void main() {
       ('POST', '/api/panes/history'),
       ('POST', '/api/workspaces'),
       ('POST', '/api/assistant'),
+      ('GET', '/api/assistant/skills'),
+      ('POST', '/api/assistant/skills'),
+      ('POST', '/api/assistant/skills/delete'),
+      ('GET', '/api/assistant/miniapps'),
+      ('POST', '/api/assistant/miniapps'),
+      ('POST', '/api/assistant/miniapps/delete'),
       ('GET', '/api/bots/approvals'),
       ('POST', '/api/panes/answer'),
       ('POST', '/api/bots/approvals/resolve'),
       ('POST', '/api/cu/instruct'),
+      ('POST', '/api/cu/device'),
       ('POST', '/api/cu/stop'),
     });
   });

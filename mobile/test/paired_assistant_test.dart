@@ -918,17 +918,26 @@ void main() {
       // While PC is selected, disallowed/local/voice/persona actions are all refused and never hit PC or device.
       final callsBeforeDisallowed = link.calls.length;
       final disallowed = <Map<String, dynamic>>[
-        {'action': 'confirmTool', 'key': pcKey, 'actionId': pendingActionId},
         {'action': 'confirmTool', 'key': localKeyWithPending, 'actionId': pendingActionId},
+        {'action': 'cancelTool', 'key': localKeyWithPending, 'actionId': pendingActionId},
+        {'action': 'tools', 'key': pcKey},
         {'action': 'storageOverview', 'key': pcKey},
         {'action': 'setAutomation', 'key': pcKey, 'on': true},
+        {'action': 'takeAppInput', 'key': pcKey},
+        {'action': 'pasteAppText', 'key': pcKey},
         {'action': 'rename', 'key': pcKey, 'name': 'Spoof'},
         {'action': 'call', 'key': pcKey, 'number': '+12025550199', 'task': 'dial'},
         {'action': 'callStatus', 'key': pcKey},
         {'action': 'hangUp', 'key': pcKey},
         {'action': 'threads', 'key': pcKey},
+        {'action': 'newThread', 'key': pcKey},
+        {'action': 'openThread', 'key': pcKey, 'id': 't1'},
+        {'action': 'deleteThread', 'key': pcKey, 'id': 't1'},
+        {'action': 'restoreThread', 'key': pcKey, 'id': 't1'},
+        {'action': 'clearThread', 'key': pcKey},
         {'action': 'forgetAll', 'key': pcKey},
         {'action': 'openApp', 'key': pcKey, 'app': 'gmail'},
+        {'action': 'runShortcut', 'key': pcKey, 'name': 'Test'},
         {'action': 'gmailInbox', 'key': pcKey},
         {'action': 'send', 'key': pcKey, 'text': 'hi', 'persona': 'PhoneJarvis'},
         {'action': 'setOptions', 'key': pcKey, 'model': 'opus', 'persona': 'PhoneJarvis'},
@@ -1202,5 +1211,233 @@ void main() {
       {'id': 'direct:openrouter', 'name': 'OpenRouter'},
     ]);
     expect(rig.links, isEmpty);
+  });
+
+  test('PC asking pages sanitize pendingAction and forward confirmTool/cancelTool cleanly', () async {
+    final env = await startPaired(signedIn: true);
+    final (:rig, :bridge, :link, :direct) = env;
+
+    _ask(bridge, 3, 'POST', '/api/assistant', {'action': 'select', 'key': direct.key, 'agent': 'ide:claude'});
+    await settle();
+    link.calls.last.answer.complete((
+      status: 200,
+      value: {'key': 'pc-key-2', 'scope': 'pc-scope-2', 'agent': 'claude', 'page': null},
+    ));
+    await settle();
+    final pcKey = _okJson(rig, 3)['key'] as String;
+
+    // 1. Valid pendingAction on status == 'asking' is sanitized and extra fields are stripped.
+    _ask(bridge, 4, 'POST', '/api/assistant', {'action': 'read', 'key': pcKey, 'after': 0});
+    await settle();
+    link.calls.last.answer.complete((
+      status: 200,
+      value: {
+        'key': 'pc-key-2',
+        'scope': 'pc-scope-2',
+        'agent': 'claude',
+        'page': {
+          'status': 'asking',
+          'events': [],
+          'live': null,
+          'next': 1,
+          'skipped': false,
+          'pendingAction': {
+            'actionId': '  act-1  ',
+            'tool': 'bash',
+            'label': 'Run shell',
+            'target': 'echo hello',
+            'ask': 'tool.confirmTitle',
+            'icon': 'warn',
+            'allowAlways': true,
+            'tier': 3,
+            'extra': 'ignored',
+          },
+        },
+      },
+    ));
+    await settle();
+    final page1 = _okJson(rig, 4)['page'] as Map<String, dynamic>;
+    expect(page1['status'], 'asking');
+    expect(page1['pendingAction'], {
+      'actionId': 'act-1',
+      'tool': 'bash',
+      'label': 'Run shell',
+      'target': 'echo hello',
+      'ask': 'tool.confirmTitle',
+      'icon': 'warn',
+      'allowAlways': true,
+    });
+
+    // 2. Missing/invalid optional fields fall back to safe defaults and overlong target is bounded.
+    _ask(bridge, 5, 'POST', '/api/assistant', {'action': 'read', 'key': pcKey, 'after': 1});
+    await settle();
+    link.calls.last.answer.complete((
+      status: 200,
+      value: {
+        'key': 'pc-key-2',
+        'scope': 'pc-scope-2',
+        'agent': 'claude',
+        'page': {
+          'status': 'asking',
+          'events': [],
+          'live': null,
+          'next': 1,
+          'skipped': false,
+          'pendingAction': {
+            'actionId': 'act-2',
+            'tool': 'edit_file',
+            'label': 'bad\nlabel',
+            'target': 'x' * 250,
+            'ask': 'y' * 65,
+            'icon': 'evil-icon',
+            'allowAlways': false,
+          },
+        },
+      },
+    ));
+    await settle();
+    final page2 = _okJson(rig, 5)['page'] as Map<String, dynamic>;
+    expect(page2['pendingAction'], {
+      'actionId': 'act-2',
+      'tool': 'edit_file',
+      'label': 'edit_file',
+      'target': 'x' * 200,
+      'ask': 'tool.confirmTitle',
+      'icon': 'ok',
+    });
+    expect((page2['pendingAction'] as Map).containsKey('allowAlways'), isFalse);
+
+    // 3. Malformed pendingAction (missing tool, control chars, or oversized actionId) is dropped cleanly.
+    final malformedPayloads = <Object?>[
+      null,
+      'not-a-map',
+      {'actionId': 'act-3'},
+      {'tool': 'bash'},
+      {'actionId': '   ', 'tool': 'bash'},
+      {'actionId': 'act\n3', 'tool': 'bash'},
+      {'actionId': 'a' * 129, 'tool': 'bash'},
+      {'actionId': 'act-3', 'tool': 't' * 65},
+      {'actionId': 'act-3', 'tool': 'bad\u202etool'},
+    ];
+    for (var i = 0; i < malformedPayloads.length; i++) {
+      _ask(bridge, 10 + i, 'POST', '/api/assistant', {'action': 'read', 'key': pcKey, 'after': 1});
+      await settle();
+      link.calls.last.answer.complete((
+        status: 200,
+        value: {
+          'key': 'pc-key-2',
+          'scope': 'pc-scope-2',
+          'agent': 'claude',
+          'page': {
+            'status': 'asking',
+            'events': [],
+            'live': null,
+            'next': 1,
+            'skipped': false,
+            if (malformedPayloads[i] != null) 'pendingAction': malformedPayloads[i],
+          },
+        },
+      ));
+      await settle();
+      final page = _okJson(rig, 10 + i)['page'] as Map<String, dynamic>;
+      expect(page['status'], 'asking');
+      expect(page.containsKey('pendingAction'), isFalse, reason: 'payload ${malformedPayloads[i]}');
+    }
+
+    // 4. Invalid confirmTool/cancelTool payloads fail with 400 and stale keys fail with 409 without hitting PC.
+    final callsBeforeBad = link.calls.length;
+    final badPayloads = <Map<String, dynamic>>[
+      {'action': 'confirmTool', 'key': pcKey},
+      {'action': 'cancelTool', 'key': pcKey, 'actionId': ''},
+      {'action': 'confirmTool', 'key': pcKey, 'actionId': '   '},
+      {'action': 'confirmTool', 'key': pcKey, 'actionId': 123},
+      {'action': 'confirmTool', 'key': pcKey, 'actionId': 'bad\nid'},
+      {'action': 'cancelTool', 'key': pcKey, 'actionId': 'a' * 129},
+      {'action': 'confirmTool', 'key': pcKey, 'actionId': 'act-1', 'extra': true},
+      {'action': 'confirmTool', 'key': pcKey, 'actionId': 'act-1', 'mode': 'bogus'},
+      {'action': 'confirmTool', 'key': pcKey, 'actionId': 'act-1', 'mode': 123},
+      {'action': 'cancelTool', 'key': pcKey, 'actionId': 'act-1', 'mode': 'always'},
+    ];
+    for (var i = 0; i < badPayloads.length; i++) {
+      _ask(bridge, 30 + i, 'POST', '/api/assistant', badPayloads[i]);
+      await settle();
+      expect(_answer(rig, 30 + i)[1], 400, reason: 'bad payload ${badPayloads[i]}');
+      expect(_answer(rig, 30 + i)[2], {'error': 'invalid-assistant-request'});
+    }
+    _ask(bridge, 40, 'POST', '/api/assistant', {'action': 'confirmTool', 'key': 'ide:stale', 'actionId': 'act-1'});
+    await settle();
+    expect(_answer(rig, 40)[1], 409);
+    expect(_answer(rig, 40)[2], {'error': 'assistant-changed'});
+    expect(link.calls.length, callsBeforeBad);
+
+    // 5. confirmTool translates visibleKey -> rawKey, guards concurrent writeInFlight, and rotates visibleKey.
+    _ask(bridge, 41, 'POST', '/api/assistant', {'action': 'confirmTool', 'key': pcKey, 'actionId': '  act-1  '});
+    await settle();
+    expect(link.calls.last.body, {'action': 'confirmTool', 'key': 'pc-key-2', 'actionId': 'act-1'});
+    final inFlightConfirm = link.calls.last;
+
+    _ask(bridge, 42, 'POST', '/api/assistant', {'action': 'cancelTool', 'key': pcKey, 'actionId': 'act-1'});
+    await settle();
+    expect(_answer(rig, 42)[1], 409);
+    expect(_answer(rig, 42)[2], {'error': 'assistant-busy'});
+
+    inFlightConfirm.answer.complete((
+      status: 200,
+      value: {'key': 'pc-key-3', 'scope': 'pc-scope-2', 'agent': 'claude', 'page': null},
+    ));
+    await settle();
+    final confirmed = _okJson(rig, 41);
+    final pcKey2 = confirmed['key'] as String;
+    expect(pcKey2, isNot(pcKey));
+
+    // 6. cancelTool forwards to PC and action-changed error propagates cleanly without breaking binding.
+    _ask(bridge, 43, 'POST', '/api/assistant', {'action': 'cancelTool', 'key': pcKey2, 'actionId': 'act-2'});
+    await settle();
+    expect(link.calls.last.body, {'action': 'cancelTool', 'key': 'pc-key-3', 'actionId': 'act-2'});
+    link.calls.last.answer.complete((status: 409, value: {'error': 'action-changed'}));
+    await settle();
+    expect(_answer(rig, 43)[1], 409);
+    expect(_answer(rig, 43)[2], {'error': 'action-changed'});
+
+    // Active PC binding remains usable after action-changed, and confirmTool forwards mode: 'always' (and omits mode: 'once').
+    _ask(bridge, 44, 'POST', '/api/assistant', {'action': 'cancelTool', 'key': pcKey2, 'actionId': 'act-3'});
+    await settle();
+    expect(link.calls.last.body, {'action': 'cancelTool', 'key': 'pc-key-3', 'actionId': 'act-3'});
+    link.calls.last.answer.complete((
+      status: 200,
+      value: {'key': 'pc-key-4', 'scope': 'pc-scope-2', 'agent': 'claude', 'page': null},
+    ));
+    await settle();
+    final pcKey3 = _okJson(rig, 44)['key'] as String;
+
+    _ask(bridge, 45, 'POST', '/api/assistant', {
+      'action': 'confirmTool',
+      'key': pcKey3,
+      'actionId': 'act-4',
+      'mode': 'always',
+    });
+    await settle();
+    expect(link.calls.last.body, {'action': 'confirmTool', 'key': 'pc-key-4', 'actionId': 'act-4', 'mode': 'always'});
+    link.calls.last.answer.complete((
+      status: 200,
+      value: {'key': 'pc-key-5', 'scope': 'pc-scope-2', 'agent': 'claude', 'page': null},
+    ));
+    await settle();
+    final pcKey4 = _okJson(rig, 45)['key'] as String;
+
+    _ask(bridge, 46, 'POST', '/api/assistant', {
+      'action': 'confirmTool',
+      'key': pcKey4,
+      'actionId': 'act-5',
+      'mode': 'once',
+    });
+    await settle();
+    expect(link.calls.last.body, {'action': 'confirmTool', 'key': 'pc-key-5', 'actionId': 'act-5'});
+    link.calls.last.answer.complete((
+      status: 200,
+      value: {'key': 'pc-key-6', 'scope': 'pc-scope-2', 'agent': 'claude', 'page': null},
+    ));
+    await settle();
+    expect(_answer(rig, 46)[1], 200);
   });
 }

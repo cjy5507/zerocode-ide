@@ -187,7 +187,7 @@ void main() {
     }
   });
 
-  test('Claude disclosure and drawer PC copy reflect Assistant IDE agents + Work PC control with no OpenRouter or Codex', () {
+  test('all five locales distinguish Claude Code subscription sign-in from PC access and API keys', () {
     const subscriptionHints = {
       'ko': '구독',
       'en': 'subscription',
@@ -202,17 +202,27 @@ void main() {
       'zh': '账号',
       'es': 'cuenta',
     };
+    const publicClientHints = {'ko': '공개', 'en': 'public', 'ja': '公開', 'zh': '公开', 'es': 'público'};
+    const policyHints = {'ko': '제3자', 'en': 'third-party', 'ja': '第三者', 'zh': '第三方', 'es': 'terceros'};
+    expect(const Words('ko')('direct.claude'), 'Claude Code로 로그인');
+    expect(const Words('en')('direct.claude'), 'Sign in with Claude Code');
     for (final language in Words.languages) {
       final words = Words(language);
       final subscriptionHint = subscriptionHints[language]!;
       final accountStayHint = accountStayHints[language]!;
       final workLabel = words('drawer.work');
       final assistantLabel = words('drawer.assistant');
+      expect(words('direct.claude'), contains('Claude Code'), reason: language);
+      expect(words('direct.via.claudeOAuth'), allOf(contains('Claude Code'), contains('OAuth')), reason: language);
+      expect(words('direct.claudeBlocked'), allOf(contains('HTTP 403'), contains('API')), reason: language);
       final note = words('direct.claudeNote');
       expect(
         note,
         allOf([
           contains('Claude Code'),
+          contains('OAuth'),
+          contains(publicClientHints[language]!),
+          contains(policyHints[language]!),
           contains('Anthropic'),
           contains('API'),
           contains(subscriptionHint),
@@ -223,7 +233,7 @@ void main() {
         ]),
         reason: language,
       );
-      expect(note.toLowerCase(), allOf(isNot(contains('openrouter')), isNot(contains('oauth'))), reason: language);
+      expect(note.toLowerCase(), isNot(contains('openrouter')), reason: language);
       expect(words('direct.deviceRisk'), allOf(contains('ChatGPT'), contains('Codex')), reason: language);
 
       final pcWork = words('drawer.pcWork');

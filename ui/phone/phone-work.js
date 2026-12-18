@@ -50,6 +50,7 @@ self.phoneWork = function phoneWork(context) {
     // A chat bubble with a plus: a new conversation, not the composer's actions.
     newChat: "M4 4h16q1 0 1 1v11q0 1-1 1H9l-5 4V5q0-1 1-1ZM12 7.5v6M9 10.5h6",
     history: "M3 12a9 9 0 1 0 3-6.7M3 4v4h4M12 7v5l3 2",
+    hub: "M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM17 14v6M14 17h6",
   };
   // A drag on a sheet follows the finger 1:1 and lets go past a quarter of
   // the sheet or a flick (emilkowalski/vaul); its curve and times are CSS's.
@@ -689,8 +690,8 @@ self.phoneWork = function phoneWork(context) {
 
   // What keeps words from going, against the receiver's own limit when it
   // names one (the phone's assistant does), else the PC's.
-  function issue(text, limit = instructBytes) {
-    const fault = orderFault(text, limit);
+  function issue(text, limit = instructBytes, opts) {
+    const fault = orderFault(text, limit, opts);
     return fault ? t(`instruct.${fault}`, { n: new TextEncoder().encode(text).length, limit }) : "";
   }
 
@@ -842,6 +843,7 @@ self.phoneWork = function phoneWork(context) {
       newTask();
     } else if (mode !== tab && (tab === "assistant" || tab === "list" || tab === "settings")) go(tab);
   };
+  self.zeroideResume = () => { assistant.onResume?.(); };
 
   // The keyboard is up while the composer's field has focus, or any field has
   // focus and the screen has shrunk: the page folds what it can spare. The
@@ -1205,6 +1207,7 @@ self.phoneWork = function phoneWork(context) {
     const hasIdeProviders = providers.some((p) => String(p.id).startsWith("ide:"));
     if (info?.pairedIde === true && !info?.direct) {
       const summary = assistantAccessInfo();
+      const osPermPanel = device ? assistant.osPermissionsPanel?.() : null;
       sheet(t("device.settings"),
         node("p", "work-sub", t("settings.phoneState", { state: summary.state })),
         node("p", "work-sub", t("settings.pcModeNote")),
@@ -1216,7 +1219,8 @@ self.phoneWork = function phoneWork(context) {
         button(directProviders.length ? "work-choice" : "work-primary", t("assistant.accounts"), () => {
           dismiss();
           void openAccounts();
-        }, "plus"));
+        }, "plus"),
+        ...(osPermPanel ? [osPermPanel] : []));
       return;
     }
     if (providers.length && (!hasIdeProviders || directProviders.length)) {
@@ -1224,13 +1228,15 @@ self.phoneWork = function phoneWork(context) {
       return;
     }
     const summary = assistantAccessInfo();
+    const osPermPanel = device ? assistant.osPermissionsPanel?.() : null;
     sheet(t("device.settings"),
       node("p", "work-sub", t("settings.phoneState", { state: summary.state })),
       node("p", "work-sub", summary.sub),
       button("work-primary", t("assistant.accounts"), () => {
         dismiss();
         void openAccounts();
-      }, "plus"));
+      }, "plus"),
+      ...(osPermPanel ? [osPermPanel] : []));
   }
 
   function pcConnectionInfo() {
@@ -1280,9 +1286,12 @@ self.phoneWork = function phoneWork(context) {
   }
 
   function settingRow({ key, glyph, label, state, tone, sub, run }) {
-    const badge = node("span", "work-setting-state", state);
-    if (tone) badge.dataset.tone = tone;
-    const top = node("span", "work-setting-top", node("span", "work-setting-label", label), badge);
+    const top = node("span", "work-setting-top", node("span", "work-setting-label", label));
+    if (state) {
+      const badge = node("span", "work-setting-state", state);
+      if (tone) badge.dataset.tone = tone;
+      top.append(badge);
+    }
     const body = node("span", "work-body", top, ...(sub ? [node("span", "work-sub", sub)] : []));
     const row = button("work-setting", body, run, glyph);
     row.dataset.setting = key;
@@ -1352,6 +1361,13 @@ self.phoneWork = function phoneWork(context) {
       sub: accessInfo.sub,
       run: openAssistantAccess,
     });
+    const hubRow = settingRow({
+      key: "connections-hub",
+      glyph: "hub",
+      label: t("hub.title"),
+      sub: t("hub.sub"),
+      run: () => assistant.openConnectionsHub?.("mcp"),
+    });
     const pcRow = settingRow({
       key: pcInfo.key,
       glyph: "work",
@@ -1363,7 +1379,7 @@ self.phoneWork = function phoneWork(context) {
     });
     body.replaceChildren(
       settingSection("settings.sectionAi", accountsRow),
-      settingSection("settings.sectionAssistant", accessRow),
+      settingSection("settings.sectionAssistant", accessRow, hubRow),
       settingSection("settings.sectionPc", pcRow),
     );
     body.scrollTop = y;
@@ -1975,9 +1991,12 @@ self.phoneWork = function phoneWork(context) {
     if (document.hidden) {
       clearTimer();
       assistant.pause();
-    } else if (mode === "detail") void readLog();
-    else if (mode === "assistant") assistant.resume();
-    else if (filter === "timeline" && !query) void readActivity();
+    } else {
+      assistant.onResume?.();
+      if (mode === "detail") void readLog();
+      else if (mode === "assistant") assistant.resume();
+      else if (filter === "timeline" && !query) void readActivity();
+    }
   });
 
   return { update, reset, active: () => !!board };

@@ -210,6 +210,16 @@ impl Wda {
             })
     }
 
+    pub(super) async fn activate_app(&mut self, bundle_id: &str) -> Result<(), CallError> {
+        self.in_session(
+            false,
+            "/wda/apps/activate",
+            Some(&json!({ "bundleId": bundle_id })),
+        )
+        .await
+        .map(drop)
+    }
+
     pub(super) async fn source(&mut self) -> Result<Value, CallError> {
         self.in_session(true, &format!("/source?{SOURCE_QUERY}"), None)
             .await

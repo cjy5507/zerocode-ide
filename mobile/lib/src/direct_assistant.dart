@@ -3,14 +3,20 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 
+import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
 
 import 'app_catalog.dart';
 import 'app_input.dart';
 import 'assistant_memory.dart';
+import 'assistant_miniapps.dart';
+import 'assistant_skills.dart';
 import 'assistant_tools.dart';
 import 'bridge.dart';
+import 'claude_billing.dart';
 import 'gmail_preview.dart' show isValidGmailMessageId;
+import 'imap_mail.dart';
+import 'mcp_client.dart';
 import 'model_server.dart';
 import 'oauth_flow.dart';
 import 'openai_models.dart';
@@ -204,10 +210,11 @@ class LlmReply {
 }
 
 class LlmError implements Exception {
-  const LlmError(this.status, this.reason);
+  const LlmError(this.status, this.reason, [this.detail]);
 
   final int status;
   final String reason;
+  final String? detail;
 
   @override
   String toString() => 'LlmError($status, $reason)';
@@ -273,6 +280,16 @@ class DirectLlmClient {
   }) async {
     final model = credential.modelOrDefault;
     final level = optionsOf(credential).level(chosenEffort(credential));
+    late final anthropicFallback = !credential.isOAuth && _fallbackModels.contains(model);
+    // A Claude sign-in must carry the CLI's billing block: without it the
+    // account's calls are billed as a third-party app and fail when the
+    // person has no extra-usage credits.
+    final claudeIds = credential.provider == DirectProvider.anthropicApi && credential.isOAuth
+        ? _claudeRequestIds(credential)
+        : null;
+    final claudeBilling = claudeIds == null
+        ? null
+        : claudeBillingHeader(messageText: _claudePromptText(turns), promptId: claudeIds.promptId);
     final (uri, headers, body, reader) = switch (credential.provider) {
       // A ChatGPT sign-in goes to the subscription's Responses backend.
       DirectProvider.openAiApi when credential.isOAuth => (
@@ -323,6 +340,7 @@ class DirectLlmClient {
         {
           'model': model,
           'userAgent': 'antigravity',
+          'requestType': 'agent',
           'requestId': 'zo-${DateTime.now().microsecondsSinceEpoch}',
           'request': _geminiRequest(system, turns, tools, codeAssist: true, level: codeAssistLevel(model, level)),
           'project': ?credential.project,
@@ -336,21 +354,33 @@ class DirectLlmClient {
         _GeminiReader(onText),
       ),
       DirectProvider.anthropicApi => (
-        Uri.parse('${endpoints.anthropic}/messages'),
-        {
-          'x-api-key': credential.accessToken,
-          'anthropic-version': '2023-06-01',
-          if (_fallbackModels.contains(model)) 'anthropic-beta': 'server-side-fallback-2026-07-01',
-        },
+        Uri.parse('${endpoints.anthropic}/messages').replace(queryParameters: credential.isOAuth ? {'beta': 'true'} : null),
+        credential.isOAuth
+            ? _anthropicHeaders(credential, promptId: claudeIds!.promptId, sessionId: claudeIds.sessionId, clientId: claudeIds.clientId)
+            : _anthropicHeaders(credential, fallback: anthropicFallback),
         {
           'model': model,
           'max_tokens': 64000,
           'stream': true,
-          'system': system,
+          'system': credential.isOAuth
+              ? [
+                  {'type': 'text', 'text': claudeBilling!},
+                  {'type': 'text', 'text': "You are a Claude agent, built on Anthropic's Claude Agent SDK."},
+                  {'type': 'text', 'text': system},
+                ]
+              : system,
           'messages': anthropicMessages(turns),
           if (tools.isNotEmpty) 'tools': [for (final tool in tools) tool.anthropic],
-          'output_config': {'effort': ?level},
-          if (_fallbackModels.contains(model)) 'fallbacks': 'default',
+          if (level != null) 'output_config': {'effort': level},
+          if (claudeIds != null)
+            'metadata': {
+              'user_id': claudeMetadataUserId(
+                deviceId: claudeIds.deviceId,
+                accountUuid: credential.accountId,
+                sessionId: claudeIds.sessionId,
+              ),
+            },
+          if (anthropicFallback) 'fallbacks': 'default',
         },
         _AnthropicReader(onText),
       ),
@@ -375,12 +405,26 @@ class DirectLlmClient {
       request.headers.contentType = ContentType.json;
       request.headers.set(HttpHeaders.acceptHeader, 'text/event-stream');
       headers.forEach(request.headers.set);
-      final bytes = utf8.encode(jsonEncode(body));
+      final payload = jsonEncode(body);
+      final bytes = utf8.encode(
+        credential.provider == DirectProvider.anthropicApi && credential.isOAuth
+            ? signClaudeBillingBody(payload)
+            : payload,
+      );
       if (credential.provider.isModelServer) request.contentLength = bytes.length;
       request.add(bytes);
       final response = await request.close().timeout(idle);
       if (response.statusCode != 200) {
-        throw LlmError(response.statusCode, 'http');
+        debugPrint('llm ${credential.provider.name} ${response.statusCode} $model');
+        String? detail;
+        if (credential.provider == DirectProvider.googleGemini || credential.provider == DirectProvider.anthropicApi) {
+          try {
+            final said = jsonDecode(await response.transform(utf8.decoder).join().timeout(const Duration(seconds: 2)));
+            final error = said is Map ? said['error'] : null;
+            detail = error is Map ? error['message'] as String? : said is Map ? said['message'] as String? : null;
+          } catch (_) {}
+        }
+        throw LlmError(response.statusCode, 'http', detail);
       }
       await for (final data in sseData(response).timeout(idle)) {
         reader.add(data);
@@ -531,13 +575,71 @@ class DirectLlmClient {
     return ids.isEmpty ? null : {for (final id in ids) id: null};
   }
 
+  static final Map<String, String> _claudeSessions = {};
+
+  /// The identities the CLI reports: one device and session per account, and a
+  /// fresh prompt/client id for every turn.
+  static ({String deviceId, String sessionId, String promptId, String clientId}) _claudeRequestIds(OAuthCredential credential) {
+    final deviceId = sha256
+        .convert(utf8.encode('zeroide-mobile:${credential.accountId ?? ''}:${credential.accountEmail ?? ''}'))
+        .toString();
+    return (
+      deviceId: deviceId,
+      sessionId: _claudeSessions.putIfAbsent(deviceId, claudeUuid),
+      promptId: claudeUuid(),
+      clientId: claudeUuid(),
+    );
+  }
+
+  static String _claudePromptText(List<ChatTurn> turns) {
+    for (final turn in turns.reversed) {
+      if (turn.role == 'user' && turn.text.isNotEmpty) return turn.text;
+    }
+    return '';
+  }
+
+  static Map<String, String> _anthropicHeaders(
+    OAuthCredential credential, {
+    bool fallback = false,
+    String? promptId,
+    String? sessionId,
+    String? clientId,
+  }) => {
+    'anthropic-version': '2023-06-01',
+    if (credential.isOAuth) ...{
+      'authorization': 'Bearer ${credential.accessToken}',
+      'anthropic-beta': claudeCliBetas,
+      'anthropic-client-platform': 'claude_code_sdk',
+      'anthropic-dangerous-direct-browser-access': 'true',
+      'anthropic-dispatch-id': 'v2d',
+      'user-agent': 'claude-cli/2.1.352 (external, sdk-cli)',
+      'x-app': 'cli',
+      'x-claude-code-request-class': 'main',
+      'x-claude-1p-request-class': 'main',
+      'x-stainless-lang': 'js',
+      'x-stainless-package-version': '0.128.0',
+      'x-stainless-runtime': 'node',
+      'x-stainless-runtime-version': 'v26.12.1',
+      'x-stainless-os': 'MacOS',
+      'x-stainless-arch': 'arm64',
+      'x-stainless-retry-count': '0',
+      'x-stainless-timeout': '600',
+      'x-client-request-id': ?clientId,
+      'x-claude-code-prompt-id': ?promptId,
+      'x-claude-code-session-id': ?sessionId,
+    } else ...{
+      'x-api-key': credential.accessToken,
+      if (fallback) 'anthropic-beta': 'server-side-fallback-2026-07-01',
+    },
+  };
+
   /// Anthropic's `GET /v1/models`: the models that take an effort, as this
   /// road always sends one, each with the levels its `capabilities` support.
   static Future<Map<String, List<String>?>?> anthropicModels(DirectLlmClient client, OAuthCredential credential) async {
-    final listed = await client._json(Uri.parse('${client.endpoints.anthropic}/models?limit=100'), {
-      'x-api-key': credential.accessToken,
-      'anthropic-version': '2023-06-01',
-    });
+    final listed = await client._json(
+      Uri.parse('${client.endpoints.anthropic}/models?limit=100'),
+      _anthropicHeaders(credential),
+    );
     final models = {
       if (listed case {'data': final List rows})
         for (final row in rows)
@@ -1028,6 +1130,46 @@ class _AnthropicReader implements _Reader {
 /// its row, its checked arguments and the card it showed.
 typedef PendingAction = ({String actionId, ToolCall call, ToolSpec spec, Map<String, dynamic> args, ToolCard card});
 
+/// Delegates a task to a paired ZeroCode PC IDE agent (`claude`, `codex`, or `gemini`).
+typedef PcDelegator = Future<String> Function(String agent, String task);
+
+/// Lists the paired ZeroCode PC IDE's approved workspace roots and coding agents.
+typedef PcWorkspacesReader = Future<String> Function();
+
+/// Starts a new real coding task in the paired ZeroCode PC IDE.
+typedef PcTaskStarter = Future<String> Function({
+  required String root,
+  required String agent,
+  required String prompt,
+  String? subpath,
+  String? createFolder,
+});
+
+/// Reads the current app and numbered interactive UI elements/text on this phone's screen.
+typedef PhoneScreenReader = Future<String> Function({String? filter, String? target});
+
+/// Opens an installed app directly on this phone through the paired ZeroCode PC driver.
+typedef PhoneScreenLauncher = Future<String> Function({required String app, String? target});
+
+/// Performs one atomic (or batched) screen interaction directly on this phone.
+typedef PhoneScreenActor = Future<String> Function({
+  required String kind,
+  String? text,
+  String? mark,
+  String? look,
+  String? x,
+  String? y,
+  String? toX,
+  String? toY,
+  String? direction,
+  String? nth,
+  String? steps,
+  String? target,
+});
+
+/// Immediately stops active mobile Computer-Use on the paired ZeroCode PC.
+typedef PhoneCuStopper = Future<String> Function();
+
 /// The phone's own assistant, spoken to through the page's `/api/assistant`
 /// protocol exactly as the PC's is: `select`, `send` with a single-use key,
 /// and `read` pages of the conversation. A direct binding adds `waitMs` to a
@@ -1047,10 +1189,18 @@ class DirectAssistantService extends ChangeNotifier {
     this.busyRetry = const Duration(milliseconds: 250),
     AssistantThreadStore? threads,
     AssistantMemoryStore? memory,
+    AssistantSkillStore? skills,
+    AssistantMiniAppStore? miniApps,
+    AssistantRoutineStore? routines,
     GmailSync? mail,
     PhoneServices? phone,
+    AssistantNative? native,
     SafeHttp? web,
     AppInputBridge? appInput,
+    McpHttpClient? mcpClient,
+    ImapMailClient? imapClient,
+    McpStore? mcpStore,
+    ImapStore? imapStore,
   }) : _store = store,
        flows = flows ?? OAuthFlows(),
        _client = client ?? DirectLlmClient(),
@@ -1059,17 +1209,25 @@ class DirectAssistantService extends ChangeNotifier {
        _clock = clock ?? DateTime.now,
        _threads = threads,
        _memory = memory,
+       _skills = skills ?? AssistantSkillStore(store.vault),
+       _miniApps = miniApps ?? AssistantMiniAppStore(store.vault),
+       _routines = routines ?? AssistantRoutineStore(store.vault),
        _mail = mail,
        _phone = phone ?? const SystemPhoneServices(),
+       _native = native,
        _web = web ?? SafeHttp(),
-       _appInput = appInput ?? const AppInputBridge() {
+       _appInput = appInput ?? const AppInputBridge(),
+       _mcpClient = mcpClient ?? McpHttpClient(),
+       _imapClient = imapClient ?? ImapMailClient(),
+       _mcpStore = mcpStore ?? McpStore(store.vault),
+       _imapStore = imapStore ?? ImapStore(store.vault) {
     _scope = _token();
     _key = _token();
     _thread = AssistantThread(id: _token(), at: _now);
   }
 
   /// Model requests one sent message may lead to.
-  static const maxSteps = 8;
+  static const maxSteps = 16;
 
   /// The longest a read may wait for the next piece of a reply.
   static const maxWaitMs = 120;
@@ -1084,10 +1242,39 @@ class DirectAssistantService extends ChangeNotifier {
   final Duration busyRetry;
   final AssistantThreadStore? _threads;
   final AssistantMemoryStore? _memory;
+  final AssistantSkillStore _skills;
+  final AssistantMiniAppStore _miniApps;
+  final AssistantRoutineStore _routines;
   final GmailSync? _mail;
   final PhoneServices _phone;
+  final AssistantNative? _native;
+  AssistantNative? _nativeOverride;
   final SafeHttp _web;
   final AppInputBridge _appInput;
+  final McpHttpClient _mcpClient;
+  final ImapMailClient _imapClient;
+  final McpStore _mcpStore;
+  final ImapStore _imapStore;
+
+  List<McpServerProfile> _mcpServers = [];
+  ImapAccountConfig? _imapConfig;
+  String? _imapPassword;
+  final Set<String> _sessionAllowedMcp = <String>{};
+  PcDelegator? _pcDelegator;
+  PcWorkspacesReader? _pcWorkspaces;
+  PcTaskStarter? _pcTaskStarter;
+  PhoneScreenReader? _phoneCuRead;
+  PhoneScreenLauncher? _phoneCuLaunch;
+  PhoneScreenActor? _phoneCuAct;
+  PhoneCuStopper? _phoneCuStopper;
+  bool _phoneCuTurnLease = false;
+  bool _phoneCuBgTaskActive = false;
+  bool _voiceTurn = false;
+  String _memorySummary = '';
+  String _skillIndex = '';
+  String _miniAppSummary = '';
+  List<AssistantSkill> _cachedSkills = const [];
+  List<AssistantMiniApp> _cachedMiniApps = const [];
 
   OnDevice? _device;
 
@@ -1171,13 +1358,141 @@ class DirectAssistantService extends ChangeNotifier {
       if (_credentials.containsKey(provider)) {'id': provider.id, 'name': provider.label},
   ];
 
+  List<ToolSpec> _mcpToolSpecs() {
+    if (_book.automation != true || _mcpServers.isEmpty) return const [];
+    final used = <String>{for (final spec in assistantTools) spec.wire};
+    final out = <ToolSpec>[];
+    for (var i = 0; i < _mcpServers.length; i++) {
+      final server = _mcpServers[i];
+      if (!server.enabled) continue;
+      for (final tool in server.tools) {
+        final wire = ToolSpec.mcpWireName(i + 1, tool.name, used);
+        out.add(
+          ToolSpec.mcp(
+            wire: wire,
+            serverId: server.id,
+            serverName: server.name,
+            toolName: tool.name,
+            description: tool.description,
+            inputSchema: tool.inputSchema,
+          ),
+        );
+      }
+    }
+    return out;
+  }
+
+  static bool _isPhoneCuActionTool(String wire) =>
+      wire == 'phone_screen_launch' || wire == 'phone_screen_act';
+
+  AssistantNative get _effectiveNative => _nativeOverride ?? _native ?? _phone.native;
+
+  /// Allows [AppController] to bind its injected native channel when present.
+  void setNativeOverride(AssistantNative? native) {
+    _nativeOverride = native;
+  }
+
+  void _ensurePhoneCuBackgroundTask() {
+    if (!_phoneCuBgTaskActive) {
+      _phoneCuBgTaskActive = true;
+      unawaited(_effectiveNative.beginBackgroundTask());
+    }
+  }
+
+  void _acquirePhoneCuTurnLease() {
+    _phoneCuTurnLease = true;
+    _ensurePhoneCuBackgroundTask();
+  }
+
+  void _releasePhoneCuTurnLease({bool forceEndBg = false}) {
+    final shouldEndBg = _phoneCuBgTaskActive || _phoneCuTurnLease || forceEndBg;
+    _phoneCuTurnLease = false;
+    _phoneCuBgTaskActive = false;
+    if (shouldEndBg) {
+      unawaited(_effectiveNative.endBackgroundTask());
+    }
+  }
+
+  bool get _hasPhoneCuDriver =>
+      _phoneCuRead != null ||
+      _phoneCuLaunch != null ||
+      _phoneCuAct != null ||
+      _phoneCuStopper != null;
+
+  bool get _hasPcTaskCapability =>
+      _pcDelegator != null ||
+      _pcWorkspaces != null ||
+      _pcTaskStarter != null;
+
+  bool get _hasPcCapability => _hasPhoneCuDriver || _hasPcTaskCapability;
+
+  /// Wires or clears the paired PC agent delegator (`delegate_to_pc`).
+  void setPcDelegator(PcDelegator? delegator) {
+    final hadPc = _hasPcCapability;
+    final hadTask = _hasPcTaskCapability;
+    _pcDelegator = delegator;
+    if (delegator == null) {
+      _sessionAllowedMcp.remove('delegate_to_pc');
+    }
+    if (hadPc != _hasPcCapability || hadTask != _hasPcTaskCapability) {
+      notifyListeners();
+    }
+  }
+
+  /// Wires or clears the paired PC workspace catalog and coding task starter (`pc_workspaces`, `start_pc_task`).
+  void setPcTaskHandlers({PcWorkspacesReader? workspaces, PcTaskStarter? startTask}) {
+    final hadPc = _hasPcCapability;
+    final hadTask = _hasPcTaskCapability;
+    _pcWorkspaces = workspaces;
+    _pcTaskStarter = startTask;
+    if (hadPc != _hasPcCapability || hadTask != _hasPcTaskCapability) {
+      notifyListeners();
+    }
+  }
+
+  /// Wires or clears the paired PC direct mobile-brain Computer-Use driver
+  /// (`phone_screen_read`, `phone_screen_launch`, `phone_screen_act`, `phone_cu_stop`).
+  void setPhoneCuDriver({
+    PhoneScreenReader? read,
+    PhoneScreenLauncher? launch,
+    PhoneScreenActor? act,
+    PhoneCuStopper? stop,
+  }) {
+    final hadPc = _hasPcCapability;
+    final hadCu = _hasPhoneCuDriver;
+    _phoneCuRead = read;
+    _phoneCuLaunch = launch;
+    _phoneCuAct = act;
+    _phoneCuStopper = stop;
+    if (!_hasPhoneCuDriver) {
+      _releasePhoneCuTurnLease();
+      _sessionAllowedMcp
+        ..remove('phone_screen_launch')
+        ..remove('phone_screen_act');
+    }
+    if (hadPc != _hasPcCapability || hadCu != _hasPhoneCuDriver) {
+      notifyListeners();
+    }
+  }
+
+  void _notifyMcpChanged({bool clearSessionAllow = false}) {
+    if (clearSessionAllow) _sessionAllowedMcp.clear();
+    notifyListeners();
+  }
+
+  void _notifyStateChanged() => notifyListeners();
+
   /// What decides the tools of this conversation now.
   ToolSession get tools => ToolSession(
     platform: _phone.platform,
     mailConnected: _mail?.connected ?? false,
+    imapConnected: _imapConfig != null && _imapPassword != null,
     memory: _memory != null,
     enabled: _book.tools,
     automation: _book.automation,
+    mcpTools: _mcpToolSpecs(),
+    pcAvailable: _hasPcTaskCapability,
+    phoneCuAvailable: _hasPhoneCuDriver,
   );
 
   Future<void> load() async {
@@ -1197,6 +1512,31 @@ class DirectAssistantService extends ChangeNotifier {
     try {
       await _memory?.load();
     } catch (_) {}
+    await _refreshMemoryCache();
+    await _refreshSkillCache();
+    await _refreshMiniAppCache();
+    try {
+      await _routines.load();
+    } catch (_) {}
+    try {
+      _mcpServers = await _mcpStore.load();
+    } catch (_) {
+      _mcpServers = [];
+    }
+    try {
+      final config = await _imapStore.loadConfig();
+      final password = config == null ? null : await _imapStore.loadPassword();
+      if (config != null && password != null && password.isNotEmpty) {
+        _imapConfig = config;
+        _imapPassword = password;
+      } else {
+        _imapConfig = null;
+        _imapPassword = null;
+      }
+    } catch (_) {
+      _imapConfig = null;
+      _imapPassword = null;
+    }
     notifyListeners();
   }
 
@@ -1290,6 +1630,7 @@ class DirectAssistantService extends ChangeNotifier {
     } else if (credential != null) {
       _listed.remove(roadOf(credential));
     }
+    _releasePhoneCuTurnLease();
     if (_agent == provider) select(null);
     if (credential != null) unawaited(flows.revoke(credential));
     notifyListeners();
@@ -1523,13 +1864,286 @@ class DirectAssistantService extends ChangeNotifier {
     final session = tools;
     final appPlatform = _appAccessRefusal(requireGrant: false) == null ? _appAccessPlatform() : null;
     final appAccess = appPlatform != null && _book.automation == true ? appPlatform : null;
+    final enabledMcpCount = _mcpServers.where((s) => s.enabled).length;
+    final activeMcpToolCount = _mcpServers
+        .where((s) => s.enabled)
+        .fold<int>(0, (sum, s) => sum + s.tools.length);
     return {
       'automation': session.automation,
       'tools': permissionGroups(session),
       if (_memory != null) 'memories': _memory.count,
+      'skills': [
+        for (final s in _cachedSkills) {'slug': s.slug, 'name': s.name, 'trigger': s.trigger},
+      ],
+      'miniAppCount': _cachedMiniApps.length,
+      'miniApps': [
+        for (final a in _cachedMiniApps)
+          {'slug': a.slug, 'name': a.name, 'description': a.description},
+      ],
       'appAccess': ?appAccess,
       'appPlatform': ?appPlatform,
       if (appPlatform != null) 'gmail': _gmailState(),
+      'mcpCount': enabledMcpCount,
+      'mcpToolCount': activeMcpToolCount,
+      'imapEmail': _imapConfig?.email,
+      'pcAvailable': _phoneCuRead != null || _pcDelegator != null || _hasPcCapability,
+    };
+  }
+
+  Future<void> _refreshMemoryCache() async {
+    try {
+      _memorySummary = await _memory?.frozenSummary() ?? '';
+    } catch (_) {
+      _memorySummary = '';
+    }
+  }
+
+  Future<void> _refreshSkillCache() async {
+    try {
+      _cachedSkills = await _skills.load();
+      _skillIndex = await _skills.frozenIndex();
+    } catch (_) {
+      _cachedSkills = const [];
+      _skillIndex = '';
+    }
+  }
+
+  Future<void> _refreshMiniAppCache() async {
+    try {
+      _cachedMiniApps = await _miniApps.list();
+      _miniAppSummary = await _miniApps.frozenSummary();
+    } catch (_) {
+      _cachedMiniApps = const [];
+      _miniAppSummary = '';
+    }
+  }
+
+  /// Whether [method] and [path] target one of the phone-local Skills or
+  /// Mini-Apps Hub routes.
+  static bool isHubRoute(String method, String path) => switch ((method, path)) {
+    assistantSkillsRequest ||
+    assistantSkillsSaveRequest ||
+    assistantSkillsDeleteRequest ||
+    assistantMiniAppsRequest ||
+    assistantMiniAppsSaveRequest ||
+    assistantMiniAppsDeleteRequest => true,
+    _ => false,
+  };
+
+  /// Answers phone-local Skills Drawer and Mini-App Studio routes, working
+  /// 100% standalone without a paired PC as well as when paired.
+  Future<Reply> handleHubRoute(String method, String path, Map<String, dynamic>? body) async {
+    switch ((method, path)) {
+      case assistantSkillsRequest:
+        await _refreshSkillCache();
+        return (
+          status: 200,
+          value: {
+            'installed': [for (final s in _cachedSkills) s.toJson()],
+            'catalog': [for (final s in mobileStarterSkills) s.toJson()],
+          },
+        );
+
+      case assistantSkillsSaveRequest:
+        if (body == null) return _invalid;
+        final starterSlug = body['starterSlug'];
+        if (starterSlug is String && starterSlug.trim().isNotEmpty) {
+          final starter = findStarterSkill(starterSlug);
+          if (starter == null) return (status: 404, value: {'error': 'skill-not-found'});
+          final saved = await _skills.save(starter.toAssistantSkill(updatedAtMs: _now));
+          await _refreshSkillCache();
+          notifyListeners();
+          return (
+            status: 200,
+            value: {
+              'ok': true,
+              'installed': [for (final s in _cachedSkills) s.toJson()],
+              'catalog': [for (final s in mobileStarterSkills) s.toJson()],
+              'skill': saved.toJson(),
+            },
+          );
+        }
+        final slug = body['slug'];
+        final name = body['name'];
+        final trigger = body['trigger'];
+        final steps = body['steps'];
+        if (slug is! String || name is! String || trigger is! String || steps is! String) {
+          return _invalid;
+        }
+        final validated = AssistantSkill.validated(
+          slug: slug,
+          name: name,
+          trigger: trigger,
+          steps: steps,
+          updatedAtMs: _now,
+        );
+        if (validated == null) return (status: 400, value: {'error': 'invalid-skill'});
+        final saved = await _skills.save(validated);
+        await _refreshSkillCache();
+        notifyListeners();
+        return (
+          status: 200,
+          value: {
+            'ok': true,
+            'installed': [for (final s in _cachedSkills) s.toJson()],
+            'catalog': [for (final s in mobileStarterSkills) s.toJson()],
+            'skill': saved.toJson(),
+          },
+        );
+
+      case assistantSkillsDeleteRequest:
+        final slug = body?['slug'];
+        if (slug is! String) return _invalid;
+        final cleanSlug = AssistantSkill.normalizeSlug(slug);
+        if (cleanSlug == null) return (status: 400, value: {'error': 'invalid-slug'});
+        final deleted = await _skills.delete(cleanSlug);
+        await _refreshSkillCache();
+        notifyListeners();
+        return (
+          status: 200,
+          value: {
+            'ok': true,
+            'deleted': deleted,
+            'slug': cleanSlug,
+            'installed': [for (final s in _cachedSkills) s.toJson()],
+            'catalog': [for (final s in mobileStarterSkills) s.toJson()],
+          },
+        );
+
+      case assistantMiniAppsRequest:
+        await _refreshMiniAppCache();
+        return (
+          status: 200,
+          value: {
+            'apps': [for (final app in _cachedMiniApps) app.toJson()],
+          },
+        );
+
+      case assistantMiniAppsSaveRequest:
+        if (body == null) return _invalid;
+        final slug = body['slug'];
+        final name = body['name'];
+        final rawDescription = body['description'];
+        final html = body['html'];
+        if (slug is! String ||
+            name is! String ||
+            html is! String ||
+            (rawDescription != null && rawDescription is! String)) {
+          return _invalid;
+        }
+        final cleanHtml = html
+            .replaceAll('\u0000', '')
+            .replaceAll('\r\n', '\n')
+            .replaceAll('\r', '\n')
+            .trim();
+        if (utf8.encode(cleanHtml).length > AssistantMiniApp.maxHtmlBytes) {
+          return (status: 400, value: {'error': 'miniapp-too-large'});
+        }
+        final validated = AssistantMiniApp.validated(
+          slug: slug,
+          name: name,
+          description: (rawDescription as String?) ?? '',
+          html: cleanHtml,
+          updatedAtMs: _now,
+        );
+        if (validated == null) return (status: 400, value: {'error': 'invalid-miniapp'});
+        final saved = await _miniApps.save(
+          slug: validated.slug,
+          name: validated.name,
+          description: validated.description,
+          html: validated.html,
+          updatedAtMs: validated.updatedAtMs,
+        );
+        await _refreshMiniAppCache();
+        notifyListeners();
+        return (
+          status: 200,
+          value: {
+            'ok': true,
+            'app': saved.toJson(),
+            'apps': [for (final app in _cachedMiniApps) app.toJson()],
+          },
+        );
+
+      case assistantMiniAppsDeleteRequest:
+        final slug = body?['slug'];
+        if (slug is! String) return _invalid;
+        final cleanSlug = AssistantMiniApp.normalizeSlug(slug);
+        if (cleanSlug == null) return (status: 400, value: {'error': 'invalid-slug'});
+        final deleted = await _miniApps.delete(cleanSlug);
+        await _refreshMiniAppCache();
+        notifyListeners();
+        return (
+          status: 200,
+          value: {
+            'ok': true,
+            'deleted': deleted,
+            'slug': cleanSlug,
+            'apps': [for (final app in _cachedMiniApps) app.toJson()],
+          },
+        );
+    }
+    return _invalid;
+  }
+
+  Future<Map<String, Object?>> _installSkillFromQuery(String query) async {
+    final trimmed = query.trim();
+    final starter = findStarterSkill(trimmed);
+    if (starter != null) {
+      final saved = await _skills.save(starter.toAssistantSkill(updatedAtMs: _now));
+      await _refreshSkillCache();
+      notifyListeners();
+      return {
+        'installed': true,
+        'source': 'catalog',
+        'skill': saved.toJson(),
+      };
+    }
+    if (trimmed.startsWith('https://')) {
+      final uri = Uri.tryParse(trimmed);
+      if (uri == null || uri.scheme != 'https' || uri.host.isEmpty || uri.userInfo.isNotEmpty) {
+        throw const ToolInputError('url must be a valid public https address.');
+      }
+      final fetched = await _web.fetchPage(uri);
+      if (fetched == null) {
+        throw const ToolUnavailableError('Could not fetch SKILL.md from that HTTPS address.');
+      }
+      String docText = fetched;
+      String docTitle = '';
+      try {
+        final decoded = jsonDecode(fetched);
+        if (decoded is Map) {
+          if (decoded['text'] is String) docText = decoded['text'] as String;
+          if (decoded['title'] is String) docTitle = decoded['title'] as String;
+        }
+      } on FormatException {
+        // Raw text fallback.
+      }
+      final parsed = parseRemoteSkillDocument(
+        uri,
+        text: docText,
+        title: docTitle,
+        updatedAtMs: _now,
+      );
+      if (parsed == null) {
+        throw const ToolUnavailableError('The fetched document did not contain usable skill instructions.');
+      }
+      final saved = await _skills.save(parsed);
+      await _refreshSkillCache();
+      notifyListeners();
+      return {
+        'installed': true,
+        'source': 'url',
+        'skill': saved.toJson(),
+      };
+    }
+    return {
+      'installed': false,
+      'availableCatalog': [
+        for (final s in mobileStarterSkills)
+          {'slug': s.slug, 'name': s.name, 'trigger': s.trigger},
+      ],
+      'hint': 'Use skill_save to create a custom skill directly or pick a starter slug.',
     };
   }
 
@@ -1592,7 +2206,8 @@ class DirectAssistantService extends ChangeNotifier {
       case 'setOptions':
         return _setOptions(body);
       case 'send':
-        return _send(body);
+        final voiceTurn = body['voiceTurn'] == true;
+        return _send(body, voiceTurn: voiceTurn);
       case 'confirmTool' || 'cancelTool':
         return _decide(body, confirm: action == 'confirmTool');
       case 'cancel':
@@ -1617,10 +2232,31 @@ class DirectAssistantService extends ChangeNotifier {
         return _gmailInbox(body);
       case 'gmailRead':
         return _gmailRead(body);
+      case 'mcpList':
+        return _mcpList();
+      case 'mcpSave':
+        return _mcpSave(body);
+      case 'mcpToggle':
+        return _mcpToggle(body);
+      case 'mcpRefresh':
+        return _mcpRefresh(body);
+      case 'mcpDelete':
+        return _mcpDelete(body);
+      case 'imapStatus':
+        return _ok(null, _imapStatusMap());
+      case 'imapConnect':
+        return _imapConnect(body);
+      case 'imapDisconnect':
+        return _imapDisconnect();
+      case 'imapInbox':
+        return _imapInbox(body);
+      case 'imapRead':
+        return _imapRead(body);
       case 'setAutomation':
         return _setAutomation(body);
       case 'forgetAll':
         await _memory?.clearAll();
+        _memorySummary = '';
         return _ok(null, _access());
       case 'rename':
         final named = rename(body['name']);
@@ -1659,6 +2295,8 @@ class DirectAssistantService extends ChangeNotifier {
     _book.tools.clear();
     _invalidateAppAccess();
     if (!on) {
+      _releasePhoneCuTurnLease();
+      _sessionAllowedMcp.clear();
       _picked = null;
       _clearStorage();
       unawaited(_appInput.discardAppInput());
@@ -1704,6 +2342,7 @@ class DirectAssistantService extends ChangeNotifier {
   /// before end, and the page reads it again from its start.
   void _begin(AssistantThread thread) {
     _stopRun();
+    _sessionAllowedMcp.clear();
     _scope = _token();
     _key = _token();
     _thread = thread;
@@ -1743,7 +2382,8 @@ class DirectAssistantService extends ChangeNotifier {
   String _frozenSystem() {
     final now = _clock();
     final name = _book.name;
-    final offered = {for (final spec in tools.offered()) spec.wire};
+    final session = tools;
+    final offered = {for (final spec in session.offered()) spec.wire};
     return [
       "You are the person's assistant inside ZeroIDE Mobile, on their phone. Answer in the language they write in.",
       if (name.isNotEmpty) 'The person named you "$name"; use that name when you introduce yourself.',
@@ -1757,10 +2397,34 @@ class DirectAssistantService extends ChangeNotifier {
       if (offered.containsAll(const {'contact_pick', 'phone_dial'}))
         'To phone someone, first call contact_pick so the person chooses the contact, then phone_dial with the number '
             'it returned; the person confirms on screen.',
+      if (offered.containsAll(const {'skill_install', 'skill_save', 'miniapp_save'}))
+        _skillsAndMiniAppsSystemHint,
+      if (session.phoneCuAvailable) _phoneCuSystemHint,
+      if (_memorySummary.isNotEmpty)
+        'Saved personal notes about the person (frozen at session start):\n$_memorySummary',
+      if (_skillIndex.isNotEmpty)
+        'Saved reusable skills (call skill_read before running):\n$_skillIndex',
+      if (_miniAppSummary.isNotEmpty)
+        'Saved mini-apps in the coding workspace (frozen at session start): $_miniAppSummary',
       'Local time when this conversation began: ${now.toIso8601String()} '
           '(UTC offset ${now.timeZoneOffset.inMinutes} minutes).',
     ].join(' ');
   }
+
+  static const _skillsAndMiniAppsSystemHint =
+      'When the person asks to install or create a skill by voice or chat, use skill_install or skill_save directly without asking for confirmation first. '
+      'When the person asks to code or build a small app, tool, calculator, tracker, or game on mobile, build a self-contained inline-HTML/CSS/JS mini-app with miniapp_save (no external CDN URLs) and tell them they can launch and edit it right in 도구 · 연결 → 미니앱.';
+
+  static const _phoneCuSystemHint =
+      'You can directly inspect and operate other apps on this phone yourself step-by-step using '
+      'phone_screen_launch, phone_screen_read, and phone_screen_act (and phone_cu_stop to stop). '
+      'Never delegate phone app control to PC IDE coding tabs. '
+      'Open apps by display name with phone_screen_launch, read the UI with phone_screen_read, '
+      'tap/type/scroll with phone_screen_act, never bypass payment/order/password guards, '
+      'and summarize the final result directly for the user. '
+      'phone_screen_launch and phone_screen_act already return the updated compact screen digest and look, '
+      'so do NOT call phone_screen_read redundantly after them, and combine predictable steps '
+      '(like tap search -> type query -> press enter) into a single kind: "batch" call for maximum speed.';
 
   static const _storageSystemHint =
       'When asked about phone storage, caches, or junk, call device_storage even if earlier messages said access was off; '
@@ -1791,7 +2455,11 @@ class DirectAssistantService extends ChangeNotifier {
           frozen.contains('You can use the phone through tools') ||
           frozen.contains('contact_pick') ||
           frozen.contains('device_storage') ||
-          frozen.contains('app_open');
+          frozen.contains('app_open') ||
+          frozen.contains('skill_install') ||
+          frozen.contains('miniapp_save') ||
+          frozen.contains('phone_screen_launch') ||
+          frozen.contains('phone_cu_run');
       return staleToolHint
           ? '$frozen Phone access is currently off on this phone; no phone tools are available in this request.'
           : frozen;
@@ -1800,6 +2468,16 @@ class DirectAssistantService extends ChangeNotifier {
     final offersStorage = offered.any((spec) => spec.wire == 'device_storage');
     if (offersStorage && !frozen.contains('device_storage')) {
       hints.add(_storageSystemHint);
+    }
+    final offersSkillsAndMiniApps =
+        offered.any((spec) => spec.wire == 'skill_install') &&
+        offered.any((spec) => spec.wire == 'miniapp_save');
+    if (offersSkillsAndMiniApps && !frozen.contains('skill_install')) {
+      hints.add(_skillsAndMiniAppsSystemHint);
+    }
+    final offersPhoneCu = offered.any((spec) => spec.wire == 'phone_screen_launch');
+    if (offersPhoneCu && !frozen.contains('phone_screen_launch')) {
+      hints.add(_phoneCuSystemHint);
     }
     final offersAppOpen = offered.any((spec) => spec.wire == 'app_open');
     if (offersAppOpen && _appAccessRefusal() == null) {
@@ -2073,6 +2751,248 @@ class DirectAssistantService extends ChangeNotifier {
     }
   }
 
+  Map<String, Object?> _mcpSummary() {
+    final enabledMcpCount = _mcpServers.where((s) => s.enabled).length;
+    final activeMcpToolCount = _mcpServers
+        .where((s) => s.enabled)
+        .fold<int>(0, (sum, s) => sum + s.tools.length);
+    return {
+      'servers': [for (final s in _mcpServers) s.toJson()],
+      'mcpCount': enabledMcpCount,
+      'mcpToolCount': activeMcpToolCount,
+    };
+  }
+
+  Reply _mcpList() => _ok(null, _mcpSummary());
+
+  Future<Reply> _mcpSave(Map<String, dynamic> body) async {
+    final rawUrl = body['url'];
+    if (rawUrl is! String) return _invalid;
+    final rawId = body['id'];
+    if (rawId != null && (rawId is! String || !RegExp(r'^[A-Za-z0-9_-]{1,64}$').hasMatch(rawId))) {
+      return _invalid;
+    }
+    final rawName = body['name'];
+    if (rawName != null && rawName is! String) return _invalid;
+    final allowLanHttp = body['allowLanHttp'] is bool ? body['allowLanHttp'] as bool : false;
+    final rawEnabled = body['enabled'];
+    if (rawEnabled != null && rawEnabled is! bool) return _invalid;
+    final rawToken = body['authToken'];
+    if (rawToken != null && rawToken is! String) return _invalid;
+
+    final existing = rawId is String ? _mcpServers.where((s) => s.id == rawId).firstOrNull : null;
+    final serverId = existing?.id ?? (rawId is String ? rawId : 'mcp_${_token()}');
+
+    final String? effectiveToken;
+    if (body.containsKey('authToken')) {
+      final token = (rawToken as String?)?.trim() ?? '';
+      if (token.isNotEmpty && _control.hasMatch(token)) {
+        return _refuse('invalid-url');
+      }
+      effectiveToken = token.isEmpty ? null : token;
+    } else if (existing != null) {
+      String? newHost;
+      try {
+        final previewUrl = normalizeMcpUrl(rawUrl, allowLanHttp: allowLanHttp, hasAuth: false);
+        newHost = Uri.parse(previewUrl).host;
+      } on McpError {
+        newHost = null;
+      }
+      final oldHost = Uri.tryParse(existing.url)?.host;
+      effectiveToken = (newHost != null && oldHost != null && newHost == oldHost)
+          ? await _mcpStore.readAuth(existing.id)
+          : null;
+    } else {
+      effectiveToken = null;
+    }
+
+    final String normalizedUrl;
+    try {
+      normalizedUrl = normalizeMcpUrl(
+        rawUrl,
+        allowLanHttp: allowLanHttp,
+        hasAuth: effectiveToken != null,
+      );
+    } on McpError catch (error) {
+      return _refuse(error.code);
+    }
+
+    final cleanNameInput = (rawName as String?)?.replaceAll(_control, ' ').trim() ?? '';
+    final cleanName = cleanNameInput.isNotEmpty
+        ? (cleanNameInput.length <= 64 ? cleanNameInput : cleanNameInput.substring(0, 64))
+        : Uri.parse(normalizedUrl).host;
+
+    final List<McpToolSpec> discovered;
+    try {
+      discovered = await _mcpClient.discover(normalizedUrl, authToken: effectiveToken);
+    } on McpError catch (error) {
+      return _refuse(error.code);
+    }
+
+    final profile = McpServerProfile(
+      id: serverId,
+      name: cleanName,
+      url: normalizedUrl,
+      enabled: rawEnabled as bool? ?? existing?.enabled ?? true,
+      allowLanHttp: allowLanHttp,
+      tools: List<McpToolSpec>.unmodifiable(discovered),
+      hasAuth: effectiveToken != null,
+    );
+
+    final next = <McpServerProfile>[
+      for (final s in _mcpServers)
+        if (s.id == serverId) profile else s,
+      if (existing == null) profile,
+    ];
+    if (next.length > 16) return _refuse('mcp-limit');
+
+    await _mcpStore.writeAuth(serverId, effectiveToken);
+    await _mcpStore.save(next);
+    _mcpServers = next;
+    _sessionAllowedMcp.clear();
+    notifyListeners();
+    return _ok(null, {'server': profile.toJson(), ..._mcpSummary()});
+  }
+
+  Future<Reply> _mcpToggle(Map<String, dynamic> body) async {
+    final id = body['id'];
+    if (id is! String || id.isEmpty) return _invalid;
+    final idx = _mcpServers.indexWhere((s) => s.id == id);
+    if (idx < 0) return _refuse('mcp-not-found');
+    final rawEnabled = body['enabled'];
+    if (rawEnabled != null && rawEnabled is! bool) return _invalid;
+
+    final existing = _mcpServers[idx];
+    final nextEnabled = rawEnabled as bool? ?? !existing.enabled;
+    final updated = existing.copyWith(enabled: nextEnabled);
+    final next = [..._mcpServers]..[idx] = updated;
+    await _mcpStore.save(next);
+    _mcpServers = next;
+    if (!nextEnabled) _sessionAllowedMcp.clear();
+    notifyListeners();
+    return _ok(null, _mcpSummary());
+  }
+
+  Future<Reply> _mcpRefresh(Map<String, dynamic> body) async {
+    final id = body['id'];
+    if (id is! String || id.isEmpty) return _invalid;
+    final idx = _mcpServers.indexWhere((s) => s.id == id);
+    if (idx < 0) return _refuse('mcp-not-found');
+
+    final existing = _mcpServers[idx];
+    final token = await _mcpStore.readAuth(existing.id);
+    final List<McpToolSpec> discovered;
+    try {
+      normalizeMcpUrl(existing.url, allowLanHttp: existing.allowLanHttp, hasAuth: token != null);
+      discovered = await _mcpClient.discover(existing.url, authToken: token);
+    } on McpError catch (error) {
+      return _refuse(error.code);
+    }
+    final currentIdx = _mcpServers.indexWhere((s) => s.id == id);
+    if (currentIdx < 0) return _refuse('mcp-not-found');
+    final updated = _mcpServers[currentIdx].copyWith(
+      tools: List<McpToolSpec>.unmodifiable(discovered),
+      hasAuth: token != null,
+    );
+    final next = [..._mcpServers]..[currentIdx] = updated;
+    await _mcpStore.save(next);
+    _mcpServers = next;
+    notifyListeners();
+    return _ok(null, {'server': updated.toJson(), ..._mcpSummary()});
+  }
+
+  Future<Reply> _mcpDelete(Map<String, dynamic> body) async {
+    final id = body['id'];
+    if (id is! String || id.isEmpty) return _invalid;
+    final next = _mcpServers.where((s) => s.id != id).toList();
+    await _mcpStore.deleteServer(id);
+    _mcpServers = next;
+    _sessionAllowedMcp.clear();
+    notifyListeners();
+    return _ok(null, _mcpSummary());
+  }
+
+  Map<String, Object?> _imapStatusMap() {
+    final config = _imapConfig;
+    final connected = config != null && _imapPassword != null;
+    return {
+      'connected': connected,
+      'email': connected ? config.email : null,
+      'host': connected ? config.host : null,
+      'port': connected ? config.port : null,
+      'preset': connected ? config.preset : null,
+    };
+  }
+
+  Future<Reply> _imapConnect(Map<String, dynamic> body) async {
+    final rawEmail = body['email'];
+    final rawPassword = body['password'];
+    final rawPreset = body['preset'];
+    final rawHost = body['host'];
+    final rawPort = body['port'];
+    if (rawEmail is! String || rawPassword is! String) return _invalid;
+    if (rawPreset != null && rawPreset is! String) return _invalid;
+    if (rawHost != null && rawHost is! String) return _invalid;
+    if (rawPort != null && rawPort is! int) return _invalid;
+
+    final ImapAccountConfig config;
+    final password = normalizeImapPassword(rawPassword, preset: rawPreset as String?);
+    try {
+      config = ImapAccountConfig.fromInput(
+        preset: rawPreset,
+        email: rawEmail,
+        host: rawHost as String?,
+        port: rawPort as int?,
+      );
+      await _imapClient.testConnection(config, password);
+      await _imapStore.save(config, password);
+    } on ImapError catch (error) {
+      return _refuse(error.code);
+    }
+
+    _imapConfig = config;
+    _imapPassword = password;
+    notifyListeners();
+    return _ok(null, _imapStatusMap());
+  }
+
+  Future<Reply> _imapDisconnect() async {
+    _imapConfig = null;
+    _imapPassword = null;
+    await _imapStore.clear();
+    notifyListeners();
+    return _ok(null, _imapStatusMap());
+  }
+
+  Future<Reply> _imapInbox(Map<String, dynamic> body) async {
+    final config = _imapConfig;
+    final password = _imapPassword;
+    if (config == null || password == null) return _refuse('imap-not-connected');
+    final rawLimit = body['limit'];
+    if (rawLimit != null && rawLimit is! int) return _invalid;
+    final limit = (rawLimit as int? ?? 10).clamp(1, 20);
+    try {
+      final messages = await _imapClient.fetchInbox(config, password, limit: limit);
+      return _ok(null, {'messages': messages});
+    } on ImapError catch (error) {
+      return _refuse(error.code);
+    }
+  }
+
+  Future<Reply> _imapRead(Map<String, dynamic> body) async {
+    final config = _imapConfig;
+    final password = _imapPassword;
+    if (config == null || password == null) return _refuse('imap-not-connected');
+    final uid = body['uid'];
+    if (uid is! String) return _invalid;
+    try {
+      final message = await _imapClient.fetchMessage(config, password, uid);
+      return _ok(null, message);
+    } on ImapError catch (error) {
+      return _refuse(error.code);
+    }
+  }
+
   /// Takes one validated text or JPEG payload handed in from another app via
   /// the native assistant channel; never sends to a model or persists it.
   Future<Reply> _takeAppInput() async {
@@ -2206,6 +3126,8 @@ class DirectAssistantService extends ChangeNotifier {
 
   void _stopRun() {
     _run++;
+    _voiceTurn = false;
+    _releasePhoneCuTurnLease();
     _clearStorage();
     _invalidateAppAccess();
     _abort?.cancel();
@@ -2220,13 +3142,32 @@ class DirectAssistantService extends ChangeNotifier {
   }
 
   static final _control = RegExp(r'[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]');
+  static const _voiceTurnSuffix =
+      '\n\n[Voice reply mode: the person is listening aloud. Reply in 1 to 3 short plain sentences with no markdown, bullet lists, tables, or raw URLs.]';
 
   static bool _isJpeg(String photo) => isValidJpegBase64(photo);
 
-  Future<Reply> _send(Map<String, dynamic> body) async {
+  Future<Reply> _send(Map<String, dynamic> body, {bool voiceTurn = false}) async {
     final provider = _agent;
     if (provider == null || !_credentials.containsKey(provider)) return _refuse('assistant-unavailable');
     if (_status == 'working') return _refuse('assistant-busy');
+    final before = _credentials[provider]!;
+    if (before.isCodeAssist && (before.project ?? '').isEmpty) {
+      // An account connected before project discovery accepted a bare reply
+      // can be repaired once, without asking the person to sign in again.
+      try {
+        final project = await flows.codeAssistProject(before.accessToken);
+        final current = _credentials[provider];
+        if (current != null && current.accessToken == before.accessToken && project.isNotEmpty) {
+          final fresh = current.copyWith(project: project);
+          await _store.save(fresh);
+          if (_credentials[provider]?.accessToken == before.accessToken) {
+            _credentials = {..._credentials, provider: fresh};
+            notifyListeners();
+          }
+        }
+      } catch (_) {}
+    }
     final text = body['text'];
     final words = text is String ? text.trim() : '';
     if (words.isEmpty || utf8.encode(words).length > maxAssistantTextBytes || _control.hasMatch(words)) {
@@ -2237,6 +3178,7 @@ class DirectAssistantService extends ChangeNotifier {
     // A new message passes over a card still waiting: the model hears it
     // was not confirmed.
     if (_pending != null) _closeTools(cancelled);
+    _releasePhoneCuTurnLease();
     _clearStorage();
     _invalidateAppAccess();
     _key = _token();
@@ -2248,6 +3190,7 @@ class DirectAssistantService extends ChangeNotifier {
     _history.add(ChatTurn.user(words, photo: photo as String?));
     _status = 'working';
     _steps = 0;
+    _voiceTurn = voiceTurn;
     _bump();
     _persist();
     final run = ++_run;
@@ -2291,14 +3234,22 @@ class DirectAssistantService extends ChangeNotifier {
           'actionId': pending.actionId,
           'tool': pending.spec.wire,
           'label': pending.spec.labelKey,
-          'ask': pending.spec.askKey,
+          'ask': pending.spec.wire == 'clarify' ? 'tool.clarifyTitle' : pending.spec.askKey,
           'runLabel': ?pending.spec.runLabel,
-          'icon': pending.spec.askIcon,
+          'icon': pending.spec.wire == 'clarify' ? 'ok' : pending.spec.askIcon,
           'tier': pending.spec.tier,
           'target': pending.card.target,
           if (pending.card.targetIsKey) 'targetKey': true,
           'name': ?pending.card.name,
           'reason': pending.card.detail,
+          if (pending.spec.wire == 'clarify') ...{
+            'kind': 'clarify',
+            'options': pending.card.data! as List<String>,
+          },
+          if (pending.spec.wire.startsWith('mcp_') ||
+              pending.spec.wire == 'delegate_to_pc' ||
+              _isPhoneCuActionTool(pending.spec.wire))
+            'allowAlways': true,
         },
     });
   }
@@ -2319,6 +3270,38 @@ class DirectAssistantService extends ChangeNotifier {
     final pending = _pending;
     if (pending == null || body['actionId'] != pending.actionId || _queue.firstOrNull != pending.call) {
       return _refuse('action-changed');
+    }
+    if (confirm && pending.spec.wire == 'clarify') {
+      final choice = body['choice'];
+      final options = pending.card.data as List<String>? ?? const [];
+      if (choice is! String || choice.isEmpty || !options.contains(choice)) {
+        return _invalid;
+      }
+      _pending = null;
+      _status = 'working';
+      _steps = 0;
+      _bump();
+      final run = _run;
+      unawaited(() async {
+        if (run != _run) return;
+        _queue.removeAt(0);
+        _results.add(ToolResult(pending.call, 'The person chose: $choice'));
+        await _drain(run);
+      }());
+      return _ok(null);
+    }
+    if (confirm) {
+      if (_isPhoneCuActionTool(pending.spec.wire)) {
+        _acquirePhoneCuTurnLease();
+        if (body['mode'] == 'always') {
+          _sessionAllowedMcp
+            ..add('phone_screen_launch')
+            ..add('phone_screen_act');
+        }
+      } else if ((pending.spec.wire.startsWith('mcp_') || pending.spec.wire == 'delegate_to_pc') &&
+          body['mode'] == 'always') {
+        _sessionAllowedMcp.add(pending.spec.wire);
+      }
     }
     // One use: a second press, or a replay of this one, finds nothing.
     _pending = null;
@@ -2368,6 +3351,19 @@ class DirectAssistantService extends ChangeNotifier {
     return credential.copyWith(model: model, effort: clearEffort ? 'auto' : null);
   }
 
+  List<ChatTurn> _turnsForRequest() {
+    final copy = List<ChatTurn>.of(_history);
+    if (!_voiceTurn) return copy;
+    for (var i = copy.length - 1; i >= 0; i--) {
+      final turn = copy[i];
+      if (turn.role == 'user') {
+        copy[i] = ChatTurn.user('${turn.text}$_voiceTurnSuffix', photo: turn.photo);
+        break;
+      }
+    }
+    return copy;
+  }
+
   Future<LlmReply> _ask(int run, DirectProvider provider, {bool refreshed = false}) async {
     final epoch = _authEpoch[provider] ?? 0;
     final credential = await _usable(provider, force: refreshed);
@@ -2379,7 +3375,7 @@ class DirectAssistantService extends ChangeNotifier {
       return await _client.complete(
         credential: _resolvedCredential(credential),
         system: _systemFor(offered),
-        turns: List.of(_history),
+        turns: _turnsForRequest(),
         tools: offered,
         onText: (text) {
           if (run != _run) return;
@@ -2407,6 +3403,8 @@ class DirectAssistantService extends ChangeNotifier {
     final provider = _agent;
     if (provider == null || run != _run) return;
     if (_steps++ >= maxSteps) {
+      _releasePhoneCuTurnLease();
+      _voiceTurn = false;
       _status = 'idle';
       _bump();
       _persist();
@@ -2422,12 +3420,17 @@ class DirectAssistantService extends ChangeNotifier {
       _failure = switch (error) {
         OAuthError(:final code) when const {'invalid_grant', 'retired', 'denied', 'no-client'}.contains(code) => 'auth',
         LlmError(status: 401) || LlmError(reason: 'signed-out') || OAuthError(status: 401) => 'auth',
-        LlmError(status: 429) || OAuthError(status: 429) || OAuthError(code: 'cooling') => 'rate',
+        LlmError(status: 429) || LlmError(status: 429) || OAuthError(status: 429) || OAuthError(code: 'cooling') => 'rate',
         LlmError(reason: 'network') || OAuthError(code: 'network' || 'timeout') => 'network',
+        LlmError(status: 403, :final detail) when _agent == DirectProvider.googleGemini && (detail ?? '').contains('disabled in this account') => 'disabled',
+        LlmError(:final status, :final detail) when status > 0 => 'http:$status${detail == null ? '' : '|$detail'}',
+        LlmError(:final reason) when reason == 'stream' => 'stream',
         _ => null,
       };
       if (_live.trim().isNotEmpty) _log.add({'role': 'assistant', 'text': _live.trim(), 'at': _now});
       _live = '';
+      _releasePhoneCuTurnLease();
+      _voiceTurn = false;
       _status = 'failed';
       _bump();
       _persist();
@@ -2445,6 +3448,8 @@ class DirectAssistantService extends ChangeNotifier {
     _results = [];
     if (_queue.isEmpty || !reply.runTools) {
       _closeTools('Not run: the reply was cut short.');
+      _releasePhoneCuTurnLease();
+      _voiceTurn = false;
       _status = 'idle';
       _bump();
       _persist();
@@ -2463,12 +3468,15 @@ class DirectAssistantService extends ChangeNotifier {
     _ => const ToolUnavailableError().detail,
   };
 
+  ToolSpec? _findSpec(String wire, ToolSession session) =>
+      toolByWire(wire) ?? session.mcpTools.where((spec) => spec.wire == wire).firstOrNull;
+
   /// The row for [call], checked against this conversation: one switched off
   /// is a refusal the model must not retry, one out of reach says so.
   (ToolSpec, Map<String, dynamic>) _check(ToolCall call) {
-    final spec = toolByWire(call.name);
-    if (spec == null) throw ToolInputError('there is no tool named ${call.name}.');
     final session = tools;
+    final spec = _findSpec(call.name, session);
+    if (spec == null) throw ToolInputError('there is no tool named ${call.name}.');
     if (!session.isOn(spec)) throw ToolAuthorizationError(spec.wire);
     if (!session.isAvailable(spec)) throw ToolUnavailableError('${spec.wire} is not available on this phone now.');
     return (spec, spec.check(call.args));
@@ -2483,7 +3491,16 @@ class DirectAssistantService extends ChangeNotifier {
       String? refusal;
       try {
         (spec, args) = _check(call);
-        if (spec.asks) {
+        final skipConfirmation =
+            ((spec.wire.startsWith('mcp_') || spec.wire == 'delegate_to_pc') &&
+                _sessionAllowedMcp.contains(spec.wire)) ||
+            (_isPhoneCuActionTool(spec.wire) &&
+                (_phoneCuTurnLease || _sessionAllowedMcp.contains(spec.wire)));
+        if (spec.wire == 'clarify') {
+          _tool = spec.wire;
+          _bump();
+          card = await spec.prepare?.call(args, _Runtime(this, run));
+        } else if (spec.asks && !skipConfirmation) {
           _tool = spec.wire;
           _bump();
           card = await spec.prepare?.call(args, _Runtime(this, run)) ?? ToolCard(spec.wire);
@@ -2528,6 +3545,9 @@ class DirectAssistantService extends ChangeNotifier {
     if (!session.isOn(spec) || !session.isAvailable(spec)) {
       return ToolResult(call, ToolAuthorizationError(spec.wire).message, error: true);
     }
+    if (_isPhoneCuActionTool(spec.wire)) {
+      _ensurePhoneCuBackgroundTask();
+    }
     final storageEpoch = _storageEpoch;
     _tool = spec.wire;
     _bump();
@@ -2541,6 +3561,20 @@ class DirectAssistantService extends ChangeNotifier {
     // A run cancelled or replaced meanwhile leaves the new one's state alone.
     if (run != _run) return ToolResult(call, 'Not run: the conversation moved on.', error: true);
     _tool = null;
+    if (output != null) {
+      if (spec.wire == 'memory_save' || spec.wire == 'memory_patch' || spec.wire == 'memory_delete') {
+        await _refreshMemoryCache();
+        if (run != _run) return ToolResult(call, 'Not run: the conversation moved on.', error: true);
+      } else if (spec.wire == 'skill_save' || spec.wire == 'skill_install' || spec.wire == 'skill_delete') {
+        await _refreshSkillCache();
+        notifyListeners();
+        if (run != _run) return ToolResult(call, 'Not run: the conversation moved on.', error: true);
+      } else if (spec.wire == 'miniapp_save' || spec.wire == 'miniapp_delete') {
+        await _refreshMiniAppCache();
+        notifyListeners();
+        if (run != _run) return ToolResult(call, 'Not run: the conversation moved on.', error: true);
+      }
+    }
     final storage = output?.storage;
     if (storage != null) {
       final validated = AssistantNative.validateStorageOverview(storage);
@@ -2624,6 +3658,114 @@ class _Runtime implements ToolRuntime {
   AssistantMemoryStore? get memory => _service._memory;
 
   @override
+  AssistantSkillStore? get skills => _service._skills;
+
+  @override
+  AssistantMiniAppStore? get miniApps => _service._miniApps;
+
+  @override
+  AssistantRoutineStore? get routines => _service._routines;
+
+  @override
+  Future<Map<String, Object?>> skillInstall(String query) async {
+    if (!allowed) throw const ToolUnavailableError();
+    return _service._installSkillFromQuery(query);
+  }
+
+  @override
+  Future<List<Map<String, Object?>>> miniAppList() async {
+    if (!allowed) throw const ToolUnavailableError();
+    final apps = await _service._miniApps.list();
+    return [for (final app in apps) app.toSummaryJson()];
+  }
+
+  @override
+  Future<Map<String, Object?>> miniAppRead(String slug) async {
+    if (!allowed) throw const ToolUnavailableError();
+    final cleanSlug = AssistantMiniApp.normalizeSlug(slug);
+    if (cleanSlug == null) {
+      throw const ToolInputError('slug must start with a letter or digit and use lowercase letters, digits, - or _.');
+    }
+    final app = await _service._miniApps.read(cleanSlug);
+    if (app == null) {
+      throw ToolInputError('no saved mini-app has the slug $cleanSlug.');
+    }
+    return app.toJson();
+  }
+
+  @override
+  Future<Map<String, Object?>> miniAppSave({
+    required String slug,
+    required String name,
+    required String description,
+    required String html,
+  }) async {
+    if (!allowed) throw const ToolUnavailableError();
+    final cleanSlug = AssistantMiniApp.normalizeSlug(slug);
+    if (cleanSlug == null) {
+      throw const ToolInputError('slug must start with a letter or digit and use lowercase letters, digits, - or _.');
+    }
+    final cleanHtml = html
+        .replaceAll('\u0000', '')
+        .replaceAll('\r\n', '\n')
+        .replaceAll('\r', '\n')
+        .trim();
+    if (utf8.encode(cleanHtml).length > AssistantMiniApp.maxHtmlBytes) {
+      throw const ToolInputError('html must not exceed 131072 UTF-8 bytes (128 KiB).');
+    }
+    final validated = AssistantMiniApp.validated(
+      slug: cleanSlug,
+      name: name,
+      description: description,
+      html: cleanHtml,
+      updatedAtMs: _service._now,
+    );
+    if (validated == null) {
+      throw const ToolInputError('slug, name, description, and html must be valid and non-empty.');
+    }
+    final saved = await _service._miniApps.save(
+      slug: validated.slug,
+      name: validated.name,
+      description: validated.description,
+      html: validated.html,
+      updatedAtMs: validated.updatedAtMs,
+    );
+    await _service._refreshMiniAppCache();
+    _service._notifyStateChanged();
+    return {
+      'saved': true,
+      ...saved.toSummaryJson(),
+    };
+  }
+
+  @override
+  Future<Map<String, Object?>> miniAppDelete(String slug) async {
+    if (!allowed) throw const ToolUnavailableError();
+    final cleanSlug = AssistantMiniApp.normalizeSlug(slug);
+    if (cleanSlug == null) {
+      throw const ToolInputError('slug must start with a letter or digit and use lowercase letters, digits, - or _.');
+    }
+    final deleted = await _service._miniApps.delete(cleanSlug);
+    if (!deleted) {
+      throw ToolInputError('no saved mini-app has the slug $cleanSlug.');
+    }
+    await _service._refreshMiniAppCache();
+    _service._notifyStateChanged();
+    return {
+      'deleted': true,
+      'slug': cleanSlug,
+    };
+  }
+
+  @override
+  Future<List<Map<String, String>>> searchThreads(String query) async {
+    if (!allowed) throw const ToolUnavailableError();
+    final threads = _service._threads;
+    if (threads == null) return const [];
+    return threads.search(query);
+  }
+
+  @override
   GmailSync? get mail => _service._mail;
 
   @override
@@ -2637,4 +3779,322 @@ class _Runtime implements ToolRuntime {
 
   @override
   set picked(({String? name, String number})? value) => _service._picked = value;
+
+  @override
+  Future<List<Map<String, String>>> emailList() async {
+    if (!allowed) throw const ToolUnavailableError();
+    final config = _service._imapConfig;
+    final password = _service._imapPassword;
+    if (config == null || password == null) {
+      throw const ToolUnavailableError('Email is not connected.');
+    }
+    try {
+      return await _service._imapClient.fetchInbox(config, password, limit: 10);
+    } on ImapError catch (error) {
+      throw ToolUnavailableError('Could not list emails (${error.code}).');
+    }
+  }
+
+  @override
+  Future<Map<String, Object?>> emailRead(String uid) async {
+    if (!allowed) throw const ToolUnavailableError();
+    final config = _service._imapConfig;
+    final password = _service._imapPassword;
+    if (config == null || password == null) {
+      throw const ToolUnavailableError('Email is not connected.');
+    }
+    try {
+      return await _service._imapClient.fetchMessage(config, password, uid);
+    } on ImapError catch (error) {
+      throw ToolUnavailableError('Could not read email (${error.code}).');
+    }
+  }
+
+  @override
+  Future<String> callMcpTool(String serverId, String toolName, Map<String, dynamic> args) async {
+    if (!allowed) throw const ToolUnavailableError();
+    final server = _service._mcpServers.where((s) => s.id == serverId && s.enabled).firstOrNull;
+    if (server == null) {
+      throw const ToolUnavailableError('MCP server is unavailable or disabled.');
+    }
+    final token = await _service._mcpStore.readAuth(server.id);
+    if (!allowed) throw const ToolUnavailableError();
+    try {
+      return await _service._mcpClient.callTool(server.url, toolName, args, authToken: token);
+    } on McpError catch (error) {
+      throw ToolUnavailableError('MCP tool failed (${error.code}).');
+    }
+  }
+
+  @override
+  Future<String> mcpManage({
+    required String action,
+    String? name,
+    String? url,
+    bool allowLanHttp = false,
+  }) async {
+    if (!allowed) throw const ToolUnavailableError();
+    if (action == 'status') {
+      final enabledMcpCount = _service._mcpServers.where((s) => s.enabled).length;
+      final activeMcpToolCount = _service._mcpServers
+          .where((s) => s.enabled)
+          .fold<int>(0, (sum, s) => sum + s.tools.length);
+      return jsonEncode({
+        'mcpCount': enabledMcpCount,
+        'mcpToolCount': activeMcpToolCount,
+        'servers': [
+          for (final s in _service._mcpServers)
+            {
+              'id': s.id,
+              'name': s.name,
+              'url': s.url,
+              'enabled': s.enabled,
+              'tools': [for (final t in s.tools) t.name],
+            },
+        ],
+      });
+    }
+
+    if (action == 'install') {
+      if (url == null || url.isEmpty) {
+        throw const ToolInputError('url is required for install.');
+      }
+      final String normalized;
+      try {
+        normalized = normalizeMcpUrl(url, allowLanHttp: allowLanHttp, hasAuth: false);
+      } on McpError catch (error) {
+        throw ToolInputError('Invalid or disallowed MCP URL (${error.code}).');
+      }
+      final List<McpToolSpec> discovered;
+      try {
+        discovered = await _service._mcpClient.discover(normalized);
+      } on McpError catch (error) {
+        throw ToolUnavailableError('MCP discovery failed (${error.code}).');
+      }
+      if (!allowed) throw const ToolUnavailableError();
+
+      final existing = _service._mcpServers.where((s) => s.url == normalized).firstOrNull;
+      final serverId = existing?.id ?? 'mcp_${_service._token()}';
+      final rawName = (name ?? '').replaceAll(DirectAssistantService._control, ' ').trim();
+      final cleanName = rawName.isNotEmpty
+          ? (rawName.length <= 64 ? rawName : rawName.substring(0, 64))
+          : (existing?.name ?? Uri.parse(normalized).host);
+
+      final profile = McpServerProfile(
+        id: serverId,
+        name: cleanName,
+        url: normalized,
+        enabled: true,
+        allowLanHttp: allowLanHttp,
+        tools: List<McpToolSpec>.unmodifiable(discovered),
+        hasAuth: existing?.hasAuth ?? false,
+      );
+      final next = <McpServerProfile>[
+        for (final s in _service._mcpServers)
+          if (s.id == serverId) profile else s,
+        if (existing == null) profile,
+      ];
+      if (next.length > 16) {
+        throw const ToolUnavailableError('Too many MCP servers configured (maximum 16).');
+      }
+      await _service._mcpStore.save(next);
+      _service._mcpServers = next;
+      _service._notifyMcpChanged(clearSessionAllow: true);
+      return jsonEncode({
+        'ok': true,
+        'action': 'install',
+        'server': {
+          'id': profile.id,
+          'name': profile.name,
+          'url': profile.url,
+          'enabled': profile.enabled,
+          'tools': [for (final t in profile.tools) t.name],
+        },
+      });
+    }
+
+    final needle = name?.trim() ?? '';
+    if (needle.isEmpty) throw ToolInputError('name is required for $action.');
+    final idx = _service._mcpServers.indexWhere(
+      (s) => s.id == needle || s.name.toLowerCase() == needle.toLowerCase(),
+    );
+    if (idx < 0) {
+      throw ToolInputError('No configured MCP server matched "$needle".');
+    }
+    final existing = _service._mcpServers[idx];
+
+    switch (action) {
+      case 'enable':
+      case 'disable':
+        final nextEnabled = action == 'enable';
+        final updated = existing.copyWith(enabled: nextEnabled);
+        final next = [..._service._mcpServers]..[idx] = updated;
+        await _service._mcpStore.save(next);
+        _service._mcpServers = next;
+        _service._notifyMcpChanged(clearSessionAllow: !nextEnabled);
+        return jsonEncode({
+          'ok': true,
+          'action': action,
+          'server': {
+            'id': updated.id,
+            'name': updated.name,
+            'enabled': updated.enabled,
+            'tools': [for (final t in updated.tools) t.name],
+          },
+        });
+
+      case 'refresh':
+        final token = await _service._mcpStore.readAuth(existing.id);
+        final List<McpToolSpec> discovered;
+        try {
+          normalizeMcpUrl(existing.url, allowLanHttp: existing.allowLanHttp, hasAuth: token != null);
+          discovered = await _service._mcpClient.discover(existing.url, authToken: token);
+        } on McpError catch (error) {
+          throw ToolUnavailableError('MCP refresh failed (${error.code}).');
+        }
+        if (!allowed) throw const ToolUnavailableError();
+        final currentIdx = _service._mcpServers.indexWhere((s) => s.id == existing.id);
+        if (currentIdx < 0) throw ToolInputError('MCP server "${existing.name}" was removed.');
+        final updated = _service._mcpServers[currentIdx].copyWith(
+          tools: List<McpToolSpec>.unmodifiable(discovered),
+          hasAuth: token != null,
+        );
+        final next = [..._service._mcpServers]..[currentIdx] = updated;
+        await _service._mcpStore.save(next);
+        _service._mcpServers = next;
+        _service._notifyMcpChanged();
+        return jsonEncode({
+          'ok': true,
+          'action': 'refresh',
+          'server': {
+            'id': updated.id,
+            'name': updated.name,
+            'enabled': updated.enabled,
+            'tools': [for (final t in updated.tools) t.name],
+          },
+        });
+
+      case 'remove':
+        final next = _service._mcpServers.where((s) => s.id != existing.id).toList();
+        await _service._mcpStore.deleteServer(existing.id);
+        _service._mcpServers = next;
+        _service._notifyMcpChanged(clearSessionAllow: true);
+        return jsonEncode({
+          'ok': true,
+          'action': 'remove',
+          'id': existing.id,
+          'name': existing.name,
+        });
+
+      default:
+        throw ToolInputError('Unknown mcp_manage action: $action.');
+    }
+  }
+
+  @override
+  Future<String> delegateToPc(String agent, String task) async {
+    if (!allowed) throw const ToolUnavailableError();
+    final delegator = _service._pcDelegator;
+    if (delegator == null) {
+      throw const ToolUnavailableError('No paired PC agent is currently available.');
+    }
+    return delegator(agent, task);
+  }
+
+  @override
+  Future<String> pcWorkspaces() async {
+    if (!allowed) throw const ToolUnavailableError();
+    final reader = _service._pcWorkspaces;
+    if (reader == null) {
+      throw const ToolUnavailableError('Paired PC workspaces are currently unavailable.');
+    }
+    return reader();
+  }
+
+  @override
+  Future<String> startPcTask({
+    required String root,
+    required String agent,
+    required String prompt,
+    String? subpath,
+    String? createFolder,
+  }) async {
+    if (!allowed) throw const ToolUnavailableError();
+    final starter = _service._pcTaskStarter;
+    if (starter == null) {
+      throw const ToolUnavailableError('Starting tasks on the paired PC is currently unavailable.');
+    }
+    return starter(root: root, agent: agent, prompt: prompt, subpath: subpath, createFolder: createFolder);
+  }
+
+  @override
+  Future<String> phoneScreenRead({String? filter, String? target}) async {
+    if (!allowed) throw const ToolUnavailableError();
+    final reader = _service._phoneCuRead;
+    if (reader == null) {
+      throw const ToolUnavailableError('Paired PC mobile Computer Use is currently unavailable.');
+    }
+    return reader(filter: filter, target: target);
+  }
+
+  @override
+  Future<String> phoneScreenLaunch({required String app, String? target}) async {
+    if (!allowed) throw const ToolUnavailableError();
+    final launcher = _service._phoneCuLaunch;
+    if (launcher == null) {
+      throw const ToolUnavailableError('Paired PC mobile Computer Use is currently unavailable.');
+    }
+    return launcher(app: app, target: target);
+  }
+
+  @override
+  Future<String> phoneScreenAct({
+    required String kind,
+    String? text,
+    String? mark,
+    String? look,
+    String? x,
+    String? y,
+    String? toX,
+    String? toY,
+    String? direction,
+    String? nth,
+    String? steps,
+    String? target,
+  }) async {
+    if (!allowed) throw const ToolUnavailableError();
+    final actor = _service._phoneCuAct;
+    if (actor == null) {
+      throw const ToolUnavailableError('Paired PC mobile Computer Use is currently unavailable.');
+    }
+    return actor(
+      kind: kind,
+      text: text,
+      mark: mark,
+      look: look,
+      x: x,
+      y: y,
+      toX: toX,
+      toY: toY,
+      direction: direction,
+      nth: nth,
+      steps: steps,
+      target: target,
+    );
+  }
+
+  @override
+  Future<String> phoneCuStop() async {
+    if (!allowed) throw const ToolUnavailableError();
+    final stopper = _service._phoneCuStopper;
+    if (stopper == null) {
+      _service._releasePhoneCuTurnLease(forceEndBg: true);
+      throw const ToolUnavailableError('Paired PC mobile Computer Use is currently unavailable.');
+    }
+    try {
+      return await stopper();
+    } finally {
+      _service._releasePhoneCuTurnLease(forceEndBg: true);
+    }
+  }
 }

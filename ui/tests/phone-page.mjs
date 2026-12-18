@@ -3796,7 +3796,7 @@ export async function testPhonePage(browser, ok) {
         await editor.locator(".work-icon").first().click();
         const menu = await page.locator(".work-sheet .work-choice").allTextContents();
         ok("the composer opens phone features from a plus, and that menu holds phone features only",
-          plus === "M5 12h14M12 5v14" && menu.length === 8 && menu.includes("주가 차트") && !menu.some((item) => item.includes("진행 중인 작업")), JSON.stringify(menu));
+          plus === "M5 12h14M12 5v14" && menu.length === 9 && menu.includes("주가 차트") && menu.includes("복사한 이미지 붙여넣기") && !menu.some((item) => item.includes("진행 중인 작업")), JSON.stringify(menu));
         await page.locator(".work-sheet .work-icon").click();
         await editor.locator(".work-icon").nth(1).click();
         await page.locator(".work-sheet .work-primary").click();
@@ -5200,7 +5200,6 @@ export async function testPhonePage(browser, ok) {
         const statusText = await page.locator('.work-private > p[role="status"]').innerText();
         ok("direct assistant unavailable error tells user to check this phone, not PC",
           statusText === await said(page, "assistant.phoneUnavailable") && !statusText.includes("PC"), statusText);
-
         // Also test direct Allow CTA button from undecided state (automation: null).
         await page.clock.runFor(5000);
         await answer("/api/panes", 200, {
@@ -5215,6 +5214,18 @@ export async function testPhonePage(browser, ok) {
           (await page.locator(".work-private [data-access]").count()) === 0 && !directAllowCalls.length,
           JSON.stringify({ directAllowCalls }));
         ok("no page errors in paired phone-only assistant boundary scene", !phone.faults.length, JSON.stringify(phone.faults));
+        await page.locator(".work-private .work-entry").fill("테스트");
+        await page.locator(".work-private .work-send").click();
+        await answer(endpoint, 200, { ...signedDirect, key: "d2" });
+        await answer(endpoint, 200, {
+          ...signedDirect,
+          key: "d2",
+          page: { status: "failed", failure: "disabled", next: 1, live: "", skipped: false, events: [] },
+        });
+        const disabled = await said(page, "assistant.disabled");
+        const disabledText = await page.locator('.work-private > p[role="status"]').innerText();
+        ok("a Google account barred from Gemini gets the account sentence, not a generic failure",
+          disabledText === disabled && disabledText.includes("Google"), disabledText);
       } finally { await phone.close(); }
     });
 
@@ -5750,7 +5761,7 @@ export async function testPhonePage(browser, ok) {
           sheetText.includes(await said(page, "work.off")) &&
           !sheetText.includes(await said(page, "work.permissions")) &&
           tapCalls.length === 0, JSON.stringify({ sheetText, tapCalls }));
-        await page.locator("dialog.work-sheet .work-primary").click();
+        await page.locator("dialog.work-sheet button", { hasText: await said(page, "assistant.accounts") }).click();
         const acctFromSheet = (await sent()).filter((m) => m.method === "DEVICE" && m.path === "accounts");
         await answer("accounts", 200, null);
         ok("pre-login phone access sheet launches DEVICE accounts from its sign-in button",
@@ -5943,17 +5954,21 @@ export async function testPhonePage(browser, ok) {
               const screen = document.querySelector(".work-settings");
               const targets = [...document.querySelectorAll(".work-nav button, .work-settings .work-setting")];
               const boxes = targets.map((one) => one.getBoundingClientRect());
+              const settingsBody = document.querySelector(".work-settings-body");
+              settingsBody?.focus({ focusVisible: true });
+              const bodyOutline = settingsBody ? getComputedStyle(settingsBody).outlineStyle : "";
               return {
                 theme: document.documentElement.dataset.theme,
                 wide: document.scrollingElement.scrollWidth,
                 screenWide: screen ? screen.scrollWidth - screen.clientWidth : 999,
                 count: targets.length,
+                bodyOutline,
                 inside: boxes.every((b) => b.left >= 0 && b.right <= innerWidth),
                 tall: boxes.every((b) => b.width >= 44 && b.height >= 44),
               };
             });
-            if (fit.theme !== colorScheme || fit.wide > 320 || fit.screenWide > 0 || fit.count !== 6 ||
-                !fit.inside || !fit.tall || phone.faults.length) {
+            if (fit.theme !== colorScheme || fit.wide > 320 || fit.screenWide > 0 || fit.count !== 7 ||
+                fit.bodyOutline !== "none" || !fit.inside || !fit.tall || phone.faults.length) {
               misfits.push({ locale, colorScheme, ...fit, faults: phone.faults });
             }
           } finally { await phone.close(); }
@@ -8143,6 +8158,1692 @@ export async function testPhonePage(browser, ok) {
             JSON.stringify({ offlineSendDisabled, offlineNote, afterRevokeHasEditor, afterRevokeIdeChoices, afterRevokePhoneChoices, faults: phone.faults }));
         } finally { await phone.close(); }
       }
+    });
+
+    await scene(ok, "OS permissions hub in Settings and accessSheet manages live statuses, single/all requests, System Settings, and resume refresh without auto-enabling automation", async () => {
+      const endpoint = "/api/assistant";
+      const deviceCalls = async (sent, path) => (await sent()).filter((m) => m.method === "DEVICE" && m.path === path);
+      const setAutomationCalls = async (sent) => (await sent()).filter((m) => m.path === endpoint && m.body?.action === "setAutomation");
+      const initialPerms = [
+        { id: "calendar", status: "granted" },
+        { id: "reminders", status: "granted" },
+        { id: "notifications", status: "granted" },
+        { id: "contacts", status: "notDetermined" },
+        { id: "location", status: "denied" },
+        { id: "photos", status: "limited" },
+        { id: "camera", status: "notDetermined" },
+        { id: "microphone", status: "granted" },
+        { id: "speech", status: "restricted" },
+      ];
+      const afterContacts = initialPerms.map((p) => (p.id === "contacts" ? { ...p, status: "granted" } : p));
+      const afterAll = afterContacts.map((p) => (p.status === "notDetermined" ? { ...p, status: "granted" } : p));
+      const afterResume = afterAll.map((p) => (p.id === "location" ? { ...p, status: "granted" } : p));
+
+      const phone = await appPhone(browser, { bundle, viewport: { width: 320, height: 640 }, locale: "ko-KR" });
+      const { page, answer, sent } = phone;
+      const preLogin = {
+        direct: true, providers: [], key: "osp-0", scope: "osp-s0", agent: null,
+        automation: null, tools: [], voice: null, inCall: false, hasCall: false,
+      };
+      const signedDirect = {
+        direct: true, providers: [{ id: "direct:openrouter", name: "OpenRouter" }],
+        key: "osp-1", scope: "osp-s1", agent: "direct:openrouter",
+        automation: false, tools: [], voice: null, inCall: false, hasCall: false,
+        name: "", nameMax: 32, maxTextBytes: 16384,
+      };
+      const sheet = page.locator("dialog.work-sheet[open]");
+      const requestAllBtn = sheet.locator("[data-os-perm-request-all]");
+      const settingsBtn = sheet.locator("[data-os-perm-settings]");
+      const summaryEl = sheet.locator("[data-os-perm-summary]");
+      const detailsEl = sheet.locator("[data-os-perm-details]");
+      try {
+        await answer("/api/status", 200, { name: "desk", appProtocol: 1 });
+        await answer("/api/panes", 200, {
+          ...instructList(NOW, [running(12)], { canAnswer: true }),
+          workVersion: 2, mobileAccess: false, assistant: preLogin,
+        });
+
+        // 1. Settings removes standalone os-permissions row; opening assistant-access pre-login emits zero DEVICE permissions until expanded or requested.
+        await page.locator('.work-nav button[data-tab="settings"]').click();
+        const standaloneOsCount = await page.locator('.work-setting[data-setting="os-permissions"]').count();
+        await page.locator('.work-setting[data-setting="assistant-access"]').click();
+        await page.evaluate(() => window.zeroideResume());
+        const permCallsBeforeExpand = await deviceCalls(sent, "permissions");
+        const initialClosedState = {
+          standaloneOsCount,
+          requestAllVisible: await requestAllBtn.isVisible(),
+          requestAllEnabled: await requestAllBtn.isEnabled(),
+          settingsVisible: await settingsBtn.isVisible(),
+          detailsOpen: await detailsEl.evaluate((el) => el.open),
+          summaryHidden: await summaryEl.isHidden(),
+          permCallsBeforeExpand: permCallsBeforeExpand.length,
+        };
+        ok("pre-login Settings removes standalone os-permissions row and assistant-access embeds collapsed OS permissions with zero DEVICE permissions until expanded",
+          initialClosedState.standaloneOsCount === 0 &&
+          initialClosedState.requestAllVisible && initialClosedState.requestAllEnabled &&
+          initialClosedState.settingsVisible && !initialClosedState.detailsOpen &&
+          initialClosedState.summaryHidden && initialClosedState.permCallsBeforeExpand === 0,
+          JSON.stringify(initialClosedState));
+
+        await detailsEl.locator("summary").click();
+        await answer("permissions", 200, { permissions: initialPerms });
+        const permCalls1 = await deviceCalls(sent, "permissions");
+        const rendered = await sheet.locator(".work-os-perm-row").evaluateAll((els) => els.map((el) => ({
+          id: el.dataset.osPerm,
+          status: el.dataset.osPermStatus,
+          label: el.querySelector(".work-os-perm-label")?.textContent?.trim(),
+          badge: el.querySelector(".work-setting-state")?.textContent?.trim(),
+          tone: el.querySelector(".work-setting-state")?.getAttribute("data-tone"),
+        })));
+        const fit320 = await page.evaluate(() => {
+          const dialog = document.querySelector("dialog.work-sheet[open]");
+          const controls = [...dialog.querySelectorAll("button, summary")].filter((el) => el.getClientRects().length);
+          const boxes = controls.map((el) => el.getBoundingClientRect());
+          return {
+            wide: document.scrollingElement.scrollWidth,
+            dialogOverflow: dialog.scrollWidth - dialog.clientWidth,
+            tall: boxes.every((b) => b.height >= 44),
+            inside: boxes.every((b) => b.left >= 0 && b.right <= innerWidth),
+          };
+        });
+        ok("expanding [data-os-perm-details] calls DEVICE permissions {}, renders Korean labels/statuses and fits 320px",
+          permCalls1.length === 1 && JSON.stringify(permCalls1[0].body) === "{}" &&
+          rendered.length === 9 &&
+          rendered.find((r) => r.id === "calendar")?.label === "캘린더" &&
+          rendered.find((r) => r.id === "calendar")?.badge === "허용됨" &&
+          rendered.find((r) => r.id === "calendar")?.tone === "ready" &&
+          rendered.find((r) => r.id === "contacts")?.label === "연락처" &&
+          rendered.find((r) => r.id === "contacts")?.badge === "미요청" &&
+          rendered.find((r) => r.id === "contacts")?.tone === "warn" &&
+          rendered.find((r) => r.id === "location")?.label === "위치" &&
+          rendered.find((r) => r.id === "location")?.badge === "거부됨 · 설정" &&
+          rendered.find((r) => r.id === "location")?.tone === "halt" &&
+          (await summaryEl.innerText()).trim() === "허용됨 4/9" &&
+          await requestAllBtn.isVisible() && await requestAllBtn.isEnabled() &&
+          fit320.wide <= 320 && fit320.dialogOverflow <= 0 && fit320.tall && fit320.inside,
+          JSON.stringify({ permCalls1, rendered, summary: await summaryEl.innerText(), fit320 }));
+
+        // Clicking granted or restricted row is a no-op.
+        const beforeNoop = (await sent()).length;
+        await sheet.locator('[data-os-perm="calendar"]').click();
+        await sheet.locator('[data-os-perm="speech"]').click();
+        const afterNoop = (await sent()).slice(beforeNoop).filter((m) => m.path !== "haptic");
+        ok("clicking granted or restricted OS permission row is a no-op",
+          afterNoop.length === 0, JSON.stringify(afterNoop));
+
+        // 3. Clicking individual notDetermined row sends requestPermissions { id: "contacts" } and guards concurrent taps.
+        await sheet.locator('[data-os-perm="contacts"]').click();
+        const busyDuringReq = {
+          requestAllBusy: await requestAllBtn.getAttribute("aria-busy"),
+          requestAllDisabled: await requestAllBtn.isDisabled(),
+          rowDisabled: await sheet.locator('[data-os-perm="camera"]').isDisabled(),
+        };
+        const reqOne = await deviceCalls(sent, "requestPermissions");
+        await answer("requestPermissions", 200, { permissions: afterContacts });
+        ok("clicking a notDetermined row sends DEVICE requestPermissions { id }, disables controls while busy, and repaints",
+          reqOne.length === 1 && JSON.stringify(reqOne[0].body) === '{"id":"contacts"}' &&
+          busyDuringReq.requestAllBusy === "true" && busyDuringReq.requestAllDisabled && busyDuringReq.rowDisabled &&
+          (await sheet.locator('[data-os-perm="contacts"]').getAttribute("data-os-perm-status")) === "granted" &&
+          (await summaryEl.innerText()).trim() === "허용됨 5/9" &&
+          await requestAllBtn.isVisible() && await requestAllBtn.isEnabled(),
+          JSON.stringify({ reqOne, busyDuringReq }));
+
+        // 2. Clicking request-all sends requestPermissions {}, updates remaining notDetermined, and hides/disables request-all.
+        await page.clock.runFor(400);
+        await requestAllBtn.click();
+        const reqAll = await deviceCalls(sent, "requestPermissions");
+        await answer("requestPermissions", 200, { permissions: afterAll });
+        ok("clicking request-all sends DEVICE requestPermissions {} and hides/disables the button once none remain undetermined",
+          reqAll.length === 2 && JSON.stringify(reqAll[1].body) === "{}" &&
+          (await sheet.locator('[data-os-perm="camera"]').getAttribute("data-os-perm-status")) === "granted" &&
+          (await summaryEl.innerText()).trim() === "허용됨 6/9" &&
+          await requestAllBtn.isHidden() && await requestAllBtn.isDisabled(),
+          JSON.stringify({ reqAll, visible: await requestAllBtn.isVisible(), disabled: await requestAllBtn.isDisabled() }));
+
+        // 4. Clicking denied row, limited row, or openSystemSettings sends DEVICE openSettings {}.
+        await sheet.locator('[data-os-perm="location"]').click();
+        await answer("openSettings", 200, {});
+        await sheet.locator('[data-os-perm="photos"]').click();
+        await answer("openSettings", 200, {});
+        await page.clock.runFor(400);
+        await settingsBtn.click();
+        await answer("openSettings", 200, {});
+        const settingsCalls = await deviceCalls(sent, "openSettings");
+        ok("clicking denied/limited rows or open-settings button sends DEVICE openSettings {}",
+          settingsCalls.length === 3 && settingsCalls.every((c) => JSON.stringify(c.body) === "{}"),
+          JSON.stringify(settingsCalls));
+
+        // 5. Calling window.zeroideResume() while open re-queries DEVICE permissions and updates badges live.
+        await page.evaluate(() => window.zeroideResume());
+        const permCalls2 = await deviceCalls(sent, "permissions");
+        await answer("permissions", 200, { permissions: afterResume });
+        ok("window.zeroideResume() refreshes DEVICE permissions and updates badges live while sheet stays open",
+          permCalls2.length === 2 && JSON.stringify(permCalls2[1].body) === "{}" &&
+          (await sheet.locator('[data-os-perm="location"]').getAttribute("data-os-perm-status")) === "granted" &&
+          (await sheet.locator('[data-os-perm="location"] .work-setting-state').innerText()).trim() === "허용됨" &&
+          (await summaryEl.innerText()).trim() === "허용됨 7/9",
+          JSON.stringify({ permCalls2, summary: await summaryEl.innerText() }));
+
+        // 6. Zero setAutomation calls were sent from any OS permissions flow.
+        ok("OS permissions management never sends setAutomation",
+          (await setAutomationCalls(sent)).length === 0, JSON.stringify(await setAutomationCalls(sent)));
+
+        await page.keyboard.press("Escape");
+        await sheet.waitFor({ state: "detached" });
+
+        // 7. Signed-in access() embeds OS permissions with zero DEVICE permissions until [data-os-perm-request-all] or <details> is used.
+        await page.clock.runFor(5000);
+        await answer("/api/panes", 200, {
+          ...instructList(NOW + 5000, [running(12)], { canAnswer: true }),
+          workVersion: 2, mobileAccess: false, assistant: signedDirect,
+        });
+        await page.locator('.work-nav button[data-tab="assistant"]').click();
+        await answer(endpoint, 200, { ...signedDirect, page: quiet() });
+        const beforeAccess = (await deviceCalls(sent, "permissions")).length;
+        await page.locator(`.work-chat-head button[aria-label="${await said(page, "device.settings")}"]`).click();
+        const afterAccessOpen = (await deviceCalls(sent, "permissions")).length;
+        const noNestedBtn = (await sheet.locator("[data-os-permissions-open]").count()) === 0;
+        const accessDetailsClosed = !(await detailsEl.evaluate((el) => el.open));
+        await requestAllBtn.click();
+        const reqDirectAll = await deviceCalls(sent, "requestPermissions");
+        await answer("requestPermissions", 200, { permissions: afterAll });
+        const summaryDirect = (await summaryEl.innerText()).trim();
+        await page.evaluate(() => window.zeroideResume());
+        const afterDirectResume = await deviceCalls(sent, "permissions");
+        await answer("permissions", 200, { permissions: afterResume });
+        ok("signed-in access() embeds OS permissions cleanly without nested sheet, queries zero permissions on open, updates summary on requestAll, and refreshes on resume",
+          noNestedBtn && accessDetailsClosed &&
+          afterAccessOpen === beforeAccess &&
+          reqDirectAll.length === 3 && JSON.stringify(reqDirectAll[2].body) === "{}" &&
+          summaryDirect === "허용됨 6/9" &&
+          afterDirectResume.length === beforeAccess + 1 &&
+          (await summaryEl.innerText()).trim() === "허용됨 7/9" &&
+          (await setAutomationCalls(sent)).length === 0 && !phone.faults.length,
+          JSON.stringify({ noNestedBtn, accessDetailsClosed, beforeAccess, afterAccessOpen, reqDirectAll, summaryDirect, afterDirectResume, faults: phone.faults }));
+      } finally { await phone.close(); }
+    });
+
+    await scene(ok, "dedicated Tools & Connections hub, image paste, MCP/Email UI, IDE switch banner, and 5-locale 320px layout", async () => {
+      const endpoint = "/api/assistant";
+      const actions = async (sent, name) => (await sent()).filter((m) => m.path === endpoint && m.body?.action === name);
+      const deviceCalls = async (sent, path) => (await sent()).filter((m) => m.method === "DEVICE" && m.path === path);
+
+      // 1. Five-locale i18n coverage for all new keys.
+      {
+        const phone = await appPhone(browser, { bundle, viewport: { width: 320, height: 640 }, locale: "ko-KR" });
+        try {
+          const i18nOk = await phone.page.evaluate(() => {
+            const keys = [
+              "tool.name.email_list", "tool.name.email_read", "tool.allowAlways",
+              "device.osPermissionsDetails",
+              "assistant.pasteImage", "assistant.noClipboardImage",
+              "assistant.ideToolsNote", "assistant.switchToPhone",
+              "hub.title", "hub.sub", "hub.tabMcp", "hub.tabEmail", "hub.tabApps",
+              "hub.mcpEmpty", "hub.mcpAdd", "hub.mcpName", "hub.mcpUrl", "hub.mcpAuth", "hub.mcpLanHttp",
+              "hub.mcpSave", "hub.mcpRefresh", "hub.mcpDelete", "hub.mcpToolsCount",
+              "hub.mcpErrInvalidUrl", "hub.mcpErrLanConsent", "hub.mcpErrAuthHttps", "hub.mcpErrConnect",
+              "hub.emailPresets", "hub.emailPresetCustom", "hub.emailAddress", "hub.emailPassword",
+              "hub.emailHost", "hub.emailPort", "hub.emailConnect", "hub.emailDisconnect", "hub.emailInbox",
+              "hub.emailConnectedNote", "hub.emailHint", "hub.emailErrInvalid", "hub.emailErrAuth",
+              "hub.emailErrConnect", "hub.emailEmpty", "hub.emailBack",
+            ];
+            const langs = ["ko", "en", "ja", "zh", "es"];
+            const missing = [];
+            for (const lang of langs) {
+              for (const k of keys) {
+                const v = self.PHONE_I18N.CATALOG[lang]?.[k];
+                if (typeof v !== "string" || !v.trim()) missing.push(`${lang}:${k}`);
+              }
+            }
+            return missing;
+          });
+          ok("all 5 locales define every new hub, email, MCP, pasteImage, and IDE switch translation",
+            i18nOk.length === 0, JSON.stringify(i18nOk));
+        } finally { await phone.close(); }
+      }
+
+      // 2. Composer paste, native pasteImage, IDE switch cue, and full Hub flows (MCP + IMAP + Tools + Apps).
+      const directAssistant = {
+        direct: true,
+        providers: [
+          { id: "ide:claude", name: "Claude" },
+          { id: "direct:claude", name: "Claude" },
+        ],
+        key: "hub-k1",
+        scope: "hub-s1",
+        agent: "direct:claude",
+        voice: null,
+        inCall: false,
+        hasCall: false,
+        automation: true,
+        mcpCount: 1,
+        imapEmail: "dev@example.com",
+        tools: [
+          {
+            group: "comms",
+            tools: [
+              mobileRow("comms", "email_list", 1, true, true, "tool.name.email_list"),
+              mobileRow("comms", "email_read", 1, true, true, "tool.name.email_read"),
+            ],
+          },
+        ],
+      };
+      const ideAssistant = {
+        direct: false,
+        pairedIde: true,
+        providers: [
+          { id: "ide:claude", name: "Claude" },
+          { id: "direct:claude", name: "Claude" },
+        ],
+        key: "hub-ide-1",
+        scope: "hub-ide-s1",
+        agent: "ide:claude",
+        voice: null,
+        inCall: false,
+        hasCall: false,
+      };
+      const phone = await appPhone(browser, { bundle, viewport: { width: 320, height: 640 }, locale: "ko-KR", colorScheme: "dark" });
+      const { page, answer, sent } = phone;
+      const sheet = page.locator("dialog.work-sheet[open]");
+      const editor = page.locator(".work-private .work-editor .work-entry");
+      try {
+        await answer("/api/status", 200, { name: "desk", appProtocol: 1 });
+        await answer("/api/panes", 200, {
+          ...instructList(NOW, [running(12)], { canAnswer: true }),
+          workVersion: 2,
+          mobileAccess: true,
+          assistant: ideAssistant,
+        });
+
+        // 2a. Paired IDE inline switch banner + 1-tap switch to direct:claude.
+        await page.locator('.work-nav button[data-tab="assistant"]').click();
+        await answer(endpoint, 200, { ...ideAssistant, page: quiet() });
+        const hintVisible = await page.locator("[data-ide-phone-hint]").isVisible();
+        const switchBtn = page.locator("[data-switch-phone]");
+        const switchSmall = await smallControls(page);
+        await switchBtn.click();
+        const selectCalls = await actions(sent, "select");
+        await answer(endpoint, 200, directAssistant);
+        await answer("/api/panes", 200, {
+          ...instructList(NOW, [running(12)], { canAnswer: true }),
+          workVersion: 2,
+          mobileAccess: true,
+          assistant: directAssistant,
+        });
+        ok("paired IDE shows inline switch banner and 1-tap [data-switch-phone] switches to direct:claude",
+          hintVisible && switchSmall.length === 0 &&
+          selectCalls.length === 1 && selectCalls[0].body.agent === "direct:claude" &&
+          (await page.locator("[data-ide-phone-hint]").isHidden()) &&
+          (await page.locator('[data-open-hub]').getAttribute("data-hub-active")) === "true",
+          JSON.stringify({ hintVisible, switchSmall, selectCalls }));
+
+        // 2b. Composer paste: plain text triggers zero DEVICE calls; synthetic PNG File attaches photo preview.
+        const beforeTextPaste = (await deviceCalls(sent, "pasteImage")).length;
+        await editor.evaluate((el) => {
+          const dt = new DataTransfer();
+          dt.setData("text/plain", "텍스트만 붙여넣기");
+          const ev = new ClipboardEvent("paste", { clipboardData: dt, bubbles: true, cancelable: true });
+          el.dispatchEvent(ev);
+        });
+        const afterTextPaste = (await deviceCalls(sent, "pasteImage")).length;
+
+        await editor.evaluate(async (el) => {
+          const c = document.createElement("canvas");
+          c.width = 40;
+          c.height = 20;
+          c.getContext("2d").fillRect(0, 0, 40, 20);
+          const blob = await new Promise((r) => c.toBlob(r, "image/png"));
+          const file = new File([blob], "clip.png", { type: "image/png" });
+          const dt = new DataTransfer();
+          dt.items.add(file);
+          const ev = new ClipboardEvent("paste", { clipboardData: dt, bubbles: true, cancelable: true });
+          el.dispatchEvent(ev);
+        });
+        await page.locator(".work-private .work-attachment img").waitFor({ state: "visible" });
+        const pastedSrc = await page.locator(".work-private .work-attachment img").getAttribute("src");
+        await page.locator(".work-private .work-attachment button").click();
+        ok("composer plain-text paste emits zero DEVICE calls and synthetic image ClipboardEvent attaches JPEG preview",
+          beforeTextPaste === afterTextPaste &&
+          typeof pastedSrc === "string" && pastedSrc.startsWith("data:image/jpeg;base64,") &&
+          (await page.locator(".work-private .work-attachment img").count()) === 0,
+          JSON.stringify({ beforeTextPaste, afterTextPaste, pastedSrc: pastedSrc?.slice(0, 32) }));
+
+        // 2c. Native clipboard image paste via + -> 복사한 이미지 붙여넣기 (204 then 200).
+        await page.locator(".work-private .work-editor .work-icon").first().click();
+        await sheet.locator(".work-choice").filter({ hasText: await said(page, "assistant.pasteImage") }).click();
+        await sheet.waitFor({ state: "detached" });
+        const pasteCalls1 = await deviceCalls(sent, "pasteImage");
+        await answer("pasteImage", 204, null);
+        const noClipText = (await page.locator('.work-private > p[role="status"]').innerText()).trim();
+
+        await page.locator(".work-private .work-editor .work-icon").first().click();
+        await sheet.locator(".work-choice").filter({ hasText: await said(page, "assistant.pasteImage") }).click();
+        await sheet.waitFor({ state: "detached" });
+        await answer("pasteImage", 200, { photo: "/9j/AAAA" });
+        const attachedNative = await page.locator(".work-private .work-attachment img").getAttribute("src");
+        await page.locator(".work-private .work-attachment button").click();
+        ok("native clipboard paste sends DEVICE pasteImage {}, handles 204 notice, and attaches JPEG on 200",
+          pasteCalls1.length === 1 && JSON.stringify(pasteCalls1[0].body) === "{}" &&
+          noClipText === await said(page, "assistant.noClipboardImage") &&
+          attachedNative === "data:image/jpeg;base64,/9j/AAAA",
+          JSON.stringify({ pasteCalls1, noClipText, attachedNative }));
+
+        // 2d. Open Tools & Connections hub from header [data-open-hub]: 4 tabs (mcp, skills, miniapps, email), defaults to mcp, zero DEVICE calls.
+        const beforeHubOpen = (await deviceCalls(sent, "permissions")).length;
+        await page.locator("[data-open-hub]").click();
+        await sheet.locator('[data-hub="true"]').waitFor({ state: "visible" });
+        const hubTabIds = await sheet.locator("[data-hub-tab]").evaluateAll((els) => els.map((el) => el.dataset.hubTab));
+        const mcpSelected = await sheet.locator('[data-hub-tab="mcp"]').getAttribute("aria-selected");
+        const afterHubOpen = (await deviceCalls(sent, "permissions")).length;
+        ok("opening hub from header shows 4 hub tabs defaulting to mcp with zero automatic DEVICE calls",
+          afterHubOpen === beforeHubOpen &&
+          JSON.stringify(hubTabIds) === '["mcp","skills","miniapps","email"]' &&
+          mcpSelected === "true",
+          JSON.stringify({ beforeHubOpen, afterHubOpen, hubTabIds, mcpSelected }));
+
+        // 2e. MCP tab: mcpList -> mcpSave error (mcp-lan-consent) -> mcpSave success -> mcpToggle -> mcpRefresh -> mcpDelete.
+        await answer(endpoint, 200, { servers: [] });
+        const emptyMcpText = (await sheet.locator("[data-mcp-empty]").innerText()).trim();
+        await sheet.locator('[data-mcp-action="openAdd"]').click();
+        await sheet.locator('[data-mcp-field="name"]').fill("LAN Test");
+        await sheet.locator('[data-mcp-field="url"]').fill("http://192.0.2.10:8080/mcp");
+        await sheet.locator('[data-mcp-action="save"]').click();
+        await answer(endpoint, 400, { error: "mcp-lan-consent" });
+        const lanConsentErr = (await sheet.locator("[data-mcp-error]").innerText()).trim();
+
+        await sheet.locator('[data-mcp-field="name"]').fill("Example MCP");
+        await sheet.locator('[data-mcp-field="url"]').fill("https://mcp.example.com/mcp");
+        await sheet.locator('[data-mcp-action="save"]').click();
+        const savedSrv = {
+          id: "mcp-1",
+          name: "Example MCP",
+          url: "https://mcp.example.com/mcp",
+          enabled: true,
+          tools: ["search_docs", "fetch_note"],
+        };
+        await answer(endpoint, 200, { servers: [savedSrv] });
+        const countPill = (await sheet.locator('[data-mcp-server="mcp-1"] [data-mcp-count]').innerText()).trim();
+
+        await sheet.locator('[data-mcp-action="toggle"][data-mcp-id="mcp-1"]').click();
+        await answer(endpoint, 200, { servers: [{ ...savedSrv, enabled: false }] });
+        const toggledChecked = await sheet.locator('[data-mcp-action="toggle"][data-mcp-id="mcp-1"]').getAttribute("aria-checked");
+
+        await sheet.locator('[data-mcp-action="refresh"][data-mcp-id="mcp-1"]').click();
+        await answer(endpoint, 200, { servers: [{ ...savedSrv, enabled: false, tools: ["search_docs", "fetch_note", "run_query"] }] });
+        const refreshedCount = (await sheet.locator('[data-mcp-server="mcp-1"] [data-mcp-count]').innerText()).trim();
+
+        const mcpFit320 = await page.evaluate(() => {
+          const dialog = document.querySelector("dialog.work-sheet[open]");
+          return {
+            wide: document.scrollingElement.scrollWidth,
+            dialogOverflow: dialog.scrollWidth - dialog.clientWidth,
+          };
+        });
+        const mcpSmall = await smallControls(page);
+
+        await sheet.locator('[data-mcp-action="delete"][data-mcp-id="mcp-1"]').click();
+        await answer(endpoint, 200, { servers: [] });
+        const afterDeleteCount = await sheet.locator("[data-mcp-server]").count();
+        ok("MCP tab handles empty state, mcp-lan-consent, save, toggle, refresh, delete, and 320px fit cleanly",
+          emptyMcpText === await said(page, "hub.mcpEmpty") &&
+          lanConsentErr === await said(page, "hub.mcpErrLanConsent") &&
+          countPill === "도구 2개" &&
+          toggledChecked === "false" &&
+          refreshedCount === "도구 3개" &&
+          afterDeleteCount === 0 &&
+          mcpFit320.wide <= 320 && mcpFit320.dialogOverflow <= 0 && mcpSmall.length === 0,
+          JSON.stringify({ emptyMcpText, lanConsentErr, countPill, toggledChecked, refreshedCount, afterDeleteCount, mcpFit320, mcpSmall }));
+
+        // 2f. Email tab: imapStatus -> preset gmail auto-domain & space strip -> imapConnect -> imapInbox -> imapRead -> addToDraft -> reopen -> imapDisconnect.
+        await sheet.locator('[data-hub-tab="email"]').click();
+        await answer(endpoint, 200, { connected: false });
+        await sheet.locator('[data-email-preset="gmail"]').click();
+        const suffixShownForId = await sheet.locator('[data-email-suffix="gmail.com"]').isVisible();
+        const helpVisible = await sheet.locator('[data-email-help="gmail"]').isVisible();
+        await sheet.locator('[data-email-field="address"]').fill("dev@example.com");
+        const suffixHiddenForFull = await sheet.locator('[data-email-suffix="gmail.com"]').isHidden();
+        await sheet.locator('[data-email-field="address"]').fill("dev");
+        const suffixRestored = await sheet.locator('[data-email-suffix="gmail.com"]').isVisible();
+        await sheet.locator('[data-email-field="password"]').fill("abcd efgh ijkl mnop");
+        const passTypeBefore = await sheet.locator('[data-email-field="password"]').getAttribute("type");
+        await sheet.locator('[data-email-toggle-pass="true"]').click();
+        const passTypeAfter = await sheet.locator('[data-email-field="password"]').getAttribute("type");
+        await sheet.locator('[data-email-toggle-pass="true"]').click();
+        await sheet.locator('[data-email-action="connect"]').click();
+        const imapConnectCalls = await actions(sent, "imapConnect");
+        const lastConnect = imapConnectCalls[imapConnectCalls.length - 1]?.body || {};
+        const expectedGmail = ["dev", "gmail.com"].join("@");
+        ok("email preset auto-completes @gmail.com, strips app-password spaces, and toggles password visibility",
+          suffixShownForId && helpVisible && suffixHiddenForFull && suffixRestored &&
+          passTypeBefore === "password" && passTypeAfter === "text" &&
+          lastConnect.email === expectedGmail && lastConnect.password === "abcdefghijklmnop",
+          JSON.stringify({ suffixShownForId, helpVisible, suffixHiddenForFull, suffixRestored, passTypeBefore, passTypeAfter, lastConnect }));
+        await answer(endpoint, 200, { connected: true, email: expectedGmail, host: "imap.gmail.com", port: 993 });
+        const connectedText = await sheet.locator("[data-email-connected]").innerText();
+
+        await sheet.locator('[data-email-action="inbox"]').click();
+        await answer(endpoint, 200, {
+          messages: [{ uid: "101", from: "alice@example.com", subject: "Weekly Update", date: "10:00" }],
+        });
+        await sheet.locator('[data-email-msg-id="101"]').click();
+        const readCalls = await actions(sent, "imapRead");
+        await answer(endpoint, 200, { text: "Project milestone completed." });
+        const previewBody = (await sheet.locator('[data-email-preview="text"]').innerText()).trim();
+
+        const sendsBeforeDraft = (await actions(sent, "send")).length;
+        await sheet.locator('[data-email-action="addToDraft"]').click();
+        await sheet.waitFor({ state: "detached" });
+        const draftValue = await editor.inputValue();
+        const sendsAfterDraft = (await actions(sent, "send")).length;
+
+        // Reopen from Settings [data-setting="connections-hub"] (opens on mcp default) and disconnect email.
+        await page.locator('.work-nav button[data-tab="settings"]').click();
+        await page.locator('.work-setting[data-setting="connections-hub"]').click();
+        await sheet.locator('[data-hub="true"]').waitFor({ state: "visible" });
+        await answer(endpoint, 200, { servers: [] });
+        await sheet.locator('[data-hub-tab="email"]').click();
+        await answer(endpoint, 200, { connected: true, email: "dev@example.com", host: "imap.gmail.com", port: 993 });
+        await sheet.locator('[data-email-action="disconnect"]').click();
+        await answer(endpoint, 200, { connected: false });
+        const backToForm = await sheet.locator('[data-email-form="true"]').isVisible();
+        await sheet.locator('[data-hub-tab="mcp"]').click();
+        await sheet.locator('[data-hub-action="pasteImage"]').click();
+        await answer("pasteImage", 204, null);
+        const hubNoClip = (await sheet.locator('[data-hub-apps-status="true"]').innerText()).trim();
+        await page.keyboard.press("Escape");
+        await page.clock.runFor(400);
+        await sheet.waitFor({ state: "detached" });
+
+        ok("Email tab connects via preset, reads inbox/message, inserts draft without auto-sending, opens from Settings, and disconnects",
+          connectedText.includes(expectedGmail) &&
+          readCalls.at(-1)?.body?.uid === "101" &&
+          previewBody === "Project milestone completed." &&
+          draftValue.includes("Weekly Update") && draftValue.includes("Project milestone completed.") &&
+          sendsBeforeDraft === sendsAfterDraft &&
+          backToForm && hubNoClip === await said(page, "assistant.noClipboardImage") && !phone.faults.length,
+          JSON.stringify({ connectedText, previewBody, draftValue, sendsBeforeDraft, sendsAfterDraft, backToForm, hubNoClip, faults: phone.faults }));
+
+        // 2g. Assistant pendingAction with allowAlways: true renders [data-allow-always="true"] and sends mode: "always" on click,
+        // while default confirm button omits mode.
+        await page.locator('.work-nav button[data-tab="assistant"]').click();
+        await answer(endpoint, 200, {
+          ...directAssistant,
+          page: {
+            next: 1,
+            events: [{ role: "user", text: "파일 확인" }],
+            status: "asking",
+            skipped: false,
+            live: "",
+            pendingAction: {
+              actionId: "aa-1",
+              tool: "shell",
+              label: "tool.name.email_list",
+              target: "inbox",
+              allowAlways: true,
+            },
+          },
+        });
+        const allowAlwaysBtn = page.locator('[data-role="ask"] [data-allow-always="true"]');
+        const allowAlwaysText = (await allowAlwaysBtn.innerText()).trim();
+        const askOverflow = await sideways(page);
+        const askSmall = await smallControls(page);
+        await allowAlwaysBtn.click();
+        const confirmAlways = (await actions(sent, "confirmTool")).at(-1)?.body;
+        await answer(endpoint, 200, directAssistant);
+        await answer(endpoint, 200, {
+          ...directAssistant,
+          page: {
+            next: 2,
+            events: [],
+            status: "asking",
+            skipped: false,
+            live: "",
+            pendingAction: {
+              actionId: "aa-2",
+              tool: "shell",
+              label: "tool.name.email_read",
+              target: "101",
+              allowAlways: true,
+            },
+          },
+        });
+        await page.locator('[data-role="ask"] .work-primary').click();
+        const confirmDefault = (await actions(sent, "confirmTool")).at(-1)?.body;
+        await answer(endpoint, 200, directAssistant);
+        await answer(endpoint, 200, { ...directAssistant, page: quiet(2) });
+        ok("pendingAction with allowAlways renders [data-allow-always=\"true\"], sends mode=\"always\", and keeps default confirm without mode",
+          allowAlwaysText === await said(page, "tool.allowAlways") &&
+          !askOverflow && askSmall.length === 0 &&
+          confirmAlways?.actionId === "aa-1" && confirmAlways?.mode === "always" &&
+          confirmDefault?.actionId === "aa-2" && !("mode" in (confirmDefault ?? {})) &&
+          !phone.faults.length,
+          JSON.stringify({ allowAlwaysText, askOverflow, askSmall, confirmAlways, confirmDefault, faults: phone.faults }));
+      } finally { await phone.close(); }
+    });
+
+    await scene(ok, "clarify tap-choice cards, /skill quick-pick bar, and 5-locale Hermes tool labels", async () => {
+      const endpoint = "/api/assistant";
+      const actions = async (sent, name) => (await sent()).filter((m) => m.path === endpoint && m.body?.action === name);
+
+      // 1. All 12 new tool.name.* keys + tool.clarifyTitle + assistant.skillsHint exist in all 5 locales.
+      {
+        const phone = await appPhone(browser, { bundle, viewport: { width: 320, height: 640 }, locale: "ko-KR" });
+        try {
+          const i18nMissing = await phone.page.evaluate(() => {
+            const keys = [
+              "tool.name.web_fetch", "tool.name.memory_patch", "tool.name.session_search",
+              "tool.name.skill_list", "tool.name.skill_read", "tool.name.skill_save", "tool.name.skill_delete",
+              "tool.name.routine_schedule", "tool.name.routine_list", "tool.name.routine_delete",
+              "tool.name.reminder_complete", "tool.name.clarify",
+              "tool.clarifyTitle", "assistant.skillsHint",
+            ];
+            const langs = ["ko", "en", "ja", "zh", "es"];
+            const missing = [];
+            for (const lang of langs) {
+              for (const k of keys) {
+                const v = self.PHONE_I18N.CATALOG[lang]?.[k];
+                if (typeof v !== "string" || !v.trim()) missing.push(`${lang}:${k}`);
+              }
+            }
+            return missing;
+          });
+          ok("all 5 locales define all 12 new tool names, tool.clarifyTitle, and assistant.skillsHint",
+            i18nMissing.length === 0, JSON.stringify(i18nMissing));
+        } finally { await phone.close(); }
+      }
+
+      // 2. Clarify tap-choice card & /skill quick-pick bar at 320px width (dark & light themes).
+      const directWithSkills = {
+        direct: true,
+        providers: [{ id: "direct:claude", name: "Claude" }],
+        key: "clarify-k1",
+        scope: "clarify-s1",
+        agent: "direct:claude",
+        voice: null,
+        inCall: false,
+        hasCall: false,
+        automation: true,
+        skills: [
+          { slug: "morning", name: "아침 브리핑", trigger: "일정과 뉴스 요약" },
+          { slug: "travel", name: "출장 준비", trigger: "항공과 체크리스트" },
+        ],
+      };
+      const phone = await appPhone(browser, { bundle, viewport: { width: 320, height: 640 }, locale: "ko-KR", colorScheme: "dark" });
+      const { page, answer, sent } = phone;
+      const editor = page.locator(".work-private .work-editor .work-entry");
+      try {
+        await answer("/api/status", 200, { name: "desk", appProtocol: 1 });
+        await answer("/api/panes", 200, {
+          ...instructList(NOW, [running(12)], { canAnswer: true }),
+          workVersion: 2,
+          mobileAccess: true,
+          assistant: directWithSkills,
+        });
+
+        await page.locator('.work-nav button[data-tab="assistant"]').click();
+        await answer(endpoint, 200, {
+          ...directWithSkills,
+          page: {
+            next: 1,
+            events: [{ role: "user", text: "내일 회의 잡아 줘" }],
+            status: "asking",
+            skipped: false,
+            live: "",
+            pendingAction: {
+              actionId: "cl-1",
+              tool: "clarify",
+              kind: "clarify",
+              target: "어느 시간대로 잡을까요?",
+              ask: "tool.clarifyTitle",
+              options: ["오전 9시", "오후 2시", "저녁 7시"],
+            },
+          },
+        });
+
+        const optionBtns = page.locator("[data-clarify-option]");
+        const optionCount = await optionBtns.count();
+        const optionBoxes = await optionBtns.evaluateAll((els) => els.map((el) => ({
+          opt: el.dataset.clarifyOption,
+          height: el.getBoundingClientRect().height,
+          width: el.getBoundingClientRect().width,
+        })));
+        const clarifyTitle = (await page.locator('[data-role="ask"] .work-sub').first().innerText()).trim();
+        const clarifyTarget = (await page.locator('[data-role="ask"] p strong').innerText()).trim();
+        const clarifyOverflowDark = await sideways(page);
+        const clarifySmallDark = await smallControls(page);
+        await page.emulateMedia({ colorScheme: "light" });
+        const clarifyOverflowLight = await sideways(page);
+        const clarifySmallLight = await smallControls(page);
+        await page.emulateMedia({ colorScheme: "dark" });
+
+        await page.locator('[data-clarify-option="오후 2시"]').click();
+        const clarifyChoice = (await actions(sent, "confirmTool")).at(-1)?.body;
+        await answer(endpoint, 200, directWithSkills);
+
+        ok("clarify card renders 3 tap options >= 44px high at 320px in dark/light and sends choice on tap",
+          optionCount === 3 &&
+          optionBoxes.every((b) => b.height >= 44 && b.width >= 44) &&
+          clarifyTitle === await said(page, "tool.clarifyTitle") &&
+          clarifyTarget === "어느 시간대로 잡을까요?" &&
+          !clarifyOverflowDark && clarifySmallDark.length === 0 &&
+          !clarifyOverflowLight && clarifySmallLight.length === 0 &&
+          clarifyChoice?.action === "confirmTool" && clarifyChoice?.key === "clarify-k1" &&
+          clarifyChoice?.actionId === "cl-1" && clarifyChoice?.choice === "오후 2시",
+          JSON.stringify({ optionCount, optionBoxes, clarifyTitle, clarifyTarget, clarifyOverflowDark, clarifySmallDark, clarifyOverflowLight, clarifySmallLight, clarifyChoice }));
+
+        // Cancel on clarify card sends cancelTool without choice.
+        await answer(endpoint, 200, {
+          ...directWithSkills,
+          page: {
+            next: 2,
+            events: [],
+            status: "asking",
+            skipped: false,
+            live: "",
+            pendingAction: {
+              actionId: "cl-2",
+              tool: "clarify",
+              kind: "clarify",
+              target: "어떤 형식으로 정리할까요?",
+              ask: "tool.clarifyTitle",
+              options: ["요약", "전체"],
+            },
+          },
+        });
+        await page.locator('[data-role="ask"] .work-ask-actions button').click();
+        const clarifyCancel = (await actions(sent, "cancelTool")).at(-1)?.body;
+        await answer(endpoint, 200, directWithSkills);
+        await answer(endpoint, 200, { ...directWithSkills, page: quiet(2) });
+        ok("clarify card cancel button posts cancelTool without choice",
+          clarifyCancel?.action === "cancelTool" && clarifyCancel?.actionId === "cl-2" && !("choice" in (clarifyCancel ?? {})),
+          JSON.stringify(clarifyCancel));
+
+        // 3. /skill quick-pick bar: filter by slug & trigger, Escape dismisses, tap fills without sending, clearing hides.
+        const sendsBeforeSkill = (await actions(sent, "send")).length;
+        await editor.fill("/m");
+        const morningChip = page.locator('[data-skill-chip="morning"]');
+        const travelChip = page.locator('[data-skill-chip="travel"]');
+        await morningChip.waitFor({ state: "visible" });
+        const morningText = (await morningChip.innerText()).trim();
+        const travelVisibleOnM = await travelChip.isVisible();
+        const skillOverflowDark = await sideways(page);
+        const skillSmallDark = await smallControls(page);
+        await page.emulateMedia({ colorScheme: "light" });
+        const skillOverflowLight = await sideways(page);
+        const skillSmallLight = await smallControls(page);
+        await page.emulateMedia({ colorScheme: "dark" });
+
+        await morningChip.click();
+        const afterTapValue = await editor.inputValue();
+        const barHiddenAfterTap = await page.locator(".work-skill-bar").isHidden();
+        const sendsAfterTap = (await actions(sent, "send")).length;
+
+        // Filter by trigger keyword ("항공") and verify Escape hides, clearing hides.
+        await editor.fill("/항공");
+        await travelChip.waitFor({ state: "visible" });
+        const morningVisibleOnTrigger = await morningChip.isVisible();
+        await editor.press("Escape");
+        const barHiddenOnEscape = await page.locator(".work-skill-bar").isHidden();
+        await editor.fill("/t");
+        await travelChip.waitFor({ state: "visible" });
+        await editor.fill("");
+        const barHiddenOnClear = await page.locator(".work-skill-bar").isHidden();
+
+        ok("/skill bar filters by slug and trigger, fits 320px, fills '/morning ' without sending, and hides on Escape or clear",
+          morningText === "/morning · 아침 브리핑" &&
+          !travelVisibleOnM &&
+          !skillOverflowDark && skillSmallDark.length === 0 &&
+          !skillOverflowLight && skillSmallLight.length === 0 &&
+          afterTapValue === "/morning " &&
+          barHiddenAfterTap &&
+          sendsAfterTap === sendsBeforeSkill &&
+          !morningVisibleOnTrigger &&
+          barHiddenOnEscape &&
+          barHiddenOnClear &&
+          !phone.faults.length,
+          JSON.stringify({
+            morningText, travelVisibleOnM, skillOverflowDark, skillSmallDark, skillOverflowLight, skillSmallLight,
+            afterTapValue, barHiddenAfterTap, sendsBeforeSkill, sendsAfterTap, morningVisibleOnTrigger,
+            barHiddenOnEscape, barHiddenOnClear, faults: phone.faults,
+          }));
+      } finally { await phone.close(); }
+    });
+
+    await scene(ok, "hands-free liveVoice sends voiceTurn, supports barge-in and stop phrases, and defines 5-locale tool labels", async () => {
+      const endpoint = "/api/assistant";
+      const actions = async (sent, name) => (await sent()).filter((m) => m.path === endpoint && m.body?.action === name);
+      const devices = async (sent, path) => (await sent()).filter((m) => m.method === "DEVICE" && m.path === path);
+
+      // 1. All 4 new tool.name.* keys + assistant.bargeIn + assistant.liveReady exist in all 5 locales.
+      {
+        const phone = await appPhone(browser, { bundle, viewport: { width: 320, height: 640 }, locale: "ko-KR" });
+        try {
+          const i18nMissing = await phone.page.evaluate(() => {
+            const keys = [
+              "tool.name.execute_js", "tool.name.mcp_registry_search",
+              "tool.name.mcp_manage", "tool.name.delegate_to_pc",
+              "assistant.bargeIn", "assistant.liveReady",
+            ];
+            const langs = ["ko", "en", "ja", "zh", "es"];
+            const missing = [];
+            for (const lang of langs) {
+              for (const k of keys) {
+                const v = self.PHONE_I18N.CATALOG[lang]?.[k];
+                if (typeof v !== "string" || !v.trim()) missing.push(`${lang}:${k}`);
+              }
+            }
+            return missing;
+          });
+          ok("all 5 locales define execute_js, mcp_registry_search, mcp_manage, delegate_to_pc, assistant.bargeIn, and assistant.liveReady",
+            i18nMissing.length === 0, JSON.stringify(i18nMissing));
+        } finally { await phone.close(); }
+      }
+
+      // 2. Direct liveVoice: voiceTurn: true send, barge-in while speaking, non-stop multi-word phrase, standalone stop phrase.
+      const directVoice = {
+        direct: true,
+        providers: [{ id: "direct:claude", name: "Claude" }],
+        key: "lv-k1",
+        scope: "lv-s1",
+        agent: "direct:claude",
+        voice: "test",
+        inCall: false,
+        hasCall: false,
+        automation: true,
+      };
+      const phone = await appPhone(browser, { bundle, busy: true, viewport: { width: 320, height: 640 }, locale: "ko-KR", colorScheme: "dark" });
+      const { page, answer, sent } = phone;
+      const talk = page.locator(".work-live-voice");
+      const barge = page.locator('[data-voice-barge="true"]');
+      const refused = () => page.evaluate(() => window.__refused);
+      try {
+        await answer("/api/status", 200, { name: "desk", appProtocol: 1 });
+        await answer("/api/panes", 200, {
+          ...instructList(NOW, [running(12)], { canAnswer: true }),
+          workVersion: 2,
+          mobileAccess: true,
+          assistant: directVoice,
+        });
+
+        await page.locator('.work-nav button[data-tab="assistant"]').click();
+        await answer(endpoint, 200, { ...directVoice, page: null });
+
+        await talk.click();
+        await page.waitForFunction(() => window.__sent.filter((m) => m.path === "listen").length === 1);
+        const liveReadyNote = (await page.locator('.work-private > p[role="status"]').innerText()).trim();
+        const bargeHiddenWhileListening = await barge.isHidden();
+
+        await answer("listen", 200, { text: "오늘 날씨 알려줘" });
+        await page.waitForFunction(() => window.__sent.filter((m) => m.path === "/api/assistant" && m.body?.action === "send").length === 1);
+        const send1 = (await actions(sent, "send"))[0]?.body;
+
+        await answer(endpoint, 200, { ...directVoice, key: "lv-k2" });
+        await answer(endpoint, 200, {
+          ...directVoice,
+          key: "lv-k2",
+          page: {
+            next: 1,
+            status: "idle",
+            skipped: false,
+            live: "",
+            events: [
+              { role: "user", text: "오늘 날씨 알려줘" },
+              { role: "assistant", text: "오늘은 맑고 선선합니다." },
+            ],
+          },
+        });
+
+        await barge.waitFor({ state: "visible" });
+        const bargeBoxDark = await barge.boundingBox();
+        const bargeOverflowDark = await sideways(page);
+        const bargeSmallDark = await smallControls(page);
+        await page.emulateMedia({ colorScheme: "light" });
+        const bargeOverflowLight = await sideways(page);
+        const bargeSmallLight = await smallControls(page);
+        await page.emulateMedia({ colorScheme: "dark" });
+
+        await barge.click();
+        await page.waitForFunction(() => window.__sent.filter((m) => m.method === "DEVICE" && m.path === "cancel").length === 1);
+        await answer("speak", 204, null);
+        await answer("cancel", 200, null);
+        await page.waitForFunction(() => window.__sent.filter((m) => m.path === "listen").length === 2);
+
+        const pressedAfterBarge = await talk.getAttribute("aria-pressed");
+        const bargeHiddenAfterBarge = await barge.isHidden();
+        const cancelCountAfterBarge = (await devices(sent, "cancel")).length;
+        const listenCountAfterBarge = (await devices(sent, "listen")).length;
+
+        // Multi-word sentence containing "멈춰" is NOT a standalone stop phrase and sends normally with voiceTurn: true.
+        await answer("listen", 200, { text: "멈춰 있지 말고 날씨 알려줘" });
+        await page.waitForFunction(() => window.__sent.filter((m) => m.path === "/api/assistant" && m.body?.action === "send").length === 2);
+        const send2 = (await actions(sent, "send"))[1]?.body;
+        await answer(endpoint, 200, { ...directVoice, key: "lv-k3" });
+        await answer(endpoint, 200, {
+          ...directVoice,
+          key: "lv-k3",
+          page: {
+            next: 2,
+            status: "idle",
+            skipped: false,
+            live: "",
+            events: [
+              { role: "user", text: "멈춰 있지 말고 날씨 알려줘" },
+              { role: "assistant", text: "내일도 맑겠습니다." },
+            ],
+          },
+        });
+        await answer("speak", 200, null);
+        await page.waitForFunction(() => window.__sent.filter((m) => m.path === "listen").length === 3);
+
+        // Standalone stop phrase "멈춰" stops liveVoice without sending to /api/assistant.
+        const sendsBeforeStop = (await actions(sent, "send")).length;
+        await answer("listen", 200, { text: "멈춰" });
+        await page.waitForFunction(() => document.querySelector(".work-live-voice")?.getAttribute("aria-pressed") === "false");
+        const sendsAfterStop = (await actions(sent, "send")).length;
+        const bargeHiddenAfterStop = await barge.isHidden();
+
+        ok("direct liveVoice sends voiceTurn: true, shows 320px-safe barge-in button that cancels speak and listens again, and stops cleanly on standalone stop phrase",
+          liveReadyNote === await said(page, "assistant.liveReady") &&
+          bargeHiddenWhileListening &&
+          send1?.action === "send" && send1?.text === "오늘 날씨 알려줘" && send1?.voiceTurn === true &&
+          (bargeBoxDark?.height ?? 0) >= 40 &&
+          !bargeOverflowDark && bargeSmallDark.length === 0 &&
+          !bargeOverflowLight && bargeSmallLight.length === 0 &&
+          pressedAfterBarge === "true" && bargeHiddenAfterBarge &&
+          cancelCountAfterBarge === 1 && listenCountAfterBarge === 2 &&
+          send2?.text === "멈춰 있지 말고 날씨 알려줘" && send2?.voiceTurn === true &&
+          sendsBeforeStop === 2 && sendsAfterStop === 2 &&
+          bargeHiddenAfterStop &&
+          (await refused()).length === 0 &&
+          !phone.faults.length,
+          JSON.stringify({
+            liveReadyNote, bargeHiddenWhileListening, send1, bargeBoxDark,
+            bargeOverflowDark, bargeSmallDark, bargeOverflowLight, bargeSmallLight,
+            pressedAfterBarge, bargeHiddenAfterBarge, cancelCountAfterBarge, listenCountAfterBarge,
+            send2, sendsBeforeStop, sendsAfterStop, bargeHiddenAfterStop,
+            refused: await refused(), faults: phone.faults,
+          }));
+      } finally { await phone.close(); }
+    });
+
+    await scene(ok, "Voice Settings sheet, access & liveVoice entry points, 320px fit, and 5-locale labels (incl. pc_workspaces & start_pc_task)", async () => {
+      const endpoint = "/api/assistant";
+      const deviceCalls = async (sent, path) => (await sent()).filter((m) => m.method === "DEVICE" && m.path === path);
+
+      // 1. Verify pc_workspaces, start_pc_task, and all voice.* keys exist in all 5 locales.
+      {
+        const phone = await appPhone(browser, { bundle, viewport: { width: 320, height: 640 }, locale: "ko-KR" });
+        try {
+          const i18nMissing = await phone.page.evaluate(() => {
+            const keys = [
+              "tool.name.pc_workspaces", "tool.name.start_pc_task",
+              "voice.settings", "voice.settingsShort", "voice.settingsSub",
+              "voice.defaultVoice", "voice.rate", "voice.pitch",
+              "voice.preview", "voice.previewSample", "voice.iosTip", "voice.empty",
+            ];
+            const langs = ["ko", "en", "ja", "zh", "es"];
+            const missing = [];
+            for (const lang of langs) {
+              for (const k of keys) {
+                const v = self.PHONE_I18N.CATALOG[lang]?.[k];
+                if (typeof v !== "string" || !v.trim()) missing.push(`${lang}:${k}`);
+              }
+            }
+            return missing;
+          });
+          ok("all 5 locales define pc_workspaces, start_pc_task, and all voice.* keys",
+            i18nMissing.length === 0, JSON.stringify(i18nMissing));
+
+          const neuralAndCuMissing = await phone.page.evaluate(() => {
+            const keys = [
+              "tool.name.phone_screen_read", "tool.name.phone_screen_launch",
+              "tool.name.phone_screen_act", "tool.name.phone_cu_stop",
+              "voice.engine", "voice.engineSystem", "voice.engineNeural",
+              "voice.neuralHint", "voice.neuralEmpty",
+              "hub.mobileCuTitle", "hub.mobileCuActive",
+            ];
+            const stale = ["tool.name.phone_cu_targets", "tool.name.phone_cu_run"];
+            const langs = ["ko", "en", "ja", "zh", "es"];
+            const missing = [];
+            for (const lang of langs) {
+              for (const k of keys) {
+                const v = self.PHONE_I18N.CATALOG[lang]?.[k];
+                if (typeof v !== "string" || !v.trim()) missing.push(`${lang}:${k}`);
+              }
+              for (const k of stale) {
+                if (k in (self.PHONE_I18N.CATALOG[lang] ?? {})) missing.push(`stale:${lang}:${k}`);
+              }
+            }
+            return missing;
+          });
+          ok("all 5 locales define phone_screen_* and phone_cu_stop tools, voice engine switcher, and hub.mobileCu* keys",
+            neuralAndCuMissing.length === 0, JSON.stringify(neuralAndCuMissing));
+        } finally { await phone.close(); }
+      }
+
+      // 2. Access sheet zero auto-calls, Voice Settings dropdown/sliders/save/preview, 320px fit, and liveVoice gear entry.
+      const directVoice = {
+        direct: true,
+        providers: [{ id: "direct:claude", name: "Claude" }],
+        key: "vs-k1",
+        scope: "vs-s1",
+        agent: "direct:claude",
+        voice: "test",
+        inCall: false,
+        hasCall: false,
+        automation: true,
+        tools: [],
+        memories: 0,
+        name: "",
+        nameMax: 32,
+        maxTextBytes: 16384,
+      };
+      const phone = await appPhone(browser, { bundle, busy: true, viewport: { width: 320, height: 640 }, locale: "ko-KR", colorScheme: "dark" });
+      const { page, answer, sent } = phone;
+      const sheet = page.locator("dialog.work-sheet[open]");
+      const liveGear = page.locator('[data-voice-settings-live="true"]');
+      const barge = page.locator('[data-voice-barge="true"]');
+      try {
+        await answer("/api/status", 200, { name: "desk", appProtocol: 1 });
+        await answer("/api/panes", 200, {
+          ...instructList(NOW, [running(12)], { canAnswer: true }),
+          workVersion: 2,
+          mobileAccess: true,
+          assistant: directVoice,
+        });
+
+        await page.locator('.work-nav button[data-tab="assistant"]').click();
+        await answer(endpoint, 200, { ...directVoice, page: quiet() });
+
+        const gearHiddenWhenIdle = await liveGear.isHidden();
+        ok("[data-voice-settings-live] stays hidden when liveVoice is inactive",
+          gearHiddenWhenIdle, JSON.stringify({ gearHiddenWhenIdle }));
+
+        // Open access() via header settings icon: zero DEVICE voiceSettings calls on open or automation toggle.
+        await page.locator(`.work-chat-head button[aria-label="${await said(page, "device.settings")}"]`).click();
+        const nonHapticOnAccess = (await sent()).filter((m) => m.method === "DEVICE" && m.path !== "haptic");
+        await sheet.getByRole("switch").click();
+        await answer(endpoint, 200, { ...directVoice, automation: false });
+        await answer("cancel", 200, null);
+        await page.clock.runFor(400);
+        await sheet.getByRole("switch").click();
+        await answer(endpoint, 200, { ...directVoice, automation: true });
+        const voiceCallsBeforeTap = await deviceCalls(sent, "voiceSettings");
+        const voiceRowVisible = await sheet.locator('[data-voice-settings-open="true"]').isVisible();
+        ok("opening 휴대폰 접근 관리 and toggling automation emit zero DEVICE voiceSettings calls",
+          nonHapticOnAccess.length === 0 && voiceCallsBeforeTap.length === 0 && voiceRowVisible,
+          JSON.stringify({ nonHapticOnAccess, voiceCallsBeforeTap, voiceRowVisible }));
+
+        // Click [data-voice-settings-open="true"] -> calls DEVICE voiceSettings {}.
+        await sheet.locator('[data-voice-settings-open="true"]').click();
+        await page.waitForFunction(() => window.__sent.filter((m) => m.method === "DEVICE" && m.path === "voiceSettings").length === 1);
+        const voiceReq1 = (await deviceCalls(sent, "voiceSettings"))[0];
+        await answer("voiceSettings", 200, {
+          voices: [
+            { name: "Yuna", locale: "ko-KR" },
+            { name: "Samantha", locale: "en-US" },
+          ],
+          neuralVoices: [
+            { name: "ko-KR-SunHiNeural", locale: "ko-KR" },
+            { name: "en-US-AriaNeural", locale: "en-US" },
+          ],
+          selected: { name: "Yuna", locale: "ko-KR", rate: 0.5, pitch: 1.0 },
+        });
+
+        const picker = sheet.locator("[data-voice-picker]");
+        const rateSlider = sheet.locator("[data-voice-rate]");
+        const pitchSlider = sheet.locator("[data-voice-pitch]");
+        const previewBtn = sheet.locator("[data-voice-preview]");
+        const rateReadoutInit = (await sheet.locator("[data-voice-rate-value]").innerText()).trim();
+        const pitchReadoutInit = (await sheet.locator("[data-voice-pitch-value]").innerText()).trim();
+        const optionValues = await picker.locator("option").evaluateAll((els) => els.map((o) => [o.value, o.textContent]));
+        const selectedInit = await picker.inputValue();
+
+        const dialogOverflowDark = await sheet.evaluate((el) => el.scrollWidth - el.clientWidth);
+        const pageOverflowDark = await sideways(page);
+        const smallDark = await smallControls(page);
+        await page.emulateMedia({ colorScheme: "light" });
+        const dialogOverflowLight = await sheet.evaluate((el) => el.scrollWidth - el.clientWidth);
+        const pageOverflowLight = await sideways(page);
+        const smallLight = await smallControls(page);
+        await page.emulateMedia({ colorScheme: "dark" });
+
+        // Change voice & rate -> auto-saves via DEVICE setVoiceSettings with exact { name, locale, rate, pitch }.
+        await picker.selectOption("Samantha||en-US");
+        await page.waitForFunction(() => window.__sent.filter((m) => m.method === "DEVICE" && m.path === "setVoiceSettings").length === 1);
+        const save1 = (await deviceCalls(sent, "setVoiceSettings"))[0]?.body;
+        await answer("setVoiceSettings", 200, {});
+
+        await rateSlider.evaluate((el) => {
+          el.value = "0.60";
+          el.dispatchEvent(new Event("input", { bubbles: true }));
+          el.dispatchEvent(new Event("change", { bubbles: true }));
+        });
+        await page.waitForFunction(() => window.__sent.filter((m) => m.method === "DEVICE" && m.path === "setVoiceSettings").length === 2);
+        const rateReadoutAfter = (await sheet.locator("[data-voice-rate-value]").innerText()).trim();
+        const save2 = (await deviceCalls(sent, "setVoiceSettings"))[1]?.body;
+        await answer("setVoiceSettings", 200, {});
+
+        // Click preview -> sends { name, locale, rate, pitch, preview }.
+        await previewBtn.click();
+        await page.waitForFunction(() => window.__sent.filter((m) => m.method === "DEVICE" && m.path === "setVoiceSettings").length === 3);
+        const previewSave = (await deviceCalls(sent, "setVoiceSettings"))[2]?.body;
+        await answer("setVoiceSettings", 200, {});
+
+        ok("Voice Settings sheet loads voices, fits 320px dark/light with zero overflow, auto-saves voice/rate, and sends preview text",
+          JSON.stringify(voiceReq1?.body) === "{}" &&
+          optionValues.length === 3 &&
+          optionValues[0][0] === "" &&
+          optionValues[1][0] === "Yuna||ko-KR" &&
+          optionValues[2][0] === "Samantha||en-US" &&
+          selectedInit === "Yuna||ko-KR" &&
+          rateReadoutInit === "1.00x" && pitchReadoutInit === "1.00" &&
+          dialogOverflowDark === 0 && !pageOverflowDark && smallDark.length === 0 &&
+          dialogOverflowLight === 0 && !pageOverflowLight && smallLight.length === 0 &&
+          save1?.engine === "system" &&
+          save1?.name === "Samantha" && save1?.locale === "en-US" && save1?.rate === 0.5 && save1?.pitch === 1 &&
+          !("preview" in (save1 ?? {})) &&
+          rateReadoutAfter === "1.20x" &&
+          save2?.engine === "system" &&
+          save2?.name === "Samantha" && save2?.locale === "en-US" && save2?.rate === 0.6 && save2?.pitch === 1 &&
+          previewSave?.engine === "system" &&
+          previewSave?.name === "Samantha" && previewSave?.locale === "en-US" &&
+          previewSave?.rate === 0.6 && previewSave?.pitch === 1 &&
+          previewSave?.preview === await said(page, "voice.previewSample"),
+          JSON.stringify({
+            voiceReq1, optionValues, selectedInit, rateReadoutInit, pitchReadoutInit,
+            dialogOverflowDark, pageOverflowDark, smallDark, dialogOverflowLight, pageOverflowLight, smallLight,
+            save1, rateReadoutAfter, save2, previewSave,
+          }));
+
+        // Switch [data-voice-engine="neural"] -> swaps picker to neuralVoices, updates hint, saves & previews cleanly at 320px.
+        const sysBtn = sheet.locator('[data-voice-engine="system"]');
+        const neuralBtn = sheet.locator('[data-voice-engine="neural"]');
+        const tipEl = sheet.locator("[data-voice-tip]");
+        const initSysPressed = await sysBtn.getAttribute("aria-pressed");
+        const initNeuralPressed = await neuralBtn.getAttribute("aria-pressed");
+        const initTipText = (await tipEl.innerText()).trim();
+        const engineHeights = await sheet.evaluate(() => [...document.querySelectorAll("[data-voice-engine]")].map((el) => el.getBoundingClientRect().height));
+
+        await neuralBtn.click();
+        await page.waitForFunction(() => window.__sent.filter((m) => m.method === "DEVICE" && m.path === "setVoiceSettings").length === 4);
+        const neuralSwitchSave = (await deviceCalls(sent, "setVoiceSettings"))[3]?.body;
+        await answer("setVoiceSettings", 200, {});
+
+        const neuralSysPressed = await sysBtn.getAttribute("aria-pressed");
+        const neuralBtnPressed = await neuralBtn.getAttribute("aria-pressed");
+        const neuralOptionValues = await picker.locator("option").evaluateAll((els) => els.map((o) => [o.value, o.textContent]));
+        const neuralSelected = await picker.inputValue();
+        const neuralTipText = (await tipEl.innerText()).trim();
+
+        const neuralOverflowDark = await sheet.evaluate((el) => el.scrollWidth - el.clientWidth);
+        const neuralPageOverflowDark = await sideways(page);
+        const neuralSmallDark = await smallControls(page);
+        await page.emulateMedia({ colorScheme: "light" });
+        const neuralOverflowLight = await sheet.evaluate((el) => el.scrollWidth - el.clientWidth);
+        const neuralPageOverflowLight = await sideways(page);
+        const neuralSmallLight = await smallControls(page);
+        await page.emulateMedia({ colorScheme: "dark" });
+
+        await picker.selectOption("en-US-AriaNeural||en-US");
+        await page.waitForFunction(() => window.__sent.filter((m) => m.method === "DEVICE" && m.path === "setVoiceSettings").length === 5);
+        const neuralPickSave = (await deviceCalls(sent, "setVoiceSettings"))[4]?.body;
+        await answer("setVoiceSettings", 200, {});
+
+        await previewBtn.click();
+        await page.waitForFunction(() => window.__sent.filter((m) => m.method === "DEVICE" && m.path === "setVoiceSettings").length === 6);
+        const neuralPreviewSave = (await deviceCalls(sent, "setVoiceSettings"))[5]?.body;
+        await answer("setVoiceSettings", 200, {});
+
+        await sysBtn.click();
+        await page.waitForFunction(() => window.__sent.filter((m) => m.method === "DEVICE" && m.path === "setVoiceSettings").length === 7);
+        const backToSystemSave = (await deviceCalls(sent, "setVoiceSettings"))[6]?.body;
+        await answer("setVoiceSettings", 200, {});
+        const backTipText = (await tipEl.innerText()).trim();
+        const backSelected = await picker.inputValue();
+
+        ok("switching [data-voice-engine=\"neural\"] swaps picker to neuralVoices, updates hint, saves & previews at 320px with zero overflow",
+          initSysPressed === "true" && initNeuralPressed === "false" &&
+          initTipText === await said(page, "voice.iosTip") &&
+          engineHeights.length === 2 && engineHeights.every((h) => h >= 44) &&
+          neuralSysPressed === "false" && neuralBtnPressed === "true" &&
+          neuralOptionValues.length === 2 &&
+          neuralOptionValues[0][0] === "ko-KR-SunHiNeural||ko-KR" &&
+          neuralOptionValues[1][0] === "en-US-AriaNeural||en-US" &&
+          neuralSelected === "ko-KR-SunHiNeural||ko-KR" &&
+          neuralTipText === await said(page, "voice.neuralHint") &&
+          neuralSwitchSave?.engine === "neural" &&
+          neuralSwitchSave?.name === "ko-KR-SunHiNeural" && neuralSwitchSave?.locale === "ko-KR" &&
+          neuralSwitchSave?.rate === 0.6 && neuralSwitchSave?.pitch === 1 &&
+          neuralPickSave?.engine === "neural" &&
+          neuralPickSave?.name === "en-US-AriaNeural" && neuralPickSave?.locale === "en-US" &&
+          neuralPreviewSave?.engine === "neural" &&
+          neuralPreviewSave?.name === "en-US-AriaNeural" && neuralPreviewSave?.locale === "en-US" &&
+          neuralPreviewSave?.preview === await said(page, "voice.previewSample") &&
+          neuralOverflowDark === 0 && !neuralPageOverflowDark && neuralSmallDark.length === 0 &&
+          neuralOverflowLight === 0 && !neuralPageOverflowLight && neuralSmallLight.length === 0 &&
+          backToSystemSave?.engine === "system" && backToSystemSave?.name === "Samantha" &&
+          backTipText === await said(page, "voice.iosTip") && backSelected === "Samantha||en-US",
+          JSON.stringify({
+            initSysPressed, initNeuralPressed, initTipText, engineHeights,
+            neuralSysPressed, neuralBtnPressed, neuralOptionValues, neuralSelected, neuralTipText,
+            neuralSwitchSave, neuralPickSave, neuralPreviewSave,
+            neuralOverflowDark, neuralPageOverflowDark, neuralSmallDark,
+            neuralOverflowLight, neuralPageOverflowLight, neuralSmallLight,
+            backToSystemSave, backTipText, backSelected,
+          }));
+
+        await page.keyboard.press("Escape");
+        await sheet.waitFor({ state: "detached" });
+
+        // Activate liveVoice -> [data-voice-settings-live] appears beside [data-voice-barge] cleanly at 320px and opens sheet.
+        await page.locator(".work-live-voice").click();
+        await page.waitForFunction(() => window.__sent.filter((m) => m.path === "listen").length === 1);
+        const gearVisibleListening = await liveGear.isVisible();
+        await answer("listen", 200, { text: "안녕" });
+        await page.waitForFunction(() => window.__sent.filter((m) => m.path === "/api/assistant" && m.body?.action === "send").length === 1);
+        await answer(endpoint, 200, { ...directVoice, key: "vs-k2" });
+        await answer(endpoint, 200, {
+          ...directVoice,
+          key: "vs-k2",
+          page: {
+            next: 1,
+            status: "idle",
+            skipped: false,
+            live: "",
+            events: [
+              { role: "user", text: "안녕" },
+              { role: "assistant", text: "안녕하세요! 무엇을 도와드릴까요?" },
+            ],
+          },
+        });
+        await barge.waitFor({ state: "visible" });
+        const gearVisibleSpeaking = await liveGear.isVisible();
+        const barOverflowDark = await sideways(page);
+        const barSmallDark = await smallControls(page);
+        await page.emulateMedia({ colorScheme: "light" });
+        const barOverflowLight = await sideways(page);
+        const barSmallLight = await smallControls(page);
+        await page.emulateMedia({ colorScheme: "dark" });
+
+        await liveGear.click();
+        await page.waitForFunction(() => window.__sent.filter((m) => m.method === "DEVICE" && m.path === "cancel").length === 2);
+        await answer("speak", 204, null);
+        await answer("cancel", 200, null);
+        await page.waitForFunction(() => window.__sent.filter((m) => m.method === "DEVICE" && m.path === "voiceSettings").length === 2);
+        await answer("voiceSettings", 200, { voices: [], selected: { name: "", locale: "", rate: 0.5, pitch: 1.0 } });
+        const emptyVisible = await sheet.locator("[data-voice-empty]").isVisible();
+        await sheet.locator('[data-voice-engine="neural"]').click();
+        await page.waitForFunction(() => window.__sent.filter((m) => m.method === "DEVICE" && m.path === "setVoiceSettings").length === 8);
+        const emptyNeuralSave = (await deviceCalls(sent, "setVoiceSettings"))[7]?.body;
+        await answer("setVoiceSettings", 200, {});
+        const neuralEmptyVisible = await sheet.locator("[data-voice-empty]").isVisible();
+        const neuralEmptyText = (await sheet.locator("[data-voice-empty]").innerText()).trim();
+        const liveSheetOverflow = await sheet.evaluate((el) => el.scrollWidth - el.clientWidth);
+        const refusedCount = await page.evaluate(() => window.__refused.length);
+
+        ok("liveVoice shows [data-voice-settings-live] beside [data-voice-barge] at 320px and opens Voice Settings (incl. empty voices note)",
+          gearVisibleListening && gearVisibleSpeaking &&
+          !barOverflowDark && barSmallDark.length === 0 &&
+          !barOverflowLight && barSmallLight.length === 0 &&
+          emptyVisible && neuralEmptyVisible &&
+          neuralEmptyText === await said(page, "voice.neuralEmpty") &&
+          emptyNeuralSave?.engine === "neural" &&
+          liveSheetOverflow === 0 &&
+          refusedCount === 0 && !phone.faults.length,
+          JSON.stringify({
+            gearVisibleListening, gearVisibleSpeaking,
+            barOverflowDark, barSmallDark, barOverflowLight, barSmallLight,
+            emptyVisible, neuralEmptyVisible, neuralEmptyText, emptyNeuralSave,
+            liveSheetOverflow, refusedCount, faults: phone.faults,
+          }));
+      } finally { await phone.close(); }
+    });
+
+    await scene(ok, "Built-in Paired PC Mobile CU status card in Hub MCP tab (pcAvailable true vs absent/false)", async () => {
+      const endpoint = "/api/assistant";
+      const baseDirect = {
+        direct: true,
+        providers: [{ id: "direct:claude", name: "Claude" }],
+        key: "cu-k1",
+        scope: "cu-s1",
+        agent: "direct:claude",
+        voice: null,
+        inCall: false,
+        hasCall: false,
+        automation: true,
+        tools: [],
+        memories: 0,
+        name: "",
+        nameMax: 32,
+        maxTextBytes: 16384,
+      };
+      const phone = await appPhone(browser, { bundle, viewport: { width: 320, height: 640 }, locale: "ko-KR", colorScheme: "dark" });
+      const { page, answer } = phone;
+      const sheet = page.locator("dialog.work-sheet[open]");
+      const cuCard = sheet.locator('[data-hub-mobile-cu="true"]');
+      try {
+        // 1. pcAvailable omitted -> card hidden in MCP tab.
+        await answer("/api/status", 200, { name: "desk", appProtocol: 1 });
+        await answer("/api/panes", 200, {
+          ...instructList(NOW, [running(12)], { canAnswer: true }),
+          workVersion: 2,
+          mobileAccess: true,
+          assistant: baseDirect,
+        });
+        await page.locator('.work-nav button[data-tab="assistant"]').click();
+        await answer(endpoint, 200, { ...baseDirect, page: quiet() });
+
+        await page.locator("[data-open-hub]").click();
+        await answer(endpoint, 200, { servers: [] });
+        const omittedCount = await cuCard.count();
+        await page.keyboard.press("Escape");
+        await sheet.waitFor({ state: "detached" });
+
+        // 2. pcAvailable: false -> card hidden in MCP tab.
+        await page.clock.runFor(5000);
+        await answer("/api/panes", 200, {
+          ...instructList(NOW + 5000, [running(12)], { canAnswer: true }),
+          workVersion: 2,
+          mobileAccess: true,
+          assistant: { ...baseDirect, pcAvailable: false },
+        });
+        await page.locator("[data-open-hub]").click();
+        await answer(endpoint, 200, { servers: [] });
+        const falseCount = await cuCard.count();
+        await page.keyboard.press("Escape");
+        await sheet.waitFor({ state: "detached" });
+
+        // 3. pcAvailable: true -> card appears at top of MCP tab with title, green connected pill, description, zero buttons, 320px fit.
+        await page.clock.runFor(5000);
+        await answer("/api/panes", 200, {
+          ...instructList(NOW + 10_000, [running(12)], { canAnswer: true }),
+          workVersion: 2,
+          mobileAccess: true,
+          assistant: { ...baseDirect, pcAvailable: true },
+        });
+        await page.locator("[data-open-hub]").click();
+        await answer(endpoint, 200, { servers: [] });
+        const trueVisible = await cuCard.isVisible();
+        const cardDetails = await cuCard.evaluate((el) => ({
+          isFirst: el.parentElement?.firstElementChild === el,
+          hasCardClass: el.classList.contains("work-hub-card"),
+          title: el.querySelector(".work-hub-card-head strong")?.textContent?.trim() ?? "",
+          pill: el.querySelector('[data-hub-status="connected"]')?.textContent?.trim() ?? "",
+          desc: el.querySelector("p.work-sub")?.textContent?.trim() ?? "",
+          buttons: el.querySelectorAll("button").length,
+        }));
+        const overflowDark = await sheet.evaluate((el) => el.scrollWidth - el.clientWidth);
+        const pageOverflowDark = await sideways(page);
+        await page.emulateMedia({ colorScheme: "light" });
+        const overflowLight = await sheet.evaluate((el) => el.scrollWidth - el.clientWidth);
+        const pageOverflowLight = await sideways(page);
+        await page.emulateMedia({ colorScheme: "dark" });
+
+        const expectedKoCuDesc = "이 폰의 AI 비서가 IDE 탭 없이 다른 앱 화면을 직접 보고 조작할 수 있습니다(결제 화면 자동 차단).";
+        ok("[data-hub-mobile-cu] appears at top of MCP tab when pcAvailable is true and stays hidden when absent or false",
+          omittedCount === 0 && falseCount === 0 && trueVisible &&
+          cardDetails.isFirst && cardDetails.hasCardClass && cardDetails.buttons === 0 &&
+          cardDetails.title === await said(page, "hub.mobileCuTitle") &&
+          cardDetails.pill === await said(page, "settings.connected") &&
+          cardDetails.desc === expectedKoCuDesc &&
+          cardDetails.desc === await said(page, "hub.mobileCuActive") &&
+          overflowDark === 0 && !pageOverflowDark &&
+          overflowLight === 0 && !pageOverflowLight &&
+          !phone.faults.length,
+          JSON.stringify({
+            omittedCount, falseCount, trueVisible, cardDetails,
+            overflowDark, pageOverflowDark, overflowLight, pageOverflowLight,
+            faults: phone.faults,
+          }));
+      } finally { await phone.close(); }
+    });
+
+    await scene(ok, "1-tap MCP presets, Skills drawer tab, and Sandboxed Mini-App Studio tab at 320px dark & light", async () => {
+      const endpoint = "/api/assistant";
+      const skillsEndpoint = "/api/assistant/skills";
+      const skillsDeleteEndpoint = "/api/assistant/skills/delete";
+      const miniappsEndpoint = "/api/assistant/miniapps";
+      const miniappsDeleteEndpoint = "/api/assistant/miniapps/delete";
+      const actions = async (sent, name) => (await sent()).filter((m) => m.path === endpoint && m.body?.action === name);
+      const requestsTo = async (sent, method, path) => (await sent()).filter((m) => m.method === method && m.path === path);
+
+      // 1. All 5 new tool.name.* keys + Hub i18n keys exist in all 5 locales (incl. zh-Hans resolution).
+      {
+        const phone = await appPhone(browser, { bundle, viewport: { width: 320, height: 640 }, locale: "ko-KR" });
+        try {
+          const i18nCheck = await phone.page.evaluate(() => {
+            const keys = [
+              "tool.name.skill_install",
+              "tool.name.miniapp_list",
+              "tool.name.miniapp_read",
+              "tool.name.miniapp_save",
+              "tool.name.miniapp_delete",
+              "hub.tabSkills",
+              "hub.tabMiniapps",
+              "hub.mcpPresets",
+              "hub.skillsInstalled",
+              "hub.skillsCatalog",
+              "hub.skillsVoiceHint",
+              "hub.skillInstall",
+              "hub.skillInstalled",
+              "hub.skillUse",
+              "hub.skillCreate",
+              "hub.miniappsTitle",
+              "hub.miniappsEmpty",
+              "hub.miniappNew",
+              "hub.miniappRun",
+              "hub.miniappEdit",
+              "hub.miniappSaveRun",
+              "hub.miniappCode",
+              "hub.miniappBack",
+              "hub.miniappSandboxHint",
+            ];
+            const langs = ["ko", "en", "ja", "zh", "es"];
+            const missing = [];
+            for (const lang of langs) {
+              for (const k of keys) {
+                const v = self.PHONE_I18N.CATALOG[lang]?.[k];
+                if (typeof v !== "string" || !v.trim()) missing.push(`${lang}:${k}`);
+              }
+            }
+            for (const k of keys) {
+              const zhHans = self.PHONE_I18N.phoneT("zh-Hans", k);
+              if (!zhHans || zhHans === k) missing.push(`zh-Hans:${k}`);
+            }
+            return missing;
+          });
+          ok("all 5 locales define all 5 new skill/miniapp tool names and all Hub MCP preset, Skills, and Mini-Apps keys",
+            i18nCheck.length === 0, JSON.stringify(i18nCheck));
+        } finally { await phone.close(); }
+      }
+
+      const baseDirect = {
+        direct: true,
+        providers: [{ id: "direct:claude", name: "Claude" }],
+        key: "studio-k1",
+        scope: "studio-s1",
+        agent: "direct:claude",
+        voice: null,
+        inCall: false,
+        hasCall: false,
+        automation: true,
+        tools: [],
+        skills: [{ slug: "morning", name: "아침 브리핑", trigger: "오늘 일정·알림 요약" }],
+        memories: 0,
+        name: "",
+        nameMax: 32,
+        maxTextBytes: 16384,
+      };
+      const catalogSkills = [
+        { slug: "nearby", name: "근처 카페·맛집 빠른 찾기", trigger: "근처 영업 중인 장소 추천" },
+        { slug: "morning", name: "아침 브리핑", trigger: "오늘 일정·알림 요약" },
+        { slug: "market", name: "주식·시장 빠른 체크", trigger: "지수·종목 뉴스와 차트" },
+        { slug: "brief", name: "뉴스·웹 3줄 요약", trigger: "핵심 3줄 요약" },
+        { slug: "plan", name: "말로 일정·루틴 정리", trigger: "일정·루틴 자동 등록" },
+        { slug: "miniapp", name: "미니앱 바로 만들기", trigger: "단일 파일 미니앱 코딩" },
+      ];
+
+      const phone = await appPhone(browser, { bundle, viewport: { width: 320, height: 640 }, locale: "ko-KR", colorScheme: "dark" });
+      const { page, answer, sent } = phone;
+      const sheet = page.locator("dialog.work-sheet[open]");
+      const editor = page.locator(".work-private .work-editor .work-entry");
+      try {
+        await answer("/api/status", 200, { name: "desk", appProtocol: 1 });
+        await answer("/api/panes", 200, {
+          ...instructList(NOW, [running(12)], { canAnswer: true }),
+          workVersion: 2,
+          mobileAccess: true,
+          assistant: baseDirect,
+        });
+        await page.locator('.work-nav button[data-tab="assistant"]').click();
+        await answer(endpoint, 200, { ...baseDirect, page: quiet() });
+
+        // 2. MCP 1-tap presets: 7 presets; keyless Exa fills https://mcp.exa.ai/mcp & triggers mcpSave; GitHub fills URL & focuses token without auto-submit.
+        await page.locator("[data-open-hub]").click();
+        await sheet.locator('[data-hub="true"]').waitFor({ state: "visible" });
+        await answer(endpoint, 200, { servers: [] });
+
+        const presetSlugs = await sheet.locator("[data-mcp-preset]").evaluateAll((els) => els.map((el) => el.dataset.mcpPreset));
+        const savesBeforeExa = (await actions(sent, "mcpSave")).length;
+        await sheet.locator('[data-mcp-preset="exa"]').click();
+        const urlDuringExa = await sheet.locator('[data-mcp-field="url"]').inputValue();
+        const nameDuringExa = await sheet.locator('[data-mcp-field="name"]').inputValue();
+        const savesAfterExa = await actions(sent, "mcpSave");
+        const exaSaveBody = savesAfterExa.at(-1)?.body;
+        await answer(endpoint, 200, {
+          servers: [{ id: "mcp-exa", name: "Exa", url: "https://mcp.exa.ai/mcp", enabled: true, tools: ["web_search_exa"] }],
+        });
+        const exaConnectedAttr = await sheet.locator('[data-mcp-preset="exa"]').getAttribute("data-mcp-connected");
+
+        // Tapping connected Exa again does not trigger a duplicate mcpSave.
+        await sheet.locator('[data-mcp-preset="exa"]').click();
+        const savesAfterRetapExa = (await actions(sent, "mcpSave")).length;
+
+        // Tapping token-auth GitHub fills name + URL and focuses authToken without auto-submitting.
+        await sheet.locator('[data-mcp-preset="github"]').click();
+        const githubUrl = await sheet.locator('[data-mcp-field="url"]').inputValue();
+        const githubName = await sheet.locator('[data-mcp-field="name"]').inputValue();
+        const focusedField = await page.evaluate(() => document.activeElement?.getAttribute("data-mcp-field") || "");
+        const savesAfterGithub = (await actions(sent, "mcpSave")).length;
+        const mcpSmall = await smallControls(page);
+        const mcpOverflow = await sheet.evaluate((el) => el.scrollWidth - el.clientWidth);
+
+        ok("MCP tab renders 7 presets; keyless Exa fills https://mcp.exa.ai/mcp and connects in 1 tap; GitHub fills https://api.githubcopilot.com/mcp/ and focuses token without submitting",
+          JSON.stringify(presetSlugs) === '["exa","context7","deepwiki","huggingface","github","notion","linear"]' &&
+          savesBeforeExa === 0 &&
+          urlDuringExa === "https://mcp.exa.ai/mcp" &&
+          nameDuringExa === "Exa" &&
+          savesAfterExa.length === 1 &&
+          exaSaveBody?.url === "https://mcp.exa.ai/mcp" &&
+          exaSaveBody?.name === "Exa" &&
+          !("authToken" in (exaSaveBody ?? {})) &&
+          exaConnectedAttr === "true" &&
+          savesAfterRetapExa === 1 &&
+          githubUrl === "https://api.githubcopilot.com/mcp/" &&
+          githubName === "GitHub" &&
+          focusedField === "authToken" &&
+          savesAfterGithub === 1 &&
+          mcpSmall.length === 0 &&
+          mcpOverflow <= 0,
+          JSON.stringify({
+            presetSlugs, urlDuringExa, nameDuringExa, exaSaveBody, exaConnectedAttr,
+            savesAfterRetapExa, githubUrl, githubName, focusedField, savesAfterGithub, mcpSmall, mcpOverflow,
+          }));
+
+        // 3. Skills drawer tab: GET /api/assistant/skills, installed + catalog, 1-tap 설치 -> POST { starterSlug }, 바로 쓰기 -> inserts '/slug ' into composer.
+        await sheet.locator('[data-hub-tab="skills"]').click();
+        await answer(skillsEndpoint, 200, {
+          installed: [{ slug: "morning", name: "아침 브리핑", trigger: "오늘 일정·알림 요약" }],
+          catalog: catalogSkills,
+        });
+        const initialInstalledSlugs = await sheet.locator("[data-skills-installed] [data-skill-card]")
+          .evaluateAll((els) => els.map((el) => el.dataset.skillCard));
+        const catalogSlugs = await sheet.locator("[data-skills-catalog] [data-catalog-skill]")
+          .evaluateAll((els) => els.map((el) => el.dataset.catalogSkill));
+        const morningAlreadyBadge = await sheet.locator('[data-catalog-skill="morning"] [data-skill-installed="morning"]').isVisible();
+        const voiceHintVisible = await sheet.locator('[data-skills-voice-hint="true"]').isVisible();
+
+        await sheet.locator('[data-skill-install="nearby"]').click();
+        const installPosts = await requestsTo(sent, "POST", skillsEndpoint);
+        const installBody = installPosts.at(-1)?.body;
+        await answer(skillsEndpoint, 200, {
+          installed: [
+            { slug: "morning", name: "아침 브리핑", trigger: "오늘 일정·알림 요약" },
+            { slug: "nearby", name: "근처 카페·맛집 빠른 찾기", trigger: "근처 영업 중인 장소 추천" },
+          ],
+          catalog: catalogSkills,
+        });
+        const nearbyInstalledBadge = await sheet.locator('[data-catalog-skill="nearby"] [data-skill-installed="nearby"]').isVisible();
+        const afterInstallSlugs = await sheet.locator("[data-skills-installed] [data-skill-card]")
+          .evaluateAll((els) => els.map((el) => el.dataset.skillCard));
+
+        // Collapsible custom skill form + delete skill.
+        await sheet.locator('[data-skill-create="true"] > summary').click();
+        await sheet.locator('[data-skill-field="slug"]').fill("focus-note");
+        await sheet.locator('[data-skill-field="name"]').fill("집중 메모");
+        await sheet.locator('[data-skill-field="trigger"]').fill("핵심 할 일 정리");
+        await sheet.locator('[data-skill-field="steps"]').fill("1. 오늘 할 일을 3개로 압축한다.");
+        await sheet.locator('[data-skill-action="save"]').click();
+        const customBody = (await requestsTo(sent, "POST", skillsEndpoint)).at(-1)?.body;
+        await answer(skillsEndpoint, 200, {
+          installed: [
+            { slug: "morning", name: "아침 브리핑", trigger: "오늘 일정·알림 요약" },
+            { slug: "nearby", name: "근처 카페·맛집 빠른 찾기", trigger: "근처 영업 중인 장소 추천" },
+            { slug: "focus-note", name: "집중 메모", trigger: "핵심 할 일 정리" },
+          ],
+          catalog: catalogSkills,
+        });
+        await sheet.locator('[data-skill-delete="focus-note"]').click();
+        const deleteSkillBody = (await requestsTo(sent, "POST", skillsDeleteEndpoint)).at(-1)?.body;
+        await answer(skillsDeleteEndpoint, 200, {
+          installed: [
+            { slug: "morning", name: "아침 브리핑", trigger: "오늘 일정·알림 요약" },
+            { slug: "nearby", name: "근처 카페·맛집 빠른 찾기", trigger: "근처 영업 중인 장소 추천" },
+          ],
+        });
+
+        const skillsSmall = await smallControls(page);
+        const skillsOverflow = await sheet.evaluate((el) => el.scrollWidth - el.clientWidth);
+
+        // 바로 쓰기 closes Hub and inserts '/nearby ' into composer without sending.
+        const sendsBeforeUse = (await actions(sent, "send")).length;
+        await sheet.locator('[data-skill-use="nearby"]').click();
+        await sheet.waitFor({ state: "detached" });
+        const composerAfterUse = await editor.inputValue();
+        const sendsAfterUse = (await actions(sent, "send")).length;
+        // Direct phone assistant allows '/slug ...' skill prompts (send button enabled, no slash error), while '!' stays blocked.
+        const sendBtn = page.locator(".work-private .work-send");
+        await editor.fill("/nearby 근처맛집");
+        const slashSendEnabled = await sendBtn.isEnabled();
+        await editor.fill("!rm -rf");
+        const bangSendDisabled = await sendBtn.isDisabled();
+        await editor.fill("");
+
+        ok("Skills tab renders installed + 6 catalog skills, installs starter via POST /api/assistant/skills { starterSlug }, supports custom create/delete, and 바로 쓰기 inserts '/nearby ' into composer",
+          JSON.stringify(initialInstalledSlugs) === '["morning"]' &&
+          catalogSlugs.length === 6 &&
+          morningAlreadyBadge &&
+          voiceHintVisible &&
+          JSON.stringify(installBody) === '{"starterSlug":"nearby"}' &&
+          nearbyInstalledBadge &&
+          JSON.stringify(afterInstallSlugs) === '["morning","nearby"]' &&
+          customBody?.slug === "focus-note" &&
+          JSON.stringify(deleteSkillBody) === '{"slug":"focus-note"}' &&
+          skillsSmall.length === 0 &&
+          skillsOverflow <= 0 &&
+          composerAfterUse === "/nearby " &&
+          sendsBeforeUse === sendsAfterUse &&
+          slashSendEnabled &&
+          bangSendDisabled,
+          JSON.stringify({
+            initialInstalledSlugs, catalogSlugs, morningAlreadyBadge, voiceHintVisible,
+            installBody, nearbyInstalledBadge, afterInstallSlugs, customBody, deleteSkillBody,
+            skillsSmall, skillsOverflow, composerAfterUse, sendsBeforeUse, sendsAfterUse,
+            slashSendEnabled, bangSendDisabled,
+          }));
+
+        // 4. Mini-Apps Studio tab: GET /api/assistant/miniapps, POST /api/assistant/miniapps, strict sandbox="allow-scripts" (NO allow-same-origin) + CSP meta tag + 320px dark & light fit.
+        await page.locator("[data-open-hub]").click();
+        await sheet.locator('[data-hub="true"]').waitFor({ state: "visible" });
+        await answer(endpoint, 200, { servers: [] });
+        await sheet.locator('[data-hub-tab="miniapps"]').click();
+        await answer(miniappsEndpoint, 200, { apps: [] });
+
+        await sheet.locator('[data-miniapp-action="new"]').click();
+        await sheet.locator('[data-miniapp-field="slug"]').fill("tip-calc");
+        await sheet.locator('[data-miniapp-field="name"]').fill("Tip Calculator");
+        await sheet.locator('[data-miniapp-field="description"]').fill("Offline tip splitter");
+        const sampleMiniHtml = [
+          "<!doctype html><html><head><title>Tip</title></head><body>",
+          '<button id="calc" style="min-height:44px">Calc</button><output id="out">idle</output>',
+          "<script>",
+          "let parentBlocked = false;",
+          "try { void window.parent.document.cookie; } catch (e) { parentBlocked = true; }",
+          "document.getElementById('out').textContent = parentBlocked ? 'isolated' : 'leaked';",
+          "</script></body></html>",
+        ].join("");
+        await sheet.locator('[data-miniapp-code="true"]').fill(sampleMiniHtml);
+        await sheet.locator('[data-miniapp-action="saveRun"]').click();
+
+        const miniSavePosts = await requestsTo(sent, "POST", miniappsEndpoint);
+        const miniSaveBody = miniSavePosts.at(-1)?.body;
+        const savedMiniApp = {
+          slug: "tip-calc",
+          name: "Tip Calculator",
+          description: "Offline tip splitter",
+          html: sampleMiniHtml,
+        };
+        await answer(miniappsEndpoint, 200, { apps: [savedMiniApp] });
+
+        await sheet.locator('[data-miniapp-runner="true"] iframe[data-miniapp-frame]').waitFor({ state: "visible" });
+        const frameChecks = await sheet.locator("iframe[data-miniapp-frame]").evaluate((iframe) => {
+          const sandbox = iframe.getAttribute("sandbox") || "";
+          const referrer = iframe.getAttribute("referrerpolicy") || "";
+          const srcdoc = iframe.srcdoc || "";
+          const cs = getComputedStyle(iframe);
+          return {
+            sandbox,
+            hasSameOrigin: sandbox.includes("allow-same-origin"),
+            hasTopNav: sandbox.includes("allow-top-navigation"),
+            hasPopups: sandbox.includes("allow-popups"),
+            referrer,
+            srcdoc,
+            minHeight: cs.minHeight,
+            borderRadius: cs.borderRadius,
+          };
+        });
+        const expectedCsp = '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; script-src \'unsafe-inline\'; style-src \'unsafe-inline\'; img-src data:; font-src data:;">';
+        const frameLocator = sheet.frameLocator("iframe[data-miniapp-frame]");
+        await frameLocator.locator("#out").filter({ hasText: "isolated" }).waitFor({ timeout: 3000 });
+        const sandboxedOutput = (await frameLocator.locator("#out").innerText()).trim();
+
+        // Check 320px dark & light overflow and >=44px touch targets on runner and list.
+        const runnerDarkOverflow = await sheet.evaluate((el) => el.scrollWidth - el.clientWidth);
+        const runnerDarkSideways = await sideways(page);
+        const runnerDarkSmall = await smallControls(page);
+
+        await page.emulateMedia({ colorScheme: "light" });
+        const runnerLightOverflow = await sheet.evaluate((el) => el.scrollWidth - el.clientWidth);
+        const runnerLightSideways = await sideways(page);
+        const runnerLightSmall = await smallControls(page);
+        await page.emulateMedia({ colorScheme: "dark" });
+
+        // Close runner -> verify saved card list, edit, and delete.
+        await sheet.locator('[data-miniapp-action="closeRunner"]').click();
+        const cardVisible = await sheet.locator('[data-miniapp-card="tip-calc"]').isVisible();
+        const listSmall = await smallControls(page);
+        await sheet.locator('[data-miniapp-delete="tip-calc"]').click();
+        const miniDelBody = (await requestsTo(sent, "POST", miniappsDeleteEndpoint)).at(-1)?.body;
+        await answer(miniappsDeleteEndpoint, 200, { apps: [] });
+        const afterMiniDelCount = await sheet.locator("[data-miniapp-card]").count();
+
+        ok("Mini-Apps Studio saves via POST /api/assistant/miniapps, runs in strict sandbox=\"allow-scripts\" iframe with CSP meta tag and zero parent access, and fits 320px dark & light",
+          miniSaveBody?.slug === "tip-calc" &&
+          miniSaveBody?.name === "Tip Calculator" &&
+          miniSaveBody?.html === sampleMiniHtml &&
+          frameChecks.sandbox === "allow-scripts" &&
+          !frameChecks.hasSameOrigin &&
+          !frameChecks.hasTopNav &&
+          !frameChecks.hasPopups &&
+          frameChecks.referrer === "no-referrer" &&
+          frameChecks.srcdoc.includes(`<head>${expectedCsp}`) &&
+          frameChecks.minHeight === "280px" &&
+          frameChecks.borderRadius === "12px" &&
+          sandboxedOutput === "isolated" &&
+          runnerDarkOverflow <= 0 && !runnerDarkSideways && runnerDarkSmall.length === 0 &&
+          runnerLightOverflow <= 0 && !runnerLightSideways && runnerLightSmall.length === 0 &&
+          cardVisible && listSmall.length === 0 &&
+          JSON.stringify(miniDelBody) === '{"slug":"tip-calc"}' &&
+          afterMiniDelCount === 0 &&
+          !phone.faults.length,
+          JSON.stringify({
+            miniSaveBody, frameChecks, sandboxedOutput,
+            runnerDarkOverflow, runnerDarkSideways, runnerDarkSmall,
+            runnerLightOverflow, runnerLightSideways, runnerLightSmall,
+            cardVisible, listSmall, miniDelBody, afterMiniDelCount, faults: phone.faults,
+          }));
+      } finally { await phone.close(); }
     });
   } finally {
     await rm(bundle, { recursive: true, force: true });

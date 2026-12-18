@@ -3023,3 +3023,71 @@ fn passive_listing_never_reads_keychain_cold_and_uses_cache_after_explicit_read(
     assert_eq!(store.writes.load(Ordering::SeqCst), 0);
     assert_eq!(store.deletes.load(Ordering::SeqCst), 0);
 }
+
+#[test]
+fn match_app_in_devicectl_json_ranks_exact_before_substring_and_handles_korean() {
+    let raw = r#"{
+        "result": {
+            "apps": [
+                {"name": "", "bundleIdentifier": "com.example.empty"},
+                {"name": "InternalOnly", "bundleIdentifier": ""},
+                {"name": "배달의민족 사장님", "bundleIdentifier": "com.example.baedal.owner"},
+                {"name": "배달의민족", "bundleIdentifier": "com.jawebs.baedal"},
+                {"name": "Safari", "bundleIdentifier": "com.apple.mobilesafari"},
+                {"name": "Mini Safari Guide", "bundleIdentifier": "com.example.safari.guide"}
+            ]
+        }
+    }"#;
+
+    let baedal = match_app_in_devicectl_json(raw, Some("배달의민족"));
+    assert_eq!(
+        baedal,
+        vec![
+            ("배달의민족".to_string(), "com.jawebs.baedal".to_string()),
+            (
+                "배달의민족 사장님".to_string(),
+                "com.example.baedal.owner".to_string()
+            ),
+        ]
+    );
+
+    let safari = match_app_in_devicectl_json(raw, Some("safari"));
+    assert_eq!(
+        safari,
+        vec![
+            ("Safari".to_string(), "com.apple.mobilesafari".to_string()),
+            (
+                "Mini Safari Guide".to_string(),
+                "com.example.safari.guide".to_string()
+            ),
+        ]
+    );
+
+    let by_bundle = match_app_in_devicectl_json(raw, Some("COM.JAWEBS.BAEDAL"));
+    assert_eq!(
+        by_bundle,
+        vec![("배달의민족".to_string(), "com.jawebs.baedal".to_string())]
+    );
+
+    let all = match_app_in_devicectl_json(raw, None);
+    assert_eq!(all.len(), 4);
+}
+
+#[test]
+fn app_list_cache_serves_within_ttl_and_expires_after_ten_minutes() {
+    let mut cache = AppListCache::new(APP_CACHE_TTL);
+    let t0 = Instant::now();
+    let sample = vec![("배달의민족".to_string(), "com.jawebs.baedal".to_string())];
+
+    assert!(cache.get("phone-0123456789ab", t0).is_none());
+    cache.insert("phone-0123456789ab", sample.clone(), t0);
+    assert_eq!(
+        cache.get("phone-0123456789ab", t0 + Duration::from_secs(599)),
+        Some(sample.as_slice())
+    );
+    assert!(
+        cache
+            .get("phone-0123456789ab", t0 + Duration::from_secs(600))
+            .is_none()
+    );
+}

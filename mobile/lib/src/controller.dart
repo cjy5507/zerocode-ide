@@ -1,12 +1,22 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:math';
 
 import 'package:flutter/foundation.dart';
 
 import '../connection.dart' show PhoneException;
+import 'assistant_tools.dart'
+    show
+        ToolInputError,
+        ToolUnavailableError,
+        allowedPhoneScreenActKinds,
+        parsePcSubpath,
+        parsePhoneCuBatchSteps,
+        validatePcFolderName;
 import 'bridge.dart';
 import 'direct_assistant.dart';
 import 'paired_assistant.dart';
+import 'proactive_alerts.dart' show AssistantNative;
 import 'protocol.dart';
 import 'store.dart';
 
@@ -192,18 +202,25 @@ class AppController extends ChangeNotifier {
     required String deviceName,
     Random? random,
     DirectAssistantService? direct,
+    Duration delegatePollInterval = const Duration(milliseconds: 800),
+    Duration delegateTimeout = const Duration(seconds: 60),
+    @visibleForTesting AssistantNative? native,
   }) : _store = store,
        _readInvite = readInvite,
        _openLink = openLink,
        _deviceName = deviceName,
        _random = random ?? Random.secure(),
-       _direct = direct {
+       _direct = direct,
+       _delegatePollInterval = delegatePollInterval,
+       _delegateTimeout = delegateTimeout,
+       _native = native ?? const AssistantNative() {
     // The model's phone tools run on the page's own phone actions: one at a
     // time with the page's, and a dial only to the number a pick returned.
     direct?.device = (action, body) =>
         _bridge?.onDevice?.call(action, body) ?? Future.value((status: 503, value: null));
     // No page is open until a live bridge attaches.
     direct?.pageOpen = () => false;
+    if (native != null) direct?.setNativeOverride(native);
     _pairedAssistant.syncCredentials(direct);
     direct?.addListener(_onDirectChanged);
   }
@@ -214,6 +231,9 @@ class AppController extends ChangeNotifier {
   final String _deviceName;
   final Random _random;
   final DirectAssistantService? _direct;
+  final Duration _delegatePollInterval;
+  final Duration _delegateTimeout;
+  final AssistantNative _native;
   late final PairedAssistantRouter _pairedAssistant = PairedAssistantRouter(random: _random);
 
   /// The phone's own assistant, when this build has one.
@@ -337,6 +357,9 @@ class AppController extends ChangeNotifier {
   /// The phone's own assistant with no PC, from the start.
   void openStandalone({bool startInSettings = false}) {
     if (_phase is! Start || _direct == null) return;
+    _direct.setPcDelegator(null);
+    _direct.setPcTaskHandlers(workspaces: null, startTask: null);
+    _direct.setPhoneCuDriver(read: null, launch: null, act: null, stop: null);
     // There is nothing to choose when the phone has exactly one login.
     final providers = _direct.credentials.keys;
     if (providers.length == 1 && _direct.agent == null) _direct.select(providers.single.id);
@@ -502,6 +525,9 @@ class AppController extends ChangeNotifier {
   void _clearPairedAssistant() {
     final wasBlocking = _pairedAssistant.blocksDirectTools(_direct);
     _pairedAssistant.clear();
+    _direct?.setPcDelegator(null);
+    _direct?.setPcTaskHandlers(workspaces: null, startTask: null);
+    _direct?.setPhoneCuDriver(read: null, launch: null, act: null, stop: null);
     if (wasBlocking != _pairedAssistant.blocksDirectTools(_direct)) _refreshPageOpen();
   }
 
@@ -530,6 +556,9 @@ class AppController extends ChangeNotifier {
     send: (method, path, body) async {
       final direct = _direct!;
       if (!_isStandalone(session)) return (status: 0, value: null);
+      if (DirectAssistantService.isHubRoute(method, path)) {
+        return direct.handleHubRoute(method, path, body);
+      }
       return switch ((method, path)) {
         ('GET', '/api/status') => (status: 200, value: {'appProtocol': appProtocol, 'standalone': true}),
         ('GET', '/api/panes') => (
@@ -558,6 +587,9 @@ class AppController extends ChangeNotifier {
   Future<Reply>? _local(int session, int bridgeId, String method, String path, Map<String, dynamic>? body) {
     final direct = _direct!;
     if (method == 'GET' && path == '/api/panes') return _board(session, bridgeId, direct);
+    if (DirectAssistantService.isHubRoute(method, path)) {
+      return direct.handleHubRoute(method, path, body);
+    }
     if (method == 'POST' && path == '/api/assistant') {
       return _pairedAssistant.apply(
         session: session,
@@ -623,6 +655,72 @@ class AppController extends ChangeNotifier {
         board: value,
         direct: direct,
       );
+      if (compatible) {
+        direct.setPhoneCuDriver(
+          read: ({filter, target}) => _phoneScreenRead(session, bridgeId, filter: filter, target: target),
+          launch: ({required app, target}) => _phoneScreenLaunch(session, bridgeId, app: app, target: target),
+          act: ({
+            required kind,
+            text,
+            mark,
+            look,
+            x,
+            y,
+            toX,
+            toY,
+            direction,
+            nth,
+            steps,
+            target,
+          }) => _phoneScreenAct(
+            session,
+            bridgeId,
+            kind: kind,
+            text: text,
+            mark: mark,
+            look: look,
+            x: x,
+            y: y,
+            toX: toX,
+            toY: toY,
+            direction: direction,
+            nth: nth,
+            steps: steps,
+            target: target,
+          ),
+          stop: () => _phoneCuStop(session, bridgeId),
+        );
+      } else {
+        direct.setPhoneCuDriver(read: null, launch: null, act: null, stop: null);
+      }
+      if (compatible && (_pairedAssistant.hasPcProviders || value['canStart'] == true)) {
+        if (_pairedAssistant.hasPcProviders) {
+          direct.setPcDelegator((agent, task) => _delegateToPc(session, bridgeId, agent, task));
+        } else {
+          direct.setPcDelegator(null);
+        }
+        direct.setPcTaskHandlers(
+          workspaces: () => _pcWorkspaces(session, bridgeId),
+          startTask: ({
+            required root,
+            required agent,
+            required prompt,
+            subpath,
+            createFolder,
+          }) => _startPcTask(
+            session,
+            bridgeId,
+            root: root,
+            agent: agent,
+            prompt: prompt,
+            subpath: subpath,
+            createFolder: createFolder,
+          ),
+        );
+      } else {
+        direct.setPcDelegator(null);
+        direct.setPcTaskHandlers(workspaces: null, startTask: null);
+      }
       if (wasBlocking != _pairedAssistant.blocksDirectTools(direct)) _refreshPageOpen();
       return (
         status: 200,
@@ -635,6 +733,9 @@ class AppController extends ChangeNotifier {
     // The PC did not answer: drop any cached PC assistant grant and keep the
     // phone's own assistant running alongside the last work board.
     _pairedAssistant.clear();
+    direct.setPcDelegator(null);
+    direct.setPcTaskHandlers(workspaces: null, startTask: null);
+    direct.setPhoneCuDriver(read: null, launch: null, act: null, stop: null);
     if (wasBlocking != _pairedAssistant.blocksDirectTools(direct)) _refreshPageOpen();
     return (
       status: 200,
@@ -875,10 +976,659 @@ class AppController extends ChangeNotifier {
     _enter(await _erase(token) ? const Start() : const Start(Notice.eraseFailed));
   }
 
+  Future<String> _delegateToPc(int session, int bridgeId, String agent, String task) async {
+    final normalized = agent.trim().toLowerCase();
+    if (normalized != 'claude' && normalized != 'codex' && normalized != 'gemini') {
+      throw ToolInputError('Unknown PC agent "$agent". Choose claude, codex, or gemini.');
+    }
+    if (!_canUsePcAssistant(session, bridgeId)) {
+      throw const ToolUnavailableError('Paired PC is not connected.');
+    }
+    final initialKey = _pairedAssistant.pcKey;
+    if (initialKey == null) {
+      throw const ToolUnavailableError('Paired PC assistant is unavailable.');
+    }
+
+    final selectReply = await _sendPcAssistant(session, bridgeId, {
+      'action': 'select',
+      'key': initialKey,
+      'agent': normalized,
+    });
+    if (selectReply.status != 200 || selectReply.value is! Map) {
+      return 'Could not select PC agent $normalized (status ${selectReply.status}).';
+    }
+    final selectedKey = (selectReply.value as Map)['key'];
+    if (selectedKey is! String || selectedKey.isEmpty) {
+      return 'Paired PC returned an invalid assistant key.';
+    }
+    _pairedAssistant.syncPcKey(selectedKey);
+
+    final sendReply = await _sendPcAssistant(session, bridgeId, {
+      'action': 'send',
+      'key': selectedKey,
+      'text': task,
+    });
+    if (sendReply.status != 200 || sendReply.value is! Map) {
+      return 'PC agent $normalized rejected the task (status ${sendReply.status}).';
+    }
+    var readKey = ((sendReply.value as Map)['key'] as String?) ?? selectedKey;
+    _pairedAssistant.syncPcKey(readKey);
+
+    final deadline = DateTime.now().add(_delegateTimeout);
+    while (DateTime.now().isBefore(deadline)) {
+      await Future<void>.delayed(_delegatePollInterval);
+      if (!_canUsePcAssistant(session, bridgeId)) {
+        return 'Lost connection to the paired PC.';
+      }
+      final readReply = await _sendPcAssistant(session, bridgeId, {
+        'action': 'read',
+        'key': readKey,
+        'after': 0,
+      });
+      if (readReply.status != 200 || readReply.value is! Map) {
+        return 'Failed while reading reply from PC agent $normalized (status ${readReply.status}).';
+      }
+      final body = readReply.value as Map;
+      if (body['key'] case final String updatedKey when updatedKey.isNotEmpty) {
+        readKey = updatedKey;
+        _pairedAssistant.syncPcKey(readKey);
+      }
+      final page = body['page'];
+      if (page is! Map) continue;
+      final status = page['status'];
+      if (status == 'idle') {
+        String? replyText;
+        final events = page['events'];
+        if (events is List) {
+          for (var i = events.length - 1; i >= 0; i--) {
+            final ev = events[i];
+            if (ev is Map && ev['role'] == 'assistant' && ev['text'] is String) {
+              final trimmed = (ev['text'] as String).trim();
+              if (trimmed.isNotEmpty) {
+                replyText = trimmed;
+                break;
+              }
+            }
+          }
+        }
+        if (replyText == null && page['live'] is String) {
+          final liveTrimmed = (page['live'] as String).trim();
+          if (liveTrimmed.isNotEmpty) replyText = liveTrimmed;
+        }
+        if (replyText == null) return 'The PC agent finished without a text reply.';
+        return replyText.length > 6000 ? replyText.substring(0, 6000) : replyText;
+      }
+      if (status == 'asking') {
+        return 'The PC agent is waiting for tool approval in the IDE/Work tab.';
+      }
+      if (status == 'failed' || status == 'ended') {
+        final failure = page['failure'];
+        final detail = failure is String && failure.isNotEmpty ? ' ($failure)' : '';
+        return 'The PC agent failed to complete the task$detail.';
+      }
+    }
+    return 'The PC agent is still working (timed out after 60s); check the IDE/Work tab for progress.';
+  }
+
+  String _requestId() {
+    final bytes = List<int>.generate(16, (_) => _random.nextInt(256));
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    String hex(int start, int end) => [
+      for (var i = start; i < end; i++) bytes[i].toRadixString(16).padLeft(2, '0'),
+    ].join();
+    return '${hex(0, 4)}-${hex(4, 6)}-${hex(6, 8)}-${hex(8, 10)}-${hex(10, 16)}';
+  }
+
+  Future<Reply> _sendPcWorkspaces(int session, int bridgeId, Map<String, dynamic> body) async {
+    if (!_canUsePcAssistant(session, bridgeId)) return (status: 0, value: null);
+    Reply reply;
+    try {
+      reply = await _sendFor(session, 'POST', '/api/workspaces', body);
+    } catch (error) {
+      _outcome(session, error);
+      return (status: 0, value: null);
+    }
+    if (!_isSession(session)) return (status: 0, value: null);
+    if (reply.status == 401) {
+      unawaited(_lost(session));
+      return (status: 0, value: null);
+    }
+    if (reply.status == 0) return reply;
+    _outcome(session, null);
+    return reply;
+  }
+
+  Exception _workspaceFailure(Reply reply, String prefix) {
+    final error = reply.value is Map ? (reply.value as Map)['error'] : null;
+    final code = error is String && error.isNotEmpty ? error : null;
+    if (reply.status == 0) {
+      return ToolUnavailableError('$prefix: lost connection to the paired PC.');
+    }
+    if (reply.status == 403) {
+      final detail = code == null ? '' : ' ($code)';
+      return ToolUnavailableError('$prefix: PC mobile task permission is required$detail.');
+    }
+    const inputCodes = {
+      'root-changed',
+      'folder-unavailable',
+      'folder-name',
+      'folder-exists',
+      'agent-unavailable',
+      'model-unavailable',
+      'invalid-workspace',
+    };
+    if (code != null && inputCodes.contains(code)) {
+      return ToolInputError('$prefix ($code).');
+    }
+    final detail = code != null ? ' ($code)' : ' (status ${reply.status})';
+    return ToolUnavailableError('$prefix$detail.');
+  }
+
+  Future<String> _pcWorkspaces(int session, int bridgeId) async {
+    if (!_canUsePcAssistant(session, bridgeId)) {
+      throw const ToolUnavailableError('Paired PC is not connected.');
+    }
+    final reply = await _sendPcWorkspaces(session, bridgeId, {'action': 'catalog'});
+    if (reply.status != 200 || reply.value is! Map) {
+      throw _workspaceFailure(reply, 'Could not list paired PC workspaces');
+    }
+    final map = reply.value as Map;
+    final rawRoots = map['roots'] is List ? map['roots'] as List : const [];
+    final rawAgents = map['agents'] is List ? map['agents'] as List : const [];
+    final roots = <Map<String, Object?>>[
+      for (final item in rawRoots)
+        if (item is Map && item['id'] is String && item['name'] is String)
+          {
+            'id': item['id'],
+            'name': item['name'],
+            if (item['parent'] is bool) 'parent': item['parent'],
+          },
+    ];
+    final agents = <Map<String, Object?>>[
+      for (final item in rawAgents)
+        if (item is Map && item['id'] is String)
+          {
+            'id': item['id'],
+            'name': item['name'] is String ? item['name'] : item['id'],
+          },
+    ];
+    return jsonEncode({'roots': roots, 'agents': agents});
+  }
+
+  Future<String> _startPcTask(
+    int session,
+    int bridgeId, {
+    required String root,
+    required String agent,
+    required String prompt,
+    String? subpath,
+    String? createFolder,
+  }) async {
+    if (!_canUsePcAssistant(session, bridgeId)) {
+      throw const ToolUnavailableError('Paired PC is not connected.');
+    }
+    var segments = parsePcSubpath(subpath);
+    final folderToCreate = validatePcFolderName(createFolder);
+
+    final catalogReply = await _sendPcWorkspaces(session, bridgeId, {'action': 'catalog'});
+    if (catalogReply.status != 200 || catalogReply.value is! Map) {
+      throw _workspaceFailure(catalogReply, 'Could not load paired PC workspace catalog');
+    }
+    final catalog = catalogReply.value as Map;
+    final rawRoots = catalog['roots'] is List ? catalog['roots'] as List : const [];
+    final rawAgents = catalog['agents'] is List ? catalog['agents'] as List : const [];
+
+    final rootQuery = root.trim();
+    Map? matchedRoot;
+    for (final item in rawRoots) {
+      if (item is Map && item['id'] is String && item['name'] is String && item['id'] == rootQuery) {
+        matchedRoot = item;
+        break;
+      }
+    }
+    if (matchedRoot == null) {
+      final lowerRoot = rootQuery.toLowerCase();
+      for (final item in rawRoots) {
+        if (item is Map &&
+            item['id'] is String &&
+            item['name'] is String &&
+            (item['name'] as String).toLowerCase() == lowerRoot) {
+          matchedRoot = item;
+          break;
+        }
+      }
+    }
+    if (matchedRoot == null) {
+      throw ToolInputError('Workspace folder "$root" is not approved on the paired PC.');
+    }
+    final rootId = matchedRoot['id'] as String;
+    final rootName = matchedRoot['name'] as String;
+
+    final agentQuery = agent.trim();
+    final lowerAgent = agentQuery.toLowerCase();
+    String? agentId;
+    for (final item in rawAgents) {
+      if (item is Map && item['id'] is String) {
+        final id = item['id'] as String;
+        final name = item['name'] is String ? item['name'] as String : id;
+        if (id == agentQuery || id.toLowerCase() == lowerAgent || name.toLowerCase() == lowerAgent) {
+          agentId = id;
+          break;
+        }
+      }
+    }
+    if (agentId == null) {
+      throw ToolInputError('Coding agent "$agent" is not available on the paired PC.');
+    }
+
+    if (folderToCreate != null) {
+      final createReply = await _sendPcWorkspaces(session, bridgeId, {
+        'action': 'create',
+        'folder': {'root': rootId, 'path': segments},
+        'name': folderToCreate,
+        'requestId': _requestId(),
+      });
+      if (createReply.status != 200) {
+        throw _workspaceFailure(createReply, 'Could not create folder "$folderToCreate"');
+      }
+      segments = [...segments, folderToCreate];
+    }
+
+    final startReply = await _sendPcWorkspaces(session, bridgeId, {
+      'action': 'start',
+      'folder': {'root': rootId, 'path': segments},
+      'agent': agentId,
+      'text': prompt,
+      'requestId': _requestId(),
+    });
+    if (startReply.status != 200 ||
+        startReply.value is! Map ||
+        (startReply.value as Map)['pane'] is! String ||
+        ((startReply.value as Map)['pane'] as String).isEmpty) {
+      throw _workspaceFailure(startReply, 'Could not start coding task on the paired PC');
+    }
+
+    final pane = (startReply.value as Map)['pane'] as String;
+    final label = [rootName, ...segments].join(' / ');
+    if (_isLiveBridge(session, bridgeId)) {
+      _bridge?.refresh();
+    }
+    return jsonEncode({'started': true, 'pane': pane, 'folder': label, 'agent': agentId});
+  }
+
+  Future<Reply> _sendPcCall(
+    int session,
+    int bridgeId,
+    String method,
+    String path,
+    Map<String, dynamic>? body, {
+    bool allowDuringRecheck = false,
+  }) async {
+    final canSend = allowDuringRecheck
+        ? (_isLiveBridge(session, bridgeId) && _compatible == true)
+        : _canUsePcAssistant(session, bridgeId);
+    if (!canSend) return (status: 0, value: null);
+    Reply reply;
+    try {
+      reply = await _sendFor(session, method, path, body);
+    } catch (error) {
+      _outcome(session, error);
+      return (status: 0, value: null);
+    }
+    if (!_isSession(session)) return (status: 0, value: null);
+    if (reply.status == 401) {
+      unawaited(_lost(session));
+      return (status: 0, value: null);
+    }
+    if (reply.status == 0) return reply;
+    _outcome(session, null);
+    return reply;
+  }
+
+  static List<Map<String, String>> _parseCuTargets(Map board) {
+    final rawTargets = board['cuTargets'] is List ? board['cuTargets'] as List : const [];
+    final targets = <Map<String, String>>[];
+    for (final item in rawTargets) {
+      if (item is Map && item['id'] is String) {
+        final id = (item['id'] as String).trim();
+        if (id.isEmpty || id == 'pc') continue;
+        final rawLabel = item['label'];
+        final label = rawLabel is String && rawLabel.trim().isNotEmpty ? rawLabel.trim() : id;
+        targets.add({'id': id, 'label': label});
+      }
+    }
+    return targets;
+  }
+
+  Exception _cuFailure(Reply reply, String prefix) {
+    final error = reply.value is Map ? (reply.value as Map)['error'] : null;
+    final code = error is String && error.isNotEmpty ? error : null;
+    if (reply.status == 0) {
+      return ToolUnavailableError('$prefix: lost connection to the paired PC.');
+    }
+    if (reply.status == 403) {
+      if (code == 'instruct-not-allowed') {
+        return const ToolUnavailableError(
+          'Mac ZeroCode 설정 → 모바일 연결에서 이 iPhone의 "모바일 전체 권한"을 먼저 켜 주세요.',
+        );
+      }
+      final detail = code == null ? '' : ' ($code)';
+      return ToolUnavailableError('$prefix: PC Computer-Use permission is required$detail.');
+    }
+    final detail = code != null ? ' ($code)' : ' (status ${reply.status})';
+    return ToolUnavailableError('$prefix$detail.');
+  }
+
+  Future<String> _resolvePhoneCuTarget(int session, int bridgeId, String? requestedTarget) async {
+    if (!_canUsePcAssistant(session, bridgeId)) {
+      throw const ToolUnavailableError('Paired PC is not connected.');
+    }
+    final cleanTarget = requestedTarget?.trim();
+    Map<String, dynamic> board;
+    List<Map<String, String>> targets;
+    final cached = _lastBoard;
+    final cachedTargets = (cached != null && cached['canInstruct'] == true)
+        ? _parseCuTargets(cached)
+        : const <Map<String, String>>[];
+    final hasCachedMatch = cached != null &&
+        cachedTargets.isNotEmpty &&
+        (cleanTarget == null || cleanTarget.isEmpty || cachedTargets.any((t) => t['id'] == cleanTarget));
+    if (hasCachedMatch) {
+      board = cached;
+      targets = cachedTargets;
+    } else {
+      final boardReply = await _sendPcCall(session, bridgeId, 'GET', '/api/panes', null);
+      if (boardReply.status != 200 || boardReply.value is! Map) {
+        throw _cuFailure(boardReply, 'Could not read paired PC state before Computer Use');
+      }
+      final rawMap = boardReply.value as Map;
+      final fresh = <String, dynamic>{
+        for (final entry in rawMap.entries)
+          if (entry.key is String && entry.key != 'assistant') entry.key as String: entry.value,
+      };
+      _lastBoard = fresh;
+      board = fresh;
+      targets = board['canInstruct'] == true ? _parseCuTargets(board) : const <Map<String, String>>[];
+    }
+    if (board['canInstruct'] != true) {
+      throw const ToolUnavailableError(
+        'Mac ZeroCode 설정 → 모바일 연결에서 이 iPhone의 "모바일 전체 권한"을 먼저 켜 주세요.',
+      );
+    }
+    if (targets.isEmpty) {
+      throw const ToolUnavailableError(
+        'No real phone is approved for Computer Use on the paired PC yet. '
+        'Enable real-device driving on ZeroCode PC first.',
+      );
+    }
+    if (cleanTarget != null && cleanTarget.isNotEmpty) {
+      final matched = targets.where((t) => t['id'] == cleanTarget).firstOrNull;
+      if (matched == null) {
+        throw ToolInputError('Mobile target "$cleanTarget" is not approved for Computer Use on the paired PC.');
+      }
+      return matched['id']!;
+    }
+    return targets.first['id']!;
+  }
+
+  Future<String> _postCuDevice(
+    int session,
+    int bridgeId,
+    Map<String, dynamic> body,
+    String prefix,
+  ) async {
+    final reply = await _sendPcCall(session, bridgeId, 'POST', '/api/cu/device', body);
+    if (reply.status == 404) {
+      throw const ToolUnavailableError(
+        'Paired Mac ZeroCode needs an update/restart to enable direct mobile driver (/api/cu/device).',
+      );
+    }
+    if (reply.status != 200) {
+      if (reply.status == 403) _lastBoard = null;
+      throw _cuFailure(reply, prefix);
+    }
+    final val = reply.value;
+    if (val is String) return val;
+    if (val != null) return jsonEncode(val);
+    return '{"ok":true}';
+  }
+
+  static int? _parseOptionalPositiveInt(String? raw, String field, {bool stripHash = false}) {
+    if (raw == null) return null;
+    var trimmed = raw.trim();
+    if (trimmed.isEmpty) return null;
+    if (stripHash && trimmed.startsWith('#')) trimmed = trimmed.substring(1).trim();
+    final value = int.tryParse(trimmed);
+    if (value == null || value < 1) {
+      throw ToolInputError('$field must be a positive whole number.');
+    }
+    return value;
+  }
+
+  static double? _parseOptionalNormalizedCoord(String? raw, String field) {
+    if (raw == null) return null;
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty) return null;
+    final value = double.tryParse(trimmed);
+    if (value == null || !value.isFinite || value < 0.0 || value > 1.0) {
+      throw ToolInputError('$field must be a normalized coordinate between 0.0 and 1.0.');
+    }
+    return value;
+  }
+
+  Future<String> _phoneScreenRead(
+    int session,
+    int bridgeId, {
+    String? filter,
+    String? target,
+  }) async {
+    final targetId = await _resolvePhoneCuTarget(session, bridgeId, target);
+    final cleanFilter = filter?.trim();
+    return _postCuDevice(
+      session,
+      bridgeId,
+      {
+        'target': targetId,
+        'action': 'marks',
+        if (cleanFilter != null && cleanFilter.isNotEmpty) 'text': cleanFilter,
+      },
+      'Could not read mobile screen via paired PC',
+    );
+  }
+
+  Future<String> _phoneScreenLaunch(
+    int session,
+    int bridgeId, {
+    required String app,
+    String? target,
+  }) async {
+    final cleanApp = app.trim();
+    if (cleanApp.isEmpty) {
+      throw const ToolInputError('app is required.');
+    }
+    final targetId = await _resolvePhoneCuTarget(session, bridgeId, target);
+    unawaited(_native.showStatusBanner('미르 · 앱 실행', cleanApp));
+    return _postCuDevice(
+      session,
+      bridgeId,
+      {
+        'target': targetId,
+        'action': 'launch',
+        'app': cleanApp,
+      },
+      'Could not launch app "$cleanApp" on mobile device',
+    );
+  }
+
+  Future<String> _phoneScreenAct(
+    int session,
+    int bridgeId, {
+    required String kind,
+    String? text,
+    String? mark,
+    String? look,
+    String? x,
+    String? y,
+    String? toX,
+    String? toY,
+    String? direction,
+    String? nth,
+    String? steps,
+    String? target,
+  }) async {
+    final normalizedKind = kind.trim().toLowerCase();
+    if (!allowedPhoneScreenActKinds.contains(normalizedKind)) {
+      throw const ToolInputError(
+        'kind must be one of: press, click, tap, type, scroll, swipe, home, enter, apps, or batch.',
+      );
+    }
+    if (normalizedKind == 'batch') {
+      final parsedSteps = parsePhoneCuBatchSteps(steps);
+      final targetId = await _resolvePhoneCuTarget(session, bridgeId, target);
+      unawaited(_native.showStatusBanner('미르 · 화면 조작 중', 'batch (${parsedSteps.length})'));
+      return _postCuDevice(
+        session,
+        bridgeId,
+        {
+          'target': targetId,
+          'action': 'batch',
+          'steps': parsedSteps,
+        },
+        'Could not run batched mobile screen actions',
+      );
+    }
+
+    final cleanText = text?.trim();
+    final parsedMark = _parseOptionalPositiveInt(mark, 'mark', stripHash: true);
+    final cleanLook = look?.trim();
+    final parsedX = _parseOptionalNormalizedCoord(x, 'x');
+    final parsedY = _parseOptionalNormalizedCoord(y, 'y');
+    final parsedToX = _parseOptionalNormalizedCoord(toX, 'to_x');
+    final parsedToY = _parseOptionalNormalizedCoord(toY, 'to_y');
+    final cleanDirection = direction?.trim().toLowerCase();
+    if (cleanDirection != null &&
+        cleanDirection.isNotEmpty &&
+        !const {'up', 'down', 'left', 'right'}.contains(cleanDirection)) {
+      throw const ToolInputError('direction must be up, down, left, or right.');
+    }
+    final parsedNth = _parseOptionalPositiveInt(nth, 'nth');
+
+    switch (normalizedKind) {
+      case 'press':
+        if (cleanText == null || cleanText.isEmpty) {
+          throw const ToolInputError('text is required for press.');
+        }
+      case 'click':
+        if (parsedMark == null) {
+          throw const ToolInputError('mark is required for click.');
+        }
+        if (cleanLook == null || cleanLook.isEmpty) {
+          throw const ToolInputError('look is required for click.');
+        }
+      case 'tap':
+        if (parsedX == null || parsedY == null) {
+          throw const ToolInputError('x and y are required for tap.');
+        }
+      case 'type':
+        if (cleanText == null || cleanText.isEmpty) {
+          throw const ToolInputError('text is required for type.');
+        }
+      case 'scroll':
+        if (cleanDirection == null || cleanDirection.isEmpty) {
+          throw const ToolInputError('direction is required for scroll.');
+        }
+      case 'swipe':
+        if (parsedX == null || parsedY == null || parsedToX == null || parsedToY == null) {
+          throw const ToolInputError('x, y, to_x, and to_y are required for swipe.');
+        }
+    }
+
+    final targetId = await _resolvePhoneCuTarget(session, bridgeId, target);
+    final bannerDetail = (cleanText != null && cleanText.isNotEmpty)
+        ? '$normalizedKind · $cleanText'
+        : (cleanDirection != null && cleanDirection.isNotEmpty)
+        ? '$normalizedKind · $cleanDirection'
+        : (parsedMark != null)
+        ? '$normalizedKind · #$parsedMark'
+        : normalizedKind;
+    unawaited(_native.showStatusBanner('미르 · 화면 조작 중', bannerDetail));
+
+    final Map<String, dynamic> payload;
+    if (normalizedKind == 'home' || normalizedKind == 'enter') {
+      payload = {
+        'target': targetId,
+        'action': 'button',
+        'name': normalizedKind,
+      };
+    } else if (normalizedKind == 'apps') {
+      payload = {
+        'target': targetId,
+        'action': 'apps',
+        if (cleanText != null && cleanText.isNotEmpty) 'query': cleanText,
+      };
+    } else if (normalizedKind == 'swipe') {
+      payload = {
+        'target': targetId,
+        'action': 'swipe',
+        'fromX': parsedX,
+        'fromY': parsedY,
+        'toX': parsedToX,
+        'toY': parsedToY,
+        'x': parsedX,
+        'y': parsedY,
+        'to_x': parsedToX,
+        'to_y': parsedToY,
+      };
+    } else {
+      payload = {
+        'target': targetId,
+        'action': normalizedKind,
+        if (cleanText != null && cleanText.isNotEmpty) 'text': cleanText,
+        'mark': ?parsedMark,
+        if (cleanLook != null && cleanLook.isNotEmpty) 'look': cleanLook,
+        'x': ?parsedX,
+        'y': ?parsedY,
+        'to_x': ?parsedToX,
+        'to_y': ?parsedToY,
+        if (cleanDirection != null && cleanDirection.isNotEmpty) 'direction': cleanDirection,
+        'nth': ?parsedNth,
+      };
+    }
+
+    return _postCuDevice(
+      session,
+      bridgeId,
+      payload,
+      'Could not perform mobile screen action "$normalizedKind"',
+    );
+  }
+
+  Future<String> _phoneCuStop(int session, int bridgeId) async {
+    if (!_isLiveBridge(session, bridgeId) || _compatible != true) {
+      throw const ToolUnavailableError('Paired PC is not connected.');
+    }
+    final stopReply = await _sendPcCall(
+      session,
+      bridgeId,
+      'POST',
+      '/api/cu/stop',
+      const <String, dynamic>{},
+      allowDuringRecheck: true,
+    );
+    if (stopReply.status != 200) {
+      throw _cuFailure(stopReply, 'Could not stop mobile Computer Use on the paired PC');
+    }
+    return jsonEncode({'stopped': true});
+  }
+
   void _clearBoard() {
     _boardRead++;
     _lastBoard = null;
     _pairedAssistant.clear();
+    _direct?.setPcDelegator(null);
+    _direct?.setPcTaskHandlers(workspaces: null, startTask: null);
+    _direct?.setPhoneCuDriver(read: null, launch: null, act: null, stop: null);
     _direct?.select(null);
   }
 
@@ -903,6 +1653,7 @@ class AppController extends ChangeNotifier {
   void dispose() {
     _disposed = true;
     _direct?.removeListener(_onDirectChanged);
+    _direct?.setNativeOverride(null);
     _pairingLink?.close();
     _pairingLink = null;
     _closeSession();

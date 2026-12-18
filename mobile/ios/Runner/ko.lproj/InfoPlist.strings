@@ -8,3 +8,6 @@
 "NSCalendarsUsageDescription" = "오늘 일정을 보거나 새 일정을 확인합니다.";
 "NSCalendarsFullAccessUsageDescription" = "오늘 일정을 보거나 새 일정을 확인합니다.";
 "NSCalendarsWriteOnlyAccessUsageDescription" = "직접 확인하여 저장할 새 일정을 엽니다.";
+"NSRemindersFullAccessUsageDescription" = "비서에게 요청할 때 열린 미리 알림을 보거나 직접 확인한 알림을 추가합니다.";
+"NSRemindersUsageDescription" = "비서에게 요청할 때 열린 미리 알림을 보거나 직접 확인한 알림을 추가합니다.";
+"NSContactsUsageDescription" = "비서에게 요청할 때 이름이나 전화번호로 연락처를 찾습니다.";

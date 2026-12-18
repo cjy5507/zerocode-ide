@@ -100,6 +100,7 @@ class PairedAssistantRouter {
   static const _maxAfter = 9007199254740991;
   static const _maxPageLiveLength = 64 * 1024;
   static const _maxPageEvents = 500;
+  static const _maxPendingTargetLength = 200;
 
   static final _control = RegExp(r'[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]');
   static final _whitespace = RegExp(r'\s');
@@ -107,6 +108,7 @@ class PairedAssistantRouter {
 
   static const _allowedPageStatuses = {'idle', 'working', 'asking', 'failed', 'ended'};
   static const _allowedEventRoles = {'user', 'assistant'};
+  static const _allowedPendingIcons = {'ok', 'warn', 'settings', 'call', 'phone', 'edit', 'next'};
   static const _allowedErrors = {
     'assistant-changed',
     'assistant-busy',
@@ -122,6 +124,20 @@ class PairedAssistantRouter {
     'call-active',
     'delivery-unknown',
     'request',
+    'action-changed',
+  };
+
+  static const _localConfigActions = {
+    'mcpList',
+    'mcpSave',
+    'mcpToggle',
+    'mcpRefresh',
+    'mcpDelete',
+    'imapStatus',
+    'imapConnect',
+    'imapDisconnect',
+    'imapInbox',
+    'imapRead',
   };
 
   static Reply _refuse(String reason) => (status: 409, value: {'error': reason});
@@ -143,6 +159,16 @@ class PairedAssistantRouter {
 
   int get pcStateVersion => _pcStateVersion;
   bool get hasActivePc => _active != null;
+  bool get hasPcProviders => _pcKey != null && _pcProviders.isNotEmpty;
+  String? get pcKey => _pcKey;
+
+  /// Updates the cached PC key when a background delegation rotates it while
+  /// no full PC chat binding is active.
+  void syncPcKey(String nextKey) {
+    if (_active == null && _pcKey != null) {
+      _pcKey = nextKey;
+    }
+  }
 
   /// Records the initial credential snapshot so subsequent account changes can
   /// invalidate in-flight PC operations.
@@ -338,6 +364,30 @@ class PairedAssistantRouter {
         sendToPc: sendToPc,
         refreshPageOpen: refreshPageOpen,
       );
+    }
+
+    if (_localConfigActions.contains(action)) {
+      final active = _active;
+      if (active == null) return direct.apply(body);
+      final sentKey = body['key'];
+      if (sentKey != active.visibleKey && sentKey != direct.key) {
+        return _refuse('assistant-changed');
+      }
+      final reply = await direct.apply({...body, 'key': direct.key});
+      if (sentKey == active.visibleKey && reply.status == 200 && reply.value is Map<String, dynamic>) {
+        return (
+          status: 200,
+          value: {
+            ...(reply.value as Map<String, dynamic>),
+            'key': active.visibleKey,
+            'scope': active.visibleScope,
+            'agent': active.visibleAgent,
+            'direct': false,
+            'pairedIde': true,
+          },
+        );
+      }
+      return reply;
     }
 
     if (_active != null) {
@@ -670,7 +720,8 @@ class PairedAssistantRouter {
         return (request: {'action': 'read', 'key': active.rawKey, 'after': after}, isWrite: false);
 
       case 'send':
-        if (!body.keys.every(const {'action', 'key', 'text', 'photo'}.contains)) return null;
+        if (!body.keys.every(const {'action', 'key', 'text', 'photo', 'voiceTurn'}.contains)) return null;
+        if (body['voiceTurn'] != null && body['voiceTurn'] is! bool) return null;
         final text = body['text'];
         final words = text is String ? text.trim() : '';
         if (words.isEmpty || utf8.encode(words).length > active.maxTextBytes || _control.hasMatch(words)) {
@@ -706,6 +757,28 @@ class PairedAssistantRouter {
         if (!body.keys.every(const {'action', 'key'}.contains)) return null;
         return (request: {'action': 'cancel', 'key': active.rawKey}, isWrite: false);
 
+      case 'confirmTool':
+        if (!body.keys.every(const {'action', 'key', 'actionId', 'mode'}.contains)) return null;
+        final actionId = _cleanPendingText(body['actionId'], maxLength: _maxTokenLength);
+        if (actionId == null) return null;
+        final mode = body['mode'];
+        if (mode != null && mode != 'once' && mode != 'always') return null;
+        return (
+          request: {
+            'action': 'confirmTool',
+            'key': active.rawKey,
+            'actionId': actionId,
+            if (mode == 'always') 'mode': 'always',
+          },
+          isWrite: true,
+        );
+
+      case 'cancelTool':
+        if (!body.keys.every(const {'action', 'key', 'actionId'}.contains)) return null;
+        final actionId = _cleanPendingText(body['actionId'], maxLength: _maxTokenLength);
+        if (actionId == null) return null;
+        return (request: {'action': 'cancelTool', 'key': active.rawKey, 'actionId': actionId}, isWrite: true);
+
       case 'reset':
         if (!body.keys.every(const {'action', 'key'}.contains)) return null;
         return (request: {'action': 'reset', 'key': active.rawKey}, isWrite: true);
@@ -716,7 +789,8 @@ class PairedAssistantRouter {
   }
 
   Reply _validateSendFailure(Map<String, dynamic> body, _ActivePcBinding active) {
-    if (!body.keys.every(const {'action', 'key', 'text', 'photo'}.contains)) return _invalid;
+    if (!body.keys.every(const {'action', 'key', 'text', 'photo', 'voiceTurn'}.contains)) return _invalid;
+    if (body['voiceTurn'] != null && body['voiceTurn'] is! bool) return _invalid;
     final text = body['text'];
     final words = text is String ? text.trim() : '';
     if (words.isEmpty || utf8.encode(words).length > active.maxTextBytes || _control.hasMatch(words)) {
@@ -896,8 +970,49 @@ class PairedAssistantRouter {
     final String? live = rawLive is String
         ? (rawLive.length > _maxPageLiveLength ? rawLive.substring(0, _maxPageLiveLength) : rawLive)
         : null;
+    final pendingAction = status == 'asking' ? _sanitizePendingAction(raw['pendingAction']) : null;
 
-    return {'status': status, 'events': events, 'live': live, 'next': next, 'skipped': raw['skipped'] == true};
+    return {
+      'status': status,
+      'events': events,
+      'live': live,
+      'next': next,
+      'skipped': raw['skipped'] == true,
+      'pendingAction': ?pendingAction,
+    };
+  }
+
+  static Map<String, Object>? _sanitizePendingAction(Object? raw) {
+    if (raw is! Map) return null;
+    final actionId = _cleanPendingText(raw['actionId'], maxLength: _maxTokenLength);
+    final tool = _cleanPendingText(raw['tool'], maxLength: _maxNameLength);
+    if (actionId == null || tool == null) return null;
+
+    final label = _cleanPendingText(raw['label'], maxLength: _maxNameLength) ?? tool;
+    final target = _cleanPendingText(raw['target'], maxLength: _maxPendingTargetLength, truncate: true) ?? tool;
+    final ask = _cleanPendingText(raw['ask'], maxLength: _maxNameLength) ?? 'tool.confirmTitle';
+    final rawIcon = raw['icon'];
+    final icon = rawIcon is String && _allowedPendingIcons.contains(rawIcon) ? rawIcon : 'ok';
+
+    return {
+      'actionId': actionId,
+      'tool': tool,
+      'label': label,
+      'target': target,
+      'ask': ask,
+      'icon': icon,
+      if (raw['allowAlways'] == true) 'allowAlways': true,
+    };
+  }
+
+  static String? _cleanPendingText(Object? value, {required int maxLength, bool truncate = false}) {
+    if (value is! String || _control.hasMatch(value)) return null;
+    final trimmed = value.trim();
+    if (trimmed.isEmpty) return null;
+    if (trimmed.length > maxLength) {
+      return truncate ? trimmed.substring(0, maxLength) : null;
+    }
+    return trimmed;
   }
 
   static String _sanitizeError(Object? value) {

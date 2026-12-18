@@ -1422,6 +1422,447 @@ impl Window for AppWindow {
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(false)
     }
+
+    fn cu_device(
+        &self,
+        target: &str,
+        action: &serde_json::Value,
+    ) -> Result<serde_json::Value, (u16, String)> {
+        tauri::async_runtime::block_on(cu_device_async(target, action))
+    }
+}
+
+/// Maximum number of marks items returned to mobile callers.
+const CU_DEVICE_MARKS_MAX: usize = 60;
+/// Maximum number of interactive elements included in the compact LLM digest.
+const CU_DEVICE_DIGEST_MAX: usize = 40;
+/// Maximum number of sequential actions allowed in one `batch` request.
+const CU_DEVICE_BATCH_MAX: usize = 6;
+
+const CU_DEVICE_BATCH_ACTIONS: &[&str] =
+    &["press", "click", "tap", "type", "scroll", "swipe", "button"];
+
+struct CompactObservation {
+    digest: String,
+    look: String,
+    app: Option<String>,
+}
+
+/// Format a compact 1-line-per-element screen digest for mobile LLMs:
+/// header `app: <bundle> | look: <id>` followed by up to 40 lines of
+/// `[1] label (0.50,0.12)`.
+fn format_compact_digest(
+    app: Option<&str>,
+    look: &str,
+    items: &[serde_json::Value],
+    screen: (f64, f64),
+) -> String {
+    let bundle = app.filter(|s| !s.trim().is_empty()).unwrap_or("unknown");
+    let mut lines = Vec::with_capacity(1 + items.len().min(CU_DEVICE_DIGEST_MAX));
+    lines.push(format!("app: {bundle} | look: {look}"));
+    let (sw, sh) = screen;
+    for item in items.iter().take(CU_DEVICE_DIGEST_MAX) {
+        let Some(mark) = item.get("mark").and_then(serde_json::Value::as_u64) else {
+            continue;
+        };
+        let raw_label = item
+            .get("label")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                item.get("role")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or("element");
+        let label = raw_label.replace(['\r', '\n'], " ");
+        let cx = item
+            .get("centerX")
+            .and_then(serde_json::Value::as_f64)
+            .unwrap_or(0.0);
+        let cy = item
+            .get("centerY")
+            .and_then(serde_json::Value::as_f64)
+            .unwrap_or(0.0);
+        let nx = if sw > 0.0 {
+            (cx / sw).clamp(0.0, 1.0)
+        } else {
+            cx.clamp(0.0, 1.0)
+        };
+        let ny = if sh > 0.0 {
+            (cy / sh).clamp(0.0, 1.0)
+        } else {
+            cy.clamp(0.0, 1.0)
+        };
+        lines.push(format!("[{mark}] {label} ({nx:.2},{ny:.2})"));
+    }
+    lines.join("\n")
+}
+
+fn validate_batch_steps(steps: &[serde_json::Value]) -> Result<(), (u16, String)> {
+    if steps.is_empty() || steps.len() > CU_DEVICE_BATCH_MAX {
+        return Err((
+            400,
+            format!("steps must contain between 1 and {CU_DEVICE_BATCH_MAX} actions"),
+        ));
+    }
+    for (idx, step) in steps.iter().enumerate() {
+        let Some(action) = step
+            .as_object()
+            .and_then(|obj| obj.get("action"))
+            .and_then(serde_json::Value::as_str)
+        else {
+            return Err((400, format!("step {idx} missing action")));
+        };
+        if !CU_DEVICE_BATCH_ACTIONS.contains(&action) {
+            return Err((400, format!("step {idx} invalid action '{action}'")));
+        }
+    }
+    Ok(())
+}
+
+fn map_provider_error(error: zerocode_core::computer_use_protocol::ProviderError) -> (u16, String) {
+    use zerocode_core::agent_emulator::real_android::{
+        PHONE_COMMAND_REFUSED, PHONE_EMULATOR_ONLY, PHONE_INSTALL_REFUSED, PHONE_POWER_REFUSED,
+        PHONE_SETTINGS_REFUSED, PHONE_UNAUTHORIZED,
+    };
+    use zerocode_core::agent_emulator::real_phone::{
+        PHONE_LOCK_UNREAD, PHONE_LOCKED, PHONE_NOT_ALLOWED, PHONE_NOT_INSTALLED,
+        PHONE_SECURE_FIELD, PHONE_UNREACHABLE,
+    };
+    use zerocode_core::computer_use_protocol::error_code;
+
+    let status = match error.code.as_str() {
+        PHONE_LOCKED
+        | PHONE_LOCK_UNREAD
+        | PHONE_SECURE_FIELD
+        | PHONE_NOT_ALLOWED
+        | PHONE_NOT_INSTALLED
+        | PHONE_UNREACHABLE
+        | PHONE_UNAUTHORIZED
+        | PHONE_EMULATOR_ONLY
+        | PHONE_SETTINGS_REFUSED
+        | PHONE_POWER_REFUSED
+        | PHONE_INSTALL_REFUSED
+        | PHONE_COMMAND_REFUSED
+        | error_code::CONFIRMATION_REQUIRED
+        | error_code::CONFIRMATION_REFUSED
+        | error_code::CONFIRMATION_TIMEOUT
+        | error_code::SECURE_INPUT
+        | error_code::STOPPED
+        | error_code::PIN_BROKEN
+        | error_code::AMBIGUOUS_TARGET
+        | error_code::ELEMENT_NOT_FOUND => 409,
+        error_code::INVALID_ARGUMENT => 400,
+        error_code::UNSUPPORTED_CAPABILITY | error_code::ACTION_NOT_SUPPORTED => 501,
+        _ => 500,
+    };
+    let message = if error.message.starts_with(&error.code) {
+        error.message
+    } else {
+        format!("{}: {}", error.code, error.message)
+    };
+    (status, message)
+}
+
+fn point_pair(
+    step: &serde_json::Value,
+    tuple_key: &str,
+    x_key: &str,
+    y_key: &str,
+) -> Option<(f64, f64)> {
+    if let Some(arr) = step.get(tuple_key).and_then(serde_json::Value::as_array)
+        && arr.len() == 2
+        && let (Some(x), Some(y)) = (arr[0].as_f64(), arr[1].as_f64())
+    {
+        return Some((x, y));
+    }
+    let x = step.get(x_key).and_then(serde_json::Value::as_f64)?;
+    let y = step.get(y_key).and_then(serde_json::Value::as_f64)?;
+    Some((x, y))
+}
+
+async fn observe_compact(
+    platform: zerocode_core::computer_use::EmulatorPlatform,
+    target: &str,
+) -> Result<CompactObservation, (u16, String)> {
+    let device = crate::emulator::marks::Device {
+        identity: target.to_string(),
+        address: target.to_string(),
+    };
+    let (answer, seen) = crate::emulator::marks::observe_seen(platform, device, None)
+        .await
+        .map_err(map_provider_error)?;
+    let look = answer
+        .get("lookId")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let app = seen.foreground_app(platform);
+    let items = answer
+        .get("items")
+        .and_then(serde_json::Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let digest = format_compact_digest(app.as_deref(), &look, items, seen.screen_size());
+    Ok(CompactObservation { digest, look, app })
+}
+
+async fn attach_observation(
+    platform: zerocode_core::computer_use::EmulatorPlatform,
+    target: &str,
+    result: &mut serde_json::Value,
+) {
+    if let Ok(obs) = observe_compact(platform, target).await
+        && let Some(obj) = result.as_object_mut()
+    {
+        obj.insert("digest".to_string(), serde_json::json!(obs.digest));
+        obj.insert("look".to_string(), serde_json::json!(obs.look));
+        obj.insert("app".to_string(), serde_json::json!(obs.app));
+    }
+}
+
+async fn execute_device_step(
+    platform: zerocode_core::computer_use::EmulatorPlatform,
+    is_android: bool,
+    target: &str,
+    step: &serde_json::Value,
+) -> Result<serde_json::Value, (u16, String)> {
+    use zerocode_core::computer_use::EmulatorDirection;
+
+    let action = step
+        .get("action")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| (400, "missing action".to_string()))?;
+    let device = crate::emulator::marks::Device {
+        identity: target.to_string(),
+        address: target.to_string(),
+    };
+
+    let result = match action {
+        "press" => {
+            let text = step
+                .get("text")
+                .and_then(serde_json::Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| (400, "missing text".to_string()))?;
+            let nth = step
+                .get("nth")
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|n| usize::try_from(n).ok());
+            crate::emulator::marks::press(platform, device, text, nth, false, None).await
+        }
+        "click" => {
+            let mark = step
+                .get("mark")
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or_else(|| (400, "missing mark".to_string()))?;
+            let look = step
+                .get("look")
+                .or_else(|| step.get("lookId"))
+                .and_then(serde_json::Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| (400, "missing look".to_string()))?;
+            crate::emulator::marks::click(platform, device, mark, look, None, false).await
+        }
+        "tap" => {
+            let x = step
+                .get("x")
+                .and_then(serde_json::Value::as_f64)
+                .ok_or_else(|| (400, "missing x".to_string()))?;
+            let y = step
+                .get("y")
+                .and_then(serde_json::Value::as_f64)
+                .ok_or_else(|| (400, "missing y".to_string()))?;
+            if is_android {
+                crate::emulator::android_phone_door::tap(target, x, y).await
+            } else {
+                crate::emulator::real_phone_door::tap(target, x, y).await
+            }
+        }
+        "type" => {
+            let text = step
+                .get("text")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| (400, "missing text".to_string()))?;
+            if is_android {
+                crate::emulator::android_phone_door::text(target, text).await
+            } else {
+                crate::emulator::real_phone_door::text(target, text).await
+            }
+        }
+        "scroll" => {
+            if let (Some(from), Some(to)) = (
+                point_pair(step, "from", "fromX", "fromY"),
+                point_pair(step, "to", "toX", "toY"),
+            ) {
+                if is_android {
+                    crate::emulator::android_phone_door::scroll(target, from, to).await
+                } else {
+                    crate::emulator::real_phone_door::scroll(target, from, to).await
+                }
+            } else {
+                let raw_dir = step
+                    .get("direction")
+                    .or_else(|| step.get("dir"))
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("down");
+                let direction: EmulatorDirection = raw_dir.parse().map_err(|msg| (400, msg))?;
+                let amount = step.get("amount").and_then(serde_json::Value::as_f64);
+                let centre = step
+                    .get("x")
+                    .and_then(serde_json::Value::as_f64)
+                    .zip(step.get("y").and_then(serde_json::Value::as_f64));
+                crate::emulator::lists::scroll(platform, &device, direction, amount, centre).await
+            }
+        }
+        "swipe" => {
+            let from = point_pair(step, "from", "fromX", "fromY")
+                .ok_or_else(|| (400, "missing from coordinates".to_string()))?;
+            let to = point_pair(step, "to", "toX", "toY")
+                .ok_or_else(|| (400, "missing to coordinates".to_string()))?;
+            let ms = step
+                .get("ms")
+                .or_else(|| step.get("durationMs"))
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|n| u32::try_from(n).ok());
+            if is_android {
+                crate::emulator::android_phone_door::swipe(target, from, to, ms).await
+            } else {
+                crate::emulator::real_phone_door::swipe(target, from, to, ms).await
+            }
+        }
+        "button" => {
+            let name = step
+                .get("name")
+                .or_else(|| step.get("button"))
+                .and_then(serde_json::Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| (400, "missing button name".to_string()))?;
+            if is_android {
+                crate::emulator::android_phone_door::button(target, name).await
+            } else {
+                crate::emulator::real_phone_door::button(target, name).await
+            }
+        }
+        other => return Err((400, format!("unsupported action '{other}'"))),
+    };
+
+    result.map_err(map_provider_error)
+}
+
+async fn cu_device_async(
+    target: &str,
+    body: &serde_json::Value,
+) -> Result<serde_json::Value, (u16, String)> {
+    use zerocode_core::agent_emulator::real_android::is_android_phone;
+    use zerocode_core::computer_use::EmulatorPlatform;
+
+    let is_android = is_android_phone(target);
+    let platform = if is_android {
+        EmulatorPlatform::Android
+    } else {
+        EmulatorPlatform::Ios
+    };
+    let action = body
+        .get("action")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| (400, "action".to_string()))?;
+
+    match action {
+        "marks" => {
+            let filter = body
+                .get("filter")
+                .or_else(|| body.get("text"))
+                .and_then(serde_json::Value::as_str);
+            let device = crate::emulator::marks::Device {
+                identity: target.to_string(),
+                address: target.to_string(),
+            };
+            let (mut answer, seen) = crate::emulator::marks::observe_seen(platform, device, filter)
+                .await
+                .map_err(map_provider_error)?;
+            let look = answer
+                .get("lookId")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let app = seen.foreground_app(platform);
+            let screen = seen.screen_size();
+            let digest = {
+                let items = answer
+                    .get("items")
+                    .and_then(serde_json::Value::as_array)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                format_compact_digest(app.as_deref(), &look, items, screen)
+            };
+            if let Some(items) = answer
+                .get_mut("items")
+                .and_then(serde_json::Value::as_array_mut)
+            {
+                items.truncate(CU_DEVICE_MARKS_MAX);
+            }
+            if let Some(obj) = answer.as_object_mut() {
+                obj.insert("digest".to_string(), serde_json::json!(digest));
+                obj.insert("look".to_string(), serde_json::json!(look));
+                obj.insert("app".to_string(), serde_json::json!(app));
+            }
+            Ok(answer)
+        }
+        "apps" => {
+            if is_android {
+                return Ok(serde_json::json!({ "apps": [], "unsupported": true }));
+            }
+            let query = body.get("query").and_then(serde_json::Value::as_str);
+            crate::emulator::real_phone_door::list_apps(target, query)
+                .await
+                .map_err(map_provider_error)
+        }
+        "launch" => {
+            if is_android {
+                return Err((
+                    501,
+                    "launch is not supported on real Android phones".to_string(),
+                ));
+            }
+            let app = body
+                .get("app")
+                .or_else(|| body.get("bundleId"))
+                .and_then(serde_json::Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| (400, "missing app".to_string()))?;
+            let mut answer = crate::emulator::real_phone_door::launch_app(target, app)
+                .await
+                .map_err(map_provider_error)?;
+            attach_observation(platform, target, &mut answer).await;
+            Ok(answer)
+        }
+        "batch" => {
+            let steps = body
+                .get("steps")
+                .and_then(serde_json::Value::as_array)
+                .ok_or_else(|| (400, "missing steps".to_string()))?;
+            validate_batch_steps(steps)?;
+            let mut completed = 0usize;
+            for step in steps {
+                execute_device_step(platform, is_android, target, step).await?;
+                completed += 1;
+            }
+            let mut answer = serde_json::json!({ "completed": completed });
+            attach_observation(platform, target, &mut answer).await;
+            Ok(answer)
+        }
+        "press" | "click" | "tap" | "type" | "scroll" | "swipe" | "button" => {
+            let mut answer = execute_device_step(platform, is_android, target, body).await?;
+            attach_observation(platform, target, &mut answer).await;
+            Ok(answer)
+        }
+        _ => Err((400, "action".to_string())),
+    }
 }
 
 /// What a pane's agent last reported of itself: its state and when it
@@ -3703,5 +4144,92 @@ mod tests {
         let paused_asking = pane("needs-attention", "", Some(goal("paused")));
         assert_eq!(group(&paused_asking), Some("attention"));
         assert_eq!(answer(&paused_asking), Ok(()));
+    }
+
+    #[test]
+    fn cu_device_compact_digest_formats_header_and_caps_at_forty() {
+        let items: Vec<serde_json::Value> = (1..=55)
+            .map(|i| {
+                serde_json::json!({
+                    "mark": i,
+                    "label": format!("Button {i}"),
+                    "role": "button",
+                    "centerX": 195.0,
+                    "centerY": 100.0,
+                })
+            })
+            .collect();
+        let digest = super::format_compact_digest(
+            Some("com.example.shop"),
+            "look-123",
+            &items,
+            (390.0, 844.0),
+        );
+        let lines: Vec<&str> = digest.lines().collect();
+        assert_eq!(lines.len(), 1 + super::CU_DEVICE_DIGEST_MAX);
+        assert_eq!(lines[0], "app: com.example.shop | look: look-123");
+        assert_eq!(lines[1], "[1] Button 1 (0.50,0.12)");
+        assert_eq!(lines[40], "[40] Button 40 (0.50,0.12)");
+
+        let fallback = super::format_compact_digest(
+            None,
+            "look-empty",
+            &[
+                serde_json::json!({"mark": 1, "label": "", "role": "textfield", "centerX": 0.0, "centerY": 844.0}),
+            ],
+            (390.0, 844.0),
+        );
+        assert_eq!(
+            fallback,
+            "app: unknown | look: look-empty\n[1] textfield (0.00,1.00)"
+        );
+    }
+
+    #[test]
+    fn cu_device_batch_validation_enforces_step_count_and_verbs() {
+        assert!(super::validate_batch_steps(&[]).is_err());
+
+        let too_many: Vec<serde_json::Value> = (0..7)
+            .map(|_| serde_json::json!({"action": "tap", "x": 0.5, "y": 0.5}))
+            .collect();
+        assert_eq!(super::validate_batch_steps(&too_many).unwrap_err().0, 400);
+
+        let disallowed = vec![serde_json::json!({"action": "launch", "app": "Safari"})];
+        assert_eq!(super::validate_batch_steps(&disallowed).unwrap_err().0, 400);
+
+        let valid = vec![
+            serde_json::json!({"action": "press", "text": "검색"}),
+            serde_json::json!({"action": "type", "text": "치킨"}),
+            serde_json::json!({"action": "button", "name": "enter"}),
+        ];
+        assert!(super::validate_batch_steps(&valid).is_ok());
+    }
+
+    #[test]
+    fn cu_device_maps_provider_refusals_to_409() {
+        use zerocode_core::agent_emulator::real_phone::{PHONE_LOCKED, PHONE_SECURE_FIELD};
+        use zerocode_core::computer_use_protocol::{ProviderError, error_code};
+
+        let locked = super::map_provider_error(ProviderError::new(
+            PHONE_LOCKED,
+            "phone_locked: unlock the phone first",
+        ));
+        assert_eq!(locked.0, 409);
+        assert!(locked.1.contains(PHONE_LOCKED));
+
+        let money = super::map_provider_error(ProviderError::new(
+            error_code::CONFIRMATION_REQUIRED,
+            "payment screen",
+        ));
+        assert_eq!(money.0, 409);
+        assert!(money.1.contains(error_code::CONFIRMATION_REQUIRED));
+
+        let secret =
+            super::map_provider_error(ProviderError::new(PHONE_SECURE_FIELD, "password field"));
+        assert_eq!(secret.0, 409);
+        assert!(secret.1.contains(PHONE_SECURE_FIELD));
+
+        let bad_arg = super::map_provider_error(ProviderError::invalid_argument("bad x"));
+        assert_eq!(bad_arg.0, 400);
     }
 }

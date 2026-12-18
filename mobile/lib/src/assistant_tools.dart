@@ -4,12 +4,22 @@ import 'package:flutter/foundation.dart';
 
 import 'app_catalog.dart';
 import 'assistant_memory.dart';
+import 'assistant_miniapps.dart';
+import 'assistant_skills.dart';
 import 'bridge.dart';
 import 'device_actions.dart' show dialNumber;
+import 'mcp_client.dart';
 import 'proactive_alerts.dart';
 
 /// The three calm sections of the phone's access sheet, in their order.
-enum ToolGroup { schedule, comms, device }
+enum ToolGroup {
+  schedule,
+  comms,
+  device;
+
+  /// Alias for [device] ("Device and memory").
+  static const ToolGroup memory = device;
+}
 
 /// One parameter a tool takes: a string by default, or a bounded integer,
 /// or one of a fixed set of strings.
@@ -47,6 +57,10 @@ class ToolParam {
     if (value == null || value is String && value.trim().isEmpty) {
       if (required) throw ToolInputError('$name is required.');
       return null;
+    }
+    if (type == 'boolean') {
+      if (value is! bool) throw ToolInputError('$name must be true or false.');
+      return value;
     }
     if (type == 'integer') {
       final number = value is num && value == value.roundToDouble() ? value.toInt() : null;
@@ -124,7 +138,7 @@ class ToolCard {
 }
 
 /// What a tool reaches while it runs. The service builds one per run.
-abstract interface class ToolRuntime {
+abstract class ToolRuntime {
   /// The page's own phone actions, one at a time, retried while busy.
   Future<Reply> device(DeviceAction action, Map<String, dynamic> body);
 
@@ -133,6 +147,38 @@ abstract interface class ToolRuntime {
 
   /// The person's notes on this phone; null in a build that keeps none.
   AssistantMemoryStore? get memory;
+
+  /// Reusable skills store on this phone; null when absent.
+  AssistantSkillStore? get skills => null;
+
+  /// Sandboxed mini-apps store on this phone; null when absent.
+  AssistantMiniAppStore? get miniApps => null;
+
+  /// Scheduled routines store on this phone; null when absent.
+  AssistantRoutineStore? get routines => null;
+
+  /// Installs a skill from the built-in starter catalog or a public HTTPS SKILL.md URL.
+  Future<Map<String, Object?>> skillInstall(String query) => throw const ToolUnavailableError();
+
+  /// Lists mini-apps stored inside this phone's coding workspace.
+  Future<List<Map<String, Object?>>> miniAppList() => throw const ToolUnavailableError();
+
+  /// Reads the source code and metadata of one saved mini-app by slug.
+  Future<Map<String, Object?>> miniAppRead(String slug) => throw const ToolUnavailableError();
+
+  /// Creates or updates a single-file HTML/CSS/JS mini-app in this phone's coding workspace.
+  Future<Map<String, Object?>> miniAppSave({
+    required String slug,
+    required String name,
+    required String description,
+    required String html,
+  }) => throw const ToolUnavailableError();
+
+  /// Deletes one saved mini-app by slug.
+  Future<Map<String, Object?>> miniAppDelete(String slug) => throw const ToolUnavailableError();
+
+  /// Searches saved conversation threads by keywords.
+  Future<List<Map<String, String>>> searchThreads(String query) => throw const ToolUnavailableError();
 
   /// The person's opted-in mail check; null when there is none.
   GmailSync? get mail;
@@ -149,6 +195,66 @@ abstract interface class ToolRuntime {
   /// Whether this tool run is still authorized on the same active page and
   /// grant epoch.
   bool get allowed;
+
+  /// Lists up to 10 recent email headers from the connected IMAP mailbox.
+  Future<List<Map<String, String>>> emailList() => throw const ToolUnavailableError();
+
+  /// Reads one email preview by numeric UID from the connected IMAP mailbox.
+  Future<Map<String, Object?>> emailRead(String uid) => throw const ToolUnavailableError();
+
+  /// Invokes a tool on a configured and enabled MCP server.
+  Future<String> callMcpTool(String serverId, String toolName, Map<String, dynamic> args) =>
+      throw const ToolUnavailableError();
+
+  /// Lists or manages remote MCP servers configured on this phone.
+  Future<String> mcpManage({
+    required String action,
+    String? name,
+    String? url,
+    bool allowLanHttp = false,
+  }) => throw const ToolUnavailableError();
+
+  /// Delegates a task to the paired ZeroCode PC IDE agent.
+  Future<String> delegateToPc(String agent, String task) => throw const ToolUnavailableError();
+
+  /// Lists the paired ZeroCode PC IDE's approved project folders and coding agents.
+  Future<String> pcWorkspaces() => throw const ToolUnavailableError();
+
+  /// Starts a new real coding task in the paired ZeroCode PC IDE.
+  Future<String> startPcTask({
+    required String root,
+    required String agent,
+    required String prompt,
+    String? subpath,
+    String? createFolder,
+  }) => throw const ToolUnavailableError();
+
+  /// Reads the current app and numbered interactive UI elements/text on this phone's screen.
+  Future<String> phoneScreenRead({String? filter, String? target}) =>
+      throw const ToolUnavailableError();
+
+  /// Opens an installed app directly on this phone for step-by-step inspection and control.
+  Future<String> phoneScreenLaunch({required String app, String? target}) =>
+      throw const ToolUnavailableError();
+
+  /// Performs one atomic (or batched) screen interaction directly on this phone.
+  Future<String> phoneScreenAct({
+    required String kind,
+    String? text,
+    String? mark,
+    String? look,
+    String? x,
+    String? y,
+    String? toX,
+    String? toY,
+    String? direction,
+    String? nth,
+    String? steps,
+    String? target,
+  }) => throw const ToolUnavailableError();
+
+  /// Immediately stops active mobile Computer-Use screen control on the paired ZeroCode PC.
+  Future<String> phoneCuStop() => throw const ToolUnavailableError();
 }
 
 typedef ToolRun = Future<ToolOutput> Function(Map<String, dynamic> args, ToolRuntime rt, ToolCard? card);
@@ -161,13 +267,18 @@ class ToolSession {
   const ToolSession({
     this.platform = TargetPlatform.android,
     this.mailConnected = false,
+    this.imapConnected = false,
     this.memory = false,
     this.enabled = const {},
     this.automation,
+    this.mcpTools = const [],
+    this.pcAvailable = false,
+    this.phoneCuAvailable = false,
   });
 
   final TargetPlatform platform;
   final bool mailConnected;
+  final bool imapConnected;
   final bool memory;
 
   /// Explicit phone access grant: true only after the person allows phone
@@ -175,6 +286,9 @@ class ToolSession {
   /// choice. Earlier per-tool entries never grant access by themselves.
   final bool? automation;
   final Map<String, bool> enabled;
+  final List<ToolSpec> mcpTools;
+  final bool pcAvailable;
+  final bool phoneCuAvailable;
 
   bool get ios => platform == TargetPlatform.iOS;
 
@@ -201,6 +315,9 @@ class ToolSession {
   List<ToolSpec> offered() => [
     for (final spec in assistantTools)
       if (isOn(spec) && isAvailable(spec)) spec,
+    if (automation == true)
+      for (final spec in mcpTools)
+        if (isOn(spec) && isAvailable(spec)) spec,
   ];
 }
 
@@ -209,7 +326,10 @@ bool _iosOnly(ToolSession session) => session.ios;
 bool _mobileOnly(ToolSession session) =>
     session.platform == TargetPlatform.iOS || session.platform == TargetPlatform.android;
 bool _mailbox(ToolSession session) => session.mailConnected;
+bool _imap(ToolSession session) => session.imapConnected;
 bool _notes(ToolSession session) => session.memory;
+bool _pc(ToolSession session) => session.pcAvailable;
+bool _phoneCu(ToolSession session) => session.phoneCuAvailable;
 
 /// One thing the model may ask the phone to do, declared once: its wire
 /// name, its section and tier, its words for the model and the person, its
@@ -225,6 +345,8 @@ class ToolSpec {
     required this.run,
     this.deviceAction,
     this.params = const [],
+    this.rawSchema,
+    this.customLabel,
     this.checkAvailable = _always,
     this.confirm = false,
     this.prepare,
@@ -236,6 +358,146 @@ class ToolSpec {
     this.runLabel,
   });
 
+  static const _droppedSchemaKeys = <String>{
+    r'$schema',
+    r'$id',
+    r'$comment',
+    r'$defs',
+    'definitions',
+    'additionalProperties',
+    'title',
+    'default',
+    'examples',
+    'exclusiveMinimum',
+    'exclusiveMaximum',
+    'propertyNames',
+    'patternProperties',
+    'const',
+    'minLength',
+    'maxLength',
+    'minItems',
+    'maxItems',
+    'uniqueItems',
+  };
+
+  /// Recursively strips JSON Schema meta/provider-rejected keywords (`$schema`,
+  /// `additionalProperties`, `anyOf`/`oneOf`, etc.) so Anthropic, Gemini, and
+  /// OpenAI accept real-world MCP tool schemas without HTTP 400.
+  static Map<String, dynamic> sanitizeMcpSchema(Map<String, dynamic> raw, {bool isRoot = true}) {
+    Map<String, dynamic> source = raw;
+    for (final unionKey in const ['anyOf', 'oneOf']) {
+      final branches = source[unionKey];
+      if (branches is List && branches.isNotEmpty) {
+        Map<String, dynamic>? picked;
+        for (final branch in branches) {
+          if (branch is Map && branch['type'] != 'null') {
+            picked = Map<String, dynamic>.from(branch);
+            break;
+          }
+        }
+        if (picked != null) {
+          source = <String, dynamic>{
+            for (final entry in source.entries)
+              if (entry.key != unionKey) entry.key: entry.value,
+            ...picked,
+          };
+        }
+      }
+    }
+    final cleaned = <String, dynamic>{};
+    for (final entry in source.entries) {
+      if (_droppedSchemaKeys.contains(entry.key) || entry.key == 'anyOf' || entry.key == 'oneOf') continue;
+      final value = entry.value;
+      if (entry.key == 'properties' && value is Map) {
+        cleaned['properties'] = <String, dynamic>{
+          for (final prop in value.entries)
+            if (prop.key is String && prop.value is Map)
+              prop.key as String: sanitizeMcpSchema(Map<String, dynamic>.from(prop.value as Map), isRoot: false),
+        };
+      } else if (entry.key == 'items' && value is Map) {
+        cleaned['items'] = sanitizeMcpSchema(Map<String, dynamic>.from(value), isRoot: false);
+      } else if (value is Map) {
+        cleaned[entry.key] = sanitizeMcpSchema(Map<String, dynamic>.from(value), isRoot: false);
+      } else if (value is List) {
+        cleaned[entry.key] = [
+          for (final item in value)
+            item is Map ? sanitizeMcpSchema(Map<String, dynamic>.from(item), isRoot: false) : item,
+        ];
+      } else {
+        cleaned[entry.key] = value;
+      }
+    }
+    if (isRoot) {
+      cleaned['type'] = 'object';
+      final props = cleaned['properties'] is Map<String, dynamic>
+          ? cleaned['properties'] as Map<String, dynamic>
+          : <String, dynamic>{};
+      cleaned['properties'] = props;
+      if (cleaned['required'] is List) {
+        final req = [
+          for (final item in cleaned['required'] as List)
+            if (item is String && props.containsKey(item)) item,
+        ];
+        if (req.isEmpty) {
+          cleaned.remove('required');
+        } else {
+          cleaned['required'] = req;
+        }
+      }
+    } else if (cleaned['type'] == null) {
+      cleaned['type'] = cleaned.containsKey('properties') ? 'object' : 'string';
+    }
+    return cleaned;
+  }
+
+  factory ToolSpec.mcp({
+    required String wire,
+    required String serverId,
+    required String serverName,
+    required String toolName,
+    required String description,
+    required Map<String, dynamic> inputSchema,
+  }) {
+    final normalizedSchema = sanitizeMcpSchema(inputSchema, isRoot: true);
+    final title = '$serverName · $toolName';
+    return ToolSpec(
+      wire: wire,
+      group: ToolGroup.comms,
+      tier: 2,
+      confirm: true,
+      rawSchema: normalizedSchema,
+      customLabel: title,
+      description: description.trim().isNotEmpty ? description.trim() : 'Runs $toolName via $serverName.',
+      prepare: (args, _) async {
+        final summary = args.isEmpty ? '' : jsonEncode(args);
+        final clipped = summary.length > 200 ? '${summary.substring(0, 200)}…' : summary;
+        return ToolCard(title, detail: clipped);
+      },
+      run: (args, rt, _) async => say(await rt.callMcpTool(serverId, toolName, args)),
+    );
+  }
+
+  /// Generates a safe, deduplicated `mcp_<slot>_<sanitized>` wire name (<= 64 chars).
+  static String mcpWireName(int slot, String toolName, Set<String> used) {
+    final prefix = 'mcp_${slot}_';
+    final cleaned = toolName
+        .replaceAll(RegExp(r'[^a-zA-Z0-9_-]+'), '_')
+        .replaceAll(RegExp(r'_+'), '_')
+        .replaceAll(RegExp(r'^_+|_+$'), '');
+    final part = cleaned.isEmpty ? 'tool' : cleaned;
+    final maxPart = 64 - prefix.length;
+    final clipped = part.length > maxPart ? part.substring(0, maxPart) : part;
+    var candidate = '$prefix$clipped';
+    if (used.add(candidate)) return candidate;
+    for (var i = 2; ; i++) {
+      final suffix = '_$i';
+      final keep = 64 - prefix.length - suffix.length;
+      final head = clipped.length > keep ? clipped.substring(0, keep) : clipped;
+      candidate = '$prefix$head$suffix';
+      if (used.add(candidate)) return candidate;
+    }
+  }
+
   final String wire;
   final ToolGroup group;
   final int tier;
@@ -245,6 +507,8 @@ class ToolSpec {
   /// The page's phone action it runs on, when it runs on one.
   final DeviceAction? deviceAction;
   final List<ToolParam> params;
+  final Map<String, dynamic>? rawSchema;
+  final String? customLabel;
   final bool Function(ToolSession session) checkAvailable;
 
   /// A tier 2 tool with no system picker of its own asks on a card.
@@ -269,24 +533,38 @@ class ToolSpec {
   final String askIcon;
   final String? runLabel;
 
-  String get labelKey => 'tool.name.$wire';
+  String get labelKey => customLabel ?? 'tool.name.$wire';
 
   /// A card stands before every tier 3 tool and every tier 2 one that asks.
   bool get asks => tier == 3 || confirm;
 
-  Map<String, dynamic> get schema => {
-    'type': 'object',
-    'properties': {for (final param in params) param.name: param.schema},
-    'required': [
-      for (final param in params)
-        if (param.required) param.name,
-    ],
-  };
+  Map<String, dynamic> get schema =>
+      rawSchema ??
+      {
+        'type': 'object',
+        'properties': {for (final param in params) param.name: param.schema},
+        'required': [
+          for (final param in params)
+            if (param.required) param.name,
+        ],
+      };
 
   /// The arguments as the tool reads them; unknown ones are dropped.
-  Map<String, dynamic> check(Map<String, dynamic> args) => {
-    for (final param in params) param.name: ?param.check(args[param.name]),
-  };
+  Map<String, dynamic> check(Map<String, dynamic> args) {
+    final raw = rawSchema;
+    if (raw != null) {
+      final required = raw['required'];
+      if (required is List) {
+        for (final key in required) {
+          if (key is String && args[key] == null) {
+            throw ToolInputError('$key is required.');
+          }
+        }
+      }
+      return Map<String, dynamic>.of(args);
+    }
+    return {for (final param in params) param.name: ?param.check(args[param.name])};
+  }
 
   Map<String, dynamic> get openAiChat => {
     'type': 'function',
@@ -303,7 +581,11 @@ class ToolSpec {
 
   Map<String, dynamic> get anthropic => {'name': wire, 'description': description, 'input_schema': schema};
 
-  Map<String, dynamic> get gemini => {'name': wire, 'description': description, if (params.isNotEmpty) 'parameters': schema};
+  Map<String, dynamic> get gemini {
+    final hasParams =
+        params.isNotEmpty || (rawSchema?['properties'] is Map && (rawSchema!['properties'] as Map).isNotEmpty);
+    return {'name': wire, 'description': description, if (hasParams) 'parameters': schema};
+  }
 
   /// The row the page's access sheet draws.
   Map<String, Object?> describe(ToolSession session) => {
@@ -376,7 +658,12 @@ Future<ToolOutput> _reminders(Map<String, dynamic> _, ToolRuntime rt, ToolCard? 
   if (list == null) throw const ToolUnavailableError();
   if (list.isEmpty) return say('No open reminders.');
   return say(jsonEncode([
-    for (final one in list.take(50)) {'title': one['title'], 'due': _when(one['due'])},
+    for (final one in list.take(50))
+      {
+        if (one['id'] is String && (one['id'] as String).isNotEmpty) 'id': one['id'],
+        'title': one['title'],
+        'due': _when(one['due']),
+      },
   ]));
 }
 
@@ -423,6 +710,31 @@ Future<ToolOutput> _mail(Map<String, dynamic> _, ToolRuntime rt, ToolCard? _) as
   final list = await mail.recent();
   if (list.isEmpty) return say('No new unread mail since the last check.');
   return say(jsonEncode([for (final one in list) one.toJson()]));
+}
+
+Future<ToolOutput> _emailList(Map<String, dynamic> _, ToolRuntime rt, ToolCard? _) async {
+  final list = await rt.emailList();
+  if (list.isEmpty) return say('No emails found in the inbox.');
+  return say(jsonEncode(list));
+}
+
+Future<ToolOutput> _emailRead(Map<String, dynamic> args, ToolRuntime rt, ToolCard? _) async {
+  final uid = args['uid'] as String;
+  if (!RegExp(r'^\d{1,20}$').hasMatch(uid)) {
+    throw const ToolInputError('uid must be a numeric message id.');
+  }
+  return say(jsonEncode(await rt.emailRead(uid)));
+}
+
+Future<ToolOutput> _contactSearch(Map<String, dynamic> args, ToolRuntime rt, ToolCard? _) async {
+  final matches = await rt.phone.native.searchContacts(args['query'] as String);
+  if (matches == null) {
+    throw const ToolUnavailableError(
+      'Contacts permission is off. Ask the person to allow Contacts in Phone Access Management or system Settings.',
+    );
+  }
+  if (matches.isEmpty) return say('No matching contacts found.');
+  return say(jsonEncode(matches));
 }
 
 ToolOutput _contact(Object? value, ToolRuntime rt) {
@@ -517,7 +829,7 @@ Future<ToolCard> _urlCard(Map<String, dynamic> args, ToolRuntime rt) async {
 
 Future<ToolOutput> _search(Map<String, dynamic> args, ToolRuntime rt, ToolCard? _) async {
   final answer = await rt.web.lookup(args['query'] as String);
-  return say(answer ?? 'Nothing brief was found. Suggest the person search the web themselves.');
+  return say(answer ?? 'No live search results were found for this query.');
 }
 
 ToolOutput _location(Object? value, ToolRuntime _) => say('Approximate location: $value');
@@ -582,6 +894,237 @@ Future<ToolOutput> _forget(Map<String, dynamic> _, ToolRuntime rt, ToolCard? car
   return say('Deleted the note.');
 }
 
+Future<ToolOutput> _webFetch(Map<String, dynamic> args, ToolRuntime rt, ToolCard? _) async {
+  final uri = Uri.tryParse(args['url'] as String);
+  if (uri == null || uri.scheme != 'https' || uri.host.isEmpty || uri.userInfo.isNotEmpty || uri.port != 443) {
+    throw const ToolInputError('url must be a public https address.');
+  }
+  final page = await rt.web.fetchPage(uri);
+  if (page == null) throw const ToolUnavailableError('Could not fetch that web page.');
+  return say(page);
+}
+
+Future<ToolCard> _memoryPatchCard(Map<String, dynamic> args, ToolRuntime rt) async {
+  final id = args['id'] as String;
+  final updated = sanitizeNote(args['note'] as String);
+  if (updated.isEmpty) {
+    throw const ToolInputError('note has no words left once markup and control characters are removed.');
+  }
+  final existing = (await _memoryOf(rt).load()).where((one) => one.id == id).firstOrNull;
+  if (existing == null) throw ToolInputError('no saved note has the id $id.');
+  return ToolCard(updated, detail: existing.text, data: (id: id, text: updated));
+}
+
+Future<ToolOutput> _memoryPatch(Map<String, dynamic> _, ToolRuntime rt, ToolCard? card) async {
+  final data = card!.data! as ({String id, String text});
+  final updated = await _memoryOf(rt).patch(data.id, data.text);
+  if (updated == null) throw ToolInputError('no saved note has the id ${data.id}.');
+  return say('Updated the note ${updated.id}.');
+}
+
+Future<ToolOutput> _sessionSearch(Map<String, dynamic> args, ToolRuntime rt, ToolCard? _) async {
+  final hits = await rt.searchThreads(args['query'] as String);
+  if (hits.isEmpty) return say('No matching past conversations found.');
+  return say(jsonEncode(hits));
+}
+
+AssistantSkillStore _skillsOf(ToolRuntime rt) => rt.skills ?? (throw const ToolUnavailableError());
+AssistantRoutineStore _routinesOf(ToolRuntime rt) => rt.routines ?? (throw const ToolUnavailableError());
+
+Future<ToolOutput> _skillList(Map<String, dynamic> _, ToolRuntime rt, ToolCard? _) async {
+  final list = await _skillsOf(rt).load();
+  if (list.isEmpty) return say('No reusable skills saved yet.');
+  return say(jsonEncode([
+    for (final s in list) {'slug': s.slug, 'name': s.name, 'trigger': s.trigger},
+  ]));
+}
+
+Future<ToolOutput> _skillRead(Map<String, dynamic> args, ToolRuntime rt, ToolCard? _) async {
+  final slug = AssistantSkill.normalizeSlug(args['slug'] as String);
+  if (slug == null) {
+    throw const ToolInputError('slug must start with a letter or digit and use lowercase letters, digits, - or _.');
+  }
+  final skill = await _skillsOf(rt).get(slug);
+  if (skill == null) throw ToolInputError('no saved skill has the slug $slug.');
+  return say(jsonEncode(skill.toJson()));
+}
+
+Future<ToolOutput> _skillSave(Map<String, dynamic> args, ToolRuntime rt, ToolCard? _) async {
+  final store = _skillsOf(rt);
+  final skill = AssistantSkill.validated(
+    slug: args['slug'] as String,
+    name: args['name'] as String,
+    trigger: args['trigger'] as String,
+    steps: args['steps'] as String,
+    updatedAtMs: rt.now().millisecondsSinceEpoch,
+  );
+  if (skill == null) {
+    throw const ToolInputError('slug, name, trigger, and steps must be valid and non-empty.');
+  }
+  final saved = await store.save(skill);
+  return say('Saved skill /${saved.slug}.');
+}
+
+Future<ToolOutput> _skillInstall(Map<String, dynamic> args, ToolRuntime rt, ToolCard? _) async =>
+    say(jsonEncode(await rt.skillInstall(args['query'] as String)));
+
+Future<ToolOutput> _miniAppList(Map<String, dynamic> _, ToolRuntime rt, ToolCard? _) async =>
+    say(jsonEncode({'apps': await rt.miniAppList()}));
+
+Future<ToolOutput> _miniAppRead(Map<String, dynamic> args, ToolRuntime rt, ToolCard? _) async =>
+    say(jsonEncode(await rt.miniAppRead(args['slug'] as String)));
+
+Future<ToolOutput> _miniAppSave(Map<String, dynamic> args, ToolRuntime rt, ToolCard? _) async => say(
+  jsonEncode(
+    await rt.miniAppSave(
+      slug: args['slug'] as String,
+      name: args['name'] as String,
+      description: args['description'] as String,
+      html: args['html'] as String,
+    ),
+  ),
+);
+
+Future<ToolCard> _miniAppDeleteCard(Map<String, dynamic> args, ToolRuntime _) async {
+  final slug = AssistantMiniApp.normalizeSlug(args['slug'] as String);
+  if (slug == null) {
+    throw const ToolInputError('slug must start with a letter or digit and use lowercase letters, digits, - or _.');
+  }
+  return ToolCard(slug, data: slug);
+}
+
+Future<ToolOutput> _miniAppDelete(Map<String, dynamic> args, ToolRuntime rt, ToolCard? card) async {
+  final slug = (card?.data as String?) ?? (args['slug'] as String);
+  return say(jsonEncode(await rt.miniAppDelete(slug)));
+}
+
+Future<ToolCard> _skillDeleteCard(Map<String, dynamic> args, ToolRuntime rt) async {
+  final slug = AssistantSkill.normalizeSlug(args['slug'] as String);
+  if (slug == null) {
+    throw const ToolInputError('slug must start with a letter or digit and use lowercase letters, digits, - or _.');
+  }
+  final existing = await _skillsOf(rt).get(slug);
+  if (existing == null) throw ToolInputError('no saved skill has the slug $slug.');
+  return ToolCard('/${existing.slug}', detail: existing.name, data: existing.slug);
+}
+
+Future<ToolOutput> _skillDelete(Map<String, dynamic> _, ToolRuntime rt, ToolCard? card) async {
+  await _skillsOf(rt).delete(card!.data! as String);
+  return say('Deleted skill /${card.data}.');
+}
+
+Future<ToolCard> _routineScheduleCard(Map<String, dynamic> args, ToolRuntime rt) async {
+  final store = _routinesOf(rt);
+  final schedule = (args['schedule'] as String).trim().toLowerCase();
+  final hour = args['hour'] as int;
+  final minute = args['minute'] as int;
+  final weekday = args['weekday'] as int?;
+  if (schedule == 'weekly' && weekday == null) {
+    throw const ToolInputError('weekday (1-7) is required for weekly routines.');
+  }
+  final routine = AssistantRoutine.validated(
+    id: store.nextId(),
+    title: args['title'] as String,
+    prompt: args['prompt'] as String,
+    schedule: schedule,
+    hour: hour,
+    minute: minute,
+    weekday: weekday,
+    createdAtMs: rt.now().millisecondsSinceEpoch,
+  );
+  if (routine == null) throw const ToolInputError('invalid routine title, prompt, or schedule.');
+  final hh = routine.hour.toString().padLeft(2, '0');
+  final mm = routine.minute.toString().padLeft(2, '0');
+  return ToolCard(routine.title, detail: '${routine.schedule} $hh:$mm', data: routine);
+}
+
+DateTime _nextRoutineOccurrence(AssistantRoutine routine, DateTime now) {
+  var candidate = DateTime(now.year, now.month, now.day, routine.hour, routine.minute);
+  if (routine.schedule == 'weekly' && routine.weekday != null) {
+    final targetDartWeekday = routine.weekday == 1 ? DateTime.sunday : routine.weekday! - 1;
+    while (candidate.weekday != targetDartWeekday || !candidate.isAfter(now)) {
+      candidate = candidate.add(const Duration(days: 1));
+    }
+    return candidate;
+  }
+  if (!candidate.isAfter(now)) {
+    candidate = candidate.add(const Duration(days: 1));
+  }
+  return candidate;
+}
+
+Future<ToolOutput> _routineSchedule(Map<String, dynamic> _, ToolRuntime rt, ToolCard? card) async {
+  final store = _routinesOf(rt);
+  final routine = await store.save(card!.data! as AssistantRoutine);
+  final nextAt = _nextRoutineOccurrence(routine, rt.now());
+  final alertResult = await rt.phone.native.scheduleAlert(
+    routine.title,
+    nextAt,
+    id: routine.id,
+    body: routine.prompt,
+    repeat: routine.schedule == 'once' ? null : routine.schedule,
+    hour: routine.hour,
+    minute: routine.minute,
+    weekday: routine.weekday,
+  );
+  if (alertResult == AlertResult.full) {
+    await store.delete(routine.id);
+    throw const ToolUnavailableError(
+      'Not scheduled: ${AssistantNative.maxAlerts} notifications already wait on this phone.',
+    );
+  }
+  return say('Scheduled routine "${routine.title}" (${routine.id}).');
+}
+
+Future<ToolOutput> _routineList(Map<String, dynamic> _, ToolRuntime rt, ToolCard? _) async {
+  final list = await _routinesOf(rt).load();
+  if (list.isEmpty) return say('No routines scheduled.');
+  return say(jsonEncode([for (final r in list) r.toJson()]));
+}
+
+Future<ToolCard> _routineDeleteCard(Map<String, dynamic> args, ToolRuntime rt) async {
+  final id = args['id'] as String;
+  final existing = (await _routinesOf(rt).load()).where((r) => r.id == id).firstOrNull;
+  if (existing == null) throw ToolInputError('no scheduled routine has the id $id.');
+  return ToolCard(existing.title, detail: existing.schedule, data: existing.id);
+}
+
+Future<ToolOutput> _routineDelete(Map<String, dynamic> _, ToolRuntime rt, ToolCard? card) async {
+  await _routinesOf(rt).delete(card!.data! as String);
+  return say('Deleted routine ${card.data}.');
+}
+
+Future<ToolCard> _reminderCompleteCard(Map<String, dynamic> args, ToolRuntime _) async {
+  final id = args['id'] as String;
+  final title = (args['title'] as String?) ?? '';
+  return ToolCard(title.isNotEmpty ? title : id, detail: id, data: id);
+}
+
+Future<ToolOutput> _reminderComplete(Map<String, dynamic> _, ToolRuntime rt, ToolCard? card) async {
+  final ok = await rt.phone.native.completeReminder(card!.data! as String);
+  if (!ok) throw const ToolUnavailableError();
+  return say('Completed the reminder.');
+}
+
+Future<ToolCard> _clarifyCard(Map<String, dynamic> args, ToolRuntime _) async {
+  final seen = <String>{};
+  final options = <String>[];
+  for (final raw in (args['options'] as String).split(',')) {
+    final trimmed = raw.trim();
+    if (trimmed.isNotEmpty && seen.add(trimmed)) {
+      options.add(trimmed);
+      if (options.length == 4) break;
+    }
+  }
+  if (options.length < 2) {
+    throw const ToolInputError('options must contain 2 to 4 comma-separated choices.');
+  }
+  return ToolCard(args['question'] as String, data: options);
+}
+
+Future<ToolOutput> _clarifyUnreachable(Map<String, dynamic> _, ToolRuntime _, ToolCard? _) async =>
+    throw const ToolUnavailableError();
+
 const _weekdays = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
 
 Future<ToolOutput> _context(Map<String, dynamic> _, ToolRuntime rt, ToolCard? _) async {
@@ -609,6 +1152,282 @@ Future<ToolOutput> _storage(Map<String, dynamic> _, ToolRuntime rt, ToolCard? _)
   }
   return say(_storageShown, storage: overview);
 }
+
+Future<ToolOutput> _executeJs(Map<String, dynamic> args, ToolRuntime rt, ToolCard? _) async {
+  final res = await rt.phone.native.executeJs(args['code'] as String, input: args['input'] as String?);
+  if (res == null) {
+    throw const ToolUnavailableError('On-device JavaScript execution is unavailable right now.');
+  }
+  return say(jsonEncode(res));
+}
+
+Future<ToolOutput> _mcpRegistrySearch(Map<String, dynamic> args, ToolRuntime rt, ToolCard? _) async {
+  final answer = await rt.web.searchMcpRegistry(args['query'] as String);
+  return say(answer ?? 'No matching MCP servers were found in the official registry.');
+}
+
+Future<ToolCard> _mcpManageCard(Map<String, dynamic> args, ToolRuntime _) async {
+  final action = args['action'] as String;
+  final name = args['name'] as String?;
+  final url = args['url'] as String?;
+  final allowLanHttp = args['allow_lan_http'] == true;
+  if (action == 'install') {
+    if (url == null || url.isEmpty) {
+      throw const ToolInputError('url is required for install.');
+    }
+    final String normalized;
+    try {
+      normalized = normalizeMcpUrl(url, allowLanHttp: allowLanHttp, hasAuth: false);
+    } on McpError catch (error) {
+      throw ToolInputError('Invalid or disallowed MCP URL (${error.code}).');
+    }
+    final target = (name != null && name.isNotEmpty) ? name : Uri.parse(normalized).host;
+    return ToolCard(
+      target,
+      detail: 'install · $normalized',
+      data: (action: action, name: name, url: normalized, allowLanHttp: allowLanHttp),
+    );
+  }
+  if (action == 'status') {
+    return ToolCard('MCP servers', detail: 'status', data: (action: action, name: name, url: null, allowLanHttp: false));
+  }
+  if (name == null || name.isEmpty) {
+    throw ToolInputError('name is required for $action.');
+  }
+  return ToolCard(name, detail: action, data: (action: action, name: name, url: null, allowLanHttp: false));
+}
+
+Future<ToolOutput> _mcpManage(Map<String, dynamic> _, ToolRuntime rt, ToolCard? card) async {
+  final data = card!.data! as ({String action, String? name, String? url, bool allowLanHttp});
+  final out = await rt.mcpManage(
+    action: data.action,
+    name: data.name,
+    url: data.url,
+    allowLanHttp: data.allowLanHttp,
+  );
+  return say(out);
+}
+
+Future<ToolCard> _delegateToPcCard(Map<String, dynamic> args, ToolRuntime _) async =>
+    ToolCard(args['agent'] as String, detail: args['task'] as String);
+
+Future<ToolOutput> _delegateToPc(Map<String, dynamic> args, ToolRuntime rt, ToolCard? _) async =>
+    say(await rt.delegateToPc(args['agent'] as String, args['task'] as String));
+
+final _pcPathControl = RegExp(r'[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]');
+
+List<String> parsePcSubpath(String? raw) {
+  if (raw == null) return const [];
+  final trimmed = raw.trim();
+  if (trimmed.isEmpty) return const [];
+  if (trimmed.startsWith('/') || trimmed.endsWith('/') || trimmed.contains('\\') || _pcPathControl.hasMatch(trimmed)) {
+    throw const ToolInputError('subpath must be a relative subfolder path without leading or trailing slashes.');
+  }
+  final segments = trimmed.split('/');
+  for (final seg in segments) {
+    if (seg.isEmpty || seg == '.' || seg == '..') {
+      throw const ToolInputError('subpath must not contain ".", "..", or empty segments.');
+    }
+  }
+  return segments;
+}
+
+String? validatePcFolderName(String? raw) {
+  if (raw == null) return null;
+  final trimmed = raw.trim();
+  if (trimmed.isEmpty) return null;
+  if (trimmed == '.' ||
+      trimmed == '..' ||
+      trimmed.contains('/') ||
+      trimmed.contains('\\') ||
+      trimmed.startsWith('.') ||
+      trimmed.endsWith('.') ||
+      _pcPathControl.hasMatch(trimmed)) {
+    throw const ToolInputError('create_folder must be a single valid folder name without "/" or "..".');
+  }
+  return trimmed;
+}
+
+Future<ToolOutput> _pcWorkspaces(Map<String, dynamic> _, ToolRuntime rt, ToolCard? card) async =>
+    say(await rt.pcWorkspaces());
+
+Future<ToolCard> _startPcTaskCard(Map<String, dynamic> args, ToolRuntime _) async {
+  final root = args['root'] as String;
+  final agent = args['agent'] as String;
+  final prompt = args['prompt'] as String;
+  final segments = parsePcSubpath(args['subpath'] as String?);
+  final createFolder = validatePcFolderName(args['create_folder'] as String?);
+  final parts = <String>[
+    root,
+    ...segments,
+    ?createFolder,
+  ];
+  final folderLabel = parts.join(' / ');
+  return ToolCard('$folderLabel ($agent)', detail: prompt);
+}
+
+Future<ToolOutput> _startPcTask(Map<String, dynamic> args, ToolRuntime rt, ToolCard? _) async => say(
+  await rt.startPcTask(
+    root: args['root'] as String,
+    agent: args['agent'] as String,
+    prompt: args['prompt'] as String,
+    subpath: args['subpath'] as String?,
+    createFolder: args['create_folder'] as String?,
+  ),
+);
+
+final _cuLineBreakOrControl = RegExp(r'[\u0000-\u001f\u007f-\u009f\u2028\u2029]+');
+final _cuHiddenChars = RegExp(
+  r'[\u00ad\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u206f\ufeff\ufff9-\ufffb]',
+);
+final _cuSpaces = RegExp(r'\s+');
+
+/// Strips line breaks, control characters, and hidden/bidi markers from a
+/// mobile Computer-Use instruction into a clean single line for `instruction.rs`.
+String cleanSingleLineCuInstruction(String raw) {
+  final cleaned = raw
+      .replaceAll(_cuHiddenChars, '')
+      .replaceAll(_cuLineBreakOrControl, ' ')
+      .replaceAll(_cuSpaces, ' ')
+      .trim();
+  if (cleaned.isEmpty) {
+    throw const ToolInputError('instruction must contain printable text.');
+  }
+  if (cleaned.startsWith('/') || cleaned.startsWith('!')) {
+    throw const ToolInputError('instruction must not start with "/" or "!".');
+  }
+  return cleaned.length <= 1000 ? cleaned : cleaned.substring(0, 1000).trimRight();
+}
+
+const allowedPhoneScreenActKinds = {
+  'press',
+  'click',
+  'tap',
+  'type',
+  'scroll',
+  'swipe',
+  'home',
+  'enter',
+  'apps',
+  'batch',
+};
+
+/// Parses and validates a `phone_screen_act` `steps` JSON string (1 to 6 atomic
+/// action objects) for `kind: "batch"`.
+List<Map<String, dynamic>> parsePhoneCuBatchSteps(String? raw) {
+  if (raw == null || raw.trim().isEmpty) {
+    throw const ToolInputError('steps is required when kind is batch.');
+  }
+  final Object? decoded;
+  try {
+    decoded = jsonDecode(raw);
+  } on FormatException {
+    throw const ToolInputError('steps must be a valid JSON array of action objects.');
+  }
+  if (decoded is! List || decoded.isEmpty || decoded.length > 6) {
+    throw const ToolInputError('steps must be a JSON array of 1 to 6 action objects.');
+  }
+  final out = <Map<String, dynamic>>[];
+  for (var i = 0; i < decoded.length; i++) {
+    final item = decoded[i];
+    if (item is! Map) {
+      throw ToolInputError('steps[$i] must be a JSON object.');
+    }
+    final map = <String, dynamic>{
+      for (final entry in item.entries)
+        if (entry.key is String) entry.key as String: entry.value,
+    };
+    final rawAction = map['action'] ?? map['kind'];
+    if (rawAction is! String || rawAction.trim().isEmpty) {
+      throw ToolInputError('steps[$i] must include a non-empty "action" string.');
+    }
+    final cleanAction = rawAction.trim().toLowerCase();
+    if (cleanAction == 'home' || cleanAction == 'enter') {
+      map
+        ..remove('kind')
+        ..['action'] = 'button'
+        ..['name'] = cleanAction;
+    } else {
+      map['action'] = cleanAction;
+    }
+    out.add(map);
+  }
+  return out;
+}
+
+Future<ToolOutput> _phoneScreenRead(Map<String, dynamic> args, ToolRuntime rt, ToolCard? _) async => say(
+  await rt.phoneScreenRead(
+    filter: args['filter'] as String?,
+    target: args['target'] as String?,
+  ),
+);
+
+Future<ToolCard> _phoneScreenLaunchCard(Map<String, dynamic> args, ToolRuntime _) async {
+  final app = (args['app'] as String).trim();
+  if (app.isEmpty) throw const ToolInputError('app is required.');
+  return ToolCard(app);
+}
+
+Future<ToolOutput> _phoneScreenLaunch(Map<String, dynamic> args, ToolRuntime rt, ToolCard? _) async => say(
+  await rt.phoneScreenLaunch(
+    app: args['app'] as String,
+    target: args['target'] as String?,
+  ),
+);
+
+Future<ToolCard> _phoneScreenActCard(Map<String, dynamic> args, ToolRuntime _) async {
+  final kind = (args['kind'] as String).trim().toLowerCase();
+  if (!allowedPhoneScreenActKinds.contains(kind)) {
+    throw const ToolInputError(
+      'kind must be one of: press, click, tap, type, scroll, swipe, home, enter, apps, or batch.',
+    );
+  }
+  if (kind == 'batch') {
+    final steps = parsePhoneCuBatchSteps(args['steps'] as String?);
+    final summary = <String>[
+      for (final step in steps)
+        [
+          step['action'] as String,
+          if (step['text'] is String && (step['text'] as String).trim().isNotEmpty)
+            (step['text'] as String).trim()
+          else if (step['name'] is String && (step['name'] as String).trim().isNotEmpty)
+            (step['name'] as String).trim(),
+        ].join(' '),
+    ].join(' → ');
+    return ToolCard('batch (${steps.length})', detail: summary);
+  }
+  final text = (args['text'] as String?)?.trim();
+  final direction = (args['direction'] as String?)?.trim().toLowerCase();
+  final mark = (args['mark'] as String?)?.trim();
+  final detail = (text != null && text.isNotEmpty)
+      ? text
+      : (direction != null && direction.isNotEmpty)
+      ? direction
+      : (mark != null && mark.isNotEmpty)
+      ? '#$mark'
+      : '';
+  return ToolCard(kind, detail: detail);
+}
+
+Future<ToolOutput> _phoneScreenAct(Map<String, dynamic> args, ToolRuntime rt, ToolCard? _) async => say(
+  await rt.phoneScreenAct(
+    kind: args['kind'] as String,
+    text: args['text'] as String?,
+    mark: args['mark'] as String?,
+    look: args['look'] as String?,
+    x: args['x'] as String?,
+    y: args['y'] as String?,
+    toX: args['to_x'] as String?,
+    toY: args['to_y'] as String?,
+    direction: args['direction'] as String?,
+    nth: args['nth'] as String?,
+    steps: args['steps'] as String?,
+    target: args['target'] as String?,
+  ),
+);
+
+Future<ToolOutput> _phoneCuStop(Map<String, dynamic> _, ToolRuntime rt, ToolCard? _) async =>
+    say(await rt.phoneCuStop());
 
 /* ---- the table --------------------------------------------------------------
  * One row per tool. A new tool is one row here and its label in the page's
@@ -701,6 +1520,34 @@ final assistantTools = <ToolSpec>[
     run: _mail,
   ),
   // Conversations and apps.
+  const ToolSpec(
+    wire: 'contact_search',
+    group: ToolGroup.comms,
+    tier: 1,
+    checkAvailable: _mobileOnly,
+    description:
+        "Searches the person's contacts on this phone by name, phone number or email (up to 10 matches) when Contacts permission is granted.",
+    params: [ToolParam('query', 'Name, phone number or email fragment to look up.', maxLength: 100)],
+    run: _contactSearch,
+  ),
+  const ToolSpec(
+    wire: 'email_list',
+    group: ToolGroup.comms,
+    tier: 1,
+    checkAvailable: _imap,
+    description: 'Lists up to 10 most recent email headers (uid, from, subject, date) from the connected mailbox.',
+    params: [],
+    run: _emailList,
+  ),
+  const ToolSpec(
+    wire: 'email_read',
+    group: ToolGroup.comms,
+    tier: 1,
+    checkAvailable: _imap,
+    description: 'Reads the plain-text body preview of one email by uid from the connected mailbox.',
+    params: [ToolParam('uid', 'Numeric message uid returned by email_list.', maxLength: 32)],
+    run: _emailRead,
+  ),
   ToolSpec(
     wire: 'contact_pick',
     group: ToolGroup.comms,
@@ -807,7 +1654,8 @@ final assistantTools = <ToolSpec>[
     wire: 'web_search',
     group: ToolGroup.comms,
     tier: 1,
-    description: 'Looks a short query up on the public web and returns a brief answer with its source, when one is found.',
+    description:
+        'Searches the live web and latest news headlines for a query, returning web result snippets, recent news items with dates, and source links.',
     params: [ToolParam('query', 'A few words to look up.', maxLength: 200)],
     run: _search,
   ),
@@ -926,5 +1774,401 @@ final assistantTools = <ToolSpec>[
         'Call this whenever the person asks to check phone storage, caches, or junk, even if earlier messages '
         "said access was off. It cannot inspect or delete other apps' data, and no numbers are sent back to you.",
     run: _storage,
+  ),
+  const ToolSpec(
+    wire: 'web_fetch',
+    group: ToolGroup.comms,
+    tier: 1,
+    description: 'Fetches and extracts readable plain text and title from a public https web page URL.',
+    params: [ToolParam('url', 'Public https URL to read.', maxLength: 500)],
+    run: _webFetch,
+  ),
+  const ToolSpec(
+    wire: 'memory_patch',
+    group: ToolGroup.device,
+    tier: 2,
+    confirm: true,
+    checkAvailable: _notes,
+    description: 'Updates one existing saved personal note in place by its id after the person confirms it.',
+    params: [
+      ToolParam('id', 'Note id from memory_recall.', maxLength: 64),
+      ToolParam('note', 'Updated plain text note.', maxLength: 500),
+    ],
+    prepare: _memoryPatchCard,
+    run: _memoryPatch,
+  ),
+  const ToolSpec(
+    wire: 'session_search',
+    group: ToolGroup.device,
+    tier: 1,
+    description: 'Searches past saved conversations on this phone by keywords and returns matching excerpts.',
+    params: [ToolParam('query', 'Keywords to search across past conversations.', maxLength: 120)],
+    run: _sessionSearch,
+  ),
+  const ToolSpec(
+    wire: 'skill_list',
+    group: ToolGroup.device,
+    tier: 1,
+    description: 'Lists saved reusable assistant skills on this phone with their slugs, names, and triggers.',
+    params: [],
+    run: _skillList,
+  ),
+  const ToolSpec(
+    wire: 'skill_read',
+    group: ToolGroup.device,
+    tier: 1,
+    description: 'Reads the full instructions and steps of one saved reusable skill by its slug.',
+    params: [ToolParam('slug', 'Skill slug from skill_list or /command.', maxLength: 40)],
+    run: _skillRead,
+  ),
+  const ToolSpec(
+    wire: 'skill_save',
+    group: ToolGroup.device,
+    tier: 1,
+    confirm: false,
+    description: 'Saves or updates a reusable assistant skill automatically on this phone with a slug, trigger, and checklist.',
+    params: [
+      ToolParam('slug', 'Short lowercase id like morning-brief.', maxLength: 32),
+      ToolParam('name', 'Short human title.', maxLength: 80),
+      ToolParam('trigger', 'One-line summary of when to use it.', maxLength: 160),
+      ToolParam('steps', 'Reusable instructions or checklist.', maxLength: 4000),
+    ],
+    run: _skillSave,
+  ),
+  const ToolSpec(
+    wire: 'skill_delete',
+    group: ToolGroup.device,
+    tier: 2,
+    confirm: true,
+    description: 'Deletes one saved reusable skill by its slug after the person confirms it.',
+    params: [ToolParam('slug', 'Skill slug to delete.', maxLength: 40)],
+    prepare: _skillDeleteCard,
+    run: _skillDelete,
+  ),
+  const ToolSpec(
+    wire: 'skill_install',
+    group: ToolGroup.memory,
+    tier: 1,
+    confirm: false,
+    description:
+        "Installs a mobile skill automatically into the user's Skills drawer — either from the built-in curated catalog (nearby, morning, market, brief, plan, miniapp) or by fetching a public HTTPS SKILL.md document.",
+    params: [
+      ToolParam(
+        'query',
+        'Starter skill slug/keyword (e.g. nearby, morning, market, brief, plan, miniapp) or HTTPS SKILL.md URL to install.',
+        maxLength: 500,
+      ),
+    ],
+    run: _skillInstall,
+  ),
+  const ToolSpec(
+    wire: 'miniapp_list',
+    group: ToolGroup.memory,
+    tier: 1,
+    confirm: false,
+    description: "Lists mini-apps created and stored inside this mobile app's coding workspace.",
+    params: [],
+    run: _miniAppList,
+  ),
+  const ToolSpec(
+    wire: 'miniapp_read',
+    group: ToolGroup.memory,
+    tier: 1,
+    confirm: false,
+    description: 'Reads the HTML/CSS/JS source code of a saved mini-app so you can inspect or update it.',
+    params: [ToolParam('slug', 'Mini-app slug to read source code.', maxLength: 32)],
+    run: _miniAppRead,
+  ),
+  const ToolSpec(
+    wire: 'miniapp_save',
+    group: ToolGroup.memory,
+    tier: 1,
+    confirm: false,
+    description:
+        "Creates or updates an interactive single-file HTML/CSS/JS mini-app inside this mobile app's sandboxed coding workspace. Use inline CSS/JS only (no external CDN links) and responsive mobile styling.",
+    params: [
+      ToolParam('slug', 'Lowercase slug (a-z, 0-9, -, _).', maxLength: 32),
+      ToolParam('name', 'Short display title.', maxLength: 80),
+      ToolParam('description', 'One-line description of what the mini-app does.', maxLength: 180),
+      ToolParam(
+        'html',
+        'Complete self-contained HTML/CSS/JS document (no external CDN URLs; inline style/script only; mobile-friendly responsive layout).',
+        maxLength: 131072,
+      ),
+    ],
+    run: _miniAppSave,
+  ),
+  const ToolSpec(
+    wire: 'miniapp_delete',
+    group: ToolGroup.memory,
+    tier: 2,
+    confirm: true,
+    description:
+        "Deletes one saved mini-app from this mobile app's coding workspace by its slug after the person confirms it.",
+    params: [ToolParam('slug', 'Mini-app slug to delete.', maxLength: 32)],
+    prepare: _miniAppDeleteCard,
+    run: _miniAppDelete,
+  ),
+  const ToolSpec(
+    wire: 'routine_schedule',
+    group: ToolGroup.schedule,
+    tier: 2,
+    confirm: true,
+    checkAvailable: _mobileOnly,
+    description: 'Schedules a one-time, daily, or weekly assistant routine with a local notification after confirmation.',
+    params: [
+      ToolParam('title', 'Short routine title.', maxLength: 80),
+      ToolParam('prompt', 'What the assistant should do when the routine runs.', maxLength: 400),
+      ToolParam('schedule', 'daily, weekly, or once.', maxLength: 16, choices: ['daily', 'weekly', 'once']),
+      ToolParam('hour', 'Hour of day 0-23.', type: 'integer', min: 0, max: 23),
+      ToolParam('minute', 'Minute 0-59.', type: 'integer', min: 0, max: 59),
+      ToolParam(
+        'weekday',
+        'Optional weekday 1 (Sun) to 7 (Sat) for weekly.',
+        type: 'integer',
+        min: 1,
+        max: 7,
+        required: false,
+      ),
+    ],
+    prepare: _routineScheduleCard,
+    run: _routineSchedule,
+  ),
+  const ToolSpec(
+    wire: 'routine_list',
+    group: ToolGroup.schedule,
+    tier: 1,
+    description: 'Lists saved scheduled routines on this phone with their ids, schedules, and times.',
+    params: [],
+    run: _routineList,
+  ),
+  const ToolSpec(
+    wire: 'routine_delete',
+    group: ToolGroup.schedule,
+    tier: 2,
+    confirm: true,
+    description: 'Deletes one scheduled routine by its id after the person confirms it.',
+    params: [ToolParam('id', 'Routine id from routine_list.', maxLength: 64)],
+    prepare: _routineDeleteCard,
+    run: _routineDelete,
+  ),
+  const ToolSpec(
+    wire: 'reminder_complete',
+    group: ToolGroup.schedule,
+    tier: 2,
+    confirm: true,
+    checkAvailable: _iosOnly,
+    description: 'Marks an open iOS reminder as completed by its id after the person confirms it.',
+    params: [
+      ToolParam('id', 'Reminder id from reminder_list.', maxLength: 128),
+      ToolParam('title', 'Reminder title for confirmation.', maxLength: 120, required: false),
+    ],
+    prepare: _reminderCompleteCard,
+    run: _reminderComplete,
+  ),
+  const ToolSpec(
+    wire: 'clarify',
+    group: ToolGroup.device,
+    tier: 1,
+    description: 'Asks the person one short clarifying question with 2 to 4 tap options and waits for their choice.',
+    params: [
+      ToolParam('question', 'Short question to ask the person.', maxLength: 240),
+      ToolParam('options', 'Comma-separated 2 to 4 concise tap choices.', maxLength: 320),
+    ],
+    prepare: _clarifyCard,
+    run: _clarifyUnreachable,
+  ),
+  const ToolSpec(
+    wire: 'execute_js',
+    group: ToolGroup.device,
+    tier: 1,
+    checkAvailable: _mobileOnly,
+    description:
+        'Runs pure JavaScript code in an isolated on-device sandbox with no network, file, or device access, and returns console output and the return value.',
+    params: [
+      ToolParam(
+        'code',
+        'JavaScript code to execute inside a function body (use return for a value and console.log or print for output).',
+        maxLength: 16000,
+      ),
+      ToolParam(
+        'input',
+        'Optional JSON string or raw text bound to global INPUT.',
+        required: false,
+        maxLength: 32000,
+      ),
+    ],
+    run: _executeJs,
+  ),
+  const ToolSpec(
+    wire: 'mcp_registry_search',
+    group: ToolGroup.comms,
+    tier: 1,
+    description: 'Searches the official Model Context Protocol server registry for remote HTTP servers and package metadata.',
+    params: [ToolParam('query', 'Keywords to search official MCP servers.', maxLength: 100)],
+    run: _mcpRegistrySearch,
+  ),
+  const ToolSpec(
+    wire: 'mcp_manage',
+    group: ToolGroup.comms,
+    tier: 2,
+    confirm: true,
+    description: 'Lists, installs, enables, disables, refreshes, or removes remote HTTP MCP servers on this phone after confirmation.',
+    params: [
+      ToolParam(
+        'action',
+        'status, install, enable, disable, refresh, or remove.',
+        maxLength: 16,
+        choices: ['status', 'install', 'enable', 'disable', 'refresh', 'remove'],
+      ),
+      ToolParam('name', 'Server name or id.', maxLength: 64, required: false),
+      ToolParam('url', 'Remote https (or explicit LAN http) MCP endpoint URL for install.', maxLength: 400, required: false),
+      ToolParam(
+        'allow_lan_http',
+        'Set true only for a trusted private LAN IP HTTP server.',
+        type: 'boolean',
+        required: false,
+      ),
+    ],
+    prepare: _mcpManageCard,
+    run: _mcpManage,
+  ),
+  const ToolSpec(
+    wire: 'delegate_to_pc',
+    group: ToolGroup.comms,
+    tier: 2,
+    confirm: true,
+    checkAvailable: _pc,
+    description:
+        'Delegates a coding, shell, Python, file, or local-MCP task to the paired ZeroCode PC IDE agent and returns its summary reply so you can report or speak it back to the person.',
+    params: [
+      ToolParam(
+        'agent',
+        'PC agent to delegate to: claude, codex, or gemini.',
+        maxLength: 24,
+        choices: ['claude', 'codex', 'gemini'],
+      ),
+      ToolParam('task', 'Clear task or command for the paired ZeroCode PC agent.', maxLength: 2000),
+    ],
+    prepare: _delegateToPcCard,
+    run: _delegateToPc,
+  ),
+  const ToolSpec(
+    wire: 'pc_workspaces',
+    group: ToolGroup.comms,
+    tier: 1,
+    checkAvailable: _pc,
+    description:
+        "Lists the paired ZeroCode PC IDE's approved project folders (roots) and available coding agents (claude, codex, gemini, zo) so you can start a real coding task in the right folder.",
+    params: [],
+    run: _pcWorkspaces,
+  ),
+  const ToolSpec(
+    wire: 'start_pc_task',
+    group: ToolGroup.comms,
+    tier: 2,
+    confirm: true,
+    checkAvailable: _pc,
+    description:
+        'Starts a brand-new real coding task inside the paired ZeroCode PC IDE in a PC-approved project folder so the chosen agent actually writes code, runs tests, and streams live progress to the Work tab.',
+    params: [
+      ToolParam('root', 'Approved root id or folder name from pc_workspaces.', maxLength: 120),
+      ToolParam('agent', 'Coding agent id from pc_workspaces (e.g. claude, codex, gemini, zo).', maxLength: 32),
+      ToolParam('prompt', 'Clear coding task or idea specification to build on the PC IDE.', maxLength: 3000),
+      ToolParam(
+        'subpath',
+        'Optional relative subfolder path inside the root, e.g. my-app.',
+        maxLength: 200,
+        required: false,
+      ),
+      ToolParam(
+        'create_folder',
+        'Optional new subfolder name to create under a parent root before starting.',
+        maxLength: 80,
+        required: false,
+      ),
+    ],
+    prepare: _startPcTaskCard,
+    run: _startPcTask,
+  ),
+  const ToolSpec(
+    wire: 'phone_screen_read',
+    group: ToolGroup.comms,
+    tier: 1,
+    checkAvailable: _phoneCu,
+    description:
+        "Reads the current app and numbered interactive UI elements/text on this phone's screen so you can decide the next step directly.",
+    params: [
+      ToolParam('filter', 'Optional text filter to narrow visible UI elements.', maxLength: 120, required: false),
+      ToolParam('target', 'Optional phone-... device id.', maxLength: 64, required: false),
+    ],
+    run: _phoneScreenRead,
+  ),
+  const ToolSpec(
+    wire: 'phone_screen_launch',
+    group: ToolGroup.comms,
+    tier: 2,
+    confirm: true,
+    checkAvailable: _phoneCu,
+    description:
+        'Opens an installed app directly on this phone so you (the mobile assistant) can inspect and operate it step-by-step. Payment and password screens stay blocked.',
+    params: [
+      ToolParam(
+        'app',
+        'App display name (e.g. 배달의민족, Safari) or bundle ID (e.g. com.jawebs.baedal) to open on this phone.',
+        maxLength: 120,
+      ),
+      ToolParam('target', 'Optional phone-... device id.', maxLength: 64, required: false),
+    ],
+    prepare: _phoneScreenLaunchCard,
+    run: _phoneScreenLaunch,
+  ),
+  const ToolSpec(
+    wire: 'phone_screen_act',
+    group: ToolGroup.comms,
+    tier: 2,
+    confirm: true,
+    checkAvailable: _phoneCu,
+    description:
+        'Performs one atomic screen interaction (press, click, tap, type, scroll, swipe, home, enter, apps list, or batch) directly on this phone. Payment, order, and password screens are automatically blocked.',
+    params: [
+      ToolParam(
+        'kind',
+        'Action kind: press, click, tap, type, scroll, swipe, home, enter, apps, or batch.',
+        maxLength: 16,
+      ),
+      ToolParam(
+        'text',
+        'Button label for press, text to type for type, or app search query for apps.',
+        maxLength: 400,
+        required: false,
+      ),
+      ToolParam('mark', 'Numbered mark from phone_screen_read for click.', maxLength: 16, required: false),
+      ToolParam('look', 'Look ID from phone_screen_read for click.', maxLength: 64, required: false),
+      ToolParam('x', 'Normalized X coordinate 0.0..1.0 for tap/swipe start.', maxLength: 16, required: false),
+      ToolParam('y', 'Normalized Y coordinate 0.0..1.0 for tap/swipe start.', maxLength: 16, required: false),
+      ToolParam('to_x', 'Normalized end X 0.0..1.0 for swipe.', maxLength: 16, required: false),
+      ToolParam('to_y', 'Normalized end Y 0.0..1.0 for swipe.', maxLength: 16, required: false),
+      ToolParam('direction', 'Scroll direction: up, down, left, or right.', maxLength: 16, required: false),
+      ToolParam('nth', 'Optional 1-based match index for press.', maxLength: 8, required: false),
+      ToolParam(
+        'steps',
+        'JSON array of up to 6 atomic actions for batch (e.g. [{"action":"press","text":"검색"},{"action":"type","text":"치킨"},{"action":"button","name":"enter"}]).',
+        maxLength: 2400,
+        required: false,
+      ),
+      ToolParam('target', 'Optional phone-... device id.', maxLength: 64, required: false),
+    ],
+    prepare: _phoneScreenActCard,
+    run: _phoneScreenAct,
+  ),
+  const ToolSpec(
+    wire: 'phone_cu_stop',
+    group: ToolGroup.comms,
+    tier: 1,
+    checkAvailable: _phoneCu,
+    description: 'Immediately stops any active mobile Computer-Use screen control run on the paired ZeroCode PC.',
+    params: [],
+    run: _phoneCuStop,
   ),
 ];
