@@ -1371,17 +1371,24 @@ fn discovers_project_skill_frontmatter_without_loading_body_into_prompt() {
                     .collect::<Vec<_>>(),
                 vec![
                     ("debug", "Diagnose runtime failures"),
-                    ("code-review", "Review code changes carefully"),
+                    ("review", "Review code changes carefully"),
                     ("global-help", "Zo global guidance")
                 ]
             );
+            // The folder `review` says `name: code-review`: the index shows the
+            // folder, the one name the `Skill` tool resolves.
+            let catalog = crate::skill_sources::SkillCatalog::discover(&nested);
+            for entry in &context.skills_index {
+                assert!(catalog.resolve(&entry.name).is_some(), "the Skill tool must load {:?}", entry.name);
+            }
 
             let prompt = SystemPromptBuilder::new()
                 .with_project_context(context)
                 .build()
                 .join("\n\n");
             assert!(prompt.contains("# Available skills"));
-            assert!(prompt.contains("code-review"));
+            assert!(prompt.contains("`review`: Review code changes carefully"));
+            assert!(!prompt.contains("`code-review`"));
             assert!(prompt.contains("Diagnose runtime failures"));
             assert!(prompt.contains("global-help"));
             assert!(!prompt.contains("ui-design"));
@@ -1407,8 +1414,10 @@ fn proposed_project_skills_are_not_auto_discovered() {
         &homes,
         false,
         |root| {
-            let active_skill = root.join(".zo").join("skills").join("active");
-            let proposed_skill = root.join(".zo").join("skills").join("draft");
+            // Each folder is named as its skill: the index lists a skill by its
+            // folder, so a leaked draft would show as `draft-skill` below.
+            let active_skill = root.join(".zo").join("skills").join("active-skill");
+            let proposed_skill = root.join(".zo").join("skills").join("draft-skill");
             fs::create_dir_all(&active_skill).expect("active skill dir");
             fs::create_dir_all(&proposed_skill).expect("proposed skill dir");
             fs::write(
@@ -3029,7 +3038,7 @@ fn artifact_skills_frontmatter_routes_korean_and_english_deliverables() {
     ] {
         let path = root.join(name).join("SKILL.md");
         let body = std::fs::read_to_string(&path).expect("bundled skill");
-        let entry = super::parse_skill_index_entry(path, &body).unwrap();
+        let entry = super::parse_skill_index_entry(name.to_string(), path, &body).unwrap();
         for request in requests {
             let found = crate::skills::recommend_skills(&crate::skills::SkillMatchInput { user_text: request, touched_paths: &[] }, std::slice::from_ref(&entry));
             assert!(!found.is_empty(), "{name} must route {request}");
@@ -3069,7 +3078,8 @@ fn shipped_skills() -> Vec<SkillIndexEntry> {
         .into_iter()
         .filter_map(|path| {
             let body = fs::read_to_string(&path).ok()?;
-            super::parse_skill_index_entry(path, &body)
+            let name = path.parent()?.file_name()?.to_string_lossy().into_owned();
+            super::parse_skill_index_entry(name, path, &body)
         })
         .collect()
 }
@@ -3275,7 +3285,7 @@ fn an_index_that_overflows_its_budget_gives_way_to_the_tools() {
 fn skill_catalog_reads_a_folded_description_as_one_field() {
     let path = PathBuf::from("/tmp/p/.zo/skills/worker-coordination/SKILL.md");
     let markdown = "---\r\nname: worker-coordination\r\ndescription: >-\r\n  Coordinate workers\r\n  name: keep this in the description.\r\ninvocation: auto\r\n---\r\nPrivate body.";
-    let skill = super::parse_skill_index_entry(path, markdown).expect("skill");
+    let skill = super::parse_skill_index_entry("worker-coordination".to_string(), path, markdown).expect("skill");
     assert_eq!(skill.name, "worker-coordination");
     assert_eq!(skill.description.as_deref(), Some("Coordinate workers name: keep this in the description."));
     assert_eq!(skill.invocation_mode, super::SkillInvocationMode::Auto);

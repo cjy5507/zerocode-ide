@@ -2398,6 +2398,67 @@ fn hooks_cumulative_merge_across_layers_and_skips_non_command_entries() {
 }
 
 #[test]
+fn hooks_under_an_unknown_event_name_are_warned_not_silently_dropped() {
+    use crate::hooks::HookEvent;
+    let _overrides_stable = overrides_stable();
+    let root = temp_dir();
+    let cwd = root.join("project");
+    let home = root.join("home").join(".zo");
+    fs::create_dir_all(&cwd).expect("project dir");
+    fs::create_dir_all(&home).expect("home config dir");
+    fs::write(
+        home.join("settings.json"),
+        r#"{"hooks":{"timeoutSeconds":5,"Stop":[{"hooks":[{"type":"command","command":"turn-end"}]}],"PreToolUze":[{"matcher":"Bash","hooks":[{"type":"command","command":"typo-gate"}]}]}}"#,
+    )
+    .expect("write user settings");
+
+    let config = ConfigLoader::new(&cwd, &home)
+        .load()
+        .expect("an unknown event name must not fail the load");
+    assert!(config.hooks().matching_commands(HookEvent::PreToolUse, Some("Bash")).is_empty());
+    assert_eq!(config.hooks().matching_commands(HookEvent::TurnEnd, None), vec!["turn-end".to_string()]);
+    let warnings = config.hook_warnings();
+    let expected = format!(
+        "{}: skipped unknown hook event \"PreToolUze\" (its hooks never run)",
+        home.join("settings.json").display()
+    );
+    assert_eq!(
+        warnings.iter().filter(|w| w.contains("unknown hook event")).collect::<Vec<_>>(),
+        vec![&expected],
+        "{warnings:?}"
+    );
+
+    fs::remove_dir_all(root).expect("cleanup");
+}
+
+#[test]
+fn hooks_every_event_loads_under_its_own_name_without_a_warning() {
+    use crate::hooks::HookEvent;
+    let _overrides_stable = overrides_stable();
+    let root = temp_dir();
+    let cwd = root.join("project");
+    let home = root.join("home").join(".zo");
+    fs::create_dir_all(&cwd).expect("project dir");
+    fs::create_dir_all(&home).expect("home config dir");
+    let hooks: serde_json::Map<String, serde_json::Value> = HookEvent::ALL
+        .iter()
+        .map(|event| (event.as_str().to_string(), serde_json::json!([format!("run-{event}")])))
+        .collect();
+    fs::write(home.join("settings.json"), serde_json::json!({ "hooks": hooks }).to_string())
+        .expect("write user settings");
+
+    let config = ConfigLoader::new(&cwd, &home)
+        .load()
+        .expect("config should load");
+    for event in HookEvent::ALL {
+        assert_eq!(config.hooks().matching_commands(event, None), vec![format!("run-{event}")]);
+    }
+    assert!(config.hook_warnings().is_empty(), "{:?}", config.hook_warnings());
+
+    fs::remove_dir_all(root).expect("cleanup");
+}
+
+#[test]
 fn hooks_the_same_group_in_two_layers_is_one_rule() {
     use crate::hooks::HookEvent;
     let _overrides_stable = overrides_stable();

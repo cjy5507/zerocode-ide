@@ -53,6 +53,33 @@ pub enum HookEvent {
 }
 
 impl HookEvent {
+    /// Every event, in declaration order. The settings loader reads each one's
+    /// rules under its `as_str` name and warns about any other key.
+    pub const ALL: [Self; 19] = [
+        Self::PreToolUse,
+        Self::PostToolUse,
+        Self::PostToolUseFailure,
+        Self::SessionStart,
+        Self::SessionEnd,
+        Self::UserPromptSubmit,
+        Self::PreCompact,
+        Self::PostCompact,
+        Self::SubagentStart,
+        Self::SubagentStop,
+        Self::TurnStart,
+        Self::TurnEnd,
+        Self::PermissionRequest,
+        Self::PermissionDenied,
+        Self::CwdChanged,
+        Self::TaskCreated,
+        Self::TaskCompleted,
+        Self::FileChanged,
+        Self::Notification,
+    ];
+
+    /// Claude Code's name for `TurnEnd`: settings and `zo hooks test` take it too.
+    pub const CLAUDE_CODE_STOP: &'static str = "Stop";
+
     /// Context field whose value selects the lifecycle event's matching rules.
     #[must_use]
     pub fn lifecycle_match_field(self) -> Option<&'static str> {
@@ -1660,6 +1687,27 @@ mod tests {
         fn on_event(&mut self, event: &HookProgressEvent) {
             self.events.push(event.clone());
         }
+    }
+
+    /// `ALL` is the one list the settings loader and `zo hooks` take the event
+    /// names from. A variant declared but left out of it would have its hooks
+    /// read from settings, warned about as unknown, and missing from the list.
+    #[test]
+    fn all_holds_every_declared_event_under_its_variant_name() {
+        let source = include_str!("hooks.rs");
+        let body = source
+            .split_once("pub enum HookEvent {")
+            .and_then(|(_, rest)| rest.split_once('}'))
+            .expect("the HookEvent declaration")
+            .0;
+        let declared: Vec<&str> = body
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && !line.starts_with("//"))
+            .map(|line| line.trim_end_matches(','))
+            .collect();
+        let listed: Vec<&str> = HookEvent::ALL.iter().map(|event| event.as_str()).collect();
+        assert_eq!(declared, listed);
     }
 
     /// A hook child that ends on its own is waited for, however many run in a

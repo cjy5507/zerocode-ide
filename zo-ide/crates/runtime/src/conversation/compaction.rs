@@ -2187,7 +2187,7 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
         // tool-result that carried the current task state. Without this the
         // model loses its plan on exactly the long, many-step tasks that
         // trigger compaction. Best-effort and rooted at the stable workspace
-        // (`trace_cwd`, the same seam dream/turn traces use) so it reads the
+        // (`trace_cwd`, the same seam turn traces use) so it reads the
         // store the `TodoWrite` tool writes for this session; `None` (no todos,
         // or all todos already complete) appends nothing, keeping the no-todo
         // path byte-identical.
@@ -3026,7 +3026,6 @@ mod compaction_notice_dedupe_tests {
             tools_used: vec!["edit_file".to_string(), "bash".to_string()],
             tool_result_count: 2,
             tool_error_count: 0,
-            error_tools: Vec::new(),
             files_edited,
             head_transitions,
             output_tokens: 10,

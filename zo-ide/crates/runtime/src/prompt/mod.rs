@@ -1184,7 +1184,7 @@ fn discover_skills_up_to(cwd: &Path, cap: usize) -> Vec<SkillIndexEntry> {
         let Ok(content) = fs::read_to_string(&candidate.skill_md) else {
             continue;
         };
-        if let Some(entry) = parse_skill_index_entry(candidate.skill_md.clone(), &content) {
+        if let Some(entry) = parse_skill_index_entry(candidate.dir_name.clone(), candidate.skill_md.clone(), &content) {
             push_unique_skill_entry(&mut entries, entry);
         }
         if entries.len() >= cap {
@@ -1254,8 +1254,10 @@ fn push_unique_path(paths: &mut Vec<PathBuf>, path: PathBuf) {
     }
 }
 
-fn parse_skill_index_entry(path: PathBuf, content: &str) -> Option<SkillIndexEntry> {
-    let mut name = None;
+/// `name` is the skill's folder name, the one name the `Skill` tool resolves:
+/// a frontmatter `name:` that differs is not shown, or the model would call a
+/// skill the tool cannot find.
+fn parse_skill_index_entry(name: String, path: PathBuf, content: &str) -> Option<SkillIndexEntry> {
     let mut description = None;
     let mut state = None;
     let mut invocation_mode = SkillInvocationMode::default();
@@ -1264,7 +1266,6 @@ fn parse_skill_index_entry(path: PathBuf, content: &str) -> Option<SkillIndexEnt
     let fields = parse_frontmatter_fields(content);
     for (key, value) in &fields {
         match key.as_str() {
-            "name" => name = Some(value.clone()),
             "description" => description = Some(value.clone()),
             "state" => state = Some(value.clone()),
             "invocation" | "invocation_mode" | "invocationMode" => {
@@ -1291,10 +1292,6 @@ fn parse_skill_index_entry(path: PathBuf, content: &str) -> Option<SkillIndexEnt
         return None;
     }
 
-    let fallback_name = path.parent()?.file_name()?.to_string_lossy().into_owned();
-    let name = name
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or(fallback_name);
     let description = description.filter(|value| !value.trim().is_empty());
     Some(SkillIndexEntry {
         name,

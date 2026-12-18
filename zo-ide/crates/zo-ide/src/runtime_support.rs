@@ -1836,8 +1836,8 @@ fn retention_sweep_is_fresh(
 }
 
 /// Run the store-wide retention sweep at most once per `cooldown` across
-/// processes, using the same `secure_fs::try_lock_owner_only` + under-lock
-/// re-check + post-completion stamp pattern as `dreamer::try_auto_dream`.
+/// processes: `secure_fs::try_lock_owner_only`, a re-check under the lock and
+/// a stamp written after the sweep completes.
 fn run_retention_sweep_if_due<F>(
     root: &std::path::Path,
     now: std::time::SystemTime,

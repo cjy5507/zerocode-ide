@@ -12435,7 +12435,6 @@ fn manual_compact_reasserts_todos_and_edited_files() {
         tools_used: vec!["edit_file".to_string()],
         tool_result_count: 1,
         tool_error_count: 0,
-        error_tools: Vec::new(),
         files_edited: vec!["crates/runtime/src/lib.rs".to_string()],
         head_transitions: Vec::new(),
         output_tokens: 5,
@@ -17424,7 +17423,6 @@ fn seed_compacted_runtime_with_notices(
             tools_used: vec!["edit_file".to_string(), "bash".to_string()],
             tool_result_count: 2,
             tool_error_count: 0,
-            error_tools: Vec::new(),
             files_edited: vec!["src/old_session_only.rs".to_string()],
             head_transitions: vec![crate::commit_ledger::HeadTransition {
                 old: Some("a".repeat(40)),
@@ -18337,7 +18335,6 @@ fn auto_compaction_reinjects_already_edited_files_into_system_prompt() {
         tools_used: vec!["edit_file".to_string()],
         tool_result_count: 1,
         tool_error_count: 0,
-        error_tools: Vec::new(),
         files_edited: vec![
             "crates/runtime/src/compact/mod.rs".to_string(),
             "crates/runtime/src/turn_trace.rs".to_string(),
@@ -18422,7 +18419,6 @@ fn repeated_auto_compaction_replaces_reminders_instead_of_stacking() {
         tools_used: vec!["edit_file".to_string()],
         tool_result_count: 1,
         tool_error_count: 0,
-        error_tools: Vec::new(),
         files_edited: vec!["crates/first_round.rs".to_string()],
         head_transitions: Vec::new(),
         output_tokens: 5,

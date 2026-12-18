@@ -75,13 +75,12 @@ impl TurnOutcome {
 /// runtime turn. Serialized as one JSON line in the session's turn log.
 ///
 /// This is an *audit* record, not a transcript: it captures what the turn did
-/// (tool names, counts, outcome, token cost) so later passes — the Dreamer, a
-/// `/turns` review, a debugging session — can reconstruct what happened without
+/// (tool names, counts, outcome, token cost) so later passes — a `/turns`
+/// review, a debugging session — can reconstruct what happened without
 /// the original context, which compaction may have discarded.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TurnRecord {
-    /// The session this turn belongs to (groups a session's turns; matches the
-    /// Dreamer's cross-session key).
+    /// The session this turn belongs to (groups a session's turns).
     pub session_id: String,
     /// Monotonic turn index within the session, starting at 0.
     pub seq: u64,
@@ -98,13 +97,6 @@ pub struct TurnRecord {
     pub tool_result_count: usize,
     /// How many tool results were errors — the turn's friction signal.
     pub tool_error_count: usize,
-    /// Distinct tool names that produced an error this turn, in first-seen
-    /// order. The attributable half of `tool_error_count`: *which* tools failed,
-    /// so the Dreamer can promote a recurring-failure gotcha keyed on the tool.
-    /// `#[serde(default)]` keeps older logs (written before this field existed)
-    /// readable — they decode with an empty list, never failing the parse.
-    #[serde(default)]
-    pub error_tools: Vec<String>,
     /// Distinct file paths mutated by edit/write tools this turn, in first-seen
     /// order. The durable, compaction-proof record of *what this turn actually
     /// changed on disk* — the signal that lets a later pass (or the
@@ -165,7 +157,6 @@ impl TurnRecord {
         goal: Option<&str>,
     ) -> Self {
         let mut tools_used: Vec<String> = Vec::new();
-        let mut error_tools: Vec<String> = Vec::new();
         let mut tool_error_count = 0;
         for message in &summary.tool_results {
             for block in &message.blocks {
@@ -180,12 +171,6 @@ impl TurnRecord {
                     }
                     if *is_error {
                         tool_error_count += 1;
-                        // Track *which* tools failed, deduplicated in first-seen
-                        // order — the signal the Dreamer keys recurring-failure
-                        // gotchas on.
-                        if !error_tools.iter().any(|name| name == tool_name) {
-                            error_tools.push(tool_name.clone());
-                        }
                     }
                 }
             }
@@ -199,7 +184,6 @@ impl TurnRecord {
             tools_used,
             tool_result_count: summary.tool_results.len(),
             tool_error_count,
-            error_tools,
             // Externalize *which* files this turn changed (Harness-1: state
             // lives outside the context window): parsed from the edit/write
             // result envelopes, deduped in first-seen order. Survives
@@ -236,7 +220,6 @@ impl TurnRecord {
             tools_used: Vec::new(),
             tool_result_count: 0,
             tool_error_count: 0,
-            error_tools: Vec::new(),
             files_edited: Vec::new(),
             // Filled by `record_terminal` (a failed/cancelled turn may still
             // have committed before it died); constructor stays pure.
@@ -261,8 +244,8 @@ fn now_ms() -> u64 {
 /// `cwd` is already the authoritative trace root: callers pass
 /// `DeepGate::trace_cwd()`, the single resolver that honors `ZO_TRACE_ROOT`
 /// (and the stable workspace cwd for the TUI / `zo serve`). `turn_trace` must
-/// not second-guess it with a competing project-state resolver, or traces and the
-/// dream log (which also roots at `trace_cwd`) would split.
+/// not second-guess it with a competing project-state resolver, or the traces
+/// would land apart from the other state rooted at `trace_cwd`.
 fn log_path(cwd: &Path, session_id: &str) -> PathBuf {
     let stem: String = session_id
         .chars()
@@ -645,8 +628,6 @@ mod tests {
         assert_eq!(record.tools_used, vec!["bash", "read_file"]);
         assert_eq!(record.tool_result_count, 3);
         assert_eq!(record.tool_error_count, 1);
-        // Only the tool that errored is attributed, deduped in first-seen order.
-        assert_eq!(record.error_tools, vec!["read_file"]);
         // No edit/write tool ran, so nothing is recorded as edited.
         assert!(record.files_edited.is_empty());
         assert_eq!(record.output_tokens, 128);

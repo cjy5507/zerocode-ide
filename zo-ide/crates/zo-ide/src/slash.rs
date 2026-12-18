@@ -612,17 +612,11 @@ const ARGUMENTS_PLACEHOLDER: &str = "$ARGUMENTS";
 /// heads it, so what reads the turn's first words — the saved chat's title,
 /// the queue's preview — reads that line, not the skill's folder. The skill
 /// is the one listed under that name ([`runtime::discover_all_skills`],
-/// proposed drafts left out), or else the one in a folder of that name — the
-/// name the `Skill` tool loads by; nothing in it runs here.
+/// proposed drafts left out): its folder's name, the name the `Skill` tool
+/// loads by; nothing in it runs here.
 fn skill_command(cwd: &Path, name: &str, arg: &str) -> Option<PromptExpansion> {
     let skills = runtime::discover_all_skills(cwd);
-    let in_folder = |skill: &&runtime::SkillIndexEntry| {
-        skill.path.parent().and_then(Path::file_name).is_some_and(|folder| folder.eq_ignore_ascii_case(name))
-    };
-    let skill = skills
-        .iter()
-        .find(|skill| skill.name.eq_ignore_ascii_case(name))
-        .or_else(|| skills.iter().find(in_folder))?;
+    let skill = skills.iter().find(|skill| skill.name.eq_ignore_ascii_case(name))?;
     let content = std::fs::read_to_string(&skill.path).ok()?;
     let folder = skill.path.parent().unwrap_or(cwd);
     Some(PromptExpansion {
@@ -890,8 +884,8 @@ mod tests {
         );
     }
 
-    /// A skill whose listed name cannot be typed as one word still runs by its
-    /// folder's name — the name the `Skill` tool loads it by.
+    /// A skill whose `name:` cannot be typed as one word is listed, and runs,
+    /// by its folder's name — the name the `Skill` tool loads it by.
     #[test]
     fn a_skill_runs_by_its_folders_name_too() {
         let _lock = crate::test_env_lock();
@@ -899,7 +893,8 @@ mod tests {
         let folder = tempfile::tempdir().expect("a working folder");
         write_skill(folder.path(), "release-notes", "---\nname: Release Notes\ndescription: d\n---\nWrite them.\n");
         let mode = core_types::PermissionMode::WorkspaceWrite;
-        assert!(super::callables_on_disk(folder.path()).is_empty(), "a spaced name is not listed");
+        let listed: Vec<String> = super::callables_on_disk(folder.path()).into_iter().map(|row| row.name).collect();
+        assert_eq!(listed, vec!["/release-notes".to_string()], "listed by its folder, not its `name:`");
         let text = prompt_command(folder.path(), "release-notes", "", mode).expect("/release-notes runs the skill");
         assert!(text.ends_with("Write them.\n"), "{text:?}");
     }
@@ -933,7 +928,7 @@ mod tests {
         write_skill(folder.path(), "shared", "---\ndescription: the skill's\n---\nThe skill's turn.\n");
         write_skill(folder.path(), "model", "---\ndescription: not zo's /model\n---\nNo.\n");
         write_skill(folder.path(), "quit", "---\ndescription: not zo's /exit\n---\nNo.\n");
-        write_skill(folder.path(), "spaced", "---\nname: two words\ndescription: d\n---\nNo.\n");
+        write_skill(folder.path(), "two words", "---\ndescription: d\n---\nNo.\n");
         write_skill(folder.path(), "audit", "---\ndescription: audit the change\n---\nAudit.\n");
 
         let found = super::callables(folder.path());

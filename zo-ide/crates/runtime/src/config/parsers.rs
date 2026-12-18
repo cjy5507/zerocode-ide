@@ -14,6 +14,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
+use crate::hooks::HookEvent;
 use crate::json::JsonValue;
 use crate::sandbox::{FilesystemIsolationMode, SandboxConfig};
 
@@ -228,6 +229,10 @@ pub(super) fn parse_optional_hooks_config(
     parse_optional_hooks_config_object(object, "merged settings.hooks")
 }
 
+/// The key that holds a timeout in seconds: the default under `hooks`, or one
+/// hook's own (beside Claude Code's `timeout`).
+const TIMEOUT_SECONDS: &str = "timeoutSeconds";
+
 pub(super) fn parse_optional_hooks_config_object(
     object: &BTreeMap<String, JsonValue>,
     context: &str,
@@ -236,34 +241,35 @@ pub(super) fn parse_optional_hooks_config_object(
         return Ok(RuntimeHookConfig::default());
     };
     let hooks = expect_object(hooks_value, context)?;
-    let f =
-        |key: &str| -> Result<Vec<HookRule>, ConfigError> { parse_hook_rules(hooks, key, context) };
+    let f = |event: HookEvent| -> Result<Vec<HookRule>, ConfigError> {
+        parse_hook_rules(hooks, event.as_str(), context)
+    };
     // Claude Code's `Stop` event fires at the end of a turn — the same moment
     // Zo calls `TurnEnd`. A copied CC `settings.json` only ever names `Stop`,
     // so fold its rules into the turn-end bucket (after any native `TurnEnd`
     // rules) instead of silently dropping them.
-    let mut turn_end = f("TurnEnd")?;
-    turn_end.append(&mut f("Stop")?);
+    let mut turn_end = f(HookEvent::TurnEnd)?;
+    turn_end.append(&mut parse_hook_rules(hooks, HookEvent::CLAUDE_CODE_STOP, context)?);
     Ok(RuntimeHookConfig {
-        pre_tool_use: f("PreToolUse")?,
-        post_tool_use: f("PostToolUse")?,
-        post_tool_use_failure: f("PostToolUseFailure")?,
-        session_start: f("SessionStart")?,
-        session_end: f("SessionEnd")?,
-        user_prompt_submit: f("UserPromptSubmit")?,
-        pre_compact: f("PreCompact")?,
-        post_compact: f("PostCompact")?,
-        subagent_start: f("SubagentStart")?,
-        subagent_stop: f("SubagentStop")?,
-        turn_start: f("TurnStart")?,
+        pre_tool_use: f(HookEvent::PreToolUse)?,
+        post_tool_use: f(HookEvent::PostToolUse)?,
+        post_tool_use_failure: f(HookEvent::PostToolUseFailure)?,
+        session_start: f(HookEvent::SessionStart)?,
+        session_end: f(HookEvent::SessionEnd)?,
+        user_prompt_submit: f(HookEvent::UserPromptSubmit)?,
+        pre_compact: f(HookEvent::PreCompact)?,
+        post_compact: f(HookEvent::PostCompact)?,
+        subagent_start: f(HookEvent::SubagentStart)?,
+        subagent_stop: f(HookEvent::SubagentStop)?,
+        turn_start: f(HookEvent::TurnStart)?,
         turn_end,
-        permission_request: f("PermissionRequest")?,
-        permission_denied: f("PermissionDenied")?,
-        cwd_changed: f("CwdChanged")?,
-        task_created: f("TaskCreated")?,
-        task_completed: f("TaskCompleted")?,
-        file_changed: f("FileChanged")?,
-        notification: f("Notification")?,
+        permission_request: f(HookEvent::PermissionRequest)?,
+        permission_denied: f(HookEvent::PermissionDenied)?,
+        cwd_changed: f(HookEvent::CwdChanged)?,
+        task_created: f(HookEvent::TaskCreated)?,
+        task_completed: f(HookEvent::TaskCompleted)?,
+        file_changed: f(HookEvent::FileChanged)?,
+        notification: f(HookEvent::Notification)?,
         timeout_seconds: parse_hook_timeout_seconds(hooks, context)?,
         disabled_all: false,
         env: BTreeMap::new(),
@@ -274,12 +280,12 @@ fn parse_hook_timeout_seconds(
     hooks: &BTreeMap<String, JsonValue>,
     context: &str,
 ) -> Result<Option<u64>, ConfigError> {
-    let Some(seconds) = optional_u64(hooks, "timeoutSeconds", context)? else {
+    let Some(seconds) = optional_u64(hooks, TIMEOUT_SECONDS, context)? else {
         return Ok(None);
     };
     if seconds == 0 {
         return Err(ConfigError::Parse(format!(
-            "{context}: field timeoutSeconds must be greater than zero"
+            "{context}: field {TIMEOUT_SECONDS} must be greater than zero"
         )));
     }
     Ok(Some(seconds))
@@ -352,7 +358,7 @@ fn parse_hook_matcher_group(
                 let entry_enabled = optional_bool(object, "enabled", context)?.unwrap_or(true);
                 let timeout = match optional_u64(object, "timeout", context)? {
                     Some(seconds) => Some(seconds),
-                    None => optional_u64(object, "timeoutSeconds", context)?,
+                    None => optional_u64(object, TIMEOUT_SECONDS, context)?,
                 };
                 if timeout == Some(0) {
                     return Err(ConfigError::Parse(format!(
@@ -392,8 +398,9 @@ fn parse_hook_matcher_group(
     Ok(())
 }
 
-/// Collect warnings for non-command hook entries in `root` that were skipped at load.
-pub(super) fn collect_non_command_hook_warnings(
+/// Collect warnings for hook entries in `root` that were skipped at load: those
+/// under an event name zo does not know (a typo), and non-command hooks.
+pub(super) fn collect_skipped_hook_warnings(
     root: &BTreeMap<String, JsonValue>,
     path: &Path,
     warnings: &mut Vec<String>,
@@ -402,6 +409,16 @@ pub(super) fn collect_non_command_hook_warnings(
         return;
     };
     for (event, entries) in hooks {
+        let read = event == HookEvent::CLAUDE_CODE_STOP
+            || event == TIMEOUT_SECONDS
+            || HookEvent::ALL.iter().any(|known| known.as_str() == event);
+        if !read {
+            warnings.push(format!(
+                "{}: skipped unknown hook event \"{event}\" (its hooks never run)",
+                path.display()
+            ));
+            continue;
+        }
         let Some(groups) = entries.as_array() else {
             continue;
         };

@@ -35,7 +35,7 @@ pub use self::mcp_secrets::{
 
 pub(crate) use self::parsers::mcp_keys;
 use self::parsers::{
-    collect_non_command_hook_warnings, deep_merge_objects, extend_unique, merge_lsp_servers,
+    collect_skipped_hook_warnings, deep_merge_objects, extend_unique, merge_lsp_servers,
     merge_mcp_servers, optional_string_map, parse_json_object_contents,
     parse_optional_hooks_config, parse_optional_model, parse_optional_oauth_config,
     parse_optional_permission_mode, parse_optional_permission_rules, parse_optional_plugin_config,
@@ -1092,7 +1092,7 @@ impl ConfigLoader {
                 value.remove(DESK_GUARD_KEY);
             }
             validate_optional_hooks_config(&value, &entry.path)?;
-            collect_non_command_hook_warnings(&value, &entry.path, &mut hook_warnings);
+            collect_skipped_hook_warnings(&value, &entry.path, &mut hook_warnings);
             if !strict_mcp {
                 // Project-scoped `.zo/settings.json` lives in the repository and is
                 // attacker-controllable on clone, so their `mcpServers` are
@@ -3317,7 +3317,7 @@ pub fn jev_seat_applies(cwd: &std::path::Path, seat: &zerocode_core::jev::JevUse
     zerocode_core::jev::promote::standing_in(seat, &text) == zerocode_core::jev::promote::Stand::Applying
 }
 
-/// Whether durable traces (`.zo/turns`, `.zo/dream`) live under the global
+/// Whether durable traces (`.zo/turns`) live under the global
 /// per-project state directory instead of the working tree. Off by default —
 /// the crates' own tests read and write traces beside a scratch cwd — and
 /// turned on once by the host that owns the process: a session that leaves
