@@ -1493,10 +1493,10 @@ class DirectAssistantService extends ChangeNotifier {
       'When asked about phone storage, caches, or junk, call device_storage even if earlier messages said access was off; '
       'it displays figures on this phone only and cannot inspect or clean other apps.';
 
-  /// Keeps a conversation's frozen system prompt byte-for-byte while its grant
-  /// holds, clarifies when a prompt frozen earlier predates a revocation or
-  /// older wording, and adds a short storage note only while `device_storage`
-  /// is currently offered and needed.
+  /// Keeps a conversation's frozen system prompt byte-for-byte as its prefix,
+  /// clarifies when a prompt frozen earlier predates a revocation or older
+  /// wording, and appends a short storage note only while `device_storage` is
+  /// currently offered and absent from the frozen prompt.
   String _systemFor(List<ToolSpec> offered) {
     final frozen = _thread.system ??= _frozenSystem();
     if (offered.isEmpty) {
@@ -1509,7 +1509,7 @@ class DirectAssistantService extends ChangeNotifier {
           : frozen;
     }
     final offersStorage = offered.any((spec) => spec.wire == 'device_storage');
-    if (offersStorage && !frozen.contains('device_storage') && !frozen.contains('Phone access requires')) {
+    if (offersStorage && !frozen.contains('device_storage')) {
       return '$frozen $_storageSystemHint';
     }
     return frozen;
