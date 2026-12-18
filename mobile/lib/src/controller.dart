@@ -199,31 +199,6 @@ class AppController extends ChangeNotifier {
         _bridge?.onDevice?.call(action, body) ?? Future.value((status: 503, value: null));
     // A page that closed, or a session that ended, leaves no bridge open.
     direct?.pageOpen = () => _bridge?.isClosed == false;
-    // Its PC tools reach the paired PC only on the page's own routes.
-    direct?.pc = _pcForTools;
-    direct?.pcPaired = () => _phase is Paired && !_disposed;
-    direct?.mobileAccess = () => _phase is Paired && !_disposed && _compatible == true && _mobileAccess;
-  }
-
-  /// One request a phone tool makes of the paired PC: only a route the page
-  /// may use, a write only on a PC that takes writes, and a 401 forgets the
-  /// pairing as the page's would.
-  Future<Reply> _pcForTools(String method, String path, Map<String, dynamic>? body) async {
-    final phase = _phase;
-    if (phase is! Paired || _disposed || !allowedRequests.contains((method, path))) return (status: 0, value: null);
-    if (method == 'POST' && _compatible != true) return (status: 0, value: null);
-    final session = phase.session;
-    Reply reply;
-    try {
-      reply = await _sendFor(session, method, path, body);
-    } catch (_) {
-      return (status: 0, value: null);
-    }
-    if (reply.status == 401 && _isSession(session)) {
-      unawaited(_lost(session));
-      return (status: 0, value: null);
-    }
-    return reply;
   }
 
   final PairingStore _store;
@@ -236,14 +211,9 @@ class AppController extends ChangeNotifier {
   /// The phone's own assistant, when this build has one.
   DirectAssistantService? get direct => _direct;
 
-  /// The page's assistant is the phone's own: the person chose a direct
-  /// provider, or the PC offers no assistant. The PC's key of its own
-  /// binding and its last board stay for a switch back and an offline read.
-  bool _directActive = false;
-  bool _mobileAccess = false;
+  /// Sequence counter and last work board (with PC assistant stripped) for
+  /// board ordering and offline reads while the phone assistant keeps running.
   int _boardRead = 0;
-  bool _pcHasAssistant = false;
-  Object? _pcKey;
   Map<String, dynamic>? _lastBoard;
 
   Phase _phase = const Loading();
@@ -528,48 +498,15 @@ class AppController extends ChangeNotifier {
     onUnauthorized: () {},
   )..onHome = closeStandalone;
 
-  /// The answers the phone gives itself while paired: the board, with the
-  /// phone's providers beside the PC's, and the assistant whenever it is the
-  /// phone's own. Null sends the request to the PC as before.
+  /// The answers the phone gives itself while paired: the work board with the
+  /// phone's own assistant binding, and every `/api/assistant` request answered
+  /// locally, even with no phone login yet. Null sends work endpoints to the
+  /// PC as before.
   Future<Reply>? _local(int session, String method, String path, Map<String, dynamic>? body) {
     final direct = _direct!;
-    // Phone settings never go to a PC, even if an account was just removed.
-    if (method == 'POST' && path == '/api/assistant' && body?['action'] == 'setAutomation') {
-      return direct.available && (_directActive || !_pcHasAssistant) && direct.agent != null
-          ? direct.apply(body)
-          : Future.value((status: 409, value: {'error': 'assistant-changed'}));
-    }
-    if (!direct.available) {
-      _mobileAccess = false;
-      _directActive = false;
-      return null;
-    }
     if (method == 'GET' && path == '/api/panes') return _board(session, direct);
-    if (method != 'POST' || path != '/api/assistant' || body == null) return null;
-    final action = body['action'];
-    final agent = body['agent'];
-    if (action == 'select' && agent is String && agent.startsWith('direct:')) {
-      if (body['key'] != _pcKey && body['key'] != direct.key) {
-        return Future.value((status: 409, value: {'error': 'assistant-changed'}));
-      }
-      final reply = direct.select(agent);
-      if (reply.status == 200) _directActive = true;
-      return Future.value(reply);
-    }
-    if (!_directActive && _pcHasAssistant) {
-      // The assistant's name lives on this phone, whichever provider answers:
-      // the PC never hears a rename. The PC's key turns with each send and
-      // this app sees it only on the next board, so it is not checked here;
-      // a name reaches no conversation a stale key could mistake.
-      return action == 'rename' ? Future.value(direct.rename(body['name'])) : null;
-    }
-    if (action == 'select') {
-      if (body['key'] != _pcKey && body['key'] != direct.key) {
-        return Future.value((status: 409, value: {'error': 'assistant-changed'}));
-      }
-      return _selectPc(session, direct, agent);
-    }
-    return direct.apply(body);
+    if (method == 'POST' && path == '/api/assistant') return direct.apply(body);
+    return null;
   }
 
   Future<Reply> _board(int session, DirectAssistantService direct) async {
@@ -586,74 +523,26 @@ class AppController extends ChangeNotifier {
       unawaited(_lost(session));
       return (status: 0, value: null);
     }
-    // A late list must not restore a grant or credentials from an older
-    // board after a newer list reported revocation.
+    // A late list must not overwrite a newer board.
     if (read != _boardRead) return (status: 0, value: null);
     _outcome(session, failure);
     final value = reply?.value;
-    _mobileAccess = reply?.status == 200 && value is Map && value['mobileAccess'] == true;
     if (reply?.status == 200 && value is Map<String, dynamic>) {
-      final pc = value['assistant'];
-      _lastBoard = value;
-      _pcHasAssistant = pc is Map;
-      _pcKey = pc is Map ? pc['key'] : null;
-      return (status: 200, value: {...value, 'assistant': _hybrid(direct, pc)});
+      final work = Map<String, dynamic>.of(value)..remove('assistant');
+      _lastBoard = work;
+      return (status: 200, value: {...work, 'assistant': direct.describe()});
     }
-    // The PC did not answer: the phone's own assistant still does.
-    if (!_directActive && _pcHasAssistant) return reply ?? (status: 0, value: null);
+    // The PC did not answer: the phone's own assistant still works alongside
+    // the last work board, never carrying any PC assistant state.
     return (
       status: 200,
       value: {
         ...(_lastBoard ?? {'workVersion': 2, 'panes': <Object>[]}),
-        'assistant': _hybrid(direct, null),
+        'assistant': direct.describe(),
         'pcOffline': true,
         'mobileAccess': false,
       },
     );
-  }
-
-  /// The binding the page reads: the PC's own while it is the PC's, the
-  /// phone's otherwise, with both sets of providers offered.
-  Map<String, dynamic> _hybrid(DirectAssistantService direct, Object? pc) {
-    final mine = direct.describe();
-    final theirs = pc is Map<String, dynamic> && pc['providers'] is List ? pc['providers'] as List : const [];
-    final binding = _directActive || pc is! Map<String, dynamic> ? mine : pc;
-    return {
-      ...binding,
-      'providers': [...theirs, ...mine['providers'] as List],
-      // The name is the phone's, whichever provider answers.
-      'name': mine['name'],
-      'nameMax': mine['nameMax'],
-    };
-  }
-
-  /// Back to a PC provider from the phone's own: the PC's select with the
-  /// PC's key, and the phone's conversation ends once the PC took it. Ending
-  /// the phone's conversation needs no PC: with none to take it, or none in
-  /// reach, the phone ends it alone.
-  Future<Reply> _selectPc(int session, DirectAssistantService direct, Object? agent) async {
-    Reply alone() => agent == null && _isSession(session) ? direct.select(null) : (status: 0, value: null);
-    if (!_pcHasAssistant || _compatible != true) return alone();
-    Reply? reply;
-    Object? failure;
-    try {
-      reply = await _sendFor(session, 'POST', '/api/assistant', {'action': 'select', 'key': _pcKey, 'agent': agent});
-    } catch (error) {
-      failure = error;
-    }
-    if (!_isSession(session)) return (status: 0, value: null);
-    if (reply?.status == 401) {
-      unawaited(_lost(session));
-      return (status: 0, value: null);
-    }
-    _outcome(session, failure);
-    if (reply?.status == 200) {
-      _directActive = false;
-      direct.select(null);
-      final value = reply!.value;
-      if (value is Map) _pcKey = value['key'];
-    }
-    return reply ?? alone();
   }
 
   Future<Reply> _sendFor(int session, String method, String path, Map<String, dynamic>? body) async {
@@ -790,10 +679,7 @@ class AppController extends ChangeNotifier {
   /// answered, else what the connection threw.
   void _outcome(int session, Object? failure) {
     if (!_isSession(session)) return;
-    if (failure != null) {
-      _recheck = true;
-      _mobileAccess = false;
-    }
+    if (failure != null) _recheck = true;
     final route = _routeAfter(failure);
     final phase = _phase as Paired;
     if (phase.route != route) _enter(Paired(session, route, incompatible: phase.incompatible));
@@ -885,11 +771,7 @@ class AppController extends ChangeNotifier {
 
   void _clearBoard() {
     _boardRead++;
-    _directActive = false;
-    _pcHasAssistant = false;
-    _pcKey = null;
     _lastBoard = null;
-    _mobileAccess = false;
     _direct?.select(null);
   }
 

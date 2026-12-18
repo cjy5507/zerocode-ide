@@ -629,7 +629,7 @@ self.phoneWork = function phoneWork(context) {
   const current = () => panes().find((p) => identity(p) === selected);
   const canRead = () => context.supportsWork(board) && board.canReview === true;
   const accessHint = (key) => {
-    if (!context.supportsWork(board)) return t("work.updatePc");
+    if (!context.supportsWork(board)) return t(device ? "work.updatePcWork" : "work.updatePc");
     return t(typeof board.mobileAccess === "boolean" && key !== "work.statusOnly" ? "work.pcGrant" : key);
   };
   const empty = (s) => node("p", "work-empty", s);
@@ -663,14 +663,15 @@ self.phoneWork = function phoneWork(context) {
   function permissions() {
     const permission = (what, allowed) => node("div", "work-line work-permission",
       node("span", "", t(what)), node("strong", allowed ? "work-ready" : "", t(allowed ? "work.on" : "work.off")));
+    const directApp = !!(device && board.assistant?.direct);
     sheet(t("work.permissions"),
       node("p", "work-sub", document.getElementById("phone-machine").textContent),
       ...(typeof board.mobileAccess === "boolean" && (board.mobileAccess || !board.canAnswer)
         ? [permission("work.mobileAccess", board.mobileAccess)]
         : [permission("work.history", canRead()), permission("instruct.open", board.canInstruct),
           permission("task.new", board.canStart), permission("work.answer", board.canAnswer),
-          permission("work.assistant", board.assistant && !board.assistant.direct)]),
-      ...(device && board.assistant ? [permission("call.delegate", board.assistant.voice)] : []),
+          ...(directApp ? [] : [permission("work.assistant", board.assistant && !board.assistant.direct)])]),
+      ...(device && board.assistant && !board.assistant.direct ? [permission("call.delegate", board.assistant.voice)] : []),
       ...board.mobileAccess ? [] : [node("p", "work-sub", accessHint("work.pcGrant"))], node("p", "work-sub", t("cu.help")),
       node("p", "work-sub", t("list.updated", { time: clock(board.now) })));
   }

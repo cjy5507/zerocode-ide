@@ -3643,7 +3643,7 @@ export async function testPhonePage(browser, ok) {
       try {
         await answer("/api/status", 200, { name: "desk", appProtocol: 1 });
         await answer("/api/panes", 200, instructList(NOW, [pane, finished(13)]));
-        const warning = await said(page, "work.updatePc");
+        const warning = await said(page, "work.updatePcWork");
         if (process.env.PHONE_SHOTS) await page.screenshot({ path: join(process.env.PHONE_SHOTS, "phone-old-pc-work.png") });
         ok("the installed UI always shows the two main tabs and the compact stop on a status-only PC",
           await page.locator(".work-nav button").count() === 2 && await page.locator(".work-card").count() === 1 &&
@@ -3658,8 +3658,9 @@ export async function testPhonePage(browser, ok) {
         await page.locator(".work-back").click();
         await page.locator(".work-nav button").last().click();
         if (process.env.PHONE_SHOTS) await page.screenshot({ path: join(process.env.PHONE_SHOTS, "phone-old-pc-assistant.png") });
-        ok("the assistant explains the update and never probes a missing PC endpoint",
-          (await page.locator(".work-private").innerText()).includes(warning) &&
+        ok("the installed assistant points to phone sign-in instead of PC upgrade and never probes a missing PC endpoint",
+          (await page.locator(".work-private").innerText()).includes(await said(page, "assistant.phoneNone")) &&
+          !(await page.locator(".work-private").innerText()).includes(warning) &&
           !(await sent()).some((m) => ["/api/assistant", "/api/panes/history"].includes(m.path)));
         await page.clock.runFor(5000);
         await answer("/api/panes", 200, { ...instructList(NOW, [pane]), workVersion: 2, canReview: false });
@@ -3912,7 +3913,7 @@ export async function testPhonePage(browser, ok) {
         mobileRow("comms", "phone_dial", 3, true, true, "tool.dial"), mobileRow("comms", "app_open", 2),
         mobileRow("comms", "web_search", 1, webOn)] },
       { group: "device", tools: [mobileRow("device", "location_approx", 1, true, true, "tool.location"),
-        mobileRow("device", "memory_save", 2, false), mobileRow("device", "pc_task_create", 3)] },
+        mobileRow("device", "memory_save", 2, false), mobileRow("device", "device_context", 1)] },
     ];
     const mobile = { direct: true, providers: [{ id: "direct:openrouter", name: "OpenRouter" }], key: "m1", scope: "s1",
       agent: "direct:openrouter", voice: null, inCall: false, hasCall: false, name: "", nameMax: 32, maxTextBytes: 16384,
@@ -4214,7 +4215,7 @@ export async function testPhonePage(browser, ok) {
         const sections = await sheet.locator(".work-access-group h3").allInnerTexts();
         const tiers = await sheet.locator("[data-tool] .work-tier").allInnerTexts();
         ok("the detail gets its three sections and usable tools from the phone with no further switches",
-          JSON.stringify(sections) === JSON.stringify(["일정 · 알림", "대화 · 앱", "기기 · 기억 · PC"]) &&
+          JSON.stringify(sections) === JSON.stringify(["일정 · 알림", "대화 · 앱", "기기 · 기억"]) &&
           (await sheet.locator("[data-tool]").count()) === 9 && (await sheet.locator("[data-tool='mail_recent']").count()) === 0 &&
           tiers.length === 9 && (await sheet.locator("[data-tool='phone_dial'] .work-tier").innerText()) === "확인" &&
           (await sheet.locator("[data-tool='web_search'] .work-tier").innerText()) === "읽기", JSON.stringify({ sections, tiers }));
@@ -4254,10 +4255,10 @@ export async function testPhonePage(browser, ok) {
         await press();
         const sends = (await actions("send")).length;
         const stopped = (await actions("cancel")).length;
-        const task = { actionId: "p1", tool: "pc_task_create", label: "tool.name.pc_task_create", ask: "tool.confirmTitle", icon: "ok",
-          tier: 3, target: "zerocode · Claude Code", reason: words };
+        const action = { actionId: "p1", tool: "app_open", label: "tool.name.app_open", ask: "tool.confirmTitle", icon: "ok",
+          tier: 2, target: "app.baemin", targetKey: true, reason: words };
         await answer(endpoint, 200, { ...mobile, name: named, key: "m4", scope: "s3",
-          page: { next: 1, events: [{ role: "user", text: words }], status: "asking", skipped: false, live: "", pendingAction: task } });
+          page: { next: 1, events: [{ role: "user", text: words }], status: "asking", skipped: false, live: "", pendingAction: action } });
         const card = page.locator(".work-private .work-ask");
         const asked = await card.innerText();
         await look("card");
@@ -4269,8 +4270,9 @@ export async function testPhonePage(browser, ok) {
         const confirmed = await actions("confirmTool");
         ok("C: a 16 ms double tap on send sends once and does not stop the reply it started", sends === 1 && stopped === 0,
           JSON.stringify({ sends, stopped }));
-        ok("A: a tier 3 PC task waits on its card (exact folder, agent, words) and runs on the second tap — send, run — once",
-          asked.includes("PC에 새 작업 · zerocode · Claude Code") && asked.includes(await said(page, "tool.confirmTitle")) &&
+        ok("A: a confirmation card waits on screen (exact action, target, words) and runs on the second tap — send, run — once",
+          asked.includes(`${await said(page, "tool.name.app_open")} · ${await said(page, "app.baemin")}`) &&
+          asked.includes(await said(page, "tool.confirmTitle")) &&
           before === 0 && confirmTaps === 2 && confirmed.length === 1 && confirmed[0].body.actionId === "p1",
           JSON.stringify({ asked, before, confirmTaps, confirmed: confirmed.length }));
         await answer(endpoint, 200, { direct: true, key: "m5", scope: "s3", agent: "direct:openrouter" });
@@ -4626,6 +4628,117 @@ export async function testPhonePage(browser, ok) {
           await send.getAttribute("aria-label") === await said(page, "assistant.send") &&
           (await page.locator(".work-private .work-log").innerText()).includes("첫 줄"), JSON.stringify({ stop, cancel }));
         ok("C: the PC's answers raised no page errors", !phone.faults.length, JSON.stringify(phone.faults));
+      } finally { await phone.close(); }
+    });
+
+    await scene(ok, "paired installed direct assistant keeps phone access separate from PC permissions and shows explicit phone-access CTA", async () => {
+      const phone = await appPhone(browser, { string: await appString(), viewport: { width: 390, height: 844 } });
+      const { page, sent, answer } = phone;
+      const endpoint = "/api/assistant";
+      const allOff = [
+        { group: "schedule", tools: [mobileRow("schedule", "calendar_list_today", 1, false, true, "tool.today")] },
+        { group: "device", tools: [mobileRow("device", "location_approx", 1, false, true, "tool.location")] },
+      ];
+      const allOn = [
+        { group: "schedule", tools: [mobileRow("schedule", "calendar_list_today", 1, true, true, "tool.today")] },
+        { group: "device", tools: [mobileRow("device", "location_approx", 1, true, true, "tool.location")] },
+      ];
+      const emptyDirect = { direct: true, providers: [], key: "d0", scope: "s0", agent: null, voice: null,
+        inCall: false, hasCall: false, name: "", nameMax: 32, maxTextBytes: 16384, automation: null, tools: allOff };
+      const signedDirect = { ...emptyDirect, key: "d1", scope: "s1",
+        providers: [{ id: "direct:openrouter", name: "OpenRouter" }], agent: "direct:openrouter", memories: 1 };
+      try {
+        await answer("/api/status", 200, { name: "desk" });
+        await answer("/api/panes", 200, {
+          ...instructList(NOW, [running(12)], { canAnswer: true, canInstruct: true, canStart: true, canReview: true }),
+          workVersion: 2, mobileAccess: false, assistant: emptyDirect,
+        });
+        // Work permissions sheet omits PC assistant and delegated-call rows when installed-app direct assistant is active.
+        await page.locator("#phone-machine").click();
+        const permText = await page.locator("dialog.work-sheet[open]").innerText();
+        ok("Work permissions hides PC assistant and delegated-call rows for installed-app direct assistant",
+          !permText.includes(await said(page, "work.assistant")) && !permText.includes(await said(page, "call.delegate")) &&
+          permText.includes(await said(page, "work.history")), permText);
+        await page.keyboard.press("Escape");
+        await page.locator("dialog.work-sheet").waitFor({ state: "detached" });
+
+        // Paired empty direct picker shows phone sign-in (never PC grant or work.permissions header gear).
+        await page.locator(".work-nav button").last().click();
+        const emptyText = await page.locator(".work-private").innerText();
+        const headerGear = page.locator(`.work-chat-head button[aria-label="${await said(page, "work.permissions")}"]`);
+        ok("paired empty direct picker shows phone-only sign-in text and no PC permissions gear",
+          emptyText.includes(await said(page, "assistant.phoneNone")) &&
+          emptyText.includes(await said(page, "assistant.accounts")) &&
+          !emptyText.includes(await said(page, "assistant.none")) &&
+          !emptyText.includes(await said(page, "assistant.grant")) &&
+          (await headerGear.count()) === 0, emptyText);
+
+        // Once signed in with existing history and automation == null, CTA appears without any blanket OS permission request.
+        await page.clock.runFor(5000);
+        await answer("/api/panes", 200, {
+          ...instructList(NOW, [running(12)], { canAnswer: true }), workVersion: 2, mobileAccess: true, assistant: signedDirect,
+        });
+        await answer(endpoint, 200, { ...signedDirect,
+          page: { next: 2, events: [{ role: "user", text: "안녕" }, { role: "assistant", text: "반갑습니다." }],
+            status: "idle", skipped: false, live: "" } });
+        const prompt = page.locator('.work-private [data-access="prompt"]');
+        const small = await smallControls(page);
+        const overflow = await sideways(page);
+        ok("explicit Allow phone access CTA renders cleanly with existing history, >=44px targets, no overflow, no OS probe",
+          await prompt.isVisible() && (await page.locator(".work-private .work-log").innerText()).includes("반갑습니다.") &&
+          !small.length && !overflow &&
+          !(await sent()).some((m) => m.method === "DEVICE" && m.path !== "haptic"),
+          JSON.stringify({ small, overflow }));
+
+        // Declining sends setAutomation=false, preserves chat history, collapses banner to off CTA, keeps manual attach/voice.
+        await prompt.getByRole("button", { name: await said(page, "device.notNow") }).click();
+        await answer(endpoint, 200, { ...signedDirect, automation: false, tools: allOff, page: null });
+        const offCta = page.locator('.work-private [data-access="off"]');
+        ok("declining phone access preserves history, collapses to quiet allow button, and keeps manual controls",
+          (await prompt.count()) === 0 && await offCta.isVisible() &&
+          (await page.locator(".work-private .work-log").innerText()).includes("반갑습니다.") &&
+          await page.locator(`.work-private button[aria-label="${await said(page, "assistant.actions")}"]`).isVisible() &&
+          await page.locator(`.work-private button[aria-label="${await said(page, "assistant.voice")}"]`).isVisible() &&
+          (await sent()).some((m) => m.path === endpoint && m.body?.action === "setAutomation" && m.body?.on === false));
+
+        // Opening phone access settings from the collapsed CTA never shows PC work.permissions row, and toggling on hides CTA.
+        await offCta.click();
+        const sheet = page.locator("dialog.work-sheet[open]");
+        ok("direct phone access sheet omits PC work.permissions row",
+          await sheet.isVisible() && !(await sheet.innerText()).includes(await said(page, "work.permissions")),
+          await sheet.innerText());
+        await page.clock.runFor(400);
+        await sheet.getByRole("switch").click();
+        await answer(endpoint, 200, { ...signedDirect, automation: true, tools: allOn, page: null });
+        await page.keyboard.press("Escape");
+        await page.locator("dialog.work-sheet").waitFor({ state: "detached" });
+        const leftBanner = await page.locator(".work-private [data-access]").count();
+        const deviceCalls = (await sent()).filter((m) => m.method === "DEVICE" && !["haptic", "cancel"].includes(m.path));
+        ok("granting phone access hides the CTA and sends no blanket OS permission requests",
+          leftBanner === 0 && !deviceCalls.length, JSON.stringify({ leftBanner, deviceCalls }));
+
+        // Direct failure uses phoneUnavailable rather than PC sign-in message.
+        await page.locator(".work-private .work-entry").fill("테스트");
+        await page.locator(".work-private .work-send").click();
+        await answer(endpoint, 409, { error: "assistant-unavailable" });
+        const statusText = await page.locator('.work-private > p[role="status"]').innerText();
+        ok("direct assistant unavailable error tells user to check this phone, not PC",
+          statusText === await said(page, "assistant.phoneUnavailable") && !statusText.includes("PC"), statusText);
+
+        // Also test direct Allow CTA button from undecided state (automation: null).
+        await page.clock.runFor(5000);
+        await answer("/api/panes", 200, {
+          ...instructList(NOW, [running(12)], { canAnswer: true }), workVersion: 2, mobileAccess: false,
+          assistant: { ...signedDirect, automation: null, tools: allOff },
+        });
+        const allowBtn = page.locator('.work-private [data-access="prompt"]').getByRole("button", { name: await said(page, "device.allow") });
+        await allowBtn.click();
+        await answer(endpoint, 200, { ...signedDirect, automation: true, tools: allOn, page: null });
+        const directAllowCalls = (await sent()).filter((m) => m.method === "DEVICE" && !["haptic", "cancel"].includes(m.path));
+        ok("clicking Allow phone access directly on the banner grants access and hides the CTA without OS permission probes",
+          (await page.locator(".work-private [data-access]").count()) === 0 && !directAllowCalls.length,
+          JSON.stringify({ directAllowCalls }));
+        ok("no page errors in paired phone-only assistant boundary scene", !phone.faults.length, JSON.stringify(phone.faults));
       } finally { await phone.close(); }
     });
   } finally {

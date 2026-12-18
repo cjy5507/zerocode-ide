@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -12,7 +13,7 @@ import 'package:zeroide_mobile/src/direct_assistant.dart';
 import 'package:zeroide_mobile/src/oauth_flow.dart';
 import 'package:zeroide_mobile/src/proactive_alerts.dart';
 
-import 'direct_assistant_test.dart' show Asked, FakeDevice, FakeProvider, chatCall, chatText, post, secret, settled;
+import 'direct_assistant_test.dart' show Asked, FakeDevice, FakeProvider, chatCall, chatText, post, readUntil, secret, settled;
 import 'fakes.dart';
 
 class _LockedPreferences extends FakeVault {
@@ -55,15 +56,12 @@ class FakePhone implements PhoneServices {
   Future<List<Map<String, Object?>>?> calendarRange(DateTime start, DateTime end) async => [];
 }
 
-typedef Sent = ({String method, String path, Map<String, dynamic>? body});
-
 Future<DirectAssistantService> phoneService(
   FakeProvider provider, {
   FakePhone? phone,
   FakeVault? vault,
-  List<Sent>? pcSent,
-  Reply Function(Sent sent)? pcAnswer,
   DateTime Function()? clock,
+  bool grantAccess = false,
 }) async {
   final keep = vault ?? FakeVault();
   final direct = DirectAssistantService(
@@ -75,17 +73,10 @@ Future<DirectAssistantService> phoneService(
     phone: phone ?? FakePhone(),
     clock: clock,
   );
-  if (pcAnswer != null) {
-    direct.pc = (method, path, body) async {
-      final sent = (method: method, path: path, body: body);
-      pcSent?.add(sent);
-      return pcAnswer(sent);
-    };
-    direct.pcPaired = () => true;
-  }
   await direct.load();
   await direct.connect(const OAuthCredential(provider: DirectProvider.openRouter, accessToken: secret));
   expect(direct.select('direct:openrouter').status, 200);
+  if (grantAccess) await post(direct, {'action': 'setAutomation', 'on': true});
   direct.device = FakeDevice((_, _) => (status: 200, value: null)).call;
   return direct;
 }
@@ -113,7 +104,9 @@ void main() {
     test('every row is whole: one wire name, a tier, its label in five languages, a schema, and no other tool named', () {
       final wires = [for (final spec in assistantTools) spec.wire];
       expect(wires.toSet(), hasLength(wires.length));
-      expect(wires, hasLength(28));
+      expect(wires, hasLength(26));
+      expect(wires, isNot(contains('pc_work_status')));
+      expect(wires, isNot(contains('pc_task_create')));
       for (final spec in assistantTools) {
         expect(spec.wire, matches(RegExp(r'^[a-z][a-z_]{2,63}$')));
         expect(const [1, 2, 3], contains(spec.tier), reason: spec.wire);
@@ -156,24 +149,21 @@ void main() {
       }
     });
 
-    test('the irreversible and the leaving tools ask on a card; the dial and the PC start are tier 3', () {
+    test('the irreversible and the leaving tools ask on a card; phone_dial is tier 3 and nothing is on by default', () {
       expect([toolByWire('phone_dial')!.askKey, toolByWire('phone_dial')!.askIcon], ['tool.ask', 'call']);
       Set<String> where(bool Function(ToolSpec spec) test) => {
         for (final spec in assistantTools)
           if (test(spec)) spec.wire,
       };
-      expect(where((spec) => spec.tier == 3), {'phone_dial', 'pc_task_create'});
+      expect(where((spec) => spec.tier == 3), {'phone_dial'});
       expect(
         where((spec) => spec.asks),
         containsAll([
           'shortcut_run', 'app_open', 'url_open', 'sms_compose', 'email_compose', 'clipboard_read', //
-          'clipboard_write', 'memory_save', 'phone_dial', 'pc_task_create',
+          'clipboard_write', 'memory_save', 'phone_dial',
         ]),
       );
-      expect(
-        where((spec) => !spec.defaultEnabled),
-        containsAll(['clipboard_read', 'clipboard_write', 'memory_save', 'memory_search', 'mail_recent', 'web_search']),
-      );
+      expect(const ToolSession().offered(), isEmpty, reason: 'no tool is on before explicit phone access grant');
     });
 
     test('each provider gets the one table in its own shape', () {
@@ -197,18 +187,28 @@ void main() {
       expect(toolByWire('app_open')!.schema['properties']['app']['enum'], [for (final app in appCatalog) app.id]);
     });
 
-    test('a conversation offers what is on and usable: opt-ins off, PC rows when paired, iOS rows on iOS, a dial after its pick', () {
+    test('a conversation offers nothing until explicit phone grant, then offers usable phone rows: iOS rows on iOS, a dial after its pick', () {
       Set<String> offered(ToolSession session) => {for (final spec in session.offered()) spec.wire};
-      final plain = offered(const ToolSession());
-      expect(plain, containsAll(['calendar_list_today', 'contact_pick', 'phone_dial', 'app_open', 'device_context']));
-      for (final off in ['clipboard_read', 'memory_save', 'mail_recent', 'web_search', 'pc_task_create', 'reminder_create']) {
-        expect(plain, isNot(contains(off)));
+      expect(offered(const ToolSession()), isEmpty);
+      expect(offered(const ToolSession(automation: false)), isEmpty);
+      expect(offered(const ToolSession(memory: true, enabled: {'memory_save': true})), isEmpty);
+
+      final granted = offered(const ToolSession(automation: true));
+      expect(
+        granted,
+        containsAll(['calendar_list_today', 'contact_pick', 'phone_dial', 'app_open', 'device_context', 'clipboard_read', 'web_search']),
+      );
+      for (final off in ['memory_save', 'mail_recent', 'reminder_create', 'pc_work_status', 'pc_task_create']) {
+        expect(granted, isNot(contains(off)));
       }
-      expect(offered(const ToolSession(pcPaired: true)), containsAll(['pc_work_status', 'pc_task_create']));
-      expect(offered(const ToolSession(platform: TargetPlatform.iOS)), containsAll(['reminder_create', 'alert_schedule', 'shortcut_run']));
-      expect(offered(const ToolSession(enabled: {'contact_pick': false})), isNot(contains('phone_dial')));
-      expect(offered(const ToolSession(enabled: {'memory_save': true})), isNot(contains('memory_save')), reason: 'no store');
-      expect(offered(const ToolSession(memory: true, enabled: {'memory_save': true})), contains('memory_save'));
+      expect(
+        offered(const ToolSession(automation: true, platform: TargetPlatform.iOS)),
+        containsAll(['reminder_create', 'alert_schedule', 'shortcut_run']),
+      );
+      expect(offered(const ToolSession(automation: true, enabled: {'contact_pick': false})), isNot(contains('phone_dial')));
+      expect(offered(const ToolSession(automation: true, enabled: {'memory_save': true})), isNot(contains('memory_save')), reason: 'no store');
+      expect(offered(const ToolSession(automation: true, memory: true)), contains('memory_save'));
+
       final groups = permissionGroups(const ToolSession());
       expect([for (final group in groups) group['group']], ['schedule', 'comms', 'device']);
       final rows = [for (final group in groups) ...group['tools']! as List];
@@ -221,9 +221,12 @@ void main() {
         'progress': 'tool.today',
         'draft': 'tool.draft.calendar_list_today',
         'icon': 'calendar',
-        'on': true,
+        'on': false,
         'available': true,
       });
+      // phone_dial stays visible (available: true, on: false) in the access sheet before grant.
+      final dialRow = rows.firstWhere((row) => row['wire'] == 'phone_dial') as Map<String, Object?>;
+      expect([dialRow['on'], dialRow['available']], [false, true]);
     });
 
     test('arguments are checked before anything runs, each fault named', () {
@@ -256,15 +259,14 @@ void main() {
       expect(provider.asked, hasLength(2));
     });
 
-    test('bad input is named to the model, and a tool switched off is not even offered', () async {
+    test('bad input is named to the model once granted, and an ungranted tool is not even offered', () async {
       provider.replies
         ..add(chatCall('b', 'calendar_list_range', {'days_ahead': 99}))
         ..add(chatText('Done.'));
       final phone = FakePhone()..clipboard = 'secret words';
-      final direct = await phoneService(provider, phone: phone);
-      await post(direct, {'action': 'send', 'text': 'read my clipboard'});
+      final direct = await phoneService(provider, phone: phone, grantAccess: true);
+      await post(direct, {'action': 'send', 'text': 'check my calendar'});
       await settled(direct);
-      expect(offeredNames(provider), isNot(contains('clipboard_read')));
       final messages = provider.asked.last.body['messages'] as List;
       final results = [for (final one in messages.where((m) => m['role'] == 'tool')) one['content'] as String];
       expect(results.single, 'Invalid input: days_ahead must be between 1 and 14.');
@@ -278,7 +280,8 @@ void main() {
       final direct = await phoneService(provider);
       await post(direct, {'action': 'send', 'text': 'clipboard?'});
       await settled(direct);
-      expect(lastToolResult(provider), startsWith('Not allowed: the person turned clipboard_read off'));
+      expect(offeredNames(provider), isEmpty);
+      expect(lastToolResult(provider), startsWith('Not allowed: clipboard_read is off until the person allows phone access'));
       final turned = await post(direct, {'action': 'setAutomation', 'on': true});
       final rows = [for (final group in turned['tools'] as List) ...group['tools'] as List];
       expect(rows.firstWhere((row) => row['wire'] == 'clipboard_read')['on'], isTrue);
@@ -294,6 +297,7 @@ void main() {
       final phone = FakePhone(opens: {'https'});
       final direct = await phoneService(provider, vault: vault, phone: phone);
       expect(direct.describe()['automation'], isNull);
+      expect(direct.tools.offered(), isEmpty);
       expect((await direct.apply({'action': 'setAutomation', 'key': direct.key, 'on': 1})).status, 400);
       expect((await direct.apply({'action': 'setAutomation', 'key': 'stale', 'on': true})).status, 409);
       final access = await post(direct, {'action': 'setAutomation', 'on': true});
@@ -314,13 +318,14 @@ void main() {
       expect(phone.launched, isEmpty);
       await Future<void>.delayed(Duration.zero);
       final reopened = await phoneService(provider, vault: vault);
-      reopened.mobileAccess = () => true;
-      expect(reopened.tools.offered(), isEmpty, reason: 'the local off takes precedence');
+      expect(reopened.tools.automation, isFalse);
+      expect(reopened.tools.offered(), isEmpty, reason: 'the local off persists across reload');
     });
 
     test('withdrawing automation takes effect even when the phone cannot save it', () async {
       final direct = await phoneService(provider, vault: _LockedPreferences());
-      direct.mobileAccess = () => true;
+      final granted = await post(direct, {'action': 'setAutomation', 'on': true});
+      expect(granted['saved'], isFalse);
       expect(direct.tools.offered(), isNotEmpty);
       final result = await post(direct, {'action': 'setAutomation', 'on': false});
       expect(result['saved'], isFalse);
@@ -328,18 +333,12 @@ void main() {
       expect(jsonEncode(result), isNot(contains('write refused')));
     });
 
-    test('a paired grant follows the session and never expands an old custom policy', () async {
+    test('legacy per-tool preferences never silently escalate into a phone access grant', () async {
       final vault = FakeVault();
-      final direct = await phoneService(provider, vault: vault);
-      direct.mobileAccess = () => true;
-      expect(direct.tools.automation, true);
-      direct.mobileAccess = () => false;
-      expect(direct.tools.automation, isNull);
-      await AssistantThreadStore(vault).save(ThreadBook(tools: {'location_approx': false}));
+      await AssistantThreadStore(vault).save(ThreadBook(tools: {'location_approx': false, 'memory_save': true}));
       final older = await phoneService(provider, vault: vault);
-      older.mobileAccess = () => true;
       expect(older.tools.automation, isNull);
-      expect(older.tools.offered().map((spec) => spec.wire), isNot(contains('location_approx')));
+      expect(older.tools.offered(), isEmpty);
     });
 
     test('an app opens only after its card, straight to the app and else its website', () async {
@@ -347,7 +346,7 @@ void main() {
         ..add(chatCall('o', 'app_open', {'app': 'baemin', 'query': 'chicken'}))
         ..add(chatText('Opened.'));
       final phone = FakePhone(opens: {'https'});
-      final direct = await phoneService(provider, phone: phone);
+      final direct = await phoneService(provider, phone: phone, grantAccess: true);
       await post(direct, {'action': 'send', 'text': 'order chicken'});
       final page = await settled(direct);
       expect(page['status'], 'asking');
@@ -376,7 +375,7 @@ void main() {
         ..add(chatCall('u', 'url_open', {'url': 'http://198.51.100.7/admin'}))
         ..add(chatText('Only https.'));
       final phone = FakePhone(opens: {'https'});
-      final direct = await phoneService(provider, phone: phone);
+      final direct = await phoneService(provider, phone: phone, grantAccess: true);
       await post(direct, {'action': 'send', 'text': 'open it'});
       final page = await settled(direct);
       expect(page.containsKey('pendingAction'), isFalse);
@@ -386,7 +385,7 @@ void main() {
 
     test('email_compose takes one plain address: nothing a mailto link reads as its query, fragment or escape', () async {
       final phone = FakePhone(opens: {'mailto'});
-      final direct = await phoneService(provider, phone: phone);
+      final direct = await phoneService(provider, phone: phone, grantAccess: true);
       final refused = [
         'victim@example.com?bcc=attacker%40evil.invalid&body=phish#',
         'a?b@example.com',
@@ -419,7 +418,7 @@ void main() {
       provider.replies
         ..add(chatCall('t', 'calendar_list_today', {}))
         ..add(chatText('Later.'));
-      final direct = await phoneService(provider);
+      final direct = await phoneService(provider, grantAccess: true);
       final device = FakeDevice((_, _) => (status: 200, value: <Object>[]));
       direct
         ..device = device.call
@@ -430,72 +429,138 @@ void main() {
       expect(device.calls, isEmpty);
     });
 
-    group('a PC task (tier 3)', () {
-      final catalog = {
-        'roots': [
-          {'id': 'root-a', 'name': 'zerocode', 'parent': false},
-          {'id': 'root-b', 'name': 'site', 'parent': false},
-        ],
-        'agents': [
-          {'id': 'claude', 'name': 'Claude Code'},
-          {'id': 'codex', 'name': 'Codex'},
-        ],
-      };
-      late List<Sent> sent;
-      late DirectAssistantService direct;
+    test('all model tools require explicit phone grant; old PC tools and legacy per-tool maps never run', () async {
+      expect(toolByWire('pc_work_status'), isNull);
+      expect(toolByWire('pc_task_create'), isNull);
+      expect(const ToolSession().offered(), isEmpty);
+      expect(const ToolSession(enabled: {'memory_save': true}, memory: true).offered(), isEmpty);
+      expect(const ToolSession(automation: false).offered(), isEmpty);
 
-      setUp(() async {
-        sent = [];
-        provider.replies.add(chatCall('t', 'pc_task_create', {'text': 'Fix the footer link', 'folder': 'site', 'agent': 'codex'}));
-        direct = await phoneService(
-          provider,
-          pcSent: sent,
-          pcAnswer: (one) => one.body?['action'] == 'catalog'
-              ? (status: 200, value: catalog)
-              : (status: 200, value: {'pane': 'term-9'}),
-        );
-        await post(direct, {'action': 'send', 'text': 'have codex fix the footer on site'});
-      });
+      final vault = FakeVault();
+      await AssistantThreadStore(vault).save(ThreadBook(tools: {'memory_save': true, 'calendar_list_today': true}));
+      final direct = await phoneService(provider, vault: vault);
+      final device = FakeDevice((_, _) => (status: 200, value: <Object>[]));
+      direct.device = device.call;
+      expect(direct.tools.automation, isNull);
+      expect(direct.tools.offered(), isEmpty);
 
-      test('waits on a card naming the exact folder, agent and words, and starts once on the press', () async {
-        final card = (await settled(direct))['pendingAction'] as Map<String, dynamic>;
-        expect(card['tool'], 'pc_task_create');
-        expect(card['tier'], 3);
-        expect(card['target'], 'site · Codex');
-        expect(card['reason'], 'Fix the footer link');
-        expect([for (final one in sent) one.body?['action']], ['catalog'], reason: 'nothing starts before the press');
-        provider.replies.add(chatText('Started.'));
-        await post(direct, {'action': 'confirmTool', 'actionId': card['actionId']});
-        expect((await direct.apply({'action': 'confirmTool', 'key': direct.key, 'actionId': card['actionId']})).status, 409);
-        await settled(direct);
-        final start = sent.last;
-        expect(start.path, '/api/workspaces');
-        expect(start.body, containsPair('action', 'start'));
-        expect(start.body!['folder'], {'root': 'root-b', 'path': <String>[]});
-        expect(start.body!['agent'], 'codex');
-        expect(start.body!['text'], 'Fix the footer link');
-        expect(start.body!['requestId'], matches(RegExp(r'^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$')));
-        expect(sent.where((one) => one.body?['action'] == 'start'), hasLength(1));
-        expect(lastToolResult(provider), startsWith('Started the task on the PC.'));
-      });
+      // Even a default-on tool is refused before explicit grant and never touches the device.
+      provider.replies
+        ..add(chatCall('t1', 'calendar_list_today', {}))
+        ..add(chatText('Please allow phone access first.'));
+      await post(direct, {'action': 'send', 'text': 'what is on my calendar?'});
+      await settled(direct);
+      expect(provider.asked.first.body['tools'] ?? const [], isEmpty);
+      expect(lastToolResult(provider), startsWith('Not allowed:'));
+      expect(device.calls, isEmpty);
 
-      test('a cancelled card starts nothing', () async {
-        final card = (await settled(direct))['pendingAction'] as Map<String, dynamic>;
-        provider.replies.add(chatText('Okay.'));
-        await post(direct, {'action': 'cancelTool', 'actionId': card['actionId']});
-        await settled(direct);
-        expect(sent.where((one) => one.body?['action'] == 'start'), isEmpty);
-        expect(lastToolResult(provider), DirectAssistantService.cancelled);
-      });
-    });
+      // Declining preserves chat history and stays off.
+      final declined = await post(direct, {'action': 'setAutomation', 'on': false});
+      expect(declined['automation'], isFalse);
+      expect(direct.tools.offered(), isEmpty);
+      final page = (await post(direct, {'action': 'read', 'after': 0}))['page'] as Map<String, dynamic>;
+      expect((page['events'] as List).map((e) => e['text']), ['what is on my calendar?', 'Please allow phone access first.']);
 
-    test('with no PC paired the PC rows are not offered', () async {
-      provider.replies.add(chatText('hi'));
-      final direct = await phoneService(provider);
-      await post(direct, {'action': 'send', 'text': 'hello'});
+      // Explicit grant enables phone tools, while removed PC tools are still rejected.
+      await post(direct, {'action': 'setAutomation', 'on': true});
+      provider.replies
+        ..add(chatCall('p1', 'pc_task_create', {'text': 'rm -rf'}))
+        ..add(chatCall('p2', 'pc_work_status', {}))
+        ..add(chatText('Cannot control PC.'));
+      await post(direct, {'action': 'send', 'text': 'start a PC task'});
       await settled(direct);
       expect(offeredNames(provider), isNot(contains('pc_task_create')));
       expect(offeredNames(provider), isNot(contains('pc_work_status')));
+      final messages = provider.asked.last.body['messages'] as List;
+      final results = [for (final one in messages.where((m) => m['role'] == 'tool')) one['content'] as String];
+      expect(results, contains('Invalid input: there is no tool named pc_task_create.'));
+      expect(results, contains('Invalid input: there is no tool named pc_work_status.'));
+    });
+
+    test('system prompt never promises phone tools before consent and stays accurate across grant and revocation', () async {
+      String systemOf(Asked asked) => ((asked.body['messages'] as List).first as Map)['content'] as String;
+
+      // Turn 1 before consent: no tools offered, prompt explains consent is needed and does not promise tools.
+      final vault = FakeVault();
+      final direct = await phoneService(provider, vault: vault);
+      provider.replies.add(chatText('Hello.'));
+      await post(direct, {'action': 'send', 'text': 'hi'});
+      await settled(direct);
+      final beforeGrant = systemOf(provider.asked.last);
+      expect(beforeGrant, isNot(contains('You can use the phone through tools')));
+      expect(beforeGrant, isNot(contains('contact_pick')));
+      expect(beforeGrant, contains('Phone access requires'));
+      expect(provider.asked.last.body['tools'] ?? const [], isEmpty);
+
+      // Grant mid-thread: next turn offers tools while frozen prompt stays consistent.
+      await post(direct, {'action': 'setAutomation', 'on': true});
+      provider.replies.add(chatText('Ready.'));
+      await post(direct, {'action': 'send', 'text': 'check calendar'});
+      await settled(direct);
+      expect(systemOf(provider.asked.last), beforeGrant);
+      expect(offeredNames(provider), contains('calendar_list_today'));
+
+      // Start a new thread while granted, then revoke mid-thread: prompt clarifies phone access is off.
+      await post(direct, {'action': 'newThread'});
+      provider.replies.add(chatText('Sure.'));
+      await post(direct, {'action': 'send', 'text': 'call someone'});
+      await settled(direct);
+      final grantedPrompt = systemOf(provider.asked.last);
+      expect(grantedPrompt, contains('contact_pick'));
+      await post(direct, {'action': 'setAutomation', 'on': false});
+      provider.replies.add(chatText('Access is off.'));
+      await post(direct, {'action': 'send', 'text': 'actually check today'});
+      await settled(direct);
+      expect(provider.asked.last.body['tools'] ?? const [], isEmpty);
+      expect(systemOf(provider.asked.last), contains('Phone access is currently off on this phone'));
+
+      // Legacy saved thread whose frozen prompt promised tools also gets the off clarification when ungranted.
+      final legacyVault = FakeVault();
+      await AssistantThreadStore(legacyVault).save(
+        ThreadBook(
+          threads: [
+            AssistantThread(
+              id: 'legacy-1',
+              at: 1,
+              system: 'You can use the phone through tools; use one only when it helps.',
+              log: [
+                {'role': 'user', 'text': 'old', 'at': 1},
+              ],
+            ),
+          ],
+        ),
+      );
+      final resumed = await phoneService(provider, vault: legacyVault);
+      await post(resumed, {'action': 'openThread', 'id': 'legacy-1'});
+      provider.replies.add(chatText('Please allow access.'));
+      await post(resumed, {'action': 'send', 'text': 'today?'});
+      await settled(resumed);
+      expect(provider.asked.last.body['tools'] ?? const [], isEmpty);
+      expect(systemOf(provider.asked.last), contains('Phone access is currently off on this phone'));
+    });
+
+    test('revoking phone access cancels an in-flight tool call immediately', () async {
+      provider.replies
+        ..add(chatCall('t1', 'calendar_list_today', {}))
+        ..add(chatText('Done.'));
+      final direct = await phoneService(provider, grantAccess: true);
+      final gate = Completer<Reply>();
+      direct.device = (action, body) => gate.future;
+      await post(direct, {'action': 'send', 'text': 'today?'});
+      final working = await readUntil(direct, (page) => page['tool'] == 'calendar_list_today');
+      expect(working['status'], 'working');
+
+      final revoked = await post(direct, {'action': 'setAutomation', 'on': false});
+      expect(revoked['automation'], isFalse);
+      final after = (await post(direct, {'action': 'read', 'after': 0}))['page'] as Map<String, dynamic>;
+      expect(after['status'], 'idle');
+      expect(after.containsKey('tool'), isFalse);
+
+      // Late completion of the cancelled device action changes nothing and triggers no follow-up model call.
+      final askedBefore = provider.asked.length;
+      gate.complete((status: 200, value: <Object>[]));
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      expect(provider.asked, hasLength(askedBefore));
     });
   });
 
