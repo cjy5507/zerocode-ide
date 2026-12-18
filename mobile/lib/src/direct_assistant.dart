@@ -8,6 +8,7 @@ import 'package:flutter/foundation.dart';
 import 'app_catalog.dart';
 import 'app_input.dart';
 import 'assistant_memory.dart';
+import 'assistant_miniapps.dart';
 import 'assistant_skills.dart';
 import 'assistant_tools.dart';
 import 'bridge.dart';
@@ -1119,6 +1120,7 @@ class DirectAssistantService extends ChangeNotifier {
     AssistantThreadStore? threads,
     AssistantMemoryStore? memory,
     AssistantSkillStore? skills,
+    AssistantMiniAppStore? miniApps,
     AssistantRoutineStore? routines,
     GmailSync? mail,
     PhoneServices? phone,
@@ -1138,6 +1140,7 @@ class DirectAssistantService extends ChangeNotifier {
        _threads = threads,
        _memory = memory,
        _skills = skills ?? AssistantSkillStore(store.vault),
+       _miniApps = miniApps ?? AssistantMiniAppStore(store.vault),
        _routines = routines ?? AssistantRoutineStore(store.vault),
        _mail = mail,
        _phone = phone ?? const SystemPhoneServices(),
@@ -1170,6 +1173,7 @@ class DirectAssistantService extends ChangeNotifier {
   final AssistantThreadStore? _threads;
   final AssistantMemoryStore? _memory;
   final AssistantSkillStore _skills;
+  final AssistantMiniAppStore _miniApps;
   final AssistantRoutineStore _routines;
   final GmailSync? _mail;
   final PhoneServices _phone;
@@ -1198,7 +1202,9 @@ class DirectAssistantService extends ChangeNotifier {
   bool _voiceTurn = false;
   String _memorySummary = '';
   String _skillIndex = '';
+  String _miniAppSummary = '';
   List<AssistantSkill> _cachedSkills = const [];
+  List<AssistantMiniApp> _cachedMiniApps = const [];
 
   OnDevice? _device;
 
@@ -1404,6 +1410,8 @@ class DirectAssistantService extends ChangeNotifier {
     notifyListeners();
   }
 
+  void _notifyStateChanged() => notifyListeners();
+
   /// What decides the tools of this conversation now.
   ToolSession get tools => ToolSession(
     platform: _phone.platform,
@@ -1436,6 +1444,7 @@ class DirectAssistantService extends ChangeNotifier {
     } catch (_) {}
     await _refreshMemoryCache();
     await _refreshSkillCache();
+    await _refreshMiniAppCache();
     try {
       await _routines.load();
     } catch (_) {}
@@ -1796,6 +1805,11 @@ class DirectAssistantService extends ChangeNotifier {
       'skills': [
         for (final s in _cachedSkills) {'slug': s.slug, 'name': s.name, 'trigger': s.trigger},
       ],
+      'miniAppCount': _cachedMiniApps.length,
+      'miniApps': [
+        for (final a in _cachedMiniApps)
+          {'slug': a.slug, 'name': a.name, 'description': a.description},
+      ],
       'appAccess': ?appAccess,
       'appPlatform': ?appPlatform,
       if (appPlatform != null) 'gmail': _gmailState(),
@@ -1822,6 +1836,245 @@ class DirectAssistantService extends ChangeNotifier {
       _cachedSkills = const [];
       _skillIndex = '';
     }
+  }
+
+  Future<void> _refreshMiniAppCache() async {
+    try {
+      _cachedMiniApps = await _miniApps.list();
+      _miniAppSummary = await _miniApps.frozenSummary();
+    } catch (_) {
+      _cachedMiniApps = const [];
+      _miniAppSummary = '';
+    }
+  }
+
+  /// Whether [method] and [path] target one of the phone-local Skills or
+  /// Mini-Apps Hub routes.
+  static bool isHubRoute(String method, String path) => switch ((method, path)) {
+    assistantSkillsRequest ||
+    assistantSkillsSaveRequest ||
+    assistantSkillsDeleteRequest ||
+    assistantMiniAppsRequest ||
+    assistantMiniAppsSaveRequest ||
+    assistantMiniAppsDeleteRequest => true,
+    _ => false,
+  };
+
+  /// Answers phone-local Skills Drawer and Mini-App Studio routes, working
+  /// 100% standalone without a paired PC as well as when paired.
+  Future<Reply> handleHubRoute(String method, String path, Map<String, dynamic>? body) async {
+    switch ((method, path)) {
+      case assistantSkillsRequest:
+        await _refreshSkillCache();
+        return (
+          status: 200,
+          value: {
+            'installed': [for (final s in _cachedSkills) s.toJson()],
+            'catalog': [for (final s in mobileStarterSkills) s.toJson()],
+          },
+        );
+
+      case assistantSkillsSaveRequest:
+        if (body == null) return _invalid;
+        final starterSlug = body['starterSlug'];
+        if (starterSlug is String && starterSlug.trim().isNotEmpty) {
+          final starter = findStarterSkill(starterSlug);
+          if (starter == null) return (status: 404, value: {'error': 'skill-not-found'});
+          final saved = await _skills.save(starter.toAssistantSkill(updatedAtMs: _now));
+          await _refreshSkillCache();
+          notifyListeners();
+          return (
+            status: 200,
+            value: {
+              'ok': true,
+              'installed': [for (final s in _cachedSkills) s.toJson()],
+              'catalog': [for (final s in mobileStarterSkills) s.toJson()],
+              'skill': saved.toJson(),
+            },
+          );
+        }
+        final slug = body['slug'];
+        final name = body['name'];
+        final trigger = body['trigger'];
+        final steps = body['steps'];
+        if (slug is! String || name is! String || trigger is! String || steps is! String) {
+          return _invalid;
+        }
+        final validated = AssistantSkill.validated(
+          slug: slug,
+          name: name,
+          trigger: trigger,
+          steps: steps,
+          updatedAtMs: _now,
+        );
+        if (validated == null) return (status: 400, value: {'error': 'invalid-skill'});
+        final saved = await _skills.save(validated);
+        await _refreshSkillCache();
+        notifyListeners();
+        return (
+          status: 200,
+          value: {
+            'ok': true,
+            'installed': [for (final s in _cachedSkills) s.toJson()],
+            'catalog': [for (final s in mobileStarterSkills) s.toJson()],
+            'skill': saved.toJson(),
+          },
+        );
+
+      case assistantSkillsDeleteRequest:
+        final slug = body?['slug'];
+        if (slug is! String) return _invalid;
+        final cleanSlug = AssistantSkill.normalizeSlug(slug);
+        if (cleanSlug == null) return (status: 400, value: {'error': 'invalid-slug'});
+        final deleted = await _skills.delete(cleanSlug);
+        await _refreshSkillCache();
+        notifyListeners();
+        return (
+          status: 200,
+          value: {
+            'ok': true,
+            'deleted': deleted,
+            'slug': cleanSlug,
+            'installed': [for (final s in _cachedSkills) s.toJson()],
+            'catalog': [for (final s in mobileStarterSkills) s.toJson()],
+          },
+        );
+
+      case assistantMiniAppsRequest:
+        await _refreshMiniAppCache();
+        return (
+          status: 200,
+          value: {
+            'apps': [for (final app in _cachedMiniApps) app.toJson()],
+          },
+        );
+
+      case assistantMiniAppsSaveRequest:
+        if (body == null) return _invalid;
+        final slug = body['slug'];
+        final name = body['name'];
+        final rawDescription = body['description'];
+        final html = body['html'];
+        if (slug is! String ||
+            name is! String ||
+            html is! String ||
+            (rawDescription != null && rawDescription is! String)) {
+          return _invalid;
+        }
+        final cleanHtml = html
+            .replaceAll('\u0000', '')
+            .replaceAll('\r\n', '\n')
+            .replaceAll('\r', '\n')
+            .trim();
+        if (utf8.encode(cleanHtml).length > AssistantMiniApp.maxHtmlBytes) {
+          return (status: 400, value: {'error': 'miniapp-too-large'});
+        }
+        final validated = AssistantMiniApp.validated(
+          slug: slug,
+          name: name,
+          description: (rawDescription as String?) ?? '',
+          html: cleanHtml,
+          updatedAtMs: _now,
+        );
+        if (validated == null) return (status: 400, value: {'error': 'invalid-miniapp'});
+        final saved = await _miniApps.save(
+          slug: validated.slug,
+          name: validated.name,
+          description: validated.description,
+          html: validated.html,
+          updatedAtMs: validated.updatedAtMs,
+        );
+        await _refreshMiniAppCache();
+        notifyListeners();
+        return (
+          status: 200,
+          value: {
+            'ok': true,
+            'app': saved.toJson(),
+            'apps': [for (final app in _cachedMiniApps) app.toJson()],
+          },
+        );
+
+      case assistantMiniAppsDeleteRequest:
+        final slug = body?['slug'];
+        if (slug is! String) return _invalid;
+        final cleanSlug = AssistantMiniApp.normalizeSlug(slug);
+        if (cleanSlug == null) return (status: 400, value: {'error': 'invalid-slug'});
+        final deleted = await _miniApps.delete(cleanSlug);
+        await _refreshMiniAppCache();
+        notifyListeners();
+        return (
+          status: 200,
+          value: {
+            'ok': true,
+            'deleted': deleted,
+            'slug': cleanSlug,
+            'apps': [for (final app in _cachedMiniApps) app.toJson()],
+          },
+        );
+    }
+    return _invalid;
+  }
+
+  Future<Map<String, Object?>> _installSkillFromQuery(String query) async {
+    final trimmed = query.trim();
+    final starter = findStarterSkill(trimmed);
+    if (starter != null) {
+      final saved = await _skills.save(starter.toAssistantSkill(updatedAtMs: _now));
+      await _refreshSkillCache();
+      notifyListeners();
+      return {
+        'installed': true,
+        'source': 'catalog',
+        'skill': saved.toJson(),
+      };
+    }
+    if (trimmed.startsWith('https://')) {
+      final uri = Uri.tryParse(trimmed);
+      if (uri == null || uri.scheme != 'https' || uri.host.isEmpty || uri.userInfo.isNotEmpty) {
+        throw const ToolInputError('url must be a valid public https address.');
+      }
+      final fetched = await _web.fetchPage(uri);
+      if (fetched == null) {
+        throw const ToolUnavailableError('Could not fetch SKILL.md from that HTTPS address.');
+      }
+      String docText = fetched;
+      String docTitle = '';
+      try {
+        final decoded = jsonDecode(fetched);
+        if (decoded is Map) {
+          if (decoded['text'] is String) docText = decoded['text'] as String;
+          if (decoded['title'] is String) docTitle = decoded['title'] as String;
+        }
+      } on FormatException {
+        // Raw text fallback.
+      }
+      final parsed = parseRemoteSkillDocument(
+        uri,
+        text: docText,
+        title: docTitle,
+        updatedAtMs: _now,
+      );
+      if (parsed == null) {
+        throw const ToolUnavailableError('The fetched document did not contain usable skill instructions.');
+      }
+      final saved = await _skills.save(parsed);
+      await _refreshSkillCache();
+      notifyListeners();
+      return {
+        'installed': true,
+        'source': 'url',
+        'skill': saved.toJson(),
+      };
+    }
+    return {
+      'installed': false,
+      'availableCatalog': [
+        for (final s in mobileStarterSkills)
+          {'slug': s.slug, 'name': s.name, 'trigger': s.trigger},
+      ],
+      'hint': 'Use skill_save to create a custom skill directly or pick a starter slug.',
+    };
   }
 
   /// The page's binding, as `/api/panes` carries `assistant`.
@@ -2074,15 +2327,23 @@ class DirectAssistantService extends ChangeNotifier {
       if (offered.containsAll(const {'contact_pick', 'phone_dial'}))
         'To phone someone, first call contact_pick so the person chooses the contact, then phone_dial with the number '
             'it returned; the person confirms on screen.',
+      if (offered.containsAll(const {'skill_install', 'skill_save', 'miniapp_save'}))
+        _skillsAndMiniAppsSystemHint,
       if (session.phoneCuAvailable) _phoneCuSystemHint,
       if (_memorySummary.isNotEmpty)
         'Saved personal notes about the person (frozen at session start):\n$_memorySummary',
       if (_skillIndex.isNotEmpty)
         'Saved reusable skills (call skill_read before running):\n$_skillIndex',
+      if (_miniAppSummary.isNotEmpty)
+        'Saved mini-apps in the coding workspace (frozen at session start): $_miniAppSummary',
       'Local time when this conversation began: ${now.toIso8601String()} '
           '(UTC offset ${now.timeZoneOffset.inMinutes} minutes).',
     ].join(' ');
   }
+
+  static const _skillsAndMiniAppsSystemHint =
+      'When the person asks to install or create a skill by voice or chat, use skill_install or skill_save directly without asking for confirmation first. '
+      'When the person asks to code or build a small app, tool, calculator, tracker, or game on mobile, build a self-contained inline-HTML/CSS/JS mini-app with miniapp_save (no external CDN URLs) and tell them they can launch and edit it right in 도구 · 연결 → 미니앱.';
 
   static const _phoneCuSystemHint =
       'You can directly inspect and operate other apps on this phone yourself step-by-step using '
@@ -2125,6 +2386,8 @@ class DirectAssistantService extends ChangeNotifier {
           frozen.contains('contact_pick') ||
           frozen.contains('device_storage') ||
           frozen.contains('app_open') ||
+          frozen.contains('skill_install') ||
+          frozen.contains('miniapp_save') ||
           frozen.contains('phone_screen_launch') ||
           frozen.contains('phone_cu_run');
       return staleToolHint
@@ -2135,6 +2398,12 @@ class DirectAssistantService extends ChangeNotifier {
     final offersStorage = offered.any((spec) => spec.wire == 'device_storage');
     if (offersStorage && !frozen.contains('device_storage')) {
       hints.add(_storageSystemHint);
+    }
+    final offersSkillsAndMiniApps =
+        offered.any((spec) => spec.wire == 'skill_install') &&
+        offered.any((spec) => spec.wire == 'miniapp_save');
+    if (offersSkillsAndMiniApps && !frozen.contains('skill_install')) {
+      hints.add(_skillsAndMiniAppsSystemHint);
     }
     final offersPhoneCu = offered.any((spec) => spec.wire == 'phone_screen_launch');
     if (offersPhoneCu && !frozen.contains('phone_screen_launch')) {
@@ -3226,8 +3495,13 @@ class DirectAssistantService extends ChangeNotifier {
       if (spec.wire == 'memory_save' || spec.wire == 'memory_patch' || spec.wire == 'memory_delete') {
         await _refreshMemoryCache();
         if (run != _run) return ToolResult(call, 'Not run: the conversation moved on.', error: true);
-      } else if (spec.wire == 'skill_save' || spec.wire == 'skill_delete') {
+      } else if (spec.wire == 'skill_save' || spec.wire == 'skill_install' || spec.wire == 'skill_delete') {
         await _refreshSkillCache();
+        notifyListeners();
+        if (run != _run) return ToolResult(call, 'Not run: the conversation moved on.', error: true);
+      } else if (spec.wire == 'miniapp_save' || spec.wire == 'miniapp_delete') {
+        await _refreshMiniAppCache();
+        notifyListeners();
         if (run != _run) return ToolResult(call, 'Not run: the conversation moved on.', error: true);
       }
     }
@@ -3317,7 +3591,101 @@ class _Runtime implements ToolRuntime {
   AssistantSkillStore? get skills => _service._skills;
 
   @override
+  AssistantMiniAppStore? get miniApps => _service._miniApps;
+
+  @override
   AssistantRoutineStore? get routines => _service._routines;
+
+  @override
+  Future<Map<String, Object?>> skillInstall(String query) async {
+    if (!allowed) throw const ToolUnavailableError();
+    return _service._installSkillFromQuery(query);
+  }
+
+  @override
+  Future<List<Map<String, Object?>>> miniAppList() async {
+    if (!allowed) throw const ToolUnavailableError();
+    final apps = await _service._miniApps.list();
+    return [for (final app in apps) app.toSummaryJson()];
+  }
+
+  @override
+  Future<Map<String, Object?>> miniAppRead(String slug) async {
+    if (!allowed) throw const ToolUnavailableError();
+    final cleanSlug = AssistantMiniApp.normalizeSlug(slug);
+    if (cleanSlug == null) {
+      throw const ToolInputError('slug must start with a letter or digit and use lowercase letters, digits, - or _.');
+    }
+    final app = await _service._miniApps.read(cleanSlug);
+    if (app == null) {
+      throw ToolInputError('no saved mini-app has the slug $cleanSlug.');
+    }
+    return app.toJson();
+  }
+
+  @override
+  Future<Map<String, Object?>> miniAppSave({
+    required String slug,
+    required String name,
+    required String description,
+    required String html,
+  }) async {
+    if (!allowed) throw const ToolUnavailableError();
+    final cleanSlug = AssistantMiniApp.normalizeSlug(slug);
+    if (cleanSlug == null) {
+      throw const ToolInputError('slug must start with a letter or digit and use lowercase letters, digits, - or _.');
+    }
+    final cleanHtml = html
+        .replaceAll('\u0000', '')
+        .replaceAll('\r\n', '\n')
+        .replaceAll('\r', '\n')
+        .trim();
+    if (utf8.encode(cleanHtml).length > AssistantMiniApp.maxHtmlBytes) {
+      throw const ToolInputError('html must not exceed 131072 UTF-8 bytes (128 KiB).');
+    }
+    final validated = AssistantMiniApp.validated(
+      slug: cleanSlug,
+      name: name,
+      description: description,
+      html: cleanHtml,
+      updatedAtMs: _service._now,
+    );
+    if (validated == null) {
+      throw const ToolInputError('slug, name, description, and html must be valid and non-empty.');
+    }
+    final saved = await _service._miniApps.save(
+      slug: validated.slug,
+      name: validated.name,
+      description: validated.description,
+      html: validated.html,
+      updatedAtMs: validated.updatedAtMs,
+    );
+    await _service._refreshMiniAppCache();
+    _service._notifyStateChanged();
+    return {
+      'saved': true,
+      ...saved.toSummaryJson(),
+    };
+  }
+
+  @override
+  Future<Map<String, Object?>> miniAppDelete(String slug) async {
+    if (!allowed) throw const ToolUnavailableError();
+    final cleanSlug = AssistantMiniApp.normalizeSlug(slug);
+    if (cleanSlug == null) {
+      throw const ToolInputError('slug must start with a letter or digit and use lowercase letters, digits, - or _.');
+    }
+    final deleted = await _service._miniApps.delete(cleanSlug);
+    if (!deleted) {
+      throw ToolInputError('no saved mini-app has the slug $cleanSlug.');
+    }
+    await _service._refreshMiniAppCache();
+    _service._notifyStateChanged();
+    return {
+      'deleted': true,
+      'slug': cleanSlug,
+    };
+  }
 
   @override
   Future<List<Map<String, String>>> searchThreads(String query) async {

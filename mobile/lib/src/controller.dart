@@ -556,6 +556,9 @@ class AppController extends ChangeNotifier {
     send: (method, path, body) async {
       final direct = _direct!;
       if (!_isStandalone(session)) return (status: 0, value: null);
+      if (DirectAssistantService.isHubRoute(method, path)) {
+        return direct.handleHubRoute(method, path, body);
+      }
       return switch ((method, path)) {
         ('GET', '/api/status') => (status: 200, value: {'appProtocol': appProtocol, 'standalone': true}),
         ('GET', '/api/panes') => (
@@ -584,6 +587,9 @@ class AppController extends ChangeNotifier {
   Future<Reply>? _local(int session, int bridgeId, String method, String path, Map<String, dynamic>? body) {
     final direct = _direct!;
     if (method == 'GET' && path == '/api/panes') return _board(session, bridgeId, direct);
+    if (DirectAssistantService.isHubRoute(method, path)) {
+      return direct.handleHubRoute(method, path, body);
+    }
     if (method == 'POST' && path == '/api/assistant') {
       return _pairedAssistant.apply(
         session: session,

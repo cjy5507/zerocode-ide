@@ -490,7 +490,7 @@ void main() {
       final vault = FakeVault();
       final direct = await phoneService(provider, vault: vault, grantAccess: true);
 
-      // skill_save (asks) -> skill_list -> skill_read -> skill_delete (asks)
+      // skill_save (tier 1 auto-install) -> skill_list -> skill_read -> skill_delete (asks)
       provider.replies
         ..add(chatCall('s1', 'skill_save', {
           'slug': 'standup',
@@ -503,9 +503,6 @@ void main() {
         ..add(chatText('Skill ready.'));
 
       await post(direct, {'action': 'send', 'text': 'save standup skill'});
-      final askSave = await settled(direct);
-      expect(askSave['status'], 'asking');
-      await post(direct, {'action': 'confirmTool', 'actionId': (askSave['pendingAction'] as Map)['actionId']});
       final skillDone = await settled(direct);
       expect(skillDone['status'], 'idle');
       expect(lastToolResult(provider), contains('"slug":"standup"'));

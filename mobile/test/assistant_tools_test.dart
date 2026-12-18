@@ -107,11 +107,21 @@ void main() {
     test('every row is whole: one wire name, a tier, its label in five languages, a schema, and no other tool named', () {
       final wires = [for (final spec in assistantTools) spec.wire];
       expect(wires.toSet(), hasLength(wires.length));
-      expect(wires, hasLength(52));
+      expect(wires, hasLength(57));
       expect(wires, isNot(contains('pc_work_status')));
       expect(wires, isNot(contains('pc_task_create')));
       expect(wires, isNot(contains('phone_cu_targets')));
       expect(wires, isNot(contains('phone_cu_run')));
+      expect(toolByWire('skill_save')!.tier, 1);
+      expect(toolByWire('skill_save')!.confirm, isFalse);
+      expect(toolByWire('skill_save')!.asks, isFalse);
+      expect(toolByWire('skill_install')!.tier, 1);
+      expect(toolByWire('skill_install')!.confirm, isFalse);
+      expect(toolByWire('miniapp_list')!.tier, 1);
+      expect(toolByWire('miniapp_read')!.tier, 1);
+      expect(toolByWire('miniapp_save')!.tier, 1);
+      expect(toolByWire('miniapp_delete')!.tier, 2);
+      expect(toolByWire('miniapp_delete')!.confirm, isTrue);
       for (final spec in assistantTools) {
         expect(spec.wire, matches(RegExp(r'^[a-z][a-z_]{2,63}$')));
         expect(const [1, 2, 3], contains(spec.tier), reason: spec.wire);

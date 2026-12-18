@@ -623,6 +623,7 @@ body[data-view="assistant"] .phone-cu-state:not([hidden]) + .phone-cu-dismiss:no
   --work-hit: 44px;
   --work-icon: 20px;
   --work-gap: var(--space-4);
+  --line: var(--edge-rule);
   --work-keyline: var(--rule-width) solid var(--edge-rule);
   --work-panel: var(--surface-raised);
   --work-text: 400 15px / var(--dot-line-height) var(--font-ui);
@@ -2000,26 +2001,31 @@ body.work-mode:has(:is(.work-detail, .work-private, .work-settings)) .phone-mach
   min-width: 0;
 }
 .work-hub-tabs {
-  display: flex;
-  flex-wrap: wrap;
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: var(--space-1);
   padding: var(--space-1);
   border: var(--work-keyline);
   border-radius: var(--radius);
   background: var(--work-track);
+  min-width: 0;
 }
 .work-hub-tab {
-  flex: 1 1 auto;
   min-width: var(--work-hit);
   min-height: var(--work-hit);
-  padding: 0 var(--space-2);
+  padding: 0 var(--space-1);
   border-radius: calc(var(--radius) - var(--space-1));
   color: var(--ink-mist);
   font: var(--type-label-12);
   font-weight: 600;
+  justify-content: center;
+  text-align: center;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+  transition: background var(--motion-fast) var(--ease-standard),
+    color var(--motion-fast) var(--ease-standard),
+    box-shadow var(--motion-fast) var(--ease-standard);
 }
 .work-hub-tab[aria-selected="true"] {
   background: var(--surface-deck);
@@ -2214,6 +2220,100 @@ body.work-mode:has(:is(.work-detail, .work-private, .work-settings)) .phone-mach
   border-color: color-mix(in srgb, var(--signal-ready-ink) 35%, transparent);
   font-weight: 600;
   white-space: nowrap;
+}
+.work-hub-preset-connected {
+  color: var(--signal-ready-ink);
+  background: var(--diff-add-surface);
+  border-color: color-mix(in srgb, var(--signal-ready-ink) 35%, transparent);
+}
+.work-hub-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  min-width: 0;
+}
+.work-hub-details {
+  border: var(--work-keyline);
+  border-radius: var(--radius);
+  background: var(--work-panel);
+  min-width: 0;
+}
+.work-hub-details-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  min-height: var(--work-hit);
+  padding: 0 var(--space-3);
+  cursor: pointer;
+  list-style: none;
+  font: var(--type-heading-14);
+}
+.work-hub-details-summary::-webkit-details-marker {
+  display: none;
+}
+.work-hub-details[open] > .work-hub-form {
+  border: 0;
+  border-top: var(--work-keyline);
+  border-radius: 0 0 var(--radius) var(--radius);
+}
+.work-hub-textarea {
+  min-height: 88px;
+  padding: var(--space-2) var(--space-3);
+  resize: vertical;
+}
+.work-miniapp-code {
+  min-height: 180px;
+  padding: var(--space-2) var(--space-3);
+  font-family: var(--font-mono);
+  font-size: var(--text-lg);
+  line-height: 1.45;
+  tab-size: 2;
+  background: var(--work-code);
+  color: var(--ink-chalk);
+  white-space: pre;
+  overflow: auto;
+  resize: vertical;
+}
+.work-miniapp-runner {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  min-width: 0;
+}
+.work-miniapp-runner-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  min-width: 0;
+}
+.work-miniapp-runner-title {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font: var(--type-heading-14);
+}
+.work-miniapp-runner-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+.work-miniapp-runner-actions > button {
+  min-width: var(--work-hit);
+  min-height: var(--work-hit);
+  margin-top: 0;
+  padding: 0 var(--space-3);
+  justify-content: center;
+}
+.work-miniapp-frame {
+  display: block;
+  width: 100%;
+  height: 52vh;
+  min-height: 280px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: #fff;
 }
 .work-choice[data-voice-settings-open="true"] .work-body .work-sub { margin: 0; }
 .work-voice-sheet {

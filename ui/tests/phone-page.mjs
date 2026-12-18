@@ -8528,16 +8528,16 @@ export async function testPhonePage(browser, ok) {
           attachedNative === "data:image/jpeg;base64,/9j/AAAA",
           JSON.stringify({ pasteCalls1, noClipText, attachedNative }));
 
-        // 2d. Open Tools & Connections hub from header [data-open-hub]: 3 tabs (mcp, email, apps), defaults to mcp, zero DEVICE calls.
+        // 2d. Open Tools & Connections hub from header [data-open-hub]: 4 tabs (mcp, skills, miniapps, email), defaults to mcp, zero DEVICE calls.
         const beforeHubOpen = (await deviceCalls(sent, "permissions")).length;
         await page.locator("[data-open-hub]").click();
         await sheet.locator('[data-hub="true"]').waitFor({ state: "visible" });
         const hubTabIds = await sheet.locator("[data-hub-tab]").evaluateAll((els) => els.map((el) => el.dataset.hubTab));
         const mcpSelected = await sheet.locator('[data-hub-tab="mcp"]').getAttribute("aria-selected");
         const afterHubOpen = (await deviceCalls(sent, "permissions")).length;
-        ok("opening hub from header shows 3 external-connection tabs defaulting to mcp with zero automatic DEVICE calls",
+        ok("opening hub from header shows 4 hub tabs defaulting to mcp with zero automatic DEVICE calls",
           afterHubOpen === beforeHubOpen &&
-          JSON.stringify(hubTabIds) === '["mcp","email","apps"]' &&
+          JSON.stringify(hubTabIds) === '["mcp","skills","miniapps","email"]' &&
           mcpSelected === "true",
           JSON.stringify({ beforeHubOpen, afterHubOpen, hubTabIds, mcpSelected }));
 
@@ -8646,7 +8646,7 @@ export async function testPhonePage(browser, ok) {
         await sheet.locator('[data-email-action="disconnect"]').click();
         await answer(endpoint, 200, { connected: false });
         const backToForm = await sheet.locator('[data-email-form="true"]').isVisible();
-        await sheet.locator('[data-hub-tab="apps"]').click();
+        await sheet.locator('[data-hub-tab="mcp"]').click();
         await sheet.locator('[data-hub-action="pasteImage"]').click();
         await answer("pasteImage", 204, null);
         const hubNoClip = (await sheet.locator('[data-hub-apps-status="true"]').innerText()).trim();
@@ -9495,6 +9495,343 @@ export async function testPhonePage(browser, ok) {
             omittedCount, falseCount, trueVisible, cardDetails,
             overflowDark, pageOverflowDark, overflowLight, pageOverflowLight,
             faults: phone.faults,
+          }));
+      } finally { await phone.close(); }
+    });
+
+    await scene(ok, "1-tap MCP presets, Skills drawer tab, and Sandboxed Mini-App Studio tab at 320px dark & light", async () => {
+      const endpoint = "/api/assistant";
+      const skillsEndpoint = "/api/assistant/skills";
+      const skillsDeleteEndpoint = "/api/assistant/skills/delete";
+      const miniappsEndpoint = "/api/assistant/miniapps";
+      const miniappsDeleteEndpoint = "/api/assistant/miniapps/delete";
+      const actions = async (sent, name) => (await sent()).filter((m) => m.path === endpoint && m.body?.action === name);
+      const requestsTo = async (sent, method, path) => (await sent()).filter((m) => m.method === method && m.path === path);
+
+      // 1. All 5 new tool.name.* keys + Hub i18n keys exist in all 5 locales (incl. zh-Hans resolution).
+      {
+        const phone = await appPhone(browser, { bundle, viewport: { width: 320, height: 640 }, locale: "ko-KR" });
+        try {
+          const i18nCheck = await phone.page.evaluate(() => {
+            const keys = [
+              "tool.name.skill_install",
+              "tool.name.miniapp_list",
+              "tool.name.miniapp_read",
+              "tool.name.miniapp_save",
+              "tool.name.miniapp_delete",
+              "hub.tabSkills",
+              "hub.tabMiniapps",
+              "hub.mcpPresets",
+              "hub.skillsInstalled",
+              "hub.skillsCatalog",
+              "hub.skillsVoiceHint",
+              "hub.skillInstall",
+              "hub.skillInstalled",
+              "hub.skillUse",
+              "hub.skillCreate",
+              "hub.miniappsTitle",
+              "hub.miniappsEmpty",
+              "hub.miniappNew",
+              "hub.miniappRun",
+              "hub.miniappEdit",
+              "hub.miniappSaveRun",
+              "hub.miniappCode",
+              "hub.miniappBack",
+              "hub.miniappSandboxHint",
+            ];
+            const langs = ["ko", "en", "ja", "zh", "es"];
+            const missing = [];
+            for (const lang of langs) {
+              for (const k of keys) {
+                const v = self.PHONE_I18N.CATALOG[lang]?.[k];
+                if (typeof v !== "string" || !v.trim()) missing.push(`${lang}:${k}`);
+              }
+            }
+            for (const k of keys) {
+              const zhHans = self.PHONE_I18N.phoneT("zh-Hans", k);
+              if (!zhHans || zhHans === k) missing.push(`zh-Hans:${k}`);
+            }
+            return missing;
+          });
+          ok("all 5 locales define all 5 new skill/miniapp tool names and all Hub MCP preset, Skills, and Mini-Apps keys",
+            i18nCheck.length === 0, JSON.stringify(i18nCheck));
+        } finally { await phone.close(); }
+      }
+
+      const baseDirect = {
+        direct: true,
+        providers: [{ id: "direct:claude", name: "Claude" }],
+        key: "studio-k1",
+        scope: "studio-s1",
+        agent: "direct:claude",
+        voice: null,
+        inCall: false,
+        hasCall: false,
+        automation: true,
+        tools: [],
+        skills: [{ slug: "morning", name: "아침 브리핑", trigger: "오늘 일정·알림 요약" }],
+        memories: 0,
+        name: "",
+        nameMax: 32,
+        maxTextBytes: 16384,
+      };
+      const catalogSkills = [
+        { slug: "nearby", name: "근처 카페·맛집 빠른 찾기", trigger: "근처 영업 중인 장소 추천" },
+        { slug: "morning", name: "아침 브리핑", trigger: "오늘 일정·알림 요약" },
+        { slug: "market", name: "주식·시장 빠른 체크", trigger: "지수·종목 뉴스와 차트" },
+        { slug: "brief", name: "뉴스·웹 3줄 요약", trigger: "핵심 3줄 요약" },
+        { slug: "plan", name: "말로 일정·루틴 정리", trigger: "일정·루틴 자동 등록" },
+        { slug: "miniapp", name: "미니앱 바로 만들기", trigger: "단일 파일 미니앱 코딩" },
+      ];
+
+      const phone = await appPhone(browser, { bundle, viewport: { width: 320, height: 640 }, locale: "ko-KR", colorScheme: "dark" });
+      const { page, answer, sent } = phone;
+      const sheet = page.locator("dialog.work-sheet[open]");
+      const editor = page.locator(".work-private .work-editor .work-entry");
+      try {
+        await answer("/api/status", 200, { name: "desk", appProtocol: 1 });
+        await answer("/api/panes", 200, {
+          ...instructList(NOW, [running(12)], { canAnswer: true }),
+          workVersion: 2,
+          mobileAccess: true,
+          assistant: baseDirect,
+        });
+        await page.locator('.work-nav button[data-tab="assistant"]').click();
+        await answer(endpoint, 200, { ...baseDirect, page: quiet() });
+
+        // 2. MCP 1-tap presets: 7 presets; keyless Exa fills https://mcp.exa.ai/mcp & triggers mcpSave; GitHub fills URL & focuses token without auto-submit.
+        await page.locator("[data-open-hub]").click();
+        await sheet.locator('[data-hub="true"]').waitFor({ state: "visible" });
+        await answer(endpoint, 200, { servers: [] });
+
+        const presetSlugs = await sheet.locator("[data-mcp-preset]").evaluateAll((els) => els.map((el) => el.dataset.mcpPreset));
+        const savesBeforeExa = (await actions(sent, "mcpSave")).length;
+        await sheet.locator('[data-mcp-preset="exa"]').click();
+        const urlDuringExa = await sheet.locator('[data-mcp-field="url"]').inputValue();
+        const nameDuringExa = await sheet.locator('[data-mcp-field="name"]').inputValue();
+        const savesAfterExa = await actions(sent, "mcpSave");
+        const exaSaveBody = savesAfterExa.at(-1)?.body;
+        await answer(endpoint, 200, {
+          servers: [{ id: "mcp-exa", name: "Exa", url: "https://mcp.exa.ai/mcp", enabled: true, tools: ["web_search_exa"] }],
+        });
+        const exaConnectedAttr = await sheet.locator('[data-mcp-preset="exa"]').getAttribute("data-mcp-connected");
+
+        // Tapping connected Exa again does not trigger a duplicate mcpSave.
+        await sheet.locator('[data-mcp-preset="exa"]').click();
+        const savesAfterRetapExa = (await actions(sent, "mcpSave")).length;
+
+        // Tapping token-auth GitHub fills name + URL and focuses authToken without auto-submitting.
+        await sheet.locator('[data-mcp-preset="github"]').click();
+        const githubUrl = await sheet.locator('[data-mcp-field="url"]').inputValue();
+        const githubName = await sheet.locator('[data-mcp-field="name"]').inputValue();
+        const focusedField = await page.evaluate(() => document.activeElement?.getAttribute("data-mcp-field") || "");
+        const savesAfterGithub = (await actions(sent, "mcpSave")).length;
+        const mcpSmall = await smallControls(page);
+        const mcpOverflow = await sheet.evaluate((el) => el.scrollWidth - el.clientWidth);
+
+        ok("MCP tab renders 7 presets; keyless Exa fills https://mcp.exa.ai/mcp and connects in 1 tap; GitHub fills https://api.githubcopilot.com/mcp/ and focuses token without submitting",
+          JSON.stringify(presetSlugs) === '["exa","context7","deepwiki","huggingface","github","notion","linear"]' &&
+          savesBeforeExa === 0 &&
+          urlDuringExa === "https://mcp.exa.ai/mcp" &&
+          nameDuringExa === "Exa" &&
+          savesAfterExa.length === 1 &&
+          exaSaveBody?.url === "https://mcp.exa.ai/mcp" &&
+          exaSaveBody?.name === "Exa" &&
+          !("authToken" in (exaSaveBody ?? {})) &&
+          exaConnectedAttr === "true" &&
+          savesAfterRetapExa === 1 &&
+          githubUrl === "https://api.githubcopilot.com/mcp/" &&
+          githubName === "GitHub" &&
+          focusedField === "authToken" &&
+          savesAfterGithub === 1 &&
+          mcpSmall.length === 0 &&
+          mcpOverflow <= 0,
+          JSON.stringify({
+            presetSlugs, urlDuringExa, nameDuringExa, exaSaveBody, exaConnectedAttr,
+            savesAfterRetapExa, githubUrl, githubName, focusedField, savesAfterGithub, mcpSmall, mcpOverflow,
+          }));
+
+        // 3. Skills drawer tab: GET /api/assistant/skills, installed + catalog, 1-tap 설치 -> POST { starterSlug }, 바로 쓰기 -> inserts '/slug ' into composer.
+        await sheet.locator('[data-hub-tab="skills"]').click();
+        await answer(skillsEndpoint, 200, {
+          installed: [{ slug: "morning", name: "아침 브리핑", trigger: "오늘 일정·알림 요약" }],
+          catalog: catalogSkills,
+        });
+        const initialInstalledSlugs = await sheet.locator("[data-skills-installed] [data-skill-card]")
+          .evaluateAll((els) => els.map((el) => el.dataset.skillCard));
+        const catalogSlugs = await sheet.locator("[data-skills-catalog] [data-catalog-skill]")
+          .evaluateAll((els) => els.map((el) => el.dataset.catalogSkill));
+        const morningAlreadyBadge = await sheet.locator('[data-catalog-skill="morning"] [data-skill-installed="morning"]').isVisible();
+        const voiceHintVisible = await sheet.locator('[data-skills-voice-hint="true"]').isVisible();
+
+        await sheet.locator('[data-skill-install="nearby"]').click();
+        const installPosts = await requestsTo(sent, "POST", skillsEndpoint);
+        const installBody = installPosts.at(-1)?.body;
+        await answer(skillsEndpoint, 200, {
+          installed: [
+            { slug: "morning", name: "아침 브리핑", trigger: "오늘 일정·알림 요약" },
+            { slug: "nearby", name: "근처 카페·맛집 빠른 찾기", trigger: "근처 영업 중인 장소 추천" },
+          ],
+          catalog: catalogSkills,
+        });
+        const nearbyInstalledBadge = await sheet.locator('[data-catalog-skill="nearby"] [data-skill-installed="nearby"]').isVisible();
+        const afterInstallSlugs = await sheet.locator("[data-skills-installed] [data-skill-card]")
+          .evaluateAll((els) => els.map((el) => el.dataset.skillCard));
+
+        // Collapsible custom skill form + delete skill.
+        await sheet.locator('[data-skill-create="true"] > summary').click();
+        await sheet.locator('[data-skill-field="slug"]').fill("focus-note");
+        await sheet.locator('[data-skill-field="name"]').fill("집중 메모");
+        await sheet.locator('[data-skill-field="trigger"]').fill("핵심 할 일 정리");
+        await sheet.locator('[data-skill-field="steps"]').fill("1. 오늘 할 일을 3개로 압축한다.");
+        await sheet.locator('[data-skill-action="save"]').click();
+        const customBody = (await requestsTo(sent, "POST", skillsEndpoint)).at(-1)?.body;
+        await answer(skillsEndpoint, 200, {
+          installed: [
+            { slug: "morning", name: "아침 브리핑", trigger: "오늘 일정·알림 요약" },
+            { slug: "nearby", name: "근처 카페·맛집 빠른 찾기", trigger: "근처 영업 중인 장소 추천" },
+            { slug: "focus-note", name: "집중 메모", trigger: "핵심 할 일 정리" },
+          ],
+          catalog: catalogSkills,
+        });
+        await sheet.locator('[data-skill-delete="focus-note"]').click();
+        const deleteSkillBody = (await requestsTo(sent, "POST", skillsDeleteEndpoint)).at(-1)?.body;
+        await answer(skillsDeleteEndpoint, 200, {
+          installed: [
+            { slug: "morning", name: "아침 브리핑", trigger: "오늘 일정·알림 요약" },
+            { slug: "nearby", name: "근처 카페·맛집 빠른 찾기", trigger: "근처 영업 중인 장소 추천" },
+          ],
+        });
+
+        const skillsSmall = await smallControls(page);
+        const skillsOverflow = await sheet.evaluate((el) => el.scrollWidth - el.clientWidth);
+
+        // 바로 쓰기 closes Hub and inserts '/nearby ' into composer without sending.
+        const sendsBeforeUse = (await actions(sent, "send")).length;
+        await sheet.locator('[data-skill-use="nearby"]').click();
+        await sheet.waitFor({ state: "detached" });
+        const composerAfterUse = await editor.inputValue();
+        const sendsAfterUse = (await actions(sent, "send")).length;
+
+        ok("Skills tab renders installed + 6 catalog skills, installs starter via POST /api/assistant/skills { starterSlug }, supports custom create/delete, and 바로 쓰기 inserts '/nearby ' into composer",
+          JSON.stringify(initialInstalledSlugs) === '["morning"]' &&
+          catalogSlugs.length === 6 &&
+          morningAlreadyBadge &&
+          voiceHintVisible &&
+          JSON.stringify(installBody) === '{"starterSlug":"nearby"}' &&
+          nearbyInstalledBadge &&
+          JSON.stringify(afterInstallSlugs) === '["morning","nearby"]' &&
+          customBody?.slug === "focus-note" &&
+          JSON.stringify(deleteSkillBody) === '{"slug":"focus-note"}' &&
+          skillsSmall.length === 0 &&
+          skillsOverflow <= 0 &&
+          composerAfterUse === "/nearby " &&
+          sendsBeforeUse === sendsAfterUse,
+          JSON.stringify({
+            initialInstalledSlugs, catalogSlugs, morningAlreadyBadge, voiceHintVisible,
+            installBody, nearbyInstalledBadge, afterInstallSlugs, customBody, deleteSkillBody,
+            skillsSmall, skillsOverflow, composerAfterUse, sendsBeforeUse, sendsAfterUse,
+          }));
+
+        // 4. Mini-Apps Studio tab: GET /api/assistant/miniapps, POST /api/assistant/miniapps, strict sandbox="allow-scripts" (NO allow-same-origin) + CSP meta tag + 320px dark & light fit.
+        await page.locator("[data-open-hub]").click();
+        await sheet.locator('[data-hub="true"]').waitFor({ state: "visible" });
+        await answer(endpoint, 200, { servers: [] });
+        await sheet.locator('[data-hub-tab="miniapps"]').click();
+        await answer(miniappsEndpoint, 200, { apps: [] });
+
+        await sheet.locator('[data-miniapp-action="new"]').click();
+        await sheet.locator('[data-miniapp-field="slug"]').fill("tip-calc");
+        await sheet.locator('[data-miniapp-field="name"]').fill("Tip Calculator");
+        await sheet.locator('[data-miniapp-field="description"]').fill("Offline tip splitter");
+        const sampleMiniHtml = [
+          "<!doctype html><html><head><title>Tip</title></head><body>",
+          '<button id="calc" style="min-height:44px">Calc</button><output id="out">idle</output>',
+          "<script>",
+          "let parentBlocked = false;",
+          "try { void window.parent.document.cookie; } catch (e) { parentBlocked = true; }",
+          "document.getElementById('out').textContent = parentBlocked ? 'isolated' : 'leaked';",
+          "</script></body></html>",
+        ].join("");
+        await sheet.locator('[data-miniapp-code="true"]').fill(sampleMiniHtml);
+        await sheet.locator('[data-miniapp-action="saveRun"]').click();
+
+        const miniSavePosts = await requestsTo(sent, "POST", miniappsEndpoint);
+        const miniSaveBody = miniSavePosts.at(-1)?.body;
+        const savedMiniApp = {
+          slug: "tip-calc",
+          name: "Tip Calculator",
+          description: "Offline tip splitter",
+          html: sampleMiniHtml,
+        };
+        await answer(miniappsEndpoint, 200, { apps: [savedMiniApp] });
+
+        await sheet.locator('[data-miniapp-runner="true"] iframe[data-miniapp-frame]').waitFor({ state: "visible" });
+        const frameChecks = await sheet.locator("iframe[data-miniapp-frame]").evaluate((iframe) => {
+          const sandbox = iframe.getAttribute("sandbox") || "";
+          const referrer = iframe.getAttribute("referrerpolicy") || "";
+          const srcdoc = iframe.srcdoc || "";
+          const cs = getComputedStyle(iframe);
+          return {
+            sandbox,
+            hasSameOrigin: sandbox.includes("allow-same-origin"),
+            hasTopNav: sandbox.includes("allow-top-navigation"),
+            hasPopups: sandbox.includes("allow-popups"),
+            referrer,
+            srcdoc,
+            minHeight: cs.minHeight,
+            borderRadius: cs.borderRadius,
+          };
+        });
+        const expectedCsp = '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; script-src \'unsafe-inline\'; style-src \'unsafe-inline\'; img-src data:; font-src data:;">';
+        const frameLocator = sheet.frameLocator("iframe[data-miniapp-frame]");
+        await frameLocator.locator("#out").filter({ hasText: "isolated" }).waitFor({ timeout: 3000 });
+        const sandboxedOutput = (await frameLocator.locator("#out").innerText()).trim();
+
+        // Check 320px dark & light overflow and >=44px touch targets on runner and list.
+        const runnerDarkOverflow = await sheet.evaluate((el) => el.scrollWidth - el.clientWidth);
+        const runnerDarkSideways = await sideways(page);
+        const runnerDarkSmall = await smallControls(page);
+
+        await page.emulateMedia({ colorScheme: "light" });
+        const runnerLightOverflow = await sheet.evaluate((el) => el.scrollWidth - el.clientWidth);
+        const runnerLightSideways = await sideways(page);
+        const runnerLightSmall = await smallControls(page);
+        await page.emulateMedia({ colorScheme: "dark" });
+
+        // Close runner -> verify saved card list, edit, and delete.
+        await sheet.locator('[data-miniapp-action="closeRunner"]').click();
+        const cardVisible = await sheet.locator('[data-miniapp-card="tip-calc"]').isVisible();
+        const listSmall = await smallControls(page);
+        await sheet.locator('[data-miniapp-delete="tip-calc"]').click();
+        const miniDelBody = (await requestsTo(sent, "POST", miniappsDeleteEndpoint)).at(-1)?.body;
+        await answer(miniappsDeleteEndpoint, 200, { apps: [] });
+        const afterMiniDelCount = await sheet.locator("[data-miniapp-card]").count();
+
+        ok("Mini-Apps Studio saves via POST /api/assistant/miniapps, runs in strict sandbox=\"allow-scripts\" iframe with CSP meta tag and zero parent access, and fits 320px dark & light",
+          miniSaveBody?.slug === "tip-calc" &&
+          miniSaveBody?.name === "Tip Calculator" &&
+          miniSaveBody?.html === sampleMiniHtml &&
+          frameChecks.sandbox === "allow-scripts" &&
+          !frameChecks.hasSameOrigin &&
+          !frameChecks.hasTopNav &&
+          !frameChecks.hasPopups &&
+          frameChecks.referrer === "no-referrer" &&
+          frameChecks.srcdoc.includes(`<head>${expectedCsp}`) &&
+          frameChecks.minHeight === "280px" &&
+          frameChecks.borderRadius === "12px" &&
+          sandboxedOutput === "isolated" &&
+          runnerDarkOverflow <= 0 && !runnerDarkSideways && runnerDarkSmall.length === 0 &&
+          runnerLightOverflow <= 0 && !runnerLightSideways && runnerLightSmall.length === 0 &&
+          cardVisible && listSmall.length === 0 &&
+          JSON.stringify(miniDelBody) === '{"slug":"tip-calc"}' &&
+          afterMiniDelCount === 0 &&
+          !phone.faults.length,
+          JSON.stringify({
+            miniSaveBody, frameChecks, sandboxedOutput,
+            runnerDarkOverflow, runnerDarkSideways, runnerDarkSmall,
+            runnerLightOverflow, runnerLightSideways, runnerLightSmall,
+            cardVisible, listSmall, miniDelBody, afterMiniDelCount, faults: phone.faults,
           }));
       } finally { await phone.close(); }
     });

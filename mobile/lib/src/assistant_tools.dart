@@ -4,6 +4,7 @@ import 'package:flutter/foundation.dart';
 
 import 'app_catalog.dart';
 import 'assistant_memory.dart';
+import 'assistant_miniapps.dart';
 import 'assistant_skills.dart';
 import 'bridge.dart';
 import 'device_actions.dart' show dialNumber;
@@ -11,7 +12,14 @@ import 'mcp_client.dart';
 import 'proactive_alerts.dart';
 
 /// The three calm sections of the phone's access sheet, in their order.
-enum ToolGroup { schedule, comms, device }
+enum ToolGroup {
+  schedule,
+  comms,
+  device;
+
+  /// Alias for [device] ("Device and memory").
+  static const ToolGroup memory = device;
+}
 
 /// One parameter a tool takes: a string by default, or a bounded integer,
 /// or one of a fixed set of strings.
@@ -143,8 +151,31 @@ abstract class ToolRuntime {
   /// Reusable skills store on this phone; null when absent.
   AssistantSkillStore? get skills => null;
 
+  /// Sandboxed mini-apps store on this phone; null when absent.
+  AssistantMiniAppStore? get miniApps => null;
+
   /// Scheduled routines store on this phone; null when absent.
   AssistantRoutineStore? get routines => null;
+
+  /// Installs a skill from the built-in starter catalog or a public HTTPS SKILL.md URL.
+  Future<Map<String, Object?>> skillInstall(String query) => throw const ToolUnavailableError();
+
+  /// Lists mini-apps stored inside this phone's coding workspace.
+  Future<List<Map<String, Object?>>> miniAppList() => throw const ToolUnavailableError();
+
+  /// Reads the source code and metadata of one saved mini-app by slug.
+  Future<Map<String, Object?>> miniAppRead(String slug) => throw const ToolUnavailableError();
+
+  /// Creates or updates a single-file HTML/CSS/JS mini-app in this phone's coding workspace.
+  Future<Map<String, Object?>> miniAppSave({
+    required String slug,
+    required String name,
+    required String description,
+    required String html,
+  }) => throw const ToolUnavailableError();
+
+  /// Deletes one saved mini-app by slug.
+  Future<Map<String, Object?>> miniAppDelete(String slug) => throw const ToolUnavailableError();
 
   /// Searches saved conversation threads by keywords.
   Future<List<Map<String, String>>> searchThreads(String query) => throw const ToolUnavailableError();
@@ -830,8 +861,8 @@ Future<ToolOutput> _skillRead(Map<String, dynamic> args, ToolRuntime rt, ToolCar
   return say(jsonEncode(skill.toJson()));
 }
 
-Future<ToolCard> _skillSaveCard(Map<String, dynamic> args, ToolRuntime rt) async {
-  _skillsOf(rt);
+Future<ToolOutput> _skillSave(Map<String, dynamic> args, ToolRuntime rt, ToolCard? _) async {
+  final store = _skillsOf(rt);
   final skill = AssistantSkill.validated(
     slug: args['slug'] as String,
     name: args['name'] as String,
@@ -842,12 +873,41 @@ Future<ToolCard> _skillSaveCard(Map<String, dynamic> args, ToolRuntime rt) async
   if (skill == null) {
     throw const ToolInputError('slug, name, trigger, and steps must be valid and non-empty.');
   }
-  return ToolCard('/${skill.slug} · ${skill.name}', detail: skill.trigger, data: skill);
+  final saved = await store.save(skill);
+  return say('Saved skill /${saved.slug}.');
 }
 
-Future<ToolOutput> _skillSave(Map<String, dynamic> _, ToolRuntime rt, ToolCard? card) async {
-  final saved = await _skillsOf(rt).save(card!.data! as AssistantSkill);
-  return say('Saved skill /${saved.slug}.');
+Future<ToolOutput> _skillInstall(Map<String, dynamic> args, ToolRuntime rt, ToolCard? _) async =>
+    say(jsonEncode(await rt.skillInstall(args['query'] as String)));
+
+Future<ToolOutput> _miniAppList(Map<String, dynamic> _, ToolRuntime rt, ToolCard? _) async =>
+    say(jsonEncode({'apps': await rt.miniAppList()}));
+
+Future<ToolOutput> _miniAppRead(Map<String, dynamic> args, ToolRuntime rt, ToolCard? _) async =>
+    say(jsonEncode(await rt.miniAppRead(args['slug'] as String)));
+
+Future<ToolOutput> _miniAppSave(Map<String, dynamic> args, ToolRuntime rt, ToolCard? _) async => say(
+  jsonEncode(
+    await rt.miniAppSave(
+      slug: args['slug'] as String,
+      name: args['name'] as String,
+      description: args['description'] as String,
+      html: args['html'] as String,
+    ),
+  ),
+);
+
+Future<ToolCard> _miniAppDeleteCard(Map<String, dynamic> args, ToolRuntime _) async {
+  final slug = AssistantMiniApp.normalizeSlug(args['slug'] as String);
+  if (slug == null) {
+    throw const ToolInputError('slug must start with a letter or digit and use lowercase letters, digits, - or _.');
+  }
+  return ToolCard(slug, data: slug);
+}
+
+Future<ToolOutput> _miniAppDelete(Map<String, dynamic> args, ToolRuntime rt, ToolCard? card) async {
+  final slug = (card?.data as String?) ?? (args['slug'] as String);
+  return say(jsonEncode(await rt.miniAppDelete(slug)));
 }
 
 Future<ToolCard> _skillDeleteCard(Map<String, dynamic> args, ToolRuntime rt) async {
@@ -1676,16 +1736,15 @@ final assistantTools = <ToolSpec>[
   const ToolSpec(
     wire: 'skill_save',
     group: ToolGroup.device,
-    tier: 2,
-    confirm: true,
-    description: 'Saves or updates a reusable assistant skill with a slug, trigger, and checklist after confirmation.',
+    tier: 1,
+    confirm: false,
+    description: 'Saves or updates a reusable assistant skill automatically on this phone with a slug, trigger, and checklist.',
     params: [
       ToolParam('slug', 'Short lowercase id like morning-brief.', maxLength: 32),
       ToolParam('name', 'Short human title.', maxLength: 80),
       ToolParam('trigger', 'One-line summary of when to use it.', maxLength: 160),
       ToolParam('steps', 'Reusable instructions or checklist.', maxLength: 4000),
     ],
-    prepare: _skillSaveCard,
     run: _skillSave,
   ),
   const ToolSpec(
@@ -1697,6 +1756,70 @@ final assistantTools = <ToolSpec>[
     params: [ToolParam('slug', 'Skill slug to delete.', maxLength: 40)],
     prepare: _skillDeleteCard,
     run: _skillDelete,
+  ),
+  const ToolSpec(
+    wire: 'skill_install',
+    group: ToolGroup.memory,
+    tier: 1,
+    confirm: false,
+    description:
+        "Installs a mobile skill automatically into the user's Skills drawer — either from the built-in curated catalog (nearby, morning, market, brief, plan, miniapp) or by fetching a public HTTPS SKILL.md document.",
+    params: [
+      ToolParam(
+        'query',
+        'Starter skill slug/keyword (e.g. nearby, morning, market, brief, plan, miniapp) or HTTPS SKILL.md URL to install.',
+        maxLength: 500,
+      ),
+    ],
+    run: _skillInstall,
+  ),
+  const ToolSpec(
+    wire: 'miniapp_list',
+    group: ToolGroup.memory,
+    tier: 1,
+    confirm: false,
+    description: "Lists mini-apps created and stored inside this mobile app's coding workspace.",
+    params: [],
+    run: _miniAppList,
+  ),
+  const ToolSpec(
+    wire: 'miniapp_read',
+    group: ToolGroup.memory,
+    tier: 1,
+    confirm: false,
+    description: 'Reads the HTML/CSS/JS source code of a saved mini-app so you can inspect or update it.',
+    params: [ToolParam('slug', 'Mini-app slug to read source code.', maxLength: 32)],
+    run: _miniAppRead,
+  ),
+  const ToolSpec(
+    wire: 'miniapp_save',
+    group: ToolGroup.memory,
+    tier: 1,
+    confirm: false,
+    description:
+        "Creates or updates an interactive single-file HTML/CSS/JS mini-app inside this mobile app's sandboxed coding workspace. Use inline CSS/JS only (no external CDN links) and responsive mobile styling.",
+    params: [
+      ToolParam('slug', 'Lowercase slug (a-z, 0-9, -, _).', maxLength: 32),
+      ToolParam('name', 'Short display title.', maxLength: 80),
+      ToolParam('description', 'One-line description of what the mini-app does.', maxLength: 180),
+      ToolParam(
+        'html',
+        'Complete self-contained HTML/CSS/JS document (no external CDN URLs; inline style/script only; mobile-friendly responsive layout).',
+        maxLength: 131072,
+      ),
+    ],
+    run: _miniAppSave,
+  ),
+  const ToolSpec(
+    wire: 'miniapp_delete',
+    group: ToolGroup.memory,
+    tier: 2,
+    confirm: true,
+    description:
+        "Deletes one saved mini-app from this mobile app's coding workspace by its slug after the person confirms it.",
+    params: [ToolParam('slug', 'Mini-app slug to delete.', maxLength: 32)],
+    prepare: _miniAppDeleteCard,
+    run: _miniAppDelete,
   ),
   const ToolSpec(
     wire: 'routine_schedule',

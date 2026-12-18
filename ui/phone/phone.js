@@ -1273,9 +1273,9 @@
       }
       void refresh();
     },
-    request: async (path, body) => {
+    request: async (path, body, method = "POST") => {
       const asked = session;
-      const reply = await api("POST", path, body).catch(() => ({ status: 0 }));
+      const reply = await api(method, path, body).catch(() => ({ status: 0 }));
       if (asked !== session) return { status: 0 };
       if (reply.status === 401) {
         writeToken(null);

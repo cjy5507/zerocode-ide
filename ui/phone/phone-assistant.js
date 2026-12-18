@@ -1459,6 +1459,59 @@ self.phoneAssistant = function phoneAssistant(context) {
     { id: "custom", label: null, host: "", port: 993, domain: "", helpUrl: null },
   ]);
 
+  const MCP_PRESETS = Object.freeze([
+    { slug: "exa", label: "Exa", url: "https://mcp.exa.ai/mcp", keyless: true },
+    { slug: "context7", label: "Context7", url: "https://mcp.context7.com/mcp", keyless: true },
+    { slug: "deepwiki", label: "DeepWiki", url: "https://mcp.deepwiki.com/mcp", keyless: true },
+    { slug: "huggingface", label: "Hugging Face", url: "https://huggingface.co/mcp", keyless: true },
+    { slug: "github", label: "GitHub", url: "https://api.githubcopilot.com/mcp/", keyless: false },
+    { slug: "notion", label: "Notion", url: "https://mcp.notion.com/mcp", keyless: false },
+    { slug: "linear", label: "Linear", url: "https://mcp.linear.app/mcp", keyless: false },
+  ]);
+
+  const STARTER_SKILLS_FALLBACK = Object.freeze([
+    { slug: "nearby", name: "근처 카페·맛집 빠른 찾기", trigger: "현재 위치 기준 근처 영업 중인 장소 추천" },
+    { slug: "morning", name: "아침 브리핑", trigger: "오늘 일정·알림·주요 뉴스 요약" },
+    { slug: "market", name: "주식·시장 빠른 체크", trigger: "주요 지수·종목 뉴스와 차트 확인" },
+    { slug: "brief", name: "뉴스·웹 3줄 요약", trigger: "웹 문서나 최신 뉴스 핵심 3줄 요약" },
+    { slug: "plan", name: "말로 일정·루틴 정리", trigger: "말한 계획을 일정과 루틴으로 등록" },
+    { slug: "miniapp", name: "미니앱 바로 만들기", trigger: "오프라인 단일 파일 미니앱 코딩 및 저장" },
+  ]);
+
+  const MINIAPP_CSP_META = '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; script-src \'unsafe-inline\'; style-src \'unsafe-inline\'; img-src data:; font-src data:;">';
+
+  const MINIAPP_STARTER_HTML = [
+    "<!doctype html>",
+    '<html lang="ko"><head><meta charset="utf-8">',
+    '<meta name="viewport" content="width=device-width,initial-scale=1">',
+    "<title>Mini-App</title>",
+    "<style>",
+    "body{margin:0;padding:16px;font:15px/1.5 system-ui,sans-serif;background:#f8fafc;color:#0f172a}",
+    ".card{padding:16px;border-radius:12px;background:#fff;border:1px solid #e2e8f0}",
+    "h1{margin:0 0 8px;font-size:18px}",
+    ".row{display:flex;gap:8px;margin-top:12px}",
+    "button{flex:1;min-height:44px;border:1px solid #cbd5e1;border-radius:8px;background:#0f172a;color:#fff;font:600 15px system-ui,sans-serif;cursor:pointer}",
+    "button.alt{background:#fff;color:#0f172a}",
+    "<\/style><\/head><body>",
+    '<div class="card"><h1>Count: <span id="n">0<\/span><\/h1>',
+    '<div class="row"><button class="alt" id="dec">-1<\/button><button id="inc">+1<\/button><\/div><\/div>',
+    "<script>",
+    "let n=0;const el=document.getElementById('n');",
+    "document.getElementById('inc').onclick=()=>{el.textContent=String(++n)};",
+    "document.getElementById('dec').onclick=()=>{el.textContent=String(--n)};",
+    "<\/script><\/body><\/html>",
+  ].join("\n");
+
+  function buildMiniappSrcdoc(rawHtml) {
+    const markup = String(rawHtml ?? "");
+    const headMatch = /<head(?:\s[^>]*)?>/i.exec(markup);
+    if (headMatch) {
+      const at = headMatch.index + headMatch[0].length;
+      return `${markup.slice(0, at)}${MINIAPP_CSP_META}${markup.slice(at)}`;
+    }
+    return `${MINIAPP_CSP_META}${markup}`;
+  }
+
   function openConnectionsHub(initialTab = "mcp") {
     if (liveVoice) {
       stopAudio();
@@ -1475,7 +1528,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     panel.setAttribute("role", "tabpanel");
     body.append(sub, tabBar, panel);
 
-    let activeTab = ["mcp", "email", "apps"].includes(initialTab) ? initialTab : "mcp";
+    let activeTab = ["mcp", "skills", "miniapps", "email"].includes(initialTab) ? initialTab : "mcp";
     let dialog = null;
 
     let mcpLoaded = false;
@@ -1488,6 +1541,34 @@ self.phoneAssistant = function phoneAssistant(context) {
     let mcpAuth = "";
     let mcpAllowLan = false;
     let mcpError = "";
+    let mcpSelectedPreset = "";
+    let mcpFocusAuth = false;
+
+    let skillsLoaded = false;
+    let skillsLoading = false;
+    let skillsBusy = false;
+    let skillsError = "";
+    let skillsInstalled = [];
+    let skillsCatalog = [];
+    let skillCreateOpen = false;
+    let skillSlug = "";
+    let skillName = "";
+    let skillTrigger = "";
+    let skillSteps = "";
+
+    let miniappsLoaded = false;
+    let miniappsLoading = false;
+    let miniappsBusy = false;
+    let miniappsError = "";
+    let miniApps = [];
+    let miniappEditorOpen = false;
+    let miniappSlug = "";
+    let miniappName = "";
+    let miniappDesc = "";
+    let miniappHtml = "";
+    let miniappFocusCode = false;
+    let runningMiniapp = null;
+    let runnerShowCode = false;
 
     let emailLoaded = false;
     let emailLoading = false;
@@ -1506,6 +1587,11 @@ self.phoneAssistant = function phoneAssistant(context) {
     let appsBusy = false;
     let appsStatus = null;
 
+    const skillsEndpoint = "/api/assistant/skills";
+    const skillsDeleteEndpoint = "/api/assistant/skills/delete";
+    const miniappsEndpoint = "/api/assistant/miniapps";
+    const miniappsDeleteEndpoint = "/api/assistant/miniapps/delete";
+
     const hubKey = () => binding?.key || "";
     const isHubLive = () => !!(dialog && hubDialog === dialog && dialog.isConnected &&
       dialog.open && !dialog.classList.contains("work-leaving") && body.isConnected);
@@ -1517,6 +1603,21 @@ self.phoneAssistant = function phoneAssistant(context) {
       if (typeof imapEmail === "string") binding.imapEmail = imapEmail;
       if (visible) updateHubBadge();
     };
+
+    const syncBindingSkills = (list) => {
+      if (!binding || !binding.direct || !Array.isArray(list)) return;
+      binding.skills = list
+        .filter((s) => s && typeof s.slug === "string" && s.slug)
+        .map((s) => ({
+          slug: s.slug,
+          name: typeof s.name === "string" ? s.name : "",
+          trigger: typeof s.trigger === "string" ? s.trigger : "",
+        }));
+    };
+
+    const normMcpUrl = (u) => String(u || "").trim().replace(/\/+$/, "").toLowerCase();
+    const findConnectedPreset = (preset) =>
+      mcpServers.find((srv) => normMcpUrl(srv?.url) === normMcpUrl(preset.url));
 
     const mcpToolNames = (srv) => Array.isArray(srv?.tools)
       ? srv.tools.map((one) => typeof one === "string" ? one : (one?.name || "")).filter(Boolean)
@@ -1537,8 +1638,9 @@ self.phoneAssistant = function phoneAssistant(context) {
 
     const TABS = [
       ["mcp", "hub.tabMcp"],
+      ["skills", "hub.tabSkills"],
+      ["miniapps", "hub.tabMiniapps"],
       ["email", "hub.tabEmail"],
-      ["apps", "hub.tabApps"],
     ];
 
     function paintTabs() {
@@ -1864,6 +1966,71 @@ self.phoneAssistant = function phoneAssistant(context) {
       renderPanel();
     }
 
+    function appendQuickDeviceActions(targetNodes) {
+      if (!device) return;
+      const pasteImgBtn = button("work-choice", t("assistant.pasteImage"), once(async () => {
+        if (appsBusy) return;
+        appsBusy = true;
+        appsStatus = null;
+        renderPanel();
+        await pasteClipboardImage((msg, isErr) => {
+          if (!sameHub(seq)) return;
+          appsStatus = { text: msg, error: isErr };
+        });
+        if (!sameHub(seq)) return;
+        appsBusy = false;
+        renderPanel();
+      }), "photo");
+      pasteImgBtn.dataset.hubAction = "pasteImage";
+      pasteImgBtn.disabled = appsBusy;
+      targetNodes.push(pasteImgBtn);
+
+      if (binding?.direct && binding?.automation === true && !isPairedIde()) {
+        const pasteTextBtn = button("work-choice", t("apps.pasteText"), once(async () => {
+          if (appsBusy) return;
+          appsBusy = true;
+          appsStatus = null;
+          renderPanel();
+          let res;
+          try {
+            res = await request(endpoint, { action: "pasteAppText", key: hubKey() });
+          } catch {
+            res = { status: 0, value: null };
+          }
+          if (!sameHub(seq)) return;
+          appsBusy = false;
+          if (res.status === 200 && typeof res.value?.text === "string" && res.value.text.trim()) {
+            const out = insertDraftText(res.value.text);
+            if (!out.ok) appsStatus = { text: out.error, error: true };
+            else return;
+          } else if (res.status === 204 || res.value?.empty === true || res.value?.text === "") {
+            appsStatus = { text: t("apps.emptyResult"), error: false };
+          } else {
+            appsStatus = { text: t("apps.error"), error: true };
+          }
+          renderPanel();
+        }), "edit");
+        pasteTextBtn.dataset.hubAction = "pasteText";
+        pasteTextBtn.disabled = appsBusy;
+        targetNodes.push(pasteTextBtn);
+      }
+
+      if (appPlatform()) {
+        const appsBtn = button("work-choice", t("apps.connect"), () => openAppSheet(), "work");
+        appsBtn.dataset.hubAction = "openApps";
+        appsBtn.disabled = appsBusy;
+        targetNodes.push(appsBtn);
+      }
+
+      if (appsStatus) {
+        const statusEl = node("p", "work-sub", appsStatus.text);
+        statusEl.setAttribute("role", "status");
+        statusEl.dataset.hubAppsStatus = "true";
+        if (appsStatus.error) statusEl.dataset.error = "true";
+        targetNodes.push(statusEl);
+      }
+    }
+
     function renderMcpTab() {
       if (!mcpLoaded && !mcpLoading) void loadMcp();
       const nodes = [];
@@ -1925,8 +2092,49 @@ self.phoneAssistant = function phoneAssistant(context) {
         nodes.push(cardEl);
       }
 
+      const presetsLabel = node("p", "work-group", t("hub.mcpPresets"));
+      const presetsBox = node("div", "work-hub-presets", ...MCP_PRESETS.map((preset) => {
+        const connectedSrv = findConnectedPreset(preset);
+        const isConnected = !!connectedSrv;
+        const isSelected = isConnected || (mcpFormOpen && normMcpUrl(mcpUrl) === normMcpUrl(preset.url)) || mcpSelectedPreset === preset.slug;
+        const chip = button(
+          `work-hub-preset${isConnected ? " work-hub-preset-connected" : ""}`,
+          isConnected ? `✓ ${preset.label}` : preset.label,
+          () => {
+            if (mcpBusy) return;
+            mcpSelectedPreset = preset.slug;
+            mcpError = "";
+            const already = findConnectedPreset(preset);
+            if (already) {
+              renderPanel();
+              return;
+            }
+            mcpName = preset.label;
+            mcpUrl = preset.url;
+            mcpAllowLan = false;
+            mcpFormOpen = true;
+            if (preset.keyless) {
+              mcpAuth = "";
+              void saveMcp();
+            } else {
+              mcpFocusAuth = true;
+              renderPanel();
+            }
+          },
+        );
+        chip.dataset.mcpPreset = preset.slug;
+        chip.dataset.mcpKeyless = String(preset.keyless);
+        if (isConnected) chip.dataset.mcpConnected = "true";
+        chip.setAttribute("aria-pressed", String(isSelected));
+        chip.disabled = mcpBusy;
+        return chip;
+      }));
+      presetsBox.dataset.mcpPresets = "true";
+      nodes.push(presetsLabel, presetsBox);
+
       const addBtn = button("work-choice", t("hub.mcpAdd"), () => {
         mcpFormOpen = !mcpFormOpen;
+        if (!mcpFormOpen) mcpSelectedPreset = "";
         mcpError = "";
         renderPanel();
       }, mcpFormOpen ? "close" : "plus");
@@ -1934,6 +2142,7 @@ self.phoneAssistant = function phoneAssistant(context) {
       addBtn.disabled = mcpBusy;
       nodes.push(addBtn);
 
+      let authInputToFocus = null;
       if (mcpFormOpen) {
         const nameField = entry(t("hub.mcpName"), () => urlField.focus());
         nameField.value = mcpName;
@@ -1954,6 +2163,7 @@ self.phoneAssistant = function phoneAssistant(context) {
         authField.dataset.mcpField = "authToken";
         authField.disabled = mcpBusy;
         authField.addEventListener("input", () => { mcpAuth = authField.value; });
+        authInputToFocus = authField;
 
         const lanSwitch = button("work-choice", t("hub.mcpLanHttp"), () => {
           mcpAllowLan = !mcpAllowLan;
@@ -1973,7 +2183,579 @@ self.phoneAssistant = function phoneAssistant(context) {
         nodes.push(form);
       }
 
+      appendQuickDeviceActions(nodes);
       panel.replaceChildren(...nodes);
+      if (mcpFocusAuth && authInputToFocus) {
+        mcpFocusAuth = false;
+        authInputToFocus.focus();
+      }
+    }
+
+    async function loadSkills() {
+      if (skillsLoading) return;
+      skillsLoading = true;
+      skillsError = "";
+      renderPanel();
+      let res;
+      try {
+        res = await request(skillsEndpoint, undefined, "GET");
+      } catch {
+        res = { status: 0, value: null };
+      }
+      if (!sameHub(seq)) return;
+      skillsLoading = false;
+      skillsLoaded = true;
+      if (res.status === 200 && res.value && typeof res.value === "object") {
+        skillsInstalled = Array.isArray(res.value.installed)
+          ? res.value.installed
+          : (Array.isArray(res.value.skills) ? res.value.skills : []);
+        skillsCatalog = Array.isArray(res.value.catalog)
+          ? res.value.catalog
+          : [...STARTER_SKILLS_FALLBACK];
+        syncBindingSkills(skillsInstalled);
+      } else {
+        skillsInstalled = Array.isArray(binding?.skills) ? [...binding.skills] : [];
+        skillsCatalog = [...STARTER_SKILLS_FALLBACK];
+      }
+      renderPanel();
+    }
+
+    function applySkillsPayload(val, fallbackAdded = null, removedSlug = "") {
+      if (Array.isArray(val?.installed)) {
+        skillsInstalled = val.installed;
+      } else if (Array.isArray(val?.skills)) {
+        skillsInstalled = val.skills;
+      } else if (removedSlug) {
+        skillsInstalled = skillsInstalled.filter((s) => s?.slug !== removedSlug);
+      } else {
+        const item = (val?.skill && typeof val.skill === "object") ? val.skill : fallbackAdded;
+        if (item?.slug) {
+          skillsInstalled = [...skillsInstalled.filter((s) => s?.slug !== item.slug), item];
+        }
+      }
+      if (Array.isArray(val?.catalog)) skillsCatalog = val.catalog;
+      syncBindingSkills(skillsInstalled);
+    }
+
+    async function installStarterSkill(slug) {
+      if (skillsBusy || !slug) return;
+      skillsBusy = true;
+      skillsError = "";
+      renderPanel();
+      let res;
+      try {
+        res = await request(skillsEndpoint, { starterSlug: slug });
+      } catch {
+        res = { status: 0, value: null };
+      }
+      if (!sameHub(seq)) return;
+      skillsBusy = false;
+      if (res.status === 200) {
+        const catItem = skillsCatalog.find((c) => c?.slug === slug) || { slug, name: slug, trigger: "" };
+        applySkillsPayload(res.value, catItem);
+      } else {
+        skillsError = t("hub.skillErrSave");
+      }
+      renderPanel();
+    }
+
+    async function saveCustomSkill() {
+      if (skillsBusy) return;
+      const slug = skillSlug.trim().toLowerCase();
+      const name = skillName.trim();
+      const trigger = skillTrigger.trim();
+      const steps = skillSteps.trim();
+      if (!/^[a-z0-9][a-z0-9_-]{0,31}$/.test(slug) || !name || !trigger || !steps) {
+        skillsError = t("hub.skillErrSave");
+        renderPanel();
+        return;
+      }
+      skillsBusy = true;
+      skillsError = "";
+      renderPanel();
+      let res;
+      try {
+        res = await request(skillsEndpoint, { slug, name, trigger, steps });
+      } catch {
+        res = { status: 0, value: null };
+      }
+      if (!sameHub(seq)) return;
+      skillsBusy = false;
+      if (res.status === 200) {
+        applySkillsPayload(res.value, { slug, name, trigger, steps });
+        skillSlug = "";
+        skillName = "";
+        skillTrigger = "";
+        skillSteps = "";
+        skillCreateOpen = false;
+      } else {
+        skillsError = t("hub.skillErrSave");
+      }
+      renderPanel();
+    }
+
+    async function deleteSkill(slug) {
+      if (skillsBusy || !slug) return;
+      skillsBusy = true;
+      skillsError = "";
+      renderPanel();
+      let res;
+      try {
+        res = await request(skillsDeleteEndpoint, { slug });
+      } catch {
+        res = { status: 0, value: null };
+      }
+      if (!sameHub(seq)) return;
+      skillsBusy = false;
+      if (res.status === 200) {
+        applySkillsPayload(res.value, null, slug);
+      } else {
+        skillsError = t("hub.skillErrSave");
+      }
+      renderPanel();
+    }
+
+    function useSkillInComposer(slug) {
+      const clean = String(slug || "").trim();
+      if (!clean) return;
+      if (!visible || !editor) {
+        if (!openAssistantView()) return;
+      }
+      if (!visible || !editor) return;
+      if (liveVoice || listening) stopAudio();
+      dismiss();
+      const prefix = `/${clean} `;
+      pickedSkill = prefix;
+      skillDismissed = true;
+      text = editor.value = prefix;
+      failure = "";
+      paintInput();
+      editor.focus();
+    }
+
+    function renderSkillsTab() {
+      if (!skillsLoaded && !skillsLoading) void loadSkills();
+      const nodes = [];
+      if (skillsLoading) nodes.push(node("p", "work-sub", t("apps.loading")));
+      if (skillsError) {
+        const err = node("p", "work-hub-alert", skillsError);
+        err.setAttribute("role", "status");
+        err.dataset.error = "true";
+        err.dataset.skillsError = "true";
+        nodes.push(err);
+      }
+
+      const installedSlugs = new Set(
+        skillsInstalled.map((s) => String(s?.slug || "").trim()).filter(Boolean),
+      );
+
+      const installedTitle = node("p", "work-group", t("hub.skillsInstalled"));
+      const voiceHint = node("p", "work-sub", t("hub.skillsVoiceHint"));
+      voiceHint.dataset.skillsVoiceHint = "true";
+      const installedBox = node("div", "work-hub-list");
+      installedBox.dataset.skillsInstalled = "true";
+
+      if (!skillsInstalled.length && !skillsLoading) {
+        installedBox.append(node("p", "work-sub", t("hub.skillsEmpty")));
+      } else {
+        for (const sk of skillsInstalled) {
+          const slug = String(sk?.slug || "").trim();
+          if (!slug) continue;
+          const slugPill = node("span", "work-tier", `/${slug}`);
+          const head = node("div", "work-hub-card-head",
+            node("strong", "", sk.name || slug), slugPill);
+          const useBtn = button("work-primary", t("hub.skillUse"), () => useSkillInComposer(slug));
+          useBtn.dataset.skillUse = slug;
+          useBtn.dataset.skillAction = "use";
+          useBtn.disabled = skillsBusy;
+          const delBtn = button("work-choice", t("hub.mcpDelete"), () => void deleteSkill(slug));
+          delBtn.dataset.skillDelete = slug;
+          delBtn.dataset.skillAction = "delete";
+          delBtn.disabled = skillsBusy;
+          const card = node("section", "work-hub-card",
+            head,
+            ...(sk.trigger ? [node("p", "work-sub", sk.trigger)] : []),
+            node("div", "work-hub-card-actions", useBtn, delBtn));
+          card.dataset.skillCard = slug;
+          installedBox.append(card);
+        }
+      }
+      nodes.push(installedTitle, voiceHint, installedBox);
+
+      const catalogTitle = node("p", "work-group", t("hub.skillsCatalog"));
+      const catalogBox = node("div", "work-hub-list");
+      catalogBox.dataset.skillsCatalog = "true";
+      for (const item of skillsCatalog) {
+        const slug = String(item?.slug || "").trim();
+        if (!slug) continue;
+        const isInstalled = installedSlugs.has(slug);
+        const rightPill = isInstalled
+          ? node("span", "work-tier work-hub-status-connected", t("hub.skillInstalled"))
+          : node("span", "work-tier", `/${slug}`);
+        if (isInstalled) rightPill.dataset.skillInstalled = slug;
+        const head = node("div", "work-hub-card-head",
+          node("strong", "", item.name || slug), rightPill);
+        const descText = item.trigger || item.description || "";
+        const cardChildren = [head, ...(descText ? [node("p", "work-sub", descText)] : [])];
+        if (!isInstalled) {
+          const installBtn = button("work-choice", t("hub.skillInstall"),
+            () => void installStarterSkill(slug));
+          installBtn.dataset.skillInstall = slug;
+          installBtn.dataset.skillAction = "install";
+          installBtn.disabled = skillsBusy;
+          cardChildren.push(installBtn);
+        }
+        const card = node("section", "work-hub-card", ...cardChildren);
+        card.dataset.catalogSkill = slug;
+        catalogBox.append(card);
+      }
+      nodes.push(catalogTitle, catalogBox);
+
+      const slugField = entry(t("hub.skillSlug"), () => nameField.focus());
+      slugField.value = skillSlug;
+      slugField.autocapitalize = "none";
+      slugField.spellcheck = false;
+      slugField.dataset.skillField = "slug";
+      slugField.disabled = skillsBusy;
+      slugField.addEventListener("input", () => { skillSlug = slugField.value; });
+
+      const nameField = entry(t("hub.skillName"), () => triggerField.focus());
+      nameField.value = skillName;
+      nameField.dataset.skillField = "name";
+      nameField.disabled = skillsBusy;
+      nameField.addEventListener("input", () => { skillName = nameField.value; });
+
+      const triggerField = entry(t("hub.skillTrigger"), () => stepsField.focus());
+      triggerField.value = skillTrigger;
+      triggerField.dataset.skillField = "trigger";
+      triggerField.disabled = skillsBusy;
+      triggerField.addEventListener("input", () => { skillTrigger = triggerField.value; });
+
+      const stepsField = node("textarea", "work-entry work-hub-textarea");
+      stepsField.placeholder = t("hub.skillSteps");
+      stepsField.setAttribute("aria-label", t("hub.skillSteps"));
+      stepsField.rows = 3;
+      stepsField.value = skillSteps;
+      stepsField.dataset.skillField = "steps";
+      stepsField.disabled = skillsBusy;
+      stepsField.addEventListener("input", () => { skillSteps = stepsField.value; });
+
+      const saveSkillBtn = button("work-primary", t("hub.skillSave"), once(() => void saveCustomSkill()), "ok");
+      saveSkillBtn.dataset.skillAction = "save";
+      saveSkillBtn.disabled = skillsBusy;
+
+      const createForm = node("div", "work-hub-form", slugField, nameField, triggerField, stepsField, saveSkillBtn);
+      const summary = node("summary", "work-line work-hub-details-summary",
+        node("span", "", t("hub.skillCreate")), icon("down"));
+      const details = node("details", "work-hub-details", summary, createForm);
+      details.dataset.skillCreate = "true";
+      details.open = skillCreateOpen;
+      details.addEventListener("toggle", () => { skillCreateOpen = details.open; });
+      nodes.push(details);
+
+      panel.replaceChildren(...nodes);
+    }
+
+    async function loadMiniapps() {
+      if (miniappsLoading) return;
+      miniappsLoading = true;
+      miniappsError = "";
+      renderPanel();
+      let res;
+      try {
+        res = await request(miniappsEndpoint, undefined, "GET");
+      } catch {
+        res = { status: 0, value: null };
+      }
+      if (!sameHub(seq)) return;
+      miniappsLoading = false;
+      miniappsLoaded = true;
+      if (res.status === 200 && Array.isArray(res.value?.apps)) {
+        miniApps = res.value.apps;
+      } else {
+        miniApps = [];
+      }
+      renderPanel();
+    }
+
+    function openNewMiniapp() {
+      runningMiniapp = null;
+      runnerShowCode = false;
+      miniappSlug = "quick-counter";
+      miniappName = "Quick Counter";
+      miniappDesc = "Interactive offline counter";
+      miniappHtml = MINIAPP_STARTER_HTML;
+      miniappEditorOpen = true;
+      miniappsError = "";
+      miniappFocusCode = true;
+      renderPanel();
+    }
+
+    function editMiniapp(app) {
+      runningMiniapp = null;
+      runnerShowCode = false;
+      miniappSlug = String(app?.slug || "");
+      miniappName = String(app?.name || "");
+      miniappDesc = String(app?.description || "");
+      miniappHtml = String(app?.html || MINIAPP_STARTER_HTML);
+      miniappEditorOpen = true;
+      miniappsError = "";
+      miniappFocusCode = true;
+      renderPanel();
+    }
+
+    function runMiniapp(app) {
+      runningMiniapp = {
+        slug: String(app?.slug || ""),
+        name: String(app?.name || app?.slug || ""),
+        description: String(app?.description || ""),
+        html: String(app?.html || ""),
+      };
+      runnerShowCode = false;
+      miniappSlug = runningMiniapp.slug;
+      miniappName = runningMiniapp.name;
+      miniappDesc = runningMiniapp.description;
+      miniappHtml = runningMiniapp.html;
+      miniappsError = "";
+      renderPanel();
+    }
+
+    async function saveAndRunMiniapp() {
+      if (miniappsBusy) return;
+      const slug = miniappSlug.trim().toLowerCase();
+      const name = miniappName.trim();
+      const description = miniappDesc.trim() || name;
+      const html = miniappHtml;
+      if (!/^[a-z0-9][a-z0-9_-]{0,31}$/.test(slug) || !name || !html.trim()) {
+        miniappsError = t("hub.miniappErrSave");
+        renderPanel();
+        return;
+      }
+      miniappsBusy = true;
+      miniappsError = "";
+      renderPanel();
+      let res;
+      try {
+        res = await request(miniappsEndpoint, { slug, name, description, html });
+      } catch {
+        res = { status: 0, value: null };
+      }
+      if (!sameHub(seq)) return;
+      miniappsBusy = false;
+      if (res.status === 200) {
+        const savedObj = (res.value?.app && typeof res.value.app === "object")
+          ? { slug, name, description, html, ...res.value.app }
+          : { slug, name, description, html };
+        if (!savedObj.html) savedObj.html = html;
+        if (Array.isArray(res.value?.apps)) {
+          miniApps = res.value.apps.map((a) => (a?.slug === slug && !a.html ? { ...a, html } : a));
+          if (!miniApps.some((a) => a?.slug === slug)) miniApps = [...miniApps, savedObj];
+        } else {
+          miniApps = [...miniApps.filter((a) => a?.slug !== slug), savedObj];
+        }
+        miniappEditorOpen = false;
+        runningMiniapp = savedObj;
+        runnerShowCode = false;
+      } else {
+        miniappsError = t("hub.miniappErrSave");
+      }
+      renderPanel();
+    }
+
+    async function deleteMiniapp(slug) {
+      if (miniappsBusy || !slug) return;
+      miniappsBusy = true;
+      miniappsError = "";
+      renderPanel();
+      let res;
+      try {
+        res = await request(miniappsDeleteEndpoint, { slug });
+      } catch {
+        res = { status: 0, value: null };
+      }
+      if (!sameHub(seq)) return;
+      miniappsBusy = false;
+      if (res.status === 200) {
+        if (Array.isArray(res.value?.apps)) miniApps = res.value.apps;
+        else miniApps = miniApps.filter((a) => a?.slug !== slug);
+        if (runningMiniapp?.slug === slug) {
+          runningMiniapp = null;
+          runnerShowCode = false;
+        }
+      } else {
+        miniappsError = t("hub.miniappErrSave");
+      }
+      renderPanel();
+    }
+
+    function renderMiniappsTab() {
+      if (!miniappsLoaded && !miniappsLoading) void loadMiniapps();
+      const nodes = [];
+
+      if (miniappsError) {
+        const err = node("p", "work-hub-alert", miniappsError);
+        err.setAttribute("role", "status");
+        err.dataset.error = "true";
+        err.dataset.miniappsError = "true";
+        nodes.push(err);
+      }
+
+      if (runningMiniapp) {
+        const titleEl = node("strong", "work-miniapp-runner-title", runningMiniapp.name || runningMiniapp.slug);
+        const codeToggleBtn = button("work-choice", t("hub.miniappCode"), () => {
+          runnerShowCode = !runnerShowCode;
+          renderPanel();
+        });
+        codeToggleBtn.dataset.miniappAction = "toggleCode";
+        codeToggleBtn.setAttribute("aria-pressed", String(runnerShowCode));
+        codeToggleBtn.disabled = miniappsBusy;
+
+        const closeRunnerBtn = button("work-choice", t("hub.miniappBack"), () => {
+          runningMiniapp = null;
+          runnerShowCode = false;
+          renderPanel();
+        });
+        closeRunnerBtn.dataset.miniappAction = "closeRunner";
+        closeRunnerBtn.disabled = miniappsBusy;
+
+        const headBar = node("div", "work-miniapp-runner-head",
+          titleEl,
+          node("div", "work-miniapp-runner-actions", codeToggleBtn, closeRunnerBtn));
+
+        const runnerChildren = [headBar];
+        if (runnerShowCode) {
+          const inlineCode = node("textarea", "work-entry work-miniapp-code");
+          inlineCode.placeholder = t("hub.miniappCodeHint");
+          inlineCode.setAttribute("aria-label", t("hub.miniappCodeHint"));
+          inlineCode.spellcheck = false;
+          inlineCode.autocapitalize = "none";
+          inlineCode.rows = 8;
+          inlineCode.value = miniappHtml;
+          inlineCode.dataset.miniappCode = "true";
+          inlineCode.dataset.miniappField = "html";
+          inlineCode.disabled = miniappsBusy;
+          inlineCode.addEventListener("input", () => { miniappHtml = inlineCode.value; });
+
+          const rerunBtn = button("work-primary", t("hub.miniappSaveRun"), once(() => void saveAndRunMiniapp()), "ok");
+          rerunBtn.dataset.miniappAction = "saveRun";
+          rerunBtn.disabled = miniappsBusy;
+          runnerChildren.push(inlineCode, rerunBtn);
+        }
+
+        const frame = document.createElement("iframe");
+        frame.className = "work-miniapp-frame";
+        frame.dataset.miniappFrame = runningMiniapp.slug || "true";
+        frame.setAttribute("sandbox", "allow-scripts");
+        frame.setAttribute("referrerpolicy", "no-referrer");
+        frame.setAttribute("title", runningMiniapp.name || runningMiniapp.slug || t("hub.tabMiniapps"));
+        frame.srcdoc = buildMiniappSrcdoc(runningMiniapp.html);
+        runnerChildren.push(frame, node("p", "work-sub", t("hub.miniappSandboxHint")));
+
+        const runner = node("section", "work-miniapp-runner", ...runnerChildren);
+        runner.dataset.miniappRunner = "true";
+        nodes.push(runner);
+        panel.replaceChildren(...nodes);
+        return;
+      }
+
+      if (miniappsLoading) nodes.push(node("p", "work-sub", t("apps.loading")));
+      nodes.push(
+        node("p", "work-group", t("hub.miniappsTitle")),
+        node("p", "work-sub", t("hub.miniappSandboxHint")),
+      );
+
+      const listBox = node("div", "work-hub-list");
+      listBox.dataset.miniappsList = "true";
+      if (!miniApps.length && !miniappsLoading) {
+        listBox.append(node("p", "work-sub", t("hub.miniappsEmpty")));
+      } else {
+        for (const app of miniApps) {
+          const slug = String(app?.slug || "").trim();
+          if (!slug) continue;
+          const head = node("div", "work-hub-card-head",
+            node("strong", "", app.name || slug),
+            node("span", "work-tier", slug));
+          const runBtn = button("work-primary", t("hub.miniappRun"), () => runMiniapp(app));
+          runBtn.dataset.miniappRun = slug;
+          runBtn.disabled = miniappsBusy;
+          const editBtn = button("work-choice", t("hub.miniappEdit"), () => editMiniapp(app));
+          editBtn.dataset.miniappEdit = slug;
+          editBtn.disabled = miniappsBusy;
+          const delBtn = button("work-choice", t("hub.mcpDelete"), () => void deleteMiniapp(slug));
+          delBtn.dataset.miniappDelete = slug;
+          delBtn.disabled = miniappsBusy;
+          const card = node("section", "work-hub-card",
+            head,
+            ...(app.description ? [node("p", "work-sub", app.description)] : []),
+            node("div", "work-hub-card-actions", runBtn, editBtn, delBtn));
+          card.dataset.miniappCard = slug;
+          listBox.append(card);
+        }
+      }
+      nodes.push(listBox);
+
+      const newBtn = button("work-choice", t("hub.miniappNew"), () => {
+        if (miniappEditorOpen) {
+          miniappEditorOpen = false;
+          renderPanel();
+        } else {
+          openNewMiniapp();
+        }
+      }, miniappEditorOpen ? "close" : "plus");
+      newBtn.dataset.miniappAction = "new";
+      newBtn.disabled = miniappsBusy;
+      nodes.push(newBtn);
+
+      let codeAreaToFocus = null;
+      if (miniappEditorOpen) {
+        const slugField = entry(t("hub.miniappSlug"), () => nameField.focus());
+        slugField.value = miniappSlug;
+        slugField.autocapitalize = "none";
+        slugField.spellcheck = false;
+        slugField.dataset.miniappField = "slug";
+        slugField.disabled = miniappsBusy;
+        slugField.addEventListener("input", () => { miniappSlug = slugField.value; });
+
+        const nameField = entry(t("hub.miniappName"), () => descField.focus());
+        nameField.value = miniappName;
+        nameField.dataset.miniappField = "name";
+        nameField.disabled = miniappsBusy;
+        nameField.addEventListener("input", () => { miniappName = nameField.value; });
+
+        const descField = entry(t("hub.miniappDesc"), () => codeField.focus());
+        descField.value = miniappDesc;
+        descField.dataset.miniappField = "description";
+        descField.disabled = miniappsBusy;
+        descField.addEventListener("input", () => { miniappDesc = descField.value; });
+
+        const codeField = node("textarea", "work-entry work-miniapp-code");
+        codeField.placeholder = t("hub.miniappCodeHint");
+        codeField.setAttribute("aria-label", t("hub.miniappCodeHint"));
+        codeField.spellcheck = false;
+        codeField.autocapitalize = "none";
+        codeField.rows = 8;
+        codeField.value = miniappHtml;
+        codeField.dataset.miniappCode = "true";
+        codeField.dataset.miniappField = "html";
+        codeField.disabled = miniappsBusy;
+        codeField.addEventListener("input", () => { miniappHtml = codeField.value; });
+        codeAreaToFocus = codeField;
+
+        const saveRunBtn = button("work-primary", t("hub.miniappSaveRun"),
+          once(() => void saveAndRunMiniapp()), "ok");
+        saveRunBtn.dataset.miniappAction = "saveRun";
+        saveRunBtn.disabled = miniappsBusy;
+
+        const form = node("div", "work-hub-form", slugField, nameField, descField, codeField, saveRunBtn);
+        form.dataset.miniappForm = "true";
+        nodes.push(form);
+      }
+
+      panel.replaceChildren(...nodes);
+      if (miniappFocusCode && codeAreaToFocus) {
+        miniappFocusCode = false;
+        codeAreaToFocus.focus();
+      }
     }
 
     let emailShowPass = false;
@@ -2171,82 +2953,12 @@ self.phoneAssistant = function phoneAssistant(context) {
       panel.replaceChildren(...nodes);
     }
 
-    function renderAppsTab() {
-      const nodes = [];
-      if (!device) {
-        nodes.push(empty(t("assistant.appOnly")));
-        panel.replaceChildren(...nodes);
-        return;
-      }
-      const pasteImgBtn = button("work-choice", t("assistant.pasteImage"), once(async () => {
-        if (appsBusy) return;
-        appsBusy = true;
-        appsStatus = null;
-        renderPanel();
-        await pasteClipboardImage((msg, isErr) => {
-          if (!sameHub(seq)) return;
-          appsStatus = { text: msg, error: isErr };
-        });
-        if (!sameHub(seq)) return;
-        appsBusy = false;
-        renderPanel();
-      }), "photo");
-      pasteImgBtn.dataset.hubAction = "pasteImage";
-      pasteImgBtn.disabled = appsBusy;
-      nodes.push(pasteImgBtn);
-
-      if (binding?.direct && binding?.automation === true && !isPairedIde()) {
-        const pasteTextBtn = button("work-choice", t("apps.pasteText"), once(async () => {
-          if (appsBusy) return;
-          appsBusy = true;
-          appsStatus = null;
-          renderPanel();
-          let res;
-          try {
-            res = await request(endpoint, { action: "pasteAppText", key: hubKey() });
-          } catch {
-            res = { status: 0, value: null };
-          }
-          if (!sameHub(seq)) return;
-          appsBusy = false;
-          if (res.status === 200 && typeof res.value?.text === "string" && res.value.text.trim()) {
-            const out = insertDraftText(res.value.text);
-            if (!out.ok) appsStatus = { text: out.error, error: true };
-            else return;
-          } else if (res.status === 204 || res.value?.empty === true || res.value?.text === "") {
-            appsStatus = { text: t("apps.emptyResult"), error: false };
-          } else {
-            appsStatus = { text: t("apps.error"), error: true };
-          }
-          renderPanel();
-        }), "edit");
-        pasteTextBtn.dataset.hubAction = "pasteText";
-        pasteTextBtn.disabled = appsBusy;
-        nodes.push(pasteTextBtn);
-      }
-
-      if (appPlatform()) {
-        const appsBtn = button("work-choice", t("apps.connect"), () => openAppSheet(), "work");
-        appsBtn.dataset.hubAction = "openApps";
-        appsBtn.disabled = appsBusy;
-        nodes.push(appsBtn);
-      }
-
-      if (appsStatus) {
-        const statusEl = node("p", "work-sub", appsStatus.text);
-        statusEl.setAttribute("role", "status");
-        statusEl.dataset.hubAppsStatus = "true";
-        if (appsStatus.error) statusEl.dataset.error = "true";
-        nodes.push(statusEl);
-      }
-      panel.replaceChildren(...nodes);
-    }
-
     function renderPanel() {
       if (!isHubLive() && dialog) return;
       panel.dataset.hubPanel = activeTab;
-      if (activeTab === "email") renderEmailTab();
-      else if (activeTab === "apps") renderAppsTab();
+      if (activeTab === "skills") renderSkillsTab();
+      else if (activeTab === "miniapps") renderMiniappsTab();
+      else if (activeTab === "email") renderEmailTab();
       else renderMcpTab();
     }
 
@@ -4710,6 +5422,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     osPermissionsPanel: device ? osPermissionsPanel : null,
     openOsPermissions,
     openConnectionsHub,
+    openToolsHub: openConnectionsHub,
     onResume,
     isAutomated: () => automated(),
   };
