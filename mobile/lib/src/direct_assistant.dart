@@ -989,17 +989,6 @@ class DirectAssistantService extends ChangeNotifier {
   /// closed, and no tool runs then.
   bool Function() pageOpen = () => true;
 
-  /// One allowed request to the paired PC; status 0 when none answered or
-  /// no PC is paired.
-  Future<Reply> Function(String method, String path, Map<String, dynamic>? body)? pc;
-
-  /// Whether a PC is paired now: its tools exist only then.
-  bool Function() pcPaired = () => false;
-
-  /// True only while this pairing has a current full grant. It is never
-  /// saved as a local choice, and cannot widen an older custom policy.
-  bool Function() mobileAccess = () => false;
-
   Map<DirectProvider, OAuthCredential> _credentials = {};
   late String _scope;
   late String _key;
@@ -1054,11 +1043,10 @@ class DirectAssistantService extends ChangeNotifier {
   /// What decides the tools of this conversation now.
   ToolSession get tools => ToolSession(
     platform: _phone.platform,
-    pcPaired: pc != null && pcPaired(),
     mailConnected: _mail?.connected ?? false,
     memory: _memory != null,
     enabled: _book.tools,
-    automation: _book.automation ?? (_book.tools.isEmpty && mobileAccess() ? true : null),
+    automation: _book.automation,
   );
 
   Future<void> load() async {
@@ -1289,7 +1277,7 @@ class DirectAssistantService extends ChangeNotifier {
     _book.tools.clear();
     if (!on) {
       _picked = null;
-      if (_pending != null) _cancel(persist: false);
+      if (_pending != null || _queue.isNotEmpty || _tool != null) _cancel(persist: false);
     }
     // Apply a withdrawal immediately and report a failed save. No
     // credential, keychain error or permission state leaks to a new chat.
@@ -1361,7 +1349,8 @@ class DirectAssistantService extends ChangeNotifier {
   }
 
   /// The words a conversation begins with, fixed at its first message: the
-  /// assistant's name then, and how to use the tools then on.
+  /// assistant's name then, and phone tool rules without promising tools
+  /// before explicit consent.
   String _frozenSystem() {
     final now = _clock();
     final name = _book.name;
@@ -1369,13 +1358,31 @@ class DirectAssistantService extends ChangeNotifier {
     return [
       "You are the person's assistant inside ZeroIDE Mobile, on their phone. Answer in the language they write in.",
       if (name.isNotEmpty) 'The person named you "$name"; use that name when you introduce yourself.',
-      'Keep replies short and plain: they may be read aloud. You can use the phone through tools; use one only when it helps.',
+      'Keep replies short and plain: they may be read aloud.',
+      if (offered.isNotEmpty)
+        'Use only the phone tools provided in this request, and only when they help; if no phone tools are provided, '
+            'phone access is off and you cannot access phone data or actions — tell the person they can allow phone access on this phone.'
+      else
+        "Phone access requires the person's permission on this phone. Use phone tools only if they are provided in this request; "
+            'when no phone tools are provided, do not claim to access phone data or actions and tell the person they can allow phone access on this phone.',
       if (offered.containsAll(const {'contact_pick', 'phone_dial'}))
         'To phone someone, first call contact_pick so the person chooses the contact, then phone_dial with the number '
             'it returned; the person confirms on screen.',
       'Local time when this conversation began: ${now.toIso8601String()} '
           '(UTC offset ${now.timeZoneOffset.inMinutes} minutes).',
     ].join(' ');
+  }
+
+  /// Keeps a conversation's frozen system prompt byte-for-byte while its grant
+  /// holds, and clarifies when a prompt frozen earlier predates a revocation
+  /// or older wording.
+  String _systemFor(List<ToolSpec> offered) {
+    final frozen = _thread.system ??= _frozenSystem();
+    if (offered.isNotEmpty) return frozen;
+    final staleToolHint = frozen.contains('You can use the phone through tools') || frozen.contains('contact_pick');
+    return staleToolHint
+        ? '$frozen Phone access is currently off on this phone; no phone tools are available in this request.'
+        : frozen;
   }
 
   /// The page picks the model or effort of the conversation in use, from
@@ -1546,12 +1553,13 @@ class DirectAssistantService extends ChangeNotifier {
     if (credential == null) throw const LlmError(0, 'signed-out');
     final abort = _abort = StreamAbort();
     if (run != _run) abort.cancel();
+    final offered = tools.offered();
     try {
       return await _client.complete(
         credential: credential,
-        system: _thread.system ??= _frozenSystem(),
+        system: _systemFor(offered),
         turns: List.of(_history),
-        tools: tools.offered(),
+        tools: offered,
         onText: (text) {
           if (run != _run) return;
           _live += text;
@@ -1659,6 +1667,10 @@ class DirectAssistantService extends ChangeNotifier {
       }
       if (run != _run) return;
       _tool = null;
+      if (card != null && spec != null && (!tools.isOn(spec) || !tools.isAvailable(spec))) {
+        refusal = ToolAuthorizationError(spec.wire).message;
+        card = null;
+      }
       if (refusal != null || spec == null) {
         _queue.removeAt(0);
         _results.add(ToolResult(call, refusal ?? '', error: true));
@@ -1708,15 +1720,6 @@ class DirectAssistantService extends ChangeNotifier {
         : ToolResult(call, output.text, photo: output.photo);
   }
 
-  /// A v4 UUID, as the PC checks a request id.
-  String _uuid() {
-    final bytes = [for (var i = 0; i < 16; i++) _random.nextInt(256)];
-    bytes[6] = (bytes[6] & 0x0f) | 0x40;
-    bytes[8] = (bytes[8] & 0x3f) | 0x80;
-    final hex = [for (final byte in bytes) byte.toRadixString(16).padLeft(2, '0')].join();
-    return '${hex.substring(0, 8)}-${hex.substring(8, 12)}-${hex.substring(12, 16)}-${hex.substring(16, 20)}-${hex.substring(20)}';
-  }
-
   @override
   void dispose() {
     _stopRun();
@@ -1724,8 +1727,8 @@ class DirectAssistantService extends ChangeNotifier {
   }
 }
 
-/// What one run's tools reach: the service's page, stores and PC, and the
-/// run it belongs to, so a busy phone is retried only while it lasts.
+/// What one run's tools reach: the service's page and stores, and the run it
+/// belongs to, so a busy phone is retried only while it lasts.
 class _Runtime implements ToolRuntime {
   _Runtime(this._service, this._run);
 
@@ -1763,17 +1766,6 @@ class _Runtime implements ToolRuntime {
   SafeHttp get web => _service._web;
 
   @override
-  Future<Reply> pc(String method, String path, Map<String, dynamic>? body) async {
-    final send = _service.pc;
-    if (send == null || !_service.pcPaired()) return (status: 0, value: null);
-    try {
-      return await send(method, path, body);
-    } catch (_) {
-      return (status: 0, value: null);
-    }
-  }
-
-  @override
   DateTime now() => _service._clock();
 
   @override
@@ -1781,7 +1773,4 @@ class _Runtime implements ToolRuntime {
 
   @override
   set picked(({String? name, String number})? value) => _service._picked = value;
-
-  @override
-  String requestId() => _service._uuid();
 }

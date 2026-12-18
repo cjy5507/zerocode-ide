@@ -53,6 +53,7 @@ self.phoneAssistant = function phoneAssistant(context) {
   let mic;
   let talk;
   let optionsPill;
+  let accessBanner;
   let cursor = 0;
   let timer;
   let callTimer;
@@ -144,7 +145,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     pause(true);
     dismissToast?.();
     visible = false;
-    root = log = sticky = note = caption = editor = send = mic = talk = callView = optionsPill = title = null;
+    root = log = sticky = note = caption = editor = send = mic = talk = callView = optionsPill = accessBanner = title = null;
   }
 
   function clear() {
@@ -190,7 +191,10 @@ self.phoneAssistant = function phoneAssistant(context) {
       const accessChanged = next.automation !== binding?.automation;
       binding = next;
       if (visible && refreshPicker) render();
-      if (visible && accessChanged && !turns.length && chosen()) draw();
+      if (visible && accessChanged && chosen()) {
+        paintAccess();
+        if (!turns.length) draw();
+      }
       if (moved && visible) void read();
     }
     if (visible) {
@@ -358,8 +362,12 @@ self.phoneAssistant = function phoneAssistant(context) {
     header.append(heading());
     if (pick && !binding.direct) header.append(pick);
     header.append(...threading);
-    if (!standalone || agent) header.append(button("work-icon", t(controls[0]), controls[1], "settings", true));
+    if (agent || (!standalone && !binding?.direct)) {
+      header.append(button("work-icon", t(controls[0]), controls[1], "settings", true));
+    }
     root.append(header);
+    accessBanner = node("div", "");
+    accessBanner.hidden = true;
     callView = node("section", "work-call");
     callView.hidden = true;
     log = node("div", "work-log");
@@ -370,12 +378,13 @@ self.phoneAssistant = function phoneAssistant(context) {
     note.setAttribute("role", "status");
     caption = node("p", "work-caption");
     caption.hidden = true;
-    root.append(callView, node("div", "work-log-wrap", log, sticky.down), caption, note);
+    root.append(accessBanner, callView, node("div", "work-log-wrap", log, sticky.down), caption, note);
     if (!chosen()) {
       editor = send = mic = talk = null;
       const available = !!binding?.providers?.length;
-      const explanation = binding ? t(available ? "assistant.separate" : "assistant.none")
-        : context.accessHint("assistant.grant");
+      const explanation = binding
+        ? t(available ? "assistant.separate" : binding.direct ? "assistant.phoneNone" : "assistant.none")
+        : device ? t("assistant.phoneNone") : context.accessHint("assistant.grant");
       // Offer each account directly and keep sign-in local to the phone.
       log.append(node("div", "work-greeting", voiceMark(),
         node("h3", "", t("assistant.pick")), empty(explanation)),
@@ -422,7 +431,67 @@ self.phoneAssistant = function phoneAssistant(context) {
     root.append(attachment, modelRow, compose);
     paintPhoto();
     paintCall();
+    paintAccess();
     draw();
+    paintInput();
+  }
+
+  function paintAccess() {
+    if (!accessBanner) return;
+    if (!device || !binding?.direct || !chosen() || binding.automation === true) {
+      accessBanner.hidden = true;
+      accessBanner.replaceChildren();
+      return;
+    }
+    accessBanner.hidden = false;
+    if (binding.automation === false) {
+      const allow = button("work-info", t("device.allowBanner"), access, "settings");
+      allow.dataset.access = "off";
+      accessBanner.replaceChildren(allow);
+      return;
+    }
+    const allow = button("work-primary", t("device.allow"), once(() => applyAccess(true, [allow, later])), "ok");
+    const later = button("work-choice", t("device.notNow"), once(() => applyAccess(false, [allow, later])));
+    const box = node("section", "work-call",
+      node("p", "", node("strong", "", t("device.grantTitle"))),
+      node("p", "work-sub", t("device.grantBody")),
+      node("div", "work-line work-ask-actions", allow, later));
+    box.dataset.access = "prompt";
+    accessBanner.replaceChildren(box);
+  }
+
+  async function applyAccess(on, buttons) {
+    if (!binding || buttons.some((one) => one.disabled)) return;
+    const start = generation;
+    haptic?.();
+    for (const one of buttons) {
+      one.disabled = true;
+      one.setAttribute("aria-busy", "true");
+    }
+    const key = binding.key;
+    const answer = await request(endpoint, { action: "setAutomation", key, on });
+    for (const one of buttons) {
+      one.disabled = false;
+      one.removeAttribute("aria-busy");
+    }
+    if (start !== generation || !binding) return;
+    const value = answer.value;
+    if (answer.status !== 200 || value?.key !== key || key !== binding.key ||
+        value.automation !== on || !Array.isArray(value.tools)) {
+      say("device.changeFailed");
+      void refresh();
+      return;
+    }
+    binding.automation = on;
+    binding.tools = value.tools;
+    paintAccess();
+    if (value.saved === false) say("device.unsaved");
+    if (!on) {
+      stopAudio(true);
+      if (photo) removePhoto();
+      if (card) void read();
+    }
+    if (!turns.length) draw();
     paintInput();
   }
 
@@ -491,6 +560,7 @@ self.phoneAssistant = function phoneAssistant(context) {
       binding.tools = value.tools;
       saved = value.saved !== false;
       details.replaceChildren(toolList(details.firstChild?.open));
+      paintAccess();
     } else quick = on;
     toggle.setAttribute("aria-checked", String(on));
     status.textContent = saved ? policy() : t("device.unsaved");
@@ -539,7 +609,7 @@ self.phoneAssistant = function phoneAssistant(context) {
         rows.push(forget);
       }
     }
-    if (!standalone) rows.push(button("work-choice", t("work.permissions"), permissions, "settings"));
+    if (!standalone && !binding.direct) rows.push(button("work-choice", t("work.permissions"), permissions, "settings"));
     sheet(t("device.settings"), ...rows);
   }
 
@@ -893,7 +963,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     } else {
       failure = value?.error === "photo-unsupported" ? "assistant.photoUnsupported"
         : value?.error === "photo-invalid" ? "assistant.noPhoto"
-        : value?.error === "assistant-unavailable" ? "assistant.unavailable"
+        : value?.error === "assistant-unavailable" ? (binding?.direct ? "assistant.phoneUnavailable" : "assistant.unavailable")
         : value?.error === "assistant-busy" ? "assistant.busy"
           : value?.error === "real-device-in-use" ? "instruct.busy" : "assistant.unknown";
       // A heard request that did not go stays on screen to send again.
@@ -954,7 +1024,9 @@ self.phoneAssistant = function phoneAssistant(context) {
       if (page.status === "asking" && !ask) failure = "assistant.blocked";
       else if (["failed", "ended"].includes(page.status)) {
         const known = ["auth", "rate", "network"];
-        failure = binding.direct && known.includes(page.failure) ? `assistant.${page.failure}` : "assistant.unavailable";
+        failure = binding.direct
+          ? (known.includes(page.failure) ? `assistant.${page.failure}` : "assistant.phoneUnavailable")
+          : "assistant.unavailable";
       }
       else if (page.skipped) failure = "work.skipped";
       else if (failure === "assistant.unknown") failure = "";
