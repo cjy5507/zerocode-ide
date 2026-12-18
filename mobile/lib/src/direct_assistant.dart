@@ -350,7 +350,6 @@ class DirectLlmClient {
       request.add(utf8.encode(jsonEncode(body)));
       final response = await request.close().timeout(idle);
       if (response.statusCode != 200) {
-        await response.drain<void>().catchError((Object _) {});
         throw LlmError(response.statusCode, 'http');
       }
       await for (final data in sseData(response).timeout(idle)) {

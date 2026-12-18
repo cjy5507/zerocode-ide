@@ -949,5 +949,42 @@ void main() {
       await service.listModels(DirectProvider.ollama);
       expect(service.modelChoices(service.credentials[DirectProvider.ollama]!), ['fresh-b1', 'fresh-b2']);
     });
+
+    test('fails promptly on non-200 streaming chat response whose body never ends', () async {
+      final server = await _MockServer.startHttp((request, _) async {
+        request.response
+          ..statusCode = HttpStatus.badGateway
+          ..bufferOutput = false
+          ..write('upstream stalled');
+        await request.response.flush();
+        // Intentionally leave the response open until server teardown.
+      });
+      addTearDown(server.close);
+
+      final client = DirectLlmClient();
+      await expectLater(
+        client
+            .complete(
+              credential: OAuthCredential(
+                provider: DirectProvider.ollama,
+                accessToken: '',
+                baseUrl: server.baseUrl,
+                model: 'llama3.2:latest',
+              ),
+              system: 'sys',
+              turns: const [ChatTurn.user('hello')],
+              tools: const [],
+              onText: (_) {},
+              abort: StreamAbort(),
+            )
+            .timeout(const Duration(seconds: 1)),
+        throwsA(
+          isA<LlmError>()
+              .having((e) => e.status, 'status', HttpStatus.badGateway)
+              .having((e) => e.reason, 'reason', 'http'),
+        ),
+      );
+      expect(server.seen.single.path, '/v1/chat/completions');
+    });
   });
 }
