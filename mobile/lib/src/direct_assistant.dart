@@ -419,12 +419,14 @@ class DirectLlmClient {
     return rung != null && rung != 'tiered' ? rung : level;
   }
 
-  static Map<String, String> _geminiHeaders(OAuthCredential credential) => {
-    if (credential.isOAuth)
-      'authorization': 'Bearer ${credential.accessToken}'
-    else
-      'x-goog-api-key': credential.accessToken,
-  };
+  static Map<String, String> _geminiHeaders(OAuthCredential credential) {
+    if (!credential.isOAuth) return {'x-goog-api-key': credential.accessToken};
+    final project = (credential.project ?? googleProjectId).trim();
+    return {
+      'authorization': 'Bearer ${credential.accessToken}',
+      if (credential.isNativeGoogle && project.isNotEmpty) 'x-goog-user-project': project,
+    };
+  }
 
   /// Anthropic's `GET /v1/models`: the models that take an effort, as this
   /// road always sends one, each with the levels its `capabilities` support.
@@ -1062,6 +1064,7 @@ class DirectAssistantService extends ChangeNotifier {
   );
 
   Future<void> load() async {
+    await flows.resolveGoogleConfigured();
     try {
       _credentials = await _store.load();
     } catch (_) {
@@ -1081,17 +1084,25 @@ class DirectAssistantService extends ChangeNotifier {
     if (threads != null) unawaited(threads.save(_book));
   }
 
+  final _authEpoch = <DirectProvider, int>{};
+
+  int _bumpAuthEpoch(DirectProvider provider) => _authEpoch[provider] = (_authEpoch[provider] ?? 0) + 1;
+
   Future<void> connect(OAuthCredential credential) async {
+    final epoch = _bumpAuthEpoch(credential.provider);
     // Another sign-in may see another list.
     if (_credentials[credential.provider]?.accessToken != credential.accessToken) _listed.remove(roadOf(credential));
     await _store.save(credential);
+    if ((_authEpoch[credential.provider] ?? 0) != epoch) return;
     _credentials = {..._credentials, credential.provider: credential};
     notifyListeners();
   }
 
   Future<void> disconnect(DirectProvider provider) async {
+    final epoch = _bumpAuthEpoch(provider);
     final credential = _credentials[provider];
     await _store.remove(provider);
+    if ((_authEpoch[provider] ?? 0) != epoch) return;
     _credentials = {..._credentials}..remove(provider);
     if (_agent == provider) select(null);
     if (credential != null) unawaited(flows.revoke(credential));
@@ -1533,15 +1544,24 @@ class DirectAssistantService extends ChangeNotifier {
   }
 
   Future<OAuthCredential?> _usable(DirectProvider provider, {bool force = false}) async {
+    final epoch = _authEpoch[provider] ?? 0;
     final credential = _credentials[provider];
     if (credential == null) return null;
-    if (credential.refreshToken == null || (!force && !credential.expiresSoon(_now))) return credential;
+    if (!credential.canRefresh || (!force && !credential.expiresSoon(_now))) return credential;
     final fresh = await _gate.refresh(credential, flows.refresh);
-    await connect(fresh);
+    if ((_authEpoch[provider] ?? 0) != epoch) return null;
+    final current = _credentials[provider];
+    if (identical(current, fresh)) return fresh;
+    if (!identical(current, credential)) return null;
+    await _store.save(fresh);
+    if ((_authEpoch[provider] ?? 0) != epoch) return null;
+    _credentials = {..._credentials, provider: fresh};
+    notifyListeners();
     return fresh;
   }
 
   Future<LlmReply> _ask(int run, DirectProvider provider, {bool refreshed = false}) async {
+    final epoch = _authEpoch[provider] ?? 0;
     final credential = await _usable(provider, force: refreshed);
     if (credential == null) throw const LlmError(0, 'signed-out');
     final abort = _abort = StreamAbort();
@@ -1561,7 +1581,12 @@ class DirectAssistantService extends ChangeNotifier {
       );
     } on LlmError catch (error) {
       // An access token the provider refused is refreshed once.
-      if (error.status == 401 && !refreshed && credential.refreshToken != null && _live.isEmpty) {
+      if (error.status == 401 &&
+          !refreshed &&
+          credential.canRefresh &&
+          (_authEpoch[provider] ?? 0) == epoch &&
+          identical(_credentials[provider], credential) &&
+          _live.isEmpty) {
         return _ask(run, provider, refreshed: true);
       }
       rethrow;

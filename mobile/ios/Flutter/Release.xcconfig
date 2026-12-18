@@ -1,4 +1,9 @@
 #include? "Pods/Target Support Files/Pods-Runner/Pods-Runner.release.xcconfig"
 #include "Generated.xcconfig"
-// The signing team lives in Signing.xcconfig, which git ignores (mobile/README.md).
+// Default placeholder so Info.plist URL scheme stays valid when Signing.xcconfig
+// omits it; set ZEROCODE_GOOGLE_IOS_CLIENT_PREFIX in Signing.xcconfig to enable
+// native Google Sign-In on iOS.
+ZEROCODE_GOOGLE_IOS_CLIENT_PREFIX = unconfigured
+// The signing team (and optional Google iOS client prefix) lives in
+// Signing.xcconfig, which git ignores (mobile/README.md).
 #include? "Signing.xcconfig"
