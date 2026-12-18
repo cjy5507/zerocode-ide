@@ -2419,3 +2419,271 @@ fn only_what_the_runner_is_sent_as_input_marks_the_phones() {
     assert_eq!(tapped.unwrap_err().code, PHONE_NOT_ALLOWED);
     assert_eq!(inputs, 0, "no consent");
 }
+
+#[derive(Debug, Default)]
+struct CountingSecretStore {
+    inner: MemorySecretStore,
+    standings: AtomicUsize,
+    reads: AtomicUsize,
+    writes: AtomicUsize,
+    deletes: AtomicUsize,
+}
+
+impl CountingSecretStore {
+    fn reset_counts(&self) {
+        self.standings.store(0, Ordering::SeqCst);
+        self.reads.store(0, Ordering::SeqCst);
+        self.writes.store(0, Ordering::SeqCst);
+        self.deletes.store(0, Ordering::SeqCst);
+    }
+}
+
+impl SecretStore for CountingSecretStore {
+    fn protection(&self) -> zerocode_shell_state::credential_store::SecretProtection {
+        self.inner.protection()
+    }
+
+    fn standing(&self, account: &str) -> crate::credential_store::SecretStanding {
+        self.standings.fetch_add(1, Ordering::SeqCst);
+        self.inner.standing(account)
+    }
+
+    fn read(&self, account: &str) -> zerocode_shell_state::credential_store::SecretResult<Vec<u8>> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        self.inner.read(account)
+    }
+
+    fn write(
+        &self,
+        account: &str,
+        secret: &[u8],
+    ) -> zerocode_shell_state::credential_store::SecretResult<()> {
+        self.writes.fetch_add(1, Ordering::SeqCst);
+        self.inner.write(account, secret)
+    }
+
+    fn delete(&self, account: &str) -> zerocode_shell_state::credential_store::SecretResult<()> {
+        self.deletes.fetch_add(1, Ordering::SeqCst);
+        self.inner.delete(account)
+    }
+}
+
+/// Denied, unavailable, empty or invalid seal reads must never mint, overwrite,
+/// delete or discard saved per-device grants; once explicit reauthorization
+/// restores read access, the existing sentinels remain valid.
+#[test]
+fn failed_or_invalid_seal_reads_never_mint_or_discard_grants() {
+    use crate::credential_store::{SecretOperation, SecretStoreErrorKind};
+
+    let store = Arc::new(CountingSecretStore::default());
+    let seal = Seal::with_store(Arc::clone(&store) as Arc<dyn SecretStore>);
+    let mut document = crate::settings_runtime::SettingsDocument::default();
+    seal.allow(&mut document, "TEAM", "phone-a")
+        .expect("initial allow");
+    document.emulator_real_phone_unattended = seal
+        .sealed(Said::Unattended, "TEAM", ALL_PHONES)
+        .expect("initial unattended");
+    let saved_consent = document.emulator_real_phone_consent.clone();
+    let saved_unattended = document.emulator_real_phone_unattended.clone();
+    let original_key = store.inner.secret(SEAL_ACCOUNT).expect("stored key");
+
+    for (label, setup_failure) in [
+        (
+            "access denied",
+            Box::new(|s: &CountingSecretStore| {
+                s.inner
+                    .fail(SecretOperation::Read, SecretStoreErrorKind::AccessDenied);
+            }) as Box<dyn Fn(&CountingSecretStore)>,
+        ),
+        (
+            "unavailable",
+            Box::new(|s: &CountingSecretStore| {
+                s.inner
+                    .fail(SecretOperation::Read, SecretStoreErrorKind::Unavailable);
+            }),
+        ),
+        (
+            "invalid utf-8",
+            Box::new(|s: &CountingSecretStore| {
+                s.inner.allow(SecretOperation::Read);
+                s.inner.replace_reads_with(Some(vec![0xff, 0xfe]));
+            }),
+        ),
+        (
+            "empty secret",
+            Box::new(|s: &CountingSecretStore| {
+                s.inner.allow(SecretOperation::Read);
+                s.inner.replace_reads_with(Some(Vec::new()));
+            }),
+        ),
+    ] {
+        let cold = Seal::with_store(Arc::clone(&store) as Arc<dyn SecretStore>);
+        store.reset_counts();
+        setup_failure(&store);
+
+        assert!(!cold.allows(&document, "phone-a"), "{label}: fail closed");
+        assert!(
+            cold.allow(&mut document, "TEAM", "phone-b").is_err(),
+            "{label}: allow must fail closed"
+        );
+        assert!(
+            cold.sealed(Said::Unattended, "TEAM", ALL_PHONES).is_none(),
+            "{label}: sealed must fail closed"
+        );
+        assert_eq!(
+            store.writes.load(Ordering::SeqCst),
+            0,
+            "{label}: must never write/mint/overwrite"
+        );
+        assert_eq!(
+            store.deletes.load(Ordering::SeqCst),
+            0,
+            "{label}: must never delete"
+        );
+        assert_eq!(
+            store.inner.secret(SEAL_ACCOUNT).as_ref(),
+            Some(&original_key),
+            "{label}: original keychain key preserved"
+        );
+        assert_eq!(
+            document.emulator_real_phone_consent, saved_consent,
+            "{label}: saved consent preserved"
+        );
+        assert_eq!(
+            document.emulator_real_phone_unattended, saved_unattended,
+            "{label}: saved unattended preserved"
+        );
+    }
+
+    // Explicit reauthorization restores read access without replacing the key.
+    store.inner.allow(SecretOperation::Read);
+    store.inner.replace_reads_with(None);
+    let reauthorized = Seal::with_store(Arc::clone(&store) as Arc<dyn SecretStore>);
+    assert!(reauthorized.allows(&document, "phone-a"));
+    assert!(reauthorized.unattended(&document));
+    reauthorized
+        .allow(&mut document, "TEAM", "phone-b")
+        .expect("reauthorized allow");
+    assert!(reauthorized.allows(&document, "phone-b"));
+}
+
+/// Empty consent or empty unattended string must short-circuit without touching
+/// the Keychain.
+#[test]
+fn empty_unattended_or_empty_consent_avoids_keychain_reads() {
+    let store = Arc::new(CountingSecretStore::default());
+    let writer = Seal::with_store(Arc::clone(&store) as Arc<dyn SecretStore>);
+    let mut document = crate::settings_runtime::SettingsDocument::default();
+    writer
+        .allow(&mut document, "TEAM", "phone-a")
+        .expect("seeded consent");
+
+    let cold = Seal::with_store(Arc::clone(&store) as Arc<dyn SecretStore>);
+    store.reset_counts();
+    assert!(!cold.unattended(&document));
+    assert_eq!(
+        store.reads.load(Ordering::SeqCst),
+        0,
+        "empty unattended string must not trigger a seal read"
+    );
+    assert_eq!(store.writes.load(Ordering::SeqCst), 0);
+
+    let empty = crate::settings_runtime::SettingsDocument::default();
+    assert_eq!(cold.allowed_phones(&empty), 0);
+    assert!(!cold.unattended(&empty));
+    assert_eq!(store.reads.load(Ordering::SeqCst), 0);
+    assert_eq!(store.writes.load(Ordering::SeqCst), 0);
+}
+
+/// Passive device listing (iOS `wda::overlay_with` and Android
+/// `android::phone::overlay_with`) and background passive checks never trigger
+/// interactive Keychain reads or writes on a cold Seal, fail closed while
+/// preserving saved grants, and work silently from cache once an explicit
+/// action loads the key.
+#[test]
+fn passive_listing_never_reads_keychain_cold_and_uses_cache_after_explicit_read() {
+    use zerocode_core::agent_emulator::physical::{
+        ANDROID_PHONE_REASON, ANDROID_REASON, IPHONE_REASON, LinkState, PhysicalDevice,
+        REAL_PHONE_REASON,
+    };
+    use zerocode_core::computer_use::EmulatorPlatform;
+
+    let store = Arc::new(CountingSecretStore::default());
+    let writer = Seal::with_store(Arc::clone(&store) as Arc<dyn SecretStore>);
+    let mut document = crate::settings_runtime::SettingsDocument::default();
+    writer
+        .allow(&mut document, "TEAM", "phone-ios-1")
+        .expect("allow ios");
+    writer
+        .allow_android(&mut document, "phone-android-1")
+        .expect("allow android");
+    document.emulator_real_phone_unattended = writer
+        .sealed(Said::Unattended, "TEAM", ALL_PHONES)
+        .expect("seal unattended");
+    let saved_consent = document.emulator_real_phone_consent.clone();
+
+    let cold = Seal::with_store(Arc::clone(&store) as Arc<dyn SecretStore>);
+    store.reset_counts();
+
+    let mut ios_rows = vec![PhysicalDevice {
+        platform: EmulatorPlatform::Ios,
+        device: Some("phone-ios-1".to_string()),
+        setup: None,
+        name: "Synthetic iPhone".to_string(),
+        model: None,
+        state: LinkState::Connected,
+        drivable: false,
+        reason: IPHONE_REASON,
+    }];
+    let mut android_rows = vec![PhysicalDevice {
+        platform: EmulatorPlatform::Android,
+        device: Some("phone-android-1".to_string()),
+        setup: None,
+        name: "Synthetic Pixel".to_string(),
+        model: None,
+        state: LinkState::Connected,
+        drivable: false,
+        reason: ANDROID_REASON,
+    }];
+
+    overlay_with(&mut ios_rows, Some(&document), &cold, |_| true);
+    crate::emulator::android::phone::overlay_with(&mut android_rows, Some(&document), &cold);
+    assert!(!cold.allows_passive(&document, "phone-ios-1"));
+    assert!(!cold.allows_passive(&document, "phone-android-1"));
+    assert!(!cold.unattended_passive(&document));
+    assert!(!ios_rows[0].drivable);
+    assert!(!android_rows[0].drivable);
+    assert_eq!(store.reads.load(Ordering::SeqCst), 0);
+    assert_eq!(store.writes.load(Ordering::SeqCst), 0);
+    assert_eq!(store.standings.load(Ordering::SeqCst), 0);
+    assert_eq!(store.deletes.load(Ordering::SeqCst), 0);
+    assert_eq!(document.emulator_real_phone_consent, saved_consent);
+
+    // Explicit authorized read warms the in-memory seal cache.
+    assert!(cold.allows(&document, "phone-ios-1"));
+    store.reset_counts();
+
+    overlay_with(&mut ios_rows, Some(&document), &cold, |_| true);
+    crate::emulator::android::phone::overlay_with(&mut android_rows, Some(&document), &cold);
+    assert!(cold.allows_passive(&document, "phone-ios-1"));
+    assert!(cold.allows_passive(&document, "phone-android-1"));
+    assert!(cold.unattended_passive(&document));
+    assert!(ios_rows[0].drivable);
+    assert_eq!(ios_rows[0].reason, REAL_PHONE_REASON);
+    assert!(android_rows[0].drivable);
+    assert_eq!(android_rows[0].reason, ANDROID_PHONE_REASON);
+    assert_eq!(store.reads.load(Ordering::SeqCst), 0);
+    assert_eq!(store.writes.load(Ordering::SeqCst), 0);
+
+    // Revocation clears settings grants without touching Keychain writes/deletes.
+    withdraw(&mut document);
+    ios_rows[0].drivable = false;
+    android_rows[0].drivable = false;
+    overlay_with(&mut ios_rows, Some(&document), &cold, |_| true);
+    crate::emulator::android::phone::overlay_with(&mut android_rows, Some(&document), &cold);
+    assert!(!ios_rows[0].drivable);
+    assert!(!android_rows[0].drivable);
+    assert!(!cold.allows(&document, "phone-ios-1"));
+    assert_eq!(store.writes.load(Ordering::SeqCst), 0);
+    assert_eq!(store.deletes.load(Ordering::SeqCst), 0);
+}

@@ -1376,7 +1376,7 @@ impl Window for AppWindow {
                 matches!(
                     instruction::Target::parse(handle),
                     Some(instruction::Target::Device(_))
-                ) && seal.allows(&document, handle)
+                ) && seal.allows_passive(&document, handle)
             })
             .map(|handle| instruction::CuTarget::of(handle.as_str()))
             .collect()

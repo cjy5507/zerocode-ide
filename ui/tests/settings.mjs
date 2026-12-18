@@ -6719,6 +6719,73 @@ await test("진짜 폰 허락 스위치가 꺼져 있으면 켜는 곳을 한 �
   }
 });
 
+await test("진짜 폰 seal IPC는 부팅·팝아웃·숨은 설정에서 부르지 않고 Computer Use 화면을 열 때만 읽는다", async () => {
+  const mainPage = await context.newPage();
+  const popoutPage = await context.newPage();
+  const mainId = "real-phone-boot";
+  const popoutId = "real-phone-popout";
+  try {
+    backend.realPhoneSaid = { allowedPhones: 1, unattended: true };
+    if (PLATFORM_OVERRIDE) {
+      await addReportedPlatform(mainPage, PLATFORM_OVERRIDE);
+      await addReportedPlatform(popoutPage, PLATFORM_OVERRIDE);
+    }
+    await installTauri(mainPage, mainId);
+    await installTauri(popoutPage, popoutId);
+    attachFaultRecorder(mainPage, mainId);
+    attachFaultRecorder(popoutPage, popoutId);
+
+    await bootPage(mainPage, mainId);
+    assertEqual(backend.count(mainId, "emulator_real_phone_said"), 0, "boot must not ask emulator_real_phone_said while settings is closed");
+
+    const popoutFrom = backend.calls.length;
+    await popoutPage.goto(`${origin}/index.html?surface=popout`, { waitUntil: "domcontentloaded" });
+    await backend.waitForCall(popoutId, "boot_report", popoutFrom);
+    await renderSettled(popoutPage);
+    assertEqual(backend.count(popoutId, "emulator_real_phone_said"), 0, "popout boot must not ask emulator_real_phone_said");
+
+    await openSettings(mainPage, "general");
+    await backend.externalPatch({ "emulator.realPhoneConsent": { "phone-a": "seal" } });
+    await renderSettled(mainPage);
+    assertEqual(backend.count(mainId, "emulator_real_phone_said"), 0, "another settings pane must not ask emulator_real_phone_said");
+
+    await mainPage.evaluate(() => setSettingsOpen(false));
+    await backend.externalPatch({ "emulator.realPhoneUnattended": "seal" });
+    await renderSettled(mainPage);
+    assertEqual(backend.count(mainId, "emulator_real_phone_said"), 0, "closed settings patch must not ask emulator_real_phone_said");
+    assertEqual(backend.count(popoutId, "emulator_real_phone_said"), 0, "popout patch must not ask emulator_real_phone_said");
+
+    await openSettings(mainPage, "computer-use");
+    await mainPage.waitForFunction(
+      () => document.getElementById("real-phone-allowed")?.checked === true
+        && document.getElementById("real-phone-unattended")?.checked === true,
+      undefined,
+      { timeout: UI_TIMEOUT },
+    );
+    assert(backend.count(mainId, "emulator_real_phone_said") >= 1, "opening computer-use pane must paint real-phone state");
+
+    backend.realPhoneSaid = { allowedPhones: 1, unattended: false };
+    await backend.externalPatch({ "emulator.realPhoneUnattended": "" });
+    await mainPage.waitForFunction(
+      () => document.getElementById("real-phone-allowed")?.checked === true
+        && document.getElementById("real-phone-unattended")?.checked === false,
+      undefined,
+      { timeout: UI_TIMEOUT },
+    );
+
+    await mainPage.evaluate(() => setSettingsOpen(false));
+    const afterClose = backend.count(mainId, "emulator_real_phone_said");
+    await backend.externalPatch({ "emulator.realPhoneConsent": {} });
+    await renderSettled(mainPage);
+    assertEqual(backend.count(mainId, "emulator_real_phone_said"), afterClose, "closed settings after visit must not re-ask");
+  } finally {
+    backend.realPhoneSaid = null;
+    await backend.externalPatch({ "emulator.realPhoneConsent": {}, "emulator.realPhoneUnattended": "" });
+    await mainPage.close().catch(() => {});
+    await popoutPage.close().catch(() => {});
+  }
+});
+
 await test("Computer Use 공유 의무는 기본 꺼짐이며 저장과 다른 창의 변경을 따른다", async () => {
   assertEqual(backend.settings.computer_share_required, false);
   const peer = await context.newPage();

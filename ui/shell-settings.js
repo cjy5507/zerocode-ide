@@ -671,7 +671,11 @@ function applyWorkflowSettingsSnapshot(snapshot, first) {
       paintComputerConfirm();
     }
   }
-  if (hasSetting(snapshot, "emulator.realPhoneConsent") || hasSetting(snapshot, "emulator.realPhoneUnattended")) {
+  if (
+    !settingsView.hidden
+    && settingsPane === "computer-use"
+    && (hasSetting(snapshot, "emulator.realPhoneConsent") || hasSetting(snapshot, "emulator.realPhoneUnattended"))
+  ) {
     void paintRealPhone();
   }
   if (hasSetting(snapshot, "computer_live_reflex")) {
@@ -1209,6 +1213,7 @@ function showSettingsPane(pane) {
   // decision 4) and paint from the same settings answer the model pane reads.
   if (pane === "orchestration" && arriving) void refreshTypeSafe();
   if (pane === "computer-use" && arriving) {
+    void paintRealPhone();
     void refreshComputerUse();
     void refreshPhoneAwakeRows();
   }

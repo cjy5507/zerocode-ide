@@ -96,38 +96,55 @@ impl Seal {
         }
     }
 
+    fn cached_key(&self) -> Option<String> {
+        self.key
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
     fn key(&self, create: bool) -> Option<String> {
         let mut key = self
             .key
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if key.is_none() {
-            *key = self
-                .store
-                .read(SEAL_ACCOUNT)
-                .ok()
-                .map(|read| read.as_str().to_string());
-        }
-        if key.is_none() && create {
-            let fresh = uuid::Uuid::new_v4().to_string();
-            if self
-                .store
-                .write(SEAL_ACCOUNT, zeroize::Zeroizing::new(fresh.clone()))
-                .is_ok()
-            {
-                *key = Some(fresh);
+            match self.store.read(SEAL_ACCOUNT) {
+                Ok(read) => {
+                    *key = Some(read.as_str().to_string());
+                }
+                Err(crate::credential_store::VerifiedSecretError::Missing) if create => {
+                    let fresh = uuid::Uuid::new_v4().to_string();
+                    if self
+                        .store
+                        .write(SEAL_ACCOUNT, zeroize::Zeroizing::new(fresh.clone()))
+                        .is_ok()
+                    {
+                        *key = Some(fresh);
+                    }
+                }
+                Err(_) => {}
             }
         }
         key.clone()
     }
 
-    fn tag(&self, what: &str, team: &str, handle: &str, create: bool) -> Option<String> {
-        let key = self.key(create)?;
+    fn digest_tag(key: &str, what: &str, team: &str, handle: &str) -> String {
         let digest = Sha256::digest(format!("{key}\0{what}\0{team}\0{handle}").as_bytes());
-        Some(digest.iter().fold(String::new(), |mut hex, byte| {
+        digest.iter().fold(String::new(), |mut hex, byte| {
             hex.push_str(&format!("{byte:02x}"));
             hex
-        }))
+        })
+    }
+
+    fn tag(&self, what: &str, team: &str, handle: &str, create: bool) -> Option<String> {
+        let key = self.key(create)?;
+        Some(Self::digest_tag(&key, what, team, handle))
+    }
+
+    fn tag_passive(&self, what: &str, team: &str, handle: &str) -> Option<String> {
+        let key = self.cached_key()?;
+        Some(Self::digest_tag(&key, what, team, handle))
     }
 
     /// What is stored for the person's answer about one phone ([`ALL_PHONES`] for
@@ -143,6 +160,14 @@ impl Seal {
             && self.tag(what.word(), team, handle, false).as_deref() == Some(stored)
     }
 
+    /// Passive seal check that uses only an already-loaded in-memory key and
+    /// never triggers an interactive Keychain read.
+    pub(crate) fn holds_passive(&self, what: Said, team: &str, handle: &str, stored: &str) -> bool {
+        !stored.is_empty()
+            && !team.is_empty()
+            && self.tag_passive(what.word(), team, handle).as_deref() == Some(stored)
+    }
+
     /// Whether the person allowed this phone (검수 t-91811 P1-2): an answer is about
     /// the one phone the card named, never every phone of its team.
     pub(crate) fn allows(&self, document: &SettingsDocument, handle: &str) -> bool {
@@ -151,6 +176,17 @@ impl Seal {
             .get(handle)
             .is_some_and(|stored| {
                 self.holds(Said::Allowed, team_of(document, handle), handle, stored)
+            })
+    }
+
+    /// Passive check for startup/listing/background paths: succeeds only when
+    /// the Keychain seal key is already cached in memory and matches `document`.
+    pub(crate) fn allows_passive(&self, document: &SettingsDocument, handle: &str) -> bool {
+        document
+            .emulator_real_phone_consent
+            .get(handle)
+            .is_some_and(|stored| {
+                self.holds_passive(Said::Allowed, team_of(document, handle), handle, stored)
             })
     }
 
@@ -175,8 +211,24 @@ impl Seal {
 
     /// Whether unattended use stands: over at least one allowed phone.
     pub(crate) fn unattended(&self, document: &SettingsDocument) -> bool {
-        self.allowed_phones(document) > 0
+        !document.emulator_real_phone_unattended.is_empty()
+            && self.allowed_phones(document) > 0
             && self.holds(
+                Said::Unattended,
+                self.unattended_team(document),
+                ALL_PHONES,
+                &document.emulator_real_phone_unattended,
+            )
+    }
+
+    /// Passive unattended check using only an already-cached in-memory seal key.
+    pub(crate) fn unattended_passive(&self, document: &SettingsDocument) -> bool {
+        !document.emulator_real_phone_unattended.is_empty()
+            && document
+                .emulator_real_phone_consent
+                .keys()
+                .any(|handle| self.allows_passive(document, handle))
+            && self.holds_passive(
                 Said::Unattended,
                 self.unattended_team(document),
                 ALL_PHONES,
@@ -272,7 +324,7 @@ pub(crate) fn seal() -> &'static Seal {
     })
 }
 
-fn document() -> Option<SettingsDocument> {
+pub(super) fn document() -> Option<SettingsDocument> {
     let app = super::WINDOW.get()?;
     Some(
         crate::settings_runtime::load_settings_resilient(app.state::<crate::AppState>().settings())
@@ -293,8 +345,16 @@ pub(crate) fn allowed_now(handle: &str) -> bool {
     document().is_some_and(|document| seal().allows(&document, handle))
 }
 
+fn allowed_passive_now(handle: &str) -> bool {
+    document().is_some_and(|document| seal().allows_passive(&document, handle))
+}
+
 fn unattended_now() -> bool {
     document().is_some_and(|document| seal().unattended(&document))
+}
+
+fn unattended_passive_now() -> bool {
+    document().is_some_and(|document| seal().unattended_passive(&document))
 }
 
 /// What the settings page paints (검수 t-91811 P3-5): what the seals say, not
@@ -523,7 +583,7 @@ fn phone(handle: &str) -> Result<Arc<Phone>, ProviderError> {
     let unattended_handle = handle.to_string();
     let life = Life::new(
         spawn,
-        Arc::new(move || unattended_now() && allowed_team(&unattended_handle).is_some()),
+        Arc::new(move || unattended_passive_now() && allowed_passive_now(&unattended_handle)),
         Duration::from_secs(IDLE_STOP_MINUTES * 60),
         RESTART_BACKOFF_SECS
             .iter()
@@ -1176,26 +1236,39 @@ fn setup_of(handle: &str) -> Option<Setup> {
 }
 
 /// `list`'s rows, told what stands: an iOS row is drivable once the person allowed
-/// the road and a build stands for this phone's id. Its one caller reads the
-/// real iPhones, which only macOS has.
+/// the road and a build stands for this phone's id. Passive listing uses only an
+/// already-cached seal key and never triggers an interactive Keychain read.
 #[cfg(target_os = "macos")]
 pub(super) fn overlay(rows: &mut [zerocode_core::agent_emulator::physical::PhysicalDevice]) {
-    use zerocode_core::agent_emulator::physical::{LinkState, REAL_PHONE_REASON};
     let document = document();
+    overlay_with(rows, document.as_ref(), seal(), |handle| {
+        phone_dir(handle).is_some_and(|dir| supply::xctestrun_in(&dir).is_some())
+    });
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(super) fn overlay_with(
+    rows: &mut [zerocode_core::agent_emulator::physical::PhysicalDevice],
+    document: Option<&SettingsDocument>,
+    seal: &Seal,
+    has_build: impl Fn(&str) -> bool,
+) {
+    use zerocode_core::agent_emulator::physical::{LinkState, REAL_PHONE_REASON};
     for row in rows {
         let Some(handle) = row.device.clone() else {
             continue;
         };
+        #[cfg(target_os = "macos")]
         match setup_of(&handle) {
             Some(Setup::Building) => row.setup = Some("building".to_string()),
             Some(Setup::Failed(why)) => row.setup = Some(why),
             None => {}
         }
-        let built = phone_dir(&handle).is_some_and(|dir| supply::xctestrun_in(&dir).is_some());
-        let allowed = document
-            .as_ref()
-            .is_some_and(|document| seal().allows(document, &handle));
-        if allowed && built && row.state == LinkState::Connected {
+        let built = has_build(&handle);
+        let allowed = built
+            && row.state == LinkState::Connected
+            && document.is_some_and(|document| seal.allows_passive(document, &handle));
+        if allowed {
             row.drivable = true;
             row.reason = REAL_PHONE_REASON;
         }
@@ -1717,7 +1790,7 @@ fn machine_items(handle: &str) -> Result<Vec<CheckItem>, ProviderError> {
             |left| format!("{left} days left"),
         ),
     ));
-    let unattended = unattended_now() && team.is_some();
+    let unattended = team.is_some() && unattended_now();
     items.push(CheckItem::new(
         "unattended",
         Some(unattended),
