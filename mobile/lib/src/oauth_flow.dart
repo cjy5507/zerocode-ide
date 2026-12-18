@@ -33,6 +33,7 @@ enum DirectProvider {
   openAiApi('direct:openai', 'OpenAI', 'gpt-6.2-sol'),
   anthropicApi('direct:anthropic', 'Claude', 'claude-opus-5-5'),
   ollama('direct:ollama', 'Ollama', ''),
+  homeServer('direct:home', 'Home server', ''),
   custom('direct:custom', 'Custom', '');
 
   const DirectProvider(this.id, this.label, this.defaultModel);
@@ -44,8 +45,10 @@ enum DirectProvider {
   /// Used until the person names another model in the connect sheet.
   final String defaultModel;
 
-  /// True for user-configured OpenAI-compatible servers (Ollama and custom).
-  bool get isModelServer => this == DirectProvider.ollama || this == DirectProvider.custom;
+  /// True for user-configured OpenAI-compatible servers (Ollama, home server,
+  /// and custom).
+  bool get isModelServer =>
+      this == DirectProvider.ollama || this == DirectProvider.homeServer || this == DirectProvider.custom;
 
   static DirectProvider? byId(Object? id) => values.where((one) => one.id == id).firstOrNull;
 }
@@ -1002,6 +1005,7 @@ class OAuthFlows {
     DirectProvider.openRouter ||
     DirectProvider.anthropicApi ||
     DirectProvider.ollama ||
+    DirectProvider.homeServer ||
     DirectProvider.custom => Future.error(const OAuthError('retired')),
   };
 

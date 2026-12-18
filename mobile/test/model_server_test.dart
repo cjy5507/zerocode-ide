@@ -246,11 +246,14 @@ void main() {
   });
 
   group('OAuthCredential and OAuthCredentialStore validation', () {
-    test('roundtrips valid Ollama and Custom credentials and preserves provider IDs', () async {
+    test('roundtrips valid Ollama, Home server, and Custom credentials independently with distinct IDs', () async {
       expect(DirectProvider.ollama.id, 'direct:ollama');
+      expect(DirectProvider.homeServer.id, 'direct:home');
       expect(DirectProvider.custom.id, 'direct:custom');
       expect(DirectProvider.byId('direct:ollama'), DirectProvider.ollama);
+      expect(DirectProvider.byId('direct:home'), DirectProvider.homeServer);
       expect(DirectProvider.byId('direct:custom'), DirectProvider.custom);
+      expect(DirectProvider.homeServer.isModelServer, isTrue);
 
       final vault = FakeVault();
       final store = OAuthCredentialStore(vault);
@@ -259,6 +262,12 @@ void main() {
         accessToken: '',
         baseUrl: 'http://192.168.1.10:11434/v1',
         model: 'llama3.2:latest',
+      );
+      const homeHttps = OAuthCredential(
+        provider: DirectProvider.homeServer,
+        accessToken: 'test-home-bearer-key',
+        baseUrl: 'https://home-ai.example.com/home/v1',
+        model: 'home-model-1',
       );
       const customHttps = OAuthCredential(
         provider: DirectProvider.custom,
@@ -269,18 +278,33 @@ void main() {
       const openRouter = OAuthCredential(provider: DirectProvider.openRouter, accessToken: 'test-or-key');
 
       await store.save(ollamaLocal);
+      await store.save(homeHttps);
       await store.save(customHttps);
       await store.save(openRouter);
 
       final loaded = await store.load();
-      expect(loaded.keys.toSet(), {DirectProvider.ollama, DirectProvider.custom, DirectProvider.openRouter});
+      expect(loaded.keys.toSet(), {
+        DirectProvider.ollama,
+        DirectProvider.homeServer,
+        DirectProvider.custom,
+        DirectProvider.openRouter,
+      });
       expect(loaded[DirectProvider.ollama]!.baseUrl, 'http://192.168.1.10:11434/v1');
       expect(loaded[DirectProvider.ollama]!.accessToken, '');
       expect(loaded[DirectProvider.ollama]!.model, 'llama3.2:latest');
+      expect(loaded[DirectProvider.homeServer]!.baseUrl, 'https://home-ai.example.com/home/v1');
+      expect(loaded[DirectProvider.homeServer]!.accessToken, 'test-home-bearer-key');
+      expect(loaded[DirectProvider.homeServer]!.model, 'home-model-1');
       expect(loaded[DirectProvider.custom]!.baseUrl, 'https://llm.example.com/openai/v1');
       expect(loaded[DirectProvider.custom]!.accessToken, 'test-custom-bearer-key');
       expect(loaded[DirectProvider.custom]!.model, 'qwen2.5-coder:32b');
       expect(loaded[DirectProvider.openRouter]!.baseUrl, isNull);
+
+      // Removing Home server keeps Ollama and Custom intact.
+      await store.remove(DirectProvider.homeServer);
+      final afterRemove = await store.load();
+      expect(afterRemove.keys.toSet(), {DirectProvider.ollama, DirectProvider.custom, DirectProvider.openRouter});
+      expect(afterRemove[DirectProvider.custom]!.accessToken, 'test-custom-bearer-key');
     });
 
     test('fails closed on invalid endpoints, keys over HTTP, missing model, and extra OAuth fields', () async {
@@ -307,6 +331,19 @@ void main() {
           accessToken: 'test-key-over-http',
           baseUrl: 'http://127.0.0.1:11434/v1',
           model: 'llama3.2',
+        ),
+        OAuthCredential(
+          provider: DirectProvider.homeServer,
+          accessToken: 'test-key-over-http',
+          baseUrl: 'http://192.168.1.50:8000/v1',
+          model: 'home-model',
+        ),
+        OAuthCredential(
+          provider: DirectProvider.homeServer,
+          accessToken: 'test-key',
+          baseUrl: 'https://home-ai.example.com/v1',
+          model: 'home-model',
+          refreshToken: 'rt-home',
         ),
         OAuthCredential(
           provider: DirectProvider.custom,
@@ -451,6 +488,12 @@ void main() {
           accessToken: '',
           baseUrl: 'http://127.0.0.1:11434/v1',
           model: 'llama3.2',
+        ),
+        OAuthCredential(
+          provider: DirectProvider.homeServer,
+          accessToken: 'test-home-key',
+          baseUrl: 'https://home-ai.example.com/v1',
+          model: 'home-model',
         ),
         OAuthCredential(
           provider: DirectProvider.custom,
@@ -985,6 +1028,131 @@ void main() {
         ),
       );
       expect(server.seen.single.path, '/v1/chat/completions');
+    });
+
+    test(
+      'Home server and Custom keep separate credentials, model caches, SSE routing, and HTTPS/HTTP safeguards',
+      () async {
+      final homeServer = await _MockServer.startHttp((request, _) async {
+        if (request.method == 'GET') {
+          request.response
+            ..statusCode = HttpStatus.ok
+            ..headers.contentType = ContentType.json
+            ..write('{"data":[{"id":"home-local-1"},{"id":"home-local-2"}]}');
+          await request.response.close();
+          return;
+        }
+        request.response.statusCode = HttpStatus.ok;
+        request.response.headers.contentType = ContentType('text', 'event-stream');
+        request.response.write('data: ${_sseDelta({'content': 'Hello from home.'}, 'stop')}\n\n');
+        request.response.write('data: [DONE]\n\n');
+        await request.response.close();
+      });
+      addTearDown(homeServer.close);
+
+      final customServer = await _MockServer.startHttps((request, _) async {
+        if (request.method == 'GET') {
+          request.response
+            ..statusCode = HttpStatus.ok
+            ..headers.contentType = ContentType.json
+            ..write('{"data":[{"id":"custom-cloud-1"}]}');
+          await request.response.close();
+          return;
+        }
+        request.response.statusCode = HttpStatus.ok;
+        request.response.headers.contentType = ContentType('text', 'event-stream');
+        request.response.write('data: ${_sseDelta({'content': 'Hello from custom.'}, 'stop')}\n\n');
+        request.response.write('data: [DONE]\n\n');
+        await request.response.close();
+      });
+      addTearDown(customServer.close);
+
+      await _withLocalTls(() async {
+        final vault = FakeVault();
+        final service = DirectAssistantService(store: OAuthCredentialStore(vault));
+        addTearDown(service.dispose);
+
+        await service.connect(
+          OAuthCredential(
+            provider: DirectProvider.custom,
+            accessToken: 'test-custom-secret-key',
+            baseUrl: '${customServer.origin}/custom/v1',
+            model: 'custom-cloud-1',
+          ),
+        );
+        await service.connect(
+          OAuthCredential(
+            provider: DirectProvider.homeServer,
+            accessToken: '',
+            baseUrl: '${homeServer.origin}/home/v1',
+            model: 'home-local-1',
+          ),
+        );
+
+        expect(
+          service.providers,
+          containsAll([
+            {'id': 'direct:home', 'name': 'Home server'},
+            {'id': 'direct:custom', 'name': 'Custom'},
+          ]),
+        );
+
+        // Select Home server: loopback discovery on custom base path + keyless SSE without Custom's bearer key.
+        expect(service.select(DirectProvider.homeServer.id).status, 200);
+        final homeOpts = await service.apply({'key': service.key, 'action': 'options'});
+        expect((homeOpts.value as Map)['models'], ['home-local-1', 'home-local-2']);
+        expect(homeServer.seen.single.path, '/home/v1/models');
+        expect(homeServer.seen.single.headers.containsKey('authorization'), isFalse);
+
+        expect((await service.apply({'key': service.key, 'action': 'send', 'text': 'hi home'})).status, 200);
+        for (var i = 0; i < 40; i++) {
+          final read = await service.apply({'key': service.key, 'action': 'read', 'after': 0, 'waitMs': 25});
+          if (((read.value as Map)['page'] as Map)['status'] == 'idle') break;
+        }
+        final homePost = homeServer.seen.where((r) => r.method == 'POST').single;
+        expect(homePost.path, '/home/v1/chat/completions');
+        expect(homePost.headers.containsKey('authorization'), isFalse, reason: 'custom key must never leak to home');
+        expect(customServer.seen, isEmpty);
+
+        // Switch to Custom: separate namespace/thread, sends Custom's key only to Custom's path.
+        expect(service.select(DirectProvider.custom.id).status, 200);
+        final customOpts = await service.apply({'key': service.key, 'action': 'options'});
+        expect((customOpts.value as Map)['models'], ['custom-cloud-1']);
+        expect((await service.apply({'key': service.key, 'action': 'send', 'text': 'hi custom'})).status, 200);
+        for (var i = 0; i < 40; i++) {
+          final read = await service.apply({'key': service.key, 'action': 'read', 'after': 0, 'waitMs': 25});
+          if (((read.value as Map)['page'] as Map)['status'] == 'idle') break;
+        }
+        final customPost = customServer.seen.where((r) => r.method == 'POST').single;
+        expect(customPost.path, '/custom/v1/chat/completions');
+        expect(customPost.headers['authorization'], 'Bearer test-custom-secret-key');
+        expect(customPost.body, isNot(contains('hi home')));
+
+        // Disconnecting Home server leaves active Custom agent and credential intact.
+        await service.disconnect(DirectProvider.homeServer);
+        expect(service.credentials.containsKey(DirectProvider.homeServer), isFalse);
+        expect(service.credentials[DirectProvider.custom]!.accessToken, 'test-custom-secret-key');
+        expect(service.agent, DirectProvider.custom.id);
+
+        // Private HTTP safeguard still rejects keyed Home server credentials at client layer.
+        final client = DirectLlmClient();
+        await expectLater(
+          client.complete(
+            credential: OAuthCredential(
+              provider: DirectProvider.homeServer,
+              accessToken: 'test-leaked-http-key',
+              baseUrl: homeServer.baseUrl,
+              model: 'home-local-1',
+            ),
+            system: 'sys',
+            turns: const [ChatTurn.user('hi')],
+            tools: const [],
+            onText: (_) {},
+            abort: StreamAbort(),
+          ),
+          throwsA(isA<LlmError>().having((e) => e.reason, 'reason', 'host')),
+        );
+      });
     });
   });
 }

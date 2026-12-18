@@ -121,4 +121,28 @@ void main() {
       expect(words('drawer.pcWork'), contains('Claude Code'), reason: language);
     }
   });
+
+  test(
+    'Home server helper covers Wi-Fi/VPN, HTTPS, keyless LAN HTTP, and localhost without assuming Ollama or 11434',
+    () {
+      expect(const Words('en')('direct.homeServerTitle'), 'Home server');
+      expect(const Words('ko')('direct.homeServerTitle'), '홈 서버');
+      expect(const Words('ko')('start.intro'), 'PC 없이 이 폰에서 쓸 비서를 선택하세요.');
+      for (final language in Words.languages) {
+        final words = Words(language);
+        final hint = words('server.hostHintHome');
+        final addressHint = words('server.addressHintHome');
+        expect(
+          hint,
+          allOf(contains('Wi-Fi'), contains('VPN'), contains('HTTPS'), contains('HTTP'), contains('localhost')),
+          reason: language,
+        );
+        expect(hint.toLowerCase(), isNot(contains('ollama')), reason: language);
+        expect(hint, isNot(contains('11434')), reason: language);
+        expect(addressHint.toLowerCase(), isNot(contains('ollama')), reason: language);
+        expect(addressHint, isNot(contains('11434')), reason: language);
+        expect(addressHint, contains('https://'), reason: language);
+      }
+    },
+  );
 }

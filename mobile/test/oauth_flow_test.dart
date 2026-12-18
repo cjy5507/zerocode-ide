@@ -781,6 +781,17 @@ void main() {
       flows.refresh(const OAuthCredential(provider: DirectProvider.anthropicApi, accessToken: 'sk-ant-key')),
       refused('retired'),
     );
+    await expectLater(
+      flows.refresh(
+        const OAuthCredential(
+          provider: DirectProvider.homeServer,
+          accessToken: 'test-home-key',
+          baseUrl: 'https://home-ai.example.com/v1',
+          model: 'home-model',
+        ),
+      ),
+      refused('retired'),
+    );
     expect(server.bodies, isEmpty);
   });
 

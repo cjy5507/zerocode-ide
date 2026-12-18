@@ -59,6 +59,7 @@ class _ModelServerSheetState extends State<ModelServerSheet> {
   int _checkSeq = 0;
 
   bool get _isOllama => widget.provider == DirectProvider.ollama;
+  bool get _isHomeServer => widget.provider == DirectProvider.homeServer;
   String? get _normalized => modelServerBase(_address.text, ollama: _isOllama);
   bool get _isPlainHttp => _normalized != null && Uri.tryParse(_normalized!)?.scheme == 'http';
   bool get _isHttps => _normalized != null && Uri.tryParse(_normalized!)?.scheme == 'https';
@@ -344,7 +345,11 @@ class _ModelServerSheetState extends State<ModelServerSheet> {
               Semantics(
                 header: true,
                 child: Text(
-                  _isOllama ? 'Ollama' : words('direct.customTitle'),
+                  switch (widget.provider) {
+                    DirectProvider.ollama => 'Ollama',
+                    DirectProvider.homeServer => words('direct.homeServerTitle'),
+                    _ => words('direct.customTitle'),
+                  },
                   style: const TextStyle(fontSize: 20, fontWeight: FontWeight.w600),
                 ),
               ),
@@ -368,7 +373,7 @@ class _ModelServerSheetState extends State<ModelServerSheet> {
                           const SizedBox(width: 10),
                           Expanded(
                             child: Text(
-                              words('server.hostHint'),
+                              _isHomeServer ? words('server.hostHintHome') : words('server.hostHint'),
                               key: const Key('server-host-hint'),
                               style: TextStyle(color: palette.mist, fontSize: 13, height: 1.45),
                             ),
@@ -407,7 +412,11 @@ class _ModelServerSheetState extends State<ModelServerSheet> {
                   enableSuggestions: false,
                   decoration: InputDecoration(
                     labelText: words('server.address'),
-                    hintText: _isOllama ? words('server.addressHintOllama') : words('server.addressHintCustom'),
+                    hintText: switch (widget.provider) {
+                      DirectProvider.ollama => words('server.addressHintOllama'),
+                      DirectProvider.homeServer => words('server.addressHintHome'),
+                      _ => words('server.addressHintCustom'),
+                    },
                     border: const OutlineInputBorder(),
                   ),
                 ),

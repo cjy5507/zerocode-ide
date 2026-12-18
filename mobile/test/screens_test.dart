@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/semantics.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -1457,9 +1458,14 @@ void main() {
     await rig.controller.start();
     await pumpApp(tester, rig, locale: const Locale('en'), size: const Size(360, 640));
 
-    // Compact More connections starts collapsed on welcome screen.
+    // Compact More connections starts collapsed on welcome screen and previews all three server options.
     expect(find.byKey(const Key('direct-more-connections')), findsOneWidget);
+    expect(
+      find.text('Ollama · ${words('direct.homeServerTitle')} · ${words('direct.customTitle')}'),
+      findsOneWidget,
+    );
     expect(find.byKey(const Key('direct-ollama')), findsNothing);
+    expect(find.byKey(const Key('direct-homeServer')), findsNothing);
     expect(find.byKey(const Key('direct-custom')), findsNothing);
 
     // Keyboard activation expands More connections cleanly.
@@ -1472,6 +1478,7 @@ void main() {
     await tester.sendKeyEvent(LogicalKeyboardKey.enter);
     await tester.pumpAndSettle();
     expect(find.byKey(const Key('direct-ollama')), findsOneWidget);
+    expect(find.byKey(const Key('direct-homeServer')), findsOneWidget);
     expect(find.byKey(const Key('direct-custom')), findsOneWidget);
 
     await tester.ensureVisible(find.byKey(const Key('direct-ollama')));
@@ -1869,6 +1876,165 @@ void main() {
       expect(calls, isEmpty);
     },
   );
+
+  testWidgets(
+    'Home server saves and reopens independently from Custom without leaking keys, enforces no-11434 HTTPS/LAN rules, '
+    'and disconnects without touching Custom or PC pairing',
+    (tester) async {
+      addTearDown(() => serverModelFetcher = modelServerModels);
+      final words = Words('en');
+      final calls = <(String, String)>[];
+      serverModelFetcher = (baseUrl, apiKey) async {
+        calls.add((baseUrl, apiKey));
+        return baseUrl.contains('home') ? ['home-llama'] : ['custom-model'];
+      };
+
+      final rig = Rig(direct: phoneAssistant);
+      await rig.controller.start();
+      // Keep a saved PC pairing record in the vault to confirm Home server actions never touch it.
+      rig.vault.data[PairingStore.key] = savedRecord();
+      final direct = rig.controller.direct!;
+      await direct.connect(
+        const OAuthCredential(
+          provider: DirectProvider.custom,
+          baseUrl: 'https://custom.example.com/openai/v1',
+          model: 'custom-model',
+          accessToken: 'sk-custom-only-secret-test',
+        ),
+      );
+      await pumpApp(tester, rig, locale: const Locale('en'));
+
+      // Saved Custom auto-expands More connections; Home server row is distinct and unconnected.
+      expect(find.byKey(const Key('direct-custom')), findsOneWidget);
+      expect(find.byKey(const Key('direct-homeServer')), findsOneWidget);
+      expect(find.textContaining('custom.example.com/openai/v1'), findsOneWidget);
+
+      await tester.ensureVisible(find.byKey(const Key('direct-homeServer')));
+      await tester.tap(find.byKey(const Key('direct-homeServer')));
+      await tester.pumpAndSettle();
+
+      // Home server sheet shows dedicated home helper and does not prefill Custom's address or secret.
+      expect(find.text(words('server.hostHintHome')), findsOneWidget);
+      expect(find.textContaining('sk-custom-only-secret-test'), findsNothing);
+      expect(tester.widget<TextField>(find.byKey(const Key('server-address'))).controller!.text, isEmpty);
+
+      // Bare private IP does NOT assume Ollama's port 11434 or cleartext HTTP.
+      await tester.enterText(find.byKey(const Key('server-address')), '192.168.1.50');
+      await tester.pump();
+      expect(find.byKey(const Key('server-http-card')), findsNothing);
+      await tester.ensureVisible(find.byKey(const Key('server-check')));
+      await tester.tap(find.byKey(const Key('server-check')));
+      await tester.pumpAndSettle();
+      expect(calls.last, ('https://192.168.1.50/v1', ''));
+
+      // Phone localhost is rejected.
+      calls.clear();
+      await tester.enterText(find.byKey(const Key('server-address')), 'http://localhost:8000/v1');
+      await tester.pump();
+      await tester.tap(find.byKey(const Key('server-check')));
+      await tester.pump();
+      expect(find.text(words('server.errorLocalhost')), findsOneWidget);
+      expect(calls, isEmpty);
+
+      // Save an HTTPS Home server with custom base path and its own bearer key.
+      await tester.enterText(find.byKey(const Key('server-address')), 'https://home-ai.example.com/home/v1');
+      await tester.enterText(find.byKey(const Key('server-key')), 'sk-home-only-secret-test');
+      await tester.pump();
+      await tester.ensureVisible(find.byKey(const Key('server-check')));
+      await tester.tap(find.byKey(const Key('server-check')));
+      await tester.pumpAndSettle();
+      expect(calls, [('https://home-ai.example.com/home/v1', 'sk-home-only-secret-test')]);
+      expect(find.byKey(const Key('server-model-home-llama')), findsOneWidget);
+      await tester.ensureVisible(find.byKey(const Key('server-model-home-llama')));
+      await tester.tap(find.byKey(const Key('server-model-home-llama')));
+      await tester.pump();
+
+      await tester.ensureVisible(find.byKey(const Key('server-save')));
+      await tester.tap(find.byKey(const Key('server-save')));
+      await tester.pumpAndSettle();
+
+      expect(direct.credentials[DirectProvider.homeServer]!.baseUrl, 'https://home-ai.example.com/home/v1');
+      expect(direct.credentials[DirectProvider.homeServer]!.accessToken, 'sk-home-only-secret-test');
+      expect(direct.credentials[DirectProvider.homeServer]!.model, 'home-llama');
+      expect(direct.credentials[DirectProvider.custom]!.baseUrl, 'https://custom.example.com/openai/v1');
+      expect(direct.credentials[DirectProvider.custom]!.accessToken, 'sk-custom-only-secret-test');
+      expect(direct.agent, DirectProvider.homeServer.id);
+
+      // Reopen accounts modal: both profiles are distinguishable with no visible secrets.
+      final bridge = pageBridge(tester);
+      bridge.receive('{"id":1,"method":"DEVICE","path":"accounts"}');
+      await tester.pumpAndSettle();
+      expect(find.text(words('direct.homeServerTitle')), findsOneWidget);
+      expect(find.text(words('direct.customTitle')), findsOneWidget);
+      expect(find.textContaining('home-ai.example.com/home/v1'), findsOneWidget);
+      expect(find.textContaining('custom.example.com/openai/v1'), findsOneWidget);
+      expect(find.textContaining('sk-home-only-secret-test'), findsNothing);
+      expect(find.textContaining('sk-custom-only-secret-test'), findsNothing);
+
+      // Reopen Home server sheet, verify saved-key check sends only Home's key, then disconnect Home server.
+      calls.clear();
+      await tester.ensureVisible(find.byKey(const Key('direct-homeServer')));
+      await tester.tap(find.byKey(const Key('direct-homeServer')));
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(find.byKey(const Key('server-check')));
+      await tester.tap(find.byKey(const Key('server-check')));
+      await tester.pumpAndSettle();
+      expect(calls, [('https://home-ai.example.com/home/v1', 'sk-home-only-secret-test')]);
+
+      await tester.ensureVisible(find.byKey(const Key('server-disconnect')));
+      await tester.tap(find.byKey(const Key('server-disconnect')));
+      await tester.pumpAndSettle();
+
+      expect(direct.credentials.containsKey(DirectProvider.homeServer), isFalse);
+      expect(direct.credentials[DirectProvider.custom]!.baseUrl, 'https://custom.example.com/openai/v1');
+      expect(direct.credentials[DirectProvider.custom]!.accessToken, 'sk-custom-only-secret-test');
+      expect(rig.vault.data[PairingStore.key], savedRecord(), reason: 'PC pairing stays untouched');
+    },
+  );
+
+  testWidgets('provider rows expose button semantics with combined title and subtitle across primary and server rows', (
+    tester,
+  ) async {
+    final semantics = tester.ensureSemantics();
+    try {
+      final words = Words('en');
+      final rig = Rig(direct: phoneAssistant);
+      await rig.controller.start();
+      await pumpApp(tester, rig, locale: const Locale('en'));
+
+      void expectProviderButton(Key key, String title, String subtitle) {
+        final node = tester.getSemantics(find.byKey(key));
+        final data = node.getSemanticsData();
+        expect(data.flagsCollection.isButton, isTrue, reason: '$key should be a button');
+        expect(data.hasAction(SemanticsAction.tap), isTrue, reason: '$key should be tappable');
+        expect(data.label, allOf(contains(title), contains(subtitle)), reason: '$key label combines title and subtitle');
+        expect(node.childrenCount, 0, reason: '$key should expose one accessible node');
+      }
+
+      expectProviderButton(
+        const Key('direct-googleGemini'),
+        'Gemini (Google)',
+        words('direct.via.googleGeminiUnconfigured'),
+      );
+      expectProviderButton(const Key('direct-openAiApi'), 'OpenAI (Codex)', words('direct.via.openAiApi'));
+      expectProviderButton(const Key('direct-anthropicApi'), 'Claude', words('direct.via.anthropicApi'));
+      expectProviderButton(const Key('direct-openRouter'), 'OpenRouter', words('direct.via.openRouter'));
+
+      await tester.ensureVisible(find.byKey(const Key('direct-more-connections')));
+      await tester.tap(find.byKey(const Key('direct-more-connections')));
+      await tester.pumpAndSettle();
+
+      expectProviderButton(const Key('direct-ollama'), 'Ollama', words('direct.via.ollama'));
+      expectProviderButton(
+        const Key('direct-homeServer'),
+        words('direct.homeServerTitle'),
+        words('direct.via.homeServer'),
+      );
+      expectProviderButton(const Key('direct-custom'), words('direct.customTitle'), words('direct.via.custom'));
+    } finally {
+      semantics.dispose();
+    }
+  });
 }
 
 /// Configurable Google native sign-in, OpenRouter OAuth, and ChatGPT sign-in for widget tests.
