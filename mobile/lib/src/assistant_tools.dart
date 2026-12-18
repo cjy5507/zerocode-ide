@@ -145,6 +145,10 @@ abstract interface class ToolRuntime {
   /// The contact the person just picked, the only number a dial may use.
   ({String? name, String number})? get picked;
   set picked(({String? name, String number})? value);
+
+  /// Whether this tool run is still authorized on the same active page and
+  /// grant epoch.
+  bool get allowed;
 }
 
 typedef ToolRun = Future<ToolOutput> Function(Map<String, dynamic> args, ToolRuntime rt, ToolCard? card);
@@ -455,7 +459,7 @@ Future<ToolOutput> _dial(Map<String, dynamic> args, ToolRuntime rt, ToolCard? _)
 /// app answers.
 Future<ToolOutput> _launch(Map<String, dynamic> _, ToolRuntime rt, ToolCard? card) async {
   final launch = card!.data! as AppLaunch;
-  final opened = await launch.open(rt.phone.launch);
+  final opened = await launch.open(rt.phone.launch, allow: () => rt.allowed);
   if (opened == null) throw const ToolUnavailableError('Nothing on the phone could open it.');
   return say(opened == launch.app ? 'Opened it for the person.' : 'The app is not installed: opened its website instead.');
 }
