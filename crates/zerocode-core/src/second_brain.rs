@@ -195,7 +195,7 @@ pub const GUIDE_END: &str = "<!-- zerocode:second-brain:end -->";
 /// The block itself — one wording, interpolated with this machine's vault.
 ///
 /// Short on purpose: it sits in front of every prompt in every project, so it
-/// says where the vault is, what to do before answering, what to leave behind,
+/// says where the vault is, when to search it, what to leave behind,
 /// what never to touch, and where the long version lives.
 #[must_use]
 pub fn guide_block(vault: &Path) -> String {
@@ -207,7 +207,7 @@ pub fn guide_block(vault: &Path) -> String {
          이 기계의 세컨드 브레인 볼트는 `{path}`입니다 (판 환경 변수 `{VAULT_ENV}`).\n\
          어느 프로젝트에서 일하든 같은 볼트를 바라봅니다.\n\
          \n\
-         - 답하기 전에 `zo vault search <찾을 말>`로 볼트를 찾고, 나온 페이지를 열어 근거로 씁니다. `{WIKI_INDEX_FILE}`는 통째로 읽지 않습니다.\n\
+         - 볼트에 남은 지식(지난 결정, 사람의 선호, 프로젝트 기록)이 답을 바꿀 수 있으면 `zo vault search <찾을 말>`로 찾고, 나온 페이지를 열어 근거로 씁니다. `{WIKI_INDEX_FILE}`는 통째로 읽지 않습니다.\n\
          - 계속 쓸 지식을 배웠으면 `{WIKI_DIR}/`에 한 개념짜리 원자적 페이지로 남기고, 관련 페이지와 `[[링크]]`로 잇고, `{WIKI_LOG_FILE}`에 한 줄 적습니다.\n\
          - `{RAW_DIR}/`의 원본은 수정하거나 삭제하지 않습니다.\n\
          - 실제 관계는 frontmatter 키로 적습니다 — `related`, `implements`, `depends_on`, `supersedes`, `contradicts`.\n\

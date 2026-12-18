@@ -70,8 +70,8 @@ A fixture reads better this way anyway — it says "this is a shape", not "this
 is my laptop".
 
 `just pii-check` is the gate. It is the first recipe `verify` names, so it
-refuses before anything compiles, and everything it knows is the `RULES` table
-at the top of `tools/release/pii-scan.py` (`--table` prints it). A new
+refuses before anything compiles, and everything it knows is the table in
+`tools/release/pii-rules.json` (`tools/release/pii-scan.py --table` prints it). A new
 exception is an entry in that row's `allow`, or — for a single site that cannot
 be rewritten — a `pii-scan: allow <category> — <why>` comment where it stands.
 Run it before you commit; do not silence it to get a commit through.
@@ -95,15 +95,14 @@ when the lane needs it; replace the file atomically (git checkout or temp + rena
 # Windows is a build target, not a hope
 
 `cfg(windows)` / `cfg(not(unix))` code compiles nowhere on this Mac unless
-someone cross-compiles it. Both `just verify` recipes (root and `zo-ide/`) now
+someone cross-compiles it. Both `just verify` recipes (root and `zo-ide/`)
 end with `win-check-if-available` (cargo-xwin + brew llvm; a loud SKIPPED
 where they are missing, or on a cold Windows target — exit code 0, and not a
 check). When a change touches a platform gate, a Tauri window API, or a
 process/pty/fs call, run `just win-check` in the workspace you touched before
 pushing (`just pre-handin` runs it as its `win` stage for a branch that changed
-Rust) — 2026-09-10 found seven product compile errors
-(macOS-only Tauri APIs, a stub signature, a Rust-2024 extern block) and three
-unix-only tests that the billing-blocked Windows CI leg had hidden for days.
+Rust): macOS-only Tauri APIs, stub signatures, Rust-2024 extern blocks and
+unix-only tests are the breaks it catches.
 The root `win-check` also lints (`cargo xwin clippy … -D warnings`, the Windows
 leg's own gate), so an item only macOS code uses carries the cfg of its users
 — `target_os = "macos"`, or `any(…, test)` when a cross-platform test reads it

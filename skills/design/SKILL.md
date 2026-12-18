@@ -25,8 +25,8 @@ included. Reference tokens by role. If a value you need has no token, that
 is a design decision to surface, not a literal to inline. The palette itself
 is guarded by `the_palette_is_the_geist_language_the_person_passed`.
 
-**The language is Geist** (2026-10-21, the person passed task-board draft B,
-t-67607): a black floor, ten neutral greys, 1px edges drawn as a shadow ring
+**The language is Geist**, the one the person chose: a black floor, ten
+neutral greys, 1px edges drawn as a shadow ring
 (`--shadow-border`, `--shadow-border-small`), radius 6 for a control or card
 and 12 for what floats, and Geist's named type styles
 (`--type-heading-24`, `--type-label-14`, `--type-label-13`, `--type-copy-13`,
@@ -36,7 +36,7 @@ except a badge that names Geist's own 200 ground.
 
 ## Artifact creation surfaces
 
-The September 12 brief asks for expressive artifact design inspired by Hermes.
+Artifact design here is expressive, inspired by Hermes.
 The studio and artifact previews may use purposeful color, layered material,
 and larger display type. Define those decisions in `ui/tokens.css`, derive
 colors from the current theme, and retain clear controls and reduced motion.
@@ -45,7 +45,7 @@ creation surfaces. Hosted artifacts follow `artifact-design`.
 
 ## The connected workbench
 
-The same brief extends that expression to the knowledge graph, the task board
+That expression extends to the knowledge graph, the task board
 (and its relation graph) and the workspace board — four maps of one bench.
 The rules that keep it one system:
 
@@ -120,8 +120,8 @@ The rules that keep it one system:
 - Keyboard focus is always visible: 2px `--ink-chalk` outline, never a lane
   hue.
 - The layout survives any resolution — 320px to 3840px wide, 320px tall,
-  split panes and UI zoom (the user's 2026-09-12 requirement, replacing the
-  old 720px floor). Side panels fold and toolbars wrap; a destination is
+  split panes and UI zoom (the person's requirement; there is no 720px
+  floor). Side panels fold and toolbars wrap; a destination is
   folded, never `display:none`-erased, and no fixed minimum hides an action.
   A surface measures its own width (container query or tier class), never
   the window's.
