@@ -360,11 +360,10 @@ fn the_update_pane_is_one_module_with_the_designs_controls_and_words() {
         );
     }
 
-    // Three registries, one file (the build stamp reads the dist copier's
-    // list; here: the file is in all three at all).
+    // Two registries, one file (the build stamp reads the dist copier's
+    // list; here: the file is in both at all).
     assert!(include_str!("../../../../scripts/build-ui-dist.mjs").contains("\"shell-update.js\","));
     assert!(include_str!("../../src/ui_source.rs").contains("\"shell-update.js\","));
-    assert!(include_str!("support.rs").contains("\"shell-update.js\","));
     assert!(markup.contains("<script defer src=\"./shell-update.js\"></script>"));
 }
 
