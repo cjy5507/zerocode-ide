@@ -350,7 +350,9 @@ class DirectLlmClient {
       request.headers.contentType = ContentType.json;
       request.headers.set(HttpHeaders.acceptHeader, 'text/event-stream');
       headers.forEach(request.headers.set);
-      request.add(utf8.encode(jsonEncode(body)));
+      final bytes = utf8.encode(jsonEncode(body));
+      if (credential.provider.isModelServer) request.contentLength = bytes.length;
+      request.add(bytes);
       final response = await request.close().timeout(idle);
       if (response.statusCode != 200) {
         throw LlmError(response.statusCode, 'http');

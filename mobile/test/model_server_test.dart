@@ -1104,7 +1104,8 @@ void main() {
         expect(homeServer.seen.single.path, '/home/v1/models');
         expect(homeServer.seen.single.headers.containsKey('authorization'), isFalse);
 
-        expect((await service.apply({'key': service.key, 'action': 'send', 'text': 'hi home'})).status, 200);
+        const homePrompt = '안녕 홈 서버';
+        expect((await service.apply({'key': service.key, 'action': 'send', 'text': homePrompt})).status, 200);
         for (var i = 0; i < 40; i++) {
           final read = await service.apply({'key': service.key, 'action': 'read', 'after': 0, 'waitMs': 25});
           if (((read.value as Map)['page'] as Map)['status'] == 'idle') break;
@@ -1112,6 +1113,9 @@ void main() {
         final homePost = homeServer.seen.where((r) => r.method == 'POST').single;
         expect(homePost.path, '/home/v1/chat/completions');
         expect(homePost.headers.containsKey('authorization'), isFalse, reason: 'custom key must never leak to home');
+        expect(homePost.headers['content-length'], utf8.encode(homePost.body).length.toString());
+        expect(homePost.headers.containsKey('transfer-encoding'), isFalse);
+        expect(homePost.body, contains(homePrompt));
         expect(customServer.seen, isEmpty);
 
         // Switch to Custom: separate namespace/thread, sends Custom's key only to Custom's path.
@@ -1126,7 +1130,9 @@ void main() {
         final customPost = customServer.seen.where((r) => r.method == 'POST').single;
         expect(customPost.path, '/custom/v1/chat/completions');
         expect(customPost.headers['authorization'], 'Bearer test-custom-secret-key');
-        expect(customPost.body, isNot(contains('hi home')));
+        expect(customPost.headers['content-length'], utf8.encode(customPost.body).length.toString());
+        expect(customPost.headers.containsKey('transfer-encoding'), isFalse);
+        expect(customPost.body, isNot(contains(homePrompt)));
 
         // Disconnecting Home server leaves active Custom agent and credential intact.
         await service.disconnect(DirectProvider.homeServer);
