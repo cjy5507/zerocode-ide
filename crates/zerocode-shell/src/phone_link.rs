@@ -18,6 +18,8 @@ mod app_tailnet;
 mod assistant;
 mod book;
 mod instruction;
+#[cfg(target_os = "macos")]
+mod keychain;
 mod review;
 mod road;
 mod server;
@@ -36,7 +38,7 @@ use serde::Serialize;
 use tauri::{AppHandle, Manager as _};
 use zerocode_core::notify::Ring;
 use zerocode_shell_state::AppState;
-use zerocode_shell_state::credential_store::VerifiedSecretStore;
+use zerocode_shell_state::credential_store::{VerifiedSecretError, VerifiedSecretStore};
 use zeroize::Zeroizing;
 
 use crate::ShellStateExt as _;
@@ -47,6 +49,26 @@ use view::{Gate, Notice, RawPane, Verdict};
 
 const CREDENTIAL_SERVICE: &str = "dev.zerocode.shell.phone-link";
 const VAPID_ACCOUNT: &str = "vapid-p256";
+
+/// Only an explicit start or pairing may create a push key. Neither an
+/// unreadable key nor an invalid one is evidence that the key is missing.
+fn vapid_key(secrets: &VerifiedSecretStore, create: bool) -> Option<p256::SecretKey> {
+    match secrets.read(VAPID_ACCOUNT) {
+        Ok(text) => p256::SecretKey::from_slice(&web_push::decode(&text)?).ok(),
+        Err(VerifiedSecretError::Missing) if create => {
+            let key = web_push::random_secret_key()?;
+            let text = Zeroizing::new(web_push::encode(key.to_bytes().as_slice()));
+            secrets.write(VAPID_ACCOUNT, text).ok()?;
+            Some(key)
+        }
+        Err(_) => None,
+    }
+}
+
+fn resume_push(book: &Book) -> bool {
+    book.enabled && !book.devices.is_empty()
+}
+
 /// How often an enabled link re-reads the Serve configuration, so Funnel, a
 /// second road to the listener or a hook-bridge mapping turned on behind its
 /// back closes the listener and takes the window's mapping down.
@@ -348,6 +370,13 @@ pub(crate) fn boot(app: &AppHandle, local_data_root: &std::path::Path) {
     if made.is_ok() && resume_app {
         let window: Arc<dyn Window> = Arc::new(AppWindow { app: app.clone() });
         std::thread::spawn(move || {
+            #[cfg(target_os = "macos")]
+            if !app::keychain_ready() {
+                eprintln!(
+                    "zerocode-shell: phone link paused. Turn it on in Settings to authorize Keychain access for this build."
+                );
+                return;
+            }
             let _ = app_start(window, false);
         });
     }
@@ -694,7 +723,17 @@ impl Link {
         };
         // The keychain and the pane's look need no lock.
         if outcome.is_ok() {
-            self.load_vapid(true);
+            if asked {
+                self.load_vapid(true);
+            } else if resume_push(&self.book()) {
+                #[cfg(target_os = "macos")]
+                let resume = keychain::may_resume(&[VAPID_ACCOUNT]);
+                #[cfg(not(target_os = "macos"))]
+                let resume = true;
+                if resume {
+                    self.load_vapid(false);
+                }
+            }
             let look = self.look();
             self.remember(look);
         }
@@ -1025,27 +1064,15 @@ impl Link {
             return;
         }
         let secrets = VerifiedSecretStore::new(CREDENTIAL_SERVICE);
-        let read = secrets
-            .read(VAPID_ACCOUNT)
-            .ok()
-            .and_then(|text| web_push::decode(&text))
-            .and_then(|bytes| p256::SecretKey::from_slice(&bytes).ok());
-        let key = match read {
-            Some(key) => Some(key),
-            None if create => web_push::random_secret_key().filter(|key| {
-                let text = Zeroizing::new(web_push::encode(key.to_bytes().as_slice()));
-                secrets.write(VAPID_ACCOUNT, text).is_ok()
-            }),
-            None => None,
+        let Some(key) = vapid_key(&secrets, create) else {
+            return;
         };
-        let public = key
-            .as_ref()
-            .map(|key| web_push::encode(&web_push::public_bytes(&key.public_key())));
+        let public = web_push::encode(&web_push::public_bytes(&key.public_key()));
         if let Ok(mut held) = self.vapid.lock() {
-            *held = key;
+            *held = Some(key);
         }
         if let Ok(mut held) = self.core.vapid_public.lock() {
-            *held = public;
+            *held = Some(public);
         }
     }
 
@@ -2019,6 +2046,10 @@ pub(crate) async fn phone_link_new_code() -> Result<PairingCode, String> {
             .status()
             .url
             .ok_or_else(|| "phone link is not on".to_string())?;
+        if let Active::Tailscale(link) = &active {
+            // An unpaired restart deliberately left Web Push unloaded.
+            link.load_vapid(true);
+        }
         let now = crate::usage_runtime::epoch_ms_now();
         let (code, expires_ms) = active
             .core()
@@ -2273,6 +2304,40 @@ mod tests {
     use std::sync::Mutex;
 
     const HOST: &str = "host.example.test";
+
+    #[test]
+    fn push_needs_a_pair_at_boot_and_never_replaces_an_unreadable_key() {
+        use zerocode_shell_state::credential_store::{
+            MemorySecretStore, SecretOperation, SecretStore, SecretStoreErrorKind,
+        };
+        let mut book = Book {
+            enabled: true,
+            ..Book::default()
+        };
+        assert!(!super::resume_push(&book));
+        book.pair("Phone", "fixture-token", "d-phone".into(), 1_000);
+        assert!(super::resume_push(&book));
+        book.enabled = false;
+        assert!(!super::resume_push(&book));
+
+        let memory = std::sync::Arc::new(MemorySecretStore::default());
+        let secrets = super::VerifiedSecretStore::with_store(memory.clone());
+        assert!(super::vapid_key(&secrets, false).is_none());
+        assert!(memory.secret(super::VAPID_ACCOUNT).is_none());
+        memory.write(super::VAPID_ACCOUNT, b"invalid").unwrap();
+        assert!(super::vapid_key(&secrets, true).is_none());
+        for kind in [
+            SecretStoreErrorKind::AccessDenied,
+            SecretStoreErrorKind::Unavailable,
+        ] {
+            memory.fail(SecretOperation::Read, kind);
+            assert!(super::vapid_key(&secrets, true).is_none());
+            assert_eq!(
+                memory.secret(super::VAPID_ACCOUNT),
+                Some(b"invalid".to_vec())
+            );
+        }
+    }
 
     /// A CLI that answers from fixtures and writes down what it was told to
     /// run.

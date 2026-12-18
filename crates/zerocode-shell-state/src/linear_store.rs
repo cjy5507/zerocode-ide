@@ -130,7 +130,11 @@ impl LinearStore {
     pub fn status(&self) -> StoreResult<LinearStoreStatus> {
         let _lock = store_lock()?;
         let connection = self.load_locked()?;
-        let credential = credential_standing(self.credentials.standing(CREDENTIAL_ACCOUNT));
+        let credential = if connection.is_some() {
+            credential_standing(self.credentials.standing(CREDENTIAL_ACCOUNT))
+        } else {
+            LinearCredentialStanding::Missing
+        };
         Ok(LinearStoreStatus {
             connected: connection.is_some() && credential == LinearCredentialStanding::Available,
             credential,
@@ -154,9 +158,9 @@ impl LinearStore {
             return Err(LinearStoreError::EmptyCredential);
         }
         let _lock = store_lock()?;
-        let previous = self.credentials.read(CREDENTIAL_ACCOUNT).ok();
-        self.credentials
-            .write(CREDENTIAL_ACCOUNT, Zeroizing::new(api_key.to_string()))
+        let previous = self
+            .credentials
+            .replace(CREDENTIAL_ACCOUNT, Zeroizing::new(api_key.to_string()))
             .map_err(LinearStoreError::Credential)?;
         if let Err(error) = self.write_locked(&connection) {
             match previous {
@@ -169,10 +173,9 @@ impl LinearStore {
             }
             return Err(error);
         }
-        let credential = credential_standing(self.credentials.standing(CREDENTIAL_ACCOUNT));
         Ok(LinearStoreStatus {
-            connected: credential == LinearCredentialStanding::Available,
-            credential,
+            connected: true,
+            credential: LinearCredentialStanding::Available,
             connection: Some(connection),
         })
     }
@@ -295,6 +298,22 @@ mod tests {
             }],
             active_team_id: Some("team-1".into()),
         }
+    }
+
+    #[test]
+    fn disconnected_status_skips_the_credential_store() {
+        use crate::credential_store::{MemorySecretStore, SecretOperation, SecretStoreErrorKind};
+        let root = tempfile::tempdir().unwrap();
+        let memory = std::sync::Arc::new(MemorySecretStore::default());
+        memory.fail(SecretOperation::Probe, SecretStoreErrorKind::AccessDenied);
+        let store = LinearStore {
+            root: root.path().to_owned(),
+            credentials: VerifiedSecretStore::with_store(memory),
+        };
+        assert_eq!(
+            store.status().unwrap().credential,
+            LinearCredentialStanding::Missing
+        );
     }
 
     #[test]

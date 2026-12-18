@@ -16,3 +16,23 @@ or `"local"`. Initial migration from ad-hoc may need `permissions --reset`.
 Use `ZEROCODE_SIGNING_KEYCHAIN` to select an isolated keychain for testing.
 
 Developer ID signing and notarization for distribution are outside this local signing flow.
+
+## Login Keychain after an update
+
+The local certificate keeps the designated requirement stable, not the login
+Keychain partition. Without an Apple Team ID, macOS can record “Always Allow”
+for one executable hash (`cdhash:`) per item. Rebuilding changes that hash.
+Adding a trusted application to the access list does not replace this check.
+
+Phone link checks partition metadata before automatic startup. If the build
+is not listed, the keychain is locked, or the metadata is unknown, turn the
+link on in Settings. Approve the existing items there. No re-pairing or
+deletion is needed for a signing change alone. A lock or a changed access
+list can still require approval. The metadata check does not grant access.
+
+For stable approval across releases, sign the installed app and its updates
+with the same Developer ID team and bundle identifier. Keep the designated
+requirement compatible. Items from local builds may need approval once for
+the new team. The Data Protection keychain is a separate store. Switching to
+it requires a provisioned access group and explicit, verified migration of
+the existing items. Do not treat a lookup in that store as proof of absence.

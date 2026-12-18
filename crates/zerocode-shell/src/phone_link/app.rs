@@ -37,7 +37,8 @@ use rustls::client::danger::ServerCertVerifier as _;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
 use serde::Serialize;
 use zerocode_shell_state::credential_store::{
-    SecretStanding, VerifiedSecretError, VerifiedSecretStore,
+    SecretStanding, SecretStoreError, SecretStoreErrorKind, VerifiedSecretError,
+    VerifiedSecretStore,
 };
 use zeroize::Zeroizing;
 
@@ -190,7 +191,17 @@ pub(super) fn home() -> Option<&'static Home> {
 /// Make the road's home for this run; whether its book asks for the road back.
 pub(super) fn boot(local_data_root: &Path) -> bool {
     let home = HOME.get_or_init(|| Home::new(local_data_root));
-    book::load(&home.path).enabled
+    should_resume(&book::load(&home.path))
+}
+
+fn should_resume(book: &book::Book) -> bool {
+    book.enabled && !book.devices.is_empty()
+}
+
+/// Check both items before requesting either password, off the UI thread.
+#[cfg(target_os = "macos")]
+pub(super) fn keychain_ready() -> bool {
+    super::keychain::may_resume(&[IDENTITY_ACCOUNT, SEAL_ACCOUNT])
 }
 
 /// The person's off, written down: the book stops asking for the road and
@@ -268,13 +279,22 @@ impl Home {
         core: &Core,
         change: impl Fn(&mut book::Book),
     ) -> Result<(), String> {
-        if core.try_save_change(change).is_ok() {
+        let Err(error) = core.try_save_change(change) else {
             return Ok(());
-        }
+        };
         if let Ok(mut book) = core.book.lock() {
             book.devices.clear();
         }
-        self.end_trust();
+        if error
+            .get_ref()
+            .is_some_and(|cause| cause.is::<SecretStoreError>())
+        {
+            // The running seal already requires reapproval after a crash.
+            // Remove the book, but never delete secrets after a refused read.
+            let _ = std::fs::remove_file(&self.path);
+        } else {
+            self.end_trust();
+        }
         Err(UNSAVED.to_string())
     }
 
@@ -441,8 +461,8 @@ impl Identity {
 
 /// The leaf to serve, and whether it was just made. A restart serves the
 /// kept leaf while it is valid and never makes one: the phones know only
-/// that one. A person's start makes a new leaf when none is kept, when the
-/// kept one is broken or has less than [`RENEW_AHEAD`] left — but never
+/// that one. A person's start makes a new leaf when none is kept or the
+/// kept one has less than [`RENEW_AHEAD`] left — but never
 /// when the store cannot be read now, for it may hold the leaf the phones
 /// know.
 fn identity(home: &Home, asked: bool) -> Result<(Identity, bool), &'static str> {
@@ -451,15 +471,12 @@ fn identity(home: &Home, asked: bool) -> Result<(Identity, bool), &'static str> 
     let wanted = if asked { now + RENEW_AHEAD } else { now };
     match secrets.read(IDENTITY_ACCOUNT) {
         Ok(text) => {
-            if let Some(kept) = Identity::decode(&text).filter(|kept| kept.serves_at(wanted)) {
+            let kept = Identity::decode(&text).ok_or(road::CERTIFICATE)?;
+            if kept.serves_at(wanted) {
                 return Ok((kept, false));
             }
         }
-        Err(
-            VerifiedSecretError::Missing
-            | VerifiedSecretError::Empty
-            | VerifiedSecretError::InvalidEncoding,
-        ) => {}
+        Err(VerifiedSecretError::Missing) => {}
         Err(_) => return Err(road::CERTIFICATE),
     }
     if !asked {
@@ -508,11 +525,7 @@ impl Seal {
     fn read(home: &Home, leaf: &str) -> Result<Self, &'static str> {
         let held = match (home.secrets)().read(SEAL_ACCOUNT) {
             Ok(text) => Some(String::from(text.as_str())),
-            Err(
-                VerifiedSecretError::Missing
-                | VerifiedSecretError::Empty
-                | VerifiedSecretError::InvalidEncoding,
-            ) => None,
+            Err(VerifiedSecretError::Missing) => None,
             Err(_) => return Err(road::CERTIFICATE),
         };
         Ok(Self {
@@ -559,30 +572,23 @@ impl Seal {
     }
 
     /// Seal `book` before it is written, unless the store holds its seal
-    /// already. A seal that cannot be written leaves the store, so no copy
-    /// of the book from before this change matches; when even that fails the
-    /// leaf leaves, and no restart serves the road until the person turns it
-    /// on again.
+    /// already. Refusing access clears the in-memory seal, so a clean exit
+    /// cannot endorse an uncommitted change. Leave both native items alone.
     pub(super) fn commit(&self, book: &book::Book) -> std::io::Result<()> {
         let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
         let digest = self.digest(book, false);
         if digest.is_some() && *held == digest {
             return Ok(());
         }
-        let secrets = (self.secrets)();
-        if let Some(digest) = digest
-            && secrets
-                .write(SEAL_ACCOUNT, Zeroizing::new(digest.clone()))
-                .is_ok()
-        {
-            *held = Some(digest);
-            return Ok(());
-        }
         *held = None;
-        if secrets.delete(SEAL_ACCOUNT).is_err() {
-            let _ = secrets.delete(IDENTITY_ACCOUNT);
-        }
-        Err(std::io::Error::other("the phone app book's seal"))
+        let digest = digest.ok_or_else(|| std::io::Error::other("the phone app book's seal"))?;
+        (self.secrets)()
+            .write(SEAL_ACCOUNT, Zeroizing::new(digest.clone()))
+            .map_err(|_| {
+                std::io::Error::other(SecretStoreError::new(SecretStoreErrorKind::Unavailable))
+            })?;
+        *held = Some(digest);
+        Ok(())
     }
 
     /// The window closes the road on `book`: the seal its road wrote for
@@ -905,7 +911,7 @@ pub(super) fn open(
         return Err(road::ADDRESS);
     }
     let mut book = book::load(&home.path);
-    if !asked && !book.enabled {
+    if !asked && !should_resume(&book) {
         return Err(road::CANCELLED);
     }
     let (identity, fresh) = identity(home, asked)?;
@@ -1778,6 +1784,67 @@ mod tests {
         let window: Arc<dyn Window> = Arc::new(Pc::default());
         open(&home_in(dir, store, false, relay), window, false)
             .map(|opened| Arc::clone(&opened.serving.core))
+    }
+
+    #[test]
+    fn boot_skips_the_store_when_off_or_unpaired() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home {
+            secrets: Arc::new(|| panic!("boot read the credential store")),
+            ..home_in(dir.path(), &Arc::default(), false, None)
+        };
+        let mut book = book::Book {
+            enabled: true,
+            ..book::Book::default()
+        };
+        for enabled in [true, false] {
+            if !enabled {
+                book.pair("Phone", PHONE_TOKEN, PHONE.into(), 1_000);
+                assert!(should_resume(&book));
+                book.enabled = false;
+            }
+            book::save(&home.path, &book).unwrap();
+            assert!(!should_resume(&book::load(&home.path)));
+            assert_eq!(
+                open(&home, Arc::new(Pc::default()), false).err(),
+                Some(road::CANCELLED)
+            );
+        }
+    }
+
+    #[test]
+    fn an_unchanged_seal_skips_the_store_even_at_an_unpaired_close() {
+        let store = Arc::new(MemorySecretStore::default());
+        let dir = tempfile::tempdir().unwrap();
+        let home = home_in(dir.path(), &store, false, None);
+        let mut seal = Seal::read(&home, "leaf").unwrap();
+        let book = book::Book {
+            enabled: true,
+            ..book::Book::default()
+        };
+        seal.commit(&book).unwrap();
+        seal.secrets = Arc::new(|| panic!("an unchanged digest reached the store"));
+        seal.commit(&book).unwrap();
+        seal.close(&book);
+    }
+
+    #[test]
+    fn a_refused_seal_read_never_deletes_the_seal_or_leaf() {
+        for kind in [
+            SecretStoreErrorKind::AccessDenied,
+            SecretStoreErrorKind::Unavailable,
+        ] {
+            let store = Arc::new(MemorySecretStore::default());
+            let dir = tempfile::tempdir().unwrap();
+            let home = home_in(dir.path(), &store, false, None);
+            store.write(IDENTITY_ACCOUNT, b"kept").unwrap();
+            store.write(SEAL_ACCOUNT, b"original").unwrap();
+            let seal = Seal::read(&home, "leaf").unwrap();
+            store.fail(SecretOperation::Read, kind);
+            assert!(seal.commit(&book::Book::default()).is_err());
+            assert_eq!(store.secret(SEAL_ACCOUNT), Some(b"original".to_vec()));
+            assert_eq!(store.secret(IDENTITY_ACCOUNT), Some(b"kept".to_vec()));
+        }
     }
 
     /// A phone app core that writes `book` to `path`, sealed in `home`'s
@@ -2992,6 +3059,7 @@ mod tests {
         let roads = Roads::new();
         let serving = up(&roads, &home, &pc, false).expect("an ordinary restart");
         let core = Arc::clone(&serving.core);
+        let running = store.secret(SEAL_ACCOUNT).expect("running seal");
         store.fail(SecretOperation::Read, SecretStoreErrorKind::Unavailable);
         store.fail(SecretOperation::Write, SecretStoreErrorKind::Unavailable);
         let hour = 60 * 60 * 1000;
@@ -3024,9 +3092,10 @@ mod tests {
             core.book.lock().unwrap().devices.is_empty(),
             "the running road kept trusting the phone"
         );
-        assert!(
-            store.secret(SEAL_ACCOUNT).is_none(),
-            "a seal the store could not write stayed"
+        assert_eq!(
+            store.secret(SEAL_ACCOUNT),
+            Some(running),
+            "a refused read changed the seal"
         );
         store.allow(SecretOperation::Read);
         store.allow(SecretOperation::Write);

@@ -787,8 +787,8 @@ impl Core {
     /// sealed and written while every request and every other save still
     /// finds the phone waiting; only once that copy is on disk does the
     /// road's own book let the phone read. A copy that cannot be written
-    /// leaves the phone waiting, and the seal the store refused leaves the
-    /// store as with any write ([`super::app::Seal::commit`]): the answer is
+    /// leaves the phone waiting. A refused seal cannot be used for a clean
+    /// close ([`super::app::Seal::commit`]): the answer is
     /// [`super::app::STILL_WAITING`]. Another road's core, a closed one, and
     /// a phone that does not wait are refused, and nothing changes.
     pub(super) fn reapprove(&self, id: &str) -> Result<(), String> {
