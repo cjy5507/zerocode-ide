@@ -177,6 +177,19 @@ files or deletes anything. The figures are displayed locally, not included
 in model requests, read-aloud text or saved conversations. The model gets
 only the result of the action, not the measurements.
 
+### Open an answer link or a stock chart
+
+Tap an HTTPS link in an answer and check the destination before opening it.
+The system browser shows the site separately from the conversation. Close
+the browser to return to your draft. A site never gets the app's device
+bridge. Opening a link is a manual action, not an assistant permission.
+
+For a stock chart, open **+** in Assistant, choose the stock chart action,
+select the exchange, and enter the symbol. Check the exchange, symbol and
+time on the TradingView chart. Quotes may be delayed or differ from the
+primary exchange. Choosing a symbol doesn't send the conversation to the
+chart provider, and viewing the chart doesn't give the AI a live price feed.
+
 ### Bring content from another app
 
 Opening an app does not give the assistant access to its private messages.
@@ -599,7 +612,8 @@ simulator needs a signed application identity for Keychain access.
 - The page is a local document. Its CSP allows only its own inline blocks
   by hash. It blocks every connection, frame, worker and form target. The
   WebView denies camera, microphone and location requests. Navigation away
-  from the page closes it.
+  from the page is blocked. An unexpected page load stops the session's
+  bridge. Confirmed answer links open outside this WebView.
 - WebView debugging is on in debug builds only.
 - A record the app cannot parse is erased. A store that fails to answer
   keeps the record, and the start screen offers "Try again" and "Forget this
