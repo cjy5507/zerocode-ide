@@ -1027,13 +1027,25 @@ class DirectAssistantService extends ChangeNotifier {
   final PhoneServices _phone;
   final SafeHttp _web;
 
+  OnDevice? _device;
+
   /// The page's phone actions (DeviceActions.run) of the page on screen,
   /// one at a time, with its single-use dial number; null with no page.
-  OnDevice? device;
+  OnDevice? get device => _device;
+  set device(OnDevice? value) {
+    if (!identical(_device, value)) _clearStorage();
+    _device = value;
+  }
+
+  bool Function() _pageOpen = () => true;
 
   /// Whether that page is still open: [device] may stay set after its page
   /// closed, and no tool runs then.
-  bool Function() pageOpen = () => true;
+  bool Function() get pageOpen => _pageOpen;
+  set pageOpen(bool Function() value) {
+    if (!identical(_pageOpen, value)) _clearStorage();
+    _pageOpen = value;
+  }
 
   Map<DirectProvider, OAuthCredential> _credentials = {};
   late String _scope;
@@ -1050,6 +1062,8 @@ class DirectAssistantService extends ChangeNotifier {
   String _status = 'idle';
   String? _failure;
   String? _tool;
+  Map<String, int>? _storage;
+  int _storageEpoch = 0;
   PendingAction? _pending;
   List<ToolCall> _queue = [];
   List<ToolResult> _results = [];
@@ -1096,6 +1110,7 @@ class DirectAssistantService extends ChangeNotifier {
   );
 
   Future<void> load() async {
+    _clearStorage();
     await flows.resolveGoogleConfigured();
     try {
       _credentials = await _store.load();
@@ -1144,6 +1159,8 @@ class DirectAssistantService extends ChangeNotifier {
     // new server before explicit selection.
     if (switchedEndpoint && _agent == saved.provider) {
       select(null);
+    } else if (_agent == saved.provider && (previous == null || previous.accessToken != saved.accessToken)) {
+      _clearStorage();
     }
     notifyListeners();
   }
@@ -1327,6 +1344,8 @@ class DirectAssistantService extends ChangeNotifier {
         return _cancel();
       case 'tools':
         return _ok(null, _access());
+      case 'storageOverview':
+        return _storageOverview();
       case 'setAutomation':
         return _setAutomation(body);
       case 'forgetAll':
@@ -1369,7 +1388,12 @@ class DirectAssistantService extends ChangeNotifier {
     _book.tools.clear();
     if (!on) {
       _picked = null;
-      if (_pending != null || _queue.isNotEmpty || _tool != null) _cancel(persist: false);
+      _clearStorage();
+      if (_pending != null || _queue.isNotEmpty || _tool != null) {
+        _cancel(persist: false);
+      } else {
+        _bump();
+      }
     }
     // Apply a withdrawal immediately and report a failed save. No
     // credential, keychain error or permission state leaks to a new chat.
@@ -1465,16 +1489,30 @@ class DirectAssistantService extends ChangeNotifier {
     ].join(' ');
   }
 
+  static const _storageSystemHint =
+      'When asked about phone storage, caches, or junk, call device_storage even if earlier messages said access was off; '
+      'it displays figures on this phone only and cannot inspect or clean other apps.';
+
   /// Keeps a conversation's frozen system prompt byte-for-byte while its grant
-  /// holds, and clarifies when a prompt frozen earlier predates a revocation
-  /// or older wording.
+  /// holds, clarifies when a prompt frozen earlier predates a revocation or
+  /// older wording, and adds a short storage note only while `device_storage`
+  /// is currently offered and needed.
   String _systemFor(List<ToolSpec> offered) {
     final frozen = _thread.system ??= _frozenSystem();
-    if (offered.isNotEmpty) return frozen;
-    final staleToolHint = frozen.contains('You can use the phone through tools') || frozen.contains('contact_pick');
-    return staleToolHint
-        ? '$frozen Phone access is currently off on this phone; no phone tools are available in this request.'
-        : frozen;
+    if (offered.isEmpty) {
+      final staleToolHint =
+          frozen.contains('You can use the phone through tools') ||
+          frozen.contains('contact_pick') ||
+          frozen.contains('device_storage');
+      return staleToolHint
+          ? '$frozen Phone access is currently off on this phone; no phone tools are available in this request.'
+          : frozen;
+    }
+    final offersStorage = offered.any((spec) => spec.wire == 'device_storage');
+    if (offersStorage && !frozen.contains('device_storage') && !frozen.contains('Phone access requires')) {
+      return '$frozen $_storageSystemHint';
+    }
+    return frozen;
   }
 
   /// The page picks the model or effort of the conversation in use, from
@@ -1496,8 +1534,55 @@ class DirectAssistantService extends ChangeNotifier {
     return _ok(null);
   }
 
+  void _clearStorage() {
+    _storageEpoch++;
+    _storage = null;
+  }
+
+  String? _storageRefusal() {
+    final provider = _agent;
+    if (provider == null || !_credentials.containsKey(provider)) return 'assistant-unavailable';
+    final spec = toolByWire('device_storage');
+    if (spec == null || device == null || !pageOpen()) return 'storage-unavailable';
+    final session = tools;
+    if (!session.isOn(spec)) return 'phone-access-off';
+    if (!session.isAvailable(spec)) return 'storage-unavailable';
+    return null;
+  }
+
+  /// Reads validated local storage figures for manual on-screen display under
+  /// the same authorization and active-page guards as `device_storage`; never
+  /// sends values to a model or persists them.
+  Future<Reply> _storageOverview() async {
+    final refusal = _storageRefusal();
+    if (refusal != null) {
+      _clearStorage();
+      return _refuse(refusal);
+    }
+    final key = _key;
+    final scope = _scope;
+    final epoch = _storageEpoch;
+    final overview = AssistantNative.validateStorageOverview(await _phone.native.storageOverview());
+    if (key != _key || scope != _scope) return _refuse('assistant-changed');
+    final afterRefusal = _storageRefusal();
+    if (afterRefusal != null) {
+      _clearStorage();
+      return _refuse(afterRefusal);
+    }
+    if (epoch != _storageEpoch) return _refuse('assistant-changed');
+    if (overview == null) {
+      _clearStorage();
+      return _refuse('storage-unavailable');
+    }
+    final clean = Map<String, int>.unmodifiable(overview);
+    _storage = clean;
+    _bump();
+    return _ok(null, {'storage': Map<String, int>.of(clean)});
+  }
+
   void _stopRun() {
     _run++;
+    _clearStorage();
     _abort?.cancel();
     _abort = null;
   }
@@ -1535,6 +1620,7 @@ class DirectAssistantService extends ChangeNotifier {
     // A new message passes over a card still waiting: the model hears it
     // was not confirmed.
     if (_pending != null) _closeTools(cancelled);
+    _clearStorage();
     _key = _token();
     // Turn 1 fixes the conversation's words; it joins the kept list.
     _thread.system ??= _frozenSystem();
@@ -1569,6 +1655,8 @@ class DirectAssistantService extends ChangeNotifier {
       await (_changed ??= Completer<void>()).future.timeout(Duration(milliseconds: wait), onTimeout: () {});
     }
     _served = _version;
+    if (_storage != null && _storageRefusal() != null) _clearStorage();
+    final storage = _storage;
     final from = after < 0 || after > _log.length ? 0 : after;
     final pending = _pending;
     return _ok({
@@ -1579,6 +1667,7 @@ class DirectAssistantService extends ChangeNotifier {
       'next': _log.length,
       'skipped': false,
       'tool': ?_tool,
+      if (storage != null) 'storage': Map<String, int>.of(storage),
       if (pending != null)
         'pendingAction': {
           'actionId': pending.actionId,
@@ -1808,6 +1897,7 @@ class DirectAssistantService extends ChangeNotifier {
     if (!session.isOn(spec) || !session.isAvailable(spec)) {
       return ToolResult(call, ToolAuthorizationError(spec.wire).message, error: true);
     }
+    final storageEpoch = _storageEpoch;
     _tool = spec.wire;
     _bump();
     ToolOutput? output;
@@ -1820,6 +1910,25 @@ class DirectAssistantService extends ChangeNotifier {
     // A run cancelled or replaced meanwhile leaves the new one's state alone.
     if (run != _run) return ToolResult(call, 'Not run: the conversation moved on.', error: true);
     _tool = null;
+    final storage = output?.storage;
+    if (storage != null) {
+      final validated = AssistantNative.validateStorageOverview(storage);
+      final refusal = _storageRefusal();
+      if (validated == null || storageEpoch != _storageEpoch || refusal != null) {
+        _clearStorage();
+        _bump();
+        return ToolResult(
+          call,
+          refusal == 'phone-access-off'
+              ? ToolAuthorizationError(spec.wire).message
+              : 'The phone cannot do this right now.',
+          error: true,
+        );
+      }
+      _storage = Map<String, int>.unmodifiable(validated);
+    } else if (spec.wire == 'device_storage') {
+      _clearStorage();
+    }
     _bump();
     return output == null
         ? ToolResult(call, failure ?? '', error: true)

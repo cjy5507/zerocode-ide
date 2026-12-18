@@ -100,10 +100,12 @@ class ToolUnavailableError implements Exception {
   String toString() => detail;
 }
 
-/// What a tool says back to the model, with a photo it saw.
-typedef ToolOutput = ({String text, String? photo});
+/// What a tool says back to the model, with an optional photo it saw and
+/// optional local-only storage figures kept on this phone's screen.
+typedef ToolOutput = ({String text, String? photo, Map<String, int>? storage});
 
-ToolOutput say(String text, {String? photo}) => (text: text, photo: photo);
+ToolOutput say(String text, {String? photo, Map<String, int>? storage}) =>
+    (text: text, photo: photo, storage: storage);
 
 /// What the person sees on a confirmation card before the tool runs: the
 /// exact target, a name beside it, the detail it carries, and what the run
@@ -200,6 +202,8 @@ class ToolSession {
 
 bool _always(ToolSession _) => true;
 bool _iosOnly(ToolSession session) => session.ios;
+bool _mobileOnly(ToolSession session) =>
+    session.platform == TargetPlatform.iOS || session.platform == TargetPlatform.android;
 bool _mailbox(ToolSession session) => session.mailConnected;
 bool _notes(ToolSession session) => session.memory;
 
@@ -588,6 +592,20 @@ Future<ToolOutput> _context(Map<String, dynamic> _, ToolRuntime rt, ToolCard? _)
   }));
 }
 
+const _storageShown =
+    "Displayed this phone's storage overview (and this app's cache size when available) on screen for the person only. "
+    'No storage numbers were sent to you, and this tool cannot inspect or clean up other apps.';
+
+Future<ToolOutput> _storage(Map<String, dynamic> _, ToolRuntime rt, ToolCard? _) async {
+  final overview = AssistantNative.validateStorageOverview(await rt.phone.native.storageOverview());
+  if (overview == null) {
+    throw const ToolUnavailableError(
+      "Could not read this phone's storage right now. Nothing was changed, and other apps cannot be inspected or cleaned.",
+    );
+  }
+  return say(_storageShown, storage: overview);
+}
+
 /* ---- the table --------------------------------------------------------------
  * One row per tool. A new tool is one row here and its label in the page's
  * five languages (ui/phone/phone-i18n.js `tool.name.<wire>`); the schemas, the
@@ -893,5 +911,16 @@ final assistantTools = <ToolSpec>[
     tier: 1,
     description: "The phone's local date, time, weekday, time zone and battery level.",
     run: _context,
+  ),
+  const ToolSpec(
+    wire: 'device_storage',
+    group: ToolGroup.device,
+    tier: 1,
+    checkAvailable: _mobileOnly,
+    description:
+        "Shows this phone's total and free storage and this app's cache size on screen for the person only. "
+        'Call this whenever the person asks to check phone storage, caches, or junk, even if earlier messages '
+        "said access was off. It cannot inspect or delete other apps' data, and no numbers are sent back to you.",
+    run: _storage,
   ),
 ];

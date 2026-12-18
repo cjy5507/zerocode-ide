@@ -15,8 +15,8 @@ enum AlertResult { scheduled, full, refused }
 
 /// The app's own native calls for the assistant (AppDelegate.swift,
 /// MainActivity.kt), with no plugin: local notifications, Reminders, the
-/// share sheet and the battery. A call the platform does not answer is a
-/// refusal, never an error the model sees raw.
+/// share sheet, the battery and local storage. A call the platform does not
+/// answer is a refusal, never an error the model sees raw.
 class AssistantNative {
   const AssistantNative([this._channel = const MethodChannel('zeroide/assistant_native')]);
 
@@ -72,6 +72,29 @@ class AssistantNative {
     final level = await _call<int>('batteryState');
     return level != null && level >= 0 && level <= 100 ? level : null;
   }
+
+  /// Validates a local storage overview reply: requires `totalBytes > 0`,
+  /// `0 <= freeBytes <= totalBytes`, optional `cacheBytes >= 0`, drops any
+  /// extra keys, and returns null on any error or malformed value.
+  static Map<String, int>? validateStorageOverview(Object? raw) {
+    if (raw is! Map) return null;
+    final total = raw['totalBytes'];
+    final free = raw['freeBytes'];
+    if (total is! int || total <= 0) return null;
+    if (free is! int || free < 0 || free > total) return null;
+    final cache = raw['cacheBytes'];
+    if (cache != null && (cache is! int || cache < 0)) return null;
+    return {
+      'totalBytes': total,
+      'freeBytes': free,
+      if (cache is int) 'cacheBytes': cache,
+    };
+  }
+
+  /// This phone's total and free storage and this app's cache size in bytes,
+  /// for local on-screen display only; null when unavailable or malformed.
+  Future<Map<String, int>?> storageOverview() async =>
+      validateStorageOverview(await _call<Object?>('storageOverview'));
 }
 
 /// The phone's own services a tool reaches beside the page's actions.
