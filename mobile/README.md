@@ -100,7 +100,9 @@ Sign-in and phone access are separate. Forgetting a PC does not sign the
 phone out. The app never imports the PC's rotating tokens.
 
 - **Gemini:** Google sign-in needs a registered client for this app. A Google
-  account alone does not grant a project access to the Gemini API.
+  account alone does not grant a project access to the Gemini API. If the
+  phone says Google sign-in is not enabled in this version, changing phone
+  permissions will not help. The publisher must configure the signed build.
 - **Codex:** the ChatGPT browser and device-code options require explicit
   opt-in. Both use the ChatGPT session, not a second API key exchange.
   Only enter a device code you requested yourself, on the OpenAI page.
@@ -157,6 +159,14 @@ calls and cancel pending confirmations. Chat and manual attachments remain
 available. The OS still controls access to the microphone, camera, calendar,
 location and other protected resources when you use those features. The
 app does not request all OS permissions at sign-in.
+
+With access on, ask the assistant to check storage, or choose **Settings →
+Phone access → Check storage** to read it without asking a model. The phone
+shows free and total space and, when measurable, the size of ZeroIDE's own
+cache. A cache is not necessarily junk. Neither action inspects other apps'
+files or deletes anything. The figures are displayed locally, not included
+in model requests, read-aloud text or saved conversations. The model gets
+only the result of the action, not the measurements.
 
 ### If something stops working
 
