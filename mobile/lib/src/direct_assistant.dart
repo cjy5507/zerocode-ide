@@ -2470,21 +2470,22 @@ class DirectAssistantService extends ChangeNotifier {
     if (rawPort != null && rawPort is! int) return _invalid;
 
     final ImapAccountConfig config;
+    final password = normalizeImapPassword(rawPassword, preset: rawPreset as String?);
     try {
       config = ImapAccountConfig.fromInput(
-        preset: rawPreset as String?,
+        preset: rawPreset,
         email: rawEmail,
         host: rawHost as String?,
         port: rawPort as int?,
       );
-      await _imapClient.testConnection(config, rawPassword);
-      await _imapStore.save(config, rawPassword);
+      await _imapClient.testConnection(config, password);
+      await _imapStore.save(config, password);
     } on ImapError catch (error) {
       return _refuse(error.code);
     }
 
     _imapConfig = config;
-    _imapPassword = rawPassword;
+    _imapPassword = password;
     notifyListeners();
     return _ok(null, _imapStatusMap());
   }

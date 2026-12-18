@@ -2075,12 +2075,17 @@ body.work-mode:has(:is(.work-detail, .work-private, .work-settings)) .phone-mach
 .work-hub-form {
   display: flex;
   flex-direction: column;
-  gap: var(--space-2);
+  gap: var(--space-3);
   padding: var(--space-3);
   border: var(--work-keyline);
   border-radius: var(--radius);
   background: var(--surface-deck);
   min-width: 0;
+}
+.work-hub-form.work-hub-form-flat {
+  padding: 0;
+  border: none;
+  background: transparent;
 }
 .work-hub-form .work-entry {
   min-height: var(--work-hit);
@@ -2089,26 +2094,106 @@ body.work-mode:has(:is(.work-detail, .work-private, .work-settings)) .phone-mach
   margin: var(--space-1) 0 0;
 }
 .work-hub-presets {
-  display: flex;
-  flex-wrap: wrap;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: var(--space-2);
 }
 .work-hub-preset {
-  flex: 0 1 auto;
-  min-width: var(--work-hit);
+  min-width: 0;
   min-height: var(--work-hit);
-  padding: 0 var(--space-3);
+  padding: 0 var(--space-2);
   border: var(--work-keyline);
-  border-radius: var(--radius-pill);
+  border-radius: var(--radius);
   background: var(--work-panel);
   color: var(--ink-mist);
   font: var(--type-label-13);
   font-weight: 600;
+  justify-content: center;
+  text-align: center;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .work-hub-preset[aria-pressed="true"] {
   background: var(--work-fill);
   color: var(--work-on-fill);
   border-color: transparent;
+}
+.work-email-field-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+.work-email-label-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+.work-hub-field-label {
+  color: var(--ink-mist);
+  font: var(--type-label-12);
+  font-weight: 600;
+}
+.work-email-help {
+  min-height: 28px;
+  padding: 2px var(--space-2);
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--signal-ready);
+  font: var(--type-label-12);
+  font-weight: 600;
+}
+.work-email-input-wrap {
+  display: flex;
+  align-items: center;
+  min-height: var(--work-hit);
+  border: var(--work-keyline);
+  border-radius: var(--radius);
+  background: var(--surface-deck);
+  overflow: hidden;
+  min-width: 0;
+}
+.work-email-input-wrap:focus-within {
+  outline: var(--focus-ring);
+}
+.work-email-input-wrap > .work-entry {
+  flex: 1 1 auto;
+  min-width: 0;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  outline: none;
+}
+.work-email-suffix {
+  flex: 0 0 auto;
+  padding: 0 var(--space-3) 0 var(--space-1);
+  color: var(--ink-muted);
+  font: var(--type-label-13);
+  white-space: nowrap;
+  user-select: none;
+}
+.work-email-pass-toggle {
+  flex: 0 0 auto;
+  min-height: var(--work-hit);
+  padding: 0 var(--space-3);
+  border: none;
+  background: transparent;
+  color: var(--ink-mist);
+  font: var(--type-label-12);
+  font-weight: 600;
+}
+.work-hub-alert {
+  margin: 0;
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid color-mix(in srgb, var(--signal-halt) 42%, transparent);
+  border-radius: var(--radius);
+  background: color-mix(in srgb, var(--signal-halt) 12%, transparent);
+  color: var(--signal-halt);
+  font: var(--type-label-13);
+  line-height: 1.45;
 }
 .work-hub-summary {
   display: flex;

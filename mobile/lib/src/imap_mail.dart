@@ -20,13 +20,32 @@ class ImapError implements Exception {
 }
 
 /// Well-known IMAP-over-TLS presets.
-const imapPresets = <String, ({String host, int port})>{
-  'gmail': (host: 'imap.gmail.com', port: 993),
-  'naver': (host: 'imap.naver.com', port: 993),
-  'icloud': (host: 'imap.mail.me.com', port: 993),
-  'outlook': (host: 'outlook.office365.com', port: 993),
-  'daum': (host: 'imap.daum.net', port: 993),
+const imapPresets = <String, ({String host, int port, String domain})>{
+  'gmail': (host: 'imap.gmail.com', port: 993, domain: 'gmail.com'),
+  'naver': (host: 'imap.naver.com', port: 993, domain: 'naver.com'),
+  'icloud': (host: 'imap.mail.me.com', port: 993, domain: 'icloud.com'),
+  'outlook': (host: 'outlook.office365.com', port: 993, domain: 'outlook.com'),
+  'daum': (host: 'imap.daum.net', port: 993, domain: 'daum.net'),
 };
+
+/// Appends the preset's default `@domain` when the user enters only a local-part ID.
+String normalizeImapEmail(String raw, {String? preset}) {
+  final trimmed = raw.trim();
+  if (trimmed.isEmpty || trimmed.contains('@')) return trimmed;
+  final cleanPreset = preset?.trim().toLowerCase();
+  final domain = cleanPreset == null ? null : imapPresets[cleanPreset]?.domain;
+  if (domain == null || domain.isEmpty) return trimmed;
+  return '$trimmed@$domain';
+}
+
+/// Strips accidental whitespace from 16-char Gmail/iCloud app passwords (e.g. `abcd efgh ijkl mnop`).
+String normalizeImapPassword(String raw, {String? preset}) {
+  final cleanPreset = preset?.trim().toLowerCase();
+  if (cleanPreset == 'gmail' || cleanPreset == 'icloud') {
+    return raw.replaceAll(' ', '').trim();
+  }
+  return raw;
+}
 
 const _maxEmailLength = 254;
 const _maxHostLength = 253;
@@ -106,11 +125,12 @@ class ImapAccountConfig {
   }) {
     final cleanPreset = preset?.trim().toLowerCase();
     final presetEntry = cleanPreset == null || cleanPreset.isEmpty ? null : imapPresets[cleanPreset];
+    final resolvedEmail = normalizeImapEmail(email, preset: cleanPreset);
     final resolvedHost = (host == null || host.trim().isEmpty) ? (presetEntry?.host ?? '') : host;
     final resolvedPort = port ?? presetEntry?.port ?? 993;
     return ImapAccountConfig(
       preset: cleanPreset != null && cleanPreset.isNotEmpty ? cleanPreset : null,
-      email: email,
+      email: resolvedEmail,
       host: resolvedHost,
       port: resolvedPort,
       allowLoopback: allowLoopback,

@@ -174,7 +174,7 @@ void main() {
   group('ImapAccountConfig and presets', () {
     test('defines presets and validates email/host/port', () {
       expect(imapPresets.keys, containsAll(['gmail', 'naver', 'icloud', 'outlook', 'daum']));
-      expect(imapPresets['gmail'], (host: 'imap.gmail.com', port: 993));
+      expect(imapPresets['gmail'], (host: 'imap.gmail.com', port: 993, domain: 'gmail.com'));
 
       final cfg = ImapAccountConfig.fromInput(preset: 'naver', email: 'dev@example.com');
       expect(cfg.host, 'imap.naver.com');
@@ -317,6 +317,24 @@ void main() {
       final disconnected = await post(direct, {'action': 'imapDisconnect'});
       expect(disconnected['connected'], isFalse);
       expect(direct.tools.offered().map((t) => t.wire), isNot(contains('email_list')));
+    });
+
+    test('normalizeImapEmail appends preset domain for local-part IDs and preserves full addresses', () {
+      for (final entry in imapPresets.entries) {
+        expect(normalizeImapEmail('dev', preset: entry.key), 'dev@${entry.value.domain}');
+      }
+      expect(normalizeImapEmail('dev@example.com', preset: 'gmail'), 'dev@example.com');
+      expect(normalizeImapEmail('dev', preset: 'custom'), 'dev');
+
+      final cfg = ImapAccountConfig.fromInput(preset: 'gmail', email: 'dev');
+      expect(cfg.email, 'dev@${imapPresets['gmail']!.domain}');
+      expect(cfg.host, 'imap.gmail.com');
+    });
+
+    test('normalizeImapPassword strips spaces for Gmail and iCloud app passwords only', () {
+      expect(normalizeImapPassword('abcd efgh ijkl mnop', preset: 'gmail'), 'abcdefghijklmnop');
+      expect(normalizeImapPassword(' abcd efgh ijkl mnop ', preset: 'icloud'), 'abcdefghijklmnop');
+      expect(normalizeImapPassword('my pass word', preset: 'custom'), 'my pass word');
     });
   });
 }

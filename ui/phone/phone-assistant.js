@@ -1451,12 +1451,12 @@ self.phoneAssistant = function phoneAssistant(context) {
   }
 
   const EMAIL_PRESETS = Object.freeze([
-    { id: "gmail", label: "Gmail", host: "imap.gmail.com", port: 993 },
-    { id: "naver", label: "Naver", host: "imap.naver.com", port: 993 },
-    { id: "icloud", label: "iCloud", host: "imap.mail.me.com", port: 993 },
-    { id: "outlook", label: "Outlook", host: "outlook.office365.com", port: 993 },
-    { id: "daum", label: "Daum", host: "imap.daum.net", port: 993 },
-    { id: "custom", label: null, host: "", port: 993 },
+    { id: "gmail", label: "Gmail", host: "imap.gmail.com", port: 993, domain: "gmail.com", helpUrl: "https://myaccount.google.com/apppasswords" },
+    { id: "naver", label: "Naver", host: "imap.naver.com", port: 993, domain: "naver.com", helpUrl: "https://mail.naver.com" },
+    { id: "icloud", label: "iCloud", host: "imap.mail.me.com", port: 993, domain: "icloud.com", helpUrl: "https://account.apple.com" },
+    { id: "outlook", label: "Outlook", host: "outlook.office365.com", port: 993, domain: "outlook.com", helpUrl: null },
+    { id: "daum", label: "Daum", host: "imap.daum.net", port: 993, domain: "daum.net", helpUrl: null },
+    { id: "custom", label: null, host: "", port: 993, domain: "", helpUrl: null },
   ]);
 
   function openConnectionsHub(initialTab = "mcp") {
@@ -1729,10 +1729,14 @@ self.phoneAssistant = function phoneAssistant(context) {
     async function connectImap() {
       if (emailBusy) return;
       const presetObj = EMAIL_PRESETS.find((p) => p.id === emailPreset) || EMAIL_PRESETS[0];
-      const addr = emailAddress.trim();
+      const rawAddr = emailAddress.trim();
+      const addr = (!rawAddr || rawAddr.includes("@") || !presetObj.domain) ? rawAddr : `${rawAddr}@${presetObj.domain}`;
+      const pass = (emailPreset === "gmail" || emailPreset === "icloud")
+        ? emailPassword.replace(/\s+/g, "").trim()
+        : emailPassword;
       const host = emailPreset === "custom" ? emailHost.trim() : presetObj.host;
       const port = emailPreset === "custom" ? (parseInt(emailPort, 10) || 993) : presetObj.port;
-      if (!addr || !emailPassword || !host) {
+      if (!addr || !pass || !host) {
         emailError = t("hub.emailErrInvalid");
         renderPanel();
         return;
@@ -1747,7 +1751,7 @@ self.phoneAssistant = function phoneAssistant(context) {
           key: hubKey(),
           preset: emailPreset,
           email: addr,
-          password: emailPassword,
+          password: pass,
           host,
           port,
         });
@@ -1962,20 +1966,25 @@ self.phoneAssistant = function phoneAssistant(context) {
       panel.replaceChildren(...nodes);
     }
 
+    let emailShowPass = false;
+
     function renderEmailTab() {
       if (!emailLoaded && !emailLoading) void loadImapStatus();
       const nodes = [];
       if (emailLoading) nodes.push(node("p", "work-sub", t("apps.loading")));
-      if (emailError) {
-        const err = node("p", "work-sub", emailError);
+
+      const makeEmailAlert = () => {
+        if (!emailError) return null;
+        const err = node("p", "work-hub-alert", emailError);
         err.setAttribute("role", "status");
         err.dataset.error = "true";
         err.dataset.emailError = "true";
-        nodes.push(err);
-      }
+        return err;
+      };
 
       if (emailLoaded || !emailLoading) {
         if (!imapState.connected) {
+          const presetObj = EMAIL_PRESETS.find((p) => p.id === emailPreset) || EMAIL_PRESETS[0];
           const presetsLabel = node("p", "work-group", t("hub.emailPresets"));
           const presetsBox = node("div", "work-hub-presets", ...EMAIL_PRESETS.map((preset) => {
             const chip = button("work-hub-preset", preset.label || t("hub.emailPresetCustom"), () => {
@@ -1989,21 +1998,61 @@ self.phoneAssistant = function phoneAssistant(context) {
             return chip;
           }));
 
-          const addrField = entry(t("hub.emailAddress"), () => passField.focus());
-          addrField.type = "email";
+          const hasDomain = Boolean(presetObj.domain);
+          const addrLabel = node("span", "work-hub-field-label", hasDomain ? t("hub.emailId") : t("hub.emailAddress"));
+          const addrField = entry(hasDomain ? t("hub.emailId") : t("hub.emailAddress"), () => passField.focus());
+          addrField.type = hasDomain ? "text" : "email";
+          addrField.autocomplete = "username";
+          addrField.autocapitalize = "none";
+          addrField.spellcheck = false;
           addrField.value = emailAddress;
           addrField.dataset.emailField = "address";
           addrField.disabled = emailBusy;
-          addrField.addEventListener("input", () => { emailAddress = addrField.value; });
+
+          const domainSuffix = node("span", "work-email-suffix", hasDomain ? `@${presetObj.domain}` : "");
+          domainSuffix.dataset.emailSuffix = presetObj.domain || "";
+          const syncSuffix = () => {
+            domainSuffix.hidden = !hasDomain || emailAddress.includes("@");
+          };
+          syncSuffix();
+          addrField.addEventListener("input", () => {
+            emailAddress = addrField.value;
+            syncSuffix();
+          });
+          const addrWrap = node("div", "work-email-input-wrap", addrField, domainSuffix);
+          const addrGroup = node("label", "work-email-field-group", addrLabel, addrWrap);
+
+          const passHeader = node("div", "work-email-label-row", node("span", "work-hub-field-label", t("hub.emailPassword")));
+          if (presetObj.helpUrl && context.openLink) {
+            const helpBtn = button("work-email-help", t("hub.emailOpenAppPass"), (ev) => {
+              void context.openLink(presetObj.helpUrl, ev);
+            });
+            helpBtn.dataset.emailHelp = presetObj.id;
+            passHeader.append(helpBtn);
+          }
 
           const passField = entry(t("hub.emailPassword"), () => connectBtn.click());
-          passField.type = "password";
+          passField.type = emailShowPass ? "text" : "password";
+          passField.autocomplete = "current-password";
           passField.value = emailPassword;
           passField.dataset.emailField = "password";
           passField.disabled = emailBusy;
           passField.addEventListener("input", () => { emailPassword = passField.value; });
 
-          const formChildren = [addrField, passField];
+          const togglePass = button("work-email-pass-toggle", emailShowPass ? t("hub.emailHidePass") : t("hub.emailShowPass"), () => {
+            emailShowPass = !emailShowPass;
+            passField.type = emailShowPass ? "text" : "password";
+            togglePass.textContent = emailShowPass ? t("hub.emailHidePass") : t("hub.emailShowPass");
+            togglePass.setAttribute("aria-pressed", String(emailShowPass));
+          });
+          togglePass.dataset.emailTogglePass = "true";
+          togglePass.setAttribute("aria-pressed", String(emailShowPass));
+          togglePass.disabled = emailBusy;
+
+          const passWrap = node("div", "work-email-input-wrap", passField, togglePass);
+          const passGroup = node("div", "work-email-field-group", passHeader, passWrap);
+
+          const formChildren = [addrGroup, passGroup];
           if (emailPreset === "custom") {
             const hostField = entry(t("hub.emailHost"), () => portField.focus());
             hostField.value = emailHost;
@@ -2020,15 +2069,20 @@ self.phoneAssistant = function phoneAssistant(context) {
             formChildren.push(hostField, portField);
           }
 
+          const errNode = makeEmailAlert();
+          if (errNode) formChildren.push(errNode);
+
           const connectBtn = button("work-primary", t("hub.emailConnect"), once(() => void connectImap()), "ok");
           connectBtn.dataset.emailAction = "connect";
           connectBtn.disabled = emailBusy;
           formChildren.push(connectBtn);
 
-          const form = node("div", "work-hub-form", ...formChildren);
+          const form = node("div", "work-hub-form work-hub-form-flat", ...formChildren);
           form.dataset.emailForm = "true";
-          nodes.push(presetsLabel, presetsBox, node("p", "work-sub", t("hub.emailHint")), form);
+          nodes.push(presetsLabel, presetsBox, form, node("p", "work-sub", t("hub.emailHint")));
         } else if (emailView === "inbox") {
+          const errNode = makeEmailAlert();
+          if (errNode) nodes.push(errNode);
           const backBtn = button("work-link", t("hub.emailBack"), () => {
             emailView = "status";
             emailError = "";
@@ -2059,6 +2113,8 @@ self.phoneAssistant = function phoneAssistant(context) {
           disconnectBtn.disabled = emailBusy;
           nodes.push(disconnectBtn);
         } else if (emailView === "read" && emailPreview) {
+          const errNode = makeEmailAlert();
+          if (errNode) nodes.push(errNode);
           const backBtn = button("work-link", t("hub.emailBack"), () => {
             emailView = "inbox";
             emailError = "";
@@ -2084,6 +2140,8 @@ self.phoneAssistant = function phoneAssistant(context) {
             ...(emailPreview.truncated ? [node("p", "work-sub", t("apps.gmailTruncated"))] : []),
             draftBtn);
         } else {
+          const errNode = makeEmailAlert();
+          if (errNode) nodes.push(errNode);
           const hostLine = imapState.host ? `${imapState.host}${imapState.port ? `:${imapState.port}` : ""}` : "";
           const statusCard = node("section", "work-hub-card",
             node("strong", "", imapState.email),

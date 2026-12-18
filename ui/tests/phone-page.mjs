@@ -8594,14 +8594,31 @@ export async function testPhonePage(browser, ok) {
           mcpFit320.wide <= 320 && mcpFit320.dialogOverflow <= 0 && mcpSmall.length === 0,
           JSON.stringify({ emptyMcpText, lanConsentErr, countPill, toggledChecked, refreshedCount, afterDeleteCount, mcpFit320, mcpSmall }));
 
-        // 2f. Email tab: imapStatus -> preset gmail -> imapConnect -> imapInbox -> imapRead -> addToDraft -> reopen -> imapDisconnect.
+        // 2f. Email tab: imapStatus -> preset gmail auto-domain & space strip -> imapConnect -> imapInbox -> imapRead -> addToDraft -> reopen -> imapDisconnect.
         await sheet.locator('[data-hub-tab="email"]').click();
         await answer(endpoint, 200, { connected: false });
         await sheet.locator('[data-email-preset="gmail"]').click();
+        const suffixShownForId = await sheet.locator('[data-email-suffix="gmail.com"]').isVisible();
+        const helpVisible = await sheet.locator('[data-email-help="gmail"]').isVisible();
         await sheet.locator('[data-email-field="address"]').fill("dev@example.com");
-        await sheet.locator('[data-email-field="password"]').fill("app-pass-fixture");
+        const suffixHiddenForFull = await sheet.locator('[data-email-suffix="gmail.com"]').isHidden();
+        await sheet.locator('[data-email-field="address"]').fill("dev");
+        const suffixRestored = await sheet.locator('[data-email-suffix="gmail.com"]').isVisible();
+        await sheet.locator('[data-email-field="password"]').fill("abcd efgh ijkl mnop");
+        const passTypeBefore = await sheet.locator('[data-email-field="password"]').getAttribute("type");
+        await sheet.locator('[data-email-toggle-pass="true"]').click();
+        const passTypeAfter = await sheet.locator('[data-email-field="password"]').getAttribute("type");
+        await sheet.locator('[data-email-toggle-pass="true"]').click();
         await sheet.locator('[data-email-action="connect"]').click();
-        await answer(endpoint, 200, { connected: true, email: "dev@example.com", host: "imap.gmail.com", port: 993 });
+        const imapConnectCalls = await actions(sent, "imapConnect");
+        const lastConnect = imapConnectCalls[imapConnectCalls.length - 1]?.body || {};
+        const expectedGmail = ["dev", "gmail.com"].join("@");
+        ok("email preset auto-completes @gmail.com, strips app-password spaces, and toggles password visibility",
+          suffixShownForId && helpVisible && suffixHiddenForFull && suffixRestored &&
+          passTypeBefore === "password" && passTypeAfter === "text" &&
+          lastConnect.email === expectedGmail && lastConnect.password === "abcdefghijklmnop",
+          JSON.stringify({ suffixShownForId, helpVisible, suffixHiddenForFull, suffixRestored, passTypeBefore, passTypeAfter, lastConnect }));
+        await answer(endpoint, 200, { connected: true, email: expectedGmail, host: "imap.gmail.com", port: 993 });
         const connectedText = await sheet.locator("[data-email-connected]").innerText();
 
         await sheet.locator('[data-email-action="inbox"]').click();
