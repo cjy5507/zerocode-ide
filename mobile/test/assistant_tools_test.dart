@@ -36,6 +36,7 @@ class FakePhone implements PhoneServices {
   final launched = <Uri>[];
   final copied = <String>[];
   String? clipboard;
+  Future<bool> Function(Uri uri)? onLaunch;
 
   @override
   AssistantNative get native => const AssistantNative(MethodChannel('test/assistant_native'));
@@ -43,6 +44,8 @@ class FakePhone implements PhoneServices {
   @override
   Future<bool> launch(Uri uri) async {
     launched.add(uri);
+    final custom = onLaunch;
+    if (custom != null) return custom(uri);
     return opens.contains(uri.scheme);
   }
 
@@ -595,6 +598,83 @@ void main() {
       gate.complete((status: 200, value: <Object>[]));
       await Future<void>.delayed(const Duration(milliseconds: 20));
       expect(provider.asked, hasLength(askedBefore));
+    });
+
+    test('model app_open allows fallback while granted, but blocks late https fallback and busy device retries after revoke or re-grant', () async {
+      final phone = FakePhone(platform: TargetPlatform.iOS, opens: {'https'});
+      final direct = await phoneService(provider, phone: phone, grantAccess: true);
+      addTearDown(direct.dispose);
+
+      // 1. Default app_open fallback still works when authorized.
+      provider.replies
+        ..add(chatCall('a1', 'app_open', {'app': 'baemin'}))
+        ..add(chatText('Opened website.'));
+      await post(direct, {'action': 'send', 'text': 'open baemin'});
+      final asking1 = await settled(direct);
+      await post(direct, {'action': 'confirmTool', 'actionId': (asking1['pendingAction'] as Map)['actionId']});
+      await settled(direct);
+      expect(phone.launched, [Uri.parse('baemin://'), Uri.parse('https://www.baemin.com/')]);
+
+      // 2. Delayed app_open launch: revoke while scheme launch is pending blocks late https fallback.
+      Future<void> verifyNoLateFallback(String label, Future<void> Function() mutate) async {
+        phone.launched.clear();
+        provider.replies.clear();
+        final schemeGate = Completer<bool>();
+        phone.onLaunch = (uri) => uri.scheme == 'https' ? Future.value(true) : schemeGate.future;
+        provider.replies
+          ..add(chatCall('a2', 'app_open', {'app': 'baemin'}))
+          ..add(chatText('Done.'));
+        await post(direct, {'action': 'send', 'text': 'open baemin'});
+        final asking = await settled(direct);
+        await post(direct, {'action': 'confirmTool', 'actionId': (asking['pendingAction'] as Map)['actionId']});
+        await readUntil(direct, (page) => page['tool'] == 'app_open');
+        expect(phone.launched, [Uri.parse('baemin://')], reason: label);
+
+        await mutate();
+        schemeGate.complete(false);
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+        expect(phone.launched, [Uri.parse('baemin://')], reason: '$label must never launch https fallback');
+        await settled(direct);
+      }
+
+      await verifyNoLateFallback('revoke', () => post(direct, {'action': 'setAutomation', 'on': false}));
+      await post(direct, {'action': 'setAutomation', 'on': true});
+
+      await verifyNoLateFallback('revoke+regrant', () async {
+        await post(direct, {'action': 'setAutomation', 'on': false});
+        await post(direct, {'action': 'setAutomation', 'on': true});
+      });
+
+      await verifyNoLateFallback('cancel', () => post(direct, {'action': 'cancel'}));
+
+      var open = true;
+      direct.pageOpen = () => open;
+      await verifyNoLateFallback('page closed', () async => open = false);
+      open = true;
+
+      await verifyNoLateFallback(
+        'page replaced',
+        () async => direct.device = FakeDevice((_, _) => (status: 200, value: null)).call,
+      );
+
+      // 3. Busy _Runtime.device retry loop stops after revoke+regrant during the retry delay.
+      var deviceAttempts = 0;
+      final retryDirect = await phoneService(provider, phone: FakePhone(), grantAccess: true);
+      addTearDown(retryDirect.dispose);
+      retryDirect.device = (action, body) async {
+        deviceAttempts++;
+        return (status: 409, value: null);
+      };
+      provider.replies
+        ..add(chatCall('c1', 'calendar_list_today', {}))
+        ..add(chatText('Done.'));
+      await post(retryDirect, {'action': 'send', 'text': 'today?'});
+      await readUntil(retryDirect, (page) => page['tool'] == 'calendar_list_today');
+      await post(retryDirect, {'action': 'setAutomation', 'on': false});
+      await post(retryDirect, {'action': 'setAutomation', 'on': true});
+      final attemptsAfterRevoke = deviceAttempts;
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+      expect(deviceAttempts, attemptsAfterRevoke);
     });
   });
 

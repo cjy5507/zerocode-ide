@@ -10,6 +10,7 @@ import 'app_input.dart';
 import 'assistant_memory.dart';
 import 'assistant_tools.dart';
 import 'bridge.dart';
+import 'gmail_preview.dart' show isValidGmailMessageId;
 import 'model_server.dart';
 import 'oauth_flow.dart';
 import 'proactive_alerts.dart';
@@ -1076,6 +1077,8 @@ class DirectAssistantService extends ChangeNotifier {
   Map<String, int>? _storage;
   int _storageEpoch = 0;
   int _appAccessEpoch = 0;
+  bool _mailConfigured = false;
+  Object? _activeGmailConnect;
   PendingAction? _pending;
   List<ToolCall> _queue = [];
   List<ToolResult> _results = [];
@@ -1125,6 +1128,7 @@ class DirectAssistantService extends ChangeNotifier {
     _clearStorage();
     _invalidateAppAccess();
     await flows.resolveGoogleConfigured();
+    await _resolveMailConfigured();
     try {
       _credentials = await _store.load();
     } catch (_) {
@@ -1292,12 +1296,15 @@ class DirectAssistantService extends ChangeNotifier {
   /// notes the phone keeps.
   Map<String, Object?> _access() {
     final session = tools;
-    final appAccess = _appAccessRefusal() == null ? _appAccessPlatform() : null;
+    final appPlatform = _appAccessRefusal(requireGrant: false) == null ? _appAccessPlatform() : null;
+    final appAccess = appPlatform != null && _book.automation == true ? appPlatform : null;
     return {
       'automation': session.automation,
       'tools': permissionGroups(session),
       if (_memory != null) 'memories': _memory.count,
       'appAccess': ?appAccess,
+      'appPlatform': ?appPlatform,
+      if (appPlatform != null) 'gmail': _gmailState(),
     };
   }
 
@@ -1370,6 +1377,14 @@ class DirectAssistantService extends ChangeNotifier {
         return _openApp(body);
       case 'runShortcut':
         return _runShortcut(body);
+      case 'gmailConnect':
+        return _gmailConnect(body);
+      case 'gmailDisconnect':
+        return _gmailDisconnect(body);
+      case 'gmailInbox':
+        return _gmailInbox(body);
+      case 'gmailRead':
+        return _gmailRead(body);
       case 'setAutomation':
         return _setAutomation(body);
       case 'forgetAll':
@@ -1519,26 +1534,46 @@ class DirectAssistantService extends ChangeNotifier {
       'When asked about phone storage, caches, or junk, call device_storage even if earlier messages said access was off; '
       'it displays figures on this phone only and cannot inspect or clean other apps.';
 
+  static const _iosAppAccessSystemHint =
+      'Opening an app with app_open only launches it and does not read private chats or data inside other apps; '
+      'do not claim universal access to other apps. '
+      'In the + menu under App connections, the person can import selected text or a photo, run a named iOS Shortcut, '
+      'or—when publisher-configured and separately consented—preview recent Gmail headers or plain text locally; '
+      'nothing from those local previews is shared with you unless the person sends it.';
+
+  static const _androidAppAccessSystemHint =
+      'Opening an app with app_open only launches it and does not read private chats or data inside other apps; '
+      'do not claim universal access to other apps. '
+      'In the + menu under App connections, the person can bring selected text or a photo via Android Share or paste, '
+      'or—when publisher-configured and separately consented—preview recent Gmail headers or plain text locally; '
+      'nothing from those local previews is shared with you unless the person sends it.';
+
   /// Keeps a conversation's frozen system prompt byte-for-byte as its prefix,
   /// clarifies when a prompt frozen earlier predates a revocation or older
-  /// wording, and appends a short storage note only while `device_storage` is
-  /// currently offered and absent from the frozen prompt.
+  /// wording, and appends short dynamic notes only while their tools are
+  /// currently offered on an active phone.
   String _systemFor(List<ToolSpec> offered) {
     final frozen = _thread.system ??= _frozenSystem();
     if (offered.isEmpty) {
       final staleToolHint =
           frozen.contains('You can use the phone through tools') ||
           frozen.contains('contact_pick') ||
-          frozen.contains('device_storage');
+          frozen.contains('device_storage') ||
+          frozen.contains('app_open');
       return staleToolHint
           ? '$frozen Phone access is currently off on this phone; no phone tools are available in this request.'
           : frozen;
     }
+    final hints = <String>[];
     final offersStorage = offered.any((spec) => spec.wire == 'device_storage');
     if (offersStorage && !frozen.contains('device_storage')) {
-      return '$frozen $_storageSystemHint';
+      hints.add(_storageSystemHint);
     }
-    return frozen;
+    final offersAppOpen = offered.any((spec) => spec.wire == 'app_open');
+    if (offersAppOpen && _appAccessRefusal() == null) {
+      hints.add(_phone.platform == TargetPlatform.iOS ? _iosAppAccessSystemHint : _androidAppAccessSystemHint);
+    }
+    return hints.isEmpty ? frozen : '$frozen ${hints.join(' ')}';
   }
 
   /// The page picks the model or effort of the conversation in use, from
@@ -1565,7 +1600,27 @@ class DirectAssistantService extends ChangeNotifier {
     _storage = null;
   }
 
-  void _invalidateAppAccess() => _appAccessEpoch++;
+  void _invalidateAppAccess() {
+    _appAccessEpoch++;
+    _activeGmailConnect = null;
+    _mail?.invalidate();
+  }
+
+  Future<bool> _resolveMailConfigured() async {
+    final mail = _mail;
+    if (mail == null) return _mailConfigured = false;
+    try {
+      return _mailConfigured = await mail.configured();
+    } catch (_) {
+      return _mailConfigured = false;
+    }
+  }
+
+  String _gmailState() {
+    final mail = _mail;
+    if (mail == null || !_mailConfigured) return 'unconfigured';
+    return mail.previewConnected ? 'connected' : 'off';
+  }
 
   String? _appAccessPlatform() => switch (_phone.platform) {
     TargetPlatform.iOS => 'ios',
@@ -1573,10 +1628,10 @@ class DirectAssistantService extends ChangeNotifier {
     _ => null,
   };
 
-  String? _appAccessRefusal({bool iosOnly = false}) {
+  String? _appAccessRefusal({bool iosOnly = false, bool requireGrant = true}) {
     final provider = _agent;
     if (provider == null || !_credentials.containsKey(provider)) return 'assistant-unavailable';
-    if (_book.automation != true) return 'phone-access-off';
+    if (requireGrant && _book.automation != true) return 'phone-access-off';
     if (device == null || !pageOpen()) return 'app-access-unavailable';
     final platform = _appAccessPlatform();
     if (platform == null || (iosOnly && platform != 'ios')) return 'app-access-unavailable';
@@ -1588,11 +1643,201 @@ class DirectAssistantService extends ChangeNotifier {
     required String scope,
     required int epoch,
     bool iosOnly = false,
+    bool requireGrant = true,
   }) {
-    final refusal = _appAccessRefusal(iosOnly: iosOnly);
+    final refusal = _appAccessRefusal(iosOnly: iosOnly, requireGrant: requireGrant);
     if (refusal != null) return refusal;
     if (key != _key || scope != _scope || epoch != _appAccessEpoch) return 'assistant-changed';
     return null;
+  }
+
+  String? _gmailEntryRefusal({required bool requireGrant}) {
+    final refusal = _appAccessRefusal(requireGrant: requireGrant);
+    if (refusal != null) {
+      if (device == null || !pageOpen()) _mail?.invalidate();
+      return refusal;
+    }
+    return null;
+  }
+
+  String? _gmailStaleRefusal({
+    required String key,
+    required String scope,
+    required int epoch,
+    required GmailSync mail,
+    required bool requireGrant,
+  }) {
+    final stale = _appAccessStaleRefusal(key: key, scope: scope, epoch: epoch, requireGrant: requireGrant);
+    if (stale != null) {
+      if (device == null || !pageOpen()) mail.invalidate();
+      return stale;
+    }
+    if (!identical(_mail, mail)) return 'assistant-changed';
+    return null;
+  }
+
+  bool _isGmailActionCurrent({
+    required String key,
+    required String scope,
+    required int epoch,
+    required GmailSync mail,
+    required bool requireGrant,
+  }) =>
+      identical(_mail, mail) &&
+      _mailConfigured &&
+      _appAccessStaleRefusal(key: key, scope: scope, epoch: epoch, requireGrant: requireGrant) == null;
+
+  static String _gmailError(Object error) => switch (error) {
+    OAuthError(code: 'no-client') => 'no-client',
+    OAuthError(code: 'cancelled') => 'cancelled',
+    _ => 'gmail-unavailable',
+  };
+
+  /// Explicit local-only Gmail read-only preview sign-in; never touches legacy
+  /// `mail_recent`, provider requests, chat history, or the paired PC.
+  Future<Reply> _gmailConnect(Map<String, dynamic> body) async {
+    final refusal = _gmailEntryRefusal(requireGrant: true);
+    if (refusal != null) return _refuse(refusal);
+    if (body.keys.any((k) => k != 'action' && k != 'key')) {
+      return _refuse('gmail-unavailable');
+    }
+    final mail = _mail;
+    if (mail == null) return _refuse('no-client');
+    if (_activeGmailConnect != null) return _refuse('gmail-unavailable');
+    final key = _key;
+    final scope = _scope;
+    final epoch = _appAccessEpoch;
+    final connectToken = Object();
+    _activeGmailConnect = connectToken;
+    try {
+      final configured = await _resolveMailConfigured();
+      final staleBefore = _gmailStaleRefusal(key: key, scope: scope, epoch: epoch, mail: mail, requireGrant: true);
+      if (staleBefore != null) return _refuse(staleBefore);
+      if (!configured) return _refuse('no-client');
+      await mail.connectGoogle(
+        current: () => _isGmailActionCurrent(key: key, scope: scope, epoch: epoch, mail: mail, requireGrant: true),
+      );
+      final staleAfter = _gmailStaleRefusal(key: key, scope: scope, epoch: epoch, mail: mail, requireGrant: true);
+      if (staleAfter != null) return _refuse(staleAfter);
+      if (!_mailConfigured) return _refuse('no-client');
+      return _ok(null, {'gmail': _gmailState()});
+    } catch (error) {
+      final stale = _gmailStaleRefusal(key: key, scope: scope, epoch: epoch, mail: mail, requireGrant: true);
+      if (stale != null) return _refuse(stale);
+      return _refuse(_gmailError(error));
+    } finally {
+      if (identical(_activeGmailConnect, connectToken)) _activeGmailConnect = null;
+    }
+  }
+
+  /// Disconnects local Gmail preview on the active signed-in mobile page,
+  /// allowed even when phone automation is off.
+  Future<Reply> _gmailDisconnect(Map<String, dynamic> body) async {
+    final refusal = _gmailEntryRefusal(requireGrant: false);
+    if (refusal != null) return _refuse(refusal);
+    if (body.keys.any((k) => k != 'action' && k != 'key')) {
+      return _refuse('gmail-unavailable');
+    }
+    final mail = _mail;
+    if (mail == null) return _refuse('no-client');
+    final key = _key;
+    final scope = _scope;
+    final epoch = _appAccessEpoch;
+    try {
+      final configured = await _resolveMailConfigured();
+      final staleBefore = _gmailStaleRefusal(key: key, scope: scope, epoch: epoch, mail: mail, requireGrant: false);
+      if (staleBefore != null) return _refuse(staleBefore);
+      if (!configured && !mail.previewConnected) return _refuse('no-client');
+      _activeGmailConnect = null;
+      await mail.disconnect();
+      final staleAfter = _gmailStaleRefusal(key: key, scope: scope, epoch: epoch, mail: mail, requireGrant: false);
+      if (staleAfter != null) return _refuse(staleAfter);
+      return _ok(null, {'gmail': _gmailState()});
+    } catch (error) {
+      final stale = _gmailStaleRefusal(key: key, scope: scope, epoch: epoch, mail: mail, requireGrant: false);
+      if (stale != null) return _refuse(stale);
+      return _refuse(_gmailError(error));
+    }
+  }
+
+  /// Lists latest INBOX headers for local preview only; never persists or
+  /// shares mail metadata with models, voice, logs, or the paired PC.
+  Future<Reply> _gmailInbox(Map<String, dynamic> body) async {
+    final refusal = _gmailEntryRefusal(requireGrant: true);
+    if (refusal != null) return _refuse(refusal);
+    if (body.keys.any((k) => k != 'action' && k != 'key')) {
+      return _refuse('gmail-unavailable');
+    }
+    final mail = _mail;
+    if (mail == null) return _refuse('no-client');
+    final key = _key;
+    final scope = _scope;
+    final epoch = _appAccessEpoch;
+    try {
+      final configured = await _resolveMailConfigured();
+      final staleBefore = _gmailStaleRefusal(key: key, scope: scope, epoch: epoch, mail: mail, requireGrant: true);
+      if (staleBefore != null) return _refuse(staleBefore);
+      if (!configured) return _refuse('no-client');
+      if (!mail.previewConnected) return _refuse('gmail-unavailable');
+      final rows = await mail.inbox(
+        current: () => _isGmailActionCurrent(key: key, scope: scope, epoch: epoch, mail: mail, requireGrant: true),
+      );
+      final staleAfter = _gmailStaleRefusal(key: key, scope: scope, epoch: epoch, mail: mail, requireGrant: true);
+      if (staleAfter != null) return _refuse(staleAfter);
+      if (!_mailConfigured || !mail.previewConnected) return _refuse('gmail-unavailable');
+      return _ok(null, {
+        'messages': [
+          for (final row in rows)
+            {
+              'id': row['id'] ?? '',
+              'from': row['from'] ?? '',
+              'subject': row['subject'] ?? '',
+              'date': row['date'] ?? '',
+            },
+        ],
+      });
+    } catch (error) {
+      final stale = _gmailStaleRefusal(key: key, scope: scope, epoch: epoch, mail: mail, requireGrant: true);
+      if (stale != null) return _refuse(stale);
+      return _refuse(_gmailError(error));
+    }
+  }
+
+  /// Reads one bounded plain-text preview for an id returned by the current
+  /// page's most recent `gmailInbox`; never persists or shares it.
+  Future<Reply> _gmailRead(Map<String, dynamic> body) async {
+    final refusal = _gmailEntryRefusal(requireGrant: true);
+    if (refusal != null) return _refuse(refusal);
+    if (body.keys.any((k) => k != 'action' && k != 'key' && k != 'id')) {
+      return _refuse('gmail-unavailable');
+    }
+    final rawId = body['id'];
+    if (!isValidGmailMessageId(rawId)) return _refuse('gmail-unavailable');
+    final id = rawId as String;
+    final mail = _mail;
+    if (mail == null) return _refuse('no-client');
+    final key = _key;
+    final scope = _scope;
+    final epoch = _appAccessEpoch;
+    try {
+      final configured = await _resolveMailConfigured();
+      final staleBefore = _gmailStaleRefusal(key: key, scope: scope, epoch: epoch, mail: mail, requireGrant: true);
+      if (staleBefore != null) return _refuse(staleBefore);
+      if (!configured) return _refuse('no-client');
+      if (!mail.previewConnected) return _refuse('gmail-unavailable');
+      final text = await mail.readText(
+        id,
+        current: () => _isGmailActionCurrent(key: key, scope: scope, epoch: epoch, mail: mail, requireGrant: true),
+      );
+      final staleAfter = _gmailStaleRefusal(key: key, scope: scope, epoch: epoch, mail: mail, requireGrant: true);
+      if (staleAfter != null) return _refuse(staleAfter);
+      if (!_mailConfigured || !mail.previewConnected || text.trim().isEmpty) return _refuse('gmail-unavailable');
+      return _ok(null, {'text': text});
+    } catch (error) {
+      final stale = _gmailStaleRefusal(key: key, scope: scope, epoch: epoch, mail: mail, requireGrant: true);
+      if (stale != null) return _refuse(stale);
+      return _refuse(_gmailError(error));
+    }
   }
 
   /// Takes one validated text or JPEG payload handed in from another app via
@@ -2085,22 +2330,40 @@ class DirectAssistantService extends ChangeNotifier {
 /// What one run's tools reach: the service's page and stores, and the run it
 /// belongs to, so a busy phone is retried only while it lasts.
 class _Runtime implements ToolRuntime {
-  _Runtime(this._service, this._run);
+  _Runtime(this._service, this._run)
+    : _appAccessEpoch = _service._appAccessEpoch,
+      _device = _service.device;
 
   final DirectAssistantService _service;
   final int _run;
+  final int _appAccessEpoch;
+  final OnDevice? _device;
+
+  @override
+  bool get allowed {
+    final provider = _service._agent;
+    return _run == _service._run &&
+        _appAccessEpoch == _service._appAccessEpoch &&
+        provider != null &&
+        _service._credentials.containsKey(provider) &&
+        _service._book.automation == true &&
+        _device != null &&
+        identical(_service.device, _device) &&
+        _service.pageOpen();
+  }
 
   @override
   Future<Reply> device(DeviceAction action, Map<String, dynamic> body) async {
-    final device = _service.device;
-    if (device == null) return (status: 503, value: null);
+    if (!allowed) return (status: 503, value: null);
+    final device = _device!;
     try {
       // The phone runs one action at a time: a reply read aloud holds it,
       // a dial pressed during it included. A refusal with a reason is final:
       // only a plain 409, busy, is tried again.
       for (var tries = 0; ; tries++) {
+        if (!allowed) return (status: 503, value: null);
         final reply = await device(action, body);
-        if (reply.status != 409 || reply.value != null || _run != _service._run || tries >= 60) return reply;
+        if (reply.status != 409 || reply.value != null || !allowed || tries >= 60) return reply;
         await Future<void>.delayed(_service.busyRetry);
       }
     } catch (_) {
