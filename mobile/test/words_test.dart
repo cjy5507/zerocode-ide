@@ -66,20 +66,100 @@ void main() {
   });
 
   test(
-    'an unconfigured Google build gives actionable API key and OpenRouter guidance without telling users to rebuild',
+    'an unconfigured Google build gives specific non-account guidance with API key and OpenRouter without telling users to rebuild',
     () {
       expect(
         const Words('ko')('direct.noGoogleClient'),
-        '이 앱에서는 Google로 로그인할 수 없습니다. Gemini API 키를 쓰거나 별도 요금의 OpenRouter로 연결하세요.',
+        '이 버전에서는 Google 로그인이 켜져 있지 않습니다(계정이나 권한 문제가 아닙니다). 여기서는 Gemini API 키나 별도 요금의 OpenRouter만 사용할 수 있습니다.',
       );
+      const versionAndAccountHints = {
+        'ko': ('버전', '계정'),
+        'en': ('version', 'account'),
+        'ja': ('バージョン', 'アカウント'),
+        'zh': ('版本', '账号'),
+        'es': ('versión', 'cuenta'),
+      };
       for (final language in Words.languages) {
         final notice = Words(language)('direct.noGoogleClient');
-        expect(notice, allOf(contains('Google'), contains('Gemini'), contains('OpenRouter')), reason: language);
+        final (versionHint, accountHint) = versionAndAccountHints[language]!;
+        expect(
+          notice,
+          allOf(
+            contains('Google'),
+            contains('Gemini'),
+            contains('OpenRouter'),
+            contains(versionHint),
+            contains(accountHint),
+          ),
+          reason: language,
+        );
         expect(notice.toLowerCase(), isNot(contains('build')), reason: language);
         expect(notice, isNot(contains('빌드')), reason: language);
         expect(notice, isNot(contains('ビルド')), reason: language);
         expect(notice, isNot(contains('构建')), reason: language);
         expect(notice.toLowerCase(), isNot(contains('compila')), reason: language);
+      }
+    },
+  );
+
+  test(
+    'OpenRouter OAuth subtitles lead ahead of API key and sign-in vs connected OpenRouter buttons stay distinct across all five locales',
+    () {
+      const billingHints = {'ko': '별도 요금', 'en': 'billed separately', 'ja': '別料金', 'zh': '单独计费', 'es': 'aparte'};
+      const signInHints = {'ko': '로그인', 'en': 'Sign in', 'ja': 'ログイン', 'zh': '登录', 'es': 'Iniciar sesión'};
+      expect(const Words('ko')('direct.openRouterSignInButton'), 'OpenRouter로 로그인 (별도 요금)');
+      for (final language in Words.languages) {
+        final words = Words(language);
+        final billing = billingHints[language]!;
+        final signIn = signInHints[language]!;
+
+        for (final key in ['direct.via.googleGeminiUnconfigured', 'direct.via.anthropicApi']) {
+          final subtitle = words(key);
+          expect(
+            subtitle,
+            allOf(contains('OpenRouter'), contains('OAuth'), contains(billing)),
+            reason: '$language $key',
+          );
+          expect(
+            subtitle.indexOf('OpenRouter'),
+            lessThan(subtitle.indexOf('API')),
+            reason: '$language $key must lead with OpenRouter OAuth ahead of API key',
+          );
+        }
+        expect(
+          words('direct.via.googleGemini').indexOf('Google'),
+          lessThan(words('direct.via.googleGemini').indexOf('OpenRouter')),
+          reason: '$language configured Gemini must keep Google OAuth first',
+        );
+
+        final signInButton = words('direct.openRouterSignInButton');
+        expect(signInButton, allOf(contains('OpenRouter'), contains(signIn), contains(billing)), reason: language);
+        expect(
+          signInButton.toLowerCase(),
+          allOf(
+            isNot(contains('claude')),
+            isNot(contains('gemini')),
+            isNot(contains('google')),
+            isNot(contains('subscription')),
+            isNot(contains('구독')),
+          ),
+          reason: '$language sign-in button must not present OpenRouter as provider or subscription login',
+        );
+
+        final connectedButton = words('direct.openRouterAltButton');
+        expect(connectedButton, allOf(contains('OpenRouter'), contains(billing)), reason: language);
+        expect(
+          connectedButton.toLowerCase(),
+          allOf(
+            isNot(contains('sign in')),
+            isNot(contains('login')),
+            isNot(contains('로그인')),
+            isNot(contains('ログイン')),
+            isNot(contains('登录')),
+            isNot(contains('iniciar sesión')),
+          ),
+          reason: '$language connected OpenRouter shortcut must not say login',
+        );
       }
     },
   );

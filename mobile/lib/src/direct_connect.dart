@@ -800,32 +800,50 @@ class _DirectConnectSheetState extends State<DirectConnectSheet> {
                   ],
                   if (_openRouterTargetModel(provider) case final targetModel?) ...[
                     const SizedBox(height: 12),
-                    DecoratedBox(
-                      key: const Key('direct-openrouter-alt'),
-                      decoration: BoxDecoration(
-                        color: palette.deck,
-                        borderRadius: const BorderRadius.all(Radius.circular(12)),
-                        border: Border.all(color: palette.edge),
-                      ),
-                      child: Padding(
-                        padding: const EdgeInsets.all(12),
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.stretch,
-                          children: [
-                            Text(
-                              '${words('direct.openRouterAltNote')} ($targetModel)',
-                              key: const Key('direct-via-openrouter-note'),
-                              style: TextStyle(color: palette.mist, fontSize: 12, height: 1.45),
+                    Builder(
+                      builder: (context) {
+                        final hasNativeOAuth = provider == DirectProvider.googleGemini && direct.flows.googleConfigured;
+                        final openRouterConnected = direct.credentials.containsKey(DirectProvider.openRouter);
+                        final openRouterLabel = openRouterConnected
+                            ? words('direct.openRouterAltButton')
+                            : words('direct.openRouterSignInButton');
+                        final onOpenRouter = enabled ? () => _useViaOpenRouter(targetModel) : null;
+                        final label = Text(openRouterLabel, textAlign: TextAlign.center);
+                        return DecoratedBox(
+                          key: const Key('direct-openrouter-alt'),
+                          decoration: BoxDecoration(
+                            color: palette.deck,
+                            borderRadius: const BorderRadius.all(Radius.circular(12)),
+                            border: Border.all(color: palette.edge),
+                          ),
+                          child: Padding(
+                            padding: const EdgeInsets.all(12),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.stretch,
+                              children: [
+                                Text(
+                                  '${words('direct.openRouterAltNote')} ($targetModel)',
+                                  key: const Key('direct-via-openrouter-note'),
+                                  style: TextStyle(color: palette.mist, fontSize: 12, height: 1.45),
+                                ),
+                                const SizedBox(height: 10),
+                                if (hasNativeOAuth)
+                                  OutlinedButton(
+                                    key: const Key('direct-via-openrouter'),
+                                    onPressed: onOpenRouter,
+                                    child: label,
+                                  )
+                                else
+                                  FilledButton(
+                                    key: const Key('direct-via-openrouter'),
+                                    onPressed: onOpenRouter,
+                                    child: label,
+                                  ),
+                              ],
                             ),
-                            const SizedBox(height: 10),
-                            OutlinedButton(
-                              key: const Key('direct-via-openrouter'),
-                              onPressed: enabled ? () => _useViaOpenRouter(targetModel) : null,
-                              child: Text(words('direct.openRouterAltButton')),
-                            ),
-                          ],
-                        ),
-                      ),
+                          ),
+                        );
+                      },
                     ),
                   ],
                   field(_key, words('direct.key'), secret: true, key: const Key('direct-key')),

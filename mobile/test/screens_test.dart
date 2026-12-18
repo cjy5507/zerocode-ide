@@ -982,6 +982,14 @@ void main() {
     expect(find.byKey(const Key('direct-client-id')), findsNothing);
     expect(find.byKey(const Key('direct-client-secret')), findsNothing);
     expect(find.byKey(const Key('direct-via-openrouter')), findsOneWidget);
+    expect(tester.widget(find.byKey(const Key('direct-via-openrouter'))), isA<FilledButton>());
+    expect(
+      find.descendant(
+        of: find.byKey(const Key('direct-via-openrouter')),
+        matching: find.text(words('direct.openRouterSignInButton')),
+      ),
+      findsOneWidget,
+    );
     expect(find.byKey(const Key('direct-key')), findsOneWidget);
     expect(missingFlows.googleCalls, 0);
 
@@ -1013,6 +1021,20 @@ void main() {
 
     expect(find.byKey(const Key('direct-google-unconfigured')), findsNothing);
     expect(find.byKey(const Key('direct-google')), findsOneWidget);
+    expect(tester.widget(find.byKey(const Key('direct-google'))), isA<FilledButton>());
+    expect(tester.widget(find.byKey(const Key('direct-via-openrouter'))), isA<OutlinedButton>());
+    expect(
+      tester.getTopLeft(find.byKey(const Key('direct-google'))).dy,
+      lessThan(tester.getTopLeft(find.byKey(const Key('direct-openrouter-alt'))).dy),
+      reason: 'native Google sign-in stays first ahead of OpenRouter when configured',
+    );
+    expect(
+      find.descendant(
+        of: find.byKey(const Key('direct-via-openrouter')),
+        matching: find.text(words('direct.openRouterSignInButton')),
+      ),
+      findsOneWidget,
+    );
     expect(find.byKey(const Key('direct-client-id')), findsNothing);
     expect(find.byKey(const Key('direct-client-secret')), findsNothing);
     await tester.tap(find.byKey(const Key('direct-google')));
@@ -1070,6 +1092,14 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text(words('direct.claudeNote')), findsOneWidget);
     expect(find.textContaining('anthropic/claude-sonnet-5.5'), findsOneWidget);
+    expect(tester.widget(find.byKey(const Key('direct-via-openrouter'))), isA<FilledButton>());
+    expect(
+      find.descendant(
+        of: find.byKey(const Key('direct-via-openrouter')),
+        matching: find.text(words('direct.openRouterSignInButton')),
+      ),
+      findsOneWidget,
+    );
     await tester.ensureVisible(find.byKey(const Key('direct-via-openrouter')));
     await tester.tap(find.byKey(const Key('direct-via-openrouter')));
     await tester.pumpAndSettle();
@@ -1090,6 +1120,16 @@ void main() {
     await tester.tap(find.byKey(const Key('direct-googleGemini')));
     await tester.pumpAndSettle();
     expect(find.textContaining('google/gemini-3.8-flash'), findsOneWidget);
+    expect(tester.widget(find.byKey(const Key('direct-via-openrouter'))), isA<FilledButton>());
+    expect(
+      find.descendant(
+        of: find.byKey(const Key('direct-via-openrouter')),
+        matching: find.text(words('direct.openRouterAltButton')),
+      ),
+      findsOneWidget,
+      reason: 'connected OpenRouter shortcut uses connection wording instead of sign-in',
+    );
+    expect(find.text(words('direct.openRouterSignInButton')), findsNothing);
     await tester.ensureVisible(find.byKey(const Key('direct-via-openrouter')));
     await tester.tap(find.byKey(const Key('direct-via-openrouter')));
     await tester.pumpAndSettle();
@@ -2035,6 +2075,197 @@ void main() {
       semantics.dispose();
     }
   });
+
+  testWidgets(
+    'Korean and English model sheets keep Google first when configured, elevate separately billed OpenRouter OAuth '
+    'only when no native OAuth is available, disable while busy with cancel fallback, and drop login wording once connected',
+    (tester) async {
+      // Korean: unconfigured Google and Claude sheets, busy/cancel fallback, connected switch wording, and narrow fit.
+      final ko = Words('ko');
+      final koMissingFlows = _SignInFlows(configured: false);
+      final koMissingRig = Rig(
+        direct: (vault) => DirectAssistantService(store: OAuthCredentialStore(vault), flows: koMissingFlows),
+      );
+      await koMissingRig.controller.start();
+      await pumpApp(tester, koMissingRig, locale: const Locale('ko'), size: const Size(320, 480), textScale: 1.3);
+
+      expect(
+        find.descendant(
+          of: find.byKey(const Key('direct-googleGemini')),
+          matching: find.text(ko('direct.via.googleGeminiUnconfigured')),
+        ),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(
+          of: find.byKey(const Key('direct-anthropicApi')),
+          matching: find.text(ko('direct.via.anthropicApi')),
+        ),
+        findsOneWidget,
+      );
+
+      // Unconfigured Google sheet in Korean: specific reason + primary OpenRouter sign-in + busy disable + cancel fallback.
+      await tester.ensureVisible(find.byKey(const Key('direct-googleGemini')));
+      await tester.tap(find.byKey(const Key('direct-googleGemini')));
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      expect(find.byKey(const Key('direct-google')), findsNothing);
+      expect(find.text(ko('direct.noGoogleClient')), findsOneWidget);
+      expect(find.textContaining(ko('direct.openRouterAltNote')), findsOneWidget);
+      expect(find.textContaining('google/gemini-3.8-flash'), findsOneWidget);
+      expect(tester.widget(find.byKey(const Key('direct-via-openrouter'))), isA<FilledButton>());
+      expect(
+        find.descendant(
+          of: find.byKey(const Key('direct-via-openrouter')),
+          matching: find.text('OpenRouter로 로그인 (별도 요금)'),
+        ),
+        findsOneWidget,
+      );
+
+      final pending = Completer<OAuthCredential>();
+      koMissingFlows.nextOpenRouter = pending;
+      await tester.ensureVisible(find.byKey(const Key('direct-via-openrouter')));
+      await tester.tap(find.byKey(const Key('direct-via-openrouter')));
+      await tester.pump();
+      expect(tester.widget<FilledButton>(find.byKey(const Key('direct-via-openrouter'))).onPressed, isNull);
+      expect(find.byType(LinearProgressIndicator), findsOneWidget);
+
+      pending.completeError(const OAuthError('cancelled'));
+      await tester.pumpAndSettle();
+      expect(find.text(ko('direct.cancelled')), findsOneWidget);
+      expect(koMissingRig.controller.direct!.credentials, isEmpty);
+      expect(tester.widget<FilledButton>(find.byKey(const Key('direct-via-openrouter'))).onPressed, isNotNull);
+
+      Navigator.of(tester.element(find.byKey(const Key('direct-google-unconfigured')))).pop();
+      await tester.pumpAndSettle();
+
+      // Claude sheet in Korean: no direct Claude Code subscription note + primary OpenRouter sign-in.
+      await tester.ensureVisible(find.byKey(const Key('direct-anthropicApi')));
+      await tester.tap(find.byKey(const Key('direct-anthropicApi')));
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      expect(find.text(ko('direct.claudeNote')), findsOneWidget);
+      expect(find.textContaining('anthropic/claude-sonnet-5.5'), findsOneWidget);
+      expect(tester.widget(find.byKey(const Key('direct-via-openrouter'))), isA<FilledButton>());
+      expect(
+        find.descendant(
+          of: find.byKey(const Key('direct-via-openrouter')),
+          matching: find.text('OpenRouter로 로그인 (별도 요금)'),
+        ),
+        findsOneWidget,
+      );
+      await tester.ensureVisible(find.byKey(const Key('direct-via-openrouter')));
+      await tester.tap(find.byKey(const Key('direct-via-openrouter')));
+      await tester.pumpAndSettle();
+      expect(
+        koMissingRig.controller.direct!.credentials[DirectProvider.openRouter]!.model,
+        'anthropic/claude-sonnet-5.5',
+      );
+
+      // Korean configured Google sheet with OpenRouter already connected: Google stays primary first,
+      // OpenRouter is secondary OutlinedButton without login wording, and switch confirmation respects Cancel.
+      await tester.pumpWidget(const SizedBox.shrink());
+      final koReadyFlows = _SignInFlows(configured: true);
+      final koReadyRig = Rig(
+        direct: (vault) => DirectAssistantService(store: OAuthCredentialStore(vault), flows: koReadyFlows),
+      );
+      await koReadyRig.controller.start();
+      await koReadyRig.controller.direct!.connect(
+        const OAuthCredential(
+          provider: DirectProvider.openRouter,
+          accessToken: 'sk-or-test-fake',
+          model: 'anthropic/claude-sonnet-5.5',
+        ),
+      );
+      await pumpApp(tester, koReadyRig, locale: const Locale('ko'));
+      await tester.tap(find.byKey(const Key('direct-googleGemini')));
+      await tester.pumpAndSettle();
+
+      expect(tester.widget(find.byKey(const Key('direct-google'))), isA<FilledButton>());
+      expect(tester.widget(find.byKey(const Key('direct-via-openrouter'))), isA<OutlinedButton>());
+      expect(
+        tester.getTopLeft(find.byKey(const Key('direct-google'))).dy,
+        lessThan(tester.getTopLeft(find.byKey(const Key('direct-openrouter-alt'))).dy),
+      );
+      expect(
+        find.descendant(
+          of: find.byKey(const Key('direct-via-openrouter')),
+          matching: find.text(ko('direct.openRouterAltButton')),
+        ),
+        findsOneWidget,
+      );
+      expect(find.text('OpenRouter로 로그인 (별도 요금)'), findsNothing);
+
+      await tester.ensureVisible(find.byKey(const Key('direct-via-openrouter')));
+      await tester.tap(find.byKey(const Key('direct-via-openrouter')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('direct-openrouter-switch-dialog')), findsOneWidget);
+      await tester.tap(
+        find.descendant(
+          of: find.byKey(const Key('direct-openrouter-switch-dialog')),
+          matching: find.widgetWithText(TextButton, ko('common.cancel')),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(
+        koReadyRig.controller.direct!.credentials[DirectProvider.openRouter]!.model,
+        'anthropic/claude-sonnet-5.5',
+      );
+      expect(koReadyFlows.openRouterCalls, 0);
+
+      // English configured Google sheet with OpenRouter already connected: Google primary first,
+      // secondary OutlinedButton uses connected wording (not Sign in), and Cancel preserves saved model.
+      await tester.pumpWidget(const SizedBox.shrink());
+      final en = Words('en');
+      final enReadyFlows = _SignInFlows(configured: true);
+      final enReadyRig = Rig(
+        direct: (vault) => DirectAssistantService(store: OAuthCredentialStore(vault), flows: enReadyFlows),
+      );
+      await enReadyRig.controller.start();
+      await enReadyRig.controller.direct!.connect(
+        const OAuthCredential(
+          provider: DirectProvider.openRouter,
+          accessToken: 'sk-or-test-fake',
+          model: 'anthropic/claude-sonnet-5.5',
+        ),
+      );
+      await pumpApp(tester, enReadyRig, locale: const Locale('en'));
+      await tester.tap(find.byKey(const Key('direct-googleGemini')));
+      await tester.pumpAndSettle();
+
+      expect(tester.widget(find.byKey(const Key('direct-google'))), isA<FilledButton>());
+      expect(tester.widget(find.byKey(const Key('direct-via-openrouter'))), isA<OutlinedButton>());
+      expect(
+        tester.getTopLeft(find.byKey(const Key('direct-google'))).dy,
+        lessThan(tester.getTopLeft(find.byKey(const Key('direct-openrouter-alt'))).dy),
+      );
+      expect(
+        find.descendant(
+          of: find.byKey(const Key('direct-via-openrouter')),
+          matching: find.text(en('direct.openRouterAltButton')),
+        ),
+        findsOneWidget,
+      );
+      expect(find.text(en('direct.openRouterSignInButton')), findsNothing);
+
+      await tester.ensureVisible(find.byKey(const Key('direct-via-openrouter')));
+      await tester.tap(find.byKey(const Key('direct-via-openrouter')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('direct-openrouter-switch-dialog')), findsOneWidget);
+      await tester.tap(
+        find.descendant(
+          of: find.byKey(const Key('direct-openrouter-switch-dialog')),
+          matching: find.widgetWithText(TextButton, en('common.cancel')),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(
+        enReadyRig.controller.direct!.credentials[DirectProvider.openRouter]!.model,
+        'anthropic/claude-sonnet-5.5',
+      );
+      expect(enReadyFlows.openRouterCalls, 0);
+    },
+  );
 }
 
 /// Configurable Google native sign-in, OpenRouter OAuth, and ChatGPT sign-in for widget tests.
@@ -2046,6 +2277,7 @@ class _SignInFlows extends OAuthFlows {
 
   int googleCalls = 0;
   int openRouterCalls = 0;
+  Completer<OAuthCredential>? nextOpenRouter;
 
   @override
   Future<OAuthCredential> google({String clientId = '', String clientSecret = ''}) async {
@@ -2064,6 +2296,10 @@ class _SignInFlows extends OAuthFlows {
   @override
   Future<OAuthCredential> openRouter() async {
     openRouterCalls++;
+    if (nextOpenRouter case final completer?) {
+      nextOpenRouter = null;
+      return completer.future;
+    }
     return const OAuthCredential(provider: DirectProvider.openRouter, accessToken: 'sk-or-test-fake');
   }
 
