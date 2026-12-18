@@ -113,10 +113,14 @@ final class Paired extends Phase {
 /// The phone's own assistant with no PC: the page shows only the assistant,
 /// and every request it makes is answered here.
 final class Standalone extends Phase {
-  const Standalone(this.session);
+  const Standalone(this.session, {this.startInSettings = false});
 
   /// Counted with [Paired.session].
   final int session;
+
+  /// Opened from the welcome screen's settings entry, so the standalone
+  /// surface starts on Settings even before the first sign-in.
+  final bool startInSettings;
 }
 
 /// The PC still knows this phone but holds it until the person there
@@ -348,12 +352,12 @@ class AppController extends ChangeNotifier {
   }
 
   /// The phone's own assistant with no PC, from the start.
-  void openStandalone() {
+  void openStandalone({bool startInSettings = false}) {
     if (_phase is! Start || _direct == null) return;
     // There is nothing to choose when the phone has exactly one login.
     final providers = _direct.credentials.keys;
     if (providers.length == 1 && _direct.agent == null) _direct.select(providers.single.id);
-    _enter(Standalone(++_session));
+    _enter(Standalone(++_session, startInSettings: startInSettings));
   }
 
   /// Back to the start from the phone's own assistant.
@@ -517,6 +521,7 @@ class AppController extends ChangeNotifier {
             'now': DateTime.now().millisecondsSinceEpoch,
             'panes': <Object>[],
             'standalone': true,
+            if (_phase case Standalone(startInSettings: true)) 'startInSettings': true,
             'assistant': direct.describe(),
           },
         ),

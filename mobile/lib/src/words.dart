@@ -27,6 +27,7 @@ class Words {
       'start.help': '작업 탭에서 Claude Code 같은 PC 에이전트와 PC 제어를 쓰려면 PC의 ZeroIDE 사이드바에서 QR 아이콘을 눌러 모바일 앱 연결을 켠 뒤 스캔하세요.',
       'start.intro': '이 폰에서 바로 개인 비서로 대화하세요. PC 작업과 PC 에이전트는 선택적으로 연결해 작업 탭에서 씁니다.',
       'start.scan': 'QR 코드 스캔',
+      'start.settings': '설정',
       'scan.hint': 'PC 화면의 QR 코드를 비추세요.',
       'scan.notOurs': 'ZeroIDE Mobile용 QR 코드가 아닙니다. PC에 뜬 코드를 비추세요.',
       'scan.denied': '카메라 권한이 꺼져 있습니다. 설정에서 ZeroIDE Mobile의 카메라를 허용한 뒤 다시 시도하세요.',
@@ -144,6 +145,7 @@ class Words {
       'start.intro':
           'Talk to your personal assistant right on this phone. Optionally pair a PC for Work and PC agents.',
       'start.scan': 'Scan QR code',
+      'start.settings': 'Settings',
       'scan.hint': 'Point the camera at the QR code on your PC.',
       'scan.notOurs': 'This is not a ZeroIDE Mobile QR code. Scan the one your PC shows.',
       'scan.denied': 'Camera access is off. Allow the camera for ZeroIDE Mobile in Settings, then try again.',
@@ -268,6 +270,7 @@ class Words {
       'start.help': '作業タブでClaude CodeなどのPCエージェントやPC操作を使うには、PCのZeroIDEサイドバーでQRアイコンを押し、モバイルアプリ接続をオンにして読み取ってください。',
       'start.intro': 'この端末だけで個人アシスタントと会話できます。PCの作業やPCエージェントは必要に応じて接続し、作業タブで使います。',
       'start.scan': 'QRコードを読み取る',
+      'start.settings': '設定',
       'scan.hint': 'PCの画面のQRコードにカメラを向けてください。',
       'scan.notOurs': 'ZeroIDE Mobile用のQRコードではありません。PCに表示されたコードを読み取ってください。',
       'scan.denied': 'カメラへのアクセスがオフです。設定でZeroIDE Mobileのカメラを許可してから、もう一度試してください。',
@@ -383,6 +386,7 @@ class Words {
       'start.help': '要在工作标签页使用 Claude Code 等电脑代理和电脑控制，请点击电脑上 ZeroIDE 侧栏的二维码图标，打开移动应用连接，然后扫描。',
       'start.intro': '直接在这台手机上使用个人助理。如需电脑任务和电脑代理，可配对电脑并在工作标签页中使用。',
       'start.scan': '扫描二维码',
+      'start.settings': '设置',
       'scan.hint': '将相机对准电脑屏幕上的二维码。',
       'scan.notOurs': '这不是 ZeroIDE Mobile 的二维码。请扫描电脑上显示的二维码。',
       'scan.denied': '相机权限已关闭。请在设置中允许 ZeroIDE Mobile 使用相机，然后重试。',
@@ -497,6 +501,7 @@ class Words {
       'start.intro':
           'Habla con tu asistente personal directamente en este teléfono. Si quieres, vincula un PC para usar agentes y control del PC en Trabajo.',
       'start.scan': 'Escanear código QR',
+      'start.settings': 'Ajustes',
       'scan.hint': 'Apunta la cámara al código QR de tu PC.',
       'scan.notOurs': 'Este no es un código QR de ZeroIDE Mobile. Escanea el que muestra tu PC.',
       'scan.denied':
