@@ -4744,6 +4744,392 @@ export async function testPhonePage(browser, ok) {
       } finally { await phone.close(); }
     });
 
+    await scene(ok, "paired installed direct assistant shows bounded on-phone storage figures with revoke, in-flight, manual and isolation guards", async () => {
+      const phone = await appPhone(browser, { string: await appString(), viewport: { width: 390, height: 844 } });
+      const { page, sent, answer } = phone;
+      const endpoint = "/api/assistant";
+      const toolsWith = (on, available = true) => [
+        { group: "device", tools: [
+          mobileRow("device", "device_context", 1, on, true),
+          mobileRow("device", "device_storage", 1, on, available),
+        ] },
+      ];
+      const toolsWithout = [
+        { group: "device", tools: [mobileRow("device", "device_context", 1, true, true)] },
+      ];
+      const baseDirect = {
+        direct: true,
+        providers: [{ id: "direct:openrouter", name: "OpenRouter" }],
+        key: "ds1",
+        scope: "ds-scope-1",
+        agent: "direct:openrouter",
+        voice: null,
+        inCall: false,
+        hasCall: false,
+        name: "",
+        nameMax: 32,
+        maxTextBytes: 16384,
+        automation: false,
+        tools: toolsWith(false, true),
+        memories: 0,
+      };
+      const storageRequests = async () => (await sent()).filter((m) => m.path === endpoint && m.body?.action === "storageOverview");
+      const chatCard = page.locator('.work-private .work-log [data-storage="chat"]');
+      const sheet = page.locator("dialog.work-sheet[open]");
+      const checkBtn = sheet.locator('[data-storage-action="check"]');
+      const sheetCard = sheet.locator('[data-storage="access"]');
+      try {
+        await answer("/api/status", 200, { name: "desk" });
+        await answer("/api/panes", 200, {
+          ...instructList(NOW, [running(12)], { canAnswer: true }),
+          workVersion: 2, mobileAccess: false, assistant: baseDirect,
+        });
+        await page.locator('.work-nav button[data-tab="assistant"]').click();
+        await answer(endpoint, 200, {
+          ...baseDirect,
+          page: {
+            next: 2,
+            events: [
+              { role: "user", text: "저장 공간 알려 줘" },
+              { role: "assistant", text: "권한이 꺼져 있습니다." },
+            ],
+            status: "idle",
+            skipped: false,
+            live: "",
+            storage: { totalBytes: 128_000_000_000, freeBytes: 48_500_000_000, cacheBytes: 12_400_000 },
+          },
+        });
+        ok("chat storage result stays hidden when phone access is off even if page.storage is present",
+          (await chatCard.count()) === 0 && (await storageRequests()).length === 0);
+
+        // Open phone access sheet while off: no manual button, no automatic storageOverview request.
+        await page.locator(`.work-chat-head button[aria-label="${await said(page, "device.settings")}"]`).click();
+        ok("access sheet hides manual storage action while off and runs no measurement on open",
+          await sheet.isVisible() && (await checkBtn.count()) === 0 && (await storageRequests()).length === 0);
+
+        // Toggle consent switch ON -> manual storage action appears below switch and above toolList, no auto request.
+        await page.clock.runFor(400);
+        await sheet.getByRole("switch").click();
+        await answer(endpoint, 200, { ...baseDirect, automation: true, tools: toolsWith(true, true), page: null });
+        const order = await sheet.evaluate((dialog) => {
+          const sw = dialog.querySelector('[role="switch"]');
+          const btn = dialog.querySelector('[data-storage-action="check"]');
+          const list = dialog.querySelector("details.work-tool-list");
+          return {
+            hasAll: !!(sw && btn && list),
+            afterSwitch: !!(sw && btn && (sw.compareDocumentPosition(btn) & Node.DOCUMENT_POSITION_FOLLOWING)),
+            beforeList: !!(btn && list && (btn.compareDocumentPosition(list) & Node.DOCUMENT_POSITION_FOLLOWING)),
+          };
+        });
+        await sheet.locator("details.work-tool-list summary").click();
+        const storageRowText = (await sheet.locator('[data-tool="device_storage"]').innerText()).trim();
+        ok("toggling consent switch on reveals manual storage button below switch and above toolList with localized title and no auto read",
+          order.hasAll && order.afterSwitch && order.beforeList &&
+          storageRowText.includes(await said(page, "device.storageTitle")) &&
+          !storageRowText.includes("tool.name.device_storage") &&
+          (await storageRequests()).length === 0, JSON.stringify({ order, storageRowText }));
+
+        // Explicit manual check: sends storageOverview to local endpoint only (never DEVICE/PC), renders decimal locale figures.
+        const beforeCheck = (await sent()).length;
+        await page.clock.runFor(400);
+        await checkBtn.click();
+        const afterTap = (await sent()).slice(beforeCheck);
+        await answer(endpoint, 200, {
+          key: "ds1",
+          storage: { totalBytes: 128_000_000_000, freeBytes: 48_500_000_000, cacheBytes: 12_400_000 },
+        });
+        const cardText = await sheetCard.innerText();
+        const small = await smallControls(page);
+        const overflow = await sideways(page);
+        ok("manual storage check sends exact local storageOverview payload with zero DEVICE calls and renders bounded local figures",
+          afterTap.length === 1 && afterTap[0].path === endpoint &&
+          JSON.stringify(afterTap[0].body) === '{"action":"storageOverview","key":"ds1"}' &&
+          cardText.includes(await said(page, "device.storageTitle")) &&
+          cardText.includes("48.5 GB") && cardText.includes("128 GB") &&
+          cardText.includes(await said(page, "device.storageCache")) && cardText.includes("12.4 MB") &&
+          cardText.includes(await said(page, "device.storageLocalNote")) &&
+          !/정크|불필요|확보 가능|junk|reclaimable/i.test(cardText) &&
+          !small.length && !overflow, JSON.stringify({ afterTap, cardText, small, overflow }));
+
+        // Omitted cacheBytes renders explicit unavailable label.
+        await page.clock.runFor(400);
+        await checkBtn.click();
+        await answer(endpoint, 200, {
+          key: "ds1",
+          storage: { totalBytes: 64_000_000_000, freeBytes: 12_000_000_000 },
+        });
+        const noCacheText = await sheetCard.innerText();
+        ok("omitted cacheBytes renders explicit unavailable text for ZeroIDE cache",
+          noCacheText.includes("12 GB") && noCacheText.includes("64 GB") &&
+          noCacheText.includes(await said(page, "device.storageCacheUnavailable")), noCacheText);
+
+        // Stale key, malformed payload, and non-200 error never render bad/stale figures.
+        await page.clock.runFor(400);
+        await checkBtn.click();
+        await answer(endpoint, 200, {
+          key: "stale-key",
+          storage: { totalBytes: 256_000_000_000, freeBytes: 99_000_000_000, cacheBytes: 5_000_000 },
+        });
+        const staleSheetText = await sheet.innerText();
+        ok("stale key storageOverview response shows unavailable message and never renders stale figures",
+          (await sheetCard.count()) === 0 && !staleSheetText.includes("99 GB") &&
+          staleSheetText.includes(await said(page, "device.storageUnavailable")), staleSheetText);
+
+        await page.clock.runFor(400);
+        await checkBtn.click();
+        await answer(endpoint, 200, { key: "ds1", storage: { totalBytes: 100, freeBytes: 200 } });
+        const badText = await sheet.innerText();
+        await page.clock.runFor(400);
+        await checkBtn.click();
+        await answer(endpoint, 503, { error: "unavailable" });
+        const errText = await sheet.innerText();
+        ok("malformed and non-200 storageOverview responses fall back cleanly to unavailable message",
+          (await sheetCard.count()) === 0 &&
+          badText.includes(await said(page, "device.storageUnavailable")) &&
+          errText.includes(await said(page, "device.storageUnavailable")));
+
+        // In-flight manual request discarded when sheet is closed before answer lands.
+        await page.clock.runFor(400);
+        await checkBtn.click();
+        await page.keyboard.press("Escape");
+        await page.locator("dialog.work-sheet").waitFor({ state: "detached" });
+        await answer(endpoint, 200, {
+          key: "ds1",
+          storage: { totalBytes: 512_000_000_000, freeBytes: 300_000_000_000, cacheBytes: 50_000_000 },
+        });
+        await page.locator(`.work-chat-head button[aria-label="${await said(page, "device.settings")}"]`).click();
+        ok("in-flight storageOverview resolving after sheet close never leaks into reopened sheet",
+          (await sheetCard.count()) === 0 && !(await sheet.innerText()).includes("300 GB"));
+
+        // In-flight manual request discarded when consent switch is toggled OFF while in-flight.
+        await page.clock.runFor(400);
+        await checkBtn.click();
+        await page.clock.runFor(400);
+        await sheet.getByRole("switch").click();
+        // Answer the earlier storageOverview first, then setAutomation(false).
+        await answer(endpoint, 200, {
+          key: "ds1",
+          storage: { totalBytes: 512_000_000_000, freeBytes: 333_000_000_000, cacheBytes: 50_000_000 },
+        });
+        await answer(endpoint, 200, { ...baseDirect, automation: false, tools: toolsWith(false, true), page: null });
+        await answer("cancel", 200, null);
+        ok("in-flight storageOverview resolving during consent revoke is dropped and manual controls hide",
+          (await checkBtn.count()) === 0 && (await sheetCard.count()) === 0 &&
+          !(await sheet.innerText()).includes("333 GB"));
+
+        // Toggle back ON and close sheet.
+        await page.clock.runFor(400);
+        await sheet.getByRole("switch").click();
+        await answer(endpoint, 200, { ...baseDirect, automation: true, tools: toolsWith(true, true), page: null });
+        await page.keyboard.press("Escape");
+        await page.locator("dialog.work-sheet").waitFor({ state: "detached" });
+
+        // Chat page.storage renders after last answer, outside .work-prose and play, never spoken or sent.
+        await page.clock.runFor(5000);
+        await answer("/api/panes", 200, {
+          ...instructList(NOW + 5000, [running(12)], { canAnswer: true }),
+          workVersion: 2, mobileAccess: false,
+          assistant: { ...baseDirect, key: "ds2", automation: true, tools: toolsWith(true, true) },
+        });
+        await answer(endpoint, 200, {
+          ...baseDirect, key: "ds2", automation: true, tools: toolsWith(true, true),
+          page: {
+            next: 3,
+            events: [{ role: "assistant", text: "현재 폰 상태를 확인했습니다." }],
+            status: "idle",
+            skipped: false,
+            live: "",
+            storage: { totalBytes: 256_000_000_000, freeBytes: 84_200_000_000, cacheBytes: 34_600_000 },
+          },
+        });
+        const chatPlacement = await page.evaluate(() => {
+          const log = document.querySelector(".work-private .work-log");
+          const card = log?.querySelector('[data-storage="chat"]');
+          const messages = [...(log?.querySelectorAll(".work-message") ?? [])];
+          const lastMsg = messages.at(-1);
+          return {
+            present: !!card,
+            text: card?.innerText ?? "",
+            outsideMessage: !!card && !card.closest(".work-message"),
+            hasProseOrPlay: !!card && !!card.querySelector(".work-prose, .work-link"),
+            afterLastMessage: !!(lastMsg && card && (lastMsg.compareDocumentPosition(card) & Node.DOCUMENT_POSITION_FOLLOWING)),
+            editorValue: document.querySelector(".work-private .work-entry")?.value ?? "",
+          };
+        });
+        ok("chat storage panel renders as separate node after last answer, outside prose/play, with no key leakage or editor injection",
+          chatPlacement.present && chatPlacement.outsideMessage && !chatPlacement.hasProseOrPlay &&
+          chatPlacement.afterLastMessage && chatPlacement.editorValue === "" &&
+          chatPlacement.text.includes("84.2 GB") && chatPlacement.text.includes("256 GB") &&
+          chatPlacement.text.includes("34.6 MB") &&
+          chatPlacement.text.includes(await said(page, "device.storageLocalNote")) &&
+          !chatPlacement.text.includes("ds2"), JSON.stringify(chatPlacement));
+
+        // Speech isolation: clicking Play speaks only assistant prose, never storage figures.
+        const beforeSpeak = (await sent()).length;
+        await page.locator(".work-private .work-message .work-link").last().click();
+        await answer("speak", 200, null);
+        const spokenCalls = (await sent()).slice(beforeSpeak).filter((m) => m.method === "DEVICE" && m.path === "speak");
+        const spokenText = spokenCalls.map((m) => m.body?.text ?? "").join(" ");
+        ok("playing the answer speaks only assistant prose and never reads storage figures aloud",
+          spokenText.includes("현재 폰 상태를 확인했습니다.") &&
+          !spokenText.includes("84.2") && !spokenText.includes("256") &&
+          !spokenText.includes("34.6") && !spokenText.includes("ZeroIDE"), JSON.stringify(spokenCalls));
+
+        // New send clears chat storage immediately and sends only user text.
+        await page.locator(".work-private .work-entry").fill("다음 질문");
+        const beforeSend = (await sent()).length;
+        await page.locator(".work-private .work-send").click();
+        const clearedOnSend = (await chatCard.count()) === 0;
+        const sendCall = (await sent()).slice(beforeSend).find((m) => m.path === endpoint && m.body?.action === "send");
+        await answer(endpoint, 200, { ...baseDirect, key: "ds3", scope: "ds-scope-1", automation: true, tools: toolsWith(true, true) });
+        await answer(endpoint, 200, {
+          ...baseDirect, key: "ds3", automation: true, tools: toolsWith(true, true),
+          page: {
+            next: 4,
+            events: [{ role: "user", text: "다음 질문" }],
+            status: "working",
+            skipped: false,
+            live: "답변 작성 중",
+            storage: { totalBytes: 256_000_000_000, freeBytes: 80_000_000_000 },
+          },
+        });
+        const shownWhileWorking = (await chatCard.count()) === 1;
+        // Cancel clears chat storage immediately; next page without storage keeps it hidden.
+        await page.locator(".work-private .work-send").click();
+        const clearedOnCancel = (await chatCard.count()) === 0;
+        await answer(endpoint, 200, { ...baseDirect, key: "ds4", automation: true, tools: toolsWith(true, true) });
+        await answer(endpoint, 200, {
+          ...baseDirect, key: "ds4", automation: true, tools: toolsWith(true, true),
+          page: { next: 5, events: [{ role: "assistant", text: "중단됨" }], status: "idle", skipped: false, live: "" },
+        });
+        ok("new send and cancel clear chat storage immediately, send leaks no storage, and pages without measurement hide it",
+          clearedOnSend && sendCall?.body?.text === "다음 질문" && !JSON.stringify(sendCall?.body).includes("84.2") &&
+          shownWhileWorking && clearedOnCancel && (await chatCard.count()) === 0,
+          JSON.stringify({ clearedOnSend, sendCall, shownWhileWorking, clearedOnCancel }));
+
+        // Losing eligibility (device_storage absent) clears chat storage immediately and blocks incoming page.storage.
+        await page.clock.runFor(5000);
+        await answer("/api/panes", 200, {
+          ...instructList(NOW + 10000, [running(12)], { canAnswer: true }),
+          workVersion: 2, mobileAccess: false,
+          assistant: { ...baseDirect, key: "ds5", automation: true, tools: toolsWith(true, true) },
+        });
+        await answer(endpoint, 200, {
+          ...baseDirect, key: "ds5", automation: true, tools: toolsWith(true, true),
+          page: {
+            next: 5, events: [], status: "idle", skipped: false, live: "",
+            storage: { totalBytes: 256_000_000_000, freeBytes: 77_000_000_000, cacheBytes: 9_000_000 },
+          },
+        });
+        const beforeAbsent = (await chatCard.innerText()).includes("77 GB");
+        await page.clock.runFor(5000);
+        await answer("/api/panes", 200, {
+          ...instructList(NOW + 15000, [running(12)], { canAnswer: true }),
+          workVersion: 2, mobileAccess: false,
+          assistant: { ...baseDirect, key: "ds6", automation: true, tools: toolsWithout },
+        });
+        const clearedWhenAbsent = (await chatCard.count()) === 0;
+        await answer(endpoint, 200, {
+          ...baseDirect, key: "ds6", automation: true, tools: toolsWithout,
+          page: {
+            next: 5, events: [], status: "idle", skipped: false, live: "",
+            storage: { totalBytes: 256_000_000_000, freeBytes: 76_000_000_000 },
+          },
+        });
+        ok("removing device_storage tool immediately clears chat storage and ignores subsequent page.storage",
+          beforeAbsent && clearedWhenAbsent && (await chatCard.count()) === 0,
+          JSON.stringify({ beforeAbsent, clearedWhenAbsent }));
+
+        // In-flight read guard on revoke + clear on new conversation + no measurement on tab switch.
+        await page.clock.runFor(5000);
+        await answer("/api/panes", 200, {
+          ...instructList(NOW + 20000, [running(12)], { canAnswer: true }),
+          workVersion: 2, mobileAccess: false,
+          assistant: { ...baseDirect, key: "ds7", automation: true, tools: toolsWith(true, true) },
+        });
+        // Leave ds7 read in-flight, revoke automation via next panes sync, then let ds7 read land with page.storage.
+        await page.clock.runFor(5000);
+        await answer("/api/panes", 200, {
+          ...instructList(NOW + 25000, [running(12)], { canAnswer: true }),
+          workVersion: 2, mobileAccess: false,
+          assistant: { ...baseDirect, key: "ds7", automation: false, tools: toolsWith(false, true) },
+        });
+        await answer(endpoint, 200, {
+          ...baseDirect, key: "ds7", automation: true, tools: toolsWith(true, true),
+          page: {
+            next: 5, events: [], status: "idle", skipped: false, live: "",
+            storage: { totalBytes: 256_000_000_000, freeBytes: 66_000_000_000 },
+          },
+        });
+        const blockedInFlightRevoke = (await chatCard.count()) === 0;
+
+        // Re-enable, show storage, then clear on newChat and check tab switching triggers zero storageOverview.
+        await page.clock.runFor(5000);
+        await answer("/api/panes", 200, {
+          ...instructList(NOW + 30000, [running(12)], { canAnswer: true }),
+          workVersion: 2, mobileAccess: false,
+          assistant: { ...baseDirect, key: "ds8", automation: true, tools: toolsWith(true, true) },
+        });
+        await answer(endpoint, 200, {
+          ...baseDirect, key: "ds8", automation: true, tools: toolsWith(true, true),
+          page: {
+            next: 5, events: [], status: "idle", skipped: false, live: "",
+            storage: { totalBytes: 256_000_000_000, freeBytes: 55_000_000_000, cacheBytes: 8_000_000 },
+          },
+        });
+        const beforeNewChat = (await chatCard.innerText()).includes("55 GB");
+        await page.locator(`.work-chat-head button[aria-label="${await said(page, "assistant.newChat")}"]`).click();
+        const clearedOnNewChat = (await chatCard.count()) === 0;
+        await answer(endpoint, 200, { ...baseDirect, key: "ds9", scope: "ds-scope-2", automation: true, tools: toolsWith(true, true) });
+        await answer(endpoint, 200, { ...baseDirect, key: "ds9", scope: "ds-scope-2", automation: true, tools: toolsWith(true, true), page: quiet() });
+        const beforeTabs = (await storageRequests()).length;
+        await page.locator('.work-nav button[data-tab="settings"]').click();
+        await page.locator('.work-nav button[data-tab="assistant"]').click();
+        await answer(endpoint, 200, { ...baseDirect, key: "ds9", scope: "ds-scope-2", automation: true, tools: toolsWith(true, true), page: quiet() });
+        ok("in-flight read after revoke is ignored, new chat clears storage, tab switching sends zero storageOverview, and no page errors occurred",
+          blockedInFlightRevoke && beforeNewChat && clearedOnNewChat &&
+          (await chatCard.count()) === 0 && (await storageRequests()).length === beforeTabs && !phone.faults.length,
+          JSON.stringify({ blockedInFlightRevoke, beforeNewChat, clearedOnNewChat, faults: phone.faults }));
+
+        // Non-direct PC binding never renders storage in chat or exposes manual storage check in access sheet.
+        const pcBinding = {
+          providers: [{ id: "claude", name: "Claude Code" }],
+          key: "pc-s1",
+          scope: "pc-storage-scope",
+          agent: "claude",
+          voice: null,
+          inCall: false,
+          hasCall: false,
+          name: "",
+          nameMax: 32,
+          maxTextBytes: 1000,
+          automation: true,
+          tools: toolsWith(true, true),
+        };
+        await page.clock.runFor(5000);
+        await answer("/api/panes", 200, {
+          ...instructList(NOW + 35000, [running(12)], { canAnswer: true }),
+          workVersion: 2, mobileAccess: true, assistant: pcBinding,
+        });
+        await answer(endpoint, 200, {
+          ...pcBinding,
+          page: {
+            next: 1,
+            events: [{ role: "assistant", text: "PC 응답입니다." }],
+            status: "idle",
+            skipped: false,
+            live: "",
+            storage: { totalBytes: 256_000_000_000, freeBytes: 90_000_000_000, cacheBytes: 10_000_000 },
+          },
+        });
+        await page.locator(`.work-chat-head button[aria-label="${await said(page, "device.settings")}"]`).click();
+        const pcNoStorage = (await chatCard.count()) === 0 && (await checkBtn.count()) === 0;
+        await page.keyboard.press("Escape");
+        await page.locator("dialog.work-sheet").waitFor({ state: "detached" });
+        ok("non-direct PC binding never renders chat storage or manual storage action", pcNoStorage && !phone.faults.length);
+      } finally { await phone.close(); }
+    });
+
     /* ---- installed app Settings tab ---------------------------------------- */
 
     await scene(ok, "installed paired app: persistent Settings tab manages AI accounts, phone access and PC connection without posting to PC", async () => {
