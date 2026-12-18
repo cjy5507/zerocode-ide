@@ -145,7 +145,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     pause(true);
     dismissToast?.();
     visible = false;
-    root = log = sticky = note = caption = editor = send = mic = talk = callView = optionsPill = accessBanner = title = null;
+    root = log = sticky = note = caption = editor = send = mic = talk = callView = optionsPill = accessBanner = title = attachment = null;
   }
 
   function clear() {
@@ -1280,7 +1280,7 @@ self.phoneAssistant = function phoneAssistant(context) {
   }
 
   function paintPhoto() {
-    if (!attachment) return;
+    if (!attachment || !editor) return;
     attachment.hidden = !photo;
     attachment.replaceChildren();
     editor.placeholder = photo ? t("assistant.photoRequest") : t("assistant.placeholder", { name: chosen().name });
@@ -1539,5 +1539,11 @@ self.phoneAssistant = function phoneAssistant(context) {
     }
   }
 
-  return { open, hide, sync, pause, resume, reset, inCall: () => !!binding?.inCall };
+  return {
+    open, hide, sync, pause, resume, reset,
+    inCall: () => !!binding?.inCall,
+    canAccess: () => !!(device && chosen()),
+    openAccess: () => { if (device && chosen()) access(); },
+    isAutomated: () => automated(),
+  };
 };
