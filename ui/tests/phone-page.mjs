@@ -504,6 +504,445 @@ export async function testPhonePage(browser, ok) {
     } finally { await context.close(); }
   }
 
+  {
+    const linkBundle = await appBundle();
+    try {
+      await scene(ok, "installed answer markdown links: trusted tap/keyboard, streaming, unsafe, cancel/busy/failure, 320px", async () => {
+        const endpoint = "/api/assistant";
+        const direct = {
+          direct: true,
+          providers: [{ id: "direct:claude", name: "Claude" }],
+          key: "lnk-1",
+          scope: "lnk-s1",
+          agent: "direct:claude",
+          voice: null,
+          inCall: false,
+          hasCall: false,
+          name: "",
+          nameMax: 32,
+          maxTextBytes: 120,
+          automation: false,
+          tools: [],
+          memories: 0,
+        };
+        const msg = [
+          "실시간 차트 링크입니다:",
+          "- [엔비디아 차트](https://www.tradingview.com/symbols/NASDAQ-NVDA/)",
+          "- [Yahoo Finance](https://finance.yahoo.com/quote/NVDA/)",
+          "- [HTTP 차트](http://example.com/nvda)",
+          "- [자격증명 링크](https://user:pass@example.com/nvda)",
+          "- [빈 자격증명](https://@example.com/nvda)",
+          "- [백슬래시 링크](https://example.com\\evil)",
+          "- [제어문자 링크](https://example.com/\u0007evil)",
+          "- [스크립트](javascript:alert(1))",
+        ].join("\n");
+        const phone = await appPhone(browser, { bundle: linkBundle, viewport: { width: 320, height: 640 }, colorScheme: "dark", locale: "ko-KR" });
+        const { page, answer, sent } = phone;
+        const logs = [];
+        page.on("console", (m) => logs.push(m.text()));
+        const openReqs = async () => (await sent()).filter((m) => m.method === "DEVICE" && m.path === "openLink");
+        const sendReqs = async () => (await sent()).filter((m) => m.path === endpoint && m.body?.action === "send");
+        const workPane = {
+          ...running(31, "charts"),
+          review: { seat: "seat-31", title: "시세 검토", latest: "링크 확인" },
+        };
+        try {
+          await answer("/api/status", 200, { name: "desk" });
+          await answer("/api/panes", 200, {
+            ...instructList(NOW, [workPane], { canAnswer: true }),
+            workVersion: 2, canReview: true, mobileAccess: false, assistant: direct,
+          });
+          await page.locator('.work-nav button[data-tab="assistant"]').click();
+          // Stream first: markdown links rendered mid-stream never auto-open.
+          await answer(endpoint, 200, {
+            ...direct,
+            page: { next: 0, events: [], status: "working", skipped: false, live: msg },
+          });
+          await page.clock.runFor(60);
+          const streamOpened = (await openReqs()).length;
+          // Settle into a finalized assistant turn.
+          await page.clock.runFor(200);
+          await answer(endpoint, 200, {
+            ...direct,
+            page: { next: 1, events: [{ role: "assistant", text: msg }], status: "idle", skipped: false, live: "" },
+          });
+          const editor = page.locator(".work-private .work-editor .work-entry");
+          await editor.fill("보내지 않을 초안");
+
+          const layout = await page.evaluate(() => {
+            const links = [...document.querySelectorAll(".work-private .work-prose a")];
+            return {
+              labels: links.map((a) => a.textContent),
+              hasScriptLink: links.some((a) => a.textContent === "스크립트"),
+              overflow: document.scrollingElement.scrollWidth > innerWidth,
+            };
+          });
+          ok("screenshot-style markdown links render preserved labels on 320px, never render javascript: as a link, and never auto-open while streaming",
+            streamOpened === 0 &&
+            layout.labels.includes("엔비디아 차트") &&
+            layout.labels.includes("Yahoo Finance") &&
+            !layout.hasScriptLink &&
+            !layout.overflow, JSON.stringify({ streamOpened, layout }));
+
+          // Synthetic dispatch / programmatic click: synchronously prevented and never calls DEVICE openLink.
+          const synthetic = await page.evaluate(() => {
+            const a = [...document.querySelectorAll(".work-private .work-prose a")].find((el) => el.textContent === "엔비디아 차트");
+            const ev = new MouseEvent("click", { bubbles: true, cancelable: true });
+            a.dispatchEvent(ev);
+            a.click();
+            return { prevented: ev.defaultPrevented, href: location.href };
+          });
+          ok("synthetic click on a markdown link calls preventDefault synchronously and never opens",
+            synthetic.prevented && (await openReqs()).length === 0, JSON.stringify(synthetic));
+
+          // Trusted click on valid HTTPS link -> DEVICE openLink {url}, 200 success.
+          const nvdaLink = page.locator(".work-private .work-prose a", { hasText: "엔비디아 차트" });
+          await nvdaLink.click();
+          await answer("openLink", 200, null);
+          const afterClick = await openReqs();
+          const statusHiddenAfter200 = (await page.locator(".work-private .work-link-status:not([hidden])").count()) === 0;
+          ok("trusted click sends DEVICE openLink with the exact HTTPS URL and shows no error on 200",
+            afterClick.length === 1 &&
+            afterClick[0].body?.url === "https://www.tradingview.com/symbols/NASDAQ-NVDA/" &&
+            statusHiddenAfter200, JSON.stringify({ afterClick, statusHiddenAfter200 }));
+
+          // Trusted keyboard Tab + Enter on focused link -> 204 cancel (no error).
+          const yahooLink = page.locator(".work-private .work-prose a", { hasText: "Yahoo Finance" });
+          await nvdaLink.focus();
+          await page.keyboard.press("Tab");
+          const ring = await yahooLink.evaluate((el) => {
+            const s = getComputedStyle(el);
+            return `${document.activeElement === el ? "active" : "other"} ${s.outlineStyle} ${s.outlineWidth}`;
+          });
+          await page.keyboard.press("Enter");
+          await answer("openLink", 204, null);
+          const afterKey = await openReqs();
+          const statusHiddenAfter204 = (await page.locator(".work-private .work-link-status:not([hidden])").count()) === 0;
+          ok("trusted keyboard Enter sends DEVICE openLink with visible focus ring and 204 cancel shows no error",
+            afterKey.length === 2 &&
+            afterKey[1].body?.url === "https://finance.yahoo.com/quote/NVDA/" &&
+            ring === "active solid 2px" &&
+            statusHiddenAfter204, JSON.stringify({ afterKey, ring, statusHiddenAfter204 }));
+
+          // 409 busy -> no error; 400 unsafe -> unsupported status; 503 and 0 -> failure status; 200 clears status.
+          await nvdaLink.click();
+          await answer("openLink", 409, null);
+          const noErr409 = (await page.locator(".work-private .work-link-status:not([hidden])").count()) === 0;
+          await nvdaLink.click();
+          await answer("openLink", 400, null);
+          const status400 = (await page.locator(".work-private .work-link-status").innerText()).trim();
+          await nvdaLink.click();
+          await answer("openLink", 503, null);
+          const status503 = (await page.locator(".work-private .work-link-status").innerText()).trim();
+          await nvdaLink.click();
+          await answer("openLink", 0, null);
+          const status0 = (await page.locator(".work-private .work-link-status").innerText()).trim();
+          await nvdaLink.click();
+          await answer("openLink", 200, null);
+          const cleared200 = (await page.locator(".work-private .work-link-status:not([hidden])").count()) === 0;
+          const [unsupportedWord, failedWord] = await Promise.all([said(page, "link.unsupported"), said(page, "link.failed")]);
+          ok("openLink status codes map 409 to silent busy, 400 to unsupported, 503/0 to failure, and 200 clears status",
+            noErr409 && status400 === unsupportedWord && status503 === failedWord && status0 === failedWord && cleared200,
+            JSON.stringify({ noErr409, status400, status503, status0, cleared200 }));
+
+          // Unsafe URLs (http, credentials, empty credentials, backslash, control char) rejected client-side without calling DEVICE openLink.
+          const countBeforeUnsafe = (await openReqs()).length;
+          const unsafeTexts = ["HTTP 차트", "자격증명 링크", "빈 자격증명", "백슬래시 링크", "제어문자 링크"];
+          const unsafeSeen = [];
+          for (const label of unsafeTexts) {
+            await page.locator(".work-private .work-prose a", { hasText: label }).click();
+            unsafeSeen.push((await page.locator(".work-private .work-link-status").innerText()).trim());
+          }
+          const countAfterUnsafe = (await openReqs()).length;
+          ok("http, credentialed, empty-credential, backslash, and control-char URLs are rejected inline without calling openLink",
+            countAfterUnsafe === countBeforeUnsafe && unsafeSeen.every((text) => text === unsupportedWord),
+            JSON.stringify({ countBeforeUnsafe, countAfterUnsafe, unsafeSeen }));
+
+          // Work detail prose link uses the same openLink bridge.
+          const draftKept = await editor.inputValue();
+          await page.locator('.work-nav button[data-tab="list"]').click();
+          await page.locator(".work-card").first().click();
+          await answer("/api/panes/history", 200, {
+            seat: "seat-31",
+            page: {
+              start: 0, next: 1, more: false, folded: false, skipped: false, live: [],
+              events: [{ role: "assistant", at: NOW, text: "참고: [삼성전자 차트](https://www.tradingview.com/symbols/KRX-005930/)" }],
+            },
+          });
+          await page.locator(".work-detail .work-prose a", { hasText: "삼성전자 차트" }).click();
+          await answer("openLink", 200, null);
+          const finalOpens = await openReqs();
+          const urlLogged = logs.some((line) => line.includes("tradingview.com") || line.includes("yahoo.com"));
+          ok("work detail markdown link uses openLink, preserves assistant draft, sends no chat message, and logs no URLs",
+            finalOpens.at(-1)?.body?.url === "https://www.tradingview.com/symbols/KRX-005930/" &&
+            draftKept === "보내지 않을 초안" &&
+            (await sendReqs()).length === 0 &&
+            !urlLogged &&
+            phone.faults.length === 0, JSON.stringify({ last: finalOpens.at(-1), draftKept, sends: (await sendReqs()).length, urlLogged, faults: phone.faults }));
+        } finally { await phone.close(); }
+      });
+
+      await scene(ok, "assistant + menu chart chooser: direct & selected IDE, bare selection, symbol/exchange, no injection, 320px, 5 langs", async () => {
+        const endpoint = "/api/assistant";
+        const direct = {
+          direct: true,
+          providers: [{ id: "direct:claude", name: "Claude" }],
+          key: "ch-1",
+          scope: "ch-s1",
+          agent: "direct:claude",
+          voice: null,
+          inCall: false,
+          hasCall: false,
+          name: "",
+          nameMax: 32,
+          maxTextBytes: 120,
+          automation: false,
+          tools: [],
+          memories: 0,
+        };
+        const phone = await appPhone(browser, { bundle: linkBundle, viewport: { width: 320, height: 640 }, colorScheme: "dark", locale: "ko-KR" });
+        const { page, answer, sent } = phone;
+        const openReqs = async () => (await sent()).filter((m) => m.method === "DEVICE" && m.path === "openLink");
+        const assistantPosts = async () => (await sent()).filter((m) => m.path === endpoint && m.body?.action !== "read");
+        const sheet = page.locator("dialog.work-sheet[open]");
+        try {
+          await answer("/api/status", 200, { name: "desk" });
+          await answer("/api/panes", 200, {
+            ...instructList(NOW, [running(12)], { canAnswer: true }),
+            workVersion: 2, mobileAccess: false, assistant: direct,
+          });
+          await page.locator('.work-nav button[data-tab="assistant"]').click();
+          await answer(endpoint, 200, {
+            ...direct,
+            page: { next: 1, events: [{ role: "assistant", text: "기존 대화 내용" }], status: "idle", skipped: false, live: "" },
+          });
+          const editor = page.locator(".work-private .work-editor .work-entry");
+          await editor.fill("차트 다녀와도 남을 초안");
+
+          // Open + menu with automation OFF -> '주가 차트' is visible without permission gate.
+          await page.locator(`.work-private button[aria-label="${await said(page, "assistant.actions")}"]`).click();
+          const chartMenuBtn = sheet.locator('[data-chart-action="open"]');
+          const chartLabel = (await chartMenuBtn.innerText()).trim();
+          await chartMenuBtn.click();
+          const beforeInputOpens = (await openReqs()).length;
+          const beforeInputPosts = (await assistantPosts()).length;
+
+          const sheetCheck = await page.evaluate(() => {
+            const dlg = document.querySelector("dialog.work-sheet[open]");
+            const exchange = dlg.querySelector('[data-chart-field="exchange"]');
+            const source = dlg.querySelector('[data-chart-source="tradingview"]');
+            const buttons = [...dlg.querySelectorAll("button")].map((b) => b.textContent.trim());
+            return {
+              exchanges: [...exchange.options].map((o) => o.value),
+              sourceText: source?.textContent ?? "",
+              sourceClipped: source ? source.scrollWidth > source.clientWidth + 1 : true,
+              sheetOverflow: dlg.scrollWidth > dlg.clientWidth + 1 || document.scrollingElement.scrollWidth > innerWidth,
+              buttonCount: buttons.length,
+              hasHardcodedWatchlist: buttons.some((b) => /\b(NVDA|MSFT|GOOGL|QQQM|005930|BRK\.B)\b/.test(b)),
+            };
+          });
+          ok("direct assistant + menu opens '주가 차트' independently of automation with 4 exchanges, TradingView delay source on 320px, no watchlist, and no network on open",
+            chartLabel === "주가 차트" &&
+            beforeInputOpens === 0 &&
+            beforeInputPosts === 0 &&
+            JSON.stringify(sheetCheck.exchanges) === '["NASDAQ","NYSE","AMEX","KRX"]' &&
+            sheetCheck.sourceText.includes("TradingView") &&
+            !sheetCheck.sourceClipped &&
+            !sheetCheck.sheetOverflow &&
+            !sheetCheck.hasHardcodedWatchlist, JSON.stringify({ chartLabel, beforeInputOpens, beforeInputPosts, sheetCheck }));
+
+          const exchangeSel = sheet.locator('[data-chart-field="exchange"]');
+          const symbolInput = sheet.locator('[data-chart-field="symbol"]');
+          const openBtn = sheet.locator('[data-chart-action="submit"]');
+
+          // Typing and Enter in input send nothing; synthetic click on Open sends nothing.
+          await symbolInput.fill("nvda");
+          await symbolInput.press("Enter");
+          await openBtn.evaluate((btn) => {
+            btn.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+            btn.click();
+          });
+          ok("typing, Enter in input, and synthetic click on Open trigger zero openLink or assistant requests",
+            (await openReqs()).length === 0 && (await assistantPosts()).length === 0,
+            JSON.stringify({ opens: (await openReqs()).length, posts: (await assistantPosts()).length }));
+
+          // Injection & invalid ticker cases rejected inline without sending openLink.
+          const invalidWord = await said(page, "assistant.chartInvalid");
+          const badInputs = ["../evil", "NVDA/../../x", "https://evil.com", "NVDA?a=1", "NVDA\\evil", "005930", ""];
+          const badStatuses = [];
+          for (const bad of badInputs) {
+            await symbolInput.fill(bad);
+            await openBtn.click();
+            badStatuses.push((await sheet.locator('[data-chart-status="true"]').innerText()).trim());
+          }
+          ok("injection payloads and mismatched exchange symbols are rejected inline with zero openLink calls",
+            (await openReqs()).length === 0 && badStatuses.every((s) => s === invalidWord),
+            JSON.stringify({ opens: (await openReqs()).length, badStatuses }));
+
+          // NASDAQ + lowercase nvda -> 204 cancel (no error, sheet stays open).
+          await exchangeSel.selectOption("NASDAQ");
+          await symbolInput.fill("nvda");
+          await openBtn.click();
+          await answer("openLink", 204, null);
+          const after204 = {
+            url: (await openReqs()).at(-1)?.body?.url,
+            open: await sheet.isVisible(),
+            err: await sheet.locator('[data-chart-status="true"]:not([hidden])').count(),
+          };
+          // NYSE + lowercase brk.b via trusted keyboard Enter -> 409 busy (no error).
+          await exchangeSel.selectOption("NYSE");
+          await symbolInput.fill("brk.b");
+          await openBtn.focus();
+          await page.keyboard.press("Enter");
+          await answer("openLink", 409, null);
+          const after409 = {
+            url: (await openReqs()).at(-1)?.body?.url,
+            err: await sheet.locator('[data-chart-status="true"]:not([hidden])').count(),
+          };
+          // AMEX + lowercase qqqm -> 503 failure (shows inline failure).
+          await exchangeSel.selectOption("AMEX");
+          await symbolInput.fill("qqqm");
+          await openBtn.click();
+          await answer("openLink", 503, null);
+          const after503 = {
+            url: (await openReqs()).at(-1)?.body?.url,
+            err: (await sheet.locator('[data-chart-status="true"]').innerText()).trim(),
+          };
+          // KRX + 005930 -> 200 success (closes sheet, preserves draft & chat).
+          await exchangeSel.selectOption("KRX");
+          await symbolInput.fill("005930");
+          await openBtn.click();
+          await answer("openLink", 200, null);
+          const after200 = {
+            url: (await openReqs()).at(-1)?.body?.url,
+            closed: (await sheet.count()) === 0,
+            draft: await editor.inputValue(),
+            chat: await page.locator(".work-private .work-log").innerText(),
+            posts: (await assistantPosts()).length,
+          };
+          const failWord = await said(page, "link.failed");
+          ok("chart chooser builds exact TradingView URLs for NASDAQ/NYSE/AMEX/KRX, handles 204/409/503/200, and preserves draft and chat with zero sends/grants",
+            after204.url === "https://www.tradingview.com/symbols/NASDAQ-NVDA/" && after204.open && after204.err === 0 &&
+            after409.url === "https://www.tradingview.com/symbols/NYSE-BRK.B/" && after409.err === 0 &&
+            after503.url === "https://www.tradingview.com/symbols/AMEX-QQQM/" && after503.err === failWord &&
+            after200.url === "https://www.tradingview.com/symbols/KRX-005930/" && after200.closed &&
+            after200.draft === "차트 다녀와도 남을 초안" && after200.chat.includes("기존 대화 내용") && after200.posts === 0,
+            JSON.stringify({ after204, after409, after503, after200 }));
+
+          // All 5 languages fit on 320px without overflow and keep TradingView source visible.
+          await page.locator(`.work-private button[aria-label="${await said(page, "assistant.actions")}"]`).click();
+          await sheet.locator('[data-chart-action="open"]').click();
+          const langWide = await overflows(page, 'dialog.work-sheet[open] [data-chart-source="tradingview"]',
+            ["assistant.chartSource", "assistant.chartInvalid", "link.unsupported", "link.failed"]);
+          const allFiveSource = await page.evaluate(() => Object.entries(self.PHONE_I18N.CATALOG)
+            .every(([, words]) => words["assistant.chartSource"]?.includes("TradingView") && Boolean(words["assistant.chart"])));
+          ok("chart source and link status strings fit 320px in all five languages without overflow",
+            langWide.length === 0 && allFiveSource, JSON.stringify({ langWide, allFiveSource }));
+        } finally { await phone.close(); }
+
+        // Bare selection (no assistant chosen) vs selected IDE assistant (direct: false, mobileAccess: false).
+        const idePhone = await appPhone(browser, { bundle: linkBundle, viewport: { width: 320, height: 640 }, colorScheme: "light", locale: "ko-KR" });
+        try {
+          const ideBare = {
+            direct: false,
+            providers: [{ id: "claude", name: "Claude" }],
+            key: "ide-1",
+            scope: "ide-s1",
+            agent: null,
+            voice: false,
+            inCall: false,
+            hasCall: false,
+          };
+          await idePhone.answer("/api/status", 200, { name: "desk" });
+          await idePhone.answer("/api/panes", 200, {
+            ...instructList(NOW, [running(12)], { canAnswer: true }),
+            workVersion: 2, mobileAccess: false, assistant: ideBare,
+          });
+          await idePhone.page.locator('.work-nav button[data-tab="assistant"]').click();
+          const bareHasActions = await idePhone.page.locator(".work-private .work-editor").count();
+
+          // Select IDE assistant on next board sync (still automation/mobileAccess OFF).
+          const ideSelected = { ...ideBare, agent: "claude" };
+          await idePhone.page.clock.runFor(5000);
+          await idePhone.answer("/api/panes", 200, {
+            ...instructList(NOW + 5000, [running(12)], { canAnswer: true }),
+            workVersion: 2, mobileAccess: false, assistant: ideSelected,
+          });
+          await idePhone.answer(endpoint, 200, {
+            ...ideSelected,
+            page: { next: 0, events: [], status: "idle", skipped: false, live: "" },
+          });
+          await idePhone.page.locator(`.work-private button[aria-label="${await said(idePhone.page, "assistant.actions")}"]`).click();
+          const ideSheet = idePhone.page.locator("dialog.work-sheet[open]");
+          await ideSheet.locator('[data-chart-action="open"]').click();
+          await ideSheet.locator('[data-chart-field="exchange"]').selectOption("NASDAQ");
+          await ideSheet.locator('[data-chart-field="symbol"]').fill("msft");
+          await ideSheet.locator('[data-chart-action="submit"]').click();
+          await idePhone.answer("openLink", 200, null);
+          const ideOpens = (await idePhone.sent()).filter((m) => m.method === "DEVICE" && m.path === "openLink");
+          const idePosts = (await idePhone.sent()).filter((m) => m.path === endpoint && m.body?.action !== "read");
+          ok("bare assistant selection shows no composer menu, while a selected IDE assistant opens '주가 차트' without mobileAccess/automation",
+            bareHasActions === 0 &&
+            ideOpens.length === 1 &&
+            ideOpens[0].body?.url === "https://www.tradingview.com/symbols/NASDAQ-MSFT/" &&
+            idePosts.length === 0 &&
+            idePhone.faults.length === 0, JSON.stringify({ bareHasActions, ideOpens, idePosts, faults: idePhone.faults }));
+        } finally { await idePhone.close(); }
+      });
+
+      await scene(ok, "browser page preserves markdown noopener noreferrer links and isolation", async () => {
+        const phone = await heldPhone(browser, { app: true });
+        const { page } = phone;
+        try {
+          const ide = {
+            direct: false,
+            providers: [{ id: "claude", name: "Claude" }],
+            key: "web-1",
+            scope: "web-s1",
+            agent: "claude",
+            voice: false,
+            inCall: false,
+            hasCall: false,
+          };
+          await paired(phone, { ...instructList(NOW, [running(12)], { canAnswer: true }), workVersion: 2, assistant: ide });
+          await page.locator('.work-nav button[data-tab="assistant"]').click();
+          await phone.reply("/api/assistant", 200, {
+            ...ide,
+            page: {
+              next: 1,
+              events: [{ role: "assistant", text: "[엔비디아 차트](https://www.tradingview.com/symbols/NASDAQ-NVDA/)" }],
+              status: "idle", skipped: false, live: "",
+            },
+          });
+          const linkAttrs = await page.evaluate(() => {
+            const a = document.querySelector(".work-private .work-prose a");
+            return {
+              text: a?.textContent ?? "",
+              href: a?.getAttribute("href") ?? "",
+              target: a?.target ?? "",
+              rel: a?.rel ?? "",
+              throughApp: window.__throughApp.length,
+            };
+          });
+          await page.locator(`.work-private button[aria-label="${await said(page, "assistant.actions")}"]`).click();
+          const browserMenu = await page.locator("dialog.work-sheet[open]").innerText();
+          const browserHasChart = await page.locator('dialog.work-sheet[open] [data-chart-action="open"]').count();
+          ok("browser page keeps normal target=_blank rel=noopener noreferrer links, ignores spoofed ZeroIDEApp, and keeps + menu app-only",
+            linkAttrs.text === "엔비디아 차트" &&
+            linkAttrs.href === "https://www.tradingview.com/symbols/NASDAQ-NVDA/" &&
+            linkAttrs.target === "_blank" &&
+            linkAttrs.rel === "noopener noreferrer" &&
+            linkAttrs.throughApp === 0 &&
+            browserHasChart === 0 &&
+            browserMenu.includes(await said(page, "assistant.appOnly")) &&
+            phone.faults.length === 0, JSON.stringify({ linkAttrs, browserHasChart, browserMenu, faults: phone.faults }));
+        } finally { await phone.close(); }
+      });
+    } finally {
+      await rm(linkBundle, { recursive: true, force: true });
+    }
+  }
+
   await scene(ok, "a first list refused with 401", async () => {
     const phone = await heldPhone(browser);
     try {
@@ -3322,7 +3761,7 @@ export async function testPhonePage(browser, ok) {
         await editor.locator(".work-icon").first().click();
         const menu = await page.locator(".work-sheet .work-choice").allTextContents();
         ok("the composer opens phone features from a plus, and that menu holds phone features only",
-          plus === "M5 12h14M12 5v14" && menu.length === 7 && !menu.some((item) => item.includes("진행 중인 작업")), JSON.stringify(menu));
+          plus === "M5 12h14M12 5v14" && menu.length === 8 && menu.includes("주가 차트") && !menu.some((item) => item.includes("진행 중인 작업")), JSON.stringify(menu));
         await page.locator(".work-sheet .work-icon").click();
         await editor.locator(".work-icon").nth(1).click();
         await page.locator(".work-sheet .work-primary").click();

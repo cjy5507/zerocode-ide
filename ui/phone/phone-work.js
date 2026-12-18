@@ -231,6 +231,66 @@ self.phoneWork = function phoneWork(context) {
     return text.slice(0, start) + tail.replace(/\[([^\]\n]*)\](?:\([^)\s]*)?$/, "$1");
   }
 
+  const UNSAFE_URL = /[\s\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069\\]/u;
+  function safeHttpsUrl(raw) {
+    if (typeof raw !== "string" || !raw || raw.length > 2048 || UNSAFE_URL.test(raw) || !/^https:\/\//i.test(raw)) {
+      return null;
+    }
+    const rest = raw.slice(8);
+    const end = rest.search(/[/?#]/);
+    const authority = end < 0 ? rest : rest.slice(0, end);
+    if (!authority || authority.includes("@")) return null;
+    let parsed;
+    try {
+      parsed = new URL(raw);
+    } catch {
+      return null;
+    }
+    if (parsed.protocol !== "https:" || parsed.username || parsed.password || !parsed.hostname) return null;
+    return parsed.href;
+  }
+
+  function showLinkStatus(anchor, key) {
+    const wrap = anchor.closest(".work-log-wrap");
+    const host = wrap?.parentElement;
+    if (!host) return;
+    let status = host.querySelector(":scope > .work-link-status");
+    if (!key) {
+      if (status) {
+        status.textContent = "";
+        status.hidden = true;
+        delete status.dataset.error;
+      }
+      return;
+    }
+    if (!status) {
+      status = node("p", "work-sub work-link-status");
+      status.setAttribute("role", "status");
+      wrap.after(status);
+    }
+    status.textContent = t(key);
+    status.dataset.error = "true";
+    status.hidden = false;
+  }
+
+  async function openLink(raw, event, report) {
+    if (!device || !event?.isTrusted) return { ok: false, status: 0, key: "" };
+    const url = safeHttpsUrl(raw);
+    if (!url) {
+      report?.("link.unsupported");
+      return { ok: false, status: 400, key: "link.unsupported" };
+    }
+    report?.("");
+    const { status } = await device("openLink", { url });
+    if (status === 200 || status === 204 || status === 409) {
+      report?.("");
+      return { ok: status === 200, status, key: "" };
+    }
+    const key = status === 400 ? "link.unsupported" : "link.failed";
+    report?.(key);
+    return { ok: false, status, key };
+  }
+
   function inline(text) {
     const out = [];
     let at = 0;
@@ -250,9 +310,19 @@ self.phoneWork = function phoneWork(context) {
       else if (em != null) out.push(node("em", "", ...inline(em)));
       else {
         const link = node("a", "", words);
-        link.href = href;
+        link.setAttribute("href", href);
         link.target = "_blank";
         link.rel = "noopener noreferrer";
+        if (device) {
+          link.addEventListener("click", (event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            void openLink(link.getAttribute("href"), event, (key) => {
+              if (link.isConnected) showLinkStatus(link, key);
+            });
+          });
+          link.addEventListener("auxclick", (event) => event.preventDefault());
+        }
         out.push(link);
       }
       at = hit.index + whole.length;
@@ -1826,7 +1896,7 @@ self.phoneWork = function phoneWork(context) {
 
   const assistant = self.phoneAssistant({
     ...context, node, icon, agentMark, button, entry, issue, sheet, dismiss, empty, permissions, accessHint, pace: PACE,
-    place, prose, smooth, follower, haptic, once,
+    place, prose, smooth, follower, haptic, once, openLink,
     seeWork: () => go("list"),
   });
   document.addEventListener("visibilitychange", () => {

@@ -576,9 +576,95 @@ self.phoneAssistant = function phoneAssistant(context) {
     paintInput();
   }
 
+  const CHART_EXCHANGES = Object.freeze(["NASDAQ", "NYSE", "AMEX", "KRX"]);
+
+  function chartUrl(exchange, rawSymbol) {
+    if (!CHART_EXCHANGES.includes(exchange) || typeof rawSymbol !== "string" || HAS_CTRL.test(rawSymbol)) return null;
+    const symbol = rawSymbol.trim().replace(/[a-z]/g, (ch) => ch.toUpperCase());
+    const valid = exchange === "KRX"
+      ? /^[0-9][0-9A-Z]{5}$/.test(symbol)
+      : /^[A-Z]{1,6}(?:\.[A-Z]{1,2})?$/.test(symbol);
+    return valid ? `https://www.tradingview.com/symbols/${exchange}-${symbol}/` : null;
+  }
+
+  function chartChoice() {
+    const item = button("work-choice", t("assistant.chart"), openChartSheet, "search");
+    item.dataset.chartAction = "open";
+    return item;
+  }
+
+  function openChartSheet() {
+    if (!device || !chosen()) return;
+    const exchangeId = "work-chart-exchange";
+    const exchangeLabel = node("label", "", t("assistant.chartExchange"));
+    exchangeLabel.htmlFor = exchangeId;
+    const exchange = node("select", "work-entry");
+    exchange.id = exchangeId;
+    exchange.dataset.chartField = "exchange";
+    for (const market of CHART_EXCHANGES) exchange.append(new Option(market, market));
+
+    const symbolId = "work-chart-symbol";
+    const symbolLabel = node("label", "", t("assistant.chartSymbol"));
+    symbolLabel.htmlFor = symbolId;
+    const symbol = entry(t("assistant.chartPlaceholder"), () => { if (!open.disabled) open.focus(); });
+    symbol.id = symbolId;
+    symbol.dataset.chartField = "symbol";
+    symbol.setAttribute("aria-label", t("assistant.chartSymbol"));
+    symbol.autocapitalize = "characters";
+    symbol.spellcheck = false;
+    symbol.maxLength = 12;
+
+    const status = node("p", "work-sub");
+    status.setAttribute("role", "status");
+    status.dataset.chartStatus = "true";
+    status.hidden = true;
+
+    const setStatus = (key, isError) => {
+      status.textContent = key ? t(key) : "";
+      status.hidden = !key;
+      if (isError && key) status.dataset.error = "true";
+      else delete status.dataset.error;
+    };
+
+    const source = node("p", "work-sub", t("assistant.chartSource"));
+    source.dataset.chartSource = "tradingview";
+
+    const open = button("work-primary", t("assistant.chartOpen"), async (event) => {
+      if (!event?.isTrusted || open.disabled) return;
+      const url = chartUrl(exchange.value, symbol.value);
+      if (!url) {
+        setStatus("assistant.chartInvalid", true);
+        return;
+      }
+      open.disabled = true;
+      const res = await context.openLink(url, event, (key) => {
+        if (status.isConnected) setStatus(key, !!key);
+      });
+      if (!open.isConnected) return;
+      open.disabled = false;
+      if (res.ok) dismiss();
+    }, "next");
+    open.dataset.chartAction = "submit";
+
+    exchange.addEventListener("change", () => setStatus("", false));
+    symbol.addEventListener("input", () => setStatus("", false));
+
+    sheet(
+      t("assistant.chart"),
+      node("p", "work-group", exchangeLabel),
+      exchange,
+      node("p", "work-group", symbolLabel),
+      symbol,
+      source,
+      status,
+      open,
+    );
+    symbol.focus();
+  }
+
   function deviceMenu() {
     const items = device
-      ? [...numbers(), ...Object.keys(attachments).map(choice), ...(appPlatform() ? [appConnectChoice()] : [])]
+      ? [...numbers(), ...Object.keys(attachments).map(choice), chartChoice(), ...(appPlatform() ? [appConnectChoice()] : [])]
       : [empty(t("assistant.appOnly"))];
     sheet(t("assistant.actions"), ...items);
   }
