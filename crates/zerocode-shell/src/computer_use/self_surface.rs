@@ -169,9 +169,6 @@ pub(crate) const PERSON_ONLY_COMMANDS: &[&str] = &[
     "resolve_claude_account_identity",
     "cli_login_start",
     "cli_login_logout",
-    "google_login_start",
-    "google_login_finish",
-    "cancel_google_login",
     "github_login_intent",
     "github_select_account",
     // gh's browser login started from the tasks page, and let go of — the
@@ -322,7 +319,6 @@ pub(crate) const AGENT_ALLOWED_SENSITIVE: &[&str] = &[
     "codex_account_list",
     "codex_account_switch_plan",
     "codex_token_usage",
-    "google_account",
     "type_value_keys",
     "verify_claude_accounts",
     "verify_codex_accounts",

@@ -190,7 +190,6 @@ pub(super) mod setting_key {
     pub const SECOND_BRAIN_RAW_CAPTURE: &str = "second_brain_raw_capture";
     pub const SECOND_BRAIN_SCENES: &str = "second_brain_scenes";
     pub const SECOND_BRAIN_EXPLORE: &str = "second_brain_explore";
-    pub const GOOGLE_ACCOUNT_EMAIL: &str = "google_account_email";
 }
 
 /// Status fields ZeroCode can actually render, in Orca's own default

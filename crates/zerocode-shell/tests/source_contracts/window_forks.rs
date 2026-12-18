@@ -54,7 +54,6 @@ const ENV_CHANGES_ALLOWED: &[(&str, &str, usize, &str)] = &[
 /// a close ends a flock only when every copy of its descriptor is gone, and a
 /// launch that forked keeps one (t-73907). `(file, fn)`.
 const GUARDED_LOCKS: &[(&str, &str)] = &[
-    ("zerocode-shell/src/google_login.rs", "fn hold_lock("),
     (
         "zerocode-shell/src/orchestration/cost_book/receipts.rs",
         "fn take_lock(",
