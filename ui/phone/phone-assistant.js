@@ -105,8 +105,17 @@ self.phoneAssistant = function phoneAssistant(context) {
   // The undo bar on screen goes with its timer and its sheet's listener.
   let dismissToast = null;
   const chosen = () => binding?.providers?.find((agent) => agent.id === binding.agent);
-  const appPlatform = () => device && binding?.direct && chosen() && binding.key &&
-    (binding.appAccess === "ios" || binding.appAccess === "android") ? binding.appAccess : "";
+  const validAppPlatform = (value) => value === "ios" || value === "android" ? value : "";
+  const appPlatform = () => {
+    if (!device || !binding?.direct || !chosen() || !binding.key) return "";
+    if (binding.appPlatform !== undefined) return validAppPlatform(binding.appPlatform);
+    return validAppPlatform(binding.appAccess);
+  };
+  const appAccessPlatform = () => {
+    const platform = appPlatform();
+    if (!platform || binding?.automation !== true) return "";
+    return validAppPlatform(binding.appAccess) === platform ? platform : "";
+  };
   const gmailState = () => {
     const state = binding?.gmail;
     return state === "connected" || state === "off" || state === "unconfigured" ? state : "";
@@ -224,7 +233,8 @@ self.phoneAssistant = function phoneAssistant(context) {
       const moved = next.key !== binding?.key;
       const refreshPicker = !chosen() && JSON.stringify(next.providers) !== JSON.stringify(binding?.providers);
       const accessChanged = next.automation !== binding?.automation;
-      const appChanged = next.appAccess !== binding?.appAccess || next.gmail !== binding?.gmail ||
+      const appChanged = next.appPlatform !== binding?.appPlatform ||
+        next.appAccess !== binding?.appAccess || next.gmail !== binding?.gmail ||
         next.direct !== binding?.direct;
       const hadStorage = canShowStorage();
       binding = next;
@@ -506,6 +516,25 @@ self.phoneAssistant = function phoneAssistant(context) {
     accessBanner.replaceChildren(box);
   }
 
+  function applyAutomationState(value, on) {
+    binding.automation = on;
+    binding.tools = value.tools;
+    if ("appPlatform" in value) {
+      if (value.appPlatform === undefined) delete binding.appPlatform;
+      else binding.appPlatform = value.appPlatform;
+    }
+    const grantedAccess = on ? validAppPlatform(value.appAccess) : "";
+    if (grantedAccess) binding.appAccess = grantedAccess;
+    else delete binding.appAccess;
+    if ("gmail" in value) {
+      if (value.gmail === "connected" || value.gmail === "off" || value.gmail === "unconfigured") {
+        binding.gmail = value.gmail;
+      } else {
+        delete binding.gmail;
+      }
+    }
+  }
+
   async function applyAccess(on, buttons) {
     if (!binding || buttons.some((one) => one.disabled)) return;
     const start = generation;
@@ -531,11 +560,11 @@ self.phoneAssistant = function phoneAssistant(context) {
       void refresh();
       return;
     }
-    binding.automation = on;
-    binding.tools = value.tools;
+    applyAutomationState(value, on);
     if (!canShowStorage()) clearStorage(true);
     else storageSeq++;
     syncSheetStorage?.();
+    appSheet?.sync({ moved: false, accessChanged: true, appChanged: true });
     paintAccess();
     if (value.saved === false) say("device.unsaved");
     if (!on) {
@@ -696,13 +725,13 @@ self.phoneAssistant = function phoneAssistant(context) {
         void refresh();
         return;
       }
-      binding.automation = on;
-      binding.tools = value.tools;
+      applyAutomationState(value, on);
       saved = value.saved !== false;
       details.replaceChildren(toolList(details.firstChild?.open));
       if (!canShowStorage()) clearStorage(true);
       else storageSeq++;
       syncSheetStorage?.();
+      appSheet?.sync({ moved: false, accessChanged: true, appChanged: true });
       paintAccess();
     } else quick = on;
     toggle.setAttribute("aria-checked", String(on));
@@ -794,9 +823,9 @@ self.phoneAssistant = function phoneAssistant(context) {
     return !!(visible && editor);
   }
 
-  function importTextToDraft(rawText, expectedKey, expectedScope, expectedAgent) {
+  function importTextToDraft(rawText, expectedKey, expectedScope, expectedAgent, expectedPlatform) {
     if (!binding || !chosen() || binding.key !== expectedKey || binding.scope !== expectedScope ||
-        binding.agent !== expectedAgent) {
+        binding.agent !== expectedAgent || appAccessPlatform() !== expectedPlatform) {
       return { ok: false, error: t("assistant.changed") };
     }
     const added = normalizeForDraft(rawText);
@@ -809,7 +838,8 @@ self.phoneAssistant = function phoneAssistant(context) {
       if (!openAssistantView()) return { ok: false, error: t("apps.routeAssistantFailed") };
     }
     if (!visible || !editor || !ready() || binding.key !== expectedKey ||
-        binding.scope !== expectedScope || binding.agent !== expectedAgent) {
+        binding.scope !== expectedScope || binding.agent !== expectedAgent ||
+        appAccessPlatform() !== expectedPlatform) {
       return { ok: false, error: t("apps.routeAssistantFailed") };
     }
     if (liveVoice || listening) stopAudio();
@@ -821,9 +851,9 @@ self.phoneAssistant = function phoneAssistant(context) {
     return { ok: true };
   }
 
-  function importPhotoToDraft(photoData, expectedKey, expectedScope, expectedAgent) {
+  function importPhotoToDraft(photoData, expectedKey, expectedScope, expectedAgent, expectedPlatform) {
     if (!binding || !chosen() || binding.key !== expectedKey || binding.scope !== expectedScope ||
-        binding.agent !== expectedAgent) {
+        binding.agent !== expectedAgent || appAccessPlatform() !== expectedPlatform) {
       return { ok: false, error: t("assistant.changed") };
     }
     if (photo) return { ok: false, error: t("apps.photoExists") };
@@ -831,7 +861,8 @@ self.phoneAssistant = function phoneAssistant(context) {
       if (!openAssistantView()) return { ok: false, error: t("apps.routeAssistantFailed") };
     }
     if (!visible || !editor || !ready() || binding.key !== expectedKey ||
-        binding.scope !== expectedScope || binding.agent !== expectedAgent) {
+        binding.scope !== expectedScope || binding.agent !== expectedAgent ||
+        appAccessPlatform() !== expectedPlatform) {
       return { ok: false, error: t("apps.routeAssistantFailed") };
     }
     if (photo) return { ok: false, error: t("apps.photoExists") };
@@ -856,6 +887,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     body.dataset.appSheet = initialPlatform;
     let view = "main";
     let busy = false;
+    let activeRequestSeq = 0;
     let status = null;
     let inbox = null;
     let previewData = null;
@@ -891,13 +923,14 @@ self.phoneAssistant = function phoneAssistant(context) {
       if (busy || !isSheetLive()) return { ignored: true };
       const platform = appPlatform();
       if (!platform || platform !== initialPlatform || !binding?.direct || !binding.key) return { ignored: true };
-      if (requireAccess && binding.automation !== true) return { ignored: true };
+      if (requireAccess && appAccessPlatform() !== initialPlatform) return { ignored: true };
       if (requireGmailConnected && gmailState() !== "connected") return { ignored: true };
       const start = generation;
       const seq = ++appSeq;
       const key = binding.key;
       const scope = binding.scope;
       const agent = binding.agent;
+      activeRequestSeq = seq;
       busy = true;
       status = null;
       renderView();
@@ -907,14 +940,26 @@ self.phoneAssistant = function phoneAssistant(context) {
       } catch {
         answer = { status: 0, value: null };
       }
+      const isCurrent = activeRequestSeq === seq;
+      if (isCurrent) activeRequestSeq = 0;
       const stillValid = start === generation && seq === appSeq && isSheetLive() &&
         appPlatform() === initialPlatform && binding?.direct === true &&
         binding.key === key && binding.scope === scope && binding.agent === agent &&
-        (!requireAccess || binding.automation === true) &&
+        (!requireAccess || appAccessPlatform() === initialPlatform) &&
         (!requireGmailConnected || gmailState() === "connected");
-      if (!stillValid) return { ignored: true };
+      if (!stillValid) {
+        if (isCurrent && busy) {
+          busy = false;
+          if (isSheetLive()) renderView();
+        }
+        return { ignored: true };
+      }
       busy = false;
       if (answer.status === 204) return { state: "cancelled" };
+      if (answer.status === 409 &&
+          (answer.value?.error === "cancelled" || answer.value?.error === "gmail-cancelled")) {
+        return { state: "cancelled" };
+      }
       if (answer.status === 501 || answer.status === 503) return { state: "unavailable" };
       if (answer.status !== 200 || !answer.value || typeof answer.value !== "object") {
         return { state: "error" };
@@ -1034,7 +1079,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     }
 
     async function doGmailConnect() {
-      if (gmailState() !== "off") return;
+      if (gmailState() !== "off" || appAccessPlatform() !== initialPlatform) return;
       const res = await runAppRequest("gmailConnect");
       if (!handleOutcome(res, doGmailConnect)) return;
       const { value } = res;
@@ -1079,7 +1124,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     }
 
     async function doGmailInbox() {
-      if (busy || gmailState() !== "connected" || binding?.automation !== true) return;
+      if (busy || gmailState() !== "connected" || appAccessPlatform() !== initialPlatform) return;
       view = "gmailInbox";
       const res = await runAppRequest("gmailInbox", {}, { requireAccess: true, requireGmailConnected: true });
       if (!handleOutcome(res, doGmailInbox)) return;
@@ -1103,7 +1148,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     }
 
     async function doGmailRead(msg) {
-      if (gmailState() !== "connected" || !msg?.id) return;
+      if (gmailState() !== "connected" || !msg?.id || appAccessPlatform() !== initialPlatform) return;
       const res = await runAppRequest("gmailRead", { id: msg.id }, { requireAccess: true, requireGmailConnected: true });
       if (!handleOutcome(res, () => doGmailRead(msg))) return;
       const { value, key, scope, agent } = res;
@@ -1200,7 +1245,7 @@ self.phoneAssistant = function phoneAssistant(context) {
 
     function renderMain() {
       setHeading(t("apps.connect"));
-      const accessOn = binding?.automation === true;
+      const accessOn = appAccessPlatform() === initialPlatform;
       const nodes = [
         node("p", "work-sub", t("apps.scopeNote")),
         node("p", "work-sub", t(initialPlatform === "ios" ? "apps.iosHow" : "apps.androidHow")),
@@ -1455,8 +1500,8 @@ self.phoneAssistant = function phoneAssistant(context) {
       const addBtn = button("work-primary", t(visible ? "apps.addToDraft" : "apps.openAssistantAdd"), once(() => {
         if (!previewData) return;
         const result = previewData.kind === "photo"
-          ? importPhotoToDraft(previewData.photo, previewData.key, previewData.scope, previewData.agent)
-          : importTextToDraft(previewData.text, previewData.key, previewData.scope, previewData.agent);
+          ? importPhotoToDraft(previewData.photo, previewData.key, previewData.scope, previewData.agent, initialPlatform)
+          : importTextToDraft(previewData.text, previewData.key, previewData.scope, previewData.agent, initialPlatform);
         if (!result.ok) {
           errorBox.textContent = result.error;
           errorBox.hidden = false;
@@ -1474,11 +1519,12 @@ self.phoneAssistant = function phoneAssistant(context) {
 
     function renderView() {
       if (!isSheetLive() && dialog) return;
+      const accessOn = appAccessPlatform() === initialPlatform;
       body.dataset.appView = view;
-      if (view === "apps") renderApps();
-      else if (view === "shortcut" && initialPlatform === "ios") renderShortcut();
-      else if (view === "gmailInbox" && binding?.automation === true && gmailState() === "connected") renderGmailInbox();
-      else if (view === "preview" && previewData && binding?.automation === true) renderPreview();
+      if (view === "apps" && accessOn) renderApps();
+      else if (view === "shortcut" && accessOn && initialPlatform === "ios") renderShortcut();
+      else if (view === "gmailInbox" && accessOn && gmailState() === "connected") renderGmailInbox();
+      else if (view === "preview" && previewData && accessOn) renderPreview();
       else {
         view = "main";
         body.dataset.appView = "main";
@@ -1491,6 +1537,8 @@ self.phoneAssistant = function phoneAssistant(context) {
     dialog = body.closest("dialog");
     dialog?.addEventListener("close", () => {
       appSeq++;
+      busy = false;
+      activeRequestSeq = 0;
       inbox = null;
       previewData = null;
       shortcutInput = "";
@@ -1505,17 +1553,19 @@ self.phoneAssistant = function phoneAssistant(context) {
           if (appSheet?.dialog === dialog) appSheet = null;
           return;
         }
+        busy = false;
+        activeRequestSeq = 0;
         if (!appPlatform() || appPlatform() !== initialPlatform) {
           dismiss();
           return;
         }
-        if (moved || (accessChanged && binding.automation !== true)) {
-          busy = false;
+        const accessOn = appAccessPlatform() === initialPlatform;
+        if (moved || !accessOn) {
           previewData = null;
           inbox = null;
           shortcutPending = "";
           status = null;
-          if (binding.automation !== true) view = "main";
+          if (!accessOn) view = "main";
         }
         if (appChanged && gmailState() !== "connected") {
           inbox = null;
