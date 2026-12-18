@@ -861,6 +861,7 @@ pub fn format_bash_result(value: &Value) -> BashResult {
         TOOL_OUTPUT_DISPLAY_MAX_CHARS,
     );
     BashResult {
+        backgrounded: value.get("backgroundTaskId").and_then(Value::as_str).is_some_and(|id| !id.is_empty()),
         exit_code,
         stdout,
         stderr,

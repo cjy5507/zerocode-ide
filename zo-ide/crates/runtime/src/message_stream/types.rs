@@ -642,6 +642,8 @@ pub enum TodoResultStatus {
 /// split stdout / stderr panes.
 #[derive(Debug, Clone)]
 pub struct BashResult {
+    /// A background launch acknowledges a task. Its process has not exited.
+    pub backgrounded: bool,
     /// Process exit code (`0` on success).
     pub exit_code: i32,
     /// Captured standard output.

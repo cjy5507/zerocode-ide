@@ -598,7 +598,7 @@ fn turns_live_rows_aligns_finished_and_running_calls_and_marks_multiline_command
         [
             "  ✓ Read(controlled/types.go:420-579)  12 lines",
             "  ✓ Read(server/controlled.go:550-699)  12 lines",
-            "  ⠋ Run(docker compose exec -T exploit-runner sh -c 'python3 -c \" …)  +3 lines",
+            "  ⠋ Running command",
         ]
     );
     let continued = plain(&group.turns_live_rows(98, Duration::ZERO, true));
@@ -723,6 +723,7 @@ fn failed_bash_prefers_stderr_and_error_lines_over_leading_stdout_headers() {
     let separate_stderr = Outcome::from_result(
         false,
         &ToolResultBody::Bash(BashResult {
+            backgrounded: false,
             exit_code: 1,
             stdout: "count\n-----\n10\n".to_string(),
             stderr: "ERROR: column \"outcome\" does not exist\n".to_string(),
@@ -733,6 +734,7 @@ fn failed_bash_prefers_stderr_and_error_lines_over_leading_stdout_headers() {
     let merged_stdout = Outcome::from_result(
         false,
         &ToolResultBody::Bash(BashResult {
+            backgrounded: false,
             exit_code: 1,
             stdout: "id | status | goal\nERROR: column \"task_id\" does not exist\n".to_string(),
             stderr: String::new(),
@@ -2586,17 +2588,14 @@ fn the_work_wears_the_colour_of_what_it_names() {
         assert!(row.plain().ends_with("…)") || row.plain().contains("…)  "), "{:?}", row.plain());
     }
 
-    // A command line past what is coloured (4 KiB) is drawn as it is: not
-    // parsed, nothing after its verb coloured, and not kept.
+    // A long command has a stable short label. It is never colourised or cached.
     let long = format!("echo {}", "x".repeat(5000));
     let kept = super::highlight::kept_commands();
     super::highlight::probe::reset();
     let live = read_then_running("a.rs", &long, 98);
     assert_eq!(super::highlight::probe::read().0, 0, "not parsed");
     assert_eq!(super::highlight::kept_commands(), kept, "not kept");
-    assert!(live[1].plain().starts_with("  ⠋ Run(echo xxx") && live[1].plain().ends_with("…)"), "{:?}", live[1].plain());
-    let verb = live[1].spans.iter().position(|span| span.text == "Run").expect("the verb");
-    assert!(live[1].spans[verb + 1..].iter().all(|span| span.style.fg.is_none()), "{:?}", live[1].spans);
+    assert_eq!(live[1].plain(), "  ⠋ Running command");
 
     let done = coloured_work_rows();
     assert_eq!(no_color(&done), [

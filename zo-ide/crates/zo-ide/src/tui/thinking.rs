@@ -21,11 +21,8 @@ use unicode_width::UnicodeWidthStr;
 use super::ansi::{Line, Span, Style};
 use super::{palette, strings};
 
-/// Whether the TUI shows thinking bodies when neither `--show-thinking` nor
-/// the `showThinking` setting says otherwise. codex shows reasoning summaries
-/// by default (`hide_agent_reasoning` is false), and the person's question —
-/// "what is it doing?" — is answered by the body far more often than by a
-/// spinner.
+/// The full view's default. Compact sessions keep the text in Ctrl+T
+/// until the person explicitly asks for live thinking.
 pub const SHOW_BY_DEFAULT: bool = true;
 
 /// The columns a derived heading may take on the status row. The row is

@@ -121,6 +121,7 @@ fn bash_result(call_id: &str, exit_code: i32, stdout: &str, stderr: &str) -> Ren
         tool_call_id: ToolCallId(call_id.to_string()),
         is_error: exit_code != 0,
         body: ToolResultBody::Bash(BashResult {
+            backgrounded: false,
             exit_code,
             stdout: stdout.to_string(),
             stderr: stderr.to_string(),

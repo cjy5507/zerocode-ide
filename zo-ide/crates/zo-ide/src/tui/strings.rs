@@ -99,13 +99,6 @@ pub const STEP_AGENT: &str = "Agent";
 pub const COUNTED_FILES: &str = "files";
 pub const COUNTED_PATTERNS: &str = "patterns";
 pub const TO_EXPAND: &str = " to expand";
-pub(super) fn conversation_view_note(view: super::style::ConversationView) -> String {
-    use super::keymap::KEY_VIEW;
-    match view {
-        super::style::ConversationView::Turns => format!("turns view · work stays under each message · {KEY_VIEW} shows details"),
-        super::style::ConversationView::Full => format!("full view · every step has its row · {KEY_VIEW} shows the compact view"),
-    }
-}
 
 /// Before the checks named on the row a turn ends on.
 pub const VERIFIED_BY: &str = "verified by";
@@ -237,6 +230,7 @@ pub fn theme_past_cap(name: &str, cap: usize) -> String {
     format!("theme {name:?} was not read: it is past the first {cap} theme files by name")
 }
 /// The three steps of `/thinking`: one row, the whole block, none.
+pub const THINKING_LIVE: &str = "live thinking shown · /thinking hides it";
 pub const THINKING_ONE_LINE: &str = "thinking on one row · /thinking shows it whole";
 pub const THINKING_WHOLE: &str = "thinking shown whole · /thinking hides it";
 /// A finished thinking block's row: `✻ Thought for 4s · <what about>`.

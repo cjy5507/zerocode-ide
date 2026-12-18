@@ -316,8 +316,9 @@ async fn e2e_question_cards_survive_a_view_change_without_repeating_the_calls() 
     press(&mut run, b"\r", "the next call", |rows| on_question(rows, CACHE));
     run.send(b"\x1b").expect("dismiss the second call");
     run.wait_for_history_row("1 interrupted", TEST_TIMEOUT);
-    for view in ["full view", "turns view"] {
-        let rows = press(&mut run, b"\x0f", view, |rows| shows(rows, view) && shows(rows, "Answers received."));
+    for question in ["> Set up the release", "› Set up the release"] {
+        let rows = press(&mut run, b"\x0f", question, |rows| shows(rows, question) && shows(rows, "Answers received."));
+        assert!(!shows(&rows, "view ·"));
         let text = rows.join("\n");
         assert_eq!(text.matches("Questions ").count(), 2, "{text}");
         assert!(text.contains("Questions 1/3 answered") && text.contains("Checks → Unit only"), "{text}");
