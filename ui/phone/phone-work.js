@@ -444,7 +444,7 @@ self.phoneWork = function phoneWork(context) {
   }
   const agentName = (pane) => markOf(pane.agent?.toLowerCase())?.name || pane.agent;
   function agentMark(agent, fallback = "") {
-    const name = String(agent || fallback || "?").replace(/^direct:/, "");
+    const name = String(agent || fallback || "?").replace(/^(?:direct|ide):/, "");
     const mark = node("span", "work-symbol");
     mark.setAttribute("aria-hidden", "true");
     const lookup = (id) => {
@@ -1090,16 +1090,30 @@ self.phoneWork = function phoneWork(context) {
   function assistantAccessInfo() {
     const info = board?.assistant;
     const providers = Array.isArray(info?.providers) ? info.providers : [];
+    const directProviders = providers.filter((p) => String(p.id).startsWith("direct:"));
+    const hasIdeProviders = providers.some((p) => String(p.id).startsWith("ide:"));
     const hasAgent = assistant.canAccess();
+    if (info?.pairedIde === true && !info?.direct) {
+      const sub = directProviders.length
+        ? t("settings.assistantAccessPickPhone")
+        : t("settings.assistantAccessSignIn");
+      return { state: t("settings.pcMode"), tone: "neutral", sub };
+    }
     if (info?.direct) {
       const on = hasAgent ? assistant.isAutomated() : info.automation === true;
       const sub = hasAgent ? t("settings.assistantAccessSub")
-        : providers.length ? t("settings.assistantAccessPick") : t("settings.assistantAccessSignIn");
+        : directProviders.length ? t("settings.assistantAccessPick") : t("settings.assistantAccessSignIn");
       return { state: t(on ? "work.on" : "work.off"), tone: on ? "ready" : "neutral", sub };
     }
     if (hasAgent) {
       const on = assistant.isAutomated();
       return { state: t(on ? "work.on" : "work.off"), tone: on ? "ready" : "neutral", sub: t("settings.assistantAccessSub") };
+    }
+    if (hasIdeProviders) {
+      if (directProviders.length) {
+        return { state: t("settings.notSelected"), tone: "neutral", sub: t("settings.assistantAccessPickPhone") };
+      }
+      return { state: t("work.off"), tone: "neutral", sub: t("settings.assistantAccessSignIn") };
     }
     if (providers.length) {
       return { state: t("settings.notSelected"), tone: "neutral", sub: t("settings.assistantAccessPick") };
@@ -1115,14 +1129,34 @@ self.phoneWork = function phoneWork(context) {
       }, { once: true });
       return;
     }
-    if (board?.assistant?.providers?.length) {
+    const info = board?.assistant;
+    const providers = Array.isArray(info?.providers) ? info.providers : [];
+    const directProviders = providers.filter((p) => String(p.id).startsWith("direct:"));
+    const hasIdeProviders = providers.some((p) => String(p.id).startsWith("ide:"));
+    if (info?.pairedIde === true && !info?.direct) {
+      const summary = assistantAccessInfo();
+      sheet(t("device.settings"),
+        node("p", "work-sub", t("settings.phoneState", { state: summary.state })),
+        node("p", "work-sub", t("settings.pcModeNote")),
+        node("p", "work-sub", summary.sub),
+        ...(directProviders.length ? [button("work-primary", t("settings.selectPhoneAccount"), () => {
+          dismiss();
+          go("assistant");
+        }, "assistant")] : []),
+        button(directProviders.length ? "work-choice" : "work-primary", t("assistant.accounts"), () => {
+          dismiss();
+          void openAccounts();
+        }, "plus"));
+      return;
+    }
+    if (providers.length && (!hasIdeProviders || directProviders.length)) {
       go("assistant");
       return;
     }
-    const info = assistantAccessInfo();
+    const summary = assistantAccessInfo();
     sheet(t("device.settings"),
-      node("p", "work-sub", t("settings.phoneState", { state: info.state })),
-      node("p", "work-sub", info.sub),
+      node("p", "work-sub", t("settings.phoneState", { state: summary.state })),
+      node("p", "work-sub", summary.sub),
       button("work-primary", t("assistant.accounts"), () => {
         dismiss();
         void openAccounts();

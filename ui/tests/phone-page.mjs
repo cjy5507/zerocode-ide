@@ -7346,6 +7346,330 @@ export async function testPhonePage(browser, ok) {
       ok("direct:openai model lookup sheet fits 320px dark/light with long model IDs, 44px targets and WCAG labels across all five locales",
         !bad.length, JSON.stringify(bad));
     });
+
+    await scene(ok, "dual-mode phone and QR IDE picker distinguishes same-name accounts, confirms without prior chat, isolates pairedIde and clears drafts on switch", async () => {
+      const phone = await appPhone(browser, { bundle, viewport: { width: 320, height: 640 }, locale: "ko-KR" });
+      const { page, answer, sent } = phone;
+      const endpoint = "/api/assistant";
+      const providers = [
+        { id: "direct:anthropic", name: "Claude" },
+        { id: "ide:claude", name: "Claude" },
+      ];
+      const noChat = {
+        direct: false,
+        pairedIde: false,
+        providers,
+        key: "dm-0",
+        scope: "dm-none",
+        agent: null,
+        voice: null,
+        inCall: false,
+        hasCall: false,
+      };
+      const phoneSession = {
+        direct: true,
+        pairedIde: false,
+        providers,
+        key: "dm-phone-1",
+        scope: "dm-phone-scope",
+        agent: "direct:anthropic",
+        name: "자비스",
+        nameMax: 32,
+        automation: true,
+        voice: null,
+        inCall: false,
+        hasCall: false,
+      };
+      const ideSession = {
+        direct: false,
+        pairedIde: true,
+        providers,
+        key: "dm-ide-1",
+        scope: "dm-ide-scope",
+        agent: "ide:claude",
+        voice: "OpenClaw",
+        inCall: false,
+        hasCall: false,
+        automation: true,
+        appPlatform: "ios",
+        appAccess: "ios",
+        gmail: "connected",
+        tools: [{ group: "schedule", tools: [
+          { wire: "calendar_list_today", label: "tool.name.calendar_list_today", available: true, on: true,
+            draft: "tool.draft.calendar_list_today", icon: "calendar", tier: 1 },
+          { wire: "device_storage", label: "tool.name.device_storage", available: true, on: true, icon: "settings", tier: 1 },
+        ] }],
+      };
+      const board = (assistant, extra = {}) => ({
+        ...instructList(NOW, [running(12)], { canAnswer: true, canInstruct: true }),
+        workVersion: 2,
+        mobileAccess: true,
+        assistant,
+        ...extra,
+      });
+      const actions = async (name) => (await sent()).filter((m) => m.path === endpoint && m.body.action === name);
+      const sheet = page.locator("dialog.work-sheet[open]");
+      try {
+        await answer("/api/status", 200, { name: "desk", appProtocol: 1 });
+        await answer("/api/panes", 200, board(noChat));
+        await page.locator('.work-nav button[data-tab="assistant"]').click();
+
+        const phoneChoice = page.locator('.work-choices [data-provider-id="direct:anthropic"]');
+        const ideChoice = page.locator('.work-choices [data-provider-id="ide:claude"]');
+        const accountsEntry = page.locator(".work-choices .work-choice").filter({ hasText: await said(page, "assistant.accounts") });
+        ok("same-name accounts show 이 폰 vs IDE clearly, keep phone sign-in entry and trigger zero requests on listing",
+          (await phoneChoice.innerText()).includes(await said(page, "assistant.onPhone")) &&
+          (await ideChoice.innerText()).includes(await said(page, "assistant.onIde")) &&
+          (await phoneChoice.getAttribute("aria-label")) === `Claude, ${await said(page, "assistant.onPhone")}` &&
+          (await ideChoice.getAttribute("aria-label")) === `Claude, ${await said(page, "assistant.onIde")}` &&
+          await accountsEntry.isVisible() &&
+          (await actions("select")).length === 0 && (await actions("send")).length === 0);
+
+        // Even with no prior chat, picking an ide: provider requires accessible confirmation and does not claim verified login.
+        await ideChoice.click();
+        const confirmTitle = (await sheet.locator("h2").innerText()).trim();
+        const confirmBody = (await sheet.locator(".work-sub").innerText()).trim();
+        const confirmPrimary = (await sheet.locator(".work-primary").innerText()).trim();
+        const confirmSmall = await smallControls(page);
+        const confirmWide = await sideways(page);
+        ok("choosing ide: with no prior chat opens accessible confirmation naming IDE without claiming verified login",
+          confirmTitle === await said(page, "assistant.useIdeTitle") &&
+          confirmBody === await said(page, "assistant.useIdeNote", { name: "Claude" }) &&
+          confirmPrimary === `Claude · ${await said(page, "assistant.onIde")}` &&
+          !confirmSmall.length && !confirmWide &&
+          (await actions("select")).length === 0 && (await actions("send")).length === 0,
+          JSON.stringify({ confirmTitle, confirmBody, confirmPrimary, confirmSmall, confirmWide }));
+
+        // Canceling confirmation changes nothing.
+        await sheet.locator(".work-choice").filter({ hasText: await said(page, "work.cancel") }).click();
+        await page.locator("dialog.work-sheet").waitFor({ state: "detached" });
+        ok("canceling IDE confirmation sends neither select nor send",
+          (await actions("select")).length === 0 && (await actions("send")).length === 0);
+
+        // Pick phone account first, attach a photo and draft, then switch explicitly to paired IDE.
+        await phoneChoice.click();
+        await answer(endpoint, 200, phoneSession);
+        await answer("/api/panes", 200, board(phoneSession));
+        const editor = page.locator(".work-private .work-editor .work-entry");
+        await editor.fill("개인 비서 초안");
+        await page.locator(".work-private .work-editor .work-icon").first().click();
+        await sheet.locator(".work-choice").filter({ hasText: await said(page, "assistant.photo") }).click();
+        await answer("photo", 200, "/9j/AAAA");
+        ok("phone account shows Claude · 이 폰 and keeps its custom name and draft before switch",
+          (await page.locator(".work-private .work-picker .work-options-label").innerText()).trim() === `Claude · ${await said(page, "assistant.onPhone")}` &&
+          (await page.locator(".work-private .work-chat-name").innerText()).trim() === "자비스" &&
+          (await page.locator(".work-attachment img").count()) === 1);
+
+        // Stale picker selection guard: if key rotates while picker is open, tapping must not send select.
+        await page.locator(".work-private .work-picker").click();
+        await page.clock.runFor(15_000);
+        await answer("/api/panes", 200, board({ ...phoneSession, key: "dm-phone-2" }));
+        const staleSheetGone = (await sheet.count()) === 0;
+        ok("an open picker closes when the board key changes so a stale selection cannot fire",
+          staleSheetGone && (await actions("select")).length === 1);
+
+        // Now explicitly open picker and switch to ide:claude.
+        await page.locator(".work-private .work-picker").click();
+        const pickerPhone = sheet.locator('[data-provider-id="direct:anthropic"]');
+        const pickerIde = sheet.locator('[data-provider-id="ide:claude"]');
+        const pickerHasAccounts = await sheet.locator(".work-choice").filter({ hasText: await said(page, "assistant.accounts") }).isVisible();
+        await pickerIde.click();
+        const switchTitle = (await sheet.locator("h2").innerText()).trim();
+        await sheet.locator('.work-primary[data-confirm-destination="ide"]').click();
+        const selects = await actions("select");
+        await page.evaluate(([ep, body]) => {
+          const one = window.__sent.find((m) => m.path === ep && m.body?.action === "select" && !m.answered);
+          one.answered = true;
+          window.zeroideReply(one.id, 200, body);
+        }, [endpoint, ideSession]);
+        await page.clock.runFor(1);
+        await answer("cancel", 200, null);
+        await answer("/api/panes", 200, board(ideSession));
+
+        const ideHeaderTitle = (await page.locator(".work-chat-head .work-subheading").innerText()).trim();
+        const ideRenameButtons = await page.locator(".work-chat-head .work-chat-name").count();
+        const idePickerText = (await page.locator(".work-private .work-picker .work-options-label").innerText()).trim();
+        const idePlaceholder = await editor.getAttribute("placeholder");
+        const ideControlsLabel = await page.locator(".work-chat-head .work-icon").last().getAttribute("aria-label");
+        const ideStarters = await page.locator(".work-starters button").count();
+        const ideSmall = await smallControls(page);
+        const ideWide = await sideways(page);
+        ok("explicit switch to pairedIde clears draft/photo, shows unambiguous Claude · IDE destination, drops phone name/tools/toggle and sends no message",
+          (await pickerPhone.count()) === 0 && switchTitle === await said(page, "assistant.switchIdeTitle") &&
+          pickerHasAccounts && selects.at(-1).body.agent === "ide:claude" && selects.at(-1).body.key === "dm-phone-2" &&
+          (await editor.inputValue()) === "" && (await page.locator(".work-attachment img").count()) === 0 &&
+          ideHeaderTitle === await said(page, "work.assistant") && ideRenameButtons === 0 &&
+          idePickerText === `Claude · ${await said(page, "assistant.onIde")}` &&
+          idePlaceholder.includes("Claude (IDE)") &&
+          ideControlsLabel === await said(page, "work.permissions") &&
+          ideStarters === 0 && !ideSmall.length && !ideWide &&
+          (await actions("send")).length === 0,
+          JSON.stringify({ switchTitle, ideHeaderTitle, ideRenameButtons, idePickerText, idePlaceholder, ideControlsLabel, ideStarters, ideSmall, ideWide }));
+
+        // Verify device menu in pairedIde has no App Connect/Gmail and no call.type delegate, and manual actions require opt-in without auto-send.
+        await page.locator(".work-private .work-editor .work-icon").first().click();
+        const menuTexts = await sheet.locator(".work-choice").allInnerTexts();
+        const hasAppConnect = await sheet.locator('[data-app-action="open"]').count();
+        const callTypeLabel = await said(page, "call.type");
+        const hasCallType = menuTexts.some((txt) => txt.includes(callTypeLabel));
+        await sheet.locator(".work-choice").filter({ hasText: await said(page, "assistant.location") }).click();
+        const optInHasOnce = await sheet.locator(".work-primary").filter({ hasText: await said(page, "device.once") }).isVisible();
+        const optInHasSettings = await sheet.locator(".work-choice").filter({ hasText: await said(page, "device.settings") }).count();
+        await sheet.locator(".work-primary").filter({ hasText: await said(page, "device.once") }).click();
+        await answer("location", 200, "37.5, 127.0");
+        ok("pairedIde hides App Connect/Gmail and call delegation, forces manual opt-in without automation toggle, and never auto-sends attachments",
+          hasAppConnect === 0 && !hasCallType && optInHasOnce && optInHasSettings === 0 &&
+          (await editor.inputValue()).includes("37.5") && (await actions("send")).length === 0,
+          JSON.stringify({ menuTexts, hasAppConnect, hasCallType, optInHasOnce, optInHasSettings, draft: await editor.inputValue() }));
+
+        // Contact pick in pairedIde offers manual dialer and draft prep only, never call.delegate.
+        await page.locator(".work-private .work-editor .work-icon").first().click();
+        await sheet.locator(".work-choice").filter({ hasText: await said(page, "assistant.dial") }).click();
+        await sheet.locator(".work-primary").filter({ hasText: await said(page, "device.once") }).click();
+        await answer("contact", 200, { name: "Acme", number: "010-0000-0000", international: "+821000000000" });
+        const contactTexts = await sheet.locator("button").allInnerTexts();
+        const phoneAppLabel = await said(page, "assistant.phoneApp");
+        const delegateLabel = await said(page, "call.delegate");
+        await page.keyboard.press("Escape");
+        await page.locator("dialog.work-sheet").waitFor({ state: "detached" });
+        ok("pairedIde contact sheet omits AI call delegation while keeping manual dialer",
+          contactTexts.some((txt) => txt.includes(phoneAppLabel)) &&
+          !contactTexts.some((txt) => txt.includes(delegateLabel)) &&
+          (await actions("call")).length === 0 && !phone.faults.length,
+          JSON.stringify({ contactTexts, faults: phone.faults }));
+      } finally { await phone.close(); }
+    });
+
+    await scene(ok, "paired IDE Settings 224 fixture never implies phone automation, counts direct accounts only, and handles offline and revocation without automatic posts", async () => {
+      const endpoint = "/api/assistant";
+      const actions = async (sent, name) => (await sent()).filter((m) => m.path === endpoint && m.body.action === name);
+
+      // 1. 224 fixture: pairedIde with mobileAccess:true and NO local direct: account.
+      {
+        const phone = await appPhone(browser, { bundle, viewport: { width: 320, height: 640 }, locale: "ko-KR" });
+        const { page, answer, sent } = phone;
+        const ideOnly = {
+          direct: false,
+          pairedIde: true,
+          providers: [{ id: "ide:claude", name: "Claude" }],
+          key: "s224-1",
+          scope: "s224-scope",
+          agent: "ide:claude",
+          voice: null,
+          inCall: false,
+          hasCall: false,
+        };
+        const board = {
+          ...instructList(NOW, [running(12)], { canAnswer: true, canInstruct: true }),
+          workVersion: 2,
+          mobileAccess: true,
+          assistant: ideOnly,
+        };
+        const row = (key) => page.locator(`.work-setting[data-setting="${key}"]`);
+        const stateOf = (key) => row(key).locator(".work-setting-state").innerText();
+        const toneOf = (key) => row(key).locator(".work-setting-state").getAttribute("data-tone");
+        const sheet = page.locator("dialog.work-sheet[open]");
+        try {
+          await answer("/api/status", 200, { name: "desk", appProtocol: 1 });
+          await answer("/api/panes", 200, board);
+          const beforeSettings = (await sent()).length;
+          await page.locator('.work-nav button[data-tab="settings"]').click();
+          const acctState = (await stateOf("accounts")).trim();
+          const accessState = (await stateOf("assistant-access")).trim();
+          const accessTone = await toneOf("assistant-access");
+          const accessSub = (await row("assistant-access").locator(".work-sub").innerText()).trim();
+          await row("assistant-access").click();
+          const sheetSwitches = await sheet.locator('[role="switch"]').count();
+          const sheetText = await sheet.innerText();
+          const hasSignIn = await sheet.locator("button").filter({ hasText: await said(page, "assistant.accounts") }).isVisible();
+          const afterSettings = (await sent()).slice(beforeSettings)
+            .filter((m) => !(m.method === "DEVICE" && m.path === "haptic"));
+          ok("224 fixture without local account shows neutral IDE mode (never 허용), counts 0 phone accounts, shows no toggle and posts nothing",
+            acctState === await said(page, "settings.notSignedIn") &&
+            accessState === await said(page, "settings.pcMode") &&
+            accessState !== await said(page, "work.on") &&
+            accessTone === "neutral" &&
+            accessSub === await said(page, "settings.assistantAccessSignIn") &&
+            sheetSwitches === 0 && sheetText.includes(await said(page, "settings.pcModeNote")) &&
+            hasSignIn && afterSettings.length === 0 && !phone.faults.length,
+            JSON.stringify({ acctState, accessState, accessTone, accessSub, sheetSwitches, hasSignIn, afterSettings, faults: phone.faults }));
+        } finally { await phone.close(); }
+      }
+
+      // 2. Combined providers in Settings (direct: + ide:), plus pcOffline and revocation handling.
+      {
+        const phone = await appPhone(browser, { bundle, viewport: { width: 320, height: 640 }, locale: "en-US" });
+        const { page, answer, sent } = phone;
+        const combined = [
+          { id: "direct:anthropic", name: "Claude" },
+          { id: "ide:claude", name: "Claude" },
+        ];
+        const ideActive = {
+          direct: false,
+          pairedIde: true,
+          providers: combined,
+          key: "rev-1",
+          scope: "rev-scope",
+          agent: "ide:claude",
+          voice: null,
+          inCall: false,
+          hasCall: false,
+        };
+        const mkBoard = (assistant, extra = {}) => ({
+          ...instructList(NOW, [running(12)], { canAnswer: true, canInstruct: true }),
+          workVersion: 2,
+          mobileAccess: true,
+          assistant,
+          ...extra,
+        });
+        const row = (key) => page.locator(`.work-setting[data-setting="${key}"]`);
+        const sheet = page.locator("dialog.work-sheet[open]");
+        try {
+          await answer("/api/status", 200, { name: "desk", appProtocol: 1 });
+          await answer("/api/panes", 200, mkBoard(ideActive));
+          await page.locator('.work-nav button[data-tab="settings"]').click();
+          const acctSub = (await row("accounts").locator(".work-sub").innerText()).trim();
+          const accessState = (await row("assistant-access").locator(".work-setting-state").innerText()).trim();
+          const accessSub = (await row("assistant-access").locator(".work-sub").innerText()).trim();
+          await row("assistant-access").click();
+          const hasSelectPhoneBtn = await sheet.locator(".work-primary")
+            .filter({ hasText: await said(page, "settings.selectPhoneAccount") }).isVisible();
+          const noSwitch = (await sheet.locator('[role="switch"]').count()) === 0;
+          await sheet.locator(".work-primary").filter({ hasText: await said(page, "settings.selectPhoneAccount") }).click();
+          await answer(endpoint, 200, { ...ideActive, page: { next: 0, events: [], status: "idle", skipped: false, live: "" } });
+
+          ok("Settings counts direct: accounts only, shows neutral IDE mode and routes to Assistant to choose a phone account",
+            acctSub === "Claude" &&
+            accessState === await said(page, "settings.pcMode") &&
+            accessSub === await said(page, "settings.assistantAccessPickPhone") &&
+            hasSelectPhoneBtn && noSwitch,
+            JSON.stringify({ acctSub, accessState, accessSub, hasSelectPhoneBtn, noSwitch }));
+
+          // PC goes offline while pairedIde is active: send is disabled, no automatic posts, phone account stays selectable.
+          await page.locator(".work-private .work-editor .work-entry").fill("pending offline draft");
+          await page.clock.runFor(15_000);
+          await answer("/api/panes", 200, mkBoard(ideActive, { pcOffline: true }));
+          const offlineSendDisabled = await page.locator(".work-private .work-send").isDisabled();
+          const offlineNote = (await page.locator('.work-private p[role="status"]').innerText()).trim();
+
+          // Revocation: paired IDE provider is removed from providers -> clears draft and exits active pairedIde without auto posts.
+          await page.clock.runFor(15_000);
+          await answer("/api/panes", 200, mkBoard({
+            ...ideActive,
+            providers: [{ id: "direct:anthropic", name: "Claude" }],
+          }, { mobileAccess: false, pcOffline: false }));
+          const afterRevokeHasEditor = await page.locator(".work-private .work-editor").count();
+          const afterRevokeIdeChoices = await page.locator('.work-choices [data-provider-id="ide:claude"]').count();
+          const afterRevokePhoneChoices = await page.locator('.work-choices [data-provider-id="direct:anthropic"]').count();
+          ok("pcOffline blocks pairedIde send with status note, and revoking the IDE provider clears the session without automatic posts",
+            offlineSendDisabled && offlineNote === await said(page, "assistant.unavailable") &&
+            afterRevokeHasEditor === 0 && afterRevokeIdeChoices === 0 && afterRevokePhoneChoices === 1 &&
+            (await actions(sent, "send")).length === 0 && (await actions(sent, "select")).length === 0 &&
+            !phone.faults.length,
+            JSON.stringify({ offlineSendDisabled, offlineNote, afterRevokeHasEditor, afterRevokeIdeChoices, afterRevokePhoneChoices, faults: phone.faults }));
+        } finally { await phone.close(); }
+      }
+    });
   } finally {
     await rm(bundle, { recursive: true, force: true });
   }
