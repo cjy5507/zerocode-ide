@@ -1,7 +1,10 @@
+import AppIntents
 import AuthenticationServices
 import EventKit
 import Flutter
+import ImageIO
 import UIKit
+import UniformTypeIdentifiers
 import UserNotifications
 
 @main
@@ -153,6 +156,17 @@ final class AssistantNative {
       let level = UIDevice.current.batteryLevel
       result(level < 0 ? -1 : Int((level * 100).rounded()))
     case "storageOverview": storageOverview(result: result)
+    case "takeAppInput":
+      if #available(iOS 16.0, *) {
+        result(StagedAppInputStore.shared.takeDictionary())
+      } else {
+        result(nil)
+      }
+    case "discardAppInput":
+      if #available(iOS 16.0, *) {
+        StagedAppInputStore.shared.discard()
+      }
+      result(nil)
     default: result(FlutterMethodNotImplemented)
     }
   }
@@ -380,5 +394,434 @@ final class AssistantNative {
       return false
     }
     return (now - started) >= maxCacheSeconds
+  }
+}
+
+/// One ephemeral user-picked input staged by an iOS Shortcuts AppIntent.
+enum StagedAppInput: Equatable {
+  case photo(String)
+  case text(String)
+
+  var dictionary: [String: String] {
+    switch self {
+    case .photo(let base64Jpeg):
+      return ["photo": base64Jpeg]
+    case .text(let value):
+      return ["text": value]
+    }
+  }
+}
+
+enum AppInputStagingError: Error, Equatable {
+  case invalidImage
+  case imageTooLarge
+  case emptyText
+  case textTooLarge
+}
+
+@available(iOS 16.0, *)
+extension AppInputStagingError: CustomLocalizedStringResourceConvertible {
+  var localizedStringResource: LocalizedStringResource {
+    switch self {
+    case .invalidImage:
+      return "The provided image could not be read."
+    case .imageTooLarge:
+      return "The image exceeds the size limit for ZeroIDE."
+    case .emptyText:
+      return "Provide text to open in ZeroIDE."
+    case .textTooLarge:
+      return "The text exceeds the 8,000-byte limit."
+    }
+  }
+}
+
+/// Lock-protected, in-memory single-slot handoff for Shortcuts input. Never
+/// writes to disk, defaults, or pasteboard; expires automatically even when
+/// unused; replaces prior input on new stage; and removes atomically on take.
+final class StagedAppInputStore: @unchecked Sendable {
+  static let shared = StagedAppInputStore()
+  static let defaultTTLSeconds: TimeInterval = 120
+
+  private struct Entry {
+    let input: StagedAppInput
+    let stagedAt: TimeInterval
+    let expiresAt: TimeInterval
+    let generation: UInt64
+  }
+
+  private let lock = NSLock()
+  private let ttlSeconds: TimeInterval
+  private let now: () -> TimeInterval
+  private let expiryQueue: DispatchQueue
+  private var entry: Entry?
+  private var generation: UInt64 = 0
+  private var expiryTimer: DispatchSourceTimer?
+
+  init(
+    ttlSeconds: TimeInterval = StagedAppInputStore.defaultTTLSeconds,
+    now: @escaping () -> TimeInterval = { Date.timeIntervalSinceReferenceDate },
+    expiryQueue: DispatchQueue = DispatchQueue.global(qos: .utility)
+  ) {
+    self.ttlSeconds = min(max(ttlSeconds, 0), Self.defaultTTLSeconds)
+    self.now = now
+    self.expiryQueue = expiryQueue
+  }
+
+  deinit {
+    lock.lock()
+    let timer = expiryTimer
+    expiryTimer = nil
+    entry = nil
+    lock.unlock()
+    timer?.cancel()
+  }
+
+  func stage(_ input: StagedAppInput) {
+    let stagedAt = now()
+    let expiresAt = stagedAt + ttlSeconds
+
+    lock.lock()
+    let previousTimer = expiryTimer
+    expiryTimer = nil
+    generation &+= 1
+    let currentGeneration = generation
+    entry = Entry(
+      input: input,
+      stagedAt: stagedAt,
+      expiresAt: expiresAt,
+      generation: currentGeneration)
+    let timer = DispatchSource.makeTimerSource(queue: expiryQueue)
+    timer.schedule(deadline: .now() + ttlSeconds, repeating: .never, leeway: .milliseconds(100))
+    timer.setEventHandler { [weak self] in
+      self?.expireIfMatching(generation: currentGeneration)
+    }
+    // Resume before publishing so any subsequent cancel() never releases a suspended source.
+    timer.resume()
+    expiryTimer = timer
+    lock.unlock()
+
+    previousTimer?.cancel()
+  }
+
+  func take() -> StagedAppInput? {
+    let currentTime = now()
+
+    lock.lock()
+    let taken = entry
+    let timer = expiryTimer
+    entry = nil
+    expiryTimer = nil
+    lock.unlock()
+
+    timer?.cancel()
+
+    guard let taken else { return nil }
+    guard currentTime >= taken.stagedAt && currentTime < taken.expiresAt else {
+      return nil
+    }
+    return taken.input
+  }
+
+  func takeDictionary() -> [String: String]? {
+    take()?.dictionary
+  }
+
+  func discard() {
+    lock.lock()
+    let timer = expiryTimer
+    entry = nil
+    expiryTimer = nil
+    lock.unlock()
+
+    timer?.cancel()
+  }
+
+  private func expireIfMatching(generation expectedGeneration: UInt64) {
+    lock.lock()
+    var timerToCancel: DispatchSourceTimer?
+    if entry?.generation == expectedGeneration {
+      entry = nil
+      timerToCancel = expiryTimer
+      expiryTimer = nil
+    }
+    lock.unlock()
+
+    timerToCancel?.cancel()
+  }
+}
+
+/// Validates text and safely downscales, orients, and strips one supplied image
+/// into a bounded base64 JPEG matching the mobile photo limit.
+enum AppInputStaging {
+  static let maxTextBytes = 8_000
+  static let maxPhotoBase64Bytes = 512 * 1024
+  static let maxPhotoJpegBytes = (maxPhotoBase64Bytes / 4) * 3
+  static let maxPhotoDimension = 1_440
+  static let maxSourceFileBytes = 25 * 1024 * 1024
+  static let maxSourceDimension = 12_000
+  static let maxSourcePixels = 64_000_000
+
+  private static let encodeLadder: [(maxEdge: Int, qualities: [CGFloat])] = [
+    (maxPhotoDimension, [0.80, 0.70, 0.58, 0.45]),
+    (1_024, [0.75, 0.60, 0.45]),
+    (768, [0.60, 0.45]),
+  ]
+
+  static func validateText(_ raw: String) throws -> String {
+    guard raw.utf8.count <= maxTextBytes else {
+      throw AppInputStagingError.textTooLarge
+    }
+    guard !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+      throw AppInputStagingError.emptyText
+    }
+    return raw
+  }
+
+  @available(iOS 16.0, *)
+  static func preparePhotoBase64(from file: IntentFile) throws -> String {
+    if let url = file.fileURL {
+      return try preparePhotoBase64(fromFileURL: url)
+    }
+    return try preparePhotoBase64(fromData: file.data)
+  }
+
+  static func preparePhotoBase64(fromFileURL url: URL) throws -> String {
+    guard url.isFileURL else {
+      throw AppInputStagingError.invalidImage
+    }
+    let scoped = url.startAccessingSecurityScopedResource()
+    defer {
+      if scoped {
+        url.stopAccessingSecurityScopedResource()
+      }
+    }
+    guard
+      let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+      values.isRegularFile == true,
+      let fileSize = values.fileSize,
+      fileSize > 0
+    else {
+      throw AppInputStagingError.invalidImage
+    }
+    guard fileSize <= maxSourceFileBytes else {
+      throw AppInputStagingError.imageTooLarge
+    }
+    let sourceOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
+    guard let source = CGImageSourceCreateWithURL(url as CFURL, sourceOptions as CFDictionary) else {
+      throw AppInputStagingError.invalidImage
+    }
+    return try preparePhotoBase64(from: source)
+  }
+
+  static func preparePhotoBase64(fromData data: Data) throws -> String {
+    guard !data.isEmpty else {
+      throw AppInputStagingError.invalidImage
+    }
+    guard data.count <= maxSourceFileBytes else {
+      throw AppInputStagingError.imageTooLarge
+    }
+    let sourceOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
+    guard let source = CGImageSourceCreateWithData(data as CFData, sourceOptions as CFDictionary) else {
+      throw AppInputStagingError.invalidImage
+    }
+    return try preparePhotoBase64(from: source)
+  }
+
+  private static func preparePhotoBase64(from source: CGImageSource) throws -> String {
+    guard CGImageSourceGetCount(source) > 0 else {
+      throw AppInputStagingError.invalidImage
+    }
+    let headerOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
+    guard
+      let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, headerOptions as CFDictionary)
+        as? [CFString: Any],
+      let pixelWidth = (properties[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue,
+      let pixelHeight = (properties[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue,
+      pixelWidth > 0,
+      pixelHeight > 0
+    else {
+      throw AppInputStagingError.invalidImage
+    }
+    guard pixelWidth <= maxSourceDimension, pixelHeight <= maxSourceDimension else {
+      throw AppInputStagingError.imageTooLarge
+    }
+    let (totalPixels, overflow) = pixelWidth.multipliedReportingOverflow(by: pixelHeight)
+    guard !overflow, totalPixels <= maxSourcePixels else {
+      throw AppInputStagingError.imageTooLarge
+    }
+
+    let sourceMaxEdge = max(pixelWidth, pixelHeight)
+    var lastDecodedEdge = Int.max
+
+    for step in encodeLadder {
+      let targetEdge = min(sourceMaxEdge, step.maxEdge)
+      guard targetEdge > 0, targetEdge < lastDecodedEdge else {
+        continue
+      }
+      lastDecodedEdge = targetEdge
+
+      let encoded: String? = try autoreleasepool {
+        let thumbnailOptions: [CFString: Any] = [
+          kCGImageSourceCreateThumbnailFromImageAlways: true,
+          kCGImageSourceCreateThumbnailWithTransform: true,
+          kCGImageSourceThumbnailMaxPixelSize: targetEdge,
+          kCGImageSourceShouldCacheImmediately: true,
+          kCGImageSourceShouldCache: false,
+        ]
+        guard
+          let decoded = CGImageSourceCreateThumbnailAtIndex(
+            source, 0, thumbnailOptions as CFDictionary)
+        else {
+          throw AppInputStagingError.invalidImage
+        }
+        guard
+          decoded.width > 0,
+          decoded.height > 0,
+          decoded.width <= maxPhotoDimension,
+          decoded.height <= maxPhotoDimension,
+          let opaque = opaqueSRGBImage(from: decoded)
+        else {
+          throw AppInputStagingError.invalidImage
+        }
+
+        for quality in step.qualities {
+          guard let jpeg = encodeStrippedJPEG(opaque, quality: quality) else {
+            continue
+          }
+          if jpeg.count <= maxPhotoJpegBytes,
+            jpeg.count > 3,
+            jpeg[0] == 0xFF, jpeg[1] == 0xD8, jpeg[2] == 0xFF
+          {
+            let base64 = jpeg.base64EncodedString()
+            if base64.utf8.count <= maxPhotoBase64Bytes {
+              return base64
+            }
+          }
+        }
+        return nil
+      }
+
+      if let encoded {
+        return encoded
+      }
+    }
+
+    throw AppInputStagingError.imageTooLarge
+  }
+
+  private static func opaqueSRGBImage(from image: CGImage) -> CGImage? {
+    let width = image.width
+    let height = image.height
+    guard
+      width > 0,
+      height > 0,
+      width <= maxPhotoDimension,
+      height <= maxPhotoDimension,
+      let colorSpace = CGColorSpace(name: CGColorSpace.sRGB)
+    else {
+      return nil
+    }
+    let bitmapInfo = CGImageAlphaInfo.noneSkipLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+    guard
+      let context = CGContext(
+        data: nil,
+        width: width,
+        height: height,
+        bitsPerComponent: 8,
+        bytesPerRow: 0,
+        space: colorSpace,
+        bitmapInfo: bitmapInfo)
+    else {
+      return nil
+    }
+    if let white = CGColor(colorSpace: colorSpace, components: [1, 1, 1, 1]) {
+      context.setFillColor(white)
+      context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+    }
+    context.interpolationQuality = .high
+    context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+    return context.makeImage()
+  }
+
+  private static func encodeStrippedJPEG(_ image: CGImage, quality: CGFloat) -> Data? {
+    let output = NSMutableData()
+    guard
+      let destination = CGImageDestinationCreateWithData(
+        output,
+        UTType.jpeg.identifier as CFString,
+        1,
+        nil)
+    else {
+      return nil
+    }
+    let options: [CFString: Any] = [
+      kCGImageDestinationLossyCompressionQuality: quality,
+    ]
+    CGImageDestinationAddImage(destination, image, options as CFDictionary)
+    guard CGImageDestinationFinalize(destination) else {
+      return nil
+    }
+    return output as Data
+  }
+}
+
+/// Apple Shortcuts action that stages one user-supplied image or screenshot
+/// locally in memory and brings ZeroIDE to the foreground for review.
+@available(iOS 16.0, *)
+struct OpenImageInZeroIDEIntent: AppIntent {
+  static var title: LocalizedStringResource = "Open Image in ZeroIDE"
+  static var description = IntentDescription(
+    "Stage one screenshot or image in ZeroIDE for review before you send it.",
+    categoryName: "ZeroIDE",
+    searchKeywords: ["ZeroIDE", "Screenshot", "Image", "Photo"])
+  static var openAppWhenRun: Bool = true
+  static var authenticationPolicy: IntentAuthenticationPolicy = .requiresLocalDeviceAuthentication
+
+  @Parameter(
+    title: "Image",
+    description: "One screenshot or image to stage in ZeroIDE for review.",
+    supportedTypeIdentifiers: ["public.image"],
+    inputConnectionBehavior: .connectToPreviousIntentResult
+  )
+  var image: IntentFile
+
+  static var parameterSummary: some ParameterSummary {
+    Summary("Open \(\.$image) in ZeroIDE")
+  }
+
+  func perform() async throws -> some IntentResult {
+    let photoBase64 = try AppInputStaging.preparePhotoBase64(from: image)
+    StagedAppInputStore.shared.stage(.photo(photoBase64))
+    return .result()
+  }
+}
+
+/// Apple Shortcuts action that stages one user-supplied text locally in memory
+/// and brings ZeroIDE to the foreground for review.
+@available(iOS 16.0, *)
+struct OpenTextInZeroIDEIntent: AppIntent {
+  static var title: LocalizedStringResource = "Open Text in ZeroIDE"
+  static var description = IntentDescription(
+    "Stage selected text in ZeroIDE for review before you send it.",
+    categoryName: "ZeroIDE",
+    searchKeywords: ["ZeroIDE", "Text", "Draft"])
+  static var openAppWhenRun: Bool = true
+  static var authenticationPolicy: IntentAuthenticationPolicy = .requiresLocalDeviceAuthentication
+
+  @Parameter(
+    title: "Text",
+    description: "Selected text to stage in ZeroIDE for review (up to 8,000 UTF-8 bytes).",
+    inputConnectionBehavior: .connectToPreviousIntentResult
+  )
+  var text: String
+
+  static var parameterSummary: some ParameterSummary {
+    Summary("Open \(\.$text) in ZeroIDE")
+  }
+
+  func perform() async throws -> some IntentResult {
+    let validated = try AppInputStaging.validateText(text)
+    StagedAppInputStore.shared.stage(.text(validated))
+    return .result()
   }
 }
