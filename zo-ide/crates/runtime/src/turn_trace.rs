@@ -75,13 +75,12 @@ impl TurnOutcome {
 /// runtime turn. Serialized as one JSON line in the session's turn log.
 ///
 /// This is an *audit* record, not a transcript: it captures what the turn did
-/// (tool names, counts, outcome, token cost) so later passes — the Dreamer, a
-/// `/turns` review, a debugging session — can reconstruct what happened without
+/// (tool names, counts, outcome, token cost) so later passes — a `/turns`
+/// review, a debugging session — can reconstruct what happened without
 /// the original context, which compaction may have discarded.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TurnRecord {
-    /// The session this turn belongs to (groups a session's turns; matches the
-    /// Dreamer's cross-session key).
+    /// The session this turn belongs to (groups a session's turns).
     pub session_id: String,
     /// Monotonic turn index within the session, starting at 0.
     pub seq: u64,
@@ -99,8 +98,7 @@ pub struct TurnRecord {
     /// How many tool results were errors — the turn's friction signal.
     pub tool_error_count: usize,
     /// Distinct tool names that produced an error this turn, in first-seen
-    /// order. The attributable half of `tool_error_count`: *which* tools failed,
-    /// so the Dreamer can promote a recurring-failure gotcha keyed on the tool.
+    /// order. The attributable half of `tool_error_count`: *which* tools failed.
     /// `#[serde(default)]` keeps older logs (written before this field existed)
     /// readable — they decode with an empty list, never failing the parse.
     #[serde(default)]
@@ -181,8 +179,7 @@ impl TurnRecord {
                     if *is_error {
                         tool_error_count += 1;
                         // Track *which* tools failed, deduplicated in first-seen
-                        // order — the signal the Dreamer keys recurring-failure
-                        // gotchas on.
+                        // order.
                         if !error_tools.iter().any(|name| name == tool_name) {
                             error_tools.push(tool_name.clone());
                         }
@@ -261,8 +258,8 @@ fn now_ms() -> u64 {
 /// `cwd` is already the authoritative trace root: callers pass
 /// `DeepGate::trace_cwd()`, the single resolver that honors `ZO_TRACE_ROOT`
 /// (and the stable workspace cwd for the TUI / `zo serve`). `turn_trace` must
-/// not second-guess it with a competing project-state resolver, or traces and the
-/// dream log (which also roots at `trace_cwd`) would split.
+/// not second-guess it with a competing project-state resolver, or the traces
+/// would land apart from the other state rooted at `trace_cwd`.
 fn log_path(cwd: &Path, session_id: &str) -> PathBuf {
     let stem: String = session_id
         .chars()

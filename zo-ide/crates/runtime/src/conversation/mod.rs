@@ -1211,12 +1211,12 @@ pub struct ConversationRuntime<C, T> {
     /// [`Self::run_deep_turn_streaming`]. See `conversation/deep_gate.rs`.
     deep_gate: Option<DeepGateConfig>,
     /// Stable logical workspace directory for this session, used to root the
-    /// durable external traces (`.zo/dream/`, `.zo/turns/`). `None` falls
+    /// durable external traces (`.zo/turns/`). `None` falls
     /// back to the live process cwd. This must be set when the process cwd can
     /// diverge from the workspace — e.g. `EnterWorktree` calls `set_current_dir`,
     /// and `zo serve` keeps multiple sessions alive across cwd changes — so
-    /// the trace *producers* write to the same `.zo/` the *consumer*
-    /// (auto-dream) later reads. See [`Self::set_workspace_cwd`].
+    /// the trace *producers* write to the same `.zo/` their *readers* later
+    /// read. See [`Self::set_workspace_cwd`].
     workspace_cwd: Option<std::path::PathBuf>,
     /// Last process working directory this runtime observed, for
     /// [`Self::fire_cwd_changed_if_moved`]. `None` until the first look.

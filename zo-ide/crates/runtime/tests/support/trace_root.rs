@@ -1,5 +1,5 @@
 //! A test binary that runs turns without naming a workspace roots their traces
-//! (`.zo/turns`, `.zo/dream`) at the working folder, and `cargo test` gives a
+//! (`.zo/turns`) at the working folder, and `cargo test` gives a
 //! test binary its crate's folder as the working folder: every run left its
 //! session logs in `crates/runtime/.zo`, where `.gitignore` hides them
 //! (112 files from one run, t-78045). The `cfg(test)` fallback of the runtime

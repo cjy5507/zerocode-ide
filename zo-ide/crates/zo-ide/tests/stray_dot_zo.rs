@@ -1,8 +1,8 @@
 //! No crate folder holds a `.zo/` a test left there (t-78045).
 //!
 //! `cargo test` runs a crate's tests with the crate's folder as the working
-//! folder, and zo writes its bookkeeping — `.zo/turns`, `.zo/dream`,
-//! `.zo/artifacts`, `.zo/registries` — in the working folder, so a test that
+//! folder, and zo writes its bookkeeping — `.zo/turns`, `.zo/artifacts`,
+//! `.zo/registries` — in the working folder, so a test that
 //! lets zo write without giving it a folder of its own leaves them in
 //! `crates/<crate>/`. `.gitignore` hides `.zo/` everywhere, so nothing shows in
 //! `git status`: on this machine 10 MB sat in `crates/tools/.zo`, a few hundred

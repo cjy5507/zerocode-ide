@@ -3444,8 +3444,8 @@ async fn e2e_json_emits_one_parseable_object_per_event() {
 /// accident of which renderer happened to run.
 ///
 /// The point of the file is that it appears **after** the session is settled:
-/// a caller watching for it starts its next step on that signal, so hooks,
-/// the dreamer and the transcript write must already be done.
+/// a caller watching for it starts its next step on that signal, so hooks and
+/// the transcript write must already be done.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_last_message_writes_the_settled_answer() {
     let layout = Layout::new();

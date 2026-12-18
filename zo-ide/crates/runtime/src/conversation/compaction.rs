@@ -2187,7 +2187,7 @@ impl<C: ApiClient, T: ToolExecutor> ConversationRuntime<C, T> {
         // tool-result that carried the current task state. Without this the
         // model loses its plan on exactly the long, many-step tasks that
         // trigger compaction. Best-effort and rooted at the stable workspace
-        // (`trace_cwd`, the same seam dream/turn traces use) so it reads the
+        // (`trace_cwd`, the same seam turn traces use) so it reads the
         // store the `TodoWrite` tool writes for this session; `None` (no todos,
         // or all todos already complete) appends nothing, keeping the no-todo
         // path byte-identical.

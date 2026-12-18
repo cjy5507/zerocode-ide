@@ -3317,7 +3317,7 @@ pub fn jev_seat_applies(cwd: &std::path::Path, seat: &zerocode_core::jev::JevUse
     zerocode_core::jev::promote::standing_in(seat, &text) == zerocode_core::jev::promote::Stand::Applying
 }
 
-/// Whether durable traces (`.zo/turns`, `.zo/dream`) live under the global
+/// Whether durable traces (`.zo/turns`) live under the global
 /// per-project state directory instead of the working tree. Off by default —
 /// the crates' own tests read and write traces beside a scratch cwd — and
 /// turned on once by the host that owns the process: a session that leaves

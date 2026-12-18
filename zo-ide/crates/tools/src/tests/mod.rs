@@ -86,8 +86,8 @@ pub(crate) fn env_lock() -> &'static Mutex<()> {
         let home = std::env::temp_dir().join(format!("zo-tools-test-home-{}", std::process::id()));
         let _ = fs::create_dir_all(&home);
         std::env::set_var(core_types::paths::ZO_CONFIG_HOME_ENV, &home);
-        // A sub-agent turn a test runs roots its traces (`.zo/turns`,
-        // `.zo/dream`) at `ZO_TRACE_ROOT`, else at the process cwd — the
+        // A sub-agent turn a test runs roots its traces (`.zo/turns`) at
+        // `ZO_TRACE_ROOT`, else at the process cwd — the
         // crate's folder, where `.gitignore` hides them (244 session logs by
         // 2026-10-28, t-78045). No test here reads a trace back.
         std::env::set_var(
