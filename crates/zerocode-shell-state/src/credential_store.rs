@@ -126,25 +126,41 @@ impl VerifiedSecretStore {
         account: &str,
         secret: Zeroizing<String>,
     ) -> Result<(), VerifiedSecretError> {
+        self.replace(account, secret).map(|_| ())
+    }
+
+    /// A caller committing related metadata can roll back from the same
+    /// verified read, without a second lookup that might fail differently.
+    pub(crate) fn replace(
+        &self,
+        account: &str,
+        secret: Zeroizing<String>,
+    ) -> Result<Option<Zeroizing<String>>, VerifiedSecretError> {
         if secret.is_empty() {
             return Err(VerifiedSecretError::Empty);
         }
-        let previous = match self.store.read(account) {
-            Ok(secret) => Some(Zeroizing::new(secret)),
-            Err(error) if error.kind() == SecretStoreErrorKind::NotFound => None,
-            Err(_) => return Err(VerifiedSecretError::Unavailable),
+        let previous = match self.read(account) {
+            Ok(previous) if previous.as_bytes() == secret.as_bytes() => return Ok(Some(previous)),
+            Ok(previous) => Some(previous),
+            Err(VerifiedSecretError::Missing) => None,
+            Err(error) => return Err(error),
         };
         self.store
             .write(account, secret.as_bytes())
             .map_err(|_| VerifiedSecretError::Unavailable)?;
-        let readback = self.store.read(account).map(Zeroizing::new);
-        if matches!(readback.as_ref(), Ok(readback) if readback.as_slice() == secret.as_bytes()) {
-            return Ok(());
+        match self.store.read(account).map(Zeroizing::new) {
+            Ok(readback) if readback.as_slice() == secret.as_bytes() => return Ok(previous),
+            // A refusal is not evidence of a mismatch. Do not follow it
+            // with a second write or a delete, even on first creation.
+            Err(error) if error.kind() != SecretStoreErrorKind::NotFound => {
+                return Err(VerifiedSecretError::Unavailable);
+            }
+            _ => {}
         }
         restore_secret(
             self.store.as_ref(),
             account,
-            previous.as_ref().map(|previous| previous.as_slice()),
+            previous.as_ref().map(|previous| previous.as_bytes()),
         );
         Err(VerifiedSecretError::ReadbackMismatch)
     }
@@ -257,13 +273,27 @@ impl SecretStore for KeyringSecretStore {
     }
 
     fn standing(&self, account: &str) -> SecretStanding {
-        match self.entry(account).and_then(|entry| {
+        // On macOS get_credential() actually requests the password. The
+        // provider's scoped search requests only generic item attributes.
+        #[cfg(target_os = "macos")]
+        let found = self
+            .store
+            .search(&std::collections::HashMap::from([
+                ("service", self.service.as_ref()),
+                ("user", account),
+            ]))
+            .map(|entries| !entries.is_empty())
+            .map_err(classify_keyring_error);
+        #[cfg(target_os = "windows")]
+        let found = self.entry(account).and_then(|entry| {
             entry
                 .get_credential()
-                .map(|_| ())
+                .map(|_| true)
                 .map_err(classify_keyring_error)
-        }) {
-            Ok(()) => SecretStanding::Available,
+        });
+        match found {
+            Ok(true) => SecretStanding::Available,
+            Ok(false) => SecretStanding::Missing,
             Err(error) if error.kind() == SecretStoreErrorKind::NotFound => SecretStanding::Missing,
             Err(_) => SecretStanding::Unreadable,
         }
@@ -453,6 +483,74 @@ mod memory {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .remove(account);
             Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Debug, Default)]
+    struct RefuseReadback(MemorySecretStore);
+
+    impl SecretStore for RefuseReadback {
+        fn protection(&self) -> SecretProtection {
+            self.0.protection()
+        }
+
+        fn standing(&self, account: &str) -> SecretStanding {
+            self.0.standing(account)
+        }
+
+        fn read(&self, account: &str) -> SecretResult<Vec<u8>> {
+            self.0.read(account)
+        }
+
+        fn write(&self, account: &str, secret: &[u8]) -> SecretResult<()> {
+            assert_eq!(secret, b"new", "refused readback triggered a rollback");
+            self.0.write(account, secret)?;
+            self.0
+                .fail(SecretOperation::Read, SecretStoreErrorKind::AccessDenied);
+            Ok(())
+        }
+
+        fn delete(&self, _: &str) -> SecretResult<()> {
+            panic!("refused readback triggered a delete")
+        }
+    }
+
+    #[test]
+    fn a_refused_readback_fails_without_another_mutation() {
+        for existing in [false, true] {
+            let memory = Arc::new(RefuseReadback::default());
+            if existing {
+                memory.0.write("seal", b"old").unwrap();
+            }
+            let store = VerifiedSecretStore::with_store(memory);
+            assert_eq!(
+                store.write("seal", Zeroizing::new("new".to_owned())),
+                Err(VerifiedSecretError::Unavailable)
+            );
+        }
+    }
+
+    #[test]
+    fn an_identical_secret_needs_no_write_and_unreadable_is_not_missing() {
+        let memory = Arc::new(MemorySecretStore::default());
+        let store = VerifiedSecretStore::with_store(memory.clone());
+        let save = |value: &str| store.write("seal", Zeroizing::new(value.to_owned()));
+        save("first").unwrap();
+        memory.fail(SecretOperation::Write, SecretStoreErrorKind::AccessDenied);
+        save("first").expect("no write needed");
+        memory.allow(SecretOperation::Write);
+        for kind in [
+            SecretStoreErrorKind::AccessDenied,
+            SecretStoreErrorKind::Unavailable,
+        ] {
+            memory.fail(SecretOperation::Read, kind);
+            assert_eq!(save("replacement"), Err(VerifiedSecretError::Unavailable));
+            assert_eq!(memory.secret("seal"), Some(b"first".to_vec()));
         }
     }
 }
