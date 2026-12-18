@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:flutter/foundation.dart' show TargetPlatform, debugDefaultTargetPlatformOverride;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
@@ -15,6 +16,24 @@ import 'package:zeroide_mobile/src/theme.dart';
 import 'package:zeroide_mobile/src/words.dart';
 
 import 'fakes.dart';
+
+/// A browser launcher the test answers by hand: each launch waits in [pending]
+/// until the test completes it.
+class _Launches {
+  final calls = <(Uri, LaunchMode)>[];
+  final pending = <Completer<bool>>[];
+
+  Future<bool> call(
+    Uri uri, {
+    required LaunchMode mode,
+    BrowserConfiguration browserConfiguration = const BrowserConfiguration(),
+  }) {
+    calls.add((uri, mode));
+    final answer = Completer<bool>();
+    pending.add(answer);
+    return answer.future;
+  }
+}
 
 class _NativeRouteHost extends StatefulWidget {
   const _NativeRouteHost({required this.bridge, required this.launch, required this.onDeviceReady});
@@ -222,18 +241,18 @@ void main() {
 
     test('uses inAppBrowserView with URL bar shown first and does not call external fallback on success', () async {
       final calls = <(Uri, LaunchMode, bool)>[];
-      final opened = await launchAnswerLink(
+      final outcome = await launchAnswerLink(
         link,
         launch: (uri, {required mode, browserConfiguration = const BrowserConfiguration()}) async {
           calls.add((uri, mode, browserConfiguration.showTitle));
           return true;
         },
       );
-      expect(opened, isTrue);
+      expect(outcome, AnswerLinkOutcome.opened);
       expect(calls, [(link.uri, LaunchMode.inAppBrowserView, false)]);
     });
 
-    test('falls back to externalApplication when inAppBrowserView returns false or throws', () async {
+    test('falls back to externalApplication when inAppBrowserView returns false off iOS or throws', () async {
       final modesFalse = <LaunchMode>[];
       final openedAfterFalse = await launchAnswerLink(
         link,
@@ -242,7 +261,7 @@ void main() {
           return mode == LaunchMode.externalApplication;
         },
       );
-      expect(openedAfterFalse, isTrue);
+      expect(openedAfterFalse, AnswerLinkOutcome.opened);
       expect(modesFalse, [LaunchMode.inAppBrowserView, LaunchMode.externalApplication]);
 
       final modesError = <LaunchMode>[];
@@ -256,21 +275,117 @@ void main() {
           return true;
         },
       );
-      expect(openedAfterError, isTrue);
+      expect(openedAfterError, AnswerLinkOutcome.opened);
       expect(modesError, [LaunchMode.inAppBrowserView, LaunchMode.externalApplication]);
+
+      final modesSync = <LaunchMode>[];
+      final openedAfterSyncThrow = await launchAnswerLink(
+        link,
+        launch: (uri, {required mode, browserConfiguration = const BrowserConfiguration()}) {
+          modesSync.add(mode);
+          if (mode == LaunchMode.inAppBrowserView) throw StateError('no plugin');
+          return Future.value(true);
+        },
+      );
+      expect(openedAfterSyncThrow, AnswerLinkOutcome.opened);
+      expect(modesSync, [LaunchMode.inAppBrowserView, LaunchMode.externalApplication]);
     });
 
-    test('returns false cleanly when both in-app browser and external browser fail', () async {
+    test('returns failed cleanly when both in-app browser and external browser fail', () async {
       final modes = <LaunchMode>[];
-      final opened = await launchAnswerLink(
+      final outcome = await launchAnswerLink(
         link,
         launch: (uri, {required mode, browserConfiguration = const BrowserConfiguration()}) async {
           modes.add(mode);
           throw PlatformException(code: 'NO_BROWSER');
         },
       );
-      expect(opened, isFalse);
+      expect(outcome, AnswerLinkOutcome.failed);
       expect(modes, [LaunchMode.inAppBrowserView, LaunchMode.externalApplication]);
+
+      modes.clear();
+      final declined = await launchAnswerLink(
+        link,
+        launch: (uri, {required mode, browserConfiguration = const BrowserConfiguration()}) async {
+          modes.add(mode);
+          return false;
+        },
+      );
+      expect(declined, AnswerLinkOutcome.failed);
+      expect(modes, [LaunchMode.inAppBrowserView, LaunchMode.externalApplication]);
+    });
+
+    test('on iOS an in-app false is the person dismissing the view: cancelled, with no external re-open', () async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+      try {
+        final modes = <LaunchMode>[];
+        final dismissed = await launchAnswerLink(
+          link,
+          launch: (uri, {required mode, browserConfiguration = const BrowserConfiguration()}) async {
+            modes.add(mode);
+            return false;
+          },
+        );
+        expect(dismissed, AnswerLinkOutcome.cancelled);
+        expect(modes, [LaunchMode.inAppBrowserView]);
+
+        // url_launcher_ios throws for a real error, which still falls back.
+        modes.clear();
+        final errored = await launchAnswerLink(
+          link,
+          launch: (uri, {required mode, browserConfiguration = const BrowserConfiguration()}) async {
+            modes.add(mode);
+            if (mode == LaunchMode.inAppBrowserView) throw PlatformException(code: 'Error');
+            return true;
+          },
+        );
+        expect(errored, AnswerLinkOutcome.opened);
+        expect(modes, [LaunchMode.inAppBrowserView, LaunchMode.externalApplication]);
+      } finally {
+        debugDefaultTargetPlatformOverride = null;
+      }
+    });
+
+    test('an error and a cancel that land together start no fallback', () async {
+      final modes = <LaunchMode>[];
+      final answer = Completer<bool>();
+      final cancelled = Completer<void>();
+      final outcome = launchAnswerLink(
+        link,
+        cancelled: cancelled.future,
+        launch: (uri, {required mode, browserConfiguration = const BrowserConfiguration()}) {
+          modes.add(mode);
+          return answer.future;
+        },
+      );
+      answer.completeError(PlatformException(code: 'Error'));
+      cancelled.complete();
+      expect(await outcome, AnswerLinkOutcome.cancelled);
+      expect(modes, [LaunchMode.inAppBrowserView]);
+    });
+
+    // The test binding fails a test that ends with a timer still pending, so
+    // this one holds only if every outcome stops its launch timer.
+    testWidgets('every outcome stops the launch timeout timer', (tester) async {
+      for (final answer in <Future<bool> Function()>[
+        () async => true,
+        () async => false,
+        () async => throw StateError('no browser'),
+      ]) {
+        final outcome = await launchAnswerLink(
+          link,
+          launch: (uri, {required mode, browserConfiguration = const BrowserConfiguration()}) => answer(),
+        );
+        expect(outcome, isNotNull);
+      }
+      final cancelled = Completer<void>();
+      final pending = launchAnswerLink(
+        link,
+        cancelled: cancelled.future,
+        launch: (uri, {required mode, browserConfiguration = const BrowserConfiguration()}) => Completer<bool>().future,
+      );
+      cancelled.complete();
+      expect(await pending, AnswerLinkOutcome.cancelled);
     });
   });
 
@@ -480,6 +595,215 @@ void main() {
       expect(find.byKey(const Key('answer-link-dialog')), findsNothing);
       expect(launched, isEmpty);
       expect((await device.run(DeviceAction.openLink, {'url': 'https://example.com/'})).status, 503);
+    });
+
+    // What a launch does once the person has confirmed, on the app's fake clock.
+    const chart = 'https://www.tradingview.com/chart/?symbol=NASDAQ%3AAAPL';
+    final chartUri = Uri.parse(chart);
+    const inApp = LaunchMode.inAppBrowserView;
+    const external = LaunchMode.externalApplication;
+
+    Future<(PhoneBridge, List<String>, _Launches)> mount(WidgetTester tester) async {
+      final scripts = <String>[];
+      final launches = _Launches();
+      final bridge = PhoneBridge(
+        send: (method, path, body) async => (status: 200, value: null),
+        run: (script) async => scripts.add(script),
+        onUnauthorized: () {},
+        canWrite: () => false,
+      );
+      await tester.pumpWidget(wrap(_NativeRouteHost(bridge: bridge, launch: launches.call, onDeviceReady: (_) {})));
+      return (bridge, scripts, launches);
+    }
+
+    void openLink(PhoneBridge bridge, int id) => bridge.receive(
+      jsonEncode({
+        'id': id,
+        'method': 'DEVICE',
+        'path': 'openLink',
+        'body': {'url': chart},
+      }),
+    );
+
+    void cancel(PhoneBridge bridge, int id) =>
+        bridge.receive(jsonEncode({'id': id, 'method': 'DEVICE', 'path': 'cancel'}));
+
+    Future<void> confirm(WidgetTester tester) async {
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('answer-link-open')));
+      await tester.pumpAndSettle();
+    }
+
+    Map<Object?, (Object?, Object?)> answered(List<String> scripts) => {
+      for (final [id, status, value] in replies(scripts)) id: (status, value),
+    };
+
+    testWidgets(
+      'a launch that never answers fails at the timeout with no fallback, ignores what it says later, and frees the next link',
+      (tester) async {
+        final (bridge, scripts, launches) = await mount(tester);
+
+        openLink(bridge, 1);
+        await confirm(tester);
+        expect(launches.calls, [(chartUri, inApp)]);
+        expect(scripts, isEmpty, reason: 'the page keeps waiting while the launch is unanswered');
+
+        await tester.pump(answerLinkLaunchTimeout - const Duration(seconds: 2));
+        expect(scripts, isEmpty, reason: 'the limit has not passed');
+        await tester.pump(const Duration(seconds: 3));
+        await tester.pumpAndSettle();
+        expect(answered(scripts), {1: (503, null)});
+
+        // A late false from the launcher opens nothing and answers nothing.
+        launches.pending.single.complete(false);
+        await tester.pumpAndSettle();
+        expect(launches.calls, [(chartUri, inApp)]);
+        expect(answered(scripts), {1: (503, null)});
+
+        // The next link is not refused as busy; a late error is swallowed and starts no fallback either.
+        openLink(bridge, 2);
+        await confirm(tester);
+        expect(launches.calls, hasLength(2));
+        await tester.pump(answerLinkLaunchTimeout + const Duration(seconds: 1));
+        await tester.pumpAndSettle();
+        launches.pending.last.completeError(PlatformException(code: 'late'));
+        await tester.pumpAndSettle();
+        expect(launches.calls, hasLength(2));
+        expect(answered(scripts), {1: (503, null), 2: (503, null)});
+
+        // A retry that the browser answers opens.
+        openLink(bridge, 3);
+        await confirm(tester);
+        launches.pending.last.complete(true);
+        await tester.pumpAndSettle();
+        expect(launches.calls, hasLength(3));
+        expect(answered(scripts), {1: (503, null), 2: (503, null), 3: (200, null)});
+      },
+    );
+
+    testWidgets('a cancel while the browser launches answers 204, never falls back, and frees the next link', (
+      tester,
+    ) async {
+      final (bridge, scripts, launches) = await mount(tester);
+
+      openLink(bridge, 1);
+      await confirm(tester);
+      expect(launches.calls, [(chartUri, inApp)]);
+
+      cancel(bridge, 2);
+      await tester.pumpAndSettle();
+      expect(answered(scripts), {1: (204, null), 2: (200, null)});
+
+      // The launcher's late error, as much as a late false, starts nothing.
+      launches.pending.single.completeError(PlatformException(code: 'late'));
+      await tester.pumpAndSettle();
+      expect(launches.calls, [(chartUri, inApp)]);
+      expect(answered(scripts), {1: (204, null), 2: (200, null)});
+
+      openLink(bridge, 3);
+      await confirm(tester);
+      launches.pending.last.complete(true);
+      await tester.pumpAndSettle();
+      expect(answered(scripts)[3], (200, null));
+    });
+
+    testWidgets(
+      'on iOS a dismissed in-app view answers 204 with no external re-open and no error, while an error still falls back',
+      (tester) async {
+        final (bridge, scripts, launches) = await mount(tester);
+
+        // url_launcher_ios answers false when the view is dismissed before it loaded.
+        openLink(bridge, 1);
+        await confirm(tester);
+        launches.pending.single.complete(false);
+        await tester.pumpAndSettle();
+        expect(launches.calls, [(chartUri, inApp)]);
+        expect(answered(scripts), {1: (204, null)});
+
+        // It throws for a real error, and then the external browser is tried.
+        openLink(bridge, 2);
+        await confirm(tester);
+        launches.pending.last.completeError(PlatformException(code: 'Error', message: 'Error while launching'));
+        await tester.pumpAndSettle();
+        expect(launches.calls.last, (chartUri, external));
+        launches.pending.last.complete(true);
+        await tester.pumpAndSettle();
+        expect(launches.calls, hasLength(3));
+        expect(answered(scripts), {1: (204, null), 2: (200, null)});
+      },
+      variant: TargetPlatformVariant.only(TargetPlatform.iOS),
+    );
+
+    testWidgets('off iOS an in-app false falls back to the external browser, and what that answers is the outcome', (
+      tester,
+    ) async {
+      final (bridge, scripts, launches) = await mount(tester);
+
+      openLink(bridge, 1);
+      await confirm(tester);
+      launches.pending.single.complete(false);
+      await tester.pumpAndSettle();
+      expect(launches.calls, [(chartUri, inApp), (chartUri, external)]);
+      launches.pending.last.complete(true);
+      await tester.pumpAndSettle();
+      expect(answered(scripts), {1: (200, null)});
+
+      openLink(bridge, 2);
+      await confirm(tester);
+      launches.pending.last.complete(false);
+      await tester.pumpAndSettle();
+      expect(launches.calls.last, (chartUri, external));
+      launches.pending.last.complete(false);
+      await tester.pumpAndSettle();
+      expect(answered(scripts), {1: (200, null), 2: (503, null)});
+    });
+
+    testWidgets('the external fallback is bounded and cancellable too, with the same silence afterwards', (
+      tester,
+    ) async {
+      final (bridge, scripts, launches) = await mount(tester);
+
+      openLink(bridge, 1);
+      await confirm(tester);
+      launches.pending.single.completeError(PlatformException(code: 'UNAVAILABLE'));
+      await tester.pumpAndSettle();
+      expect(launches.calls, [(chartUri, inApp), (chartUri, external)]);
+      await tester.pump(answerLinkLaunchTimeout + const Duration(seconds: 1));
+      await tester.pumpAndSettle();
+      expect(answered(scripts), {1: (503, null)});
+      launches.pending.last.complete(true);
+      await tester.pumpAndSettle();
+      expect(launches.calls, hasLength(2));
+      expect(answered(scripts), {1: (503, null)});
+
+      openLink(bridge, 2);
+      await confirm(tester);
+      launches.pending.last.complete(false);
+      await tester.pumpAndSettle();
+      expect(launches.calls.last, (chartUri, external));
+      cancel(bridge, 3);
+      await tester.pumpAndSettle();
+      expect(answered(scripts), {1: (503, null), 2: (204, null), 3: (200, null)});
+      launches.pending.last.completeError(PlatformException(code: 'late'));
+      await tester.pumpAndSettle();
+      expect(launches.calls, hasLength(4));
+      expect(answered(scripts), {1: (503, null), 2: (204, null), 3: (200, null)});
+    });
+
+    testWidgets('the confirmation itself has no time limit: only the launch after it does', (tester) async {
+      final (bridge, scripts, launches) = await mount(tester);
+
+      openLink(bridge, 1);
+      await tester.pumpAndSettle();
+      await tester.pump(answerLinkLaunchTimeout * 4);
+      expect(find.byKey(const Key('answer-link-dialog')), findsOneWidget);
+      expect(scripts, isEmpty);
+      expect(launches.calls, isEmpty);
+
+      await tester.tap(find.byKey(const Key('answer-link-cancel')));
+      await tester.pumpAndSettle();
+      expect(answered(scripts), {1: (204, null)});
+      expect(launches.calls, isEmpty);
     });
   });
 }

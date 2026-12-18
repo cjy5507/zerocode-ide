@@ -624,6 +624,23 @@ export async function testPhonePage(browser, ok) {
             ring === "active solid 2px" &&
             statusHiddenAfter204, JSON.stringify({ afterKey, ring, statusHiddenAfter204 }));
 
+          // The page's own 60 s reply deadline never ends the app's consent: a tap still waiting at 61 s shows no
+          // error, the person's cancel then (204) shows none, and a retry sends the exact URL again.
+          const visibleStatus = () => page.locator(".work-private .work-link-status:not([hidden])").count();
+          await nvdaLink.click();
+          await page.clock.fastForward(61_000);
+          const waitingAt61s = await visibleStatus();
+          await answer("openLink", 204, null);
+          const cancelledAt61s = await visibleStatus();
+          await nvdaLink.click();
+          await answer("openLink", 200, null);
+          const retried = await openReqs();
+          ok("a link tap still waiting past the page's 60 s reply deadline shows no error before or after the person cancels, and a retry sends the exact URL again",
+            waitingAt61s === 0 && cancelledAt61s === 0 && (await visibleStatus()) === 0 &&
+            retried.length === afterKey.length + 2 &&
+            retried.slice(-2).every((one) => Object.keys(one.body).join() === "url" && one.body.url === "https://www.tradingview.com/symbols/NASDAQ-NVDA/"),
+            JSON.stringify({ waitingAt61s, cancelledAt61s, retried: retried.slice(-2) }));
+
           // 409 busy -> no error; 400 unsafe -> unsupported status; 503 and 0 -> failure status; 200 clears status.
           await nvdaLink.click();
           await answer("openLink", 409, null);
@@ -679,6 +696,255 @@ export async function testPhonePage(browser, ok) {
             (await sendReqs()).length === 0 &&
             !urlLogged &&
             phone.faults.length === 0, JSON.stringify({ last: finalOpens.at(-1), draftKept, sends: (await sendReqs()).length, urlLogged, faults: phone.faults }));
+        } finally { await phone.close(); }
+      });
+
+      await scene(ok, "installed answer links: bare, <angle> and nested-parenthesis addresses open natively from trusted taps with access off; code, attributes, credentials and unfinished markdown stay inert", async () => {
+        const endpoint = "/api/assistant";
+        const direct = {
+          direct: true,
+          providers: [{ id: "direct:claude", name: "Claude" }],
+          key: "adr-1",
+          scope: "adr-s1",
+          agent: "direct:claude",
+          voice: null,
+          inCall: false,
+          hasCall: false,
+          name: "",
+          nameMax: 32,
+          maxTextBytes: 120,
+          automation: false,
+          tools: [],
+          memories: 0,
+        };
+        const bare = "https://example.com/docs/a_(b)?q=1&r=2#frag";
+        const wiki = "https://en.wikipedia.org/wiki/Foo_(bar_(baz))?q=1#top";
+        const angle = "https://example.com/angle?x=(1)&y=2";
+        const inert = [
+          "https://user:pass@example.com/secret", "<https://user:pass@example.com/angle>", "http://example.com/plain-http",
+          "https://example.com/code", 'href="https://example.com/attr"', "src='https://example.com/img.png'",
+          "data=https://example.com/data", "https://example.com/fenced", "[미완성](https://example.com/a_(b)",
+        ];
+        const text = [
+          `평문 ${bare}.`,
+          "괄호 (https://example.com/inner) 대괄호 [https://example.org/x] 쉼표 https://example.net/z, 끝",
+          `각괄호 <${angle}>`,
+          `[중첩](${wiki}) 와 [단순](https://example.com/simple)`,
+          "`https://example.com/code` 와 <a href=\"https://example.com/attr\"> src='https://example.com/img.png' data=https://example.com/data",
+          "자격증명 https://user:pass@example.com/secret 와 <https://user:pass@example.com/angle> 와 http://example.com/plain-http",
+          "```\nhttps://example.com/fenced\n```",
+          "[미완성](https://example.com/a_(b)",
+        ].join("\n\n");
+        const expected = [
+          [bare, bare],
+          ["https://example.com/inner", "https://example.com/inner"],
+          ["https://example.org/x", "https://example.org/x"],
+          ["https://example.net/z", "https://example.net/z"],
+          [angle, angle],
+          ["중첩", wiki],
+          ["단순", "https://example.com/simple"],
+        ];
+        const phone = await appPhone(browser, { bundle: linkBundle, viewport: { width: 320, height: 640 }, colorScheme: "dark", locale: "ko-KR" });
+        const { page, answer, sent } = phone;
+        const openReqs = async () => (await sent()).filter((m) => m.method === "DEVICE" && m.path === "openLink");
+        const sendReqs = async () => (await sent()).filter((m) => m.path === endpoint && m.body?.action === "send");
+        const drawn = (scope) => page.evaluate((where) => [...document.querySelectorAll(`${where} .work-prose a`)].map((a) => ({
+          text: a.textContent, href: a.getAttribute("href"), target: a.target, rel: a.rel, inCode: !!a.closest("code, pre"),
+        })), scope);
+        const pairs = (list) => list.map((a) => [a.text, a.href]);
+        try {
+          await answer("/api/status", 200, { name: "desk" });
+          // mobileAccess and automation are off: a tap on a link needs neither.
+          await answer("/api/panes", 200, {
+            ...instructList(NOW, [{ ...running(32, "docs"), review: { seat: "seat-32", title: "문서 검토", latest: "링크 확인" } }], { canAnswer: true }),
+            workVersion: 2, canReview: true, mobileAccess: false, assistant: direct,
+          });
+          await page.locator('.work-nav button[data-tab="assistant"]').click();
+          await answer(endpoint, 200, {
+            ...direct,
+            page: { next: 1, events: [{ role: "assistant", text }], status: "idle", skipped: false, live: "" },
+          });
+          const editor = page.locator(".work-private .work-editor .work-entry");
+          await editor.fill("보내지 않을 초안");
+
+          const links = await drawn(".work-private");
+          const prose = await page.locator(".work-private .work-prose").innerText();
+          const layout = await page.evaluate(() => ({ overflow: document.scrollingElement.scrollWidth > innerWidth }));
+          ok("a settled reply links its bare, <angle> and nested-parenthesis addresses with the sentence's punctuation left outside, and nothing else",
+            JSON.stringify(pairs(links)) === JSON.stringify(expected) &&
+            links.every((a) => a.target === "_blank" && a.rel === "noopener noreferrer" && !a.inCode) &&
+            inert.every((one) => prose.includes(one)) && prose.includes("끝") && !layout.overflow,
+            JSON.stringify({ links, layout }));
+
+          // A synthetic click, even on an address that is a real link, is prevented and opens nothing.
+          const synthetic = await page.evaluate(() => [...document.querySelectorAll(".work-private .work-prose a")].map((a) => {
+            const event = new MouseEvent("click", { bubbles: true, cancelable: true });
+            a.dispatchEvent(event);
+            a.click();
+            return event.defaultPrevented;
+          }));
+          ok("synthetic clicks on bare, <angle> and parenthesis links are prevented and send nothing",
+            synthetic.length === expected.length && synthetic.every(Boolean) && (await openReqs()).length === 0, JSON.stringify(synthetic));
+
+          // Each trusted tap sends exactly its address, normalised as a tap checks it, and nothing else.
+          const sentUrls = [];
+          for (const [i, [label]] of expected.entries()) {
+            await page.locator(".work-private .work-prose a").nth(i).click();
+            await answer("openLink", 200, null);
+            const last = (await openReqs()).at(-1);
+            sentUrls.push({ label, body: last?.body });
+          }
+          const opens = await openReqs();
+          ok("a trusted tap on each link sends one DEVICE openLink with exactly its URL, with access off, no chat send and the draft kept",
+            opens.length === expected.length &&
+            sentUrls.every((one, i) => Object.keys(one.body ?? {}).join() === "url" && one.body.url === new URL(expected[i][1]).href) &&
+            (await sendReqs()).length === 0 && (await editor.inputValue()) === "보내지 않을 초안" &&
+            (await page.locator(".work-private .work-link-status:not([hidden])").count()) === 0 &&
+            phone.faults.length === 0, JSON.stringify({ sentUrls, sends: (await sendReqs()).length, faults: phone.faults }));
+
+          // The same links in a Work detail reply.
+          await page.locator('.work-nav button[data-tab="list"]').click();
+          await page.locator(".work-card").first().click();
+          await answer("/api/panes/history", 200, {
+            seat: "seat-32",
+            page: { start: 0, next: 1, more: false, folded: false, skipped: false, live: [], events: [{ role: "assistant", at: NOW, text }] },
+          });
+          const detail = await drawn(".work-detail");
+          const before = (await openReqs()).length;
+          const detailUrls = [];
+          for (const i of [0, 4, 5]) {
+            await page.locator(".work-detail .work-prose a").nth(i).click();
+            await answer("openLink", 200, null);
+            detailUrls.push((await openReqs()).at(-1)?.body?.url);
+          }
+          ok("Work detail links its bare, <angle> and nested-parenthesis addresses alike, and a trusted tap sends the exact URL",
+            JSON.stringify(pairs(detail)) === JSON.stringify(expected) &&
+            (await openReqs()).length === before + 3 &&
+            JSON.stringify(detailUrls) === JSON.stringify([bare, angle, wiki].map((one) => new URL(one).href)) &&
+            (await sendReqs()).length === 0 && phone.faults.length === 0, JSON.stringify({ detail, detailUrls, faults: phone.faults }));
+        } finally { await phone.close(); }
+      });
+
+      await scene(ok, "installed answer links: a reply still streaming never links a half-written address or markdown destination, and opens nothing", async () => {
+        const endpoint = "/api/assistant";
+        const direct = {
+          direct: true,
+          providers: [{ id: "direct:claude", name: "Claude" }],
+          key: "adr-2",
+          scope: "adr-s2",
+          agent: "direct:claude",
+          voice: null,
+          inCall: false,
+          hasCall: false,
+          name: "",
+          nameMax: 32,
+          maxTextBytes: 120,
+          automation: false,
+          tools: [],
+          memories: 0,
+        };
+        const guide = "https://example.com/guide";
+        const wiki = "https://en.wikipedia.org/wiki/Foo_(bar)";
+        const last = "https://example.com/last";
+        const whole = `문서 ${guide} 와 [위키](${wiki}) 및 ${last} 끝`;
+        const allowed = new Map([[guide, guide], [wiki, "위키"], [last, last]]);
+        const writing = (live) => ({ ...direct, page: { next: 0, events: [], status: "working", skipped: false, live } });
+        const phone = await appPhone(browser, { bundle: linkBundle, viewport: { width: 320, height: 640 }, colorScheme: "dark", locale: "ko-KR" });
+        const { page, answer, sent } = phone;
+        const openReqs = async () => (await sent()).filter((m) => m.method === "DEVICE" && m.path === "openLink");
+        const links = () => page.evaluate(() => [...document.querySelectorAll(".work-private .work-prose a")]
+          .map((a) => [a.textContent, a.getAttribute("href")]));
+        const shown = () => page.locator(".work-private .work-stream .work-prose").innerText();
+        // What each frame holds while the reply writes itself out: only whole, final links, never a cut one.
+        const strays = [];
+        const watch = async (frames) => {
+          for (let i = 0; i < frames; i++) {
+            await page.clock.runFor(16);
+            for (const [label, href] of await links()) {
+              if (allowed.get(href) !== label) strays.push({ label, href, shown: await shown() });
+            }
+          }
+        };
+        try {
+          await answer("/api/status", 200, { name: "desk" });
+          await answer("/api/panes", 200, { ...instructList(NOW, [running(33, "stream")], { canAnswer: true }), workVersion: 2, mobileAccess: false, assistant: direct });
+          await page.locator('.work-nav button[data-tab="assistant"]').click();
+          await answer(endpoint, 200, writing("문서 https://example.com/gu"));
+          await watch(8);
+          const partialBare = { links: await links(), shown: await shown() };
+          await answer(endpoint, 200, writing(`문서 ${guide} 와 [위키](https://en.wikipedia.org/wiki/Foo_(bar)`));
+          await watch(80);
+          const pendingNested = { links: await links(), shown: await shown() };
+          await answer(endpoint, 200, writing(`문서 ${guide} 와 [위키](${wiki}) 및 https://example.com/la`));
+          await watch(80);
+          const closedNested = { links: await links(), shown: await shown() };
+          const during = (await openReqs()).length;
+          ok("while a reply streams, a half-written bare address is words, a complete one is a link, and an unclosed nested markdown destination shows its words alone",
+            partialBare.links.length === 0 && partialBare.shown.includes("https://example.com/gu") &&
+            JSON.stringify(pendingNested.links) === JSON.stringify([[guide, guide]]) &&
+            pendingNested.shown.includes("위키") && !pendingNested.shown.includes("](") && !pendingNested.shown.includes("Foo_") &&
+            JSON.stringify(closedNested.links) === JSON.stringify([[guide, guide], ["위키", wiki]]) &&
+            closedNested.shown.endsWith("https://example.com/la"),
+            JSON.stringify({ partialBare, pendingNested, closedNested }));
+          ok("no frame of the writing reply held a link cut short, and nothing was opened or sent by it",
+            strays.length === 0 && during === 0, JSON.stringify({ strays: strays.slice(0, 3), during }));
+
+          // Synthetic clicks on links drawn mid-stream are prevented too.
+          const prevented = await page.evaluate(() => [...document.querySelectorAll(".work-private .work-stream .work-prose a")].map((a) => {
+            const event = new MouseEvent("click", { bubbles: true, cancelable: true });
+            a.dispatchEvent(event);
+            a.click();
+            return event.defaultPrevented;
+          }));
+          await answer(endpoint, 200, { ...direct, page: {
+            next: 1, events: [{ role: "assistant", text: whole }], status: "idle", skipped: false, live: "",
+          } });
+          const settled = await links();
+          ok("once the reply settles every address in it is a link, and synthetic clicks on the streaming ones had opened nothing",
+            prevented.length === 2 && prevented.every(Boolean) && (await openReqs()).length === 0 &&
+            JSON.stringify(settled) === JSON.stringify([[guide, guide], ["위키", wiki], [last, last]]) &&
+            phone.faults.length === 0, JSON.stringify({ prevented, settled, faults: phone.faults }));
+        } finally { await phone.close(); }
+      });
+
+      await scene(ok, "browser page keeps bare, <angle> and parenthesis answer links as plain noopener noreferrer links", async () => {
+        const phone = await heldPhone(browser, { app: true });
+        const { page } = phone;
+        try {
+          const ide = {
+            direct: false,
+            providers: [{ id: "claude", name: "Claude" }],
+            key: "web-2",
+            scope: "web-s2",
+            agent: "claude",
+            voice: false,
+            inCall: false,
+            hasCall: false,
+          };
+          const wiki = "https://en.wikipedia.org/wiki/Foo_(bar_(baz))?q=1#top";
+          await paired(phone, { ...instructList(NOW, [running(12)], { canAnswer: true }), workVersion: 2, assistant: ide });
+          await page.locator('.work-nav button[data-tab="assistant"]').click();
+          await phone.reply("/api/assistant", 200, {
+            ...ide,
+            page: {
+              next: 1,
+              events: [{ role: "assistant", text: `https://example.com/docs/a_(b)?q=1.\n\n<https://example.com/angle>\n\n[중첩](${wiki}) 와 \`https://example.com/code\`` }],
+              status: "idle", skipped: false, live: "",
+            },
+          });
+          const seen = await page.evaluate(() => ({
+            links: [...document.querySelectorAll(".work-private .work-prose a")].map((a) => ({
+              text: a.textContent, href: a.getAttribute("href"), target: a.target, rel: a.rel,
+            })),
+            throughApp: window.__throughApp.length,
+          }));
+          ok("browser page draws the same three links as ordinary target=_blank rel=noopener noreferrer anchors and reaches the app channel for none",
+            JSON.stringify(seen.links.map((a) => [a.text, a.href])) === JSON.stringify([
+              ["https://example.com/docs/a_(b)?q=1", "https://example.com/docs/a_(b)?q=1"],
+              ["https://example.com/angle", "https://example.com/angle"],
+              ["중첩", wiki],
+            ]) && seen.links.every((a) => a.target === "_blank" && a.rel === "noopener noreferrer") &&
+            seen.throughApp === 0 && phone.faults.length === 0, JSON.stringify({ seen, faults: phone.faults }));
         } finally { await phone.close(); }
       });
 

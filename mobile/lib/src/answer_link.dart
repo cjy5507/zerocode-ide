@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart' show TargetPlatform, defaultTargetPlatform;
 import 'package:flutter/material.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:url_launcher/url_launcher.dart';
@@ -11,6 +12,10 @@ import 'words.dart';
 /// Maximum accepted length, in UTF-16 code units, for both the raw and
 /// canonical destination URL.
 const maxAnswerLinkLength = 2048;
+
+/// How long one browser launch may stay unanswered before the link counts as
+/// failed. The confirmation before it waits on the person and has no limit.
+const answerLinkLaunchTimeout = Duration(seconds: 30);
 
 final _forbiddenChars = RegExp(
   r'[\s\u0000-\u001f\u007f-\u009f\u00a0\u061c\u1680\u2000-\u200f\u2028-\u202f\u205f\u2060\u2066-\u2069\u3000\ufeff]',
@@ -254,29 +259,68 @@ bool _isPublicDnsHost(String host) {
   return true;
 }
 
-/// Launches [link] in an in-app browser view (SFSafariViewController / Custom
-/// Tabs with URL bar shown), falling back to an external browser on failure.
-Future<bool> launchAnswerLink(VerifiedAnswerLink link, {AnswerLinkLauncher? launch}) async {
-  final launcher = launch ?? launchUrl;
-  try {
-    if (await launcher(
-      link.uri,
-      mode: LaunchMode.inAppBrowserView,
-      browserConfiguration: const BrowserConfiguration(showTitle: false),
-    )) {
-      return true;
-    }
-  } catch (_) {}
+enum _Launch { opened, declined, failed, cancelled, timedOut }
 
+/// One launch of [link] in [mode], settled by whichever comes first: the
+/// launcher's answer, [cancelled] or [timeout]. What the launcher says after
+/// that, an answer or an error, is dropped, and the timer ends with the race.
+Future<_Launch> _launch(
+  AnswerLinkLauncher launcher,
+  VerifiedAnswerLink link,
+  LaunchMode mode,
+  Future<void>? cancelled,
+  Duration timeout,
+) {
+  final result = Completer<_Launch>();
+  void settle(_Launch value) {
+    if (!result.isCompleted) result.complete(value);
+  }
+
+  final timer = Timer(timeout, () => settle(_Launch.timedOut));
+  if (cancelled != null) unawaited(cancelled.then((_) => settle(_Launch.cancelled)));
   try {
-    return await launcher(
-      link.uri,
-      mode: LaunchMode.externalApplication,
-      browserConfiguration: const BrowserConfiguration(showTitle: false),
+    unawaited(
+      launcher(link.uri, mode: mode, browserConfiguration: const BrowserConfiguration(showTitle: false)).then(
+        (opened) => settle(opened ? _Launch.opened : _Launch.declined),
+        onError: (Object _) => settle(_Launch.failed),
+      ),
     );
   } catch (_) {
-    return false;
+    settle(_Launch.failed);
   }
+  return result.future.whenComplete(timer.cancel);
+}
+
+/// Launches [link] in an in-app browser view (SFSafariViewController / Custom
+/// Tabs with URL bar shown), falling back to an external browser when that
+/// errors, or answers false off iOS.
+///
+/// Each launch is raced against [cancelled] and [timeout]: a cancel ends it as
+/// cancelled and a timeout as failed, neither followed by the fallback, however
+/// the launcher answers later. On iOS an in-app false is the person dismissing
+/// the view before it loaded: a cancel, not an error, and nothing to open
+/// elsewhere.
+Future<AnswerLinkOutcome> launchAnswerLink(
+  VerifiedAnswerLink link, {
+  AnswerLinkLauncher? launch,
+  Future<void>? cancelled,
+  Duration timeout = answerLinkLaunchTimeout,
+}) async {
+  final launcher = launch ?? launchUrl;
+  var isCancelled = false;
+  if (cancelled != null) unawaited(cancelled.then((_) => isCancelled = true));
+
+  final inApp = await _launch(launcher, link, LaunchMode.inAppBrowserView, cancelled, timeout);
+  if (inApp == _Launch.opened) return AnswerLinkOutcome.opened;
+  if (inApp == _Launch.timedOut) return AnswerLinkOutcome.failed;
+  if (inApp == _Launch.cancelled || isCancelled) return AnswerLinkOutcome.cancelled;
+  if (inApp == _Launch.declined && defaultTargetPlatform == TargetPlatform.iOS) return AnswerLinkOutcome.cancelled;
+
+  return switch (await _launch(launcher, link, LaunchMode.externalApplication, cancelled, timeout)) {
+    _Launch.opened => AnswerLinkOutcome.opened,
+    _Launch.cancelled => AnswerLinkOutcome.cancelled,
+    _Launch.declined || _Launch.failed || _Launch.timedOut => AnswerLinkOutcome.failed,
+  };
 }
 
 /// Shows a native confirmation dialog displaying the actual host and full
@@ -351,9 +395,8 @@ Future<AnswerLinkOutcome> openVerifiedAnswerLink(
   final confirmed = await confirmAnswerLink(context, link, cancelled: cancelled);
   if (!confirmed || isCancelled || !context.mounted) return AnswerLinkOutcome.cancelled;
 
-  final opened = await launchAnswerLink(link, launch: launch);
-  if (isCancelled) return AnswerLinkOutcome.cancelled;
-  return opened ? AnswerLinkOutcome.opened : AnswerLinkOutcome.failed;
+  final outcome = await launchAnswerLink(link, launch: launch, cancelled: cancelled);
+  return isCancelled ? AnswerLinkOutcome.cancelled : outcome;
 }
 
 class _AnswerLinkDialog extends StatelessWidget {
