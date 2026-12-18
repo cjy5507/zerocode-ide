@@ -31,7 +31,7 @@ instead. Switching tabs keeps the draft and stops live voice capture.
    device is explicit. Stopping Computer Use leaves the agents running.
 
 The PC grant covers work history, answers, individual bot approvals,
-instructions, stopping Computer Use and new tasks. History may contain
+instructions, stopping Computer Use, new tasks and available IDE assistants. History may contain
 private project information. Agent activity may incur charges. The installed
 app does not use a PC assistant or a PC grant to operate the phone.
 The phone never receives a terminal screen.
@@ -88,10 +88,14 @@ the file after two missed updates.
 - On the welcome screen, choose a provider. A successful sign-in opens
   the conversation. A saved account opens in one tap. **Back to start**
   leaves the credentials on this phone.
-- On a paired phone, open **Assistant** and sign in on the phone. This
-  works without the PC being online. The assistant cannot inspect PC tasks
-  or start them. Use **Work** to control the PC. Selecting another assistant
-  clears the draft and attachments, not the agent in an IDE session.
+- **On this phone:** sign in or add an API key. These accounts work even
+  when the paired PC is offline. Use **Work** to control PC tasks.
+- **On the paired PC:** after QR pairing and approval on the PC, open the
+  account picker in **Assistant**. The IDE's available agents appear beside
+  phone accounts. Select one to send a new request through that PC. The
+  agent uses the login on the PC and may still need you to sign in there.
+  Pairing alone does not select an agent or send it your conversation.
+  If the PC goes offline, messages are not rerouted to a phone account.
 - Use the account and model controls above the phone composer to change
   the provider or its available settings. Use **Chat history** for saved
   phone conversations. Provider quotas and retention policies apply.
@@ -273,7 +277,7 @@ flowchart LR
   Native[Flutter app: lib/] -->|POST /api/pair, then the token| Store[(Keychain / Keystore)]
   Page[Bundled phone page in a WebView] -->|ZeroIDEApp.postMessage| Native
   Native -->|zeroideReply| Page
-  Native -->|Work: pinned TLS, direct, tailnet or relay| PC[PC phone listener]
+  Native -->|Work or selected IDE assistant: pinned TLS| PC[PC phone listener]
   Native -->|Assistant: phone account| AI[Selected AI provider]
   Native -->|Assistant: phone grant and OS checks| Phone[Phone actions]
 ```
@@ -283,10 +287,12 @@ flowchart LR
   paired, and held until the PC approves the phone again. It saves, restores
   and forgets the pairing.
 - `lib/src/protocol.dart` holds the request allowlist shared by the bridge
-  and transport. Work history uses `POST /api/panes/history`. The installed
-  app answers `POST /api/assistant` locally, even without a signed-in phone
-  account. It replaces any PC assistant in `GET /api/panes` with the phone's
-  own accounts and settings. The installed app keeps its current layout
+  and transport. Work history uses `POST /api/panes/history`. The app handles
+  `POST /api/assistant` locally by default. A compatible, authorized
+  `GET /api/panes` can add IDE agents to the picker. Only an explicit
+  selection enables the corresponding PC conversation. Phone credentials,
+  tool permissions and local previews never become part of that selection.
+  The installed app keeps its current layout
   with older PCs. It shows status and previously allowed actions while the
   PC waits for an update or restart.
 - `lib/src/bridge.dart` keeps local `DEVICE` actions on the phone.
