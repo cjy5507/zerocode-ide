@@ -1547,6 +1547,13 @@ self.phoneWork = function phoneWork(context) {
     const help = node("span", "work-sub");
     const note = node("p", "work-sub");
     note.setAttribute("role", "status");
+    note.setAttribute("aria-live", "polite");
+    const canRefresh = typeof context.refresh === "function";
+    let checking = false;
+    let wasPending = false;
+    let becameReady = false;
+    const check = button("work-link", t("work.draftCheck"), recheck);
+    check.hidden = true;
     const editor = node("div", "work-editor", box, send);
     const suggestions = node("div", "work-suggestions");
     for (const key of ["work.test", "work.summarize"]) {
@@ -1557,23 +1564,42 @@ self.phoneWork = function phoneWork(context) {
       }));
     }
     flow.controls.replaceChildren(node("div", "work-compose",
-      node("div", "work-line work-target-row", destination, help), editor, note, suggestions));
+      node("div", "work-line work-target-row", destination, help), editor, note, check, suggestions));
 
     function deliver() {
       if (draft.sending || send.disabled || isOffline()) return;
       void sendOrder(pane.id, draft.seat);
     }
 
+    async function recheck() {
+      if (checking || !canRefresh || isOffline() || draft.sending) return;
+      checking = true;
+      paint(current());
+      try {
+        await context.refresh();
+      } finally {
+        checking = false;
+        const active = current();
+        paint(active);
+        if (becameReady && active && draft === orders.get(active.id) &&
+            (document.activeElement === check || document.activeElement === document.body)) {
+          box.focus({ preventScroll: true });
+        }
+      }
+    }
+
     function sync() {
       draft.text = box.value;
       draft.target = destination.value;
       draft.note = "";
+      becameReady = false;
       paint(current());
     }
 
     function paint(active) {
       if (!active || draft !== orders.get(active.id)) return;
       const ready = !!keyOf(active);
+      const pending = !ready && !!active.review;
       const devices = cuTargets(board);
       const mark = JSON.stringify([active.review?.seat, active.review?.steer, devices]);
       if (destination.dataset.options !== mark) {
@@ -1593,15 +1619,27 @@ self.phoneWork = function phoneWork(context) {
       if (box.value !== draft.text) box.value = draft.text;
       box.readOnly = draft.sending;
       const error = issue(draft.text.trim());
+      if (pending) {
+        wasPending = true;
+        becameReady = false;
+      } else if (ready && wasPending) {
+        wasPending = false;
+        becameReady = true;
+      }
+      if (draft.sending || draft.note || error) becameReady = false;
       suggestions.hidden = !!draft.text || draft.target !== "follow" || !!draft.note;
       const state = active.review?.steer ? "work.steer" : "work.ready";
       help.textContent = ready ? t(state) : t("work.draft");
       send.disabled = draft.sending || !draft.target || !draft.text.trim() || !!error || !ready || isOffline();
-      // The help beside the destination already says when only a draft is
-      // possible; this line is for problems, receipts and where an order acts.
-      note.textContent = error || (draft.note ? t(`instruct.${draft.note}`, { time: clock(draft.at) })
+      check.hidden = !pending || !canRefresh;
+      check.disabled = checking || draft.sending || isOffline();
+      check.setAttribute("aria-busy", String(checking));
+      const message = error || (draft.note ? t(`instruct.${draft.note}`, { time: clock(draft.at) })
+        : pending ? t("work.draftHelp")
+        : becameReady ? t("work.draftReady")
         : ready && draft.target && draft.target !== "follow" ? t("instruct.targetHelp") : "");
-      note.hidden = !note.textContent;
+      if (note.textContent !== message) note.textContent = message;
+      note.hidden = !message;
       note.dataset.error = String(!!error || !!draft.note && draft.note !== "accepted");
     }
     box.addEventListener("input", sync);

@@ -2146,14 +2146,45 @@ export async function testPhonePage(browser, ok) {
         ok("the changed line appears in the correct file", (await log.innerText()).includes("test.rs") &&
           (await log.innerText()).includes("pass"));
         const box = page.locator(".work-compose input");
+        const status = page.locator('.work-compose [role="status"]');
+        const recheck = page.locator(".work-compose .work-link");
+        const send = page.locator(".work-send");
         await box.fill("코드만 정리해 줘");
         await box.evaluate((el) => { window.typed = el; });
-        await page.clock.runFor(5000);
-        await answer("/api/panes", 200, desk([ready, other]));
-        ok("when this seat becomes writable the same Korean draft and input remain",
-          await box.evaluate((el) => el === window.typed && document.activeElement === el) &&
+        const pendingFit = await recheck.evaluate((el) => ({
+          height: el.getBoundingClientRect().height,
+          wide: document.scrollingElement.scrollWidth,
+        }));
+        ok("a draft-only task explains why the PC cannot accept yet, offers one recheck at 320px and keeps send disabled",
+          await status.isVisible() && await status.getAttribute("aria-live") === "polite" &&
+          await status.innerText() === await said(page, "work.draftHelp") &&
+          await recheck.isVisible() && await recheck.innerText() === await said(page, "work.draftCheck") &&
+          await send.isDisabled() && pendingFit.height >= 44 && pendingFit.wide <= 320,
+          JSON.stringify(pendingFit));
+        const checksBefore = (await sent()).filter((m) => m.path === "/api/panes").length;
+        await recheck.click();
+        await recheck.evaluate((el) => el.click());
+        const duringCheck = await sent();
+        ok("checking again issues one refresh, stays busy and sends nothing while still pending",
+          duringCheck.filter((m) => m.path === "/api/panes").length === checksBefore + 1 &&
+          duringCheck.filter((m) => m.path === "/api/cu/instruct").length === 0 &&
+          await recheck.isDisabled() && await recheck.getAttribute("aria-busy") === "true" &&
           await box.inputValue() === "코드만 정리해 줘");
-        await page.locator(".work-send").click();
+        await answer("/api/panes", 200, desk([pane, other]));
+        ok("a recheck that stays pending keeps the draft and send gate unchanged",
+          await box.inputValue() === "코드만 정리해 줘" && await send.isDisabled() &&
+          !(await recheck.isDisabled()) && (await sent()).filter((m) => m.path === "/api/cu/instruct").length === 0);
+        await recheck.click();
+        await answer("/api/panes", 200, desk([ready, other]));
+        ok("when this seat becomes writable the same Korean draft and input remain, readiness is announced and nothing auto-sends",
+          await box.evaluate((el) => el === window.typed && document.activeElement === el) &&
+          await box.inputValue() === "코드만 정리해 줘" &&
+          await status.isVisible() && await status.getAttribute("aria-live") === "polite" &&
+          await status.innerText() === await said(page, "work.draftReady") &&
+          await recheck.isHidden() && !(await send.isDisabled()) &&
+          (await sent()).filter((m) => m.path === "/api/cu/instruct").length === 0 &&
+          await page.evaluate(() => document.scrollingElement.scrollWidth <= 320));
+        await send.click();
         const delivery = (await sent()).filter((m) => m.path === "/api/cu/instruct");
         ok("a follow-up is bound to the latest key without forcing computer use",
           delivery.length === 1 && delivery[0].body.instructKey === ready.instructKey &&
@@ -2164,6 +2195,10 @@ export async function testPhonePage(browser, ok) {
         await answer("/api/panes", 200, desk([{ ...ready, instructSeat: "renewed" }, other]));
         ok("a renewed instruction grant clears the old draft without discarding the permitted review",
           await box.inputValue() === "" && (await log.innerText()).includes("test.rs"));
+        await page.clock.runFor(5000);
+        await answer("/api/panes", 200, desk([{ ...pane, review: { ...pane.review, readOnly: true } }, other]));
+        ok("switching this task to read-only removes the composer and recheck while keeping the review",
+          await page.locator(".work-compose").count() === 0 && (await log.innerText()).includes("test.rs"));
         await page.clock.runFor(5000);
         await answer("/api/panes", 200, desk([running(12)], {canReview:false, canInstruct:false}));
         await reply([event("must remain hidden")]);
