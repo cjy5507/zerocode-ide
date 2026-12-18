@@ -6,6 +6,7 @@ import 'dart:math';
 import 'package:crypto/crypto.dart';
 import 'package:flutter/services.dart';
 
+import 'model_server.dart';
 import 'store.dart';
 
 /// The phone's own AI sign-ins, each the phone's alone: nothing here is ever
@@ -18,7 +19,9 @@ enum DirectProvider {
   openRouter('direct:openrouter', 'OpenRouter', 'openrouter/auto'),
   googleGemini('direct:gemini', 'Gemini', 'gemini-3.8-flash'),
   openAiApi('direct:openai', 'OpenAI', 'gpt-6.2-sol'),
-  anthropicApi('direct:anthropic', 'Claude', 'claude-opus-5-5');
+  anthropicApi('direct:anthropic', 'Claude', 'claude-opus-5-5'),
+  ollama('direct:ollama', 'Ollama', ''),
+  custom('direct:custom', 'Custom', '');
 
   const DirectProvider(this.id, this.label, this.defaultModel);
 
@@ -28,6 +31,9 @@ enum DirectProvider {
 
   /// Used until the person names another model in the connect sheet.
   final String defaultModel;
+
+  /// True for user-configured OpenAI-compatible servers (Ollama and custom).
+  bool get isModelServer => this == DirectProvider.ollama || this == DirectProvider.custom;
 
   static DirectProvider? byId(Object? id) => values.where((one) => one.id == id).firstOrNull;
 }
@@ -198,6 +204,7 @@ class OAuthCredential {
     this.effort,
     this.accountId,
     this.project,
+    this.baseUrl,
   });
 
   final DirectProvider provider;
@@ -224,12 +231,38 @@ class OAuthCredential {
   /// The Code Assist project the Google account answered with.
   final String? project;
 
+  /// Normalized API root (including `/v1`) for Ollama or custom OpenAI-compatible
+  /// servers; always null for built-in cloud providers.
+  final String? baseUrl;
+
   bool get isOAuth => refreshToken != null || expiresAtMs != null;
 
   /// A Google sign-in that reaches Code Assist, as ZeroCode's does; an
   /// older one with the Generative Language scope keeps that road.
   bool get isCodeAssist => provider == DirectProvider.googleGemini && scopes.contains(googleCodeAssistScopes.first);
   String get modelOrDefault => model?.trim().isNotEmpty == true ? model!.trim() : provider.defaultModel;
+
+  /// Whether this credential satisfies its provider's storage and routing
+  /// invariants. Switching endpoints must build a fresh credential rather than
+  /// mutating [baseUrl] via [copyWith].
+  bool get isValid {
+    if (!provider.isModelServer) {
+      return accessToken.isNotEmpty && baseUrl == null;
+    }
+    if (refreshToken != null ||
+        expiresAtMs != null ||
+        clientId != null ||
+        clientSecret != null ||
+        scopes.isNotEmpty ||
+        accountId != null ||
+        project != null) {
+      return false;
+    }
+    final url = baseUrl;
+    final named = model;
+    if (url == null || named == null || !isValidModelId(named)) return false;
+    return modelServerEndpoint(url, '/chat/completions', apiKey: accessToken) != null;
+  }
 
   /// A minute before it runs out, as the PC's providers refresh.
   bool expiresSoon(int nowMs) => expiresAtMs != null && nowMs >= expiresAtMs! - 60 * 1000;
@@ -253,6 +286,7 @@ class OAuthCredential {
     effort: effort ?? this.effort,
     accountId: accountId,
     project: project ?? this.project,
+    baseUrl: baseUrl,
   );
 
   Map<String, dynamic> toJson() => {
@@ -266,13 +300,40 @@ class OAuthCredential {
     'effort': ?effort,
     'accountId': ?accountId,
     'project': ?project,
+    'baseUrl': ?baseUrl,
   };
 
   static OAuthCredential? fromJson(DirectProvider provider, Object? json) {
     if (json is! Map<String, dynamic>) return null;
     final access = json['accessToken'];
-    if (access is! String || access.isEmpty) return null;
+    if (access is! String) return null;
     String? text(String key) => json[key] is String ? json[key] as String : null;
+    if (provider.isModelServer) {
+      // Reject any OAuth fields, even if null-typed or non-empty, on model servers.
+      for (final forbidden in const [
+        'refreshToken',
+        'expiresAtMs',
+        'clientId',
+        'clientSecret',
+        'scopes',
+        'accountId',
+        'project',
+      ]) {
+        if (json[forbidden] != null) return null;
+      }
+      final baseUrl = text('baseUrl');
+      final model = text('model')?.trim();
+      if (baseUrl == null || model == null || !isValidModelId(model)) return null;
+      final credential = OAuthCredential(
+        provider: provider,
+        accessToken: access,
+        model: model,
+        effort: text('effort'),
+        baseUrl: baseUrl,
+      );
+      return credential.isValid ? credential : null;
+    }
+    if (access.isEmpty || json['baseUrl'] != null) return null;
     return OAuthCredential(
       provider: provider,
       accessToken: access,
@@ -342,7 +403,11 @@ class OAuthCredentialStore {
         );
 
   Future<void> save(OAuthCredential credential) => _locked(() async {
-    await _write({...await _read(), credential.provider: credential});
+    if (!credential.isValid) throw const FormatException('invalid-credential');
+    final stored = credential.provider.isModelServer
+        ? credential.copyWith(model: credential.model!.trim())
+        : credential;
+    await _write({...await _read(), stored.provider: stored});
   });
 
   Future<void> remove(DirectProvider provider) => _locked(() async {
