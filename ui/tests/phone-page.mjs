@@ -5456,6 +5456,204 @@ export async function testPhonePage(browser, ok) {
           JSON.stringify({ view: await currentView(page), faults: phone.faults }));
       } finally { await phone.close(); }
     });
+
+    await scene(ok, "assistant user bubbles omit the visible self label while preserving VoiceOver authorship, Work headers, play, photo, escaping and live updates", async () => {
+      const endpoint = "/api/assistant";
+      const assistant = { key: "self-label-1", scope: "chat-self", agent: "claude",
+        providers: [{ id: "claude", name: "Claude" }], automation: true, direct: true };
+      const pane = { ...keyed(running(12)), review: { title: "빌드 확인", latest: "", seat: "work-term-12", at: NOW, model: "claude-opus-5-5" } };
+      const escapedText = "안녕 <img src=x onerror=alert(1)> & <script>x</script>";
+      const replyText = "확인했습니다. 바로 도와드릴게요.";
+      const followText = "사진도 같이 확인해 주세요.";
+
+      // 1. Real rendered messages in Assistant (escaped user text, play action, photo attachment, live update)
+      //    and untouched Work messages.
+      {
+        const phone = await appPhone(browser, { bundle, viewport: { width: 390, height: 844 }, colorScheme: "dark", locale: "ko-KR" });
+        const { page, answer, sent } = phone;
+        try {
+          await answer("/api/status", 200, { name: "PC" });
+          await answer("/api/panes", 200, { ...instructList(NOW, [pane]), workVersion: 2, canReview: true, assistant });
+
+          // Work detail user message must keep its visible `.work-sub` header.
+          await page.locator(".work-card").first().click();
+          await answer("/api/panes/history", 200, { seat: pane.review.seat, page: {
+            events: [
+              { role: "user", text: "작업 확인해 줘", at: NOW },
+              { role: "assistant", text: "작업 완료했습니다.", at: NOW },
+            ],
+            live: [], start: 0, next: 2, more: false, folded: false,
+          } });
+          const meKo = await said(page, "work.me");
+          const workState = await page.evaluate(() => {
+            const user = document.querySelector('.work-detail .work-message[data-role="user"]');
+            const bot = document.querySelector('.work-detail .work-message[data-role="assistant"]');
+            return {
+              userSub: user?.querySelector(".work-sub")?.innerText ?? "",
+              userText: user?.querySelector("p")?.innerText ?? "",
+              botSub: bot?.querySelector(".work-sub")?.innerText ?? "",
+            };
+          });
+          ok("Work detail messages keep their visible speaker headers",
+            workState.userSub.includes(meKo) && workState.userText === "작업 확인해 줘" && workState.botSub.toLowerCase().includes("codex"),
+            JSON.stringify(workState));
+
+          // Switch to Assistant tab.
+          await page.locator(".work-back").click();
+          await page.locator('.work-nav button[data-tab="assistant"]').click();
+          await answer(endpoint, 200, { ...assistant, page: {
+            next: 2, status: "idle", skipped: false, live: "",
+            events: [
+              { role: "user", text: escapedText },
+              { role: "assistant", text: replyText },
+            ],
+          } });
+
+          const userBubble = page.locator('.work-private .work-message[data-role="user"]').first();
+          const botBubble = page.locator('.work-private .work-message[data-role="assistant"]').first();
+          const measured = await page.evaluate(() => {
+            const user = document.querySelector('.work-private .work-message[data-role="user"]');
+            const p = user?.querySelector("p");
+            const msgBox = user?.getBoundingClientRect();
+            const pBox = p?.getBoundingClientRect();
+            const msgStyle = user ? getComputedStyle(user) : null;
+            const pStyle = p ? getComputedStyle(p) : null;
+            const bot = document.querySelector('.work-private .work-message[data-role="assistant"]');
+            const botSub = bot?.querySelector(".work-sub");
+            return {
+              hasUserSub: !!user?.querySelector(".work-sub"),
+              childCount: user?.children.length ?? -1,
+              firstTag: user?.firstElementChild?.tagName ?? "",
+              innerText: user?.innerText ?? "",
+              pText: p?.textContent ?? "",
+              ariaLabel: user?.getAttribute("aria-label") ?? null,
+              injectedEls: user?.querySelectorAll("img, script").length ?? -1,
+              topInset: pBox && msgBox ? Math.round((pBox.top - msgBox.top) * 10) / 10 : -1,
+              bottomInset: pBox && msgBox ? Math.round((msgBox.bottom - pBox.bottom) * 10) / 10 : -1,
+              padTop: msgStyle ? parseFloat(msgStyle.paddingTop) : -1,
+              padBottom: msgStyle ? parseFloat(msgStyle.paddingBottom) : -1,
+              pMarginTop: pStyle ? parseFloat(pStyle.marginTop) : -1,
+              botSubText: botSub?.innerText ?? "",
+              botHasPlay: !!bot?.querySelector(".work-sub .work-link"),
+            };
+          });
+          const ariaTree = await userBubble.ariaSnapshot();
+          const byRoleCount = await page.locator(".work-private").getByRole("article", { name: meKo, exact: true }).count();
+          ok("assistant user bubble removes visible .work-sub with no leftover padding/margin, keeps escaped text, and preserves localized VoiceOver authorship without hiding text",
+            !measured.hasUserSub && measured.childCount === 1 && measured.firstTag === "P" &&
+            measured.innerText === escapedText && measured.pText === escapedText && measured.injectedEls === 0 &&
+            Math.abs(measured.topInset - measured.padTop) <= 1 && Math.abs(measured.bottomInset - measured.padBottom) <= 1 &&
+            measured.pMarginTop === 0 && measured.ariaLabel === meKo && byRoleCount === 1 &&
+            ariaTree.includes(`article "${meKo}"`) && ariaTree.includes(escapedText) &&
+            measured.botSubText.includes("Claude") && measured.botHasPlay,
+            JSON.stringify({ measured, ariaTree, byRoleCount }));
+
+          // Assistant play action still works.
+          await botBubble.locator(".work-link").click();
+          await answer("speak", 200, null);
+          const spoken = (await sent()).filter((m) => m.path === "speak").map((m) => m.body.text);
+          ok("assistant reply play action still speaks the reply text",
+            spoken.length === 1 && spoken[0] === replyText, JSON.stringify(spoken));
+
+          // Photo attachment preview (<img>) + live streaming update + settled second user bubble.
+          await page.locator(".work-private .work-editor .work-icon").first().click();
+          await page.getByRole("button", { name: await said(page, "assistant.photo") }).click();
+          await answer("photo", 200, "/9j/AAAA");
+          const photoPreview = await page.locator(".work-private .work-attachment img").evaluate((img) => ({
+            shown: img.getBoundingClientRect().width > 0 && img.getBoundingClientRect().height > 0,
+            src: img.src.startsWith("data:image/jpeg;base64,"),
+          }));
+          await page.locator(".work-private .work-editor .work-entry").fill(followText);
+          await page.locator(".work-private .work-send").click();
+          await answer(endpoint, 200, { ...assistant, key: "self-label-2" });
+          await answer(endpoint, 200, { ...assistant, key: "self-label-2", page: {
+            next: 3, status: "working", skipped: false, live: "사진을 보는 중입니다.",
+            events: [{ role: "user", text: followText }],
+          } });
+          await page.clock.runFor(200);
+          const streaming = await page.evaluate(() => {
+            const stream = document.querySelector(".work-private .work-stream");
+            const users = [...document.querySelectorAll('.work-private .work-message[data-role="user"]')];
+            return {
+              streamHead: stream?.querySelector(".work-sub")?.innerText ?? "",
+              streamText: stream?.querySelector(".work-prose")?.innerText ?? "",
+              userCount: users.length,
+              anyUserSub: users.some((u) => !!u.querySelector(".work-sub")),
+              labels: users.map((u) => u.getAttribute("aria-label")),
+              texts: users.map((u) => u.innerText),
+            };
+          });
+          await answer(endpoint, 200, { ...assistant, key: "self-label-2", page: {
+            next: 4, status: "idle", skipped: false, live: "",
+            events: [{ role: "assistant", text: "사진을 확인했습니다." }],
+          } });
+          ok("photo attachment, live streaming assistant header and subsequent user bubbles all work cleanly",
+            photoPreview.shown && photoPreview.src &&
+            streaming.streamHead.includes("Claude") && streaming.streamText.includes("사진을 보는 중입니다.") &&
+            streaming.userCount === 2 && !streaming.anyUserSub &&
+            streaming.labels.every((l) => l === meKo) && streaming.texts[1] === followText &&
+            await page.locator(".work-private .work-stream").count() === 0 && !phone.faults.length,
+            JSON.stringify({ photoPreview, streaming, faults: phone.faults }));
+        } finally { await phone.close(); }
+      }
+
+      // 2. Normal/small viewports, light/dark themes, and localized aria-labels across locales.
+      const cases = [
+        { viewport: { width: 390, height: 844 }, colorScheme: "dark", locale: "ko-KR" },
+        { viewport: { width: 390, height: 844 }, colorScheme: "light", locale: "en-US" },
+        { viewport: { width: 320, height: 640 }, colorScheme: "dark", locale: "ja-JP" },
+        { viewport: { width: 320, height: 640 }, colorScheme: "light", locale: "zh-CN" },
+        { viewport: { width: 320, height: 640 }, colorScheme: "light", locale: "es-ES" },
+      ];
+      const bad = [];
+      for (const cfg of cases) {
+        const phone = await appPhone(browser, { bundle, ...cfg });
+        const { page, answer } = phone;
+        try {
+          await answer("/api/status", 200, { name: "PC" });
+          await answer("/api/panes", 200, { ...listOf(NOW, false, []), workVersion: 2, assistant });
+          await page.locator('.work-nav button[data-tab="assistant"]').click();
+          await answer(endpoint, 200, { ...assistant, page: {
+            next: 2, status: "idle", skipped: false, live: "",
+            events: [
+              { role: "user", text: "Short check message" },
+              { role: "assistant", text: "Assistant reply" },
+            ],
+          } });
+          const me = await said(page, "work.me");
+          const userBubble = page.locator('.work-private .work-message[data-role="user"]').first();
+          const ariaTree = await userBubble.ariaSnapshot();
+          const check = await page.evaluate(() => {
+            const pane = document.querySelector(".work-private");
+            const user = pane?.querySelector('.work-message[data-role="user"]');
+            const p = user?.querySelector("p");
+            const box = user?.getBoundingClientRect();
+            const pBox = p?.getBoundingClientRect();
+            const style = user ? getComputedStyle(user) : null;
+            return {
+              overflow: document.scrollingElement.scrollWidth > innerWidth || pane.scrollWidth > pane.clientWidth,
+              inside: !!box && box.left >= 0 && box.right <= innerWidth,
+              hasSub: !!user?.querySelector(".work-sub"),
+              ariaLabel: user?.getAttribute("aria-label") ?? null,
+              innerText: user?.innerText ?? "",
+              topGapOk: !!box && !!pBox && Math.abs((pBox.top - box.top) - parseFloat(style.paddingTop)) <= 1,
+              bottomGapOk: !!box && !!pBox && Math.abs((box.bottom - pBox.bottom) - parseFloat(style.paddingBottom)) <= 1,
+              distinctBg: !!style && style.backgroundColor !== getComputedStyle(document.body).backgroundColor,
+              botSub: pane?.querySelector('.work-message[data-role="assistant"] .work-sub')?.innerText ?? "",
+            };
+          });
+          if (check.overflow || !check.inside || check.hasSub || check.ariaLabel !== me ||
+              check.innerText !== "Short check message" || !check.topGapOk || !check.bottomGapOk ||
+              !check.distinctBg || !check.botSub.includes("Claude") ||
+              !ariaTree.includes(`article "${me}"`) || !ariaTree.includes("Short check message") ||
+              phone.faults.length) {
+            bad.push({ ...cfg, me, check, ariaTree, faults: phone.faults });
+          }
+        } finally { await phone.close(); }
+      }
+      ok("assistant user bubbles stay clean and accessible across normal/small viewports, light/dark themes and all five locales",
+        !bad.length, JSON.stringify(bad));
+    });
   } finally {
     await rm(bundle, { recursive: true, force: true });
   }
