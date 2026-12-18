@@ -256,8 +256,13 @@ class NativeGoogleAuth {
     return sdk;
   }
 
-  /// Interactive sign-in requesting only [scopes] (Gemini API scope).
-  Future<({NativeGoogleUser account, String accessToken})> signIn(List<String> scopes) async {
+  /// Interactive sign-in requesting only [scopes]. Set [signOutOnFailure] to
+  /// false for secondary scoped grants (such as Gmail preview) so a denied
+  /// prompt never signs out another Google feature sharing the SDK session.
+  Future<({NativeGoogleUser account, String accessToken})> signIn(
+    List<String> scopes, {
+    bool signOutOnFailure = true,
+  }) async {
     final generation = ++_generation;
     final sdk = await _ensureSdk();
     final NativeGoogleUser account;
@@ -276,16 +281,38 @@ class NativeGoogleAuth {
       }
       if (generation != _generation) throw const OAuthError('cancelled');
       if (token.isEmpty) {
-        await _bestEffortSignOut(sdk);
+        if (signOutOnFailure) await _bestEffortSignOut(sdk);
         throw const OAuthError('denied');
       }
       _activeAccountId = account.id;
       return (account: account, accessToken: token);
     } catch (error) {
-      if (generation == _generation) await _bestEffortSignOut(sdk);
+      if (signOutOnFailure && generation == _generation) await _bestEffortSignOut(sdk);
       if (error is OAuthError) rethrow;
       throw _mapError(error, interactive: true, duringScopeGrant: true);
     }
+  }
+
+  /// Cancels any in-flight interactive sign-in or refresh without touching the
+  /// underlying SDK session or disconnecting an existing account.
+  void cancelPending() {
+    _generation++;
+  }
+
+  /// Best-effort eviction of a single cached access token without calling
+  /// SDK-wide `signOut` or `disconnect`.
+  Future<void> clearToken({required String? accountId, required String accessToken}) async {
+    if (accessToken.isEmpty) return;
+    if (!await resolveConfigured()) return;
+    final GoogleSignInSdk sdk;
+    try {
+      sdk = await _ensureSdk();
+    } catch (_) {
+      return;
+    }
+    try {
+      await sdk.clearAuthorizationToken(accessToken: accessToken, accountId: accountId);
+    } catch (_) {}
   }
 
   /// Silent, account-bound token refresh. Never switches to a different Google
