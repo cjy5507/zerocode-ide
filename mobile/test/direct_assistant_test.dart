@@ -1098,6 +1098,85 @@ void main() {
       expect(direct.pageOpen(), isFalse, reason: 'the page closed its own bridge');
     });
 
+    test(
+      'replacing the live page binds pageOpen to the new bridge, interrupts in-flight storage reads, and ignores stale sessions',
+      () async {
+        const channel = MethodChannel('zeroide/assistant_native');
+        final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+        var started = Completer<void>();
+        var gate = Completer<Map<String, Object>>();
+        messenger.setMockMethodCallHandler(channel, (call) {
+          if (call.method != 'storageOverview') return Future.value();
+          if (!started.isCompleted) started.complete();
+          return gate.future;
+        });
+        addTearDown(() {
+          messenger.setMockMethodCallHandler(channel, null);
+          if (!gate.isCompleted) gate.complete({});
+        });
+
+        final rig = await paired();
+        final direct = rig.controller.direct!;
+        final session = (rig.controller.phase as Paired).session;
+        expect(direct.pageOpen(), isFalse, reason: 'initial page remains unavailable');
+
+        final first = rig.controller.attachPage(session, rig.run);
+        final firstOpen = direct.pageOpen;
+        expect(firstOpen(), isTrue);
+
+        expect(direct.select('direct:openrouter').status, 200);
+        await post(direct, {'action': 'setAutomation', 'on': true});
+
+        // Start a delayed local storage read on the first live bridge, then replace the page in the same session.
+        final interruptedRead = direct.apply({'action': 'storageOverview', 'key': direct.key});
+        await started.future;
+
+        final second = rig.controller.attachPage(session, rig.run);
+        final secondOpen = direct.pageOpen;
+        expect(first.isClosed, isTrue);
+        expect(second.isClosed, isFalse);
+        expect(firstOpen(), isFalse, reason: 'replaced bridge callback stays false');
+        expect(identical(firstOpen, secondOpen), isFalse, reason: 'page replacement updates pageOpen identity');
+        expect(secondOpen(), isTrue, reason: 'new live bridge callback is true');
+
+        gate.complete({'totalBytes': 512000111222, 'freeBytes': 123000444555, 'cacheBytes': 777888});
+        final interrupted = await interruptedRead;
+        expect(interrupted.status, 409);
+        expect(interrupted.value, {'error': 'assistant-changed'});
+        expect(((await post(direct, {'action': 'read', 'after': 0}))['page'] as Map).containsKey('storage'), isFalse);
+
+        // A stale session attach must not disrupt the active bridge or an in-flight storage read on it.
+        started = Completer<void>();
+        gate = Completer<Map<String, Object>>();
+        final liveRead = direct.apply({'action': 'storageOverview', 'key': direct.key});
+        await started.future;
+
+        final stale = rig.controller.attachPage(session + 1, rig.run);
+        expect(stale.isClosed, isTrue);
+        expect(second.isClosed, isFalse);
+        expect(
+          identical(direct.pageOpen, secondOpen),
+          isTrue,
+          reason: 'stale session attach leaves current pageOpen intact',
+        );
+        expect(secondOpen(), isTrue);
+        expect(firstOpen(), isFalse);
+
+        gate.complete({'totalBytes': 512000111222, 'freeBytes': 123000444555, 'cacheBytes': 777888});
+        final completed = await liveRead;
+        expect(completed.status, 200);
+        expect((completed.value! as Map)['storage'], {
+          'totalBytes': 512000111222,
+          'freeBytes': 123000444555,
+          'cacheBytes': 777888,
+        });
+
+        second.close();
+        expect(secondOpen(), isFalse);
+        expect(direct.pageOpen(), isFalse);
+      },
+    );
+
     test('paired assistant is always the phone\'s own: PC assistant is stripped, offline works, PC work endpoints stay', () async {
       final rig = await paired();
       final session = (rig.controller.phase as Paired).session;

@@ -201,8 +201,8 @@ class AppController extends ChangeNotifier {
     // time with the page's, and a dial only to the number a pick returned.
     direct?.device = (action, body) =>
         _bridge?.onDevice?.call(action, body) ?? Future.value((status: 503, value: null));
-    // A page that closed, or a session that ended, leaves no bridge open.
-    direct?.pageOpen = () => _bridge?.isClosed == false;
+    // No page is open until a live bridge attaches.
+    direct?.pageOpen = () => false;
   }
 
   final PairingStore _store;
@@ -230,6 +230,7 @@ class AppController extends ChangeNotifier {
   final List<_Line> _retired = [];
   SavedPairing? _paired;
   PhoneBridge? _bridge;
+  int _bridgeId = 0;
 
   /// Whether the PC of this pairing said it speaks [appProtocol]; null until
   /// an authorized `/api/status` of it is read. Writes wait for true.
@@ -460,6 +461,10 @@ class AppController extends ChangeNotifier {
     }
     _bridge?.close();
     _bridge = bridge;
+    final id = ++_bridgeId;
+    // Bind pageOpen to this exact live bridge without capturing the bridge
+    // itself, so a replaced or closed WebView is never retained here.
+    _direct?.pageOpen = () => _bridgeId == id && _bridge?.isClosed == false;
     return bridge;
   }
 
