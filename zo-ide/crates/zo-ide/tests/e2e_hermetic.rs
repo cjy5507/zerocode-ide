@@ -7271,6 +7271,48 @@ fn the_shells_link(run: &mut PtyRun) -> String {
     ids[0].clone()
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_a_click_on_a_compact_command_group_opens_only_its_evidence() {
+    const ROWS: u16 = 40;
+    let layout = Layout::new();
+    let service = ScriptedAnthropicService::many_bash(
+        3, "echo check-{n}", Duration::ZERO, "Commands finished.\n",
+    ).await.expect("command script");
+    let address = layout.root.path().join("command-row.addr");
+    let (mut run, mut client, session) =
+        window_pane(&layout, service.base_url(), ROWS, &address, &[WINDOW_TERMINAL]).await;
+    let (_frames, watcher) = watch_frames(&address, &session).await;
+    run.send(b"Run three checks\r").unwrap();
+    run.wait_for_history_row("Commands finished.", TEST_TIMEOUT);
+    let before = still_screen(&run, ROWS);
+    assert!(shows(&before, "Ran 3 commands") && !shows(&before, "check-0"), "{before:#?}");
+    assert!(shows(&before, "› Run three checks") && shows(&before, "• Commands finished."), "{before:#?}");
+    assert!(!shows(&before, "/diff") && !shows(&before, "/rewind"), "{before:#?}");
+    let capture = run.snapshot_output();
+    let ids = run_link_ids(&capture);
+    let row = ids.last().expect("a clickable row");
+    assert!(row.starts_with("steps-") && !row.contains("check"));
+    assert!(!capture.windows(6).any(|s| s == b"]7788;"));
+    let click = client.call(OPEN_RUN, serde_json::json!({"id": session, "run": row})).await.unwrap();
+    assert_eq!(click["queued"], true);
+    let page = wait_for_rows(&mut run, ROWS, |rows| shows(rows, "Tool details"));
+    assert!(!shows(&page, "Commands finished.") && !shows(&page, "Run three checks"), "{page:#?}");
+    for n in 0..3 {
+        assert!(shows(&page, &format!("echo check-{n}")), "{page:#?}");
+        assert!(page.iter().any(|line| line.contains(&format!("check-{n}")) && !line.contains("echo")), "{page:#?}");
+    }
+    client.call(OPEN_RUN, serde_json::json!({"id": session, "run": row})).await.unwrap();
+    wait_for_rows(&mut run, ROWS, |rows| shows(rows, "Ran 3 commands") && !shows(rows, "Tool details"));
+    client.call(OPEN_RUN, serde_json::json!({"id": session, "run": row})).await.unwrap();
+    wait_for_rows(&mut run, ROWS, |rows| shows(rows, "Tool details"));
+    run.send(b"\x1b").unwrap();
+    wait_for_rows(&mut run, ROWS, |rows| shows(rows, "Ran 3 commands") && !shows(rows, "Tool details"));
+    assert_eq!(before, still_screen(&run, ROWS));
+    dump_capture(&run.snapshot_output(), "command-group-click");
+    watcher.abort();
+    let _ = run.finish();
+}
+
 /// The code a call the channel refused came back with.
 fn refusal_code(result: Result<serde_json::Value, zerocode_harness::HarnessError>) -> i64 {
     match result {
@@ -7571,7 +7613,12 @@ async fn e2e_a_context_trim_stands_on_the_status_row_and_never_in_the_transcript
 
     run.wait_for_history_row("the ladder ran", long);
     wait_until_quiet(&run, Duration::from_millis(300), TEST_TIMEOUT);
-    let capture = run.finish();
+    let capture = run.snapshot_output();
+    run.send(&[0x14]).expect("open the full transcript");
+    run.wait_for_screen("Transcript", usize::from(ROWS), TEST_TIMEOUT);
+    run.send(b"g").expect("go to the first command");
+    run.wait_for_screen("seq -f", usize::from(ROWS), TEST_TIMEOUT);
+    let _ = run.finish();
     dump_capture(&capture, "context-trim-status-row");
     // The first request smaller than the one before it is the first one sent
     // after the trim: counts only grow until a result is cleared.
@@ -7610,11 +7657,10 @@ async fn e2e_a_context_trim_stands_on_the_status_row_and_never_in_the_transcript
             "the trim grew the {name} rows: {rows:#?}"
         );
     }
-    assert!(
-        screen.transcript().iter().filter(|row| row.contains("Run(seq -f")).count() >= 1,
-        "the commands themselves are still in the transcript: {:#?}",
-        screen.transcript()
-    );
+    let commands: usize = screen.transcript().iter()
+        .filter_map(|row| row.split_once("Ran ")?.1.strip_suffix(" commands")?.parse::<usize>().ok())
+        .sum();
+    assert_eq!(commands, REQUESTS, "every successful command is counted");
 }
 
 /// One POST to the scripted service, answered whole: the HTTP response it
@@ -10528,7 +10574,7 @@ async fn assert_legacy_marks_turn(layout: &Layout, env: &[(&str, &str)], opening
     let mut run = pty_with_env(layout, service.base_url(), &interactive_args(), env);
     run.wait_for_screen(opening, 40, TEST_TIMEOUT);
     run.send(b"say it\r").expect("send the prompt");
-    run.wait_for_screen(&format!("{}the one look", style::glyphs().answer), 40, TEST_TIMEOUT);
+    run.wait_for_screen("• the one look", 40, TEST_TIMEOUT);
     let _ = run.finish();
     assert_eq!(service.request_bodies().await.len(), 1);
 }

@@ -228,6 +228,10 @@ impl OpenCodeFence {
     /// source-preserving detector to that suffix.
     #[must_use]
     pub fn detect_final(source: &str, source_len: usize) -> Option<Self> {
+        // Ordinary prose needs no second Markdown parse to rule out a fence.
+        if !source.contains("```") && !source.contains("~~~") {
+            return None;
+        }
         let mut options = Options::empty();
         options.insert(Options::ENABLE_STRIKETHROUGH);
         options.insert(Options::ENABLE_TABLES);
@@ -1152,6 +1156,13 @@ impl Restarts {
         self.poisoned
     }
 
+    /// A preview may reuse the previous block, without committing a cut:
+    /// a later delta can still turn this line into a list or a definition.
+    pub(super) fn independent_preview(&self, line: &str) -> bool {
+        self.previous_blank && !self.poisoned && self.fence.kind() == FenceKind::Outside
+            && opens_an_independent_block(line) && !mentions_a_link_reference_definition(line)
+    }
+
     /// 새로 확정된 원문으로 전진한다. 조각은 스트림에 붙는 **그 순서로** 와야
     /// 한다 — 오프셋이 논리 버퍼 기준이기 때문이다([`super::holdback::Scanner`]
     /// 와 같은 규율).
@@ -1229,7 +1240,7 @@ fn mentions_a_link_reference_definition(line: &str) -> bool {
 /// 빈 줄로 안 닫히는 원시 HTML 블록(CommonMark 1~5 형)을 여는가.
 fn starts_a_blank_swallowing_html_block(line: &str) -> bool {
     let scan = line.trim_start();
-    if line.chars().count() - scan.chars().count() > 3 || !scan.starts_with('<') {
+    if !scan.starts_with('<') || line.chars().count() - scan.chars().count() > 3 {
         return false;
     }
     let head: String = scan.chars().take(9).collect::<String>().to_ascii_lowercase();
