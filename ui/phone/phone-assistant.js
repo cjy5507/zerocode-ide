@@ -83,6 +83,10 @@ self.phoneAssistant = function phoneAssistant(context) {
   // The phone tool running now, and a call waiting for the person's press.
   let tool = "";
   let card = null;
+  let storage = null;
+  let storageNode = null;
+  let storageSeq = 0;
+  let syncSheetStorage = null;
   let standalone = false;
   let title = null;
   // The undo bar on screen goes with its timer and its sheet's listener.
@@ -135,6 +139,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     timer = callTimer = null;
     if (picking && !leaving) return;
     generation++;
+    storageSeq++;
     reading = false;
     checking = "";
     pending = choosing = false;
@@ -145,6 +150,8 @@ self.phoneAssistant = function phoneAssistant(context) {
     pause(true);
     dismissToast?.();
     visible = false;
+    storageNode = null;
+    syncSheetStorage = null;
     root = log = sticky = note = caption = editor = send = mic = talk = callView = optionsPill = accessBanner = title = attachment = null;
   }
 
@@ -160,6 +167,9 @@ self.phoneAssistant = function phoneAssistant(context) {
     drawn = new WeakMap();
     live = text = failure = tool = "";
     card = null;
+    storage = null;
+    storageNode = null;
+    syncSheetStorage = null;
     waiting = false;
     dismiss();
   }
@@ -189,7 +199,12 @@ self.phoneAssistant = function phoneAssistant(context) {
       const moved = next.key !== binding?.key;
       const refreshPicker = !chosen() && JSON.stringify(next.providers) !== JSON.stringify(binding?.providers);
       const accessChanged = next.automation !== binding?.automation;
+      const hadStorage = canShowStorage();
       binding = next;
+      const hasStorage = canShowStorage();
+      if (!hasStorage) clearStorage(true);
+      else if (moved) storageSeq++;
+      if (hadStorage !== hasStorage || moved) syncSheetStorage?.(moved);
       if (visible && refreshPicker) render();
       if (visible && accessChanged && chosen()) {
         paintAccess();
@@ -463,6 +478,7 @@ self.phoneAssistant = function phoneAssistant(context) {
   async function applyAccess(on, buttons) {
     if (!binding || buttons.some((one) => one.disabled)) return;
     const start = generation;
+    storageSeq++;
     haptic?.();
     for (const one of buttons) {
       one.disabled = true;
@@ -479,11 +495,15 @@ self.phoneAssistant = function phoneAssistant(context) {
     if (answer.status !== 200 || value?.key !== key || key !== binding.key ||
         value.automation !== on || !Array.isArray(value.tools)) {
       say("device.changeFailed");
+      syncSheetStorage?.(true);
       void refresh();
       return;
     }
     binding.automation = on;
     binding.tools = value.tools;
+    if (!canShowStorage()) clearStorage(true);
+    else storageSeq++;
+    syncSheetStorage?.();
     paintAccess();
     if (value.saved === false) say("device.unsaved");
     if (!on) {
@@ -509,6 +529,84 @@ self.phoneAssistant = function phoneAssistant(context) {
   // The phone's own assistant: what the model may use, drawn from the
   // phone's one table of tools, in its sections, each with its tier.
   const toolRows = () => Array.isArray(binding?.tools) ? binding.tools.flatMap((group) => group.tools) : [];
+  const storageTool = () => toolRows().find((row) => row.wire === "device_storage");
+  const canShowStorage = () => !!(device && binding?.direct && chosen() && binding.key &&
+    binding.automation === true && storageTool()?.available === true && storageTool()?.on === true);
+
+  function storageTitle() {
+    const key = "tool.name.device_storage";
+    const label = t(key);
+    return label !== key ? label : t("device.storageTitle");
+  }
+
+  function toolLabel(row) {
+    const label = t(row.label);
+    if (label !== row.label) return label;
+    if (row.wire === "device_storage") return t("device.storageTitle");
+    return label;
+  }
+
+  function parseStorage(raw) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+    const { totalBytes, freeBytes, cacheBytes } = raw;
+    if (typeof totalBytes !== "number" || !Number.isFinite(totalBytes) || totalBytes <= 0) return null;
+    if (typeof freeBytes !== "number" || !Number.isFinite(freeBytes) || freeBytes < 0 || freeBytes > totalBytes) return null;
+    if (cacheBytes == null) return { totalBytes, freeBytes, cacheBytes: null };
+    if (typeof cacheBytes !== "number" || !Number.isFinite(cacheBytes) || cacheBytes < 0 || cacheBytes > totalBytes) return null;
+    return { totalBytes, freeBytes, cacheBytes };
+  }
+
+  const storageKey = (data) => data ? `${data.totalBytes}:${data.freeBytes}:${data.cacheBytes ?? ""}` : "";
+
+  function formatBytes(bytes) {
+    const units = ["B", "KB", "MB", "GB", "TB"];
+    let value = bytes;
+    let index = 0;
+    while (value >= 1000 && index < units.length - 1) {
+      value /= 1000;
+      index++;
+    }
+    let rounded = index === 0 ? Math.round(value) : Math.round(value * 10) / 10;
+    if (rounded >= 1000 && index < units.length - 1) {
+      value /= 1000;
+      index++;
+      rounded = Math.round(value * 10) / 10;
+    }
+    const maxFrac = index === 0 ? 0 : 1;
+    let formatted;
+    try {
+      formatted = new Intl.NumberFormat(lang || undefined, { maximumFractionDigits: maxFrac }).format(rounded);
+    } catch {
+      formatted = String(rounded);
+    }
+    return `${formatted} ${units[index]}`;
+  }
+
+  function storageCard(data, source) {
+    const headingText = storageTitle();
+    const freeTotal = t("device.storageFreeTotal", {
+      free: formatBytes(data.freeBytes),
+      total: formatBytes(data.totalBytes),
+    });
+    const cacheValue = data.cacheBytes == null
+      ? t("device.storageCacheUnavailable")
+      : formatBytes(data.cacheBytes);
+    const box = node("section", "work-call",
+      node("div", "work-line", node("strong", "", headingText), node("span", "", freeTotal)),
+      node("div", "work-line work-sub", node("span", "", t("device.storageCache")), node("span", "", cacheValue)),
+      node("p", "work-sub", t("device.storageLocalNote")));
+    box.dataset.storage = source;
+    box.setAttribute("aria-label", headingText);
+    return box;
+  }
+
+  function clearStorage(redraw = false) {
+    storageSeq++;
+    const had = !!storage;
+    storage = null;
+    storageNode = null;
+    if (redraw && had && visible) draw();
+  }
 
   // Details are explanatory, never a second list of permission controls.
   function toolList(expanded = false) {
@@ -525,7 +623,7 @@ self.phoneAssistant = function phoneAssistant(context) {
   function fillTools(list) {
     for (const group of binding?.tools ?? []) {
       const rows = group.tools.filter((row) => row.available).map((row) => {
-        const item = node("div", "work-line work-tool-row", node("span", "work-body", t(row.label)),
+        const item = node("div", "work-line work-tool-row", node("span", "work-body", toolLabel(row)),
           node("span", "work-tier", t(row.on ? `tool.tier.${row.tier}` : "work.off")));
         item.dataset.tool = row.wire;
         return item;
@@ -540,6 +638,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     const start = generation;
     const on = !automated();
     let saved = true;
+    storageSeq++;
     haptic();
     if (binding.direct) {
       toggle.disabled = true;
@@ -553,6 +652,7 @@ self.phoneAssistant = function phoneAssistant(context) {
       if (answer.status !== 200 || value?.key !== key || key !== binding.key ||
           value.automation !== on || !Array.isArray(value.tools)) {
         status.textContent = t("device.changeFailed");
+        syncSheetStorage?.(true);
         void refresh();
         return;
       }
@@ -560,6 +660,9 @@ self.phoneAssistant = function phoneAssistant(context) {
       binding.tools = value.tools;
       saved = value.saved !== false;
       details.replaceChildren(toolList(details.firstChild?.open));
+      if (!canShowStorage()) clearStorage(true);
+      else storageSeq++;
+      syncSheetStorage?.();
       paintAccess();
     } else quick = on;
     toggle.setAttribute("aria-checked", String(on));
@@ -591,26 +694,88 @@ self.phoneAssistant = function phoneAssistant(context) {
     forget.replaceWith(node("p", "work-sub", t("memory.cleared")));
   }
 
+  async function checkStorage(check, result, storageBox) {
+    if (check.disabled || !canShowStorage()) return;
+    const start = generation;
+    const seq = ++storageSeq;
+    const key = binding.key;
+    const scope = binding.scope;
+    check.disabled = true;
+    check.setAttribute("aria-busy", "true");
+    const answer = await request(endpoint, { action: "storageOverview", key });
+    const dialog = storageBox.closest("dialog");
+    if (start !== generation || seq !== storageSeq || !storageBox.isConnected ||
+        !dialog?.open || dialog.classList.contains("work-leaving") ||
+        !canShowStorage() || binding.key !== key || binding.scope !== scope) {
+      return;
+    }
+    check.disabled = false;
+    check.removeAttribute("aria-busy");
+    const parsed = answer.status === 200 && answer.value?.key === key
+      ? parseStorage(answer.value?.storage)
+      : null;
+    result.hidden = false;
+    if (parsed) result.replaceChildren(storageCard(parsed, "access"));
+    else result.replaceChildren(node("p", "work-sub", t("device.storageUnavailable")));
+  }
+
   function access() {
+    storageSeq++;
     const details = node("div");
     const note = node("p", "work-sub", policy());
     note.setAttribute("role", "status");
+    const storageBox = node("div");
+    storageBox.hidden = true;
+    let checkButton = null;
+    const syncStorage = (resetBusy = false) => {
+      if (!storageBox.isConnected) {
+        if (syncSheetStorage === syncStorage) syncSheetStorage = null;
+        return;
+      }
+      if (!canShowStorage()) {
+        storageBox.hidden = true;
+        storageBox.replaceChildren();
+        checkButton = null;
+        return;
+      }
+      if (storageBox.hidden || !checkButton) {
+        const result = node("div");
+        result.setAttribute("role", "status");
+        result.setAttribute("aria-live", "polite");
+        result.hidden = true;
+        const check = button("work-choice", t("device.storageCheck"), once(() => {
+          void checkStorage(check, result, storageBox);
+        }));
+        check.dataset.storageAction = "check";
+        checkButton = check;
+        storageBox.replaceChildren(check, result);
+        storageBox.hidden = false;
+      } else if (resetBusy && checkButton.disabled) {
+        checkButton.disabled = false;
+        checkButton.removeAttribute("aria-busy");
+      }
+    };
     const toggle = button("work-choice", t(binding.direct ? "device.automation" : "device.quick"),
       once(() => setAutomation(toggle, note, details)));
     toggle.setAttribute("role", "switch");
     toggle.setAttribute("aria-checked", String(automated()));
     const rows = [toggle, note];
-    if (binding.direct && Array.isArray(binding.tools)) {
-      details.append(toolList());
-      rows.push(details);
-      if (binding.memories > 0) {
-        const forget = button("work-choice", node("span", "work-body", t("memory.clear"),
-          node("span", "work-sub", t("memory.count", { n: binding.memories }))), () => void forgetAll(forget), "close");
-        rows.push(forget);
+    if (binding.direct) {
+      rows.push(storageBox);
+      if (Array.isArray(binding.tools)) {
+        details.append(toolList());
+        rows.push(details);
+        if (binding.memories > 0) {
+          const forget = button("work-choice", node("span", "work-body", t("memory.clear"),
+            node("span", "work-sub", t("memory.count", { n: binding.memories }))), () => void forgetAll(forget), "close");
+          rows.push(forget);
+        }
       }
     }
     if (!standalone && !binding.direct) rows.push(button("work-choice", t("work.permissions"), permissions, "settings"));
     sheet(t("device.settings"), ...rows);
+    syncSheetStorage = syncStorage;
+    syncStorage();
   }
 
   /* ---- the phone's own conversations ------------------------------------- */
@@ -655,6 +820,7 @@ self.phoneAssistant = function phoneAssistant(context) {
   async function newChat() {
     if (pending) return;
     haptic?.("light");
+    clearStorage(true);
     await threadAction(binding.direct ? { action: "newThread" } : { action: "reset" });
   }
 
@@ -725,6 +891,7 @@ self.phoneAssistant = function phoneAssistant(context) {
   async function clearChat() {
     if (pending) return;
     haptic?.("light");
+    clearStorage(true);
     await threadAction({ action: "clearThread" });
   }
 
@@ -841,6 +1008,11 @@ self.phoneAssistant = function phoneAssistant(context) {
       smooth(stream.lastElementChild, live || (tool ? "" : t("assistant.thinking")), waiting, sticky);
       parts.push(stream);
     }
+    if (storage && canShowStorage()) {
+      const sig = storageKey(storage);
+      if (storageNode?.sig !== sig) storageNode = { sig, node: storageCard(storage, "chat") };
+      parts.push(storageNode.node);
+    }
     if (card) parts.push(card.node);
     place(log, parts);
     sticky.settle(pinned, arrived);
@@ -850,8 +1022,10 @@ self.phoneAssistant = function phoneAssistant(context) {
   function progress(wire) {
     const row = toolRows().find((one) => one.wire === wire);
     if (row?.progress) return t(row.progress);
-    const name = t(row?.label || `tool.name.${wire}`);
-    return name.startsWith("tool.") ? t("assistant.thinking") : t("tool.working", { tool: name });
+    const key = row?.label || `tool.name.${wire}`;
+    const name = t(key);
+    const resolved = name !== key ? name : wire === "device_storage" ? t("device.storageTitle") : name;
+    return resolved.startsWith("tool.") ? t("assistant.thinking") : t("tool.working", { tool: resolved });
   }
 
   function paintInput() {
@@ -926,6 +1100,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     timer = null;
     reading = false;
     pending = true;
+    clearStorage(true);
     paintInput();
     const { status, value } = await request(endpoint, { action: "cancel", key: binding.key });
     if (start !== generation) return;
@@ -946,6 +1121,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     pending = true;
     clearTimeout(timer);
     failure = "";
+    clearStorage(true);
     paintInput();
     const { status, value } = await request(endpoint, {
       action: "send", key: binding.key, text: words, ...(photo ? { photo: photo.data } : {}),
@@ -1005,8 +1181,11 @@ self.phoneAssistant = function phoneAssistant(context) {
       adopt(value);
       const page = value.page;
       const ask = page.status === "asking" ? page.pendingAction ?? null : null;
+      const nextStorage = canShowStorage() && (value.key == null || value.key === key)
+        ? parseStorage(page.storage) : null;
       const changed = page.next !== cursor || live !== (page.live || "") || waiting !== (page.status === "working")
-        || tool !== (page.tool || "") || (card?.action.actionId ?? "") !== (ask?.actionId ?? "");
+        || tool !== (page.tool || "") || (card?.action.actionId ?? "") !== (ask?.actionId ?? "")
+        || storageKey(storage) !== storageKey(nextStorage);
       tool = page.tool || "";
       if (!ask) card = null;
       else if (card?.action.actionId !== ask.actionId) card = { action: ask, node: askCard(ask) };
@@ -1021,6 +1200,8 @@ self.phoneAssistant = function phoneAssistant(context) {
       turns.push(...page.events);
       live = page.live || "";
       waiting = page.status === "working";
+      storage = nextStorage;
+      if (!storage) storageNode = null;
       if (page.status === "asking" && !ask) failure = "assistant.blocked";
       else if (["failed", "ended"].includes(page.status)) {
         const known = ["auth", "rate", "network"];
