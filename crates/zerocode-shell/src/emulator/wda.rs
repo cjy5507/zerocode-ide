@@ -241,17 +241,23 @@ impl Seal {
             )
     }
 
-    /// Explicit visible settings entrypoint: when candidate sealed consent grants
-    /// exist and no key is cached yet, reads the existing Keychain key at most once
-    /// (never minting) so saved iOS, Android and unattended grants can recover.
+    /// What the person's answers about real phones say now, using only the
+    /// already-cached in-memory seal key; never reads the Keychain.
     pub(crate) fn said(&self, document: &SettingsDocument) -> Value {
-        if self.cached_key().is_none() && has_candidate_consent_tags(document) {
-            let _ = self.read_existing_key();
-        }
         json!({
             "allowedPhones": self.allowed_phones(document),
             "unattended": self.unattended(document),
         })
+    }
+
+    /// Explicit visible settings arrival: when candidate sealed consent grants
+    /// exist and no key is cached yet, reads the existing Keychain key at most
+    /// once (never minting) so saved iOS, Android and unattended grants recover.
+    pub(crate) fn said_restoring(&self, document: &SettingsDocument) -> Value {
+        if self.cached_key().is_none() && has_candidate_consent_tags(document) {
+            let _ = self.read_existing_key();
+        }
+        self.said(document)
     }
 
     /// Whether `phone-install` must put the card to the person: no answer stands for
@@ -373,9 +379,14 @@ fn unattended_now() -> bool {
 }
 
 /// What the settings page paints (검수 t-91811 P3-5): what the seals say, not
-/// whether a value stands in the file.
-pub(crate) fn said_now(document: &SettingsDocument) -> Value {
-    seal().said(document)
+/// whether a value stands in the file. Passive syncs stay cached-only; only
+/// deliberate visible arrival (`restore`) may read an existing Keychain key.
+pub(crate) fn said_now(document: &SettingsDocument, restore: bool) -> Value {
+    if restore {
+        seal().said_restoring(document)
+    } else {
+        seal().said(document)
+    }
 }
 
 fn data_root() -> Option<PathBuf> {

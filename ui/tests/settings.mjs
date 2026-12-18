@@ -6769,7 +6769,13 @@ await test("진짜 폰 seal IPC는 부팅·팝아웃·숨은 설정에서 부르
     );
     await renderSettled(mainPage);
     assertEqual(backend.count(mainId, "emulator_real_phone_said"), 1, "opening computer-use pane must read real-phone state once");
+    assertEqual(backend.last(mainId, "emulator_real_phone_said")?.args, { restore: true }, "opening computer-use pane must pass restore: true");
     assertEqual(backend.count(mainId, "phone_awake_phones"), 1, "opening computer-use pane must refresh awake phones once");
+
+    // Re-calling setSettingsOpen on the already-visible pane must not re-ask restore or awake phones.
+    await openSettings(mainPage, "computer-use");
+    assertEqual(backend.count(mainId, "emulator_real_phone_said"), 1, "re-focusing visible computer-use pane must not re-read real-phone state");
+    assertEqual(backend.count(mainId, "phone_awake_phones"), 1, "re-focusing visible computer-use pane must not duplicate awake phones");
 
     await mainPage.evaluate(() => showSettingsPane("general"));
     const switchFrom = backend.calls.length;
@@ -6777,11 +6783,14 @@ await test("진짜 폰 seal IPC는 부팅·팝아웃·숨은 설정에서 부르
     await backend.waitForCall(mainId, "phone_awake_phones", switchFrom);
     await renderSettled(mainPage);
     assertEqual(backend.count(mainId, "emulator_real_phone_said"), 2, "switching into computer-use pane must read real-phone state once");
+    assertEqual(backend.last(mainId, "emulator_real_phone_said")?.args, { restore: true }, "switching into computer-use pane must pass restore: true");
     assertEqual(backend.count(mainId, "phone_awake_phones"), 2, "switching into computer-use pane must refresh awake phones once");
 
     backend.realPhoneSaid = { allowedPhones: 1, unattended: false };
     const patchFrom = backend.calls.length;
     await backend.externalPatch({ "emulator.realPhoneUnattended": "" });
+    const passiveCall = await backend.waitForCall(mainId, "emulator_real_phone_said", patchFrom);
+    assertEqual(passiveCall.args, { restore: false }, "passive consent sync must pass restore: false");
     await backend.waitForCall(mainId, "phone_awake_phones", patchFrom);
     await mainPage.waitForFunction(
       () => document.getElementById("real-phone-allowed")?.checked === true
@@ -6797,6 +6806,7 @@ await test("진짜 폰 seal IPC는 부팅·팝아웃·숨은 설정에서 부르
     backend.realPhoneSaid = { allowedPhones: 0, unattended: false };
     await backend.externalPatch({ "emulator.realPhoneConsent": {} });
     await closeHold.reached;
+    assertEqual(backend.last(mainId, "emulator_real_phone_said")?.args, { restore: false }, "held passive sync must pass restore: false");
     await mainPage.evaluate(() => setSettingsOpen(false));
     const awakeBeforeCloseRelease = backend.count(mainId, "phone_awake_phones");
     closeHold.release();
@@ -6815,6 +6825,8 @@ await test("진짜 폰 seal IPC는 부팅·팝아웃·숨은 설정에서 부르
 
     const reopenFrom = backend.calls.length;
     await openSettings(mainPage, "computer-use");
+    const reopenCall = await backend.waitForCall(mainId, "emulator_real_phone_said", reopenFrom);
+    assertEqual(reopenCall.args, { restore: true }, "reopening computer-use must pass restore: true");
     await backend.waitForCall(mainId, "phone_awake_phones", reopenFrom);
     await mainPage.waitForFunction(
       () => document.getElementById("real-phone-allowed")?.checked === false
@@ -6826,14 +6838,50 @@ await test("진짜 폰 seal IPC는 부팅·팝아웃·숨은 설정에서 부르
     await renderSettled(mainPage);
     assertEqual(backend.count(mainId, "phone_awake_phones"), awakeBeforeCloseRelease + 1, "reopening computer-use must refresh awake phones once");
 
-    // Restore enabled state, then test late answer arriving after leaving via showSettingsPane('general').
+    // Denied explicit attempt followed by multiple passive updates never re-requests restore: true.
+    for (const [step, patch] of [
+      ["passive consent patch", { "emulator.realPhoneConsent": { "phone-a": "seal" } }],
+      ["passive unattended patch", { "emulator.realPhoneUnattended": "seal" }],
+    ]) {
+      const deniedPatchFrom = backend.calls.length;
+      await backend.externalPatch(patch);
+      const call = await backend.waitForCall(mainId, "emulator_real_phone_said", deniedPatchFrom);
+      assertEqual(call.args, { restore: false }, `${step} after denial must stay restore: false`);
+      await backend.waitForCall(mainId, "phone_awake_phones", deniedPatchFrom);
+      assertEqual(
+        await mainPage.evaluate(() => ({
+          checked: document.getElementById("real-phone-allowed")?.checked,
+          disabled: document.getElementById("real-phone-allowed")?.disabled,
+        })),
+        { checked: false, disabled: true },
+        `${step} after denial must keep real-phone controls off`,
+      );
+    }
+
+    // Reopening after authorization restores saved state via restore: true, and
+    // a passive patch arriving mid-restore waits instead of cancelling the restore.
+    await mainPage.evaluate(() => setSettingsOpen(false));
     backend.realPhoneSaid = { allowedPhones: 1, unattended: true };
-    const restoreFrom = backend.calls.length;
-    await backend.externalPatch({ "emulator.realPhoneConsent": { "phone-a": "seal" }, "emulator.realPhoneUnattended": "seal" });
-    await backend.waitForCall(mainId, "phone_awake_phones", restoreFrom);
+    const openHold = backend.holdBeforeNext("emulator_real_phone_said");
+    pendingRelease = openHold.release;
+    const heldOpenFrom = backend.calls.length;
+    await mainPage.evaluate(() => setSettingsOpen(true, "computer-use"));
+    await openHold.reached;
+    assertEqual(backend.last(mainId, "emulator_real_phone_said")?.args, { restore: true }, "held open must pass restore: true");
+    await backend.externalPatch({ "emulator.realPhoneUnattended": "seal" });
+    await renderSettled(mainPage);
+    assertEqual(
+      backend.calls.slice(heldOpenFrom).filter((call) => call.window_id === mainId && call.command === "emulator_real_phone_said").length,
+      1,
+      "passive sync during in-flight restore must wait instead of issuing a second read",
+    );
+    openHold.release();
+    pendingRelease = null;
+    await backend.waitForCall(mainId, "phone_awake_phones", heldOpenFrom);
     await mainPage.waitForFunction(
       () => document.getElementById("real-phone-allowed")?.checked === true
-        && document.getElementById("real-phone-allowed")?.disabled === false,
+        && document.getElementById("real-phone-allowed")?.disabled === false
+        && document.getElementById("real-phone-unattended")?.checked === true,
       undefined,
       { timeout: UI_TIMEOUT },
     );
@@ -6843,6 +6891,7 @@ await test("진짜 폰 seal IPC는 부팅·팝아웃·숨은 설정에서 부르
     backend.realPhoneSaid = { allowedPhones: 0, unattended: false };
     await backend.externalPatch({ "emulator.realPhoneConsent": {} });
     await leaveHold.reached;
+    assertEqual(backend.last(mainId, "emulator_real_phone_said")?.args, { restore: false }, "held leave sync must pass restore: false");
     await mainPage.evaluate(() => showSettingsPane("general"));
     const awakeBeforeLeaveRelease = backend.count(mainId, "phone_awake_phones");
     leaveHold.release();
@@ -6861,6 +6910,8 @@ await test("진짜 폰 seal IPC는 부팅·팝아웃·숨은 설정에서 부르
 
     const returnFrom = backend.calls.length;
     await mainPage.evaluate(() => showSettingsPane("computer-use"));
+    const returnCall = await backend.waitForCall(mainId, "emulator_real_phone_said", returnFrom);
+    assertEqual(returnCall.args, { restore: true }, "returning to computer-use must pass restore: true");
     await backend.waitForCall(mainId, "phone_awake_phones", returnFrom);
     await mainPage.waitForFunction(
       () => document.getElementById("real-phone-allowed")?.checked === false

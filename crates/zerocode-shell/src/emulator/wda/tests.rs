@@ -2563,6 +2563,17 @@ fn failed_or_invalid_seal_reads_never_mint_or_discard_grants() {
         assert_eq!(
             cold.said(&document),
             json!({ "allowedPhones": 0, "unattended": false }),
+            "{label}: passive said must stay cached-only before explicit entry"
+        );
+        assert_eq!(
+            store.reads.load(Ordering::SeqCst),
+            0,
+            "{label}: passive said must not read keychain"
+        );
+
+        assert_eq!(
+            cold.said_restoring(&document),
+            json!({ "allowedPhones": 0, "unattended": false }),
             "{label}: explicit restore fails closed"
         );
         assert_eq!(
@@ -2570,6 +2581,13 @@ fn failed_or_invalid_seal_reads_never_mint_or_discard_grants() {
             1,
             "{label}: explicit restore must read at most once across multiple grants"
         );
+        for _ in 0..3 {
+            assert_eq!(
+                cold.said(&document),
+                json!({ "allowedPhones": 0, "unattended": false }),
+                "{label}: passive sync after denial stays cached-only"
+            );
+        }
         assert!(
             !cold.allows(&document, "phone-b"),
             "{label}: cached-only after denial"
@@ -2581,7 +2599,7 @@ fn failed_or_invalid_seal_reads_never_mint_or_discard_grants() {
         assert_eq!(
             store.reads.load(Ordering::SeqCst),
             1,
-            "{label}: no retries per phone or re-reading for unattended"
+            "{label}: no retries per phone or re-reading on passive syncs after denial"
         );
 
         assert!(
@@ -2627,16 +2645,59 @@ fn failed_or_invalid_seal_reads_never_mint_or_discard_grants() {
         );
     }
 
+    // Denied explicit attempt followed by passive updates stays at one read,
+    // and authorized re-entry restores saved state on the same Seal.
+    store
+        .inner
+        .fail(SecretOperation::Read, SecretStoreErrorKind::AccessDenied);
+    let denied_then_authorized = Seal::with_store(Arc::clone(&store) as Arc<dyn SecretStore>);
+    store.reset_counts();
+    assert_eq!(
+        denied_then_authorized.said_restoring(&document),
+        json!({ "allowedPhones": 0, "unattended": false })
+    );
+    for _ in 0..3 {
+        assert_eq!(
+            denied_then_authorized.said(&document),
+            json!({ "allowedPhones": 0, "unattended": false })
+        );
+    }
+    assert_eq!(store.reads.load(Ordering::SeqCst), 1);
+    assert_eq!(store.writes.load(Ordering::SeqCst), 0);
+    assert_eq!(store.deletes.load(Ordering::SeqCst), 0);
+
     // Explicit reauthorization restores read access on the same Seal without replacing the key.
     store.inner.allow(SecretOperation::Read);
     store.inner.replace_reads_with(None);
+    assert_eq!(
+        denied_then_authorized.said(&document),
+        json!({ "allowedPhones": 0, "unattended": false })
+    );
+    assert_eq!(store.reads.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        denied_then_authorized.said_restoring(&document),
+        json!({ "allowedPhones": 3, "unattended": true })
+    );
+    assert_eq!(store.reads.load(Ordering::SeqCst), 2);
+    assert_eq!(store.writes.load(Ordering::SeqCst), 0);
+    assert_eq!(store.deletes.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        denied_then_authorized.said(&document),
+        json!({ "allowedPhones": 3, "unattended": true })
+    );
+    assert_eq!(store.reads.load(Ordering::SeqCst), 2);
+
     let cold_until_restore = Seal::with_store(Arc::clone(&store) as Arc<dyn SecretStore>);
     store.reset_counts();
     assert!(!cold_until_restore.allows(&document, "phone-a"));
+    assert_eq!(
+        cold_until_restore.said(&document),
+        json!({ "allowedPhones": 0, "unattended": false })
+    );
     assert_eq!(store.reads.load(Ordering::SeqCst), 0);
 
     assert_eq!(
-        cold_until_restore.said(&document),
+        cold_until_restore.said_restoring(&document),
         json!({ "allowedPhones": 3, "unattended": true })
     );
     assert_eq!(store.reads.load(Ordering::SeqCst), 1);
@@ -2687,8 +2748,18 @@ fn only_first_confirmed_grant_without_signed_consent_mints_key() {
         cold.said(&document),
         json!({ "allowedPhones": 0, "unattended": false })
     );
+    assert_eq!(store.reads.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        cold.said_restoring(&document),
+        json!({ "allowedPhones": 0, "unattended": false })
+    );
     assert_eq!(store.reads.load(Ordering::SeqCst), 1);
     assert_eq!(store.writes.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        cold.said(&document),
+        json!({ "allowedPhones": 0, "unattended": false })
+    );
+    assert_eq!(store.reads.load(Ordering::SeqCst), 1);
 
     let saved = document.clone();
     assert!(cold.allow(&mut document, "TEAM", "phone-b").is_err());
@@ -2766,6 +2837,10 @@ fn empty_unattended_or_empty_consent_avoids_keychain_reads() {
         cold.said(&empty),
         json!({ "allowedPhones": 0, "unattended": false })
     );
+    assert_eq!(
+        cold.said_restoring(&empty),
+        json!({ "allowedPhones": 0, "unattended": false })
+    );
     assert_eq!(store.reads.load(Ordering::SeqCst), 0);
     assert_eq!(store.writes.load(Ordering::SeqCst), 0);
 
@@ -2778,6 +2853,10 @@ fn empty_unattended_or_empty_consent_avoids_keychain_reads() {
         cold.said(&fake_only),
         json!({ "allowedPhones": 0, "unattended": false })
     );
+    assert_eq!(
+        cold.said_restoring(&fake_only),
+        json!({ "allowedPhones": 0, "unattended": false })
+    );
     assert_eq!(store.reads.load(Ordering::SeqCst), 0);
     assert_eq!(store.writes.load(Ordering::SeqCst), 0);
 
@@ -2785,6 +2864,10 @@ fn empty_unattended_or_empty_consent_avoids_keychain_reads() {
     orphan_unattended.emulator_real_phone_unattended = "a".repeat(64);
     assert_eq!(
         cold.said(&orphan_unattended),
+        json!({ "allowedPhones": 0, "unattended": false })
+    );
+    assert_eq!(
+        cold.said_restoring(&orphan_unattended),
         json!({ "allowedPhones": 0, "unattended": false })
     );
     assert_eq!(store.reads.load(Ordering::SeqCst), 0);
@@ -2871,6 +2954,10 @@ fn passive_listing_never_reads_keychain_cold_and_uses_cache_after_explicit_read(
     assert!(!ios_rows[0].drivable);
     assert!(!ios_rows[1].drivable);
     assert!(!android_rows[0].drivable);
+    assert_eq!(
+        cold.said(&document),
+        json!({ "allowedPhones": 0, "unattended": false })
+    );
     assert_eq!(store.reads.load(Ordering::SeqCst), 0);
     assert_eq!(store.writes.load(Ordering::SeqCst), 0);
     assert_eq!(store.standings.load(Ordering::SeqCst), 0);
@@ -2880,7 +2967,7 @@ fn passive_listing_never_reads_keychain_cold_and_uses_cache_after_explicit_read(
     // Explicit visible settings entrypoint warms the in-memory seal cache once
     // and recovers valid iOS, Android and unattended grants while ignoring forged ones.
     assert_eq!(
-        cold.said(&document),
+        cold.said_restoring(&document),
         json!({ "allowedPhones": 2, "unattended": true })
     );
     assert_eq!(store.reads.load(Ordering::SeqCst), 1);
@@ -2924,6 +3011,10 @@ fn passive_listing_never_reads_keychain_cold_and_uses_cache_after_explicit_read(
     assert!(!cold.unattended(&document));
     assert_eq!(
         cold.said(&document),
+        json!({ "allowedPhones": 0, "unattended": false })
+    );
+    assert_eq!(
+        cold.said_restoring(&document),
         json!({ "allowedPhones": 0, "unattended": false })
     );
     assert_eq!(store.reads.load(Ordering::SeqCst), 0);
