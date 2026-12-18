@@ -72,6 +72,9 @@ self.phoneAssistant = function phoneAssistant(context) {
   let optionsPill;
   let accessBanner;
   let ideHint;
+  let skillBar;
+  let skillDismissed = false;
+  let pickedSkill = "";
   let hubBtn;
   let cursor = 0;
   let timer;
@@ -238,7 +241,9 @@ self.phoneAssistant = function phoneAssistant(context) {
     storageNode = null;
     syncSheetStorage = null;
     appSheet = null;
-    root = log = sticky = note = caption = editor = send = mic = talk = callView = optionsPill = accessBanner = ideHint = hubBtn = title = attachment = null;
+    root = log = sticky = note = caption = editor = send = mic = talk = callView = optionsPill = accessBanner = ideHint = skillBar = hubBtn = title = attachment = null;
+    skillDismissed = false;
+    pickedSkill = "";
   }
 
   function clear() {
@@ -252,6 +257,8 @@ self.phoneAssistant = function phoneAssistant(context) {
     stream = null;
     drawn = new WeakMap();
     live = text = failure = tool = "";
+    skillDismissed = false;
+    pickedSkill = "";
     card = null;
     storage = null;
     storageNode = null;
@@ -873,8 +880,19 @@ self.phoneAssistant = function phoneAssistant(context) {
         editor.setSelectionRange(caret, caret);
       }
       text = editor.value;
+      if (pickedSkill && !text.startsWith(pickedSkill)) pickedSkill = "";
+      skillDismissed = false;
       failure = "";
       paintInput();
+    });
+    editor.addEventListener("keydown", (event) => {
+      if (event.key === "Escape" && skillBar && !skillBar.hidden) {
+        event.preventDefault();
+        skillDismissed = true;
+        skillBar.hidden = true;
+        skillBar.dataset.sig = "";
+        skillBar.replaceChildren();
+      }
     });
     editor.addEventListener("paste", (event) => {
       const file = findClipboardImageFile(event.clipboardData);
@@ -917,7 +935,11 @@ self.phoneAssistant = function phoneAssistant(context) {
     // Put a phone account beside its model. One thumb reaches both, and
     // neither competes with the conversation name or history in the header.
     const modelRow = binding.direct ? node("div", "work-line work-models", pick, optionsPill) : optionsPill;
-    root.append(ideHint, attachment, modelRow, compose);
+    skillBar = node("div", "work-skill-bar");
+    skillBar.hidden = true;
+    skillBar.setAttribute("role", "listbox");
+    skillBar.setAttribute("aria-label", t("assistant.skillsHint"));
+    root.append(ideHint, attachment, modelRow, skillBar, compose);
     paintPhoto();
     paintCall();
     paintAccess();
@@ -3413,8 +3435,64 @@ self.phoneAssistant = function phoneAssistant(context) {
     return resolved.startsWith("tool.") ? t("assistant.thinking") : t("tool.working", { tool: resolved });
   }
 
+  function paintSkills() {
+    if (!skillBar) return;
+    if (pickedSkill && text.startsWith(pickedSkill)) {
+      skillBar.hidden = true;
+      skillBar.dataset.sig = "";
+      skillBar.replaceChildren();
+      return;
+    }
+    if (!text.startsWith("/")) {
+      pickedSkill = "";
+      skillDismissed = false;
+    }
+    if (skillDismissed || binding?.direct !== true || !Array.isArray(binding.skills) || !binding.skills.length || !text.startsWith("/")) {
+      skillBar.hidden = true;
+      skillBar.dataset.sig = "";
+      skillBar.replaceChildren();
+      return;
+    }
+    const q = text.slice(1).trim().toLowerCase();
+    const matches = binding.skills.filter((skill) => {
+      const slug = String(skill?.slug ?? "").toLowerCase();
+      const name = String(skill?.name ?? "").toLowerCase();
+      const trigger = String(skill?.trigger ?? "").toLowerCase();
+      return slug && (!q || slug.includes(q) || name.includes(q) || trigger.includes(q));
+    }).slice(0, 6);
+    if (!matches.length) {
+      skillBar.hidden = true;
+      skillBar.dataset.sig = "";
+      skillBar.replaceChildren();
+      return;
+    }
+    const sig = matches.map((skill) => `${skill.slug}\0${skill.name ?? ""}`).join("\n");
+    if (skillBar.dataset.sig !== sig) {
+      skillBar.dataset.sig = sig;
+      skillBar.replaceChildren(...matches.map((skill) => {
+        const label = skill.name ? `/${skill.slug} · ${skill.name}` : `/${skill.slug}`;
+        const chip = button("work-skill-chip", label, () => {
+          if (liveVoice) stopAudio();
+          pickedSkill = `/${skill.slug} `;
+          skillDismissed = true;
+          text = editor.value = pickedSkill;
+          failure = "";
+          skillBar.hidden = true;
+          skillBar.dataset.sig = "";
+          skillBar.replaceChildren();
+          paintInput();
+          editor.focus();
+        });
+        chip.dataset.skillChip = skill.slug;
+        return chip;
+      }));
+    }
+    skillBar.hidden = false;
+  }
+
   function paintInput() {
     if (!editor) return;
+    paintSkills();
     // Any provider that names its models and efforts offers the same pill.
     optionsPill.hidden = !offersOptions();
     if (!optionsPill.hidden) {
@@ -3620,6 +3698,24 @@ self.phoneAssistant = function phoneAssistant(context) {
   // Its heading, icon and words come with it from the phone's table.
   function askCard(action) {
     const target = action.targetKey ? t(action.target) : action.target;
+    if (action.kind === "clarify" && Array.isArray(action.options) && action.options.length > 0) {
+      const box = node("article", "work-message work-ask",
+        node("div", "work-sub", t(action.ask || "tool.clarifyTitle")),
+        ...(target ? [node("p", "", node("strong", "", target))] : []));
+      box.dataset.role = "ask";
+      box.dataset.tool = action.tool || "clarify";
+      if (action.reason) box.append(node("p", "work-sub", action.reason));
+      const optionsBox = node("div", "work-clarify-options");
+      for (const opt of action.options) {
+        const label = String(opt ?? "");
+        const btn = button("work-choice work-clarify-option", label, once(() => decide(action, true, undefined, label)));
+        btn.dataset.clarifyOption = label;
+        optionsBox.append(btn);
+      }
+      box.append(optionsBox, node("div", "work-line work-ask-actions",
+        button("work-choice", t("tool.cancel"), () => decide(action, false), "close")));
+      return box;
+    }
     const what = [t(action.label || `tool.name.${action.tool}`), action.name, target].filter(Boolean).join(" · ");
     const box = node("article", "work-message work-ask", node("div", "work-sub", t(action.ask || "tool.confirmTitle")),
       node("p", "", node("strong", "", what)));
@@ -3637,7 +3733,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     return box;
   }
 
-  async function decide(action, run, mode) {
+  async function decide(action, run, mode, choice) {
     if (pending || card?.action.actionId !== action.actionId) return;
     if (run) haptic?.("light");
     const start = generation;
@@ -3646,6 +3742,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     paintInput();
     const payload = { action: run ? "confirmTool" : "cancelTool", key: binding.key, actionId: action.actionId };
     if (run && mode) payload.mode = mode;
+    if (run && choice !== undefined) payload.choice = choice;
     const { status, value } = await request(endpoint, payload);
     if (start !== generation) return;
     pending = false;

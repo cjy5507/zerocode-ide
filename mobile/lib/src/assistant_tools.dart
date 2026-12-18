@@ -4,6 +4,7 @@ import 'package:flutter/foundation.dart';
 
 import 'app_catalog.dart';
 import 'assistant_memory.dart';
+import 'assistant_skills.dart';
 import 'bridge.dart';
 import 'device_actions.dart' show dialNumber;
 import 'proactive_alerts.dart';
@@ -133,6 +134,15 @@ abstract class ToolRuntime {
 
   /// The person's notes on this phone; null in a build that keeps none.
   AssistantMemoryStore? get memory;
+
+  /// Reusable skills store on this phone; null when absent.
+  AssistantSkillStore? get skills => null;
+
+  /// Scheduled routines store on this phone; null when absent.
+  AssistantRoutineStore? get routines => null;
+
+  /// Searches saved conversation threads by keywords.
+  Future<List<Map<String, String>>> searchThreads(String query) => throw const ToolUnavailableError();
 
   /// The person's opted-in mail check; null when there is none.
   GmailSync? get mail;
@@ -468,7 +478,12 @@ Future<ToolOutput> _reminders(Map<String, dynamic> _, ToolRuntime rt, ToolCard? 
   if (list == null) throw const ToolUnavailableError();
   if (list.isEmpty) return say('No open reminders.');
   return say(jsonEncode([
-    for (final one in list.take(50)) {'title': one['title'], 'due': _when(one['due'])},
+    for (final one in list.take(50))
+      {
+        if (one['id'] is String && (one['id'] as String).isNotEmpty) 'id': one['id'],
+        'title': one['title'],
+        'due': _when(one['due']),
+      },
   ]));
 }
 
@@ -698,6 +713,208 @@ Future<ToolOutput> _forget(Map<String, dynamic> _, ToolRuntime rt, ToolCard? car
   await _memoryOf(rt).delete(card!.data! as String);
   return say('Deleted the note.');
 }
+
+Future<ToolOutput> _webFetch(Map<String, dynamic> args, ToolRuntime rt, ToolCard? _) async {
+  final uri = Uri.tryParse(args['url'] as String);
+  if (uri == null || uri.scheme != 'https' || uri.host.isEmpty || uri.userInfo.isNotEmpty || uri.port != 443) {
+    throw const ToolInputError('url must be a public https address.');
+  }
+  final page = await rt.web.fetchPage(uri);
+  if (page == null) throw const ToolUnavailableError('Could not fetch that web page.');
+  return say(page);
+}
+
+Future<ToolCard> _memoryPatchCard(Map<String, dynamic> args, ToolRuntime rt) async {
+  final id = args['id'] as String;
+  final updated = sanitizeNote(args['note'] as String);
+  if (updated.isEmpty) {
+    throw const ToolInputError('note has no words left once markup and control characters are removed.');
+  }
+  final existing = (await _memoryOf(rt).load()).where((one) => one.id == id).firstOrNull;
+  if (existing == null) throw ToolInputError('no saved note has the id $id.');
+  return ToolCard(updated, detail: existing.text, data: (id: id, text: updated));
+}
+
+Future<ToolOutput> _memoryPatch(Map<String, dynamic> _, ToolRuntime rt, ToolCard? card) async {
+  final data = card!.data! as ({String id, String text});
+  final updated = await _memoryOf(rt).patch(data.id, data.text);
+  if (updated == null) throw ToolInputError('no saved note has the id ${data.id}.');
+  return say('Updated the note ${updated.id}.');
+}
+
+Future<ToolOutput> _sessionSearch(Map<String, dynamic> args, ToolRuntime rt, ToolCard? _) async {
+  final hits = await rt.searchThreads(args['query'] as String);
+  if (hits.isEmpty) return say('No matching past conversations found.');
+  return say(jsonEncode(hits));
+}
+
+AssistantSkillStore _skillsOf(ToolRuntime rt) => rt.skills ?? (throw const ToolUnavailableError());
+AssistantRoutineStore _routinesOf(ToolRuntime rt) => rt.routines ?? (throw const ToolUnavailableError());
+
+Future<ToolOutput> _skillList(Map<String, dynamic> _, ToolRuntime rt, ToolCard? _) async {
+  final list = await _skillsOf(rt).load();
+  if (list.isEmpty) return say('No reusable skills saved yet.');
+  return say(jsonEncode([
+    for (final s in list) {'slug': s.slug, 'name': s.name, 'trigger': s.trigger},
+  ]));
+}
+
+Future<ToolOutput> _skillRead(Map<String, dynamic> args, ToolRuntime rt, ToolCard? _) async {
+  final slug = AssistantSkill.normalizeSlug(args['slug'] as String);
+  if (slug == null) {
+    throw const ToolInputError('slug must start with a letter or digit and use lowercase letters, digits, - or _.');
+  }
+  final skill = await _skillsOf(rt).get(slug);
+  if (skill == null) throw ToolInputError('no saved skill has the slug $slug.');
+  return say(jsonEncode(skill.toJson()));
+}
+
+Future<ToolCard> _skillSaveCard(Map<String, dynamic> args, ToolRuntime rt) async {
+  _skillsOf(rt);
+  final skill = AssistantSkill.validated(
+    slug: args['slug'] as String,
+    name: args['name'] as String,
+    trigger: args['trigger'] as String,
+    steps: args['steps'] as String,
+    updatedAtMs: rt.now().millisecondsSinceEpoch,
+  );
+  if (skill == null) {
+    throw const ToolInputError('slug, name, trigger, and steps must be valid and non-empty.');
+  }
+  return ToolCard('/${skill.slug} · ${skill.name}', detail: skill.trigger, data: skill);
+}
+
+Future<ToolOutput> _skillSave(Map<String, dynamic> _, ToolRuntime rt, ToolCard? card) async {
+  final saved = await _skillsOf(rt).save(card!.data! as AssistantSkill);
+  return say('Saved skill /${saved.slug}.');
+}
+
+Future<ToolCard> _skillDeleteCard(Map<String, dynamic> args, ToolRuntime rt) async {
+  final slug = AssistantSkill.normalizeSlug(args['slug'] as String);
+  if (slug == null) {
+    throw const ToolInputError('slug must start with a letter or digit and use lowercase letters, digits, - or _.');
+  }
+  final existing = await _skillsOf(rt).get(slug);
+  if (existing == null) throw ToolInputError('no saved skill has the slug $slug.');
+  return ToolCard('/${existing.slug}', detail: existing.name, data: existing.slug);
+}
+
+Future<ToolOutput> _skillDelete(Map<String, dynamic> _, ToolRuntime rt, ToolCard? card) async {
+  await _skillsOf(rt).delete(card!.data! as String);
+  return say('Deleted skill /${card.data}.');
+}
+
+Future<ToolCard> _routineScheduleCard(Map<String, dynamic> args, ToolRuntime rt) async {
+  final store = _routinesOf(rt);
+  final schedule = (args['schedule'] as String).trim().toLowerCase();
+  final hour = args['hour'] as int;
+  final minute = args['minute'] as int;
+  final weekday = args['weekday'] as int?;
+  if (schedule == 'weekly' && weekday == null) {
+    throw const ToolInputError('weekday (1-7) is required for weekly routines.');
+  }
+  final routine = AssistantRoutine.validated(
+    id: store.nextId(),
+    title: args['title'] as String,
+    prompt: args['prompt'] as String,
+    schedule: schedule,
+    hour: hour,
+    minute: minute,
+    weekday: weekday,
+    createdAtMs: rt.now().millisecondsSinceEpoch,
+  );
+  if (routine == null) throw const ToolInputError('invalid routine title, prompt, or schedule.');
+  final hh = routine.hour.toString().padLeft(2, '0');
+  final mm = routine.minute.toString().padLeft(2, '0');
+  return ToolCard(routine.title, detail: '${routine.schedule} $hh:$mm', data: routine);
+}
+
+DateTime _nextRoutineOccurrence(AssistantRoutine routine, DateTime now) {
+  var candidate = DateTime(now.year, now.month, now.day, routine.hour, routine.minute);
+  if (routine.schedule == 'weekly' && routine.weekday != null) {
+    final targetDartWeekday = routine.weekday == 1 ? DateTime.sunday : routine.weekday! - 1;
+    while (candidate.weekday != targetDartWeekday || !candidate.isAfter(now)) {
+      candidate = candidate.add(const Duration(days: 1));
+    }
+    return candidate;
+  }
+  if (!candidate.isAfter(now)) {
+    candidate = candidate.add(const Duration(days: 1));
+  }
+  return candidate;
+}
+
+Future<ToolOutput> _routineSchedule(Map<String, dynamic> _, ToolRuntime rt, ToolCard? card) async {
+  final store = _routinesOf(rt);
+  final routine = await store.save(card!.data! as AssistantRoutine);
+  final nextAt = _nextRoutineOccurrence(routine, rt.now());
+  final alertResult = await rt.phone.native.scheduleAlert(
+    routine.title,
+    nextAt,
+    id: routine.id,
+    body: routine.prompt,
+    repeat: routine.schedule == 'once' ? null : routine.schedule,
+    hour: routine.hour,
+    minute: routine.minute,
+    weekday: routine.weekday,
+  );
+  if (alertResult == AlertResult.full) {
+    await store.delete(routine.id);
+    throw const ToolUnavailableError(
+      'Not scheduled: ${AssistantNative.maxAlerts} notifications already wait on this phone.',
+    );
+  }
+  return say('Scheduled routine "${routine.title}" (${routine.id}).');
+}
+
+Future<ToolOutput> _routineList(Map<String, dynamic> _, ToolRuntime rt, ToolCard? _) async {
+  final list = await _routinesOf(rt).load();
+  if (list.isEmpty) return say('No routines scheduled.');
+  return say(jsonEncode([for (final r in list) r.toJson()]));
+}
+
+Future<ToolCard> _routineDeleteCard(Map<String, dynamic> args, ToolRuntime rt) async {
+  final id = args['id'] as String;
+  final existing = (await _routinesOf(rt).load()).where((r) => r.id == id).firstOrNull;
+  if (existing == null) throw ToolInputError('no scheduled routine has the id $id.');
+  return ToolCard(existing.title, detail: existing.schedule, data: existing.id);
+}
+
+Future<ToolOutput> _routineDelete(Map<String, dynamic> _, ToolRuntime rt, ToolCard? card) async {
+  await _routinesOf(rt).delete(card!.data! as String);
+  return say('Deleted routine ${card.data}.');
+}
+
+Future<ToolCard> _reminderCompleteCard(Map<String, dynamic> args, ToolRuntime _) async {
+  final id = args['id'] as String;
+  final title = (args['title'] as String?) ?? '';
+  return ToolCard(title.isNotEmpty ? title : id, detail: id, data: id);
+}
+
+Future<ToolOutput> _reminderComplete(Map<String, dynamic> _, ToolRuntime rt, ToolCard? card) async {
+  final ok = await rt.phone.native.completeReminder(card!.data! as String);
+  if (!ok) throw const ToolUnavailableError();
+  return say('Completed the reminder.');
+}
+
+Future<ToolCard> _clarifyCard(Map<String, dynamic> args, ToolRuntime _) async {
+  final seen = <String>{};
+  final options = <String>[];
+  for (final raw in (args['options'] as String).split(',')) {
+    final trimmed = raw.trim();
+    if (trimmed.isNotEmpty && seen.add(trimmed)) {
+      options.add(trimmed);
+      if (options.length == 4) break;
+    }
+  }
+  if (options.length < 2) {
+    throw const ToolInputError('options must contain 2 to 4 comma-separated choices.');
+  }
+  return ToolCard(args['question'] as String, data: options);
+}
+
+Future<ToolOutput> _clarifyUnreachable(Map<String, dynamic> _, ToolRuntime _, ToolCard? _) async =>
+    throw const ToolUnavailableError();
 
 const _weekdays = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
 
@@ -1072,5 +1289,145 @@ final assistantTools = <ToolSpec>[
         'Call this whenever the person asks to check phone storage, caches, or junk, even if earlier messages '
         "said access was off. It cannot inspect or delete other apps' data, and no numbers are sent back to you.",
     run: _storage,
+  ),
+  const ToolSpec(
+    wire: 'web_fetch',
+    group: ToolGroup.comms,
+    tier: 1,
+    description: 'Fetches and extracts readable plain text and title from a public https web page URL.',
+    params: [ToolParam('url', 'Public https URL to read.', maxLength: 500)],
+    run: _webFetch,
+  ),
+  const ToolSpec(
+    wire: 'memory_patch',
+    group: ToolGroup.device,
+    tier: 2,
+    confirm: true,
+    checkAvailable: _notes,
+    description: 'Updates one existing saved personal note in place by its id after the person confirms it.',
+    params: [
+      ToolParam('id', 'Note id from memory_recall.', maxLength: 64),
+      ToolParam('note', 'Updated plain text note.', maxLength: 500),
+    ],
+    prepare: _memoryPatchCard,
+    run: _memoryPatch,
+  ),
+  const ToolSpec(
+    wire: 'session_search',
+    group: ToolGroup.device,
+    tier: 1,
+    description: 'Searches past saved conversations on this phone by keywords and returns matching excerpts.',
+    params: [ToolParam('query', 'Keywords to search across past conversations.', maxLength: 120)],
+    run: _sessionSearch,
+  ),
+  const ToolSpec(
+    wire: 'skill_list',
+    group: ToolGroup.device,
+    tier: 1,
+    description: 'Lists saved reusable assistant skills on this phone with their slugs, names, and triggers.',
+    params: [],
+    run: _skillList,
+  ),
+  const ToolSpec(
+    wire: 'skill_read',
+    group: ToolGroup.device,
+    tier: 1,
+    description: 'Reads the full instructions and steps of one saved reusable skill by its slug.',
+    params: [ToolParam('slug', 'Skill slug from skill_list or /command.', maxLength: 40)],
+    run: _skillRead,
+  ),
+  const ToolSpec(
+    wire: 'skill_save',
+    group: ToolGroup.device,
+    tier: 2,
+    confirm: true,
+    description: 'Saves or updates a reusable assistant skill with a slug, trigger, and checklist after confirmation.',
+    params: [
+      ToolParam('slug', 'Short lowercase id like morning-brief.', maxLength: 32),
+      ToolParam('name', 'Short human title.', maxLength: 80),
+      ToolParam('trigger', 'One-line summary of when to use it.', maxLength: 160),
+      ToolParam('steps', 'Reusable instructions or checklist.', maxLength: 4000),
+    ],
+    prepare: _skillSaveCard,
+    run: _skillSave,
+  ),
+  const ToolSpec(
+    wire: 'skill_delete',
+    group: ToolGroup.device,
+    tier: 2,
+    confirm: true,
+    description: 'Deletes one saved reusable skill by its slug after the person confirms it.',
+    params: [ToolParam('slug', 'Skill slug to delete.', maxLength: 40)],
+    prepare: _skillDeleteCard,
+    run: _skillDelete,
+  ),
+  const ToolSpec(
+    wire: 'routine_schedule',
+    group: ToolGroup.schedule,
+    tier: 2,
+    confirm: true,
+    checkAvailable: _mobileOnly,
+    description: 'Schedules a one-time, daily, or weekly assistant routine with a local notification after confirmation.',
+    params: [
+      ToolParam('title', 'Short routine title.', maxLength: 80),
+      ToolParam('prompt', 'What the assistant should do when the routine runs.', maxLength: 400),
+      ToolParam('schedule', 'daily, weekly, or once.', maxLength: 16, choices: ['daily', 'weekly', 'once']),
+      ToolParam('hour', 'Hour of day 0-23.', type: 'integer', min: 0, max: 23),
+      ToolParam('minute', 'Minute 0-59.', type: 'integer', min: 0, max: 59),
+      ToolParam(
+        'weekday',
+        'Optional weekday 1 (Sun) to 7 (Sat) for weekly.',
+        type: 'integer',
+        min: 1,
+        max: 7,
+        required: false,
+      ),
+    ],
+    prepare: _routineScheduleCard,
+    run: _routineSchedule,
+  ),
+  const ToolSpec(
+    wire: 'routine_list',
+    group: ToolGroup.schedule,
+    tier: 1,
+    description: 'Lists saved scheduled routines on this phone with their ids, schedules, and times.',
+    params: [],
+    run: _routineList,
+  ),
+  const ToolSpec(
+    wire: 'routine_delete',
+    group: ToolGroup.schedule,
+    tier: 2,
+    confirm: true,
+    description: 'Deletes one scheduled routine by its id after the person confirms it.',
+    params: [ToolParam('id', 'Routine id from routine_list.', maxLength: 64)],
+    prepare: _routineDeleteCard,
+    run: _routineDelete,
+  ),
+  const ToolSpec(
+    wire: 'reminder_complete',
+    group: ToolGroup.schedule,
+    tier: 2,
+    confirm: true,
+    checkAvailable: _iosOnly,
+    description: 'Marks an open iOS reminder as completed by its id after the person confirms it.',
+    params: [
+      ToolParam('id', 'Reminder id from reminder_list.', maxLength: 128),
+      ToolParam('title', 'Reminder title for confirmation.', maxLength: 120, required: false),
+    ],
+    prepare: _reminderCompleteCard,
+    run: _reminderComplete,
+  ),
+  const ToolSpec(
+    wire: 'clarify',
+    group: ToolGroup.device,
+    tier: 1,
+    description: 'Asks the person one short clarifying question with 2 to 4 tap options and waits for their choice.',
+    params: [
+      ToolParam('question', 'Short question to ask the person.', maxLength: 240),
+      ToolParam('options', 'Comma-separated 2 to 4 concise tap choices.', maxLength: 320),
+    ],
+    prepare: _clarifyCard,
+    run: _clarifyUnreachable,
   ),
 ];

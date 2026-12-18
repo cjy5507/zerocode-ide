@@ -8,6 +8,7 @@ import 'package:flutter/foundation.dart';
 import 'app_catalog.dart';
 import 'app_input.dart';
 import 'assistant_memory.dart';
+import 'assistant_skills.dart';
 import 'assistant_tools.dart';
 import 'bridge.dart';
 import 'gmail_preview.dart' show isValidGmailMessageId;
@@ -1077,6 +1078,8 @@ class DirectAssistantService extends ChangeNotifier {
     this.busyRetry = const Duration(milliseconds: 250),
     AssistantThreadStore? threads,
     AssistantMemoryStore? memory,
+    AssistantSkillStore? skills,
+    AssistantRoutineStore? routines,
     GmailSync? mail,
     PhoneServices? phone,
     SafeHttp? web,
@@ -1093,6 +1096,8 @@ class DirectAssistantService extends ChangeNotifier {
        _clock = clock ?? DateTime.now,
        _threads = threads,
        _memory = memory,
+       _skills = skills ?? AssistantSkillStore(store.vault),
+       _routines = routines ?? AssistantRoutineStore(store.vault),
        _mail = mail,
        _phone = phone ?? const SystemPhoneServices(),
        _web = web ?? SafeHttp(),
@@ -1122,6 +1127,8 @@ class DirectAssistantService extends ChangeNotifier {
   final Duration busyRetry;
   final AssistantThreadStore? _threads;
   final AssistantMemoryStore? _memory;
+  final AssistantSkillStore _skills;
+  final AssistantRoutineStore _routines;
   final GmailSync? _mail;
   final PhoneServices _phone;
   final SafeHttp _web;
@@ -1134,6 +1141,10 @@ class DirectAssistantService extends ChangeNotifier {
   List<McpServerProfile> _mcpServers = [];
   ImapAccountConfig? _imapConfig;
   String? _imapPassword;
+  final Set<String> _sessionAllowedMcp = <String>{};
+  String _memorySummary = '';
+  String _skillIndex = '';
+  List<AssistantSkill> _cachedSkills = const [];
 
   OnDevice? _device;
 
@@ -1268,6 +1279,11 @@ class DirectAssistantService extends ChangeNotifier {
     await _mail?.load();
     try {
       await _memory?.load();
+    } catch (_) {}
+    await _refreshMemoryCache();
+    await _refreshSkillCache();
+    try {
+      await _routines.load();
     } catch (_) {}
     try {
       _mcpServers = await _mcpStore.load();
@@ -1622,6 +1638,9 @@ class DirectAssistantService extends ChangeNotifier {
       'automation': session.automation,
       'tools': permissionGroups(session),
       if (_memory != null) 'memories': _memory.count,
+      'skills': [
+        for (final s in _cachedSkills) {'slug': s.slug, 'name': s.name, 'trigger': s.trigger},
+      ],
       'appAccess': ?appAccess,
       'appPlatform': ?appPlatform,
       if (appPlatform != null) 'gmail': _gmailState(),
@@ -1629,6 +1648,24 @@ class DirectAssistantService extends ChangeNotifier {
       'mcpToolCount': activeMcpToolCount,
       'imapEmail': _imapConfig?.email,
     };
+  }
+
+  Future<void> _refreshMemoryCache() async {
+    try {
+      _memorySummary = await _memory?.frozenSummary() ?? '';
+    } catch (_) {
+      _memorySummary = '';
+    }
+  }
+
+  Future<void> _refreshSkillCache() async {
+    try {
+      _cachedSkills = await _skills.load();
+      _skillIndex = await _skills.frozenIndex();
+    } catch (_) {
+      _cachedSkills = const [];
+      _skillIndex = '';
+    }
   }
 
   /// The page's binding, as `/api/panes` carries `assistant`.
@@ -1739,6 +1776,7 @@ class DirectAssistantService extends ChangeNotifier {
         return _setAutomation(body);
       case 'forgetAll':
         await _memory?.clearAll();
+        _memorySummary = '';
         return _ok(null, _access());
       case 'rename':
         final named = rename(body['name']);
@@ -1777,6 +1815,7 @@ class DirectAssistantService extends ChangeNotifier {
     _book.tools.clear();
     _invalidateAppAccess();
     if (!on) {
+      _sessionAllowedMcp.clear();
       _picked = null;
       _clearStorage();
       unawaited(_appInput.discardAppInput());
@@ -1822,6 +1861,7 @@ class DirectAssistantService extends ChangeNotifier {
   /// before end, and the page reads it again from its start.
   void _begin(AssistantThread thread) {
     _stopRun();
+    _sessionAllowedMcp.clear();
     _scope = _token();
     _key = _token();
     _thread = thread;
@@ -1875,6 +1915,10 @@ class DirectAssistantService extends ChangeNotifier {
       if (offered.containsAll(const {'contact_pick', 'phone_dial'}))
         'To phone someone, first call contact_pick so the person chooses the contact, then phone_dial with the number '
             'it returned; the person confirms on screen.',
+      if (_memorySummary.isNotEmpty)
+        'Saved personal notes about the person (frozen at session start):\n$_memorySummary',
+      if (_skillIndex.isNotEmpty)
+        'Saved reusable skills (call skill_read before running):\n$_skillIndex',
       'Local time when this conversation began: ${now.toIso8601String()} '
           '(UTC offset ${now.timeZoneOffset.inMinutes} minutes).',
     ].join(' ');
@@ -2289,6 +2333,7 @@ class DirectAssistantService extends ChangeNotifier {
     await _mcpStore.writeAuth(serverId, effectiveToken);
     await _mcpStore.save(next);
     _mcpServers = next;
+    _sessionAllowedMcp.clear();
     notifyListeners();
     return _ok(null, {'server': profile.toJson(), ..._mcpSummary()});
   }
@@ -2307,6 +2352,7 @@ class DirectAssistantService extends ChangeNotifier {
     final next = [..._mcpServers]..[idx] = updated;
     await _mcpStore.save(next);
     _mcpServers = next;
+    if (!nextEnabled) _sessionAllowedMcp.clear();
     notifyListeners();
     return _ok(null, _mcpSummary());
   }
@@ -2345,6 +2391,7 @@ class DirectAssistantService extends ChangeNotifier {
     final next = _mcpServers.where((s) => s.id != id).toList();
     await _mcpStore.deleteServer(id);
     _mcpServers = next;
+    _sessionAllowedMcp.clear();
     notifyListeners();
     return _ok(null, _mcpSummary());
   }
@@ -2664,14 +2711,19 @@ class DirectAssistantService extends ChangeNotifier {
           'actionId': pending.actionId,
           'tool': pending.spec.wire,
           'label': pending.spec.labelKey,
-          'ask': pending.spec.askKey,
+          'ask': pending.spec.wire == 'clarify' ? 'tool.clarifyTitle' : pending.spec.askKey,
           'runLabel': ?pending.spec.runLabel,
-          'icon': pending.spec.askIcon,
+          'icon': pending.spec.wire == 'clarify' ? 'ok' : pending.spec.askIcon,
           'tier': pending.spec.tier,
           'target': pending.card.target,
           if (pending.card.targetIsKey) 'targetKey': true,
           'name': ?pending.card.name,
           'reason': pending.card.detail,
+          if (pending.spec.wire == 'clarify') ...{
+            'kind': 'clarify',
+            'options': pending.card.data! as List<String>,
+          },
+          if (pending.spec.wire.startsWith('mcp_')) 'allowAlways': true,
         },
     });
   }
@@ -2692,6 +2744,28 @@ class DirectAssistantService extends ChangeNotifier {
     final pending = _pending;
     if (pending == null || body['actionId'] != pending.actionId || _queue.firstOrNull != pending.call) {
       return _refuse('action-changed');
+    }
+    if (confirm && pending.spec.wire == 'clarify') {
+      final choice = body['choice'];
+      final options = pending.card.data as List<String>? ?? const [];
+      if (choice is! String || choice.isEmpty || !options.contains(choice)) {
+        return _invalid;
+      }
+      _pending = null;
+      _status = 'working';
+      _steps = 0;
+      _bump();
+      final run = _run;
+      unawaited(() async {
+        if (run != _run) return;
+        _queue.removeAt(0);
+        _results.add(ToolResult(pending.call, 'The person chose: $choice'));
+        await _drain(run);
+      }());
+      return _ok(null);
+    }
+    if (confirm && pending.spec.wire.startsWith('mcp_') && body['mode'] == 'always') {
+      _sessionAllowedMcp.add(pending.spec.wire);
     }
     // One use: a second press, or a replay of this one, finds nothing.
     _pending = null;
@@ -2862,7 +2936,12 @@ class DirectAssistantService extends ChangeNotifier {
       String? refusal;
       try {
         (spec, args) = _check(call);
-        if (spec.asks) {
+        final allowAlwaysMcp = spec.wire.startsWith('mcp_') && _sessionAllowedMcp.contains(spec.wire);
+        if (spec.wire == 'clarify') {
+          _tool = spec.wire;
+          _bump();
+          card = await spec.prepare?.call(args, _Runtime(this, run));
+        } else if (spec.asks && !allowAlwaysMcp) {
           _tool = spec.wire;
           _bump();
           card = await spec.prepare?.call(args, _Runtime(this, run)) ?? ToolCard(spec.wire);
@@ -2920,6 +2999,15 @@ class DirectAssistantService extends ChangeNotifier {
     // A run cancelled or replaced meanwhile leaves the new one's state alone.
     if (run != _run) return ToolResult(call, 'Not run: the conversation moved on.', error: true);
     _tool = null;
+    if (output != null) {
+      if (spec.wire == 'memory_save' || spec.wire == 'memory_patch' || spec.wire == 'memory_delete') {
+        await _refreshMemoryCache();
+        if (run != _run) return ToolResult(call, 'Not run: the conversation moved on.', error: true);
+      } else if (spec.wire == 'skill_save' || spec.wire == 'skill_delete') {
+        await _refreshSkillCache();
+        if (run != _run) return ToolResult(call, 'Not run: the conversation moved on.', error: true);
+      }
+    }
     final storage = output?.storage;
     if (storage != null) {
       final validated = AssistantNative.validateStorageOverview(storage);
@@ -3001,6 +3089,20 @@ class _Runtime implements ToolRuntime {
 
   @override
   AssistantMemoryStore? get memory => _service._memory;
+
+  @override
+  AssistantSkillStore? get skills => _service._skills;
+
+  @override
+  AssistantRoutineStore? get routines => _service._routines;
+
+  @override
+  Future<List<Map<String, String>>> searchThreads(String query) async {
+    if (!allowed) throw const ToolUnavailableError();
+    final threads = _service._threads;
+    if (threads == null) return const [];
+    return threads.search(query);
+  }
 
   @override
   GmailSync? get mail => _service._mail;

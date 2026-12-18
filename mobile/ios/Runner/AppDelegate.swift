@@ -167,6 +167,7 @@ final class AssistantNative {
     case "cancelAlerts": cancelAlerts(result: result)
     case "listReminders": listReminders(result: result)
     case "createReminder": createReminder(args, result: result)
+    case "completeReminder": completeReminder(args, result: result)
     case "shareSheet": share(args, result: result)
     case "batteryState":
       UIDevice.current.isBatteryMonitoringEnabled = true
@@ -189,12 +190,44 @@ final class AssistantNative {
     }
   }
 
-  /// One notification at a future time, while fewer than `max` of this app's wait.
+  /// One notification at a future time (or repeating daily/weekly routine),
+  /// while fewer than `max` of this app's wait.
   private func scheduleAlert(_ args: [String: Any], result: @escaping FlutterResult) {
-    guard let title = args["title"] as? String, let at = args["at"] as? Int, let max = args["max"] as? Int
+    guard let title = args["title"] as? String, let max = args["max"] as? Int
     else { return result("refused") }
-    let wait = Double(at) / 1000 - Date().timeIntervalSince1970
-    guard wait > 0 else { return result("refused") }
+    let repeatMode = args["repeat"] as? String
+    let hour = args["hour"] as? Int
+    let minute = args["minute"] as? Int
+    let weekday = args["weekday"] as? Int
+    let body = args["body"] as? String
+    let customId = (args["id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+
+    let trigger: UNNotificationTrigger
+    if repeatMode == "daily",
+      let hour, let minute,
+      (0...23).contains(hour), (0...59).contains(minute)
+    {
+      trigger = UNCalendarNotificationTrigger(
+        dateMatching: DateComponents(hour: hour, minute: minute), repeats: true)
+    } else if repeatMode == "weekly",
+      let hour, let minute, let weekday,
+      (0...23).contains(hour), (0...59).contains(minute), (1...7).contains(weekday)
+    {
+      trigger = UNCalendarNotificationTrigger(
+        dateMatching: DateComponents(hour: hour, minute: minute, weekday: weekday), repeats: true)
+    } else {
+      let wait: Double
+      if let at = args["at"] as? Int {
+        wait = Double(at) / 1000 - Date().timeIntervalSince1970
+      } else if let inSeconds = args["inSeconds"] as? Int {
+        wait = Double(inSeconds)
+      } else {
+        return result("refused")
+      }
+      guard wait > 0 else { return result("refused") }
+      trigger = UNTimeIntervalNotificationTrigger(timeInterval: wait, repeats: false)
+    }
+
     let center = UNUserNotificationCenter.current()
     center.requestAuthorization(options: [.alert, .sound]) { granted, _ in
       guard granted else { return DispatchQueue.main.async { result("refused") } }
@@ -204,10 +237,16 @@ final class AssistantNative {
         }
         let content = UNMutableNotificationContent()
         content.title = title
+        if let body, !body.isEmpty {
+          content.body = body
+        }
         content.sound = .default
-        let trigger = UNTimeIntervalNotificationTrigger(timeInterval: wait, repeats: false)
+        let identifier =
+          (customId != nil && !customId!.isEmpty)
+          ? Self.prefix + customId!
+          : Self.prefix + UUID().uuidString
         let request = UNNotificationRequest(
-          identifier: Self.prefix + UUID().uuidString, content: content, trigger: trigger)
+          identifier: identifier, content: content, trigger: trigger)
         center.add(request) { error in
           DispatchQueue.main.async { result(error == nil ? "scheduled" : "refused") }
         }
@@ -244,6 +283,9 @@ final class AssistantNative {
           DispatchQueue.main.async {
             let list: [[String: Any]] = (found ?? []).prefix(50).map { one in
               var row: [String: Any] = ["title": one.title ?? ""]
+              if !one.calendarItemIdentifier.isEmpty {
+                row["id"] = one.calendarItemIdentifier
+              }
               // Components with no calendar of their own have no `date`.
               if let due = one.dueDateComponents.flatMap({ Calendar.current.date(from: $0) }) {
                 row["due"] = Int(due.timeIntervalSince1970 * 1000)
@@ -270,6 +312,26 @@ final class AssistantNative {
           reminder.dueDateComponents = Calendar.current.dateComponents(
             [.calendar, .year, .month, .day, .hour, .minute], from: date)
         }
+        do {
+          try self.reminders.save(reminder, commit: true)
+          result(true)
+        } catch {
+          result(false)
+        }
+      }
+    }
+  }
+
+  private func completeReminder(_ args: [String: Any], result: @escaping FlutterResult) {
+    guard let rawId = args["id"] as? String else { return result(false) }
+    let id = rawId.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !id.isEmpty else { return result(false) }
+    access { granted in
+      DispatchQueue.main.async {
+        guard granted,
+          let reminder = self.reminders.calendarItem(withIdentifier: id) as? EKReminder
+        else { return result(false) }
+        reminder.isCompleted = true
         do {
           try self.reminders.save(reminder, commit: true)
           result(true)

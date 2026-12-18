@@ -62,11 +62,26 @@ class AssistantNative {
     }
   }
 
-  Future<AlertResult> scheduleAlert(String title, DateTime at) async {
+  Future<AlertResult> scheduleAlert(
+    String title,
+    DateTime at, {
+    String? id,
+    String? body,
+    String? repeat,
+    int? hour,
+    int? minute,
+    int? weekday,
+  }) async {
     final answer = await _call<String>('scheduleAlert', {
+      'id': ?id,
       'title': title,
+      'body': ?body,
       'at': at.millisecondsSinceEpoch,
       'max': maxAlerts,
+      'repeat': ?repeat,
+      'hour': ?hour,
+      'minute': ?minute,
+      'weekday': ?weekday,
     });
     return switch (answer) {
       'scheduled' => AlertResult.scheduled,
@@ -84,12 +99,23 @@ class AssistantNative {
         ? null
         : [
             for (final one in list)
-              if (one is Map && one['title'] is String) {'title': one['title'], 'due': one['due'] is int ? one['due'] : null},
+              if (one is Map && one['title'] is String)
+                {
+                  if (one['id'] is String && (one['id'] as String).isNotEmpty) 'id': one['id'],
+                  'title': one['title'],
+                  'due': one['due'] is int ? one['due'] : null,
+                },
           ];
   }
 
   Future<bool> createReminder(String title, DateTime? due) async =>
       await _call<bool>('createReminder', {'title': title, 'due': ?due?.millisecondsSinceEpoch}) ?? false;
+
+  Future<bool> completeReminder(String id) async {
+    final trimmed = id.trim();
+    if (trimmed.isEmpty) return false;
+    return await _call<bool>('completeReminder', {'id': trimmed}) ?? false;
+  }
 
   Future<bool> share(String text) async => await _call<bool>('shareSheet', {'text': text}) ?? false;
 
@@ -257,15 +283,27 @@ bool isLookupUri(Uri uri) =>
 /// A bounded HTTP read from an allowed host: no redirect, a time limit and a
 /// size cap, so a tool never reaches a private address or waits forever.
 class SafeHttp {
-  SafeHttp({bool Function(Uri uri)? allow, this.timeout = const Duration(seconds: 10), this.maxBytes = 256 * 1024})
-    : _allow = allow ?? isLookupUri;
+  SafeHttp({
+    bool Function(Uri uri)? allow,
+    bool Function(Uri uri)? allowFetch,
+    this.timeout = const Duration(seconds: 10),
+    this.maxBytes = 256 * 1024,
+  }) : _allow = allow ?? isLookupUri,
+       _allowFetch = allowFetch;
 
   static const _maxLookupChars = 6000;
+  static const maxFetchBytes = 512 * 1024;
+  static const maxFetchChars = 12000;
   static const _maxItems = 5;
   static const _htmlHeaders = {
     'User-Agent':
         'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
     'Accept': 'text/html,application/xhtml+xml',
+  };
+  static const _fetchHeaders = {
+    'User-Agent':
+        'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+    'Accept': 'text/html, text/plain, application/json;q=0.9',
   };
   static const _rssHeaders = {'Accept': 'application/rss+xml, application/xml, text/xml'};
 
@@ -293,7 +331,14 @@ class SafeHttp {
     caseSensitive: false,
   );
   static final _scriptOrStyle = RegExp(r'<(script|style)\b[^>]*>[\s\S]*?</\1>', caseSensitive: false);
-  static final _htmlTag = RegExp(r'</?[a-zA-Z][^>]*>');
+  static final _noiseBlock = RegExp(
+    r'<(script|style|noscript|svg|nav|footer)\b[^>]*>[\s\S]*?</\1>',
+    caseSensitive: false,
+  );
+  static final _htmlComment = RegExp(r'<!--[\s\S]*?-->');
+  static final _htmlTitle = RegExp(r'<title\b[^>]*>([\s\S]*?)</title>', caseSensitive: false);
+  static final _blockBreak = RegExp(r'</?(?:h[1-6]|p|li|tr)\b[^>]*>|<br\s*/?>', caseSensitive: false);
+  static final _htmlTag = RegExp(r'</?[a-zA-Z!][^>]*>');
   static final _whitespace = RegExp(r'\s+');
   static final _entity = RegExp(r'&([a-zA-Z]+|#\d+|#[xX][0-9a-fA-F]+);');
 
@@ -318,44 +363,103 @@ class SafeHttp {
   };
 
   final bool Function(Uri uri) _allow;
+  final bool Function(Uri uri)? _allowFetch;
   final Duration timeout;
   final int maxBytes;
 
-  Future<({int status, List<int>? bytes})> _getBytes(Uri uri, {Map<String, String> headers = const {}}) async {
-    if (!_allow(uri)) return (status: 0, bytes: null);
+  static bool isPublicIp(InternetAddress addr) {
+    final b = addr.rawAddress;
+    if (addr.type == InternetAddressType.IPv4) {
+      if (b.length != 4) return false;
+      if (b[0] == 0 || b[0] == 10 || b[0] == 127) return false;
+      if (b[0] == 100 && b[1] >= 64 && b[1] <= 127) return false;
+      if (b[0] == 169 && b[1] == 254) return false;
+      if (b[0] == 172 && b[1] >= 16 && b[1] <= 31) return false;
+      if (b[0] == 192 && b[1] == 0 && b[2] == 0) return false;
+      if (b[0] == 192 && b[1] == 168) return false;
+      if (b[0] == 198 && (b[1] == 18 || b[1] == 19)) return false;
+      if (b[0] >= 224) return false;
+      return true;
+    }
+    if (addr.type == InternetAddressType.IPv6) {
+      if (b.length != 16) return false;
+      final isUnspecified = b.every((byte) => byte == 0);
+      if (isUnspecified) return false;
+      var allZeroPrefix15 = true;
+      for (var i = 0; i < 15; i++) {
+        if (b[i] != 0) {
+          allZeroPrefix15 = false;
+          break;
+        }
+      }
+      if (allZeroPrefix15 && b[15] == 1) return false; // ::1
+      var allZeroPrefix10 = true;
+      for (var i = 0; i < 10; i++) {
+        if (b[i] != 0) {
+          allZeroPrefix10 = false;
+          break;
+        }
+      }
+      if (allZeroPrefix10 && b[10] == 0xff && b[11] == 0xff) {
+        return isPublicIp(InternetAddress.fromRawAddress(b.sublist(12)));
+      }
+      if (allZeroPrefix10 && b[10] == 0 && b[11] == 0) return false; // IPv4-compat
+      if ((b[0] & 0xfe) == 0xfc) return false; // ULA fc00::/7
+      if (b[0] == 0xfe && (b[1] & 0xc0) == 0x80) return false; // link-local fe80::/10
+      if (b[0] == 0xfe && (b[1] & 0xc0) == 0xc0) return false; // site-local fec0::/10
+      if (b[0] == 0xff) return false; // multicast ff00::/8
+      return true;
+    }
+    return false;
+  }
+
+  Future<({int status, List<int>? bytes, String? mimeType})> _getRaw(
+    Uri uri, {
+    Map<String, String> headers = const {},
+    bool Function(Uri uri)? allowCheck,
+    int? maxBytesLimit,
+  }) async {
+    final allowFn = allowCheck ?? _allow;
+    if (!allowFn(uri)) return (status: 0, bytes: null, mimeType: null);
+    final limit = maxBytesLimit ?? maxBytes;
     final deadline = DateTime.now().add(timeout);
     Duration remaining() => deadline.difference(DateTime.now());
     final client = HttpClient()..connectionTimeout = timeout;
     try {
       final connectLeft = remaining();
-      if (connectLeft <= Duration.zero) return (status: 0, bytes: null);
+      if (connectLeft <= Duration.zero) return (status: 0, bytes: null, mimeType: null);
       final request = await client.getUrl(uri).timeout(connectLeft);
       request.followRedirects = false;
       headers.forEach(request.headers.set);
       final responseLeft = remaining();
-      if (responseLeft <= Duration.zero) return (status: 0, bytes: null);
+      if (responseLeft <= Duration.zero) return (status: 0, bytes: null, mimeType: null);
       final response = await request.close().timeout(responseLeft);
-      if (response.statusCode != 200) return (status: response.statusCode, bytes: null);
-      if (response.contentLength > maxBytes) return (status: 0, bytes: null);
+      if (response.statusCode != 200) return (status: response.statusCode, bytes: null, mimeType: null);
+      if (response.contentLength > limit) return (status: 0, bytes: null, mimeType: null);
       final bytes = <int>[];
       final iter = StreamIterator<List<int>>(response);
       try {
         while (true) {
           final chunkLeft = remaining();
-          if (chunkLeft <= Duration.zero) return (status: 0, bytes: null);
+          if (chunkLeft <= Duration.zero) return (status: 0, bytes: null, mimeType: null);
           if (!await iter.moveNext().timeout(chunkLeft)) break;
           bytes.addAll(iter.current);
-          if (bytes.length > maxBytes) return (status: 0, bytes: null);
+          if (bytes.length > limit) return (status: 0, bytes: null, mimeType: null);
         }
       } finally {
         unawaited(iter.cancel().catchError((_) {}));
       }
-      return (status: 200, bytes: bytes);
+      return (status: 200, bytes: bytes, mimeType: response.headers.contentType?.mimeType.toLowerCase());
     } catch (_) {
-      return (status: 0, bytes: null);
+      return (status: 0, bytes: null, mimeType: null);
     } finally {
       client.close(force: true);
     }
+  }
+
+  Future<({int status, List<int>? bytes})> _getBytes(Uri uri, {Map<String, String> headers = const {}}) async {
+    final raw = await _getRaw(uri, headers: headers);
+    return (status: raw.status, bytes: raw.bytes);
   }
 
   /// The status and the JSON body: status 0 when nothing usable came back.
@@ -376,6 +480,113 @@ class SafeHttp {
     final bytes = reply.bytes;
     if (bytes == null) return (status: reply.status, text: null);
     return (status: 200, text: utf8.decode(bytes, allowMalformed: true));
+  }
+
+  /// SSRF-guarded fetch of one public web page, returning JSON
+  /// `{ "url", "title", "text", "truncated" }` or null on refusal/failure.
+  Future<String?> fetchPage(
+    Uri uri, {
+    Future<List<InternetAddress>> Function(String host)? lookupHost,
+  }) async {
+    final allowFetch = _allowFetch;
+    if (allowFetch != null) {
+      if (!allowFetch(uri)) return null;
+      if (lookupHost != null) {
+        try {
+          final addrs = await lookupHost(uri.host).timeout(timeout);
+          if (addrs.isEmpty || !addrs.every(isPublicIp)) return null;
+        } catch (_) {
+          return null;
+        }
+      }
+    } else {
+      if (uri.scheme != 'https' || uri.port != 443 || uri.userInfo.isNotEmpty || uri.host.isEmpty) {
+        return null;
+      }
+      final host = uri.host.toLowerCase();
+      if (host == 'localhost' ||
+          host.endsWith('.localhost') ||
+          host.endsWith('.internal') ||
+          host.endsWith('.local')) {
+        return null;
+      }
+      final literal = InternetAddress.tryParse(host);
+      if (literal != null) {
+        if (!isPublicIp(literal)) return null;
+      } else {
+        try {
+          final addrs = await (lookupHost ?? InternetAddress.lookup)(host).timeout(timeout);
+          if (addrs.isEmpty || !addrs.every(isPublicIp)) return null;
+        } catch (_) {
+          return null;
+        }
+      }
+    }
+
+    final raw = await _getRaw(
+      uri,
+      headers: _fetchHeaders,
+      allowCheck: (_) => true,
+      maxBytesLimit: maxFetchBytes,
+    );
+    final bytes = raw.bytes;
+    if (raw.status != 200 || bytes == null) return null;
+    final body = utf8.decode(bytes, allowMalformed: true);
+    final mime = raw.mimeType ?? '';
+    final isHtml =
+        mime.contains('html') ||
+        (mime.isEmpty && (body.contains('<html') || body.contains('<body') || body.contains('<p') || body.contains('<title')));
+
+    var title = '';
+    String extracted;
+    if (isHtml) {
+      final titleMatch = _htmlTitle.firstMatch(body);
+      if (titleMatch != null) {
+        title = _cleanHtmlText(titleMatch.group(1) ?? '');
+      }
+      extracted = _extractReadableHtml(body);
+    } else {
+      extracted = body.replaceAll('\r\n', '\n').replaceAll('\r', '\n').trim();
+    }
+
+    final truncated = extracted.length > maxFetchChars;
+    final text = truncated ? _truncateText(extracted, maxFetchChars) : extracted;
+    return jsonEncode({
+      'url': uri.toString(),
+      'title': title,
+      'text': text,
+      'truncated': truncated,
+    });
+  }
+
+  static String _extractReadableHtml(String html) {
+    var work = html.replaceAll(_htmlComment, ' ');
+    for (var i = 0; i < 3; i++) {
+      final next = work.replaceAll(_noiseBlock, ' ');
+      if (next == work) break;
+      work = next;
+    }
+    work = work.replaceAll(_blockBreak, '\n');
+    work = work.replaceAll(_htmlTag, ' ');
+    work = _decodeEntities(work);
+    final lines = <String>[];
+    var blankRun = 0;
+    for (final rawLine in work.split('\n')) {
+      final cleaned = rawLine.replaceAll(RegExp(r'[ \t\r\f\v]+'), ' ').trim();
+      if (cleaned.isEmpty) {
+        if (lines.isNotEmpty && blankRun == 0) {
+          lines.add('');
+          blankRun = 1;
+        }
+      } else {
+        lines.add(cleaned);
+        blankRun = 0;
+      }
+    }
+    while (lines.isNotEmpty && lines.last.isEmpty) {
+      lines.removeLast();
+    }
+    return lines.join('\n');
   }
 
   /// Searches the live web, latest news headlines, and instant answers for

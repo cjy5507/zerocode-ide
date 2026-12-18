@@ -1512,6 +1512,72 @@ body.work-mode:has(:is(.work-detail, .work-private, .work-settings)) .phone-mach
   justify-content: center;
   align-self: stretch;
 }
+.work-clarify-options {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  margin-top: var(--space-3);
+  min-width: 0;
+}
+.work-clarify-options > button {
+  width: 100%;
+  min-width: var(--work-hit);
+  min-height: var(--work-hit);
+  margin-top: 0;
+  padding: var(--space-2) var(--space-3);
+  border: var(--work-keyline);
+  border-radius: var(--radius);
+  background: var(--dot-chip-bg);
+  color: var(--ink-chalk);
+  justify-content: flex-start;
+  text-align: start;
+  font: var(--type-heading-14);
+  letter-spacing: normal;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  transition: background-color var(--motion-fast) var(--ease-standard), transform 120ms ease-out;
+}
+.work-clarify-options > button:active:not(:disabled) {
+  opacity: 1;
+  transform: none;
+  background: var(--dot-chip-bg-strong);
+}
+.work-skill-bar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  scrollbar-width: none;
+  padding-block: var(--space-1);
+  margin-top: var(--space-1);
+}
+.work-skill-bar::-webkit-scrollbar { display: none; }
+.work-skill-chip {
+  flex: none;
+  min-width: var(--work-hit);
+  min-height: var(--work-hit);
+  max-width: 100%;
+  padding: 0 var(--space-3);
+  border: var(--work-keyline);
+  border-radius: var(--radius-pill);
+  background: var(--surface-deck);
+  color: var(--ink-chalk);
+  font: var(--type-label-13);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  transition: background-color var(--motion-fast) var(--ease-standard), transform 120ms ease-out;
+}
+.work-skill-chip:active:not(:disabled) {
+  opacity: 1;
+  transform: none;
+  background: var(--work-track);
+}
 .work-greeting, .work-empty { text-align: center; margin: auto; padding-block: var(--space-4); }
 .work-empty { color: var(--ink-mist); }
 .work-greeting h3 { font: var(--type-heading-24); margin-bottom: var(--space-2); }

@@ -8703,6 +8703,194 @@ export async function testPhonePage(browser, ok) {
           JSON.stringify({ allowAlwaysText, askOverflow, askSmall, confirmAlways, confirmDefault, faults: phone.faults }));
       } finally { await phone.close(); }
     });
+
+    await scene(ok, "clarify tap-choice cards, /skill quick-pick bar, and 5-locale Hermes tool labels", async () => {
+      const endpoint = "/api/assistant";
+      const actions = async (sent, name) => (await sent()).filter((m) => m.path === endpoint && m.body?.action === name);
+
+      // 1. All 12 new tool.name.* keys + tool.clarifyTitle + assistant.skillsHint exist in all 5 locales.
+      {
+        const phone = await appPhone(browser, { bundle, viewport: { width: 320, height: 640 }, locale: "ko-KR" });
+        try {
+          const i18nMissing = await phone.page.evaluate(() => {
+            const keys = [
+              "tool.name.web_fetch", "tool.name.memory_patch", "tool.name.session_search",
+              "tool.name.skill_list", "tool.name.skill_read", "tool.name.skill_save", "tool.name.skill_delete",
+              "tool.name.routine_schedule", "tool.name.routine_list", "tool.name.routine_delete",
+              "tool.name.reminder_complete", "tool.name.clarify",
+              "tool.clarifyTitle", "assistant.skillsHint",
+            ];
+            const langs = ["ko", "en", "ja", "zh", "es"];
+            const missing = [];
+            for (const lang of langs) {
+              for (const k of keys) {
+                const v = self.PHONE_I18N.CATALOG[lang]?.[k];
+                if (typeof v !== "string" || !v.trim()) missing.push(`${lang}:${k}`);
+              }
+            }
+            return missing;
+          });
+          ok("all 5 locales define all 12 new tool names, tool.clarifyTitle, and assistant.skillsHint",
+            i18nMissing.length === 0, JSON.stringify(i18nMissing));
+        } finally { await phone.close(); }
+      }
+
+      // 2. Clarify tap-choice card & /skill quick-pick bar at 320px width (dark & light themes).
+      const directWithSkills = {
+        direct: true,
+        providers: [{ id: "direct:claude", name: "Claude" }],
+        key: "clarify-k1",
+        scope: "clarify-s1",
+        agent: "direct:claude",
+        voice: null,
+        inCall: false,
+        hasCall: false,
+        automation: true,
+        skills: [
+          { slug: "morning", name: "아침 브리핑", trigger: "일정과 뉴스 요약" },
+          { slug: "travel", name: "출장 준비", trigger: "항공과 체크리스트" },
+        ],
+      };
+      const phone = await appPhone(browser, { bundle, viewport: { width: 320, height: 640 }, locale: "ko-KR", colorScheme: "dark" });
+      const { page, answer, sent } = phone;
+      const editor = page.locator(".work-private .work-editor .work-entry");
+      try {
+        await answer("/api/status", 200, { name: "desk", appProtocol: 1 });
+        await answer("/api/panes", 200, {
+          ...instructList(NOW, [running(12)], { canAnswer: true }),
+          workVersion: 2,
+          mobileAccess: true,
+          assistant: directWithSkills,
+        });
+
+        await page.locator('.work-nav button[data-tab="assistant"]').click();
+        await answer(endpoint, 200, {
+          ...directWithSkills,
+          page: {
+            next: 1,
+            events: [{ role: "user", text: "내일 회의 잡아 줘" }],
+            status: "asking",
+            skipped: false,
+            live: "",
+            pendingAction: {
+              actionId: "cl-1",
+              tool: "clarify",
+              kind: "clarify",
+              target: "어느 시간대로 잡을까요?",
+              ask: "tool.clarifyTitle",
+              options: ["오전 9시", "오후 2시", "저녁 7시"],
+            },
+          },
+        });
+
+        const optionBtns = page.locator("[data-clarify-option]");
+        const optionCount = await optionBtns.count();
+        const optionBoxes = await optionBtns.evaluateAll((els) => els.map((el) => ({
+          opt: el.dataset.clarifyOption,
+          height: el.getBoundingClientRect().height,
+          width: el.getBoundingClientRect().width,
+        })));
+        const clarifyTitle = (await page.locator('[data-role="ask"] .work-sub').first().innerText()).trim();
+        const clarifyTarget = (await page.locator('[data-role="ask"] p strong').innerText()).trim();
+        const clarifyOverflowDark = await sideways(page);
+        const clarifySmallDark = await smallControls(page);
+        await page.emulateMedia({ colorScheme: "light" });
+        const clarifyOverflowLight = await sideways(page);
+        const clarifySmallLight = await smallControls(page);
+        await page.emulateMedia({ colorScheme: "dark" });
+
+        await page.locator('[data-clarify-option="오후 2시"]').click();
+        const clarifyChoice = (await actions(sent, "confirmTool")).at(-1)?.body;
+        await answer(endpoint, 200, directWithSkills);
+
+        ok("clarify card renders 3 tap options >= 44px high at 320px in dark/light and sends choice on tap",
+          optionCount === 3 &&
+          optionBoxes.every((b) => b.height >= 44 && b.width >= 44) &&
+          clarifyTitle === await said(page, "tool.clarifyTitle") &&
+          clarifyTarget === "어느 시간대로 잡을까요?" &&
+          !clarifyOverflowDark && clarifySmallDark.length === 0 &&
+          !clarifyOverflowLight && clarifySmallLight.length === 0 &&
+          clarifyChoice?.action === "confirmTool" && clarifyChoice?.key === "clarify-k1" &&
+          clarifyChoice?.actionId === "cl-1" && clarifyChoice?.choice === "오후 2시",
+          JSON.stringify({ optionCount, optionBoxes, clarifyTitle, clarifyTarget, clarifyOverflowDark, clarifySmallDark, clarifyOverflowLight, clarifySmallLight, clarifyChoice }));
+
+        // Cancel on clarify card sends cancelTool without choice.
+        await answer(endpoint, 200, {
+          ...directWithSkills,
+          page: {
+            next: 2,
+            events: [],
+            status: "asking",
+            skipped: false,
+            live: "",
+            pendingAction: {
+              actionId: "cl-2",
+              tool: "clarify",
+              kind: "clarify",
+              target: "어떤 형식으로 정리할까요?",
+              ask: "tool.clarifyTitle",
+              options: ["요약", "전체"],
+            },
+          },
+        });
+        await page.locator('[data-role="ask"] .work-ask-actions button').click();
+        const clarifyCancel = (await actions(sent, "cancelTool")).at(-1)?.body;
+        await answer(endpoint, 200, directWithSkills);
+        await answer(endpoint, 200, { ...directWithSkills, page: quiet(2) });
+        ok("clarify card cancel button posts cancelTool without choice",
+          clarifyCancel?.action === "cancelTool" && clarifyCancel?.actionId === "cl-2" && !("choice" in (clarifyCancel ?? {})),
+          JSON.stringify(clarifyCancel));
+
+        // 3. /skill quick-pick bar: filter by slug & trigger, Escape dismisses, tap fills without sending, clearing hides.
+        const sendsBeforeSkill = (await actions(sent, "send")).length;
+        await editor.fill("/m");
+        const morningChip = page.locator('[data-skill-chip="morning"]');
+        const travelChip = page.locator('[data-skill-chip="travel"]');
+        await morningChip.waitFor({ state: "visible" });
+        const morningText = (await morningChip.innerText()).trim();
+        const travelVisibleOnM = await travelChip.isVisible();
+        const skillOverflowDark = await sideways(page);
+        const skillSmallDark = await smallControls(page);
+        await page.emulateMedia({ colorScheme: "light" });
+        const skillOverflowLight = await sideways(page);
+        const skillSmallLight = await smallControls(page);
+        await page.emulateMedia({ colorScheme: "dark" });
+
+        await morningChip.click();
+        const afterTapValue = await editor.inputValue();
+        const barHiddenAfterTap = await page.locator(".work-skill-bar").isHidden();
+        const sendsAfterTap = (await actions(sent, "send")).length;
+
+        // Filter by trigger keyword ("항공") and verify Escape hides, clearing hides.
+        await editor.fill("/항공");
+        await travelChip.waitFor({ state: "visible" });
+        const morningVisibleOnTrigger = await morningChip.isVisible();
+        await editor.press("Escape");
+        const barHiddenOnEscape = await page.locator(".work-skill-bar").isHidden();
+        await editor.fill("/t");
+        await travelChip.waitFor({ state: "visible" });
+        await editor.fill("");
+        const barHiddenOnClear = await page.locator(".work-skill-bar").isHidden();
+
+        ok("/skill bar filters by slug and trigger, fits 320px, fills '/morning ' without sending, and hides on Escape or clear",
+          morningText === "/morning · 아침 브리핑" &&
+          !travelVisibleOnM &&
+          !skillOverflowDark && skillSmallDark.length === 0 &&
+          !skillOverflowLight && skillSmallLight.length === 0 &&
+          afterTapValue === "/morning " &&
+          barHiddenAfterTap &&
+          sendsAfterTap === sendsBeforeSkill &&
+          !morningVisibleOnTrigger &&
+          barHiddenOnEscape &&
+          barHiddenOnClear &&
+          !phone.faults.length,
+          JSON.stringify({
+            morningText, travelVisibleOnM, skillOverflowDark, skillSmallDark, skillOverflowLight, skillSmallLight,
+            afterTapValue, barHiddenAfterTap, sendsBeforeSkill, sendsAfterTap, morningVisibleOnTrigger,
+            barHiddenOnEscape, barHiddenOnClear, faults: phone.faults,
+          }));
+      } finally { await phone.close(); }
+    });
   } finally {
     await rm(bundle, { recursive: true, force: true });
   }
