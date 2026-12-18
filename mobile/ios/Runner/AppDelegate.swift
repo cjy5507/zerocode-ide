@@ -130,12 +130,16 @@ final class SignInAnchor: NSObject, ASWebAuthenticationPresentationContextProvid
   }
 }
 
-/// Local notifications, Reminders, the share sheet and the battery, for the
-/// phone's own assistant. Each call answers once; a refusal is a plain value,
-/// never a thrown error.
+/// Local notifications, Reminders, the share sheet, the battery, and local
+/// storage overview, for the phone's own assistant. Each call answers once; a
+/// refusal is a plain value, never a thrown error.
 final class AssistantNative {
   private static let prefix = "zeroide.alert."
+  private static let maxCacheEntries = 2_000
+  private static let maxCacheSeconds: TimeInterval = 0.5
   private let reminders = EKEventStore()
+  private let storageQueue = DispatchQueue(
+    label: "dev.zerocode.mobile.storageOverview", qos: .utility)
 
   func handle(_ method: String, _ args: [String: Any], result: @escaping FlutterResult) {
     switch method {
@@ -148,6 +152,7 @@ final class AssistantNative {
       UIDevice.current.isBatteryMonitoringEnabled = true
       let level = UIDevice.current.batteryLevel
       result(level < 0 ? -1 : Int((level * 100).rounded()))
+    case "storageOverview": storageOverview(result: result)
     default: result(FlutterMethodNotImplemented)
     }
   }
@@ -258,5 +263,122 @@ final class AssistantNative {
       x: top.view.bounds.midX, y: top.view.bounds.maxY, width: 0, height: 0)
     top.present(sheet, animated: true)
     result(true)
+  }
+
+  /// App-volume capacity and this app's Caches size, read-only off the main
+  /// queue and answered once on the main queue. Capacity uses Apple 85F4.1 for
+  /// on-device display only and is never sent off-device.
+  private func storageOverview(result: @escaping FlutterResult) {
+    storageQueue.async {
+      let overview = Self.measureStorageOverview()
+      DispatchQueue.main.async {
+        result(overview)
+      }
+    }
+  }
+
+  private static func measureStorageOverview() -> [String: Int64]? {
+    let homeURL = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
+    guard
+      let values = try? homeURL.resourceValues(
+        forKeys: [.volumeTotalCapacityKey, .volumeAvailableCapacityKey]),
+      let rawTotal = values.volumeTotalCapacity,
+      let rawFree = values.volumeAvailableCapacity,
+      rawTotal > 0,
+      rawFree >= 0
+    else {
+      return nil
+    }
+    var overview: [String: Int64] = [
+      "totalBytes": Int64(rawTotal),
+      "freeBytes": Int64(rawFree),
+    ]
+    if let cacheBytes = measureAppCacheBytes() {
+      overview["cacheBytes"] = cacheBytes
+    }
+    return overview
+  }
+
+  private static func measureAppCacheBytes() -> Int64? {
+    let manager = FileManager.default
+    guard let root = manager.urls(for: .cachesDirectory, in: .userDomainMask).first else {
+      return nil
+    }
+    guard
+      let rootValues = try? root.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]),
+      rootValues.isSymbolicLink == false,
+      rootValues.isDirectory == true
+    else {
+      return nil
+    }
+
+    let keys: Set<URLResourceKey> = [
+      .isSymbolicLinkKey,
+      .isDirectoryKey,
+      .isRegularFileKey,
+      .totalFileAllocatedSizeKey,
+      .fileSizeKey,
+    ]
+    let keyList = Array(keys)
+    var started = Date.timeIntervalSinceReferenceDate
+    var stack: [URL] = [root]
+    var visited = 0
+    var totalBytes: Int64 = 0
+
+    while let directory = stack.popLast() {
+      if isCacheDeadlineExceeded(&started) {
+        return nil
+      }
+      guard
+        let children = try? manager.contentsOfDirectory(
+          at: directory,
+          includingPropertiesForKeys: keyList,
+          options: [])
+      else {
+        return nil
+      }
+      if children.count > maxCacheEntries - visited {
+        return nil
+      }
+      for child in children {
+        visited += 1
+        if isCacheDeadlineExceeded(&started) {
+          return nil
+        }
+        guard let values = try? child.resourceValues(forKeys: keys) else {
+          return nil
+        }
+        guard let isSymlink = values.isSymbolicLink else {
+          return nil
+        }
+        if isSymlink {
+          continue
+        }
+        if values.isDirectory == true {
+          stack.append(child)
+          continue
+        }
+        if values.isRegularFile == true {
+          guard let rawSize = values.totalFileAllocatedSize ?? values.fileSize, rawSize >= 0 else {
+            return nil
+          }
+          let (sum, overflow) = totalBytes.addingReportingOverflow(Int64(rawSize))
+          if overflow {
+            return nil
+          }
+          totalBytes = sum
+        }
+      }
+    }
+    return totalBytes
+  }
+
+  private static func isCacheDeadlineExceeded(_ started: inout TimeInterval) -> Bool {
+    let now = Date.timeIntervalSinceReferenceDate
+    if now < started {
+      started = now
+      return false
+    }
+    return (now - started) >= maxCacheSeconds
   }
 }
