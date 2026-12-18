@@ -1657,6 +1657,8 @@ fn fit_to(line: &Line, width: usize) -> Line {
         .iter()
         .enumerate()
         .filter_map(|(index, span)| {
+            // A disclosure's unlinked indent is part of its lead, not filler.
+            if line.keeps_lead && index == 0 { return None; }
             let glyph = span.text.chars().next()?;
             let repeated = matches!(glyph, ' ' | '─') && span.text.chars().all(|ch| ch == glyph);
             (repeated && span.width() >= 2).then_some((index, glyph, span.width()))
@@ -2369,6 +2371,11 @@ mod tests {
         let mut done = Line::new(vec![Span::raw("Done in 5s · verified by a long check")]);
         done.fill = true;
         assert_eq!(super::fit_to(&done, 20).plain(), "Done in 5s · verifi…");
+        // A folded row keeps its two unlinked columns even after a resize.
+        let mut folded = Line::new(vec![Span::dim("  "), Span::dim("▸ Ran 2 commands")]);
+        folded.fill = true;
+        folded.keeps_lead = true;
+        assert_eq!(super::fit_to(&folded, 10).plain(), "  ▸ Ran 2…");
     }
 
     /// The head is on the floor from its first frame, so the DSR/size

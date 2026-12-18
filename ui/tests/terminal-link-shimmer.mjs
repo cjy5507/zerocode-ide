@@ -1,4 +1,5 @@
 import { runInBothEngines, startedAs } from "./both-engines.mjs";
+import { readLines } from "./terminal-wide-glyphs.mjs";
 
 export async function testTerminalLinkShimmer(page, ok) {
   const href = "https://example.test/status";
@@ -116,11 +117,13 @@ export async function testTerminalLinkShimmer(page, ok) {
     const draw = (tick) => window.__TERM_FEED__(term, {
       rows: [
         { index: 0, text: "  ▸ Ran 2 commands  other", runs: [
-          [0, 4, { link: 1, dim: true }], [4, 4, { link: 1 }],
+          [0, 2, { dim: true }], [2, 2, { link: 1, dim: true }], [4, 4, { link: 1 }],
           [8, 10, tick % 2 ? { link: 1, dim: true } : { link: 1 }], [20, 5, { link: 2 }],
         ] },
         { index: 1, text: `Working (${tick}s)`, runs: [] },
-        { index: 2, text: "  ▸ Ran 1 command", runs: [[0, 17, tick % 2 ? { dim: true, link: 3 } : { dim: true }]] },
+        { index: 2, text: "  ▸ Ran 1 command", runs: [
+          [0, 2, { dim: true }], [2, 15, tick % 2 ? { dim: true, link: 3 } : { dim: true }],
+        ] },
       ],
       links: tick === 0 ? [[1, step], [2, "zo-task://steps-other"], [3, "zo-task://steps-next"]] : [],
       size: [3, 72], cursor: [1, 0], cursor_visible: false, scrolled_lines: 0,
@@ -161,6 +164,59 @@ export async function testTerminalLinkShimmer(page, ok) {
     new Set(seen.counts).size === 2 && !seen.failed.length, JSON.stringify(seen));
   ok("a reused span does not flash an underline when it becomes a link away from the pointer",
     seen.flashes.length === 0, JSON.stringify(seen.flashes));
+
+  await testTerminalDecorations(page, ok);
+}
+
+// Sample the actual line under/through spaces, not the box of the scaled glyph.
+// The middle space rides in a wide run; the ones on either side are Latin.
+export async function testTerminalDecorations(page, ok) {
+  const { cell, height, clips, linked, wide } = await page.evaluate(async () => {
+    const term = await openTermTab({ placement: "tab" });
+    setActiveTab(tabOfTerm(term).id);
+    const view = termView(term);
+    const text = "  ☑ v1.1.224 후\0보\0 통\0합\0 (build)";
+    const rows = [
+      { index: 0, text: "  ▸ Ran 1 command  ", runs: [[0, 2, { dim: true }], [2, 15, { dim: true, link: 1 }]] },
+      ...[{ link: 2 }, { strike: true }, { underline: true, strike: true }].map((style, i) =>
+        ({ index: i + 1, text, runs: [[2, text.length - 2, style]] })),
+    ];
+    await window.__TERM_FEED__(term, {
+      rows, links: [[1, "zo-task://steps-0123456789abcdef"], [2, "https://example.test/build"]],
+      size: [rows.length, 72], cursor: [0, 0], cursor_visible: false, scrolled_lines: 0,
+      full: true, alt_screen: false, view_offset: 0, scrollback_len: 0,
+    });
+    document.body.classList.add("mod-held");
+    const painted = [...view.pre.querySelectorAll(".term-row")];
+    const cell = view.cell.width;
+    return {
+      cell, height: view.cell.height,
+      clips: painted.map((row) => {
+        const { x, y, height } = row.getBoundingClientRect();
+        return { x, y, height, width: 32 * cell };
+      }),
+      linked: [...painted[0].querySelectorAll(".term-link")].map((span) => span.textContent).join(""),
+      wide: painted.slice(1).map((row) => row.querySelector(".term-wide")?.textContent),
+    };
+  });
+  try {
+    await page.waitForFunction(() => [...document.querySelectorAll(".term-link")].every((span) =>
+      getComputedStyle(span).textDecorationColor === getComputedStyle(span).color));
+    const [indent, triangle, space, tail] = await readLines(page, clips[0], cell, [[0, 2], [2, 3], [3, 4], [17, 19]]);
+    ok("the folded OSC 8 link starts at ▸, with no underline on either margin",
+      linked === "▸ Ran 1 command" && !indent && !tail && space && triangle?.bottom === space.bottom,
+      JSON.stringify({ linked, indent, triangle, space, tail }));
+    for (const [i, name] of ["link", "strike", "underline and strike"].entries()) {
+      const clip = clips[i + 1];
+      const lines = await readLines(page, clip, cell, [[12, 13], [17, 18], [22, 23]]);
+      ok(`the ${name} covers the same pixel rows across Latin and Korean`,
+        wide[i] === "후보 통합" && Math.abs(clip.height - height) < 0.1 && lines.every((line) =>
+          line && line.top === lines[0].top && line.bottom === lines[0].bottom),
+        JSON.stringify({ wide: wide[i], height: clip.height, lines }));
+    }
+  } finally {
+    await page.evaluate(() => document.body.classList.remove("mod-held"));
+  }
 }
 
 if (startedAs(import.meta.url)) await runInBothEngines([testTerminalLinkShimmer]);

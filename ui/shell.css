@@ -16538,13 +16538,9 @@ body.is-dragging-pane {
   transform: var(--term-wide-squash, none);
   transform-origin: 0 0;
 }
-/* An SGR 4 underline under a wide run is the narrow one's own line, not a
- * number set against it. Drawn by the run, it was drawn in the grown face and
- * pressed with the glyphs — the engine's gap and thickness for the grown size,
- * snapped before the press — so it stood a pixel off its neighbour's at 1x at
- * the default size, thicker in WebKit, and higher or lower by engine past
- * 20px; no gap the run could be given lines both of its edges up (measured
- * 2026-11-12/13, both engines, 1x and 2x, 13 to 24px).
+/* Underlines and strikes belong to the row, not the enlarged fallback face.
+ * The engine rounds their position and thickness before the glyphs are
+ * squashed, so adjusting a wide link's offset cannot align both edges.
  *
  * So the run draws none. One blank in the row's own face and line height,
  * its tracking carrying it past the run's last column and the run's box
@@ -16558,18 +16554,14 @@ body.is-dragging-pane {
  * The run is its box and its layer even where it is not pressed (a face that
  * only needs tracking), so the line never measures from the row or falls
  * behind the screen's ground; behind the glyphs, in the run's decoration
- * colour (`.dim.underline`, a selection). A strike stays the run's. The
- * narrow rule is never touched: a Latin screen draws its underlines where it
- * always did. */
-.term .term-wide.underline:not(.term-link) {
+ * colour (`.dim.underline`, a selection, a link's hover). A link inherits
+ * the same explicit offset as its narrow neighbours; SGR 4 keeps auto. */
+.term .term-wide:is(.underline, .strike, .term-link) {
   position: relative;
   isolation: isolate;
   text-decoration-line: none;
 }
-.term .term-wide.underline.strike:not(.term-link) {
-  text-decoration-line: line-through;
-}
-.term .term-wide.underline:not(.term-link)::after {
+.term .term-wide:is(.underline, .strike, .term-link)::after {
   content: " ";
   position: absolute;
   z-index: -1;
@@ -16584,17 +16576,13 @@ body.is-dragging-pane {
   text-decoration-line: underline;
   text-decoration-color: inherit;
   text-decoration-style: inherit;
+  text-underline-offset: inherit;
   transform: scaleY(var(--term-wide-stretch, 1));
   transform-origin: 0 0;
   pointer-events: none;
 }
-/* A link's gap is the terminal's own number (`--term-underline-offset`), so a
- * wide link is set against it: up by what the baseline was let down, and
- * written before the height is pressed. The link's rule is the later one: an
- * underlined link is a link. */
-.term .term-wide.term-link {
-  text-underline-offset: calc((var(--term-underline-offset) - var(--term-wide-drop, 0px)) * var(--term-wide-stretch, 1));
-}
+.term .term-wide.strike::after { text-decoration-line: line-through; }
+.term .term-wide.underline.strike::after { text-decoration-line: underline line-through; }
 .term .term-fg-default { color: var(--term-fg); }
 .term .term-fg-reverse-default { color: var(--term-bg-solid); }
 .term .term-bg-default { background: var(--term-fg); }

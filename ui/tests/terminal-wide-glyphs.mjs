@@ -356,7 +356,7 @@ async function readCaret(page) {
  * a fifth of a cell from each column edge, in CSS pixels — or null where
  * nothing is. Ink is what differs from the picture's first pixel, the screen's
  * ground, or — given `ink`, over a painted ground — what stands near that colour. */
-async function readLines(page, clip, cell, spans, ink = null) {
+export async function readLines(page, clip, cell, spans, ink = null) {
   const png = (await page.screenshot({ clip })).toString("base64");
   return page.evaluate(async ({ png, clip, cell, spans, ink, INK_CONTRAST }) => {
     const bytes = Uint8Array.from(atob(png), (ch) => ch.charCodeAt(0));
