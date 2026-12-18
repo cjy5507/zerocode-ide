@@ -102,6 +102,23 @@ phone out. The app never imports the PC's rotating tokens.
   account and credits, not a Claude or Google subscription. The app does not
   silently switch providers. Direct API keys remain an alternative.
 
+### Connect your own model server
+
+Choose **Ollama** or an OpenAI-compatible server in AI connections. Use the
+server address **as seen from this phone**. `localhost` means the phone,
+not the computer running Ollama. The phone must be able to reach the server;
+pairing the PC in Work does not forward traffic to it.
+
+Use an HTTPS API base such as `https://models.example.com/v1`, not the full
+chat endpoint. Check the connection and pick a model, or enter its exact ID
+if the server does not publish a list. Use a key issued for that server only.
+[Ollama's compatibility API](https://docs.ollama.com/api/openai-compatibility)
+uses port `11434` by default. Do not expose an unauthenticated server to the
+internet. Only use keyless HTTP with a literal local IP on a trusted network:
+it leaves messages and tool results unencrypted in transit. Use HTTPS for
+private data. Whether a model can use tools or images depends on the model
+and server.
+
 ### Voice and phone actions
 
 The microphone dictates editable words. Review them and press **Send**.
@@ -406,6 +423,34 @@ them is not enough. To check that refusal without a build:
 ```sh
 FLUTTER_BUILD_MODE=release dart run zeroide_mobile:bundle_web --output=/tmp/phone_page.html
 ```
+
+## Configure Google sign-in at build time
+
+This is a publisher task. A person signing in should never have to enter a
+client ID or client secret. In one Google Cloud project, enable the Gemini
+API, configure consent and test users, and register the app for each OS.
+Account selection is not proof of Gemini access: check the first reply too.
+
+- **iOS:** register `dev.zerocode.mobile` as an iOS OAuth client. Put
+  `ZEROCODE_GOOGLE_IOS_CLIENT_PREFIX = <prefix>` in the ignored
+  `ios/Flutter/Signing.xcconfig`. Use just the part of the client ID before
+  `.apps.googleusercontent.com`. The build registers its reversed URL
+  scheme alongside the app's existing OAuth callback.
+- **Android:** register `dev.zerocode.mobile` and the signing certificate's
+  SHA-1 for each signing identity you ship (debug, release, Play App Signing).
+  Create a **Web** OAuth client in that project as well. Pass its full public
+  client ID, **not** the Android ID or a secret, to `flutter run` or
+  `flutter build` with `--dart-define=ZEROCODE_GOOGLE_ANDROID_SERVER_CLIENT_ID=<id>`.
+- **Both:** `--dart-define=ZEROCODE_GOOGLE_PROJECT_ID=<project-id>` sets the
+  optional quota project for native OAuth Gemini requests. Only use a project
+  the account is allowed to charge. Do not distribute desktop credentials or
+  a PC session with the app.
+
+Before distributing, test the signed build on both platforms: cancel at
+account selection, retry, grant Gemini access, send a message, restart,
+and disconnect. Verify that the phone access switch did not change and
+that the Work connection stayed separate. In an unconfigured build, the
+Gemini sheet should instead explain the available alternatives.
 
 ## Android
 
