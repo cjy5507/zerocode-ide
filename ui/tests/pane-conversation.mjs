@@ -364,7 +364,12 @@ export async function testPaneConversation(browser, origin, ok) {
         roomUnder: list && dock
           ? parseFloat(getComputedStyle(list).paddingBottom) >= dock.offsetHeight + parseFloat(read("--chat-list-pad-bottom"))
           : false,
-        fades: getComputedStyle(host, "::after").height === read("--chat-dock-fade") && getComputedStyle(host, "::after").maxWidth === read("--chat-dock-max"),
+        // The fade is the dock's own: the floor's colour rising over its top edge (2026-12-06).
+        fades: (() => {
+          const fade = dock ? getComputedStyle(dock, "::before") : null;
+          return fade !== null && fade.content !== "none" &&
+            fade.backgroundImage.startsWith("linear-gradient(") && parseFloat(fade.top) < 0;
+        })(),
         statusLast: list?.lastElementChild?.classList.contains("helper-status") === true,
       };
     });
