@@ -110,6 +110,7 @@ class Words {
       'direct.via.googleGeminiUnconfigured': 'Gemini API 키',
       'direct.via.openAiApi': 'ChatGPT(Codex) OAuth · 기기 코드 · API 키',
       'direct.via.anthropicApi': 'Anthropic API 키',
+      'direct.via.claudeOAuth': 'Claude Code 구독 (OAuth)',
       'direct.via.ollama': '로컬·사설망 Ollama 서버',
       'direct.via.homeServer': '집 네트워크·VPN의 OpenAI 호환 서버',
       'direct.via.custom': 'OpenAI 호환 HTTPS·로컬 서버',
@@ -149,8 +150,10 @@ class Words {
       'server.errorNotFound': '모델 목록 경로(/models)를 찾지 못했습니다. 서버 주소를 확인하거나 모델 이름을 직접 입력하세요.',
       'server.errorFormat': '서버 응답이 OpenAI 호환 모델 목록 형식이 아닙니다. 주소를 확인하거나 모델 이름을 직접 입력하세요.',
       'server.errorCheckFailed': '서버를 확인하지 못했습니다. 주소와 네트워크를 확인하거나 모델 이름을 직접 입력하세요.',
+      'direct.claude': 'Claude Code로 로그인',
       'direct.claudeNote':
-          '이 폰의 직접 Claude 연결은 Anthropic API 키만 지원합니다. Claude Code 구독은 API 키가 아니며 여기에서 직접 로그인할 수 없습니다. PC와 연결해 허용하면 개인 비서에서 PC의 Claude Code를 선택하거나(PC가 필요하며 활성 계정은 PC에 남음) 작업 탭에서 PC 작업을 제어할 수 있습니다.',
+          '이 폰에서 Claude Code 공개 클라이언트로 구독 계정에 로그인합니다(OAuth). Anthropic의 제3자 사용 정책에 따라 로그인이 제한될 수 있습니다. 실패하면 Anthropic API 키를 사용하세요. 개인 비서에서 PC의 Claude Code를 선택하거나 작업 탭에서 PC 작업을 할 때는 PC 계정을 사용합니다.',
+      'direct.claudeBlocked': 'Claude Code 로그인이 차단됐습니다(HTTP 403). Anthropic API 키를 사용하세요.',
       'direct.deviceRisk':
           'ChatGPT(Codex) 로그인은 PC 없이 이 폰에서 Codex CLI 공개 클라이언트를 사용합니다. OpenAI 약관에 어긋날 수 있습니다. 브라우저 로그인과 기기 코드 모두 API 키가 아니라 ChatGPT 구독으로 로그인합니다.',
       'direct.deviceOn': '위험을 알고 ChatGPT(Codex) 로그인 켜기',
@@ -268,6 +271,7 @@ class Words {
       'direct.via.googleGeminiUnconfigured': 'Gemini API key',
       'direct.via.openAiApi': 'ChatGPT (Codex) OAuth · device code · API key',
       'direct.via.anthropicApi': 'Anthropic API key',
+      'direct.via.claudeOAuth': 'Claude Code subscription (OAuth)',
       'direct.via.ollama': 'Local or private network Ollama server',
       'direct.via.homeServer': 'OpenAI-compatible server on your home network or VPN',
       'direct.via.custom': 'OpenAI-compatible HTTPS or local server',
@@ -320,8 +324,10 @@ class Words {
           'Server did not return an OpenAI-compatible model list. Check the URL or enter a model name manually.',
       'server.errorCheckFailed':
           'Could not check the server. Verify the address and network, or enter a model name manually.',
+      'direct.claude': 'Sign in with Claude Code',
       'direct.claudeNote':
-          'Direct Claude on this phone uses an Anthropic API key only. A Claude Code subscription is not an API key and cannot sign in directly here. Once paired and allowed on the PC, select your PC\'s Claude Code in Assistant (requires the PC; the active account stays there) or control PC tasks in Work.',
+          'This phone uses the public Claude Code OAuth client to sign in with your subscription. Anthropic’s policy on third-party use may limit access. If sign-in fails, use an Anthropic API key. Claude Code on your PC in Assistant and PC tasks in Work still use the account on your PC.',
+      'direct.claudeBlocked': 'Claude Code sign-in was blocked (HTTP 403). Use an Anthropic API key.',
       'direct.deviceRisk':
           'ChatGPT (Codex) sign-in uses the Codex CLI public client on this phone with no PC. OpenAI\'s terms may restrict it. Both browser sign-in and device code sign in to your ChatGPT subscription, not an API key.',
       'direct.deviceOn': 'I understand the risk: enable ChatGPT (Codex) sign-in',
@@ -439,6 +445,7 @@ class Words {
       'direct.via.googleGeminiUnconfigured': 'Gemini API キー',
       'direct.via.openAiApi': 'ChatGPT（Codex）OAuth · デバイスコード · APIキー',
       'direct.via.anthropicApi': 'Anthropic API キー',
+      'direct.via.claudeOAuth': 'Claude Code サブスクリプション（OAuth）',
       'direct.via.ollama': 'ローカル・プライベート網の Ollama サーバー',
       'direct.via.homeServer': '自宅ネットワーク・VPN の OpenAI 互換サーバー',
       'direct.via.custom': 'OpenAI互換の HTTPS・ローカルサーバー',
@@ -478,8 +485,10 @@ class Words {
       'server.errorNotFound': 'モデル一覧の経路（/models）が見つかりません。URL を確認するかモデル名を直接入力してください。',
       'server.errorFormat': 'サーバー応答が OpenAI 互換のモデル一覧形式ではありません。URL を確認するかモデル名を直接入力してください。',
       'server.errorCheckFailed': 'サーバーを確認できませんでした。アドレスとネットワークを確認するか、モデル名を直接入力してください。',
+      'direct.claude': 'Claude Code でログイン',
       'direct.claudeNote':
-          'この端末の Claude 直接接続は Anthropic API キーのみ対応しています。Claude Code サブスクリプションは API キーではなく、ここからは直接ログインできません。PC とペアリングして許可すると、アシスタントで PC の Claude Code を選択できるほか（PC が必要で、有効なアカウントは PC 側に残ります）、作業タブで PC タスクを操作できます。',
+          'この端末で Claude Code の公開 OAuth クライアントを使い、サブスクリプションでログインします。Anthropic の第三者利用ポリシーにより制限される場合があります。ログインできない場合は Anthropic API キーを使ってください。アシスタントで選ぶ PC の Claude Code と作業タブの PC タスクは、引き続き PC のアカウントを使います。',
+      'direct.claudeBlocked': 'Claude Code へのログインがブロックされました（HTTP 403）。Anthropic API キーを使ってください。',
       'direct.deviceRisk':
           'ChatGPT（Codex）ログインはPCなしでこの端末からCodex CLIの公開クライアントを使います。OpenAIの規約に反するおそれがあります。ブラウザログインもデバイスコードもAPIキーではなくChatGPTサブスクリプションでログインします。',
       'direct.deviceOn': 'リスクを理解してChatGPT（Codex）ログインをオンにする',
@@ -590,6 +599,7 @@ class Words {
       'direct.via.googleGeminiUnconfigured': 'Gemini API 密钥',
       'direct.via.openAiApi': 'ChatGPT（Codex）OAuth · 设备代码 · API 密钥',
       'direct.via.anthropicApi': 'Anthropic API 密钥',
+      'direct.via.claudeOAuth': 'Claude Code 订阅（OAuth）',
       'direct.via.ollama': '本地或私网 Ollama 服务器',
       'direct.via.homeServer': '家庭网络或 VPN 上的 OpenAI 兼容服务器',
       'direct.via.custom': '兼容 OpenAI 的 HTTPS 或本地服务器',
@@ -629,8 +639,10 @@ class Words {
       'server.errorNotFound': '未找到模型列表接口（/models）。请检查地址或手动输入模型名称。',
       'server.errorFormat': '服务器返回的内容不是兼容 OpenAI 的模型列表格式。请检查地址或手动输入模型名称。',
       'server.errorCheckFailed': '无法检查服务器。请核对地址和网络，或手动输入模型名称。',
+      'direct.claude': '用 Claude Code 登录',
       'direct.claudeNote':
-          '此手机上的 Claude 直连仅支持 Anthropic API 密钥。Claude Code 订阅不是 API 密钥，不能在此直接登录。与电脑配对并获批后，可在“助手”中选择电脑上的 Claude Code（需要连接电脑，当前账号留在电脑端），或在“工作”标签页控制电脑任务。',
+          '本机通过 Claude Code 的公开 OAuth 客户端登录你的订阅账号。Anthropic 的第三方使用政策可能会限制登录。若登录失败，请使用 Anthropic API 密钥。“助手”中选择的电脑版 Claude Code 和“工作”标签页中的电脑任务仍使用电脑上的账号。',
+      'direct.claudeBlocked': 'Claude Code 登录被阻止（HTTP 403）。请使用 Anthropic API 密钥。',
       'direct.deviceRisk':
           'ChatGPT（Codex）登录无需电脑，直接在本机使用 Codex CLI 公开客户端。这可能违反 OpenAI 条款。浏览器登录和设备代码都登录你的 ChatGPT 订阅，而不是 API 密钥。',
       'direct.deviceOn': '我了解风险，开启 ChatGPT（Codex）登录',
@@ -750,6 +762,7 @@ class Words {
       'direct.via.googleGeminiUnconfigured': 'Clave de API de Gemini',
       'direct.via.openAiApi': 'OAuth de ChatGPT (Codex) · código de dispositivo · clave de API',
       'direct.via.anthropicApi': 'Clave de API de Anthropic',
+      'direct.via.claudeOAuth': 'Suscripción a Claude Code (OAuth)',
       'direct.via.ollama': 'Servidor Ollama local o de red privada',
       'direct.via.homeServer': 'Servidor compatible con OpenAI en tu red doméstica o VPN',
       'direct.via.custom': 'Servidor HTTPS o local compatible con OpenAI',
@@ -803,8 +816,10 @@ class Words {
           'La respuesta no es una lista de modelos compatible con OpenAI. Revisa la URL o escribe el modelo manualmente.',
       'server.errorCheckFailed':
           'No se pudo comprobar el servidor. Verifica la dirección y la red, o escribe el modelo manualmente.',
+      'direct.claude': 'Iniciar sesión con Claude Code',
       'direct.claudeNote':
-          'La conexión directa de Claude en este teléfono solo usa una clave de API de Anthropic. Una suscripción de Claude Code no es una clave de API ni permite iniciar sesión directamente aquí. Al emparejar y permitir el teléfono en el PC, puedes elegir el Claude Code del PC en Asistente (requiere el PC y la cuenta activa permanece allí) o controlar las tareas del PC en Trabajo.',
+          'Este teléfono usa el cliente OAuth público de Claude Code para iniciar sesión con tu suscripción. La política de Anthropic sobre el uso por terceros puede limitar el acceso. Si falla, usa una clave de API de Anthropic. Claude Code del PC en Asistente y las tareas del PC en Trabajo siguen usando la cuenta del PC.',
+      'direct.claudeBlocked': 'Se bloqueó el acceso a Claude Code (HTTP 403). Usa una clave de API de Anthropic.',
       'direct.deviceRisk':
           'El acceso con ChatGPT (Codex) usa el cliente público de la CLI de Codex en este teléfono sin PC. Los términos de OpenAI pueden restringirlo. Tanto el acceso en navegador como el código de dispositivo inician sesión con tu suscripción de ChatGPT, no con una clave de API.',
       'direct.deviceOn': 'Entiendo el riesgo: activar acceso con ChatGPT (Codex)',
