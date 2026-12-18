@@ -106,13 +106,18 @@ phone out. The app never imports the PC's rotating tokens.
 - **Codex:** the ChatGPT browser and device-code options require explicit
   opt-in. Both use the ChatGPT session, not a second API key exchange.
   Only enter a device code you requested yourself, on the OpenAI page.
-- **Claude:** [Anthropic does not offer Claude.ai subscription login to
-  third-party apps](https://code.claude.com/docs/en/legal-and-compliance).
-  Use Claude Code in **Work** for an existing PC session.
+  Open the model control above the composer to see the account's choices.
+  ChatGPT uses the Codex catalog. An OpenAI API key uses the OpenAI API
+  catalog instead. Selecting a model does not send a chat message.
+- **Claude:** use an Anthropic API key on the phone. [Signing in with
+  Claude](https://platform.claude.com/docs/en/manage-claude/oauth-apps/sign-in-with-claude)
+  identifies a person, but does not authorize model calls. A [Claude Code
+  subscription](https://code.claude.com/docs/en/legal-and-compliance) does
+  not pay for calls made by this app. Use **Work** for a PC session.
 - **OpenRouter:** [browser sign-in](https://openrouter.ai/docs/use-cases/oauth-pkce)
-  can connect Claude or Gemini instead. This uses a separate OpenRouter
-  account and credits, not a Claude or Google subscription. The app does not
-  silently switch providers. Direct API keys remain an alternative.
+  is available only from the separate **OpenRouter** entry. Its account
+  and credits are independent of Claude and Google. Neither the Claude nor
+  the Gemini sign-in screen switches you to OpenRouter.
 
 ### Connect your own model server
 
