@@ -6111,6 +6111,10 @@ svg.wt-agent-dot {
 
 .wt-pending.is-failed .wt-pending-phase {
   color: var(--signal-halt);
+  flex-basis: 100%;
+  overflow: visible;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 /* A failed creation reads whole: the name, the reason wrapped under it, and the
@@ -6119,13 +6123,6 @@ svg.wt-agent-dot {
 .wt-pending.is-failed {
   flex-wrap: wrap;
   align-items: baseline;
-}
-
-.wt-pending.is-failed .wt-pending-phase {
-  flex-basis: 100%;
-  overflow: visible;
-  white-space: normal;
-  overflow-wrap: anywhere;
 }
 
 .wt-pending-retry {
@@ -6197,6 +6194,7 @@ svg.wt-agent-dot {
   height: 16px;
 }
 
+/* 이름 칸이 줄 때 힌트가 먼저 접힌다 — 제목은 남고 설명이 말줄임된다. */
 .prc-heading-copy {
   display: flex;
   min-width: 0;
@@ -6222,17 +6220,6 @@ svg.wt-agent-dot {
   flex: none;
   align-items: center;
   gap: var(--space-1);
-}
-
-/* 이름 칸이 줄 때 힌트가 먼저 접힌다 — 제목은 남고 설명이 말줄임된다. */
-.prc-heading-copy {
-  min-width: 0;
-}
-
-.prc-heading-copy > span {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 /* `.commit-draft`의 제 집(커밋 상자 모서리)에서는 absolute지만, 이 머리띠
@@ -7169,6 +7156,11 @@ svg.wt-agent-dot {
   text-align: left;
   white-space: nowrap;
   cursor: pointer;
+  /* Label left, chord right, with the gap between them the thing that keeps the
+   * two columns apart however long either gets. */
+  display: flex;
+  align-items: center;
+  gap: var(--space-4);
 }
 
 .sidebar-menu-item:not(:disabled):hover,
@@ -7215,14 +7207,6 @@ svg.wt-agent-dot {
   color: var(--ink-mist);
   opacity: 0.5;
   cursor: default;
-}
-
-/* Label left, chord right, with the gap between them the thing that keeps the
- * two columns apart however long either gets. */
-.sidebar-menu-item {
-  display: flex;
-  align-items: center;
-  gap: var(--space-4);
 }
 
 .sidebar-menu-label {
@@ -8817,6 +8801,14 @@ body.is-dragging-pane {
 
 .file-view-head {
   grid-row: 1;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: var(--space-2) var(--space-4);
+  border-bottom: var(--rule-width) solid var(--edge-rule);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  color: var(--ink-mist);
 }
 
 .file-find {
@@ -8828,17 +8820,6 @@ body.is-dragging-pane {
 .diff-body,
 .image-body {
   grid-row: 4;
-}
-
-.file-view-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: var(--space-2) var(--space-4);
-  border-bottom: var(--rule-width) solid var(--edge-rule);
-  font-family: var(--font-mono);
-  font-size: var(--text-xs);
-  color: var(--ink-mist);
 }
 
 /* ---------------------------------------------------------------- the diff
@@ -19320,6 +19301,7 @@ pre.md-block > .chat-code-deleted { color: var(--syntax-deleted); }
   display: inline-block;
   width: 2ch;
   content: "";
+  text-indent: 0;
 }
 
 .helper-tool-diff .diff-line--add .diff-text::before {
@@ -19337,10 +19319,6 @@ pre.md-block > .chat-code-deleted { color: var(--syntax-deleted); }
 .helper-tool-diff .diff-text {
   padding-left: 2ch;
   text-indent: -2ch;
-}
-
-.helper-tool-diff .diff-text::before {
-  text-indent: 0;
 }
 
 /* Inside the word mark, over the line's wash, the ground is brighter: the roles keep less of their
@@ -50898,6 +50876,9 @@ button.board-build-failure-part:focus-visible {
   border-radius: var(--device-radius-screen);
   background: var(--device-screen);
   box-shadow: inset 0 0 0 var(--rule-width) var(--device-screen-edge);
+  /* 첫 그림은 켜지듯 앉는다. 스켈레톤과 형제라서 할 수 있는 일이다 — 원본은
+   * 스피너와 그림이 서로 다른 return 가지라 둘 사이에 트랜지션이 설 자리가 없다. */
+  transition: opacity var(--motion-fast) var(--ease-enter);
 }
 .emulator-bezel.is-tablet .emulator-frame,
 .emulator-bezel.is-tablet .emulator-canvas {
@@ -50915,12 +50896,6 @@ button.board-build-failure-part:focus-visible {
   .emulator-skeleton {
     animation: none;
   }
-}
-/* 첫 그림은 켜지듯 앉는다. 스켈레톤과 형제라서 할 수 있는 일이다 — 원본은
- * 스피너와 그림이 서로 다른 return 가지라 둘 사이에 트랜지션이 설 자리가 없다. */
-.emulator-frame,
-.emulator-canvas {
-  transition: opacity var(--motion-fast) var(--ease-enter);
 }
 /* 판을 든 사람이 지금 키보드를 먹는다는 것을 기기의 실루엣으로 말한다 —
  * 브라우저 기본 아웃라인은 반경 54px짜리 껍데기에 각진 사각형으로 그려진다. */
@@ -57764,14 +57739,10 @@ button.jev-token:hover {
 }
 
 .jev-decision-when { grid-area: when; }
-.jev-decision-outcome { grid-area: outcome; }
+.jev-decision-outcome { grid-area: outcome; font-weight: var(--jev-weight-strong); }
 .jev-decision-marks { grid-area: marks; text-align: right; }
 .jev-decision-asked { grid-area: asked; }
 .jev-decision-answer { grid-area: answer; }
-
-.jev-decision-outcome {
-  font-weight: var(--jev-weight-strong);
-}
 
 .jev-decision[data-outcome]:not([data-outcome="answered"]) .jev-decision-outcome {
   color: var(--signal-halt);
@@ -61480,11 +61451,7 @@ button.jev-token:hover {
 .artifact-task-id,
 .artifact-task-landing {
   background: none;
-}
-
-/* 줄 안의 두 칩(번호, 반영)은 두 줄에 함께 든다 — 칩 높이는 줄의 토큰이고, 누르는 면의 28 px이 아니다. */
-.artifact-task-id,
-.artifact-task-landing {
+  /* 줄 안의 두 칩(번호, 반영)은 두 줄에 함께 든다 — 칩 높이는 줄의 토큰이고, 누르는 면의 28 px이 아니다. */
   height: var(--artifact-task-chip-height);
 }
 
