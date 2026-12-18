@@ -632,6 +632,13 @@ enum HistoryTail {
     Other,
 }
 
+/// Positions belong to the record that drew the row. A redraw can use
+/// a shorter history than Ctrl+T, omitting local commands and reasoning.
+struct LinkedCalls {
+    positions: Vec<usize>,
+    replay: Option<Arc<Vec<transcript::Entry>>>,
+}
+
 // Its booleans are separate facts about the session — work was done, the
 // usage is known, fast mode is on, thinking is one row — not states of one
 // machine.
@@ -802,8 +809,7 @@ struct Ui {
     /// 그런데 트랜스크립트가 가장 필요한 때가 바로 그때다. `/resume` 은
     /// 재생하면서 같은 자리들을 지나가므로 이어붙기도 저절로 맞는다.
     transcript_items: Arc<Vec<transcript::Entry>>,
-    /// Completed row links keep only positions in the bounded transcript.
-    tool_details: HashMap<String, Vec<usize>>,
+    tool_details: HashMap<String, LinkedCalls>,
     /// 스트리밍 중인 답변의 원문 — `done` 에서 한 항목으로 앉는다.
     transcript_answer: String,
     /// In-flight reasoning text accumulated for `Ctrl+T` even when `Turns` view hides it on scrollback.
@@ -3027,7 +3033,7 @@ impl Ui {
             if run_links_drawn() {
                 group.link_summary(&mut lines);
                 if let Some((id, positions)) = group.disclosure() {
-                    self.tool_details.insert(id.to_owned(), positions);
+                    self.tool_details.insert(id.to_owned(), LinkedCalls { positions, replay: None });
                 }
             }
             if self.history_tail == HistoryTail::Other {
@@ -3948,6 +3954,22 @@ impl Ui {
         ))));
     }
 
+    fn linked_tool_items(&self, id: &str) -> Option<Vec<transcript::Entry>> {
+        let live;
+        let (source, positions) = if let Some(row) = self.tool_details.get(id) {
+            (row.replay.as_ref().unwrap_or(&self.transcript_items), &row.positions)
+        } else {
+            let (key, positions) = self.tool_cell.as_ref()?.disclosure()?;
+            if key != id { return None; }
+            live = positions;
+            (&self.transcript_items, &live)
+        };
+        positions.iter().map(|&at| match source.get(at)? {
+            call @ transcript::Entry::Replay(ReplayItem::ToolCall { .. }) => Some(call.clone()),
+            _ => None,
+        }).collect()
+    }
+
     /// Alt+A's list opened straight on row `id`'s page, as Enter opens it
     /// (t-167212: the window's click on that row of the run list). Nothing
     /// moves when a box or another page is in front, or when the list no
@@ -3960,11 +3982,7 @@ impl Ui {
         }
         if self.overlay.is_some() { return; }
         if id.starts_with(super::tools::STEP_LINK_PREFIX) {
-            let live = self.tool_cell.as_ref().and_then(ToolGroup::disclosure);
-            let Some(positions) = self.tool_details.get(id).or_else(||
-                live.as_ref().filter(|(key, _)| *key == id).map(|(_, positions)| positions)
-            ) else { return };
-            let items = positions.iter().filter_map(|&at| self.transcript_items.get(at)).cloned().collect();
+            let Some(items) = self.linked_tool_items(id) else { return };
             let view = transcript::Transcript::tool_details(items, self.width(), id);
             self.set_overlay(ViewportOverlay::Transcript(view));
             return;
@@ -8043,6 +8061,11 @@ impl App {
         self.replay_history();
         if std::mem::take(&mut self.ui.redraw_takes_the_record) {
             return;
+        }
+        // Keep one shared replay for the links just drawn. The next redraw
+        // or session change drops it along with those links.
+        for row in self.ui.tool_details.values_mut() {
+            row.replay = Some(Arc::clone(&self.ui.transcript_items));
         }
         self.ui.transcript_items = record;
         self.ui.transcript_bytes = bytes;

@@ -7282,6 +7282,10 @@ async fn e2e_a_click_on_a_compact_command_group_opens_only_its_evidence() {
     let (mut run, mut client, session) =
         window_pane(&layout, service.base_url(), ROWS, &address, &[WINDOW_TERMINAL]).await;
     let (_frames, watcher) = watch_frames(&address, &session).await;
+    // This local command is in Ctrl+T, but not in the saved model turns.
+    let at = run.output_len();
+    run.send(b"/status\r").unwrap();
+    run.wait_for_after("Permissions", at, TEST_TIMEOUT);
     run.send(b"Run three checks\r").unwrap();
     run.wait_for_history_row("Commands finished.", TEST_TIMEOUT);
     let before = still_screen(&run, ROWS);
@@ -7308,6 +7312,18 @@ async fn e2e_a_click_on_a_compact_command_group_opens_only_its_evidence() {
     run.send(b"\x1b").unwrap();
     wait_for_rows(&mut run, ROWS, |rows| shows(rows, "Ran 3 commands") && !shows(rows, "Tool details"));
     assert_eq!(before, still_screen(&run, ROWS));
+    run.send(b"\x0f").unwrap();
+    run.wait_for_screen("full view · every step", usize::from(ROWS), TEST_TIMEOUT);
+    let at = run.output_len();
+    run.send(b"\x0f").unwrap();
+    run.wait_for_screen(TURNS_VIEW_SAID, usize::from(ROWS), TEST_TIMEOUT);
+    let redrawn = run_link_ids(&run.snapshot_output()[at..]);
+    let row = redrawn.last().expect("a redrawn command link");
+    client.call(OPEN_RUN, serde_json::json!({"id": session, "run": row})).await.unwrap();
+    let page = wait_for_rows(&mut run, ROWS, |rows| shows(rows, "Tool details"));
+    assert!(shows(&page, "echo check-2") && !shows(&page, "Run three checks"), "{page:#?}");
+    run.send(b"\x1b").unwrap();
+    wait_for_rows(&mut run, ROWS, |rows| shows(rows, "Ran 3 commands") && !shows(rows, "Tool details"));
     dump_capture(&run.snapshot_output(), "command-group-click");
     watcher.abort();
     let _ = run.finish();
