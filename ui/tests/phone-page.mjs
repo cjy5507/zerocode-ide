@@ -8655,7 +8655,7 @@ export async function testPhonePage(browser, ok) {
         await sheet.waitFor({ state: "detached" });
 
         ok("Email tab connects via preset, reads inbox/message, inserts draft without auto-sending, opens from Settings, and disconnects",
-          connectedText.includes("dev@example.com") &&
+          connectedText.includes(expectedGmail) &&
           readCalls.at(-1)?.body?.uid === "101" &&
           previewBody === "Project milestone completed." &&
           draftValue.includes("Weekly Update") && draftValue.includes("Project milestone completed.") &&
@@ -9093,6 +9093,26 @@ export async function testPhonePage(browser, ok) {
           });
           ok("all 5 locales define pc_workspaces, start_pc_task, and all voice.* keys",
             i18nMissing.length === 0, JSON.stringify(i18nMissing));
+
+          const neuralAndCuMissing = await phone.page.evaluate(() => {
+            const keys = [
+              "tool.name.phone_cu_targets", "tool.name.phone_cu_run", "tool.name.phone_cu_stop",
+              "voice.engine", "voice.engineSystem", "voice.engineNeural",
+              "voice.neuralHint", "voice.neuralEmpty",
+              "hub.mobileCuTitle", "hub.mobileCuActive",
+            ];
+            const langs = ["ko", "en", "ja", "zh", "es"];
+            const missing = [];
+            for (const lang of langs) {
+              for (const k of keys) {
+                const v = self.PHONE_I18N.CATALOG[lang]?.[k];
+                if (typeof v !== "string" || !v.trim()) missing.push(`${lang}:${k}`);
+              }
+            }
+            return missing;
+          });
+          ok("all 5 locales define phone_cu_* tools, voice engine switcher, and hub.mobileCu* keys",
+            neuralAndCuMissing.length === 0, JSON.stringify(neuralAndCuMissing));
         } finally { await phone.close(); }
       }
 
@@ -9158,6 +9178,10 @@ export async function testPhonePage(browser, ok) {
             { name: "Yuna", locale: "ko-KR" },
             { name: "Samantha", locale: "en-US" },
           ],
+          neuralVoices: [
+            { name: "ko-KR-SunHiNeural", locale: "ko-KR" },
+            { name: "en-US-AriaNeural", locale: "en-US" },
+          ],
           selected: { name: "Yuna", locale: "ko-KR", rate: 0.5, pitch: 1.0 },
         });
 
@@ -9211,10 +9235,13 @@ export async function testPhonePage(browser, ok) {
           rateReadoutInit === "1.00x" && pitchReadoutInit === "1.00" &&
           dialogOverflowDark === 0 && !pageOverflowDark && smallDark.length === 0 &&
           dialogOverflowLight === 0 && !pageOverflowLight && smallLight.length === 0 &&
+          save1?.engine === "system" &&
           save1?.name === "Samantha" && save1?.locale === "en-US" && save1?.rate === 0.5 && save1?.pitch === 1 &&
           !("preview" in (save1 ?? {})) &&
           rateReadoutAfter === "1.20x" &&
+          save2?.engine === "system" &&
           save2?.name === "Samantha" && save2?.locale === "en-US" && save2?.rate === 0.6 && save2?.pitch === 1 &&
+          previewSave?.engine === "system" &&
           previewSave?.name === "Samantha" && previewSave?.locale === "en-US" &&
           previewSave?.rate === 0.6 && previewSave?.pitch === 1 &&
           previewSave?.preview === await said(page, "voice.previewSample"),
@@ -9222,6 +9249,83 @@ export async function testPhonePage(browser, ok) {
             voiceReq1, optionValues, selectedInit, rateReadoutInit, pitchReadoutInit,
             dialogOverflowDark, pageOverflowDark, smallDark, dialogOverflowLight, pageOverflowLight, smallLight,
             save1, rateReadoutAfter, save2, previewSave,
+          }));
+
+        // Switch [data-voice-engine="neural"] -> swaps picker to neuralVoices, updates hint, saves & previews cleanly at 320px.
+        const sysBtn = sheet.locator('[data-voice-engine="system"]');
+        const neuralBtn = sheet.locator('[data-voice-engine="neural"]');
+        const tipEl = sheet.locator("[data-voice-tip]");
+        const initSysPressed = await sysBtn.getAttribute("aria-pressed");
+        const initNeuralPressed = await neuralBtn.getAttribute("aria-pressed");
+        const initTipText = (await tipEl.innerText()).trim();
+        const engineHeights = await sheet.evaluate(() => [...document.querySelectorAll("[data-voice-engine]")].map((el) => el.getBoundingClientRect().height));
+
+        await neuralBtn.click();
+        await page.waitForFunction(() => window.__sent.filter((m) => m.method === "DEVICE" && m.path === "setVoiceSettings").length === 4);
+        const neuralSwitchSave = (await deviceCalls(sent, "setVoiceSettings"))[3]?.body;
+        await answer("setVoiceSettings", 200, {});
+
+        const neuralSysPressed = await sysBtn.getAttribute("aria-pressed");
+        const neuralBtnPressed = await neuralBtn.getAttribute("aria-pressed");
+        const neuralOptionValues = await picker.locator("option").evaluateAll((els) => els.map((o) => [o.value, o.textContent]));
+        const neuralSelected = await picker.inputValue();
+        const neuralTipText = (await tipEl.innerText()).trim();
+
+        const neuralOverflowDark = await sheet.evaluate((el) => el.scrollWidth - el.clientWidth);
+        const neuralPageOverflowDark = await sideways(page);
+        const neuralSmallDark = await smallControls(page);
+        await page.emulateMedia({ colorScheme: "light" });
+        const neuralOverflowLight = await sheet.evaluate((el) => el.scrollWidth - el.clientWidth);
+        const neuralPageOverflowLight = await sideways(page);
+        const neuralSmallLight = await smallControls(page);
+        await page.emulateMedia({ colorScheme: "dark" });
+
+        await picker.selectOption("en-US-AriaNeural||en-US");
+        await page.waitForFunction(() => window.__sent.filter((m) => m.method === "DEVICE" && m.path === "setVoiceSettings").length === 5);
+        const neuralPickSave = (await deviceCalls(sent, "setVoiceSettings"))[4]?.body;
+        await answer("setVoiceSettings", 200, {});
+
+        await previewBtn.click();
+        await page.waitForFunction(() => window.__sent.filter((m) => m.method === "DEVICE" && m.path === "setVoiceSettings").length === 6);
+        const neuralPreviewSave = (await deviceCalls(sent, "setVoiceSettings"))[5]?.body;
+        await answer("setVoiceSettings", 200, {});
+
+        await sysBtn.click();
+        await page.waitForFunction(() => window.__sent.filter((m) => m.method === "DEVICE" && m.path === "setVoiceSettings").length === 7);
+        const backToSystemSave = (await deviceCalls(sent, "setVoiceSettings"))[6]?.body;
+        await answer("setVoiceSettings", 200, {});
+        const backTipText = (await tipEl.innerText()).trim();
+        const backSelected = await picker.inputValue();
+
+        ok("switching [data-voice-engine=\"neural\"] swaps picker to neuralVoices, updates hint, saves & previews at 320px with zero overflow",
+          initSysPressed === "true" && initNeuralPressed === "false" &&
+          initTipText === await said(page, "voice.iosTip") &&
+          engineHeights.length === 2 && engineHeights.every((h) => h >= 44) &&
+          neuralSysPressed === "false" && neuralBtnPressed === "true" &&
+          neuralOptionValues.length === 2 &&
+          neuralOptionValues[0][0] === "ko-KR-SunHiNeural||ko-KR" &&
+          neuralOptionValues[1][0] === "en-US-AriaNeural||en-US" &&
+          neuralSelected === "ko-KR-SunHiNeural||ko-KR" &&
+          neuralTipText === await said(page, "voice.neuralHint") &&
+          neuralSwitchSave?.engine === "neural" &&
+          neuralSwitchSave?.name === "ko-KR-SunHiNeural" && neuralSwitchSave?.locale === "ko-KR" &&
+          neuralSwitchSave?.rate === 0.6 && neuralSwitchSave?.pitch === 1 &&
+          neuralPickSave?.engine === "neural" &&
+          neuralPickSave?.name === "en-US-AriaNeural" && neuralPickSave?.locale === "en-US" &&
+          neuralPreviewSave?.engine === "neural" &&
+          neuralPreviewSave?.name === "en-US-AriaNeural" && neuralPreviewSave?.locale === "en-US" &&
+          neuralPreviewSave?.preview === await said(page, "voice.previewSample") &&
+          neuralOverflowDark === 0 && !neuralPageOverflowDark && neuralSmallDark.length === 0 &&
+          neuralOverflowLight === 0 && !neuralPageOverflowLight && neuralSmallLight.length === 0 &&
+          backToSystemSave?.engine === "system" && backToSystemSave?.name === "Samantha" &&
+          backTipText === await said(page, "voice.iosTip") && backSelected === "Samantha||en-US",
+          JSON.stringify({
+            initSysPressed, initNeuralPressed, initTipText, engineHeights,
+            neuralSysPressed, neuralBtnPressed, neuralOptionValues, neuralSelected, neuralTipText,
+            neuralSwitchSave, neuralPickSave, neuralPreviewSave,
+            neuralOverflowDark, neuralPageOverflowDark, neuralSmallDark,
+            neuralOverflowLight, neuralPageOverflowLight, neuralSmallLight,
+            backToSystemSave, backTipText, backSelected,
           }));
 
         await page.keyboard.press("Escape");
@@ -9264,6 +9368,12 @@ export async function testPhonePage(browser, ok) {
         await page.waitForFunction(() => window.__sent.filter((m) => m.method === "DEVICE" && m.path === "voiceSettings").length === 2);
         await answer("voiceSettings", 200, { voices: [], selected: { name: "", locale: "", rate: 0.5, pitch: 1.0 } });
         const emptyVisible = await sheet.locator("[data-voice-empty]").isVisible();
+        await sheet.locator('[data-voice-engine="neural"]').click();
+        await page.waitForFunction(() => window.__sent.filter((m) => m.method === "DEVICE" && m.path === "setVoiceSettings").length === 8);
+        const emptyNeuralSave = (await deviceCalls(sent, "setVoiceSettings"))[7]?.body;
+        await answer("setVoiceSettings", 200, {});
+        const neuralEmptyVisible = await sheet.locator("[data-voice-empty]").isVisible();
+        const neuralEmptyText = (await sheet.locator("[data-voice-empty]").innerText()).trim();
         const liveSheetOverflow = await sheet.evaluate((el) => el.scrollWidth - el.clientWidth);
         const refusedCount = await page.evaluate(() => window.__refused.length);
 
@@ -9271,12 +9381,113 @@ export async function testPhonePage(browser, ok) {
           gearVisibleListening && gearVisibleSpeaking &&
           !barOverflowDark && barSmallDark.length === 0 &&
           !barOverflowLight && barSmallLight.length === 0 &&
-          emptyVisible && liveSheetOverflow === 0 &&
+          emptyVisible && neuralEmptyVisible &&
+          neuralEmptyText === await said(page, "voice.neuralEmpty") &&
+          emptyNeuralSave?.engine === "neural" &&
+          liveSheetOverflow === 0 &&
           refusedCount === 0 && !phone.faults.length,
           JSON.stringify({
             gearVisibleListening, gearVisibleSpeaking,
             barOverflowDark, barSmallDark, barOverflowLight, barSmallLight,
-            emptyVisible, liveSheetOverflow, refusedCount, faults: phone.faults,
+            emptyVisible, neuralEmptyVisible, neuralEmptyText, emptyNeuralSave,
+            liveSheetOverflow, refusedCount, faults: phone.faults,
+          }));
+      } finally { await phone.close(); }
+    });
+
+    await scene(ok, "Built-in Paired PC Mobile CU status card in Hub MCP tab (pcAvailable true vs absent/false)", async () => {
+      const endpoint = "/api/assistant";
+      const baseDirect = {
+        direct: true,
+        providers: [{ id: "direct:claude", name: "Claude" }],
+        key: "cu-k1",
+        scope: "cu-s1",
+        agent: "direct:claude",
+        voice: null,
+        inCall: false,
+        hasCall: false,
+        automation: true,
+        tools: [],
+        memories: 0,
+        name: "",
+        nameMax: 32,
+        maxTextBytes: 16384,
+      };
+      const phone = await appPhone(browser, { bundle, viewport: { width: 320, height: 640 }, locale: "ko-KR", colorScheme: "dark" });
+      const { page, answer } = phone;
+      const sheet = page.locator("dialog.work-sheet[open]");
+      const cuCard = sheet.locator('[data-hub-mobile-cu="true"]');
+      try {
+        // 1. pcAvailable omitted -> card hidden in MCP tab.
+        await answer("/api/status", 200, { name: "desk", appProtocol: 1 });
+        await answer("/api/panes", 200, {
+          ...instructList(NOW, [running(12)], { canAnswer: true }),
+          workVersion: 2,
+          mobileAccess: true,
+          assistant: baseDirect,
+        });
+        await page.locator('.work-nav button[data-tab="assistant"]').click();
+        await answer(endpoint, 200, { ...baseDirect, page: quiet() });
+
+        await page.locator("[data-open-hub]").click();
+        await answer(endpoint, 200, { servers: [] });
+        const omittedCount = await cuCard.count();
+        await page.keyboard.press("Escape");
+        await sheet.waitFor({ state: "detached" });
+
+        // 2. pcAvailable: false -> card hidden in MCP tab.
+        await page.clock.runFor(5000);
+        await answer("/api/panes", 200, {
+          ...instructList(NOW + 5000, [running(12)], { canAnswer: true }),
+          workVersion: 2,
+          mobileAccess: true,
+          assistant: { ...baseDirect, pcAvailable: false },
+        });
+        await page.locator("[data-open-hub]").click();
+        await answer(endpoint, 200, { servers: [] });
+        const falseCount = await cuCard.count();
+        await page.keyboard.press("Escape");
+        await sheet.waitFor({ state: "detached" });
+
+        // 3. pcAvailable: true -> card appears at top of MCP tab with title, green connected pill, description, zero buttons, 320px fit.
+        await page.clock.runFor(5000);
+        await answer("/api/panes", 200, {
+          ...instructList(NOW + 10_000, [running(12)], { canAnswer: true }),
+          workVersion: 2,
+          mobileAccess: true,
+          assistant: { ...baseDirect, pcAvailable: true },
+        });
+        await page.locator("[data-open-hub]").click();
+        await answer(endpoint, 200, { servers: [] });
+        const trueVisible = await cuCard.isVisible();
+        const cardDetails = await cuCard.evaluate((el) => ({
+          isFirst: el.parentElement?.firstElementChild === el,
+          hasCardClass: el.classList.contains("work-hub-card"),
+          title: el.querySelector(".work-hub-card-head strong")?.textContent?.trim() ?? "",
+          pill: el.querySelector('[data-hub-status="connected"]')?.textContent?.trim() ?? "",
+          desc: el.querySelector("p.work-sub")?.textContent?.trim() ?? "",
+          buttons: el.querySelectorAll("button").length,
+        }));
+        const overflowDark = await sheet.evaluate((el) => el.scrollWidth - el.clientWidth);
+        const pageOverflowDark = await sideways(page);
+        await page.emulateMedia({ colorScheme: "light" });
+        const overflowLight = await sheet.evaluate((el) => el.scrollWidth - el.clientWidth);
+        const pageOverflowLight = await sideways(page);
+        await page.emulateMedia({ colorScheme: "dark" });
+
+        ok("[data-hub-mobile-cu] appears at top of MCP tab when pcAvailable is true and stays hidden when absent or false",
+          omittedCount === 0 && falseCount === 0 && trueVisible &&
+          cardDetails.isFirst && cardDetails.hasCardClass && cardDetails.buttons === 0 &&
+          cardDetails.title === await said(page, "hub.mobileCuTitle") &&
+          cardDetails.pill === await said(page, "settings.connected") &&
+          cardDetails.desc === await said(page, "hub.mobileCuActive") &&
+          overflowDark === 0 && !pageOverflowDark &&
+          overflowLight === 0 && !pageOverflowLight &&
+          !phone.faults.length,
+          JSON.stringify({
+            omittedCount, falseCount, trueVisible, cardDetails,
+            overflowDark, pageOverflowDark, overflowLight, pageOverflowLight,
+            faults: phone.faults,
           }));
       } finally { await phone.close(); }
     });

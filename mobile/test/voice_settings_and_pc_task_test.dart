@@ -150,7 +150,7 @@ void main() {
       final reply = await device.run(DeviceAction.voiceSettings, {});
       expect(reply.status, 200);
       final value = reply.value as Map<String, dynamic>;
-      expect(value['selected'], {'name': null, 'locale': null, 'rate': 0.5, 'pitch': 1.0});
+      expect(value['selected'], {'engine': 'system', 'name': null, 'locale': null, 'rate': 0.5, 'pitch': 1.0});
 
       final voices = (value['voices'] as List).cast<Map<String, String>>();
       expect(voices, hasLength(48));
@@ -199,9 +199,10 @@ void main() {
       });
       expect(res.status, 200);
       expect(res.value, {
-        'selected': {'name': 'Yuna (Enhanced)', 'locale': 'ko-KR', 'rate': 0.75, 'pitch': 0.7},
+        'selected': {'engine': 'system', 'name': 'Yuna (Enhanced)', 'locale': 'ko-KR', 'rate': 0.75, 'pitch': 0.7},
       });
       expect(jsonDecode(vault.data['zeroide.mobile.voice.v1']!), {
+        'engine': 'system',
         'name': 'Yuna (Enhanced)',
         'locale': 'ko-KR',
         'rate': 0.75,
@@ -239,7 +240,7 @@ void main() {
       });
       expect(concurrentSet.status, 200);
       expect(concurrentSet.value, {
-        'selected': {'name': 'Yuna (Enhanced)', 'locale': 'ko-KR', 'rate': 0.25, 'pitch': 1.4},
+        'selected': {'engine': 'system', 'name': 'Yuna (Enhanced)', 'locale': 'ko-KR', 'rate': 0.25, 'pitch': 1.4},
       });
       expect(ttsCalls.any((c) => c.$1 == 'stop'), isTrue);
       expect(ttsCalls.any((c) => c.$1 == 'speak' && c.$2 == 'Interrupt'), isTrue);
@@ -254,6 +255,7 @@ void main() {
       final reloaded = await device2.run(DeviceAction.voiceSettings, {});
       expect(reloaded.status, 200);
       expect((reloaded.value as Map)['selected'], {
+        'engine': 'system',
         'name': 'Yuna (Enhanced)',
         'locale': 'ko-KR',
         'rate': 0.25,
@@ -276,7 +278,7 @@ void main() {
     tearDown(() => provider.close());
 
     test('hidden when pcAvailable == false, offered when wired, and start_pc_task never sets allowAlways', () async {
-      expect(assistantTools, hasLength(48));
+      expect(assistantTools, hasLength(51));
       expect(toolByWire('pc_workspaces')?.tier, 1);
       expect(toolByWire('start_pc_task')?.tier, 2);
       expect(toolByWire('start_pc_task')?.confirm, isTrue);

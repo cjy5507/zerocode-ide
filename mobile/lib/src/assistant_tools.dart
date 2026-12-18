@@ -197,6 +197,19 @@ abstract class ToolRuntime {
     String? subpath,
     String? createFolder,
   }) => throw const ToolUnavailableError();
+
+  /// Lists approved mobile Computer-Use device targets and ready agent panes on the paired ZeroCode PC.
+  Future<String> phoneCuTargets() => throw const ToolUnavailableError();
+
+  /// Drives apps on an approved phone through the paired ZeroCode PC's mobile Computer-Use driver.
+  Future<String> phoneCuRun({
+    required String instruction,
+    String? target,
+    String? pane,
+  }) => throw const ToolUnavailableError();
+
+  /// Immediately stops active mobile Computer-Use screen control on the paired ZeroCode PC.
+  Future<String> phoneCuStop() => throw const ToolUnavailableError();
 }
 
 typedef ToolRun = Future<ToolOutput> Function(Map<String, dynamic> args, ToolRuntime rt, ToolCard? card);
@@ -1098,6 +1111,57 @@ Future<ToolOutput> _startPcTask(Map<String, dynamic> args, ToolRuntime rt, ToolC
   ),
 );
 
+final _cuLineBreakOrControl = RegExp(r'[\u0000-\u001f\u007f-\u009f\u2028\u2029]+');
+final _cuHiddenChars = RegExp(
+  r'[\u00ad\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u206f\ufeff\ufff9-\ufffb]',
+);
+final _cuSpaces = RegExp(r'\s+');
+
+/// Strips line breaks, control characters, and hidden/bidi markers from a
+/// mobile Computer-Use instruction into a clean single line for `instruction.rs`.
+String cleanSingleLineCuInstruction(String raw) {
+  final cleaned = raw
+      .replaceAll(_cuHiddenChars, '')
+      .replaceAll(_cuLineBreakOrControl, ' ')
+      .replaceAll(_cuSpaces, ' ')
+      .trim();
+  if (cleaned.isEmpty) {
+    throw const ToolInputError('instruction must contain printable text.');
+  }
+  if (cleaned.startsWith('/') || cleaned.startsWith('!')) {
+    throw const ToolInputError('instruction must not start with "/" or "!".');
+  }
+  return cleaned.length <= 1000 ? cleaned : cleaned.substring(0, 1000).trimRight();
+}
+
+Future<ToolOutput> _phoneCuTargets(Map<String, dynamic> _, ToolRuntime rt, ToolCard? _) async =>
+    say(await rt.phoneCuTargets());
+
+Future<ToolCard> _phoneCuRunCard(Map<String, dynamic> args, ToolRuntime _) async {
+  final cleanInstruction = cleanSingleLineCuInstruction(args['instruction'] as String);
+  final target = (args['target'] as String?)?.trim();
+  final pane = (args['pane'] as String?)?.trim();
+  final parts = <String>[
+    (target != null && target.isNotEmpty) ? target : 'Approved phone',
+    if (pane != null && pane.isNotEmpty) pane,
+  ];
+  return ToolCard(parts.join(' · '), detail: cleanInstruction);
+}
+
+Future<ToolOutput> _phoneCuRun(Map<String, dynamic> args, ToolRuntime rt, ToolCard? _) async {
+  final cleanInstruction = cleanSingleLineCuInstruction(args['instruction'] as String);
+  return say(
+    await rt.phoneCuRun(
+      instruction: cleanInstruction,
+      target: args['target'] as String?,
+      pane: args['pane'] as String?,
+    ),
+  );
+}
+
+Future<ToolOutput> _phoneCuStop(Map<String, dynamic> _, ToolRuntime rt, ToolCard? _) async =>
+    say(await rt.phoneCuStop());
+
 /* ---- the table --------------------------------------------------------------
  * One row per tool. A new tool is one row here and its label in the page's
  * five languages (ui/phone/phone-i18n.js `tool.name.<wire>`); the schemas, the
@@ -1696,5 +1760,54 @@ final assistantTools = <ToolSpec>[
     ],
     prepare: _startPcTaskCard,
     run: _startPcTask,
+  ),
+  const ToolSpec(
+    wire: 'phone_cu_targets',
+    group: ToolGroup.comms,
+    tier: 1,
+    checkAvailable: _pc,
+    description:
+        'Lists real mobile devices approved for direct screen control (Computer Use) on the paired ZeroCode PC and ready agent panes.',
+    params: [],
+    run: _phoneCuTargets,
+  ),
+  const ToolSpec(
+    wire: 'phone_cu_run',
+    group: ToolGroup.comms,
+    tier: 2,
+    confirm: true,
+    checkAvailable: _pc,
+    description:
+        "Directly operates other apps on this phone (tapping, typing, scrolling, reading screens like delivery or messaging apps) through the paired ZeroCode PC's approved mobile Computer-Use driver. Payment and order buttons remain blocked by ZeroCode's guard.",
+    params: [
+      ToolParam(
+        'instruction',
+        'Single-line instruction to perform directly inside apps on the phone (e.g. open Baemin, search chicken, sort by nearest and report top 3).',
+        maxLength: 1000,
+      ),
+      ToolParam(
+        'target',
+        'Optional phone-... device id from phone_cu_targets.',
+        maxLength: 64,
+        required: false,
+      ),
+      ToolParam(
+        'pane',
+        'Optional resting PC pane id from phone_cu_targets.',
+        maxLength: 64,
+        required: false,
+      ),
+    ],
+    prepare: _phoneCuRunCard,
+    run: _phoneCuRun,
+  ),
+  const ToolSpec(
+    wire: 'phone_cu_stop',
+    group: ToolGroup.comms,
+    tier: 1,
+    checkAvailable: _pc,
+    description: 'Immediately stops any active mobile Computer-Use screen control run on the paired ZeroCode PC.',
+    params: [],
+    run: _phoneCuStop,
   ),
 ];

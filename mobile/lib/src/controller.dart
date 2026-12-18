@@ -5,10 +5,12 @@ import 'dart:math';
 import 'package:flutter/foundation.dart';
 
 import '../connection.dart' show PhoneException;
-import 'assistant_tools.dart' show ToolInputError, ToolUnavailableError, parsePcSubpath, validatePcFolderName;
+import 'assistant_tools.dart'
+    show ToolInputError, ToolUnavailableError, cleanSingleLineCuInstruction, parsePcSubpath, validatePcFolderName;
 import 'bridge.dart';
 import 'direct_assistant.dart';
 import 'paired_assistant.dart';
+import 'proactive_alerts.dart' show AssistantNative;
 import 'protocol.dart';
 import 'store.dart';
 
@@ -196,6 +198,7 @@ class AppController extends ChangeNotifier {
     DirectAssistantService? direct,
     Duration delegatePollInterval = const Duration(milliseconds: 800),
     Duration delegateTimeout = const Duration(seconds: 60),
+    @visibleForTesting AssistantNative? native,
   }) : _store = store,
        _readInvite = readInvite,
        _openLink = openLink,
@@ -203,7 +206,8 @@ class AppController extends ChangeNotifier {
        _random = random ?? Random.secure(),
        _direct = direct,
        _delegatePollInterval = delegatePollInterval,
-       _delegateTimeout = delegateTimeout {
+       _delegateTimeout = delegateTimeout,
+       _native = native ?? const AssistantNative() {
     // The model's phone tools run on the page's own phone actions: one at a
     // time with the page's, and a dial only to the number a pick returned.
     direct?.device = (action, body) =>
@@ -222,6 +226,7 @@ class AppController extends ChangeNotifier {
   final DirectAssistantService? _direct;
   final Duration _delegatePollInterval;
   final Duration _delegateTimeout;
+  final AssistantNative _native;
   late final PairedAssistantRouter _pairedAssistant = PairedAssistantRouter(random: _random);
 
   /// The phone's own assistant, when this build has one.
@@ -347,6 +352,7 @@ class AppController extends ChangeNotifier {
     if (_phase is! Start || _direct == null) return;
     _direct.setPcDelegator(null);
     _direct.setPcTaskHandlers(workspaces: null, startTask: null);
+    _direct.setPcCuHandlers(targets: null, run: null, stop: null);
     // There is nothing to choose when the phone has exactly one login.
     final providers = _direct.credentials.keys;
     if (providers.length == 1 && _direct.agent == null) _direct.select(providers.single.id);
@@ -514,6 +520,7 @@ class AppController extends ChangeNotifier {
     _pairedAssistant.clear();
     _direct?.setPcDelegator(null);
     _direct?.setPcTaskHandlers(workspaces: null, startTask: null);
+    _direct?.setPcCuHandlers(targets: null, run: null, stop: null);
     if (wasBlocking != _pairedAssistant.blocksDirectTools(_direct)) _refreshPageOpen();
   }
 
@@ -635,6 +642,21 @@ class AppController extends ChangeNotifier {
         board: value,
         direct: direct,
       );
+      if (compatible) {
+        direct.setPcCuHandlers(
+          targets: () => _phoneCuTargets(session, bridgeId),
+          run: ({required instruction, target, pane}) => _phoneCuRun(
+            session,
+            bridgeId,
+            instruction: instruction,
+            target: target,
+            pane: pane,
+          ),
+          stop: () => _phoneCuStop(session, bridgeId),
+        );
+      } else {
+        direct.setPcCuHandlers(targets: null, run: null, stop: null);
+      }
       if (compatible && (_pairedAssistant.hasPcProviders || value['canStart'] == true)) {
         if (_pairedAssistant.hasPcProviders) {
           direct.setPcDelegator((agent, task) => _delegateToPc(session, bridgeId, agent, task));
@@ -677,6 +699,7 @@ class AppController extends ChangeNotifier {
     _pairedAssistant.clear();
     direct.setPcDelegator(null);
     direct.setPcTaskHandlers(workspaces: null, startTask: null);
+    direct.setPcCuHandlers(targets: null, run: null, stop: null);
     if (wasBlocking != _pairedAssistant.blocksDirectTools(direct)) _refreshPageOpen();
     return (
       status: 200,
@@ -1198,12 +1221,200 @@ class AppController extends ChangeNotifier {
     return jsonEncode({'started': true, 'pane': pane, 'folder': label, 'agent': agentId});
   }
 
+  Future<Reply> _sendPcCall(
+    int session,
+    int bridgeId,
+    String method,
+    String path,
+    Map<String, dynamic>? body, {
+    bool allowDuringRecheck = false,
+  }) async {
+    final canSend = allowDuringRecheck
+        ? (_isLiveBridge(session, bridgeId) && _compatible == true)
+        : _canUsePcAssistant(session, bridgeId);
+    if (!canSend) return (status: 0, value: null);
+    Reply reply;
+    try {
+      reply = await _sendFor(session, method, path, body);
+    } catch (error) {
+      _outcome(session, error);
+      return (status: 0, value: null);
+    }
+    if (!_isSession(session)) return (status: 0, value: null);
+    if (reply.status == 401) {
+      unawaited(_lost(session));
+      return (status: 0, value: null);
+    }
+    if (reply.status == 0) return reply;
+    _outcome(session, null);
+    return reply;
+  }
+
+  static (List<Map<String, String>>, List<({String id, String name, String agent, String instructKey})>)
+  _parseCuBoard(Map board) {
+    final rawTargets = board['cuTargets'] is List ? board['cuTargets'] as List : const [];
+    final targets = <Map<String, String>>[];
+    for (final item in rawTargets) {
+      if (item is Map && item['id'] is String) {
+        final id = (item['id'] as String).trim();
+        if (id.isEmpty || id == 'pc') continue;
+        final rawLabel = item['label'];
+        final label = rawLabel is String && rawLabel.trim().isNotEmpty ? rawLabel.trim() : id;
+        targets.add({'id': id, 'label': label});
+      }
+    }
+
+    final rawPanes = board['panes'] is List ? board['panes'] as List : const [];
+    final panes = <({String id, String name, String agent, String instructKey})>[];
+    for (final item in rawPanes) {
+      if (item is Map && item['id'] is String && item['instructKey'] is String) {
+        final id = (item['id'] as String).trim();
+        final key = (item['instructKey'] as String).trim();
+        if (id.isEmpty || key.isEmpty) continue;
+        final rawName = item['name'];
+        final rawAgent = item['agent'];
+        final name = rawName is String && rawName.trim().isNotEmpty ? rawName.trim() : id;
+        final agent = rawAgent is String && rawAgent.trim().isNotEmpty ? rawAgent.trim() : 'agent';
+        panes.add((id: id, name: name, agent: agent, instructKey: key));
+      }
+    }
+    return (targets, panes);
+  }
+
+  Exception _cuFailure(Reply reply, String prefix) {
+    final error = reply.value is Map ? (reply.value as Map)['error'] : null;
+    final code = error is String && error.isNotEmpty ? error : null;
+    if (reply.status == 0) {
+      return ToolUnavailableError('$prefix: lost connection to the paired PC.');
+    }
+    if (reply.status == 403) {
+      final detail = code == null ? '' : ' ($code)';
+      return ToolUnavailableError('$prefix: PC Computer-Use permission is required$detail.');
+    }
+    final detail = code != null ? ' ($code)' : ' (status ${reply.status})';
+    return ToolUnavailableError('$prefix$detail.');
+  }
+
+  Future<String> _phoneCuTargets(int session, int bridgeId) async {
+    if (!_canUsePcAssistant(session, bridgeId)) {
+      throw const ToolUnavailableError('Paired PC is not connected.');
+    }
+    final reply = await _sendPcCall(session, bridgeId, 'GET', '/api/panes', null);
+    if (reply.status != 200 || reply.value is! Map) {
+      throw _cuFailure(reply, 'Could not list paired PC Computer-Use targets');
+    }
+    final (cuTargets, readyRows) = _parseCuBoard(reply.value as Map);
+    final readyPanes = <Map<String, String>>[
+      for (final row in readyRows) {'id': row.id, 'name': row.name, 'agent': row.agent},
+    ];
+    return jsonEncode({'targets': cuTargets, 'panes': readyPanes});
+  }
+
+  Future<String> _phoneCuRun(
+    int session,
+    int bridgeId, {
+    required String instruction,
+    String? target,
+    String? pane,
+  }) async {
+    final cleanLine = cleanSingleLineCuInstruction(instruction);
+    if (!_canUsePcAssistant(session, bridgeId)) {
+      throw const ToolUnavailableError('Paired PC is not connected.');
+    }
+
+    final boardReply = await _sendPcCall(session, bridgeId, 'GET', '/api/panes', null);
+    if (boardReply.status != 200 || boardReply.value is! Map) {
+      throw _cuFailure(boardReply, 'Could not read paired PC state before Computer Use');
+    }
+    final (cuTargets, readyRows) = _parseCuBoard(boardReply.value as Map);
+    if (cuTargets.isEmpty) {
+      throw const ToolUnavailableError(
+        'No real phone is approved for Computer Use on the paired PC yet. '
+        'Enable real-device driving on ZeroCode PC first.',
+      );
+    }
+
+    final requestedTarget = target?.trim();
+    Map<String, String>? matchedTarget;
+    if (requestedTarget != null && requestedTarget.isNotEmpty) {
+      matchedTarget = cuTargets.where((t) => t['id'] == requestedTarget).firstOrNull;
+      if (matchedTarget == null) {
+        throw ToolInputError('Mobile target "$requestedTarget" is not approved for Computer Use on the paired PC.');
+      }
+    } else {
+      matchedTarget = cuTargets.first;
+    }
+
+    if (readyRows.isEmpty) {
+      throw const ToolUnavailableError(
+        'No resting PC agent pane is ready right now. Open or finish a pane in ZeroCode PC first.',
+      );
+    }
+
+    final requestedPane = pane?.trim();
+    ({String id, String name, String agent, String instructKey})? matchedPane;
+    if (requestedPane != null && requestedPane.isNotEmpty) {
+      matchedPane =
+          readyRows.where((r) => r.id == requestedPane).firstOrNull ??
+          readyRows.where((r) => r.name.toLowerCase() == requestedPane.toLowerCase()).firstOrNull;
+      if (matchedPane == null) {
+        throw ToolUnavailableError('PC agent pane "$requestedPane" is not resting or ready right now.');
+      }
+    } else {
+      matchedPane = readyRows.first;
+    }
+
+    final targetId = matchedTarget['id']!;
+    final targetLabel = matchedTarget['label'] ?? targetId;
+    final paneId = matchedPane.id;
+    final instructReply = await _sendPcCall(session, bridgeId, 'POST', '/api/cu/instruct', {
+      'pane': paneId,
+      'instructKey': matchedPane.instructKey,
+      'target': targetId,
+      'text': cleanLine,
+      'requestId': _requestId(),
+    });
+    if (instructReply.status != 200) {
+      throw _cuFailure(instructReply, 'Could not start mobile Computer Use on the paired PC');
+    }
+
+    unawaited(_native.showStatusBanner('ZeroIDE Mobile CU', cleanLine));
+    if (_isLiveBridge(session, bridgeId)) {
+      _bridge?.refresh();
+    }
+    return jsonEncode({
+      'started': true,
+      'target': targetId,
+      'pane': paneId,
+      'label': targetLabel,
+    });
+  }
+
+  Future<String> _phoneCuStop(int session, int bridgeId) async {
+    if (!_isLiveBridge(session, bridgeId) || _compatible != true) {
+      throw const ToolUnavailableError('Paired PC is not connected.');
+    }
+    final stopReply = await _sendPcCall(
+      session,
+      bridgeId,
+      'POST',
+      '/api/cu/stop',
+      const <String, dynamic>{},
+      allowDuringRecheck: true,
+    );
+    if (stopReply.status != 200) {
+      throw _cuFailure(stopReply, 'Could not stop mobile Computer Use on the paired PC');
+    }
+    return jsonEncode({'stopped': true});
+  }
+
   void _clearBoard() {
     _boardRead++;
     _lastBoard = null;
     _pairedAssistant.clear();
     _direct?.setPcDelegator(null);
     _direct?.setPcTaskHandlers(workspaces: null, startTask: null);
+    _direct?.setPcCuHandlers(targets: null, run: null, stop: null);
     _direct?.select(null);
   }
 

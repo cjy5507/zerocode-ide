@@ -144,6 +144,8 @@ final class SignInAnchor: NSObject, ASWebAuthenticationPresentationContextProvid
 /// refusal is a plain value, never a thrown error.
 final class AssistantNative {
   private static let prefix = "zeroide.alert."
+  private static let statusBannerId = "zeroide.status.banner"
+  private static let maxAudioBytes = 2 * 1024 * 1024
   private static let maxCacheEntries = 2_000
   private static let maxCacheSeconds: TimeInterval = 0.5
   private static let permissionOrder = [
@@ -160,6 +162,9 @@ final class AssistantNative {
     label: "dev.zerocode.mobile.jsSandbox", qos: .utility, attributes: .concurrent)
   private var isRequestingPermissions = false
   private var locationRequester: LocationPermissionRequester?
+  private var audioPlayer: AVAudioPlayer?
+  private var audioPlayerResult: FlutterResult?
+  private var audioPlayerDelegate: AudioPlayerDelegate?
 
   func handle(_ method: String, _ args: [String: Any], result: @escaping FlutterResult) {
     switch method {
@@ -190,6 +195,9 @@ final class AssistantNative {
       }
       result(nil)
     case "executeJs": executeJs(args, result: result)
+    case "playAudio": playAudio(args, result: result)
+    case "stopAudio": stopAudio(result: result)
+    case "showStatusBanner": showStatusBanner(args, result: result)
     default: result(FlutterMethodNotImplemented)
     }
   }
@@ -1030,6 +1038,137 @@ final class AssistantNative {
         replyOnce(false, output, nil, unhandledError ?? "JavaScript execution failed.")
       }
     }
+  }
+
+  private func stopActiveAudioPlayer(resolvedValue: Bool) {
+    let pending = audioPlayerResult
+    let player = audioPlayer
+    audioPlayerResult = nil
+    audioPlayer = nil
+    audioPlayerDelegate = nil
+    player?.delegate = nil
+    player?.stop()
+    if let pending {
+      if Thread.isMainThread {
+        pending(resolvedValue)
+      } else {
+        DispatchQueue.main.async { pending(resolvedValue) }
+      }
+    }
+  }
+
+  private func playAudio(_ args: [String: Any], result: @escaping FlutterResult) {
+    let work = { [weak self] in
+      guard let self else { return result(false) }
+      guard
+        let typed = args["bytes"] as? FlutterStandardTypedData,
+        !typed.data.isEmpty,
+        typed.data.count <= Self.maxAudioBytes
+      else {
+        return result(false)
+      }
+      self.stopActiveAudioPlayer(resolvedValue: false)
+      let session = AVAudioSession.sharedInstance()
+      try? session.setCategory(
+        .playAndRecord,
+        mode: .spokenAudio,
+        options: [.defaultToSpeaker, .allowBluetooth, .allowBluetoothA2DP]
+      )
+      try? session.setActive(true)
+
+      do {
+        let player = try AVAudioPlayer(data: typed.data)
+        let delegate = AudioPlayerDelegate { [weak self] finishedPlayer, ok in
+          DispatchQueue.main.async {
+            guard let self, self.audioPlayer === finishedPlayer else { return }
+            let pending = self.audioPlayerResult
+            self.audioPlayerResult = nil
+            self.audioPlayer = nil
+            self.audioPlayerDelegate = nil
+            finishedPlayer.delegate = nil
+            pending?(ok)
+          }
+        }
+        self.audioPlayer = player
+        self.audioPlayerDelegate = delegate
+        self.audioPlayerResult = result
+        player.delegate = delegate
+        player.prepareToPlay()
+        if !player.play() {
+          self.audioPlayerResult = nil
+          self.audioPlayer = nil
+          self.audioPlayerDelegate = nil
+          player.delegate = nil
+          result(false)
+        }
+      } catch {
+        result(false)
+      }
+    }
+    if Thread.isMainThread {
+      work()
+    } else {
+      DispatchQueue.main.async(execute: work)
+    }
+  }
+
+  private func stopAudio(result: @escaping FlutterResult) {
+    let work = { [weak self] in
+      self?.stopActiveAudioPlayer(resolvedValue: false)
+      result(true)
+    }
+    if Thread.isMainThread {
+      work()
+    } else {
+      DispatchQueue.main.async(execute: work)
+    }
+  }
+
+  private func showStatusBanner(_ args: [String: Any], result: @escaping FlutterResult) {
+    guard
+      let rawTitle = args["title"] as? String,
+      let rawBody = args["body"] as? String
+    else {
+      return result(false)
+    }
+    let title = String(rawTitle.trimmingCharacters(in: .whitespacesAndNewlines).prefix(80))
+    let body = String(rawBody.trimmingCharacters(in: .whitespacesAndNewlines).prefix(200))
+    guard !title.isEmpty || !body.isEmpty else {
+      return result(true)
+    }
+    let center = UNUserNotificationCenter.current()
+    center.getNotificationSettings { settings in
+      let status = settings.authorizationStatus
+      if status == .authorized || status == .provisional || status == .ephemeral {
+        let content = UNMutableNotificationContent()
+        content.title = title
+        content.body = body
+        content.sound = nil
+        let request = UNNotificationRequest(
+          identifier: Self.statusBannerId,
+          content: content,
+          trigger: nil
+        )
+        center.add(request, withCompletionHandler: nil)
+      }
+      DispatchQueue.main.async { result(true) }
+    }
+  }
+}
+
+private final class AudioPlayerDelegate: NSObject, AVAudioPlayerDelegate {
+  private let onDone: (AVAudioPlayer, Bool) -> Void
+
+  init(onDone: @escaping (AVAudioPlayer, Bool) -> Void) {
+    self.onDone = onDone
+  }
+
+  func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
+    onDone(player, flag)
+  }
+
+  func audioPlayerDecodeErrorDidOccur(_ player: AVAudioPlayer, error: Error?) {
+    onDone(player, false)
   }
 }
 

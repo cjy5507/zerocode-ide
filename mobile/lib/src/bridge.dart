@@ -270,7 +270,11 @@ class PhoneBridge {
 
   static bool _isVoiceSettingsBody(Object? body) {
     if (body is! Map<String, dynamic>) return false;
-    if (!body.keys.every(const {'name', 'locale', 'rate', 'pitch', 'preview'}.contains)) return false;
+    if (!body.keys.every(const {'engine', 'name', 'locale', 'rate', 'pitch', 'preview'}.contains)) return false;
+    if (body.containsKey('engine')) {
+      final v = body['engine'];
+      if (v != 'system' && v != 'neural') return false;
+    }
     if (body.containsKey('name')) {
       final v = body['name'];
       if (v != null && (v is! String || v.length > 120 || _control.hasMatch(v))) return false;

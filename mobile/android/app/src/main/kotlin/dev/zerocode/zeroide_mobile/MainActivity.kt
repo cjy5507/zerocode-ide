@@ -1,6 +1,8 @@
 package dev.zerocode.zeroide_mobile
 
 import android.Manifest
+import android.app.Notification
+import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.content.ActivityNotFoundException
 import android.content.ClipboardManager
@@ -11,6 +13,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
+import android.media.MediaPlayer
 import android.net.Uri
 import android.os.BatteryManager
 import android.os.Build
@@ -52,6 +55,9 @@ class MainActivity : FlutterActivity() {
     /** The app left for the browser while a sign-in waits. */
     private var signInLeft = false
     private var pendingPermissionResult: MethodChannel.Result? = null
+    private var activeMediaPlayer: MediaPlayer? = null
+    private var activeAudioFile: File? = null
+    private var activeAudioResult: MethodChannel.Result? = null
     private val mainHandler = Handler(Looper.getMainLooper())
     private val activityId = nextActivityId.incrementAndGet()
 
@@ -166,6 +172,13 @@ class MainActivity : FlutterActivity() {
                         result.success(null)
                     }
                     "executeJs" -> executeJs(call.arguments, result)
+                    "playAudio" -> playAudio(call.argument<ByteArray>("bytes"), result)
+                    "stopAudio" -> stopAudio(result)
+                    "showStatusBanner" -> showStatusBanner(
+                        call.argument<String>("title"),
+                        call.argument<String>("body"),
+                        result,
+                    )
                     "scheduleAlert" -> result.success("refused")
                     "listReminders" -> result.success(null)
                     "createReminder" -> result.success(false)
@@ -875,14 +888,155 @@ class MainActivity : FlutterActivity() {
         signIn?.error("CANCELED", null, null)
         signIn = null
         pendingPermissionResult = null
+        stopActiveAudio(false)
         if (isFinishing) {
             sharedInputStore.discardIfOwner(activityId)
         }
         super.onDestroy()
     }
 
+    private fun stopActiveAudio(replyValue: Boolean) {
+        val pending = activeAudioResult
+        val player = activeMediaPlayer
+        val file = activeAudioFile
+        activeAudioResult = null
+        activeMediaPlayer = null
+        activeAudioFile = null
+        if (player != null) {
+            try {
+                player.setOnCompletionListener(null)
+                player.setOnErrorListener(null)
+                if (player.isPlaying) {
+                    player.stop()
+                }
+            } catch (_: Throwable) {
+            }
+            try {
+                player.release()
+            } catch (_: Throwable) {
+            }
+        }
+        if (file != null) {
+            try {
+                file.delete()
+            } catch (_: Throwable) {
+            }
+        }
+        if (pending != null) {
+            try {
+                pending.success(replyValue)
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    private fun playAudio(bytes: ByteArray?, result: MethodChannel.Result) {
+        val work = Runnable {
+            if (bytes == null || bytes.isEmpty() || bytes.size > MAX_AUDIO_BYTES) {
+                result.success(false)
+                return@Runnable
+            }
+            stopActiveAudio(false)
+            var tempFile: File? = null
+            try {
+                val created = File.createTempFile("zeroide_tts_", ".mp3", cacheDir)
+                tempFile = created
+                created.writeBytes(bytes)
+                val player = MediaPlayer()
+                activeMediaPlayer = player
+                activeAudioFile = created
+                activeAudioResult = result
+                player.setOnCompletionListener {
+                    if (Looper.myLooper() == Looper.getMainLooper()) {
+                        if (activeMediaPlayer === player) stopActiveAudio(true)
+                    } else {
+                        mainHandler.post {
+                            if (activeMediaPlayer === player) stopActiveAudio(true)
+                        }
+                    }
+                }
+                player.setOnErrorListener { _, _, _ ->
+                    if (Looper.myLooper() == Looper.getMainLooper()) {
+                        if (activeMediaPlayer === player) stopActiveAudio(false)
+                    } else {
+                        mainHandler.post {
+                            if (activeMediaPlayer === player) stopActiveAudio(false)
+                        }
+                    }
+                    true
+                }
+                player.setDataSource(created.absolutePath)
+                player.prepare()
+                player.start()
+            } catch (_: Throwable) {
+                if (activeAudioResult === result || activeMediaPlayer != null) {
+                    stopActiveAudio(false)
+                } else {
+                    try {
+                        tempFile?.delete()
+                    } catch (_: Throwable) {
+                    }
+                    result.success(false)
+                }
+            }
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            work.run()
+        } else {
+            mainHandler.post(work)
+        }
+    }
+
+    private fun stopAudio(result: MethodChannel.Result) {
+        val work = Runnable {
+            stopActiveAudio(false)
+            result.success(true)
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            work.run()
+        } else {
+            mainHandler.post(work)
+        }
+    }
+
+    private fun showStatusBanner(rawTitle: String?, rawBody: String?, result: MethodChannel.Result) {
+        val title = rawTitle?.trim()?.take(80) ?: ""
+        val body = rawBody?.trim()?.take(200) ?: ""
+        if ((title.isNotEmpty() || body.isNotEmpty()) &&
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+            notificationsStatus() == "granted"
+        ) {
+            try {
+                val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager?
+                if (nm != null && nm.areNotificationsEnabled()) {
+                    val channel = NotificationChannel(
+                        STATUS_BANNER_CHANNEL_ID,
+                        "ZeroIDE Status",
+                        NotificationManager.IMPORTANCE_LOW,
+                    ).apply {
+                        setSound(null, null)
+                        enableVibration(false)
+                    }
+                    nm.createNotificationChannel(channel)
+                    val notification = Notification.Builder(this, STATUS_BANNER_CHANNEL_ID)
+                        .setSmallIcon(android.R.drawable.ic_dialog_info)
+                        .setContentTitle(title)
+                        .setContentText(body)
+                        .setAutoCancel(true)
+                        .build()
+                    nm.notify(STATUS_BANNER_NOTIFICATION_ID, notification)
+                }
+            } catch (_: Throwable) {
+            }
+        }
+        result.success(true)
+    }
+
     companion object {
         const val OAUTH_SCHEME = "dev.zerocode.mobile"
+        private const val STATUS_BANNER_CHANNEL_ID = "zeroide_status_banner"
+        private const val STATUS_BANNER_NOTIFICATION_ID = 19602
+        private const val MAX_AUDIO_BYTES = 2 * 1024 * 1024
         private const val PERM_PREFS_NAME = "zeroide_perm_asked"
         private const val PERM_REQUEST_CODE = 19601
         private val ANDROID_PERMISSION_IDS = listOf(

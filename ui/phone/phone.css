@@ -2208,12 +2208,50 @@ body.work-mode:has(:is(.work-detail, .work-private, .work-settings)) .phone-mach
   color: var(--ink-mist);
   font: var(--type-label-12);
 }
+.work-hub-status-connected {
+  color: var(--signal-ready-ink);
+  background: var(--diff-add-surface);
+  border-color: color-mix(in srgb, var(--signal-ready-ink) 35%, transparent);
+  font-weight: 600;
+  white-space: nowrap;
+}
 .work-choice[data-voice-settings-open="true"] .work-body .work-sub { margin: 0; }
 .work-voice-sheet {
   display: flex;
   flex-direction: column;
   gap: var(--space-3);
   min-width: 0;
+}
+.work-voice-engines {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-1);
+  padding: var(--space-1);
+  border: var(--work-keyline);
+  border-radius: var(--radius);
+  background: var(--work-track);
+  min-width: 0;
+}
+.work-voice-engine {
+  min-width: 0;
+  min-height: var(--work-hit);
+  padding: var(--space-1) var(--space-2);
+  border: 0;
+  border-radius: calc(var(--radius) - var(--space-1));
+  background: transparent;
+  color: var(--ink-mist);
+  font: var(--type-label-13);
+  font-weight: 600;
+  line-height: 1.25;
+  text-align: center;
+  transition: background var(--motion-fast) var(--ease-standard),
+    color var(--motion-fast) var(--ease-standard),
+    box-shadow var(--motion-fast) var(--ease-standard);
+}
+.work-voice-engine[aria-pressed="true"] {
+  background: var(--surface-deck);
+  color: var(--ink-chalk);
+  box-shadow: var(--shadow-border);
 }
 .work-voice-field {
   display: flex;

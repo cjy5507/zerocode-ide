@@ -244,6 +244,30 @@ class AssistantNative {
       'error': error,
     };
   }
+
+  /// Plays one synthesized MP3 buffer (up to 2 MB) natively, returning true
+  /// when playback finishes normally and false on interruption, cancellation,
+  /// or decode error.
+  Future<bool> playAudio(Uint8List bytes) async {
+    if (bytes.isEmpty || bytes.length > 2 * 1024 * 1024) return false;
+    return await _call<bool>('playAudio', {'bytes': bytes}) ?? false;
+  }
+
+  /// Immediately stops any active native MP3 playback.
+  Future<void> stopAudio() async {
+    await _call<bool>('stopAudio');
+  }
+
+  /// Displays a silent status banner notification (`<= 80` title chars,
+  /// `<= 200` body chars) when notifications are authorized.
+  Future<void> showStatusBanner(String title, String body) async {
+    final cleanTitle = title.replaceAll(RegExp(r'[\u0000-\u001f\u007f]'), ' ').trim();
+    final cleanBody = body.replaceAll(RegExp(r'[\u0000-\u001f\u007f]'), ' ').trim();
+    if (cleanTitle.isEmpty && cleanBody.isEmpty) return;
+    final boundedTitle = cleanTitle.length <= 80 ? cleanTitle : cleanTitle.substring(0, 80);
+    final boundedBody = cleanBody.length <= 200 ? cleanBody : cleanBody.substring(0, 200);
+    await _call<bool>('showStatusBanner', {'title': boundedTitle, 'body': boundedBody});
+  }
 }
 
 /// The phone's own services a tool reaches beside the page's actions.

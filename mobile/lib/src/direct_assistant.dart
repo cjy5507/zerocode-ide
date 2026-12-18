@@ -1074,6 +1074,19 @@ typedef PcTaskStarter = Future<String> Function({
   String? createFolder,
 });
 
+/// Lists approved mobile Computer-Use targets and ready agent panes on the paired ZeroCode PC.
+typedef PcCuTargetsReader = Future<String> Function();
+
+/// Runs one mobile Computer-Use instruction on an approved phone through the paired ZeroCode PC.
+typedef PcCuRunner = Future<String> Function({
+  required String instruction,
+  String? target,
+  String? pane,
+});
+
+/// Immediately stops active mobile Computer-Use on the paired ZeroCode PC.
+typedef PcCuStopper = Future<String> Function();
+
 /// The phone's own assistant, spoken to through the page's `/api/assistant`
 /// protocol exactly as the PC's is: `select`, `send` with a single-use key,
 /// and `read` pages of the conversation. A direct binding adds `waitMs` to a
@@ -1160,6 +1173,9 @@ class DirectAssistantService extends ChangeNotifier {
   PcDelegator? _pcDelegator;
   PcWorkspacesReader? _pcWorkspaces;
   PcTaskStarter? _pcTaskStarter;
+  PcCuTargetsReader? _pcCuTargets;
+  PcCuRunner? _pcCuRunner;
+  PcCuStopper? _pcCuStopper;
   bool _voiceTurn = false;
   String _memorySummary = '';
   String _skillIndex = '';
@@ -1271,26 +1287,43 @@ class DirectAssistantService extends ChangeNotifier {
     return out;
   }
 
+  bool get _hasPcCapability =>
+      _pcDelegator != null ||
+      _pcWorkspaces != null ||
+      _pcTaskStarter != null ||
+      _pcCuTargets != null ||
+      _pcCuRunner != null ||
+      _pcCuStopper != null;
+
   /// Wires or clears the paired PC agent delegator (`delegate_to_pc`).
   void setPcDelegator(PcDelegator? delegator) {
-    final had = _pcDelegator != null || _pcWorkspaces != null || _pcTaskStarter != null;
+    final had = _hasPcCapability;
     _pcDelegator = delegator;
     if (delegator == null) {
       _sessionAllowedMcp.remove('delegate_to_pc');
     }
-    final has = _pcDelegator != null || _pcWorkspaces != null || _pcTaskStarter != null;
-    if (had != has) {
+    if (had != _hasPcCapability) {
       notifyListeners();
     }
   }
 
   /// Wires or clears the paired PC workspace catalog and coding task starter (`pc_workspaces`, `start_pc_task`).
   void setPcTaskHandlers({PcWorkspacesReader? workspaces, PcTaskStarter? startTask}) {
-    final had = _pcDelegator != null || _pcWorkspaces != null || _pcTaskStarter != null;
+    final had = _hasPcCapability;
     _pcWorkspaces = workspaces;
     _pcTaskStarter = startTask;
-    final has = _pcDelegator != null || _pcWorkspaces != null || _pcTaskStarter != null;
-    if (had != has) {
+    if (had != _hasPcCapability) {
+      notifyListeners();
+    }
+  }
+
+  /// Wires or clears the paired PC mobile Computer-Use handlers (`phone_cu_targets`, `phone_cu_run`, `phone_cu_stop`).
+  void setPcCuHandlers({PcCuTargetsReader? targets, PcCuRunner? run, PcCuStopper? stop}) {
+    final had = _hasPcCapability;
+    _pcCuTargets = targets;
+    _pcCuRunner = run;
+    _pcCuStopper = stop;
+    if (had != _hasPcCapability) {
       notifyListeners();
     }
   }
@@ -1309,7 +1342,7 @@ class DirectAssistantService extends ChangeNotifier {
     enabled: _book.tools,
     automation: _book.automation,
     mcpTools: _mcpToolSpecs(),
-    pcAvailable: _pcDelegator != null || _pcWorkspaces != null || _pcTaskStarter != null,
+    pcAvailable: _hasPcCapability,
   );
 
   Future<void> load() async {
@@ -1696,6 +1729,7 @@ class DirectAssistantService extends ChangeNotifier {
       'mcpCount': enabledMcpCount,
       'mcpToolCount': activeMcpToolCount,
       'imapEmail': _imapConfig?.email,
+      'pcAvailable': session.pcAvailable,
     };
   }
 
@@ -1951,7 +1985,8 @@ class DirectAssistantService extends ChangeNotifier {
   String _frozenSystem() {
     final now = _clock();
     final name = _book.name;
-    final offered = {for (final spec in tools.offered()) spec.wire};
+    final session = tools;
+    final offered = {for (final spec in session.offered()) spec.wire};
     return [
       "You are the person's assistant inside ZeroIDE Mobile, on their phone. Answer in the language they write in.",
       if (name.isNotEmpty) 'The person named you "$name"; use that name when you introduce yourself.',
@@ -1965,6 +2000,7 @@ class DirectAssistantService extends ChangeNotifier {
       if (offered.containsAll(const {'contact_pick', 'phone_dial'}))
         'To phone someone, first call contact_pick so the person chooses the contact, then phone_dial with the number '
             'it returned; the person confirms on screen.',
+      if (session.pcAvailable) _phoneCuSystemHint,
       if (_memorySummary.isNotEmpty)
         'Saved personal notes about the person (frozen at session start):\n$_memorySummary',
       if (_skillIndex.isNotEmpty)
@@ -1973,6 +2009,11 @@ class DirectAssistantService extends ChangeNotifier {
           '(UTC offset ${now.timeZoneOffset.inMinutes} minutes).',
     ].join(' ');
   }
+
+  static const _phoneCuSystemHint =
+      'When the person asks to operate or look inside another app on the phone (such as delivery, shopping, or messaging apps), '
+      'you can call phone_cu_targets and phone_cu_run to drive the phone through the paired ZeroCode PC after confirmation, '
+      'and phone_cu_stop to stop it.';
 
   static const _storageSystemHint =
       'When asked about phone storage, caches, or junk, call device_storage even if earlier messages said access was off; '
@@ -2003,7 +2044,8 @@ class DirectAssistantService extends ChangeNotifier {
           frozen.contains('You can use the phone through tools') ||
           frozen.contains('contact_pick') ||
           frozen.contains('device_storage') ||
-          frozen.contains('app_open');
+          frozen.contains('app_open') ||
+          frozen.contains('phone_cu_run');
       return staleToolHint
           ? '$frozen Phone access is currently off on this phone; no phone tools are available in this request.'
           : frozen;
@@ -2012,6 +2054,10 @@ class DirectAssistantService extends ChangeNotifier {
     final offersStorage = offered.any((spec) => spec.wire == 'device_storage');
     if (offersStorage && !frozen.contains('device_storage')) {
       hints.add(_storageSystemHint);
+    }
+    final offersPhoneCu = offered.any((spec) => spec.wire == 'phone_cu_run');
+    if (offersPhoneCu && !frozen.contains('phone_cu_run')) {
+      hints.add(_phoneCuSystemHint);
     }
     final offersAppOpen = offered.any((spec) => spec.wire == 'app_open');
     if (offersAppOpen && _appAccessRefusal() == null) {
@@ -3439,5 +3485,39 @@ class _Runtime implements ToolRuntime {
       throw const ToolUnavailableError('Starting tasks on the paired PC is currently unavailable.');
     }
     return starter(root: root, agent: agent, prompt: prompt, subpath: subpath, createFolder: createFolder);
+  }
+
+  @override
+  Future<String> phoneCuTargets() async {
+    if (!allowed) throw const ToolUnavailableError();
+    final reader = _service._pcCuTargets;
+    if (reader == null) {
+      throw const ToolUnavailableError('Paired PC mobile Computer Use is currently unavailable.');
+    }
+    return reader();
+  }
+
+  @override
+  Future<String> phoneCuRun({
+    required String instruction,
+    String? target,
+    String? pane,
+  }) async {
+    if (!allowed) throw const ToolUnavailableError();
+    final runner = _service._pcCuRunner;
+    if (runner == null) {
+      throw const ToolUnavailableError('Paired PC mobile Computer Use is currently unavailable.');
+    }
+    return runner(instruction: instruction, target: target, pane: pane);
+  }
+
+  @override
+  Future<String> phoneCuStop() async {
+    if (!allowed) throw const ToolUnavailableError();
+    final stopper = _service._pcCuStopper;
+    if (stopper == null) {
+      throw const ToolUnavailableError('Paired PC mobile Computer Use is currently unavailable.');
+    }
+    return stopper();
   }
 }

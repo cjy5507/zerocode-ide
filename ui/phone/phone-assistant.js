@@ -1867,6 +1867,16 @@ self.phoneAssistant = function phoneAssistant(context) {
     function renderMcpTab() {
       if (!mcpLoaded && !mcpLoading) void loadMcp();
       const nodes = [];
+      if (binding?.pcAvailable === true) {
+        const statusPill = node("span", "work-tier work-hub-status-connected", t("settings.connected"));
+        statusPill.dataset.hubStatus = "connected";
+        const head = node("div", "work-hub-card-head",
+          node("strong", "", t("hub.mobileCuTitle")), statusPill);
+        const desc = node("p", "work-sub", t("hub.mobileCuActive"));
+        const cuCard = node("section", "work-hub-card", head, desc);
+        cuCard.dataset.hubMobileCu = "true";
+        nodes.push(cuCard);
+      }
       if (mcpLoading) nodes.push(node("p", "work-sub", t("apps.loading")));
       if (mcpError) {
         const err = node("p", "work-sub", mcpError);
@@ -3223,6 +3233,33 @@ self.phoneAssistant = function phoneAssistant(context) {
     };
     const formatRate = (rate) => `${(rate / 0.5).toFixed(2)}x`;
     const formatPitch = (pitch) => pitch.toFixed(2);
+    const normalizeVoices = (raw) => Array.isArray(raw)
+      ? raw.filter((v) => v && typeof v.name === "string" && v.name)
+      : [];
+    const voiceOptionText = (v) => {
+      const loc = typeof v.locale === "string" ? v.locale : "";
+      const label = typeof v.label === "string" && v.label.trim() ? v.label.trim() : v.name;
+      return loc && !label.endsWith(`(${loc})`) ? `${label} (${loc})` : label;
+    };
+
+    let currentEngine = "system";
+    let systemVoices = [];
+    let neuralVoices = [];
+    const remembered = {
+      system: { name: "", locale: "" },
+      neural: { name: "", locale: "" },
+    };
+
+    const engineLabel = node("span", "work-voice-label", t("voice.engine"));
+    const systemEngineBtn = button("work-voice-engine", t("voice.engineSystem"), () => switchEngine("system"));
+    systemEngineBtn.dataset.voiceEngine = "system";
+    systemEngineBtn.setAttribute("aria-pressed", "true");
+    const neuralEngineBtn = button("work-voice-engine", t("voice.engineNeural"), () => switchEngine("neural"));
+    neuralEngineBtn.dataset.voiceEngine = "neural";
+    neuralEngineBtn.setAttribute("aria-pressed", "false");
+    const engineGroup = node("div", "work-voice-engines", systemEngineBtn, neuralEngineBtn);
+    engineGroup.setAttribute("role", "group");
+    engineGroup.setAttribute("aria-label", t("voice.engine"));
 
     const pickerId = "work-voice-picker";
     const pickerLabel = node("label", "work-voice-label", t("voice.settingsShort"));
@@ -3270,6 +3307,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     const currentPayload = () => {
       const { name, locale } = parseVoiceValue(pickerSelect.value);
       return {
+        engine: currentEngine,
         name,
         locale,
         rate: clamp(rateInput.value, 0.25, 0.75, 0.5),
@@ -3287,8 +3325,10 @@ self.phoneAssistant = function phoneAssistant(context) {
     previewBtn.dataset.voicePreview = "true";
 
     const tip = node("p", "work-sub work-voice-tip", t("voice.iosTip"));
+    tip.dataset.voiceTip = "true";
 
     body.append(
+      node("div", "work-voice-field", engineLabel, engineGroup),
       node("div", "work-voice-field", pickerLabel, pickerSelect, emptyNote),
       node("div", "work-voice-field",
         node("div", "work-line work-voice-row", rateLabel, rateOut), rateInput),
@@ -3303,10 +3343,43 @@ self.phoneAssistant = function phoneAssistant(context) {
       dialog.open && !dialog.classList.contains("work-leaving") && body.isConnected);
 
     const setControlsDisabled = (disabled) => {
+      systemEngineBtn.disabled = disabled;
+      neuralEngineBtn.disabled = disabled;
       pickerSelect.disabled = disabled;
       rateInput.disabled = disabled;
       pitchInput.disabled = disabled;
       previewBtn.disabled = disabled;
+    };
+
+    const applyEngine = (engine, preferred = null) => {
+      currentEngine = engine === "neural" ? "neural" : "system";
+      systemEngineBtn.setAttribute("aria-pressed", String(currentEngine === "system"));
+      neuralEngineBtn.setAttribute("aria-pressed", String(currentEngine === "neural"));
+      const isNeural = currentEngine === "neural";
+      const list = isNeural ? neuralVoices : systemVoices;
+      const opts = (!isNeural || list.length === 0) ? [new Option(t("voice.defaultVoice"), "")] : [];
+      for (const v of list) {
+        const loc = typeof v.locale === "string" ? v.locale : "";
+        opts.push(new Option(voiceOptionText(v), `${v.name}||${loc}`));
+      }
+      pickerSelect.replaceChildren(...opts);
+      const wantName = typeof preferred?.name === "string" ? preferred.name : "";
+      const wantLocale = typeof preferred?.locale === "string" ? preferred.locale : "";
+      const match = wantName
+        ? list.find((v) => v.name === wantName && (!wantLocale || v.locale === wantLocale))
+        : null;
+      if (match) {
+        pickerSelect.value = `${match.name}||${typeof match.locale === "string" ? match.locale : ""}`;
+      } else if (isNeural && list.length > 0) {
+        const first = list[0];
+        pickerSelect.value = `${first.name}||${typeof first.locale === "string" ? first.locale : ""}`;
+      } else {
+        pickerSelect.value = "";
+      }
+      remembered[currentEngine] = parseVoiceValue(pickerSelect.value);
+      emptyNote.textContent = t(isNeural ? "voice.neuralEmpty" : "voice.empty");
+      emptyNote.hidden = list.length > 0;
+      tip.textContent = t(isNeural ? "voice.neuralHint" : "voice.iosTip");
     };
 
     const saveSettings = () => {
@@ -3314,13 +3387,25 @@ self.phoneAssistant = function phoneAssistant(context) {
       void device("setVoiceSettings", currentPayload());
     };
 
+    function switchEngine(nextEngine) {
+      if (!isLive()) return;
+      const normalized = nextEngine === "neural" ? "neural" : "system";
+      if (normalized === currentEngine) return;
+      remembered[currentEngine] = parseVoiceValue(pickerSelect.value);
+      applyEngine(normalized, remembered[normalized]);
+      saveSettings();
+    }
+
     rateInput.addEventListener("input", () => {
       rateOut.textContent = formatRate(clamp(rateInput.value, 0.25, 0.75, 0.5));
     });
     pitchInput.addEventListener("input", () => {
       pitchOut.textContent = formatPitch(clamp(pitchInput.value, 0.70, 1.40, 1.0));
     });
-    pickerSelect.addEventListener("change", saveSettings);
+    pickerSelect.addEventListener("change", () => {
+      remembered[currentEngine] = parseVoiceValue(pickerSelect.value);
+      saveSettings();
+    });
     rateInput.addEventListener("change", saveSettings);
     pitchInput.addEventListener("change", saveSettings);
 
@@ -3337,32 +3422,22 @@ self.phoneAssistant = function phoneAssistant(context) {
       const { status, value } = await device("voiceSettings", {});
       if (!isLive()) return;
       setControlsDisabled(false);
-      const voices = status === 200 && Array.isArray(value?.voices)
-        ? value.voices.filter((v) => v && typeof v.name === "string" && v.name)
-        : [];
+      systemVoices = status === 200 ? normalizeVoices(value?.voices) : [];
+      neuralVoices = status === 200 ? normalizeVoices(value?.neuralVoices) : [];
       const selected = status === 200 && value?.selected && typeof value.selected === "object"
         ? value.selected
         : null;
-      const opts = [new Option(t("voice.defaultVoice"), "")];
-      for (const v of voices) {
-        const loc = typeof v.locale === "string" ? v.locale : "";
-        const text = loc ? `${v.name} (${loc})` : v.name;
-        opts.push(new Option(text, `${v.name}||${loc}`));
-      }
-      pickerSelect.replaceChildren(...opts);
-      const selName = typeof selected?.name === "string" ? selected.name : "";
-      const selLocale = typeof selected?.locale === "string" ? selected.locale : "";
-      const match = selName
-        ? voices.find((v) => v.name === selName && (!selLocale || v.locale === selLocale))
-        : null;
-      pickerSelect.value = match ? `${match.name}||${typeof match.locale === "string" ? match.locale : ""}` : "";
+      const initialEngine = selected?.engine === "neural" ? "neural" : "system";
+      applyEngine(initialEngine, {
+        name: typeof selected?.name === "string" ? selected.name : "",
+        locale: typeof selected?.locale === "string" ? selected.locale : "",
+      });
       const rate = clamp(selected?.rate, 0.25, 0.75, 0.5);
       const pitch = clamp(selected?.pitch, 0.70, 1.40, 1.0);
       rateInput.value = String(rate);
       rateOut.textContent = formatRate(rate);
       pitchInput.value = String(pitch);
       pitchOut.textContent = formatPitch(pitch);
-      emptyNote.hidden = voices.length > 0;
     })();
   }
 
