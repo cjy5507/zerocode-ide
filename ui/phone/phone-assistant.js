@@ -16,6 +16,17 @@ self.phoneAssistant = function phoneAssistant(context) {
   const SENTENCE = /[.!?](?=\s)|[。？！\n]/g;
   const endpoint = "/api/assistant";
   const CALL_REFRESH_MS = 5000; // OpenClaw batches final utterances at this cadence.
+  const APP_IDS = Object.freeze([
+    "baemin", "coupangeats", "kakaot", "nmap", "kakaomap", "applemaps",
+    "kakaotalk", "shortcuts", "youtube", "spotify",
+    "gmail", "googlemaps", "whatsapp", "telegram", "instagram", "naver", "netflix",
+  ]);
+  const SHORTCUT_MAX = 100;
+  const GMAIL_PREVIEW_BYTES = 8000;
+  // Matches DirectAssistantService._send and phone.js CONTROL.
+  const FORBIDDEN_CTRL = /[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]/gu;
+  const HAS_CTRL = /[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]/u;
+  const BASE64_PATTERN = /^[A-Za-z0-9+/]+={0,2}$/;
   const attachments = {
     today: ["assistant.today", "calendar", today],
     addEvent: ["assistant.addEvent", "edit", addEvent],
@@ -87,11 +98,22 @@ self.phoneAssistant = function phoneAssistant(context) {
   let storageNode = null;
   let storageSeq = 0;
   let syncSheetStorage = null;
+  let appSeq = 0;
+  let appSheet = null;
   let standalone = false;
   let title = null;
   // The undo bar on screen goes with its timer and its sheet's listener.
   let dismissToast = null;
   const chosen = () => binding?.providers?.find((agent) => agent.id === binding.agent);
+  const appPlatform = () => device && binding?.direct && chosen() && binding.key &&
+    (binding.appAccess === "ios" || binding.appAccess === "android") ? binding.appAccess : "";
+  const gmailState = () => {
+    const state = binding?.gmail;
+    return state === "connected" || state === "off" || state === "unconfigured" ? state : "";
+  };
+  const appIdsFor = (platform) => platform === "android"
+    ? APP_IDS.filter((id) => id !== "shortcuts")
+    : APP_IDS;
   // The name is the phone's: a reply with no name for it (a PC's null) keeps it.
   const named = (value) => typeof value?.name === "string" ? value.name : binding?.name;
   // The phone's own assistant answers with the PC out of reach.
@@ -140,6 +162,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     if (picking && !leaving) return;
     generation++;
     storageSeq++;
+    appSeq++;
     reading = false;
     checking = "";
     pending = choosing = false;
@@ -152,6 +175,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     visible = false;
     storageNode = null;
     syncSheetStorage = null;
+    appSheet = null;
     root = log = sticky = note = caption = editor = send = mic = talk = callView = optionsPill = accessBanner = title = attachment = null;
   }
 
@@ -170,6 +194,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     storage = null;
     storageNode = null;
     syncSheetStorage = null;
+    appSheet = null;
     waiting = false;
     dismiss();
   }
@@ -199,12 +224,18 @@ self.phoneAssistant = function phoneAssistant(context) {
       const moved = next.key !== binding?.key;
       const refreshPicker = !chosen() && JSON.stringify(next.providers) !== JSON.stringify(binding?.providers);
       const accessChanged = next.automation !== binding?.automation;
+      const appChanged = next.appAccess !== binding?.appAccess || next.gmail !== binding?.gmail ||
+        next.direct !== binding?.direct;
       const hadStorage = canShowStorage();
       binding = next;
       const hasStorage = canShowStorage();
       if (!hasStorage) clearStorage(true);
       else if (moved) storageSeq++;
-      if (hadStorage !== hasStorage || moved) syncSheetStorage?.(moved);
+      if (hadStorage !== hasStorage || moved || appChanged) syncSheetStorage?.(moved);
+      if (moved || accessChanged || appChanged) {
+        appSeq++;
+        appSheet?.sync({ moved, accessChanged, appChanged });
+      }
       if (visible && refreshPicker) render();
       if (visible && accessChanged && chosen()) {
         paintAccess();
@@ -479,6 +510,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     if (!binding || buttons.some((one) => one.disabled)) return;
     const start = generation;
     storageSeq++;
+    appSeq++;
     haptic?.();
     for (const one of buttons) {
       one.disabled = true;
@@ -516,9 +548,16 @@ self.phoneAssistant = function phoneAssistant(context) {
   }
 
   function deviceMenu() {
-    const items = device ? [...numbers(), ...Object.keys(attachments).map(choice)]
+    const items = device
+      ? [...numbers(), ...Object.keys(attachments).map(choice), ...(appPlatform() ? [appConnectChoice()] : [])]
       : [empty(t("assistant.appOnly"))];
     sheet(t("assistant.actions"), ...items);
+  }
+
+  function appConnectChoice() {
+    const item = button("work-choice", t("apps.connect"), () => openAppSheet(), "work");
+    item.dataset.appAction = "open";
+    return item;
   }
 
   function choice(name) {
@@ -639,6 +678,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     const on = !automated();
     let saved = true;
     storageSeq++;
+    appSeq++;
     haptic();
     if (binding.direct) {
       toggle.disabled = true;
@@ -719,11 +759,784 @@ self.phoneAssistant = function phoneAssistant(context) {
     else result.replaceChildren(node("p", "work-sub", t("device.storageUnavailable")));
   }
 
+  function truncateUtf8(raw, maxBytes = GMAIL_PREVIEW_BYTES) {
+    const encoder = new TextEncoder();
+    if (encoder.encode(raw).length <= maxBytes) return { text: raw, truncated: false };
+    let bytes = 0;
+    let out = "";
+    for (const ch of raw) {
+      const size = encoder.encode(ch).length;
+      if (bytes + size > maxBytes) return { text: out, truncated: true };
+      out += ch;
+      bytes += size;
+    }
+    return { text: out, truncated: false };
+  }
+
+  function normalizeForDraft(raw) {
+    return String(raw ?? "")
+      .replace(/\r\n|[\r\n\t\v\f\u2028\u2029]+/g, " ")
+      .replace(FORBIDDEN_CTRL, "")
+      .replace(/ {2,}/g, " ")
+      .trim();
+  }
+
+  function validPhotoData(raw) {
+    if (typeof raw !== "string") return "";
+    const clean = raw.replace(/\s+/g, "");
+    return clean && BASE64_PATTERN.test(clean) ? clean : "";
+  }
+
+  function openAssistantView() {
+    if (visible && editor) return true;
+    if (typeof self.zeroideShow === "function") self.zeroideShow("assistant");
+    else document.querySelector('.work-nav button[data-tab="assistant"]')?.click();
+    return !!(visible && editor);
+  }
+
+  function importTextToDraft(rawText, expectedKey, expectedScope, expectedAgent) {
+    if (!binding || !chosen() || binding.key !== expectedKey || binding.scope !== expectedScope ||
+        binding.agent !== expectedAgent) {
+      return { ok: false, error: t("assistant.changed") };
+    }
+    const added = normalizeForDraft(rawText);
+    if (!added) return { ok: false, error: t("apps.emptyResult") };
+    const existing = text.trim();
+    const merged = existing ? `${existing} ${added}` : added;
+    const problem = issue(merged, binding.maxTextBytes);
+    if (problem) return { ok: false, error: problem };
+    if (!visible || !editor) {
+      if (!openAssistantView()) return { ok: false, error: t("apps.routeAssistantFailed") };
+    }
+    if (!visible || !editor || !ready() || binding.key !== expectedKey ||
+        binding.scope !== expectedScope || binding.agent !== expectedAgent) {
+      return { ok: false, error: t("apps.routeAssistantFailed") };
+    }
+    if (liveVoice || listening) stopAudio();
+    dismiss();
+    text = editor.value = merged;
+    failure = "";
+    paintInput();
+    editor.focus();
+    return { ok: true };
+  }
+
+  function importPhotoToDraft(photoData, expectedKey, expectedScope, expectedAgent) {
+    if (!binding || !chosen() || binding.key !== expectedKey || binding.scope !== expectedScope ||
+        binding.agent !== expectedAgent) {
+      return { ok: false, error: t("assistant.changed") };
+    }
+    if (photo) return { ok: false, error: t("apps.photoExists") };
+    if (!visible || !editor) {
+      if (!openAssistantView()) return { ok: false, error: t("apps.routeAssistantFailed") };
+    }
+    if (!visible || !editor || !ready() || binding.key !== expectedKey ||
+        binding.scope !== expectedScope || binding.agent !== expectedAgent) {
+      return { ok: false, error: t("apps.routeAssistantFailed") };
+    }
+    if (photo) return { ok: false, error: t("apps.photoExists") };
+    if (liveVoice || listening) stopAudio();
+    dismiss();
+    photo = { source: "appPhoto", data: photoData };
+    paintPhoto();
+    paintInput();
+    editor.focus();
+    return { ok: true };
+  }
+
+  function openAppSheet() {
+    const initialPlatform = appPlatform();
+    if (!initialPlatform) return;
+    if (liveVoice) {
+      stopAudio();
+      paintInput();
+    }
+    appSeq++;
+    const body = node("div", "work-app-sheet");
+    body.dataset.appSheet = initialPlatform;
+    let view = "main";
+    let busy = false;
+    let status = null;
+    let inbox = null;
+    let previewData = null;
+    let shortcutInput = "";
+    let shortcutPending = "";
+    let shortcutError = "";
+    let dialog = null;
+
+    const isSheetLive = () => !!(dialog && dialog.isConnected && dialog.open &&
+      !dialog.classList.contains("work-leaving") && body.isConnected);
+
+    const setHeading = (label) => {
+      if (!dialog) return;
+      const headingEl = dialog.querySelector("header h2");
+      if (headingEl) headingEl.textContent = label;
+      dialog.setAttribute("aria-label", label);
+    };
+
+    const setView = (next) => {
+      view = next;
+      status = null;
+      if (next !== "shortcut") {
+        shortcutPending = "";
+        shortcutError = "";
+      }
+      if (next !== "preview") previewData = null;
+      renderView();
+      if (dialog) dialog.scrollTop = 0;
+    };
+
+    async function runAppRequest(action, payload = {}, opts = {}) {
+      const { requireAccess = true, requireGmailConnected = false } = opts;
+      if (busy || !isSheetLive()) return { ignored: true };
+      const platform = appPlatform();
+      if (!platform || platform !== initialPlatform || !binding?.direct || !binding.key) return { ignored: true };
+      if (requireAccess && binding.automation !== true) return { ignored: true };
+      if (requireGmailConnected && gmailState() !== "connected") return { ignored: true };
+      const start = generation;
+      const seq = ++appSeq;
+      const key = binding.key;
+      const scope = binding.scope;
+      const agent = binding.agent;
+      busy = true;
+      status = null;
+      renderView();
+      let answer;
+      try {
+        answer = await request(endpoint, { action, key, ...payload });
+      } catch {
+        answer = { status: 0, value: null };
+      }
+      const stillValid = start === generation && seq === appSeq && isSheetLive() &&
+        appPlatform() === initialPlatform && binding?.direct === true &&
+        binding.key === key && binding.scope === scope && binding.agent === agent &&
+        (!requireAccess || binding.automation === true) &&
+        (!requireGmailConnected || gmailState() === "connected");
+      if (!stillValid) return { ignored: true };
+      busy = false;
+      if (answer.status === 204) return { state: "cancelled" };
+      if (answer.status === 501 || answer.status === 503) return { state: "unavailable" };
+      if (answer.status !== 200 || !answer.value || typeof answer.value !== "object") {
+        return { state: "error" };
+      }
+      if (answer.value.key !== key) return { state: "stale" };
+      if (answer.value.cancelled === true || answer.value.canceled === true) return { state: "cancelled" };
+      if (answer.value.unavailable === true) return { state: "unavailable" };
+      return { state: "ok", value: answer.value, key, scope, agent };
+    }
+
+    function handleOutcome(res, retryFn) {
+      if (res.ignored) return false;
+      if (res.state === "ok") return true;
+      const messageKey = res.state === "cancelled" ? "apps.cancelled"
+        : res.state === "unavailable" ? "apps.unavailable" : "apps.error";
+      status = {
+        kind: res.state,
+        text: t(messageKey),
+        tone: res.state === "cancelled" ? "info" : "error",
+        retry: retryFn,
+      };
+      renderView();
+      return false;
+    }
+
+    async function doTakeAppInput() {
+      const res = await runAppRequest("takeAppInput");
+      if (!handleOutcome(res, doTakeAppInput)) return;
+      const { value, key, scope, agent } = res;
+      const img = validPhotoData(value.photo);
+      if (img) {
+        previewData = { kind: "photo", photo: img, key, scope, agent };
+        status = null;
+        view = "preview";
+        renderView();
+        return;
+      }
+      if (typeof value.text === "string" && value.text.trim()) {
+        previewData = { kind: "text", text: value.text.replace(/\r\n?/g, "\n"), truncated: false, key, scope, agent };
+        status = null;
+        view = "preview";
+        renderView();
+        return;
+      }
+      if (value.empty === true || value.text === "" || (value.text == null && value.photo == null)) {
+        status = { kind: "empty", text: t("apps.emptyResult"), tone: "info", retry: doTakeAppInput };
+        renderView();
+        return;
+      }
+      status = { kind: "error", text: t("apps.error"), tone: "error", retry: doTakeAppInput };
+      renderView();
+    }
+
+    async function doPasteAppText() {
+      const res = await runAppRequest("pasteAppText");
+      if (!handleOutcome(res, doPasteAppText)) return;
+      const { value, key, scope, agent } = res;
+      if (typeof value.text === "string" && value.text.trim()) {
+        previewData = { kind: "text", text: value.text.replace(/\r\n?/g, "\n"), truncated: false, key, scope, agent };
+        status = null;
+        view = "preview";
+        renderView();
+        return;
+      }
+      if (value.empty === true || value.text === "" || value.text == null) {
+        status = { kind: "empty", text: t("apps.emptyResult"), tone: "info", retry: doPasteAppText };
+        renderView();
+        return;
+      }
+      status = { kind: "error", text: t("apps.error"), tone: "error", retry: doPasteAppText };
+      renderView();
+    }
+
+    async function doOpenApp(appId) {
+      if (!appIdsFor(initialPlatform).includes(appId)) return;
+      const res = await runAppRequest("openApp", { app: appId });
+      if (!handleOutcome(res, () => doOpenApp(appId))) return;
+      const { value } = res;
+      if (value.opened === true) {
+        const appName = t(`app.${appId}`);
+        status = {
+          kind: "ok",
+          text: t(value.web === true ? "apps.openedWeb" : "apps.openedApp", { app: appName }),
+          tone: "info",
+        };
+        renderView();
+        return;
+      }
+      if (value.opened === false) {
+        status = { kind: "unavailable", text: t("apps.unavailable"), tone: "error", retry: () => doOpenApp(appId) };
+        renderView();
+        return;
+      }
+      status = { kind: "error", text: t("apps.error"), tone: "error", retry: () => doOpenApp(appId) };
+      renderView();
+    }
+
+    async function doRunShortcut(exactName) {
+      if (initialPlatform !== "ios") return;
+      if (!exactName || exactName.length > SHORTCUT_MAX || [...exactName].length > SHORTCUT_MAX || HAS_CTRL.test(exactName)) return;
+      const res = await runAppRequest("runShortcut", { name: exactName });
+      if (!handleOutcome(res, () => doRunShortcut(exactName))) return;
+      const { value } = res;
+      if (value.opened === true) {
+        shortcutPending = "";
+        status = { kind: "ok", text: t("apps.shortcutOpened", { name: exactName }), tone: "info" };
+        renderView();
+        return;
+      }
+      if (value.opened === false) {
+        status = { kind: "unavailable", text: t("apps.unavailable"), tone: "error", retry: () => doRunShortcut(exactName) };
+        renderView();
+        return;
+      }
+      status = { kind: "error", text: t("apps.error"), tone: "error", retry: () => doRunShortcut(exactName) };
+      renderView();
+    }
+
+    async function doGmailConnect() {
+      if (gmailState() !== "off") return;
+      const res = await runAppRequest("gmailConnect");
+      if (!handleOutcome(res, doGmailConnect)) return;
+      const { value } = res;
+      if (value.gmail === "connected") {
+        binding.gmail = "connected";
+        status = { kind: "ok", text: t("apps.gmailConnected"), tone: "info" };
+        renderView();
+        return;
+      }
+      if (value.gmail === "off") {
+        binding.gmail = "off";
+        status = { kind: "cancelled", text: t("apps.cancelled"), tone: "info", retry: doGmailConnect };
+        renderView();
+        return;
+      }
+      status = { kind: "error", text: t("apps.error"), tone: "error", retry: doGmailConnect };
+      renderView();
+    }
+
+    async function doGmailDisconnect() {
+      if (gmailState() !== "connected") return;
+      const res = await runAppRequest("gmailDisconnect", {}, { requireAccess: false, requireGmailConnected: true });
+      if (!handleOutcome(res, doGmailDisconnect)) return;
+      const { value } = res;
+      if (value.gmail === "off") {
+        binding.gmail = "off";
+        inbox = null;
+        if (previewData?.kind === "gmail") previewData = null;
+        view = "main";
+        status = { kind: "ok", text: t("apps.gmailDisconnected"), tone: "info" };
+        renderView();
+        return;
+      }
+      if (value.gmail === "connected") {
+        binding.gmail = "connected";
+        status = { kind: "error", text: t("apps.error"), tone: "error", retry: doGmailDisconnect };
+        renderView();
+        return;
+      }
+      status = { kind: "error", text: t("apps.error"), tone: "error", retry: doGmailDisconnect };
+      renderView();
+    }
+
+    async function doGmailInbox() {
+      if (busy || gmailState() !== "connected" || binding?.automation !== true) return;
+      view = "gmailInbox";
+      const res = await runAppRequest("gmailInbox", {}, { requireAccess: true, requireGmailConnected: true });
+      if (!handleOutcome(res, doGmailInbox)) return;
+      const { value } = res;
+      if (!Array.isArray(value.messages)) {
+        inbox = null;
+        status = { kind: "error", text: t("apps.error"), tone: "error", retry: doGmailInbox };
+        renderView();
+        return;
+      }
+      inbox = value.messages
+        .filter((m) => m && typeof m === "object" && typeof m.id === "string" && m.id)
+        .map((m) => ({
+          id: m.id,
+          from: typeof m.from === "string" ? m.from : "",
+          subject: typeof m.subject === "string" ? m.subject : "",
+          date: typeof m.date === "string" ? m.date : "",
+        }));
+      status = inbox.length ? null : { kind: "empty", text: t("apps.gmailEmpty"), tone: "info", retry: doGmailInbox };
+      renderView();
+    }
+
+    async function doGmailRead(msg) {
+      if (gmailState() !== "connected" || !msg?.id) return;
+      const res = await runAppRequest("gmailRead", { id: msg.id }, { requireAccess: true, requireGmailConnected: true });
+      if (!handleOutcome(res, () => doGmailRead(msg))) return;
+      const { value, key, scope, agent } = res;
+      if (typeof value.text === "string" && value.text.trim()) {
+        const bounded = truncateUtf8(value.text.replace(/\r\n?/g, "\n"), GMAIL_PREVIEW_BYTES);
+        previewData = {
+          kind: "gmail",
+          text: bounded.text,
+          truncated: bounded.truncated,
+          meta: msg,
+          key,
+          scope,
+          agent,
+        };
+        status = null;
+        view = "preview";
+        renderView();
+        return;
+      }
+      if (value.empty === true || value.text === "") {
+        status = { kind: "empty", text: t("apps.emptyResult"), tone: "info", retry: () => doGmailRead(msg) };
+        renderView();
+        return;
+      }
+      status = { kind: "error", text: t("apps.error"), tone: "error", retry: () => doGmailRead(msg) };
+      renderView();
+    }
+
+    function statusBlock() {
+      if (busy) {
+        const loading = node("p", "work-sub", t("apps.loading"));
+        loading.setAttribute("role", "status");
+        loading.setAttribute("aria-live", "polite");
+        loading.dataset.appStatus = "loading";
+        return loading;
+      }
+      if (!status) return null;
+      const line = node("p", "work-sub", status.text);
+      if (status.tone === "error") line.dataset.error = "true";
+      const box = node("div", "work-app-status", line);
+      box.setAttribute("role", "status");
+      box.setAttribute("aria-live", "polite");
+      box.dataset.appStatus = status.kind;
+      if (status.retry) {
+        const retryBtn = button("work-choice", t("apps.retry"), once(() => {
+          const fn = status.retry;
+          status = null;
+          void fn();
+        }));
+        retryBtn.dataset.appAction = "retry";
+        box.append(retryBtn);
+      }
+      return box;
+    }
+
+    function gmailSection(accessOn) {
+      const state = gmailState();
+      if (!state) return null;
+      const section = node("section", "work-app-section", node("h3", "work-group", t("apps.sectionGmail")));
+      section.dataset.appGmail = state;
+      if (state === "unconfigured") {
+        section.append(node("p", "work-sub", t("apps.gmailUnconfigured")));
+        return section;
+      }
+      if (!accessOn) {
+        if (state === "connected") {
+          section.append(node("p", "work-sub", t("apps.gmailConnectedOff")));
+          const unlink = button("work-choice", t("apps.gmailDisconnect"), once(() => void doGmailDisconnect()), "close");
+          unlink.dataset.appAction = "gmailDisconnect";
+          unlink.disabled = busy;
+          section.append(unlink);
+        } else {
+          section.append(node("p", "work-sub", t("apps.gmailOffNeedsAccess")));
+        }
+        return section;
+      }
+      section.append(node("p", "work-sub", t("apps.gmailReadOnlyNote")));
+      if (state === "off") {
+        const connect = button("work-choice", t("apps.gmailConnect"), once(() => void doGmailConnect()), "plus");
+        connect.dataset.appAction = "gmailConnect";
+        connect.disabled = busy;
+        section.append(connect);
+      } else if (state === "connected") {
+        const openInbox = button("work-choice", t("apps.gmailInbox"), once(() => void doGmailInbox()), "next");
+        openInbox.dataset.appAction = "gmailInbox";
+        openInbox.disabled = busy;
+        const unlink = button("work-choice", t("apps.gmailDisconnect"), once(() => void doGmailDisconnect()), "close");
+        unlink.dataset.appAction = "gmailDisconnect";
+        unlink.disabled = busy;
+        section.append(openInbox, unlink);
+      }
+      return section;
+    }
+
+    function renderMain() {
+      setHeading(t("apps.connect"));
+      const accessOn = binding?.automation === true;
+      const nodes = [
+        node("p", "work-sub", t("apps.scopeNote")),
+        node("p", "work-sub", t(initialPlatform === "ios" ? "apps.iosHow" : "apps.androidHow")),
+      ];
+      if (!accessOn) {
+        const switchBtn = button("work-primary", t("apps.openAccessSwitch"), () => access(), "settings");
+        switchBtn.dataset.appAction = "openAccess";
+        const box = node("section", "work-call",
+          node("p", "", node("strong", "", t("apps.accessOffTitle"))),
+          node("p", "work-sub", t("apps.accessOffBody")),
+          switchBtn);
+        box.dataset.appAccess = "off";
+        nodes.push(box);
+      } else {
+        const takeBtn = button("work-choice", t(initialPlatform === "ios" ? "apps.takeInputIos" : "apps.takeInputAndroid"),
+          once(() => void doTakeAppInput()), "photo");
+        takeBtn.dataset.appAction = "takeAppInput";
+        takeBtn.disabled = busy;
+        const pasteBtn = button("work-choice", t("apps.pasteText"), once(() => void doPasteAppText()), "edit");
+        pasteBtn.dataset.appAction = "pasteAppText";
+        pasteBtn.disabled = busy;
+        nodes.push(node("section", "work-app-section",
+          node("h3", "work-group", t("apps.sectionInput")), takeBtn, pasteBtn));
+
+        const listBtn = button("work-choice", t("apps.openAppList"), () => setView("apps"), "next");
+        listBtn.dataset.appAction = "openAppList";
+        listBtn.disabled = busy;
+        const openSection = node("section", "work-app-section",
+          node("h3", "work-group", t("apps.sectionOpen")), listBtn);
+        if (initialPlatform === "ios") {
+          const shortcutBtn = button("work-choice", t("apps.shortcutOpen"), () => setView("shortcut"), "terminal");
+          shortcutBtn.dataset.appAction = "openShortcut";
+          shortcutBtn.disabled = busy;
+          openSection.append(shortcutBtn);
+        }
+        nodes.push(openSection);
+      }
+      const mail = gmailSection(accessOn);
+      if (mail) nodes.push(mail);
+      const feedback = statusBlock();
+      if (feedback) nodes.push(feedback);
+      body.replaceChildren(...nodes);
+    }
+
+    function renderApps() {
+      setHeading(t("apps.openAppList"));
+      const back = button("work-link", t("apps.back"), () => setView("main"), "back");
+      back.dataset.appAction = "back";
+      const nodes = [
+        back,
+        node("p", "work-sub", t(initialPlatform === "ios" ? "apps.iosOtherAppTip" : "apps.androidAppListNote")),
+      ];
+      if (initialPlatform === "ios") {
+        const toShortcut = button("work-choice", t("apps.shortcutOpen"), () => setView("shortcut"), "terminal");
+        toShortcut.dataset.appAction = "openShortcut";
+        toShortcut.disabled = busy;
+        nodes.push(toShortcut);
+      }
+      const grid = node("div", "work-app-grid");
+      grid.dataset.appList = initialPlatform;
+      for (const id of appIdsFor(initialPlatform)) {
+        const item = button("work-choice", t(`app.${id}`), once(() => void doOpenApp(id)));
+        item.dataset.appId = id;
+        item.disabled = busy;
+        grid.append(item);
+      }
+      nodes.push(grid);
+      const feedback = statusBlock();
+      if (feedback) nodes.push(feedback);
+      body.replaceChildren(...nodes);
+    }
+
+    function renderShortcut() {
+      setHeading(t("apps.shortcutOpen"));
+      const back = button("work-link", t("apps.back"), () => setView("main"), "back");
+      back.dataset.appAction = "back";
+      // Enter never executes the shortcut and never sends any assistant draft.
+      const field = entry(t("apps.shortcutPlaceholder"), () => field.blur());
+      field.maxLength = SHORTCUT_MAX;
+      field.value = shortcutInput;
+      field.disabled = busy;
+      field.dataset.appField = "shortcutName";
+      const errNote = node("p", "work-sub", shortcutError);
+      errNote.setAttribute("role", "status");
+      errNote.dataset.error = "true";
+      errNote.hidden = !shortcutError;
+      const confirmSlot = node("div");
+
+      const paintConfirm = () => {
+        if (!shortcutPending) {
+          confirmSlot.replaceChildren();
+          return;
+        }
+        const nameEl = node("strong", "", shortcutPending);
+        nameEl.dataset.appShortcutName = "true";
+        const confirmBtn = button("work-primary", t("apps.shortcutConfirmRun"),
+          once(() => void doRunShortcut(shortcutPending)), "ok");
+        confirmBtn.dataset.appAction = "shortcutConfirm";
+        confirmBtn.disabled = busy;
+        const cancelBtn = button("work-choice", t("work.cancel"), () => {
+          shortcutPending = "";
+          paintConfirm();
+        });
+        cancelBtn.dataset.appAction = "shortcutCancel";
+        cancelBtn.disabled = busy;
+        const box = node("section", "work-call",
+          node("p", "", node("strong", "", t("apps.shortcutConfirmTitle"))),
+          node("p", "work-sub", t("apps.shortcutConfirmBody")),
+          node("p", "", nameEl),
+          node("div", "work-line work-ask-actions", confirmBtn, cancelBtn));
+        box.dataset.appConfirm = "shortcut";
+        confirmSlot.replaceChildren(box);
+      };
+
+      field.addEventListener("input", () => {
+        shortcutInput = field.value;
+        shortcutError = "";
+        errNote.textContent = "";
+        errNote.hidden = true;
+        if (shortcutPending && shortcutInput.trim() !== shortcutPending) {
+          shortcutPending = "";
+          paintConfirm();
+        }
+      });
+
+      const reviewBtn = button("work-primary", t("apps.shortcutReview"), () => {
+        if (busy) return;
+        const candidate = field.value.trim();
+        if (!candidate || candidate.length > SHORTCUT_MAX || [...candidate].length > SHORTCUT_MAX || HAS_CTRL.test(candidate)) {
+          shortcutPending = "";
+          shortcutError = t("apps.shortcutInvalid");
+          errNote.textContent = shortcutError;
+          errNote.hidden = false;
+          paintConfirm();
+          return;
+        }
+        shortcutInput = candidate;
+        field.value = candidate;
+        shortcutError = "";
+        errNote.textContent = "";
+        errNote.hidden = true;
+        shortcutPending = candidate;
+        paintConfirm();
+      }, "ok");
+      reviewBtn.dataset.appAction = "shortcutReview";
+      reviewBtn.disabled = busy;
+
+      paintConfirm();
+      const nodes = [
+        back,
+        node("p", "work-sub", t("apps.shortcutNote")),
+        field,
+        errNote,
+        reviewBtn,
+        confirmSlot,
+      ];
+      const feedback = statusBlock();
+      if (feedback) nodes.push(feedback);
+      body.replaceChildren(...nodes);
+    }
+
+    function renderGmailInbox() {
+      setHeading(t("apps.gmailInboxTitle"));
+      const back = button("work-link", t("apps.back"), () => setView("main"), "back");
+      back.dataset.appAction = "back";
+      const nodes = [
+        back,
+        node("p", "work-sub", t("apps.gmailReadOnlyNote")),
+      ];
+      if (Array.isArray(inbox) && inbox.length) {
+        const list = node("div", "work-app-inbox");
+        list.dataset.appInbox = "list";
+        for (const msg of inbox) {
+          const subject = msg.subject.trim() || t("apps.gmailNoSubject");
+          const meta = [msg.from.trim(), msg.date.trim()].filter(Boolean).join(" · ");
+          const row = button("work-choice work-app-mail",
+            node("span", "", subject),
+            once(() => void doGmailRead(msg)));
+          if (meta) row.append(node("span", "work-sub", meta));
+          row.dataset.mailId = msg.id;
+          row.disabled = busy;
+          list.append(row);
+        }
+        nodes.push(list);
+      }
+      const feedback = statusBlock();
+      if (feedback) nodes.push(feedback);
+      const refreshBtn = button("work-choice", t("apps.retry"), once(() => void doGmailInbox()));
+      refreshBtn.dataset.appAction = "gmailRefresh";
+      refreshBtn.disabled = busy;
+      const unlinkBtn = button("work-choice", t("apps.gmailDisconnect"), once(() => void doGmailDisconnect()), "close");
+      unlinkBtn.dataset.appAction = "gmailDisconnect";
+      unlinkBtn.disabled = busy;
+      if (!status?.retry) nodes.push(refreshBtn);
+      nodes.push(unlinkBtn);
+      body.replaceChildren(...nodes);
+    }
+
+    function renderPreview() {
+      if (!previewData) {
+        view = "main";
+        return renderMain();
+      }
+      setHeading(t("apps.previewTitle"));
+      const backTarget = previewData.kind === "gmail" ? "gmailInbox" : "main";
+      const back = button("work-link", t(backTarget === "gmailInbox" ? "apps.backInbox" : "apps.back"),
+        () => setView(backTarget), "back");
+      back.dataset.appAction = "back";
+      const agent = chosen();
+      const nodes = [
+        back,
+        node("p", "work-sub", t("apps.previewTarget", { name: agent?.name || t("work.assistant") })),
+      ];
+      if (!visible) nodes.push(node("p", "work-sub", t("apps.previewRouteNote")));
+      if (previewData.kind === "gmail") {
+        nodes.push(node("p", "work-sub", t("apps.gmailPreviewNote")));
+        const subject = previewData.meta?.subject?.trim() || t("apps.gmailNoSubject");
+        const metaLine = [previewData.meta?.from?.trim(), previewData.meta?.date?.trim()].filter(Boolean).join(" · ");
+        const headerBox = node("div", "work-call", node("p", "", node("strong", "", subject)));
+        if (metaLine) headerBox.append(node("p", "work-sub", metaLine));
+        headerBox.dataset.appPreview = "mailHeader";
+        nodes.push(headerBox);
+      }
+
+      const errorBox = node("p", "work-sub");
+      errorBox.setAttribute("role", "status");
+      errorBox.setAttribute("aria-live", "polite");
+      errorBox.dataset.error = "true";
+      errorBox.hidden = true;
+
+      let canAdd = true;
+      if (previewData.kind === "photo") {
+        const img = node("img", "");
+        img.alt = t("apps.photoAlt");
+        img.src = `data:image/jpeg;base64,${previewData.photo}`;
+        const media = node("div", "work-app-preview-media", img);
+        media.dataset.appPreview = "photo";
+        nodes.push(media);
+        if (photo) {
+          canAdd = false;
+          errorBox.textContent = t("apps.photoExists");
+          errorBox.hidden = false;
+        }
+      } else {
+        const pre = node("pre", "work-app-preview-text", previewData.text);
+        pre.dataset.appPreview = "text";
+        nodes.push(pre);
+        if (previewData.truncated) nodes.push(node("p", "work-sub", t("apps.gmailTruncated")));
+      }
+      nodes.push(errorBox);
+
+      const addBtn = button("work-primary", t(visible ? "apps.addToDraft" : "apps.openAssistantAdd"), once(() => {
+        if (!previewData) return;
+        const result = previewData.kind === "photo"
+          ? importPhotoToDraft(previewData.photo, previewData.key, previewData.scope, previewData.agent)
+          : importTextToDraft(previewData.text, previewData.key, previewData.scope, previewData.agent);
+        if (!result.ok) {
+          errorBox.textContent = result.error;
+          errorBox.hidden = false;
+        }
+      }), "ok");
+      addBtn.dataset.appAction = "addToDraft";
+      addBtn.disabled = busy || !canAdd;
+
+      const cancelBtn = button("work-choice", t("work.cancel"), () => dismiss(), "close");
+      cancelBtn.dataset.appAction = "cancelPreview";
+
+      nodes.push(node("div", "work-line work-ask-actions", addBtn, cancelBtn));
+      body.replaceChildren(...nodes);
+    }
+
+    function renderView() {
+      if (!isSheetLive() && dialog) return;
+      body.dataset.appView = view;
+      if (view === "apps") renderApps();
+      else if (view === "shortcut" && initialPlatform === "ios") renderShortcut();
+      else if (view === "gmailInbox" && binding?.automation === true && gmailState() === "connected") renderGmailInbox();
+      else if (view === "preview" && previewData && binding?.automation === true) renderPreview();
+      else {
+        view = "main";
+        body.dataset.appView = "main";
+        renderMain();
+      }
+    }
+
+    renderView();
+    sheet(t("apps.connect"), body);
+    dialog = body.closest("dialog");
+    dialog?.addEventListener("close", () => {
+      appSeq++;
+      inbox = null;
+      previewData = null;
+      shortcutInput = "";
+      shortcutPending = "";
+      status = null;
+      if (appSheet?.dialog === dialog) appSheet = null;
+    }, { once: true });
+    appSheet = {
+      dialog,
+      sync({ moved, accessChanged, appChanged }) {
+        if (!isSheetLive()) {
+          if (appSheet?.dialog === dialog) appSheet = null;
+          return;
+        }
+        if (!appPlatform() || appPlatform() !== initialPlatform) {
+          dismiss();
+          return;
+        }
+        if (moved || (accessChanged && binding.automation !== true)) {
+          busy = false;
+          previewData = null;
+          inbox = null;
+          shortcutPending = "";
+          status = null;
+          if (binding.automation !== true) view = "main";
+        }
+        if (appChanged && gmailState() !== "connected") {
+          inbox = null;
+          if (previewData?.kind === "gmail") {
+            previewData = null;
+            view = "main";
+          }
+          if (view === "gmailInbox") view = "main";
+        }
+        renderView();
+      },
+    };
+  }
+
   function access() {
     storageSeq++;
     const details = node("div");
     const note = node("p", "work-sub", policy());
     note.setAttribute("role", "status");
+    const appBox = node("div");
+    appBox.hidden = true;
     const storageBox = node("div");
     storageBox.hidden = true;
     let checkButton = null;
@@ -731,6 +1544,13 @@ self.phoneAssistant = function phoneAssistant(context) {
       if (!storageBox.isConnected) {
         if (syncSheetStorage === syncStorage) syncSheetStorage = null;
         return;
+      }
+      if (!appPlatform()) {
+        appBox.hidden = true;
+        appBox.replaceChildren();
+      } else if (appBox.hidden || !appBox.firstChild) {
+        appBox.replaceChildren(appConnectChoice());
+        appBox.hidden = false;
       }
       if (!canShowStorage()) {
         storageBox.hidden = true;
@@ -761,7 +1581,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     toggle.setAttribute("aria-checked", String(automated()));
     const rows = [toggle, note];
     if (binding.direct) {
-      rows.push(storageBox);
+      rows.push(appBox, storageBox);
       if (Array.isArray(binding.tools)) {
         details.append(toolList());
         rows.push(details);
@@ -1472,7 +2292,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     editor.placeholder = photo ? t("assistant.photoRequest") : t("assistant.placeholder", { name: chosen().name });
     if (!photo) return;
     const preview = node("img", "");
-    preview.alt = t(actions[photo.source][0]);
+    preview.alt = t(actions[photo.source]?.[0] ?? "apps.photoAlt");
     preview.src = "data:image/jpeg;base64," + photo.data;
     attachment.append(preview, button("work-link", t("assistant.removePhoto"), removePhoto, "close"));
   }
