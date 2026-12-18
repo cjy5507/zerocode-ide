@@ -1146,7 +1146,224 @@ void main() {
     await fresh.controller.start();
     await pumpApp(tester, fresh);
     expect(find.byKey(const Key('start-direct')), findsNothing);
+    expect(find.byKey(const Key('start-settings')), findsNothing);
   });
+
+  testWidgets(
+    'welcome opens standalone Settings in the same web surface with zero credentials, supports AI connections '
+    'and Home/Back without PC or grants, and leaves ordinary standalone unchanged',
+    (tester) async {
+      final rig = Rig(direct: phoneAssistant);
+      await rig.controller.start();
+      await pumpApp(tester, rig, locale: const Locale('en'));
+
+      // Accessible 48px-minimum settings entry beside the top emblem without adding vertical height.
+      final settingsButton = find.byKey(const Key('start-settings'));
+      final emblem = find.byKey(const Key('start-emblem'));
+      expect(settingsButton, findsOneWidget);
+      expect(find.byTooltip('Settings'), findsOneWidget);
+      final buttonRect = tester.getRect(settingsButton);
+      final emblemRect = tester.getRect(emblem);
+      expect(buttonRect.width, greaterThanOrEqualTo(kMinInteractiveDimension));
+      expect(buttonRect.height, greaterThanOrEqualTo(kMinInteractiveDimension));
+      expect(buttonRect.left, greaterThanOrEqualTo(emblemRect.right));
+      expect(buttonRect.top, greaterThanOrEqualTo(emblemRect.top));
+      expect(buttonRect.bottom, lessThanOrEqualTo(emblemRect.bottom));
+      expect(find.byType(BottomSheet), findsNothing);
+      expect(find.byKey(const Key('fake-camera')), findsNothing);
+      expect(rig.links, isEmpty);
+
+      // Tapping Settings opens Standalone(startInSettings: true) directly in the web surface even with 0 credentials.
+      await tester.tap(settingsButton);
+      await tester.pumpAndSettle();
+      expect(rig.controller.phase, isA<Standalone>().having((p) => p.startInSettings, 'startInSettings', isTrue));
+      expect(rig.controller.direct!.available, isFalse);
+      expect(rig.controller.direct!.credentials, isEmpty);
+      expect(rig.controller.direct!.agent, isNull);
+      expect(rig.links, isEmpty, reason: 'no PC session');
+      expect(find.byKey(const Key('fake-page')), findsOneWidget);
+      expect(find.byType(AppBar), findsNothing, reason: 'uses the same standalone surface, no duplicate panel');
+      expect(find.byType(BottomSheet), findsNothing, reason: 'no auto-opening native sheet');
+      expect(find.byKey(const Key('fake-camera')), findsNothing, reason: 'no scanner unless user chooses it');
+
+      // Bridge answers status and panes locally with startInSettings: true and no permission grants.
+      final bridge = pageBridge(tester);
+      bridge.receive('{"id":1,"method":"GET","path":"/api/status"}');
+      bridge.receive('{"id":2,"method":"GET","path":"/api/panes"}');
+      await tester.pump();
+      await tester.pump();
+      final answered = replies(rig.scripts);
+      expect(answered, hasLength(2));
+      expect(answered[0], [
+        1,
+        200,
+        {'appProtocol': appProtocol, 'standalone': true},
+      ]);
+      expect(answered[1][0], 2);
+      expect(answered[1][1], 200);
+      final board = answered[1][2] as Map<String, dynamic>;
+      expect(board['standalone'], isTrue);
+      expect(board['startInSettings'], isTrue);
+      expect(board['panes'], isEmpty);
+      expect(board.containsKey('mobileAccess'), isFalse, reason: 'not a permission grant');
+      expect(board.containsKey('canReview'), isFalse);
+      expect(board.containsKey('canInstruct'), isFalse);
+      expect(board.containsKey('canStart'), isFalse);
+      expect(board.containsKey('canAnswer'), isFalse);
+      final assistant = board['assistant'] as Map<String, dynamic>;
+      expect(assistant['direct'], isTrue);
+      expect(assistant['providers'], isEmpty);
+      expect(assistant['agent'], isNull);
+      expect(assistant['automation'], isNull, reason: 'no auto grant');
+
+      // Settings -> AI connections opens native accounts sheet with no PC or auth, and dismissing keeps the surface.
+      bridge.receive('{"id":3,"method":"DEVICE","path":"accounts"}');
+      await tester.pumpAndSettle();
+      expect(find.byType(BottomSheet), findsOneWidget);
+      expect(find.byKey(const Key('direct-googleGemini')), findsOneWidget);
+      expect(rig.links, isEmpty);
+      expect(rig.controller.direct!.credentials, isEmpty);
+      Navigator.of(tester.element(find.byType(BottomSheet))).pop();
+      await tester.pumpAndSettle();
+      expect(find.byType(BottomSheet), findsNothing);
+      expectSameBridge(tester, bridge, 'dismissing AI connections keeps the standalone page');
+
+      // Home returns to Welcome cleanly.
+      bridge.receive('{"id":4,"method":"DEVICE","path":"home"}');
+      await tester.pumpAndSettle();
+      expect(bridge.isClosed, isTrue);
+      expect(rig.controller.phase, isA<Start>());
+      expect(find.byKey(const Key('start-settings')), findsOneWidget);
+      expect(rig.links, isEmpty);
+
+      // System Back also returns from standalone Settings to Welcome cleanly.
+      await tester.tap(find.byKey(const Key('start-settings')));
+      await tester.pumpAndSettle();
+      final secondBridge = pageBridge(tester);
+      await tester.binding.handlePopRoute();
+      await tester.pumpAndSettle();
+      expect(secondBridge.isClosed, isTrue);
+      expect(rig.controller.phase, isA<Start>());
+      expect(find.byKey(const Key('start-settings')), findsOneWidget);
+
+      // Ordinary standalone with 0 credentials still shows the native connect fallback (unchanged).
+      rig.controller.openStandalone();
+      await tester.pumpAndSettle();
+      expect(rig.controller.phase, isA<Standalone>().having((p) => p.startInSettings, 'startInSettings', isFalse));
+      expect(find.byKey(const Key('fake-page')), findsNothing);
+      expect(find.text('Connect an AI directly'), findsOneWidget);
+
+      // Ordinary standalone with a saved credential omits startInSettings on GET /api/panes (unchanged).
+      await rig.controller.direct!.connect(
+        const OAuthCredential(provider: DirectProvider.openAiApi, accessToken: 'sk-test-fake-key'),
+      );
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('fake-page')), findsOneWidget);
+      rig.scripts.clear();
+      pageBridge(tester).receive('{"id":1,"method":"GET","path":"/api/panes"}');
+      await tester.pump();
+      await tester.pump();
+      final ordinaryBoard = replies(rig.scripts).single[2] as Map<String, dynamic>;
+      expect(ordinaryBoard['standalone'], isTrue);
+      expect(ordinaryBoard.containsKey('startInSettings'), isFalse);
+    },
+  );
+
+  testWidgets('welcome Settings entry fits narrow screens in dark and light themes across all five languages', (
+    tester,
+  ) async {
+    for (final language in Words.languages) {
+      for (final theme in [ThemeMode.dark, ThemeMode.light]) {
+        final words = Words(language);
+        final reason = '$language $theme';
+        final rig = Rig(direct: phoneAssistant);
+        await rig.controller.start();
+        await pumpApp(tester, rig, locale: Locale(language), theme: theme, size: const Size(320, 480), textScale: 1.3);
+        expect(tester.takeException(), isNull, reason: reason);
+        final background = Theme.of(tester.element(find.byType(Scaffold))).scaffoldBackgroundColor;
+        expect(background, theme == ThemeMode.dark ? Palette.dark.abyss : Palette.light.abyss, reason: reason);
+        final settings = find.byKey(const Key('start-settings'));
+        final emblem = find.byKey(const Key('start-emblem'));
+        expect(settings, findsOneWidget, reason: reason);
+        expect(find.byTooltip(words('start.settings')), findsOneWidget, reason: reason);
+        final buttonRect = tester.getRect(settings);
+        final emblemRect = tester.getRect(emblem);
+        expect(buttonRect.width, greaterThanOrEqualTo(kMinInteractiveDimension), reason: reason);
+        expect(buttonRect.height, greaterThanOrEqualTo(kMinInteractiveDimension), reason: reason);
+        expect(buttonRect.left, greaterThanOrEqualTo(emblemRect.right), reason: reason);
+        expect(buttonRect.right, lessThanOrEqualTo(320), reason: reason);
+
+        await tester.tap(settings);
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull, reason: '$reason open');
+        expect(find.byKey(const Key('fake-page')), findsOneWidget, reason: '$reason web surface');
+        expect(rig.links, isEmpty, reason: '$reason no PC');
+        await tester.pumpWidget(const SizedBox.shrink());
+      }
+    }
+  });
+
+  testWidgets(
+    'start screen with a storeBusy notice keeps Settings accessible alongside retry and forget without erasing PC data',
+    (tester) async {
+      final words = Words('en');
+      final rig = Rig(saved: {PairingStore.key: savedRecord()}, direct: phoneAssistant);
+      rig.vault.failRead = true;
+      await rig.controller.start();
+      await pumpApp(tester, rig, locale: const Locale('en'), size: const Size(320, 480), textScale: 1.3);
+
+      expect(tester.takeException(), isNull);
+      expect(rig.controller.phase, isA<Start>().having((p) => p.notice, 'notice', Notice.storeBusy));
+      expect(find.text(words('notice.storeBusy')), findsOneWidget);
+      expect(find.text(words('common.retry')), findsOneWidget);
+      expect(find.text(words('forget.action')), findsOneWidget);
+      expect(rig.vault.data[PairingStore.key], savedRecord(), reason: 'PC pairing stays untouched');
+
+      final settings = find.byKey(const Key('start-settings'));
+      expect(settings, findsOneWidget);
+      expect(find.byTooltip(words('start.settings')), findsOneWidget);
+      final rect = tester.getRect(settings);
+      expect(rect.width, greaterThanOrEqualTo(kMinInteractiveDimension));
+      expect(rect.height, greaterThanOrEqualTo(kMinInteractiveDimension));
+      expect(rect.right, lessThanOrEqualTo(320));
+
+      // Retry and Forget stay intact and never erase PC data without confirmation.
+      await tester.ensureVisible(find.text(words('common.retry')));
+      await tester.tap(find.text(words('common.retry')));
+      await tester.pumpAndSettle();
+      expect(rig.controller.phase, isA<Start>().having((p) => p.notice, 'notice', Notice.storeBusy));
+      expect(rig.vault.data[PairingStore.key], savedRecord());
+
+      await tester.ensureVisible(find.text(words('forget.action')));
+      await tester.tap(find.text(words('forget.action')));
+      await tester.pumpAndSettle();
+      expect(find.text(words('forget.title')), findsOneWidget);
+      await tester.tap(find.widgetWithText(TextButton, words('common.cancel')));
+      await tester.pumpAndSettle();
+      expect(rig.vault.data[PairingStore.key], savedRecord());
+
+      await tester.tap(settings);
+      await tester.pumpAndSettle();
+      expect(rig.controller.phase, isA<Standalone>().having((p) => p.startInSettings, 'startInSettings', isTrue));
+      expect(find.byKey(const Key('fake-page')), findsOneWidget);
+      expect(rig.links, isEmpty, reason: 'no PC session opened');
+      expect(rig.vault.data[PairingStore.key], savedRecord(), reason: 'opening Settings does not erase PC data');
+
+      final bridge = pageBridge(tester);
+      bridge.receive('{"id":1,"method":"GET","path":"/api/panes"}');
+      await tester.pump();
+      await tester.pump();
+      final board = replies(rig.scripts).single[2] as Map<String, dynamic>;
+      expect(board['standalone'], isTrue);
+      expect(board['startInSettings'], isTrue);
+      expect(board.containsKey('mobileAccess'), isFalse);
+
+      bridge.receive('{"id":2,"method":"DEVICE","path":"home"}');
+      await tester.pumpAndSettle();
+      expect(rig.controller.phase, isA<Start>());
+      expect(rig.vault.data[PairingStore.key], savedRecord(), reason: 'returning home still preserves PC data');
+    },
+  );
 }
 
 /// Configurable Google native sign-in, OpenRouter OAuth, and ChatGPT sign-in for widget tests.
