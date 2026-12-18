@@ -835,13 +835,24 @@ pub(super) fn check_on(road: &Road, handle: &str) -> Value {
 }
 
 /// `list`'s Android rows, told what stands: a phone is drivable once the person
-/// allowed it and `adb` lists it as up.
+/// allowed it and `adb` lists it as up. Uses only an already-cached seal key
+/// and never triggers an interactive Keychain read.
 pub(in crate::emulator) fn overlay(rows: &mut [PhysicalDevice]) {
+    let document = crate::emulator::wda::document();
+    overlay_with(rows, document.as_ref(), crate::emulator::real_phone_seal());
+}
+
+pub(in crate::emulator) fn overlay_with(
+    rows: &mut [PhysicalDevice],
+    document: Option<&crate::settings_runtime::SettingsDocument>,
+    seal: &crate::emulator::wda::Seal,
+) {
     for row in rows {
-        let allowed = row.device.as_deref().is_some_and(|handle| {
-            is_android_phone(handle) && crate::emulator::wda::allowed_now(handle)
-        });
-        if allowed && row.state == LinkState::Connected {
+        let allowed = row.state == LinkState::Connected
+            && row.device.as_deref().is_some_and(|handle| {
+                is_android_phone(handle) && document.is_some_and(|doc| seal.allows(doc, handle))
+            });
+        if allowed {
             row.drivable = true;
             row.reason = ANDROID_PHONE_REASON;
         }

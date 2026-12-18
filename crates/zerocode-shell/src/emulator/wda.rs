@@ -87,6 +87,28 @@ pub(crate) struct Seal {
     key: Mutex<Option<String>>,
 }
 
+fn is_valid_key(key: &str) -> bool {
+    uuid::Uuid::parse_str(key).is_ok_and(|parsed| parsed.to_string() == key)
+}
+
+fn is_seal_tag(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+}
+
+fn has_candidate_consent_tags(document: &SettingsDocument) -> bool {
+    document
+        .emulator_real_phone_consent
+        .values()
+        .any(|stored| is_seal_tag(stored))
+}
+
+fn has_existing_signed_consent(document: &SettingsDocument) -> bool {
+    has_candidate_consent_tags(document) || is_seal_tag(&document.emulator_real_phone_unattended)
+}
+
 impl Seal {
     #[cfg(all(test, unix))]
     pub(super) fn with_store(store: Arc<dyn crate::credential_store::SecretStore>) -> Self {
@@ -96,55 +118,88 @@ impl Seal {
         }
     }
 
-    fn key(&self, create: bool) -> Option<String> {
+    fn cached_key(&self) -> Option<String> {
+        self.key
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn read_existing_key(&self) -> Option<String> {
+        let mut key = self
+            .key
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if key.is_none()
+            && let Ok(read) = self.store.read(SEAL_ACCOUNT)
+            && is_valid_key(read.as_str())
+        {
+            *key = Some(read.as_str().to_string());
+        }
+        key.clone()
+    }
+
+    fn key_for_confirmed_grant(&self, document: &SettingsDocument) -> Option<String> {
         let mut key = self
             .key
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if key.is_none() {
-            *key = self
-                .store
-                .read(SEAL_ACCOUNT)
-                .ok()
-                .map(|read| read.as_str().to_string());
-        }
-        if key.is_none() && create {
-            let fresh = uuid::Uuid::new_v4().to_string();
-            if self
-                .store
-                .write(SEAL_ACCOUNT, zeroize::Zeroizing::new(fresh.clone()))
-                .is_ok()
-            {
-                *key = Some(fresh);
+            match self.store.read(SEAL_ACCOUNT) {
+                Ok(read) if is_valid_key(read.as_str()) => {
+                    *key = Some(read.as_str().to_string());
+                }
+                Err(crate::credential_store::VerifiedSecretError::Missing)
+                    if !has_existing_signed_consent(document) =>
+                {
+                    let fresh = uuid::Uuid::new_v4().to_string();
+                    if self
+                        .store
+                        .write(SEAL_ACCOUNT, zeroize::Zeroizing::new(fresh.clone()))
+                        .is_ok()
+                    {
+                        *key = Some(fresh);
+                    }
+                }
+                Ok(_) | Err(_) => {}
             }
         }
         key.clone()
     }
 
-    fn tag(&self, what: &str, team: &str, handle: &str, create: bool) -> Option<String> {
-        let key = self.key(create)?;
+    fn digest_tag(key: &str, what: &str, team: &str, handle: &str) -> String {
         let digest = Sha256::digest(format!("{key}\0{what}\0{team}\0{handle}").as_bytes());
-        Some(digest.iter().fold(String::new(), |mut hex, byte| {
+        digest.iter().fold(String::new(), |mut hex, byte| {
             hex.push_str(&format!("{byte:02x}"));
             hex
-        }))
+        })
+    }
+
+    fn tag(&self, what: &str, team: &str, handle: &str) -> Option<String> {
+        let key = self.cached_key()?;
+        Some(Self::digest_tag(&key, what, team, handle))
     }
 
     /// What is stored for the person's answer about one phone ([`ALL_PHONES`] for
-    /// unattended use). Only the two roads a person's hand reaches call this.
+    /// unattended use), using only the already-loaded in-memory seal key.
     pub(crate) fn sealed(&self, what: Said, team: &str, handle: &str) -> Option<String> {
-        self.tag(what.word(), team, handle, true)
+        if team.is_empty() {
+            return None;
+        }
+        self.tag(what.word(), team, handle)
     }
 
     /// Whether a stored answer is one this window sealed, for this team and phone.
+    /// Uses only an already-loaded in-memory key and never triggers a Keychain read.
     pub(crate) fn holds(&self, what: Said, team: &str, handle: &str, stored: &str) -> bool {
         !stored.is_empty()
             && !team.is_empty()
-            && self.tag(what.word(), team, handle, false).as_deref() == Some(stored)
+            && self.tag(what.word(), team, handle).as_deref() == Some(stored)
     }
 
     /// Whether the person allowed this phone (검수 t-91811 P1-2): an answer is about
-    /// the one phone the card named, never every phone of its team.
+    /// the one phone the card named, never every phone of its team. Uses only the
+    /// already-cached in-memory key.
     pub(crate) fn allows(&self, document: &SettingsDocument, handle: &str) -> bool {
         document
             .emulator_real_phone_consent
@@ -164,7 +219,7 @@ impl Seal {
         }
     }
 
-    /// How many phones the person's answers stand for.
+    /// How many phones the person's answers stand for, from the cached seal key.
     pub(crate) fn allowed_phones(&self, document: &SettingsDocument) -> usize {
         document
             .emulator_real_phone_consent
@@ -173,15 +228,30 @@ impl Seal {
             .count()
     }
 
-    /// Whether unattended use stands: over at least one allowed phone.
+    /// Whether unattended use stands: over at least one allowed phone, from the
+    /// cached seal key.
     pub(crate) fn unattended(&self, document: &SettingsDocument) -> bool {
-        self.allowed_phones(document) > 0
+        !document.emulator_real_phone_unattended.is_empty()
+            && self.allowed_phones(document) > 0
             && self.holds(
                 Said::Unattended,
                 self.unattended_team(document),
                 ALL_PHONES,
                 &document.emulator_real_phone_unattended,
             )
+    }
+
+    /// Explicit visible settings entrypoint: when candidate sealed consent grants
+    /// exist and no key is cached yet, reads the existing Keychain key at most once
+    /// (never minting) so saved iOS, Android and unattended grants can recover.
+    pub(crate) fn said(&self, document: &SettingsDocument) -> Value {
+        if self.cached_key().is_none() && has_candidate_consent_tags(document) {
+            let _ = self.read_existing_key();
+        }
+        json!({
+            "allowedPhones": self.allowed_phones(document),
+            "unattended": self.unattended(document),
+        })
     }
 
     /// Whether `phone-install` must put the card to the person: no answer stands for
@@ -199,9 +269,13 @@ impl Seal {
         team: &str,
         handle: &str,
     ) -> Result<(), String> {
-        let tag = self
-            .sealed(Said::Allowed, team, handle)
+        if team.is_empty() {
+            return Err("the signing team was empty, so nothing was turned on".to_string());
+        }
+        let key = self
+            .key_for_confirmed_grant(document)
             .ok_or("the Keychain would not keep the answer, so nothing was turned on")?;
+        let tag = Self::digest_tag(&key, Said::Allowed.word(), team, handle);
         if document.emulator_real_phone_team != team {
             document
                 .emulator_real_phone_consent
@@ -222,9 +296,10 @@ impl Seal {
         document: &mut SettingsDocument,
         handle: &str,
     ) -> Result<(), String> {
-        let tag = self
-            .sealed(Said::Allowed, ANDROID_SEAL_TEAM, handle)
+        let key = self
+            .key_for_confirmed_grant(document)
             .ok_or("the Keychain would not keep the answer, so nothing was turned on")?;
+        let tag = Self::digest_tag(&key, Said::Allowed.word(), ANDROID_SEAL_TEAM, handle);
         document
             .emulator_real_phone_consent
             .insert(handle.to_string(), tag);
@@ -272,7 +347,7 @@ pub(crate) fn seal() -> &'static Seal {
     })
 }
 
-fn document() -> Option<SettingsDocument> {
+pub(super) fn document() -> Option<SettingsDocument> {
     let app = super::WINDOW.get()?;
     Some(
         crate::settings_runtime::load_settings_resilient(app.state::<crate::AppState>().settings())
@@ -300,10 +375,7 @@ fn unattended_now() -> bool {
 /// What the settings page paints (검수 t-91811 P3-5): what the seals say, not
 /// whether a value stands in the file.
 pub(crate) fn said_now(document: &SettingsDocument) -> Value {
-    json!({
-        "allowedPhones": seal().allowed_phones(document),
-        "unattended": seal().unattended(document),
-    })
+    seal().said(document)
 }
 
 fn data_root() -> Option<PathBuf> {
@@ -523,7 +595,7 @@ fn phone(handle: &str) -> Result<Arc<Phone>, ProviderError> {
     let unattended_handle = handle.to_string();
     let life = Life::new(
         spawn,
-        Arc::new(move || unattended_now() && allowed_team(&unattended_handle).is_some()),
+        Arc::new(move || unattended_now() && allowed_now(&unattended_handle)),
         Duration::from_secs(IDLE_STOP_MINUTES * 60),
         RESTART_BACKOFF_SECS
             .iter()
@@ -1176,26 +1248,39 @@ fn setup_of(handle: &str) -> Option<Setup> {
 }
 
 /// `list`'s rows, told what stands: an iOS row is drivable once the person allowed
-/// the road and a build stands for this phone's id. Its one caller reads the
-/// real iPhones, which only macOS has.
+/// the road and a build stands for this phone's id. Passive listing uses only an
+/// already-cached seal key and never triggers an interactive Keychain read.
 #[cfg(target_os = "macos")]
 pub(super) fn overlay(rows: &mut [zerocode_core::agent_emulator::physical::PhysicalDevice]) {
-    use zerocode_core::agent_emulator::physical::{LinkState, REAL_PHONE_REASON};
     let document = document();
+    overlay_with(rows, document.as_ref(), seal(), |handle| {
+        phone_dir(handle).is_some_and(|dir| supply::xctestrun_in(&dir).is_some())
+    });
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(super) fn overlay_with(
+    rows: &mut [zerocode_core::agent_emulator::physical::PhysicalDevice],
+    document: Option<&SettingsDocument>,
+    seal: &Seal,
+    has_build: impl Fn(&str) -> bool,
+) {
+    use zerocode_core::agent_emulator::physical::{LinkState, REAL_PHONE_REASON};
     for row in rows {
         let Some(handle) = row.device.clone() else {
             continue;
         };
+        #[cfg(target_os = "macos")]
         match setup_of(&handle) {
             Some(Setup::Building) => row.setup = Some("building".to_string()),
             Some(Setup::Failed(why)) => row.setup = Some(why),
             None => {}
         }
-        let built = phone_dir(&handle).is_some_and(|dir| supply::xctestrun_in(&dir).is_some());
-        let allowed = document
-            .as_ref()
-            .is_some_and(|document| seal().allows(document, &handle));
-        if allowed && built && row.state == LinkState::Connected {
+        let built = has_build(&handle);
+        let allowed = built
+            && row.state == LinkState::Connected
+            && document.is_some_and(|document| seal.allows(document, &handle));
+        if allowed {
             row.drivable = true;
             row.reason = REAL_PHONE_REASON;
         }
@@ -1717,7 +1802,7 @@ fn machine_items(handle: &str) -> Result<Vec<CheckItem>, ProviderError> {
             |left| format!("{left} days left"),
         ),
     ));
-    let unattended = unattended_now() && team.is_some();
+    let unattended = team.is_some() && unattended_now();
     items.push(CheckItem::new(
         "unattended",
         Some(unattended),

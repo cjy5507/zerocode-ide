@@ -6719,6 +6719,174 @@ await test("진짜 폰 허락 스위치가 꺼져 있으면 켜는 곳을 한 �
   }
 });
 
+await test("진짜 폰 seal IPC는 부팅·팝아웃·숨은 설정에서 부르지 않고 Computer Use 화면을 열 때만 읽는다", async () => {
+  const mainPage = await context.newPage();
+  const popoutPage = await context.newPage();
+  const mainId = "real-phone-boot";
+  const popoutId = "real-phone-popout";
+  let pendingRelease = null;
+  try {
+    backend.realPhoneSaid = { allowedPhones: 1, unattended: true };
+    if (PLATFORM_OVERRIDE) {
+      await addReportedPlatform(mainPage, PLATFORM_OVERRIDE);
+      await addReportedPlatform(popoutPage, PLATFORM_OVERRIDE);
+    }
+    await installTauri(mainPage, mainId);
+    await installTauri(popoutPage, popoutId);
+    attachFaultRecorder(mainPage, mainId);
+    attachFaultRecorder(popoutPage, popoutId);
+
+    await bootPage(mainPage, mainId);
+    assertEqual(backend.count(mainId, "emulator_real_phone_said"), 0, "boot must not ask emulator_real_phone_said while settings is closed");
+    assertEqual(backend.count(mainId, "phone_awake_phones"), 0, "boot must not ask phone_awake_phones while settings is closed");
+
+    const popoutFrom = backend.calls.length;
+    await popoutPage.goto(`${origin}/index.html?surface=popout`, { waitUntil: "domcontentloaded" });
+    await backend.waitForCall(popoutId, "boot_report", popoutFrom);
+    await renderSettled(popoutPage);
+    assertEqual(backend.count(popoutId, "emulator_real_phone_said"), 0, "popout boot must not ask emulator_real_phone_said");
+    assertEqual(backend.count(popoutId, "phone_awake_phones"), 0, "popout boot must not ask phone_awake_phones");
+
+    await openSettings(mainPage, "general");
+    await backend.externalPatch({ "emulator.realPhoneConsent": { "phone-a": "seal" } });
+    await renderSettled(mainPage);
+    assertEqual(backend.count(mainId, "emulator_real_phone_said"), 0, "another settings pane must not ask emulator_real_phone_said");
+
+    await mainPage.evaluate(() => setSettingsOpen(false));
+    await backend.externalPatch({ "emulator.realPhoneUnattended": "seal" });
+    await renderSettled(mainPage);
+    assertEqual(backend.count(mainId, "emulator_real_phone_said"), 0, "closed settings patch must not ask emulator_real_phone_said");
+    assertEqual(backend.count(popoutId, "emulator_real_phone_said"), 0, "popout patch must not ask emulator_real_phone_said");
+
+    const openFrom = backend.calls.length;
+    await openSettings(mainPage, "computer-use");
+    await backend.waitForCall(mainId, "phone_awake_phones", openFrom);
+    await mainPage.waitForFunction(
+      () => document.getElementById("real-phone-allowed")?.checked === true
+        && document.getElementById("real-phone-unattended")?.checked === true,
+      undefined,
+      { timeout: UI_TIMEOUT },
+    );
+    await renderSettled(mainPage);
+    assertEqual(backend.count(mainId, "emulator_real_phone_said"), 1, "opening computer-use pane must read real-phone state once");
+    assertEqual(backend.count(mainId, "phone_awake_phones"), 1, "opening computer-use pane must refresh awake phones once");
+
+    await mainPage.evaluate(() => showSettingsPane("general"));
+    const switchFrom = backend.calls.length;
+    await mainPage.evaluate(() => showSettingsPane("computer-use"));
+    await backend.waitForCall(mainId, "phone_awake_phones", switchFrom);
+    await renderSettled(mainPage);
+    assertEqual(backend.count(mainId, "emulator_real_phone_said"), 2, "switching into computer-use pane must read real-phone state once");
+    assertEqual(backend.count(mainId, "phone_awake_phones"), 2, "switching into computer-use pane must refresh awake phones once");
+
+    backend.realPhoneSaid = { allowedPhones: 1, unattended: false };
+    const patchFrom = backend.calls.length;
+    await backend.externalPatch({ "emulator.realPhoneUnattended": "" });
+    await backend.waitForCall(mainId, "phone_awake_phones", patchFrom);
+    await mainPage.waitForFunction(
+      () => document.getElementById("real-phone-allowed")?.checked === true
+        && document.getElementById("real-phone-allowed")?.disabled === false
+        && document.getElementById("real-phone-unattended")?.checked === false,
+      undefined,
+      { timeout: UI_TIMEOUT },
+    );
+
+    // Late answer arriving after closing settings must not overwrite hidden controls or refresh awake phones.
+    const closeHold = backend.holdBeforeNext("emulator_real_phone_said");
+    pendingRelease = closeHold.release;
+    backend.realPhoneSaid = { allowedPhones: 0, unattended: false };
+    await backend.externalPatch({ "emulator.realPhoneConsent": {} });
+    await closeHold.reached;
+    await mainPage.evaluate(() => setSettingsOpen(false));
+    const awakeBeforeCloseRelease = backend.count(mainId, "phone_awake_phones");
+    closeHold.release();
+    pendingRelease = null;
+    await renderSettled(mainPage);
+    assertEqual(
+      await mainPage.evaluate(() => ({
+        checked: document.getElementById("real-phone-allowed")?.checked,
+        disabled: document.getElementById("real-phone-allowed")?.disabled,
+        hintHidden: document.getElementById("real-phone-allowed-off")?.hidden,
+      })),
+      { checked: true, disabled: false, hintHidden: true },
+      "late answer after setSettingsOpen(false) must not flip hidden real-phone controls",
+    );
+    assertEqual(backend.count(mainId, "phone_awake_phones"), awakeBeforeCloseRelease, "late answer after close must not refresh awake phones");
+
+    const reopenFrom = backend.calls.length;
+    await openSettings(mainPage, "computer-use");
+    await backend.waitForCall(mainId, "phone_awake_phones", reopenFrom);
+    await mainPage.waitForFunction(
+      () => document.getElementById("real-phone-allowed")?.checked === false
+        && document.getElementById("real-phone-allowed")?.disabled === true
+        && document.getElementById("real-phone-allowed-off")?.hidden === false,
+      undefined,
+      { timeout: UI_TIMEOUT },
+    );
+    await renderSettled(mainPage);
+    assertEqual(backend.count(mainId, "phone_awake_phones"), awakeBeforeCloseRelease + 1, "reopening computer-use must refresh awake phones once");
+
+    // Restore enabled state, then test late answer arriving after leaving via showSettingsPane('general').
+    backend.realPhoneSaid = { allowedPhones: 1, unattended: true };
+    const restoreFrom = backend.calls.length;
+    await backend.externalPatch({ "emulator.realPhoneConsent": { "phone-a": "seal" }, "emulator.realPhoneUnattended": "seal" });
+    await backend.waitForCall(mainId, "phone_awake_phones", restoreFrom);
+    await mainPage.waitForFunction(
+      () => document.getElementById("real-phone-allowed")?.checked === true
+        && document.getElementById("real-phone-allowed")?.disabled === false,
+      undefined,
+      { timeout: UI_TIMEOUT },
+    );
+
+    const leaveHold = backend.holdBeforeNext("emulator_real_phone_said");
+    pendingRelease = leaveHold.release;
+    backend.realPhoneSaid = { allowedPhones: 0, unattended: false };
+    await backend.externalPatch({ "emulator.realPhoneConsent": {} });
+    await leaveHold.reached;
+    await mainPage.evaluate(() => showSettingsPane("general"));
+    const awakeBeforeLeaveRelease = backend.count(mainId, "phone_awake_phones");
+    leaveHold.release();
+    pendingRelease = null;
+    await renderSettled(mainPage);
+    assertEqual(
+      await mainPage.evaluate(() => ({
+        checked: document.getElementById("real-phone-allowed")?.checked,
+        disabled: document.getElementById("real-phone-allowed")?.disabled,
+        hintHidden: document.getElementById("real-phone-allowed-off")?.hidden,
+      })),
+      { checked: true, disabled: false, hintHidden: true },
+      "late answer after showSettingsPane('general') must not flip hidden real-phone controls",
+    );
+    assertEqual(backend.count(mainId, "phone_awake_phones"), awakeBeforeLeaveRelease, "late answer after leaving pane must not refresh awake phones");
+
+    const returnFrom = backend.calls.length;
+    await mainPage.evaluate(() => showSettingsPane("computer-use"));
+    await backend.waitForCall(mainId, "phone_awake_phones", returnFrom);
+    await mainPage.waitForFunction(
+      () => document.getElementById("real-phone-allowed")?.checked === false
+        && document.getElementById("real-phone-allowed")?.disabled === true
+        && document.getElementById("real-phone-allowed-off")?.hidden === false,
+      undefined,
+      { timeout: UI_TIMEOUT },
+    );
+    await renderSettled(mainPage);
+    assertEqual(backend.count(mainId, "phone_awake_phones"), awakeBeforeLeaveRelease + 1, "returning to computer-use must refresh awake phones once");
+
+    await mainPage.evaluate(() => setSettingsOpen(false));
+    const afterClose = backend.count(mainId, "emulator_real_phone_said");
+    await backend.externalPatch({ "emulator.realPhoneConsent": {} });
+    await renderSettled(mainPage);
+    assertEqual(backend.count(mainId, "emulator_real_phone_said"), afterClose, "closed settings after visit must not re-ask");
+  } finally {
+    backend.beforeHolds.delete("emulator_real_phone_said");
+    pendingRelease?.();
+    backend.realPhoneSaid = null;
+    await backend.externalPatch({ "emulator.realPhoneConsent": {}, "emulator.realPhoneUnattended": "" });
+    await mainPage.close().catch(() => {});
+    await popoutPage.close().catch(() => {});
+  }
+});
+
 await test("Computer Use 공유 의무는 기본 꺼짐이며 저장과 다른 창의 변경을 따른다", async () => {
   assertEqual(backend.settings.computer_share_required, false);
   const peer = await context.newPage();
