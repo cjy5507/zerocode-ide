@@ -522,6 +522,13 @@ Account selection is not proof of Gemini access: check the first reply too.
   optional quota project for native OAuth Gemini requests. Only use a project
   the account is allowed to charge. Do not distribute desktop credentials or
   a PC session with the app.
+- **Antigravity route (no registered app client):** passing
+  `--dart-define=ZEROCODE_GOOGLE_OAUTH_CLIENT_SECRET=<secret>` enables the
+  existing desktop-style Google sign-in on the phone. It uses the Antigravity
+  public client `1071006060591-…`, the `http://localhost:51121` loopback
+  callback, and Code Assist, the same path Artex's proxy runs on a PC. The
+  secret must belong to that client, is a build input only, and is never
+  committed. The native registration above stays the preferred route.
 
 Before distributing, test the signed build on both platforms: cancel at
 account selection, retry, grant Gemini access, send a message, restart,
