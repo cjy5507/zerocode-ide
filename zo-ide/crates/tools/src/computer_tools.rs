@@ -7410,53 +7410,57 @@ printf '%s
             &json!({"satisfied": true, "until": "quiet"}),
         );
 
-        let out = run_batch_json(
-            &json!({
-                "action": "batch",
-                "app": "Fixture",
-                "window_id": 41,
-                "drive": true,
-                "steps": [
-                    {"action": "left_click", "label": "Go"},
-                    {"action": "watch", "until": "quiet", "timeout_ms": 1500}
-                ]
-            }),
-            &ctx,
-            &road,
-        );
-        assert_post_batch_observe(dir.path(), &out, false, Some("Fixture"), Some("41"));
-
-        // Explicit settle: true overrides and forces --settle even when final watch quiet satisfied.
-        let out_override = run_batch_json(
-            &json!({
-                "action": "batch",
-                "app": "Fixture",
-                "window_id": 41,
-                "drive": true,
-                "settle": true,
-                "steps": [
-                    {"action": "left_click", "label": "Go"},
-                    {"action": "watch", "until": "quiet", "timeout_ms": 1500}
-                ]
-            }),
-            &ctx,
-            &road,
-        );
-        assert_post_batch_observe(dir.path(), &out_override, true, Some("Fixture"), Some("41"));
-
-        // Scoped left_click on Fixture:41 + global watch quiet skips --settle while still observing Fixture:41.
-        let out_global = run_batch_json(
-            &json!({
-                "action": "batch",
-                "steps": [
-                    {"action": "left_click", "app": "Fixture", "window_id": 41, "label": "Go"},
-                    {"action": "watch", "until": "quiet", "timeout_ms": 1500}
-                ]
-            }),
-            &ctx,
-            &road,
-        );
-        assert_post_batch_observe(dir.path(), &out_global, false, Some("Fixture"), Some("41"));
+        let watch_quiet = json!({"action": "watch", "until": "quiet", "timeout_ms": 1500});
+        for (input, expected_settle) in [
+            (
+                json!({
+                    "action": "batch",
+                    "app": "Fixture",
+                    "window_id": 41,
+                    "drive": true,
+                    "steps": [{"action": "left_click", "label": "Go"}, watch_quiet.clone()]
+                }),
+                false,
+            ),
+            // Explicit settle: true overrides and forces --settle even when final watch quiet satisfied.
+            (
+                json!({
+                    "action": "batch",
+                    "app": "Fixture",
+                    "window_id": 41,
+                    "drive": true,
+                    "settle": true,
+                    "steps": [{"action": "left_click", "label": "Go"}, watch_quiet.clone()]
+                }),
+                true,
+            ),
+            // Scoped left_click on Fixture:41 + global watch quiet (non-drive and batch-level drive) skips --settle while still observing Fixture:41.
+            (
+                json!({
+                    "action": "batch",
+                    "steps": [
+                        {"action": "left_click", "app": "Fixture", "window_id": 41, "label": "Go"},
+                        watch_quiet.clone()
+                    ]
+                }),
+                false,
+            ),
+            (
+                json!({
+                    "action": "batch",
+                    "drive": true,
+                    "steps": [
+                        {"action": "left_click", "app": "Fixture", "window_id": 41, "label": "Go"},
+                        watch_quiet
+                    ]
+                }),
+                false,
+            ),
+        ] {
+            let out = run_batch_json(&input, &ctx, &road);
+            assert_eq!(out["ok"], true, "{out}");
+            assert_post_batch_observe(dir.path(), &out, expected_settle, Some("Fixture"), Some("41"));
+        }
     }
 
     #[cfg(unix)]
