@@ -2,7 +2,7 @@
 "NSCameraUsageDescription" = "Escanea el código QR de enlace o toma una foto para revisarla antes de enviarla al asistente.";
 "NSPhotoLibraryUsageDescription" = "Elige una foto para revisarla antes de compartirla con tu asistente.";
 "NSLocationWhenInUseUsageDescription" = "Añade tu ubicación aproximada al borrador cuando lo pidas.";
-"NSLocalNetworkUsageDescription" = "ZeroIDE Mobile se conecta directamente a tu PC en la misma red.";
+"NSLocalNetworkUsageDescription" = "ZeroIDE Mobile se conecta al PC o al servidor de modelos que elijas en tu red local.";
 "NSMicrophoneUsageDescription" = "Dicta una solicitud y revísala antes de enviarla a la IA elegida.";
 "NSSpeechRecognitionUsageDescription" = "Convierte tu voz en texto editable para la IA elegida.";
 "NSCalendarsUsageDescription" = "Consulta la agenda de hoy o revisa un evento.";
