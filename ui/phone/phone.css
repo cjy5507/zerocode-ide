@@ -1181,7 +1181,9 @@ body.work-mode:has(:is(.work-detail, .work-private, .work-settings)) .phone-mach
 .work-md-list { display: grid; gap: var(--space-1); padding-inline-start: 1.4em; }
 .work-md-quote { padding-inline-start: var(--space-3); border-inline-start: 3px solid var(--edge-rule); color: var(--ink-mist); }
 .work-md-rule { width: 100%; margin: 0; border: 0; border-top: var(--work-keyline); }
-.work-prose a { color: var(--signal-you-ink); }
+.work-prose a { color: var(--signal-you-ink); text-underline-offset: 2px; overflow-wrap: anywhere; }
+.work-prose a:focus-visible { outline: var(--focus-ring); outline-offset: var(--focus-ring-offset); border-radius: var(--radius-xs); }
+.work-link-status { padding-block: var(--space-1); }
 .work-inline-code {
   padding: 1px 5px;
   border: var(--work-keyline);
