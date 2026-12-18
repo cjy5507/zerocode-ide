@@ -5102,6 +5102,360 @@ export async function testPhonePage(browser, ok) {
       ok("Settings and the 3-tab dock fit 320px dark and light in all five languages with 44px targets and zero horizontal overflow",
         misfits.length === 0, JSON.stringify(misfits));
     });
+
+    /* ---- guarded horizontal touch swipe navigation ------------------------- */
+
+    const enableTouch = async (phone) => {
+      const cdp = await phone.context.newCDPSession(phone.page);
+      await cdp.send("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 5 });
+      return cdp;
+    };
+
+    const cdpSwipe = async (cdp, page, {
+      fromX, fromY, toX, toY, steps = 8, holdMs = 0, stepMs = 12, cancel = false, secondFinger = false,
+    }) => {
+      const pt = (x, y, id = 0) => ({ x: Math.round(x), y: Math.round(y), id, radiusX: 8, radiusY: 8, force: 1 });
+      await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [pt(fromX, fromY, 0)] });
+      if (holdMs > 0) await page.clock.runFor(holdMs);
+      for (let i = 1; i <= steps; i++) {
+        const ratio = i / steps;
+        const x = fromX + (toX - fromX) * ratio;
+        const y = fromY + (toY - fromY) * ratio;
+        if (secondFinger && i === Math.ceil(steps / 2)) {
+          await cdp.send("Input.dispatchTouchEvent", {
+            type: "touchStart",
+            touchPoints: [pt(x, y, 0), pt(Math.max(40, x - 40), Math.max(80, y - 40), 1)],
+          });
+        }
+        const points = secondFinger && i >= Math.ceil(steps / 2)
+          ? [pt(x, y, 0), pt(Math.max(40, x - 40), Math.max(80, y - 40), 1)]
+          : [pt(x, y, 0)];
+        await cdp.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: points });
+        if (stepMs > 0) await page.clock.runFor(stepMs);
+      }
+      if (cancel) {
+        await cdp.send("Input.dispatchTouchEvent", { type: "touchCancel", touchPoints: [] });
+        return;
+      }
+      if (secondFinger) {
+        await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [pt(toX, toY, 0)] });
+      }
+      await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+    };
+
+    const currentView = (page) => page.evaluate(() => ({
+      view: document.body.dataset.view,
+      current: document.querySelector('.work-nav button[aria-current="page"]')?.dataset.tab ?? "",
+      tabs: [...document.querySelectorAll(".work-nav button[data-tab]")].map((one) => one.dataset.tab),
+    }));
+
+    const openPoint = (page, selector) => page.locator(selector).evaluate((el) => {
+      const box = el.getBoundingClientRect();
+      return { x: box.left + box.width * 0.5, y: box.top + box.height * 0.78 };
+    });
+
+    await scene(ok, "guarded horizontal swipe: paired Work/Assistant/Settings order, no wrap, draft + voice privacy, zero side effects, and tap/keyboard intact", async () => {
+      const phone = await appPhone(browser, { bundle });
+      const { page, answer, sent } = phone;
+      const endpoint = "/api/assistant";
+      const direct = { ...mobile, automation: true };
+      const cdp = await enableTouch(phone);
+      try {
+        await answer("/api/status", 200, { name: "desk" });
+        await answer("/api/panes", 200, {
+          ...instructList(NOW, [running(12)], { canAnswer: true, canInstruct: true }),
+          workVersion: 2, canReview: true, mobileAccess: false, assistant: direct,
+        });
+
+        // Left boundary on Work: swiping right must not wrap to Settings.
+        const workSpot = await openPoint(page, ".work-items");
+        const beforeLeftEdge = (await sent()).length;
+        await cdpSwipe(cdp, page, { fromX: 90, fromY: workSpot.y, toX: 280, toY: workSpot.y });
+        const afterLeftBound = await currentView(page);
+        ok("paired swipe right on Work does not wrap and emits no extra requests",
+          afterLeftBound.view === "list" && afterLeftBound.current === "list" && (await sent()).length === beforeLeftEdge,
+          JSON.stringify(afterLeftBound));
+
+        // Swipe left: Work -> Assistant.
+        const beforeToAssistant = (await sent()).length;
+        await cdpSwipe(cdp, page, { fromX: 300, fromY: workSpot.y, toX: 110, toY: workSpot.y });
+        await answer(endpoint, 200, { ...direct, page: quiet(1, [{ role: "assistant", text: "스와이프 이전 대화입니다." }]) });
+        const onAssistant = await currentView(page);
+        const toAssistantCalls = (await sent()).slice(beforeToAssistant);
+        ok("paired swipe left moves Work to Assistant in rendered order without automatic voice or grant calls",
+          onAssistant.view === "assistant" && onAssistant.current === "assistant" &&
+          toAssistantCalls.every((m) => m.path === endpoint && m.body?.action === "read"),
+          JSON.stringify({ onAssistant, toAssistantCalls }));
+
+        // Keep an unsent draft and active voice, blur composer, then swipe left: Assistant -> Settings.
+        const editor = page.locator(".work-private .work-editor .work-entry");
+        await editor.fill("보내기 전 스와이프 초안");
+        await page.locator(".work-private .work-editor button[aria-label]").filter({ hasText: /^$/ }).nth(1).click();
+        await page.waitForFunction(() => window.__sent.some((m) => m.method === "DEVICE" && m.path === "listen"));
+        await editor.evaluate((el) => el.blur());
+        await page.clock.runFor(600);
+        const logSpot = await openPoint(page, ".work-private .work-log");
+        const beforeToSettings = (await sent()).length;
+        await cdpSwipe(cdp, page, { fromX: 300, fromY: logSpot.y, toX: 110, toY: logSpot.y });
+        const onSettings = await currentView(page);
+        const toSettingsCalls = (await sent()).slice(beforeToSettings);
+        ok("paired swipe left from Assistant to Settings cancels active voice and sends no other request",
+          onSettings.view === "settings" && onSettings.current === "settings" &&
+          toSettingsCalls.length === 1 && toSettingsCalls[0].method === "DEVICE" && toSettingsCalls[0].path === "cancel",
+          JSON.stringify({ onSettings, toSettingsCalls }));
+
+        // Right boundary on Settings: swiping left must not wrap to Work.
+        const settingsSpot = await openPoint(page, ".work-settings-body");
+        const beforeRightBound = (await sent()).length;
+        await cdpSwipe(cdp, page, { fromX: 300, fromY: settingsSpot.y, toX: 110, toY: settingsSpot.y });
+        const afterRightBound = await currentView(page);
+        ok("paired swipe left on Settings does not wrap and emits no extra requests",
+          afterRightBound.view === "settings" && afterRightBound.current === "settings" && (await sent()).length === beforeRightBound,
+          JSON.stringify(afterRightBound));
+
+        // Swipe right: Settings -> Assistant restores draft and chat.
+        await cdpSwipe(cdp, page, { fromX: 90, fromY: settingsSpot.y, toX: 280, toY: settingsSpot.y });
+        await answer(endpoint, 200, { ...direct, page: quiet(1, []) });
+        const backAssistant = {
+          state: await currentView(page),
+          draft: await page.locator(".work-private .work-editor .work-entry").inputValue(),
+          log: await page.locator(".work-private .work-log").innerText(),
+        };
+        ok("paired swipe right from Settings returns to Assistant with unsent draft and chat intact",
+          backAssistant.state.view === "assistant" && backAssistant.draft === "보내기 전 스와이프 초안" &&
+          backAssistant.log.includes("스와이프 이전 대화입니다."), JSON.stringify(backAssistant));
+
+        // Swipe right: Assistant -> Work, then verify click and keyboard navigation still work.
+        const logSpotAgain = await openPoint(page, ".work-private .work-log");
+        await cdpSwipe(cdp, page, { fromX: 90, fromY: logSpotAgain.y, toX: 280, toY: logSpotAgain.y });
+        const backWork = await currentView(page);
+        await page.locator('.work-nav button[data-tab="settings"]').click();
+        const afterTap = await currentView(page);
+        await page.locator('.work-nav button[data-tab="list"]').focus();
+        await page.keyboard.press("Enter");
+        const afterKey = await currentView(page);
+        ok("paired swipe right returns to Work and leaves tap and keyboard tab navigation intact",
+          backWork.view === "list" && afterTap.view === "settings" && afterKey.view === "list" && !phone.faults.length,
+          JSON.stringify({ backWork, afterTap, afterKey, faults: phone.faults }));
+      } finally { await phone.close(); }
+    });
+
+    await scene(ok, "guarded horizontal swipe: standalone Assistant/Settings order with no wrap and zero automatic actions", async () => {
+      const phone = await appPhone(browser, { bundle });
+      const { page, answer, sent } = phone;
+      const preLogin = { direct: true, providers: [], key: "d1", scope: "s-pre", agent: null,
+        automation: null, tools: [], voice: null, inCall: false, hasCall: false };
+      const cdp = await enableTouch(phone);
+      try {
+        await answer("/api/status", 200, { appProtocol: 1, standalone: true });
+        await answer("/api/panes", 200, { workVersion: 2, now: NOW, panes: [], standalone: true, assistant: preLogin });
+        const start = await currentView(page);
+        const logSpot = await openPoint(page, ".work-private .work-log");
+        const before = (await sent()).length;
+
+        // Standalone Assistant is leftmost: swipe right must not wrap or open list.
+        await cdpSwipe(cdp, page, { fromX: 90, fromY: logSpot.y, toX: 280, toY: logSpot.y });
+        const stayedAssistant = await currentView(page);
+
+        // Swipe left: Assistant -> Settings.
+        await cdpSwipe(cdp, page, { fromX: 300, fromY: logSpot.y, toX: 110, toY: logSpot.y });
+        const toSettings = await currentView(page);
+
+        // Standalone Settings is rightmost: swipe left must not wrap.
+        const settingsSpot = await openPoint(page, ".work-settings-body");
+        await cdpSwipe(cdp, page, { fromX: 300, fromY: settingsSpot.y, toX: 110, toY: settingsSpot.y });
+        const stayedSettings = await currentView(page);
+
+        // Swipe right: Settings -> Assistant.
+        await cdpSwipe(cdp, page, { fromX: 90, fromY: settingsSpot.y, toX: 280, toY: settingsSpot.y });
+        const backAssistant = await currentView(page);
+        const extraCalls = (await sent()).slice(before);
+        ok("standalone swipes between Assistant and Settings with no wrap and zero extra DEVICE/network calls",
+          JSON.stringify(start.tabs) === '["assistant","settings"]' &&
+          stayedAssistant.view === "assistant" &&
+          toSettings.view === "settings" &&
+          stayedSettings.view === "settings" &&
+          backAssistant.view === "assistant" &&
+          extraCalls.length === 0 && !phone.faults.length,
+          JSON.stringify({ start, stayedAssistant, toSettings, stayedSettings, backAssistant, extraCalls, faults: phone.faults }));
+      } finally { await phone.close(); }
+    });
+
+    await scene(ok, "guarded horizontal swipe: safety rejects (vertical scroll, edges, long press, selection, cancel, multi-touch, composer/input, buttons/links, horizontal scroller, sheet, detail, ghost click, reduced motion)", async () => {
+      const phone = await appPhone(browser, { bundle });
+      const { page, answer, sent } = phone;
+      const endpoint = "/api/assistant";
+      const direct = { ...mobile, automation: true };
+      const cdp = await enableTouch(phone);
+      const wideCode = "```js\nconst veryLongLineForHorizontalScrollingTest = '0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';\n```\nSee [example docs](https://example.com/docs) and selectable text here.";
+      const manyWork = [
+        { ...running(12), review: { seat: "seat-12", title: "Work item", at: NOW - 1000 } },
+        ...Array.from({ length: 18 }, (_, i) => running(20 + i)),
+      ];
+      try {
+        await answer("/api/status", 200, { name: "desk" });
+        await answer("/api/panes", 200, {
+          ...instructList(NOW, manyWork, { canAnswer: true, canInstruct: true }),
+          workVersion: 2, canReview: true, mobileAccess: true, assistant: direct,
+        });
+
+        // 1. Vertical scroll on tall Work list must scroll vertically and not switch tabs.
+        const listBox = await page.locator(".work-items").boundingBox();
+        const headingBox = await page.locator(".work-heading").boundingBox();
+        await cdpSwipe(cdp, page, { fromX: listBox.x + 200, fromY: listBox.y + 420, toX: listBox.x + 170, toY: listBox.y + 120, steps: 10 });
+        const afterVert = {
+          view: (await currentView(page)).view,
+          scrollTop: await page.locator(".work-items").evaluate((el) => el.scrollTop),
+        };
+        ok("vertical scroll on Work list scrolls naturally without triggering tab swipe",
+          afterVert.view === "list" && afterVert.scrollTop > 0, JSON.stringify(afterVert));
+
+        // 2. Diagonal, short jitter, screen edges, long press, touchcancel, multi-touch on non-button heading.
+        const safeY = headingBox.y + headingBox.height / 2;
+        await cdpSwipe(cdp, page, { fromX: 250, fromY: safeY, toX: 160, toY: safeY + 90 });
+        const afterDiag = (await currentView(page)).view;
+        await cdpSwipe(cdp, page, { fromX: 240, fromY: safeY, toX: 200, toY: safeY });
+        const afterShort = (await currentView(page)).view;
+        await cdpSwipe(cdp, page, { fromX: 380, fromY: safeY, toX: 180, toY: safeY });
+        const afterRightEdge = (await currentView(page)).view;
+        await cdpSwipe(cdp, page, { fromX: 260, fromY: safeY, toX: 80, toY: safeY, holdMs: 420 });
+        const afterLongPress = (await currentView(page)).view;
+        await cdpSwipe(cdp, page, { fromX: 260, fromY: safeY, toX: 80, toY: safeY, cancel: true });
+        const afterCancel = (await currentView(page)).view;
+        await cdpSwipe(cdp, page, { fromX: 260, fromY: safeY, toX: 80, toY: safeY, secondFinger: true });
+        const afterMulti = (await currentView(page)).view;
+        ok("diagonal, short, edge, long-press, touchcancel and multi-touch gestures are all rejected",
+          [afterDiag, afterShort, afterRightEdge, afterLongPress, afterCancel, afterMulti].every((v) => v === "list"),
+          JSON.stringify({ afterDiag, afterShort, afterRightEdge, afterLongPress, afterCancel, afterMulti }));
+
+        // 3. Button (work-card), nav button, active search input, and nested task detail all reject swipes.
+        const cardBox = await page.locator(".work-card").first().boundingBox();
+        await cdpSwipe(cdp, page, { fromX: cardBox.x + cardBox.width - 40, fromY: cardBox.y + cardBox.height / 2, toX: cardBox.x + 40, toY: cardBox.y + cardBox.height / 2 });
+        const afterCardBtn = (await currentView(page)).view;
+
+        const navBox = await page.locator(".work-nav").boundingBox();
+        await cdpSwipe(cdp, page, { fromX: navBox.x + navBox.width - 40, fromY: navBox.y + navBox.height / 2, toX: navBox.x + 40, toY: navBox.y + navBox.height / 2 });
+        const afterNavBtn = (await currentView(page)).view;
+
+        await page.locator('.work-list .work-icon').click();
+        await cdpSwipe(cdp, page, { fromX: 260, fromY: safeY, toX: 80, toY: safeY });
+        const afterActiveSearch = (await currentView(page)).view;
+        await page.locator('.work-list .work-icon').click();
+
+        await page.locator(".work-card").first().click();
+        await answer("/api/panes/history", 200, { seat: "seat-12", page: { next: 1, events: [], live: [], more: false } });
+        const detailLogBox = await page.locator(".work-detail .work-log").boundingBox();
+        await cdpSwipe(cdp, page, { fromX: 300, fromY: detailLogBox.y + 80, toX: 100, toY: detailLogBox.y + 80 });
+        await cdpSwipe(cdp, page, { fromX: 90, fromY: detailLogBox.y + 80, toX: 290, toY: detailLogBox.y + 80 });
+        const afterDetail = (await currentView(page)).view;
+        await page.locator(".work-detail .work-back").click();
+        ok("swipes on work buttons, nav bar, active search input and nested task detail are rejected",
+          afterCardBtn === "list" && afterNavBtn === "list" && afterActiveSearch === "list" && afterDetail === "detail",
+          JSON.stringify({ afterCardBtn, afterNavBtn, afterActiveSearch, afterDetail }));
+
+        // 4. Open Assistant with wide code block + link + selectable text.
+        await page.locator('.work-nav button[data-tab="assistant"]').click();
+        await answer(endpoint, 200, { ...direct, page: quiet(1, [{ role: "assistant", text: wideCode }]) });
+
+        // Left screen-edge back gesture on Assistant (where Work is to the left) must be rejected.
+        const logSpot = await openPoint(page, ".work-private .work-log");
+        await cdpSwipe(cdp, page, { fromX: 12, fromY: logSpot.y, toX: 220, toY: logSpot.y });
+        const afterLeftEdge = (await currentView(page)).view;
+
+        // Horizontal scroller (<pre>) and markdown link (<a>) must reject swipe.
+        const preMetrics = await page.locator(".work-code-block pre").evaluate((el) => {
+          const box = el.getBoundingClientRect();
+          return { x: box.left, y: box.top, w: box.width, h: box.height, overflow: el.scrollWidth > el.clientWidth + 1 };
+        });
+        await cdpSwipe(cdp, page, { fromX: preMetrics.x + preMetrics.w - 30, fromY: preMetrics.y + preMetrics.h / 2, toX: preMetrics.x + 30, toY: preMetrics.y + preMetrics.h / 2 });
+        const afterCodePre = (await currentView(page)).view;
+
+        const linkBox = await page.locator(".work-prose a").first().boundingBox();
+        await cdpSwipe(cdp, page, { fromX: Math.max(40, linkBox.x + linkBox.width / 2), fromY: linkBox.y + linkBox.height / 2, toX: Math.min(350, linkBox.x + linkBox.width / 2 + 160), toY: linkBox.y + linkBox.height / 2 });
+        const afterLink = (await currentView(page)).view;
+
+        // Active text selection must reject swipe.
+        await page.evaluate(() => {
+          const p = document.querySelector(".work-prose p");
+          const range = document.createRange();
+          range.selectNodeContents(p);
+          const sel = window.getSelection();
+          sel.removeAllRanges();
+          sel.addRange(range);
+        });
+        await cdpSwipe(cdp, page, { fromX: 300, fromY: logSpot.y, toX: 100, toY: logSpot.y });
+        const afterSelection = (await currentView(page)).view;
+        await page.evaluate(() => window.getSelection().removeAllRanges());
+
+        // Composer area and focused keyboard/composer must reject swipe.
+        const editorBox = await page.locator(".work-private .work-editor").boundingBox();
+        await cdpSwipe(cdp, page, { fromX: editorBox.x + editorBox.width - 50, fromY: editorBox.y + editorBox.height / 2, toX: editorBox.x + 40, toY: editorBox.y + editorBox.height / 2 });
+        const afterComposerTouch = (await currentView(page)).view;
+
+        const editorField = page.locator(".work-private .work-editor .work-entry");
+        await editorField.focus();
+        await cdpSwipe(cdp, page, { fromX: 300, fromY: logSpot.y, toX: 100, toY: logSpot.y });
+        const afterFocusedComposer = (await currentView(page)).view;
+        await editorField.evaluate((el) => el.blur());
+        await page.clock.runFor(600);
+
+        // Open sheet/dialog must reject swipe.
+        await page.locator(".work-private .work-picker").click();
+        const sheetBox = await page.locator("dialog.work-sheet").boundingBox();
+        await cdpSwipe(cdp, page, { fromX: sheetBox.x + sheetBox.width - 40, fromY: sheetBox.y + 40, toX: sheetBox.x + 40, toY: sheetBox.y + 40 });
+        const afterSheet = { view: (await currentView(page)).view, open: await page.locator("dialog.work-sheet[open]").count() };
+        await page.keyboard.press("Escape");
+        await page.locator("dialog.work-sheet").waitFor({ state: "detached" });
+
+        ok("left screen edge, horizontal code scroller, links, text selection, composer/keyboard and open sheet all reject tab swipe",
+          preMetrics.overflow && afterLeftEdge === "assistant" && afterCodePre === "assistant" &&
+          afterLink === "assistant" && afterSelection === "assistant" && afterComposerTouch === "assistant" &&
+          afterFocusedComposer === "assistant" && afterSheet.view === "assistant" && afterSheet.open === 1,
+          JSON.stringify({ preMetrics, afterLeftEdge, afterCodePre, afterLink, afterSelection, afterComposerTouch, afterFocusedComposer, afterSheet }));
+
+        // 5. Ghost click suppression + Settings row button rejection + real subsequent tap works.
+        await page.locator('.work-nav button[data-tab="settings"]').click();
+        const accountsBox = await page.locator('.work-setting[data-setting="accounts"]').boundingBox();
+        const pcBox = await page.locator('.work-setting[data-setting="pc-permissions"]').boundingBox();
+        // Swipe starting on a Settings button must be rejected.
+        await cdpSwipe(cdp, page, {
+          fromX: accountsBox.x + 40, fromY: accountsBox.y + accountsBox.height / 2,
+          toX: accountsBox.x + accountsBox.width - 40, toY: accountsBox.y + accountsBox.height / 2,
+        });
+        const afterSettingBtn = (await currentView(page)).view;
+
+        // Return to Assistant, then swipe left to Settings ending right on top of the PC permissions row coordinates.
+        await page.locator('.work-nav button[data-tab="assistant"]').click();
+        await answer(endpoint, 200, { ...direct, page: quiet(1, []) });
+        const endX = Math.round(pcBox.x + pcBox.width * 0.35);
+        const endY = Math.round(pcBox.y + pcBox.height * 0.5);
+        await cdpSwipe(cdp, page, { fromX: 330, fromY: endY, toX: endX, toY: endY });
+        // Simulate a browser compatibility ghost click at the touchend point (no preceding pointerdown).
+        await page.evaluate(([x, y]) => {
+          const hit = document.elementFromPoint(x, y);
+          hit?.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, detail: 1, clientX: x, clientY: y }));
+        }, [endX, endY]);
+        const ghostDialogs = await page.locator("dialog.work-sheet[open]").count();
+        // A real subsequent click on the same row must still work immediately.
+        await page.locator('.work-setting[data-setting="pc-permissions"]').click();
+        const realDialogs = await page.locator("dialog.work-sheet[open]").count();
+        await page.keyboard.press("Escape");
+        await page.locator("dialog.work-sheet").waitFor({ state: "detached" });
+        ok("Settings row button rejects swipe, post-swipe ghost click is swallowed, and a real subsequent click still works",
+          afterSettingBtn === "settings" && (await currentView(page)).view === "settings" &&
+          ghostDialogs === 0 && realDialogs === 1 && !phone.faults.length,
+          JSON.stringify({ afterSettingBtn, ghostDialogs, realDialogs, faults: phone.faults }));
+
+        // 6. Reduced-motion preference keeps guarded swipe working without faults.
+        await page.emulateMedia({ reducedMotion: "reduce" });
+        const reducedSpot = await openPoint(page, ".work-settings-body");
+        await cdpSwipe(cdp, page, { fromX: 90, fromY: reducedSpot.y, toX: 280, toY: reducedSpot.y });
+        await answer(endpoint, 200, { ...direct, page: quiet(1, []) });
+        ok("guarded horizontal swipe works cleanly under prefers-reduced-motion: reduce",
+          (await currentView(page)).view === "assistant" && !phone.faults.length,
+          JSON.stringify({ view: await currentView(page), faults: phone.faults }));
+      } finally { await phone.close(); }
+    });
   } finally {
     await rm(bundle, { recursive: true, force: true });
   }
