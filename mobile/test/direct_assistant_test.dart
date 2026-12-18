@@ -611,7 +611,7 @@ void main() {
 
   const claudeOAuth = OAuthCredential(provider: DirectProvider.anthropicApi, accessToken: secret, expiresAtMs: later);
 
-  test('Claude Code sends only the OAuth beta and bearer token, even for the default model', () async {
+  test('Claude Code sends its CLI identity headers and bearer token for OAuth', () async {
     provider.replies.add([
       jsonEncode({
         'type': 'content_block_start',
@@ -627,11 +627,15 @@ void main() {
     await post(direct, {'action': 'send', 'text': 'hello'});
     expect((await settled(direct))['status'], 'idle');
     final request = provider.asked.single;
-    expect(request.path, '/v1/messages');
+    expect(request.path, '/v1/messages?beta=true');
     expect(request.headers['authorization'], 'Bearer $secret');
     expect(request.headers['anthropic-version'], '2023-06-01');
-    expect(request.headers['anthropic-beta'], 'oauth-2025-04-20');
+    expect(request.headers['anthropic-beta'], 'claude-code-20250219,oauth-2025-04-20');
+    expect(request.headers['user-agent'], startsWith('claude-cli/'));
+    expect(request.headers['x-app'], 'cli');
     expect(request.headers.containsKey('x-api-key'), isFalse);
+    final system = request.body['system'] as List;
+    expect(system.first['text'], "You are a Claude agent, built on Anthropic's Claude Agent SDK.");
     expect(request.body.containsKey('fallbacks'), isFalse);
   });
 
@@ -662,7 +666,7 @@ void main() {
     expect(api.value('anthropic-version'), '2023-06-01');
     expect(oauth.value('x-api-key'), isNull);
     expect(oauth.value('authorization'), 'Bearer $secret');
-    expect(oauth.value('anthropic-beta'), 'oauth-2025-04-20');
+    expect(oauth.value('anthropic-beta'), 'claude-code-20250219,oauth-2025-04-20');
     expect(oauth.value('anthropic-version'), '2023-06-01');
   });
 

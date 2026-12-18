@@ -8,3 +8,6 @@
 "NSCalendarsUsageDescription" = "今日の予定を表示し、新しい予定を確認できます。";
 "NSCalendarsFullAccessUsageDescription" = "今日の予定を表示し、新しい予定を確認できます。";
 "NSCalendarsWriteOnlyAccessUsageDescription" = "内容を確認して保存できるように予定を開きます。";
+"NSRemindersFullAccessUsageDescription" = "アシスタントに頼んだとき、未完了のリマインダーを表示したり、確認したリマインダーを追加したりします。";
+"NSRemindersUsageDescription" = "アシスタントに頼んだとき、未完了のリマインダーを表示したり、確認したリマインダーを追加したりします。";
+"NSContactsUsageDescription" = "アシスタントに頼んだとき、名前や電話番号で連絡先を検索します。";

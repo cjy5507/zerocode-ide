@@ -8,3 +8,6 @@
 "NSCalendarsUsageDescription" = "显示今天的日程或打开待确认的日历事项。";
 "NSCalendarsFullAccessUsageDescription" = "显示今天的日程或打开待确认的日历事项。";
 "NSCalendarsWriteOnlyAccessUsageDescription" = "打开日历事项供你确认并保存。";
+"NSRemindersFullAccessUsageDescription" = "在你向助手请求时，列出未完成的提醒事项，或添加你确认后的提醒。";
+"NSRemindersUsageDescription" = "在你向助手请求时，列出未完成的提醒事项，或添加你确认后的提醒。";
+"NSContactsUsageDescription" = "在你向助手请求时，按姓名或电话号码搜索联系人。";

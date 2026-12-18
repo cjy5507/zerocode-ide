@@ -1,8 +1,13 @@
+import AVFoundation
 import AppIntents
 import AuthenticationServices
+import Contacts
+import CoreLocation
 import EventKit
 import Flutter
 import ImageIO
+import Photos
+import Speech
 import UIKit
 import UniformTypeIdentifiers
 import UserNotifications
@@ -140,12 +145,24 @@ final class AssistantNative {
   private static let prefix = "zeroide.alert."
   private static let maxCacheEntries = 2_000
   private static let maxCacheSeconds: TimeInterval = 0.5
+  private static let permissionOrder = [
+    "calendar", "reminders", "notifications", "contacts", "location",
+    "photos", "camera", "microphone", "speech",
+  ]
+  private static let permissionIdSet = Set(permissionOrder)
   private let reminders = EKEventStore()
   private let storageQueue = DispatchQueue(
     label: "dev.zerocode.mobile.storageOverview", qos: .utility)
+  private let contactsQueue = DispatchQueue(
+    label: "dev.zerocode.mobile.contactsSearch", qos: .utility)
+  private var isRequestingPermissions = false
+  private var locationRequester: LocationPermissionRequester?
 
   func handle(_ method: String, _ args: [String: Any], result: @escaping FlutterResult) {
     switch method {
+    case "permissionStatuses": permissionStatuses(result: result)
+    case "requestPermissions": requestPermissions(args, result: result)
+    case "searchContacts": searchContacts(args, result: result)
     case "scheduleAlert": scheduleAlert(args, result: result)
     case "cancelAlerts": cancelAlerts(result: result)
     case "listReminders": listReminders(result: result)
@@ -394,6 +411,385 @@ final class AssistantNative {
       return false
     }
     return (now - started) >= maxCacheSeconds
+  }
+
+  private func permissionStatuses(result: @escaping FlutterResult) {
+    fetchPermissionStatuses { rows in
+      result(rows)
+    }
+  }
+
+  private func fetchPermissionStatuses(_ done: @escaping ([[String: String]]) -> Void) {
+    UNUserNotificationCenter.current().getNotificationSettings { settings in
+      let notifStatus: String
+      switch settings.authorizationStatus {
+      case .authorized, .provisional, .ephemeral:
+        notifStatus = "granted"
+      case .notDetermined:
+        notifStatus = "notDetermined"
+      case .denied:
+        notifStatus = "denied"
+      @unknown default:
+        notifStatus = "denied"
+      }
+      DispatchQueue.main.async {
+        let rows: [[String: String]] = [
+          ["id": "calendar", "status": self.eventKitStatus(for: .event)],
+          ["id": "reminders", "status": self.eventKitStatus(for: .reminder)],
+          ["id": "notifications", "status": notifStatus],
+          ["id": "contacts", "status": self.contactsStatus()],
+          ["id": "location", "status": self.locationStatus()],
+          ["id": "photos", "status": self.photosStatus()],
+          ["id": "camera", "status": self.cameraStatus()],
+          ["id": "microphone", "status": self.microphoneStatus()],
+          ["id": "speech", "status": self.speechStatus()],
+        ]
+        done(rows)
+      }
+    }
+  }
+
+  private func eventKitStatus(for type: EKEntityType) -> String {
+    let status = EKEventStore.authorizationStatus(for: type)
+    if #available(iOS 17.0, *) {
+      switch status {
+      case .fullAccess, .authorized: return "granted"
+      case .writeOnly: return "limited"
+      case .notDetermined: return "notDetermined"
+      case .denied: return "denied"
+      case .restricted: return "restricted"
+      @unknown default: return "denied"
+      }
+    }
+    switch status {
+    case .authorized: return "granted"
+    case .notDetermined: return "notDetermined"
+    case .denied: return "denied"
+    case .restricted: return "restricted"
+    default: return "denied"
+    }
+  }
+
+  private func contactsStatus() -> String {
+    let status = CNContactStore.authorizationStatus(for: .contacts)
+    if #available(iOS 18.0, *), status == .limited {
+      return "limited"
+    }
+    switch status {
+    case .authorized: return "granted"
+    case .notDetermined: return "notDetermined"
+    case .denied: return "denied"
+    case .restricted: return "restricted"
+    @unknown default: return "denied"
+    }
+  }
+
+  private func isContactsGranted(_ status: CNAuthorizationStatus) -> Bool {
+    if status == .authorized { return true }
+    if #available(iOS 18.0, *) {
+      return status == .limited
+    }
+    return false
+  }
+
+  private func locationStatus() -> String {
+    switch CLLocationManager().authorizationStatus {
+    case .authorizedWhenInUse, .authorizedAlways: return "granted"
+    case .notDetermined: return "notDetermined"
+    case .denied: return "denied"
+    case .restricted: return "restricted"
+    @unknown default: return "denied"
+    }
+  }
+
+  private func photosStatus() -> String {
+    switch PHPhotoLibrary.authorizationStatus(for: .readWrite) {
+    case .authorized: return "granted"
+    case .limited: return "limited"
+    case .notDetermined: return "notDetermined"
+    case .denied: return "denied"
+    case .restricted: return "restricted"
+    @unknown default: return "denied"
+    }
+  }
+
+  private func cameraStatus() -> String {
+    switch AVCaptureDevice.authorizationStatus(for: .video) {
+    case .authorized: return "granted"
+    case .notDetermined: return "notDetermined"
+    case .denied: return "denied"
+    case .restricted: return "restricted"
+    @unknown default: return "denied"
+    }
+  }
+
+  private func microphoneStatus() -> String {
+    if #available(iOS 17.0, *) {
+      switch AVAudioApplication.shared.recordPermission {
+      case .granted: return "granted"
+      case .undetermined: return "notDetermined"
+      case .denied: return "denied"
+      @unknown default: return "denied"
+      }
+    }
+    switch AVAudioSession.sharedInstance().recordPermission {
+    case .granted: return "granted"
+    case .undetermined: return "notDetermined"
+    case .denied: return "denied"
+    @unknown default: return "denied"
+    }
+  }
+
+  private func speechStatus() -> String {
+    switch SFSpeechRecognizer.authorizationStatus() {
+    case .authorized: return "granted"
+    case .notDetermined: return "notDetermined"
+    case .denied: return "denied"
+    case .restricted: return "restricted"
+    @unknown default: return "denied"
+    }
+  }
+
+  private func requestPermissions(_ args: [String: Any], result: @escaping FlutterResult) {
+    DispatchQueue.main.async {
+      guard !self.isRequestingPermissions else {
+        self.fetchPermissionStatuses { result($0) }
+        return
+      }
+      let rawId = args["id"]
+      let explicitId: String?
+      let targets: [String]
+      if rawId == nil || rawId is NSNull {
+        explicitId = nil
+        targets = Self.permissionOrder
+      } else if let id = rawId as? String {
+        if id.isEmpty {
+          explicitId = nil
+          targets = Self.permissionOrder
+        } else if Self.permissionIdSet.contains(id) {
+          explicitId = id
+          targets = [id]
+        } else {
+          self.fetchPermissionStatuses { result($0) }
+          return
+        }
+      } else {
+        self.fetchPermissionStatuses { result($0) }
+        return
+      }
+
+      self.isRequestingPermissions = true
+      self.fetchPermissionStatuses { statuses in
+        let statusById = Dictionary(
+          uniqueKeysWithValues: statuses.compactMap { row -> (String, String)? in
+            guard let id = row["id"], let status = row["status"] else { return nil }
+            return (id, status)
+          })
+        let pending = targets.filter { id in
+          if statusById[id] == "notDetermined" { return true }
+          if explicitId == id && (id == "calendar" || id == "reminders") {
+            if #available(iOS 17.0, *) {
+              let entity: EKEntityType = id == "calendar" ? .event : .reminder
+              return EKEventStore.authorizationStatus(for: entity) == .writeOnly
+            }
+          }
+          return false
+        }
+        guard !pending.isEmpty else {
+          self.isRequestingPermissions = false
+          result(statuses)
+          return
+        }
+        self.requestNextPermission(pending, index: 0) {
+          self.fetchPermissionStatuses { fresh in
+            self.isRequestingPermissions = false
+            result(fresh)
+          }
+        }
+      }
+    }
+  }
+
+  private func requestNextPermission(_ ids: [String], index: Int, done: @escaping () -> Void) {
+    guard index < ids.count else {
+      DispatchQueue.main.async { done() }
+      return
+    }
+    requestSinglePermission(ids[index]) {
+      DispatchQueue.main.async {
+        self.requestNextPermission(ids, index: index + 1, done: done)
+      }
+    }
+  }
+
+  private func requestSinglePermission(_ id: String, done: @escaping () -> Void) {
+    switch id {
+    case "calendar":
+      if #available(iOS 17.0, *) {
+        reminders.requestFullAccessToEvents { _, _ in done() }
+      } else {
+        reminders.requestAccess(to: .event) { _, _ in done() }
+      }
+    case "reminders":
+      access { _ in done() }
+    case "notifications":
+      UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge]) { _, _ in
+        done()
+      }
+    case "contacts":
+      CNContactStore().requestAccess(for: .contacts) { _, _ in done() }
+    case "location":
+      let requester = LocationPermissionRequester()
+      locationRequester = requester
+      requester.request { [weak self] in
+        self?.locationRequester = nil
+        done()
+      }
+    case "photos":
+      PHPhotoLibrary.requestAuthorization(for: .readWrite) { _ in done() }
+    case "camera":
+      AVCaptureDevice.requestAccess(for: .video) { _ in done() }
+    case "microphone":
+      if #available(iOS 17.0, *) {
+        AVAudioApplication.requestRecordPermission { _ in done() }
+      } else {
+        AVAudioSession.sharedInstance().requestRecordPermission { _ in done() }
+      }
+    case "speech":
+      SFSpeechRecognizer.requestAuthorization { _ in done() }
+    default:
+      done()
+    }
+  }
+
+  private func searchContacts(_ args: [String: Any], result: @escaping FlutterResult) {
+    let query = (args["query"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    guard !query.isEmpty else {
+      DispatchQueue.main.async { result([[String: Any]]()) }
+      return
+    }
+    let status = CNContactStore.authorizationStatus(for: .contacts)
+    if status == .notDetermined {
+      CNContactStore().requestAccess(for: .contacts) { _, _ in
+        DispatchQueue.main.async {
+          if self.isContactsGranted(CNContactStore.authorizationStatus(for: .contacts)) {
+            self.runContactSearch(query: query, result: result)
+          } else {
+            result(nil)
+          }
+        }
+      }
+      return
+    }
+    guard isContactsGranted(status) else {
+      DispatchQueue.main.async { result(nil) }
+      return
+    }
+    runContactSearch(query: query, result: result)
+  }
+
+  private func runContactSearch(query: String, result: @escaping FlutterResult) {
+    contactsQueue.async {
+      let keys: [CNKeyDescriptor] = [
+        CNContactFormatter.descriptorForRequiredKeys(for: .fullName),
+        CNContactGivenNameKey as CNKeyDescriptor,
+        CNContactFamilyNameKey as CNKeyDescriptor,
+        CNContactMiddleNameKey as CNKeyDescriptor,
+        CNContactOrganizationNameKey as CNKeyDescriptor,
+        CNContactPhoneNumbersKey as CNKeyDescriptor,
+        CNContactEmailAddressesKey as CNKeyDescriptor,
+      ]
+      let request = CNContactFetchRequest(keysToFetch: keys)
+      let queryDigits = query.filter(\.isNumber)
+      let matchDigits = !queryDigits.isEmpty && query.rangeOfCharacter(from: .letters) == nil
+      var matches: [[String: Any]] = []
+      let store = CNContactStore()
+      do {
+        try store.enumerateContacts(with: request) { contact, stop in
+          let formatted = (CNContactFormatter.string(from: contact, style: .fullName) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+          let fallbackName = [contact.givenName, contact.middleName, contact.familyName]
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+          let org = contact.organizationName.trimmingCharacters(in: .whitespacesAndNewlines)
+          let fullName = !formatted.isEmpty ? formatted : fallbackName
+          let phones = contact.phoneNumbers
+            .map { $0.value.stringValue.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+          let emails = contact.emailAddresses
+            .map { ($0.value as String).trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+
+          let nameMatch = !fullName.isEmpty && fullName.localizedCaseInsensitiveContains(query)
+          let orgMatch = !org.isEmpty && org.localizedCaseInsensitiveContains(query)
+          let phoneMatch = phones.contains { phone in
+            phone.localizedCaseInsensitiveContains(query)
+              || (matchDigits && phone.filter(\.isNumber).contains(queryDigits))
+          }
+          let emailMatch = emails.contains { $0.localizedCaseInsensitiveContains(query) }
+
+          if nameMatch || orgMatch || phoneMatch || emailMatch {
+            let displayName = !fullName.isEmpty
+              ? fullName
+              : (!org.isEmpty ? org : (phones.first ?? emails.first ?? ""))
+            matches.append([
+              "name": displayName,
+              "phones": Array(phones.prefix(4)),
+              "emails": Array(emails.prefix(4)),
+            ])
+            if matches.count >= 10 {
+              stop.pointee = true
+            }
+          }
+        }
+      } catch {
+        DispatchQueue.main.async { result(nil) }
+        return
+      }
+      DispatchQueue.main.async { result(matches) }
+    }
+  }
+}
+
+private final class LocationPermissionRequester: NSObject, CLLocationManagerDelegate {
+  private var manager: CLLocationManager?
+  private var completion: (() -> Void)?
+  private var timeoutWork: DispatchWorkItem?
+
+  func request(completion: @escaping () -> Void) {
+    self.completion = completion
+    let manager = CLLocationManager()
+    self.manager = manager
+    manager.delegate = self
+
+    let timeout = DispatchWorkItem { [weak self] in
+      self?.finish()
+    }
+    timeoutWork = timeout
+    DispatchQueue.main.asyncAfter(deadline: .now() + 15, execute: timeout)
+
+    if manager.authorizationStatus != .notDetermined {
+      finish()
+      return
+    }
+    manager.requestWhenInUseAuthorization()
+  }
+
+  func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
+    if manager.authorizationStatus != .notDetermined {
+      finish()
+    }
+  }
+
+  private func finish() {
+    timeoutWork?.cancel()
+    timeoutWork = nil
+    manager?.delegate = nil
+    manager = nil
+    let done = completion
+    completion = nil
+    done?()
   }
 }
 

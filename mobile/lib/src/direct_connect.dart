@@ -241,6 +241,7 @@ class _DirectConnectionsState extends State<DirectConnections> {
       final saved? => [
         words('direct.connected'),
         if (provider == DirectProvider.anthropicApi && saved.isOAuth) words('direct.via.claudeOAuth'),
+        if (provider == DirectProvider.anthropicApi && saved.isOAuth && (saved.accountEmail ?? '').isNotEmpty) saved.accountEmail!,
         widget.direct.effectiveModel(saved),
         if (chosenEffort(saved) case final effort? when widget.direct.effortChoices(saved).contains(effort))
           words('direct.effort.$effort'),

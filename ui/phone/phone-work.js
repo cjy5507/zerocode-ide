@@ -842,6 +842,7 @@ self.phoneWork = function phoneWork(context) {
       newTask();
     } else if (mode !== tab && (tab === "assistant" || tab === "list" || tab === "settings")) go(tab);
   };
+  self.zeroideResume = () => { assistant.onResume?.(); };
 
   // The keyboard is up while the composer's field has focus, or any field has
   // focus and the screen has shrunk: the page folds what it can spare. The
@@ -1280,9 +1281,12 @@ self.phoneWork = function phoneWork(context) {
   }
 
   function settingRow({ key, glyph, label, state, tone, sub, run }) {
-    const badge = node("span", "work-setting-state", state);
-    if (tone) badge.dataset.tone = tone;
-    const top = node("span", "work-setting-top", node("span", "work-setting-label", label), badge);
+    const top = node("span", "work-setting-top", node("span", "work-setting-label", label));
+    if (state) {
+      const badge = node("span", "work-setting-state", state);
+      if (tone) badge.dataset.tone = tone;
+      top.append(badge);
+    }
     const body = node("span", "work-body", top, ...(sub ? [node("span", "work-sub", sub)] : []));
     const row = button("work-setting", body, run, glyph);
     row.dataset.setting = key;
@@ -1352,6 +1356,13 @@ self.phoneWork = function phoneWork(context) {
       sub: accessInfo.sub,
       run: openAssistantAccess,
     });
+    const osPermRow = device ? settingRow({
+      key: "os-permissions",
+      glyph: "settings",
+      label: t("device.osPermissions"),
+      sub: t("device.osPermissionsSub"),
+      run: () => assistant.openOsPermissions?.(),
+    }) : null;
     const pcRow = settingRow({
       key: pcInfo.key,
       glyph: "work",
@@ -1363,7 +1374,7 @@ self.phoneWork = function phoneWork(context) {
     });
     body.replaceChildren(
       settingSection("settings.sectionAi", accountsRow),
-      settingSection("settings.sectionAssistant", accessRow),
+      settingSection("settings.sectionAssistant", accessRow, ...(osPermRow ? [osPermRow] : [])),
       settingSection("settings.sectionPc", pcRow),
     );
     body.scrollTop = y;
@@ -1975,9 +1986,12 @@ self.phoneWork = function phoneWork(context) {
     if (document.hidden) {
       clearTimer();
       assistant.pause();
-    } else if (mode === "detail") void readLog();
-    else if (mode === "assistant") assistant.resume();
-    else if (filter === "timeline" && !query) void readActivity();
+    } else {
+      assistant.onResume?.();
+      if (mode === "detail") void readLog();
+      else if (mode === "assistant") assistant.resume();
+      else if (filter === "timeline" && !query) void readActivity();
+    }
   });
 
   return { update, reset, active: () => !!board };

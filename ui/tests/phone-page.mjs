@@ -5214,6 +5214,18 @@ export async function testPhonePage(browser, ok) {
           (await page.locator(".work-private [data-access]").count()) === 0 && !directAllowCalls.length,
           JSON.stringify({ directAllowCalls }));
         ok("no page errors in paired phone-only assistant boundary scene", !phone.faults.length, JSON.stringify(phone.faults));
+        await page.locator(".work-private .work-entry").fill("테스트");
+        await page.locator(".work-private .work-send").click();
+        await answer(endpoint, 200, { ...signedDirect, key: "d2" });
+        await answer(endpoint, 200, {
+          ...signedDirect,
+          key: "d2",
+          page: { status: "failed", failure: "disabled", next: 1, live: "", skipped: false, events: [] },
+        });
+        const disabled = await said(page, "assistant.disabled");
+        const disabledText = await page.locator('.work-private > p[role="status"]').innerText();
+        ok("a Google account barred from Gemini gets the account sentence, not a generic failure",
+          disabledText === disabled && disabledText.includes("Google"), disabledText);
       } finally { await phone.close(); }
     });
 
@@ -5951,7 +5963,7 @@ export async function testPhonePage(browser, ok) {
                 tall: boxes.every((b) => b.width >= 44 && b.height >= 44),
               };
             });
-            if (fit.theme !== colorScheme || fit.wide > 320 || fit.screenWide > 0 || fit.count !== 6 ||
+            if (fit.theme !== colorScheme || fit.wide > 320 || fit.screenWide > 0 || fit.count !== 7 ||
                 !fit.inside || !fit.tall || phone.faults.length) {
               misfits.push({ locale, colorScheme, ...fit, faults: phone.faults });
             }
@@ -8142,6 +8154,178 @@ export async function testPhonePage(browser, ok) {
             JSON.stringify({ offlineSendDisabled, offlineNote, afterRevokeHasEditor, afterRevokeIdeChoices, afterRevokePhoneChoices, faults: phone.faults }));
         } finally { await phone.close(); }
       }
+    });
+
+    await scene(ok, "OS permissions hub in Settings and accessSheet manages live statuses, single/all requests, System Settings, and resume refresh without auto-enabling automation", async () => {
+      const endpoint = "/api/assistant";
+      const deviceCalls = async (sent, path) => (await sent()).filter((m) => m.method === "DEVICE" && m.path === path);
+      const setAutomationCalls = async (sent) => (await sent()).filter((m) => m.path === endpoint && m.body?.action === "setAutomation");
+      const initialPerms = [
+        { id: "calendar", status: "granted" },
+        { id: "reminders", status: "granted" },
+        { id: "notifications", status: "granted" },
+        { id: "contacts", status: "notDetermined" },
+        { id: "location", status: "denied" },
+        { id: "photos", status: "limited" },
+        { id: "camera", status: "notDetermined" },
+        { id: "microphone", status: "granted" },
+        { id: "speech", status: "restricted" },
+      ];
+      const afterContacts = initialPerms.map((p) => (p.id === "contacts" ? { ...p, status: "granted" } : p));
+      const afterAll = afterContacts.map((p) => (p.status === "notDetermined" ? { ...p, status: "granted" } : p));
+      const afterResume = afterAll.map((p) => (p.id === "location" ? { ...p, status: "granted" } : p));
+
+      const phone = await appPhone(browser, { bundle, viewport: { width: 320, height: 640 }, locale: "ko-KR" });
+      const { page, answer, sent } = phone;
+      const preLogin = {
+        direct: true, providers: [], key: "osp-0", scope: "osp-s0", agent: null,
+        automation: null, tools: [], voice: null, inCall: false, hasCall: false,
+      };
+      const signedDirect = {
+        direct: true, providers: [{ id: "direct:openrouter", name: "OpenRouter" }],
+        key: "osp-1", scope: "osp-s1", agent: "direct:openrouter",
+        automation: false, tools: [], voice: null, inCall: false, hasCall: false,
+        name: "", nameMax: 32, maxTextBytes: 16384,
+      };
+      const sheet = page.locator("dialog.work-sheet[open]");
+      const requestAllBtn = sheet.locator("[data-os-perm-request-all]");
+      const settingsBtn = sheet.locator("[data-os-perm-settings]");
+      const summaryEl = sheet.locator("[data-os-perm-summary]");
+      try {
+        await answer("/api/status", 200, { name: "desk", appProtocol: 1 });
+        await answer("/api/panes", 200, {
+          ...instructList(NOW, [running(12)], { canAnswer: true }),
+          workVersion: 2, mobileAccess: false, assistant: preLogin,
+        });
+
+        // 1. In Settings before sign-in, tapping os-permissions opens the OS Permissions sheet and queries DEVICE permissions {}.
+        await page.locator('.work-nav button[data-tab="settings"]').click();
+        await page.locator('.work-setting[data-setting="os-permissions"]').click();
+        const permCalls1 = await deviceCalls(sent, "permissions");
+        await answer("permissions", 200, { permissions: initialPerms });
+        const rendered = await sheet.locator(".work-os-perm-row").evaluateAll((els) => els.map((el) => ({
+          id: el.dataset.osPerm,
+          status: el.dataset.osPermStatus,
+          label: el.querySelector(".work-os-perm-label")?.textContent?.trim(),
+          badge: el.querySelector(".work-setting-state")?.textContent?.trim(),
+          tone: el.querySelector(".work-setting-state")?.getAttribute("data-tone"),
+        })));
+        const fit320 = await page.evaluate(() => {
+          const dialog = document.querySelector("dialog.work-sheet[open]");
+          const controls = [...dialog.querySelectorAll("button")].filter((el) => el.getClientRects().length);
+          const boxes = controls.map((el) => el.getBoundingClientRect());
+          return {
+            wide: document.scrollingElement.scrollWidth,
+            dialogOverflow: dialog.scrollWidth - dialog.clientWidth,
+            tall: boxes.every((b) => b.height >= 44),
+            inside: boxes.every((b) => b.left >= 0 && b.right <= innerWidth),
+          };
+        });
+        ok("pre-login Settings opens OS permissions sheet, calls DEVICE permissions {}, renders Korean labels/statuses and fits 320px",
+          permCalls1.length === 1 && JSON.stringify(permCalls1[0].body) === "{}" &&
+          rendered.length === 9 &&
+          rendered.find((r) => r.id === "calendar")?.label === "캘린더" &&
+          rendered.find((r) => r.id === "calendar")?.badge === "허용됨" &&
+          rendered.find((r) => r.id === "calendar")?.tone === "ready" &&
+          rendered.find((r) => r.id === "contacts")?.label === "연락처" &&
+          rendered.find((r) => r.id === "contacts")?.badge === "미요청" &&
+          rendered.find((r) => r.id === "contacts")?.tone === "warn" &&
+          rendered.find((r) => r.id === "location")?.label === "위치" &&
+          rendered.find((r) => r.id === "location")?.badge === "거부됨 · 설정" &&
+          rendered.find((r) => r.id === "location")?.tone === "halt" &&
+          (await summaryEl.innerText()).trim() === "허용됨 4/9" &&
+          await requestAllBtn.isVisible() && await requestAllBtn.isEnabled() &&
+          fit320.wide <= 320 && fit320.dialogOverflow <= 0 && fit320.tall && fit320.inside,
+          JSON.stringify({ permCalls1, rendered, summary: await summaryEl.innerText(), fit320 }));
+
+        // Clicking granted or restricted row is a no-op.
+        const beforeNoop = (await sent()).length;
+        await sheet.locator('[data-os-perm="calendar"]').click();
+        await sheet.locator('[data-os-perm="speech"]').click();
+        const afterNoop = (await sent()).slice(beforeNoop).filter((m) => m.path !== "haptic");
+        ok("clicking granted or restricted OS permission row is a no-op",
+          afterNoop.length === 0, JSON.stringify(afterNoop));
+
+        // 3. Clicking individual notDetermined row sends requestPermissions { id: "contacts" } and guards concurrent taps.
+        await sheet.locator('[data-os-perm="contacts"]').click();
+        const busyDuringReq = {
+          requestAllBusy: await requestAllBtn.getAttribute("aria-busy"),
+          requestAllDisabled: await requestAllBtn.isDisabled(),
+          rowDisabled: await sheet.locator('[data-os-perm="camera"]').isDisabled(),
+        };
+        const reqOne = await deviceCalls(sent, "requestPermissions");
+        await answer("requestPermissions", 200, { permissions: afterContacts });
+        ok("clicking a notDetermined row sends DEVICE requestPermissions { id }, disables controls while busy, and repaints",
+          reqOne.length === 1 && JSON.stringify(reqOne[0].body) === '{"id":"contacts"}' &&
+          busyDuringReq.requestAllBusy === "true" && busyDuringReq.requestAllDisabled && busyDuringReq.rowDisabled &&
+          (await sheet.locator('[data-os-perm="contacts"]').getAttribute("data-os-perm-status")) === "granted" &&
+          (await summaryEl.innerText()).trim() === "허용됨 5/9" &&
+          await requestAllBtn.isVisible() && await requestAllBtn.isEnabled(),
+          JSON.stringify({ reqOne, busyDuringReq }));
+
+        // 2. Clicking request-all sends requestPermissions {}, updates remaining notDetermined, and hides/disables request-all.
+        await page.clock.runFor(400);
+        await requestAllBtn.click();
+        const reqAll = await deviceCalls(sent, "requestPermissions");
+        await answer("requestPermissions", 200, { permissions: afterAll });
+        ok("clicking request-all sends DEVICE requestPermissions {} and hides/disables the button once none remain undetermined",
+          reqAll.length === 2 && JSON.stringify(reqAll[1].body) === "{}" &&
+          (await sheet.locator('[data-os-perm="camera"]').getAttribute("data-os-perm-status")) === "granted" &&
+          (await summaryEl.innerText()).trim() === "허용됨 6/9" &&
+          await requestAllBtn.isHidden() && await requestAllBtn.isDisabled(),
+          JSON.stringify({ reqAll, visible: await requestAllBtn.isVisible(), disabled: await requestAllBtn.isDisabled() }));
+
+        // 4. Clicking denied row, limited row, or openSystemSettings sends DEVICE openSettings {}.
+        await sheet.locator('[data-os-perm="location"]').click();
+        await answer("openSettings", 200, {});
+        await sheet.locator('[data-os-perm="photos"]').click();
+        await answer("openSettings", 200, {});
+        await page.clock.runFor(400);
+        await settingsBtn.click();
+        await answer("openSettings", 200, {});
+        const settingsCalls = await deviceCalls(sent, "openSettings");
+        ok("clicking denied/limited rows or open-settings button sends DEVICE openSettings {}",
+          settingsCalls.length === 3 && settingsCalls.every((c) => JSON.stringify(c.body) === "{}"),
+          JSON.stringify(settingsCalls));
+
+        // 5. Calling window.zeroideResume() while open re-queries DEVICE permissions and updates badges live.
+        await page.evaluate(() => window.zeroideResume());
+        const permCalls2 = await deviceCalls(sent, "permissions");
+        await answer("permissions", 200, { permissions: afterResume });
+        ok("window.zeroideResume() refreshes DEVICE permissions and updates badges live while sheet stays open",
+          permCalls2.length === 2 && JSON.stringify(permCalls2[1].body) === "{}" &&
+          (await sheet.locator('[data-os-perm="location"]').getAttribute("data-os-perm-status")) === "granted" &&
+          (await sheet.locator('[data-os-perm="location"] .work-setting-state').innerText()).trim() === "허용됨" &&
+          (await summaryEl.innerText()).trim() === "허용됨 7/9",
+          JSON.stringify({ permCalls2, summary: await summaryEl.innerText() }));
+
+        // 6. Zero setAutomation calls were sent from any OS permissions flow.
+        ok("OS permissions management never sends setAutomation",
+          (await setAutomationCalls(sent)).length === 0, JSON.stringify(await setAutomationCalls(sent)));
+
+        await page.keyboard.press("Escape");
+        await sheet.waitFor({ state: "detached" });
+
+        // 7. Opening accessSheet renders [data-os-permissions-open] and emits zero DEVICE permissions calls until tapped.
+        await page.clock.runFor(5000);
+        await answer("/api/panes", 200, {
+          ...instructList(NOW + 5000, [running(12)], { canAnswer: true }),
+          workVersion: 2, mobileAccess: false, assistant: signedDirect,
+        });
+        await page.locator('.work-nav button[data-tab="assistant"]').click();
+        await answer(endpoint, 200, { ...signedDirect, page: quiet() });
+        const beforeAccess = (await deviceCalls(sent, "permissions")).length;
+        await page.locator(`.work-chat-head button[aria-label="${await said(page, "device.settings")}"]`).click();
+        const openOsBtn = sheet.locator("[data-os-permissions-open]");
+        const afterAccessOpen = (await deviceCalls(sent, "permissions")).length;
+        await openOsBtn.click();
+        const afterOsTap = await deviceCalls(sent, "permissions");
+        await answer("permissions", 200, { permissions: afterResume });
+        ok("accessSheet shows [data-os-permissions-open] with zero DEVICE permissions until tapped, then opens OS permissions",
+          afterAccessOpen === beforeAccess && afterOsTap.length === beforeAccess + 1 &&
+          (await setAutomationCalls(sent)).length === 0 && !phone.faults.length,
+          JSON.stringify({ beforeAccess, afterAccessOpen, afterOsTap, faults: phone.faults }));
+      } finally { await phone.close(); }
     });
   } finally {
     await rm(bundle, { recursive: true, force: true });

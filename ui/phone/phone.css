@@ -1781,6 +1781,45 @@ body.work-mode:has(:is(.work-detail, .work-private, .work-settings)) .phone-mach
   font: var(--type-heading-14);
   letter-spacing: normal;
 }
+.work-os-perm-list {
+  margin-top: var(--space-2);
+  border: var(--work-keyline);
+  border-radius: var(--radius);
+  background: var(--surface-deck);
+  overflow: hidden;
+}
+.work-os-perm-row {
+  width: 100%;
+  min-height: var(--work-hit);
+  padding: var(--space-2) var(--space-3);
+  justify-content: space-between;
+  gap: var(--space-2);
+  border-radius: 0;
+  font: var(--type-label-14);
+  color: var(--ink-chalk);
+  transition: background-color var(--motion-fast) var(--ease-standard), transform 120ms ease-out;
+}
+.work-os-perm-row + .work-os-perm-row { border-top: var(--work-keyline); }
+.work-os-perm-row:active:not(:disabled) { opacity: 1; transform: none; background: var(--work-track); }
+.work-os-perm-row:is([data-os-perm-status="granted"], [data-os-perm-status="restricted"]) { cursor: default; }
+.work-os-perm-row:is([data-os-perm-status="granted"], [data-os-perm-status="restricted"]):active {
+  opacity: 1;
+  transform: none;
+  background: none;
+}
+.work-os-perm-label {
+  flex: 1 1 auto;
+  min-width: 0;
+  font: var(--type-heading-14);
+  color: var(--ink-chalk);
+}
+.work-os-perm-actions {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  margin-top: var(--space-3);
+}
+.work-os-perm-actions > :is(.work-primary, .work-choice) { margin: 0; }
 /* The keyboard is up: the tabs, the hints, the dock and an empty page's mark
    fold away, the edges tighten, and the composer stays one row. While words
    are typed to this conversation, the line naming it folds too; any other

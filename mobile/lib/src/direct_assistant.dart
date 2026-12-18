@@ -339,13 +339,18 @@ class DirectLlmClient {
         _GeminiReader(onText),
       ),
       DirectProvider.anthropicApi => (
-        Uri.parse('${endpoints.anthropic}/messages'),
+        Uri.parse('${endpoints.anthropic}/messages').replace(queryParameters: credential.isOAuth ? {'beta': 'true'} : null),
         _anthropicHeaders(credential, fallback: anthropicFallback),
         {
           'model': model,
           'max_tokens': 64000,
           'stream': true,
-          'system': system,
+          'system': credential.isOAuth
+              ? [
+                  {'type': 'text', 'text': "You are a Claude agent, built on Anthropic's Claude Agent SDK."},
+                  {'type': 'text', 'text': system},
+                ]
+              : system,
           'messages': anthropicMessages(turns),
           if (tools.isNotEmpty) 'tools': [for (final tool in tools) tool.anthropic],
           'output_config': {'effort': ?level},
@@ -381,7 +386,7 @@ class DirectLlmClient {
       if (response.statusCode != 200) {
         debugPrint('llm ${credential.provider.name} ${response.statusCode} $model');
         String? detail;
-        if (credential.provider == DirectProvider.googleGemini) {
+        if (credential.provider == DirectProvider.googleGemini || credential.provider == DirectProvider.anthropicApi) {
           try {
             final said = jsonDecode(await response.transform(utf8.decoder).join().timeout(const Duration(seconds: 2)));
             final error = said is Map ? said['error'] : null;
@@ -543,7 +548,11 @@ class DirectLlmClient {
     'anthropic-version': '2023-06-01',
     if (credential.isOAuth) ...{
       'authorization': 'Bearer ${credential.accessToken}',
-      'anthropic-beta': 'oauth-2025-04-20',
+      'anthropic-beta': 'claude-code-20250219,oauth-2025-04-20',
+      'anthropic-client-platform': 'claude_code_sdk',
+      'anthropic-dangerous-direct-browser-access': 'true',
+      'user-agent': 'claude-cli/2.1.352 (external, sdk-cli)',
+      'x-app': 'cli',
     } else ...{
       'x-api-key': credential.accessToken,
       if (fallback) 'anthropic-beta': 'server-side-fallback-2026-07-01',

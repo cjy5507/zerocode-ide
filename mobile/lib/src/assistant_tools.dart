@@ -425,6 +425,17 @@ Future<ToolOutput> _mail(Map<String, dynamic> _, ToolRuntime rt, ToolCard? _) as
   return say(jsonEncode([for (final one in list) one.toJson()]));
 }
 
+Future<ToolOutput> _contactSearch(Map<String, dynamic> args, ToolRuntime rt, ToolCard? _) async {
+  final matches = await rt.phone.native.searchContacts(args['query'] as String);
+  if (matches == null) {
+    throw const ToolUnavailableError(
+      'Contacts permission is off. Ask the person to allow Contacts in Phone Access Management or system Settings.',
+    );
+  }
+  if (matches.isEmpty) return say('No matching contacts found.');
+  return say(jsonEncode(matches));
+}
+
 ToolOutput _contact(Object? value, ToolRuntime rt) {
   if (value is! Map || value['number'] is! String) throw const ToolUnavailableError('No number was picked.');
   final name = value['name'] is String ? value['name'] as String : null;
@@ -701,6 +712,16 @@ final assistantTools = <ToolSpec>[
     run: _mail,
   ),
   // Conversations and apps.
+  const ToolSpec(
+    wire: 'contact_search',
+    group: ToolGroup.comms,
+    tier: 1,
+    checkAvailable: _mobileOnly,
+    description:
+        "Searches the person's contacts on this phone by name, phone number or email (up to 10 matches) when Contacts permission is granted.",
+    params: [ToolParam('query', 'Name, phone number or email fragment to look up.', maxLength: 100)],
+    run: _contactSearch,
+  ),
   ToolSpec(
     wire: 'contact_pick',
     group: ToolGroup.comms,

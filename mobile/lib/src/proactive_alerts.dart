@@ -18,6 +18,26 @@ export 'gmail_preview.dart' show gmailPreviewMaxInbox, gmailPreviewMaxUtf8Bytes,
 /// How a local notification went.
 enum AlertResult { scheduled, full, refused }
 
+const osPermissionIds = {
+  'calendar',
+  'reminders',
+  'notifications',
+  'contacts',
+  'location',
+  'photos',
+  'camera',
+  'microphone',
+  'speech',
+};
+
+const osPermissionStatuses = {
+  'granted',
+  'limited',
+  'notDetermined',
+  'denied',
+  'restricted',
+};
+
 /// The app's own native calls for the assistant (AppDelegate.swift,
 /// MainActivity.kt), with no plugin: local notifications, Reminders, the
 /// share sheet, the battery and local storage. A call the platform does not
@@ -100,6 +120,68 @@ class AssistantNative {
   /// for local on-screen display only; null when unavailable or malformed.
   Future<Map<String, int>?> storageOverview() async =>
       validateStorageOverview(await _call<Object?>('storageOverview'));
+
+  /// Validates the native OS permission status list, keeping only allowlisted
+  /// ids and statuses and deduplicating by id while preserving order.
+  static List<Map<String, String>> validatePermissionStatuses(Object? raw) {
+    if (raw is! List) return const <Map<String, String>>[];
+    final seen = <String>{};
+    final out = <Map<String, String>>[];
+    for (final entry in raw) {
+      if (entry is! Map) continue;
+      final id = entry['id'];
+      final status = entry['status'];
+      if (id is! String || !osPermissionIds.contains(id)) continue;
+      if (status is! String || !osPermissionStatuses.contains(status)) continue;
+      if (!seen.add(id)) continue;
+      out.add({'id': id, 'status': status});
+    }
+    return out;
+  }
+
+  static String _boundContactText(Object? raw, int maxChars) {
+    if (raw is! String) return '';
+    final cleaned = raw.replaceAll(RegExp(r'[\u0000-\u001f\u007f]'), ' ').trim();
+    return cleaned.length <= maxChars ? cleaned : cleaned.substring(0, maxChars);
+  }
+
+  static List<String> _boundContactList(Object? raw, int maxItems, int maxChars) {
+    if (raw is! List) return const <String>[];
+    final out = <String>[];
+    for (final item in raw) {
+      final text = _boundContactText(item, maxChars);
+      if (text.isEmpty) continue;
+      out.add(text);
+      if (out.length >= maxItems) break;
+    }
+    return out;
+  }
+
+  /// Validates bounded contact search results (up to 10 entries, sanitized
+  /// strings) or returns null when Contacts permission is off or raw is null.
+  static List<Map<String, Object>>? validateContacts(Object? raw) {
+    if (raw is! List) return null;
+    final out = <Map<String, Object>>[];
+    for (final entry in raw) {
+      if (entry is! Map) continue;
+      final name = _boundContactText(entry['name'], 120);
+      final phones = _boundContactList(entry['phones'], 4, 40);
+      final emails = _boundContactList(entry['emails'], 4, 120);
+      if (name.isEmpty && phones.isEmpty && emails.isEmpty) continue;
+      out.add({'name': name, 'phones': phones, 'emails': emails});
+      if (out.length >= 10) break;
+    }
+    return out;
+  }
+
+  Future<List<Map<String, String>>> permissionStatuses() async =>
+      validatePermissionStatuses(await _call<Object?>('permissionStatuses'));
+
+  Future<List<Map<String, String>>> requestPermissions({String? id}) async =>
+      validatePermissionStatuses(await _call<Object?>('requestPermissions', {'id': ?id}));
+
+  Future<List<Map<String, Object>>?> searchContacts(String query) async =>
+      validateContacts(await _call<Object?>('searchContacts', {'query': query}));
 }
 
 /// The phone's own services a tool reaches beside the page's actions.

@@ -70,7 +70,7 @@ class _PhonePageState extends State<PhonePage> {
     _device = DeviceActions(previewSpeech: _bridge.previewSpeech, openAnswerLink: _openAnswerLink);
     _bridge.onDevice = _device.run;
     // A native contact picker can temporarily background the WebView.
-    _lifecycle = AppLifecycleListener(onPause: _device.stopAudio);
+    _lifecycle = AppLifecycleListener(onPause: _device.stopAudio, onResume: _bridge.notifyResume);
     unawaited(_device.warmUpSpeech());
   }
 

@@ -103,6 +103,8 @@ self.phoneAssistant = function phoneAssistant(context) {
   let storageNode = null;
   let storageSeq = 0;
   let syncSheetStorage = null;
+  let osPermSeq = 0;
+  let osPermRefresh = null;
   let appSeq = 0;
   let appSheet = null;
   const MODEL_LIST_STATES = new Set(["idle", "live", "unavailable", "cached"]);
@@ -246,6 +248,8 @@ self.phoneAssistant = function phoneAssistant(context) {
   }
 
   function reset() {
+    osPermSeq++;
+    osPermRefresh = null;
     clear();
     hide();
     binding = null;
@@ -2030,6 +2034,154 @@ self.phoneAssistant = function phoneAssistant(context) {
     };
   }
 
+  const OS_PERM_TONES = Object.freeze({
+    granted: "ready",
+    limited: "warn",
+    notDetermined: "warn",
+    denied: "halt",
+    restricted: "halt",
+  });
+
+  function osPermLabel(id) {
+    const key = `perm.${id}`;
+    const word = t(key);
+    return word !== key ? word : String(id || "");
+  }
+
+  function osPermStatusLabel(status) {
+    const key = `perm.status.${status}`;
+    const word = t(key);
+    return word !== key ? word : String(status || "");
+  }
+
+  function openOsPermissions() {
+    if (!device) {
+      sheet(t("device.osPermissions"), empty(t("device.osPermissionsEmpty")));
+      return;
+    }
+    const summary = node("p", "work-sub", "");
+    summary.dataset.osPermSummary = "1";
+    summary.hidden = true;
+    const note = node("p", "work-sub", t("device.osPermissionsNote"));
+    const list = node("div", "work-os-perm-list");
+    list.dataset.osPermList = "1";
+    const requestAll = button("work-primary", t("device.requestAllPermissions"),
+      once(() => void runRequest(null)), "ok");
+    requestAll.dataset.osPermRequestAll = "1";
+    requestAll.hidden = true;
+    requestAll.disabled = true;
+    const settingsBtn = button("work-choice", t("device.openSystemSettings"),
+      once(() => void openDeviceSettings()), "settings");
+    settingsBtn.dataset.osPermSettings = "1";
+    const actionsBox = node("div", "work-os-perm-actions", requestAll, settingsBtn);
+
+    sheet(t("device.osPermissions"), summary, note, list, actionsBox);
+    const dialog = list.closest("dialog");
+    let busy = false;
+    let requesting = false;
+    let rows = [];
+
+    const isLive = () => !!(dialog && dialog.isConnected && dialog.open && !dialog.classList.contains("work-leaving"));
+
+    function setBusy(nextBusy, nextRequesting = false) {
+      busy = nextBusy;
+      requesting = nextRequesting;
+      if (busy) {
+        list.setAttribute("aria-busy", "true");
+        requestAll.setAttribute("aria-busy", "true");
+      } else {
+        list.removeAttribute("aria-busy");
+        requestAll.removeAttribute("aria-busy");
+      }
+      const hasUndetermined = rows.some((one) => one.status === "notDetermined");
+      requestAll.hidden = !hasUndetermined;
+      requestAll.disabled = busy || !hasUndetermined;
+      for (const btn of list.querySelectorAll(".work-os-perm-row")) btn.disabled = busy;
+    }
+
+    function paint(rawPermissions) {
+      const valid = Array.isArray(rawPermissions)
+        ? rawPermissions.filter((one) => one && typeof one.id === "string" && one.id && typeof one.status === "string" && one.status)
+        : [];
+      rows = valid;
+      if (!rows.length) {
+        summary.textContent = "";
+        summary.hidden = true;
+        list.replaceChildren(empty(t("device.osPermissionsEmpty")));
+        requestAll.hidden = true;
+        requestAll.disabled = true;
+        return;
+      }
+      const granted = rows.filter((one) => one.status === "granted").length;
+      summary.textContent = t("device.osPermissionsSummary", { granted, total: rows.length });
+      summary.hidden = false;
+      const hasUndetermined = rows.some((one) => one.status === "notDetermined");
+      requestAll.hidden = !hasUndetermined;
+      requestAll.disabled = busy || !hasUndetermined;
+      list.replaceChildren(...rows.map((perm) => {
+        const status = perm.status;
+        const badge = node("span", "work-setting-state", osPermStatusLabel(status));
+        badge.dataset.tone = OS_PERM_TONES[status] ?? "warn";
+        const rowBtn = button("work-os-perm-row",
+          node("span", "work-os-perm-label", osPermLabel(perm.id)),
+          () => {
+            if (busy || !isLive()) return;
+            if (status === "notDetermined") void runRequest(perm.id);
+            else if (status === "denied" || status === "limited") void openDeviceSettings();
+          });
+        rowBtn.dataset.osPerm = perm.id;
+        rowBtn.dataset.osPermStatus = status;
+        rowBtn.disabled = busy;
+        rowBtn.append(badge);
+        return rowBtn;
+      }));
+    }
+
+    async function loadPermissions() {
+      if (!isLive()) return;
+      const seq = ++osPermSeq;
+      setBusy(true, false);
+      const { status, value } = await device("permissions", {});
+      if (seq !== osPermSeq || !isLive()) return;
+      setBusy(false, false);
+      if (status === 200 && Array.isArray(value?.permissions)) paint(value.permissions);
+      else if (!rows.length) paint([]);
+    }
+
+    async function runRequest(id) {
+      if (busy || !isLive()) return;
+      const seq = ++osPermSeq;
+      setBusy(true, true);
+      const body = id ? { id } : {};
+      const { status, value } = await device("requestPermissions", body);
+      if (seq !== osPermSeq || !isLive()) return;
+      setBusy(false, false);
+      if (status === 200 && Array.isArray(value?.permissions)) paint(value.permissions);
+      else void loadPermissions();
+    }
+
+    async function openDeviceSettings() {
+      if (!isLive()) return;
+      await device("openSettings", {});
+    }
+
+    const refreshList = () => {
+      if (!isLive() || requesting) return;
+      void loadPermissions();
+    };
+    osPermRefresh = refreshList;
+    dialog?.addEventListener("close", () => {
+      osPermSeq++;
+      if (osPermRefresh === refreshList) osPermRefresh = null;
+    }, { once: true });
+
+    void loadPermissions();
+  }
+
+  function onResume() {
+    osPermRefresh?.();
+  }
+
   function access() {
     if (isPairedIde()) return;
     storageSeq++;
@@ -2082,6 +2234,12 @@ self.phoneAssistant = function phoneAssistant(context) {
     toggle.setAttribute("aria-checked", String(automated()));
     const rows = [toggle, note];
     if (binding.direct) {
+      if (device) {
+        const osPermBtn = button("work-choice", node("span", "work-body", t("device.osPermissions"),
+          node("span", "work-sub", t("device.osPermissionsSub"))), () => openOsPermissions(), "settings");
+        osPermBtn.dataset.osPermissionsOpen = "1";
+        rows.push(osPermBtn);
+      }
       rows.push(appBox, storageBox);
       if (Array.isArray(binding.tools)) {
         details.append(toolList());
@@ -3063,6 +3221,8 @@ self.phoneAssistant = function phoneAssistant(context) {
     inCall: () => !!binding?.inCall && !isPairedIde(),
     canAccess: () => !!(device && chosen() && !isPairedIde()),
     openAccess: () => { if (device && chosen() && !isPairedIde()) access(); },
+    openOsPermissions,
+    onResume,
     isAutomated: () => automated(),
   };
 };

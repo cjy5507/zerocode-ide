@@ -107,7 +107,7 @@ void main() {
     test('every row is whole: one wire name, a tier, its label in five languages, a schema, and no other tool named', () {
       final wires = [for (final spec in assistantTools) spec.wire];
       expect(wires.toSet(), hasLength(wires.length));
-      expect(wires, hasLength(27));
+      expect(wires, hasLength(28));
       expect(wires, isNot(contains('pc_work_status')));
       expect(wires, isNot(contains('pc_task_create')));
       for (final spec in assistantTools) {
@@ -1043,6 +1043,88 @@ void main() {
       expect((await desktop.apply({'action': 'storageOverview', 'key': desktop.key})).value, {'error': 'storage-unavailable'});
       expect(direct.select(null).status, 200);
       expect((await direct.apply({'action': 'storageOverview', 'key': direct.key})).value, {'error': 'assistant-unavailable'});
+    });
+
+    test('contact_search is gated on phone grant and mobile platform, fails closed when denied, and returns bounded matches', () async {
+      const channel = MethodChannel('test/assistant_native');
+      final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      Object? reply;
+      final queries = <String>[];
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        if (call.method == 'searchContacts') {
+          queries.add((call.arguments as Map)['query'] as String);
+          return reply;
+        }
+        return null;
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+
+      // Gated off when automation != true.
+      provider.replies
+        ..add(chatCall('c0', 'contact_search', {'query': 'Alice'}))
+        ..add(chatText('Off.'));
+      final locked = await phoneService(provider);
+      await post(locked, {'action': 'send', 'text': 'find Alice'});
+      await settled(locked);
+      expect(offeredNames(provider), isEmpty);
+      expect(lastToolResult(provider), startsWith('Not allowed: contact_search is off until the person allows phone access'));
+      expect(queries, isEmpty);
+
+      // Unavailable on desktop platforms.
+      final desktop = await phoneService(provider, phone: FakePhone(platform: TargetPlatform.macOS), grantAccess: true);
+      provider.replies
+        ..add(chatCall('c1', 'contact_search', {'query': 'Alice'}))
+        ..add(chatText('Desktop.'));
+      await post(desktop, {'action': 'send', 'text': 'find Alice'});
+      await settled(desktop);
+      expect(offeredNames(provider), isNot(contains('contact_search')));
+      expect(lastToolResult(provider), contains('not available'));
+
+      // Permission denied -> ToolUnavailableError.
+      final direct = await phoneService(provider, grantAccess: true);
+      reply = null;
+      provider.replies
+        ..add(chatCall('c2', 'contact_search', {'query': 'Alice'}))
+        ..add(chatText('Please allow Contacts.'));
+      await post(direct, {'action': 'send', 'text': 'find Alice'});
+      await settled(direct);
+      expect(offeredNames(provider), contains('contact_search'));
+      expect(
+        lastToolResult(provider),
+        'Contacts permission is off. Ask the person to allow Contacts in Phone Access Management or system Settings.',
+      );
+
+      // Empty match list -> plain status.
+      reply = <Object?>[];
+      provider.replies
+        ..add(chatCall('c3', 'contact_search', {'query': 'Nobody'}))
+        ..add(chatText('No one found.'));
+      await post(direct, {'action': 'send', 'text': 'find Nobody'});
+      await settled(direct);
+      expect(lastToolResult(provider), 'No matching contacts found.');
+
+      // Matched results are bounded to 10 entries, 4 phones/emails, and sanitized.
+      reply = [
+        for (var i = 0; i < 12; i++)
+          {
+            'name': 'Alice\n$i',
+            'phones': [for (var p = 0; p < 6; p++) '+1555010$p'],
+            'emails': [for (var e = 0; e < 5; e++) 'a$e@example.com'],
+          },
+      ];
+      provider.replies
+        ..add(chatCall('c4', 'contact_search', {'query': '  Alice  '}))
+        ..add(chatText('Found Alice.'));
+      await post(direct, {'action': 'send', 'text': 'find Alice'});
+      await settled(direct);
+      expect(queries.last, 'Alice');
+      final decoded = jsonDecode(lastToolResult(provider)) as List;
+      expect(decoded, hasLength(10));
+      expect(decoded.first, {
+        'name': 'Alice 0',
+        'phones': ['+15550100', '+15550101', '+15550102', '+15550103'],
+        'emails': ['a0@example.com', 'a1@example.com', 'a2@example.com', 'a3@example.com'],
+      });
     });
   });
 

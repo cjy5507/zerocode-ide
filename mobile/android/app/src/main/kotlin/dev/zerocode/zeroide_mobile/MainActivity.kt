@@ -1,5 +1,7 @@
 package dev.zerocode.zeroide_mobile
 
+import android.Manifest
+import android.app.NotificationManager
 import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
@@ -14,6 +16,7 @@ import android.os.Looper
 import android.os.Process
 import android.os.StatFs
 import android.os.SystemClock
+import android.provider.ContactsContract
 import android.provider.Settings
 import android.system.Os
 import android.system.OsConstants
@@ -34,6 +37,7 @@ import java.util.concurrent.atomic.AtomicInteger
 class MainActivity : FlutterActivity() {
     /** The app left for the browser while a sign-in waits. */
     private var signInLeft = false
+    private var pendingPermissionResult: MethodChannel.Result? = null
     private val mainHandler = Handler(Looper.getMainLooper())
     private val activityId = nextActivityId.incrementAndGet()
 
@@ -121,6 +125,9 @@ class MainActivity : FlutterActivity() {
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "zeroide/assistant_native")
             .setMethodCallHandler { call, result ->
                 when (call.method) {
+                    "permissionStatuses" -> result.success(permissionStatuses())
+                    "requestPermissions" -> requestOsPermissions(call.argument<String>("id"), result)
+                    "searchContacts" -> searchContacts(call.argument<String>("query"), result)
                     "shareSheet" -> {
                         val text = call.argument<String>("text")
                             ?: return@setMethodCallHandler result.success(false)
@@ -150,6 +157,310 @@ class MainActivity : FlutterActivity() {
                     else -> result.notImplemented()
                 }
             }
+    }
+
+    private fun permissionPrefs() =
+        getSharedPreferences(PERM_PREFS_NAME, Context.MODE_PRIVATE)
+
+    private fun isPermissionGranted(perm: String): Boolean =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            checkSelfPermission(perm) == PackageManager.PERMISSION_GRANTED
+        } else {
+            true
+        }
+
+    private fun isPermissionDenied(perm: String): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return false
+        return permissionPrefs().getBoolean("asked_$perm", false) ||
+            shouldShowRequestPermissionRationale(perm)
+    }
+
+    private fun singleRuntimeStatus(perm: String): String {
+        if (isPermissionGranted(perm)) return "granted"
+        return if (isPermissionDenied(perm)) "denied" else "notDetermined"
+    }
+
+    private fun calendarStatus(): String {
+        val readGranted = isPermissionGranted(Manifest.permission.READ_CALENDAR)
+        val writeGranted = isPermissionGranted(Manifest.permission.WRITE_CALENDAR)
+        if (readGranted && writeGranted) return "granted"
+        return if (
+            isPermissionDenied(Manifest.permission.READ_CALENDAR) ||
+            isPermissionDenied(Manifest.permission.WRITE_CALENDAR)
+        ) {
+            "denied"
+        } else {
+            "notDetermined"
+        }
+    }
+
+    private fun notificationsStatus(): String {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            return singleRuntimeStatus(Manifest.permission.POST_NOTIFICATIONS)
+        }
+        val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager?
+        val enabled = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            manager?.areNotificationsEnabled() != false
+        } else {
+            true
+        }
+        return if (enabled) "granted" else "denied"
+    }
+
+    private fun locationStatus(): String {
+        if (
+            isPermissionGranted(Manifest.permission.ACCESS_FINE_LOCATION) ||
+            isPermissionGranted(Manifest.permission.ACCESS_COARSE_LOCATION)
+        ) {
+            return "granted"
+        }
+        return if (
+            isPermissionDenied(Manifest.permission.ACCESS_FINE_LOCATION) ||
+            isPermissionDenied(Manifest.permission.ACCESS_COARSE_LOCATION)
+        ) {
+            "denied"
+        } else {
+            "notDetermined"
+        }
+    }
+
+    private fun permissionStatuses(): List<Map<String, String>> = listOf(
+        mapOf("id" to "calendar", "status" to calendarStatus()),
+        mapOf("id" to "notifications", "status" to notificationsStatus()),
+        mapOf("id" to "contacts", "status" to singleRuntimeStatus(Manifest.permission.READ_CONTACTS)),
+        mapOf("id" to "location", "status" to locationStatus()),
+        mapOf("id" to "camera", "status" to singleRuntimeStatus(Manifest.permission.CAMERA)),
+        mapOf("id" to "microphone", "status" to singleRuntimeStatus(Manifest.permission.RECORD_AUDIO)),
+    )
+
+    private fun collectUngrantedPermissions(targets: List<String>): List<String> {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return emptyList()
+        val out = ArrayList<String>()
+        for (id in targets) {
+            when (id) {
+                "calendar" -> {
+                    if (!isPermissionGranted(Manifest.permission.READ_CALENDAR)) {
+                        out.add(Manifest.permission.READ_CALENDAR)
+                    }
+                    if (!isPermissionGranted(Manifest.permission.WRITE_CALENDAR)) {
+                        out.add(Manifest.permission.WRITE_CALENDAR)
+                    }
+                }
+                "notifications" -> {
+                    if (
+                        Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                        !isPermissionGranted(Manifest.permission.POST_NOTIFICATIONS)
+                    ) {
+                        out.add(Manifest.permission.POST_NOTIFICATIONS)
+                    }
+                }
+                "contacts" -> {
+                    if (!isPermissionGranted(Manifest.permission.READ_CONTACTS)) {
+                        out.add(Manifest.permission.READ_CONTACTS)
+                    }
+                }
+                "location" -> {
+                    if (
+                        !isPermissionGranted(Manifest.permission.ACCESS_FINE_LOCATION) &&
+                        !isPermissionGranted(Manifest.permission.ACCESS_COARSE_LOCATION)
+                    ) {
+                        out.add(Manifest.permission.ACCESS_FINE_LOCATION)
+                        out.add(Manifest.permission.ACCESS_COARSE_LOCATION)
+                    }
+                }
+                "camera" -> {
+                    if (!isPermissionGranted(Manifest.permission.CAMERA)) {
+                        out.add(Manifest.permission.CAMERA)
+                    }
+                }
+                "microphone" -> {
+                    if (!isPermissionGranted(Manifest.permission.RECORD_AUDIO)) {
+                        out.add(Manifest.permission.RECORD_AUDIO)
+                    }
+                }
+            }
+        }
+        return out.distinct()
+    }
+
+    private fun requestOsPermissions(rawId: String?, result: MethodChannel.Result) {
+        if (pendingPermissionResult != null || Build.VERSION.SDK_INT < Build.VERSION_CODES.M) {
+            result.success(permissionStatuses())
+            return
+        }
+        val targetIds = if (rawId.isNullOrEmpty()) {
+            ANDROID_PERMISSION_IDS
+        } else if (ANDROID_PERMISSION_IDS.contains(rawId)) {
+            listOf(rawId)
+        } else {
+            result.success(permissionStatuses())
+            return
+        }
+        val toRequest = collectUngrantedPermissions(targetIds)
+        if (toRequest.isEmpty()) {
+            result.success(permissionStatuses())
+            return
+        }
+        val editor = permissionPrefs().edit()
+        for (perm in toRequest) {
+            editor.putBoolean("asked_$perm", true)
+        }
+        editor.apply()
+        pendingPermissionResult = result
+        requestPermissions(toRequest.toTypedArray(), PERM_REQUEST_CODE)
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray,
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode != PERM_REQUEST_CODE) return
+        val pending = pendingPermissionResult ?: return
+        pendingPermissionResult = null
+        val reply = { pending.success(permissionStatuses()) }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            reply()
+        } else {
+            mainHandler.post(reply)
+        }
+    }
+
+    private fun searchContacts(rawQuery: String?, result: MethodChannel.Result) {
+        if (!isPermissionGranted(Manifest.permission.READ_CONTACTS)) {
+            result.success(null)
+            return
+        }
+        val query = rawQuery?.trim() ?: ""
+        if (query.isEmpty()) {
+            result.success(emptyList<Map<String, Any>>())
+            return
+        }
+        val resolver = applicationContext.contentResolver
+        val replied = AtomicBoolean(false)
+        fun replyOnce(value: List<Map<String, Any>>?) {
+            if (!replied.compareAndSet(false, true)) return
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                result.success(value)
+            } else {
+                mainHandler.post { result.success(value) }
+            }
+        }
+        try {
+            storageExecutor.execute {
+                val matches = try {
+                    queryContacts(resolver, query)
+                } catch (_: SecurityException) {
+                    null
+                } catch (_: Throwable) {
+                    emptyList()
+                }
+                replyOnce(matches)
+            }
+        } catch (_: RejectedExecutionException) {
+            replyOnce(null)
+        }
+    }
+
+    private fun queryContacts(
+        resolver: android.content.ContentResolver,
+        query: String,
+    ): List<Map<String, Any>> {
+        val names = LinkedHashMap<Long, String>()
+        resolver.query(
+            ContactsContract.Contacts.CONTENT_URI,
+            arrayOf(
+                ContactsContract.Contacts._ID,
+                ContactsContract.Contacts.DISPLAY_NAME_PRIMARY,
+            ),
+            null,
+            null,
+            "${ContactsContract.Contacts.DISPLAY_NAME_PRIMARY} ASC",
+        )?.use { cursor ->
+            val idCol = cursor.getColumnIndex(ContactsContract.Contacts._ID)
+            val nameCol = cursor.getColumnIndex(ContactsContract.Contacts.DISPLAY_NAME_PRIMARY)
+            while (cursor.moveToNext()) {
+                if (idCol < 0) continue
+                val id = cursor.getLong(idCol)
+                val name = if (nameCol >= 0) cursor.getString(nameCol)?.trim().orEmpty() else ""
+                if (!names.containsKey(id)) names[id] = name
+            }
+        }
+
+        val phonesByContact = HashMap<Long, MutableList<String>>()
+        resolver.query(
+            ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
+            arrayOf(
+                ContactsContract.CommonDataKinds.Phone.CONTACT_ID,
+                ContactsContract.CommonDataKinds.Phone.NUMBER,
+            ),
+            null,
+            null,
+            null,
+        )?.use { cursor ->
+            val idCol = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.CONTACT_ID)
+            val numCol = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.NUMBER)
+            while (cursor.moveToNext()) {
+                if (idCol < 0 || numCol < 0) continue
+                val id = cursor.getLong(idCol)
+                val number = cursor.getString(numCol)?.trim().orEmpty()
+                if (number.isEmpty()) continue
+                val list = phonesByContact.getOrPut(id) { ArrayList(4) }
+                if (list.size < 4 && !list.contains(number)) list.add(number)
+            }
+        }
+
+        val emailsByContact = HashMap<Long, MutableList<String>>()
+        resolver.query(
+            ContactsContract.CommonDataKinds.Email.CONTENT_URI,
+            arrayOf(
+                ContactsContract.CommonDataKinds.Email.CONTACT_ID,
+                ContactsContract.CommonDataKinds.Email.ADDRESS,
+            ),
+            null,
+            null,
+            null,
+        )?.use { cursor ->
+            val idCol = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Email.CONTACT_ID)
+            val addrCol = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Email.ADDRESS)
+            while (cursor.moveToNext()) {
+                if (idCol < 0 || addrCol < 0) continue
+                val id = cursor.getLong(idCol)
+                val address = cursor.getString(addrCol)?.trim().orEmpty()
+                if (address.isEmpty()) continue
+                val list = emailsByContact.getOrPut(id) { ArrayList(4) }
+                if (list.size < 4 && !list.contains(address)) list.add(address)
+            }
+        }
+
+        val queryDigits = query.filter { it.isDigit() }
+        val matchDigits = queryDigits.isNotEmpty() && query.none { it.isLetter() }
+        val results = ArrayList<Map<String, Any>>(10)
+        for ((id, name) in names) {
+            val phones = phonesByContact[id] ?: emptyList()
+            val emails = emailsByContact[id] ?: emptyList()
+            val nameMatch = name.isNotEmpty() && name.contains(query, ignoreCase = true)
+            val phoneMatch = phones.any { phone ->
+                phone.contains(query, ignoreCase = true) ||
+                    (matchDigits && phone.filter { it.isDigit() }.contains(queryDigits))
+            }
+            val emailMatch = emails.any { it.contains(query, ignoreCase = true) }
+            if (nameMatch || phoneMatch || emailMatch) {
+                val displayName = name.ifEmpty {
+                    phones.firstOrNull() ?: emails.firstOrNull() ?: ""
+                }
+                results.add(
+                    mapOf(
+                        "name" to displayName,
+                        "phones" to phones,
+                        "emails" to emails,
+                    ),
+                )
+                if (results.size >= 10) break
+            }
+        }
+        return results
     }
 
     /**
@@ -421,6 +732,7 @@ class MainActivity : FlutterActivity() {
         // it in the process, and a new activity could never start another.
         signIn?.error("CANCELED", null, null)
         signIn = null
+        pendingPermissionResult = null
         if (isFinishing) {
             sharedInputStore.discardIfOwner(activityId)
         }
@@ -429,6 +741,16 @@ class MainActivity : FlutterActivity() {
 
     companion object {
         const val OAUTH_SCHEME = "dev.zerocode.mobile"
+        private const val PERM_PREFS_NAME = "zeroide_perm_asked"
+        private const val PERM_REQUEST_CODE = 19601
+        private val ANDROID_PERMISSION_IDS = listOf(
+            "calendar",
+            "notifications",
+            "contacts",
+            "location",
+            "camera",
+            "microphone",
+        )
         private const val MAX_CACHE_ENTRIES = 2_000
         private const val MAX_CACHE_MS = 500L
 

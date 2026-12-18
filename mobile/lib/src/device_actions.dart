@@ -16,7 +16,9 @@ import 'package:url_launcher/url_launcher.dart';
 
 import 'answer_link.dart';
 import 'bridge.dart';
+import 'proactive_alerts.dart';
 import 'protocol.dart';
+import 'system.dart';
 
 /// Only a selected phone number may reach the system dialer. In particular,
 /// never interpret a contact as a URL, a service code or a post-dial sequence.
@@ -153,15 +155,21 @@ class DeviceActions {
     @visibleForTesting DeviceCalendar? calendar,
     @visibleForTesting CalendarPermissionGate? calendarAccess,
     OpenAnswerLink? openAnswerLink,
+    @visibleForTesting AssistantNative? native,
+    @visibleForTesting Future<void> Function()? openSettings,
   }) : _calendar = calendar,
        _calendarAccess =
            calendarAccess ?? (calendar == null ? CalendarPermissionGate.shared : CalendarPermissionGate()),
-       _openAnswerLink = openAnswerLink;
+       _openAnswerLink = openAnswerLink,
+       _native = native ?? const AssistantNative(),
+       _openSettings = openSettings ?? openAppSettings;
 
   final void Function(String)? previewSpeech;
   final DeviceCalendar? _calendar;
   final CalendarPermissionGate _calendarAccess;
   final OpenAnswerLink? _openAnswerLink;
+  final AssistantNative _native;
+  final Future<void> Function() _openSettings;
 
   FlutterTts? _speaker;
   String? _voice;
@@ -278,6 +286,13 @@ class DeviceActions {
     }
     if (action == DeviceAction.openLink) {
       return _runOpenLink(body);
+    }
+    if (action == DeviceAction.permissions) {
+      return (status: 200, value: {'permissions': await _native.permissionStatuses()});
+    }
+    if (action == DeviceAction.openSettings) {
+      await _openSettings();
+      return _ok;
     }
     if (_busy) return (status: 409, value: null);
     _busy = true;
@@ -438,10 +453,19 @@ class DeviceActions {
           status: 200,
           value: '${position.latitude.toStringAsFixed(3)}, ${position.longitude.toStringAsFixed(3)}',
         );
+      case DeviceAction.requestPermissions:
+        final id = body['id'] is String ? body['id'] as String : null;
+        final statuses = await _native.requestPermissions(id: id);
+        if (issued != _generation) return _cancelled;
+        _locationPrompted = false;
+        _speechPrompted = false;
+        return (status: 200, value: {'permissions': statuses});
       case DeviceAction.cancel:
       case DeviceAction.finish:
       case DeviceAction.haptic:
       case DeviceAction.openLink:
+      case DeviceAction.permissions:
+      case DeviceAction.openSettings:
         return _cancelled;
     }
   }
