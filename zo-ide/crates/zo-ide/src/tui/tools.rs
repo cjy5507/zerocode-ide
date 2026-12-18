@@ -1459,10 +1459,29 @@ impl ToolGroup {
             let link = Hyperlink::run_row(&id).expect("a hexadecimal row id");
             (id, link)
         });
-        for span in &mut row.spans {
+        let mut first = None;
+        let mut last = 0;
+        for (index, span) in row.spans.iter_mut().enumerate() {
             if span.link.is_none() && !span.text.trim().is_empty() {
                 span.link = Some(link.clone());
+                first.get_or_insert(index);
+                last = index;
             }
+        }
+        // Keep the row's padding and its style, but not in the OSC 8 target.
+        // Split the end first: both edges can belong to the same span.
+        let Some(first) = first else { return };
+        let span = &mut row.spans[last];
+        let end = span.text.trim_end().len();
+        if end < span.text.len() {
+            let tail = Span::new(span.text.split_off(end), span.style);
+            row.spans.insert(last + 1, tail);
+        }
+        let span = &mut row.spans[first];
+        let start = span.text.len() - span.text.trim_start().len();
+        if start > 0 {
+            let indent = Span::new(span.text.drain(..start).collect::<String>(), span.style);
+            row.spans.insert(first, indent);
         }
     }
 
@@ -3600,6 +3619,32 @@ mod tests {
     fn edge(left: &str, right: &str, width: usize) -> String {
         let used = left.chars().count() + right.chars().count();
         format!("{left}{}{right}", " ".repeat(width.saturating_sub(used)))
+    }
+
+    #[test]
+    fn link_summary_keeps_padding_outside_the_disclosure() {
+        use crate::tui::ansi::{write_spans, Span};
+
+        let mut call = bash("a", "echo one; echo two");
+        call.transcript_at = Some(0);
+        let mut group = ToolGroup::new(call);
+        assert!(group.complete("a", Outcome { exit_code: Some(0), ..ok("") }));
+        let mut rows = group.turns_live_rows(80, Duration::ZERO, false);
+        group.link_summary(&mut rows);
+        let row = &rows[0];
+        assert!(row.fill && row.keeps_lead);
+        assert_eq!(row.plain(), "  ▸ Ran 1 command");
+        assert_eq!(row.spans[0], Span::dim("  "));
+        let link = row.spans[1].link.clone().expect("the triangle opens the summary");
+        let mut ansi = String::new();
+        write_spans(row, &mut ansi);
+        assert!(ansi.contains(&format!("  \x1b]8;;{}\x1b\\▸ Ran 1 command\x1b]8;;\x1b\\", link.as_str())), "{ansi:?}");
+
+        let mut padded = [Line::new(vec![Span::raw(" "), Span::bold("  한 글  "), Span::raw(" ")])];
+        group.link_summary(&mut padded);
+        assert_eq!(padded[0].spans, vec![
+            Span::raw(" "), Span::bold("  "), Span::bold("한 글").linked(Some(link)), Span::bold("  "), Span::raw(" "),
+        ]);
     }
 
     #[test]
