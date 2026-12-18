@@ -553,79 +553,6 @@ fn the_rows() -> zerocode_core::orchestration::LedgerProjectionV1 {
 }
 
 #[test]
-fn runtime_report_exposes_only_the_requested_claude_peer_name() {
-    let mut ledger = super::Ledger::new();
-    let run = ledger.create_run("provider peer report", 1);
-    let claude = ledger
-        .start_worker(&run, "claude", ("team-report", "%2"), None, 2)
-        .expect("the claude worker")
-        .worker;
-    let codex = ledger
-        .start_worker(&run, "codex", ("team-report", "%3"), None, 3)
-        .expect("the codex worker")
-        .worker;
-    let private_session = zerocode_core::ProviderSession {
-        key: zerocode_core::provider_session::SessionKey::SessionId,
-        id: "private-provider-session-socket-token-registry-key".to_string(),
-        transcript_path: Some("/private/registry/socket/token/session.jsonl".to_string()),
-    };
-    assert!(ledger.worker_session_reported(("team-report", "%2"), private_session));
-
-    let report = super::runtime_report_value(7, &ledger);
-    let workers = report["runs"][0]["workers"]
-        .as_array()
-        .expect("runtime worker rows");
-    let row = |id: &str| {
-        workers
-            .iter()
-            .find(|worker| worker["worker_id"] == id)
-            .unwrap_or_else(|| panic!("missing worker {id}"))
-    };
-    let expected = serde_json::to_value(
-        zerocode_core::orchestration::provider_peer("claude", &run, &claude)
-            .expect("claude peer projection"),
-    )
-    .expect("provider peer JSON");
-
-    assert_eq!(row(&claude)["providerPeer"], expected);
-    assert!(row(&codex)["providerPeer"].is_null());
-    let rendered = report.to_string();
-    assert!(
-        !rendered.contains("private-provider-session-socket-token-registry-key")
-            && !rendered.contains("/private/registry/socket/token/session.jsonl"),
-        "private provider state escaped through {rendered}",
-    );
-}
-
-#[test]
-fn runtime_report_uses_the_single_core_provider_peer_projection() {
-    // The tests live in orchestration/tests.rs since 2026-09-11 (P4-1): the
-    // production source is the whole file.
-    let shipped = include_str!("../orchestration.rs");
-    assert!(
-        shipped.contains("\n#[cfg(test)]\npub(crate) mod tests;\n"),
-        "the orchestration tests moved back inline — this pin reads the whole file as shipped code"
-    );
-    let report = shipped
-        .split_once("fn runtime_report_value(")
-        .expect("the runtime report")
-        .1
-        .split_once("\n}\n\npub(crate) fn runtime_report(")
-        .expect("the end of the runtime report")
-        .0;
-
-    assert_eq!(
-        report
-            .matches("zerocode_core::orchestration::provider_peer(")
-            .count(),
-        1,
-        "runtime state bypassed or duplicated the core provider peer projection",
-    );
-    assert_eq!(report.matches("\"providerPeer\"").count(), 1);
-    assert!(!report.contains("WorkerPeerName::for_worker"));
-}
-
-#[test]
 fn dead_orchestration_runtime_state_command_is_removed() {
     for (name, src) in [
         ("cmd/fs.rs", include_str!("../cmd/fs.rs")),
@@ -690,35 +617,6 @@ fn a_ledger_image_cache_lends_the_images_own_ledger_until_its_revision_moves() {
     assert!(
         !std::sync::Arc::ptr_eq(&first, &moved),
         "a new revision lent the old ledger"
-    );
-}
-
-#[test]
-fn a_runtime_report_tree_is_cached_with_its_ledger_revision() {
-    let (_window, _store, run) = a_window_on_one_run();
-    let actor = &super::runtime().expect("this window's runtime").actor;
-    let mut cache = super::LedgerCache::default();
-    let image = actor.view().expect("the report image");
-    let ledger = cache.ledger(&image);
-
-    let first = cache.report(image.revision(), &ledger);
-    let same = cache.report(image.revision(), &ledger);
-    assert!(
-        std::sync::Arc::ptr_eq(&first, &same),
-        "the report tree was built again for the same revision"
-    );
-
-    let next = the_image_after_a_write(&run, 2);
-    assert_ne!(
-        next.revision(),
-        image.revision(),
-        "the write did not move the revision"
-    );
-    let moved = cache.ledger(&next);
-    let moved = cache.report(next.revision(), &moved);
-    assert!(
-        !std::sync::Arc::ptr_eq(&first, &moved),
-        "a new revision reused the old report tree"
     );
 }
 
@@ -1063,7 +961,6 @@ fn all_ledger_image_readers_use_the_revision_cache() {
         "worker_now(",
         "last_agent_in_checkout(",
         "settled_checkouts(",
-        "runtime_report(",
         // The board's two readings share one door. It takes the image and
         // the pane table in the one order that does not meet the actor's
         // own planning head-on, which is a thing to get right once.
@@ -1144,8 +1041,8 @@ fn ledger_state_walk_releases_the_team_table_after_indexing_seats() {
         .split_once("pub(crate) fn ledger_states_by_term()")
         .expect("the ledger state reader")
         .1
-        .split_once("pub(crate) fn runtime_report()")
-        .expect("the next reader")
+        .split_once("\nfn install_runtime(")
+        .expect("the next item")
         .0;
     let indexed = body
         .find("let seats = index_team_seats(&teams)")

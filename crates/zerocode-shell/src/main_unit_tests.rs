@@ -8445,20 +8445,15 @@ fn an_older_status_bar_file_settles_once_and_stays_settled() {
     );
 }
 
-/// The load the window boots on asks this machine's own Google login, through
-/// the module that owns it, for the one name the lists cannot decide — and the
-/// person's switch writes their own record beside the list (t-70039).
+/// The load the window boots on gates no status-bar default by a login, and
+/// the person's switch writes their own record beside the list (t-70039).
 #[test]
-fn the_status_bar_record_is_the_persons_and_the_login_decides_only_the_rest() {
+fn the_status_bar_record_is_the_persons_and_no_login_gates_a_default() {
     let backend = shipped_backend();
     assert!(
         block_after(backend, "fn load_settings(")
-            .contains("load_settings_asking(repository, &status_bar_login_on_file)"),
-        "the window's load does not ask this machine's login"
-    );
-    assert!(
-        backend.contains("const STATUS_BAR_LOGINS: &[(&str, LoginOnFile)] = &[];"),
-        "the status bar still gates defaults by a shared Google login"
+            .contains("load_settings_asking(repository, &|_: &str| true)"),
+        "the window's load gates a status-bar default by a login"
     );
     let setter = block_after(backend, "fn set_status_bar_item(");
     assert!(
