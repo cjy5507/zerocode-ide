@@ -114,10 +114,15 @@ phone out. The app never imports the PC's rotating tokens.
 
 ### Connect your own model server
 
-Choose **Ollama** or an OpenAI-compatible server in AI connections. Use the
-server address **as seen from this phone**. `localhost` means the phone,
-not the computer running Ollama. The phone must be able to reach the server;
-pairing the PC in Work does not forward traffic to it.
+In **Settings**, open AI connections and expand **More connections**. Choose
+**Home server** for a self-hosted OpenAI-compatible AI service, **Ollama**
+for Ollama, or the custom option for another compatible endpoint. Each
+connection keeps its own address, model and credential on this phone.
+
+For a home server, first join its Wi-Fi or trusted VPN. Enter its address
+**as seen from the phone**. `localhost` means the phone, not the host running
+the model. Pairing the PC in Work does not forward traffic to your server.
+This connects an AI service, not a desktop session or a file share.
 
 Use an HTTPS API base such as `https://models.example.com/v1`, not the full
 chat endpoint. Check the connection and pick a model, or enter its exact ID
