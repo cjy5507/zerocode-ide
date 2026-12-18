@@ -71,7 +71,7 @@ class FakeProvider {
     }
     final reply = replies.isEmpty ? const <String>[] : replies.removeAt(0);
     request.response.statusCode = responseStatus;
-    request.response.headers.contentType = ContentType('text', 'event-stream');
+    request.response.headers.contentType = ContentType('text', 'event-stream', charset: 'utf-8');
     // A buffered response keeps a flushed event from the client.
     request.response.bufferOutput = false;
     try {
@@ -609,6 +609,67 @@ void main() {
     expect(device.calls, isEmpty);
   });
 
+  const claudeOAuth = OAuthCredential(provider: DirectProvider.anthropicApi, accessToken: secret, expiresAtMs: later);
+
+  test('Claude Code sends its CLI identity headers and bearer token for OAuth', () async {
+    provider.replies.add([
+      jsonEncode({
+        'type': 'content_block_start',
+        'index': 0,
+        'content_block': {'type': 'text', 'text': 'Hello'},
+      }),
+      jsonEncode({
+        'type': 'message_delta',
+        'delta': {'stop_reason': 'end_turn'},
+      }),
+    ]);
+    final direct = await service(provider, credential: claudeOAuth);
+    await post(direct, {'action': 'send', 'text': 'hello'});
+    expect((await settled(direct))['status'], 'idle');
+    final request = provider.asked.single;
+    expect(request.path, '/v1/messages?beta=true');
+    expect(request.headers['authorization'], 'Bearer $secret');
+    expect(request.headers['anthropic-version'], '2023-06-01');
+    expect(request.headers['anthropic-beta'], 'claude-code-20250219,oauth-2025-04-20');
+    expect(request.headers['user-agent'], startsWith('claude-cli/'));
+    expect(request.headers['x-app'], 'cli');
+    expect(request.headers.containsKey('x-api-key'), isFalse);
+    final system = request.body['system'] as List;
+    expect(system.first['text'], "You are a Claude agent, built on Anthropic's Claude Agent SDK.");
+    expect(request.body.containsKey('fallbacks'), isFalse);
+  });
+
+  test('Anthropic model lists use only the headers for the selected credential', () async {
+    final catalog = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => catalog.close(force: true));
+    final requests = <HttpHeaders>[];
+    catalog.listen((request) async {
+      expect(request.method, 'GET');
+      expect(request.uri.toString(), '/v1/models?limit=100');
+      requests.add(request.headers);
+      request.response
+        ..headers.contentType = ContentType.json
+        ..write('{"data":[]}');
+      await request.response.close();
+    });
+    final client = DirectLlmClient(
+      endpoints: DirectEndpoints(anthropic: 'http://127.0.0.1:${catalog.port}/v1'),
+      allow: (uri) => uri.host == '127.0.0.1',
+    );
+    const key = OAuthCredential(provider: DirectProvider.anthropicApi, accessToken: secret);
+    await DirectLlmClient.anthropicModels(client, key);
+    await DirectLlmClient.anthropicModels(client, claudeOAuth);
+    final [api, oauth] = requests;
+    expect(api.value('x-api-key'), secret);
+    expect(api.value('authorization'), isNull);
+    expect(api.value('anthropic-beta'), isNull);
+    expect(api.value('anthropic-version'), '2023-06-01');
+    expect(oauth.value('x-api-key'), isNull);
+    expect(oauth.value('authorization'), 'Bearer $secret');
+    expect(oauth.value('anthropic-beta'), 'claude-code-20250219,oauth-2025-04-20');
+    expect(oauth.value('anthropic-version'), '2023-06-01');
+  });
+
   test('Anthropic streams thinking, text and a tool call, and replays every block with its signature', () async {
     String event(Map<String, dynamic> value) => jsonEncode(value);
     provider.replies
@@ -687,6 +748,9 @@ void main() {
     final first = provider.asked.first;
     expect(first.path, '/v1/messages');
     expect(first.headers['x-api-key'], secret);
+    expect(first.headers.containsKey('authorization'), isFalse);
+    expect(first.headers['anthropic-beta'], 'server-side-fallback-2026-07-01');
+    expect(first.body['fallbacks'], 'default');
     expect(first.headers['anthropic-version'], '2023-06-01');
     expect(first.body['model'], 'claude-opus-5-5');
     expect(first.body.containsKey('tool_choice'), isFalse);

@@ -7,6 +7,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:url_launcher/url_launcher.dart';
 
+import 'app_input.dart' show isValidJpegBase64;
 import 'device_actions.dart' show CalendarPermissionGate;
 import 'gmail_preview.dart';
 import 'native_google.dart';
@@ -17,6 +18,26 @@ export 'gmail_preview.dart' show gmailPreviewMaxInbox, gmailPreviewMaxUtf8Bytes,
 
 /// How a local notification went.
 enum AlertResult { scheduled, full, refused }
+
+const osPermissionIds = {
+  'calendar',
+  'reminders',
+  'notifications',
+  'contacts',
+  'location',
+  'photos',
+  'camera',
+  'microphone',
+  'speech',
+};
+
+const osPermissionStatuses = {
+  'granted',
+  'limited',
+  'notDetermined',
+  'denied',
+  'restricted',
+};
 
 /// The app's own native calls for the assistant (AppDelegate.swift,
 /// MainActivity.kt), with no plugin: local notifications, Reminders, the
@@ -41,11 +62,26 @@ class AssistantNative {
     }
   }
 
-  Future<AlertResult> scheduleAlert(String title, DateTime at) async {
+  Future<AlertResult> scheduleAlert(
+    String title,
+    DateTime at, {
+    String? id,
+    String? body,
+    String? repeat,
+    int? hour,
+    int? minute,
+    int? weekday,
+  }) async {
     final answer = await _call<String>('scheduleAlert', {
+      'id': ?id,
       'title': title,
+      'body': ?body,
       'at': at.millisecondsSinceEpoch,
       'max': maxAlerts,
+      'repeat': ?repeat,
+      'hour': ?hour,
+      'minute': ?minute,
+      'weekday': ?weekday,
     });
     return switch (answer) {
       'scheduled' => AlertResult.scheduled,
@@ -63,12 +99,23 @@ class AssistantNative {
         ? null
         : [
             for (final one in list)
-              if (one is Map && one['title'] is String) {'title': one['title'], 'due': one['due'] is int ? one['due'] : null},
+              if (one is Map && one['title'] is String)
+                {
+                  if (one['id'] is String && (one['id'] as String).isNotEmpty) 'id': one['id'],
+                  'title': one['title'],
+                  'due': one['due'] is int ? one['due'] : null,
+                },
           ];
   }
 
   Future<bool> createReminder(String title, DateTime? due) async =>
       await _call<bool>('createReminder', {'title': title, 'due': ?due?.millisecondsSinceEpoch}) ?? false;
+
+  Future<bool> completeReminder(String id) async {
+    final trimmed = id.trim();
+    if (trimmed.isEmpty) return false;
+    return await _call<bool>('completeReminder', {'id': trimmed}) ?? false;
+  }
 
   Future<bool> share(String text) async => await _call<bool>('shareSheet', {'text': text}) ?? false;
 
@@ -100,6 +147,138 @@ class AssistantNative {
   /// for local on-screen display only; null when unavailable or malformed.
   Future<Map<String, int>?> storageOverview() async =>
       validateStorageOverview(await _call<Object?>('storageOverview'));
+
+  /// Validates the native OS permission status list, keeping only allowlisted
+  /// ids and statuses and deduplicating by id while preserving order.
+  static List<Map<String, String>> validatePermissionStatuses(Object? raw) {
+    if (raw is! List) return const <Map<String, String>>[];
+    final seen = <String>{};
+    final out = <Map<String, String>>[];
+    for (final entry in raw) {
+      if (entry is! Map) continue;
+      final id = entry['id'];
+      final status = entry['status'];
+      if (id is! String || !osPermissionIds.contains(id)) continue;
+      if (status is! String || !osPermissionStatuses.contains(status)) continue;
+      if (!seen.add(id)) continue;
+      out.add({'id': id, 'status': status});
+    }
+    return out;
+  }
+
+  static String _boundContactText(Object? raw, int maxChars) {
+    if (raw is! String) return '';
+    final cleaned = raw.replaceAll(RegExp(r'[\u0000-\u001f\u007f]'), ' ').trim();
+    return cleaned.length <= maxChars ? cleaned : cleaned.substring(0, maxChars);
+  }
+
+  static List<String> _boundContactList(Object? raw, int maxItems, int maxChars) {
+    if (raw is! List) return const <String>[];
+    final out = <String>[];
+    for (final item in raw) {
+      final text = _boundContactText(item, maxChars);
+      if (text.isEmpty) continue;
+      out.add(text);
+      if (out.length >= maxItems) break;
+    }
+    return out;
+  }
+
+  /// Validates bounded contact search results (up to 10 entries, sanitized
+  /// strings) or returns null when Contacts permission is off or raw is null.
+  static List<Map<String, Object>>? validateContacts(Object? raw) {
+    if (raw is! List) return null;
+    final out = <Map<String, Object>>[];
+    for (final entry in raw) {
+      if (entry is! Map) continue;
+      final name = _boundContactText(entry['name'], 120);
+      final phones = _boundContactList(entry['phones'], 4, 40);
+      final emails = _boundContactList(entry['emails'], 4, 120);
+      if (name.isEmpty && phones.isEmpty && emails.isEmpty) continue;
+      out.add({'name': name, 'phones': phones, 'emails': emails});
+      if (out.length >= 10) break;
+    }
+    return out;
+  }
+
+  Future<List<Map<String, String>>> permissionStatuses() async =>
+      validatePermissionStatuses(await _call<Object?>('permissionStatuses'));
+
+  Future<List<Map<String, String>>> requestPermissions({String? id}) async =>
+      validatePermissionStatuses(await _call<Object?>('requestPermissions', {'id': ?id}));
+
+  Future<List<Map<String, Object>>?> searchContacts(String query) async =>
+      validateContacts(await _call<Object?>('searchContacts', {'query': query}));
+
+  /// Reads an image from the system clipboard as a bounded JPEG base64 string,
+  /// or returns null when absent or invalid.
+  Future<String?> pasteImage() async {
+    final raw = await _call<Object?>('pasteImage');
+    return raw is String && isValidJpegBase64(raw) ? raw : null;
+  }
+
+  static String _boundJsText(Object? raw, int maxBytes) {
+    if (raw is! String || raw.isEmpty) return '';
+    return truncateUtf8(raw, maxBytes);
+  }
+
+  /// Executes [code] inside an isolated on-device JavaScript sandbox with
+  /// optional [input], returning `{ok, output, result, error}` with strings
+  /// bounded to 16 KB, or null when unavailable/invalid.
+  Future<Map<String, Object?>?> executeJs(String code, {String? input}) async {
+    if (code.trim().isEmpty || code.length > 16000) return null;
+    if (input != null && input.length > 32000) return null;
+    final raw = await _call<Object?>('executeJs', {'code': code, 'input': ?input});
+    if (raw is! Map) return null;
+    final ok = raw['ok'];
+    if (ok is! bool) return null;
+    final output = _boundJsText(raw['output'], 16384);
+    final rawResult = raw['result'];
+    final String? result = rawResult is String ? _boundJsText(rawResult, 16384) : null;
+    final rawError = raw['error'];
+    final String? error = rawError is String ? _boundJsText(rawError, 16384) : null;
+    return {
+      'ok': ok,
+      'output': output,
+      'result': result,
+      'error': error,
+    };
+  }
+
+  /// Plays one synthesized MP3 buffer (up to 2 MB) natively, returning true
+  /// when playback finishes normally and false on interruption, cancellation,
+  /// or decode error.
+  Future<bool> playAudio(Uint8List bytes) async {
+    if (bytes.isEmpty || bytes.length > 2 * 1024 * 1024) return false;
+    return await _call<bool>('playAudio', {'bytes': bytes}) ?? false;
+  }
+
+  /// Immediately stops any active native MP3 playback.
+  Future<void> stopAudio() async {
+    await _call<bool>('stopAudio');
+  }
+
+  /// Displays a silent status banner notification (`<= 80` title chars,
+  /// `<= 200` body chars) when notifications are authorized.
+  Future<void> showStatusBanner(String title, String body) async {
+    final cleanTitle = title.replaceAll(RegExp(r'[\u0000-\u001f\u007f]'), ' ').trim();
+    final cleanBody = body.replaceAll(RegExp(r'[\u0000-\u001f\u007f]'), ' ').trim();
+    if (cleanTitle.isEmpty && cleanBody.isEmpty) return;
+    final boundedTitle = cleanTitle.length <= 80 ? cleanTitle : cleanTitle.substring(0, 80);
+    final boundedBody = cleanBody.length <= 200 ? cleanBody : cleanBody.substring(0, 200);
+    await _call<bool>('showStatusBanner', {'title': boundedTitle, 'body': boundedBody});
+  }
+
+  /// Requests temporary background execution time while a direct phone screen
+  /// interaction brings another app to the foreground.
+  Future<void> beginBackgroundTask() async {
+    await _call<Object?>('beginBackgroundTask');
+  }
+
+  /// Ends any active temporary background execution task.
+  Future<void> endBackgroundTask() async {
+    await _call<Object?>('endBackgroundTask');
+  }
 }
 
 /// The phone's own services a tool reaches beside the page's actions.
@@ -159,80 +338,686 @@ class SystemPhoneServices implements PhoneServices {
 
 /// The only hosts a tool reads from besides the model providers, and only
 /// over HTTPS on 443.
-const lookupHosts = {'api.duckduckgo.com', 'gmail.googleapis.com'};
+const lookupHosts = {
+  'api.duckduckgo.com',
+  'html.duckduckgo.com',
+  'news.google.com',
+  'gmail.googleapis.com',
+  'registry.modelcontextprotocol.io',
+};
 
 bool isLookupUri(Uri uri) =>
     uri.scheme == 'https' && uri.port == 443 && uri.userInfo.isEmpty && lookupHosts.contains(uri.host);
 
-/// A bounded JSON read from an allowed host: no redirect, a time limit and a
+/// A bounded HTTP read from an allowed host: no redirect, a time limit and a
 /// size cap, so a tool never reaches a private address or waits forever.
 class SafeHttp {
-  SafeHttp({bool Function(Uri uri)? allow, this.timeout = const Duration(seconds: 10), this.maxBytes = 256 * 1024})
-    : _allow = allow ?? isLookupUri;
+  SafeHttp({
+    bool Function(Uri uri)? allow,
+    bool Function(Uri uri)? allowFetch,
+    this.timeout = const Duration(seconds: 10),
+    this.maxBytes = 256 * 1024,
+  }) : _allow = allow ?? isLookupUri,
+       _allowFetch = allowFetch;
+
+  static const _maxLookupChars = 6000;
+  static const maxFetchBytes = 512 * 1024;
+  static const maxFetchChars = 12000;
+  static const _maxItems = 5;
+  static const _htmlHeaders = {
+    'User-Agent':
+        'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+    'Accept': 'text/html,application/xhtml+xml',
+  };
+  static const _fetchHeaders = {
+    'User-Agent':
+        'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+    'Accept': 'text/html, text/plain, application/json;q=0.9',
+  };
+  static const _rssHeaders = {'Accept': 'application/rss+xml, application/xml, text/xml'};
+
+  static final _hangul = RegExp(r'[\u1100-\u11FF\u3130-\u318F\uAC00-\uD7A3]');
+  static final _cdata = RegExp(r'<!\[CDATA\[([\s\S]*?)\]\]>');
+  static final _rssItem = RegExp(r'<item(?:\s[^>]*)?>([\s\S]*?)</item>', caseSensitive: false);
+  static final _rssTitle = RegExp(r'<title(?:\s[^>]*)?>([\s\S]*?)</title>', caseSensitive: false);
+  static final _rssPubDate = RegExp(r'<pubDate(?:\s[^>]*)?>([\s\S]*?)</pubDate>', caseSensitive: false);
+  static final _rssSource = RegExp(r'<source(?:\s[^>]*)?>([\s\S]*?)</source>', caseSensitive: false);
+  static final _rssLink = RegExp(r'<link(?:\s[^>]*)?>([\s\S]*?)</link>', caseSensitive: false);
+  static final _ddgResultAnchor = RegExp(
+    r'''<a\b([^>]*\bclass=["'][^"']*\bresult__a\b[^"']*["'][^>]*)>([\s\S]*?)</a>''',
+    caseSensitive: false,
+  );
+  static final _ddgResultDiv = RegExp(
+    r'''<div\b[^>]*\bclass=["']([^"']*\bresult\b[^"']*)["'][^>]*>''',
+    caseSensitive: false,
+  );
+  static final _ddgSnippet = RegExp(
+    r'''<(a|div|span|p)\b[^>]*\bclass=["'][^"']*\bresult__snippet\b[^"']*["'][^>]*>([\s\S]*?)</\1>''',
+    caseSensitive: false,
+  );
+  static final _hrefAttr = RegExp(
+    r'''\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))''',
+    caseSensitive: false,
+  );
+  static final _scriptOrStyle = RegExp(r'<(script|style)\b[^>]*>[\s\S]*?</\1>', caseSensitive: false);
+  static final _noiseBlock = RegExp(
+    r'<(script|style|noscript|svg|nav|footer)\b[^>]*>[\s\S]*?</\1>',
+    caseSensitive: false,
+  );
+  static final _htmlComment = RegExp(r'<!--[\s\S]*?-->');
+  static final _htmlTitle = RegExp(r'<title\b[^>]*>([\s\S]*?)</title>', caseSensitive: false);
+  static final _blockBreak = RegExp(r'</?(?:h[1-6]|p|li|tr)\b[^>]*>|<br\s*/?>', caseSensitive: false);
+  static final _htmlTag = RegExp(r'</?[a-zA-Z!][^>]*>');
+  static final _whitespace = RegExp(r'\s+');
+  static final _entity = RegExp(r'&([a-zA-Z]+|#\d+|#[xX][0-9a-fA-F]+);');
+
+  static const _namedEntities = {
+    'amp': '&',
+    'lt': '<',
+    'gt': '>',
+    'quot': '"',
+    'apos': "'",
+    'nbsp': ' ',
+    'ndash': '–',
+    'mdash': '—',
+    'lsquo': '‘',
+    'rsquo': '’',
+    'ldquo': '“',
+    'rdquo': '”',
+    'hellip': '…',
+    'middot': '·',
+    'copy': '©',
+    'reg': '®',
+    'trade': '™',
+  };
 
   final bool Function(Uri uri) _allow;
+  final bool Function(Uri uri)? _allowFetch;
   final Duration timeout;
   final int maxBytes;
 
-  /// The status and the JSON body: status 0 when nothing usable came back.
-  Future<({int status, Object? value})> getJson(Uri uri, {Map<String, String> headers = const {}}) async {
-    if (!_allow(uri)) return (status: 0, value: null);
+  static bool isPublicIp(InternetAddress addr) {
+    final b = addr.rawAddress;
+    if (addr.type == InternetAddressType.IPv4) {
+      if (b.length != 4) return false;
+      if (b[0] == 0 || b[0] == 10 || b[0] == 127) return false;
+      if (b[0] == 100 && b[1] >= 64 && b[1] <= 127) return false;
+      if (b[0] == 169 && b[1] == 254) return false;
+      if (b[0] == 172 && b[1] >= 16 && b[1] <= 31) return false;
+      if (b[0] == 192 && b[1] == 0 && b[2] == 0) return false;
+      if (b[0] == 192 && b[1] == 168) return false;
+      if (b[0] == 198 && (b[1] == 18 || b[1] == 19)) return false;
+      if (b[0] >= 224) return false;
+      return true;
+    }
+    if (addr.type == InternetAddressType.IPv6) {
+      if (b.length != 16) return false;
+      final isUnspecified = b.every((byte) => byte == 0);
+      if (isUnspecified) return false;
+      var allZeroPrefix15 = true;
+      for (var i = 0; i < 15; i++) {
+        if (b[i] != 0) {
+          allZeroPrefix15 = false;
+          break;
+        }
+      }
+      if (allZeroPrefix15 && b[15] == 1) return false; // ::1
+      var allZeroPrefix10 = true;
+      for (var i = 0; i < 10; i++) {
+        if (b[i] != 0) {
+          allZeroPrefix10 = false;
+          break;
+        }
+      }
+      if (allZeroPrefix10 && b[10] == 0xff && b[11] == 0xff) {
+        return isPublicIp(InternetAddress.fromRawAddress(b.sublist(12)));
+      }
+      if (allZeroPrefix10 && b[10] == 0 && b[11] == 0) return false; // IPv4-compat
+      if ((b[0] & 0xfe) == 0xfc) return false; // ULA fc00::/7
+      if (b[0] == 0xfe && (b[1] & 0xc0) == 0x80) return false; // link-local fe80::/10
+      if (b[0] == 0xfe && (b[1] & 0xc0) == 0xc0) return false; // site-local fec0::/10
+      if (b[0] == 0xff) return false; // multicast ff00::/8
+      return true;
+    }
+    return false;
+  }
+
+  Future<({int status, List<int>? bytes, String? mimeType})> _getRaw(
+    Uri uri, {
+    Map<String, String> headers = const {},
+    bool Function(Uri uri)? allowCheck,
+    int? maxBytesLimit,
+  }) async {
+    final allowFn = allowCheck ?? _allow;
+    if (!allowFn(uri)) return (status: 0, bytes: null, mimeType: null);
+    final limit = maxBytesLimit ?? maxBytes;
     final deadline = DateTime.now().add(timeout);
     Duration remaining() => deadline.difference(DateTime.now());
     final client = HttpClient()..connectionTimeout = timeout;
     try {
       final connectLeft = remaining();
-      if (connectLeft <= Duration.zero) return (status: 0, value: null);
+      if (connectLeft <= Duration.zero) return (status: 0, bytes: null, mimeType: null);
       final request = await client.getUrl(uri).timeout(connectLeft);
       request.followRedirects = false;
       headers.forEach(request.headers.set);
       final responseLeft = remaining();
-      if (responseLeft <= Duration.zero) return (status: 0, value: null);
+      if (responseLeft <= Duration.zero) return (status: 0, bytes: null, mimeType: null);
       final response = await request.close().timeout(responseLeft);
-      if (response.statusCode != 200) return (status: response.statusCode, value: null);
-      if (response.contentLength > maxBytes) return (status: 0, value: null);
+      if (response.statusCode != 200) return (status: response.statusCode, bytes: null, mimeType: null);
+      if (response.contentLength > limit) return (status: 0, bytes: null, mimeType: null);
       final bytes = <int>[];
       final iter = StreamIterator<List<int>>(response);
       try {
         while (true) {
           final chunkLeft = remaining();
-          if (chunkLeft <= Duration.zero) return (status: 0, value: null);
+          if (chunkLeft <= Duration.zero) return (status: 0, bytes: null, mimeType: null);
           if (!await iter.moveNext().timeout(chunkLeft)) break;
           bytes.addAll(iter.current);
-          if (bytes.length > maxBytes) return (status: 0, value: null);
+          if (bytes.length > limit) return (status: 0, bytes: null, mimeType: null);
         }
       } finally {
         unawaited(iter.cancel().catchError((_) {}));
       }
-      return (status: 200, value: jsonDecode(utf8.decode(bytes)));
+      return (status: 200, bytes: bytes, mimeType: response.headers.contentType?.mimeType.toLowerCase());
     } catch (_) {
-      return (status: 0, value: null);
+      return (status: 0, bytes: null, mimeType: null);
     } finally {
       client.close(force: true);
     }
   }
 
-  /// A brief public answer for [query] and its source, from DuckDuckGo's
-  /// keyless instant-answer API; null when it has none.
-  Future<String?> lookup(String query, {String base = 'https://api.duckduckgo.com/'}) async {
-    final uri = Uri.parse(base).replace(
-      queryParameters: {'q': query, 'format': 'json', 'no_html': '1', 'skip_disambig': '1', 't': 'zeroide'},
+  Future<({int status, List<int>? bytes})> _getBytes(Uri uri, {Map<String, String> headers = const {}}) async {
+    final raw = await _getRaw(uri, headers: headers);
+    return (status: raw.status, bytes: raw.bytes);
+  }
+
+  /// The status and the JSON body: status 0 when nothing usable came back.
+  Future<({int status, Object? value})> getJson(Uri uri, {Map<String, String> headers = const {}}) async {
+    final reply = await _getBytes(uri, headers: headers);
+    final bytes = reply.bytes;
+    if (bytes == null) return (status: reply.status, value: null);
+    try {
+      return (status: 200, value: jsonDecode(utf8.decode(bytes)));
+    } catch (_) {
+      return (status: 0, value: null);
+    }
+  }
+
+  /// The status and decoded UTF-8 text body: status 0 when nothing usable came back.
+  Future<({int status, String? text})> getText(Uri uri, {Map<String, String> headers = const {}}) async {
+    final reply = await _getBytes(uri, headers: headers);
+    final bytes = reply.bytes;
+    if (bytes == null) return (status: reply.status, text: null);
+    return (status: 200, text: utf8.decode(bytes, allowMalformed: true));
+  }
+
+  /// SSRF-guarded fetch of one public web page, returning JSON
+  /// `{ "url", "title", "text", "truncated" }` or null on refusal/failure.
+  Future<String?> fetchPage(
+    Uri uri, {
+    Future<List<InternetAddress>> Function(String host)? lookupHost,
+  }) async {
+    final allowFetch = _allowFetch;
+    if (allowFetch != null) {
+      if (!allowFetch(uri)) return null;
+      if (lookupHost != null) {
+        try {
+          final addrs = await lookupHost(uri.host).timeout(timeout);
+          if (addrs.isEmpty || !addrs.every(isPublicIp)) return null;
+        } catch (_) {
+          return null;
+        }
+      }
+    } else {
+      if (uri.scheme != 'https' || uri.port != 443 || uri.userInfo.isNotEmpty || uri.host.isEmpty) {
+        return null;
+      }
+      final host = uri.host.toLowerCase();
+      if (host == 'localhost' ||
+          host.endsWith('.localhost') ||
+          host.endsWith('.internal') ||
+          host.endsWith('.local')) {
+        return null;
+      }
+      final literal = InternetAddress.tryParse(host);
+      if (literal != null) {
+        if (!isPublicIp(literal)) return null;
+      } else {
+        try {
+          final addrs = await (lookupHost ?? InternetAddress.lookup)(host).timeout(timeout);
+          if (addrs.isEmpty || !addrs.every(isPublicIp)) return null;
+        } catch (_) {
+          return null;
+        }
+      }
+    }
+
+    final raw = await _getRaw(
+      uri,
+      headers: _fetchHeaders,
+      allowCheck: (_) => true,
+      maxBytesLimit: maxFetchBytes,
     );
+    final bytes = raw.bytes;
+    if (raw.status != 200 || bytes == null) return null;
+    final body = utf8.decode(bytes, allowMalformed: true);
+    final mime = raw.mimeType ?? '';
+    final isHtml =
+        mime.contains('html') ||
+        (mime.isEmpty && (body.contains('<html') || body.contains('<body') || body.contains('<p') || body.contains('<title')));
+
+    var title = '';
+    String extracted;
+    if (isHtml) {
+      final titleMatch = _htmlTitle.firstMatch(body);
+      if (titleMatch != null) {
+        title = _cleanHtmlText(titleMatch.group(1) ?? '');
+      }
+      extracted = _extractReadableHtml(body);
+    } else {
+      extracted = body.replaceAll('\r\n', '\n').replaceAll('\r', '\n').trim();
+    }
+
+    final truncated = extracted.length > maxFetchChars;
+    final text = truncated ? _truncateText(extracted, maxFetchChars) : extracted;
+    return jsonEncode({
+      'url': uri.toString(),
+      'title': title,
+      'text': text,
+      'truncated': truncated,
+    });
+  }
+
+  static String _extractReadableHtml(String html) {
+    var work = html.replaceAll(_htmlComment, ' ');
+    for (var i = 0; i < 3; i++) {
+      final next = work.replaceAll(_noiseBlock, ' ');
+      if (next == work) break;
+      work = next;
+    }
+    work = work.replaceAll(_blockBreak, '\n');
+    work = work.replaceAll(_htmlTag, ' ');
+    work = _decodeEntities(work);
+    final lines = <String>[];
+    var blankRun = 0;
+    for (final rawLine in work.split('\n')) {
+      final cleaned = rawLine.replaceAll(RegExp(r'[ \t\r\f\v]+'), ' ').trim();
+      if (cleaned.isEmpty) {
+        if (lines.isNotEmpty && blankRun == 0) {
+          lines.add('');
+          blankRun = 1;
+        }
+      } else {
+        lines.add(cleaned);
+        blankRun = 0;
+      }
+    }
+    while (lines.isNotEmpty && lines.last.isEmpty) {
+      lines.removeLast();
+    }
+    return lines.join('\n');
+  }
+
+  /// Searches the live web, latest news headlines, and instant answers for
+  /// [query]; null when no source yields results. When a custom [base] is
+  /// given without [htmlBase] or [newsBase], keeps the legacy instant-answer
+  /// JSON shape.
+  Future<String?> lookup(
+    String query, {
+    String base = 'https://api.duckduckgo.com/',
+    String? htmlBase,
+    String? newsBase,
+  }) async {
+    final trimmed = query.trim();
+    if (trimmed.isEmpty) return null;
+
+    if (base != 'https://api.duckduckgo.com/' && htmlBase == null && newsBase == null) {
+      final instant = await _lookupInstant(trimmed, base);
+      if (instant == null) return null;
+      return jsonEncode({
+        'answer': instant.answer.isEmpty ? null : instant.answer,
+        'related': instant.related,
+        'source': instant.source,
+      });
+    }
+
+    final newsFuture = _lookupNews(trimmed, newsBase ?? 'https://news.google.com/rss/search');
+    final htmlFuture = _lookupHtml(trimmed, htmlBase ?? 'https://html.duckduckgo.com/html/');
+    final instantFuture = _lookupInstant(trimmed, base);
+    final (news, results, instant) = await (newsFuture, htmlFuture, instantFuture).wait;
+
+    final answer = instant?.answer ?? '';
+    final related = instant?.related ?? const <String>[];
+    if (answer.isEmpty && results.isEmpty && news.isEmpty && related.isEmpty) {
+      return null;
+    }
+
+    final payload = <String, Object?>{
+      'query': trimmed,
+      if (answer.isNotEmpty) 'answer': answer,
+      if (instant?.source?.isNotEmpty ?? false) 'source': instant!.source,
+      if (results.isNotEmpty) 'results': results,
+      if (news.isNotEmpty) 'news': news,
+      if (related.isNotEmpty) 'related': related,
+    };
+    return _encodeLookupPayload(payload);
+  }
+
+  /// Searches the official MCP server registry v0.1 for [query], returning a
+  /// compact JSON list of up to 8 server entries or null when empty/unreachable.
+  Future<String?> searchMcpRegistry(
+    String query, {
+    String base = 'https://registry.modelcontextprotocol.io/v0.1/servers',
+  }) async {
+    final trimmed = query.trim();
+    if (trimmed.isEmpty) return null;
+    final Uri uri;
+    try {
+      uri = Uri.parse(base).replace(queryParameters: {'search': trimmed, 'limit': '8'});
+    } on FormatException {
+      return null;
+    }
     final reply = await getJson(uri);
     final value = reply.value;
-    if (value is! Map) return null;
-    final text = [value['Answer'], value['AbstractText'], value['Definition']]
-        .whereType<String>()
-        .firstWhere((one) => one.trim().isNotEmpty, orElse: () => '');
-    final related = value['RelatedTopics'] is List
-        ? [
-            for (final topic in (value['RelatedTopics'] as List).take(3))
-              if (topic is Map && topic['Text'] is String) topic['Text'] as String,
-          ]
-        : const <String>[];
-    if (text.isEmpty && related.isEmpty) return null;
-    final source = [value['AbstractURL'], value['AbstractSource']].whereType<String>().where((one) => one.isNotEmpty);
-    return jsonEncode({'answer': text.isEmpty ? null : text, 'related': related, 'source': source.firstOrNull});
+    if (reply.status != 200 || value is! Map) return null;
+    final rawServers = value['servers'];
+    if (rawServers is! List || rawServers.isEmpty) return null;
+
+    final out = <Map<String, Object?>>[];
+    for (final item in rawServers) {
+      if (out.length >= 8) break;
+      final Map<Object?, Object?>? server = item is Map && item['server'] is Map
+          ? item['server'] as Map
+          : (item is Map ? item : null);
+      if (server == null) continue;
+      final rawName = server['name'];
+      if (rawName is! String || rawName.trim().isEmpty) continue;
+      final name = _truncateText(rawName.trim(), 120);
+      final rawDesc = server['description'];
+      final description = rawDesc is String ? _truncateText(rawDesc.trim(), 240) : '';
+      final rawVersion = server['version'];
+      final version = rawVersion is String && rawVersion.trim().isNotEmpty
+          ? _truncateText(rawVersion.trim(), 48)
+          : null;
+      final remotes = <String>[];
+      if (server['remotes'] is List) {
+        for (final remote in server['remotes'] as List) {
+          if (remote is Map && remote['url'] is String) {
+            final url = (remote['url'] as String).trim();
+            if (url.isNotEmpty) remotes.add(_truncateText(url, 300));
+          }
+        }
+      }
+      final rawPackages = server['packages'];
+      final hasPackages = rawPackages is List && rawPackages.isNotEmpty;
+      out.add({
+        'name': name,
+        'description': description,
+        'version': ?version,
+        'remotes': remotes,
+        'hasStdioOnly': remotes.isEmpty && hasPackages,
+      });
+    }
+    if (out.isEmpty) return null;
+    return jsonEncode(out);
+  }
+
+  Future<({String answer, List<String> related, String? source})?> _lookupInstant(String query, String base) async {
+    try {
+      final uri = Uri.parse(base).replace(
+        queryParameters: {'q': query, 'format': 'json', 'no_html': '1', 'skip_disambig': '1', 't': 'zeroide'},
+      );
+      final reply = await getJson(uri);
+      final value = reply.value;
+      if (value is! Map) return null;
+      final text = [value['Answer'], value['AbstractText'], value['Definition']]
+          .whereType<String>()
+          .firstWhere((one) => one.trim().isNotEmpty, orElse: () => '')
+          .trim();
+      final related = value['RelatedTopics'] is List
+          ? [
+              for (final topic in (value['RelatedTopics'] as List).take(3))
+                if (topic is Map && topic['Text'] is String && (topic['Text'] as String).trim().isNotEmpty)
+                  (topic['Text'] as String).trim(),
+            ]
+          : const <String>[];
+      if (text.isEmpty && related.isEmpty) return null;
+      final source = [
+        value['AbstractURL'],
+        value['AbstractSource'],
+      ].whereType<String>().map((one) => one.trim()).where((one) => one.isNotEmpty).firstOrNull;
+      return (answer: text, related: related, source: source);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<List<Map<String, String>>> _lookupNews(String query, String base) async {
+    try {
+      final hasHangul = _hangul.hasMatch(query);
+      final uri = Uri.parse(base).replace(
+        queryParameters: {
+          'q': query,
+          'hl': hasHangul ? 'ko' : 'en-US',
+          'gl': hasHangul ? 'KR' : 'US',
+          'ceid': hasHangul ? 'KR:ko' : 'US:en',
+        },
+      );
+      final reply = await getText(uri, headers: _rssHeaders);
+      final xml = reply.text;
+      if (reply.status != 200 || xml == null || xml.isEmpty) return const [];
+      return _parseNewsRss(xml);
+    } catch (_) {
+      return const [];
+    }
+  }
+
+  Future<List<Map<String, String>>> _lookupHtml(String query, String base) async {
+    try {
+      final uri = Uri.parse(base).replace(queryParameters: {'q': query});
+      final reply = await getText(uri, headers: _htmlHeaders);
+      final html = reply.text;
+      if (reply.status != 200 || html == null || html.isEmpty) return const [];
+      return _parseDuckDuckGoHtml(html);
+    } catch (_) {
+      return const [];
+    }
+  }
+
+  static List<Map<String, String>> _parseNewsRss(String xml) {
+    final items = <Map<String, String>>[];
+    for (final match in _rssItem.allMatches(xml)) {
+      if (items.length >= _maxItems) break;
+      final block = match.group(1) ?? '';
+      final title = _cleanXmlText(_rssTitle.firstMatch(block)?.group(1) ?? '');
+      if (title.isEmpty) continue;
+      final source = _cleanXmlText(_rssSource.firstMatch(block)?.group(1) ?? '');
+      final date = _cleanXmlText(_rssPubDate.firstMatch(block)?.group(1) ?? '');
+      final rawUrl = _cleanXmlText(_rssLink.firstMatch(block)?.group(1) ?? '');
+      final parsedUrl = Uri.tryParse(rawUrl);
+      final url = parsedUrl != null && (parsedUrl.scheme == 'https' || parsedUrl.scheme == 'http') && parsedUrl.host.isNotEmpty
+          ? parsedUrl.toString()
+          : '';
+      items.add({
+        'title': title,
+        if (source.isNotEmpty) 'source': source,
+        if (date.isNotEmpty) 'date': date,
+        if (url.isNotEmpty) 'url': url,
+      });
+    }
+    return items;
+  }
+
+  static List<Map<String, String>> _parseDuckDuckGoHtml(String html) {
+    final anchors = _ddgResultAnchor.allMatches(html).toList();
+    if (anchors.isEmpty) return const [];
+    final results = <Map<String, String>>[];
+    var prevEnd = 0;
+    for (var i = 0; i < anchors.length && results.length < _maxItems; i++) {
+      final match = anchors[i];
+      final before = html.substring(prevEnd, match.start);
+      prevEnd = match.end;
+      final divMatches = _ddgResultDiv.allMatches(before);
+      if (divMatches.isNotEmpty && (divMatches.last.group(1) ?? '').contains('result--ad')) {
+        continue;
+      }
+
+      final attrs = match.group(1) ?? '';
+      final hrefMatch = _hrefAttr.firstMatch(attrs);
+      final rawHref = hrefMatch?.group(1) ?? hrefMatch?.group(2) ?? hrefMatch?.group(3) ?? '';
+      final url = _unwrapDuckDuckGoUrl(rawHref);
+      final title = _cleanHtmlText(match.group(2) ?? '');
+      if (title.isEmpty || url.isEmpty) continue;
+
+      final nextStart = i + 1 < anchors.length ? anchors[i + 1].start : html.length;
+      final tail = html.substring(match.end, nextStart);
+      final snippetMatch = _ddgSnippet.firstMatch(tail);
+      final snippet = snippetMatch == null ? '' : _cleanHtmlText(snippetMatch.group(2) ?? '');
+      results.add({
+        'title': title,
+        if (snippet.isNotEmpty) 'snippet': snippet,
+        'url': url,
+      });
+    }
+    return results;
+  }
+
+  static String _unwrapDuckDuckGoUrl(String rawHref) {
+    final decoded = _decodeEntities(rawHref).trim();
+    if (decoded.isEmpty) return '';
+    final normalized = decoded.startsWith('//')
+        ? 'https:$decoded'
+        : decoded.startsWith('/')
+            ? 'https://duckduckgo.com$decoded'
+            : decoded;
+    final uri = Uri.tryParse(normalized);
+    if (uri == null) return '';
+    final uddg = uri.queryParameters['uddg'];
+    if (uddg != null && uddg.isNotEmpty) {
+      final target = Uri.tryParse(uddg.trim());
+      if (target != null && (target.scheme == 'https' || target.scheme == 'http') && target.host.isNotEmpty) {
+        return target.toString();
+      }
+      return '';
+    }
+    if (uri.host == 'duckduckgo.com' && uri.path == '/y.js') return '';
+    if ((uri.scheme == 'https' || uri.scheme == 'http') && uri.host.isNotEmpty) {
+      return uri.toString();
+    }
+    return '';
+  }
+
+  static String _cleanXmlText(String raw) {
+    final unwrapped = raw.replaceAllMapped(_cdata, (m) => m.group(1) ?? '');
+    final noTags = unwrapped.replaceAll(_htmlTag, ' ');
+    return _decodeEntities(noTags).replaceAll(_whitespace, ' ').trim();
+  }
+
+  static String _cleanHtmlText(String raw) {
+    final noBlocks = raw.replaceAll(_scriptOrStyle, ' ');
+    final noTags = noBlocks.replaceAll(_htmlTag, ' ');
+    return _decodeEntities(noTags).replaceAll(_whitespace, ' ').trim();
+  }
+
+  static String _decodeEntities(String text) => text.replaceAllMapped(_entity, (match) {
+        final token = match.group(1)!;
+        if (token.startsWith('#x') || token.startsWith('#X')) {
+          final code = int.tryParse(token.substring(2), radix: 16);
+          if (code != null && code > 0 && code <= 0x10FFFF) {
+            return String.fromCharCode(code);
+          }
+          return match.group(0)!;
+        }
+        if (token.startsWith('#')) {
+          final code = int.tryParse(token.substring(1));
+          if (code != null && code > 0 && code <= 0x10FFFF) {
+            return String.fromCharCode(code);
+          }
+          return match.group(0)!;
+        }
+        return _namedEntities[token.toLowerCase()] ?? match.group(0)!;
+      });
+
+  static String _truncateText(String text, int maxChars) {
+    if (text.length <= maxChars) return text;
+    if (maxChars <= 1) return text.isEmpty ? '' : '…';
+    var end = maxChars - 1;
+    if (end > 0 && text.codeUnitAt(end - 1) >= 0xD800 && text.codeUnitAt(end - 1) <= 0xDBFF) {
+      end--;
+    }
+    return '${text.substring(0, end)}…';
+  }
+
+  static String _encodeLookupPayload(Map<String, Object?> payload) {
+    var encoded = jsonEncode(payload);
+    if (encoded.length <= _maxLookupChars) return encoded;
+
+    if (payload['answer'] is String) {
+      payload['answer'] = _truncateText(payload['answer'] as String, 1000);
+    }
+    if (payload['results'] is List<Map<String, String>>) {
+      payload['results'] = [
+        for (final row in payload['results'] as List<Map<String, String>>)
+          {
+            ...row,
+            if (row['title'] != null) 'title': _truncateText(row['title']!, 180),
+            if (row['snippet'] != null) 'snippet': _truncateText(row['snippet']!, 280),
+          },
+      ];
+    }
+    if (payload['news'] is List<Map<String, String>>) {
+      payload['news'] = [
+        for (final row in payload['news'] as List<Map<String, String>>)
+          {
+            ...row,
+            if (row['title'] != null) 'title': _truncateText(row['title']!, 180),
+          },
+      ];
+    }
+    if (payload['related'] is List<String>) {
+      payload['related'] = [for (final item in payload['related'] as List<String>) _truncateText(item, 180)];
+    }
+
+    encoded = jsonEncode(payload);
+    if (encoded.length <= _maxLookupChars) return encoded;
+
+    final related = payload['related'] as List<String>?;
+    while (related != null && related.isNotEmpty && encoded.length > _maxLookupChars) {
+      related.removeLast();
+      if (related.isEmpty) payload.remove('related');
+      encoded = jsonEncode(payload);
+    }
+
+    final results = payload['results'] as List<Map<String, String>>?;
+    final news = payload['news'] as List<Map<String, String>>?;
+    while (encoded.length > _maxLookupChars) {
+      final resultsCount = results?.length ?? 0;
+      final newsCount = news?.length ?? 0;
+      if (resultsCount <= 1 && newsCount <= 1) break;
+      if (resultsCount >= newsCount && results != null && results.isNotEmpty) {
+        results.removeLast();
+        if (results.isEmpty) payload.remove('results');
+      } else if (news != null && news.isNotEmpty) {
+        news.removeLast();
+        if (news.isEmpty) payload.remove('news');
+      } else {
+        break;
+      }
+      encoded = jsonEncode(payload);
+    }
+
+    if (encoded.length > _maxLookupChars && payload['answer'] is String) {
+      payload['answer'] = _truncateText(payload['answer'] as String, 400);
+      encoded = jsonEncode(payload);
+    }
+    if (encoded.length > _maxLookupChars && results != null && results.isNotEmpty) {
+      results[0] = {
+        ...results[0],
+        if (results[0]['snippet'] != null) 'snippet': _truncateText(results[0]['snippet']!, 120),
+      };
+      encoded = jsonEncode(payload);
+    }
+    return encoded;
   }
 }
 

@@ -8,3 +8,6 @@
 "NSCalendarsUsageDescription" = "Consulta la agenda de hoy o revisa un evento.";
 "NSCalendarsFullAccessUsageDescription" = "Consulta la agenda de hoy o revisa un evento.";
 "NSCalendarsWriteOnlyAccessUsageDescription" = "Abre un evento para que lo revises y lo guardes.";
+"NSRemindersFullAccessUsageDescription" = "Muestra tus recordatorios pendientes o añade uno que confirmes cuando se lo pidas a tu asistente.";
+"NSRemindersUsageDescription" = "Muestra tus recordatorios pendientes o añade uno que confirmes cuando se lo pidas a tu asistente.";
+"NSContactsUsageDescription" = "Busca un contacto por nombre o número cuando se lo pidas a tu asistente.";

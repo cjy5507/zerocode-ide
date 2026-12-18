@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:zeroide_mobile/src/oauth_flow.dart';
@@ -283,6 +284,130 @@ void main() {
     );
   });
 
+  group('Claude Code', () {
+    const client = '9d1c250a-e61b-44d9-88ed-5944d1962f5e';
+    const redirect = 'https://platform.claude.com/oauth/code/callback';
+    const refreshScopes = 'user:profile user:inference user:sessions:claude_code user:mcp_servers user:file_upload';
+    const scopes = 'org:create_api_key $refreshScopes';
+    late TokenServer server;
+    late OAuthEndpoints endpoints;
+    late (int, Object?) reply;
+
+    setUp(() async {
+      reply = (
+        200,
+        {
+          'access_token': 'test-access',
+          'refresh_token': 'test-refresh',
+          'expires_in': 7200,
+          'account': {'email_address': 'test@example.com'},
+        },
+      );
+      server = await TokenServer.start((_) async => reply);
+      endpoints = OAuthEndpoints(claudeToken: '${server.origin}/v1/oauth/token');
+    });
+    tearDown(() => server.close());
+
+    void expectJsonHeaders(Map<String, String> headers) {
+      expect(headers['accept'], 'application/json');
+      expect(headers['content-type'], 'application/json');
+      expect(headers['user-agent'], 'axios/1.15.2');
+    }
+
+    test('opens the Claude Code display page with the public client, PKCE challenge and state', () {
+      final start = OAuthFlows(endpoints: endpoints, random: Random(17)).claudeCodeStart();
+      final auth = start.authorize;
+      expect('${auth.origin}${auth.path}', 'https://claude.ai/oauth/authorize');
+      final random = Random(17);
+      expect(start.pkce.verifier, hasLength(128));
+      expect(start.pkce.verifier, randomToken(96, random));
+      expect(start.state, randomToken(32, random));
+      expect(auth.queryParameters, {
+        'code': 'true',
+        'client_id': client,
+        'response_type': 'code',
+        'redirect_uri': redirect,
+        'scope': scopes,
+        'code_challenge': PkcePair.challengeOf(start.pkce.verifier),
+        'code_challenge_method': 'S256',
+        'state': start.state,
+      });
+    });
+
+    test('posts only the pasted code with the original state and verifier as JSON', () async {
+      final flows = OAuthFlows(endpoints: endpoints, nowMs: () => 1000);
+      final start = flows.claudeCodeStart();
+      final credential = await flows.claudeCodeExchange('  claude-code#pasted-state  ', start);
+      expect(const OAuthEndpoints().claudeToken, 'https://platform.claude.com/v1/oauth/token');
+      expect(server.paths, ['/v1/oauth/token']);
+      expectJsonHeaders(server.heads.single);
+      expect(jsonDecode(server.bodies.single), {
+        'grant_type': 'authorization_code',
+        'client_id': client,
+        'code': 'claude-code',
+        'redirect_uri': redirect,
+        'code_verifier': start.pkce.verifier,
+        'state': start.state,
+      });
+      expect(credential.provider, DirectProvider.anthropicApi);
+      expect(credential.isOAuth, isTrue);
+      expect(credential.accessToken, 'test-access');
+      expect(credential.refreshToken, 'test-refresh');
+      expect(credential.expiresAtMs, 1000 + 7200 * 1000);
+      expect(credential.accountEmail, 'test@example.com');
+      expect(credential.scopes, scopes.split(' '));
+    });
+
+    test('refresh omits the key creation scope and keeps the account, options and unrotated token', () async {
+      final flows = OAuthFlows(endpoints: endpoints, nowMs: () => 2000);
+      const current = OAuthCredential(
+        provider: DirectProvider.anthropicApi,
+        accessToken: 'test-access',
+        refreshToken: 'test-refresh',
+        accountEmail: 'test@example.com',
+        model: 'claude-listed',
+        effort: 'low',
+      );
+      reply = (200, {'access_token': 'new-access', 'expires_in': 600});
+      final fresh = await flows.refresh(current);
+      expectJsonHeaders(server.heads.single);
+      expect(jsonDecode(server.bodies.single), {
+        'grant_type': 'refresh_token',
+        'client_id': client,
+        'refresh_token': 'test-refresh',
+        'scope': refreshScopes,
+      });
+      expect(fresh.accessToken, 'new-access');
+      expect(fresh.refreshToken, current.refreshToken);
+      expect(fresh.expiresAtMs, 2000 + 600 * 1000);
+      expect(fresh.scopes, refreshScopes.split(' '));
+      expect(fresh.accountEmail, current.accountEmail);
+      expect((fresh.model, fresh.effort), (current.model, current.effort));
+      reply = (200, {'access_token': 'next-access', 'refresh_token': 'rotated', 'scope': 'user:inference'});
+      final rotated = await flows.refresh(fresh);
+      expect(rotated.refreshToken, 'rotated');
+      expect(rotated.scopes, ['user:inference']);
+      reply = (400, {'error': 'invalid_grant'});
+      await expectLater(flows.refresh(rotated), refused('invalid_grant'));
+    });
+
+    test('refuses an empty code before the exchange', () async {
+      final flows = OAuthFlows(endpoints: endpoints);
+      await expectLater(flows.claudeCodeExchange('  #state', flows.claudeCodeStart()), refused('denied'));
+      expect(server.bodies, isEmpty);
+    });
+
+    test('trims a plain code and reports a blocked exchange without retrying', () async {
+      reply = (403, null);
+      final flows = OAuthFlows(endpoints: endpoints);
+      await expectLater(
+        flows.claudeCodeExchange('  plain-code  ', flows.claudeCodeStart()),
+        throwsA(isA<OAuthError>().having((error) => error.status, 'status', 403)),
+      );
+      expect(jsonDecode(server.bodies.single)['code'], 'plain-code');
+    });
+  });
+
   group('Google', () {
     const fakeSecret = 'fake-build-secret-for-test';
     const own = '1234-abcd.apps.googleusercontent.com';
@@ -399,7 +524,8 @@ void main() {
       );
 
       final fresh = await flows(browser()).refresh(credential);
-      expect(Uri.splitQueryString(server.bodies.last), {
+      final refreshed = server.bodies.lastWhere((one) => one.contains('grant_type=refresh_token'));
+      expect(Uri.splitQueryString(refreshed), {
         'client_id': googleClientId,
         'client_secret': fakeSecret,
         'refresh_token': 'rt-test',
@@ -505,14 +631,24 @@ void main() {
         [own, 'own-secret-test', 'proj-test-1'],
       );
       await flows(browser()).refresh(credential);
-      expect(Uri.splitQueryString(server.bodies.last)['client_secret'], 'own-secret-test');
+      expect(
+        Uri.splitQueryString(
+          server.bodies.lastWhere((one) => one.contains('grant_type=refresh_token')),
+        )['client_secret'],
+        'own-secret-test',
+      );
 
       server.bodies.clear();
       final public = await flows(browser()).google(clientId: own);
       expect(Uri.splitQueryString(server.bodies.first).containsKey('client_secret'), isFalse);
       expect(public.clientSecret, isNull);
       await flows(browser()).refresh(public);
-      expect(Uri.splitQueryString(server.bodies.last).containsKey('client_secret'), isFalse);
+      expect(
+        Uri.splitQueryString(
+          server.bodies.lastWhere((one) => one.contains('grant_type=refresh_token')),
+        ).containsKey('client_secret'),
+        isFalse,
+      );
     });
 
     test('signing out revokes only the person\'s own client; the built-in grant is shared with the PC', () async {
@@ -766,11 +902,11 @@ void main() {
     });
   });
 
-  test('refresh() exhaustively rejects API-key-only providers without touching Google or OpenAI', () async {
+  test('refresh() rejects Claude API keys and non-refreshable providers without contacting a provider', () async {
     final server = await TokenServer.start((_) async => (200, {'access_token': 'unexpected'}));
     addTearDown(server.close);
     final flows = OAuthFlows(
-      endpoints: OAuthEndpoints(googleToken: server.url, openAiIssuer: server.origin),
+      endpoints: OAuthEndpoints(googleToken: server.url, openAiIssuer: server.origin, claudeToken: server.url),
       googleSecret: 'fake-secret',
     );
     await expectLater(

@@ -77,6 +77,8 @@
 	<string>List your open reminders, or add one you confirm, when you ask your assistant.</string>
 	<key>NSRemindersUsageDescription</key>
 	<string>List your open reminders, or add one you confirm, when you ask your assistant.</string>
+	<key>NSContactsUsageDescription</key>
+	<string>Search a contact by name or number when you ask your assistant.</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>ZeroIDE Mobile connects to the PC or model server you choose on your local network.</string>
 	<key>UIApplicationSceneManifest</key>
@@ -102,6 +104,10 @@
 	</dict>
 	<key>UIApplicationSupportsIndirectInputEvents</key>
 	<true/>
+	<key>UIBackgroundModes</key>
+	<array>
+		<string>audio</string>
+	</array>
 	<key>UILaunchStoryboardName</key>
 	<string>LaunchScreen</string>
 	<key>UIMainStoryboardFile</key>

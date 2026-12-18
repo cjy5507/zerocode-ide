@@ -97,6 +97,60 @@ pub(crate) trait Conversation: Send {
     fn cancel(&mut self) -> Result<(), &'static str>;
     /// Move the conversation to another model; it stays.
     fn set_model(&mut self, model: &str) -> Result<(), &'static str>;
+    /// Decide on an open tool permission request; the conversation stays.
+    fn decide(
+        &mut self,
+        _action_id: &str,
+        _confirm: bool,
+        _always: bool,
+    ) -> Result<(), &'static str> {
+        Err("action-changed")
+    }
+}
+
+fn pending_action(asks: &[crate::wire_runtime::WireAsk]) -> Option<Value> {
+    let ask = asks.first().filter(|ask| ask.kind == "approval")?;
+    let action_id = serde_json::to_string(&ask.id).ok()?;
+    let tool = clean(&ask.tool, 64);
+    let target = clean(ask.summary.as_deref().unwrap_or(&ask.tool), 200);
+    let allow_always = ask.options.iter().any(|opt| opt.kind == "allow_always");
+    let mut card = json!({
+        "actionId": action_id,
+        "tool": tool,
+        "label": tool,
+        "target": target,
+        "ask": "tool.confirmTitle",
+        "icon": "ok",
+    });
+    if allow_always {
+        card["allowAlways"] = json!(true);
+    }
+    Some(card)
+}
+
+fn approval_option_id(
+    options: &[crate::wire_runtime::WireOption],
+    confirm: bool,
+    always: bool,
+) -> &str {
+    if confirm {
+        let preferred = if always { "allow_always" } else { "allow_once" };
+        options
+            .iter()
+            .find(|opt| opt.kind == preferred)
+            .or_else(|| {
+                always
+                    .then(|| options.iter().find(|opt| opt.kind == "allow_once"))
+                    .flatten()
+            })
+            .or_else(|| options.iter().find(|opt| opt.kind.starts_with("allow")))
+            .map_or("allow", |opt| opt.id.as_str())
+    } else {
+        options
+            .iter()
+            .find(|opt| opt.kind.starts_with("reject"))
+            .map_or("deny", |opt| opt.id.as_str())
+    }
 }
 
 struct Chat {
@@ -244,7 +298,17 @@ impl Conversation for Chat {
         } else {
             "asking"
         };
-        Some(json!({"status":status, "events":messages, "live":live, "next":next, "skipped":cut}))
+        let mut page = json!({
+            "status": status,
+            "events": messages,
+            "live": live,
+            "next": next,
+            "skipped": cut,
+        });
+        if let Some(pending) = pending_action(&state.asks) {
+            page["pendingAction"] = pending;
+        }
+        Some(page)
     }
 
     fn busy(&self) -> bool {
@@ -263,6 +327,39 @@ impl Conversation for Chat {
         self.session
             .set_model(model)
             .map_err(|_| "model-unavailable")
+    }
+
+    fn decide(&mut self, action_id: &str, confirm: bool, always: bool) -> Result<(), &'static str> {
+        if action_id.is_empty() || action_id.chars().count() > 128 {
+            return Err("action-changed");
+        }
+        let (ask_id, option_id) = {
+            let state = self.session.state.lock().map_err(|_| "action-changed")?;
+            let ask = state
+                .asks
+                .iter()
+                .find(|ask| {
+                    ask.kind == "approval"
+                        && serde_json::to_string(&ask.id).ok().as_deref() == Some(action_id)
+                })
+                .ok_or("action-changed")?;
+            (
+                ask.id.clone(),
+                approval_option_id(&ask.options, confirm, always).to_owned(),
+            )
+        };
+        self.session
+            .answer(
+                &ask_id,
+                Some(&option_id),
+                &[],
+                if confirm {
+                    None
+                } else {
+                    Some("Denied from ZeroIDE Mobile.")
+                },
+            )
+            .map_err(|_| "action-changed")
     }
 }
 
@@ -301,6 +398,18 @@ pub(super) enum Request {
     Cancel {
         key: String,
     },
+    ConfirmTool {
+        key: String,
+        #[serde(rename = "actionId")]
+        action_id: String,
+        #[serde(default)]
+        mode: Option<String>,
+    },
+    CancelTool {
+        key: String,
+        #[serde(rename = "actionId")]
+        action_id: String,
+    },
     /// The page names its assistant itself where no phone app answers it.
     Rename {
         key: String,
@@ -321,6 +430,13 @@ pub(super) enum Request {
 }
 
 impl Request {
+    #[allow(dead_code)]
+    pub(super) fn parse(body: &[u8]) -> Option<Self> {
+        serde_json::from_slice::<Self>(body)
+            .ok()
+            .filter(|ask| !ask.asks_nothing())
+    }
+
     /// Only a message carries its text and one bounded JPEG beside the usual
     /// small request, each counted as it travels (`protocol.dart` `bodyFits`);
     /// no other field borrows either allowance.
@@ -340,15 +456,24 @@ impl Request {
     /// A `setOptions` that names nothing to set is malformed, as the phone's
     /// own assistant answers it.
     pub(super) fn asks_nothing(&self) -> bool {
-        matches!(
-            self,
+        match self {
             Self::SetOptions {
                 model: None,
                 effort: None,
                 persona: None,
                 ..
+            } => true,
+            Self::ConfirmTool {
+                action_id, mode, ..
+            } => {
+                action_id.trim().is_empty()
+                    || mode
+                        .as_deref()
+                        .is_some_and(|m| m != "once" && m != "always")
             }
-        )
+            Self::CancelTool { action_id, .. } => action_id.trim().is_empty(),
+            _ => false,
+        }
     }
 
     fn key(&self) -> &str {
@@ -363,6 +488,8 @@ impl Request {
             | Self::SetOptions { key, .. }
             | Self::Reset { key }
             | Self::Cancel { key }
+            | Self::ConfirmTool { key, .. }
+            | Self::CancelTool { key, .. }
             | Self::Rename { key, .. } => key,
         }
     }
@@ -736,6 +863,25 @@ impl Slot {
                 }
                 Value::Null
             }
+            Request::ConfirmTool {
+                action_id, mode, ..
+            } => {
+                let always = mode.as_deref() == Some("always");
+                selected
+                    .chat
+                    .as_mut()
+                    .ok_or("action-changed")?
+                    .decide(&action_id, true, always)?;
+                Value::Null
+            }
+            Request::CancelTool { action_id, .. } => {
+                selected
+                    .chat
+                    .as_mut()
+                    .ok_or("action-changed")?
+                    .decide(&action_id, false, false)?;
+                Value::Null
+            }
             Request::Rename { name, .. } => {
                 selected.persona = persona(&name)?;
                 Value::Null
@@ -969,5 +1115,379 @@ mod tests {
             Some("first")
         );
         assert_eq!(shown_model(None, Some("default"), &[]), None);
+    }
+
+    #[test]
+    fn request_parse_validates_confirm_and_cancel_tool_action_id() {
+        let confirm = Request::parse(br#"{"action":"confirmTool","key":"k1","actionId":"42"}"#)
+            .expect("valid confirmTool");
+        assert!(matches!(
+            confirm,
+            Request::ConfirmTool { ref key, ref action_id, ref mode }
+                if key == "k1" && action_id == "42" && mode.is_none()
+        ));
+        assert_eq!(confirm.key(), "k1");
+
+        let confirm_once =
+            Request::parse(br#"{"action":"confirmTool","key":"k1","actionId":"42","mode":"once"}"#)
+                .expect("valid confirmTool with mode=once");
+        assert!(matches!(
+            confirm_once,
+            Request::ConfirmTool { ref mode, .. } if mode.as_deref() == Some("once")
+        ));
+
+        let confirm_always = Request::parse(
+            br#"{"action":"confirmTool","key":"k1","actionId":"42","mode":"always"}"#,
+        )
+        .expect("valid confirmTool with mode=always");
+        assert!(matches!(
+            confirm_always,
+            Request::ConfirmTool { ref mode, .. } if mode.as_deref() == Some("always")
+        ));
+
+        let cancel = Request::parse(br#"{"action":"cancelTool","key":"k2","actionId":"\"req\""}"#)
+            .expect("valid cancelTool");
+        assert!(matches!(
+            cancel,
+            Request::CancelTool { ref key, ref action_id } if key == "k2" && action_id == "\"req\""
+        ));
+        assert_eq!(cancel.key(), "k2");
+
+        for bad in [
+            br#"{"action":"confirmTool","key":"k1"}"#.as_slice(),
+            br#"{"action":"confirmTool","key":"k1","actionId":""}"#.as_slice(),
+            br#"{"action":"confirmTool","key":"k1","actionId":"   "}"#.as_slice(),
+            br#"{"action":"confirmTool","key":"k1","actionId":"42","mode":"bogus"}"#.as_slice(),
+            br#"{"action":"cancelTool","key":"k1"}"#.as_slice(),
+            br#"{"action":"cancelTool","key":"k1","actionId":""}"#.as_slice(),
+            br#"{"action":"cancelTool","key":"k1","actionId":"   "}"#.as_slice(),
+            br#"{"action":"cancelTool","key":"k1","actionId":"42","mode":"always"}"#.as_slice(),
+        ] {
+            assert!(
+                Request::parse(bad).is_none(),
+                "expected rejection for {}",
+                String::from_utf8_lossy(bad)
+            );
+        }
+    }
+
+    #[test]
+    fn approval_option_selection_prefers_allow_once_and_reject_with_fallbacks() {
+        use crate::wire_runtime::WireOption;
+        let opt = |id: &str, kind: &str| WireOption {
+            id: id.into(),
+            kind: kind.into(),
+            label: None,
+        };
+
+        let codex = [
+            opt("accept", "allow_once"),
+            opt("acceptForSession", "allow_always"),
+            opt("decline", "reject_once"),
+        ];
+        assert_eq!(approval_option_id(&codex, true, false), "accept");
+        assert_eq!(approval_option_id(&codex, true, true), "acceptForSession");
+        assert_eq!(approval_option_id(&codex, false, false), "decline");
+        assert_eq!(approval_option_id(&codex, false, true), "decline");
+
+        let always_first = [
+            opt("always", "allow_always"),
+            opt("once", "allow_once"),
+            opt("reject_always", "reject_always"),
+        ];
+        assert_eq!(approval_option_id(&always_first, true, false), "once");
+        assert_eq!(approval_option_id(&always_first, true, true), "always");
+        assert_eq!(
+            approval_option_id(&always_first, false, false),
+            "reject_always"
+        );
+
+        let only_once = [opt("once", "allow_once")];
+        assert_eq!(approval_option_id(&only_once, true, true), "once");
+
+        let only_always = [opt("always", "allow_always")];
+        assert_eq!(approval_option_id(&only_always, true, false), "always");
+        assert_eq!(approval_option_id(&only_always, true, true), "always");
+        assert_eq!(approval_option_id(&only_always, false, false), "deny");
+
+        assert_eq!(approval_option_id(&[], true, false), "allow");
+        assert_eq!(approval_option_id(&[], true, true), "allow");
+        assert_eq!(approval_option_id(&[], false, false), "deny");
+    }
+
+    #[test]
+    fn pending_action_formats_only_leading_approval_asks() {
+        use crate::wire_runtime::{WireAsk, WireOption};
+        let opt = |id: &str, kind: &str| WireOption {
+            id: id.into(),
+            kind: kind.into(),
+            label: None,
+        };
+        let ask = |id: Value,
+                   kind: &'static str,
+                   tool: &str,
+                   summary: Option<&str>,
+                   options: Vec<WireOption>| WireAsk {
+            id,
+            kind,
+            method: "can_use_tool".into(),
+            tool: tool.into(),
+            summary: summary.map(str::to_owned),
+            plan: None,
+            edits: Vec::new(),
+            options,
+            questions: Vec::new(),
+            grant: None,
+        };
+
+        assert_eq!(pending_action(&[]), None);
+        assert_eq!(
+            pending_action(&[ask(
+                json!(1),
+                "question",
+                "AskUserQuestion",
+                None,
+                Vec::new()
+            )]),
+            None
+        );
+
+        let card = pending_action(&[ask(
+            json!(7),
+            "approval",
+            "Bash",
+            Some("ls -la"),
+            vec![opt("once", "allow_once")],
+        )])
+        .expect("approval card");
+        assert_eq!(
+            card,
+            json!({
+                "actionId": "7",
+                "tool": "Bash",
+                "label": "Bash",
+                "target": "ls -la",
+                "ask": "tool.confirmTitle",
+                "icon": "ok",
+            })
+        );
+        assert!(card.get("allowAlways").is_none());
+
+        let with_always = pending_action(&[ask(
+            json!(8),
+            "approval",
+            "Bash",
+            Some("pwd"),
+            vec![opt("once", "allow_once"), opt("always", "allow_always")],
+        )])
+        .expect("approval card with allowAlways");
+        assert_eq!(
+            with_always,
+            json!({
+                "actionId": "8",
+                "tool": "Bash",
+                "label": "Bash",
+                "target": "pwd",
+                "ask": "tool.confirmTitle",
+                "icon": "ok",
+                "allowAlways": true,
+            })
+        );
+
+        let fallback =
+            pending_action(&[ask(json!("req-1"), "approval", "Write", None, Vec::new())])
+                .expect("approval card without summary");
+        assert_eq!(fallback["actionId"], "\"req-1\"");
+        assert_eq!(fallback["target"], "Write");
+    }
+
+    #[test]
+    fn slot_apply_routes_confirm_and_cancel_tool_and_validates_state() {
+        use std::sync::Arc;
+
+        struct TestWindow;
+        impl Window for TestWindow {
+            fn now_ms(&self) -> i64 {
+                0
+            }
+            fn status(&self) -> super::super::server::StatusView {
+                super::super::server::StatusView {
+                    version: "0".into(),
+                    name: "test".into(),
+                }
+            }
+            fn panes(&self) -> Vec<super::super::server::PaneView> {
+                Vec::new()
+            }
+            fn assistants(&self) -> Vec<Provider> {
+                vec![Provider {
+                    id: "claude",
+                    name: "Claude",
+                }]
+            }
+            fn start_assistant(
+                &self,
+                _agent: &str,
+                _model: Option<&str>,
+                _effort: Option<&str>,
+            ) -> Option<Box<dyn Conversation>> {
+                None
+            }
+        }
+
+        struct FakeChat {
+            expected_id: String,
+            decisions: Arc<Mutex<Vec<(String, bool, bool)>>>,
+        }
+        impl Conversation for FakeChat {
+            fn send(&mut self, _text: &str, _photo: Option<Photo>) -> Result<(), &'static str> {
+                Ok(())
+            }
+            fn read(&mut self, _after: u64) -> Option<Value> {
+                Some(json!({"status": "idle", "events": []}))
+            }
+            fn busy(&self) -> bool {
+                false
+            }
+            fn cancel(&mut self) -> Result<(), &'static str> {
+                Ok(())
+            }
+            fn set_model(&mut self, _model: &str) -> Result<(), &'static str> {
+                Ok(())
+            }
+            fn decide(
+                &mut self,
+                action_id: &str,
+                confirm: bool,
+                always: bool,
+            ) -> Result<(), &'static str> {
+                if action_id != self.expected_id {
+                    return Err("action-changed");
+                }
+                self.decisions
+                    .lock()
+                    .unwrap()
+                    .push((action_id.to_owned(), confirm, always));
+                Ok(())
+            }
+        }
+
+        let win = TestWindow;
+        let slot = Slot::default();
+        let key = slot.describe(&win)["key"].as_str().unwrap().to_owned();
+
+        assert_eq!(
+            slot.apply(
+                &win,
+                Request::ConfirmTool {
+                    key: "wrong-key".into(),
+                    action_id: "1".into(),
+                    mode: None,
+                },
+                || true
+            ),
+            Err("assistant-changed")
+        );
+
+        assert_eq!(
+            slot.apply(
+                &win,
+                Request::ConfirmTool {
+                    key: key.clone(),
+                    action_id: "1".into(),
+                    mode: None,
+                },
+                || true
+            ),
+            Err("action-changed")
+        );
+
+        let decisions = Arc::new(Mutex::new(Vec::new()));
+        {
+            let mut selected = slot.selected.lock().unwrap();
+            selected.agent = Some("claude".into());
+            selected.chat = Some(Box::new(FakeChat {
+                expected_id: "1".into(),
+                decisions: Arc::clone(&decisions),
+            }));
+        }
+
+        assert_eq!(
+            slot.apply(
+                &win,
+                Request::ConfirmTool {
+                    key: key.clone(),
+                    action_id: "mismatch".into(),
+                    mode: None,
+                },
+                || true
+            ),
+            Err("action-changed")
+        );
+
+        let ok_confirm = slot
+            .apply(
+                &win,
+                Request::ConfirmTool {
+                    key: key.clone(),
+                    action_id: "1".into(),
+                    mode: None,
+                },
+                || true,
+            )
+            .expect("confirm succeeds");
+        assert_eq!(ok_confirm["key"], key);
+        assert_eq!(ok_confirm["page"], Value::Null);
+
+        let ok_confirm_once = slot
+            .apply(
+                &win,
+                Request::ConfirmTool {
+                    key: key.clone(),
+                    action_id: "1".into(),
+                    mode: Some("once".into()),
+                },
+                || true,
+            )
+            .expect("confirm with mode=once succeeds");
+        assert_eq!(ok_confirm_once["key"], key);
+        assert_eq!(ok_confirm_once["page"], Value::Null);
+
+        let ok_confirm_always = slot
+            .apply(
+                &win,
+                Request::ConfirmTool {
+                    key: key.clone(),
+                    action_id: "1".into(),
+                    mode: Some("always".into()),
+                },
+                || true,
+            )
+            .expect("confirm with mode=always succeeds");
+        assert_eq!(ok_confirm_always["key"], key);
+        assert_eq!(ok_confirm_always["page"], Value::Null);
+
+        let ok_cancel = slot
+            .apply(
+                &win,
+                Request::CancelTool {
+                    key: key.clone(),
+                    action_id: "1".into(),
+                },
+                || true,
+            )
+            .expect("cancel succeeds");
+        assert_eq!(ok_cancel["key"], key);
+        assert_eq!(ok_cancel["page"], Value::Null);
+
+        assert_eq!(
+            *decisions.lock().unwrap(),
+            vec![
+                ("1".to_owned(), true, false),
+                ("1".to_owned(), true, false),
+                ("1".to_owned(), true, true),
+                ("1".to_owned(), false, false),
+            ]
+        );
     }
 }
