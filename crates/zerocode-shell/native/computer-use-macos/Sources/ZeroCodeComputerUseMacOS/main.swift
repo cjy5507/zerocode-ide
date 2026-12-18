@@ -540,6 +540,10 @@ enum WindowDocument {
     }
 }
 
+private func readWindowDocument(_ window: AXUIElement) -> String? {
+    stringAttribute(window, kAXDocumentAttribute as String)
+}
+
 /// The window an answer is of, by what tells it apart: its id, its title
 /// and, when the window gives one, its document's identity. `find` answers
 /// it as it is.
@@ -2391,7 +2395,7 @@ final class Provider {
         // own document — the one read a look adds — else the page its first
         // web area showed the walk above.
         let document = WindowDocument.identity(
-            document: stringAttribute(window, kAXDocumentAttribute as String),
+            document: readWindowDocument(window),
             webAreaURL: renderer.firstWebAreaURL
         )
         let screenshot = includeScreenshot ? capture.screenshotPayload() : nil
@@ -2573,7 +2577,7 @@ final class Provider {
               record.plainInput == "", snapshot.focusedElementId == record.index,
               snapshot.document != nil, !snapshot.incompleteTree else { return nil }
         try requireValueWindow(record, in: snapshot)
-        let document = stringAttribute(snapshot.axWindow, kAXDocumentAttribute as String)
+        let document = readWindowDocument(snapshot.axWindow)
         let area = document == nil ? snapshot.order.lazy.compactMap({ snapshot.elements[$0] }).first(where: { $0.role == "AXWebArea" }) : nil
         let current = WindowDocument.identity(document: document, webAreaURL: area.flatMap { stringAttribute($0.element, kAXURLAttribute as String) })
         guard snapshot.confirmsEmptyFocus(index: record.index, requestedWindow: try optionalInteger(params, "windowId"),
