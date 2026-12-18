@@ -4731,9 +4731,12 @@ self.phoneAssistant = function phoneAssistant(context) {
       else if (["failed", "ended"].includes(page.status)) {
         const known = ["auth", "rate", "network", "disabled"];
         const reason = String(page.failure || "");
-        const code = reason.startsWith("http:") ? reason.slice(5).split("|")[0] : "";
+        const httpParts = reason.startsWith("http:") ? reason.slice(5).split("|") : [];
+        const code = httpParts[0] || "";
+        const httpDetail = httpParts.slice(1).join("|").trim().slice(0, 180);
         failure = binding.direct
-          ? (reason.startsWith("http:") ? t("assistant.http", { status: code })
+          ? (reason.startsWith("http:")
+            ? (httpDetail ? `${t("assistant.http", { status: code })}\n${httpDetail}` : t("assistant.http", { status: code }))
             : reason === "stream" ? t("assistant.stream")
             : known.includes(reason) ? `assistant.${reason}` : "assistant.phoneUnavailable")
           : "assistant.unavailable";

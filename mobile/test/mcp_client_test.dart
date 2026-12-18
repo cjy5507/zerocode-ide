@@ -476,5 +476,43 @@ void main() {
       expect((imapStatus.value as Map)['connected'], isFalse);
       expect(pcSent, isEmpty, reason: 'IMAP status must never be forwarded to PC');
     });
+
+    test('ToolSpec.mcp sanitizes JSON Schema meta keywords, anyOf, and undeclared required fields', () {
+      final spec = ToolSpec.mcp(
+        wire: 'mcp_0_ask_wiki_question',
+        serverId: 's0',
+        serverName: 'DeepWiki',
+        toolName: 'ask_wiki_question',
+        description: 'Ask repo docs',
+        inputSchema: {
+          r'$schema': 'https://json-schema.org/draft/2020-12/schema',
+          'type': 'object',
+          'additionalProperties': false,
+          'properties': {
+            'repoName': {
+              'anyOf': [
+                {'type': 'string', 'minLength': 1},
+                {
+                  'type': 'array',
+                  'minItems': 1,
+                  'maxItems': 10,
+                  'items': {'type': 'string'},
+                },
+              ],
+              'description': 'Owner/repo',
+            },
+          },
+          'required': ['repoName', 'undeclaredField'],
+        },
+      );
+      final schema = spec.anthropic['input_schema'] as Map<String, dynamic>;
+      expect(schema.containsKey(r'$schema'), isFalse);
+      expect(schema.containsKey('additionalProperties'), isFalse);
+      expect(schema['required'], ['repoName']);
+      final repo = (schema['properties'] as Map)['repoName'] as Map<String, dynamic>;
+      expect(repo['type'], 'string');
+      expect(repo.containsKey('anyOf'), isFalse);
+      expect(repo.containsKey('minLength'), isFalse);
+    });
   });
 }

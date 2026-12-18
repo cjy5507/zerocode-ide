@@ -358,6 +358,98 @@ class ToolSpec {
     this.runLabel,
   });
 
+  static const _droppedSchemaKeys = <String>{
+    r'$schema',
+    r'$id',
+    r'$comment',
+    r'$defs',
+    'definitions',
+    'additionalProperties',
+    'title',
+    'default',
+    'examples',
+    'exclusiveMinimum',
+    'exclusiveMaximum',
+    'propertyNames',
+    'patternProperties',
+    'const',
+    'minLength',
+    'maxLength',
+    'minItems',
+    'maxItems',
+    'uniqueItems',
+  };
+
+  /// Recursively strips JSON Schema meta/provider-rejected keywords (`$schema`,
+  /// `additionalProperties`, `anyOf`/`oneOf`, etc.) so Anthropic, Gemini, and
+  /// OpenAI accept real-world MCP tool schemas without HTTP 400.
+  static Map<String, dynamic> sanitizeMcpSchema(Map<String, dynamic> raw, {bool isRoot = true}) {
+    Map<String, dynamic> source = raw;
+    for (final unionKey in const ['anyOf', 'oneOf']) {
+      final branches = source[unionKey];
+      if (branches is List && branches.isNotEmpty) {
+        Map<String, dynamic>? picked;
+        for (final branch in branches) {
+          if (branch is Map && branch['type'] != 'null') {
+            picked = Map<String, dynamic>.from(branch);
+            break;
+          }
+        }
+        if (picked != null) {
+          source = <String, dynamic>{
+            for (final entry in source.entries)
+              if (entry.key != unionKey) entry.key: entry.value,
+            ...picked,
+          };
+        }
+      }
+    }
+    final cleaned = <String, dynamic>{};
+    for (final entry in source.entries) {
+      if (_droppedSchemaKeys.contains(entry.key) || entry.key == 'anyOf' || entry.key == 'oneOf') continue;
+      final value = entry.value;
+      if (entry.key == 'properties' && value is Map) {
+        cleaned['properties'] = <String, dynamic>{
+          for (final prop in value.entries)
+            if (prop.key is String && prop.value is Map)
+              prop.key as String: sanitizeMcpSchema(Map<String, dynamic>.from(prop.value as Map), isRoot: false),
+        };
+      } else if (entry.key == 'items' && value is Map) {
+        cleaned['items'] = sanitizeMcpSchema(Map<String, dynamic>.from(value), isRoot: false);
+      } else if (value is Map) {
+        cleaned[entry.key] = sanitizeMcpSchema(Map<String, dynamic>.from(value), isRoot: false);
+      } else if (value is List) {
+        cleaned[entry.key] = [
+          for (final item in value)
+            item is Map ? sanitizeMcpSchema(Map<String, dynamic>.from(item), isRoot: false) : item,
+        ];
+      } else {
+        cleaned[entry.key] = value;
+      }
+    }
+    if (isRoot) {
+      cleaned['type'] = 'object';
+      final props = cleaned['properties'] is Map<String, dynamic>
+          ? cleaned['properties'] as Map<String, dynamic>
+          : <String, dynamic>{};
+      cleaned['properties'] = props;
+      if (cleaned['required'] is List) {
+        final req = [
+          for (final item in cleaned['required'] as List)
+            if (item is String && props.containsKey(item)) item,
+        ];
+        if (req.isEmpty) {
+          cleaned.remove('required');
+        } else {
+          cleaned['required'] = req;
+        }
+      }
+    } else if (cleaned['type'] == null) {
+      cleaned['type'] = cleaned.containsKey('properties') ? 'object' : 'string';
+    }
+    return cleaned;
+  }
+
   factory ToolSpec.mcp({
     required String wire,
     required String serverId,
@@ -366,11 +458,7 @@ class ToolSpec {
     required String description,
     required Map<String, dynamic> inputSchema,
   }) {
-    final normalizedSchema = <String, dynamic>{
-      ...inputSchema,
-      'type': inputSchema['type'] is String ? inputSchema['type'] : 'object',
-      'properties': inputSchema['properties'] is Map ? inputSchema['properties'] : const <String, dynamic>{},
-    };
+    final normalizedSchema = sanitizeMcpSchema(inputSchema, isRoot: true);
     final title = '$serverName · $toolName';
     return ToolSpec(
       wire: wire,

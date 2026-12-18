@@ -357,7 +357,7 @@ class DirectLlmClient {
               : system,
           'messages': anthropicMessages(turns),
           if (tools.isNotEmpty) 'tools': [for (final tool in tools) tool.anthropic],
-          'output_config': {'effort': ?level},
+          if (level != null) 'output_config': {'effort': level},
           if (anthropicFallback) 'fallbacks': 'default',
         },
         _AnthropicReader(onText),
