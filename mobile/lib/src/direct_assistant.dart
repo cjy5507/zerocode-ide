@@ -273,6 +273,7 @@ class DirectLlmClient {
   }) async {
     final model = credential.modelOrDefault;
     final level = optionsOf(credential).level(chosenEffort(credential));
+    late final anthropicFallback = !credential.isOAuth && _fallbackModels.contains(model);
     final (uri, headers, body, reader) = switch (credential.provider) {
       // A ChatGPT sign-in goes to the subscription's Responses backend.
       DirectProvider.openAiApi when credential.isOAuth => (
@@ -337,11 +338,7 @@ class DirectLlmClient {
       ),
       DirectProvider.anthropicApi => (
         Uri.parse('${endpoints.anthropic}/messages'),
-        {
-          'x-api-key': credential.accessToken,
-          'anthropic-version': '2023-06-01',
-          if (_fallbackModels.contains(model)) 'anthropic-beta': 'server-side-fallback-2026-07-01',
-        },
+        _anthropicHeaders(credential, fallback: anthropicFallback),
         {
           'model': model,
           'max_tokens': 64000,
@@ -350,7 +347,7 @@ class DirectLlmClient {
           'messages': anthropicMessages(turns),
           if (tools.isNotEmpty) 'tools': [for (final tool in tools) tool.anthropic],
           'output_config': {'effort': ?level},
-          if (_fallbackModels.contains(model)) 'fallbacks': 'default',
+          if (anthropicFallback) 'fallbacks': 'default',
         },
         _AnthropicReader(onText),
       ),
@@ -531,13 +528,24 @@ class DirectLlmClient {
     return ids.isEmpty ? null : {for (final id in ids) id: null};
   }
 
+  static Map<String, String> _anthropicHeaders(OAuthCredential credential, {bool fallback = false}) => {
+    'anthropic-version': '2023-06-01',
+    if (credential.isOAuth) ...{
+      'authorization': 'Bearer ${credential.accessToken}',
+      'anthropic-beta': 'oauth-2025-04-20',
+    } else ...{
+      'x-api-key': credential.accessToken,
+      if (fallback) 'anthropic-beta': 'server-side-fallback-2026-07-01',
+    },
+  };
+
   /// Anthropic's `GET /v1/models`: the models that take an effort, as this
   /// road always sends one, each with the levels its `capabilities` support.
   static Future<Map<String, List<String>?>?> anthropicModels(DirectLlmClient client, OAuthCredential credential) async {
-    final listed = await client._json(Uri.parse('${client.endpoints.anthropic}/models?limit=100'), {
-      'x-api-key': credential.accessToken,
-      'anthropic-version': '2023-06-01',
-    });
+    final listed = await client._json(
+      Uri.parse('${client.endpoints.anthropic}/models?limit=100'),
+      _anthropicHeaders(credential),
+    );
     final models = {
       if (listed case {'data': final List rows})
         for (final row in rows)

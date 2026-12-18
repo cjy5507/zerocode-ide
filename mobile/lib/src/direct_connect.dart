@@ -240,6 +240,8 @@ class _DirectConnectionsState extends State<DirectConnections> {
       ].join(' · '),
       final saved? => [
         words('direct.connected'),
+        if (provider == DirectProvider.anthropicApi)
+          saved.isOAuth ? words('direct.via.claudeOAuth') : words('direct.via.anthropicApi'),
         widget.direct.effectiveModel(saved),
         if (chosenEffort(saved) case final effort? when widget.direct.effortChoices(saved).contains(effort))
           words('direct.effort.$effort'),
@@ -361,7 +363,7 @@ class _DirectConnectionsState extends State<DirectConnections> {
 
 /// Signing one provider in or out on this phone: Google native sign-in when
 /// configured, ChatGPT (Codex) browser or device code once enabled, Claude
-/// Console API key, separately billed OpenRouter OAuth, or a key; a connected
+/// Code OAuth, separately billed OpenRouter OAuth, or a key; a connected
 /// one sets its model and effort. Nothing here reaches the page or the PC.
 class DirectConnectSheet extends StatefulWidget {
   const DirectConnectSheet({super.key, required this.direct, required this.provider});
@@ -407,6 +409,7 @@ class _DirectConnectSheetState extends State<DirectConnectSheet> {
   SignInCancel? _cancel;
 
   bool get _isOpenAi => widget.provider == DirectProvider.openAiApi;
+  bool get _isClaude => widget.provider == DirectProvider.anthropicApi;
 
   static bool _sameOpenAiAccount(OAuthCredential? a, OAuthCredential? b) {
     if (a == null || b == null) return a == b;
@@ -602,6 +605,7 @@ class _DirectConnectSheetState extends State<DirectConnectSheet> {
         'no-client' => words('direct.noGoogleClient'),
         'timeout' || 'invalid_grant' => words('direct.expired'),
         'network' => words('direct.network'),
+        'http' when _isClaude && error.status == 403 => words('direct.claudeBlocked'),
         'denied' || 'ineligible' => words('direct.denied'),
         _ => words('direct.failed'),
       };
@@ -908,7 +912,7 @@ class _DirectConnectSheetState extends State<DirectConnectSheet> {
               ),
               const SizedBox(height: 8),
               Text(words('direct.help'), style: TextStyle(color: palette.mist, fontSize: 13, height: 1.5)),
-              if (provider == DirectProvider.anthropicApi)
+              if (_isClaude)
                 Padding(
                   padding: const EdgeInsets.only(top: 8),
                   child: Text(
@@ -1133,6 +1137,14 @@ class _DirectConnectSheetState extends State<DirectConnectSheet> {
                           ),
                         ),
                       ),
+                  ],
+                  if (_isClaude) ...[
+                    const SizedBox(height: 12),
+                    FilledButton(
+                      key: const Key('direct-claude'),
+                      onPressed: enabled ? () => _run(() => _signedIn(direct.flows.claude())) : null,
+                      child: Text(words('direct.claude')),
+                    ),
                   ],
                   field(_key, words('direct.key'), secret: true, key: const Key('direct-key')),
                   Padding(

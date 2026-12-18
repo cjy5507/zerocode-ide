@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:zeroide_mobile/src/oauth_flow.dart';
@@ -281,6 +282,127 @@ void main() {
         await expectLater(flows.refresh(fresh.copyWith(refreshToken: 'rt-test-spent')), refused('invalid_grant'));
       },
     );
+  });
+
+  group('Claude Code', () {
+    const client = '9d1c250a-e61b-44d9-88ed-5944d1962f5e';
+    const refreshScopes = 'user:profile user:inference user:sessions:claude_code user:mcp_servers user:file_upload';
+    const scopes = 'org:create_api_key $refreshScopes';
+    late TokenServer server;
+    late OAuthEndpoints endpoints;
+    late (int, Object?) reply;
+
+    setUp(() async {
+      reply = (
+        200,
+        {
+          'access_token': 'test-access',
+          'refresh_token': 'test-refresh',
+          'expires_in': 7200,
+          'account': {'email_address': 'test@example.com'},
+        },
+      );
+      server = await TokenServer.start((_) async => reply);
+      endpoints = OAuthEndpoints(claudeToken: '${server.origin}/v1/oauth/token', claudeCallbackPort: 0);
+    });
+    tearDown(() => server.close());
+
+    void expectJsonHeaders(Map<String, String> headers) {
+      expect(headers['accept'], 'application/json');
+      expect(headers['content-type'], 'application/json');
+      expect(headers['user-agent'], 'axios/1.15.2');
+    }
+
+    test('uses the public client, localhost callback and PKCE verifier for a JSON code exchange', () async {
+      final launcher = browser('claude-code');
+      final flows = OAuthFlows(launcher: launcher, endpoints: endpoints, random: Random(17), nowMs: () => 1000);
+      final credential = await flows.claude();
+      final auth = launcher.opened.single;
+      final redirect = Uri.parse(auth.queryParameters['redirect_uri']!);
+      expect(const OAuthEndpoints().claudeCallbackPort, 54545);
+      expect(const OAuthEndpoints().claudeToken, 'https://platform.claude.com/v1/oauth/token');
+      expect('${auth.origin}${auth.path}', 'https://claude.ai/oauth/authorize');
+      final random = Random(17);
+      final pkce = PkcePair.generate(random);
+      final state = randomToken(16, random);
+      expect(auth.queryParameters, {
+        'code': 'true',
+        'client_id': client,
+        'response_type': 'code',
+        'redirect_uri': 'http://localhost:${redirect.port}/callback',
+        'scope': scopes,
+        'code_challenge': pkce.challenge,
+        'code_challenge_method': 'S256',
+        'state': state,
+      });
+      expect(server.paths, ['/v1/oauth/token']);
+      expectJsonHeaders(server.heads.single);
+      expect(jsonDecode(server.bodies.single), {
+        'grant_type': 'authorization_code',
+        'client_id': client,
+        'code': 'claude-code',
+        'redirect_uri': '$redirect',
+        'code_verifier': pkce.verifier,
+        'state': state,
+      });
+      expect(credential.provider, DirectProvider.anthropicApi);
+      expect(credential.isOAuth, isTrue);
+      expect(credential.accessToken, 'test-access');
+      expect(credential.refreshToken, 'test-refresh');
+      expect(credential.expiresAtMs, 1000 + 7200 * 1000);
+      expect(credential.accountEmail, 'test@example.com');
+      expect(credential.scopes, scopes.split(' '));
+    });
+
+    test('refresh omits the key creation scope and keeps the account, options and unrotated token', () async {
+      final flows = OAuthFlows(endpoints: endpoints, nowMs: () => 2000);
+      const current = OAuthCredential(
+        provider: DirectProvider.anthropicApi,
+        accessToken: 'test-access',
+        refreshToken: 'test-refresh',
+        accountEmail: 'test@example.com',
+        model: 'claude-listed',
+        effort: 'low',
+      );
+      reply = (200, {'access_token': 'new-access', 'expires_in': 600});
+      final fresh = await flows.refresh(current);
+      expectJsonHeaders(server.heads.single);
+      expect(jsonDecode(server.bodies.single), {
+        'grant_type': 'refresh_token',
+        'client_id': client,
+        'refresh_token': 'test-refresh',
+        'scope': refreshScopes,
+      });
+      expect(fresh.accessToken, 'new-access');
+      expect(fresh.refreshToken, current.refreshToken);
+      expect(fresh.expiresAtMs, 2000 + 600 * 1000);
+      expect(fresh.scopes, refreshScopes.split(' '));
+      expect(fresh.accountEmail, current.accountEmail);
+      expect((fresh.model, fresh.effort), (current.model, current.effort));
+      reply = (200, {'access_token': 'next-access', 'refresh_token': 'rotated', 'scope': 'user:inference'});
+      final rotated = await flows.refresh(fresh);
+      expect(rotated.refreshToken, 'rotated');
+      expect(rotated.scopes, ['user:inference']);
+      reply = (400, {'error': 'invalid_grant'});
+      await expectLater(flows.refresh(rotated), refused('invalid_grant'));
+    });
+
+    test('refuses a mismatched state before the exchange', () async {
+      final launcher = FakeLauncher((auth, _) async {
+        final redirect = Uri.parse(auth.queryParameters['redirect_uri']!);
+        await visit(redirect.replace(host: '127.0.0.1', queryParameters: {'code': 'ignored', 'state': 'wrong'}));
+        return Uri.parse(signInDone);
+      });
+      await expectLater(OAuthFlows(launcher: launcher, endpoints: endpoints).claude(), refused('state'));
+      expect(server.bodies, isEmpty);
+    });
+
+    test('reports a blocked exchange without retrying', () async {
+      reply = (403, null);
+      final flows = OAuthFlows(launcher: browser(), endpoints: endpoints);
+      await expectLater(flows.claude(), throwsA(isA<OAuthError>().having((error) => error.status, 'status', 403)));
+      expect(server.bodies, hasLength(1));
+    });
   });
 
   group('Google', () {
@@ -766,11 +888,11 @@ void main() {
     });
   });
 
-  test('refresh() exhaustively rejects API-key-only providers without touching Google or OpenAI', () async {
+  test('refresh() rejects Claude API keys and non-refreshable providers without contacting a provider', () async {
     final server = await TokenServer.start((_) async => (200, {'access_token': 'unexpected'}));
     addTearDown(server.close);
     final flows = OAuthFlows(
-      endpoints: OAuthEndpoints(googleToken: server.url, openAiIssuer: server.origin),
+      endpoints: OAuthEndpoints(googleToken: server.url, openAiIssuer: server.origin, claudeToken: server.url),
       googleSecret: 'fake-secret',
     );
     await expectLater(
