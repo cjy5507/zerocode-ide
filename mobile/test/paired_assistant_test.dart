@@ -1248,6 +1248,7 @@ void main() {
             'target': 'echo hello',
             'ask': 'tool.confirmTitle',
             'icon': 'warn',
+            'allowAlways': true,
             'tier': 3,
             'extra': 'ignored',
           },
@@ -1264,6 +1265,7 @@ void main() {
       'target': 'echo hello',
       'ask': 'tool.confirmTitle',
       'icon': 'warn',
+      'allowAlways': true,
     });
 
     // 2. Missing/invalid optional fields fall back to safe defaults and overlong target is bounded.
@@ -1288,6 +1290,7 @@ void main() {
             'target': 'x' * 250,
             'ask': 'y' * 65,
             'icon': 'evil-icon',
+            'allowAlways': false,
           },
         },
       },
@@ -1302,6 +1305,7 @@ void main() {
       'ask': 'tool.confirmTitle',
       'icon': 'ok',
     });
+    expect((page2['pendingAction'] as Map).containsKey('allowAlways'), isFalse);
 
     // 3. Malformed pendingAction (missing tool, control chars, or oversized actionId) is dropped cleanly.
     final malformedPayloads = <Object?>[
@@ -1350,6 +1354,9 @@ void main() {
       {'action': 'confirmTool', 'key': pcKey, 'actionId': 'bad\nid'},
       {'action': 'cancelTool', 'key': pcKey, 'actionId': 'a' * 129},
       {'action': 'confirmTool', 'key': pcKey, 'actionId': 'act-1', 'extra': true},
+      {'action': 'confirmTool', 'key': pcKey, 'actionId': 'act-1', 'mode': 'bogus'},
+      {'action': 'confirmTool', 'key': pcKey, 'actionId': 'act-1', 'mode': 123},
+      {'action': 'cancelTool', 'key': pcKey, 'actionId': 'act-1', 'mode': 'always'},
     ];
     for (var i = 0; i < badPayloads.length; i++) {
       _ask(bridge, 30 + i, 'POST', '/api/assistant', badPayloads[i]);
@@ -1392,7 +1399,7 @@ void main() {
     expect(_answer(rig, 43)[1], 409);
     expect(_answer(rig, 43)[2], {'error': 'action-changed'});
 
-    // Active PC binding remains usable after action-changed.
+    // Active PC binding remains usable after action-changed, and confirmTool forwards mode: 'always' (and omits mode: 'once').
     _ask(bridge, 44, 'POST', '/api/assistant', {'action': 'cancelTool', 'key': pcKey2, 'actionId': 'act-3'});
     await settle();
     expect(link.calls.last.body, {'action': 'cancelTool', 'key': 'pc-key-3', 'actionId': 'act-3'});
@@ -1401,6 +1408,36 @@ void main() {
       value: {'key': 'pc-key-4', 'scope': 'pc-scope-2', 'agent': 'claude', 'page': null},
     ));
     await settle();
-    expect(_answer(rig, 44)[1], 200);
+    final pcKey3 = _okJson(rig, 44)['key'] as String;
+
+    _ask(bridge, 45, 'POST', '/api/assistant', {
+      'action': 'confirmTool',
+      'key': pcKey3,
+      'actionId': 'act-4',
+      'mode': 'always',
+    });
+    await settle();
+    expect(link.calls.last.body, {'action': 'confirmTool', 'key': 'pc-key-4', 'actionId': 'act-4', 'mode': 'always'});
+    link.calls.last.answer.complete((
+      status: 200,
+      value: {'key': 'pc-key-5', 'scope': 'pc-scope-2', 'agent': 'claude', 'page': null},
+    ));
+    await settle();
+    final pcKey4 = _okJson(rig, 45)['key'] as String;
+
+    _ask(bridge, 46, 'POST', '/api/assistant', {
+      'action': 'confirmTool',
+      'key': pcKey4,
+      'actionId': 'act-5',
+      'mode': 'once',
+    });
+    await settle();
+    expect(link.calls.last.body, {'action': 'confirmTool', 'key': 'pc-key-5', 'actionId': 'act-5'});
+    link.calls.last.answer.complete((
+      status: 200,
+      value: {'key': 'pc-key-6', 'scope': 'pc-scope-2', 'agent': 'claude', 'page': null},
+    ));
+    await settle();
+    expect(_answer(rig, 46)[1], 200);
   });
 }

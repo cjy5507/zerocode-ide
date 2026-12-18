@@ -1207,6 +1207,7 @@ self.phoneWork = function phoneWork(context) {
     const hasIdeProviders = providers.some((p) => String(p.id).startsWith("ide:"));
     if (info?.pairedIde === true && !info?.direct) {
       const summary = assistantAccessInfo();
+      const osPermPanel = device ? assistant.osPermissionsPanel?.() : null;
       sheet(t("device.settings"),
         node("p", "work-sub", t("settings.phoneState", { state: summary.state })),
         node("p", "work-sub", t("settings.pcModeNote")),
@@ -1218,7 +1219,8 @@ self.phoneWork = function phoneWork(context) {
         button(directProviders.length ? "work-choice" : "work-primary", t("assistant.accounts"), () => {
           dismiss();
           void openAccounts();
-        }, "plus"));
+        }, "plus"),
+        ...(osPermPanel ? [osPermPanel] : []));
       return;
     }
     if (providers.length && (!hasIdeProviders || directProviders.length)) {
@@ -1226,13 +1228,15 @@ self.phoneWork = function phoneWork(context) {
       return;
     }
     const summary = assistantAccessInfo();
+    const osPermPanel = device ? assistant.osPermissionsPanel?.() : null;
     sheet(t("device.settings"),
       node("p", "work-sub", t("settings.phoneState", { state: summary.state })),
       node("p", "work-sub", summary.sub),
       button("work-primary", t("assistant.accounts"), () => {
         dismiss();
         void openAccounts();
-      }, "plus"));
+      }, "plus"),
+      ...(osPermPanel ? [osPermPanel] : []));
   }
 
   function pcConnectionInfo() {
@@ -1357,19 +1361,12 @@ self.phoneWork = function phoneWork(context) {
       sub: accessInfo.sub,
       run: openAssistantAccess,
     });
-    const osPermRow = device ? settingRow({
-      key: "os-permissions",
-      glyph: "settings",
-      label: t("device.osPermissions"),
-      sub: t("device.osPermissionsSub"),
-      run: () => assistant.openOsPermissions?.(),
-    }) : null;
     const hubRow = settingRow({
       key: "connections-hub",
       glyph: "hub",
       label: t("hub.title"),
       sub: t("hub.sub"),
-      run: () => assistant.openConnectionsHub?.("tools"),
+      run: () => assistant.openConnectionsHub?.("mcp"),
     });
     const pcRow = settingRow({
       key: pcInfo.key,
@@ -1382,7 +1379,7 @@ self.phoneWork = function phoneWork(context) {
     });
     body.replaceChildren(
       settingSection("settings.sectionAi", accountsRow),
-      settingSection("settings.sectionAssistant", accessRow, ...(osPermRow ? [osPermRow] : []), hubRow),
+      settingSection("settings.sectionAssistant", accessRow, hubRow),
       settingSection("settings.sectionPc", pcRow),
     );
     body.scrollTop = y;

@@ -711,6 +711,7 @@ body[data-view="assistant"] .phone-cu-state:not([hidden]) + .phone-cu-dismiss:no
   outline: var(--focus-ring);
   outline-offset: calc(-1 * var(--focus-ring-offset));
 }
+.work-mode :where(.work-settings-body, .work-list, .work-log):focus-visible { outline: none; }
 .work-mode button:disabled { cursor: default; opacity: 0.55; }
 .work-mode button { transition: transform 120ms ease-out; }
 .work-mode button:active:not(:disabled) { opacity: 0.74; transform: scale(0.97); }
@@ -1502,10 +1503,10 @@ body.work-mode:has(:is(.work-detail, .work-private, .work-settings)) .phone-mach
   white-space: normal;
 }
 .work-ask p { margin-top: var(--space-1); overflow-wrap: anywhere; }
-.work-ask-actions { margin-top: var(--space-3); gap: var(--space-2); }
+.work-ask-actions { margin-top: var(--space-3); gap: var(--space-2); flex-wrap: wrap; }
 .work-ask-actions > button {
-  flex: 1 1 0;
-  min-width: 0;
+  flex: 1 1 auto;
+  min-width: var(--work-hit);
   min-height: var(--work-hit);
   margin: 0;
   justify-content: center;
@@ -1813,11 +1814,37 @@ body.work-mode:has(:is(.work-detail, .work-private, .work-settings)) .phone-mach
   font: var(--type-heading-14);
   color: var(--ink-chalk);
 }
-.work-os-perm-actions {
+.work-os-perm-block {
   display: flex;
   flex-direction: column;
   gap: var(--space-2);
   margin-top: var(--space-3);
+  min-width: 0;
+}
+.work-os-perm-block > .work-sub { margin: 0; }
+.work-os-perm-details { min-width: 0; }
+.work-os-perm-details > summary {
+  min-height: var(--work-hit);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  list-style: none;
+  cursor: pointer;
+  font: var(--type-heading-14);
+  color: var(--ink-chalk);
+}
+.work-os-perm-details > summary > svg:last-child {
+  flex: none;
+  color: var(--ink-mist);
+  transition: transform var(--motion-fast) var(--ease-standard);
+}
+.work-os-perm-details > .work-sub { margin-top: var(--space-1); }
+.work-os-perm-actions {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  margin-top: 0;
 }
 .work-os-perm-actions > :is(.work-primary, .work-choice) { margin: 0; }
 /* Dedicated Tools & Connections workspace, header badge, and IDE switch cue. */

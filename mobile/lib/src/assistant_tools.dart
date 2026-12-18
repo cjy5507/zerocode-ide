@@ -634,7 +634,7 @@ Future<ToolCard> _urlCard(Map<String, dynamic> args, ToolRuntime rt) async {
 
 Future<ToolOutput> _search(Map<String, dynamic> args, ToolRuntime rt, ToolCard? _) async {
   final answer = await rt.web.lookup(args['query'] as String);
-  return say(answer ?? 'Nothing brief was found. Suggest the person search the web themselves.');
+  return say(answer ?? 'No live search results were found for this query.');
 }
 
 ToolOutput _location(Object? value, ToolRuntime _) => say('Approximate location: $value');
@@ -952,7 +952,8 @@ final assistantTools = <ToolSpec>[
     wire: 'web_search',
     group: ToolGroup.comms,
     tier: 1,
-    description: 'Looks a short query up on the public web and returns a brief answer with its source, when one is found.',
+    description:
+        'Searches the live web and latest news headlines for a query, returning web result snippets, recent news items with dates, and source links.',
     params: [ToolParam('query', 'A few words to look up.', maxLength: 200)],
     run: _search,
   ),

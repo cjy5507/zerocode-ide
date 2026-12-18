@@ -746,11 +746,27 @@ class PairedAssistantRouter {
         if (!body.keys.every(const {'action', 'key'}.contains)) return null;
         return (request: {'action': 'cancel', 'key': active.rawKey}, isWrite: false);
 
-      case 'confirmTool' || 'cancelTool':
+      case 'confirmTool':
+        if (!body.keys.every(const {'action', 'key', 'actionId', 'mode'}.contains)) return null;
+        final actionId = _cleanPendingText(body['actionId'], maxLength: _maxTokenLength);
+        if (actionId == null) return null;
+        final mode = body['mode'];
+        if (mode != null && mode != 'once' && mode != 'always') return null;
+        return (
+          request: {
+            'action': 'confirmTool',
+            'key': active.rawKey,
+            'actionId': actionId,
+            if (mode == 'always') 'mode': 'always',
+          },
+          isWrite: true,
+        );
+
+      case 'cancelTool':
         if (!body.keys.every(const {'action', 'key', 'actionId'}.contains)) return null;
         final actionId = _cleanPendingText(body['actionId'], maxLength: _maxTokenLength);
         if (actionId == null) return null;
-        return (request: {'action': action, 'key': active.rawKey, 'actionId': actionId}, isWrite: true);
+        return (request: {'action': 'cancelTool', 'key': active.rawKey, 'actionId': actionId}, isWrite: true);
 
       case 'reset':
         if (!body.keys.every(const {'action', 'key'}.contains)) return null;
@@ -954,7 +970,7 @@ class PairedAssistantRouter {
     };
   }
 
-  static Map<String, String>? _sanitizePendingAction(Object? raw) {
+  static Map<String, Object>? _sanitizePendingAction(Object? raw) {
     if (raw is! Map) return null;
     final actionId = _cleanPendingText(raw['actionId'], maxLength: _maxTokenLength);
     final tool = _cleanPendingText(raw['tool'], maxLength: _maxNameLength);
@@ -973,6 +989,7 @@ class PairedAssistantRouter {
       'target': target,
       'ask': ask,
       'icon': icon,
+      if (raw['allowAlways'] == true) 'allowAlways': true,
     };
   }
 

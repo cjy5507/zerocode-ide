@@ -819,7 +819,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     header.append(heading());
     if (pick && !binding.direct) header.append(pick);
     header.append(...threading);
-    hubBtn = device ? button("work-icon work-hub-btn", t("hub.title"), () => openConnectionsHub("tools"), "hub", true) : null;
+    hubBtn = device ? button("work-icon work-hub-btn", t("hub.title"), () => openConnectionsHub("mcp"), "hub", true) : null;
     if (hubBtn) {
       hubBtn.dataset.openHub = "true";
       updateHubBadge();
@@ -1405,7 +1405,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     { id: "custom", label: null, host: "", port: 993 },
   ]);
 
-  function openConnectionsHub(initialTab = "tools") {
+  function openConnectionsHub(initialTab = "mcp") {
     if (liveVoice) {
       stopAudio();
       paintInput();
@@ -1421,7 +1421,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     panel.setAttribute("role", "tabpanel");
     body.append(sub, tabBar, panel);
 
-    let activeTab = ["tools", "mcp", "email", "apps"].includes(initialTab) ? initialTab : "tools";
+    let activeTab = ["mcp", "email", "apps"].includes(initialTab) ? initialTab : "mcp";
     let dialog = null;
 
     let mcpLoaded = false;
@@ -1482,7 +1482,6 @@ self.phoneAssistant = function phoneAssistant(context) {
     };
 
     const TABS = [
-      ["tools", "hub.tabTools"],
       ["mcp", "hub.tabMcp"],
       ["email", "hub.tabEmail"],
       ["apps", "hub.tabApps"],
@@ -1807,98 +1806,6 @@ self.phoneAssistant = function phoneAssistant(context) {
       renderPanel();
     }
 
-    function renderToolsTab() {
-      const nodes = [];
-      if (binding?.direct && !isPairedIde()) {
-        const details = node("div");
-        const statusLine = node("p", "work-sub", policy());
-        statusLine.setAttribute("role", "status");
-        const toggle = button("work-choice", t("device.automation"), once(async () => {
-          if (!binding || toggle.disabled) return;
-          const on = !automated();
-          toggle.disabled = true;
-          toggle.setAttribute("aria-busy", "true");
-          const key = binding.key;
-          const answer = await request(endpoint, { action: "setAutomation", key, on });
-          if (!sameHub(seq)) return;
-          toggle.disabled = false;
-          toggle.removeAttribute("aria-busy");
-          const value = answer.value;
-          if (answer.status !== 200 || value?.key !== key || key !== binding.key ||
-              value.automation !== on || !Array.isArray(value.tools)) {
-            statusLine.textContent = t("device.changeFailed");
-            void refresh();
-            return;
-          }
-          applyAutomationState(value, on);
-          if (!canShowStorage()) clearStorage(true);
-          else storageSeq++;
-          syncSheetStorage?.();
-          appSheet?.sync({ moved: false, accessChanged: true, appChanged: true });
-          paintAccess();
-          if (!turns.length) draw();
-          paintInput();
-          renderPanel();
-        }));
-        toggle.dataset.hubAutomation = "true";
-        toggle.setAttribute("role", "switch");
-        toggle.setAttribute("aria-checked", String(automated()));
-        nodes.push(toggle, statusLine);
-
-        const activeBuiltin = toolRows().filter((r) => r.available && r.on).length;
-        const mcpCount = mcpLoaded
-          ? mcpServers.filter((s) => s.enabled !== false).length
-          : (binding?.mcpCount ?? 0);
-        const mcpToolsTotal = mcpLoaded
-          ? mcpServers.filter((s) => s.enabled !== false).reduce((sum, s) => sum + mcpToolNames(s).length, 0)
-          : (typeof binding?.mcpToolCount === "number" ? binding.mcpToolCount : 0);
-        const connectedMail = emailLoaded && imapState.connected ? imapState.email : (binding?.imapEmail || "");
-        const summaryRow = node("div", "work-hub-summary",
-          node("span", "work-hub-pill", `${t("hub.tabTools")}: ${activeBuiltin}`),
-          node("span", "work-hub-pill", mcpToolsTotal
-            ? `${t("hub.tabMcp")}: ${mcpCount} (${t("hub.mcpToolsCount", { count: mcpToolsTotal })})`
-            : `${t("hub.tabMcp")}: ${mcpCount}`),
-          ...(connectedMail ? [node("span", "work-hub-pill", `${t("hub.tabEmail")}: ${connectedMail}`)] : []),
-        );
-        nodes.push(summaryRow);
-
-        if (device) {
-          const osPermBtn = button("work-choice", node("span", "work-body", t("device.osPermissions"),
-            node("span", "work-sub", t("device.osPermissionsSub"))), () => openOsPermissions(), "settings");
-          osPermBtn.dataset.osPermissionsOpen = "1";
-          nodes.push(osPermBtn);
-        }
-        if (Array.isArray(binding.tools)) {
-          details.append(toolList());
-          nodes.push(details);
-        }
-      } else {
-        const paired = isPairedIde();
-        const noteText = paired
-          ? t("assistant.ideToolsNote")
-          : t(binding?.providers?.length ? "settings.assistantAccessPickPhone" : "settings.assistantAccessSignIn");
-        nodes.push(node("p", "work-sub", noteText));
-        if (paired) {
-          const directPhone = (binding?.providers ?? []).find((p) => isDirectId(p.id));
-          if (directPhone) {
-            const switchBtn = button("work-primary", t("assistant.switchToPhone"), once(() => {
-              dismiss();
-              void select(directPhone.id);
-            }));
-            switchBtn.dataset.switchPhone = directPhone.id;
-            nodes.push(switchBtn);
-          }
-        }
-        if (device) {
-          const osPermBtn = button("work-choice", node("span", "work-body", t("device.osPermissions"),
-            node("span", "work-sub", t("device.osPermissionsSub"))), () => openOsPermissions(), "settings");
-          osPermBtn.dataset.osPermissionsOpen = "1";
-          nodes.push(osPermBtn);
-        }
-      }
-      panel.replaceChildren(...nodes);
-    }
-
     function renderMcpTab() {
       if (!mcpLoaded && !mcpLoading) void loadMcp();
       const nodes = [];
@@ -2216,10 +2123,9 @@ self.phoneAssistant = function phoneAssistant(context) {
     function renderPanel() {
       if (!isHubLive() && dialog) return;
       panel.dataset.hubPanel = activeTab;
-      if (activeTab === "mcp") renderMcpTab();
-      else if (activeTab === "email") renderEmailTab();
+      if (activeTab === "email") renderEmailTab();
       else if (activeTab === "apps") renderAppsTab();
-      else renderToolsTab();
+      else renderMcpTab();
     }
 
     function renderHub() {
@@ -3014,34 +2920,48 @@ self.phoneAssistant = function phoneAssistant(context) {
     return word !== key ? word : String(status || "");
   }
 
-  function openOsPermissions() {
-    if (!device) {
-      sheet(t("device.osPermissions"), empty(t("device.osPermissionsEmpty")));
-      return;
-    }
+  function osPermissionsPanel({ autoLoad = false } = {}) {
+    if (!device) return empty(t("device.osPermissionsEmpty"));
+    const block = node("section", "work-os-perm-block");
+    block.dataset.osPermBlock = "1";
     const summary = node("p", "work-sub", "");
     summary.dataset.osPermSummary = "1";
     summary.hidden = true;
-    const note = node("p", "work-sub", t("device.osPermissionsNote"));
-    const list = node("div", "work-os-perm-list");
-    list.dataset.osPermList = "1";
     const requestAll = button("work-primary", t("device.requestAllPermissions"),
       once(() => void runRequest(null)), "ok");
     requestAll.dataset.osPermRequestAll = "1";
-    requestAll.hidden = true;
-    requestAll.disabled = true;
+    requestAll.hidden = !!autoLoad;
+    requestAll.disabled = !!autoLoad;
     const settingsBtn = button("work-choice", t("device.openSystemSettings"),
       once(() => void openDeviceSettings()), "settings");
     settingsBtn.dataset.osPermSettings = "1";
     const actionsBox = node("div", "work-os-perm-actions", requestAll, settingsBtn);
 
-    sheet(t("device.osPermissions"), summary, note, list, actionsBox);
-    const dialog = list.closest("dialog");
+    const detailsSummary = node("summary", "work-line", t("device.osPermissionsDetails"), icon("down"));
+    const note = node("p", "work-sub", t("device.osPermissionsNote"));
+    const list = node("div", "work-os-perm-list");
+    list.dataset.osPermList = "1";
+    const details = node("details", "work-os-perm-details", detailsSummary, note, list);
+    details.dataset.osPermDetails = "1";
+    block.append(summary, actionsBox, details);
+
     let busy = false;
     let requesting = false;
+    let loaded = false;
+    let interacted = !!autoLoad;
     let rows = [];
 
-    const isLive = () => !!(dialog && dialog.isConnected && dialog.open && !dialog.classList.contains("work-leaving"));
+    const getDialog = () => block.closest("dialog");
+    const isLive = () => {
+      const dialog = getDialog();
+      return !!(block.isConnected && dialog && dialog.open && !dialog.classList.contains("work-leaving"));
+    };
+
+    function syncRequestAll() {
+      const show = loaded ? rows.some((one) => one.status === "notDetermined") : !autoLoad;
+      requestAll.hidden = !show;
+      requestAll.disabled = busy || !show;
+    }
 
     function setBusy(nextBusy, nextRequesting = false) {
       busy = nextBusy;
@@ -3053,13 +2973,12 @@ self.phoneAssistant = function phoneAssistant(context) {
         list.removeAttribute("aria-busy");
         requestAll.removeAttribute("aria-busy");
       }
-      const hasUndetermined = rows.some((one) => one.status === "notDetermined");
-      requestAll.hidden = !hasUndetermined;
-      requestAll.disabled = busy || !hasUndetermined;
+      syncRequestAll();
       for (const btn of list.querySelectorAll(".work-os-perm-row")) btn.disabled = busy;
     }
 
     function paint(rawPermissions) {
+      loaded = true;
       const valid = Array.isArray(rawPermissions)
         ? rawPermissions.filter((one) => one && typeof one.id === "string" && one.id && typeof one.status === "string" && one.status)
         : [];
@@ -3068,16 +2987,13 @@ self.phoneAssistant = function phoneAssistant(context) {
         summary.textContent = "";
         summary.hidden = true;
         list.replaceChildren(empty(t("device.osPermissionsEmpty")));
-        requestAll.hidden = true;
-        requestAll.disabled = true;
+        syncRequestAll();
         return;
       }
       const granted = rows.filter((one) => one.status === "granted").length;
       summary.textContent = t("device.osPermissionsSummary", { granted, total: rows.length });
       summary.hidden = false;
-      const hasUndetermined = rows.some((one) => one.status === "notDetermined");
-      requestAll.hidden = !hasUndetermined;
-      requestAll.disabled = busy || !hasUndetermined;
+      syncRequestAll();
       list.replaceChildren(...rows.map((perm) => {
         const status = perm.status;
         const badge = node("span", "work-setting-state", osPermStatusLabel(status));
@@ -3099,6 +3015,7 @@ self.phoneAssistant = function phoneAssistant(context) {
 
     async function loadPermissions() {
       if (!isLive()) return;
+      interacted = true;
       const seq = ++osPermSeq;
       setBusy(true, false);
       const { status, value } = await device("permissions", {});
@@ -3110,6 +3027,7 @@ self.phoneAssistant = function phoneAssistant(context) {
 
     async function runRequest(id) {
       if (busy || !isLive()) return;
+      interacted = true;
       const seq = ++osPermSeq;
       setBusy(true, true);
       const body = id ? { id } : {};
@@ -3125,17 +3043,43 @@ self.phoneAssistant = function phoneAssistant(context) {
       await device("openSettings", {});
     }
 
+    details.addEventListener("toggle", () => {
+      if (!details.open || !isLive()) return;
+      interacted = true;
+      if (!loaded && !busy) void loadPermissions();
+    });
+
     const refreshList = () => {
-      if (!isLive() || requesting) return;
+      if (!isLive()) {
+        if (osPermRefresh === refreshList) osPermRefresh = null;
+        return;
+      }
+      if (requesting || !interacted) return;
       void loadPermissions();
     };
     osPermRefresh = refreshList;
-    dialog?.addEventListener("close", () => {
-      osPermSeq++;
-      if (osPermRefresh === refreshList) osPermRefresh = null;
-    }, { once: true });
+    queueMicrotask(() => {
+      const dialog = getDialog();
+      if (!dialog) {
+        if (osPermRefresh === refreshList) osPermRefresh = null;
+        return;
+      }
+      dialog.addEventListener("close", () => {
+        osPermSeq++;
+        if (osPermRefresh === refreshList) osPermRefresh = null;
+      }, { once: true });
+      if (autoLoad && isLive()) void loadPermissions();
+    });
 
-    void loadPermissions();
+    return block;
+  }
+
+  function openOsPermissions() {
+    if (!device) {
+      sheet(t("device.osPermissions"), empty(t("device.osPermissionsEmpty")));
+      return;
+    }
+    sheet(t("device.osPermissions"), osPermissionsPanel({ autoLoad: true }));
   }
 
   function onResume() {
@@ -3194,12 +3138,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     toggle.setAttribute("aria-checked", String(automated()));
     const rows = [toggle, note];
     if (binding.direct) {
-      if (device) {
-        const osPermBtn = button("work-choice", node("span", "work-body", t("device.osPermissions"),
-          node("span", "work-sub", t("device.osPermissionsSub"))), () => openOsPermissions(), "settings");
-        osPermBtn.dataset.osPermissionsOpen = "1";
-        rows.push(osPermBtn);
-      }
+      if (device) rows.push(osPermissionsPanel({ autoLoad: false }));
       rows.push(appBox, storageBox);
       if (Array.isArray(binding.tools)) {
         details.append(toolList());
@@ -3687,21 +3626,27 @@ self.phoneAssistant = function phoneAssistant(context) {
     box.dataset.role = "ask";
     box.dataset.tool = action.tool;
     if (action.reason) box.append(node("p", "work-sub", action.reason));
+    const allowAlwaysBtn = action.allowAlways === true
+      ? button("work-choice", t("tool.allowAlways"), once(() => decide(action, true, "always")), action.icon || "ok")
+      : null;
+    if (allowAlwaysBtn) allowAlwaysBtn.dataset.allowAlways = "true";
     box.append(node("div", "work-line work-ask-actions",
       button("work-primary", t(action.runLabel || "tool.run"), once(() => decide(action, true)), action.icon || "ok"),
+      ...(allowAlwaysBtn ? [allowAlwaysBtn] : []),
       button("work-choice", t("tool.cancel"), () => decide(action, false), "close")));
     return box;
   }
 
-  async function decide(action, run) {
+  async function decide(action, run, mode) {
     if (pending || card?.action.actionId !== action.actionId) return;
     if (run) haptic?.("light");
     const start = generation;
     pending = true;
     for (const one of card.node.querySelectorAll("button")) one.disabled = true;
     paintInput();
-    const { status, value } = await request(endpoint,
-      { action: run ? "confirmTool" : "cancelTool", key: binding.key, actionId: action.actionId });
+    const payload = { action: run ? "confirmTool" : "cancelTool", key: binding.key, actionId: action.actionId };
+    if (run && mode) payload.mode = mode;
+    const { status, value } = await request(endpoint, payload);
     if (start !== generation) return;
     pending = false;
     card = null;
@@ -4298,6 +4243,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     inCall: () => !!binding?.inCall && !isPairedIde(),
     canAccess: () => !!(device && chosen() && !isPairedIde()),
     openAccess: () => { if (device && chosen() && !isPairedIde()) access(); },
+    osPermissionsPanel: device ? osPermissionsPanel : null,
     openOsPermissions,
     openConnectionsHub,
     onResume,

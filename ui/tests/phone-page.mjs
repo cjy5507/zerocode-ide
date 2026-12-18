@@ -5761,7 +5761,7 @@ export async function testPhonePage(browser, ok) {
           sheetText.includes(await said(page, "work.off")) &&
           !sheetText.includes(await said(page, "work.permissions")) &&
           tapCalls.length === 0, JSON.stringify({ sheetText, tapCalls }));
-        await page.locator("dialog.work-sheet .work-primary").click();
+        await page.locator("dialog.work-sheet button", { hasText: await said(page, "assistant.accounts") }).click();
         const acctFromSheet = (await sent()).filter((m) => m.method === "DEVICE" && m.path === "accounts");
         await answer("accounts", 200, null);
         ok("pre-login phone access sheet launches DEVICE accounts from its sign-in button",
@@ -5954,17 +5954,21 @@ export async function testPhonePage(browser, ok) {
               const screen = document.querySelector(".work-settings");
               const targets = [...document.querySelectorAll(".work-nav button, .work-settings .work-setting")];
               const boxes = targets.map((one) => one.getBoundingClientRect());
+              const settingsBody = document.querySelector(".work-settings-body");
+              settingsBody?.focus({ focusVisible: true });
+              const bodyOutline = settingsBody ? getComputedStyle(settingsBody).outlineStyle : "";
               return {
                 theme: document.documentElement.dataset.theme,
                 wide: document.scrollingElement.scrollWidth,
                 screenWide: screen ? screen.scrollWidth - screen.clientWidth : 999,
                 count: targets.length,
+                bodyOutline,
                 inside: boxes.every((b) => b.left >= 0 && b.right <= innerWidth),
                 tall: boxes.every((b) => b.width >= 44 && b.height >= 44),
               };
             });
-            if (fit.theme !== colorScheme || fit.wide > 320 || fit.screenWide > 0 || fit.count !== 8 ||
-                !fit.inside || !fit.tall || phone.faults.length) {
+            if (fit.theme !== colorScheme || fit.wide > 320 || fit.screenWide > 0 || fit.count !== 7 ||
+                fit.bodyOutline !== "none" || !fit.inside || !fit.tall || phone.faults.length) {
               misfits.push({ locale, colorScheme, ...fit, faults: phone.faults });
             }
           } finally { await phone.close(); }
@@ -8191,6 +8195,7 @@ export async function testPhonePage(browser, ok) {
       const requestAllBtn = sheet.locator("[data-os-perm-request-all]");
       const settingsBtn = sheet.locator("[data-os-perm-settings]");
       const summaryEl = sheet.locator("[data-os-perm-summary]");
+      const detailsEl = sheet.locator("[data-os-perm-details]");
       try {
         await answer("/api/status", 200, { name: "desk", appProtocol: 1 });
         await answer("/api/panes", 200, {
@@ -8198,11 +8203,31 @@ export async function testPhonePage(browser, ok) {
           workVersion: 2, mobileAccess: false, assistant: preLogin,
         });
 
-        // 1. In Settings before sign-in, tapping os-permissions opens the OS Permissions sheet and queries DEVICE permissions {}.
+        // 1. Settings removes standalone os-permissions row; opening assistant-access pre-login emits zero DEVICE permissions until expanded or requested.
         await page.locator('.work-nav button[data-tab="settings"]').click();
-        await page.locator('.work-setting[data-setting="os-permissions"]').click();
-        const permCalls1 = await deviceCalls(sent, "permissions");
+        const standaloneOsCount = await page.locator('.work-setting[data-setting="os-permissions"]').count();
+        await page.locator('.work-setting[data-setting="assistant-access"]').click();
+        await page.evaluate(() => window.zeroideResume());
+        const permCallsBeforeExpand = await deviceCalls(sent, "permissions");
+        const initialClosedState = {
+          standaloneOsCount,
+          requestAllVisible: await requestAllBtn.isVisible(),
+          requestAllEnabled: await requestAllBtn.isEnabled(),
+          settingsVisible: await settingsBtn.isVisible(),
+          detailsOpen: await detailsEl.evaluate((el) => el.open),
+          summaryHidden: await summaryEl.isHidden(),
+          permCallsBeforeExpand: permCallsBeforeExpand.length,
+        };
+        ok("pre-login Settings removes standalone os-permissions row and assistant-access embeds collapsed OS permissions with zero DEVICE permissions until expanded",
+          initialClosedState.standaloneOsCount === 0 &&
+          initialClosedState.requestAllVisible && initialClosedState.requestAllEnabled &&
+          initialClosedState.settingsVisible && !initialClosedState.detailsOpen &&
+          initialClosedState.summaryHidden && initialClosedState.permCallsBeforeExpand === 0,
+          JSON.stringify(initialClosedState));
+
+        await detailsEl.locator("summary").click();
         await answer("permissions", 200, { permissions: initialPerms });
+        const permCalls1 = await deviceCalls(sent, "permissions");
         const rendered = await sheet.locator(".work-os-perm-row").evaluateAll((els) => els.map((el) => ({
           id: el.dataset.osPerm,
           status: el.dataset.osPermStatus,
@@ -8212,7 +8237,7 @@ export async function testPhonePage(browser, ok) {
         })));
         const fit320 = await page.evaluate(() => {
           const dialog = document.querySelector("dialog.work-sheet[open]");
-          const controls = [...dialog.querySelectorAll("button")].filter((el) => el.getClientRects().length);
+          const controls = [...dialog.querySelectorAll("button, summary")].filter((el) => el.getClientRects().length);
           const boxes = controls.map((el) => el.getBoundingClientRect());
           return {
             wide: document.scrollingElement.scrollWidth,
@@ -8221,7 +8246,7 @@ export async function testPhonePage(browser, ok) {
             inside: boxes.every((b) => b.left >= 0 && b.right <= innerWidth),
           };
         });
-        ok("pre-login Settings opens OS permissions sheet, calls DEVICE permissions {}, renders Korean labels/statuses and fits 320px",
+        ok("expanding [data-os-perm-details] calls DEVICE permissions {}, renders Korean labels/statuses and fits 320px",
           permCalls1.length === 1 && JSON.stringify(permCalls1[0].body) === "{}" &&
           rendered.length === 9 &&
           rendered.find((r) => r.id === "calendar")?.label === "캘린더" &&
@@ -8306,7 +8331,7 @@ export async function testPhonePage(browser, ok) {
         await page.keyboard.press("Escape");
         await sheet.waitFor({ state: "detached" });
 
-        // 7. Opening accessSheet renders [data-os-permissions-open] and emits zero DEVICE permissions calls until tapped.
+        // 7. Signed-in access() embeds OS permissions with zero DEVICE permissions until [data-os-perm-request-all] or <details> is used.
         await page.clock.runFor(5000);
         await answer("/api/panes", 200, {
           ...instructList(NOW + 5000, [running(12)], { canAnswer: true }),
@@ -8316,15 +8341,25 @@ export async function testPhonePage(browser, ok) {
         await answer(endpoint, 200, { ...signedDirect, page: quiet() });
         const beforeAccess = (await deviceCalls(sent, "permissions")).length;
         await page.locator(`.work-chat-head button[aria-label="${await said(page, "device.settings")}"]`).click();
-        const openOsBtn = sheet.locator("[data-os-permissions-open]");
         const afterAccessOpen = (await deviceCalls(sent, "permissions")).length;
-        await openOsBtn.click();
-        const afterOsTap = await deviceCalls(sent, "permissions");
+        const noNestedBtn = (await sheet.locator("[data-os-permissions-open]").count()) === 0;
+        const accessDetailsClosed = !(await detailsEl.evaluate((el) => el.open));
+        await requestAllBtn.click();
+        const reqDirectAll = await deviceCalls(sent, "requestPermissions");
+        await answer("requestPermissions", 200, { permissions: afterAll });
+        const summaryDirect = (await summaryEl.innerText()).trim();
+        await page.evaluate(() => window.zeroideResume());
+        const afterDirectResume = await deviceCalls(sent, "permissions");
         await answer("permissions", 200, { permissions: afterResume });
-        ok("accessSheet shows [data-os-permissions-open] with zero DEVICE permissions until tapped, then opens OS permissions",
-          afterAccessOpen === beforeAccess && afterOsTap.length === beforeAccess + 1 &&
+        ok("signed-in access() embeds OS permissions cleanly without nested sheet, queries zero permissions on open, updates summary on requestAll, and refreshes on resume",
+          noNestedBtn && accessDetailsClosed &&
+          afterAccessOpen === beforeAccess &&
+          reqDirectAll.length === 3 && JSON.stringify(reqDirectAll[2].body) === "{}" &&
+          summaryDirect === "허용됨 6/9" &&
+          afterDirectResume.length === beforeAccess + 1 &&
+          (await summaryEl.innerText()).trim() === "허용됨 7/9" &&
           (await setAutomationCalls(sent)).length === 0 && !phone.faults.length,
-          JSON.stringify({ beforeAccess, afterAccessOpen, afterOsTap, faults: phone.faults }));
+          JSON.stringify({ noNestedBtn, accessDetailsClosed, beforeAccess, afterAccessOpen, reqDirectAll, summaryDirect, afterDirectResume, faults: phone.faults }));
       } finally { await phone.close(); }
     });
 
@@ -8339,10 +8374,11 @@ export async function testPhonePage(browser, ok) {
         try {
           const i18nOk = await phone.page.evaluate(() => {
             const keys = [
-              "tool.name.email_list", "tool.name.email_read",
+              "tool.name.email_list", "tool.name.email_read", "tool.allowAlways",
+              "device.osPermissionsDetails",
               "assistant.pasteImage", "assistant.noClipboardImage",
               "assistant.ideToolsNote", "assistant.switchToPhone",
-              "hub.title", "hub.sub", "hub.tabTools", "hub.tabMcp", "hub.tabEmail", "hub.tabApps",
+              "hub.title", "hub.sub", "hub.tabMcp", "hub.tabEmail", "hub.tabApps",
               "hub.mcpEmpty", "hub.mcpAdd", "hub.mcpName", "hub.mcpUrl", "hub.mcpAuth", "hub.mcpLanHttp",
               "hub.mcpSave", "hub.mcpRefresh", "hub.mcpDelete", "hub.mcpToolsCount",
               "hub.mcpErrInvalidUrl", "hub.mcpErrLanConsent", "hub.mcpErrAuthHttps", "hub.mcpErrConnect",
@@ -8492,21 +8528,20 @@ export async function testPhonePage(browser, ok) {
           attachedNative === "data:image/jpeg;base64,/9j/AAAA",
           JSON.stringify({ pasteCalls1, noClipText, attachedNative }));
 
-        // 2d. Open Tools & Connections hub from header [data-open-hub] with zero DEVICE calls on open.
+        // 2d. Open Tools & Connections hub from header [data-open-hub]: 3 tabs (mcp, email, apps), defaults to mcp, zero DEVICE calls.
         const beforeHubOpen = (await deviceCalls(sent, "permissions")).length;
         await page.locator("[data-open-hub]").click();
         await sheet.locator('[data-hub="true"]').waitFor({ state: "visible" });
-        await sheet.locator("details.work-tool-list summary").click();
-        const toolsHtml = await sheet.innerText();
+        const hubTabIds = await sheet.locator("[data-hub-tab]").evaluateAll((els) => els.map((el) => el.dataset.hubTab));
+        const mcpSelected = await sheet.locator('[data-hub-tab="mcp"]').getAttribute("aria-selected");
         const afterHubOpen = (await deviceCalls(sent, "permissions")).length;
-        ok("opening hub from header shows active tools including email_list and email_read with zero automatic DEVICE calls",
+        ok("opening hub from header shows 3 external-connection tabs defaulting to mcp with zero automatic DEVICE calls",
           afterHubOpen === beforeHubOpen &&
-          toolsHtml.includes(await said(page, "tool.name.email_list")) &&
-          toolsHtml.includes(await said(page, "tool.name.email_read")),
-          JSON.stringify({ beforeHubOpen, afterHubOpen }));
+          JSON.stringify(hubTabIds) === '["mcp","email","apps"]' &&
+          mcpSelected === "true",
+          JSON.stringify({ beforeHubOpen, afterHubOpen, hubTabIds, mcpSelected }));
 
         // 2e. MCP tab: mcpList -> mcpSave error (mcp-lan-consent) -> mcpSave success -> mcpToggle -> mcpRefresh -> mcpDelete.
-        await sheet.locator('[data-hub-tab="mcp"]').click();
         await answer(endpoint, 200, { servers: [] });
         const emptyMcpText = (await sheet.locator("[data-mcp-empty]").innerText()).trim();
         await sheet.locator('[data-mcp-action="openAdd"]').click();
@@ -8584,10 +8619,11 @@ export async function testPhonePage(browser, ok) {
         const draftValue = await editor.inputValue();
         const sendsAfterDraft = (await actions(sent, "send")).length;
 
-        // Reopen from Settings [data-setting="connections-hub"] and disconnect email.
+        // Reopen from Settings [data-setting="connections-hub"] (opens on mcp default) and disconnect email.
         await page.locator('.work-nav button[data-tab="settings"]').click();
         await page.locator('.work-setting[data-setting="connections-hub"]').click();
         await sheet.locator('[data-hub="true"]').waitFor({ state: "visible" });
+        await answer(endpoint, 200, { servers: [] });
         await sheet.locator('[data-hub-tab="email"]').click();
         await answer(endpoint, 200, { connected: true, email: "dev@example.com", host: "imap.gmail.com", port: 993 });
         await sheet.locator('[data-email-action="disconnect"]').click();
@@ -8609,6 +8645,62 @@ export async function testPhonePage(browser, ok) {
           sendsBeforeDraft === sendsAfterDraft &&
           backToForm && hubNoClip === await said(page, "assistant.noClipboardImage") && !phone.faults.length,
           JSON.stringify({ connectedText, previewBody, draftValue, sendsBeforeDraft, sendsAfterDraft, backToForm, hubNoClip, faults: phone.faults }));
+
+        // 2g. Assistant pendingAction with allowAlways: true renders [data-allow-always="true"] and sends mode: "always" on click,
+        // while default confirm button omits mode.
+        await page.locator('.work-nav button[data-tab="assistant"]').click();
+        await answer(endpoint, 200, {
+          ...directAssistant,
+          page: {
+            next: 1,
+            events: [{ role: "user", text: "파일 확인" }],
+            status: "asking",
+            skipped: false,
+            live: "",
+            pendingAction: {
+              actionId: "aa-1",
+              tool: "shell",
+              label: "tool.name.email_list",
+              target: "inbox",
+              allowAlways: true,
+            },
+          },
+        });
+        const allowAlwaysBtn = page.locator('[data-role="ask"] [data-allow-always="true"]');
+        const allowAlwaysText = (await allowAlwaysBtn.innerText()).trim();
+        const askOverflow = await sideways(page);
+        const askSmall = await smallControls(page);
+        await allowAlwaysBtn.click();
+        const confirmAlways = (await actions(sent, "confirmTool")).at(-1)?.body;
+        await answer(endpoint, 200, directAssistant);
+        await answer(endpoint, 200, {
+          ...directAssistant,
+          page: {
+            next: 2,
+            events: [],
+            status: "asking",
+            skipped: false,
+            live: "",
+            pendingAction: {
+              actionId: "aa-2",
+              tool: "shell",
+              label: "tool.name.email_read",
+              target: "101",
+              allowAlways: true,
+            },
+          },
+        });
+        await page.locator('[data-role="ask"] .work-primary').click();
+        const confirmDefault = (await actions(sent, "confirmTool")).at(-1)?.body;
+        await answer(endpoint, 200, directAssistant);
+        await answer(endpoint, 200, { ...directAssistant, page: quiet(2) });
+        ok("pendingAction with allowAlways renders [data-allow-always=\"true\"], sends mode=\"always\", and keeps default confirm without mode",
+          allowAlwaysText === await said(page, "tool.allowAlways") &&
+          !askOverflow && askSmall.length === 0 &&
+          confirmAlways?.actionId === "aa-1" && confirmAlways?.mode === "always" &&
+          confirmDefault?.actionId === "aa-2" && !("mode" in (confirmDefault ?? {})) &&
+          !phone.faults.length,
+          JSON.stringify({ allowAlwaysText, askOverflow, askSmall, confirmAlways, confirmDefault, faults: phone.faults }));
       } finally { await phone.close(); }
     });
   } finally {
