@@ -10598,17 +10598,12 @@ fn process_turn_block_batch(
                 active_text_id = Some(id.0);
             }
         } else {
-            let check_closed_first_text = matches!(
-                &block,
-                RenderBlock::TextDelta { id, done: true, .. }
-                    if ui.segment_drawn == 0
-                        || !matches!(&ui.segment, Segment::Text(open, _) if *open == id.0)
-            );
+            // After the final delta there may be no next wake until the
+            // session finishes its bookkeeping. Flush newly committed rows now.
+            let closes_text = matches!(&block, RenderBlock::TextDelta { done: true, .. });
             let history_before = ui.pending_history.len();
             ui.block(block);
-            if check_closed_first_text && ui.pending_history.len() > history_before {
-                first_visible_text = true;
-            }
+            urgent |= closes_text && ui.pending_history.len() > history_before;
         }
         ui.tag_parked(published);
         if ctx.autonomous_writes && (is_permission || is_question) {
@@ -14054,7 +14049,7 @@ mod tests {
     }
 
     #[test]
-    fn first_visible_text_exempts_last_draw_gate_only_until_first_draw() {
+    fn first_and_last_visible_text_draw_immediately_and_middle_deltas_coalesce() {
         let ids = BlockIdGen::default();
         let label = runtime::REASONING_PASSPORT_LABEL;
         let t0 = std::time::Instant::now();
@@ -14116,8 +14111,12 @@ mod tests {
         assert!(!fixture.run_batch_at(&mut rx, false, t0, t0).should_draw);
         tx.try_send(RenderBlock::TextDelta { id, text: " 대기".into(), done: false }).unwrap();
         assert!(!fixture.run_batch_at(&mut rx, false, t0, before_gate).should_draw);
-        tx.try_send(RenderBlock::TextDelta { id, text: " 끝".into(), done: true }).unwrap();
+        tx.try_send(RenderBlock::TextDelta { id, text: " 중간".into(), done: false }).unwrap();
         assert!(fixture.run_batch_at(&mut rx, false, t0, at_gate).should_draw);
+        fixture.painted();
+        tx.try_send(RenderBlock::TextDelta { id, text: " 끝".into(), done: true }).unwrap();
+        assert!(fixture.run_batch_at(&mut rx, false, at_gate, at_gate).should_draw);
+        assert!(fixture.full_rows().iter().any(|row| row.contains("중간 끝")));
 
         // Single-chunk done:true answer also bypasses 16ms gate on first visible text.
         let mut single = StreamFixture::new(test_ui());
