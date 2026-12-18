@@ -98,6 +98,7 @@ function makeContext({ docHidden = false, settingsHidden = false, customInvoke =
     paintThemePicker() {},
     paintTermPrefs() {},
     invalidateSettingsSearchIndex() {},
+    invalidateRealPhonePaint() {},
     paintSettingsSearch() {},
     syncSettingsKeepsPlace() {},
     leaveDesignPage() {},
