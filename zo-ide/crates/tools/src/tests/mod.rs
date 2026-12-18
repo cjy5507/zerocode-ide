@@ -105,6 +105,14 @@ pub(crate) fn env_ready() {
     let _ = env_lock();
 }
 
+/// Keep a synthetic cooldown out of the user's account and out of any
+/// sibling test that drives a provider. Hold this for the whole scenario.
+pub(crate) fn isolated_quota() -> std::sync::MutexGuard<'static, ()> {
+    let guard = api::quota::rate_limit_test_guard();
+    api::quota::isolate_rate_limit_state_for_tests();
+    guard
+}
+
 /// One environment variable given a value, or taken out, for as long as this
 /// lives, and put back as the test found it. The [`env_lock`] guard it is
 /// given is held for as long as it lives.

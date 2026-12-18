@@ -788,8 +788,7 @@ mod tests {
     /// machine's own credentials — xAI's slot, which the guard serializes.
     #[test]
     fn a_probe_on_a_parked_provider_is_parked_too() {
-        let _guard = api::quota::rate_limit_test_guard();
-        api::quota::isolate_rate_limit_state_for_tests();
+        let _guard = crate::tests::isolated_quota();
         assert_eq!(parked_ms_for(api::ProviderKind::Xai), 0, "a fresh process is parked nowhere");
         api::quota::mark_rate_limit_cooldown(api::ProviderKind::Xai, 60_000);
         assert!(parked_ms_for(api::ProviderKind::Xai) > 0, "the wall xAI just announced is not read");

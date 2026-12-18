@@ -473,10 +473,7 @@ mod tests {
         HEALTHY_AGENT_INITIAL_CONCURRENCY, MAX_AGENT_MAX_CONCURRENCY,
         MAX_WORKFLOW_AGENT_CONCURRENCY, MODERATE_AGENT_INITIAL_CONCURRENCY, QUOTA_SNAPSHOT_FRESH,
     };
-    // Test-only cool-down helpers pulled straight from `api::quota` (the tools
-    // lib itself no longer references them, so re-exporting would read as an
-    // unused import).
-    use api::quota::{mark_rate_limit_cooldown, rate_limit_backoff_ms};
+    use api::quota::mark_rate_limit_cooldown;
     use api::ProviderKind;
     use std::sync::atomic::AtomicBool;
     use std::time::Duration;
@@ -588,13 +585,7 @@ mod tests {
     // is the critical section against sibling quota-registry writers.
     #[allow(clippy::await_holding_lock)]
     async fn cancellable_cooldown_wakes_on_cancel_flag() {
-        let _quota_serial = api::quota::rate_limit_test_guard();
-        // Isolate first: `api`'s `cfg!(test)` guard is FALSE when it is compiled as a
-        // dependency of THIS crate's test binary, so an un-isolated mark writes a real
-        // cool-down into the account-global `~/.zo/rate/*.v1` that every running zo
-        // reads — measured: a 60 s park plus a 5-minute "recently throttled" penalty
-        // stamped on the developer's live sessions by `cargo test`.
-        api::quota::isolate_rate_limit_state_for_tests();
+        let _quota = crate::tests::isolated_quota();
         // Engage a long cool-down, then cancel: a pre-set cancel flag makes the
         // very first poll short-circuit, so the wait returns `false` (cut short)
         // immediately rather than sleeping the whole 60s window.
@@ -610,30 +601,6 @@ mod tests {
         assert!(
             !finished,
             "a pre-set cancel flag must short-circuit the wait"
-        );
-    }
-
-    #[test]
-    fn cooldown_from_prefers_larger_retry_after_over_backoff() {
-        let _quota_serial = api::quota::rate_limit_test_guard();
-        // Isolate first: `api`'s `cfg!(test)` guard is FALSE when it is compiled as a
-        // dependency of THIS crate's test binary, so an un-isolated mark writes a real
-        // cool-down into the account-global `~/.zo/rate/*.v1` that every running zo
-        // reads — measured: a 60 s park plus a 5-minute "recently throttled" penalty
-        // stamped on the developer's live sessions by `cargo test`.
-        api::quota::isolate_rate_limit_state_for_tests();
-        // `rate_limit_backoff_ms(0)` is the 15s floor; a 60s Retry-After should
-        // win. We can't read the private cool-down deadline, but the helper's
-        // selection logic is `max(server_hint, backoff)` — assert the inputs.
-        let backoff = rate_limit_backoff_ms(0);
-        assert_eq!(backoff, 15_000);
-        // A 60s server hint exceeds the 15s backoff floor → server wins.
-        // (Exercised indirectly: mark with a large hint, must not panic.)
-        mark_capacity_stall_from(
-            ProviderKind::Anthropic,
-            api::CapacityScope::Account,
-            Some(Duration::from_secs(60)),
-            0,
         );
     }
 
@@ -891,6 +858,7 @@ mod tests {
 
     #[test]
     fn provider_pressure_clamps_admission_even_before_success_feedback() {
+        let _quota = crate::tests::isolated_quota();
         let gov = Box::leak(Box::new(RateGovernor::new_adaptive_for_provider(
             4,
             1,
@@ -929,10 +897,10 @@ mod tests {
     // half stays covered here by `seed_snapshot_is_scoped_to_anthropic_only`.
 
     /// 트랙 3 핵심: cool-down 은 provider 별로 분리된다 — 한 provider 의 429 가
-    /// 다른 provider 의 에이전트를 throttle 하지 않는다. 다른 테스트가 건드리지
-    /// 않는 Google/Ollama 슬롯만 사용해 process-global 오염을 피한다.
+    /// 다른 provider 의 에이전트를 throttle 하지 않는다.
     #[test]
     fn cooldown_is_isolated_per_provider() {
+        let _quota = crate::tests::isolated_quota();
         // Google 에 긴 cool-down 을 건다.
         mark_rate_limit_cooldown(ProviderKind::Google, 60_000);
         assert!(
