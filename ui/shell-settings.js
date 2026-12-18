@@ -3935,6 +3935,10 @@ async function paintRealPhone({ restore = false } = {}) {
     realPhoneRestoreTurn = null;
     realPhoneDeferredSync = false;
   }
+  if (drainDeferred) {
+    void paintRealPhone();
+    return;
+  }
   const allowed = el("real-phone-allowed");
   const unattended = el("real-phone-unattended");
   const on = said.allowedPhones > 0;
@@ -3944,10 +3948,6 @@ async function paintRealPhone({ restore = false } = {}) {
   el("real-phone-allowed-off").hidden = on;
   unattended.checked = on && said.unattended === true;
   unattended.disabled = !on;
-  if (drainDeferred) {
-    void paintRealPhone();
-    return;
-  }
   // The phones to keep awake are asked of adb: only while this card is on screen, not on every settings answer.
   void refreshPhoneAwakeRows();
 }
