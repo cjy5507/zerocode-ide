@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:zeroide_mobile/src/bridge.dart';
 import 'package:zeroide_mobile/src/controller.dart';
+import 'package:zeroide_mobile/src/claude_billing.dart';
 import 'package:zeroide_mobile/src/direct_assistant.dart';
 import 'package:zeroide_mobile/src/oauth_flow.dart';
 import 'package:zeroide_mobile/src/store.dart';
@@ -630,12 +631,21 @@ void main() {
     expect(request.path, '/v1/messages?beta=true');
     expect(request.headers['authorization'], 'Bearer $secret');
     expect(request.headers['anthropic-version'], '2023-06-01');
-    expect(request.headers['anthropic-beta'], 'claude-code-20250219,oauth-2025-04-20');
+    expect(request.headers['anthropic-beta'], claudeCliBetas);
     expect(request.headers['user-agent'], startsWith('claude-cli/'));
     expect(request.headers['x-app'], 'cli');
+    expect(request.headers['anthropic-dispatch-id'], 'v2d');
+    expect(request.headers['x-claude-code-request-class'], 'main');
     expect(request.headers.containsKey('x-api-key'), isFalse);
     final system = request.body['system'] as List;
-    expect(system.first['text'], "You are a Claude agent, built on Anthropic's Claude Agent SDK.");
+    final billing = system.first['text'] as String;
+    expect(billing, startsWith('x-anthropic-billing-header: cc_version=2.1.352.'));
+    expect(billing, contains('cc_entrypoint=sdk-cli; cch='));
+    expect(RegExp(r'cch=00000;').hasMatch(billing), isFalse);
+    expect(system[1]['text'], "You are a Claude agent, built on Anthropic's Claude Agent SDK.");
+    final identity = jsonDecode((request.body['metadata'] as Map)['user_id'] as String) as Map;
+    expect(identity['device_id'], hasLength(64));
+    expect(identity['session_id'], request.headers['x-claude-code-session-id']);
     expect(request.body.containsKey('fallbacks'), isFalse);
   });
 
@@ -666,7 +676,7 @@ void main() {
     expect(api.value('anthropic-version'), '2023-06-01');
     expect(oauth.value('x-api-key'), isNull);
     expect(oauth.value('authorization'), 'Bearer $secret');
-    expect(oauth.value('anthropic-beta'), 'claude-code-20250219,oauth-2025-04-20');
+    expect(oauth.value('anthropic-beta'), claudeCliBetas);
     expect(oauth.value('anthropic-version'), '2023-06-01');
   });
 

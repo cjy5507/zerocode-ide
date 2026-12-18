@@ -837,12 +837,14 @@ class OAuthFlows {
     final requested = before == null ? claudeScopes : claudeRefreshScopes;
     final account = body['account'];
     final email = account is Map ? account['email_address'] : null;
+    final accountUuid = account is Map ? account['uuid'] : null;
     return OAuthCredential(
       provider: DirectProvider.anthropicApi,
       accessToken: access,
       refreshToken: refresh is String && refresh.isNotEmpty ? refresh : before?.refreshToken,
       expiresAtMs: _nowMs() + (seconds is int ? seconds : 3600) * 1000,
       scopes: (scope is String && scope.isNotEmpty ? scope : requested).split(' '),
+      accountId: accountUuid is String && accountUuid.isNotEmpty ? accountUuid : before?.accountId,
       accountEmail: email is String && email.isNotEmpty ? email : before?.accountEmail,
       model: before?.model,
       effort: before?.effort,

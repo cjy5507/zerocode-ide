@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 
+import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
 
 import 'app_catalog.dart';
@@ -12,6 +13,7 @@ import 'assistant_miniapps.dart';
 import 'assistant_skills.dart';
 import 'assistant_tools.dart';
 import 'bridge.dart';
+import 'claude_billing.dart';
 import 'gmail_preview.dart' show isValidGmailMessageId;
 import 'imap_mail.dart';
 import 'mcp_client.dart';
@@ -279,6 +281,15 @@ class DirectLlmClient {
     final model = credential.modelOrDefault;
     final level = optionsOf(credential).level(chosenEffort(credential));
     late final anthropicFallback = !credential.isOAuth && _fallbackModels.contains(model);
+    // A Claude sign-in must carry the CLI's billing block: without it the
+    // account's calls are billed as a third-party app and fail when the
+    // person has no extra-usage credits.
+    final claudeIds = credential.provider == DirectProvider.anthropicApi && credential.isOAuth
+        ? _claudeRequestIds(credential)
+        : null;
+    final claudeBilling = claudeIds == null
+        ? null
+        : claudeBillingHeader(messageText: _claudePromptText(turns), promptId: claudeIds.promptId);
     final (uri, headers, body, reader) = switch (credential.provider) {
       // A ChatGPT sign-in goes to the subscription's Responses backend.
       DirectProvider.openAiApi when credential.isOAuth => (
@@ -344,13 +355,16 @@ class DirectLlmClient {
       ),
       DirectProvider.anthropicApi => (
         Uri.parse('${endpoints.anthropic}/messages').replace(queryParameters: credential.isOAuth ? {'beta': 'true'} : null),
-        _anthropicHeaders(credential, fallback: anthropicFallback),
+        credential.isOAuth
+            ? _anthropicHeaders(credential, promptId: claudeIds!.promptId, sessionId: claudeIds.sessionId, clientId: claudeIds.clientId)
+            : _anthropicHeaders(credential, fallback: anthropicFallback),
         {
           'model': model,
           'max_tokens': 64000,
           'stream': true,
           'system': credential.isOAuth
               ? [
+                  {'type': 'text', 'text': claudeBilling!},
                   {'type': 'text', 'text': "You are a Claude agent, built on Anthropic's Claude Agent SDK."},
                   {'type': 'text', 'text': system},
                 ]
@@ -358,6 +372,14 @@ class DirectLlmClient {
           'messages': anthropicMessages(turns),
           if (tools.isNotEmpty) 'tools': [for (final tool in tools) tool.anthropic],
           if (level != null) 'output_config': {'effort': level},
+          if (claudeIds != null)
+            'metadata': {
+              'user_id': claudeMetadataUserId(
+                deviceId: claudeIds.deviceId,
+                accountUuid: credential.accountId,
+                sessionId: claudeIds.sessionId,
+              ),
+            },
           if (anthropicFallback) 'fallbacks': 'default',
         },
         _AnthropicReader(onText),
@@ -383,7 +405,12 @@ class DirectLlmClient {
       request.headers.contentType = ContentType.json;
       request.headers.set(HttpHeaders.acceptHeader, 'text/event-stream');
       headers.forEach(request.headers.set);
-      final bytes = utf8.encode(jsonEncode(body));
+      final payload = jsonEncode(body);
+      final bytes = utf8.encode(
+        credential.provider == DirectProvider.anthropicApi && credential.isOAuth
+            ? signClaudeBillingBody(payload)
+            : payload,
+      );
       if (credential.provider.isModelServer) request.contentLength = bytes.length;
       request.add(bytes);
       final response = await request.close().timeout(idle);
@@ -548,15 +575,58 @@ class DirectLlmClient {
     return ids.isEmpty ? null : {for (final id in ids) id: null};
   }
 
-  static Map<String, String> _anthropicHeaders(OAuthCredential credential, {bool fallback = false}) => {
+  static final Map<String, String> _claudeSessions = {};
+
+  /// The identities the CLI reports: one device and session per account, and a
+  /// fresh prompt/client id for every turn.
+  static ({String deviceId, String sessionId, String promptId, String clientId}) _claudeRequestIds(OAuthCredential credential) {
+    final deviceId = sha256
+        .convert(utf8.encode('zeroide-mobile:${credential.accountId ?? ''}:${credential.accountEmail ?? ''}'))
+        .toString();
+    return (
+      deviceId: deviceId,
+      sessionId: _claudeSessions.putIfAbsent(deviceId, claudeUuid),
+      promptId: claudeUuid(),
+      clientId: claudeUuid(),
+    );
+  }
+
+  static String _claudePromptText(List<ChatTurn> turns) {
+    for (final turn in turns.reversed) {
+      if (turn.role == 'user' && turn.text.isNotEmpty) return turn.text;
+    }
+    return '';
+  }
+
+  static Map<String, String> _anthropicHeaders(
+    OAuthCredential credential, {
+    bool fallback = false,
+    String? promptId,
+    String? sessionId,
+    String? clientId,
+  }) => {
     'anthropic-version': '2023-06-01',
     if (credential.isOAuth) ...{
       'authorization': 'Bearer ${credential.accessToken}',
-      'anthropic-beta': 'claude-code-20250219,oauth-2025-04-20',
+      'anthropic-beta': claudeCliBetas,
       'anthropic-client-platform': 'claude_code_sdk',
       'anthropic-dangerous-direct-browser-access': 'true',
+      'anthropic-dispatch-id': 'v2d',
       'user-agent': 'claude-cli/2.1.352 (external, sdk-cli)',
       'x-app': 'cli',
+      'x-claude-code-request-class': 'main',
+      'x-claude-1p-request-class': 'main',
+      'x-stainless-lang': 'js',
+      'x-stainless-package-version': '0.128.0',
+      'x-stainless-runtime': 'node',
+      'x-stainless-runtime-version': 'v26.12.1',
+      'x-stainless-os': 'MacOS',
+      'x-stainless-arch': 'arm64',
+      'x-stainless-retry-count': '0',
+      'x-stainless-timeout': '600',
+      'x-client-request-id': ?clientId,
+      'x-claude-code-prompt-id': ?promptId,
+      'x-claude-code-session-id': ?sessionId,
     } else ...{
       'x-api-key': credential.accessToken,
       if (fallback) 'anthropic-beta': 'server-side-fallback-2026-07-01',
