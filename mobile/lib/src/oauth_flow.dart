@@ -1013,11 +1013,10 @@ class OAuthFlows {
       headers: headers,
     );
     if (status != 200 || load is! Map) throw OAuthError('http', status);
-    if (load['currentTier'] != null) {
-      final project = load['cloudaicompanionProject'];
-      if (project is String && project.isNotEmpty) return project;
-      throw const OAuthError('ineligible');
-    }
+    // The release accepts a project before it looks at the tier; requiring a
+    // tier here dropped projects that Code Assist had already granted.
+    final found = _projectId(load);
+    if (found != null) return found;
     final tiers = load['allowedTiers'] is List ? (load['allowedTiers'] as List).whereType<Map>() : const <Map>[];
     final tier = tiers.where((one) => one['isDefault'] == true).firstOrNull ?? tiers.firstOrNull;
     // Any other tier needs a project the person names, which the phone has no place for.
@@ -1035,10 +1034,21 @@ class OAuthFlows {
     }
     if (onboarded != 200) throw OAuthError('http', onboarded);
     final response = operation is Map ? operation['response'] : null;
-    final project = response is Map ? response['cloudaicompanionProject'] : null;
-    final id = project is Map ? project['id'] : null;
-    if (id is String && id.isNotEmpty) return id;
+    final id = response is Map ? _projectId(response) : null;
+    if (id != null) return id;
     throw const OAuthError('ineligible');
+  }
+
+  String? _projectId(Map<dynamic, dynamic> body) {
+    for (final key in ['cloudaicompanionProject', 'projectId', 'project']) {
+      final value = body[key];
+      if (value is String && value.isNotEmpty) return value;
+      if (value is Map) {
+        final id = value['id'];
+        if (id is String && id.isNotEmpty) return id;
+      }
+    }
+    return null;
   }
 
   /// The id Code Assist serves [model] under, from its registry

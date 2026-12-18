@@ -324,6 +324,7 @@ class DirectLlmClient {
         {
           'model': model,
           'userAgent': 'antigravity',
+          'requestType': 'agent',
           'requestId': 'zo-${DateTime.now().microsecondsSinceEpoch}',
           'request': _geminiRequest(system, turns, tools, codeAssist: true, level: codeAssistLevel(model, level)),
           'project': ?credential.project,
@@ -2236,6 +2237,23 @@ class DirectAssistantService extends ChangeNotifier {
     final provider = _agent;
     if (provider == null || !_credentials.containsKey(provider)) return _refuse('assistant-unavailable');
     if (_status == 'working') return _refuse('assistant-busy');
+    final before = _credentials[provider]!;
+    if (before.isCodeAssist && (before.project ?? '').isEmpty) {
+      // An account connected before project discovery accepted a bare reply
+      // can be repaired once, without asking the person to sign in again.
+      try {
+        final project = await flows.codeAssistProject(before.accessToken);
+        final current = _credentials[provider];
+        if (current != null && current.accessToken == before.accessToken && project.isNotEmpty) {
+          final fresh = current.copyWith(project: project);
+          await _store.save(fresh);
+          if (_credentials[provider]?.accessToken == before.accessToken) {
+            _credentials = {..._credentials, provider: fresh};
+            notifyListeners();
+          }
+        }
+      } catch (_) {}
+    }
     final text = body['text'];
     final words = text is String ? text.trim() : '';
     if (words.isEmpty || utf8.encode(words).length > maxAssistantTextBytes || _control.hasMatch(words)) {
