@@ -758,80 +758,37 @@ fn subagent_tool_executor_denies_blocked_tool_before_dispatch() {
 }
 
 #[test]
-#[allow(clippy::too_many_lines)] // cohesive end-to-end handoff-metadata persistence scenario
 fn agent_persists_handoff_metadata() {
-    let _guard = env_lock()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let dir = temp_path("agent-store");
-    std::env::set_var("ZO_AGENT_STORE", &dir);
-    // The `run_tool("Agent")` calls below spawn *real* agent threads and
-    // *wait* for their completion. Starve credential resolution completely —
-    // empty env keys (treated as absent), keychain disabled via the env-lock
-    // init, and an empty credentials home — so each agent fails fast at
-    // construction instead of discovering the developer's real tokens and
-    // burning retry back-offs against an unreachable API. The dead loopback
-    // base URL is belt-and-suspenders for anything that still dials out.
-    let original_api_key = std::env::var_os("ANTHROPIC_API_KEY");
-    let original_auth_token = std::env::var_os("ANTHROPIC_AUTH_TOKEN");
-    let original_base_url = std::env::var_os("ANTHROPIC_BASE_URL");
-    let original_config_home = std::env::var_os("ZO_CONFIG_HOME");
-    std::env::set_var("ANTHROPIC_API_KEY", "");
-    std::env::set_var("ANTHROPIC_AUTH_TOKEN", "");
-    std::env::set_var("ANTHROPIC_BASE_URL", "http://127.0.0.1:9");
-    std::env::set_var("ZO_CONFIG_HOME", temp_path("agent-config-home"));
-    let captured = Arc::new(Mutex::new(None::<AgentJob>));
-    let captured_for_spawn = Arc::clone(&captured);
+    let env = env_lock().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    // An empty ZO_CONFIG_HOME still inherits ZO_HOME and both HOME roots.
+    // A saved login there makes dispatch retry the loopback URL under env_lock.
+    let home = ConfigHome::empty(&env);
+    let _isolated = [
+        Var::set(&env, "HOME", home.path()),
+        Var::unset(&env, core_types::paths::ZO_HOME_ENV),
+        Var::set(&env, "ZO_AGENT_STORE", home.path().join("agents")),
+        Var::set(&env, api::managed_account::EXTERNAL_CREDENTIALS_DISABLED_ENV, "1"),
+        Var::set(&env, api::managed_account::CLAUDE_CONFIG_DIR_ENV, home.path()),
+        Var::unset(&env, api::managed_account::CLAUDE_SECURE_STORAGE_DIR_ENV),
+        Var::unset(&env, "ANTHROPIC_API_KEY"),
+        Var::unset(&env, "ANTHROPIC_AUTH_TOKEN"),
+        Var::set(&env, "ANTHROPIC_BASE_URL", "http://127.0.0.1:9"),
+    ];
+    assert!(core_types::paths::zo_global_config_roots().iter().all(|path| path.starts_with(home.path())));
 
-    let manifest = execute_agent_with_spawn(
-        AgentInput {
-            route_probe_confidence: None,
-            launch: crate::misc_tools::agent_tools::ledger::Launch::default(),
-            fork_source: None,
-            allow_cross_provider: false,
-            description: "Audit the branch".to_string(),
-            prompt: "Check tests and outstanding work.".to_string(),
-            subagent_type: Some("Explore".to_string()),
-            name: Some("ship-audit".to_string()),
-            addressable_name: None,
-            model: None,
-            cwd: None,
-            schema: None,
-            workflow_member: false,
-            one_shot: false,
-            plan_shape: None,
-            route_tax: None,
-            background: Some(false),
-            parent_session_id: Some("session-a".to_string()),
-            registry: None,
-            tool_call_id: None,
-            mcp_passthrough: None,
-            parent_permission_mode: None,
-            api_concurrency: None,
-            time_budget: None,
-            prior_failures: 0,
-            route_reason: None,
-            route_role: None,
-            route_complexity: None,
-            route_risk: None,
-            route_source: None,
-            route_model: None,
-        route_fallback_models: Vec::new(),
-        route_effort: None,
-        judged_agent: None,
-        verify_loop: None,
-        sees: Vec::new(),
-        sidekick: false,
-        },
-        move |job| {
-            *captured_for_spawn
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(job);
-            Ok(())
-        },
-    )
-    .expect("Agent should succeed");
-    std::env::remove_var("ZO_AGENT_STORE");
+    let mut input: AgentInput = serde_json::from_value(json!({
+        "description": "Audit the branch",
+        "prompt": "Check tests and outstanding work.",
+        "subagent_type": "Explore",
+        "name": "ship-audit",
+        "background": false
+    })).expect("handoff input");
+    input.parent_session_id = Some("session-a".to_string());
+    let mut captured = None;
+    let manifest = execute_agent_with_spawn(input, |job| {
+        captured = Some(job);
+        Ok(())
+    }).expect("Agent should succeed");
 
     assert_eq!(manifest.name, "ship-audit");
     assert_eq!(manifest.subagent_type.as_deref(), Some("Explore"));
@@ -853,11 +810,7 @@ fn agent_persists_handoff_metadata() {
     assert_eq!(manifest_json["laneEvents"][0]["event"], "lane.started");
     assert_eq!(manifest_json["laneEvents"][0]["status"], "running");
     assert!(manifest_json["currentBlocker"].is_null());
-    let captured_job = captured
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone()
-        .expect("spawn job should be captured");
+    let captured_job = captured.expect("spawn job should be captured");
     assert_eq!(captured_job.prompt, "Check tests and outstanding work.");
     assert!(captured_job.allowed_tools.contains("read_file"));
     assert!(!captured_job.allowed_tools.contains("Agent"));
@@ -917,18 +870,6 @@ fn agent_persists_handoff_metadata() {
     let named_output: serde_json::Value = serde_json::from_str(&named).expect("valid json");
     // Verbatim — NOT `ship-audit`: this string is what addresses the agent.
     assert_eq!(named_output["name"], "Ship_Audit");
-    for (key, original) in [
-        ("ANTHROPIC_API_KEY", original_api_key),
-        ("ANTHROPIC_AUTH_TOKEN", original_auth_token),
-        ("ANTHROPIC_BASE_URL", original_base_url),
-        ("ZO_CONFIG_HOME", original_config_home),
-    ] {
-        match original {
-            Some(value) => std::env::set_var(key, value),
-            None => std::env::remove_var(key),
-        }
-    }
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
