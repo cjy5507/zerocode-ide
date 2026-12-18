@@ -187,33 +187,64 @@ void main() {
     }
   });
 
-  test('Claude disclosure states Claude Code subscription is not an API key with no OpenRouter or Codex mention', () {
+  test('Claude disclosure and drawer PC copy reflect Assistant IDE agents + Work PC control with no OpenRouter or Codex', () {
     const subscriptionHints = {
-      'ko': ('구독', '작업'),
-      'en': ('subscription', 'Work'),
-      'ja': ('サブスクリプション', '作業'),
-      'zh': ('订阅', '工作'),
-      'es': ('suscripción', 'Trabajo'),
+      'ko': '구독',
+      'en': 'subscription',
+      'ja': 'サブスクリプション',
+      'zh': '订阅',
+      'es': 'suscripción',
+    };
+    const accountStayHints = {
+      'ko': '계정',
+      'en': 'account',
+      'ja': 'アカウント',
+      'zh': '账号',
+      'es': 'cuenta',
     };
     for (final language in Words.languages) {
       final words = Words(language);
-      final (subscriptionHint, workHint) = subscriptionHints[language]!;
+      final subscriptionHint = subscriptionHints[language]!;
+      final accountStayHint = accountStayHints[language]!;
+      final workLabel = words('drawer.work');
+      final assistantLabel = words('drawer.assistant');
       final note = words('direct.claudeNote');
       expect(
         note,
-        allOf(
+        allOf([
           contains('Claude Code'),
           contains('Anthropic'),
           contains('API'),
           contains(subscriptionHint),
-          contains(workHint),
+          contains(assistantLabel),
+          contains(workLabel),
+          contains(accountStayHint),
           isNot(contains('Codex')),
-        ),
+        ]),
         reason: language,
       );
       expect(note.toLowerCase(), allOf(isNot(contains('openrouter')), isNot(contains('oauth'))), reason: language);
       expect(words('direct.deviceRisk'), allOf(contains('ChatGPT'), contains('Codex')), reason: language);
-      expect(words('drawer.pcWork'), contains('Claude Code'), reason: language);
+
+      final pcWork = words('drawer.pcWork');
+      expect(
+        pcWork,
+        allOf(
+          contains('Claude Code'),
+          contains(assistantLabel),
+          contains(workLabel),
+          contains(accountStayHint),
+        ),
+        reason: language,
+      );
+      expect(pcWork.toLowerCase(), isNot(contains('openrouter')), reason: language);
+
+      final statusStrings = {
+        words('direct.modelsLoading'),
+        words('direct.modelsUnavailable'),
+        words('direct.modelsCached'),
+      };
+      expect(statusStrings.length, 3, reason: language);
     }
   });
 

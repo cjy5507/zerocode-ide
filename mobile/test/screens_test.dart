@@ -804,10 +804,17 @@ void main() {
     final words = Words('ko');
     final rig = Rig(
       saved: {PairingStore.key: savedRecord()},
-      // No live list reaches a network here: each road shows its own row.
       direct: (vault) => DirectAssistantService(
         store: OAuthCredentialStore(vault),
-        client: DirectLlmClient(allow: (_) => false),
+        client: _FakeOpenAiCatalogClient(
+          (_) async => (
+            status: 200,
+            models: <String, List<String>?>{
+              'gpt-live-alpha': null,
+              'gpt-arbitrary-2026': null,
+            },
+          ),
+        ),
       ),
     );
     await rig.controller.start();
@@ -847,18 +854,309 @@ void main() {
     );
 
     await open(DirectProvider.openAiApi);
-    final currentOpenAiModel = modelName(direct.credentials[DirectProvider.openAiApi]!);
-    expect(find.byKey(Key('direct-model-$currentOpenAiModel')), findsOneWidget);
-    expect(tester.widget<TextField>(find.byKey(const Key('direct-model'))).controller!.text, currentOpenAiModel);
+    expect(find.byKey(const Key('direct-model')), findsNothing, reason: 'OpenAI uses live catalog, not free-form input');
+    expect(find.byKey(const Key('direct-model-list')), findsOneWidget);
+    expect(
+      tester.widget<Text>(find.byKey(const Key('direct-model-summary'))).data,
+      'gpt-live-alpha',
+    );
+    expect(find.byKey(const Key('direct-model-gpt-live-alpha')), findsOneWidget);
+    expect(find.byKey(const Key('direct-model-gpt-arbitrary-2026')), findsOneWidget);
     expect(find.text(words('direct.effort')), findsNothing, reason: "an OpenAI key's road takes no effort");
     expect(find.byKey(const Key('direct-effort-auto')), findsNothing);
-    await tester.enterText(find.byKey(const Key('direct-model')), 'gpt-custom-model');
+    expect(
+      tester.widget<FilledButton>(find.byKey(const Key('direct-save-options'))).onPressed,
+      isNull,
+      reason: 'save stays disabled until the person explicitly taps a real model choice',
+    );
+
+    await tester.tap(find.byKey(const Key('direct-model-gpt-arbitrary-2026')));
+    await tester.pump();
+    expect(
+      tester.widget<Text>(find.byKey(const Key('direct-model-summary'))).data,
+      'gpt-arbitrary-2026',
+    );
+    expect(tester.widget<FilledButton>(find.byKey(const Key('direct-save-options'))).onPressed, isNotNull);
     await tester.ensureVisible(find.byKey(const Key('direct-save-options')));
     await tester.tap(find.byKey(const Key('direct-save-options')));
     await slide(tester);
-    expect(direct.credentials[DirectProvider.openAiApi]!.model, 'gpt-custom-model');
+    expect(direct.credentials[DirectProvider.openAiApi]!.model, 'gpt-arbitrary-2026');
+    expect(find.text('${words('direct.connected')} · gpt-arbitrary-2026'), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
+
+  testWidgets(
+    'connected OpenAI sheet shows loading, localized unavailable and cached states with retry, keeps valid choice offline, and updates per-model efforts',
+    (tester) async {
+      final words = Words('en');
+      var pending = Completer<({int? status, Map<String, List<String>?>? models})>();
+      var calls = 0;
+      final rig = Rig(
+        saved: {PairingStore.key: savedRecord()},
+        direct: (vault) => DirectAssistantService(
+          store: OAuthCredentialStore(vault),
+          client: _FakeOpenAiCatalogClient((_) {
+            calls++;
+            return pending.future;
+          }),
+        ),
+      );
+      await rig.controller.start();
+      final direct = rig.controller.direct!;
+      await direct.connect(
+        const OAuthCredential(
+          provider: DirectProvider.openAiApi,
+          accessToken: 'at-codex-1',
+          refreshToken: 'rt-codex-1',
+          expiresAtMs: 9999999999999,
+          accountId: 'acc-codex-1',
+          model: 'gpt-saved-explicit',
+          effort: 'high',
+        ),
+      );
+      await pumpApp(tester, rig, locale: const Locale('en'));
+
+      Future<void> openOpenAi() async {
+        if (find.byKey(const Key('app-drawer')).evaluate().isEmpty) {
+          await tester.tap(find.byKey(const Key('route-badge')));
+          await slide(tester);
+        }
+        await tester.ensureVisible(find.byKey(const Key('direct-openAiApi')));
+        await tester.pump();
+        await tester.tap(find.byKey(const Key('direct-openAiApi')));
+        await slide(tester);
+      }
+
+      // 1. Loading state while fetch is in flight; current saved choice stays visible and save is disabled.
+      await openOpenAi();
+      expect(calls, 1);
+      expect(find.byKey(const Key('direct-models-loading')), findsOneWidget);
+      expect(find.text(words('direct.modelsLoading')), findsOneWidget);
+      expect(tester.widget<Text>(find.byKey(const Key('direct-model-summary'))).data, 'gpt-saved-explicit');
+      expect(tester.widget<FilledButton>(find.byKey(const Key('direct-save-options'))).onPressed, isNull);
+
+      // 2. Fetch fails -> unavailable state + retry, current model kept offline, save still disabled.
+      pending.complete((status: 503, models: null));
+      await tester.pump();
+      await tester.pump();
+      expect(direct.openAiCatalogState, openAiCatalogUnavailable);
+      expect(find.byKey(const Key('direct-models-loading')), findsNothing);
+      expect(find.text(words('direct.modelsUnavailable')), findsOneWidget);
+      expect(find.byKey(const Key('direct-models-retry')), findsOneWidget);
+      expect(tester.widget<Text>(find.byKey(const Key('direct-model-summary'))).data, 'gpt-saved-explicit');
+      expect(tester.widget<FilledButton>(find.byKey(const Key('direct-save-options'))).onPressed, isNull);
+
+      // 3. Retry succeeds -> live catalog keeps valid explicit choice and updates effort choices per selected model.
+      pending = Completer<({int? status, Map<String, List<String>?>? models})>();
+      await tester.tap(find.byKey(const Key('direct-models-retry')));
+      await tester.pump();
+      expect(calls, 2);
+      expect(find.byKey(const Key('direct-models-loading')), findsOneWidget);
+      pending.complete((
+        status: 200,
+        models: <String, List<String>?>{
+          'gpt-codex-first': ['low', 'medium'],
+          'gpt-saved-explicit': ['low', 'high'],
+          'gpt-codex-no-effort': <String>[],
+        },
+      ));
+      await tester.pump();
+      await tester.pump();
+      expect(direct.openAiCatalogState, openAiCatalogLive);
+      expect(find.byKey(const Key('direct-models-status')), findsNothing);
+      expect(tester.widget<Text>(find.byKey(const Key('direct-model-summary'))).data, 'gpt-saved-explicit');
+      expect(find.byKey(const Key('direct-effort-high')), findsOneWidget);
+      expect(find.byKey(const Key('direct-effort-xhigh')), findsNothing);
+
+      // Selecting a model without 'high' resets effort to 'auto' and updates the visible effort chips.
+      await tester.tap(find.byKey(const Key('direct-model-gpt-codex-first')));
+      await tester.pump();
+      expect(tester.widget<Text>(find.byKey(const Key('direct-model-summary'))).data, 'gpt-codex-first');
+      expect(find.byKey(const Key('direct-effort-high')), findsNothing);
+      expect(find.byKey(const Key('direct-effort-medium')), findsOneWidget);
+      expect(tester.widget<ChoiceChip>(find.byKey(const Key('direct-effort-auto'))).selected, isTrue);
+
+      // Selecting a model with zero efforts hides the effort section.
+      await tester.tap(find.byKey(const Key('direct-model-gpt-codex-no-effort')));
+      await tester.pump();
+      expect(find.text(words('direct.effort')), findsNothing);
+
+      // Pick gpt-codex-first + medium effort and save -> drawer summary stays synchronized.
+      await tester.tap(find.byKey(const Key('direct-model-gpt-codex-first')));
+      await tester.pump();
+      await tester.ensureVisible(find.byKey(const Key('direct-effort-medium')));
+      await tester.pump();
+      await tester.tap(find.byKey(const Key('direct-effort-medium')));
+      await tester.pump();
+      await tester.ensureVisible(find.byKey(const Key('direct-save-options')));
+      await tester.tap(find.byKey(const Key('direct-save-options')));
+      await slide(tester);
+      final saved = direct.credentials[DirectProvider.openAiApi]!;
+      expect([saved.model, saved.effort], ['gpt-codex-first', 'medium']);
+      expect(
+        find.text('${words('direct.connected')} · gpt-codex-first · ${words('direct.effort.medium')}'),
+        findsOneWidget,
+      );
+
+      // 4. Reopen when refresh fails -> cached notice + retry, cached models stay selectable.
+      pending = Completer<({int? status, Map<String, List<String>?>? models})>();
+      await openOpenAi();
+      pending.complete((status: 500, models: null));
+      await tester.pump();
+      await tester.pump();
+      expect(direct.openAiCatalogState, openAiCatalogCached);
+      expect(find.text(words('direct.modelsCached')), findsOneWidget);
+      expect(find.byKey(const Key('direct-models-retry')), findsOneWidget);
+      expect(find.byKey(const Key('direct-model-gpt-saved-explicit')), findsOneWidget);
+
+      // Retry from cached recovers to live.
+      pending = Completer<({int? status, Map<String, List<String>?>? models})>();
+      await tester.tap(find.byKey(const Key('direct-models-retry')));
+      await tester.pump();
+      pending.complete((
+        status: 200,
+        models: <String, List<String>?>{'gpt-codex-first': ['low', 'medium']},
+      ));
+      await tester.pump();
+      await tester.pump();
+      expect(direct.openAiCatalogState, openAiCatalogLive);
+      expect(find.byKey(const Key('direct-models-status')), findsNothing);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'connected OpenAI sheet ignores late results after disposal or account switch, blocks stale save, and scrolls 200 long models cleanly',
+    (tester) async {
+      final fetches = <String, Completer<({int? status, Map<String, List<String>?>? models})>>{};
+      final rig = Rig(
+        saved: {PairingStore.key: savedRecord()},
+        direct: (vault) => DirectAssistantService(
+          store: OAuthCredentialStore(vault),
+          client: _FakeOpenAiCatalogClient((credential) {
+            final key = credential.accountId ?? credential.accessToken;
+            final completer = Completer<({int? status, Map<String, List<String>?>? models})>();
+            fetches[key] = completer;
+            return completer.future;
+          }),
+        ),
+      );
+      await rig.controller.start();
+      final direct = rig.controller.direct!;
+      const accountA = OAuthCredential(
+        provider: DirectProvider.openAiApi,
+        accessToken: 'at-a',
+        refreshToken: 'rt-a',
+        expiresAtMs: 9999999999999,
+        accountId: 'acc-a',
+      );
+      const accountB = OAuthCredential(
+        provider: DirectProvider.openAiApi,
+        accessToken: 'at-b',
+        refreshToken: 'rt-b',
+        expiresAtMs: 9999999999999,
+        accountId: 'acc-b',
+      );
+      await direct.connect(accountA);
+      await pumpApp(tester, rig, locale: const Locale('en'), size: const Size(320, 480), textScale: 1.4);
+
+      Future<void> openOpenAi() async {
+        if (find.byKey(const Key('app-drawer')).evaluate().isEmpty) {
+          await tester.tap(find.byKey(const Key('route-badge')));
+          await slide(tester);
+        }
+        await tester.ensureVisible(find.byKey(const Key('direct-openAiApi')));
+        await tester.pump();
+        await tester.tap(find.byKey(const Key('direct-openAiApi')));
+        await slide(tester);
+      }
+
+      // 1. Disposal mid-flight: late result is ignored without throwing.
+      await openOpenAi();
+      final disposedFetch = fetches['acc-a']!;
+      Navigator.of(tester.element(find.byType(DirectConnectSheet))).pop();
+      await slide(tester);
+      disposedFetch.complete((status: 200, models: <String, List<String>?>{'gpt-late-disposed': null}));
+      await tester.pump();
+      expect(tester.takeException(), isNull);
+
+      // 2. Account switch while Account A fetch is in-flight: late Account A result is ignored.
+      await openOpenAi();
+      final inFlightAccountA = fetches['acc-a']!;
+      expect(inFlightAccountA.isCompleted, isFalse);
+      await direct.connect(accountB);
+      await tester.pump();
+      expect(find.byKey(const Key('direct-models-loading')), findsOneWidget);
+      inFlightAccountA.complete((
+        status: 200,
+        models: <String, List<String>?>{'gpt-stale-account-a': null},
+      ));
+      await tester.pump();
+      expect(find.byKey(const Key('direct-model-gpt-stale-account-a')), findsNothing);
+      expect(find.byKey(const Key('direct-models-loading')), findsOneWidget);
+
+      // 3. Switch back to Account A, select a model (draft), then switch to Account B: stale draft cannot be saved.
+      await direct.connect(accountA);
+      await tester.pump();
+      fetches['acc-a']!.complete((
+        status: 200,
+        models: <String, List<String>?>{'gpt-a-1': null, 'gpt-a-2': null},
+      ));
+      await tester.pump();
+      await tester.pump();
+      await tester.tap(find.byKey(const Key('direct-model-gpt-a-2')));
+      await tester.pump();
+      expect(tester.widget<FilledButton>(find.byKey(const Key('direct-save-options'))).onPressed, isNotNull);
+
+      await direct.connect(accountB);
+      await tester.pump();
+      expect(
+        tester.widget<FilledButton>(find.byKey(const Key('direct-save-options'))).onPressed,
+        isNull,
+        reason: 'switching accounts clears Account A selection so stale model cannot be saved onto Account B',
+      );
+      expect(direct.credentials[DirectProvider.openAiApi]!.model, isNull);
+      expect(find.byKey(const Key('direct-models-loading')), findsOneWidget);
+
+      // Account B returns 200 models including a very long fine-tuned ID; no 200-chip wall and zero overflow at 320x480 @ 1.4x.
+      const longId = 'ft:gpt-5.4-preview-2026-12-18:acme-org:very-long-model-identifier-for-mobile-settings-0123456789';
+      final manyModels = <String, List<String>?>{
+        longId: null,
+        for (var i = 1; i < 200; i++) 'gpt-account-b-model-$i': null,
+      };
+      fetches['acc-b']!.complete((status: 200, models: manyModels));
+      await tester.pump();
+      await tester.pump();
+      expect(tester.takeException(), isNull);
+      expect(tester.widget<Text>(find.byKey(const Key('direct-model-summary'))).data, longId);
+      expect(find.byKey(const Key('direct-model-gpt-a-2')), findsNothing);
+      expect(find.byKey(const Key('direct-model-gpt-stale-account-a')), findsNothing);
+      final listBox = tester.getSize(find.byKey(const Key('direct-model-list')));
+      expect(listBox.height, lessThanOrEqualTo(221), reason: '200 models stay inside a bounded scrollable viewport');
+
+      // Scroll inside the bounded list to pick a deeper model and save it onto Account B.
+      await tester.ensureVisible(find.byKey(const Key('direct-model-list')));
+      await tester.pump();
+      final modelScrollable = find.descendant(
+        of: find.byKey(const Key('direct-model-list')),
+        matching: find.byType(Scrollable),
+      );
+      await tester.scrollUntilVisible(
+        find.byKey(const Key('direct-model-gpt-account-b-model-25')),
+        120,
+        scrollable: modelScrollable,
+      );
+      await tester.tap(find.byKey(const Key('direct-model-gpt-account-b-model-25')));
+      await tester.pump();
+      expect(tester.widget<Text>(find.byKey(const Key('direct-model-summary'))).data, 'gpt-account-b-model-25');
+      await tester.ensureVisible(find.byKey(const Key('direct-save-options')));
+      await tester.tap(find.byKey(const Key('direct-save-options')));
+      await slide(tester);
+      expect(direct.credentials[DirectProvider.openAiApi]!.accountId, 'acc-b');
+      expect(direct.credentials[DirectProvider.openAiApi]!.model, 'gpt-account-b-model-25');
+      expect(tester.takeException(), isNull);
+    },
+  );
 
   testWidgets('the drawer names how each AI signs in, the Claude sheet says where a subscription goes, '
       'and OpenAI shows a device code only once the person turns it on', (tester) async {
@@ -2273,4 +2571,15 @@ class _DeviceFlows extends OAuthFlows {
     this.cancel = cancel;
     return (next = Completer<OAuthCredential>()).future;
   }
+}
+
+/// Mocked live OpenAI model catalog client for widget tests.
+class _FakeOpenAiCatalogClient extends DirectLlmClient {
+  _FakeOpenAiCatalogClient(this._fetch) : super(allow: (_) => false);
+
+  final Future<({int? status, Map<String, List<String>?>? models})> Function(OAuthCredential credential) _fetch;
+
+  @override
+  Future<({int? status, Map<String, List<String>?>? models})> fetchOpenAiModels(OAuthCredential credential) =>
+      _fetch(credential);
 }
