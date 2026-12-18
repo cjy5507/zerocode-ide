@@ -819,10 +819,15 @@ self.phoneAssistant = function phoneAssistant(context) {
       if (drawn.has(item)) return drawn.get(item);
       arrived++;
       const mine = item.role === "user";
-      const head = node("div", "work-sub", mine ? t("work.me") : chosen().name);
-      if (!mine && device) head.append(button("work-link", t("assistant.play"), () => speak(item.text), "voice"));
-      const message = node("article", "work-message", head,
-        mine ? node("p", "", item.text) : prose(node("div", "work-prose"), item.text));
+      let message;
+      if (mine) {
+        message = node("article", "work-message", node("p", "", item.text));
+        message.setAttribute("aria-label", t("work.me"));
+      } else {
+        const head = node("div", "work-sub", chosen().name);
+        if (device) head.append(button("work-link", t("assistant.play"), () => speak(item.text), "voice"));
+        message = node("article", "work-message", head, prose(node("div", "work-prose"), item.text));
+      }
       message.dataset.role = item.role;
       drawn.set(item, message);
       return message;
