@@ -443,9 +443,12 @@ async function appString() {
 
 async function appPhone(browser, {
   bundle, string = null, viewport = { width: 390, height: 844 }, colorScheme, channel = true, locale = "ko-KR", busy = false,
-  clock = true,
+  clock = true, touch = false,
 } = {}) {
-  const context = await browser.newContext({ viewport, locale, ...(colorScheme ? { colorScheme } : {}) });
+  // `touch` is a phone's touch screen: a tap arrives as the device sends it.
+  const context = await browser.newContext({
+    viewport, locale, ...(colorScheme ? { colorScheme } : {}), ...(touch ? { hasTouch: true, isMobile: true } : {}),
+  });
   const page = await context.newPage();
   const faults = [];
   page.on("pageerror", (error) => faults.push(String(error)));
@@ -699,7 +702,7 @@ export async function testPhonePage(browser, ok) {
         } finally { await phone.close(); }
       });
 
-      await scene(ok, "installed answer links: bare, <angle> and nested-parenthesis addresses open natively from trusted taps with access off; code, attributes, credentials and unfinished markdown stay inert", async () => {
+      await scene(ok, "installed answer links: bare, <angle>, nested-parenthesis and full-width addresses open natively from trusted touch taps with access off; code, HTML tags, credentials, local hosts and unfinished markdown stay inert", async () => {
         const endpoint = "/api/assistant";
         const direct = {
           direct: true,
@@ -725,6 +728,25 @@ export async function testPhonePage(browser, ok) {
           "https://example.com/code", 'href="https://example.com/attr"', "src='https://example.com/img.png'",
           "data=https://example.com/data", "https://example.com/fenced", "[미완성](https://example.com/a_(b)",
         ];
+        // A literal HTML tag keeps every address and mark in it as words: after a space, behind a quoted `>`, as
+        // bold or a Markdown link, and when the tag never closes. Prose after a closed tag still links.
+        const tags = [
+          "<a href= https://example.com/att >example</a>", '<span title="read https://example.com/title">x</span>',
+          '<span title="**https://example.com/strong**">x</span>', '<span title="[ref](https://example.com/markdown)">x</span>',
+          '<span title="x > https://example.com/attr">ok</span>',
+        ];
+        const unclosedTags = ['열린 태그 <a title="go https://example.com/unclosed', "<img src= https://example.com/open-tag"];
+        // Prose links a public name only: no local name, single label, IP address, normalized loopback or userinfo.
+        const hidden = [
+          "https://localhost/a", "https://intranet/b", "https://printer.local/c", "https://db.internal/d", "https://nas.lan/e",
+          "https://1.0.0.127.in-addr.arpa/f", "https://example.com./g", "https://10.0.0.1/h", "https://192.168.1.1/i",
+          "https://127.0.0.1/j", "https://0x7f.1/k", "https://2130706433/l", "https://[::1]/m", "https://[fd00::1]/n",
+          "https://[::ffff:127.0.0.1]/o", "https://user@example.com/p",
+        ];
+        const hiddenAngle = ["https://localhost/q", "https://[::1]/r", "https://192.168.0.1/s", "https://user@example.com/t"];
+        const out = "https://example.com/out";
+        const local = "https://localhost/md";
+        const wideUrl = "https://example.com/ＡＢ/intro?q=１２#끝";
         const text = [
           `평문 ${bare}.`,
           "괄호 (https://example.com/inner) 대괄호 [https://example.org/x] 쉼표 https://example.net/z, 끝",
@@ -734,6 +756,14 @@ export async function testPhonePage(browser, ok) {
           "자격증명 https://user:pass@example.com/secret 와 <https://user:pass@example.com/angle> 와 http://example.com/plain-http",
           "```\nhttps://example.com/fenced\n```",
           "[미완성](https://example.com/a_(b)",
+          `${tags[0]} 와 ${tags[1]}`,
+          `${tags[2]} ${tags[3]}`,
+          `${tags[4]} ${out} 와 <https://example.com/after-tag> 와 **굵게** [문서](https://example.com/md-after)`,
+          ...unclosedTags,
+          `내부 ${hidden.join(" ")}`,
+          `각괄호 내부 ${hiddenAngle.map((one) => `<${one}>`).join(" ")}`,
+          `명시 [내부 문서](${local})`,
+          `전각 ${wideUrl} 이어서 （https://example.com/ＣＤ/괄호）와 https://example.com/ＥＦ。끝`,
         ].join("\n\n");
         const expected = [
           [bare, bare],
@@ -743,8 +773,19 @@ export async function testPhonePage(browser, ok) {
           [angle, angle],
           ["중첩", wiki],
           ["단순", "https://example.com/simple"],
+          [out, out],
+          ["https://example.com/after-tag", "https://example.com/after-tag"],
+          ["문서", "https://example.com/md-after"],
+          // An explicit Markdown link keeps its old behavior: the app confirms or refuses it.
+          ["내부 문서", local],
+          [wideUrl, wideUrl],
+          ["https://example.com/ＣＤ/괄호", "https://example.com/ＣＤ/괄호"],
+          ["https://example.com/ＥＦ", "https://example.com/ＥＦ"],
         ];
-        const phone = await appPhone(browser, { bundle: linkBundle, viewport: { width: 320, height: 640 }, colorScheme: "dark", locale: "ko-KR" });
+        const wideSent = "https://example.com/%EF%BC%A1%EF%BC%A2/intro?q=%EF%BC%91%EF%BC%92#%EB%81%9D";
+        const phone = await appPhone(browser, {
+          bundle: linkBundle, viewport: { width: 320, height: 640 }, colorScheme: "dark", locale: "ko-KR", touch: true,
+        });
         const { page, answer, sent } = phone;
         const openReqs = async () => (await sent()).filter((m) => m.method === "DEVICE" && m.path === "openLink");
         const sendReqs = async () => (await sent()).filter((m) => m.path === endpoint && m.body?.action === "send");
@@ -775,6 +816,12 @@ export async function testPhonePage(browser, ok) {
             links.every((a) => a.target === "_blank" && a.rel === "noopener noreferrer" && !a.inCode) &&
             inert.every((one) => prose.includes(one)) && prose.includes("끝") && !layout.overflow,
             JSON.stringify({ links, layout }));
+          const strong = await page.evaluate(() => [...document.querySelectorAll(".work-private .work-prose strong")].map((one) => one.textContent));
+          const touch = await page.evaluate(() => ({ points: navigator.maxTouchPoints, events: "ontouchstart" in window }));
+          ok("on a touch phone, a literal HTML tag, closed or not, keeps its addresses, bold and Markdown as words, local, IP and userinfo hosts stay words, and only Markdown outside a tag is drawn",
+            [...tags, ...unclosedTags, ...hidden, ...hiddenAngle.map((one) => `<${one}>`)].every((one) => prose.includes(one)) &&
+            JSON.stringify(strong) === JSON.stringify(["굵게"]) && touch.points > 0 && touch.events,
+            JSON.stringify({ strong, touch, prose }));
 
           // A synthetic click, even on an address that is a real link, is prevented and opens nothing.
           const synthetic = await page.evaluate(() => [...document.querySelectorAll(".work-private .work-prose a")].map((a) => {
@@ -786,18 +833,19 @@ export async function testPhonePage(browser, ok) {
           ok("synthetic clicks on bare, <angle> and parenthesis links are prevented and send nothing",
             synthetic.length === expected.length && synthetic.every(Boolean) && (await openReqs()).length === 0, JSON.stringify(synthetic));
 
-          // Each trusted tap sends exactly its address, normalised as a tap checks it, and nothing else.
+          // Each trusted touch tap sends exactly its address, normalised as a tap checks it, and nothing else.
           const sentUrls = [];
           for (const [i, [label]] of expected.entries()) {
-            await page.locator(".work-private .work-prose a").nth(i).click();
+            await page.locator(".work-private .work-prose a").nth(i).tap();
             await answer("openLink", 200, null);
             const last = (await openReqs()).at(-1);
             sentUrls.push({ label, body: last?.body });
           }
           const opens = await openReqs();
-          ok("a trusted tap on each link sends one DEVICE openLink with exactly its URL, with access off, no chat send and the draft kept",
+          ok("a trusted touch tap on each link sends one DEVICE openLink with exactly its normalized URL, with access and automation off, no chat send and the draft kept",
             opens.length === expected.length &&
             sentUrls.every((one, i) => Object.keys(one.body ?? {}).join() === "url" && one.body.url === new URL(expected[i][1]).href) &&
+            sentUrls[expected.findIndex((one) => one[1] === wideUrl)]?.body?.url === wideSent &&
             (await sendReqs()).length === 0 && (await editor.inputValue()) === "보내지 않을 초안" &&
             (await page.locator(".work-private .work-link-status:not([hidden])").count()) === 0 &&
             phone.faults.length === 0, JSON.stringify({ sentUrls, sends: (await sendReqs()).length, faults: phone.faults }));
@@ -812,15 +860,16 @@ export async function testPhonePage(browser, ok) {
           const detail = await drawn(".work-detail");
           const before = (await openReqs()).length;
           const detailUrls = [];
-          for (const i of [0, 4, 5]) {
-            await page.locator(".work-detail .work-prose a").nth(i).click();
+          const detailTaps = [bare, angle, wiki, out, wideUrl];
+          for (const href of detailTaps) {
+            await page.locator(".work-detail .work-prose a").nth(expected.findIndex((one) => one[1] === href)).tap();
             await answer("openLink", 200, null);
             detailUrls.push((await openReqs()).at(-1)?.body?.url);
           }
-          ok("Work detail links its bare, <angle> and nested-parenthesis addresses alike, and a trusted tap sends the exact URL",
+          ok("Work detail links its bare, <angle>, nested-parenthesis and full-width addresses alike, and a trusted touch tap sends the exact normalized URL",
             JSON.stringify(pairs(detail)) === JSON.stringify(expected) &&
-            (await openReqs()).length === before + 3 &&
-            JSON.stringify(detailUrls) === JSON.stringify([bare, angle, wiki].map((one) => new URL(one).href)) &&
+            (await openReqs()).length === before + detailTaps.length &&
+            JSON.stringify(detailUrls) === JSON.stringify(detailTaps.map((one) => new URL(one).href)) && detailUrls.at(-1) === wideSent &&
             (await sendReqs()).length === 0 && phone.faults.length === 0, JSON.stringify({ detail, detailUrls, faults: phone.faults }));
         } finally { await phone.close(); }
       });

@@ -299,10 +299,12 @@ self.phoneWork = function phoneWork(context) {
 
   const SPACE = /\s/;
   const CLOSERS = { ")": "(", "]": "[", "}": "{" };
-  // Full-width punctuation and CJK symbols: they end an address in CJK prose.
+  // Full-width and CJK punctuation and symbols: they end an address in CJK prose.
+  // The full-width letters and digits beside them in those blocks are its words.
+  const LETTER = /[\p{L}\p{N}]/u;
   const wide = (mark) => {
     const code = mark.charCodeAt(0);
-    return code >= 0x3000 && code <= 0x303f || code >= 0xff00 && code <= 0xffef;
+    return (code >= 0x3000 && code <= 0x303f || code >= 0xff00 && code <= 0xffef) && !LETTER.test(mark);
   };
 
   // Past the `)` that closes the address starting at `from`, or -1. An address
@@ -330,6 +332,32 @@ self.phoneWork = function phoneWork(context) {
       if (mark === "<" || SPACE.test(mark)) return -1;
     }
     return -1;
+  }
+
+  // A literal HTML tag opens with `<` or `</` and a tag name. It shows as it was
+  // written: no mark or address inside it becomes anything else.
+  const TAG = /<\/?[A-Za-z][A-Za-z0-9-]*(?=[\s/>]|$)/y;
+
+  // The first tag at or after `from` as `{ start, end }`, or null. A `>` in a
+  // quoted attribute value does not close it, and one that never closes runs to
+  // the end of `text`.
+  function nextTag(text, from) {
+    for (let start = text.indexOf("<", from); start >= 0; start = text.indexOf("<", start + 1)) {
+      TAG.lastIndex = start;
+      if (!TAG.test(text)) continue;
+      let quote = "";
+      let value = false;
+      for (let i = TAG.lastIndex; i < text.length; i++) {
+        const mark = text[i];
+        if (quote) {
+          if (mark === quote) quote = "";
+        } else if (mark === ">") return { start, end: i + 1 };
+        else if (value && (mark === '"' || mark === "'")) quote = mark;
+        if (!quote && !SPACE.test(mark)) value = mark === "=";
+      }
+      return { start, end: text.length };
+    }
+    return null;
   }
 
   // A bare address stops at a space, a quote, an angle bracket, a backtick, a
@@ -379,6 +407,25 @@ self.phoneWork = function phoneWork(context) {
   // `)`, is not for a bare link to pick up: it stays words, as it was written.
   const unclosed = (text, at) => text[at - 1] === "(" && text[at - 2] === "]";
 
+  const LABEL = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+  const TOP_LABEL = /^(?:[a-z]{2,63}|xn--[a-z0-9-]{1,58}[a-z0-9])$/;
+  // The top labels of local networks, the ones the app's answer_link.dart refuses.
+  const LOCAL = new Set(["localhost", "local", "localdomain", "internal", "arpa", "lan", "home", "corp", "intranet",
+    "private", "invalid", "onion"]);
+
+  // An address prose names is a link only to a public DNS name, judged without
+  // the network: two labels or more, a top label of letters and no local one.
+  // An IP address, a single label or userinfo stays words.
+  function publicAddress(raw) {
+    const url = safeHttpsUrl(raw);
+    if (!url) return false;
+    const host = new URL(url).hostname;
+    const labels = host.split(".");
+    const top = labels[labels.length - 1];
+    return host.length <= 253 && labels.length > 1 && labels.every((one) => LABEL.test(one)) && TOP_LABEL.test(top) &&
+      !LOCAL.has(top);
+  }
+
   // A link whose click opens the address natively inside the app and as a plain
   // new-tab link in a browser.
   function linkTo(words, href) {
@@ -400,16 +447,19 @@ self.phoneWork = function phoneWork(context) {
   }
 
   // `text` with its https addresses made links, `<https://…>` and bare ones alike,
-  // each checked as a tap checks it; one that fails stays words, so no credentials,
-  // control marks or backslashes ride in a link. A bare address that runs to the
+  // each checked as a tap checks it and naming a public host; one that fails stays
+  // words, so no credentials, control marks, backslashes or local hosts ride in a
+  // link, nor any address inside an HTML tag. A bare address that runs to the
   // end of `text` may go on past it, when the text may still grow or when `next`,
   // the mark that follows, could belong to it: then it stays words too.
   function addresses(text, open, next) {
     const out = [];
     let at = 0;
     let seen = 0;
+    let tag = nextTag(text, 0);
     for (const hit of text.matchAll(BARE)) {
-      if (hit.index < seen || unclosed(text, hit.index)) continue;
+      while (tag && tag.end <= hit.index) tag = nextTag(text, tag.end);
+      if (hit.index < seen || unclosed(text, hit.index) || tag && tag.start < hit.index) continue;
       const angled = text[hit.index] === "<";
       const from = hit.index + (angled ? 1 : 0);
       let stop;
@@ -426,7 +476,7 @@ self.phoneWork = function phoneWork(context) {
         stop = run.stop;
       }
       const address = text.slice(from, stop);
-      if (!safeHttpsUrl(address)) continue;
+      if (!publicAddress(address)) continue;
       if (hit.index > at) out.push(text.slice(at, hit.index));
       out.push(linkTo(address, address));
       at = angled ? seen : stop;
@@ -442,13 +492,30 @@ self.phoneWork = function phoneWork(context) {
     const out = [];
     const scan = new RegExp(INLINE);
     let at = 0;
+    // The first HTML tag not closed before the mark in hand.
+    let tag = nextTag(text, 0);
     const plain = (to) => {
       if (to > at) out.push(...addresses(text.slice(at, to), open && to === text.length, text[to]));
     };
     for (let hit; (hit = scan.exec(text));) {
       const [whole, ticks, code, bold, lead, em, label] = hit;
       const start = hit.index + (lead?.length ?? 0);
-      let end = hit.index + whole.length;
+      while (tag && tag.end <= start) tag = nextTag(text, tag.end);
+      // A mark written inside a tag is the tag's words.
+      if (tag && tag.start < start) {
+        scan.lastIndex = tag.end;
+        continue;
+      }
+      const end = hit.index + whole.length;
+      const close = label == null ? end : addressEnd(text, end);
+      // Nor is it a mark when a tag opened inside it closes past its end, as the
+      // tag holds its closing marks; a code span holds its tags as code.
+      let inner = ticks || close < 0 ? null : tag;
+      while (inner && inner.end <= close) inner = nextTag(text, inner.end);
+      if (close < 0 || inner && inner.start < close) {
+        scan.lastIndex = hit.index + 1;
+        continue;
+      }
       const last = open && end === text.length;
       let made;
       if (ticks) {
@@ -461,18 +528,11 @@ self.phoneWork = function phoneWork(context) {
         made = pill;
       } else if (bold != null) made = node("strong", "", ...inline(bold, last));
       else if (em != null) made = node("em", "", ...inline(em, last));
-      else {
-        const close = addressEnd(text, end);
-        if (close < 0) {
-          scan.lastIndex = hit.index + 1;
-          continue;
-        }
-        made = linkTo(label, text.slice(end, close - 1));
-        end = close;
-      }
+      else made = linkTo(label, text.slice(end, close - 1));
       plain(start);
       out.push(made);
-      at = scan.lastIndex = end;
+      at = scan.lastIndex = close;
+      if (tag && tag.start < close) tag = nextTag(text, close);
     }
     plain(text.length);
     return out;
