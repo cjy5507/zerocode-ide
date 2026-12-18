@@ -834,6 +834,7 @@ pub(super) fn pinned_click_at(params: &Value, epoch: u64) -> Result<PinnedClick,
         "modifiers",
         "confirming",
         "background",
+        "foreground",
         "drive",
         "speed",
     ] {
