@@ -11,6 +11,8 @@ import 'assistant_memory.dart';
 import 'assistant_tools.dart';
 import 'bridge.dart';
 import 'gmail_preview.dart' show isValidGmailMessageId;
+import 'imap_mail.dart';
+import 'mcp_client.dart';
 import 'model_server.dart';
 import 'oauth_flow.dart';
 import 'openai_models.dart';
@@ -1079,6 +1081,10 @@ class DirectAssistantService extends ChangeNotifier {
     PhoneServices? phone,
     SafeHttp? web,
     AppInputBridge? appInput,
+    McpHttpClient? mcpClient,
+    ImapMailClient? imapClient,
+    McpStore? mcpStore,
+    ImapStore? imapStore,
   }) : _store = store,
        flows = flows ?? OAuthFlows(),
        _client = client ?? DirectLlmClient(),
@@ -1090,7 +1096,11 @@ class DirectAssistantService extends ChangeNotifier {
        _mail = mail,
        _phone = phone ?? const SystemPhoneServices(),
        _web = web ?? SafeHttp(),
-       _appInput = appInput ?? const AppInputBridge() {
+       _appInput = appInput ?? const AppInputBridge(),
+       _mcpClient = mcpClient ?? McpHttpClient(),
+       _imapClient = imapClient ?? ImapMailClient(),
+       _mcpStore = mcpStore ?? McpStore(store.vault),
+       _imapStore = imapStore ?? ImapStore(store.vault) {
     _scope = _token();
     _key = _token();
     _thread = AssistantThread(id: _token(), at: _now);
@@ -1116,6 +1126,14 @@ class DirectAssistantService extends ChangeNotifier {
   final PhoneServices _phone;
   final SafeHttp _web;
   final AppInputBridge _appInput;
+  final McpHttpClient _mcpClient;
+  final ImapMailClient _imapClient;
+  final McpStore _mcpStore;
+  final ImapStore _imapStore;
+
+  List<McpServerProfile> _mcpServers = [];
+  ImapAccountConfig? _imapConfig;
+  String? _imapPassword;
 
   OnDevice? _device;
 
@@ -1199,13 +1217,39 @@ class DirectAssistantService extends ChangeNotifier {
       if (_credentials.containsKey(provider)) {'id': provider.id, 'name': provider.label},
   ];
 
+  List<ToolSpec> _mcpToolSpecs() {
+    if (_book.automation != true || _mcpServers.isEmpty) return const [];
+    final used = <String>{for (final spec in assistantTools) spec.wire};
+    final out = <ToolSpec>[];
+    for (var i = 0; i < _mcpServers.length; i++) {
+      final server = _mcpServers[i];
+      if (!server.enabled) continue;
+      for (final tool in server.tools) {
+        final wire = ToolSpec.mcpWireName(i + 1, tool.name, used);
+        out.add(
+          ToolSpec.mcp(
+            wire: wire,
+            serverId: server.id,
+            serverName: server.name,
+            toolName: tool.name,
+            description: tool.description,
+            inputSchema: tool.inputSchema,
+          ),
+        );
+      }
+    }
+    return out;
+  }
+
   /// What decides the tools of this conversation now.
   ToolSession get tools => ToolSession(
     platform: _phone.platform,
     mailConnected: _mail?.connected ?? false,
+    imapConnected: _imapConfig != null && _imapPassword != null,
     memory: _memory != null,
     enabled: _book.tools,
     automation: _book.automation,
+    mcpTools: _mcpToolSpecs(),
   );
 
   Future<void> load() async {
@@ -1225,6 +1269,25 @@ class DirectAssistantService extends ChangeNotifier {
     try {
       await _memory?.load();
     } catch (_) {}
+    try {
+      _mcpServers = await _mcpStore.load();
+    } catch (_) {
+      _mcpServers = [];
+    }
+    try {
+      final config = await _imapStore.loadConfig();
+      final password = config == null ? null : await _imapStore.loadPassword();
+      if (config != null && password != null && password.isNotEmpty) {
+        _imapConfig = config;
+        _imapPassword = password;
+      } else {
+        _imapConfig = null;
+        _imapPassword = null;
+      }
+    } catch (_) {
+      _imapConfig = null;
+      _imapPassword = null;
+    }
     notifyListeners();
   }
 
@@ -1551,6 +1614,10 @@ class DirectAssistantService extends ChangeNotifier {
     final session = tools;
     final appPlatform = _appAccessRefusal(requireGrant: false) == null ? _appAccessPlatform() : null;
     final appAccess = appPlatform != null && _book.automation == true ? appPlatform : null;
+    final enabledMcpCount = _mcpServers.where((s) => s.enabled).length;
+    final activeMcpToolCount = _mcpServers
+        .where((s) => s.enabled)
+        .fold<int>(0, (sum, s) => sum + s.tools.length);
     return {
       'automation': session.automation,
       'tools': permissionGroups(session),
@@ -1558,6 +1625,9 @@ class DirectAssistantService extends ChangeNotifier {
       'appAccess': ?appAccess,
       'appPlatform': ?appPlatform,
       if (appPlatform != null) 'gmail': _gmailState(),
+      'mcpCount': enabledMcpCount,
+      'mcpToolCount': activeMcpToolCount,
+      'imapEmail': _imapConfig?.email,
     };
   }
 
@@ -1645,6 +1715,26 @@ class DirectAssistantService extends ChangeNotifier {
         return _gmailInbox(body);
       case 'gmailRead':
         return _gmailRead(body);
+      case 'mcpList':
+        return _mcpList();
+      case 'mcpSave':
+        return _mcpSave(body);
+      case 'mcpToggle':
+        return _mcpToggle(body);
+      case 'mcpRefresh':
+        return _mcpRefresh(body);
+      case 'mcpDelete':
+        return _mcpDelete(body);
+      case 'imapStatus':
+        return _ok(null, _imapStatusMap());
+      case 'imapConnect':
+        return _imapConnect(body);
+      case 'imapDisconnect':
+        return _imapDisconnect();
+      case 'imapInbox':
+        return _imapInbox(body);
+      case 'imapRead':
+        return _imapRead(body);
       case 'setAutomation':
         return _setAutomation(body);
       case 'forgetAll':
@@ -2101,6 +2191,244 @@ class DirectAssistantService extends ChangeNotifier {
     }
   }
 
+  Map<String, Object?> _mcpSummary() {
+    final enabledMcpCount = _mcpServers.where((s) => s.enabled).length;
+    final activeMcpToolCount = _mcpServers
+        .where((s) => s.enabled)
+        .fold<int>(0, (sum, s) => sum + s.tools.length);
+    return {
+      'servers': [for (final s in _mcpServers) s.toJson()],
+      'mcpCount': enabledMcpCount,
+      'mcpToolCount': activeMcpToolCount,
+    };
+  }
+
+  Reply _mcpList() => _ok(null, _mcpSummary());
+
+  Future<Reply> _mcpSave(Map<String, dynamic> body) async {
+    final rawUrl = body['url'];
+    if (rawUrl is! String) return _invalid;
+    final rawId = body['id'];
+    if (rawId != null && (rawId is! String || !RegExp(r'^[A-Za-z0-9_-]{1,64}$').hasMatch(rawId))) {
+      return _invalid;
+    }
+    final rawName = body['name'];
+    if (rawName != null && rawName is! String) return _invalid;
+    final allowLanHttp = body['allowLanHttp'] is bool ? body['allowLanHttp'] as bool : false;
+    final rawEnabled = body['enabled'];
+    if (rawEnabled != null && rawEnabled is! bool) return _invalid;
+    final rawToken = body['authToken'];
+    if (rawToken != null && rawToken is! String) return _invalid;
+
+    final existing = rawId is String ? _mcpServers.where((s) => s.id == rawId).firstOrNull : null;
+    final serverId = existing?.id ?? (rawId is String ? rawId : 'mcp_${_token()}');
+
+    final String? effectiveToken;
+    if (body.containsKey('authToken')) {
+      final token = (rawToken as String?)?.trim() ?? '';
+      if (token.isNotEmpty && _control.hasMatch(token)) {
+        return _refuse('invalid-url');
+      }
+      effectiveToken = token.isEmpty ? null : token;
+    } else if (existing != null) {
+      String? newHost;
+      try {
+        final previewUrl = normalizeMcpUrl(rawUrl, allowLanHttp: allowLanHttp, hasAuth: false);
+        newHost = Uri.parse(previewUrl).host;
+      } on McpError {
+        newHost = null;
+      }
+      final oldHost = Uri.tryParse(existing.url)?.host;
+      effectiveToken = (newHost != null && oldHost != null && newHost == oldHost)
+          ? await _mcpStore.readAuth(existing.id)
+          : null;
+    } else {
+      effectiveToken = null;
+    }
+
+    final String normalizedUrl;
+    try {
+      normalizedUrl = normalizeMcpUrl(
+        rawUrl,
+        allowLanHttp: allowLanHttp,
+        hasAuth: effectiveToken != null,
+      );
+    } on McpError catch (error) {
+      return _refuse(error.code);
+    }
+
+    final cleanNameInput = (rawName as String?)?.replaceAll(_control, ' ').trim() ?? '';
+    final cleanName = cleanNameInput.isNotEmpty
+        ? (cleanNameInput.length <= 64 ? cleanNameInput : cleanNameInput.substring(0, 64))
+        : Uri.parse(normalizedUrl).host;
+
+    final List<McpToolSpec> discovered;
+    try {
+      discovered = await _mcpClient.discover(normalizedUrl, authToken: effectiveToken);
+    } on McpError catch (error) {
+      return _refuse(error.code);
+    }
+
+    final profile = McpServerProfile(
+      id: serverId,
+      name: cleanName,
+      url: normalizedUrl,
+      enabled: rawEnabled as bool? ?? existing?.enabled ?? true,
+      allowLanHttp: allowLanHttp,
+      tools: List<McpToolSpec>.unmodifiable(discovered),
+      hasAuth: effectiveToken != null,
+    );
+
+    final next = <McpServerProfile>[
+      for (final s in _mcpServers)
+        if (s.id == serverId) profile else s,
+      if (existing == null) profile,
+    ];
+    if (next.length > 16) return _refuse('mcp-limit');
+
+    await _mcpStore.writeAuth(serverId, effectiveToken);
+    await _mcpStore.save(next);
+    _mcpServers = next;
+    notifyListeners();
+    return _ok(null, {'server': profile.toJson(), ..._mcpSummary()});
+  }
+
+  Future<Reply> _mcpToggle(Map<String, dynamic> body) async {
+    final id = body['id'];
+    if (id is! String || id.isEmpty) return _invalid;
+    final idx = _mcpServers.indexWhere((s) => s.id == id);
+    if (idx < 0) return _refuse('mcp-not-found');
+    final rawEnabled = body['enabled'];
+    if (rawEnabled != null && rawEnabled is! bool) return _invalid;
+
+    final existing = _mcpServers[idx];
+    final nextEnabled = rawEnabled as bool? ?? !existing.enabled;
+    final updated = existing.copyWith(enabled: nextEnabled);
+    final next = [..._mcpServers]..[idx] = updated;
+    await _mcpStore.save(next);
+    _mcpServers = next;
+    notifyListeners();
+    return _ok(null, _mcpSummary());
+  }
+
+  Future<Reply> _mcpRefresh(Map<String, dynamic> body) async {
+    final id = body['id'];
+    if (id is! String || id.isEmpty) return _invalid;
+    final idx = _mcpServers.indexWhere((s) => s.id == id);
+    if (idx < 0) return _refuse('mcp-not-found');
+
+    final existing = _mcpServers[idx];
+    final token = await _mcpStore.readAuth(existing.id);
+    final List<McpToolSpec> discovered;
+    try {
+      normalizeMcpUrl(existing.url, allowLanHttp: existing.allowLanHttp, hasAuth: token != null);
+      discovered = await _mcpClient.discover(existing.url, authToken: token);
+    } on McpError catch (error) {
+      return _refuse(error.code);
+    }
+    final currentIdx = _mcpServers.indexWhere((s) => s.id == id);
+    if (currentIdx < 0) return _refuse('mcp-not-found');
+    final updated = _mcpServers[currentIdx].copyWith(
+      tools: List<McpToolSpec>.unmodifiable(discovered),
+      hasAuth: token != null,
+    );
+    final next = [..._mcpServers]..[currentIdx] = updated;
+    await _mcpStore.save(next);
+    _mcpServers = next;
+    notifyListeners();
+    return _ok(null, {'server': updated.toJson(), ..._mcpSummary()});
+  }
+
+  Future<Reply> _mcpDelete(Map<String, dynamic> body) async {
+    final id = body['id'];
+    if (id is! String || id.isEmpty) return _invalid;
+    final next = _mcpServers.where((s) => s.id != id).toList();
+    await _mcpStore.deleteServer(id);
+    _mcpServers = next;
+    notifyListeners();
+    return _ok(null, _mcpSummary());
+  }
+
+  Map<String, Object?> _imapStatusMap() {
+    final config = _imapConfig;
+    final connected = config != null && _imapPassword != null;
+    return {
+      'connected': connected,
+      'email': connected ? config.email : null,
+      'host': connected ? config.host : null,
+      'port': connected ? config.port : null,
+      'preset': connected ? config.preset : null,
+    };
+  }
+
+  Future<Reply> _imapConnect(Map<String, dynamic> body) async {
+    final rawEmail = body['email'];
+    final rawPassword = body['password'];
+    final rawPreset = body['preset'];
+    final rawHost = body['host'];
+    final rawPort = body['port'];
+    if (rawEmail is! String || rawPassword is! String) return _invalid;
+    if (rawPreset != null && rawPreset is! String) return _invalid;
+    if (rawHost != null && rawHost is! String) return _invalid;
+    if (rawPort != null && rawPort is! int) return _invalid;
+
+    final ImapAccountConfig config;
+    try {
+      config = ImapAccountConfig.fromInput(
+        preset: rawPreset as String?,
+        email: rawEmail,
+        host: rawHost as String?,
+        port: rawPort as int?,
+      );
+      await _imapClient.testConnection(config, rawPassword);
+      await _imapStore.save(config, rawPassword);
+    } on ImapError catch (error) {
+      return _refuse(error.code);
+    }
+
+    _imapConfig = config;
+    _imapPassword = rawPassword;
+    notifyListeners();
+    return _ok(null, _imapStatusMap());
+  }
+
+  Future<Reply> _imapDisconnect() async {
+    _imapConfig = null;
+    _imapPassword = null;
+    await _imapStore.clear();
+    notifyListeners();
+    return _ok(null, _imapStatusMap());
+  }
+
+  Future<Reply> _imapInbox(Map<String, dynamic> body) async {
+    final config = _imapConfig;
+    final password = _imapPassword;
+    if (config == null || password == null) return _refuse('imap-not-connected');
+    final rawLimit = body['limit'];
+    if (rawLimit != null && rawLimit is! int) return _invalid;
+    final limit = (rawLimit as int? ?? 10).clamp(1, 20);
+    try {
+      final messages = await _imapClient.fetchInbox(config, password, limit: limit);
+      return _ok(null, {'messages': messages});
+    } on ImapError catch (error) {
+      return _refuse(error.code);
+    }
+  }
+
+  Future<Reply> _imapRead(Map<String, dynamic> body) async {
+    final config = _imapConfig;
+    final password = _imapPassword;
+    if (config == null || password == null) return _refuse('imap-not-connected');
+    final uid = body['uid'];
+    if (uid is! String) return _invalid;
+    try {
+      final message = await _imapClient.fetchMessage(config, password, uid);
+      return _ok(null, message);
+    } on ImapError catch (error) {
+      return _refuse(error.code);
+    }
+  }
+
   /// Takes one validated text or JPEG payload handed in from another app via
   /// the native assistant channel; never sends to a model or persists it.
   Future<Reply> _takeAppInput() async {
@@ -2511,12 +2839,15 @@ class DirectAssistantService extends ChangeNotifier {
     _ => const ToolUnavailableError().detail,
   };
 
+  ToolSpec? _findSpec(String wire, ToolSession session) =>
+      toolByWire(wire) ?? session.mcpTools.where((spec) => spec.wire == wire).firstOrNull;
+
   /// The row for [call], checked against this conversation: one switched off
   /// is a refusal the model must not retry, one out of reach says so.
   (ToolSpec, Map<String, dynamic>) _check(ToolCall call) {
-    final spec = toolByWire(call.name);
-    if (spec == null) throw ToolInputError('there is no tool named ${call.name}.');
     final session = tools;
+    final spec = _findSpec(call.name, session);
+    if (spec == null) throw ToolInputError('there is no tool named ${call.name}.');
     if (!session.isOn(spec)) throw ToolAuthorizationError(spec.wire);
     if (!session.isAvailable(spec)) throw ToolUnavailableError('${spec.wire} is not available on this phone now.');
     return (spec, spec.check(call.args));
@@ -2685,4 +3016,50 @@ class _Runtime implements ToolRuntime {
 
   @override
   set picked(({String? name, String number})? value) => _service._picked = value;
+
+  @override
+  Future<List<Map<String, String>>> emailList() async {
+    if (!allowed) throw const ToolUnavailableError();
+    final config = _service._imapConfig;
+    final password = _service._imapPassword;
+    if (config == null || password == null) {
+      throw const ToolUnavailableError('Email is not connected.');
+    }
+    try {
+      return await _service._imapClient.fetchInbox(config, password, limit: 10);
+    } on ImapError catch (error) {
+      throw ToolUnavailableError('Could not list emails (${error.code}).');
+    }
+  }
+
+  @override
+  Future<Map<String, Object?>> emailRead(String uid) async {
+    if (!allowed) throw const ToolUnavailableError();
+    final config = _service._imapConfig;
+    final password = _service._imapPassword;
+    if (config == null || password == null) {
+      throw const ToolUnavailableError('Email is not connected.');
+    }
+    try {
+      return await _service._imapClient.fetchMessage(config, password, uid);
+    } on ImapError catch (error) {
+      throw ToolUnavailableError('Could not read email (${error.code}).');
+    }
+  }
+
+  @override
+  Future<String> callMcpTool(String serverId, String toolName, Map<String, dynamic> args) async {
+    if (!allowed) throw const ToolUnavailableError();
+    final server = _service._mcpServers.where((s) => s.id == serverId && s.enabled).firstOrNull;
+    if (server == null) {
+      throw const ToolUnavailableError('MCP server is unavailable or disabled.');
+    }
+    final token = await _service._mcpStore.readAuth(server.id);
+    if (!allowed) throw const ToolUnavailableError();
+    try {
+      return await _service._mcpClient.callTool(server.url, toolName, args, authToken: token);
+    } on McpError catch (error) {
+      throw ToolUnavailableError('MCP tool failed (${error.code}).');
+    }
+  }
 }

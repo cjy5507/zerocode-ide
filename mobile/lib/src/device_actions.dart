@@ -460,6 +460,10 @@ class DeviceActions {
         _locationPrompted = false;
         _speechPrompted = false;
         return (status: 200, value: {'permissions': statuses});
+      case DeviceAction.pasteImage:
+        final photo = await _native.pasteImage();
+        if (issued != _generation) return _cancelled;
+        return photo == null ? _cancelled : (status: 200, value: {'photo': photo});
       case DeviceAction.cancel:
       case DeviceAction.finish:
       case DeviceAction.haptic:

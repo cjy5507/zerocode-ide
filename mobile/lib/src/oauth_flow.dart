@@ -414,6 +414,7 @@ class OAuthCredentialStore {
   static const key = 'zeroide.direct_auth.v1';
 
   final Vault _vault;
+  Vault get vault => _vault;
   Future<void> _turn = Future.value();
 
   Future<T> _locked<T>(Future<T> Function() step) {

@@ -1820,6 +1820,178 @@ body.work-mode:has(:is(.work-detail, .work-private, .work-settings)) .phone-mach
   margin-top: var(--space-3);
 }
 .work-os-perm-actions > :is(.work-primary, .work-choice) { margin: 0; }
+/* Dedicated Tools & Connections workspace, header badge, and IDE switch cue. */
+.work-hub-btn {
+  position: relative;
+}
+.work-hub-badge {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  width: 8px;
+  height: 8px;
+  border-radius: var(--radius-pill);
+  background: var(--signal-ready-solid);
+  box-shadow: 0 0 0 2px var(--surface-abyss);
+  pointer-events: none;
+}
+.work-ide-hint {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  margin-bottom: var(--space-2);
+  border: var(--work-keyline);
+  border-radius: var(--radius);
+  background: var(--surface-deck);
+}
+.work-ide-hint > .work-sub {
+  flex: 1 1 160px;
+  min-width: 0;
+  margin: 0;
+}
+.work-ide-switch {
+  flex: none;
+  min-width: var(--work-hit);
+  min-height: var(--work-hit);
+  padding-inline: var(--space-3);
+  border-radius: var(--radius-pill);
+  background: var(--work-fill);
+  color: var(--work-on-fill);
+  font: var(--type-heading-14);
+}
+.work-hub {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  min-width: 0;
+}
+.work-hub-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+  padding: var(--space-1);
+  border: var(--work-keyline);
+  border-radius: var(--radius);
+  background: var(--work-track);
+}
+.work-hub-tab {
+  flex: 1 1 auto;
+  min-width: var(--work-hit);
+  min-height: var(--work-hit);
+  padding: 0 var(--space-2);
+  border-radius: calc(var(--radius) - var(--space-1));
+  color: var(--ink-mist);
+  font: var(--type-label-12);
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.work-hub-tab[aria-selected="true"] {
+  background: var(--surface-deck);
+  color: var(--ink-chalk);
+  box-shadow: var(--shadow-border);
+}
+.work-hub-panel {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  min-width: 0;
+}
+.work-hub-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  border: var(--work-keyline);
+  border-radius: var(--radius);
+  background: var(--work-panel);
+  min-width: 0;
+}
+.work-hub-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  min-width: 0;
+}
+.work-hub-card-head strong {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font: var(--type-heading-14);
+}
+.work-hub-url {
+  margin: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+.work-hub-card-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+.work-hub-card-actions > button {
+  flex: 1 1 auto;
+  min-width: var(--work-hit);
+  min-height: var(--work-hit);
+  margin-top: 0;
+  justify-content: center;
+  font: var(--type-heading-14);
+}
+.work-hub-form {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  border: var(--work-keyline);
+  border-radius: var(--radius);
+  background: var(--surface-deck);
+  min-width: 0;
+}
+.work-hub-form .work-entry {
+  min-height: var(--work-hit);
+}
+.work-hub-form .work-primary {
+  margin: var(--space-1) 0 0;
+}
+.work-hub-presets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+.work-hub-preset {
+  flex: 0 1 auto;
+  min-width: var(--work-hit);
+  min-height: var(--work-hit);
+  padding: 0 var(--space-3);
+  border: var(--work-keyline);
+  border-radius: var(--radius-pill);
+  background: var(--work-panel);
+  color: var(--ink-mist);
+  font: var(--type-label-13);
+  font-weight: 600;
+}
+.work-hub-preset[aria-pressed="true"] {
+  background: var(--work-fill);
+  color: var(--work-on-fill);
+  border-color: transparent;
+}
+.work-hub-summary {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+.work-hub-pill {
+  padding: var(--space-1) var(--space-2);
+  border: var(--work-keyline);
+  border-radius: var(--radius-pill);
+  background: var(--surface-deck);
+  color: var(--ink-mist);
+  font: var(--type-label-12);
+}
 /* The keyboard is up: the tabs, the hints, the dock and an empty page's mark
    fold away, the edges tighten, and the composer stays one row. While words
    are typed to this conversation, the line naming it folds too; any other

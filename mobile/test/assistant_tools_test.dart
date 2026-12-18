@@ -107,7 +107,7 @@ void main() {
     test('every row is whole: one wire name, a tier, its label in five languages, a schema, and no other tool named', () {
       final wires = [for (final spec in assistantTools) spec.wire];
       expect(wires.toSet(), hasLength(wires.length));
-      expect(wires, hasLength(28));
+      expect(wires, hasLength(30));
       expect(wires, isNot(contains('pc_work_status')));
       expect(wires, isNot(contains('pc_task_create')));
       for (final spec in assistantTools) {
@@ -214,9 +214,13 @@ void main() {
           'web_search',
         ]),
       );
-      for (final off in ['memory_save', 'mail_recent', 'reminder_create', 'pc_work_status', 'pc_task_create']) {
+      for (final off in ['memory_save', 'mail_recent', 'email_list', 'email_read', 'reminder_create', 'pc_work_status', 'pc_task_create']) {
         expect(granted, isNot(contains(off)));
       }
+      expect(
+        offered(const ToolSession(automation: true, imapConnected: true)),
+        containsAll(['email_list', 'email_read']),
+      );
       expect(
         offered(const ToolSession(automation: true, platform: TargetPlatform.iOS)),
         containsAll(['reminder_create', 'alert_schedule', 'shortcut_run', 'device_storage']),

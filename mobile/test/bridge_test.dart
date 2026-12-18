@@ -182,6 +182,9 @@ void main() {
     rig.post({'id': 10, 'method': 'DEVICE', 'path': 'requestPermissions', 'body': {'id': 'unknown'}});
     rig.post({'id': 11, 'method': 'DEVICE', 'path': 'requestPermissions', 'body': {'id': 123}});
     rig.post({'id': 12, 'method': 'DEVICE', 'path': 'requestPermissions', 'body': {'id': 'camera', 'extra': true}});
+    rig.post({'id': 13, 'method': 'DEVICE', 'path': 'pasteImage', 'body': <String, Object?>{}});
+    rig.post({'id': 14, 'method': 'DEVICE', 'path': 'pasteImage'});
+    rig.post({'id': 15, 'method': 'DEVICE', 'path': 'pasteImage', 'body': {'extra': true}});
     await settle();
 
     expect([for (final (action, body) in seen) [action, body]], [
@@ -189,6 +192,7 @@ void main() {
       [DeviceAction.openSettings, <String, dynamic>{}],
       [DeviceAction.requestPermissions, <String, dynamic>{}],
       [DeviceAction.requestPermissions, <String, dynamic>{'id': 'camera'}],
+      [DeviceAction.pasteImage, <String, dynamic>{}],
     ]);
     expect({for (final [id, status, _] in replies(rig.scripts)) id: status}, {
       1: 200,
@@ -203,6 +207,9 @@ void main() {
       10: 0,
       11: 0,
       12: 0,
+      13: 200,
+      14: 0,
+      15: 0,
     });
 
     rig.scripts.clear();

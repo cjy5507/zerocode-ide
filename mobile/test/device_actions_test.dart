@@ -987,4 +987,48 @@ void main() {
 
     await device.dispose();
   });
+
+  test('pasteImage returns 200 with valid JPEG base64 or 204 when clipboard has no valid image', () async {
+    const nativeChannel = MethodChannel('test/assistant_native_paste');
+    final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    final validJpeg = base64Encode(const [
+      0xFF,
+      0xD8,
+      0xFF,
+      0xE0,
+      0x00,
+      0x10,
+      0x4A,
+      0x46,
+      0x49,
+      0x46,
+      0x00,
+      0x01,
+      0xFF,
+      0xD9,
+    ]);
+    String? nextReply = validJpeg;
+    messenger.setMockMethodCallHandler(nativeChannel, (call) async {
+      if (call.method == 'pasteImage') return nextReply;
+      return null;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(nativeChannel, null));
+
+    final device = DeviceActions(native: const AssistantNative(nativeChannel));
+    final ok = await device.run(DeviceAction.pasteImage, {});
+    expect(ok.status, 200);
+    expect(ok.value, {'photo': validJpeg});
+
+    nextReply = null;
+    final empty = await device.run(DeviceAction.pasteImage, {});
+    expect(empty.status, 204);
+    expect(empty.value, isNull);
+
+    nextReply = 'not-a-valid-jpeg';
+    final invalid = await device.run(DeviceAction.pasteImage, {});
+    expect(invalid.status, 204);
+    expect(invalid.value, isNull);
+
+    await device.dispose();
+  });
 }

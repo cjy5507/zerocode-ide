@@ -3796,7 +3796,7 @@ export async function testPhonePage(browser, ok) {
         await editor.locator(".work-icon").first().click();
         const menu = await page.locator(".work-sheet .work-choice").allTextContents();
         ok("the composer opens phone features from a plus, and that menu holds phone features only",
-          plus === "M5 12h14M12 5v14" && menu.length === 8 && menu.includes("주가 차트") && !menu.some((item) => item.includes("진행 중인 작업")), JSON.stringify(menu));
+          plus === "M5 12h14M12 5v14" && menu.length === 9 && menu.includes("주가 차트") && menu.includes("복사한 이미지 붙여넣기") && !menu.some((item) => item.includes("진행 중인 작업")), JSON.stringify(menu));
         await page.locator(".work-sheet .work-icon").click();
         await editor.locator(".work-icon").nth(1).click();
         await page.locator(".work-sheet .work-primary").click();
@@ -5963,7 +5963,7 @@ export async function testPhonePage(browser, ok) {
                 tall: boxes.every((b) => b.width >= 44 && b.height >= 44),
               };
             });
-            if (fit.theme !== colorScheme || fit.wide > 320 || fit.screenWide > 0 || fit.count !== 7 ||
+            if (fit.theme !== colorScheme || fit.wide > 320 || fit.screenWide > 0 || fit.count !== 8 ||
                 !fit.inside || !fit.tall || phone.faults.length) {
               misfits.push({ locale, colorScheme, ...fit, faults: phone.faults });
             }
@@ -8325,6 +8325,290 @@ export async function testPhonePage(browser, ok) {
           afterAccessOpen === beforeAccess && afterOsTap.length === beforeAccess + 1 &&
           (await setAutomationCalls(sent)).length === 0 && !phone.faults.length,
           JSON.stringify({ beforeAccess, afterAccessOpen, afterOsTap, faults: phone.faults }));
+      } finally { await phone.close(); }
+    });
+
+    await scene(ok, "dedicated Tools & Connections hub, image paste, MCP/Email UI, IDE switch banner, and 5-locale 320px layout", async () => {
+      const endpoint = "/api/assistant";
+      const actions = async (sent, name) => (await sent()).filter((m) => m.path === endpoint && m.body?.action === name);
+      const deviceCalls = async (sent, path) => (await sent()).filter((m) => m.method === "DEVICE" && m.path === path);
+
+      // 1. Five-locale i18n coverage for all new keys.
+      {
+        const phone = await appPhone(browser, { bundle, viewport: { width: 320, height: 640 }, locale: "ko-KR" });
+        try {
+          const i18nOk = await phone.page.evaluate(() => {
+            const keys = [
+              "tool.name.email_list", "tool.name.email_read",
+              "assistant.pasteImage", "assistant.noClipboardImage",
+              "assistant.ideToolsNote", "assistant.switchToPhone",
+              "hub.title", "hub.sub", "hub.tabTools", "hub.tabMcp", "hub.tabEmail", "hub.tabApps",
+              "hub.mcpEmpty", "hub.mcpAdd", "hub.mcpName", "hub.mcpUrl", "hub.mcpAuth", "hub.mcpLanHttp",
+              "hub.mcpSave", "hub.mcpRefresh", "hub.mcpDelete", "hub.mcpToolsCount",
+              "hub.mcpErrInvalidUrl", "hub.mcpErrLanConsent", "hub.mcpErrAuthHttps", "hub.mcpErrConnect",
+              "hub.emailPresets", "hub.emailPresetCustom", "hub.emailAddress", "hub.emailPassword",
+              "hub.emailHost", "hub.emailPort", "hub.emailConnect", "hub.emailDisconnect", "hub.emailInbox",
+              "hub.emailConnectedNote", "hub.emailHint", "hub.emailErrInvalid", "hub.emailErrAuth",
+              "hub.emailErrConnect", "hub.emailEmpty", "hub.emailBack",
+            ];
+            const langs = ["ko", "en", "ja", "zh", "es"];
+            const missing = [];
+            for (const lang of langs) {
+              for (const k of keys) {
+                const v = self.PHONE_I18N.CATALOG[lang]?.[k];
+                if (typeof v !== "string" || !v.trim()) missing.push(`${lang}:${k}`);
+              }
+            }
+            return missing;
+          });
+          ok("all 5 locales define every new hub, email, MCP, pasteImage, and IDE switch translation",
+            i18nOk.length === 0, JSON.stringify(i18nOk));
+        } finally { await phone.close(); }
+      }
+
+      // 2. Composer paste, native pasteImage, IDE switch cue, and full Hub flows (MCP + IMAP + Tools + Apps).
+      const directAssistant = {
+        direct: true,
+        providers: [
+          { id: "ide:claude", name: "Claude" },
+          { id: "direct:claude", name: "Claude" },
+        ],
+        key: "hub-k1",
+        scope: "hub-s1",
+        agent: "direct:claude",
+        voice: null,
+        inCall: false,
+        hasCall: false,
+        automation: true,
+        mcpCount: 1,
+        imapEmail: "dev@example.com",
+        tools: [
+          {
+            group: "comms",
+            tools: [
+              mobileRow("comms", "email_list", 1, true, true, "tool.name.email_list"),
+              mobileRow("comms", "email_read", 1, true, true, "tool.name.email_read"),
+            ],
+          },
+        ],
+      };
+      const ideAssistant = {
+        direct: false,
+        pairedIde: true,
+        providers: [
+          { id: "ide:claude", name: "Claude" },
+          { id: "direct:claude", name: "Claude" },
+        ],
+        key: "hub-ide-1",
+        scope: "hub-ide-s1",
+        agent: "ide:claude",
+        voice: null,
+        inCall: false,
+        hasCall: false,
+      };
+      const phone = await appPhone(browser, { bundle, viewport: { width: 320, height: 640 }, locale: "ko-KR", colorScheme: "dark" });
+      const { page, answer, sent } = phone;
+      const sheet = page.locator("dialog.work-sheet[open]");
+      const editor = page.locator(".work-private .work-editor .work-entry");
+      try {
+        await answer("/api/status", 200, { name: "desk", appProtocol: 1 });
+        await answer("/api/panes", 200, {
+          ...instructList(NOW, [running(12)], { canAnswer: true }),
+          workVersion: 2,
+          mobileAccess: true,
+          assistant: ideAssistant,
+        });
+
+        // 2a. Paired IDE inline switch banner + 1-tap switch to direct:claude.
+        await page.locator('.work-nav button[data-tab="assistant"]').click();
+        await answer(endpoint, 200, { ...ideAssistant, page: quiet() });
+        const hintVisible = await page.locator("[data-ide-phone-hint]").isVisible();
+        const switchBtn = page.locator("[data-switch-phone]");
+        const switchSmall = await smallControls(page);
+        await switchBtn.click();
+        const selectCalls = await actions(sent, "select");
+        await answer(endpoint, 200, directAssistant);
+        await answer("/api/panes", 200, {
+          ...instructList(NOW, [running(12)], { canAnswer: true }),
+          workVersion: 2,
+          mobileAccess: true,
+          assistant: directAssistant,
+        });
+        ok("paired IDE shows inline switch banner and 1-tap [data-switch-phone] switches to direct:claude",
+          hintVisible && switchSmall.length === 0 &&
+          selectCalls.length === 1 && selectCalls[0].body.agent === "direct:claude" &&
+          (await page.locator("[data-ide-phone-hint]").isHidden()) &&
+          (await page.locator('[data-open-hub]').getAttribute("data-hub-active")) === "true",
+          JSON.stringify({ hintVisible, switchSmall, selectCalls }));
+
+        // 2b. Composer paste: plain text triggers zero DEVICE calls; synthetic PNG File attaches photo preview.
+        const beforeTextPaste = (await deviceCalls(sent, "pasteImage")).length;
+        await editor.evaluate((el) => {
+          const dt = new DataTransfer();
+          dt.setData("text/plain", "텍스트만 붙여넣기");
+          const ev = new ClipboardEvent("paste", { clipboardData: dt, bubbles: true, cancelable: true });
+          el.dispatchEvent(ev);
+        });
+        const afterTextPaste = (await deviceCalls(sent, "pasteImage")).length;
+
+        await editor.evaluate(async (el) => {
+          const c = document.createElement("canvas");
+          c.width = 40;
+          c.height = 20;
+          c.getContext("2d").fillRect(0, 0, 40, 20);
+          const blob = await new Promise((r) => c.toBlob(r, "image/png"));
+          const file = new File([blob], "clip.png", { type: "image/png" });
+          const dt = new DataTransfer();
+          dt.items.add(file);
+          const ev = new ClipboardEvent("paste", { clipboardData: dt, bubbles: true, cancelable: true });
+          el.dispatchEvent(ev);
+        });
+        await page.locator(".work-private .work-attachment img").waitFor({ state: "visible" });
+        const pastedSrc = await page.locator(".work-private .work-attachment img").getAttribute("src");
+        await page.locator(".work-private .work-attachment button").click();
+        ok("composer plain-text paste emits zero DEVICE calls and synthetic image ClipboardEvent attaches JPEG preview",
+          beforeTextPaste === afterTextPaste &&
+          typeof pastedSrc === "string" && pastedSrc.startsWith("data:image/jpeg;base64,") &&
+          (await page.locator(".work-private .work-attachment img").count()) === 0,
+          JSON.stringify({ beforeTextPaste, afterTextPaste, pastedSrc: pastedSrc?.slice(0, 32) }));
+
+        // 2c. Native clipboard image paste via + -> 복사한 이미지 붙여넣기 (204 then 200).
+        await page.locator(".work-private .work-editor .work-icon").first().click();
+        await sheet.locator(".work-choice").filter({ hasText: await said(page, "assistant.pasteImage") }).click();
+        await sheet.waitFor({ state: "detached" });
+        const pasteCalls1 = await deviceCalls(sent, "pasteImage");
+        await answer("pasteImage", 204, null);
+        const noClipText = (await page.locator('.work-private > p[role="status"]').innerText()).trim();
+
+        await page.locator(".work-private .work-editor .work-icon").first().click();
+        await sheet.locator(".work-choice").filter({ hasText: await said(page, "assistant.pasteImage") }).click();
+        await sheet.waitFor({ state: "detached" });
+        await answer("pasteImage", 200, { photo: "/9j/AAAA" });
+        const attachedNative = await page.locator(".work-private .work-attachment img").getAttribute("src");
+        await page.locator(".work-private .work-attachment button").click();
+        ok("native clipboard paste sends DEVICE pasteImage {}, handles 204 notice, and attaches JPEG on 200",
+          pasteCalls1.length === 1 && JSON.stringify(pasteCalls1[0].body) === "{}" &&
+          noClipText === await said(page, "assistant.noClipboardImage") &&
+          attachedNative === "data:image/jpeg;base64,/9j/AAAA",
+          JSON.stringify({ pasteCalls1, noClipText, attachedNative }));
+
+        // 2d. Open Tools & Connections hub from header [data-open-hub] with zero DEVICE calls on open.
+        const beforeHubOpen = (await deviceCalls(sent, "permissions")).length;
+        await page.locator("[data-open-hub]").click();
+        await sheet.locator('[data-hub="true"]').waitFor({ state: "visible" });
+        await sheet.locator("details.work-tool-list summary").click();
+        const toolsHtml = await sheet.innerText();
+        const afterHubOpen = (await deviceCalls(sent, "permissions")).length;
+        ok("opening hub from header shows active tools including email_list and email_read with zero automatic DEVICE calls",
+          afterHubOpen === beforeHubOpen &&
+          toolsHtml.includes(await said(page, "tool.name.email_list")) &&
+          toolsHtml.includes(await said(page, "tool.name.email_read")),
+          JSON.stringify({ beforeHubOpen, afterHubOpen }));
+
+        // 2e. MCP tab: mcpList -> mcpSave error (mcp-lan-consent) -> mcpSave success -> mcpToggle -> mcpRefresh -> mcpDelete.
+        await sheet.locator('[data-hub-tab="mcp"]').click();
+        await answer(endpoint, 200, { servers: [] });
+        const emptyMcpText = (await sheet.locator("[data-mcp-empty]").innerText()).trim();
+        await sheet.locator('[data-mcp-action="openAdd"]').click();
+        await sheet.locator('[data-mcp-field="name"]').fill("LAN Test");
+        await sheet.locator('[data-mcp-field="url"]').fill("http://192.0.2.10:8080/mcp");
+        await sheet.locator('[data-mcp-action="save"]').click();
+        await answer(endpoint, 400, { error: "mcp-lan-consent" });
+        const lanConsentErr = (await sheet.locator("[data-mcp-error]").innerText()).trim();
+
+        await sheet.locator('[data-mcp-field="name"]').fill("Example MCP");
+        await sheet.locator('[data-mcp-field="url"]').fill("https://mcp.example.com/mcp");
+        await sheet.locator('[data-mcp-action="save"]').click();
+        const savedSrv = {
+          id: "mcp-1",
+          name: "Example MCP",
+          url: "https://mcp.example.com/mcp",
+          enabled: true,
+          tools: ["search_docs", "fetch_note"],
+        };
+        await answer(endpoint, 200, { servers: [savedSrv] });
+        const countPill = (await sheet.locator('[data-mcp-server="mcp-1"] [data-mcp-count]').innerText()).trim();
+
+        await sheet.locator('[data-mcp-action="toggle"][data-mcp-id="mcp-1"]').click();
+        await answer(endpoint, 200, { servers: [{ ...savedSrv, enabled: false }] });
+        const toggledChecked = await sheet.locator('[data-mcp-action="toggle"][data-mcp-id="mcp-1"]').getAttribute("aria-checked");
+
+        await sheet.locator('[data-mcp-action="refresh"][data-mcp-id="mcp-1"]').click();
+        await answer(endpoint, 200, { servers: [{ ...savedSrv, enabled: false, tools: ["search_docs", "fetch_note", "run_query"] }] });
+        const refreshedCount = (await sheet.locator('[data-mcp-server="mcp-1"] [data-mcp-count]').innerText()).trim();
+
+        const mcpFit320 = await page.evaluate(() => {
+          const dialog = document.querySelector("dialog.work-sheet[open]");
+          return {
+            wide: document.scrollingElement.scrollWidth,
+            dialogOverflow: dialog.scrollWidth - dialog.clientWidth,
+          };
+        });
+        const mcpSmall = await smallControls(page);
+
+        await sheet.locator('[data-mcp-action="delete"][data-mcp-id="mcp-1"]').click();
+        await answer(endpoint, 200, { servers: [] });
+        const afterDeleteCount = await sheet.locator("[data-mcp-server]").count();
+        ok("MCP tab handles empty state, mcp-lan-consent, save, toggle, refresh, delete, and 320px fit cleanly",
+          emptyMcpText === await said(page, "hub.mcpEmpty") &&
+          lanConsentErr === await said(page, "hub.mcpErrLanConsent") &&
+          countPill === "도구 2개" &&
+          toggledChecked === "false" &&
+          refreshedCount === "도구 3개" &&
+          afterDeleteCount === 0 &&
+          mcpFit320.wide <= 320 && mcpFit320.dialogOverflow <= 0 && mcpSmall.length === 0,
+          JSON.stringify({ emptyMcpText, lanConsentErr, countPill, toggledChecked, refreshedCount, afterDeleteCount, mcpFit320, mcpSmall }));
+
+        // 2f. Email tab: imapStatus -> preset gmail -> imapConnect -> imapInbox -> imapRead -> addToDraft -> reopen -> imapDisconnect.
+        await sheet.locator('[data-hub-tab="email"]').click();
+        await answer(endpoint, 200, { connected: false });
+        await sheet.locator('[data-email-preset="gmail"]').click();
+        await sheet.locator('[data-email-field="address"]').fill("dev@example.com");
+        await sheet.locator('[data-email-field="password"]').fill("app-pass-fixture");
+        await sheet.locator('[data-email-action="connect"]').click();
+        await answer(endpoint, 200, { connected: true, email: "dev@example.com", host: "imap.gmail.com", port: 993 });
+        const connectedText = await sheet.locator("[data-email-connected]").innerText();
+
+        await sheet.locator('[data-email-action="inbox"]').click();
+        await answer(endpoint, 200, {
+          messages: [{ uid: "101", from: "alice@example.com", subject: "Weekly Update", date: "10:00" }],
+        });
+        await sheet.locator('[data-email-msg-id="101"]').click();
+        const readCalls = await actions(sent, "imapRead");
+        await answer(endpoint, 200, { text: "Project milestone completed." });
+        const previewBody = (await sheet.locator('[data-email-preview="text"]').innerText()).trim();
+
+        const sendsBeforeDraft = (await actions(sent, "send")).length;
+        await sheet.locator('[data-email-action="addToDraft"]').click();
+        await sheet.waitFor({ state: "detached" });
+        const draftValue = await editor.inputValue();
+        const sendsAfterDraft = (await actions(sent, "send")).length;
+
+        // Reopen from Settings [data-setting="connections-hub"] and disconnect email.
+        await page.locator('.work-nav button[data-tab="settings"]').click();
+        await page.locator('.work-setting[data-setting="connections-hub"]').click();
+        await sheet.locator('[data-hub="true"]').waitFor({ state: "visible" });
+        await sheet.locator('[data-hub-tab="email"]').click();
+        await answer(endpoint, 200, { connected: true, email: "dev@example.com", host: "imap.gmail.com", port: 993 });
+        await sheet.locator('[data-email-action="disconnect"]').click();
+        await answer(endpoint, 200, { connected: false });
+        const backToForm = await sheet.locator('[data-email-form="true"]').isVisible();
+        await sheet.locator('[data-hub-tab="apps"]').click();
+        await sheet.locator('[data-hub-action="pasteImage"]').click();
+        await answer("pasteImage", 204, null);
+        const hubNoClip = (await sheet.locator('[data-hub-apps-status="true"]').innerText()).trim();
+        await page.keyboard.press("Escape");
+        await page.clock.runFor(400);
+        await sheet.waitFor({ state: "detached" });
+
+        ok("Email tab connects via preset, reads inbox/message, inserts draft without auto-sending, opens from Settings, and disconnects",
+          connectedText.includes("dev@example.com") &&
+          readCalls.at(-1)?.body?.uid === "101" &&
+          previewBody === "Project milestone completed." &&
+          draftValue.includes("Weekly Update") && draftValue.includes("Project milestone completed.") &&
+          sendsBeforeDraft === sendsAfterDraft &&
+          backToForm && hubNoClip === await said(page, "assistant.noClipboardImage") && !phone.faults.length,
+          JSON.stringify({ connectedText, previewBody, draftValue, sendsBeforeDraft, sendsAfterDraft, backToForm, hubNoClip, faults: phone.faults }));
       } finally { await phone.close(); }
     });
   } finally {

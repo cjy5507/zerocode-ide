@@ -50,6 +50,7 @@ self.phoneWork = function phoneWork(context) {
     // A chat bubble with a plus: a new conversation, not the composer's actions.
     newChat: "M4 4h16q1 0 1 1v11q0 1-1 1H9l-5 4V5q0-1 1-1ZM12 7.5v6M9 10.5h6",
     history: "M3 12a9 9 0 1 0 3-6.7M3 4v4h4M12 7v5l3 2",
+    hub: "M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM17 14v6M14 17h6",
   };
   // A drag on a sheet follows the finger 1:1 and lets go past a quarter of
   // the sheet or a flick (emilkowalski/vaul); its curve and times are CSS's.
@@ -1363,6 +1364,13 @@ self.phoneWork = function phoneWork(context) {
       sub: t("device.osPermissionsSub"),
       run: () => assistant.openOsPermissions?.(),
     }) : null;
+    const hubRow = settingRow({
+      key: "connections-hub",
+      glyph: "hub",
+      label: t("hub.title"),
+      sub: t("hub.sub"),
+      run: () => assistant.openConnectionsHub?.("tools"),
+    });
     const pcRow = settingRow({
       key: pcInfo.key,
       glyph: "work",
@@ -1374,7 +1382,7 @@ self.phoneWork = function phoneWork(context) {
     });
     body.replaceChildren(
       settingSection("settings.sectionAi", accountsRow),
-      settingSection("settings.sectionAssistant", accessRow, ...(osPermRow ? [osPermRow] : [])),
+      settingSection("settings.sectionAssistant", accessRow, ...(osPermRow ? [osPermRow] : []), hubRow),
       settingSection("settings.sectionPc", pcRow),
     );
     body.scrollTop = y;

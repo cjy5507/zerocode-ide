@@ -7,6 +7,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:url_launcher/url_launcher.dart';
 
+import 'app_input.dart' show isValidJpegBase64;
 import 'device_actions.dart' show CalendarPermissionGate;
 import 'gmail_preview.dart';
 import 'native_google.dart';
@@ -182,6 +183,13 @@ class AssistantNative {
 
   Future<List<Map<String, Object>>?> searchContacts(String query) async =>
       validateContacts(await _call<Object?>('searchContacts', {'query': query}));
+
+  /// Reads an image from the system clipboard as a bounded JPEG base64 string,
+  /// or returns null when absent or invalid.
+  Future<String?> pasteImage() async {
+    final raw = await _call<Object?>('pasteImage');
+    return raw is String && isValidJpegBase64(raw) ? raw : null;
+  }
 }
 
 /// The phone's own services a tool reaches beside the page's actions.

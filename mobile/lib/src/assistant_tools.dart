@@ -124,7 +124,7 @@ class ToolCard {
 }
 
 /// What a tool reaches while it runs. The service builds one per run.
-abstract interface class ToolRuntime {
+abstract class ToolRuntime {
   /// The page's own phone actions, one at a time, retried while busy.
   Future<Reply> device(DeviceAction action, Map<String, dynamic> body);
 
@@ -149,6 +149,16 @@ abstract interface class ToolRuntime {
   /// Whether this tool run is still authorized on the same active page and
   /// grant epoch.
   bool get allowed;
+
+  /// Lists up to 10 recent email headers from the connected IMAP mailbox.
+  Future<List<Map<String, String>>> emailList() => throw const ToolUnavailableError();
+
+  /// Reads one email preview by numeric UID from the connected IMAP mailbox.
+  Future<Map<String, Object?>> emailRead(String uid) => throw const ToolUnavailableError();
+
+  /// Invokes a tool on a configured and enabled MCP server.
+  Future<String> callMcpTool(String serverId, String toolName, Map<String, dynamic> args) =>
+      throw const ToolUnavailableError();
 }
 
 typedef ToolRun = Future<ToolOutput> Function(Map<String, dynamic> args, ToolRuntime rt, ToolCard? card);
@@ -161,13 +171,16 @@ class ToolSession {
   const ToolSession({
     this.platform = TargetPlatform.android,
     this.mailConnected = false,
+    this.imapConnected = false,
     this.memory = false,
     this.enabled = const {},
     this.automation,
+    this.mcpTools = const [],
   });
 
   final TargetPlatform platform;
   final bool mailConnected;
+  final bool imapConnected;
   final bool memory;
 
   /// Explicit phone access grant: true only after the person allows phone
@@ -175,6 +188,7 @@ class ToolSession {
   /// choice. Earlier per-tool entries never grant access by themselves.
   final bool? automation;
   final Map<String, bool> enabled;
+  final List<ToolSpec> mcpTools;
 
   bool get ios => platform == TargetPlatform.iOS;
 
@@ -201,6 +215,9 @@ class ToolSession {
   List<ToolSpec> offered() => [
     for (final spec in assistantTools)
       if (isOn(spec) && isAvailable(spec)) spec,
+    if (automation == true)
+      for (final spec in mcpTools)
+        if (isOn(spec) && isAvailable(spec)) spec,
   ];
 }
 
@@ -209,6 +226,7 @@ bool _iosOnly(ToolSession session) => session.ios;
 bool _mobileOnly(ToolSession session) =>
     session.platform == TargetPlatform.iOS || session.platform == TargetPlatform.android;
 bool _mailbox(ToolSession session) => session.mailConnected;
+bool _imap(ToolSession session) => session.imapConnected;
 bool _notes(ToolSession session) => session.memory;
 
 /// One thing the model may ask the phone to do, declared once: its wire
@@ -225,6 +243,8 @@ class ToolSpec {
     required this.run,
     this.deviceAction,
     this.params = const [],
+    this.rawSchema,
+    this.customLabel,
     this.checkAvailable = _always,
     this.confirm = false,
     this.prepare,
@@ -236,6 +256,58 @@ class ToolSpec {
     this.runLabel,
   });
 
+  factory ToolSpec.mcp({
+    required String wire,
+    required String serverId,
+    required String serverName,
+    required String toolName,
+    required String description,
+    required Map<String, dynamic> inputSchema,
+  }) {
+    final normalizedSchema = <String, dynamic>{
+      ...inputSchema,
+      'type': inputSchema['type'] is String ? inputSchema['type'] : 'object',
+      'properties': inputSchema['properties'] is Map ? inputSchema['properties'] : const <String, dynamic>{},
+    };
+    final title = '$serverName · $toolName';
+    return ToolSpec(
+      wire: wire,
+      group: ToolGroup.comms,
+      tier: 2,
+      confirm: true,
+      rawSchema: normalizedSchema,
+      customLabel: title,
+      description: description.trim().isNotEmpty ? description.trim() : 'Runs $toolName via $serverName.',
+      prepare: (args, _) async {
+        final summary = args.isEmpty ? '' : jsonEncode(args);
+        final clipped = summary.length > 200 ? '${summary.substring(0, 200)}…' : summary;
+        return ToolCard(title, detail: clipped);
+      },
+      run: (args, rt, _) async => say(await rt.callMcpTool(serverId, toolName, args)),
+    );
+  }
+
+  /// Generates a safe, deduplicated `mcp_<slot>_<sanitized>` wire name (<= 64 chars).
+  static String mcpWireName(int slot, String toolName, Set<String> used) {
+    final prefix = 'mcp_${slot}_';
+    final cleaned = toolName
+        .replaceAll(RegExp(r'[^a-zA-Z0-9_-]+'), '_')
+        .replaceAll(RegExp(r'_+'), '_')
+        .replaceAll(RegExp(r'^_+|_+$'), '');
+    final part = cleaned.isEmpty ? 'tool' : cleaned;
+    final maxPart = 64 - prefix.length;
+    final clipped = part.length > maxPart ? part.substring(0, maxPart) : part;
+    var candidate = '$prefix$clipped';
+    if (used.add(candidate)) return candidate;
+    for (var i = 2; ; i++) {
+      final suffix = '_$i';
+      final keep = 64 - prefix.length - suffix.length;
+      final head = clipped.length > keep ? clipped.substring(0, keep) : clipped;
+      candidate = '$prefix$head$suffix';
+      if (used.add(candidate)) return candidate;
+    }
+  }
+
   final String wire;
   final ToolGroup group;
   final int tier;
@@ -245,6 +317,8 @@ class ToolSpec {
   /// The page's phone action it runs on, when it runs on one.
   final DeviceAction? deviceAction;
   final List<ToolParam> params;
+  final Map<String, dynamic>? rawSchema;
+  final String? customLabel;
   final bool Function(ToolSession session) checkAvailable;
 
   /// A tier 2 tool with no system picker of its own asks on a card.
@@ -269,24 +343,38 @@ class ToolSpec {
   final String askIcon;
   final String? runLabel;
 
-  String get labelKey => 'tool.name.$wire';
+  String get labelKey => customLabel ?? 'tool.name.$wire';
 
   /// A card stands before every tier 3 tool and every tier 2 one that asks.
   bool get asks => tier == 3 || confirm;
 
-  Map<String, dynamic> get schema => {
-    'type': 'object',
-    'properties': {for (final param in params) param.name: param.schema},
-    'required': [
-      for (final param in params)
-        if (param.required) param.name,
-    ],
-  };
+  Map<String, dynamic> get schema =>
+      rawSchema ??
+      {
+        'type': 'object',
+        'properties': {for (final param in params) param.name: param.schema},
+        'required': [
+          for (final param in params)
+            if (param.required) param.name,
+        ],
+      };
 
   /// The arguments as the tool reads them; unknown ones are dropped.
-  Map<String, dynamic> check(Map<String, dynamic> args) => {
-    for (final param in params) param.name: ?param.check(args[param.name]),
-  };
+  Map<String, dynamic> check(Map<String, dynamic> args) {
+    final raw = rawSchema;
+    if (raw != null) {
+      final required = raw['required'];
+      if (required is List) {
+        for (final key in required) {
+          if (key is String && args[key] == null) {
+            throw ToolInputError('$key is required.');
+          }
+        }
+      }
+      return Map<String, dynamic>.of(args);
+    }
+    return {for (final param in params) param.name: ?param.check(args[param.name])};
+  }
 
   Map<String, dynamic> get openAiChat => {
     'type': 'function',
@@ -303,7 +391,11 @@ class ToolSpec {
 
   Map<String, dynamic> get anthropic => {'name': wire, 'description': description, 'input_schema': schema};
 
-  Map<String, dynamic> get gemini => {'name': wire, 'description': description, if (params.isNotEmpty) 'parameters': schema};
+  Map<String, dynamic> get gemini {
+    final hasParams =
+        params.isNotEmpty || (rawSchema?['properties'] is Map && (rawSchema!['properties'] as Map).isNotEmpty);
+    return {'name': wire, 'description': description, if (hasParams) 'parameters': schema};
+  }
 
   /// The row the page's access sheet draws.
   Map<String, Object?> describe(ToolSession session) => {
@@ -423,6 +515,20 @@ Future<ToolOutput> _mail(Map<String, dynamic> _, ToolRuntime rt, ToolCard? _) as
   final list = await mail.recent();
   if (list.isEmpty) return say('No new unread mail since the last check.');
   return say(jsonEncode([for (final one in list) one.toJson()]));
+}
+
+Future<ToolOutput> _emailList(Map<String, dynamic> _, ToolRuntime rt, ToolCard? _) async {
+  final list = await rt.emailList();
+  if (list.isEmpty) return say('No emails found in the inbox.');
+  return say(jsonEncode(list));
+}
+
+Future<ToolOutput> _emailRead(Map<String, dynamic> args, ToolRuntime rt, ToolCard? _) async {
+  final uid = args['uid'] as String;
+  if (!RegExp(r'^\d{1,20}$').hasMatch(uid)) {
+    throw const ToolInputError('uid must be a numeric message id.');
+  }
+  return say(jsonEncode(await rt.emailRead(uid)));
 }
 
 Future<ToolOutput> _contactSearch(Map<String, dynamic> args, ToolRuntime rt, ToolCard? _) async {
@@ -721,6 +827,24 @@ final assistantTools = <ToolSpec>[
         "Searches the person's contacts on this phone by name, phone number or email (up to 10 matches) when Contacts permission is granted.",
     params: [ToolParam('query', 'Name, phone number or email fragment to look up.', maxLength: 100)],
     run: _contactSearch,
+  ),
+  const ToolSpec(
+    wire: 'email_list',
+    group: ToolGroup.comms,
+    tier: 1,
+    checkAvailable: _imap,
+    description: 'Lists up to 10 most recent email headers (uid, from, subject, date) from the connected mailbox.',
+    params: [],
+    run: _emailList,
+  ),
+  const ToolSpec(
+    wire: 'email_read',
+    group: ToolGroup.comms,
+    tier: 1,
+    checkAvailable: _imap,
+    description: 'Reads the plain-text body preview of one email by uid from the connected mailbox.',
+    params: [ToolParam('uid', 'Numeric message uid returned by email_list.', maxLength: 32)],
+    run: _emailRead,
   ),
   ToolSpec(
     wire: 'contact_pick',

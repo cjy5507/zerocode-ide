@@ -173,6 +173,7 @@ final class AssistantNative {
       let level = UIDevice.current.batteryLevel
       result(level < 0 ? -1 : Int((level * 100).rounded()))
     case "storageOverview": storageOverview(result: result)
+    case "pasteImage": pasteImage(result: result)
     case "takeAppInput":
       if #available(iOS 16.0, *) {
         result(StagedAppInputStore.shared.takeDictionary())
@@ -294,6 +295,46 @@ final class AssistantNative {
       x: top.view.bounds.midX, y: top.view.bounds.maxY, width: 0, height: 0)
     top.present(sheet, animated: true)
     result(true)
+  }
+
+  private func pasteImage(result: @escaping FlutterResult) {
+    DispatchQueue.main.async {
+      guard let image = UIPasteboard.general.image else {
+        return result(nil)
+      }
+      let pixelWidth = image.size.width * image.scale
+      let pixelHeight = image.size.height * image.scale
+      guard pixelWidth > 0, pixelHeight > 0 else {
+        return result(nil)
+      }
+      let longest = max(pixelWidth, pixelHeight)
+      let scaleRatio = longest > 1024 ? (1024.0 / longest) : 1.0
+      let targetSize = CGSize(
+        width: max(1, (pixelWidth * scaleRatio).rounded()),
+        height: max(1, (pixelHeight * scaleRatio).rounded()))
+      let format = UIGraphicsImageRendererFormat()
+      format.scale = 1.0
+      format.opaque = true
+      let renderer = UIGraphicsImageRenderer(size: targetSize, format: format)
+      let rendered = renderer.image { ctx in
+        UIColor.white.setFill()
+        ctx.fill(CGRect(origin: .zero, size: targetSize))
+        image.draw(in: CGRect(origin: .zero, size: targetSize))
+      }
+      guard var data = rendered.jpegData(compressionQuality: 0.82) else {
+        return result(nil)
+      }
+      if data.count > 2 * 1024 * 1024 {
+        guard let fallback = rendered.jpegData(compressionQuality: 0.6) else {
+          return result(nil)
+        }
+        data = fallback
+      }
+      if data.count > 2_621_440 {
+        return result(nil)
+      }
+      result(data.base64EncodedString())
+    }
   }
 
   /// App-volume capacity and this app's Caches size, read-only off the main

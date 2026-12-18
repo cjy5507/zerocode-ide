@@ -42,6 +42,7 @@ enum DeviceAction {
   permissions,
   requestPermissions,
   openSettings,
+  pasteImage,
 }
 
 typedef OnDevice = Future<Reply> Function(DeviceAction action, Map<String, dynamic> body);
@@ -174,6 +175,7 @@ class PhoneBridge {
         (action == DeviceAction.openLink && !_isOpenLinkBody(body)) ||
         (action == DeviceAction.permissions && !_isEmptyBody(body)) ||
         (action == DeviceAction.openSettings && !_isEmptyBody(body)) ||
+        (action == DeviceAction.pasteImage && !_isEmptyBody(body)) ||
         (action == DeviceAction.requestPermissions && !_isRequestPermissionsBody(body)) ||
         (body != null && !bodyFits((method, path), body, utf8.encode(jsonEncode(body)).length)) ||
         _inFlight.length >= maxInFlight) {

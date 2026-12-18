@@ -33,6 +33,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     photo: ["assistant.photo", "photo", addPhoto],
     camera: ["assistant.camera", "camera", addPhoto],
     location: ["assistant.location", "pin", addLocation],
+    pasteImage: ["assistant.pasteImage", "photo", pasteClipboardImage],
   };
   const actions = {
     listen: ["assistant.voice", "mic", dictate],
@@ -70,6 +71,8 @@ self.phoneAssistant = function phoneAssistant(context) {
   let talk;
   let optionsPill;
   let accessBanner;
+  let ideHint;
+  let hubBtn;
   let cursor = 0;
   let timer;
   let callTimer;
@@ -105,6 +108,8 @@ self.phoneAssistant = function phoneAssistant(context) {
   let syncSheetStorage = null;
   let osPermSeq = 0;
   let osPermRefresh = null;
+  let hubSeq = 0;
+  let hubDialog = null;
   let appSeq = 0;
   let appSheet = null;
   const MODEL_LIST_STATES = new Set(["idle", "live", "unavailable", "cached"]);
@@ -128,6 +133,15 @@ self.phoneAssistant = function phoneAssistant(context) {
     }
     return provider.name;
   };
+  function closeHubSheet() {
+    hubSeq++;
+    const dialog = hubDialog;
+    hubDialog = null;
+    if (dialog?.isConnected) {
+      dialog.close();
+      dialog.remove();
+    }
+  }
   function closePickerSheet() {
     pickerSeq++;
     const dialog = pickerDialog;
@@ -205,6 +219,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     generation++;
     storageSeq++;
     appSeq++;
+    hubSeq++;
     optionsSeq++;
     pickerSeq++;
     reading = false;
@@ -217,12 +232,13 @@ self.phoneAssistant = function phoneAssistant(context) {
     pause(true);
     closeOptionsSheet();
     closePickerSheet();
+    closeHubSheet();
     dismissToast?.();
     visible = false;
     storageNode = null;
     syncSheetStorage = null;
     appSheet = null;
-    root = log = sticky = note = caption = editor = send = mic = talk = callView = optionsPill = accessBanner = title = attachment = null;
+    root = log = sticky = note = caption = editor = send = mic = talk = callView = optionsPill = accessBanner = ideHint = hubBtn = title = attachment = null;
   }
 
   function clear() {
@@ -241,6 +257,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     storageNode = null;
     syncSheetStorage = null;
     appSheet = null;
+    hubDialog = null;
     optionsDialog = null;
     pickerDialog = null;
     waiting = false;
@@ -280,6 +297,7 @@ self.phoneAssistant = function phoneAssistant(context) {
       const appChanged = next.appPlatform !== binding?.appPlatform ||
         next.appAccess !== binding?.appAccess || next.gmail !== binding?.gmail ||
         next.direct !== binding?.direct;
+      const hubChanged = next.mcpCount !== binding?.mcpCount || next.imapEmail !== binding?.imapEmail;
       const hadStorage = canShowStorage();
       binding = next;
       const hasChosen = !!chosen();
@@ -302,6 +320,8 @@ self.phoneAssistant = function phoneAssistant(context) {
         paintAccess();
         if (!turns.length) draw();
       }
+      if (visible && (providersChanged || moved) && chosen()) paintIdeHint();
+      if (visible && hubChanged) updateHubBadge();
       if (moved && visible && ready()) void read();
     }
     if (visible) {
@@ -753,6 +773,20 @@ self.phoneAssistant = function phoneAssistant(context) {
     return node("h2", "work-subheading", title);
   }
 
+  function updateHubBadge() {
+    if (!hubBtn) return;
+    const active = (binding?.mcpCount ?? 0) > 0 || !!binding?.imapEmail;
+    hubBtn.dataset.hubActive = active ? "true" : "false";
+    let badge = hubBtn.querySelector(".work-hub-badge");
+    if (active && !badge) {
+      badge = node("span", "work-hub-badge");
+      badge.setAttribute("aria-hidden", "true");
+      hubBtn.append(badge);
+    } else if (!active && badge) {
+      badge.remove();
+    }
+  }
+
   function render() {
     root.replaceChildren();
     const agent = chosen();
@@ -785,12 +819,19 @@ self.phoneAssistant = function phoneAssistant(context) {
     header.append(heading());
     if (pick && !binding.direct) header.append(pick);
     header.append(...threading);
+    hubBtn = device ? button("work-icon work-hub-btn", t("hub.title"), () => openConnectionsHub("tools"), "hub", true) : null;
+    if (hubBtn) {
+      hubBtn.dataset.openHub = "true";
+      updateHubBadge();
+      header.append(hubBtn);
+    }
     if (agent || (!standalone && !binding?.direct)) {
       header.append(button("work-icon", t(controls[0]), controls[1], "settings", true));
     }
     root.append(header);
     accessBanner = node("div", "");
     accessBanner.hidden = true;
+    ideHint = null;
     callView = node("section", "work-call");
     callView.hidden = true;
     log = node("div", "work-log");
@@ -835,6 +876,27 @@ self.phoneAssistant = function phoneAssistant(context) {
       failure = "";
       paintInput();
     });
+    editor.addEventListener("paste", (event) => {
+      const file = findClipboardImageFile(event.clipboardData);
+      if (!file) return;
+      event.preventDefault();
+      if (photo) {
+        failure = "apps.photoExists";
+        paintInput();
+        return;
+      }
+      const start = generation;
+      const expectedKey = binding?.key;
+      void encodePastedImage(file).then((base64) => {
+        if (start !== generation || !visible || !editor || binding?.key !== expectedKey) return;
+        if (!base64) {
+          failure = "assistant.noPhoto";
+          paintInput();
+          return;
+        }
+        attach("photo", base64);
+      });
+    });
     send = button("work-send", t("assistant.send"), once(submit), "up", true);
     mic = button("work-icon", t("assistant.voice"), voice, "mic", true);
     // Live voice takes the send button's place while there is nothing to send.
@@ -847,17 +909,39 @@ self.phoneAssistant = function phoneAssistant(context) {
     const compose = node("div", "work-editor", options, editor);
     if (device) compose.append(mic, talk);
     compose.append(send);
+    ideHint = node("div", "work-ide-hint");
+    ideHint.dataset.idePhoneHint = "true";
+    ideHint.hidden = true;
     attachment = node("div", "work-line work-attachment");
     optionsPill = button("work-options", "", chooseOptions);
     // Put a phone account beside its model. One thumb reaches both, and
     // neither competes with the conversation name or history in the header.
     const modelRow = binding.direct ? node("div", "work-line work-models", pick, optionsPill) : optionsPill;
-    root.append(attachment, modelRow, compose);
+    root.append(ideHint, attachment, modelRow, compose);
     paintPhoto();
     paintCall();
     paintAccess();
+    paintIdeHint();
     draw();
     paintInput();
+  }
+
+  function paintIdeHint() {
+    if (!ideHint) return;
+    const directPhone = isPairedIde() ? (binding?.providers ?? []).find((p) => isDirectId(p.id)) : null;
+    if (!directPhone) {
+      ideHint.hidden = true;
+      ideHint.replaceChildren();
+      return;
+    }
+    ideHint.hidden = false;
+    const switchBtn = button("work-ide-switch", t("assistant.switchToPhone"), once(() => {
+      const target = (binding?.providers ?? []).find((p) => isDirectId(p.id));
+      if (target) void select(target.id);
+    }));
+    switchBtn.dataset.switchPhone = directPhone.id;
+    switchBtn.disabled = pending || !!binding?.inCall;
+    ideHint.replaceChildren(node("p", "work-sub", t("assistant.ideToolsNote")), switchBtn);
   }
 
   function paintAccess() {
@@ -1045,6 +1129,16 @@ self.phoneAssistant = function phoneAssistant(context) {
 
   function choice(name) {
     const [label, symbol] = actions[name];
+    if (name === "pasteImage") {
+      return button("work-choice", t(label), () => {
+        if (liveVoice) {
+          stopAudio();
+          paintInput();
+        }
+        dismiss();
+        void pasteClipboardImage();
+      }, symbol);
+    }
     return button("work-choice", t(label), () => use(name), symbol);
   }
 
@@ -1275,6 +1369,872 @@ self.phoneAssistant = function phoneAssistant(context) {
     if (typeof self.zeroideShow === "function") self.zeroideShow("assistant");
     else document.querySelector('.work-nav button[data-tab="assistant"]')?.click();
     return !!(visible && editor);
+  }
+
+  function insertDraftText(rawText) {
+    if (!binding || !chosen() || !ready()) {
+      return { ok: false, error: t("settings.assistantAccessPick") };
+    }
+    const added = normalizeForDraft(rawText);
+    if (!added) return { ok: false, error: t("apps.emptyResult") };
+    const existing = text.trim();
+    const merged = existing ? `${existing} ${added}` : added;
+    const problem = issue(merged, binding.maxTextBytes);
+    if (problem) return { ok: false, error: problem };
+    if (!visible || !editor) {
+      if (!openAssistantView()) return { ok: false, error: t("apps.routeAssistantFailed") };
+    }
+    if (!visible || !editor || !ready()) {
+      return { ok: false, error: t("apps.routeAssistantFailed") };
+    }
+    if (liveVoice || listening) stopAudio();
+    dismiss();
+    text = editor.value = merged;
+    failure = "";
+    paintInput();
+    editor.focus();
+    return { ok: true };
+  }
+
+  const EMAIL_PRESETS = Object.freeze([
+    { id: "gmail", label: "Gmail", host: "imap.gmail.com", port: 993 },
+    { id: "naver", label: "Naver", host: "imap.naver.com", port: 993 },
+    { id: "icloud", label: "iCloud", host: "imap.mail.me.com", port: 993 },
+    { id: "outlook", label: "Outlook", host: "outlook.office365.com", port: 993 },
+    { id: "daum", label: "Daum", host: "imap.daum.net", port: 993 },
+    { id: "custom", label: null, host: "", port: 993 },
+  ]);
+
+  function openConnectionsHub(initialTab = "tools") {
+    if (liveVoice) {
+      stopAudio();
+      paintInput();
+    }
+    closeHubSheet();
+    const seq = ++hubSeq;
+    const body = node("div", "work-hub");
+    body.dataset.hub = "true";
+    const sub = node("p", "work-sub", t("hub.sub"));
+    const tabBar = node("div", "work-hub-tabs");
+    tabBar.setAttribute("role", "tablist");
+    const panel = node("div", "work-hub-panel");
+    panel.setAttribute("role", "tabpanel");
+    body.append(sub, tabBar, panel);
+
+    let activeTab = ["tools", "mcp", "email", "apps"].includes(initialTab) ? initialTab : "tools";
+    let dialog = null;
+
+    let mcpLoaded = false;
+    let mcpLoading = false;
+    let mcpBusy = false;
+    let mcpServers = [];
+    let mcpFormOpen = false;
+    let mcpName = "";
+    let mcpUrl = "";
+    let mcpAuth = "";
+    let mcpAllowLan = false;
+    let mcpError = "";
+
+    let emailLoaded = false;
+    let emailLoading = false;
+    let emailBusy = false;
+    let emailView = "status";
+    let imapState = { connected: false, email: "", host: "", port: 993 };
+    let emailPreset = "gmail";
+    let emailAddress = "";
+    let emailPassword = "";
+    let emailHost = "";
+    let emailPort = "993";
+    let emailError = "";
+    let emailInbox = null;
+    let emailPreview = null;
+
+    let appsBusy = false;
+    let appsStatus = null;
+
+    const hubKey = () => binding?.key || "";
+    const isHubLive = () => !!(dialog && hubDialog === dialog && dialog.isConnected &&
+      dialog.open && !dialog.classList.contains("work-leaving") && body.isConnected);
+    const sameHub = (s) => s === seq && isHubLive();
+
+    const syncCounts = ({ mcpCount, imapEmail }) => {
+      if (!binding) return;
+      if (typeof mcpCount === "number") binding.mcpCount = mcpCount;
+      if (typeof imapEmail === "string") binding.imapEmail = imapEmail;
+      if (visible) updateHubBadge();
+    };
+
+    const mcpToolNames = (srv) => Array.isArray(srv?.tools)
+      ? srv.tools.map((one) => typeof one === "string" ? one : (one?.name || "")).filter(Boolean)
+      : [];
+
+    const mcpErrorMessage = (code) => {
+      if (code === "invalid-url" || code === "mcp-invalid-url") return t("hub.mcpErrInvalidUrl");
+      if (code === "lan-consent" || code === "mcp-lan-consent") return t("hub.mcpErrLanConsent");
+      if (code === "auth-https" || code === "mcp-auth-https") return t("hub.mcpErrAuthHttps");
+      return t("hub.mcpErrConnect");
+    };
+
+    const emailErrorMessage = (code) => {
+      if (code === "invalid" || code === "imap-invalid") return t("hub.emailErrInvalid");
+      if (code === "auth-failed" || code === "imap-auth-failed") return t("hub.emailErrAuth");
+      return t("hub.emailErrConnect");
+    };
+
+    const TABS = [
+      ["tools", "hub.tabTools"],
+      ["mcp", "hub.tabMcp"],
+      ["email", "hub.tabEmail"],
+      ["apps", "hub.tabApps"],
+    ];
+
+    function paintTabs() {
+      tabBar.replaceChildren(...TABS.map(([id, labelKey]) => {
+        const tabBtn = button("work-hub-tab", t(labelKey), () => {
+          if (activeTab === id) return;
+          activeTab = id;
+          renderHub();
+        });
+        tabBtn.setAttribute("role", "tab");
+        tabBtn.setAttribute("aria-selected", String(activeTab === id));
+        tabBtn.dataset.hubTab = id;
+        return tabBtn;
+      }));
+    }
+
+    async function loadMcp() {
+      if (mcpLoading) return;
+      mcpLoading = true;
+      mcpError = "";
+      renderPanel();
+      let res;
+      try {
+        res = await request(endpoint, { action: "mcpList", key: hubKey() });
+      } catch {
+        res = { status: 0, value: null };
+      }
+      if (!sameHub(seq)) return;
+      mcpLoading = false;
+      if (res.status === 200 && Array.isArray(res.value?.servers)) {
+        mcpLoaded = true;
+        mcpServers = res.value.servers;
+        syncCounts({ mcpCount: mcpServers.filter((s) => s.enabled !== false).length });
+      } else {
+        mcpLoaded = true;
+        mcpError = mcpErrorMessage(res.value?.error);
+      }
+      renderPanel();
+    }
+
+    async function saveMcp() {
+      if (mcpBusy) return;
+      const url = mcpUrl.trim();
+      const name = mcpName.trim();
+      const token = mcpAuth.trim();
+      if (!url) {
+        mcpError = t("hub.mcpErrInvalidUrl");
+        renderPanel();
+        return;
+      }
+      mcpBusy = true;
+      mcpError = "";
+      renderPanel();
+      let res;
+      try {
+        res = await request(endpoint, {
+          action: "mcpSave",
+          key: hubKey(),
+          name,
+          url,
+          allowLanHttp: mcpAllowLan,
+          ...(token ? { authToken: token } : {}),
+        });
+      } catch {
+        res = { status: 0, value: null };
+      }
+      if (!sameHub(seq)) return;
+      mcpBusy = false;
+      if (res.status === 200 && res.value) {
+        mcpLoaded = true;
+        if (Array.isArray(res.value.servers)) mcpServers = res.value.servers;
+        else if (res.value.server) mcpServers = [...mcpServers.filter((s) => s.id !== res.value.server.id), res.value.server];
+        mcpName = "";
+        mcpUrl = "";
+        mcpAuth = "";
+        mcpAllowLan = false;
+        mcpFormOpen = false;
+        mcpError = "";
+        syncCounts({ mcpCount: mcpServers.filter((s) => s.enabled !== false).length });
+      } else {
+        mcpError = mcpErrorMessage(res.value?.error);
+      }
+      renderPanel();
+    }
+
+    async function toggleMcp(srv) {
+      if (mcpBusy || !srv?.id) return;
+      const nextEnabled = srv.enabled === false;
+      mcpBusy = true;
+      mcpError = "";
+      renderPanel();
+      let res;
+      try {
+        res = await request(endpoint, { action: "mcpToggle", key: hubKey(), id: srv.id, enabled: nextEnabled });
+      } catch {
+        res = { status: 0, value: null };
+      }
+      if (!sameHub(seq)) return;
+      mcpBusy = false;
+      if (res.status === 200 && res.value) {
+        if (Array.isArray(res.value.servers)) mcpServers = res.value.servers;
+        else mcpServers = mcpServers.map((one) => one.id === srv.id ? { ...one, ...(res.value.server || {}), enabled: nextEnabled } : one);
+        syncCounts({ mcpCount: mcpServers.filter((s) => s.enabled !== false).length });
+      } else {
+        mcpError = mcpErrorMessage(res.value?.error);
+      }
+      renderPanel();
+    }
+
+    async function refreshMcp(srv) {
+      if (mcpBusy || !srv?.id) return;
+      mcpBusy = true;
+      mcpError = "";
+      renderPanel();
+      let res;
+      try {
+        res = await request(endpoint, { action: "mcpRefresh", key: hubKey(), id: srv.id });
+      } catch {
+        res = { status: 0, value: null };
+      }
+      if (!sameHub(seq)) return;
+      mcpBusy = false;
+      if (res.status === 200 && res.value) {
+        if (Array.isArray(res.value.servers)) mcpServers = res.value.servers;
+        else if (res.value.server) mcpServers = mcpServers.map((one) => one.id === srv.id ? res.value.server : one);
+        else if (Array.isArray(res.value.tools)) mcpServers = mcpServers.map((one) => one.id === srv.id ? { ...one, tools: res.value.tools } : one);
+        syncCounts({ mcpCount: mcpServers.filter((s) => s.enabled !== false).length });
+      } else {
+        mcpError = mcpErrorMessage(res.value?.error);
+      }
+      renderPanel();
+    }
+
+    async function deleteMcp(srv) {
+      if (mcpBusy || !srv?.id) return;
+      mcpBusy = true;
+      mcpError = "";
+      renderPanel();
+      let res;
+      try {
+        res = await request(endpoint, { action: "mcpDelete", key: hubKey(), id: srv.id });
+      } catch {
+        res = { status: 0, value: null };
+      }
+      if (!sameHub(seq)) return;
+      mcpBusy = false;
+      if (res.status === 200) {
+        if (Array.isArray(res.value?.servers)) mcpServers = res.value.servers;
+        else mcpServers = mcpServers.filter((one) => one.id !== srv.id);
+        syncCounts({ mcpCount: mcpServers.filter((s) => s.enabled !== false).length });
+      } else {
+        mcpError = mcpErrorMessage(res.value?.error);
+      }
+      renderPanel();
+    }
+
+    async function loadImapStatus() {
+      if (emailLoading) return;
+      emailLoading = true;
+      emailError = "";
+      renderPanel();
+      let res;
+      try {
+        res = await request(endpoint, { action: "imapStatus", key: hubKey() });
+      } catch {
+        res = { status: 0, value: null };
+      }
+      if (!sameHub(seq)) return;
+      emailLoading = false;
+      emailLoaded = true;
+      if (res.status === 200 && res.value) {
+        const connected = !!(res.value.connected ?? res.value.email);
+        imapState = connected
+          ? {
+              connected: true,
+              email: typeof res.value.email === "string" ? res.value.email : "",
+              host: typeof res.value.host === "string" ? res.value.host : "",
+              port: typeof res.value.port === "number" ? res.value.port : 993,
+            }
+          : { connected: false, email: "", host: "", port: 993 };
+        syncCounts({ imapEmail: imapState.connected ? imapState.email : "" });
+      } else {
+        emailError = emailErrorMessage(res.value?.error);
+      }
+      renderPanel();
+    }
+
+    async function connectImap() {
+      if (emailBusy) return;
+      const presetObj = EMAIL_PRESETS.find((p) => p.id === emailPreset) || EMAIL_PRESETS[0];
+      const addr = emailAddress.trim();
+      const host = emailPreset === "custom" ? emailHost.trim() : presetObj.host;
+      const port = emailPreset === "custom" ? (parseInt(emailPort, 10) || 993) : presetObj.port;
+      if (!addr || !emailPassword || !host) {
+        emailError = t("hub.emailErrInvalid");
+        renderPanel();
+        return;
+      }
+      emailBusy = true;
+      emailError = "";
+      renderPanel();
+      let res;
+      try {
+        res = await request(endpoint, {
+          action: "imapConnect",
+          key: hubKey(),
+          preset: emailPreset,
+          email: addr,
+          password: emailPassword,
+          host,
+          port,
+        });
+      } catch {
+        res = { status: 0, value: null };
+      }
+      if (!sameHub(seq)) return;
+      emailBusy = false;
+      if (res.status === 200) {
+        const connectedEmail = typeof res.value?.email === "string" && res.value.email ? res.value.email : addr;
+        const connectedHost = typeof res.value?.host === "string" && res.value.host ? res.value.host : host;
+        const connectedPort = typeof res.value?.port === "number" ? res.value.port : port;
+        imapState = { connected: true, email: connectedEmail, host: connectedHost, port: connectedPort };
+        emailPassword = "";
+        emailView = "status";
+        emailError = "";
+        syncCounts({ imapEmail: connectedEmail });
+      } else {
+        emailError = emailErrorMessage(res.value?.error);
+      }
+      renderPanel();
+    }
+
+    async function disconnectImap() {
+      if (emailBusy) return;
+      emailBusy = true;
+      emailError = "";
+      renderPanel();
+      let res;
+      try {
+        res = await request(endpoint, { action: "imapDisconnect", key: hubKey() });
+      } catch {
+        res = { status: 0, value: null };
+      }
+      if (!sameHub(seq)) return;
+      emailBusy = false;
+      if (res.status === 200) {
+        imapState = { connected: false, email: "", host: "", port: 993 };
+        emailView = "status";
+        emailInbox = null;
+        emailPreview = null;
+        emailError = "";
+        syncCounts({ imapEmail: "" });
+      } else {
+        emailError = emailErrorMessage(res.value?.error);
+      }
+      renderPanel();
+    }
+
+    async function loadImapInbox() {
+      if (emailBusy) return;
+      emailBusy = true;
+      emailError = "";
+      emailView = "inbox";
+      renderPanel();
+      let res;
+      try {
+        res = await request(endpoint, { action: "imapInbox", key: hubKey() });
+      } catch {
+        res = { status: 0, value: null };
+      }
+      if (!sameHub(seq)) return;
+      emailBusy = false;
+      if (res.status === 200 && Array.isArray(res.value?.messages)) {
+        emailInbox = res.value.messages
+          .filter((m) => m && typeof m === "object")
+          .map((m) => {
+            const msgId = typeof m.uid === "string" && m.uid ? m.uid : (typeof m.id === "string" ? m.id : "");
+            return {
+              id: msgId,
+              uid: msgId,
+              from: typeof m.from === "string" ? m.from : "",
+              subject: typeof m.subject === "string" ? m.subject : "",
+              date: typeof m.date === "string" ? m.date : "",
+            };
+          })
+          .filter((m) => m.id);
+      } else {
+        emailInbox = [];
+        emailError = emailErrorMessage(res.value?.error);
+      }
+      renderPanel();
+    }
+
+    async function readImapMessage(msg) {
+      const msgUid = msg?.uid || msg?.id;
+      if (emailBusy || !msgUid) return;
+      emailBusy = true;
+      emailError = "";
+      renderPanel();
+      let res;
+      try {
+        res = await request(endpoint, { action: "imapRead", key: hubKey(), uid: msgUid, id: msgUid });
+      } catch {
+        res = { status: 0, value: null };
+      }
+      if (!sameHub(seq)) return;
+      emailBusy = false;
+      if (res.status === 200 && typeof res.value?.text === "string") {
+        const bounded = truncateUtf8(res.value.text.replace(/\r\n?/g, "\n"), GMAIL_PREVIEW_BYTES);
+        emailPreview = {
+          text: bounded.text,
+          truncated: bounded.truncated || res.value.truncated === true,
+          meta: msg,
+        };
+        emailView = "read";
+      } else {
+        emailError = emailErrorMessage(res.value?.error);
+      }
+      renderPanel();
+    }
+
+    function renderToolsTab() {
+      const nodes = [];
+      if (binding?.direct && !isPairedIde()) {
+        const details = node("div");
+        const statusLine = node("p", "work-sub", policy());
+        statusLine.setAttribute("role", "status");
+        const toggle = button("work-choice", t("device.automation"), once(async () => {
+          if (!binding || toggle.disabled) return;
+          const on = !automated();
+          toggle.disabled = true;
+          toggle.setAttribute("aria-busy", "true");
+          const key = binding.key;
+          const answer = await request(endpoint, { action: "setAutomation", key, on });
+          if (!sameHub(seq)) return;
+          toggle.disabled = false;
+          toggle.removeAttribute("aria-busy");
+          const value = answer.value;
+          if (answer.status !== 200 || value?.key !== key || key !== binding.key ||
+              value.automation !== on || !Array.isArray(value.tools)) {
+            statusLine.textContent = t("device.changeFailed");
+            void refresh();
+            return;
+          }
+          applyAutomationState(value, on);
+          if (!canShowStorage()) clearStorage(true);
+          else storageSeq++;
+          syncSheetStorage?.();
+          appSheet?.sync({ moved: false, accessChanged: true, appChanged: true });
+          paintAccess();
+          if (!turns.length) draw();
+          paintInput();
+          renderPanel();
+        }));
+        toggle.dataset.hubAutomation = "true";
+        toggle.setAttribute("role", "switch");
+        toggle.setAttribute("aria-checked", String(automated()));
+        nodes.push(toggle, statusLine);
+
+        const activeBuiltin = toolRows().filter((r) => r.available && r.on).length;
+        const mcpCount = mcpLoaded
+          ? mcpServers.filter((s) => s.enabled !== false).length
+          : (binding?.mcpCount ?? 0);
+        const mcpToolsTotal = mcpLoaded
+          ? mcpServers.filter((s) => s.enabled !== false).reduce((sum, s) => sum + mcpToolNames(s).length, 0)
+          : (typeof binding?.mcpToolCount === "number" ? binding.mcpToolCount : 0);
+        const connectedMail = emailLoaded && imapState.connected ? imapState.email : (binding?.imapEmail || "");
+        const summaryRow = node("div", "work-hub-summary",
+          node("span", "work-hub-pill", `${t("hub.tabTools")}: ${activeBuiltin}`),
+          node("span", "work-hub-pill", mcpToolsTotal
+            ? `${t("hub.tabMcp")}: ${mcpCount} (${t("hub.mcpToolsCount", { count: mcpToolsTotal })})`
+            : `${t("hub.tabMcp")}: ${mcpCount}`),
+          ...(connectedMail ? [node("span", "work-hub-pill", `${t("hub.tabEmail")}: ${connectedMail}`)] : []),
+        );
+        nodes.push(summaryRow);
+
+        if (device) {
+          const osPermBtn = button("work-choice", node("span", "work-body", t("device.osPermissions"),
+            node("span", "work-sub", t("device.osPermissionsSub"))), () => openOsPermissions(), "settings");
+          osPermBtn.dataset.osPermissionsOpen = "1";
+          nodes.push(osPermBtn);
+        }
+        if (Array.isArray(binding.tools)) {
+          details.append(toolList());
+          nodes.push(details);
+        }
+      } else {
+        const paired = isPairedIde();
+        const noteText = paired
+          ? t("assistant.ideToolsNote")
+          : t(binding?.providers?.length ? "settings.assistantAccessPickPhone" : "settings.assistantAccessSignIn");
+        nodes.push(node("p", "work-sub", noteText));
+        if (paired) {
+          const directPhone = (binding?.providers ?? []).find((p) => isDirectId(p.id));
+          if (directPhone) {
+            const switchBtn = button("work-primary", t("assistant.switchToPhone"), once(() => {
+              dismiss();
+              void select(directPhone.id);
+            }));
+            switchBtn.dataset.switchPhone = directPhone.id;
+            nodes.push(switchBtn);
+          }
+        }
+        if (device) {
+          const osPermBtn = button("work-choice", node("span", "work-body", t("device.osPermissions"),
+            node("span", "work-sub", t("device.osPermissionsSub"))), () => openOsPermissions(), "settings");
+          osPermBtn.dataset.osPermissionsOpen = "1";
+          nodes.push(osPermBtn);
+        }
+      }
+      panel.replaceChildren(...nodes);
+    }
+
+    function renderMcpTab() {
+      if (!mcpLoaded && !mcpLoading) void loadMcp();
+      const nodes = [];
+      if (mcpLoading) nodes.push(node("p", "work-sub", t("apps.loading")));
+      if (mcpError) {
+        const err = node("p", "work-sub", mcpError);
+        err.setAttribute("role", "status");
+        err.dataset.error = "true";
+        err.dataset.mcpError = "true";
+        nodes.push(err);
+      }
+      if (mcpLoaded && !mcpServers.length && !mcpLoading) {
+        const emptyNote = node("p", "work-sub", t("hub.mcpEmpty"));
+        emptyNote.dataset.mcpEmpty = "true";
+        nodes.push(emptyNote);
+      }
+      for (const srv of mcpServers) {
+        const tools = mcpToolNames(srv);
+        const toolCount = typeof srv.toolCount === "number" ? srv.toolCount : tools.length;
+        const enabled = srv.enabled !== false;
+        const countPill = node("span", "work-tier", t("hub.mcpToolsCount", { count: toolCount }));
+        countPill.dataset.mcpCount = String(toolCount);
+        const head = node("div", "work-hub-card-head", node("strong", "", srv.name || srv.url || ""), countPill);
+        const urlEl = node("p", "work-sub work-hub-url", srv.url || "");
+        const toggleBtn = button("work-choice", t(enabled ? "work.on" : "work.off"),
+          () => void toggleMcp(srv));
+        toggleBtn.setAttribute("role", "switch");
+        toggleBtn.setAttribute("aria-checked", String(enabled));
+        toggleBtn.dataset.mcpAction = "toggle";
+        toggleBtn.dataset.mcpId = String(srv.id || "");
+        toggleBtn.disabled = mcpBusy;
+        const refreshBtn = button("work-choice", t("hub.mcpRefresh"), () => void refreshMcp(srv));
+        refreshBtn.dataset.mcpAction = "refresh";
+        refreshBtn.dataset.mcpId = String(srv.id || "");
+        refreshBtn.disabled = mcpBusy;
+        const deleteBtn = button("work-choice", t("hub.mcpDelete"), () => void deleteMcp(srv));
+        deleteBtn.dataset.mcpAction = "delete";
+        deleteBtn.dataset.mcpId = String(srv.id || "");
+        deleteBtn.disabled = mcpBusy;
+        const cardEl = node("section", "work-hub-card", head, urlEl, toggleBtn,
+          node("div", "work-hub-card-actions", refreshBtn, deleteBtn));
+        cardEl.dataset.mcpServer = String(srv.id || "");
+        if (tools.length) {
+          const summary = node("summary", "work-line", t("hub.mcpToolsCount", { count: toolCount }), icon("down"));
+          const details = node("details", "work-tool-list", summary,
+            ...tools.map((name) => node("div", "work-line work-tool-row", node("span", "work-body", name))));
+          cardEl.append(details);
+        }
+        nodes.push(cardEl);
+      }
+
+      const addBtn = button("work-choice", t("hub.mcpAdd"), () => {
+        mcpFormOpen = !mcpFormOpen;
+        mcpError = "";
+        renderPanel();
+      }, mcpFormOpen ? "close" : "plus");
+      addBtn.dataset.mcpAction = "openAdd";
+      addBtn.disabled = mcpBusy;
+      nodes.push(addBtn);
+
+      if (mcpFormOpen) {
+        const nameField = entry(t("hub.mcpName"), () => urlField.focus());
+        nameField.value = mcpName;
+        nameField.dataset.mcpField = "name";
+        nameField.disabled = mcpBusy;
+        nameField.addEventListener("input", () => { mcpName = nameField.value; });
+
+        const urlField = entry(t("hub.mcpUrl"), () => saveBtn.click());
+        urlField.type = "url";
+        urlField.value = mcpUrl;
+        urlField.dataset.mcpField = "url";
+        urlField.disabled = mcpBusy;
+        urlField.addEventListener("input", () => { mcpUrl = urlField.value; });
+
+        const authField = entry(t("hub.mcpAuth"), () => saveBtn.click());
+        authField.type = "password";
+        authField.value = mcpAuth;
+        authField.dataset.mcpField = "authToken";
+        authField.disabled = mcpBusy;
+        authField.addEventListener("input", () => { mcpAuth = authField.value; });
+
+        const lanSwitch = button("work-choice", t("hub.mcpLanHttp"), () => {
+          mcpAllowLan = !mcpAllowLan;
+          lanSwitch.setAttribute("aria-checked", String(mcpAllowLan));
+        });
+        lanSwitch.setAttribute("role", "switch");
+        lanSwitch.setAttribute("aria-checked", String(mcpAllowLan));
+        lanSwitch.dataset.mcpField = "allowLanHttp";
+        lanSwitch.disabled = mcpBusy;
+
+        const saveBtn = button("work-primary", t("hub.mcpSave"), once(() => void saveMcp()), "ok");
+        saveBtn.dataset.mcpAction = "save";
+        saveBtn.disabled = mcpBusy;
+
+        const form = node("div", "work-hub-form", nameField, urlField, authField, lanSwitch, saveBtn);
+        form.dataset.mcpForm = "true";
+        nodes.push(form);
+      }
+
+      panel.replaceChildren(...nodes);
+    }
+
+    function renderEmailTab() {
+      if (!emailLoaded && !emailLoading) void loadImapStatus();
+      const nodes = [];
+      if (emailLoading) nodes.push(node("p", "work-sub", t("apps.loading")));
+      if (emailError) {
+        const err = node("p", "work-sub", emailError);
+        err.setAttribute("role", "status");
+        err.dataset.error = "true";
+        err.dataset.emailError = "true";
+        nodes.push(err);
+      }
+
+      if (emailLoaded || !emailLoading) {
+        if (!imapState.connected) {
+          const presetsLabel = node("p", "work-group", t("hub.emailPresets"));
+          const presetsBox = node("div", "work-hub-presets", ...EMAIL_PRESETS.map((preset) => {
+            const chip = button("work-hub-preset", preset.label || t("hub.emailPresetCustom"), () => {
+              emailPreset = preset.id;
+              emailError = "";
+              renderPanel();
+            });
+            chip.dataset.emailPreset = preset.id;
+            chip.setAttribute("aria-pressed", String(emailPreset === preset.id));
+            chip.disabled = emailBusy;
+            return chip;
+          }));
+
+          const addrField = entry(t("hub.emailAddress"), () => passField.focus());
+          addrField.type = "email";
+          addrField.value = emailAddress;
+          addrField.dataset.emailField = "address";
+          addrField.disabled = emailBusy;
+          addrField.addEventListener("input", () => { emailAddress = addrField.value; });
+
+          const passField = entry(t("hub.emailPassword"), () => connectBtn.click());
+          passField.type = "password";
+          passField.value = emailPassword;
+          passField.dataset.emailField = "password";
+          passField.disabled = emailBusy;
+          passField.addEventListener("input", () => { emailPassword = passField.value; });
+
+          const formChildren = [addrField, passField];
+          if (emailPreset === "custom") {
+            const hostField = entry(t("hub.emailHost"), () => portField.focus());
+            hostField.value = emailHost;
+            hostField.dataset.emailField = "host";
+            hostField.disabled = emailBusy;
+            hostField.addEventListener("input", () => { emailHost = hostField.value; });
+
+            const portField = entry(t("hub.emailPort"), () => connectBtn.click());
+            portField.type = "number";
+            portField.value = emailPort;
+            portField.dataset.emailField = "port";
+            portField.disabled = emailBusy;
+            portField.addEventListener("input", () => { emailPort = portField.value; });
+            formChildren.push(hostField, portField);
+          }
+
+          const connectBtn = button("work-primary", t("hub.emailConnect"), once(() => void connectImap()), "ok");
+          connectBtn.dataset.emailAction = "connect";
+          connectBtn.disabled = emailBusy;
+          formChildren.push(connectBtn);
+
+          const form = node("div", "work-hub-form", ...formChildren);
+          form.dataset.emailForm = "true";
+          nodes.push(presetsLabel, presetsBox, node("p", "work-sub", t("hub.emailHint")), form);
+        } else if (emailView === "inbox") {
+          const backBtn = button("work-link", t("hub.emailBack"), () => {
+            emailView = "status";
+            emailError = "";
+            renderPanel();
+          }, "back");
+          backBtn.dataset.emailAction = "backStatus";
+          nodes.push(backBtn);
+
+          if (Array.isArray(emailInbox) && emailInbox.length) {
+            const list = node("div", "work-app-inbox");
+            list.dataset.emailInbox = "list";
+            for (const msg of emailInbox) {
+              const subject = msg.subject.trim() || t("apps.gmailNoSubject");
+              const meta = [msg.from.trim(), msg.date.trim()].filter(Boolean).join(" · ");
+              const row = button("work-choice work-app-mail", node("span", "", subject),
+                () => void readImapMessage(msg));
+              if (meta) row.append(node("span", "work-sub", meta));
+              row.dataset.emailMsgId = msg.id;
+              row.disabled = emailBusy;
+              list.append(row);
+            }
+            nodes.push(list);
+          } else if (!emailBusy) {
+            nodes.push(node("p", "work-sub", t("hub.emailEmpty")));
+          }
+          const disconnectBtn = button("work-choice", t("hub.emailDisconnect"), () => void disconnectImap(), "close");
+          disconnectBtn.dataset.emailAction = "disconnect";
+          disconnectBtn.disabled = emailBusy;
+          nodes.push(disconnectBtn);
+        } else if (emailView === "read" && emailPreview) {
+          const backBtn = button("work-link", t("hub.emailBack"), () => {
+            emailView = "inbox";
+            emailError = "";
+            renderPanel();
+          }, "back");
+          backBtn.dataset.emailAction = "backInbox";
+          const subject = emailPreview.meta?.subject?.trim() || t("apps.gmailNoSubject");
+          const metaLine = [emailPreview.meta?.from?.trim(), emailPreview.meta?.date?.trim()].filter(Boolean).join(" · ");
+          const card = node("section", "work-hub-card", node("strong", "", subject),
+            ...(metaLine ? [node("p", "work-sub", metaLine)] : []));
+          const pre = node("pre", "work-app-preview-text", emailPreview.text);
+          pre.dataset.emailPreview = "text";
+          const draftBtn = button("work-primary", t("apps.addToDraft"), () => {
+            const summaryText = [subject, metaLine, emailPreview.text].filter(Boolean).join(" — ");
+            const out = insertDraftText(summaryText);
+            if (!out.ok) {
+              emailError = out.error;
+              renderPanel();
+            }
+          }, "ok");
+          draftBtn.dataset.emailAction = "addToDraft";
+          nodes.push(backBtn, card, pre,
+            ...(emailPreview.truncated ? [node("p", "work-sub", t("apps.gmailTruncated"))] : []),
+            draftBtn);
+        } else {
+          const hostLine = imapState.host ? `${imapState.host}${imapState.port ? `:${imapState.port}` : ""}` : "";
+          const statusCard = node("section", "work-hub-card",
+            node("strong", "", imapState.email),
+            ...(hostLine ? [node("p", "work-sub", hostLine)] : []),
+            node("p", "work-sub", t("hub.emailConnectedNote")));
+          statusCard.dataset.emailConnected = "true";
+          const inboxBtn = button("work-primary", t("hub.emailInbox"), () => void loadImapInbox(), "next");
+          inboxBtn.dataset.emailAction = "inbox";
+          inboxBtn.disabled = emailBusy;
+          const disconnectBtn = button("work-choice", t("hub.emailDisconnect"), () => void disconnectImap(), "close");
+          disconnectBtn.dataset.emailAction = "disconnect";
+          disconnectBtn.disabled = emailBusy;
+          nodes.push(statusCard, inboxBtn, disconnectBtn);
+        }
+      }
+
+      panel.replaceChildren(...nodes);
+    }
+
+    function renderAppsTab() {
+      const nodes = [];
+      if (!device) {
+        nodes.push(empty(t("assistant.appOnly")));
+        panel.replaceChildren(...nodes);
+        return;
+      }
+      const pasteImgBtn = button("work-choice", t("assistant.pasteImage"), once(async () => {
+        if (appsBusy) return;
+        appsBusy = true;
+        appsStatus = null;
+        renderPanel();
+        await pasteClipboardImage((msg, isErr) => {
+          if (!sameHub(seq)) return;
+          appsStatus = { text: msg, error: isErr };
+        });
+        if (!sameHub(seq)) return;
+        appsBusy = false;
+        renderPanel();
+      }), "photo");
+      pasteImgBtn.dataset.hubAction = "pasteImage";
+      pasteImgBtn.disabled = appsBusy;
+      nodes.push(pasteImgBtn);
+
+      if (binding?.direct && binding?.automation === true && !isPairedIde()) {
+        const pasteTextBtn = button("work-choice", t("apps.pasteText"), once(async () => {
+          if (appsBusy) return;
+          appsBusy = true;
+          appsStatus = null;
+          renderPanel();
+          let res;
+          try {
+            res = await request(endpoint, { action: "pasteAppText", key: hubKey() });
+          } catch {
+            res = { status: 0, value: null };
+          }
+          if (!sameHub(seq)) return;
+          appsBusy = false;
+          if (res.status === 200 && typeof res.value?.text === "string" && res.value.text.trim()) {
+            const out = insertDraftText(res.value.text);
+            if (!out.ok) appsStatus = { text: out.error, error: true };
+            else return;
+          } else if (res.status === 204 || res.value?.empty === true || res.value?.text === "") {
+            appsStatus = { text: t("apps.emptyResult"), error: false };
+          } else {
+            appsStatus = { text: t("apps.error"), error: true };
+          }
+          renderPanel();
+        }), "edit");
+        pasteTextBtn.dataset.hubAction = "pasteText";
+        pasteTextBtn.disabled = appsBusy;
+        nodes.push(pasteTextBtn);
+      }
+
+      if (appPlatform()) {
+        const appsBtn = button("work-choice", t("apps.connect"), () => openAppSheet(), "work");
+        appsBtn.dataset.hubAction = "openApps";
+        appsBtn.disabled = appsBusy;
+        nodes.push(appsBtn);
+      }
+
+      if (appsStatus) {
+        const statusEl = node("p", "work-sub", appsStatus.text);
+        statusEl.setAttribute("role", "status");
+        statusEl.dataset.hubAppsStatus = "true";
+        if (appsStatus.error) statusEl.dataset.error = "true";
+        nodes.push(statusEl);
+      }
+      panel.replaceChildren(...nodes);
+    }
+
+    function renderPanel() {
+      if (!isHubLive() && dialog) return;
+      panel.dataset.hubPanel = activeTab;
+      if (activeTab === "mcp") renderMcpTab();
+      else if (activeTab === "email") renderEmailTab();
+      else if (activeTab === "apps") renderAppsTab();
+      else renderToolsTab();
+    }
+
+    function renderHub() {
+      paintTabs();
+      renderPanel();
+    }
+
+    renderHub();
+    sheet(t("hub.title"), body);
+    dialog = body.closest("dialog");
+    hubDialog = dialog;
+    dialog?.addEventListener("close", () => {
+      if (hubDialog === dialog) hubDialog = null;
+      if (seq === hubSeq) hubSeq++;
+    }, { once: true });
   }
 
   function importTextToDraft(rawText, expectedKey, expectedScope, expectedAgent, expectedPlatform) {
@@ -2569,6 +3529,8 @@ self.phoneAssistant = function phoneAssistant(context) {
     } else say(failure || (isPairedIde() && pcOffline ? "assistant.unavailable"
       : liveVoice ? "assistant.liveOn" : listening ? "assistant.listening" : pending ? "instruct.sending"
       : checking === "call" ? "call.starting" : ""));
+    const switchBtn = ideHint?.querySelector("[data-switch-phone]");
+    if (switchBtn) switchBtn.disabled = pending || !!binding?.inCall;
   }
 
   function submit() {
@@ -2965,6 +3927,121 @@ self.phoneAssistant = function phoneAssistant(context) {
     attachment.append(preview, button("work-link", t("assistant.removePhoto"), removePhoto, "close"));
   }
 
+  function findClipboardImageFile(clipboardData) {
+    if (!clipboardData) return null;
+    const items = clipboardData.items ? [...clipboardData.items] : [];
+    for (const item of items) {
+      if (item.type && item.type.startsWith("image/")) {
+        const file = item.getAsFile?.();
+        if (file) return file;
+      }
+    }
+    const files = clipboardData.files ? [...clipboardData.files] : [];
+    for (const file of files) {
+      if (file.type && file.type.startsWith("image/")) return file;
+    }
+    return null;
+  }
+
+  async function encodePastedImage(file) {
+    const url = URL.createObjectURL(file);
+    try {
+      const img = await new Promise((resolve, reject) => {
+        const el = new Image();
+        el.onload = () => resolve(el);
+        el.onerror = () => reject(new Error("image-decode-failed"));
+        el.src = url;
+      });
+      const w = img.naturalWidth || img.width;
+      const h = img.naturalHeight || img.height;
+      if (!w || !h) return "";
+      const maxEdge = 1024;
+      const scale = Math.max(w, h) > maxEdge ? maxEdge / Math.max(w, h) : 1;
+      const targetW = Math.max(1, Math.round(w * scale));
+      const targetH = Math.max(1, Math.round(h * scale));
+      const canvas = document.createElement("canvas");
+      canvas.width = targetW;
+      canvas.height = targetH;
+      const ctx = canvas.getContext("2d");
+      if (!ctx) return "";
+      ctx.drawImage(img, 0, 0, targetW, targetH);
+      const dataUrl = canvas.toDataURL("image/jpeg", 0.82);
+      const prefix = "data:image/jpeg;base64,";
+      if (!dataUrl.startsWith(prefix)) return "";
+      return dataUrl.slice(prefix.length);
+    } catch {
+      return "";
+    } finally {
+      URL.revokeObjectURL(url);
+    }
+  }
+
+  function attach(source, data) {
+    const clean = validPhotoData(data);
+    if (!clean) {
+      failure = "assistant.noPhoto";
+      paintInput();
+      return false;
+    }
+    if (photo) {
+      failure = "apps.photoExists";
+      paintInput();
+      return false;
+    }
+    if (liveVoice) stopAudio();
+    photo = { source, data: clean };
+    failure = "";
+    paintPhoto();
+    paintInput();
+    editor?.focus();
+    return true;
+  }
+
+  async function pasteClipboardImage(report = null) {
+    if (!device) return;
+    if (photo) {
+      failure = "apps.photoExists";
+      paintInput();
+      report?.(t("apps.photoExists"), true);
+      return;
+    }
+    const start = generation;
+    const expectedKey = binding?.key;
+    const { status, value } = await device("pasteImage", {});
+    if (start !== generation || (expectedKey !== undefined && binding?.key !== expectedKey)) return;
+    if (status === 204) {
+      failure = "assistant.noClipboardImage";
+      paintInput();
+      report?.(t("assistant.noClipboardImage"), true);
+      return;
+    }
+    if (status !== 200) {
+      failure = "assistant.noPhoto";
+      paintInput();
+      report?.(t("assistant.noPhoto"), true);
+      return;
+    }
+    const clean = validPhotoData(value?.photo);
+    if (!clean) {
+      failure = "assistant.noPhoto";
+      paintInput();
+      report?.(t("assistant.noPhoto"), true);
+      return;
+    }
+    if (!binding || !chosen() || !ready()) {
+      report?.(t("settings.assistantAccessPick"), true);
+      return;
+    }
+    if (!visible || !editor) {
+      if (!openAssistantView()) {
+        report?.(t("apps.routeAssistantFailed"), true);
+        return;
+      }
+    }
+    if (attach("photo", clean)) dismiss();
+    else if (failure) report?.(t(failure), true);
+  }
+
   async function addPhoto(source) {
     const start = generation;
     picking = true;
@@ -3222,6 +4299,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     canAccess: () => !!(device && chosen() && !isPairedIde()),
     openAccess: () => { if (device && chosen() && !isPairedIde()) access(); },
     openOsPermissions,
+    openConnectionsHub,
     onResume,
     isAutomated: () => automated(),
   };
