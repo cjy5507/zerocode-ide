@@ -546,6 +546,14 @@ fn known_ax_roles() -> impl Iterator<Item = &'static str> {
 /// broadening unknown roles.
 #[must_use]
 pub fn canonical_role(role: &str) -> String {
+    match resolve_role(role) {
+        Ok(ax_role) => ax_role.to_ascii_lowercase(),
+        Err(collapsed) => collapsed,
+    }
+}
+
+/// Keep unknown names as supplied on the wire; only the matcher folds case.
+pub(crate) fn resolve_role(role: &str) -> Result<&'static str, String> {
     let collapsed = role
         .split_whitespace()
         .collect::<Vec<_>>()
@@ -564,10 +572,10 @@ pub fn canonical_role(role: &str) -> String {
             || collapsed == spaced
             || dehyphenated == spaced
         {
-            return ax_lower;
+            return Ok(ax_role);
         }
     }
-    collapsed
+    Err(collapsed)
 }
 
 /// `AXZoomWindow` → "zoom the window", `AXScrollDownByPage` → "scroll down",

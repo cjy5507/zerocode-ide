@@ -25126,6 +25126,186 @@ pub(crate) mod computer_desktop_wait {
         }
     }
 
+    // Count events that reached the field, not requests to the helper. In
+    // particular a lost answer and a rejected guarded key count differently.
+    #[derive(Default, Debug)]
+    struct SearchReceiver {
+        clicks: u64,
+        edits: usize,
+        value: String,
+        guarded_enters: usize,
+        raw_enters: usize,
+    }
+
+    impl SearchReceiver {
+        fn check(&self, edits: usize, enters: usize) {
+            assert_eq!(self.clicks, 1, "field clicks: {self:?}");
+            assert_eq!(self.edits, edits, "{self:?}");
+            assert_eq!(self.guarded_enters, enters, "{self:?}");
+            assert_eq!(self.raw_enters, 0, "{self:?}");
+        }
+    }
+
+    fn search_receiver(case: &'static str) {
+        use crate::computer_use::{ComputerUseError, guard, input_policy, test_helper};
+        use serde_json::json;
+        use std::{cell::RefCell, rc::Rc};
+        let _hand = ONE_HAND
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard::lift();
+        let _policy = input_policy::enter(input_policy::InputPolicy::SharedDesktop);
+        let receiver = Rc::new(RefCell::new(SearchReceiver::default()));
+        let field = Rc::clone(&receiver);
+        let _helper = test_helper::stand(move |method, params| {
+            if let Some(reply) = preflight_helper_reply(method) {
+                return reply;
+            }
+            let mut field = field.borrow_mut();
+            let mut result = json!({"action": {"path": "accessibility", "targetWindowId": 41,
+                "delivery": "delivered_verified", "verification": {"state": "verified", "property": "focusedText"}}});
+            match method {
+                "click" => {
+                    assert_eq!(params["role"], "AXSearchField");
+                    assert_eq!(params["label"], "Search");
+                    assert!(params.get("elementIndex").is_none());
+                    field.clicks += params["clickCount"].as_u64().unwrap_or(1);
+                }
+                "typeText" => {
+                    assert_eq!(params["requestGuardedKeyProof"], true);
+                    field.edits += 1;
+                    if case == "composing" {
+                        field.value.push_str("한ㄱ");
+                        result["action"]["delivery"] = json!("delivered_unverified");
+                        result["action"]["verification"] =
+                            json!({"state":"unverified", "reason":"value_mismatch"});
+                    } else {
+                        field.value.push_str(params["text"].as_str().unwrap());
+                        result["guardedKeyProof"] = json!({
+                            "expectedValueSha256": "d".repeat(64), "windowId": 41, "elementIndex": 7,
+                            "elementSignature": "AXSearchField\u{1f}search field\u{1f}Search\u{1f}\u{1f}\u{1f}\u{1f}",
+                            "elementName": "Search", "elementContext": "Toolbar",
+                            "elementFrame": {"x":40,"y":50,"width":200,"height":28}
+                        });
+                    }
+                }
+                "pressKey" if params.get("expectedValueSha256").is_some() => {
+                    assert_eq!(params["expectedValueSha256"], "d".repeat(64));
+                    assert_eq!(params["elementIndex"], 7);
+                    assert_eq!(params["windowId"], 41);
+                    assert_eq!(params["key"], "Return");
+                    if case == "blur" {
+                        return Err(ComputerUseError::new("focus_changed", "no key sent"));
+                    }
+                    assert_eq!(field.value, "한글");
+                    field.guarded_enters += 1;
+                }
+                "pressKey" | "key" | "hotkey" => field.raw_enters += 1,
+                other => panic!("unexpected helper method {other}"),
+            }
+            Ok(result)
+        });
+        test_helper::set_guarded_key_delivery(case != "unsupported");
+        let count = if case == "double" { "2" } else { "1" };
+        let cmd = batch_of(&json!([
+            [
+                "click",
+                "--app",
+                "Fixture",
+                "--window-id",
+                "41",
+                "--role",
+                "search field",
+                "--label",
+                "Search",
+                "--click-count",
+                count
+            ],
+            [
+                "type-text",
+                "--app",
+                "Fixture",
+                "--window-id",
+                "41",
+                "--text",
+                "한글"
+            ],
+            [
+                "press-key",
+                "--app",
+                "Fixture",
+                "--window-id",
+                "41",
+                "--key",
+                "Return"
+            ]
+        ]));
+        let answer = run_batch(
+            &cmd,
+            |argv| {
+                let mut answer = answer_computer_command(argv);
+                if argv[0] == "click" {
+                    match case {
+                        "lost" => {
+                            answer.stdout.clear();
+                            answer.stderr.clear();
+                            answer.exit_code = 1;
+                        }
+                        "stop" => {
+                            guard::stop_with("fixture stop", || true);
+                        }
+                        _ => {}
+                    }
+                }
+                answer
+            },
+            || true,
+        );
+        guard::lift();
+        let body = envelope(&answer);
+        let field = receiver.borrow();
+        match case {
+            "lost" | "stop" => {
+                field.check(0, 0);
+                assert_eq!(body["result"]["ran"], usize::from(case == "stop"), "{body}");
+                if case == "lost" {
+                    assert_eq!(body["error"]["delivery"], "unverified");
+                    assert_eq!(body["error"]["next"], "observe_current_window_only");
+                } else {
+                    assert_eq!(body["error"]["code"], "stopped");
+                }
+            }
+            "composing" | "blur" | "unsupported" => {
+                field.check(1, 0);
+                assert_eq!(body["result"]["refusedAt"], 3, "{body}");
+                let reason = match case {
+                    "composing" => "value_mismatch",
+                    "blur" => "focus_changed",
+                    _ => "unsupported_capability",
+                };
+                assert!(body.to_string().contains(reason), "{body}");
+            }
+            _ => {
+                assert_eq!(body["result"]["ran"], 3, "{body}");
+                field.check(1, 1);
+                assert_eq!(field.value, "한글");
+            }
+        }
+    }
+
+    #[test]
+    fn search_receiver_counts_deliveries_even_when_the_answer_is_lost() {
+        for case in ["normal", "composing", "blur", "unsupported", "lost", "stop"] {
+            search_receiver(case);
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "field clicks:")]
+    fn search_receiver_detects_two_clicks_inside_one_call() {
+        search_receiver("double");
+    }
+
     #[test]
     fn batch_unverified_value_mismatch_before_return_halts_across_waits_and_allows_unrelated_or_verified()
      {

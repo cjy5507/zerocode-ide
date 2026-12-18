@@ -410,6 +410,7 @@ fn resolved_by(
 fn uses_desktop(command: &ComputerCommand) -> bool {
     command.method.takes_the_desk()
         || command.params["foreground"] == true
+        || command.params["drive"] == true
         || command.params["restoreWindow"] == true
 }
 
@@ -644,6 +645,17 @@ mod tests {
     }
 
     const SHORT: Duration = Duration::from_millis(20);
+
+    #[test]
+    fn human_drive_holds_the_same_desktop_as_foreground() {
+        let mut driven = command(
+            ComputerMethod::Click,
+            json!({"app":"Fixture","drive":true,"speed":"human"}),
+        );
+        assert!(names(&driven).contains(DESKTOP));
+        driven.params["drive"] = false.into();
+        assert!(!names(&driven).contains(DESKTOP));
+    }
 
     /// A press by the window's words reads and then presses, so it holds its
     /// app alone: another agent's keys into that app wait until it pressed,

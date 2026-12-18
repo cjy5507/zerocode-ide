@@ -926,6 +926,32 @@ fn pinned_click_preserves_drive_and_speed_for_ax_ocr_and_set_value_and_rejects_c
     .expect("drive mark click");
     assert_eq!(ax_pin.params["drive"], true);
     assert_eq!(ax_pin.params["speed"], "fast");
+    use zerocode_core::computer_use_protocol::execution::InputPolicy;
+    for flag in ["--foreground", "--drive"] {
+        let mut argv = vec!["click", "--mark", "1", "--look", &ax_look_id, flag];
+        if flag == "--drive" {
+            argv.extend(["--speed", "human"]);
+        }
+        let mut request = zerocode_core::computer_use::parse_command(
+            &argv.into_iter().map(String::from).collect::<Vec<_>>(),
+        )
+        .unwrap();
+        InputPolicy::SharedDesktop.prepare(&mut request).unwrap();
+        let pin = pinned_click_at(&request.params, FIXTURE_EPOCH).unwrap();
+        let sent = InputPolicy::SharedDesktop
+            .prepare_provider("click", Value::Object(pin.params))
+            .unwrap();
+        assert_eq!(sent[&flag[2..]], true, "{sent}");
+        assert_ne!(sent["background"], true, "{sent}");
+        if flag == "--drive" {
+            assert_eq!(sent["speed"], "human");
+        }
+        assert!(
+            InputPolicy::Background
+                .prepare_provider("click", sent)
+                .is_err()
+        );
+    }
     let ax_answer = click_answer(json!({}), &ax_pin);
     assert_eq!(ax_answer["mark"]["mark"], 1);
     assert!(

@@ -1,8 +1,7 @@
 //! What a step's act did, heard as the helper answered it (I-t123731-rc1):
 //! whether it went no further than its window, and which window that was
 //! when it acted — its number and its owner. The step's evidence is framed
-//! by it: the act that ran, not the step's words read again (a mark click
-//! asked `--foreground` goes to the background), nor the look after the act
+//! by it: the act that ran, not the step's words read again, nor the look after the act
 //! (which may land on another window of the app) — whether the step's
 //! answer reached the agent as words or as JSON.
 

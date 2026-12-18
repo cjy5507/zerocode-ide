@@ -170,7 +170,7 @@ fn stay_in_the_background(
 /// own: several agents work at once and the person is working too. A request stays
 /// in the background exactly as under the background policy, and is told when it
 /// cannot. Only a call that says so goes to the desktop: `--foreground`,
-/// `--restore-window`, or the press by words such a call turned into. The skill
+/// `--drive`, `--restore-window`, or the press by words such a call turned into. The skill
 /// tells an agent to say so only when the person asked for that work.
 fn prepare_shared(
     command: &mut ComputerCommand,
@@ -238,12 +238,11 @@ pub fn requested(params: &Map<String, Value>) -> bool {
 /// the policy every request is prepared under sends a step that names its
 /// app (or a pinned mark) to its window, and an app or a page it opens comes
 /// up behind — the two policies alike — while a step that takes the desk
-/// (`--foreground`, `--restore-window`) could run only under the shared one,
+/// (`--foreground`, `--drive`, `--restore-window`) could run only under the shared one,
 /// which sends it to the desktop. Where there is no background road, no step
 /// goes down it. The words are what a step's evidence goes by only when no
 /// act of the step was heard (`acted`): ZeroCode's own page pressed it, or
-/// it pressed nothing — what ran is read off the act itself, since the words
-/// may say `--foreground` of a mark click that went to the background.
+/// it pressed nothing.
 #[must_use]
 pub fn went_in_the_background(command: &ComputerCommand) -> bool {
     let mut prepared = command.clone();
@@ -255,8 +254,7 @@ pub fn went_in_the_background(command: &ComputerCommand) -> bool {
 /// What an act did, as the helper answered it (I-t123731-rc1): whether it
 /// went no further than one window, and that window as the helper found it
 /// when it acted. A step's evidence is framed by this — not by its words read
-/// again, which may say `--foreground` of a mark click the shared desktop
-/// sent to the background, nor by the look after the act, which may land on
+/// again, nor by the look after the act, which may land on
 /// another window of the app.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Acted {
@@ -783,13 +781,8 @@ mod tests {
         }
     }
 
-    /// Why a step's evidence goes by its act, not its words (I-t123731-rc1,
-    /// review t-128744 §1): under the shared desktop a mark's press is sent
-    /// without the `--foreground` its words carried — the mark gives the
-    /// press its app and its window, and nothing of the desk — so it goes to
-    /// the background. Contradictory CLI flags are refused by the parser.
     #[test]
-    fn a_press_may_go_to_the_background_whatever_its_words_say_of_the_desk() {
+    fn a_pinned_press_without_desktop_flags_stays_in_its_window() {
         let press = json!({
             "app": "pid:42",
             "windowId": 7,

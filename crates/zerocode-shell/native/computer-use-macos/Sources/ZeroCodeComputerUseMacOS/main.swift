@@ -480,6 +480,13 @@ struct Snapshot {
         return kept
     }
 
+    var incompleteTree: Bool { truncated || maxDepthReached || cutShort != nil }
+
+    func confirmsEmptyFocus(index: Int, requestedWindow: Int?, liveDocument: String?, value: String?, sameElement: Bool) -> Bool {
+        !incompleteTree && requestedWindow == Int(windowId) && document != nil && liveDocument == document
+            && focusedElementId == index && sameElement && value == ""
+    }
+
     /// The kept look with what was read just now, without walking the window.
     func standing(windowBounds bounds: CGRect, focusedElementId focused: Int?, elements live: [Int: ElementRecord]) -> Snapshot {
         var fresh = Snapshot(
@@ -1439,6 +1446,11 @@ final class Provider {
         if RequestContext.current.borrowed { action["borrowedDesktop"] = true }
         if params["background"]?.bool == true, let before { showPointerForKeys(params: params, look: before) }
         func settleDelivery(effectSeen: Bool) {
+            if action["focusAlreadyHeld"] as? Bool == true {
+                action["delivery"] = ActionDelivery.notDelivered.rawValue
+                action["retry"] = "unsafe"
+                return
+            }
             let verified = (action["verification"] as? [String: Any])?["state"] as? String == "verified"
             let name = action["actionName"] as? String
             let delivery = ActionDelivery.finished(
@@ -2557,6 +2569,27 @@ final class Provider {
         }
     }
 
+    // Only semantic queries force a fresh tree. An index, point, marked click
+    // or explicit cursor drive must still perform the requested action.
+    private func existingFieldFocus(_ record: ElementRecord, query: ElementQuery, params: [String: JSONValue], in snapshot: Snapshot) throws -> [String: Any]? {
+        guard query.role == record.role, let label = query.label, label == record.name,
+              params["windowId"] != nil, params["elementIndex"] == nil, params["ocrPin"] == nil,
+              params["drive"]?.bool != true, params["confirming"] == nil,
+              record.plainInput == "", snapshot.focusedElementId == record.index,
+              snapshot.document != nil, !snapshot.incompleteTree else { return nil }
+        try requireValueWindow(record, in: snapshot)
+        let document = stringAttribute(snapshot.axWindow, kAXDocumentAttribute as String)
+        let area = document == nil ? snapshot.order.lazy.compactMap({ snapshot.elements[$0] }).first(where: { $0.role == "AXWebArea" }) : nil
+        let current = WindowDocument.identity(document: document, webAreaURL: area.flatMap { stringAttribute($0.element, kAXURLAttribute as String) })
+        guard snapshot.confirmsEmptyFocus(index: record.index, requestedWindow: try optionalInteger(params, "windowId"),
+            liveDocument: current, value: rawStringAttribute(record.element, kAXValueAttribute as String),
+            sameElement: appFocusedElement(snapshot.app.pid).map { CFEqual($0, record.element) } == true)
+        else { return nil }
+        var answer = actionMetadata(path: "accessibility", verification: verifiedAction(property: "focused"))
+        answer["focusAlreadyHeld"] = true
+        return answer
+    }
+
     private func click(params: [String: JSONValue], snapshot: Snapshot) throws -> [String: Any] {
         let button = try mouseButton(params["mouseButton"]?.string)
         let count = try positiveInteger(params["clickCount"]?.number, defaultValue: 1, name: "clickCount")
@@ -2611,6 +2644,10 @@ final class Provider {
             // Pressing a field is asking for its focus, and a web view ignores events
             // sent to a window that is not key.
             let pressesAField = record.map { modifiers.isEmpty && count == 1 && button == .left && MarkPin.textEntryRoles.contains($0.role) } ?? false
+            if pressesAField, let record, let held = try existingFieldFocus(record, query: query, params: params, in: snapshot) {
+                try requireReachable(record, in: snapshot, at: requestedPoint)
+                return held
+            }
             var shownAtField: PointerArrival?
             if pressesAField, let record,
                let point = requestedPoint ?? center(record.visible ?? record.localFrame, in: snapshot.windowBounds) {
@@ -2687,6 +2724,7 @@ final class Provider {
             // A click into a field is where the typing goes: focus it, else
             // press it — never its confirm action, which is a Return.
             if plain, button == .left, MarkPin.textEntryRoles.contains(record.role) {
+                if let held = try existingFieldFocus(record, query: query, params: params, in: snapshot) { return held }
                 let context = RequestContext.current
                 let sentBefore = context.sent
                 try context.askThePersonIfFirst()
@@ -9677,9 +9715,10 @@ extension Provider {
             "coordinateSpace": "screen",
             "snapshotId": snapshot.id,
             "app": snapshot.app.name,
+            "appBundleId": jsonNullable(snapshot.app.bundleId),
             "window": namedWindow(snapshot),
             "matches": matches,
-            "truncated": seen > Self.findMatchLimit,
+            "truncated": seen > Self.findMatchLimit || snapshot.incompleteTree,
             "elementCount": snapshot.elements.count,
         ]
     }
