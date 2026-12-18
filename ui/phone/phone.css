@@ -1708,6 +1708,79 @@ body.work-mode:has(:is(.work-detail, .work-private, .work-settings)) .phone-mach
   white-space: nowrap;
 }
 .work-choice svg:first-child { color: var(--ink-chalk); }
+/* Native grouped model list for direct OpenAI accounts in the options sheet. */
+.work-options-section + .work-options-section { margin-top: var(--space-3); }
+.work-options-section > .work-group { margin-top: var(--space-1); }
+.work-model-status {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-2);
+}
+.work-model-status[data-state="loading"]::before {
+  content: "";
+  flex: none;
+  width: var(--space-3);
+  height: var(--space-3);
+  margin-top: var(--space-1);
+  border-radius: var(--radius-pill);
+  border: var(--focus-ring-offset) solid currentColor;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .work-model-status[data-state="loading"]::before {
+    border-top-color: transparent;
+    animation: var(--agent-working-spin);
+  }
+}
+.work-model-list {
+  margin: var(--space-2) 0 0;
+  padding: 0;
+  list-style: none;
+  border: var(--work-keyline);
+  border-radius: var(--radius);
+  background: var(--surface-deck);
+  overflow: hidden;
+}
+.work-model-list > li + li { border-top: var(--work-keyline); }
+.work-model-list .work-choice {
+  margin-top: 0;
+  min-height: var(--work-hit);
+  padding: var(--space-2) var(--space-3);
+  border-radius: 0;
+  background: transparent;
+  justify-content: space-between;
+  gap: var(--space-3);
+  font: var(--type-heading-14);
+  letter-spacing: normal;
+  transition: background-color var(--motion-fast) var(--ease-standard), transform 120ms ease-out;
+}
+.work-model-list .work-choice:active:not(:disabled) {
+  opacity: 1;
+  transform: none;
+  background: var(--work-track);
+}
+.work-model-list .work-choice[aria-pressed="true"] {
+  background: var(--work-track);
+}
+.work-model-id {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: normal;
+  color: var(--ink-chalk);
+}
+.work-model-list .work-choice > svg {
+  flex: none;
+  color: var(--ink-chalk);
+}
+.work-model-retry {
+  justify-content: center;
+  margin-top: var(--space-2);
+  border: var(--work-keyline);
+  background: var(--work-track);
+  color: var(--ink-chalk);
+  font: var(--type-heading-14);
+  letter-spacing: normal;
+}
 /* The keyboard is up: the tabs, the hints, the dock and an empty page's mark
    fold away, the edges tighten, and the composer stays one row. While words
    are typed to this conversation, the line naming it folds too; any other
