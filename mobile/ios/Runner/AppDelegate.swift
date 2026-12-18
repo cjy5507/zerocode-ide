@@ -165,6 +165,7 @@ final class AssistantNative {
   private var audioPlayer: AVAudioPlayer?
   private var audioPlayerResult: FlutterResult?
   private var audioPlayerDelegate: AudioPlayerDelegate?
+  private var cuBackgroundTask: UIBackgroundTaskIdentifier = .invalid
 
   func handle(_ method: String, _ args: [String: Any], result: @escaping FlutterResult) {
     switch method {
@@ -198,6 +199,48 @@ final class AssistantNative {
     case "playAudio": playAudio(args, result: result)
     case "stopAudio": stopAudio(result: result)
     case "showStatusBanner": showStatusBanner(args, result: result)
+    case "beginBackgroundTask":
+      let startTask = {
+        if self.cuBackgroundTask != .invalid {
+          let previous = self.cuBackgroundTask
+          self.cuBackgroundTask = .invalid
+          UIApplication.shared.endBackgroundTask(previous)
+        }
+        var taskId: UIBackgroundTaskIdentifier = .invalid
+        taskId = UIApplication.shared.beginBackgroundTask(withName: "zeroide.assistant.cu") { [weak self] in
+          DispatchQueue.main.async {
+            guard let self else { return }
+            let expiring = taskId != .invalid ? taskId : self.cuBackgroundTask
+            if expiring != .invalid {
+              if self.cuBackgroundTask == expiring {
+                self.cuBackgroundTask = .invalid
+              }
+              UIApplication.shared.endBackgroundTask(expiring)
+            }
+          }
+        }
+        self.cuBackgroundTask = taskId
+        result(true)
+      }
+      if Thread.isMainThread {
+        startTask()
+      } else {
+        DispatchQueue.main.async(execute: startTask)
+      }
+    case "endBackgroundTask":
+      let finishTask = {
+        if self.cuBackgroundTask != .invalid {
+          let active = self.cuBackgroundTask
+          self.cuBackgroundTask = .invalid
+          UIApplication.shared.endBackgroundTask(active)
+        }
+        result(true)
+      }
+      if Thread.isMainThread {
+        finishTask()
+      } else {
+        DispatchQueue.main.async(execute: finishTask)
+      }
     default: result(FlutterMethodNotImplemented)
     }
   }

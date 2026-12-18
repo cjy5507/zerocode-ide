@@ -252,6 +252,10 @@ pub(super) fn found(snapshot: &Snapshot, subject: &str) -> usize {
         .count()
 }
 
+pub(super) fn foreground_package(tree: &Value) -> Option<&str> {
+    package(EmulatorPlatform::Android, tree)
+}
+
 /// Android's synthetic root wraps the foreground window's AX roots. Require
 /// every root to name the same package, and reject contradictory descendants.
 /// AXUniqueId on iOS identifies an element, never an exported bundle id.

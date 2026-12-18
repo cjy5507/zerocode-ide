@@ -198,14 +198,28 @@ abstract class ToolRuntime {
     String? createFolder,
   }) => throw const ToolUnavailableError();
 
-  /// Lists approved mobile Computer-Use device targets and ready agent panes on the paired ZeroCode PC.
-  Future<String> phoneCuTargets() => throw const ToolUnavailableError();
+  /// Reads the current app and numbered interactive UI elements/text on this phone's screen.
+  Future<String> phoneScreenRead({String? filter, String? target}) =>
+      throw const ToolUnavailableError();
 
-  /// Drives apps on an approved phone through the paired ZeroCode PC's mobile Computer-Use driver.
-  Future<String> phoneCuRun({
-    required String instruction,
+  /// Opens an installed app directly on this phone for step-by-step inspection and control.
+  Future<String> phoneScreenLaunch({required String app, String? target}) =>
+      throw const ToolUnavailableError();
+
+  /// Performs one atomic (or batched) screen interaction directly on this phone.
+  Future<String> phoneScreenAct({
+    required String kind,
+    String? text,
+    String? mark,
+    String? look,
+    String? x,
+    String? y,
+    String? toX,
+    String? toY,
+    String? direction,
+    String? nth,
+    String? steps,
     String? target,
-    String? pane,
   }) => throw const ToolUnavailableError();
 
   /// Immediately stops active mobile Computer-Use screen control on the paired ZeroCode PC.
@@ -228,6 +242,7 @@ class ToolSession {
     this.automation,
     this.mcpTools = const [],
     this.pcAvailable = false,
+    this.phoneCuAvailable = false,
   });
 
   final TargetPlatform platform;
@@ -242,6 +257,7 @@ class ToolSession {
   final Map<String, bool> enabled;
   final List<ToolSpec> mcpTools;
   final bool pcAvailable;
+  final bool phoneCuAvailable;
 
   bool get ios => platform == TargetPlatform.iOS;
 
@@ -282,6 +298,7 @@ bool _mailbox(ToolSession session) => session.mailConnected;
 bool _imap(ToolSession session) => session.imapConnected;
 bool _notes(ToolSession session) => session.memory;
 bool _pc(ToolSession session) => session.pcAvailable;
+bool _phoneCu(ToolSession session) => session.phoneCuAvailable;
 
 /// One thing the model may ask the phone to do, declared once: its wire
 /// name, its section and tier, its words for the model and the person, its
@@ -1134,30 +1151,132 @@ String cleanSingleLineCuInstruction(String raw) {
   return cleaned.length <= 1000 ? cleaned : cleaned.substring(0, 1000).trimRight();
 }
 
-Future<ToolOutput> _phoneCuTargets(Map<String, dynamic> _, ToolRuntime rt, ToolCard? _) async =>
-    say(await rt.phoneCuTargets());
+const allowedPhoneScreenActKinds = {
+  'press',
+  'click',
+  'tap',
+  'type',
+  'scroll',
+  'swipe',
+  'home',
+  'enter',
+  'apps',
+  'batch',
+};
 
-Future<ToolCard> _phoneCuRunCard(Map<String, dynamic> args, ToolRuntime _) async {
-  final cleanInstruction = cleanSingleLineCuInstruction(args['instruction'] as String);
-  final target = (args['target'] as String?)?.trim();
-  final pane = (args['pane'] as String?)?.trim();
-  final parts = <String>[
-    (target != null && target.isNotEmpty) ? target : 'Approved phone',
-    if (pane != null && pane.isNotEmpty) pane,
-  ];
-  return ToolCard(parts.join(' · '), detail: cleanInstruction);
+/// Parses and validates a `phone_screen_act` `steps` JSON string (1 to 6 atomic
+/// action objects) for `kind: "batch"`.
+List<Map<String, dynamic>> parsePhoneCuBatchSteps(String? raw) {
+  if (raw == null || raw.trim().isEmpty) {
+    throw const ToolInputError('steps is required when kind is batch.');
+  }
+  final Object? decoded;
+  try {
+    decoded = jsonDecode(raw);
+  } on FormatException {
+    throw const ToolInputError('steps must be a valid JSON array of action objects.');
+  }
+  if (decoded is! List || decoded.isEmpty || decoded.length > 6) {
+    throw const ToolInputError('steps must be a JSON array of 1 to 6 action objects.');
+  }
+  final out = <Map<String, dynamic>>[];
+  for (var i = 0; i < decoded.length; i++) {
+    final item = decoded[i];
+    if (item is! Map) {
+      throw ToolInputError('steps[$i] must be a JSON object.');
+    }
+    final map = <String, dynamic>{
+      for (final entry in item.entries)
+        if (entry.key is String) entry.key as String: entry.value,
+    };
+    final rawAction = map['action'] ?? map['kind'];
+    if (rawAction is! String || rawAction.trim().isEmpty) {
+      throw ToolInputError('steps[$i] must include a non-empty "action" string.');
+    }
+    final cleanAction = rawAction.trim().toLowerCase();
+    if (cleanAction == 'home' || cleanAction == 'enter') {
+      map
+        ..remove('kind')
+        ..['action'] = 'button'
+        ..['name'] = cleanAction;
+    } else {
+      map['action'] = cleanAction;
+    }
+    out.add(map);
+  }
+  return out;
 }
 
-Future<ToolOutput> _phoneCuRun(Map<String, dynamic> args, ToolRuntime rt, ToolCard? _) async {
-  final cleanInstruction = cleanSingleLineCuInstruction(args['instruction'] as String);
-  return say(
-    await rt.phoneCuRun(
-      instruction: cleanInstruction,
-      target: args['target'] as String?,
-      pane: args['pane'] as String?,
-    ),
-  );
+Future<ToolOutput> _phoneScreenRead(Map<String, dynamic> args, ToolRuntime rt, ToolCard? _) async => say(
+  await rt.phoneScreenRead(
+    filter: args['filter'] as String?,
+    target: args['target'] as String?,
+  ),
+);
+
+Future<ToolCard> _phoneScreenLaunchCard(Map<String, dynamic> args, ToolRuntime _) async {
+  final app = (args['app'] as String).trim();
+  if (app.isEmpty) throw const ToolInputError('app is required.');
+  return ToolCard(app);
 }
+
+Future<ToolOutput> _phoneScreenLaunch(Map<String, dynamic> args, ToolRuntime rt, ToolCard? _) async => say(
+  await rt.phoneScreenLaunch(
+    app: args['app'] as String,
+    target: args['target'] as String?,
+  ),
+);
+
+Future<ToolCard> _phoneScreenActCard(Map<String, dynamic> args, ToolRuntime _) async {
+  final kind = (args['kind'] as String).trim().toLowerCase();
+  if (!allowedPhoneScreenActKinds.contains(kind)) {
+    throw const ToolInputError(
+      'kind must be one of: press, click, tap, type, scroll, swipe, home, enter, apps, or batch.',
+    );
+  }
+  if (kind == 'batch') {
+    final steps = parsePhoneCuBatchSteps(args['steps'] as String?);
+    final summary = <String>[
+      for (final step in steps)
+        [
+          step['action'] as String,
+          if (step['text'] is String && (step['text'] as String).trim().isNotEmpty)
+            (step['text'] as String).trim()
+          else if (step['name'] is String && (step['name'] as String).trim().isNotEmpty)
+            (step['name'] as String).trim(),
+        ].join(' '),
+    ].join(' → ');
+    return ToolCard('batch (${steps.length})', detail: summary);
+  }
+  final text = (args['text'] as String?)?.trim();
+  final direction = (args['direction'] as String?)?.trim().toLowerCase();
+  final mark = (args['mark'] as String?)?.trim();
+  final detail = (text != null && text.isNotEmpty)
+      ? text
+      : (direction != null && direction.isNotEmpty)
+      ? direction
+      : (mark != null && mark.isNotEmpty)
+      ? '#$mark'
+      : '';
+  return ToolCard(kind, detail: detail);
+}
+
+Future<ToolOutput> _phoneScreenAct(Map<String, dynamic> args, ToolRuntime rt, ToolCard? _) async => say(
+  await rt.phoneScreenAct(
+    kind: args['kind'] as String,
+    text: args['text'] as String?,
+    mark: args['mark'] as String?,
+    look: args['look'] as String?,
+    x: args['x'] as String?,
+    y: args['y'] as String?,
+    toX: args['to_x'] as String?,
+    toY: args['to_y'] as String?,
+    direction: args['direction'] as String?,
+    nth: args['nth'] as String?,
+    steps: args['steps'] as String?,
+    target: args['target'] as String?,
+  ),
+);
 
 Future<ToolOutput> _phoneCuStop(Map<String, dynamic> _, ToolRuntime rt, ToolCard? _) async =>
     say(await rt.phoneCuStop());
@@ -1762,50 +1881,81 @@ final assistantTools = <ToolSpec>[
     run: _startPcTask,
   ),
   const ToolSpec(
-    wire: 'phone_cu_targets',
+    wire: 'phone_screen_read',
     group: ToolGroup.comms,
     tier: 1,
-    checkAvailable: _pc,
+    checkAvailable: _phoneCu,
     description:
-        'Lists real mobile devices approved for direct screen control (Computer Use) on the paired ZeroCode PC and ready agent panes.',
-    params: [],
-    run: _phoneCuTargets,
+        "Reads the current app and numbered interactive UI elements/text on this phone's screen so you can decide the next step directly.",
+    params: [
+      ToolParam('filter', 'Optional text filter to narrow visible UI elements.', maxLength: 120, required: false),
+      ToolParam('target', 'Optional phone-... device id.', maxLength: 64, required: false),
+    ],
+    run: _phoneScreenRead,
   ),
   const ToolSpec(
-    wire: 'phone_cu_run',
+    wire: 'phone_screen_launch',
     group: ToolGroup.comms,
     tier: 2,
     confirm: true,
-    checkAvailable: _pc,
+    checkAvailable: _phoneCu,
     description:
-        "Directly operates other apps on this phone (tapping, typing, scrolling, reading screens like delivery or messaging apps) through the paired ZeroCode PC's approved mobile Computer-Use driver. Payment and order buttons remain blocked by ZeroCode's guard.",
+        'Opens an installed app directly on this phone so you (the mobile assistant) can inspect and operate it step-by-step. Payment and password screens stay blocked.',
     params: [
       ToolParam(
-        'instruction',
-        'Single-line instruction to perform directly inside apps on the phone (e.g. open Baemin, search chicken, sort by nearest and report top 3).',
-        maxLength: 1000,
+        'app',
+        'App display name (e.g. 배달의민족, Safari) or bundle ID (e.g. com.jawebs.baedal) to open on this phone.',
+        maxLength: 120,
       ),
-      ToolParam(
-        'target',
-        'Optional phone-... device id from phone_cu_targets.',
-        maxLength: 64,
-        required: false,
-      ),
-      ToolParam(
-        'pane',
-        'Optional resting PC pane id from phone_cu_targets.',
-        maxLength: 64,
-        required: false,
-      ),
+      ToolParam('target', 'Optional phone-... device id.', maxLength: 64, required: false),
     ],
-    prepare: _phoneCuRunCard,
-    run: _phoneCuRun,
+    prepare: _phoneScreenLaunchCard,
+    run: _phoneScreenLaunch,
+  ),
+  const ToolSpec(
+    wire: 'phone_screen_act',
+    group: ToolGroup.comms,
+    tier: 2,
+    confirm: true,
+    checkAvailable: _phoneCu,
+    description:
+        'Performs one atomic screen interaction (press, click, tap, type, scroll, swipe, home, enter, apps list, or batch) directly on this phone. Payment, order, and password screens are automatically blocked.',
+    params: [
+      ToolParam(
+        'kind',
+        'Action kind: press, click, tap, type, scroll, swipe, home, enter, apps, or batch.',
+        maxLength: 16,
+      ),
+      ToolParam(
+        'text',
+        'Button label for press, text to type for type, or app search query for apps.',
+        maxLength: 400,
+        required: false,
+      ),
+      ToolParam('mark', 'Numbered mark from phone_screen_read for click.', maxLength: 16, required: false),
+      ToolParam('look', 'Look ID from phone_screen_read for click.', maxLength: 64, required: false),
+      ToolParam('x', 'Normalized X coordinate 0.0..1.0 for tap/swipe start.', maxLength: 16, required: false),
+      ToolParam('y', 'Normalized Y coordinate 0.0..1.0 for tap/swipe start.', maxLength: 16, required: false),
+      ToolParam('to_x', 'Normalized end X 0.0..1.0 for swipe.', maxLength: 16, required: false),
+      ToolParam('to_y', 'Normalized end Y 0.0..1.0 for swipe.', maxLength: 16, required: false),
+      ToolParam('direction', 'Scroll direction: up, down, left, or right.', maxLength: 16, required: false),
+      ToolParam('nth', 'Optional 1-based match index for press.', maxLength: 8, required: false),
+      ToolParam(
+        'steps',
+        'JSON array of up to 6 atomic actions for batch (e.g. [{"action":"press","text":"검색"},{"action":"type","text":"치킨"},{"action":"button","name":"enter"}]).',
+        maxLength: 2400,
+        required: false,
+      ),
+      ToolParam('target', 'Optional phone-... device id.', maxLength: 64, required: false),
+    ],
+    prepare: _phoneScreenActCard,
+    run: _phoneScreenAct,
   ),
   const ToolSpec(
     wire: 'phone_cu_stop',
     group: ToolGroup.comms,
     tier: 1,
-    checkAvailable: _pc,
+    checkAvailable: _phoneCu,
     description: 'Immediately stops any active mobile Computer-Use screen control run on the paired ZeroCode PC.',
     params: [],
     run: _phoneCuStop,

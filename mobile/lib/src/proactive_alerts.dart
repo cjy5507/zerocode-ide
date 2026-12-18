@@ -268,6 +268,17 @@ class AssistantNative {
     final boundedBody = cleanBody.length <= 200 ? cleanBody : cleanBody.substring(0, 200);
     await _call<bool>('showStatusBanner', {'title': boundedTitle, 'body': boundedBody});
   }
+
+  /// Requests temporary background execution time while a direct phone screen
+  /// interaction brings another app to the foreground.
+  Future<void> beginBackgroundTask() async {
+    await _call<Object?>('beginBackgroundTask');
+  }
+
+  /// Ends any active temporary background execution task.
+  Future<void> endBackgroundTask() async {
+    await _call<Object?>('endBackgroundTask');
+  }
 }
 
 /// The phone's own services a tool reaches beside the page's actions.

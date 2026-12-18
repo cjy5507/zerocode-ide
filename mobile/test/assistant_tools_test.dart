@@ -107,9 +107,11 @@ void main() {
     test('every row is whole: one wire name, a tier, its label in five languages, a schema, and no other tool named', () {
       final wires = [for (final spec in assistantTools) spec.wire];
       expect(wires.toSet(), hasLength(wires.length));
-      expect(wires, hasLength(51));
+      expect(wires, hasLength(52));
       expect(wires, isNot(contains('pc_work_status')));
       expect(wires, isNot(contains('pc_task_create')));
+      expect(wires, isNot(contains('phone_cu_targets')));
+      expect(wires, isNot(contains('phone_cu_run')));
       for (final spec in assistantTools) {
         expect(spec.wire, matches(RegExp(r'^[a-z][a-z_]{2,63}$')));
         expect(const [1, 2, 3], contains(spec.tier), reason: spec.wire);

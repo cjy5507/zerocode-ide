@@ -291,6 +291,7 @@ void main() {
       ('POST', '/api/panes/answer'),
       ('POST', '/api/bots/approvals/resolve'),
       ('POST', '/api/cu/instruct'),
+      ('POST', '/api/cu/device'),
       ('POST', '/api/cu/stop'),
     });
   });

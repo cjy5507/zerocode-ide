@@ -1074,18 +1074,30 @@ typedef PcTaskStarter = Future<String> Function({
   String? createFolder,
 });
 
-/// Lists approved mobile Computer-Use targets and ready agent panes on the paired ZeroCode PC.
-typedef PcCuTargetsReader = Future<String> Function();
+/// Reads the current app and numbered interactive UI elements/text on this phone's screen.
+typedef PhoneScreenReader = Future<String> Function({String? filter, String? target});
 
-/// Runs one mobile Computer-Use instruction on an approved phone through the paired ZeroCode PC.
-typedef PcCuRunner = Future<String> Function({
-  required String instruction,
+/// Opens an installed app directly on this phone through the paired ZeroCode PC driver.
+typedef PhoneScreenLauncher = Future<String> Function({required String app, String? target});
+
+/// Performs one atomic (or batched) screen interaction directly on this phone.
+typedef PhoneScreenActor = Future<String> Function({
+  required String kind,
+  String? text,
+  String? mark,
+  String? look,
+  String? x,
+  String? y,
+  String? toX,
+  String? toY,
+  String? direction,
+  String? nth,
+  String? steps,
   String? target,
-  String? pane,
 });
 
 /// Immediately stops active mobile Computer-Use on the paired ZeroCode PC.
-typedef PcCuStopper = Future<String> Function();
+typedef PhoneCuStopper = Future<String> Function();
 
 /// The phone's own assistant, spoken to through the page's `/api/assistant`
 /// protocol exactly as the PC's is: `select`, `send` with a single-use key,
@@ -1110,6 +1122,7 @@ class DirectAssistantService extends ChangeNotifier {
     AssistantRoutineStore? routines,
     GmailSync? mail,
     PhoneServices? phone,
+    AssistantNative? native,
     SafeHttp? web,
     AppInputBridge? appInput,
     McpHttpClient? mcpClient,
@@ -1128,6 +1141,7 @@ class DirectAssistantService extends ChangeNotifier {
        _routines = routines ?? AssistantRoutineStore(store.vault),
        _mail = mail,
        _phone = phone ?? const SystemPhoneServices(),
+       _native = native,
        _web = web ?? SafeHttp(),
        _appInput = appInput ?? const AppInputBridge(),
        _mcpClient = mcpClient ?? McpHttpClient(),
@@ -1140,7 +1154,7 @@ class DirectAssistantService extends ChangeNotifier {
   }
 
   /// Model requests one sent message may lead to.
-  static const maxSteps = 8;
+  static const maxSteps = 16;
 
   /// The longest a read may wait for the next piece of a reply.
   static const maxWaitMs = 120;
@@ -1159,6 +1173,8 @@ class DirectAssistantService extends ChangeNotifier {
   final AssistantRoutineStore _routines;
   final GmailSync? _mail;
   final PhoneServices _phone;
+  final AssistantNative? _native;
+  AssistantNative? _nativeOverride;
   final SafeHttp _web;
   final AppInputBridge _appInput;
   final McpHttpClient _mcpClient;
@@ -1173,9 +1189,12 @@ class DirectAssistantService extends ChangeNotifier {
   PcDelegator? _pcDelegator;
   PcWorkspacesReader? _pcWorkspaces;
   PcTaskStarter? _pcTaskStarter;
-  PcCuTargetsReader? _pcCuTargets;
-  PcCuRunner? _pcCuRunner;
-  PcCuStopper? _pcCuStopper;
+  PhoneScreenReader? _phoneCuRead;
+  PhoneScreenLauncher? _phoneCuLaunch;
+  PhoneScreenActor? _phoneCuAct;
+  PhoneCuStopper? _phoneCuStopper;
+  bool _phoneCuTurnLease = false;
+  bool _phoneCuBgTaskActive = false;
   bool _voiceTurn = false;
   String _memorySummary = '';
   String _skillIndex = '';
@@ -1287,43 +1306,95 @@ class DirectAssistantService extends ChangeNotifier {
     return out;
   }
 
-  bool get _hasPcCapability =>
+  static bool _isPhoneCuActionTool(String wire) =>
+      wire == 'phone_screen_launch' || wire == 'phone_screen_act';
+
+  AssistantNative get _effectiveNative => _nativeOverride ?? _native ?? _phone.native;
+
+  /// Allows [AppController] to bind its injected native channel when present.
+  void setNativeOverride(AssistantNative? native) {
+    _nativeOverride = native;
+  }
+
+  void _ensurePhoneCuBackgroundTask() {
+    if (!_phoneCuBgTaskActive) {
+      _phoneCuBgTaskActive = true;
+      unawaited(_effectiveNative.beginBackgroundTask());
+    }
+  }
+
+  void _acquirePhoneCuTurnLease() {
+    _phoneCuTurnLease = true;
+    _ensurePhoneCuBackgroundTask();
+  }
+
+  void _releasePhoneCuTurnLease({bool forceEndBg = false}) {
+    final shouldEndBg = _phoneCuBgTaskActive || _phoneCuTurnLease || forceEndBg;
+    _phoneCuTurnLease = false;
+    _phoneCuBgTaskActive = false;
+    if (shouldEndBg) {
+      unawaited(_effectiveNative.endBackgroundTask());
+    }
+  }
+
+  bool get _hasPhoneCuDriver =>
+      _phoneCuRead != null ||
+      _phoneCuLaunch != null ||
+      _phoneCuAct != null ||
+      _phoneCuStopper != null;
+
+  bool get _hasPcTaskCapability =>
       _pcDelegator != null ||
       _pcWorkspaces != null ||
-      _pcTaskStarter != null ||
-      _pcCuTargets != null ||
-      _pcCuRunner != null ||
-      _pcCuStopper != null;
+      _pcTaskStarter != null;
+
+  bool get _hasPcCapability => _hasPhoneCuDriver || _hasPcTaskCapability;
 
   /// Wires or clears the paired PC agent delegator (`delegate_to_pc`).
   void setPcDelegator(PcDelegator? delegator) {
-    final had = _hasPcCapability;
+    final hadPc = _hasPcCapability;
+    final hadTask = _hasPcTaskCapability;
     _pcDelegator = delegator;
     if (delegator == null) {
       _sessionAllowedMcp.remove('delegate_to_pc');
     }
-    if (had != _hasPcCapability) {
+    if (hadPc != _hasPcCapability || hadTask != _hasPcTaskCapability) {
       notifyListeners();
     }
   }
 
   /// Wires or clears the paired PC workspace catalog and coding task starter (`pc_workspaces`, `start_pc_task`).
   void setPcTaskHandlers({PcWorkspacesReader? workspaces, PcTaskStarter? startTask}) {
-    final had = _hasPcCapability;
+    final hadPc = _hasPcCapability;
+    final hadTask = _hasPcTaskCapability;
     _pcWorkspaces = workspaces;
     _pcTaskStarter = startTask;
-    if (had != _hasPcCapability) {
+    if (hadPc != _hasPcCapability || hadTask != _hasPcTaskCapability) {
       notifyListeners();
     }
   }
 
-  /// Wires or clears the paired PC mobile Computer-Use handlers (`phone_cu_targets`, `phone_cu_run`, `phone_cu_stop`).
-  void setPcCuHandlers({PcCuTargetsReader? targets, PcCuRunner? run, PcCuStopper? stop}) {
-    final had = _hasPcCapability;
-    _pcCuTargets = targets;
-    _pcCuRunner = run;
-    _pcCuStopper = stop;
-    if (had != _hasPcCapability) {
+  /// Wires or clears the paired PC direct mobile-brain Computer-Use driver
+  /// (`phone_screen_read`, `phone_screen_launch`, `phone_screen_act`, `phone_cu_stop`).
+  void setPhoneCuDriver({
+    PhoneScreenReader? read,
+    PhoneScreenLauncher? launch,
+    PhoneScreenActor? act,
+    PhoneCuStopper? stop,
+  }) {
+    final hadPc = _hasPcCapability;
+    final hadCu = _hasPhoneCuDriver;
+    _phoneCuRead = read;
+    _phoneCuLaunch = launch;
+    _phoneCuAct = act;
+    _phoneCuStopper = stop;
+    if (!_hasPhoneCuDriver) {
+      _releasePhoneCuTurnLease();
+      _sessionAllowedMcp
+        ..remove('phone_screen_launch')
+        ..remove('phone_screen_act');
+    }
+    if (hadPc != _hasPcCapability || hadCu != _hasPhoneCuDriver) {
       notifyListeners();
     }
   }
@@ -1342,7 +1413,8 @@ class DirectAssistantService extends ChangeNotifier {
     enabled: _book.tools,
     automation: _book.automation,
     mcpTools: _mcpToolSpecs(),
-    pcAvailable: _hasPcCapability,
+    pcAvailable: _hasPcTaskCapability,
+    phoneCuAvailable: _hasPhoneCuDriver,
   );
 
   Future<void> load() async {
@@ -1479,6 +1551,7 @@ class DirectAssistantService extends ChangeNotifier {
     } else if (credential != null) {
       _listed.remove(roadOf(credential));
     }
+    _releasePhoneCuTurnLease();
     if (_agent == provider) select(null);
     if (credential != null) unawaited(flows.revoke(credential));
     notifyListeners();
@@ -1729,7 +1802,7 @@ class DirectAssistantService extends ChangeNotifier {
       'mcpCount': enabledMcpCount,
       'mcpToolCount': activeMcpToolCount,
       'imapEmail': _imapConfig?.email,
-      'pcAvailable': session.pcAvailable,
+      'pcAvailable': _phoneCuRead != null || _pcDelegator != null || _hasPcCapability,
     };
   }
 
@@ -1899,6 +1972,7 @@ class DirectAssistantService extends ChangeNotifier {
     _book.tools.clear();
     _invalidateAppAccess();
     if (!on) {
+      _releasePhoneCuTurnLease();
       _sessionAllowedMcp.clear();
       _picked = null;
       _clearStorage();
@@ -2000,7 +2074,7 @@ class DirectAssistantService extends ChangeNotifier {
       if (offered.containsAll(const {'contact_pick', 'phone_dial'}))
         'To phone someone, first call contact_pick so the person chooses the contact, then phone_dial with the number '
             'it returned; the person confirms on screen.',
-      if (session.pcAvailable) _phoneCuSystemHint,
+      if (session.phoneCuAvailable) _phoneCuSystemHint,
       if (_memorySummary.isNotEmpty)
         'Saved personal notes about the person (frozen at session start):\n$_memorySummary',
       if (_skillIndex.isNotEmpty)
@@ -2011,9 +2085,15 @@ class DirectAssistantService extends ChangeNotifier {
   }
 
   static const _phoneCuSystemHint =
-      'When the person asks to operate or look inside another app on the phone (such as delivery, shopping, or messaging apps), '
-      'you can call phone_cu_targets and phone_cu_run to drive the phone through the paired ZeroCode PC after confirmation, '
-      'and phone_cu_stop to stop it.';
+      'You can directly inspect and operate other apps on this phone yourself step-by-step using '
+      'phone_screen_launch, phone_screen_read, and phone_screen_act (and phone_cu_stop to stop). '
+      'Never delegate phone app control to PC IDE coding tabs. '
+      'Open apps by display name with phone_screen_launch, read the UI with phone_screen_read, '
+      'tap/type/scroll with phone_screen_act, never bypass payment/order/password guards, '
+      'and summarize the final result directly for the user. '
+      'phone_screen_launch and phone_screen_act already return the updated compact screen digest and look, '
+      'so do NOT call phone_screen_read redundantly after them, and combine predictable steps '
+      '(like tap search -> type query -> press enter) into a single kind: "batch" call for maximum speed.';
 
   static const _storageSystemHint =
       'When asked about phone storage, caches, or junk, call device_storage even if earlier messages said access was off; '
@@ -2045,6 +2125,7 @@ class DirectAssistantService extends ChangeNotifier {
           frozen.contains('contact_pick') ||
           frozen.contains('device_storage') ||
           frozen.contains('app_open') ||
+          frozen.contains('phone_screen_launch') ||
           frozen.contains('phone_cu_run');
       return staleToolHint
           ? '$frozen Phone access is currently off on this phone; no phone tools are available in this request.'
@@ -2055,8 +2136,8 @@ class DirectAssistantService extends ChangeNotifier {
     if (offersStorage && !frozen.contains('device_storage')) {
       hints.add(_storageSystemHint);
     }
-    final offersPhoneCu = offered.any((spec) => spec.wire == 'phone_cu_run');
-    if (offersPhoneCu && !frozen.contains('phone_cu_run')) {
+    final offersPhoneCu = offered.any((spec) => spec.wire == 'phone_screen_launch');
+    if (offersPhoneCu && !frozen.contains('phone_screen_launch')) {
       hints.add(_phoneCuSystemHint);
     }
     final offersAppOpen = offered.any((spec) => spec.wire == 'app_open');
@@ -2707,6 +2788,7 @@ class DirectAssistantService extends ChangeNotifier {
   void _stopRun() {
     _run++;
     _voiceTurn = false;
+    _releasePhoneCuTurnLease();
     _clearStorage();
     _invalidateAppAccess();
     _abort?.cancel();
@@ -2757,6 +2839,7 @@ class DirectAssistantService extends ChangeNotifier {
     // A new message passes over a card still waiting: the model hears it
     // was not confirmed.
     if (_pending != null) _closeTools(cancelled);
+    _releasePhoneCuTurnLease();
     _clearStorage();
     _invalidateAppAccess();
     _key = _token();
@@ -2824,7 +2907,10 @@ class DirectAssistantService extends ChangeNotifier {
             'kind': 'clarify',
             'options': pending.card.data! as List<String>,
           },
-          if (pending.spec.wire.startsWith('mcp_') || pending.spec.wire == 'delegate_to_pc') 'allowAlways': true,
+          if (pending.spec.wire.startsWith('mcp_') ||
+              pending.spec.wire == 'delegate_to_pc' ||
+              _isPhoneCuActionTool(pending.spec.wire))
+            'allowAlways': true,
         },
     });
   }
@@ -2865,10 +2951,18 @@ class DirectAssistantService extends ChangeNotifier {
       }());
       return _ok(null);
     }
-    if (confirm &&
-        (pending.spec.wire.startsWith('mcp_') || pending.spec.wire == 'delegate_to_pc') &&
-        body['mode'] == 'always') {
-      _sessionAllowedMcp.add(pending.spec.wire);
+    if (confirm) {
+      if (_isPhoneCuActionTool(pending.spec.wire)) {
+        _acquirePhoneCuTurnLease();
+        if (body['mode'] == 'always') {
+          _sessionAllowedMcp
+            ..add('phone_screen_launch')
+            ..add('phone_screen_act');
+        }
+      } else if ((pending.spec.wire.startsWith('mcp_') || pending.spec.wire == 'delegate_to_pc') &&
+          body['mode'] == 'always') {
+        _sessionAllowedMcp.add(pending.spec.wire);
+      }
     }
     // One use: a second press, or a replay of this one, finds nothing.
     _pending = null;
@@ -2970,6 +3064,7 @@ class DirectAssistantService extends ChangeNotifier {
     final provider = _agent;
     if (provider == null || run != _run) return;
     if (_steps++ >= maxSteps) {
+      _releasePhoneCuTurnLease();
       _voiceTurn = false;
       _status = 'idle';
       _bump();
@@ -2995,6 +3090,7 @@ class DirectAssistantService extends ChangeNotifier {
       };
       if (_live.trim().isNotEmpty) _log.add({'role': 'assistant', 'text': _live.trim(), 'at': _now});
       _live = '';
+      _releasePhoneCuTurnLease();
       _voiceTurn = false;
       _status = 'failed';
       _bump();
@@ -3013,6 +3109,7 @@ class DirectAssistantService extends ChangeNotifier {
     _results = [];
     if (_queue.isEmpty || !reply.runTools) {
       _closeTools('Not run: the reply was cut short.');
+      _releasePhoneCuTurnLease();
       _voiceTurn = false;
       _status = 'idle';
       _bump();
@@ -3055,14 +3152,16 @@ class DirectAssistantService extends ChangeNotifier {
       String? refusal;
       try {
         (spec, args) = _check(call);
-        final allowAlwaysMcp =
-            (spec.wire.startsWith('mcp_') || spec.wire == 'delegate_to_pc') &&
-            _sessionAllowedMcp.contains(spec.wire);
+        final skipConfirmation =
+            ((spec.wire.startsWith('mcp_') || spec.wire == 'delegate_to_pc') &&
+                _sessionAllowedMcp.contains(spec.wire)) ||
+            (_isPhoneCuActionTool(spec.wire) &&
+                (_phoneCuTurnLease || _sessionAllowedMcp.contains(spec.wire)));
         if (spec.wire == 'clarify') {
           _tool = spec.wire;
           _bump();
           card = await spec.prepare?.call(args, _Runtime(this, run));
-        } else if (spec.asks && !allowAlwaysMcp) {
+        } else if (spec.asks && !skipConfirmation) {
           _tool = spec.wire;
           _bump();
           card = await spec.prepare?.call(args, _Runtime(this, run)) ?? ToolCard(spec.wire);
@@ -3106,6 +3205,9 @@ class DirectAssistantService extends ChangeNotifier {
     final session = tools;
     if (!session.isOn(spec) || !session.isAvailable(spec)) {
       return ToolResult(call, ToolAuthorizationError(spec.wire).message, error: true);
+    }
+    if (_isPhoneCuActionTool(spec.wire)) {
+      _ensurePhoneCuBackgroundTask();
     }
     final storageEpoch = _storageEpoch;
     _tool = spec.wire;
@@ -3488,36 +3590,73 @@ class _Runtime implements ToolRuntime {
   }
 
   @override
-  Future<String> phoneCuTargets() async {
+  Future<String> phoneScreenRead({String? filter, String? target}) async {
     if (!allowed) throw const ToolUnavailableError();
-    final reader = _service._pcCuTargets;
+    final reader = _service._phoneCuRead;
     if (reader == null) {
       throw const ToolUnavailableError('Paired PC mobile Computer Use is currently unavailable.');
     }
-    return reader();
+    return reader(filter: filter, target: target);
   }
 
   @override
-  Future<String> phoneCuRun({
-    required String instruction,
-    String? target,
-    String? pane,
-  }) async {
+  Future<String> phoneScreenLaunch({required String app, String? target}) async {
     if (!allowed) throw const ToolUnavailableError();
-    final runner = _service._pcCuRunner;
-    if (runner == null) {
+    final launcher = _service._phoneCuLaunch;
+    if (launcher == null) {
       throw const ToolUnavailableError('Paired PC mobile Computer Use is currently unavailable.');
     }
-    return runner(instruction: instruction, target: target, pane: pane);
+    return launcher(app: app, target: target);
+  }
+
+  @override
+  Future<String> phoneScreenAct({
+    required String kind,
+    String? text,
+    String? mark,
+    String? look,
+    String? x,
+    String? y,
+    String? toX,
+    String? toY,
+    String? direction,
+    String? nth,
+    String? steps,
+    String? target,
+  }) async {
+    if (!allowed) throw const ToolUnavailableError();
+    final actor = _service._phoneCuAct;
+    if (actor == null) {
+      throw const ToolUnavailableError('Paired PC mobile Computer Use is currently unavailable.');
+    }
+    return actor(
+      kind: kind,
+      text: text,
+      mark: mark,
+      look: look,
+      x: x,
+      y: y,
+      toX: toX,
+      toY: toY,
+      direction: direction,
+      nth: nth,
+      steps: steps,
+      target: target,
+    );
   }
 
   @override
   Future<String> phoneCuStop() async {
     if (!allowed) throw const ToolUnavailableError();
-    final stopper = _service._pcCuStopper;
+    final stopper = _service._phoneCuStopper;
     if (stopper == null) {
+      _service._releasePhoneCuTurnLease(forceEndBg: true);
       throw const ToolUnavailableError('Paired PC mobile Computer Use is currently unavailable.');
     }
-    return stopper();
+    try {
+      return await stopper();
+    } finally {
+      _service._releasePhoneCuTurnLease(forceEndBg: true);
+    }
   }
 }

@@ -9096,11 +9096,13 @@ export async function testPhonePage(browser, ok) {
 
           const neuralAndCuMissing = await phone.page.evaluate(() => {
             const keys = [
-              "tool.name.phone_cu_targets", "tool.name.phone_cu_run", "tool.name.phone_cu_stop",
+              "tool.name.phone_screen_read", "tool.name.phone_screen_launch",
+              "tool.name.phone_screen_act", "tool.name.phone_cu_stop",
               "voice.engine", "voice.engineSystem", "voice.engineNeural",
               "voice.neuralHint", "voice.neuralEmpty",
               "hub.mobileCuTitle", "hub.mobileCuActive",
             ];
+            const stale = ["tool.name.phone_cu_targets", "tool.name.phone_cu_run"];
             const langs = ["ko", "en", "ja", "zh", "es"];
             const missing = [];
             for (const lang of langs) {
@@ -9108,10 +9110,13 @@ export async function testPhonePage(browser, ok) {
                 const v = self.PHONE_I18N.CATALOG[lang]?.[k];
                 if (typeof v !== "string" || !v.trim()) missing.push(`${lang}:${k}`);
               }
+              for (const k of stale) {
+                if (k in (self.PHONE_I18N.CATALOG[lang] ?? {})) missing.push(`stale:${lang}:${k}`);
+              }
             }
             return missing;
           });
-          ok("all 5 locales define phone_cu_* tools, voice engine switcher, and hub.mobileCu* keys",
+          ok("all 5 locales define phone_screen_* and phone_cu_stop tools, voice engine switcher, and hub.mobileCu* keys",
             neuralAndCuMissing.length === 0, JSON.stringify(neuralAndCuMissing));
         } finally { await phone.close(); }
       }
@@ -9475,11 +9480,13 @@ export async function testPhonePage(browser, ok) {
         const pageOverflowLight = await sideways(page);
         await page.emulateMedia({ colorScheme: "dark" });
 
+        const expectedKoCuDesc = "이 폰의 AI 비서가 IDE 탭 없이 다른 앱 화면을 직접 보고 조작할 수 있습니다(결제 화면 자동 차단).";
         ok("[data-hub-mobile-cu] appears at top of MCP tab when pcAvailable is true and stays hidden when absent or false",
           omittedCount === 0 && falseCount === 0 && trueVisible &&
           cardDetails.isFirst && cardDetails.hasCardClass && cardDetails.buttons === 0 &&
           cardDetails.title === await said(page, "hub.mobileCuTitle") &&
           cardDetails.pill === await said(page, "settings.connected") &&
+          cardDetails.desc === expectedKoCuDesc &&
           cardDetails.desc === await said(page, "hub.mobileCuActive") &&
           overflowDark === 0 && !pageOverflowDark &&
           overflowLight === 0 && !pageOverflowLight &&

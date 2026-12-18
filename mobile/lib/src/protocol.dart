@@ -11,6 +11,7 @@ const allowedRequests = <(String, String)>{
   ('POST', '/api/panes/answer'),
   ('POST', '/api/bots/approvals/resolve'),
   ('POST', '/api/cu/instruct'),
+  ('POST', '/api/cu/device'),
   stopRequest,
   assistantRequest,
 };

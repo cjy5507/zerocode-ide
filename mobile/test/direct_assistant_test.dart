@@ -71,7 +71,7 @@ class FakeProvider {
     }
     final reply = replies.isEmpty ? const <String>[] : replies.removeAt(0);
     request.response.statusCode = responseStatus;
-    request.response.headers.contentType = ContentType('text', 'event-stream');
+    request.response.headers.contentType = ContentType('text', 'event-stream', charset: 'utf-8');
     // A buffered response keeps a flushed event from the client.
     request.response.bufferOutput = false;
     try {

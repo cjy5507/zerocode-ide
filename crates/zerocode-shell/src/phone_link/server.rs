@@ -114,6 +114,7 @@ const API: &[(&str, &str)] = &[
     ("POST", "/api/push/unsubscribe"),
     ("POST", "/api/cu/instruct"),
     ("POST", "/api/cu/stop"),
+    ("POST", "/api/cu/device"),
 ];
 const PAIR: (&str, &str) = ("POST", "/api/pair");
 /// The phone app's first authorized request after pairing.
@@ -355,6 +356,15 @@ pub(crate) trait Window: Send + Sync {
     /// only the person at the PC lifts it.
     fn stop_computer_use(&self) -> bool {
         false
+    }
+    /// Directly drive an approved real mobile device through its WDA/ADB driver
+    /// without going through an IDE agent tab.
+    fn cu_device(
+        &self,
+        _target: &str,
+        _action: &serde_json::Value,
+    ) -> Result<serde_json::Value, (u16, String)> {
+        Err((501, "unsupported".to_string()))
     }
     /// A TLS road's right code: put the phone's name before the person at
     /// this PC, to allow or refuse with `phone_link_confirm_pairing`, with
@@ -951,11 +961,12 @@ impl Core {
             "/api/push/subscribe" if !json_body(request) => Response::error(415, "json"),
             "/api/push/subscribe" => self.subscribe(&device, request),
             "/api/push/unsubscribe" => self.unsubscribe(&device),
-            "/api/cu/instruct" | "/api/cu/stop" if !json_body(request) => {
+            "/api/cu/instruct" | "/api/cu/stop" | "/api/cu/device" if !json_body(request) => {
                 Response::error(415, "json")
             }
             "/api/cu/instruct" => self.instruct(era, &device, window, request),
             "/api/cu/stop" => self.stop(&device, window, request),
+            "/api/cu/device" => self.cu_device(era, &device, window, request),
             _ => Response::error(404, "not found"),
         }
     }
@@ -1751,6 +1762,61 @@ impl Core {
             Response::json(200, &json!({ "stopped": true }))
         } else {
             Response::error(500, "stop-failed")
+        }
+    }
+
+    /// Drive an approved real mobile device directly via WDA/ADB without touching
+    /// any IDE agent pane.
+    fn cu_device(
+        &self,
+        era: u64,
+        device: &str,
+        window: &dyn Window,
+        request: &Request,
+    ) -> Response {
+        let Some(token) = self.send_grant(device) else {
+            return Response::error(403, "instruct-not-allowed");
+        };
+        let Ok(body) = serde_json::from_slice::<serde_json::Value>(&request.body) else {
+            return Response::error(400, "body");
+        };
+        if !body.is_object() {
+            return Response::error(400, "body");
+        }
+        let Some(target) = body.get("target").and_then(serde_json::Value::as_str) else {
+            return Response::error(400, "body");
+        };
+        let Some(action) = body.get("action").and_then(serde_json::Value::as_str) else {
+            return Response::error(400, "body");
+        };
+        let Some(Target::Device(handle)) = Target::parse(target) else {
+            return Response::error(403, "target-not-allowed");
+        };
+        if !window.cu_targets().iter().any(|k| k.id == handle) {
+            return Response::error(403, "target-not-allowed");
+        }
+        if !matches!(
+            action,
+            "marks"
+                | "apps"
+                | "launch"
+                | "press"
+                | "click"
+                | "tap"
+                | "type"
+                | "scroll"
+                | "swipe"
+                | "button"
+                | "batch"
+        ) {
+            return Response::error(400, "action");
+        }
+        if self.closed_since(era) || self.send_grant(device).as_deref() != Some(token.as_str()) {
+            return Response::error(403, "instruct-not-allowed");
+        }
+        match window.cu_device(&handle, &body) {
+            Ok(val) => Response::json(200, &val),
+            Err((status, msg)) => Response::json(status, &json!({ "error": msg })),
         }
     }
 
@@ -3523,6 +3589,8 @@ mod tests {
         sent: Mutex<Vec<(String, String, String)>>,
         stops: std::sync::atomic::AtomicUsize,
         assistants: Mutex<Vec<Started>>,
+        /// Direct real-device calls recorded by `POST /api/cu/device`.
+        device_calls: Mutex<Vec<(String, serde_json::Value)>>,
         /// When set, the next hand-over meets the test twice on it: once
         /// under way, and once to finish, as a delivery waits for its pane.
         gate: Mutex<Option<std::sync::Arc<std::sync::Barrier>>>,
@@ -3719,6 +3787,21 @@ mod tests {
             self.stops.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             true
         }
+        fn cu_device(
+            &self,
+            target: &str,
+            action: &serde_json::Value,
+        ) -> Result<serde_json::Value, (u16, String)> {
+            self.device_calls
+                .lock()
+                .unwrap()
+                .push((target.to_string(), action.clone()));
+            Ok(json!({
+                "ok": true,
+                "target": target,
+                "action": action["action"],
+            }))
+        }
     }
 
     fn pane_view(id: &str, group: &'static str) -> PaneView {
@@ -3755,6 +3838,7 @@ mod tests {
             sent: Mutex::new(Vec::new()),
             stops: std::sync::atomic::AtomicUsize::new(0),
             assistants: Mutex::default(),
+            device_calls: Mutex::default(),
             gate: Mutex::new(None),
         }
     }
@@ -5203,5 +5287,101 @@ mod tests {
         assert_eq!(sent.0, 200);
         assert_eq!(answer(), 404, "the window's own answer again");
         assert_eq!(resolve(), 404);
+    }
+
+    #[test]
+    fn cu_device_refuses_when_can_instruct_is_off() {
+        let core = core();
+        let win = work_window();
+        let (bearer, _id) = work_phone(&core, false);
+        let reply = post(
+            &core,
+            &win,
+            &bearer,
+            "/api/cu/device",
+            &json!({ "target": "phone-0123456789ab", "action": "marks" }),
+        );
+        assert_eq!(refused(reply), (403, "instruct-not-allowed".into()));
+        assert!(win.device_calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn cu_device_refuses_target_outside_cu_targets() {
+        let core = core();
+        let win = work_window();
+        let (bearer, _id) = work_phone(&core, true);
+        for bad_target in ["pc", "phone-deadbeef0000", "not-a-device"] {
+            let reply = post(
+                &core,
+                &win,
+                &bearer,
+                "/api/cu/device",
+                &json!({ "target": bad_target, "action": "marks" }),
+            );
+            assert_eq!(
+                refused(reply),
+                (403, "target-not-allowed".into()),
+                "{bad_target}"
+            );
+        }
+        assert!(win.device_calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn cu_device_refuses_invalid_action() {
+        let core = core();
+        let win = work_window();
+        let (bearer, _id) = work_phone(&core, true);
+        let reply = post(
+            &core,
+            &win,
+            &bearer,
+            "/api/cu/device",
+            &json!({ "target": "phone-0123456789ab", "action": "shell-exec" }),
+        );
+        assert_eq!(refused(reply), (400, "action".into()));
+        assert!(win.device_calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn cu_device_routes_actions_and_batch_without_pane_or_instruct_key() {
+        let core = core();
+        let mut win = work_window();
+        win.panes.clear();
+        win.seats.lock().unwrap().clear();
+        let (bearer, _id) = work_phone(&core, true);
+
+        let marks = post(
+            &core,
+            &win,
+            &bearer,
+            "/api/cu/device",
+            &json!({ "target": "phone-0123456789ab", "action": "marks" }),
+        );
+        assert_eq!(marks.0, 200);
+        assert_eq!(marks.1["target"], "phone-0123456789ab");
+        assert_eq!(marks.1["action"], "marks");
+
+        let batch = post(
+            &core,
+            &win,
+            &bearer,
+            "/api/cu/device",
+            &json!({
+                "target": "phone-0123456789ab",
+                "action": "batch",
+                "steps": [
+                    { "action": "press", "text": "검색" },
+                    { "action": "type", "text": "치킨" }
+                ]
+            }),
+        );
+        assert_eq!(batch.0, 200);
+        assert_eq!(batch.1["action"], "batch");
+
+        let calls = win.device_calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].0, "phone-0123456789ab");
+        assert_eq!(calls[1].1["action"], "batch");
     }
 }

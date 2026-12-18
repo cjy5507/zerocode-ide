@@ -179,6 +179,8 @@ class MainActivity : FlutterActivity() {
                         call.argument<String>("body"),
                         result,
                     )
+                    "beginBackgroundTask" -> result.success(true)
+                    "endBackgroundTask" -> result.success(true)
                     "scheduleAlert" -> result.success("refused")
                     "listReminders" -> result.success(null)
                     "createReminder" -> result.success(false)
