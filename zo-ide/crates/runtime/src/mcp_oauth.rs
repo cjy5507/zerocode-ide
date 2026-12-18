@@ -103,13 +103,11 @@ struct RegisteredClient {
 /// zo needs (authorization, token, and — for DCR — registration).
 fn fetch_oauth_metadata(metadata_url: &str) -> io::Result<OAuthServerMetadata> {
     let body: serde_json::Value = run_http(async {
-        let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(10))
-            .build()
-            .map_err(io::Error::other)?;
+        let client = api::sync_bridge::http_client().map_err(io::Error::other)?;
 
         let response = client
             .get(metadata_url)
+            .timeout(std::time::Duration::from_secs(10))
             .header("Accept", "application/json")
             .send()
             .await
@@ -210,10 +208,7 @@ async fn register_mcp_client_via_dcr(
     registration_endpoint: &str,
     port: u16,
 ) -> io::Result<RegisteredClient> {
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(30))
-        .build()
-        .map_err(io::Error::other)?;
+    let client = api::sync_bridge::http_client().map_err(io::Error::other)?;
 
     let redirect_uri = loopback_redirect_uri(port);
     let registration = serde_json::json!({
@@ -227,6 +222,7 @@ async fn register_mcp_client_via_dcr(
 
     let response = client
         .post(registration_endpoint)
+        .timeout(std::time::Duration::from_secs(30))
         .json(&registration)
         .send()
         .await
@@ -473,10 +469,7 @@ fn discover_oauth_config(server_name: &str, endpoint_url: &str) -> io::Result<OA
 /// challenge, an SSE `text/event-stream` GET is tried as a fallback for servers
 /// that only challenge on the event stream.
 async fn probe_oauth_challenge(endpoint_url: &str) -> io::Result<BearerChallenge> {
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(DISCOVERY_TIMEOUT_SECS))
-        .build()
-        .map_err(io::Error::other)?;
+    let client = api::sync_bridge::http_client().map_err(io::Error::other)?;
 
     let initialize = serde_json::json!({
         "jsonrpc": "2.0",
@@ -491,6 +484,7 @@ async fn probe_oauth_challenge(endpoint_url: &str) -> io::Result<BearerChallenge
 
     let post = client
         .post(endpoint_url)
+        .timeout(std::time::Duration::from_secs(DISCOVERY_TIMEOUT_SECS))
         .header(
             reqwest::header::ACCEPT,
             "application/json, text/event-stream",
@@ -505,6 +499,7 @@ async fn probe_oauth_challenge(endpoint_url: &str) -> io::Result<BearerChallenge
 
     let get = client
         .get(endpoint_url)
+        .timeout(std::time::Duration::from_secs(DISCOVERY_TIMEOUT_SECS))
         .header(reqwest::header::ACCEPT, "text/event-stream")
         .send()
         .await
@@ -675,12 +670,10 @@ fn well_known_oauth_metadata_url(issuer: &str) -> String {
 
 /// Fetch and JSON-decode a discovery document with a bounded timeout.
 async fn fetch_json(url: &str) -> io::Result<serde_json::Value> {
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(DISCOVERY_TIMEOUT_SECS))
-        .build()
-        .map_err(io::Error::other)?;
+    let client = api::sync_bridge::http_client().map_err(io::Error::other)?;
     let response = client
         .get(url)
+        .timeout(std::time::Duration::from_secs(DISCOVERY_TIMEOUT_SECS))
         .header(reqwest::header::ACCEPT, "application/json")
         .send()
         .await
@@ -749,14 +742,12 @@ async fn try_refresh_token(
     config: &OAuthConfig,
     refresh_token: &str,
 ) -> io::Result<McpAuthResult> {
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(30))
-        .build()
-        .map_err(io::Error::other)?;
+    let client = api::sync_bridge::http_client().map_err(io::Error::other)?;
 
     let refresh_req = core_types::OAuthRefreshRequest::from_config(config, refresh_token, None);
     let response = client
         .post(&config.token_url)
+        .timeout(std::time::Duration::from_secs(30))
         .form(&refresh_req.form_params())
         .send()
         .await
@@ -856,10 +847,7 @@ async fn exchange_code(
     pkce: PkceCodePair,
     redirect_uri: &str,
 ) -> io::Result<OAuthTokenSet> {
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(30))
-        .build()
-        .map_err(io::Error::other)?;
+    let client = api::sync_bridge::http_client().map_err(io::Error::other)?;
 
     let exchange = OAuthTokenExchangeRequest::from_config(
         config,
@@ -871,6 +859,7 @@ async fn exchange_code(
 
     let response = client
         .post(&config.token_url)
+        .timeout(std::time::Duration::from_secs(30))
         .form(&exchange.form_params())
         .send()
         .await

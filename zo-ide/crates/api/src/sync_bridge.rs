@@ -17,6 +17,8 @@ use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
 use tokio::runtime::{Handle, RuntimeFlavor};
 
+static FALLBACK: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+
 /// Acquire `mutex`, recovering the guard when a previous holder panicked.
 ///
 /// Workspace poison policy — decided per protected *type*, not per call
@@ -43,7 +45,6 @@ pub fn lock_recovered<T: ?Sized>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// The minimum worker count keeps that driver alive without sizing a pool
 /// for work already driven by the caller of `block_on`.
 fn fallback_runtime() -> &'static tokio::runtime::Runtime {
-    static FALLBACK: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
     FALLBACK.get_or_init(|| {
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(std::num::NonZeroUsize::MIN.get())
@@ -51,6 +52,25 @@ fn fallback_runtime() -> &'static tokio::runtime::Runtime {
             .build()
             .expect("sync_bridge fallback runtime: the IO worker must be available")
     })
+}
+
+/// Default HTTP policy for discovery and OAuth. Call *inside* the future
+/// driven by `run_blocking`, and set the total timeout on each request.
+/// Only our own runtime is known to outlive every pooled connection. An
+/// ambient runtime can disappear as soon as its caller returns, even when
+/// it has multiple workers. Never initialize the fallback just to check it.
+pub fn http_client() -> Result<reqwest::Client, reqwest::Error> {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    if let (Some(runtime), Ok(current)) = (FALLBACK.get(), Handle::try_current()) {
+        if runtime.handle().id() == current.id() {
+            if let Some(client) = CLIENT.get() {
+                return Ok(client.clone());
+            }
+            let client = reqwest::Client::builder().build()?;
+            return Ok(CLIENT.get_or_init(|| client).clone());
+        }
+    }
+    reqwest::Client::builder().build()
 }
 
 /// Drive `fut` to completion from a synchronous context, whether or not a
@@ -116,6 +136,59 @@ mod tests {
     #[test]
     fn no_ambient_runtime_uses_fallback() {
         assert_eq!(run_blocking(probe()), 42);
+    }
+
+    #[test]
+    fn bridge_http_reuses_one_socket_for_redirects_and_isolates_other_runtimes() {
+        use std::time::Duration;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let listener = run_blocking(async { TcpListener::bind("127.0.0.1:0").await.unwrap() });
+        let url = format!("http://{}/start", listener.local_addr().unwrap());
+        let server = spawn_detached(async move {
+            loop {
+                let (stream, addr) = listener.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let mut reader = BufReader::new(stream);
+                    let mut line = String::new();
+                    while reader.read_line(&mut line).await.unwrap_or_default() > 0 {
+                        let redirect = line.starts_with("GET /start ");
+                        loop {
+                            line.clear();
+                            if reader.read_line(&mut line).await.unwrap_or_default() == 0 {
+                                return;
+                            }
+                            if line == "\r\n" {
+                                break;
+                            }
+                        }
+                        let body = addr.to_string();
+                        let response = if redirect {
+                            "HTTP/1.1 302 Found\r\nLocation: /end\r\nContent-Length: 0\r\n\r\n".to_owned()
+                        } else {
+                            format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len())
+                        };
+                        reader.get_mut().write_all(response.as_bytes()).await.unwrap();
+                        line.clear();
+                    }
+                });
+            }
+        });
+        let url = url.as_str();
+        let get = |seconds| async move {
+            let timeout = Duration::from_secs(seconds);
+            let request = super::http_client().unwrap().get(url).timeout(timeout);
+            assert_eq!(request.try_clone().unwrap().build().unwrap().timeout(), Some(&timeout));
+            let response = request.send().await.unwrap();
+            assert_eq!(response.url().path(), "/end");
+            response.text().await.unwrap()
+        };
+        let first = run_blocking(get(6));
+        assert_eq!(first, run_blocking(get(10)));
+        let other = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+        assert_ne!(first, other.block_on(get(30)));
+        server.abort();
     }
 
     #[test]
