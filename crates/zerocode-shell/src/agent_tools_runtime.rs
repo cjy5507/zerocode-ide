@@ -3422,13 +3422,30 @@ fn computer_request_expired(deadline_ms: u64, received_at: Option<std::time::Ins
 /// Structured timeout refusal emitted when a request's arrival deadline elapsed
 /// before execution began while its caller is still waiting for a reply.
 fn expired_computer_answer(json: bool, deadline_ms: u64) -> zerocode_hookd::TeamAnswer {
-    computer_cli_error(
-        json,
-        zerocode_core::computer_use_protocol::error_code::ACTION_TIMEOUT,
-        &format!(
-            "request deadline ({deadline_ms} ms) elapsed before execution began; nothing was sent"
-        ),
-    )
+    use zerocode_core::computer_use::refusal_next;
+    use zerocode_core::computer_use_protocol::{NOT_DELIVERED, error_code::ACTION_TIMEOUT};
+
+    let message = format!(
+        "request deadline ({deadline_ms} ms) elapsed before execution began; nothing was sent"
+    );
+    if json {
+        let answer = serde_json::json!({
+            "ok": false,
+            "error": {
+                "code": ACTION_TIMEOUT,
+                "message": message,
+                "delivery": NOT_DELIVERED,
+                "retry": "safe",
+                "next": refusal_next(NOT_DELIVERED).0,
+            }
+        });
+        computer_refused(answer.to_string())
+    } else {
+        computer_refused(format!(
+            "{}: {message}",
+            zerocode_core::computer_use::COMPUTER_CLI
+        ))
+    }
 }
 
 /// Run one single-command step on the blocking pool once its turn arrives:
