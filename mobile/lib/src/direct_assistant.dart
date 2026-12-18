@@ -8,6 +8,7 @@ import 'package:flutter/foundation.dart';
 import 'assistant_memory.dart';
 import 'assistant_tools.dart';
 import 'bridge.dart';
+import 'model_server.dart';
 import 'oauth_flow.dart';
 import 'proactive_alerts.dart';
 import 'protocol.dart';
@@ -53,7 +54,7 @@ class DirectEndpoints {
 const directEfforts = ['low', 'medium', 'high', 'xhigh'];
 
 /// One way the phone reaches a model: a provider, signed in one way.
-enum DirectRoad { chatGpt, openAiKey, openRouter, codeAssist, gemini, anthropic }
+enum DirectRoad { chatGpt, openAiKey, openRouter, codeAssist, gemini, anthropic, ollama, custom }
 
 /// How a road lists its models live, each with the efforts it takes (null:
 /// the road's own); null when the list does not answer.
@@ -102,6 +103,8 @@ const directRoads = <DirectRoad, RoadOptions>{
     unset: 'medium',
     list: DirectLlmClient.anthropicModels,
   ),
+  DirectRoad.ollama: RoadOptions(efforts: [], list: DirectLlmClient.modelServerList),
+  DirectRoad.custom: RoadOptions(efforts: [], list: DirectLlmClient.modelServerList),
 };
 
 /// The road [credential] travels.
@@ -110,6 +113,8 @@ DirectRoad roadOf(OAuthCredential credential) => switch (credential.provider) {
   DirectProvider.openRouter => DirectRoad.openRouter,
   DirectProvider.googleGemini => credential.isCodeAssist ? DirectRoad.codeAssist : DirectRoad.gemini,
   DirectProvider.anthropicApi => DirectRoad.anthropic,
+  DirectProvider.ollama => DirectRoad.ollama,
+  DirectProvider.custom => DirectRoad.custom,
 };
 
 /// [credential]'s row in [directRoads].
@@ -328,8 +333,10 @@ class DirectLlmClient {
         },
         _AnthropicReader(onText),
       ),
+      DirectProvider.ollama ||
+      DirectProvider.custom => _modelServerRequest(credential, model, system, turns, tools, onText),
     };
-    if (!_allow(uri)) throw const LlmError(0, 'host');
+    if (!credential.provider.isModelServer && !_allow(uri)) throw const LlmError(0, 'host');
     if (abort.cancelled) throw const LlmError(0, 'cancelled');
     final client = HttpClient()..connectionTimeout = const Duration(seconds: 20);
     abort._client = client;
@@ -426,6 +433,39 @@ class DirectLlmClient {
       'authorization': 'Bearer ${credential.accessToken}',
       if (credential.isNativeGoogle && project.isNotEmpty) 'x-goog-user-project': project,
     };
+  }
+
+  static (Uri, Map<String, String>, Map<String, dynamic>, _Reader) _modelServerRequest(
+    OAuthCredential credential,
+    String model,
+    String system,
+    List<ChatTurn> turns,
+    List<ToolSpec> tools,
+    void Function(String text) onText,
+  ) {
+    if (!credential.isValid) throw const LlmError(0, 'host');
+    final uri = modelServerEndpoint(credential.baseUrl!, '/chat/completions', apiKey: credential.accessToken);
+    if (uri == null) throw const LlmError(0, 'host');
+    return (
+      uri,
+      {if (credential.accessToken.isNotEmpty) 'authorization': 'Bearer ${credential.accessToken}'},
+      {
+        'model': model,
+        'stream': true,
+        'messages': chatMessages(system, turns),
+        if (tools.isNotEmpty) 'tools': [for (final tool in tools) tool.openAiChat],
+      },
+      _ChatReader(onText),
+    );
+  }
+
+  /// A self-hosted or custom OpenAI-compatible server's `GET /models`, reusing
+  /// [modelServerModels] so discovery and live listing share one contract.
+  static Future<Map<String, List<String>?>?> modelServerList(DirectLlmClient client, OAuthCredential credential) async {
+    final baseUrl = credential.baseUrl;
+    if (!credential.provider.isModelServer || baseUrl == null || !credential.isValid) return null;
+    final ids = await modelServerModels(baseUrl, credential.accessToken);
+    return ids.isEmpty ? null : {for (final id in ids) id: null};
   }
 
   /// Anthropic's `GET /v1/models`: the models that take an effort, as this
@@ -1089,12 +1129,30 @@ class DirectAssistantService extends ChangeNotifier {
   int _bumpAuthEpoch(DirectProvider provider) => _authEpoch[provider] = (_authEpoch[provider] ?? 0) + 1;
 
   Future<void> connect(OAuthCredential credential) async {
+    if (!credential.isValid) throw const FormatException('invalid-credential');
     final epoch = _bumpAuthEpoch(credential.provider);
-    // Another sign-in may see another list.
-    if (_credentials[credential.provider]?.accessToken != credential.accessToken) _listed.remove(roadOf(credential));
     await _store.save(credential);
     if ((_authEpoch[credential.provider] ?? 0) != epoch) return;
-    _credentials = {..._credentials, credential.provider: credential};
+    final previous = _credentials[credential.provider];
+    final saved = credential.provider.isModelServer ? credential.copyWith(model: credential.model!.trim()) : credential;
+    final switchedEndpoint = previous != null && previous.baseUrl != saved.baseUrl;
+    final road = roadOf(saved);
+    // Another sign-in or endpoint may see another list.
+    if (previous != null && roadOf(previous) != road) {
+      _listed.remove(roadOf(previous));
+    }
+    if (previous == null ||
+        previous.accessToken != saved.accessToken ||
+        switchedEndpoint ||
+        _listed[road]?.isEmpty == true) {
+      _listed.remove(road);
+    }
+    _credentials = {..._credentials, saved.provider: saved};
+    // Switching endpoints ends the open conversation so nothing replays to the
+    // new server before explicit selection.
+    if (switchedEndpoint && _agent == saved.provider) {
+      select(null);
+    }
     notifyListeners();
   }
 
@@ -1104,6 +1162,7 @@ class DirectAssistantService extends ChangeNotifier {
     await _store.remove(provider);
     if ((_authEpoch[provider] ?? 0) != epoch) return;
     _credentials = {..._credentials}..remove(provider);
+    if (credential != null) _listed.remove(roadOf(credential));
     if (_agent == provider) select(null);
     if (credential != null) unawaited(flows.revoke(credential));
     notifyListeners();
@@ -1117,6 +1176,7 @@ class DirectAssistantService extends ChangeNotifier {
     if (credential == null) return;
     // The model in use, named again, keeps the id it is served as.
     final named = model?.trim();
+    if (provider.isModelServer && named != null && !isValidModelId(named)) return;
     final changed = named != null && named.isNotEmpty && named != modelName(credential);
     var next = credential.copyWith(model: changed ? named : null, effort: effort);
     // A model that does not take the effort chosen goes back to its own.
@@ -1149,13 +1209,26 @@ class DirectAssistantService extends ChangeNotifier {
   /// Reads [provider]'s live model list, once; a road without one, or one
   /// that does not answer, keeps its row in [directRoads].
   Future<void> listModels(DirectProvider provider) async {
+    final epoch = _authEpoch[provider] ?? 0;
     final credential = _credentials[provider];
     final list = credential == null ? null : optionsOf(credential).list;
-    if (credential == null || list == null || _listed.containsKey(roadOf(credential))) return;
-    _listed[roadOf(credential)] = const {};
+    if (credential == null || list == null) return;
+    final road = roadOf(credential);
+    if (_listed.containsKey(road)) return;
+    _listed[road] = const {};
     try {
-      final models = await list(_client, await _usable(provider) ?? credential);
-      if (models != null) _listed[roadOf(credential)] = models;
+      final usable = await _usable(provider);
+      if (usable == null || (_authEpoch[provider] ?? 0) != epoch) return;
+      final models = await list(_client, usable);
+      if ((_authEpoch[provider] ?? 0) != epoch) return;
+      final current = _credentials[provider];
+      if (current == null ||
+          roadOf(current) != road ||
+          current.baseUrl != usable.baseUrl ||
+          (provider.isModelServer && !identical(current, usable))) {
+        return;
+      }
+      if (models != null) _listed[road] = models;
     } catch (_) {}
   }
 
@@ -1167,8 +1240,12 @@ class DirectAssistantService extends ChangeNotifier {
   /// The models [credential] may switch to, the one in use first: its
   /// road's live list once read, else its row.
   List<String> modelChoices(OAuthCredential credential) => {
-    modelName(credential),
-    ...(_listOf(credential)?.keys ?? [credential.provider.defaultModel, ...optionsOf(credential).models]),
+    if (modelName(credential).isNotEmpty) modelName(credential),
+    ...(_listOf(credential)?.keys ??
+        [
+          if (credential.provider.defaultModel.isNotEmpty) credential.provider.defaultModel,
+          ...optionsOf(credential).models,
+        ]),
   }.toList();
 
   /// The efforts [credential]'s model takes: what its live list says, else
