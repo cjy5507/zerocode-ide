@@ -9,10 +9,11 @@ import 'package:image_picker/image_picker.dart';
 import 'package:speech_to_text/speech_to_text.dart';
 import 'package:zeroide_mobile/src/bridge.dart';
 import 'package:zeroide_mobile/src/device_actions.dart';
+import 'package:zeroide_mobile/src/proactive_alerts.dart';
 
 class _FakeCalendar implements DeviceCalendar {
   CalendarPermissionStatus status = CalendarPermissionStatus.notDetermined;
-  CalendarPermissionStatus Function()? onRequest;
+  FutureOr<CalendarPermissionStatus> Function()? onRequest;
   List<Event> events = const [];
   Future<void> Function(String? title)? onShowCreateModal;
   final calls = <String>[];
@@ -26,7 +27,7 @@ class _FakeCalendar implements DeviceCalendar {
   @override
   Future<CalendarPermissionStatus> requestPermissions({CalendarAccessLevel level = CalendarAccessLevel.full}) async {
     calls.add('requestPermissions:${level.name}');
-    status = onRequest?.call() ?? status;
+    status = onRequest == null ? status : await onRequest!();
     return status;
   }
 
@@ -367,6 +368,190 @@ void main() {
       await refusedDevice.dispose();
     },
   );
+
+  test(
+    'calendar denial on today suppresses prompts in range and addEvent fallback, never lists data, and Settings recovers',
+    () async {
+      final now = DateTime.now();
+      final start = DateTime(now.year, now.month, now.day);
+      final end = DateTime(now.year, now.month, now.day + 7);
+      final event = Event(
+        calendarId: '1',
+        eventId: 'e1',
+        instanceId: 'i1',
+        title: 'Standup',
+        startDate: DateTime(now.year, now.month, now.day, 10),
+        endDate: DateTime(now.year, now.month, now.day, 10, 30),
+        isAllDay: false,
+        availability: EventAvailability.busy,
+        status: EventStatus.confirmed,
+        isRecurring: false,
+      );
+      final calendar = _FakeCalendar()
+        ..status = CalendarPermissionStatus.notDetermined
+        ..events = [event]
+        ..onShowCreateModal = (_) async {
+          throw const DeviceCalendarException(
+            errorCode: DeviceCalendarError.permissionDenied,
+            message: 'Calendar permission denied.',
+          );
+        }
+        ..onRequest = () => CalendarPermissionStatus.denied;
+      final gate = CalendarPermissionGate();
+      final device = DeviceActions(calendar: calendar, calendarAccess: gate);
+      final phone = SystemPhoneServices(calendar: calendar, calendarAccess: gate);
+
+      expect((await device.run(DeviceAction.today, {})).status, 503);
+      expect(calendar.calls, ['hasPermissions', 'requestPermissions:full']);
+
+      // Range after today denial must not re-prompt or list events even when Android resets to notDetermined.
+      calendar.calls.clear();
+      calendar.status = CalendarPermissionStatus.notDetermined;
+      expect(await phone.calendarRange(start, end), isNull);
+      expect(calendar.calls, ['hasPermissions']);
+
+      // Pre-iOS 17 addEvent fallback shares the same decision and must not re-prompt either.
+      calendar.calls.clear();
+      expect((await device.run(DeviceAction.addEvent, {'title': 'Lunch'})).status, 503);
+      expect(calendar.calls, ['showCreateEventModal', 'hasPermissions']);
+
+      // Enabling access in Settings recovers both range and today without prompting again.
+      calendar.calls.clear();
+      calendar.status = CalendarPermissionStatus.granted;
+      expect(await phone.calendarRange(start, end), [
+        {'title': 'Standup', 'at': event.startDate.millisecondsSinceEpoch},
+      ]);
+      expect(calendar.calls, ['hasPermissions', 'listEvents']);
+
+      calendar.calls.clear();
+      final reply = await device.run(DeviceAction.today, {});
+      expect(reply.status, 200);
+      expect(reply.value, [
+        {'title': 'Standup', 'at': event.startDate.millisecondsSinceEpoch},
+      ]);
+      expect(calendar.calls, ['hasPermissions', 'listEvents']);
+      await device.dispose();
+    },
+  );
+
+  test('calendar denial on range suppresses prompts in today and Settings recovers', () async {
+    final now = DateTime.now();
+    final start = DateTime(now.year, now.month, now.day);
+    final end = DateTime(now.year, now.month, now.day + 7);
+    final event = Event(
+      calendarId: '1',
+      eventId: 'e2',
+      instanceId: 'i2',
+      title: 'Design review',
+      startDate: DateTime(now.year, now.month, now.day, 14),
+      endDate: DateTime(now.year, now.month, now.day, 15),
+      isAllDay: false,
+      availability: EventAvailability.busy,
+      status: EventStatus.confirmed,
+      isRecurring: false,
+    );
+    final calendar = _FakeCalendar()
+      ..status = CalendarPermissionStatus.notDetermined
+      ..events = [event]
+      ..onRequest = () => CalendarPermissionStatus.denied;
+    final gate = CalendarPermissionGate();
+    final device = DeviceActions(calendar: calendar, calendarAccess: gate);
+    final phone = SystemPhoneServices(calendar: calendar, calendarAccess: gate);
+
+    expect(await phone.calendarRange(start, end), isNull);
+    expect(calendar.calls, ['hasPermissions', 'requestPermissions:full']);
+
+    // Today after range denial must not re-prompt or list events.
+    calendar.calls.clear();
+    calendar.status = CalendarPermissionStatus.notDetermined;
+    expect((await device.run(DeviceAction.today, {})).status, 503);
+    expect(calendar.calls, ['hasPermissions']);
+
+    // Enabling access in Settings recovers both today and range without prompting again.
+    calendar.calls.clear();
+    calendar.status = CalendarPermissionStatus.granted;
+    final todayReply = await device.run(DeviceAction.today, {});
+    expect(todayReply.status, 200);
+    expect(todayReply.value, [
+      {'title': 'Design review', 'at': event.startDate.millisecondsSinceEpoch},
+    ]);
+    expect(calendar.calls, ['hasPermissions', 'listEvents']);
+
+    calendar.calls.clear();
+    expect(await phone.calendarRange(start, end), [
+      {'title': 'Design review', 'at': event.startDate.millisecondsSinceEpoch},
+    ]);
+    expect(calendar.calls, ['hasPermissions', 'listEvents']);
+    await device.dispose();
+
+    // Already denied/restricted range never prompts or lists events.
+    for (final status in [CalendarPermissionStatus.denied, CalendarPermissionStatus.restricted]) {
+      final blocked = _FakeCalendar()
+        ..status = status
+        ..events = [event];
+      final blockedPhone = SystemPhoneServices(calendar: blocked, calendarAccess: CalendarPermissionGate());
+      expect(await blockedPhone.calendarRange(start, end), isNull);
+      expect(blocked.calls, ['hasPermissions']);
+    }
+  });
+
+  test('concurrent first calendar calls share a single prompt for both grant and denial', () async {
+    final now = DateTime.now();
+    final start = DateTime(now.year, now.month, now.day);
+    final end = DateTime(now.year, now.month, now.day + 7);
+    final event = Event(
+      calendarId: '1',
+      eventId: 'e3',
+      instanceId: 'i3',
+      title: 'Sync',
+      startDate: DateTime(now.year, now.month, now.day, 11),
+      endDate: DateTime(now.year, now.month, now.day, 11, 30),
+      isAllDay: false,
+      availability: EventAvailability.busy,
+      status: EventStatus.confirmed,
+      isRecurring: false,
+    );
+
+    // Concurrent first calls when user grants: only one prompt, both read events.
+    final grantDecision = Completer<CalendarPermissionStatus>();
+    final grantedCalendar = _FakeCalendar()
+      ..status = CalendarPermissionStatus.notDetermined
+      ..events = [event]
+      ..onRequest = () => grantDecision.future;
+    final grantGate = CalendarPermissionGate();
+    final grantDevice = DeviceActions(calendar: grantedCalendar, calendarAccess: grantGate);
+    final grantPhone = SystemPhoneServices(calendar: grantedCalendar, calendarAccess: grantGate);
+
+    final todayGranted = grantDevice.run(DeviceAction.today, {});
+    final rangeGranted = grantPhone.calendarRange(start, end);
+    grantDecision.complete(CalendarPermissionStatus.granted);
+
+    expect((await todayGranted).status, 200);
+    expect(await rangeGranted, [
+      {'title': 'Sync', 'at': event.startDate.millisecondsSinceEpoch},
+    ]);
+    expect(grantedCalendar.calls.where((c) => c == 'requestPermissions:full'), hasLength(1));
+    await grantDevice.dispose();
+
+    // Concurrent first calls when user denies: only one prompt, neither lists events.
+    final denyDecision = Completer<CalendarPermissionStatus>();
+    final deniedCalendar = _FakeCalendar()
+      ..status = CalendarPermissionStatus.notDetermined
+      ..events = [event]
+      ..onRequest = () => denyDecision.future;
+    final denyGate = CalendarPermissionGate();
+    final denyDevice = DeviceActions(calendar: deniedCalendar, calendarAccess: denyGate);
+    final denyPhone = SystemPhoneServices(calendar: deniedCalendar, calendarAccess: denyGate);
+
+    final todayDenied = denyDevice.run(DeviceAction.today, {});
+    final rangeDenied = denyPhone.calendarRange(start, end);
+    denyDecision.complete(CalendarPermissionStatus.denied);
+
+    expect((await todayDenied).status, 503);
+    expect(await rangeDenied, isNull);
+    expect(deniedCalendar.calls, ['hasPermissions', 'requestPermissions:full']);
+    await denyDevice.dispose();
+  });
 
   test(
     'speech prompts once without Bluetooth, fails closed on refusal without re-prompting, and recovers after Settings',

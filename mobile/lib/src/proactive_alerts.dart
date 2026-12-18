@@ -7,6 +7,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:url_launcher/url_launcher.dart';
 
+import 'device_actions.dart' show CalendarPermissionGate;
 import 'store.dart';
 
 /// How a local notification went.
@@ -86,7 +87,15 @@ abstract interface class PhoneServices {
 }
 
 class SystemPhoneServices implements PhoneServices {
-  const SystemPhoneServices();
+  const SystemPhoneServices({
+    @visibleForTesting DeviceCalendar? calendar,
+    @visibleForTesting CalendarPermissionGate? calendarAccess,
+  }) : assert(calendar == null || calendarAccess != null),
+       _calendar = calendar,
+       _calendarAccess = calendarAccess;
+
+  final DeviceCalendar? _calendar;
+  final CalendarPermissionGate? _calendarAccess;
 
   @override
   TargetPlatform get platform => defaultTargetPlatform;
@@ -106,12 +115,17 @@ class SystemPhoneServices implements PhoneServices {
 
   @override
   Future<List<Map<String, Object?>>?> calendarRange(DateTime start, DateTime end) async {
-    final calendar = DeviceCalendar.instance;
-    if (await calendar.requestPermissions() != CalendarPermissionStatus.granted) return null;
-    return [
-      for (final event in await calendar.listEvents(start, end))
-        {'title': event.title, 'at': event.isAllDay ? null : event.startDate.millisecondsSinceEpoch},
-    ];
+    final calendar = _calendar ?? DeviceCalendar.instance;
+    final gate = _calendarAccess ?? CalendarPermissionGate.shared;
+    try {
+      if (!await gate.ensureFullAccess(calendar)) return null;
+      return [
+        for (final event in await calendar.listEvents(start, end))
+          {'title': event.title, 'at': event.isAllDay ? null : event.startDate.millisecondsSinceEpoch},
+      ];
+    } on Exception {
+      return null;
+    }
   }
 }
 
