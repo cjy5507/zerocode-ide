@@ -6938,6 +6938,129 @@ await test("진짜 폰 seal IPC는 부팅·팝아웃·숨은 설정에서 부르
   }
 });
 
+await test("진짜 폰 닫힌 화면의 미완료 restore가 새 화면의 철회 동기화를 막거나 해제 뒤 재동기화하지 않는다", async () => {
+  const page = await context.newPage();
+  const pageId = "real-phone-stale-restore";
+  let pendingRelease = null;
+  try {
+    backend.realPhoneSaid = { allowedPhones: 0, unattended: false };
+    if (PLATFORM_OVERRIDE) await addReportedPlatform(page, PLATFORM_OVERRIDE);
+    await installTauri(page, pageId);
+    attachFaultRecorder(page, pageId);
+    await bootPage(page, pageId);
+    assertEqual(backend.count(pageId, "emulator_real_phone_said"), 0, "boot must not ask emulator_real_phone_said while settings is closed");
+
+    // Deny first explicit open, then 3 passive externalPatch calls stay restore: false.
+    const firstOpenFrom = backend.calls.length;
+    await openSettings(page, "computer-use");
+    const firstOpenCall = await backend.waitForCall(pageId, "emulator_real_phone_said", firstOpenFrom);
+    assertEqual(firstOpenCall.args, { restore: true }, "first explicit open must pass restore: true");
+    await backend.waitForCall(pageId, "phone_awake_phones", firstOpenFrom);
+    for (const [step, patch] of [
+      ["passive consent patch 1", { "emulator.realPhoneConsent": { "phone-a": "seal" } }],
+      ["passive unattended patch 2", { "emulator.realPhoneUnattended": "seal" }],
+      ["passive consent patch 3", { "emulator.realPhoneConsent": {} }],
+    ]) {
+      const from = backend.calls.length;
+      await backend.externalPatch(patch);
+      const call = await backend.waitForCall(pageId, "emulator_real_phone_said", from);
+      assertEqual(call.args, { restore: false }, `${step} must stay restore: false`);
+      await backend.waitForCall(pageId, "phone_awake_phones", from);
+    }
+    await page.evaluate(() => setSettingsOpen(false));
+
+    // Hold explicit restore on first open, close before it replies, then reopen authorized while held.
+    const staleRestoreHold = backend.holdBeforeNext("emulator_real_phone_said");
+    pendingRelease = staleRestoreHold.release;
+    await page.evaluate(() => setSettingsOpen(true, "computer-use"));
+    await staleRestoreHold.reached;
+    assertEqual(backend.last(pageId, "emulator_real_phone_said")?.args, { restore: true }, "held stale open must pass restore: true");
+    await page.evaluate(() => setSettingsOpen(false));
+
+    backend.realPhoneSaid = { allowedPhones: 1, unattended: true };
+    const reopenFrom = backend.calls.length;
+    await openSettings(page, "computer-use");
+    const reopenCall = await backend.waitForCall(pageId, "emulator_real_phone_said", reopenFrom);
+    assertEqual(reopenCall.args, { restore: true }, "reopened view must pass restore: true");
+    await backend.waitForCall(pageId, "phone_awake_phones", reopenFrom);
+    await page.waitForFunction(
+      () => document.getElementById("real-phone-allowed")?.checked === true
+        && document.getElementById("real-phone-allowed")?.disabled === false
+        && document.getElementById("real-phone-unattended")?.checked === true,
+      undefined,
+      { timeout: UI_TIMEOUT },
+    );
+
+    // While the stale restore is still held, revoke consent passively: current view must paint off/disabled immediately.
+    backend.realPhoneSaid = { allowedPhones: 0, unattended: false };
+    const revokeFrom = backend.calls.length;
+    await backend.externalPatch({ "emulator.realPhoneConsent": {} });
+    const revokeCall = await backend.waitForCall(pageId, "emulator_real_phone_said", revokeFrom);
+    assertEqual(revokeCall.args, { restore: false }, "passive revocation in new view must pass restore: false");
+    await backend.waitForCall(pageId, "phone_awake_phones", revokeFrom);
+    await page.waitForFunction(
+      () => document.getElementById("real-phone-allowed")?.checked === false
+        && document.getElementById("real-phone-allowed")?.disabled === true
+        && document.getElementById("real-phone-allowed-off")?.hidden === false
+        && document.getElementById("real-phone-unattended")?.checked === false
+        && document.getElementById("real-phone-unattended")?.disabled === true,
+      undefined,
+      { timeout: UI_TIMEOUT },
+    );
+    await renderSettled(page);
+    assertEqual(
+      backend.calls.slice(revokeFrom).filter((call) => call.window_id === pageId && call.command === "emulator_real_phone_said").length,
+      1,
+      "passive revocation before stale release must issue one restore: false read",
+    );
+    assertEqual(
+      backend.calls.slice(revokeFrom).filter((call) => call.window_id === pageId && call.command === "phone_awake_phones").length,
+      1,
+      "passive revocation before stale release must refresh awake phones once",
+    );
+
+    // Releasing the stale restore must not trigger a follow-up read, awake refresh, or obsolete switch paint.
+    backend.realPhoneSaid = { allowedPhones: 1, unattended: true };
+    const releaseFrom = backend.calls.length;
+    staleRestoreHold.release();
+    pendingRelease = null;
+    await renderSettled(page);
+    assertEqual(
+      backend.calls.slice(releaseFrom).filter((call) => call.window_id === pageId && call.command === "emulator_real_phone_said").length,
+      0,
+      "releasing stale restore must not trigger a follow-up emulator_real_phone_said",
+    );
+    assertEqual(
+      backend.calls.slice(releaseFrom).filter((call) => call.window_id === pageId && call.command === "phone_awake_phones").length,
+      0,
+      "releasing stale restore must not refresh awake phones",
+    );
+    assertEqual(
+      await page.evaluate(() => ({
+        checked: document.getElementById("real-phone-allowed")?.checked,
+        disabled: document.getElementById("real-phone-allowed")?.disabled,
+        hintHidden: document.getElementById("real-phone-allowed-off")?.hidden,
+        unattendedChecked: document.getElementById("real-phone-unattended")?.checked,
+        unattendedDisabled: document.getElementById("real-phone-unattended")?.disabled,
+      })),
+      {
+        checked: false,
+        disabled: true,
+        hintHidden: false,
+        unattendedChecked: false,
+        unattendedDisabled: true,
+      },
+      "releasing stale restore must not repaint revoked real-phone controls",
+    );
+  } finally {
+    backend.beforeHolds.delete("emulator_real_phone_said");
+    pendingRelease?.();
+    backend.realPhoneSaid = null;
+    await backend.externalPatch({ "emulator.realPhoneConsent": {}, "emulator.realPhoneUnattended": "" });
+    await page.close().catch(() => {});
+  }
+});
+
 await test("Computer Use 공유 의무는 기본 꺼짐이며 저장과 다른 창의 변경을 따른다", async () => {
   assertEqual(backend.settings.computer_share_required, false);
   const peer = await context.newPage();
