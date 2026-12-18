@@ -3505,6 +3505,19 @@ mod tests {
     }
 
     #[test]
+    fn a_heading_or_link_resolved_before_the_next_frame_uses_the_new_render() {
+        for (first, rest) in [("Title\n", "====\n"), ("[item]\n\n", "[item]: https://example.test\n")] {
+            let mut streamed = MarkdownStream::answer(40);
+            streamed.push(first);
+            streamed.push(rest);
+            let mut whole = MarkdownStream::answer(40);
+            whole.push(&format!("{first}{rest}"));
+            assert_eq!(streamed.tick(), whole.finish(), "{first}");
+            assert!(streamed.finish().is_empty());
+        }
+    }
+
+    #[test]
     fn a_terminated_answer_finishes_without_reparsing_or_repeating_its_rows() {
         for text in ["hello **there**\n", "a | b\n--|--\n1 | 2\n", "~~~rust\nlet a = 1;\n"] {
             let mut stream = MarkdownStream::answer(44);
