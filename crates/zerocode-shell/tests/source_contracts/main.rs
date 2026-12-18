@@ -1630,7 +1630,7 @@ mod tests {
             }
         }
         assert!(
-            commands.len() >= 30,
+            commands.len() >= 25,
             "the emulator command parse collapsed ({} found) — the gate is \
              guarding a stub",
             commands.len()
@@ -9808,11 +9808,7 @@ mod tests {
             "fn android_text(",
             "fn android_button(",
             "fn android_rotate(",
-            "fn android_accessibility_tree(",
             "fn android_install_app(",
-            "fn android_launch_app(",
-            "fn android_set_permission(",
-            "fn android_logs(",
             "fn shutdown_android_emulator(",
         ] {
             assert!(
@@ -9830,12 +9826,8 @@ mod tests {
             "fn ios_text(",
             "fn ios_button(",
             "fn ios_rotate(",
-            "fn ios_accessibility_tree(",
             "fn ios_multi_touch(",
             "fn ios_install_app(",
-            "fn ios_launch_app(",
-            "fn ios_set_permission(",
-            "fn ios_logs(",
         ] {
             assert!(
                 block_after(ios_emulator, road).contains("from_the_main_webview(&webview)?"),

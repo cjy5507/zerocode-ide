@@ -2017,15 +2017,6 @@ pub(crate) async fn ios_rotate_direct(udid: String, rotation: u32) -> Result<(),
     .map_err(|error| error.to_string())?
 }
 
-#[tauri::command]
-pub(crate) async fn ios_accessibility_tree(
-    webview: tauri::Webview,
-    udid: String,
-) -> Result<serde_json::Value, String> {
-    crate::from_the_main_webview(&webview)?;
-    ios_accessibility_tree_direct(udid).await
-}
-
 pub(crate) async fn ios_accessibility_tree_direct(
     udid: String,
 ) -> Result<serde_json::Value, String> {
@@ -2115,57 +2106,6 @@ pub(crate) async fn ios_install_app(
         capabilities::install_app(&udid, &path)?;
         control.notify();
         Ok(())
-    })
-    .await
-    .map_err(|error| error.to_string())?
-}
-
-#[tauri::command]
-pub(crate) async fn ios_launch_app(
-    webview: tauri::Webview,
-    udid: String,
-    bundle: String,
-) -> Result<(), String> {
-    crate::from_the_main_webview(&webview)?;
-    tauri::async_runtime::spawn_blocking(move || {
-        let control = ios_control(&udid)?;
-        capabilities::launch_app(&udid, &bundle)?;
-        control.notify();
-        Ok(())
-    })
-    .await
-    .map_err(|error| error.to_string())?
-}
-
-#[tauri::command]
-pub(crate) async fn ios_set_permission(
-    webview: tauri::Webview,
-    udid: String,
-    operation: String,
-    bundle: String,
-    service: String,
-) -> Result<(), String> {
-    crate::from_the_main_webview(&webview)?;
-    tauri::async_runtime::spawn_blocking(move || {
-        let _control = ios_control(&udid)?;
-        capabilities::set_permission(&udid, &operation, &bundle, &service)
-    })
-    .await
-    .map_err(|error| error.to_string())?
-}
-
-#[tauri::command]
-pub(crate) async fn ios_logs(
-    webview: tauri::Webview,
-    udid: String,
-    lines: Option<usize>,
-    seconds: Option<u32>,
-    process: Option<String>,
-) -> Result<super::capability::EmulatorLogBatch, String> {
-    crate::from_the_main_webview(&webview)?;
-    tauri::async_runtime::spawn_blocking(move || {
-        let _control = ios_control(&udid)?;
-        capabilities::logs(&udid, lines, seconds, process)
     })
     .await
     .map_err(|error| error.to_string())?
