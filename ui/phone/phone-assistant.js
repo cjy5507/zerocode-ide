@@ -1433,7 +1433,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     if (!added) return { ok: false, error: t("apps.emptyResult") };
     const existing = text.trim();
     const merged = existing ? `${existing} ${added}` : added;
-    const problem = issue(merged, binding.maxTextBytes);
+    const problem = issue(merged, binding.maxTextBytes, { allowSlash: binding?.direct === true });
     if (problem) return { ok: false, error: problem };
     if (!visible || !editor) {
       if (!openAssistantView()) return { ok: false, error: t("apps.routeAssistantFailed") };
@@ -2986,7 +2986,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     if (!added) return { ok: false, error: t("apps.emptyResult") };
     const existing = text.trim();
     const merged = existing ? `${existing} ${added}` : added;
-    const problem = issue(merged, binding.maxTextBytes);
+    const problem = issue(merged, binding.maxTextBytes, { allowSlash: binding?.direct === true });
     if (problem) return { ok: false, error: problem };
     if (!visible || !editor) {
       if (!openAssistantView()) return { ok: false, error: t("apps.routeAssistantFailed") };
@@ -4557,7 +4557,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     }
     const starters = log.querySelector(".work-starters");
     if (starters) starters.hidden = !!text.trim() || !!photo || listening || liveVoice;
-    const problem = issue(text.trim(), binding?.maxTextBytes);
+    const problem = issue(text.trim(), binding?.maxTextBytes, { allowSlash: binding?.direct === true });
     const busy = pending || binding?.inCall || checking === "call";
     // While the assistant writes, on the phone or on a PC, the send button stops it.
     const stoppable = !!binding && waiting && !liveVoice;
@@ -4637,7 +4637,7 @@ self.phoneAssistant = function phoneAssistant(context) {
   }
 
   async function post(words, options = {}) {
-    if (pending || waiting || !ready() || !words || issue(words, binding?.maxTextBytes)) return;
+    if (pending || waiting || !ready() || !words || issue(words, binding?.maxTextBytes, { allowSlash: binding?.direct === true })) return;
     const start = generation;
     pending = true;
     clearTimeout(timer);
@@ -4985,7 +4985,7 @@ self.phoneAssistant = function phoneAssistant(context) {
     if (run !== audio || start !== generation || !visible) return;
     listening = false;
     const words = status === 200 ? value?.text?.trim() : "";
-    if (!words || issue(words, binding?.maxTextBytes) || !canTalk() || pending || waiting) {
+    if (!words || issue(words, binding?.maxTextBytes, { allowSlash: binding?.direct === true }) || !canTalk() || pending || waiting) {
       stopAudio();
       if (words) text = editor.value = words;
       else if (status === 503) failure = "assistant.noAudio";

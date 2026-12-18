@@ -667,9 +667,9 @@
   }
 
   /* What keeps a sentence from going: the PC takes one short line of words. */
-  function orderFault(text, limit = INSTRUCT_BYTES) {
+  function orderFault(text, limit = INSTRUCT_BYTES, { allowSlash = false } = {}) {
     if (CONTROL.test(text)) return "control";
-    if (/^[/!]/.test(text)) return "slash";
+    if (/^!/.test(text) || (!allowSlash && /^\//.test(text))) return "slash";
     if (new TextEncoder().encode(text).length > limit) return "long";
     return "";
   }

@@ -9712,6 +9712,13 @@ export async function testPhonePage(browser, ok) {
         await sheet.waitFor({ state: "detached" });
         const composerAfterUse = await editor.inputValue();
         const sendsAfterUse = (await actions(sent, "send")).length;
+        // Direct phone assistant allows '/slug ...' skill prompts (send button enabled, no slash error), while '!' stays blocked.
+        const sendBtn = page.locator(".work-private .work-send");
+        await editor.fill("/nearby 근처맛집");
+        const slashSendEnabled = await sendBtn.isEnabled();
+        await editor.fill("!rm -rf");
+        const bangSendDisabled = await sendBtn.isDisabled();
+        await editor.fill("");
 
         ok("Skills tab renders installed + 6 catalog skills, installs starter via POST /api/assistant/skills { starterSlug }, supports custom create/delete, and 바로 쓰기 inserts '/nearby ' into composer",
           JSON.stringify(initialInstalledSlugs) === '["morning"]' &&
@@ -9726,11 +9733,14 @@ export async function testPhonePage(browser, ok) {
           skillsSmall.length === 0 &&
           skillsOverflow <= 0 &&
           composerAfterUse === "/nearby " &&
-          sendsBeforeUse === sendsAfterUse,
+          sendsBeforeUse === sendsAfterUse &&
+          slashSendEnabled &&
+          bangSendDisabled,
           JSON.stringify({
             initialInstalledSlugs, catalogSlugs, morningAlreadyBadge, voiceHintVisible,
             installBody, nearbyInstalledBadge, afterInstallSlugs, customBody, deleteSkillBody,
             skillsSmall, skillsOverflow, composerAfterUse, sendsBeforeUse, sendsAfterUse,
+            slashSendEnabled, bangSendDisabled,
           }));
 
         // 4. Mini-Apps Studio tab: GET /api/assistant/miniapps, POST /api/assistant/miniapps, strict sandbox="allow-scripts" (NO allow-same-origin) + CSP meta tag + 320px dark & light fit.

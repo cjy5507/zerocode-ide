@@ -690,8 +690,8 @@ self.phoneWork = function phoneWork(context) {
 
   // What keeps words from going, against the receiver's own limit when it
   // names one (the phone's assistant does), else the PC's.
-  function issue(text, limit = instructBytes) {
-    const fault = orderFault(text, limit);
+  function issue(text, limit = instructBytes, opts) {
+    const fault = orderFault(text, limit, opts);
     return fault ? t(`instruct.${fault}`, { n: new TextEncoder().encode(text).length, limit }) : "";
   }
 
