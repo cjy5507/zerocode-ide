@@ -593,6 +593,14 @@ fn the_claude_login_is_asked_through_its_own_cli_with_the_question_on_stdin() {
             "the row's {name} did not ride along"
         );
     }
+    // The one-shot answers one question and exits: the CLI's own traffic it
+    // has no use for there (updates, telemetry, error reports) is switched off
+    // in the very environment the child was started with (t-197490).
+    let (name, value) = zerocode_core::type_value::CLAUDE_HEADLESS_ENV;
+    assert!(
+        env.lines().any(|line| line == format!("{name}={value}")),
+        "the child did not run with {name}={value}"
+    );
     assert!(
         env.lines()
             .any(|line| line.starts_with("PWD=") && line.ends_with("zerocode-one-shot")),
@@ -622,6 +630,38 @@ fn the_claude_login_is_asked_through_its_own_cli_with_the_question_on_stdin() {
             output: 3
         }),
         "what the request carried, cached or not, and what it wrote"
+    );
+}
+
+/// What the Claude road builds, read before any child exists (t-197490): the
+/// account environment it asks under carries the CLI's switch for the traffic
+/// a one-shot has no use for, and the Codex road's carries nothing of it —
+/// Codex has no such variable and its runs are as they were. Read apart from
+/// the child's captured environment so that a machine whose own shell already
+/// exports the variable cannot make the child's pass for the road's.
+#[test]
+fn only_the_claude_road_is_built_with_the_nonessential_traffic_switched_off() {
+    let dir = tempfile::tempdir().expect("a root");
+    let setup = Setup::new(
+        GeneratorRoad::ClaudeLogin,
+        dir.path().join("config"),
+        dir.path().join("data"),
+    );
+    let (name, value) = zerocode_core::type_value::CLAUDE_HEADLESS_ENV;
+    let claude = setup.account_env(Road::ClaudeCli).expect("the Claude road");
+    assert_eq!(
+        claude
+            .iter()
+            .filter(|(held, _)| held == name)
+            .map(|(_, held)| held.as_str())
+            .collect::<Vec<_>>(),
+        [value],
+        "the Claude road's environment: {claude:?}"
+    );
+    let codex = setup.account_env(Road::CodexCli).expect("the Codex road");
+    assert!(
+        !codex.iter().any(|(held, _)| held == name),
+        "the Codex road's environment: {codex:?}"
     );
 }
 

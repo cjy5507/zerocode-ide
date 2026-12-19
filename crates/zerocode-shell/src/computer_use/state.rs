@@ -175,6 +175,35 @@ mod tests {
         }
     }
 
+    /// A walk given the text it will type (`--value`, t-197490) leaves its
+    /// count and not its words in the operator's memory of its hands, which
+    /// sits in the evidence folder as `state.json`.
+    #[test]
+    fn a_walks_given_text_stays_out_of_the_operator_state() {
+        let text = "private given fixture";
+        let argv: Vec<String> = [
+            "walk",
+            "--goal",
+            "Search the shop",
+            "--pane",
+            "browser-9",
+            "--value",
+            text,
+            "--json",
+        ]
+        .map(str::to_string)
+        .to_vec();
+        let mut state = OperatorState::default();
+        state.note_action("walk", &fingerprint(&argv), true, None, 1);
+        let status = serde_json::to_string(&state).expect("the persisted state");
+        assert!(!status.contains(text), "{status}");
+        assert!(
+            status.contains(&format!("--value [{} chars]", text.chars().count())),
+            "{status}"
+        );
+        assert!(status.contains("Search the shop"), "{status}");
+    }
+
     #[test]
     fn a_refused_parent_never_records_nested_form_values() {
         let text = "private form fixture";

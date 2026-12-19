@@ -199,6 +199,30 @@ fn the_login_roads_run_is_one_headless_answer_with_every_door_shut() {
     );
 }
 
+/// A headless Claude one-shot answers one question and exits, so it runs with
+/// the CLI's own switch for the traffic it has no use for there (t-197490):
+/// the autoupdater, bug command, error reporting and telemetry. The name is
+/// the CLI's and the value is its "on" — a name misspelt here is a switch that
+/// switches nothing, and no run would say so — and it is the one pair every
+/// one-shot shares. The login renewal starts with the same words but not with
+/// this: a run that exists to start the CLI far enough for it to renew its
+/// sign-in is left as the CLI starts by itself, so the environment it is given
+/// (`account::launch_env`) holds none of it.
+#[test]
+fn a_headless_claude_one_shot_runs_with_the_clis_nonessential_traffic_switched_off() {
+    assert_eq!(
+        CLAUDE_HEADLESS_ENV,
+        ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
+    );
+    let renewal = crate::account::launch_env(None, Some("/store"), Some("/store"));
+    assert!(
+        !renewal
+            .iter()
+            .any(|(name, _)| name == CLAUDE_HEADLESS_ENV.0),
+        "the login renewal runs as the CLI starts by itself: {renewal:?}"
+    );
+}
+
 /// The Codex login's run is the same one headless answer: the row's model at
 /// its rung, the person's config and rules unread, nothing recorded, a
 /// read-only sandbox, the window's compatibility words, and the question on

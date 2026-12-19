@@ -61,8 +61,8 @@ use zerocode_core::jev::summary::{
 use zerocode_core::jev::{BROWSER, DESKTOP, EMULATOR, JevMode, JevUse, SCREEN_APPLY_DEADLINE_MS};
 use zerocode_core::screen_action::{
     ActionAsk, ActionChoice, ActionLook, ActionRead, Beside, Chosen, Guard, MORE_CONTROLS,
-    Navigation, Observe, SCREEN_ACTION_RUBRIC_VERSION, Stopped, TYPE_TEXT, Where, ask_from,
-    ask_with, option_of, snapshot, typed_line,
+    Navigation, Observe, SCREEN_ACTION_RUBRIC_VERSION, SUBMIT, Stopped, TYPE_TEXT, Where, ask_from,
+    ask_with, option_of, snapshot, submitted_line, typed_line,
 };
 
 pub use branch::{Branching, Compared, Saved};
@@ -450,6 +450,7 @@ impl Screen {
             images: &self.snapshot.images,
             rows: &self.snapshot.rows,
             navigation,
+            submits: false,
         }
     }
 
@@ -619,6 +620,19 @@ pub trait World {
         let _ = (mark, goal);
         Typed::Refused(NO_TYPING.to_string())
     }
+    /// Whether this world holds a Return it may send to the field its last
+    /// entry went into: that entry read back verified and the world's door
+    /// gave a guarded key road for it, and the window and document it was
+    /// made in still stand. `false`, the question never offers [`SUBMIT`].
+    fn can_submit(&self) -> bool {
+        false
+    }
+    /// Send that Return — once. The entry's Return is spent by asking for it,
+    /// whatever the answer: a refused one is not tried again, and neither is
+    /// one whose delivery nobody heard.
+    fn submit(&mut self) -> Submitted {
+        Submitted::refused(NO_SUBMIT)
+    }
 }
 
 /// Why a world typed nothing: it cannot type at all; its last look read no
@@ -628,6 +642,14 @@ pub const NO_TYPING: &str = "no_typing";
 pub const NO_FIELD: &str = "no_field";
 pub const PRESS_REFUSED: &str = "press_refused";
 pub const TYPE_REFUSED: &str = "type_refused";
+/// Why a world sent no Return: it holds no verified entry's key road; the
+/// window or document the entry was made in is not the one now showing; the
+/// door refused the key before sending it.
+pub const NO_SUBMIT: &str = "no_submit";
+pub const SUBMIT_MOVED: &str = "submit_moved";
+pub const SUBMIT_REFUSED: &str = "submit_refused";
+/// A Return whose delivery nobody heard: counted as sent, never repeated.
+pub const SUBMIT_UNVERIFIED: &str = "submit_unverified";
 
 /// Why a look came back with nothing (t-70425): the surface's own reason —
 /// no window, nothing to number, out of time — or a door's refusal, with the
@@ -684,6 +706,10 @@ pub enum ValueSource {
     /// model asked. Kept apart from a written one in every row, so a reused
     /// value is never counted as a sample of a model's speed or accuracy.
     Reused,
+    /// The caller's own text (`walk --value`, t-197490) — nothing asked of
+    /// any model. Kept apart in every row for the same reason, and its row
+    /// names no model and no road: there was none.
+    Given,
 }
 
 impl ValueSource {
@@ -693,6 +719,7 @@ impl ValueSource {
         match self {
             Self::Written { .. } => "written",
             Self::Reused => "reused",
+            Self::Given => "given",
         }
     }
 }
@@ -709,6 +736,30 @@ pub enum Typed {
     /// Nothing went in, and the word for why: no field there, a pin that
     /// broke, a wire that never answered, a value the seat's rules refused.
     Refused(String),
+}
+
+/// What sending the Return of an entry came to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Submitted {
+    /// The door took the key.
+    Sent,
+    /// The door's answer never said whether the key arrived (a lost answer, a
+    /// timeout): it may have, so it is counted as sent and never repeated.
+    Unverified,
+    /// Nothing was sent, and the word for why — with the door's own code when
+    /// it was the door that refused.
+    Refused {
+        reason: &'static str,
+        code: Option<String>,
+    },
+}
+
+impl Submitted {
+    /// A refusal that was the walk's own, before the door was asked.
+    #[must_use]
+    pub const fn refused(reason: &'static str) -> Self {
+        Self::Refused { reason, code: None }
+    }
 }
 
 /// Why a walk is asking the screen anything.
@@ -1252,6 +1303,12 @@ fn walk(
     // The fields this walk entered a value into, by the look's own selector
     // for each: none is offered for a second entry (t-6720).
     let mut entered: Vec<String> = Vec::new();
+    // The field the PREVIOUS step entered a value into, by its legend line,
+    // when that entry came back verified: what offers the Return that sends
+    // it ([`SUBMIT`]). Read once, by the next question, and never kept past
+    // it — any other step leaves it empty, so a Return is never offered for
+    // an entry the walk has since moved on from.
+    let mut just_entered: Option<String> = None;
     let mut before: Option<Screen> = None;
     let mut still = 0usize;
     let mut waiting = false;
@@ -1334,6 +1391,10 @@ fn walk(
         }
         waiting = false;
         inspecting = false;
+        // The entry the last step made, once: this question may offer the
+        // Return that sends it, and no later one.
+        let entry = just_entered.take();
+        let submits = entry.is_some() && world.can_submit();
         // One request asks every head the look can answer: the action, the
         // field when the world can type into one it read, and the containers,
         // images and rows it read (t-6720).
@@ -1347,11 +1408,14 @@ fn walk(
                 pressed: &pressed_so_far,
                 shows: &screen.shows,
             },
-            &screen.beside(
-                world.types(),
-                &screen.fields_left(&entered),
-                world.navigation(),
-            ),
+            &Beside {
+                submits,
+                ..screen.beside(
+                    world.types(),
+                    &screen.fields_left(&entered),
+                    world.navigation(),
+                )
+            },
             candidate_offset,
         ) else {
             walked.agreed = Some(false);
@@ -1477,7 +1541,7 @@ fn walk(
         // `give_up` is a dead end.
         if fork.is_some() {
             let next = match choice.chosen {
-                Chosen::Mark(_) | Chosen::Type(_) => NextStep::MovedOn,
+                Chosen::Mark(_) | Chosen::Type(_) | Chosen::Submit => NextStep::MovedOn,
                 Chosen::Done => NextStep::Reached,
                 Chosen::GiveUp => NextStep::GaveUp,
                 Chosen::Navigate(_) => NextStep::Unknown,
@@ -1586,6 +1650,90 @@ fn walk(
                 if action == Navigation::ReadPixels {
                     walked.rows.push(row(mode, at, attempt, said));
                     continue;
+                }
+                let reached = check_goal(world, &mut walked, &mut said);
+                walked.rows.push(row(mode, at, attempt, said));
+                if reached {
+                    return walked;
+                }
+                continue;
+            }
+            Chosen::Submit => {
+                note(&mut said, walk_words::CHOSEN, json!(SUBMIT));
+                note(&mut said, OPERATION, json!(SUBMIT));
+                let seen = before
+                    .as_ref()
+                    .expect("the screen this walk just looked at");
+                let kind = submit_kind(seen, entry.as_deref(), asked.marks());
+                note(&mut said, CONTROL_KIND, json!(kind.word()));
+                // A Return is judged as a press is: the seat must be acting
+                // and the two guards clean, and the confidence must reach the
+                // floor of the control it may stand for. A second reader is
+                // never asked — as for an entry, it names no field.
+                if !admit_action(acting, choice.guard, &mut said) {
+                    walked.rows.push(row(mode, at, attempt, said));
+                    return walked;
+                }
+                if !press_policy.permits_press_at(choice.confidence, kind, options.act_line) {
+                    note(&mut said, BARRED, json!(Barred::LowConfidence.as_str()));
+                    note(&mut said, walk_words::PRESSED, json!(false));
+                    note(&mut said, "routeUse", json!(USE_FALLBACK));
+                    walked.rows.push(row(mode, at, attempt, said));
+                    return walked;
+                }
+                if !judge.permits_application() {
+                    note(&mut said, "routeUse", json!(USE_SHADOW));
+                    note(&mut said, walk_words::PRESSED, json!(false));
+                    note(&mut said, REASON, json!(SEAT_RECORDING));
+                    walked.rows.push(row(mode, at, attempt, said));
+                    return walked;
+                }
+                // Offered only right after an entry; an answer that names it
+                // anyway has nothing to send.
+                let Some(legend) = entry else {
+                    note(&mut said, REASON, json!(NO_SUBMIT));
+                    note(&mut said, walk_words::PRESSED, json!(false));
+                    note(&mut said, "routeUse", json!(USE_FALLBACK));
+                    walked.rows.push(row(mode, at, attempt, said));
+                    return walked;
+                };
+                ahead = None;
+                let sent = crate::run_evidence::observing(
+                    json!({
+                        "look_ms": look_ms,
+                        "judgment": { "asked": true, "ms": judgment_ms, "confidence": choice.confidence },
+                    }),
+                    || world.submit(),
+                );
+                match sent {
+                    Submitted::Sent => {
+                        pressed_so_far.push(submitted_line(&legend));
+                        walked.pressed += 1;
+                        note(&mut said, walk_words::PRESSED, json!(true));
+                        note(&mut said, "routeUse", json!(USE_APPLIED));
+                    }
+                    Submitted::Unverified => {
+                        // The key may have arrived. It is counted as sent and
+                        // never sent again: the walk ends here, and what it
+                        // does last is read the screen, never press.
+                        walked.pressed += 1;
+                        note(&mut said, walk_words::PRESSED, json!(true));
+                        note(&mut said, REASON, json!(SUBMIT_UNVERIFIED));
+                        note(&mut said, "routeUse", json!(USE_FALLBACK));
+                        check_goal(world, &mut walked, &mut said);
+                        walked.rows.push(row(mode, at, attempt, said));
+                        return walked;
+                    }
+                    Submitted::Refused { reason, code } => {
+                        note(&mut said, REASON, json!(reason));
+                        if let Some(code) = code {
+                            note(&mut said, walk_words::REFUSAL, json!(code));
+                        }
+                        note(&mut said, walk_words::PRESSED, json!(false));
+                        note(&mut said, "routeUse", json!(USE_FALLBACK));
+                        walked.rows.push(row(mode, at, attempt, said));
+                        return walked;
+                    }
                 }
                 let reached = check_goal(world, &mut walked, &mut said);
                 walked.rows.push(row(mode, at, attempt, said));
@@ -1762,6 +1910,7 @@ fn walk(
                         walked.rows.push(row(mode, at, attempt, said));
                         return walked;
                     }
+                    just_entered = Some(legend);
                 }
                 Typed::Refused(token) => {
                     // The walk's own answer says why no value went in
@@ -2060,6 +2209,7 @@ fn second_rung(
             // A second reader names one option and never a field
             // ([`ActionAsk::choice_of`]); an entry is not a press it rescues.
             Chosen::Type(_) => (TYPE_TEXT.to_string(), None),
+            Chosen::Submit => (SUBMIT.to_string(), None),
             Chosen::Navigate(action) => (action.word().to_string(), None),
             Chosen::MoreControls => (MORE_CONTROLS.to_string(), None),
             Chosen::Mark(mark)
@@ -2080,6 +2230,7 @@ fn chosen_word(chosen: Chosen) -> String {
         Chosen::Mark(mark) | Chosen::Type(mark) => option_of(mark),
         Chosen::GiveUp => zerocode_core::screen_action::GIVE_UP.to_string(),
         Chosen::Done => zerocode_core::screen_action::DONE.to_string(),
+        Chosen::Submit => SUBMIT.to_string(),
         Chosen::Navigate(action) => action.word().to_string(),
         Chosen::MoreControls => MORE_CONTROLS.to_string(),
     }
@@ -2154,6 +2305,25 @@ fn press_rule(
 /// the question offered it under ([`kind_of`]).
 fn control_kind(seen: &Screen, mark: usize) -> ControlKind {
     kind_of(&legend_of(seen, mark))
+}
+
+/// The kind of consequence a Return can have: the strictest kind among the
+/// field it was typed into and the controls the question offered. A Return
+/// presses whichever control the page lets it press — a form's own send or
+/// submit button — and the look cannot say which, so it is never held to a
+/// looser floor than pressing any control the judge could have chosen instead
+/// ([`press_rule`]).
+fn submit_kind(seen: &Screen, entered: Option<&str>, offered: &[usize]) -> ControlKind {
+    let held = entered
+        .map(str::to_string)
+        .into_iter()
+        .chain(offered.iter().map(|mark| legend_of(seen, *mark)))
+        .any(|legend| kind_of(&legend) == ControlKind::Destructive);
+    if held {
+        ControlKind::Destructive
+    } else {
+        ControlKind::Plain
+    }
 }
 
 /// The control `mark` names on `seen`, as the legend named it — what a walk
@@ -2268,6 +2438,8 @@ pub(crate) mod guard_fixtures;
 pub mod live;
 #[cfg(test)]
 mod probe;
+#[cfg(test)]
+mod submit_tests;
 pub mod team;
 pub mod value;
 pub mod walk;

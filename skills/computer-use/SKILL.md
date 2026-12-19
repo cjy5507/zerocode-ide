@@ -108,7 +108,7 @@ command every other agent runs.
 | The one next press or key | `zerocode-computer click …` / `key …` (or `zerocode-browser click`, `zerocode-emulator tap`) | `left_click`, `key`, `type` |
 | Several hand steps, none needing a look between | `zerocode-computer batch --commands '[…]'` | `batch` with `steps: […]` |
 | A procedure that worked before | `zerocode-computer recipe-run --name <n>` | `recipe_run` |
-| Only the goal: the next press depends on what the screen shows | `zerocode-computer walk --goal "<one sentence>" (--app <a> \| --pane <browser-N> \| --platform ios\|android --device <id>) [--until "<text on screen when it worked>"] [--steps N]` | `walk` |
+| Only the goal: the next press depends on what the screen shows | `zerocode-computer walk --goal "<one sentence>" (--app <a> \| --pane <browser-N> \| --platform ios\|android --device <id>) [--until "<text on screen when it worked>"] [--steps N] [--value "<text to type>"]` | `walk` |
 | Independent apps | `zerocode-computer parallel --commands '<groups>'` | CLI only |
 | Live control on macOS with live reflex enabled and the shared desktop authorized | `zerocode-computer reflex-start --flow <file> --display N --seconds N` or `reflex-auto --goal <goal> --app <app> --display N --seconds N` | CLI only |
 | Cells of a spreadsheet to fill or read | `zerocode-computer sheet-write --path <file.xlsx\|file.csv> --cells '{…}'` (or `--app Numbers\|Excel --document <name>`) | none — the CLI only |
@@ -117,7 +117,12 @@ A `walk` runs the window's own loop — look at the screen's numbered controls,
 choose, act, check — in one call, up to `--steps` steps (30 by default, 40
 at most) under the call's own deadline. Name the screen by the id a look
 gave you. Give `--until` whenever success shows as text: it is the only check
-that proves the walk got there.
+that proves the walk got there. When you already know the text the walk will
+type — the search words, the name, the number — pass it as `--value "<text>"`
+(zo's `walk` takes `value`): the walk's first entry types exactly that text and
+no model is asked to write it, which saves that call. One line, never empty. It
+does not make the walk type — the walk still types only where its own look
+chose a field — and a second entry in the same walk is written as ever.
 
 - **Batch predictable steps, observe at boundaries.** Whenever the next two or
   more actions are known from one observation (non-secret form inputs, known

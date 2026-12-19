@@ -114,6 +114,24 @@ fn the_saved_keys_and_values_exclude_request_text_and_unbounded_error_words() {
     for forbidden in ["Unstored", "https://", "/Users/"] { assert!(!text.contains(forbidden), "request data reached the tally: {text}"); }
 }
 
+/// The text a walk is given to type (`walk`'s `value`) is request text like a
+/// `type`'s `text`: the tally reads only the action, the browser-chrome
+/// declaration, the steps and the answer's own identity facts, so the text
+/// is in no key and no value it saves — whether the call ran or was refused.
+#[test]
+fn a_walks_given_text_is_never_saved_in_the_tally() {
+    let root = Root::new();
+    let input = json!({"action":"walk", "goal":"Unstored goal words", "pane":"browser-9", "value":"Unstored given text"});
+    let _ = call(&input, &json!({"ok":true,"result":{"snapshot":{"app":{"bundleId":"org.example.browser"}}}}), None);
+    let _ = call(&input,
+        &json!({"ok":false,"error":{"code":"invalid_argument","message":"Unstored given text"}}),
+        Some("invalid_argument: Unstored given text"));
+    let tally = root.read();
+    assert_eq!(tally["calls"], 2);
+    let text = tally.to_string();
+    for forbidden in ["Unstored", "given text"] { assert!(!text.contains(forbidden), "request text reached the tally: {text}"); }
+}
+
 #[cfg(unix)]
 #[test]
 fn a_tally_symlink_does_not_change_the_call_or_its_target() {

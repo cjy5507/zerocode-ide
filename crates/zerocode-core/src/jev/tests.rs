@@ -2787,6 +2787,7 @@ fn asked_here(row: &JevUse) -> Option<Vec<Value>> {
             images: &images,
             rows: &rows,
             navigation: &[],
+            submits: false,
         };
         let stopped = screen::ActionLook {
             errand: Errand::Clear {

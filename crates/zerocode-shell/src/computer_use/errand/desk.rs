@@ -44,15 +44,18 @@ use zerocode_core::computer_use::{
 };
 use zerocode_core::computer_use_protocol::error_code;
 use zerocode_core::computer_use_protocol::marks::{ITEMS_KEY, LOOK_ID_KEY};
+use zerocode_core::computer_use_protocol::{NOT_DELIVERED, answer_envelope};
 use zerocode_core::screen_action::{Navigation, snapshot};
 use zerocode_core::type_value::{FieldLook, ValueInput};
 use zerocode_hookd::TeamAnswer;
 
 use super::value::{ValueWriter, Values, held, window_values};
 use super::{
-    Missed, NO_FIELD, NO_TYPING, PRESS_REFUSED, Saved, Screen, Seen, Settled, Snapshot, Surface,
-    TYPE_REFUSED, Typed, ValueSource, World,
+    Missed, NO_FIELD, NO_SUBMIT, NO_TYPING, PRESS_REFUSED, SUBMIT_MOVED, SUBMIT_REFUSED, Saved,
+    Screen, Seen, Settled, Snapshot, Submitted, Surface, TYPE_REFUSED, Typed, ValueSource, World,
 };
+use crate::agent_tools_runtime::{PendingFieldEdit, pending_edit_from_report};
+use crate::computer_use::guarded_submit::{self, GuardedKeyProof};
 
 /// The flag every road here asks its answer as JSON with — the word both
 /// CLIs already take, spelled once.
@@ -135,6 +138,41 @@ fn answer_value(answer: &TeamAnswer) -> Option<Value> {
         return None;
     }
     Some(said.get("result").cloned().unwrap_or(said))
+}
+
+/// The Return a desktop entry earned, by the rule the CLI's batch holds a
+/// dependent Return to ([`pending_edit_from_report`]): the write read back
+/// verified and was delivered verified, it names one window, and the helper
+/// gave the proof of the field it wrote — the receiver's element pinned and
+/// the digest of what it holds. Anything less earns none, and the walk is
+/// never offered one.
+fn earned_by(
+    argv: &[String],
+    answer: &TeamAnswer,
+    proof: Option<GuardedKeyProof>,
+    field: String,
+) -> Option<Earned> {
+    let command = zerocode_core::computer_use::parse_command(argv).ok()?;
+    let report = json!({ "result": answer_value(answer)? });
+    match pending_edit_from_report(&command, &report, proof)? {
+        PendingFieldEdit::Verified(edit) => Some(Earned {
+            window: edit.window_id?,
+            proof: edit.proof,
+            field,
+        }),
+        PendingFieldEdit::Blocked(_) => None,
+    }
+}
+
+/// Whether `seen` still shows the field `identity` names — the same field of
+/// the same document, whatever number the look gave it this time.
+fn shows_field(seen: &Screen, identity: &str) -> bool {
+    seen.snapshot
+        .fields
+        .iter()
+        .filter_map(|field| field.get("mark").and_then(Value::as_u64))
+        .filter_map(|mark| usize::try_from(mark).ok())
+        .any(|mark| super::field_identity_of(seen, mark).as_deref() == Some(identity))
 }
 
 /// Why a look's answer held no screen (t-70425), in the walk's four words:
@@ -515,6 +553,18 @@ impl Entry {
     }
 }
 
+/// The Return a verified entry earned: the helper's own proof of the field it
+/// wrote (the receiver pinned to its window, and the digest of what it holds
+/// — [`GuardedKeyProof`]), the window the entry was made in and the field's
+/// identity in its document ([`super::field_identity_of`]). Held in memory
+/// for the one step after the entry; it never reaches a row, a log or an
+/// answer.
+struct Earned {
+    proof: GuardedKeyProof,
+    window: u64,
+    field: String,
+}
+
 /// The roads a goal walk drives, as a world.
 pub struct GoalWorld<'a, Road> {
     road: &'a mut Road,
@@ -557,12 +607,19 @@ pub struct GoalWorld<'a, Road> {
     /// The screen the last look handed the walk — the fields an entry types
     /// into are that look's, by its own numbers and its own selectors.
     seen: Option<Screen>,
+    /// The Return the last entry earned, while it stands: set by a desktop
+    /// entry that read back verified and came with the helper's guarded-key
+    /// proof, and cleared by anything else the world does.
+    earned: Option<Earned>,
     /// Who writes a value a field needs (t-6720): the value seat's writer,
     /// handed in by the caller that holds the login. `None`, the world
     /// types nothing and no question offers an entry.
     writer: Option<Box<dyn ValueWriter>>,
     /// Values written before, for a retry or a replay to type again.
     values: Arc<Mutex<Values>>,
+    /// The text the caller gave this walk to type (`walk --value`), until an
+    /// entry of it goes in. Never in a row, a log, or the memory above.
+    given: Option<String>,
     /// Whether the writer's road was opened ahead of this walk's first entry.
     warmed: bool,
     scroll_window: Option<(u64, f64, f64)>,
@@ -641,8 +698,10 @@ impl<'a, Road> GoalWorld<'a, Road> {
             counted: None,
             kept: None,
             seen: None,
+            earned: None,
             writer: None,
             values: window_values(),
+            given: None,
             warmed: false,
             scroll_window: None,
             pixels: false,
@@ -739,6 +798,23 @@ impl<'a, Road> GoalWorld<'a, Road> {
         }
     }
 
+    /// Whether the window and the document an entry was made in are the ones
+    /// the last look read — the window by its number, the document by the
+    /// field's identity in it — on an aim that has a guarded key road: a
+    /// desktop app's. The helper pins the receiver again when the key is sent;
+    /// this is the walk refusing, before it asks, a Return for another screen.
+    fn stands(&self, earned: &Earned) -> bool {
+        matches!(self.aim, Aim::App { .. })
+            && !self.background_interrupted
+            && self
+                .scroll_window
+                .is_some_and(|(window, ..)| window == earned.window)
+            && self
+                .seen
+                .as_ref()
+                .is_some_and(|seen| shows_field(seen, &earned.field))
+    }
+
     fn note_background(&mut self, answer: Option<&Value>) {
         if self.background && !self.may_borrow_desktop {
             self.background_interrupted |= answer
@@ -752,6 +828,18 @@ impl<'a, Road> GoalWorld<'a, Road> {
     #[must_use]
     pub fn writing(mut self, writer: Box<dyn ValueWriter>) -> Self {
         self.writer = Some(writer);
+        self
+    }
+
+    /// The same world, holding the text its caller gave it to type
+    /// (`walk --value`): the first entry that goes in types exactly it and
+    /// asks no writer, and every later entry asks the writer as ever. An
+    /// entry that is refused enters nothing, so the text is still the next
+    /// one's. A walk's judgment still chooses whether and where to type —
+    /// holding a value types nothing.
+    #[must_use]
+    pub fn given(mut self, value: Option<String>) -> Self {
+        self.given = value;
         self
     }
 
@@ -802,6 +890,7 @@ impl<'a, Road> GoalWorld<'a, Road> {
         // longer holds. A phone's press is asked to count the caller's words
         // in the screen it settles on, so a walk that got there looks no more.
         let mut argv = self.aim.press_argv(mark, &self.look);
+        self.earned = None;
         if self.background_interrupted {
             return false;
         }
@@ -1042,6 +1131,7 @@ where
     }
 
     fn navigate(&mut self, action: Navigation) -> bool {
+        self.earned = None;
         if self.background_interrupted || !self.navigation().contains(&action) {
             return false;
         }
@@ -1206,6 +1296,7 @@ where
     }
 
     fn type_into(&mut self, mark: usize, goal: &str) -> Typed {
+        self.earned = None;
         if self.background_interrupted {
             return Typed::Refused(TYPE_REFUSED.to_string());
         }
@@ -1215,51 +1306,63 @@ where
         let Some(entry) = self.seen.as_ref().and_then(|seen| Entry::read(seen, mark)) else {
             return Typed::Refused(NO_FIELD.to_string());
         };
+        let field = self
+            .seen
+            .as_ref()
+            .and_then(|seen| super::field_identity_of(seen, mark));
         // The wall a value is written within: its road's own, never more
         // than the call has left.
         let left = Duration::from_millis(self.left_ms());
         let Some(writer) = self.writer.as_mut() else {
             return Typed::Refused(NO_TYPING.to_string());
         };
-        let left = left.min(writer.wall());
-        let look = FieldLook {
-            goal,
-            label: &entry.label,
-            placeholder: &entry.placeholder,
-            near: &entry.near,
-        };
-        let identity = writer.row().and_then(|row| {
-            zerocode_core::type_value::identity(
-                &ValueInput {
-                    look,
-                    now: &entry.now,
-                    epoch: &entry.epoch,
-                    target: &entry.target,
-                },
-                row,
-            )
-        });
-        let remembered = identity
-            .as_deref()
-            .and_then(|identity| held(&self.values).recall(identity));
-        let (value, source) = if let Some(value) = remembered {
-            (value, ValueSource::Reused)
+        let (value, source) = if let Some(value) = self.given.clone() {
+            // The caller's own text (`walk --value`): no writer, and no
+            // memory — the memory below is a model's, so what a caller gave
+            // never goes into it. It stays the caller's until an entry of it
+            // has gone in (below): an entry that was refused entered nothing.
+            (value, ValueSource::Given)
         } else {
-            match writer.write(&look, left) {
-                Ok(written) => {
-                    if let Some(identity) = identity {
-                        held(&self.values).keep(identity, written.value.clone());
+            let left = left.min(writer.wall());
+            let look = FieldLook {
+                goal,
+                label: &entry.label,
+                placeholder: &entry.placeholder,
+                near: &entry.near,
+            };
+            let identity = writer.row().and_then(|row| {
+                zerocode_core::type_value::identity(
+                    &ValueInput {
+                        look,
+                        now: &entry.now,
+                        epoch: &entry.epoch,
+                        target: &entry.target,
+                    },
+                    row,
+                )
+            });
+            let remembered = identity
+                .as_deref()
+                .and_then(|identity| held(&self.values).recall(identity));
+            if let Some(value) = remembered {
+                (value, ValueSource::Reused)
+            } else {
+                match writer.write(&look, left) {
+                    Ok(written) => {
+                        if let Some(identity) = identity {
+                            held(&self.values).keep(identity, written.value.clone());
+                        }
+                        (
+                            written.value,
+                            ValueSource::Written {
+                                model: written.model,
+                                ms: written.ms,
+                                answered: written.answered,
+                            },
+                        )
                     }
-                    (
-                        written.value,
-                        ValueSource::Written {
-                            model: written.model,
-                            ms: written.ms,
-                            answered: written.answered,
-                        },
-                    )
+                    Err(token) => return Typed::Refused(token),
                 }
-                Err(token) => return Typed::Refused(token),
             }
         };
         // The field is pressed by its pinned number first — the pin and the
@@ -1311,10 +1414,24 @@ where
         if left == 0 || left < holds {
             return Typed::Refused(TYPE_REFUSED.to_string());
         }
+        // A desktop entry asks the helper for the proof a Return to this very
+        // field is held to, as the CLI's batch does for an edit followed by
+        // one (`guarded_submit`): the walk cannot know yet whether a Return
+        // will be wanted, and a proof nobody uses is dropped with the world.
+        let scope = (tool == RecipeTool::Computer).then(guarded_submit::Scope::enter);
+        let proving = scope.as_ref().map(|_| guarded_submit::with_proof_request());
         let answer = (self.road)(tool, &argv, &logged);
+        drop(proving);
+        let proof = scope.as_ref().and_then(|_| guarded_submit::take_captured());
+        drop(scope);
         self.note_background(answer_value(&answer).as_ref());
         if answer.exit_code != 0 {
             return Typed::Refused(TYPE_REFUSED.to_string());
+        }
+        if matches!(source, ValueSource::Given) {
+            // The text is in the field, read back or not: it is entered, and
+            // spent. Any later entry asks the writer, as every entry did.
+            self.given = None;
         }
         if self.background_interrupted
             || (tool == RecipeTool::Computer
@@ -1326,7 +1443,93 @@ where
         {
             return Typed::Unverified { source, chars };
         }
+        if tool == RecipeTool::Computer {
+            self.earned = field.and_then(|field| earned_by(&argv, &answer, proof, field));
+        }
         Typed::Entered { source, chars }
+    }
+
+    /// A Return goes only where the verified entry went: the helper holds
+    /// the proof of the field, and the window and document it was made in are
+    /// the ones the last look read. A phone is never typed into. A page's own
+    /// key road (`press`) focuses a selector and sends synthetic key events:
+    /// it pins nothing the field holds, refuses nothing when the focus moved,
+    /// and holds nothing a payment or a send would ask about first, which its
+    /// clicks do — so a Return there would be a way round the guards a press
+    /// meets, and a page never holds one.
+    fn can_submit(&self) -> bool {
+        self.earned
+            .as_ref()
+            .is_some_and(|earned| self.stands(earned))
+    }
+
+    fn submit(&mut self) -> Submitted {
+        // The Return is spent by asking for it: whatever comes of it, the
+        // walk has no second one to send for the same entry.
+        let Some(earned) = self.earned.take() else {
+            return Submitted::refused(NO_SUBMIT);
+        };
+        let Aim::App { name } = &self.aim else {
+            return Submitted::refused(NO_SUBMIT);
+        };
+        if !self.stands(&earned) {
+            return Submitted::refused(SUBMIT_MOVED);
+        }
+        let name = name.clone();
+        let mut argv: Vec<String> = vec![
+            "press-key".into(),
+            "--app".into(),
+            name,
+            "--window-id".into(),
+            earned.window.to_string(),
+            "--key".into(),
+            "Return".into(),
+            "--no-screenshot".into(),
+            JSON_FLAG.into(),
+        ];
+        self.background_argv(&mut argv);
+        self.drive_argv(&mut argv, false);
+        let tool = RecipeTool::Computer;
+        let left = self.left_ms();
+        if left == 0 || left < recipe_line_holds_ms(tool, &argv) {
+            return Submitted::refused(SUBMIT_REFUSED);
+        }
+        self.kept = None;
+        self.settled = None;
+        self.unsettled = None;
+        self.settling = false;
+        self.counted = None;
+        // The proof rides this one key and no other: the door attaches it to
+        // the next `pressKey` it sends and drops it when the guard does.
+        let scope = guarded_submit::Scope::enter();
+        let outbound = guarded_submit::with_outbound(&earned.proof);
+        let answer = (self.road)(tool, &argv, &argv);
+        drop(outbound);
+        drop(scope);
+        self.note_background(answer_value(&answer).as_ref());
+        if answer.exit_code == 0 {
+            return Submitted::Sent;
+        }
+        let said = answer_envelope(&answer.stdout, &answer.stderr);
+        let code = said
+            .as_ref()
+            .and_then(|said| said.pointer("/error/code"))
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        // Only a refusal the door says came before any key was sent is one;
+        // a lost answer, a timeout or a code that does not say may have been
+        // heard, and is not tried again.
+        let delivery = said
+            .as_ref()
+            .map_or("unverified", zerocode_core::computer_use::refusal_delivery);
+        if delivery == NOT_DELIVERED {
+            Submitted::Refused {
+                reason: SUBMIT_REFUSED,
+                code,
+            }
+        } else {
+            Submitted::Unverified
+        }
     }
 
     fn asks_ahead_of_the_press(&self) -> bool {

@@ -23,7 +23,7 @@ use zerocode_hookd::TeamAnswer;
 use super::desk::{Aim, GoalWorld};
 use super::live::{Doorway, LiveJudge};
 use super::tests::{Pen, memory};
-use super::{ActionJudge, Branching, Errand, Judged, Mode, Seen, Spent, Why, run};
+use super::{ActionJudge, Branching, Errand, Judged, Mode, Seen, Spent, Walked, Why, run};
 use crate::systemone::request_body;
 use crate::systemone::tests::{ANSWERING_VERSION, Endpoint};
 
@@ -47,7 +47,7 @@ struct Face {
     name: String,
     at: (f64, f64, f64, f64),
     /// What a plain text field holds — a field is any face that has this.
-    holds: Option<&'static str>,
+    holds: Option<String>,
 }
 
 impl Face {
@@ -60,9 +60,9 @@ impl Face {
         }
     }
 
-    fn field(name: &str, at: (f64, f64, f64, f64), holds: &'static str) -> Self {
+    fn field(name: &str, at: (f64, f64, f64, f64), holds: &str) -> Self {
         Self {
-            holds: Some(holds),
+            holds: Some(holds.to_string()),
             ..Self::new("AXTextField", name, at)
         }
     }
@@ -199,7 +199,7 @@ fn chrome(labels: Labels) -> Chrome {
                     "signature": format!("{}/{}", face.role, face.name),
                     "context": context,
                 });
-                if let Some(value) = face.holds {
+                if let Some(value) = &face.holds {
                     element["plainInput"] = json!(value);
                 }
                 element
@@ -831,4 +831,1172 @@ fn a_folder_that_is_not_a_workspace_stops_at_the_door_not_at_the_provider() {
         );
         assert_eq!(step.sent, 0);
     }
+}
+
+// ---- A goal walk that searches (t-197295) ----
+//
+// The measured walk was one step short on every run: it pressed the page's
+// 검색 button, entered the text into the 검색창 field that press showed, and
+// then had no way to send what it had entered — the judge's best answer was a
+// control at 0.28–0.38, or `done` at 0.25, and the results page never opened.
+// Everything below is that page and that helper, in memory: the page shows
+// its results only once Return reaches the field the walk typed into.
+
+use std::cell::RefCell;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::rc::Rc;
+
+use zerocode_core::computer_use::{ComputerMethod, parse_command};
+use zerocode_core::computer_use_protocol::marks::{
+    PIN_CONTEXT_KEY, PIN_FRAME_KEY, PIN_NAME_KEY, PIN_SIGNATURE_KEY,
+};
+use zerocode_core::screen_action::DONE;
+
+use crate::computer_use::guarded_submit;
+
+/// The word the Return is offered and answered by.
+pub(super) const SUBMIT: &str = "submit_typed";
+/// What the walk types into the page's field.
+pub(super) const QUERY: &str = "여성 반지갑";
+/// What the results page says of itself: the caller's own condition.
+pub(super) const RESULTS: &str = "여성 반지갑 검색 결과";
+/// The window the page is in, as the helper numbers it.
+pub(super) const WINDOW_ID: u64 = 91;
+/// The page's field, by its words.
+const FIELD: &str = "검색어를 입력해주세요";
+/// The control that opens the field.
+const BUTTON: &str = "검색";
+
+/// Where the page is in the walk.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Stage {
+    /// The page and its 검색 button; no field.
+    Start,
+    /// The button was pressed: the page shows one empty field.
+    Opened,
+    /// The field holds what the walk typed.
+    Typed,
+    /// Return reached the field: the results, a page of its own.
+    Results,
+}
+
+/// One face of a row of links.
+fn links(names: &[&str], y: f64, width: f64) -> Vec<Face> {
+    names
+        .iter()
+        .enumerate()
+        .map(|(at, name)| {
+            Face::new(
+                "AXLink",
+                name,
+                (20.0 + (width + 20.0) * at as f64, y, width, 32.0),
+            )
+        })
+        .collect()
+}
+
+/// A digest of what a field holds: sixty-four hex digits, as the helper's.
+fn digest_of(value: &str) -> String {
+    let mut hasher = DefaultHasher::new();
+    value.hash(&mut hasher);
+    format!("{:064x}", hasher.finish())
+}
+
+/// The look a walk over Chrome gets of `page`: [`chrome`]'s window and
+/// planner — so the numbers are the ones a real look hands out — with the
+/// window numbered `window` and the look named `look`.
+fn numbered(page: &[Face], text: &str, window: u64, look: usize) -> Chrome {
+    let browser = browser_faces();
+    let elements = |faces: &[Face], from: usize, context: &str| -> Vec<Value> {
+        faces
+            .iter()
+            .enumerate()
+            .map(|(at, face)| {
+                let mut element = json!({
+                    "index": from + at, "role": face.role, "name": face.name,
+                    "actions": ["AXPress"], "traits": [],
+                    "x": face.at.0, "y": face.at.1, "width": face.at.2, "height": face.at.3,
+                    "signature": format!("{}/{}", face.role, face.name),
+                    "context": context,
+                });
+                if let Some(value) = &face.holds {
+                    element["plainInput"] = json!(value);
+                }
+                element
+            })
+            .collect()
+    };
+    let mut faces = elements(&browser, 1, "Google Chrome");
+    faces.push(json!({
+        "index": browser.len() + 1, "role": "AXWebArea", "name": "Marketplace home",
+        "actions": [], "traits": [],
+        "x": 0, "y": 96, "width": WINDOW.2, "height": WINDOW.3 - 96.0,
+        "signature": "AXWebArea/Marketplace home", "context": "Google Chrome",
+    }));
+    faces.extend(elements(page, browser.len() + 2, "Marketplace home"));
+    let frame = json!({
+        "snapshot": {
+            "id": format!("acme-{look}"),
+            "app": {"name": "Google Chrome", "pid": 4242, "bundleId": "test.chrome"},
+            "window": {"id": window, "x": WINDOW.0, "y": WINDOW.1, "width": WINDOW.2, "height": WINDOW.3},
+            "treeText": "[1] AXButton 닫기",
+            "elementCount": faces.len(),
+            ELEMENTS_KEY: faces,
+        }
+    });
+    let marked = crate::computer_use::marks::structured_marks(&frame, "acme-fixture", 0)
+        .expect("the helper's faces plan")
+        .expect("a window with controls is marked");
+    let named: BTreeMap<String, usize> = marked.answer["items"]
+        .as_array()
+        .expect("numbered items")
+        .iter()
+        .map(|item| {
+            (
+                item["label"].as_str().expect("a label").to_string(),
+                usize::try_from(item["mark"].as_u64().expect("a number")).expect("a number"),
+            )
+        })
+        .collect();
+    let marks_of = |faces: &[Face]| -> Vec<usize> {
+        faces.iter().map(|face| named[face.name.as_str()]).collect()
+    };
+    let answer = json!({
+        "ok": true,
+        "result": {
+            "tree": {
+                "window": {"title": "Marketplace home - Google Chrome", "id": window, "width": WINDOW.2, "height": WINDOW.3},
+                "text": text,
+            },
+            "marks": marked.answer,
+        },
+    })
+    .to_string();
+    Chrome {
+        answer,
+        browser: marks_of(&browser),
+        page: marks_of(page),
+        named,
+    }
+}
+
+/// The page, and the helper behind it, as the walk's road meets them — and
+/// everything that reached them. The helper answers as the door's own answers
+/// read: a write gives the proof of its field only when the walk asked for
+/// it, and a Return that carries that proof is delivered only to the field it
+/// names, while that field has the focus and holds what the proof says.
+pub(super) struct Acme {
+    pub(super) stage: Stage,
+    /// The window the helper numbers the page's by.
+    pub(super) window: u64,
+    /// Whether the typed field holds the keyboard focus.
+    pub(super) focused: bool,
+    /// What the field holds, once typed.
+    pub(super) held: String,
+    pub(super) looks: usize,
+    /// A banner the page shows above the field, once it has reflowed.
+    pub(super) reflowed: bool,
+    // What the page and the helper do, each set by the test that wants it.
+    /// A write reads back as what was written.
+    pub(super) reads_back: bool,
+    /// The helper hands the proof of the field it wrote when asked.
+    pub(super) gives_proof: bool,
+    /// The page takes the focus off the field the moment something is typed.
+    pub(super) steals_focus: bool,
+    /// The window changes the moment something is typed.
+    pub(super) moves_window: bool,
+    /// The page shows a banner above the field the moment something is typed.
+    pub(super) reflows: bool,
+    /// The page completes the query once the walk has looked at it.
+    pub(super) completes: bool,
+    /// A Return is delivered and its answer never comes back.
+    pub(super) loses_answers: bool,
+    /// Every command the walk sent its road, in order.
+    pub(super) calls: Vec<Vec<String>>,
+    /// How many writes asked the helper for the proof of their field.
+    pub(super) proofs_asked: usize,
+    /// The helper's own number for the field in the proof it last gave.
+    pub(super) proved: Option<u64>,
+    /// What each Return that was delivered carried, down to the helper.
+    pub(super) guarded: Vec<Value>,
+    /// How many Returns went to whatever had the focus, carrying no guard.
+    pub(super) raw: usize,
+    /// The code each refused Return was refused by.
+    pub(super) refused: Vec<String>,
+}
+
+impl Acme {
+    pub(super) fn new() -> Rc<RefCell<Self>> {
+        Rc::new(RefCell::new(Self {
+            stage: Stage::Start,
+            window: WINDOW_ID,
+            focused: false,
+            held: String::new(),
+            looks: 0,
+            reflowed: false,
+            reads_back: true,
+            gives_proof: true,
+            steals_focus: false,
+            moves_window: false,
+            reflows: false,
+            completes: false,
+            loses_answers: false,
+            calls: Vec::new(),
+            proofs_asked: 0,
+            proved: None,
+            guarded: Vec::new(),
+            raw: 0,
+            refused: Vec::new(),
+        }))
+    }
+
+    /// The page's controls, in the order the look numbers them.
+    fn faces(&self) -> Vec<Face> {
+        let mut faces = Vec::new();
+        if self.stage != Stage::Results {
+            let mut header = vec!["홈", "스타일", "쇼핑", "마이", "로그인", "관심", "알림"];
+            if self.reflowed {
+                header.push("이벤트 배너");
+            }
+            faces.extend(links(&header, 104.0, 100.0));
+        }
+        let at = (860.0, 102.0, 300.0, 36.0);
+        match self.stage {
+            Stage::Start => {}
+            Stage::Opened => faces.push(Face::field(FIELD, at, "")),
+            Stage::Typed | Stage::Results => faces.push(Face::field(FIELD, at, &self.held)),
+        }
+        faces.push(Face::new("AXButton", BUTTON, (1170.0, 102.0, 64.0, 36.0)));
+        if self.stage == Stage::Results {
+            faces.extend(links(
+                &[
+                    "여성 반지갑 상품 1",
+                    "여성 반지갑 상품 2",
+                    "여성 반지갑 상품 3",
+                ],
+                170.0,
+                280.0,
+            ));
+        } else {
+            faces.extend(links(
+                &["여성", "남성", "신발", "가방", "지갑", "시계", "의류"],
+                170.0,
+                110.0,
+            ));
+        }
+        faces.extend(links(
+            &["브랜드", "랭킹", "고객센터", "공지사항", "이용 안내"],
+            240.0,
+            130.0,
+        ));
+        faces
+    }
+
+    /// The page as the helper numbers it now.
+    fn chrome(&self) -> Chrome {
+        let text = if self.stage == Stage::Results {
+            format!("Google Chrome\n{RESULTS} 3건")
+        } else {
+            "Google Chrome\nMarketplace home".to_string()
+        };
+        numbered(&self.faces(), &text, self.window, self.looks)
+    }
+
+    /// One more look at the page.
+    fn look(&mut self) -> Chrome {
+        self.looks += 1;
+        self.chrome()
+    }
+
+    /// The number the page's control named `name` has in the look it shows
+    /// now — none while the page shows no such control.
+    pub(super) fn mark_of(&self, name: &str) -> Option<usize> {
+        self.chrome().named.get(name).copied()
+    }
+
+    /// The same, for a control the page must be showing.
+    pub(super) fn mark(&self, name: &str) -> usize {
+        self.mark_of(name)
+            .unwrap_or_else(|| panic!("the page shows no `{name}`"))
+    }
+
+    /// The helper's own number for the field in the tree it shows now: the
+    /// browser's sixteen controls, the page itself, then the page's controls.
+    fn field_index(&self) -> u64 {
+        let at = self
+            .faces()
+            .iter()
+            .position(|face| face.name == FIELD)
+            .expect("the page shows its field");
+        (browser_faces().len() + 2 + at) as u64
+    }
+
+    /// How many Returns of either kind reached the page.
+    pub(super) fn returns(&self) -> usize {
+        self.guarded.len() + self.raw
+    }
+
+    /// How many `press-key` commands the walk sent the helper.
+    pub(super) fn keys_sent(&self) -> usize {
+        self.calls
+            .iter()
+            .filter(|argv| argv[0] == "press-key")
+            .count()
+    }
+
+    fn said(value: &Value) -> TeamAnswer {
+        TeamAnswer {
+            exit_code: 0,
+            stdout: json!({ "ok": true, "result": value }).to_string(),
+            stderr: String::new(),
+        }
+    }
+
+    /// A refusal as the door prints it, with what it says of delivery.
+    fn refusal(code: &str, delivery: &str) -> TeamAnswer {
+        TeamAnswer {
+            exit_code: 1,
+            stdout: String::new(),
+            stderr: json!({
+                "ok": false,
+                "error": {
+                    "code": code, "message": format!("{code}: no key was sent"),
+                    "delivery": delivery, "retry": "safe", "next": "stop",
+                },
+            })
+            .to_string(),
+        }
+    }
+
+    /// What an act answers: the window it acted in, how it read back and
+    /// that the person's foreground held.
+    fn acted(&self, delivery: &str, state: &str) -> Value {
+        json!({
+            "action": {
+                "path": "accessibility", "targetWindowId": self.window,
+                "delivery": delivery, "verification": { "state": state },
+                "background": { "requested": true, "foregroundUnchanged": true },
+            }
+        })
+    }
+
+    /// The proof of the field the helper wrote: the pin of its element and
+    /// the digest of what it holds.
+    fn proof(&self) -> Value {
+        let face = Face::field(FIELD, (860.0, 102.0, 300.0, 36.0), "");
+        json!({
+            "expectedValueSha256": digest_of(&self.held),
+            "windowId": self.window, "elementIndex": self.field_index(),
+            (PIN_SIGNATURE_KEY): format!("{}/{}", face.role, face.name),
+            (PIN_NAME_KEY): face.name,
+            (PIN_CONTEXT_KEY): "Marketplace home",
+            (PIN_FRAME_KEY): {"x": face.at.0, "y": face.at.1, "width": face.at.2, "height": face.at.3},
+        })
+    }
+
+    fn answer(&mut self, argv: &[String]) -> TeamAnswer {
+        self.calls.push(argv.to_vec());
+        // Every line the walk sends must be one the door reads.
+        let command = parse_command(argv)
+            .unwrap_or_else(|why| panic!("the door cannot read the walk's line {argv:?}: {why}"));
+        let flag = |name: &str| {
+            argv.windows(2)
+                .find(|pair| pair[0] == name)
+                .map(|pair| pair[1].clone())
+        };
+        match command.method {
+            ComputerMethod::Observe => {
+                if self.completes && self.stage == Stage::Typed && self.held == QUERY {
+                    self.held = format!("{QUERY} 추천");
+                }
+                TeamAnswer {
+                    exit_code: 0,
+                    stdout: self.look().answer,
+                    stderr: String::new(),
+                }
+            }
+            ComputerMethod::Read => Self::said(&json!({ "text": "" })),
+            ComputerMethod::Click => {
+                let pressed = flag("--mark").and_then(|mark| mark.parse::<usize>().ok());
+                if self.stage == Stage::Start && pressed == Some(self.mark(BUTTON)) {
+                    self.stage = Stage::Opened;
+                }
+                Self::said(&self.acted("delivered_unverified", "unverified"))
+            }
+            ComputerMethod::SetValue => {
+                let into = flag("--mark").and_then(|mark| mark.parse::<usize>().ok());
+                if self.stage != Stage::Opened || into != Some(self.mark(FIELD)) {
+                    return Self::refusal("element_not_found", "not_delivered");
+                }
+                self.stage = Stage::Typed;
+                self.held = flag("--value").expect("the walk typed a value");
+                self.focused = !self.steals_focus;
+                self.reflowed = self.reflows;
+                let (delivery, state) = if self.reads_back {
+                    ("delivered_verified", "verified")
+                } else {
+                    ("delivered_unverified", "unverified")
+                };
+                let mut result = self.acted(delivery, state);
+                // The door's own road: the walk's request for a proof is
+                // added to the line on its way to the helper, and the proof
+                // in the helper's answer is stripped on its way back.
+                let mut params = json!({});
+                guarded_submit::apply_outbound("setValue", &mut params);
+                if params["requestGuardedKeyProof"] == true {
+                    self.proofs_asked += 1;
+                    if self.gives_proof {
+                        result["guardedKeyProof"] = self.proof();
+                        self.proved = Some(self.field_index());
+                    }
+                }
+                guarded_submit::capture_from_answer(&mut result);
+                self.window += u64::from(self.moves_window);
+                Self::said(&result)
+            }
+            ComputerMethod::PressKey => {
+                assert_eq!(command.params["key"], "Return", "{argv:?}");
+                assert_eq!(command.params["app"], "Google Chrome", "{argv:?}");
+                let mut params = command.params.clone();
+                guarded_submit::apply_outbound("pressKey", &mut params);
+                let Some(digest) = params.get("expectedValueSha256").cloned() else {
+                    // A Return nothing pinned goes to whatever has the focus.
+                    self.raw += 1;
+                    if self.focused {
+                        self.stage = Stage::Results;
+                    }
+                    return Self::said(&self.acted("delivered_unverified", "unverified"));
+                };
+                let code = if params["elementIndex"] != self.field_index()
+                    || params["windowId"] != self.window
+                {
+                    Some("element_not_found")
+                } else if !self.focused {
+                    Some("focus_changed")
+                } else if digest != digest_of(&self.held) {
+                    Some("value_mismatch")
+                } else {
+                    None
+                };
+                if let Some(code) = code {
+                    self.refused.push(code.to_string());
+                    return Self::refusal(code, "not_delivered");
+                }
+                self.guarded.push(params);
+                self.stage = Stage::Results;
+                if self.loses_answers {
+                    return TeamAnswer {
+                        exit_code: 1,
+                        stdout: String::new(),
+                        stderr: String::new(),
+                    };
+                }
+                Self::said(&self.acted("delivered_unverified", "unverified"))
+            }
+            ComputerMethod::WaitFor => {
+                if self.stage == Stage::Results && flag("--text").as_deref() == Some(RESULTS) {
+                    Self::said(&json!({ "found": true }))
+                } else {
+                    Self::refusal("timeout", "not_delivered")
+                }
+            }
+            other => panic!("the page has no answer for {other:?}: {argv:?}"),
+        }
+    }
+}
+
+/// The road a goal walk drives the page by.
+pub(super) fn acme_road(
+    page: &Rc<RefCell<Acme>>,
+) -> impl FnMut(RecipeTool, &[String], &[String]) -> TeamAnswer {
+    let page = Rc::clone(page);
+    move |_, argv, _| page.borrow_mut().answer(argv)
+}
+
+/// Every head of an answer answered: the action as `chosen` at `confidence`,
+/// each head named in `picks` as told, every other head its first option, and
+/// both guards a clean screen.
+pub(super) fn answers_of(
+    ask: &ActionAsk,
+    chosen: &str,
+    confidence: f64,
+    picks: &[(&str, &str)],
+) -> Value {
+    let mut answers = Map::new();
+    for (name, question) in ask.questions.as_object().into_iter().flatten() {
+        let answer = if question["type"] == "choice" {
+            let options: Vec<&String> = question["criteria"]
+                .as_object()
+                .expect("a choice names its options")
+                .keys()
+                .collect();
+            let pick = if name == "action" {
+                chosen
+            } else {
+                picks
+                    .iter()
+                    .find(|(head, option)| head == name && options.iter().any(|one| one == option))
+                    .map_or(options[0].as_str(), |(_, option)| *option)
+            };
+            let lead = if options.len() == 1 { 1.0 } else { 0.9 };
+            let rest = (1.0 - lead) / (options.len() - 1).max(1) as f64;
+            let probabilities: Map<String, Value> = options
+                .iter()
+                .map(|option| {
+                    (
+                        (*option).clone(),
+                        json!(if option.as_str() == pick { lead } else { rest }),
+                    )
+                })
+                .collect();
+            json!({"type": "choice", "choice": pick, "probabilities": probabilities,
+                   "confidence": if name == "action" { confidence } else { 0.9 }})
+        } else {
+            json!({"type": "noul", "noul": 0.02})
+        };
+        answers.insert(name.clone(), answer);
+    }
+    Value::Object(answers)
+}
+
+/// A judge that follows the goal the way the measured one did: press the
+/// 검색 button, enter the text into the field that press showed, send what was
+/// entered when the question offers a way to — and, when it offers none, give
+/// up, as the measured judge's `done` at 0.25 amounted to. Once it has sent
+/// what it entered it says the goal is done.
+pub(super) struct Searching {
+    pub(super) page: Rc<RefCell<Acme>>,
+    /// How sure each kind of answer is.
+    pub(super) press: f64,
+    pub(super) entry: f64,
+    pub(super) send: f64,
+    /// The options each question offered, in the order it was asked.
+    pub(super) offered: Vec<Vec<String>>,
+}
+
+impl Searching {
+    pub(super) fn new(page: &Rc<RefCell<Acme>>) -> Self {
+        Self {
+            page: Rc::clone(page),
+            press: 0.9,
+            entry: 0.9,
+            send: 0.9,
+            offered: Vec::new(),
+        }
+    }
+
+    /// The same judge, sure of its Return to `confidence`.
+    pub(super) fn sending_at(mut self, confidence: f64) -> Self {
+        self.send = confidence;
+        self
+    }
+}
+
+impl ActionJudge for Searching {
+    fn choose(&mut self, ask: &ActionAsk) -> Judged {
+        let options = ask.options();
+        self.offered.push(options.clone());
+        let has = |word: &str| options.iter().any(|option| option == word);
+        let said = |word: &str| {
+            ask.state["pressed"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .any(|line| line.starts_with(word))
+        };
+        let (stage, button, field) = {
+            let page = self.page.borrow();
+            (
+                page.stage,
+                format!("mark:{}", page.mark(BUTTON)),
+                page.mark_of(FIELD).map(|mark| format!("mark:{mark}")),
+            )
+        };
+        let (chosen, confidence) = if said(SUBMIT) {
+            (DONE.to_string(), 0.9)
+        } else if has(SUBMIT) {
+            (SUBMIT.to_string(), self.send)
+        } else if said("type_text") {
+            (GIVE_UP.to_string(), 0.9)
+        } else if stage == Stage::Start {
+            (button, self.press)
+        } else {
+            ("type_text".to_string(), self.entry)
+        };
+        let picks: Vec<(&str, &str)> = field
+            .as_deref()
+            .map(|field| ("type_target", field))
+            .into_iter()
+            .collect();
+        Judged::Chose(
+            ask.read_all(&answers_of(ask, &chosen, confidence, &picks))
+                .expect("the judge answers what the question offered"),
+        )
+    }
+}
+
+/// The goal walk of 2026-12-19, over `page`: the real world and the real
+/// loop, `judge` for the judgment, 12 steps, `--background`.
+pub(super) fn search_walk(page: &Rc<RefCell<Acme>>, judge: &mut dyn ActionJudge) -> Walked {
+    search_walk_given(page, judge, None).0
+}
+
+/// [`search_walk`] over a walk its caller gave the text to type
+/// (`walk --value`), and how many times the writer — which would have written
+/// [`QUERY`] — was asked.
+pub(super) fn search_walk_given(
+    page: &Rc<RefCell<Acme>>,
+    judge: &mut dyn ActionJudge,
+    given: Option<&str>,
+) -> (Walked, usize) {
+    let mut road = acme_road(page);
+    let (pen, writes, _) = Pen::writing(QUERY);
+    let mut world = GoalWorld::new(
+        &mut road,
+        Aim::App {
+            name: "Google Chrome".into(),
+        },
+        Seen::default(),
+        Some(RESULTS.into()),
+        60_000,
+        0,
+    )
+    .background(true)
+    .given(given.map(str::to_string))
+    .writing(Box::new(pen))
+    .remembering(memory());
+    let errand = Errand {
+        goal: GOAL,
+        why: Why::Goal { steps: 12 },
+        flow: None,
+        moves_money: false,
+    };
+    let walked = run(Mode::On, true, &errand, judge, &mut world);
+    (walked, writes.get())
+}
+
+/// What a walk did, row by row, for a failure's message.
+pub(super) fn story(walked: &Walked, page: &Acme) -> String {
+    let rows: Vec<String> = walked
+        .rows
+        .iter()
+        .map(|row| {
+            format!(
+                "{}{}{}{}",
+                row["chosen"]
+                    .as_str()
+                    .or_else(|| row["outcome"].as_str())
+                    .unwrap_or("?"),
+                row["reason"]
+                    .as_str()
+                    .map_or(String::new(), |why| format!(" ({why})")),
+                row["barred"]
+                    .as_str()
+                    .map_or(String::new(), |why| format!(" [barred {why}]")),
+                row["pressed"]
+                    .as_bool()
+                    .map_or(String::new(), |sent| format!(" pressed={sent}")),
+            )
+        })
+        .collect();
+    let verbs: Vec<&str> = page.calls.iter().map(|argv| argv[0].as_str()).collect();
+    format!(
+        "rows: {}; road: {}; Returns: {} guarded, {} raw, refused {:?}; reached {:?}",
+        rows.join(" → "),
+        verbs.join(" "),
+        page.guarded.len(),
+        page.raw,
+        page.refused,
+        walked.reached,
+    )
+}
+
+/// The measured walk, one step further: after the 검색 button and the entry,
+/// the walk sends what it typed — one Return, to the field it typed into, by
+/// the key road that pins the receiver — and the results page opens. On
+/// 39603f197 the question after the entry offered no way to send, the judge
+/// gave up, and the walk ended on the page it started on.
+#[test]
+fn a_walk_that_searches_sends_what_it_typed_with_one_guarded_return() {
+    let page = Acme::new();
+    let mut judge = Searching::new(&page);
+    let walked = search_walk(&page, &mut judge);
+    let told = story(&walked, &page.borrow());
+    let page = page.borrow();
+    assert_eq!(
+        page.stage,
+        Stage::Results,
+        "the results page opened: {told}"
+    );
+    assert_eq!(walked.reached, Some(true), "{told}");
+    assert_eq!(walked.typed, 1, "{told}");
+    assert_eq!(
+        walked.pressed, 3,
+        "the button, the entry and the Return: {told}"
+    );
+    assert_eq!(page.keys_sent(), 1, "exactly one Return was sent: {told}");
+    assert_eq!(page.raw, 0, "no Return went unpinned: {told}");
+    assert_eq!(page.guarded.len(), 1, "{told}");
+    let sent = &page.guarded[0];
+    assert_eq!(
+        Some(&sent["elementIndex"]),
+        page.proved.map(Value::from).as_ref(),
+        "to the field the helper proved, the one typed into: {sent}"
+    );
+    assert_eq!(sent["windowId"], WINDOW_ID, "{sent}");
+    assert_eq!(sent["key"], "Return", "{sent}");
+    assert_eq!(sent["expectedValueSha256"], digest_of(QUERY), "{sent}");
+    assert_eq!(
+        page.proofs_asked, 1,
+        "one entry asked for the proof of its field"
+    );
+
+    // The Return was offered once: to the question right after the entry.
+    let offered: Vec<bool> = judge
+        .offered
+        .iter()
+        .map(|options| options.iter().any(|option| option == SUBMIT))
+        .collect();
+    assert_eq!(offered, [false, false, true], "{told}");
+
+    // And the row says what it was: an operation of its own, plain, applied.
+    let last = walked
+        .rows
+        .iter()
+        .find(|row| row["chosen"] == SUBMIT)
+        .unwrap_or_else(|| panic!("a row for the Return: {told}"));
+    assert_eq!(last["operation"], SUBMIT, "{last}");
+    assert_eq!(last["pressed"], true, "{last}");
+    assert_eq!(last["controlKind"], "plain", "{last}");
+    assert_eq!(last["routeUse"], "applied", "{last}");
+    assert_eq!(last["recheck"], true, "{last}");
+}
+
+/// The text a caller gave the walk (`walk --value`, t-197490) is sent as the
+/// written one is: the helper proves the field that holds *it*, and the one
+/// guarded Return carries the digest of that very text — never the writer's,
+/// which was not asked.
+#[test]
+fn a_walk_given_its_text_types_it_and_sends_it_with_one_guarded_return() {
+    const GIVEN: &str = "남성 지갑";
+    let page = Acme::new();
+    let mut judge = Searching::new(&page);
+    let (walked, writes) = search_walk_given(&page, &mut judge, Some(GIVEN));
+    let told = story(&walked, &page.borrow());
+    let page = page.borrow();
+    assert_eq!(writes, 0, "the writer was asked for a given text: {told}");
+    assert_eq!(page.held, GIVEN, "the field holds what was given: {told}");
+    assert_eq!(page.stage, Stage::Results, "{told}");
+    assert_eq!(walked.typed, 1, "{told}");
+    assert_eq!(
+        walked.pressed, 3,
+        "the button, the entry and the Return: {told}"
+    );
+    assert_eq!(page.keys_sent(), 1, "{told}");
+    assert_eq!(page.raw, 0, "no Return went unpinned: {told}");
+    assert_eq!(
+        page.proofs_asked, 1,
+        "the entry asked for its proof: {told}"
+    );
+    let sent = &page.guarded[0];
+    assert_eq!(sent["key"], "Return", "{sent}");
+    assert_eq!(
+        sent["expectedValueSha256"],
+        digest_of(GIVEN),
+        "the Return is held to the field's given text: {sent}"
+    );
+    assert_ne!(sent["expectedValueSha256"], digest_of(QUERY), "{sent}");
+
+    // The entry's row says where the text came from and how long it was.
+    let typed = walked
+        .rows
+        .iter()
+        .find_map(|row| row.get(TYPED))
+        .unwrap_or_else(|| panic!("a row for the entry: {told}"));
+    assert_eq!(typed, &json!({ "source": "given", "chars": 5 }), "{told}");
+    let rows = serde_json::to_string(&walked.rows).expect("rows");
+    assert!(!rows.contains(GIVEN), "a row holds the text: {rows}");
+    let judged = judge.offered.iter().flatten().cloned().collect::<String>();
+    assert!(!judged.contains(GIVEN), "{judged}");
+}
+
+// ---- What follows needs the Return itself (t-197295) ----
+
+use super::{
+    NO_SUBMIT, SUBMIT_MOVED, SUBMIT_REFUSED, SUBMIT_UNVERIFIED, Submitted, TYPED, Typed, World,
+};
+
+/// A world over the page, driven step by step as the walk's loop drives it.
+macro_rules! world_over {
+    ($page:expr, $world:ident, $body:block) => {{
+        let mut road = acme_road($page);
+        let (pen, _, _) = Pen::writing(QUERY);
+        let mut $world = GoalWorld::new(
+            &mut road,
+            Aim::App {
+                name: "Google Chrome".into(),
+            },
+            Seen::default(),
+            Some(RESULTS.into()),
+            60_000,
+            0,
+        )
+        .background(true)
+        .writing(Box::new(pen))
+        .remembering(memory());
+        $body
+    }};
+}
+
+/// Press the 검색 button, look at the field it shows and type into it: what
+/// the walk has done by the time it is asked about the Return. The entry's
+/// own answer, and the look the next question is asked on.
+fn entered(page: &Rc<RefCell<Acme>>, world: &mut impl World) -> Typed {
+    world.look().expect("the page");
+    let button = page.borrow().mark(BUTTON);
+    assert!(world.press(button), "the button was pressed");
+    world.look().expect("the page with its field");
+    let field = page.borrow().mark(FIELD);
+    let typed = world.type_into(field, GOAL);
+    world.look().expect("the page after the entry");
+    typed
+}
+
+/// A Return is sent to the field the walk typed into — and only to it. The
+/// helper pins the receiver, the window and what the field holds, and a Return
+/// it refuses before any key goes out is a refusal, not a key sent somewhere
+/// else: the page gets no Return at all, the walk says why, and it is not
+/// asked again.
+#[test]
+fn a_return_the_helper_refuses_before_any_key_sends_nothing_and_is_not_retried() {
+    for (refused, set) in [
+        (
+            "focus_changed",
+            (|page: &mut Acme| page.steals_focus = true) as fn(&mut Acme),
+        ),
+        ("value_mismatch", |page: &mut Acme| page.completes = true),
+    ] {
+        let page = Acme::new();
+        set(&mut page.borrow_mut());
+        let mut judge = Searching::new(&page);
+        let walked = search_walk(&page, &mut judge);
+        let told = story(&walked, &page.borrow());
+        let page = page.borrow();
+        assert_eq!(
+            page.stage,
+            Stage::Typed,
+            "{refused}: no results page: {told}"
+        );
+        assert_eq!(
+            page.returns(),
+            0,
+            "{refused}: no key reached any field: {told}"
+        );
+        assert_eq!(
+            page.keys_sent(),
+            1,
+            "{refused}: asked once, never again: {told}"
+        );
+        assert_eq!(page.refused, [refused], "{told}");
+        assert_ne!(walked.reached, Some(true), "{told}");
+        let row = walked.rows.last().expect("a row for the refusal");
+        assert_eq!(row["chosen"], SUBMIT, "{told}");
+        assert_eq!(row["reason"], SUBMIT_REFUSED, "{told}");
+        assert_eq!(row["refusal"], refused, "{told}");
+        assert_eq!(row["pressed"], false, "{told}");
+        assert_eq!(
+            judge.offered.len(),
+            3,
+            "the walk asked nothing after it: {told}"
+        );
+    }
+}
+
+/// A walk whose window or page is not the one the entry was made in is not
+/// offered the Return at all: nothing is asked of the helper, and no key goes
+/// to the field that stands where the typed one was.
+#[test]
+fn a_return_is_not_offered_once_the_window_or_the_page_is_not_the_one_typed_into() {
+    for (changed, set) in [
+        (
+            "window",
+            (|page: &mut Acme| page.moves_window = true) as fn(&mut Acme),
+        ),
+        ("page", |page: &mut Acme| page.reflows = true),
+    ] {
+        let page = Acme::new();
+        set(&mut page.borrow_mut());
+        let mut judge = Searching::new(&page);
+        let walked = search_walk(&page, &mut judge);
+        let told = story(&walked, &page.borrow());
+        let page = page.borrow();
+        assert_eq!(walked.typed, 1, "{changed}: {told}");
+        assert_eq!(page.keys_sent(), 0, "{changed}: {told}");
+        assert!(
+            judge
+                .offered
+                .iter()
+                .all(|options| !options.iter().any(|option| option == SUBMIT)),
+            "{changed}: {told}"
+        );
+        assert_ne!(walked.reached, Some(true), "{changed}: {told}");
+    }
+}
+
+/// An entry that read back unverified ends the walk where it stands, as it
+/// always has; one the helper gave no proof of its field for (a helper that
+/// does not guard a key) is verified but holds no Return. Neither is ever
+/// followed by a key.
+#[test]
+fn an_unverified_entry_or_an_unproven_one_is_never_followed_by_a_return() {
+    let unverified = Acme::new();
+    unverified.borrow_mut().reads_back = false;
+    let mut judge = Searching::new(&unverified);
+    let walked = search_walk(&unverified, &mut judge);
+    let told = story(&walked, &unverified.borrow());
+    assert_eq!(unverified.borrow().keys_sent(), 0, "{told}");
+    assert_eq!(
+        judge.offered.len(),
+        2,
+        "the walk ended at the entry: {told}"
+    );
+    assert_eq!(
+        walked.rows.last().unwrap()["reason"],
+        "type_unverified",
+        "{told}"
+    );
+    assert_ne!(walked.reached, Some(true), "{told}");
+
+    let unproven = Acme::new();
+    unproven.borrow_mut().gives_proof = false;
+    let mut judge = Searching::new(&unproven);
+    let walked = search_walk(&unproven, &mut judge);
+    let told = story(&walked, &unproven.borrow());
+    let page = unproven.borrow();
+    assert_eq!(page.proofs_asked, 1, "{told}");
+    assert_eq!(walked.typed, 1, "{told}");
+    assert_eq!(page.keys_sent(), 0, "{told}");
+    assert!(
+        judge
+            .offered
+            .iter()
+            .all(|options| !options.iter().any(|option| option == SUBMIT)),
+        "{told}"
+    );
+    assert_ne!(walked.reached, Some(true), "{told}");
+}
+
+/// A Return is judged as a press is: at a confidence under the bar the key is
+/// never sent, and the row says `barred: low_confidence`.
+#[test]
+fn a_low_confidence_return_over_chrome_sends_no_key() {
+    let page = Acme::new();
+    let mut judge = Searching::new(&page).sending_at(0.3);
+    let walked = search_walk(&page, &mut judge);
+    let told = story(&walked, &page.borrow());
+    let page = page.borrow();
+    assert_eq!(page.keys_sent(), 0, "{told}");
+    assert_eq!(page.returns(), 0, "{told}");
+    assert_eq!(page.stage, Stage::Typed, "{told}");
+    let row = walked.rows.last().expect("a row for the Return");
+    assert_eq!(row["chosen"], SUBMIT, "{told}");
+    assert_eq!(row["barred"], "low_confidence", "{told}");
+    assert_eq!(row["pressed"], false, "{told}");
+    assert_ne!(walked.reached, Some(true), "{told}");
+}
+
+/// A Return whose answer never came back may have arrived: the walk counts it
+/// as sent, reads nothing more — a background act that does not say the
+/// foreground held ends every read — and never sends it again.
+#[test]
+fn a_return_whose_answer_was_lost_is_counted_and_never_sent_again() {
+    let page = Acme::new();
+    page.borrow_mut().loses_answers = true;
+    let mut judge = Searching::new(&page);
+    let walked = search_walk(&page, &mut judge);
+    let told = story(&walked, &page.borrow());
+    let page = page.borrow();
+    assert_eq!(page.keys_sent(), 1, "{told}");
+    assert_eq!(page.guarded.len(), 1, "{told}");
+    assert_eq!(walked.pressed, 3, "{told}");
+    // The answer never said the foreground held, so the walk reads nothing
+    // more: the goal is neither claimed nor retried, and the walk ends here.
+    assert_ne!(walked.reached, Some(true), "{told}");
+    let row = walked.rows.last().expect("a row for the Return");
+    assert_eq!(row["chosen"], SUBMIT, "{told}");
+    assert_eq!(row["reason"], SUBMIT_UNVERIFIED, "{told}");
+    assert_eq!(row["pressed"], true, "{told}");
+    assert_eq!(judge.offered.len(), 3, "{told}");
+}
+
+/// The world holds one Return for one verified entry — the one the helper
+/// proved the field of — and spends it by being asked for it or by any act
+/// after the entry.
+#[test]
+fn a_world_holds_one_return_for_one_verified_entry() {
+    let page = Acme::new();
+    world_over!(&page, world, {
+        assert!(!world.can_submit(), "nothing was typed");
+        assert_eq!(world.submit(), Submitted::refused(NO_SUBMIT));
+        assert!(matches!(entered(&page, &mut world), Typed::Entered { .. }));
+        assert!(world.can_submit(), "a verified entry, proved by the helper");
+        assert_eq!(world.submit(), Submitted::Sent);
+        assert!(!world.can_submit(), "spent by being asked for");
+        assert_eq!(world.submit(), Submitted::refused(NO_SUBMIT));
+    });
+    assert_eq!(page.borrow().keys_sent(), 1);
+    assert_eq!(page.borrow().guarded.len(), 1);
+
+    // Anything the world does after the entry leaves the entry behind.
+    let page = Acme::new();
+    world_over!(&page, world, {
+        assert!(matches!(entered(&page, &mut world), Typed::Entered { .. }));
+        assert!(world.can_submit());
+        let footer = page.borrow().mark("공지사항");
+        assert!(world.press(footer));
+        assert!(!world.can_submit(), "a press after the entry spends it");
+        world.look().expect("the page");
+        assert!(!world.can_submit(), "and looking does not give it back");
+        assert_eq!(world.submit(), Submitted::refused(NO_SUBMIT));
+    });
+    assert_eq!(page.borrow().keys_sent(), 0);
+}
+
+/// The Return needs what a verified entry on a desktop app leaves behind. An
+/// entry that read back unverified, a helper that gave no proof, a window that
+/// changed and a page that reflowed each leave the world with no Return, and
+/// a world that is asked anyway sends no key.
+#[test]
+fn a_world_without_what_a_verified_entry_leaves_holds_no_return() {
+    type Change = fn(&mut Acme);
+    let cases: [(&str, Change); 4] = [
+        ("unverified", |page| page.reads_back = false),
+        ("no proof", |page| page.gives_proof = false),
+        ("window", |page| page.moves_window = true),
+        ("page", |page| page.reflows = true),
+    ];
+    for (why, change) in cases {
+        let page = Acme::new();
+        change(&mut page.borrow_mut());
+        world_over!(&page, world, {
+            let typed = entered(&page, &mut world);
+            assert_eq!(
+                matches!(typed, Typed::Unverified { .. }),
+                why == "unverified",
+                "{why}"
+            );
+            assert!(!world.can_submit(), "{why}");
+            // A Return that was earned and no longer stands says it moved;
+            // one never earned says there was nothing to send.
+            let word = if matches!(why, "window" | "page") {
+                SUBMIT_MOVED
+            } else {
+                NO_SUBMIT
+            };
+            assert_eq!(world.submit(), Submitted::refused(word), "{why}");
+        });
+        assert_eq!(page.borrow().keys_sent(), 0, "{why}");
+    }
+}
+
+/// Typing is refused on a phone, so a phone has no verified entry and no
+/// Return; and a browser pane's key road dispatches page events to whatever
+/// has the focus — it reads no digest of what the field holds and is not held
+/// for a control that pays — so a verified entry in a pane earns none either.
+#[test]
+fn a_phone_and_a_browser_pane_hold_no_return() {
+    use zerocode_core::computer_use::EmulatorPlatform;
+    use zerocode_core::screen_action::snapshot;
+
+    let phone_calls = RefCell::new(Vec::<Vec<String>>::new());
+    let mut phone_road = |_: RecipeTool, argv: &[String], _: &[String]| {
+        phone_calls.borrow_mut().push(argv.to_vec());
+        TeamAnswer {
+            exit_code: 0,
+            stdout: "{}".into(),
+            stderr: String::new(),
+        }
+    };
+    let mut phone = GoalWorld::new(
+        &mut phone_road,
+        Aim::Phone {
+            platform: EmulatorPlatform::Ios,
+            device: "iPhone".into(),
+        },
+        Seen::default(),
+        None,
+        60_000,
+        0,
+    );
+    assert!(!phone.types(), "a phone is never typed into");
+    assert!(matches!(phone.type_into(1, GOAL), Typed::Refused(_)));
+    assert!(!phone.can_submit());
+    assert_eq!(phone.submit(), Submitted::refused(NO_SUBMIT));
+    drop(phone);
+    assert!(
+        phone_calls
+            .borrow()
+            .iter()
+            .all(|argv| argv[0] != "press-key"),
+        "{:?}",
+        phone_calls.borrow()
+    );
+
+    let marks = json!({
+        "items": [{ "mark": 1, "role": "textbox", "tag": "input", "label": "City",
+                    "selector": "#q", "centerX": 120.0, "centerY": 40.0 }],
+        "count": 1,
+        (snapshot::EPOCH_KEY): "doc-1",
+        (snapshot::FIELDS_KEY): [{ "mark": 1, "kind": "text", "secret": false,
+            "label": "Destination", "placeholder": "City", "near": "Travel search",
+            "value": "" }],
+    })
+    .to_string();
+    let pane_calls = RefCell::new(Vec::<Vec<String>>::new());
+    let mut pane_road = |_: RecipeTool, argv: &[String], _: &[String]| {
+        pane_calls.borrow_mut().push(argv.to_vec());
+        TeamAnswer {
+            exit_code: 0,
+            stdout: if argv[0] == "marks" {
+                marks.clone()
+            } else {
+                "{}".into()
+            },
+            stderr: String::new(),
+        }
+    };
+    let (pen, _, _) = Pen::writing(QUERY);
+    let mut pane = GoalWorld::new(
+        &mut pane_road,
+        Aim::Pane {
+            label: "browser-9".into(),
+        },
+        Seen::default(),
+        None,
+        60_000,
+        0,
+    )
+    .writing(Box::new(pen))
+    .remembering(memory());
+    pane.look().expect("the page");
+    assert!(matches!(pane.type_into(1, GOAL), Typed::Entered { .. }));
+    assert!(
+        !pane.can_submit(),
+        "a verified entry in a pane earns no Return"
+    );
+    assert_eq!(pane.submit(), Submitted::refused(NO_SUBMIT));
+    drop(pane);
+    let verbs: Vec<String> = pane_calls
+        .borrow()
+        .iter()
+        .map(|argv| argv[0].clone())
+        .collect();
+    assert!(
+        verbs
+            .iter()
+            .all(|verb| matches!(verb.as_str(), "marks" | "click" | "type")),
+        "no key went to the page: {verbs:?}"
+    );
 }

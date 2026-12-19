@@ -528,6 +528,9 @@ pub(crate) struct ComputerInput {
     pub until: Option<String>,
     /// `walk`: one sentence saying what to reach.
     pub goal: Option<String>,
+    /// `walk`: the text its first entry types, when the caller already knows
+    /// it (the CLI's `--value`) — the window writes nothing for that entry.
+    pub value: Option<String>,
     /// `walk`: the browser pane it looks at (an `app`, or a `platform` with
     /// its `device`, instead).
     pub pane: Option<String>,
@@ -643,6 +646,7 @@ fn action_properties(actions: &[&str], kinds: &[&str], fields: Option<&[&str]>, 
     let walk = json!({
         "background": { "type": "boolean", "description": "App-only input; no global fallback. Supported batch steps inherit it." },
         "goal": { "type": "string", "maxLength": GOAL_CHAR_CAP },
+        "value": { "type": "string" },
         "pane": { "type": "string" },
         "platform": { "type": "string" },
         "device": { "type": "string" },
@@ -697,7 +701,7 @@ pub(crate) fn tool_specs() -> Vec<ToolSpec> {
             sound_wait {text: \"alarm_clock,siren\"} waits, sound_read reads, listen_stop ends. watch waits \
             for change or quiet without pictures. recipe_save keeps successful steps; recipe_run substitutes \
             params for {{names}}, reports where it stopped and start for resuming. walk {goal: one sentence, \
-            app|pane|(platform,device), until: success text, max_steps} runs the window's judgment loop and \
+            app|pane|(platform,device), until: success text, max_steps, value: the text to type when you already know it} runs the window's judgment loop and \
             returns status; after no_look/stuck its ladder looks again: continue from relooked, else take its \
             roads in order, the person last. CAPTCHA/password (secure_input): handoff {text: what the person must do}. \
             One-time code: handoff {ask_code: true, into: input command words, e.g. \
@@ -1618,6 +1622,7 @@ fn argv_walk(action: &str, input: &ComputerInput, argv: &mut Vec<String>) -> boo
         ("--platform", input.platform.as_deref()),
         ("--device", input.device.as_deref()),
         ("--until", input.until.as_deref()),
+        ("--value", input.value.as_deref()),
     ] {
         if let Some(value) = value {
             push(argv, &[flag, value]);
@@ -6591,6 +6596,8 @@ printf '%s
                 vec!["walk", "--app", "Calculator", "--goal", "g", "--rescue", "--replay", "--json"]),
             (json!({ "action": "walk", "goal": "g", "platform": "android", "device": "emulator-5554" }),
                 vec!["walk", "--platform", "android", "--device", "emulator-5554", "--goal", "g", "--json"]),
+            (json!({ "action": "walk", "goal": "g", "pane": "browser-13", "value": "여성 반지갑" }),
+                vec!["walk", "--pane", "browser-13", "--goal", "g", "--value", "여성 반지갑", "--json"]),
         ];
         for (fields, words) in cases {
             let tool = zerocode_core::computer_use::parse_command(&argv_for(&input(fields.clone())).unwrap()).expect("the tool's walk");
@@ -6610,6 +6617,10 @@ printf '%s
             (json!({ "action": "walk", "goal": "g", "app": "A", "max_steps": WALK_STEPS_MAX + 1 }), "the core's ceiling"),
             (json!({ "action": "walk", "goal": "g", "app": "A", "until": "" }), "a condition that says something"),
             (json!({ "action": "walk", "goal": "x".repeat(GOAL_CHAR_CAP + 1), "app": "A" }), "a sentence, not a plan"),
+            (json!({ "action": "walk", "goal": "g", "app": "A", "value": "" }), "text to type that says something"),
+            (json!({ "action": "walk", "goal": "g", "app": "A", "value": "a\nb" }), "one line, since a line break would send it"),
+            (json!({ "action": "walk", "goal": "g", "app": "A", "value": "a\rb" }), "one line, since a return would send it"),
+            (json!({ "action": "walk", "goal": "g", "app": "A", "value": "x".repeat(zerocode_core::type_value::asked().value_char_cap + 1) }), "the value seat's own cap"),
             (json!({ "action": "walk", "goal": "g", "app": "A", "steps": [{ "action": "wait", "duration": 1 }] }), "a batch's steps"),
         ] {
             let refused = run_computer(&fields, &ctx, &road).expect_err(why);
@@ -6618,8 +6629,11 @@ printf '%s
         let schema = &tool_specs().pop().expect("one spec").input_schema["properties"];
         assert_eq!(schema["max_steps"]["maximum"], json!(WALK_STEPS_MAX));
         assert_eq!(schema["goal"]["maxLength"], json!(GOAL_CHAR_CAP));
+        assert_eq!(schema["value"]["type"], "string", "the walk's text to type");
         assert_eq!(schema["background"]["type"], "boolean");
         assert!(schema["steps"]["items"]["properties"].get("goal").is_none(), "a walk is never a batch step");
+        assert!(schema["steps"]["items"]["properties"].get("value").is_none(), "nor is its text a batch step's");
+        assert!(tool_specs().pop().expect("one spec").description.contains("value: the text to type when you already know it"), "the model is told");
     }
 
     /// Every status from one fixed answer, and none from a press, an `ok` or
@@ -8449,10 +8463,12 @@ printf '%s
     /// person's own browser pausing input while they use it (t-106321) ~+10,
     /// a batch's points from the last look (CU speed 163, t-113495) ~+3, and
     /// foreground pointer driving (`drive` and `speed` in the tool and a step,
-    /// one clause; t-193638) ~+76.
+    /// one clause; t-193638) ~+76, and a walk's own text to type (`value`:
+    /// one string field in the tool and none in a step, one clause; t-197490)
+    /// ~+19.
     #[test]
     fn the_computer_schema_is_measured() {
-        const CEILING_TOKENS: usize = 2_360;
+        const CEILING_TOKENS: usize = 2_370;
         let spec = tool_specs().pop().expect("one spec");
         let definition = json!({ "name": spec.name, "description": spec.description, "input_schema": spec.input_schema });
         let compact = serde_json::to_string(&definition).unwrap().chars().count();
