@@ -25,6 +25,11 @@ pub const CUSTOM_KEY_ENV_PREFIX: &str = "JUDGMENT_API_KEY_";
 pub const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 /// The most media blocks one request's `attachments` may carry.
 pub const MAX_ATTACHMENTS: usize = 16;
+/// The fewest options a closed choice may carry. A provider refuses the whole
+/// request that holds a choice with fewer ([`Provider::prepare`] answers
+/// [`Refusal::Request`]), so a caller that has one option leaves the question
+/// out and takes that option itself.
+pub const MIN_CHOICE_OPTIONS: usize = 2;
 /// The same presets drive the connection picker and list-price recognition.
 pub static API_ROUTERS_PRESETS_JSON: &str = include_str!("../resources/api-routers.json");
 

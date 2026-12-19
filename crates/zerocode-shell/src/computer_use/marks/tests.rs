@@ -874,6 +874,7 @@ fn what_drawing_the_badges_costs_on_a_real_frame() {
                 signature: String::new(),
                 name: String::new(),
                 context: String::new(),
+                in_page: false,
                 element_px: Rect::new(at, down, 16.0, 16.0),
                 badge_px: Rect::new(at, down, 14.0, 12.0),
             }

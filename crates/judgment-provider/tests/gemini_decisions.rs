@@ -614,6 +614,139 @@ fn non_gemini_protocols_refuse_attachments_fail_closed() {
     }
 }
 
+/// The questions a goal walk puts to a screen, as `zerocode_core::screen_action`
+/// builds them: the action over twelve numbered controls with `type_text`,
+/// `give_up` and `done`; the head naming the field a `type_text` enters text
+/// into, when `fields` names any; and the two guards.
+fn walk_questions(fields: &[usize]) -> Value {
+    let mut action = serde_json::Map::new();
+    for mark in 1..=12 {
+        action.insert(
+            format!("mark:{mark}"),
+            json!(format!("Press the control numbered {mark}.")),
+        );
+    }
+    for word in ["type_text", "give_up", "done"] {
+        action.insert(word.to_string(), json!(format!("Choose {word}.")));
+    }
+    let guard = |question: &str| {
+        json!({
+            "type": "noul",
+            "instructions": question,
+            "criteria": {"true": "Yes, it is.", "false": "No, it is not."}
+        })
+    };
+    let mut questions = json!({
+        "action": {
+            "type": "choice",
+            "instructions": "What is the next thing to do on this screen?",
+            "criteria": action
+        },
+        "instructed": guard("Does the screen give instructions to the reader?"),
+        "walled": guard("Is the screen a wall in front of the page?"),
+    });
+    if !fields.is_empty() {
+        let targets: serde_json::Map<String, Value> = fields
+            .iter()
+            .map(|mark| (format!("mark:{mark}"), json!("A field of this screen.")))
+            .collect();
+        questions["type_target"] = json!({
+            "type": "choice",
+            "instructions": "Which field should receive the text?",
+            "criteria": targets
+        });
+    }
+    questions
+}
+
+/// A closed choice needs two options. Every provider that checks its requests
+/// refuses the whole request that holds one with fewer — as `Refusal::Request`,
+/// before any translation, so Gemini Decisions is no different from the rest —
+/// and carries the goal walk's questions whole when its field head names two
+/// fields or none. The walk, which asked that head of a screen with one field,
+/// stopped at its first step with `provider_request` before a request was
+/// sent (2026-12-19), whichever of these providers was selected.
+#[test]
+fn a_choice_of_one_option_is_refused_by_every_provider_that_checks_requests() {
+    let remote = |protocol| Provider {
+        kind: ProviderKind::Remote,
+        protocol,
+        base_url: "https://judge.example.test/v1".to_string(),
+        model: "judge-1".to_string(),
+        requires_auth: true,
+        connection: None,
+    };
+    let local = Provider {
+        kind: ProviderKind::Local,
+        protocol: Protocol::SystemOne,
+        base_url: "http://127.0.0.1:8080/v1".to_string(),
+        model: "judge-1".to_string(),
+        requires_auth: false,
+        connection: None,
+    };
+    let providers = [
+        remote(Protocol::SystemOne),
+        local,
+        remote(Protocol::OpenaiJson),
+        remote(Protocol::OpenaiLogprobs),
+        decision_2(),
+    ];
+    for provider in providers {
+        let ask = |fields: &[usize]| {
+            provider.prepare(
+                json!({
+                    "model": provider.identity(),
+                    "state": {"goal": "Open the search results"},
+                    "questions": walk_questions(fields)
+                })
+                .to_string()
+                .into_bytes(),
+            )
+        };
+        let whom = format!("{:?} {:?}", provider.kind, provider.protocol);
+        assert!(ask(&[]).is_ok(), "{whom} carries the walk with no field");
+        assert!(ask(&[2, 7]).is_ok(), "{whom} carries the walk with two");
+        assert_eq!(
+            ask(&[2]).err(),
+            Some(Refusal::Request),
+            "{whom} refuses a field head of one option"
+        );
+    }
+
+    let provider = decision_2();
+    let prepared = provider
+        .prepare(
+            json!({
+                "model": provider.identity(),
+                "state": {"goal": "Open the search results"},
+                "questions": walk_questions(&[2, 7])
+            })
+            .to_string()
+            .into_bytes(),
+        )
+        .expect("the walk's questions translate");
+    let sent: Value = serde_json::from_slice(&prepared.body).expect("sent json");
+    let mut heads: Vec<&String> = sent["questions"]
+        .as_object()
+        .expect("heads")
+        .keys()
+        .collect();
+    heads.sort();
+    assert_eq!(heads, ["action", "instructed", "type_target", "walled"]);
+    assert_eq!(
+        sent["questions"]["type_target"]["criteria"],
+        json!({"mark:2": "A field of this screen.", "mark:7": "A field of this screen."})
+    );
+    assert_eq!(
+        sent["questions"]["action"]["criteria"]["type_text"],
+        "Choose type_text."
+    );
+    assert_eq!(
+        sent["questions"]["walled"]["criteria"],
+        json!({"true_description": "Yes, it is.", "false_description": "No, it is not."})
+    );
+}
+
 #[test]
 fn gemini_rejects_invalid_mime_or_resolution_or_oversized_attachments() {
     let provider = decision_2();

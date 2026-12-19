@@ -42,6 +42,11 @@ pub const SCREEN_SPACE: &str = "screen";
 pub const LOOK_ID_KEY: &str = "lookId";
 pub const ITEMS_KEY: &str = "items";
 pub const LEGEND_KEY: &str = "legend";
+/// The item key that says a mark's control is a page's own — inside a web
+/// area the look holds — and not the browser's. Written only when true.
+pub const IN_PAGE_KEY: &str = "inPage";
+/// The role of the element whose frame is where a browser shows its page.
+const WEB_AREA_ROLE: &str = "AXWebArea";
 /// Words in a marked look that are the tool's to read, not a model's: a zo
 /// look drops them once the legend is written.
 pub const TOOL_ONLY_KEYS: &[&str] = &[SPACE_KEY, "pid", "windowId", ITEMS_KEY];
@@ -556,6 +561,10 @@ pub struct PlacedMark {
     pub name: String,
     /// The nearest named element above it ("" when none).
     pub context: String,
+    /// Whether its centre lies inside a web area the same look holds: a
+    /// control of the page a browser shows, as against the browser's own
+    /// window buttons, tabs, toolbar and address field.
+    pub in_page: bool,
     pub element_px: Rect,
     pub badge_px: Rect,
 }
@@ -671,6 +680,14 @@ pub fn plan_where(input: &MarkInput<'_>, may_mark: impl Fn(&ElementFace) -> bool
             frame.length_to_point(picture_px.height),
         )
     };
+    // The pages the faces hold: where a browser shows its content, apart
+    // from the controls it draws around it.
+    let pages: Vec<Rect> = input
+        .faces
+        .iter()
+        .filter(|face| face.role == WEB_AREA_ROLE)
+        .map(ElementFace::local)
+        .collect();
     // 1. Select what a person could press on this picture.
     let mut chosen: Vec<Candidate<'_>> = input
         .faces
@@ -798,6 +815,9 @@ pub fn plan_where(input: &MarkInput<'_>, may_mark: impl Fn(&ElementFace) -> bool
             signature: face.signature.clone(),
             name: face.words().to_string(),
             context: face.context.clone().unwrap_or_default(),
+            in_page: pages
+                .iter()
+                .any(|page| page.contains_point(face.local().mid_x(), face.local().mid_y())),
             element_px: own,
             badge_px,
         });
@@ -840,7 +860,7 @@ pub fn items(plan: &MarkPlan) -> Vec<Value> {
     plan.marks
         .iter()
         .map(|mark| {
-            json!({
+            let mut item = json!({
                 "mark": mark.mark,
                 "elementIndex": mark.element_index,
                 "role": mark.role,
@@ -851,7 +871,13 @@ pub fn items(plan: &MarkPlan) -> Vec<Value> {
                 "height": mark.screen.height,
                 "centerX": mark.screen.mid_x(),
                 "centerY": mark.screen.mid_y(),
-            })
+            });
+            // Written only when true: a look with no page asks and answers
+            // exactly what it did before the key existed.
+            if mark.in_page {
+                item[IN_PAGE_KEY] = json!(true);
+            }
+            item
         })
         .collect()
 }

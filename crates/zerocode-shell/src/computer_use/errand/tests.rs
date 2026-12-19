@@ -4153,11 +4153,11 @@ fn a_walk_verb_types_through_run_goal_only_with_a_key_a_person_set() {
     assert_eq!(answer.exit_code, 0, "{}", answer.stdout);
     assert_eq!(asked.len(), 1, "one judgment: {asked:?}");
     assert!(
-        asked[0]["questions"].get("type_target").is_some()
+        asked[0]["questions"].get("type_target").is_none()
             && asked[0]["questions"]["action"]["criteria"]
                 .get("type_text")
                 .is_some(),
-        "with a key a person set, the one request offers the entry"
+        "with a key a person set, the one request offers the entry: one field, so no head asks which"
     );
     assert!(
         values.iter().any(|request| request.starts_with("POST")),
