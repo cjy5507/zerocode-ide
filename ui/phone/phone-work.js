@@ -128,9 +128,12 @@ self.phoneWork = function phoneWork(context) {
   const QUOTE = /^ {0,3}> ?/;
   const HEADING = /^ {0,3}#{1,6}\s+(.*?)(?:\s+#+)?\s*$/;
   const RULE = /^ {0,3}([-*_])(?:\s*\1){2,}\s*$/;
-  // Code, bold, italic, then a link that leaves the page only for http(s).
-  // No lookbehind: the app's WebView reaches back to iOS 15.
-  const INLINE = /(`+)([^`]|[^`][\s\S]*?[^`])\1(?!`)|\*\*(?=\S)((?:(?!\*\*)[\s\S])*?\S)\*\*|(^|[^\w*])\*(?=[^\s*])([^*\n]*?[^\s*])\*(?![\w*])|\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/g;
+  // Code, bold, italic, then the opening of a link that leaves the page only for
+  // http(s): `addressEnd` finds where its address closes, as a regex cannot pair
+  // nested parentheses. No lookbehind: the app's WebView reaches back to iOS 15.
+  const INLINE = /(`+)([^`]|[^`][\s\S]*?[^`])\1(?!`)|\*\*(?=\S)((?:(?!\*\*)[\s\S])*?\S)\*\*|(^|[^\w*])\*(?=[^\s*])([^*\n]*?[^\s*])\*(?![\w*])|\[([^\]\n]+)\]\((?=https?:\/\/)/g;
+  // Between those marks, prose names an https address bare or in angle brackets.
+  const BARE = /<https:\/\/|https:\/\//gi;
   const kindOf = (line) => BULLET.test(line) ? "ul" : NUMBER.test(line) ? "ol" : QUOTE.test(line) ? "quote" : "p";
   const closes = (line, mark) => {
     const hit = /^ {0,3}(`{3,}|~{3,})\s*$/.exec(line);
@@ -228,13 +231,15 @@ self.phoneWork = function phoneWork(context) {
       const last = tail.lastIndexOf("**");
       tail = tail.slice(last + 2).trim() ? tail + "**" : tail.slice(0, last);
     }
-    // A link still arriving shows its words alone.
-    return text.slice(0, start) + tail.replace(/\[([^\]\n]*)\](?:\([^)\s]*)?$/, "$1");
+    // A link still arriving shows its words alone, until its address closes.
+    return text.slice(0, start) + tail.replace(/\[([^\]\n]*)\](?:\(([^\s]*))?$/,
+      (whole, words, address) => address != null && addressEnd(address, 0) >= 0 ? whole : words);
   }
 
   const UNSAFE_URL = /[\s\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069\\]/u;
+  const MAX_URL = 2048;
   function safeHttpsUrl(raw) {
-    if (typeof raw !== "string" || !raw || raw.length > 2048 || UNSAFE_URL.test(raw) || !/^https:\/\//i.test(raw)) {
+    if (typeof raw !== "string" || !raw || raw.length > MAX_URL || UNSAFE_URL.test(raw) || !/^https:\/\//i.test(raw)) {
       return null;
     }
     const rest = raw.slice(8);
@@ -292,13 +297,227 @@ self.phoneWork = function phoneWork(context) {
     return { ok: false, status, key };
   }
 
-  function inline(text) {
+  const SPACE = /\s/;
+  const CLOSERS = { ")": "(", "]": "[", "}": "{" };
+  // Full-width and CJK punctuation and symbols: they end an address in CJK prose.
+  // The full-width letters and digits beside them in those blocks are its words.
+  const LETTER = /[\p{L}\p{N}]/u;
+  const wide = (mark) => {
+    const code = mark.charCodeAt(0);
+    return (code >= 0x3000 && code <= 0x303f || code >= 0xff00 && code <= 0xffef) && !LETTER.test(mark);
+  };
+
+  // Past the `)` that closes the address starting at `from`, or -1. An address
+  // holds no space and its parentheses pair off, as in CommonMark.
+  function addressEnd(text, from) {
+    const stop = Math.min(text.length, from + MAX_URL + 1);
+    let depth = 0;
+    for (let i = from; i < stop; i++) {
+      const mark = text[i];
+      if (mark === "(") depth++;
+      else if (mark === ")") {
+        if (!depth) return i + 1;
+        depth--;
+      } else if (SPACE.test(mark)) return -1;
+    }
+    return -1;
+  }
+
+  // The `>` that closes the angle address starting at `from`, or -1.
+  function angleEnd(text, from) {
+    const stop = Math.min(text.length, from + MAX_URL + 1);
+    for (let i = from; i < stop; i++) {
+      const mark = text[i];
+      if (mark === ">") return i;
+      if (mark === "<" || SPACE.test(mark)) return -1;
+    }
+    return -1;
+  }
+
+  // A literal HTML tag opens with `<` or `</` and a tag name. It shows as it was
+  // written: no mark or address inside it becomes anything else.
+  const TAG = /<\/?[A-Za-z][A-Za-z0-9-]*(?=[\s/>]|$)/y;
+
+  // The first tag at or after `from` as `{ start, end }`, or null. A `>` in a
+  // quoted attribute value does not close it, and one that never closes runs to
+  // the end of `text`.
+  function nextTag(text, from) {
+    for (let start = text.indexOf("<", from); start >= 0; start = text.indexOf("<", start + 1)) {
+      TAG.lastIndex = start;
+      if (!TAG.test(text)) continue;
+      let quote = "";
+      let value = false;
+      for (let i = TAG.lastIndex; i < text.length; i++) {
+        const mark = text[i];
+        if (quote) {
+          if (mark === quote) quote = "";
+        } else if (mark === ">") return { start, end: i + 1 };
+        else if (value && (mark === '"' || mark === "'")) quote = mark;
+        if (!quote && !SPACE.test(mark)) value = mark === "=";
+      }
+      return { start, end: text.length };
+    }
+    return null;
+  }
+
+  // A bare address stops at a space, a quote, an angle bracket, a backtick, a
+  // typographic quote or an ellipsis, and at CJK punctuation. A mark that
+  // `safeHttpsUrl` refuses does not stop it: it keeps the whole address from
+  // becoming a link.
+  function endsBare(mark) {
+    const code = mark.charCodeAt(0);
+    return SPACE.test(mark) || mark === '"' || mark === "<" || mark === ">" || mark === "`" ||
+      code >= 0x2018 && code <= 0x201f || code === 0x2026 || wide(mark);
+  }
+
+  // Where the bare address at `from` ends, and where its link does: the sentence's
+  // punctuation and any closing mark with nothing to close stay outside the link,
+  // while parentheses that pair off inside it stay in. Null when it runs too long.
+  function bareEnd(text, from) {
+    // Each kind of bracket opened less closed so far.
+    const net = { "(": 0, "[": 0, "{": 0 };
+    let end = from;
+    for (; end < text.length && !endsBare(text[end]); end++) {
+      if (end - from === MAX_URL) return null;
+      const mark = text[end];
+      if (mark in net) net[mark]++;
+      else if (mark in CLOSERS) net[CLOSERS[mark]]--;
+    }
+    let stop = end;
+    for (; stop > from; stop--) {
+      const mark = text[stop - 1];
+      if (mark in CLOSERS) {
+        if (net[CLOSERS[mark]] >= 0) break;
+        net[CLOSERS[mark]]++;
+      } else if (!".,;:!?'".includes(mark)) break;
+    }
+    return { end, stop };
+  }
+
+  // A bare address opens a word: at the start, after a space, an opening mark or
+  // CJK punctuation. After `=` or a quote it is an attribute's value, and after a
+  // letter or a path it is part of something else.
+  function opensWord(text, at) {
+    if (!at) return true;
+    const before = text[at - 1];
+    return SPACE.test(before) || "([{*_~|:;,!?".includes(before) || wide(before);
+  }
+
+  // The address of a Markdown link that never closed, `[words](https://…` less its
+  // `)`, is not for a bare link to pick up: it stays words, as it was written.
+  const unclosed = (text, at) => text[at - 1] === "(" && text[at - 2] === "]";
+
+  const LABEL = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+  const TOP_LABEL = /^(?:[a-z]{2,63}|xn--[a-z0-9-]{1,58}[a-z0-9])$/;
+  // The top labels of local networks, the ones the app's answer_link.dart refuses.
+  const LOCAL = new Set(["localhost", "local", "localdomain", "internal", "arpa", "lan", "home", "corp", "intranet",
+    "private", "invalid", "onion"]);
+
+  // An address prose names is a link only to a public DNS name, judged without
+  // the network: two labels or more, a top label of letters and no local one.
+  // An IP address, a single label or userinfo stays words.
+  function publicAddress(raw) {
+    const url = safeHttpsUrl(raw);
+    if (!url) return false;
+    const host = new URL(url).hostname;
+    const labels = host.split(".");
+    const top = labels[labels.length - 1];
+    return host.length <= 253 && labels.length > 1 && labels.every((one) => LABEL.test(one)) && TOP_LABEL.test(top) &&
+      !LOCAL.has(top);
+  }
+
+  // A link whose click opens the address natively inside the app and as a plain
+  // new-tab link in a browser.
+  function linkTo(words, href) {
+    const link = node("a", "", words);
+    link.setAttribute("href", href);
+    link.target = "_blank";
+    link.rel = "noopener noreferrer";
+    if (device) {
+      link.addEventListener("click", (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        void openLink(link.getAttribute("href"), event, (key) => {
+          if (link.isConnected) showLinkStatus(link, key);
+        });
+      });
+      link.addEventListener("auxclick", (event) => event.preventDefault());
+    }
+    return link;
+  }
+
+  // `text` with its https addresses made links, `<https://…>` and bare ones alike,
+  // each checked as a tap checks it and naming a public host; one that fails stays
+  // words, so no credentials, control marks, backslashes or local hosts ride in a
+  // link, nor any address inside an HTML tag. A bare address that runs to the
+  // end of `text` may go on past it, when the text may still grow or when `next`,
+  // the mark that follows, could belong to it: then it stays words too.
+  function addresses(text, open, next) {
     const out = [];
     let at = 0;
-    for (const hit of text.matchAll(INLINE)) {
-      const [whole, ticks, code, bold, lead, em, words, href] = hit;
+    let seen = 0;
+    let tag = nextTag(text, 0);
+    for (const hit of text.matchAll(BARE)) {
+      while (tag && tag.end <= hit.index) tag = nextTag(text, tag.end);
+      if (hit.index < seen || unclosed(text, hit.index) || tag && tag.start < hit.index) continue;
+      const angled = text[hit.index] === "<";
+      const from = hit.index + (angled ? 1 : 0);
+      let stop;
+      if (angled) {
+        stop = angleEnd(text, from);
+        if (stop < 0) continue;
+        seen = stop + 1;
+      } else {
+        if (!opensWord(text, from)) continue;
+        const run = bareEnd(text, from);
+        if (!run) continue;
+        seen = run.end;
+        if (run.end === text.length && (open || next === "*" || next === "[")) continue;
+        stop = run.stop;
+      }
+      const address = text.slice(from, stop);
+      if (!publicAddress(address)) continue;
+      if (hit.index > at) out.push(text.slice(at, hit.index));
+      out.push(linkTo(address, address));
+      at = angled ? seen : stop;
+    }
+    if (at < text.length) out.push(text.slice(at));
+    return out;
+  }
+
+  // The marks inside a line. `open` says the text may still grow: only what ends
+  // it can be half written, and an emphasis that ends it may be closed for it by
+  // `remend`.
+  function inline(text, open = false) {
+    const out = [];
+    const scan = new RegExp(INLINE);
+    let at = 0;
+    // The first HTML tag not closed before the mark in hand.
+    let tag = nextTag(text, 0);
+    const plain = (to) => {
+      if (to > at) out.push(...addresses(text.slice(at, to), open && to === text.length, text[to]));
+    };
+    for (let hit; (hit = scan.exec(text));) {
+      const [whole, ticks, code, bold, lead, em, label] = hit;
       const start = hit.index + (lead?.length ?? 0);
-      if (start > at) out.push(text.slice(at, start));
+      while (tag && tag.end <= start) tag = nextTag(text, tag.end);
+      // A mark written inside a tag is the tag's words.
+      if (tag && tag.start < start) {
+        scan.lastIndex = tag.end;
+        continue;
+      }
+      const end = hit.index + whole.length;
+      const close = label == null ? end : addressEnd(text, end);
+      // Nor is it a mark when a tag opened inside it closes past its end, as the
+      // tag holds its closing marks; a code span holds its tags as code.
+      let inner = ticks || close < 0 ? null : tag;
+      while (inner && inner.end <= close) inner = nextTag(text, inner.end);
+      if (close < 0 || inner && inner.start < close) {
+        scan.lastIndex = hit.index + 1;
+        continue;
+      }
+      const last = open && end === text.length;
+      let made;
       if (ticks) {
         const shown = code.replace(/^ (.+) $/s, "$1");
         const pill = node("code", "work-inline-code", shown);
@@ -306,29 +525,16 @@ self.phoneWork = function phoneWork(context) {
           pill.dataset.copied = "true";
           setTimeout(() => delete pill.dataset.copied, 1200);
         }));
-        out.push(pill);
-      } else if (bold != null) out.push(node("strong", "", ...inline(bold)));
-      else if (em != null) out.push(node("em", "", ...inline(em)));
-      else {
-        const link = node("a", "", words);
-        link.setAttribute("href", href);
-        link.target = "_blank";
-        link.rel = "noopener noreferrer";
-        if (device) {
-          link.addEventListener("click", (event) => {
-            event.preventDefault();
-            event.stopPropagation();
-            void openLink(link.getAttribute("href"), event, (key) => {
-              if (link.isConnected) showLinkStatus(link, key);
-            });
-          });
-          link.addEventListener("auxclick", (event) => event.preventDefault());
-        }
-        out.push(link);
-      }
-      at = hit.index + whole.length;
+        made = pill;
+      } else if (bold != null) made = node("strong", "", ...inline(bold, last));
+      else if (em != null) made = node("em", "", ...inline(em, last));
+      else made = linkTo(label, text.slice(end, close - 1));
+      plain(start);
+      out.push(made);
+      at = scan.lastIndex = close;
+      if (tag && tag.start < close) tag = nextTag(text, close);
     }
-    if (at < text.length) out.push(text.slice(at));
+    plain(text.length);
     return out;
   }
 
@@ -337,7 +543,7 @@ self.phoneWork = function phoneWork(context) {
     navigator.clipboard?.writeText(text).then(done, () => {});
   }
 
-  function drawBlock(block) {
+  function drawBlock(block, open = false) {
     if (block.kind === "code") {
       const head = node("div", "work-code-head", node("span", "", block.lang));
       if (navigator.clipboard) {
@@ -350,10 +556,11 @@ self.phoneWork = function phoneWork(context) {
       return node("div", "work-code-block", head, node("pre", "", node("code", "", block.text)));
     }
     if (block.kind === "hr") return node("hr", "work-md-rule");
-    if (block.kind === "h") return node("h3", "work-md-h", ...inline(block.text));
-    if (block.kind === "quote") return node("blockquote", "work-md-quote", node("p", "", ...inline(block.text)));
-    if (block.kind === "p") return node("p", "", ...inline(block.text));
-    const list = node(block.kind, "work-md-list", ...block.items.map((item) => node("li", "", ...inline(item))));
+    if (block.kind === "h") return node("h3", "work-md-h", ...inline(block.text, open));
+    if (block.kind === "quote") return node("blockquote", "work-md-quote", node("p", "", ...inline(block.text, open)));
+    if (block.kind === "p") return node("p", "", ...inline(block.text, open));
+    const list = node(block.kind, "work-md-list", ...block.items.map((item, i) =>
+      node("li", "", ...inline(item, open && i === block.items.length - 1))));
     if (block.start > 1) list.start = block.start;
     return list;
   }
@@ -363,9 +570,11 @@ self.phoneWork = function phoneWork(context) {
    * tail after them is read again, however long the reply grows; a block
    * still being written keeps its node, so its arrival plays once, and a
    * block new to the stream arrives softly. A later block's growth never
-   * moves where an earlier complete line put a boundary. */
+   * moves where an earlier complete line put a boundary. `open` says the text
+   * may still grow past `words`: its last block can end in an address half
+   * written, so that block is drawn again once it no longer does. */
   const proseDrawn = new WeakMap();
-  function prose(box, words, streaming = false) {
+  function prose(box, words, streaming = false, open = streaming) {
     const text = String(words ?? "");
     let drawn = proseDrawn.get(box);
     if (!drawn) proseDrawn.set(box, drawn = { srcs: [], head: "", kept: 0 });
@@ -374,11 +583,13 @@ self.phoneWork = function phoneWork(context) {
     const tail = from ? text.slice(from) : text;
     const parts = blocks(streaming ? remend(tail) : tail);
     const was = drawn.srcs;
+    const live = (i) => open && i === parts.length - 1;
+    const seals = parts.map((part, i) => live(i) ? `${part.src}\u0000` : part.src);
     parts.forEach((part, i) => {
       const at = kept + i;
       const old = box.children[at];
-      if (old && was[at] === part.src) return;
-      const fresh = drawBlock(part);
+      if (old && was[at] === seals[i]) return;
+      const fresh = drawBlock(part, live(i));
       if (streaming && old && at < was.length && old.tagName === fresh.tagName) {
         old.replaceChildren(...fresh.childNodes);
         if (old.tagName === "OL") old.start = fresh.start;
@@ -390,7 +601,7 @@ self.phoneWork = function phoneWork(context) {
     });
     while (box.children.length > kept + parts.length) box.lastElementChild.remove();
     was.length = kept + parts.length;
-    parts.forEach((part, i) => { was[kept + i] = part.src; });
+    seals.forEach((seal, i) => { was[kept + i] = seal; });
     if (!streaming) drawn.head = "";
     else if (!from) [drawn.head, drawn.kept] = ["", 0];
     if (streaming && parts.length > 2) {
@@ -417,8 +628,9 @@ self.phoneWork = function phoneWork(context) {
     one.shown = !working || still.matches ? text.length : same;
     one.text = text;
     one.follow = follow;
+    one.working = !!working;
     box.classList.toggle("work-streaming", !!working);
-    prose(box, text.slice(0, one.shown), true);
+    prose(box, text.slice(0, one.shown), true, one.working || one.shown < text.length);
     if (one.shown < text.length && !one.frame) one.frame = requestAnimationFrame(() => reveal(box));
     return box;
   }
@@ -434,7 +646,7 @@ self.phoneWork = function phoneWork(context) {
     const code = one.text.charCodeAt(end - 1);
     if (code >= 0xD800 && code <= 0xDBFF) end++;
     one.shown = end;
-    prose(box, one.text.slice(0, end), true);
+    prose(box, one.text.slice(0, end), true, one.working || end < one.text.length);
     if (pinned) one.follow.settle(true);
     if (end < one.text.length) one.frame = requestAnimationFrame(() => reveal(box));
   }
