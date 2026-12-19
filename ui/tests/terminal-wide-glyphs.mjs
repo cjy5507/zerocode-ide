@@ -355,8 +355,10 @@ async function readCaret(page) {
  * `clip`: the top and the bottom of the pixel rows that carry ink there, inset
  * a fifth of a cell from each column edge, in CSS pixels — or null where
  * nothing is. Ink is what differs from the picture's first pixel, the screen's
- * ground, or — given `ink`, over a painted ground — what stands near that colour. */
-export async function readLines(page, clip, cell, spans, ink = null) {
+ * ground, or — given `ink`, over a painted ground — what stands near that colour.
+ * `contrast` is how much of a channel's range makes ink: a stroke by default, a
+ * tint (a link's hover ground) when the caller names a smaller one. */
+export async function readLines(page, clip, cell, spans, ink = null, contrast = INK_CONTRAST) {
   const png = (await page.screenshot({ clip })).toString("base64");
   return page.evaluate(async ({ png, clip, cell, spans, ink, INK_CONTRAST }) => {
     const bytes = Uint8Array.from(atob(png), (ch) => ch.charCodeAt(0));
@@ -383,7 +385,7 @@ export async function readLines(page, clip, cell, spans, ink = null) {
       }
       return rows.length === 0 ? null : { top: rows[0] / scale, bottom: (rows[rows.length - 1] + 1) / scale };
     });
-  }, { png, clip, cell, spans, ink, INK_CONTRAST });
+  }, { png, clip, cell, spans, ink, INK_CONTRAST: contrast });
 }
 
 /* The underline of rows 18 on at each of `UNDERLINE_SIZES`: under each row's

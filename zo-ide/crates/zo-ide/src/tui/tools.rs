@@ -52,6 +52,10 @@ use super::cells::{prefixed, Prefix};
 use super::palette;
 use super::wrap::wrap_line;
 
+mod steps;
+
+pub(super) use steps::{Opened, Step, MIN_ROOM};
+
 /// 한 셀에 묶는 도구 호출 수 상한 — codex `exec_cell/model.rs::MAX_GROUPED_COMMANDS`.
 pub(super) const MAX_GROUPED_CALLS: usize = 32;
 /// Local disclosure links share the window's read-only run-row channel.
@@ -526,6 +530,13 @@ fn turns_command_target(command: &str) -> (String, Option<String>) {
         first.to_string()
     };
     (target, Some(super::strings::command_more_lines(extra)))
+}
+
+/// What a group's row says of one command: `Ran <command>` when the command
+/// is short and plain, else `Ran 1 command`.
+fn command_summary(command: &str) -> String {
+    let brief = brief_command(command);
+    if brief.is_empty() { "Ran 1 command".to_owned() } else { format!("Ran {brief}") }
 }
 
 /// Never fill a wide terminal with shell setup, pipelines or a script.
@@ -1216,6 +1227,10 @@ pub struct ToolCall {
     counted_at_start: Option<(super::turns::StepKind, usize)>,
     /// Slot in the live transcript. Parallel calls can finish out of order.
     pub(super) transcript_at: Option<usize>,
+    /// The call's number among the calls its group has held, given when it
+    /// joins and never reused: what a link to the call names, so the link
+    /// outlives the calls that leave before it ([`ToolGroup::discard`]).
+    slot: u32,
     pub started: Instant,
     pub done: Option<Outcome>,
     /// How long the call ran, from its announce to its result.
@@ -1227,6 +1242,11 @@ pub struct ToolCall {
     kept: RefCell<KeptCall>,
     /// Keep the preview until a clean exit, or alongside a diagnostic.
     preview: RefCell<Option<Box<CommandPreview>>>,
+    /// How many lines the output had, once history has kept only the first
+    /// rows of it ([`ToolGroup::slimmed`]).
+    output_lines: Option<usize>,
+    /// What the call shows opened, as last laid out ([`steps::KeptBody`]).
+    body: steps::KeptBody,
 }
 
 /// A call's steps once it ended, each with its row as last drawn, and the
@@ -1320,6 +1340,7 @@ impl ToolCall {
             id,
             counted_at_start: kind.counted_exploration(),
             transcript_at: None,
+            slot: 0,
             kind,
             started: Instant::now(),
             done: None,
@@ -1327,6 +1348,8 @@ impl ToolCall {
             retried: false,
             kept: RefCell::default(),
             preview: RefCell::default(),
+            output_lines: None,
+            body: RefCell::default(),
         }
     }
 
@@ -1426,14 +1449,28 @@ pub struct ToolGroup {
     diff_cache: RefCell<Vec<(String, usize, Vec<Line>)>>,
     counted_row: super::turns::KeptRow,
     count: OnceCell<Option<ExplorationCount>>,
-    /// One opaque, non-executable link for this occurrence of the group.
+    /// One opaque, non-executable link for this occurrence of the group. It
+    /// is made once and kept as the group grows: a row that opens must stay
+    /// the same row as calls join it.
     disclosure: OnceCell<(String, Hyperlink)>,
+    /// What the person opened of the group, and the number the next call
+    /// to join takes ([`ToolCall::slot`]).
+    opened: Opened,
+    next_slot: u32,
 }
 
 impl ToolGroup {
     #[must_use]
     pub fn new(call: ToolCall) -> Self {
-        Self { calls: vec![call], ..Self::default() }
+        let mut group = Self::default();
+        group.adopt(call);
+        group
+    }
+
+    fn adopt(&mut self, mut call: ToolCall) {
+        call.slot = self.next_slot;
+        self.next_slot += 1;
+        self.calls.push(call);
     }
 
     #[must_use]
@@ -1447,6 +1484,15 @@ impl ToolGroup {
         self.calls.len()
     }
 
+    /// The group's link and the id it carries, made on the first ask.
+    fn link_pair(&self) -> &(String, Hyperlink) {
+        self.disclosure.get_or_init(|| {
+            let id = format!("{STEP_LINK_PREFIX}{:016x}", rand::random::<u64>());
+            let link = Hyperlink::run_row(&id).expect("a hexadecimal row id");
+            (id, link)
+        })
+    }
+
     /// Link just the completed row. Existing file destinations take priority.
     pub(super) fn link_summary(&self, rows: &mut [Line]) {
         let [row] = rows else { return };
@@ -1454,11 +1500,7 @@ impl ToolGroup {
         if !self.calls.iter().all(|call| call.clean_activity() || (counted && call.transcript_at.is_some())) {
             return;
         }
-        let (_, link) = self.disclosure.get_or_init(|| {
-            let id = format!("{STEP_LINK_PREFIX}{:016x}", rand::random::<u64>());
-            let link = Hyperlink::run_row(&id).expect("a hexadecimal row id");
-            (id, link)
-        });
+        let (_, link) = self.link_pair();
         let mut first = None;
         let mut last = 0;
         for (index, span) in row.spans.iter_mut().enumerate() {
@@ -1482,6 +1524,11 @@ impl ToolGroup {
         if start > 0 {
             let indent = Span::new(span.text.drain(..start).collect::<String>(), span.style);
             row.spans.insert(first, indent);
+        }
+        // A row that opens says so with its colour, as a link does — never
+        // with a line under it.
+        for span in row.spans.iter_mut().filter(|span| span.link.as_ref() == Some(link)) {
+            span.style = steps::head_style();
         }
     }
 
@@ -1574,10 +1621,7 @@ impl ToolGroup {
         let mut spans = vec![Span::dim("  ▸ ")];
         if let [call] = self.calls.as_slice() {
             match &call.kind {
-                ToolKind::Command { command, .. } => {
-                    let brief = brief_command(command);
-                    spans.push(Span::dim(if brief.is_empty() { "Ran 1 command".to_owned() } else { format!("Ran {brief}") }));
-                }
+                ToolKind::Command { command, .. } => spans.push(Span::dim(command_summary(command))),
                 ToolKind::Explore(items) => match &items[0] {
                     Explored::Read { name } => {
                         spans.push(Span::dim("Read "));
@@ -1663,6 +1707,30 @@ impl ToolGroup {
                 preview.draw(&mut rows, glyphs.result_rest, width, call.done.is_none());
             }
         }
+        rows
+    }
+
+    /// The group's rows as the window draws them: the rows that open in
+    /// place where a group of commands has them, else its own rows with a
+    /// link on the summary once every call is done.
+    pub(super) fn turns_linked_rows(&self, width: usize, room: usize, elapsed: Duration, hangs: bool) -> Vec<Line> {
+        if let Some(rows) = self.disclosure_rows(width, room, elapsed) {
+            return rows;
+        }
+        let mut rows = self.turns_live_rows(width, elapsed, hangs);
+        if !self.is_active() {
+            self.link_summary(&mut rows);
+        }
+        rows
+    }
+
+    /// [`Self::turns_linked_rows`] for a group that goes into history.
+    pub(super) fn committed_linked_rows(&self, width: usize, room: usize, hangs: bool) -> Vec<Line> {
+        if let Some(rows) = self.discloses_when_done().then(|| self.disclosure_rows(width, room, Duration::ZERO)).flatten() {
+            return rows;
+        }
+        let mut rows = self.turns_committed_rows(width, hangs);
+        self.link_summary(&mut rows);
         rows
     }
 
@@ -2079,8 +2147,7 @@ impl ToolGroup {
     }
 
     pub fn push(&mut self, call: ToolCall) {
-        self.calls.push(call);
-        let _ = self.disclosure.take();
+        self.adopt(call);
         self.invalidate_rows();
     }
 
@@ -2095,7 +2162,8 @@ impl ToolGroup {
         let Some(index) = self.calls.iter().position(|call| call.id == id) else {
             return false;
         };
-        self.calls.remove(index);
+        let gone = self.calls.remove(index);
+        self.opened.forget(gone.slot);
         self.invalidate_rows();
         true
     }
@@ -3638,12 +3706,17 @@ mod tests {
         let link = row.spans[1].link.clone().expect("the triangle opens the summary");
         let mut ansi = String::new();
         write_spans(row, &mut ansi);
-        assert!(ansi.contains(&format!("  \x1b]8;;{}\x1b\\▸ Ran 1 command\x1b]8;;\x1b\\", link.as_str())), "{ansi:?}");
+        // The padding is dim and outside the link; the link holds the triangle and the words, in
+        // the accent and bold, with no line under them.
+        assert!(ansi.starts_with("\x1b[2m  \x1b[22m"), "{ansi:?}");
+        assert!(ansi.ends_with(&format!("\x1b]8;;{}\x1b\\▸ Ran 1 command\x1b]8;;\x1b\\", link.as_str())), "{ansi:?}");
+        assert!(ansi.contains("\x1b[1m") && !ansi.contains("\x1b[4m"), "{ansi:?}");
 
         let mut padded = [Line::new(vec![Span::raw(" "), Span::bold("  한 글  "), Span::raw(" ")])];
         group.link_summary(&mut padded);
+        // The words the link holds take the group's accent; the padding stays as it was.
         assert_eq!(padded[0].spans, vec![
-            Span::raw(" "), Span::bold("  "), Span::bold("한 글").linked(Some(link)), Span::bold("  "), Span::raw(" "),
+            Span::raw(" "), Span::bold("  "), Span::new("한 글", super::steps::head_style()).linked(Some(link)), Span::bold("  "), Span::raw(" "),
         ]);
     }
 

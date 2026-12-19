@@ -7241,12 +7241,24 @@ async fn window_pane(
     address: &std::path::Path,
     env: &[(&str, &str)],
 ) -> (PtyRun, Client, String) {
+    window_pane_sized(layout, base_url, rows, 120, address, env).await
+}
+
+/// [`window_pane`] in a pane `cols` columns wide.
+async fn window_pane_sized(
+    layout: &Layout,
+    base_url: &str,
+    rows: u16,
+    cols: u16,
+    address: &std::path::Path,
+    env: &[(&str, &str)],
+) -> (PtyRun, Client, String) {
     let address_text = address.to_string_lossy().into_owned();
     let mut pane_env = vec![("ZO_EVENTS_ADDR_FILE", address_text.as_str()), ("ZO_SERVE_TOKEN", HELPER_STOP_TOKEN)];
     pane_env.extend_from_slice(env);
     let mut run = PtyRun::spawn_sized(
         rows,
-        120,
+        cols,
         &layout.cwd,
         &layout.home,
         &layout.sessions,
@@ -7272,12 +7284,87 @@ fn the_shells_link(run: &mut PtyRun) -> String {
     ids[0].clone()
 }
 
+/// Whether `capture` draws a letter of a step row (`zo-task://steps-…`) with the
+/// underline attribute (SGR 4). The window shows what a step row opens by its
+/// accent and a ground under the pointer, never by a line, so zo must not draw one.
+fn step_rows_underlined(capture: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(capture);
+    let mut chars = text.chars();
+    let (mut underline, mut in_step) = (false, false);
+    while let Some(ch) = chars.next() {
+        if ch != '\u{1b}' {
+            if in_step && underline && !ch.is_control() && ch != ' ' {
+                return true;
+            }
+            continue;
+        }
+        match chars.next() {
+            Some('[') => {
+                let mut params = String::new();
+                for next in chars.by_ref() {
+                    if !('\u{40}'..='\u{7e}').contains(&next) {
+                        params.push(next);
+                        continue;
+                    }
+                    if next == 'm' {
+                        let mut params = params.split(';');
+                        while let Some(param) = params.next() {
+                            match param {
+                                // A colour names its own numbers: `38;5;4` is not an underline.
+                                "38" | "48" | "58" => match params.next() {
+                                    Some("5") => {
+                                        params.next();
+                                    }
+                                    Some("2") => {
+                                        params.by_ref().take(3).for_each(drop);
+                                    }
+                                    _ => {}
+                                },
+                                "" | "0" | "24" | "4:0" => underline = false,
+                                "4" => underline = true,
+                                other if other.starts_with("4:") => underline = true,
+                                _ => {}
+                            }
+                        }
+                    }
+                    break;
+                }
+            }
+            Some(']') => {
+                let mut osc = String::new();
+                while let Some(next) = chars.next() {
+                    if next == '\u{7}' {
+                        break;
+                    }
+                    if next == '\u{1b}' {
+                        chars.next();
+                        break;
+                    }
+                    osc.push(next);
+                }
+                if let Some(address) = osc.strip_prefix("8;;") {
+                    in_step = address.starts_with("zo-task://steps-");
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// The step ids `capture` linked: a group's own, which has no dot, and the
+/// ones a call under it adds.
+fn step_ids(capture: &[u8]) -> (Vec<String>, Vec<String>) {
+    let ids: Vec<String> = run_link_ids(capture).into_iter().filter(|id| id.starts_with("steps-")).collect();
+    ids.into_iter().partition(|id| !id.contains('.'))
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_a_click_on_a_compact_command_group_opens_only_its_evidence() {
     const ROWS: u16 = 40;
     let layout = Layout::new();
     let service = ScriptedAnthropicService::many_bash(
-        3, "echo check-{n}", Duration::ZERO, "Commands finished.\n",
+        3, "echo check-{n}", Duration::ZERO, "Commands finished. [The report](https://example.com/report)\n",
     ).await.expect("command script");
     let address = layout.root.path().join("command-row.addr");
     let (mut run, mut client, session) =
@@ -7294,38 +7381,65 @@ async fn e2e_a_click_on_a_compact_command_group_opens_only_its_evidence() {
     assert!(shows(&before, "› Run three checks") && shows(&before, "• Commands finished."), "{before:#?}");
     assert!(!shows(&before, "/diff") && !shows(&before, "/rewind"), "{before:#?}");
     let capture = run.snapshot_output();
-    let ids = run_link_ids(&capture);
-    let row = ids.last().expect("a clickable row");
-    assert!(row.starts_with("steps-") && !row.contains("check"));
+    let (groups, calls) = step_ids(&capture);
+    assert!(calls.is_empty(), "a closed group links itself and nothing under it: {calls:?}");
+    // One group, one id, from its first call to the end of the turn.
+    let [row] = groups.as_slice() else { panic!("one group, one id: {groups:?}") };
+    assert!(!row.contains("check"));
     assert!(!capture.windows(6).any(|s| s == b"]7788;"));
+    // The answer's own link stays what it was, and no step row draws a line.
+    assert!(find_bytes(&capture, b"\x1b]8;;https://example.com/report\x1b\\").is_some());
+    assert!(!step_rows_underlined(&capture));
     let click = client.call(OPEN_RUN, serde_json::json!({"id": session, "run": row})).await.unwrap();
     assert_eq!(click["queued"], true);
-    let page = wait_for_rows(&mut run, ROWS, |rows| shows(rows, "Tool details"));
-    assert!(!shows(&page, "Commands finished.") && !shows(&page, "Run three checks"), "{page:#?}");
+    // The group opens where it stands: a row for each call, between the words
+    // it answers and the answer, with no page and no output yet.
+    let opened = wait_for_rows(&mut run, ROWS, |rows| shows(rows, "▾ Ran 3 commands"));
+    let at = |rows: &[String], words: &str| rows.iter().position(|row| row.contains(words)).unwrap_or(usize::MAX);
     for n in 0..3 {
-        assert!(shows(&page, &format!("echo check-{n}")), "{page:#?}");
-        assert!(page.iter().any(|line| line.contains(&format!("check-{n}")) && !line.contains("echo")), "{page:#?}");
+        assert!(shows(&opened, &format!("▸ Ran echo check-{n}")), "{opened:#?}");
     }
+    assert!(!shows(&opened, "Tool details") && !shows(&opened, "│ check-"), "{opened:#?}");
+    assert!(
+        at(&opened, "› Run three checks") < at(&opened, "▾ Ran 3 commands")
+            && at(&opened, "▾ Ran 3 commands") < at(&opened, "▸ Ran echo check-0")
+            && at(&opened, "▸ Ran echo check-2") < at(&opened, "• Commands finished."),
+        "{opened:#?}"
+    );
+    // A call opens its own output under it, and only its own.
+    let call = format!("{row}.1");
+    client.call(OPEN_RUN, serde_json::json!({"id": session, "run": call})).await.unwrap();
+    let child = wait_for_rows(&mut run, ROWS, |rows| shows(rows, "▾ Ran echo check-1"));
+    assert!(shows(&child, "│ check-1") && !shows(&child, "│ check-0") && !shows(&child, "│ check-2"), "{child:#?}");
+    assert!(shows(&child, "▸ Ran echo check-0") && shows(&child, "▸ Ran echo check-2"), "{child:#?}");
+    assert!(
+        at(&child, "▾ Ran echo check-1") < at(&child, "│ check-1") && at(&child, "│ check-1") < at(&child, "▸ Ran echo check-2"),
+        "{child:#?}"
+    );
+    client.call(OPEN_RUN, serde_json::json!({"id": session, "run": call})).await.unwrap();
+    wait_for_rows(&mut run, ROWS, |rows| shows(rows, "▸ Ran echo check-1") && !shows(rows, "│ check-1"));
+    // The group closes by itself, and the screen is the one it was.
     client.call(OPEN_RUN, serde_json::json!({"id": session, "run": row})).await.unwrap();
-    wait_for_rows(&mut run, ROWS, |rows| shows(rows, "Ran 3 commands") && !shows(rows, "Tool details"));
-    client.call(OPEN_RUN, serde_json::json!({"id": session, "run": row})).await.unwrap();
-    wait_for_rows(&mut run, ROWS, |rows| shows(rows, "Tool details"));
-    run.send(b"\x1b").unwrap();
-    wait_for_rows(&mut run, ROWS, |rows| shows(rows, "Ran 3 commands") && !shows(rows, "Tool details"));
+    wait_for_rows(&mut run, ROWS, |rows| shows(rows, "▸ Ran 3 commands") && !shows(rows, "Ran echo check-0"));
     assert_eq!(before, still_screen(&run, ROWS));
+    // Nothing was asked of the model, and no row of a step is underlined.
+    assert_eq!(service.request_bodies().await.len(), 4);
+    assert!(!step_rows_underlined(&run.snapshot_output()));
     run.send(b"\x0f").unwrap();
     run.wait_for_screen("Run(echo check-2)", usize::from(ROWS), TEST_TIMEOUT);
-    let at = run.output_len();
+    let at_redraw = run.output_len();
     run.send(b"\x0f").unwrap();
     run.wait_for_screen("Ran 3 commands", usize::from(ROWS), TEST_TIMEOUT);
     assert_no_view_notices(&settled_screen(&run.snapshot_output(), ROWS).transcript());
-    let redrawn = run_link_ids(&run.snapshot_output()[at..]);
-    let row = redrawn.last().expect("a redrawn command link");
+    // The redrawn group is as clickable as the first one was.
+    let (groups, _) = step_ids(&run.snapshot_output()[at_redraw..]);
+    let row = groups.last().expect("a redrawn command link");
     client.call(OPEN_RUN, serde_json::json!({"id": session, "run": row})).await.unwrap();
-    let page = wait_for_rows(&mut run, ROWS, |rows| shows(rows, "Tool details"));
-    assert!(shows(&page, "echo check-2") && !shows(&page, "Run three checks"), "{page:#?}");
-    run.send(b"\x1b").unwrap();
-    wait_for_rows(&mut run, ROWS, |rows| shows(rows, "Ran 3 commands") && !shows(rows, "Tool details"));
+    let page = wait_for_rows(&mut run, ROWS, |rows| shows(rows, "▾ Ran 3 commands"));
+    assert!(shows(&page, "▸ Ran echo check-2") && shows(&page, "› Run three checks"), "{page:#?}");
+    assert!(!shows(&page, "Tool details"), "{page:#?}");
+    client.call(OPEN_RUN, serde_json::json!({"id": session, "run": row})).await.unwrap();
+    wait_for_rows(&mut run, ROWS, |rows| shows(rows, "▸ Ran 3 commands") && !shows(rows, "Ran echo check-0"));
     dump_capture(&run.snapshot_output(), "command-group-click");
     watcher.abort();
     let _ = run.finish();
@@ -7352,17 +7466,23 @@ async fn e2e_resumed_command_rows_open_even_when_the_window_subscribes_after_rep
         &[WINDOW_TERMINAL, ("ZO_EVENTS_ADDR_FILE", address.to_str().unwrap()), ("ZO_SERVE_TOKEN", HELPER_STOP_TOKEN)],
     ).expect("resume zo in PTY");
     run.wait_for_history_row("Ran 2 commands", TEST_TIMEOUT);
-    let ids = run_link_ids(&run.snapshot_output());
-    let row = ids.iter().find(|id| id.starts_with("steps-")).expect("the saved row has a link");
+    let (groups, _) = step_ids(&run.snapshot_output());
+    let [row] = groups.as_slice() else { panic!("the saved group has one link: {groups:?}") };
     let mut client = connect_to_addr_file(&address, HELPER_STOP_TOKEN).await;
     let info = client.call(method::INFO, serde_json::json!({})).await.unwrap();
     let session = info["id"].as_str().unwrap();
     let (_frames, watcher) = watch_frames(&address, session).await;
     let caps = client.call("session.capabilities", serde_json::json!({})).await.unwrap();
     assert_eq!(caps["support"]["open_run"]["method"], OPEN_RUN);
+    // The saved group opens where it stands, and so does each of its calls.
     client.call(OPEN_RUN, serde_json::json!({"id": session, "run": row})).await.unwrap();
-    let page = wait_for_rows(&mut run, ROWS, |rows| shows(rows, "Tool details"));
-    assert!(shows(&page, "echo saved-0") && shows(&page, "echo saved-1"), "{page:#?}");
+    let opened = wait_for_rows(&mut run, ROWS, |rows| shows(rows, "▾ Ran 2 commands"));
+    assert!(shows(&opened, "▸ Ran echo saved-0") && shows(&opened, "▸ Ran echo saved-1"), "{opened:#?}");
+    assert!(!shows(&opened, "Tool details") && !shows(&opened, "│ saved-"), "{opened:#?}");
+    let call = format!("{row}.0");
+    client.call(OPEN_RUN, serde_json::json!({"id": session, "run": call})).await.unwrap();
+    let child = wait_for_rows(&mut run, ROWS, |rows| shows(rows, "▾ Ran echo saved-0"));
+    assert!(shows(&child, "│ saved-0") && !shows(&child, "│ saved-1"), "{child:#?}");
     watcher.abort();
     let _ = run.finish();
 }
@@ -7392,17 +7512,149 @@ async fn e2e_a_single_script_and_mixed_work_open_only_their_recorded_output() {
         let links = run_link_ids(&run.snapshot_output());
         let row = links.last().expect("an inspectable summary");
         client.call(OPEN_RUN, serde_json::json!({"id": session, "run": row})).await.unwrap();
-        let page = wait_for_rows(&mut run, ROWS, |rows| shows(rows, "Tool details"));
-        assert!(shows(&page, COMMAND) && !shows(&page, "All settled."), "{page:#?}");
-        assert!(page.iter().any(|r| r.contains("shell-evidence") && !r.contains("printf")), "{page:#?}");
-        assert_eq!(shows(&page, "file-evidence"), mixed);
-        run.send(b"\x1b").unwrap();
-        wait_for_rows(&mut run, ROWS, |rows| shows(rows, summary) && !shows(rows, "Tool details"));
+        if mixed {
+            // Work that is not all commands keeps its page.
+            let page = wait_for_rows(&mut run, ROWS, |rows| shows(rows, "Tool details"));
+            assert!(shows(&page, COMMAND) && !shows(&page, "All settled."), "{page:#?}");
+            assert!(page.iter().any(|r| r.contains("shell-evidence") && !r.contains("printf")), "{page:#?}");
+            assert!(shows(&page, "file-evidence"), "{page:#?}");
+            run.send(b"\x1b").unwrap();
+            wait_for_rows(&mut run, ROWS, |rows| shows(rows, summary) && !shows(rows, "Tool details"));
+        } else {
+            // A lone command shows its source and its output right under its row.
+            let opened = wait_for_rows(&mut run, ROWS, |rows| shows(rows, "▾ Ran 1 command"));
+            assert!(shows(&opened, COMMAND) && shows(&opened, "│ shell-evidence"), "{opened:#?}");
+            assert!(shows(&opened, "All settled.") && !shows(&opened, "Tool details"), "{opened:#?}");
+            assert!(!shows(&opened, "file-evidence"), "{opened:#?}");
+            client.call(OPEN_RUN, serde_json::json!({"id": session, "run": row})).await.unwrap();
+            wait_for_rows(&mut run, ROWS, |rows| shows(rows, summary) && !shows(rows, "shell-evidence"));
+        }
         assert_eq!(before, still_screen(&run, ROWS));
         assert_eq!(service.request_bodies().await.len(), calls.len() + 1);
         watcher.abort();
         let _ = run.finish();
     }
+}
+
+/// A group opened while calls still join it stays one group: the same id and
+/// the same open parts as its count grows, the call that runs shows what it has
+/// printed so far and then the rest in the same rows, and the group is the
+/// same group once the turn has ended. A click asks the model for nothing and
+/// leaves what was typed in the composer alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_an_opened_group_holds_as_calls_join_it_and_shows_a_running_calls_output_as_it_comes() {
+    const ROWS: u16 = 40;
+    let layout = Layout::new();
+    let service = ScriptedAnthropicService::many_bash(
+        3, "echo first-{n}; sleep 3; echo second-{n}", Duration::ZERO, "All three finished.\n",
+    ).await.expect("command script");
+    let address = layout.root.path().join("growing.addr");
+    let (mut run, mut client, session) =
+        window_pane(&layout, service.base_url(), ROWS, &address, &[WINDOW_TERMINAL]).await;
+    let (_frames, watcher) = watch_frames(&address, &session).await;
+    run.send(b"Run three slow checks\r").unwrap();
+    // The first call has ended and the second runs: the group has a row and a link.
+    run.wait_for_screen("Ran 1 command", usize::from(ROWS), TEST_TIMEOUT);
+    run.send(b"my draft").unwrap();
+    wait_for_rows(&mut run, ROWS, |rows| shows(rows, "my draft"));
+    let (groups, calls) = step_ids(&run.snapshot_output());
+    let [row] = groups.as_slice() else { panic!("one group, one id: {groups:?}") };
+    assert!(calls.is_empty(), "a closed group links itself and nothing under it: {calls:?}");
+    client.call(OPEN_RUN, serde_json::json!({"id": session, "run": row})).await.unwrap();
+    let opened = wait_for_rows(&mut run, ROWS, |rows| shows(rows, "▾ Ran 1 command") && shows(rows, "Running echo first-1"));
+    assert!(shows(&opened, "▸ Ran echo first-0") && shows(&opened, "my draft"), "{opened:#?}");
+    assert!(!shows(&opened, "Tool details"), "{opened:#?}");
+    // The call that runs opens, and shows what it has printed so far.
+    let call = format!("{row}.1");
+    client.call(OPEN_RUN, serde_json::json!({"id": session, "run": call})).await.unwrap();
+    let live = wait_for_rows(&mut run, ROWS, |rows| shows(rows, "│ first-1") && !shows(rows, "│ second-1"));
+    assert!(shows(&live, "▾ Running echo first-1"), "{live:#?}");
+    // Its end and the next call's start come into the same rows.
+    let grown = wait_for_rows(&mut run, ROWS, |rows| shows(rows, "▾ Ran 2 commands") && shows(rows, "│ second-1"));
+    assert!(shows(&grown, "▾ Ran echo first-1") && shows(&grown, "│ first-1"), "{grown:#?}");
+    assert!(shows(&grown, "▸ Ran echo first-0") && shows(&grown, "my draft"), "{grown:#?}");
+    assert_eq!(grown.iter().filter(|row| row.contains("Ran 2 commands")).count(), 1, "{grown:#?}");
+    run.wait_for_history_row("All three finished.", TEST_TIMEOUT);
+    // The turn is over and the group in history is the one that was open.
+    let done = still_screen(&run, ROWS);
+    assert!(shows(&done, "▾ Ran 3 commands") && shows(&done, "▾ Ran echo first-1"), "{done:#?}");
+    assert!(shows(&done, "│ second-1") && shows(&done, "▸ Ran echo first-2"), "{done:#?}");
+    assert_eq!(done.iter().filter(|row| row.contains("All three finished.")).count(), 1, "{done:#?}");
+    assert_eq!(done.iter().filter(|row| row.contains("Ran 3 commands")).count(), 1, "{done:#?}");
+    assert!(shows(&done, "my draft"), "{done:#?}");
+    let (groups, _) = step_ids(&run.snapshot_output());
+    assert_eq!(&groups, std::slice::from_ref(row), "the id never changed while the group grew");
+    // A call in history closes where it stands.
+    client.call(OPEN_RUN, serde_json::json!({"id": session, "run": call})).await.unwrap();
+    let closed = wait_for_rows(&mut run, ROWS, |rows| shows(rows, "▸ Ran echo first-1") && !shows(rows, "│ second-1"));
+    assert!(shows(&closed, "▾ Ran 3 commands") && shows(&closed, "All three finished."), "{closed:#?}");
+    assert_eq!(service.request_bodies().await.len(), 4);
+    assert!(!step_rows_underlined(&run.snapshot_output()));
+    watcher.abort();
+    let _ = run.finish();
+}
+
+/// A group with more calls than the pane has rows lists the calls that fit and
+/// a link to the rest; the link opens the page of all of them, and the group
+/// keeps what is open through the page, a smaller pane and the pane's return.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_a_group_taller_than_the_pane_lists_what_fits_and_a_link_to_the_rest() {
+    const ROWS: u16 = 20;
+    const COLS: u16 = 60;
+    let layout = Layout::new();
+    let service = ScriptedAnthropicService::many_bash(
+        20, "echo check-{n}", Duration::ZERO, "All twenty passed.\n",
+    ).await.expect("command script");
+    let address = layout.root.path().join("tall.addr");
+    let (mut run, mut client, session) =
+        window_pane_sized(&layout, service.base_url(), ROWS, COLS, &address, &[WINDOW_TERMINAL]).await;
+    let (_frames, watcher) = watch_frames(&address, &session).await;
+    run.send(b"Run twenty checks\r").unwrap();
+    run.wait_for_history_row("All twenty passed.", TEST_TIMEOUT);
+    let before = still_screen(&run, ROWS);
+    assert!(shows(&before, "Ran 20 commands") && shows(&before, "• All twenty passed."), "{before:#?}");
+    let (groups, _) = step_ids(&run.snapshot_output());
+    let [row] = groups.as_slice() else { panic!("one group, one id: {groups:?}") };
+    client.call(OPEN_RUN, serde_json::json!({"id": session, "run": row})).await.unwrap();
+    wait_for_rows(&mut run, ROWS, |rows| shows(rows, "▾ Ran 20 commands"));
+    let opened = still_screen(&run, ROWS);
+    let listed = opened.iter().filter(|line| line.contains("▸ Ran echo check-")).count();
+    assert!((3..20).contains(&listed), "{opened:#?}");
+    assert!(shows(&opened, &format!("… +{} more commands", 20 - listed)), "{opened:#?}");
+    assert!(shows(&opened, "• All twenty passed.") && shows(&opened, "Ask zo to do anything"), "{opened:#?}");
+    assert!(!shows(&opened, "Tool details"), "{opened:#?}");
+    // The link to the rest is a page of every call, and the group is open when it closes.
+    client.call(OPEN_RUN, serde_json::json!({"id": session, "run": format!("{row}.more")})).await.unwrap();
+    let page = wait_for_rows(&mut run, ROWS, |rows| shows(rows, "Tool details"));
+    assert!(shows(&page, "echo check-0"), "{page:#?}");
+    run.send(b"\x1b").unwrap();
+    wait_for_rows(&mut run, ROWS, |rows| shows(rows, "▾ Ran 20 commands") && !shows(rows, "Tool details"));
+    assert_eq!(opened, still_screen(&run, ROWS));
+    // A smaller pane keeps one copy of what is open and what follows it.
+    let at = run.output_len();
+    run.resize(14, 40).unwrap();
+    run.wait_for_screen_after("more command", 14, at, TEST_TIMEOUT);
+    let mut small = Screen::new(14);
+    small.feed(&run.snapshot_output()[at..]);
+    let small = small.visible();
+    assert_eq!(small.iter().filter(|line| line.contains("more command")).count(), 1, "{small:#?}");
+    assert_eq!(small.iter().filter(|line| line.contains("All twenty passed.")).count(), 1, "{small:#?}");
+    assert!(shows(&small, "Ask zo to do anything"), "{small:#?}");
+    // The pane returns and the group closes where it stands.
+    let at = run.output_len();
+    run.resize(ROWS, COLS).unwrap();
+    run.wait_for_screen_after("▾ Ran 20 commands", usize::from(ROWS), at, TEST_TIMEOUT);
+    client.call(OPEN_RUN, serde_json::json!({"id": session, "run": row})).await.unwrap();
+    let mut screen = Screen::new(usize::from(ROWS));
+    run.wait_until(at, TEST_TIMEOUT, |bytes| {
+        screen = Screen::new(usize::from(ROWS));
+        screen.feed(bytes);
+        shows(&screen.visible(), "▸ Ran 20 commands") && !shows(&screen.visible(), "Ran echo check-0")
+    });
+    assert!(shows(&screen.visible(), "• All twenty passed.") && !shows(&screen.visible(), "Tool details"), "{:#?}", screen.visible());
+    assert_eq!(service.request_bodies().await.len(), 21);
+    watcher.abort();
+    let _ = run.finish();
 }
 
 /// The code a call the channel refused came back with.

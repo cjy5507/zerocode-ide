@@ -17122,6 +17122,17 @@ body.mod-held .term-link,
   cursor: pointer;
 }
 
+/* A zo step row (`zo-task://steps-…`) is lit by a ground under all its runs, never underlined. */
+.term-link[data-href^="zo-task://steps-"],
+.term .term-wide.term-link[data-href^="zo-task://steps-"]::after {
+  text-decoration: none;
+  transition-property: background-color;
+}
+.term-link[data-href^="zo-task://steps-"][data-link-hover] {
+  background-color: color-mix(in srgb, currentColor 16%, transparent);
+  -webkit-text-fill-color: currentColor;
+}
+
 /* A search hit, and the one being stepped to. Orca's own two decoration
  * colours for exactly this (`decorations`: match `#5c4a00`, active `#c4580e`
  * over `#ffcf6b`, OnboardingInline…:286-295) — kept as its amber pair because
@@ -19054,13 +19065,6 @@ pre.md-block > .chat-code-deleted { color: var(--syntax-deleted); }
   margin: 0;
   line-height: var(--chat-prose-leading);
   font-size: var(--chat-prose-size);
-  color: var(--ink-chalk);
-}
-
-.helper-tool-name {
-  flex: none;
-  font-weight: 700;
-  font-family: var(--font-ui);
   color: var(--ink-chalk);
 }
 
@@ -59791,9 +59795,6 @@ button.jev-token:hover {
   max-width: 100%;
   padding: 0;
   overflow-x: auto;
-  border: var(--rule-width) solid var(--edge-rule);
-  border-radius: var(--radius-sm);
-  background: var(--surface-well);
 }
 
 .artifacts-tab {
@@ -59803,13 +59804,10 @@ button.jev-token:hover {
   box-sizing: border-box;
   /* 누르는 것은 28px부터(t-36910). */
   min-height: var(--artifact-press-min);
-  padding: 0 var(--space-2);
   border: 0;
   border-radius: calc(var(--radius-sm) - 1px);
   background: none;
   color: var(--ink-mist);
-  font: inherit;
-  font-size: var(--text-xs);
   white-space: nowrap;
   cursor: pointer;
   transition: color var(--motion-fast) var(--ease-standard),
@@ -59821,9 +59819,7 @@ button.jev-token:hover {
 .artifacts-tab:hover { color: var(--ink-chalk); }
 
 .artifacts-tab[aria-selected="true"] {
-  background: var(--surface-raised);
   color: var(--ink-chalk);
-  box-shadow: inset 0 0 0 var(--rule-width) var(--edge-rule);
 }
 
 .artifacts-tab:focus-visible {

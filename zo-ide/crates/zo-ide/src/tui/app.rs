@@ -46,7 +46,7 @@ use super::agents;
 use super::bell;
 use super::transcript;
 use super::tty;
-use super::ansi::{Line, Style};
+use super::ansi::{Hyperlink, Line, Style};
 use super::cells::{self, MarkdownStream};
 use super::clipboard_paste::paste_image_to_temp_png;
 use super::composer::{Composer, EffortTier, StashAction, Submission};
@@ -70,7 +70,7 @@ use super::slash;
 use super::start;
 use super::summary::{self, SessionSummary};
 use super::thinking;
-use super::tools::{Outcome, RetryKey, ToolCall, ToolGroup, ToolKind, ToolOutcomeKind, ASK_USER_QUESTION_TOOL};
+use super::tools::{Outcome, RetryKey, Step, ToolCall, ToolGroup, ToolKind, ToolOutcomeKind, ASK_USER_QUESTION_TOOL};
 use super::view::{
     self, Dialog, Frame, Picker, PickerRow, Popup, PopupRow, Status, StatusDetailsCapitalization,
     STATUS_DETAILS_DEFAULT_MAX_LINES,
@@ -644,7 +644,25 @@ enum Redraw {
 struct LinkedCalls {
     positions: Vec<usize>,
     replay: Option<Arc<Vec<transcript::Entry>>>,
+    /// A group of commands as it went into history — a bounded part of what
+    /// it held — while it can still open and close where it stands.
+    group: Option<Box<ToolGroup>>,
+    /// How many lines the group takes in history, and how many bytes the
+    /// group holds: what its place in the budget below is counted in.
+    rows: usize,
+    bytes: usize,
 }
+
+/// What history keeps of groups of commands so that a click can open them
+/// where they stand: the rows of the newest, as many as the painter can write
+/// again (its ring), and no more than this many bytes of their commands and
+/// output. An older group opens the details page, as every group did.
+const RETAINED_BYTES: usize = 256 * 1024;
+/// The rows of a pane a group of commands leaves to what stands around it while
+/// a turn runs: the blank row over it, the status row and its blank, the blank
+/// rows around the composer, the composer (3) and the footer (2). It lists no
+/// more calls than the rest holds, so its row for the rest is not clipped.
+const GROUP_RESERVE: usize = 10;
 
 // Its booleans are separate facts about the session — work was done, the
 // usage is known, fast mode is on, thinking is one row — not states of one
@@ -814,6 +832,8 @@ struct Ui {
     /// 재생하면서 같은 자리들을 지나가므로 이어붙기도 저절로 맞는다.
     transcript_items: Arc<Vec<transcript::Entry>>,
     tool_details: HashMap<String, LinkedCalls>,
+    /// The ids in `tool_details` that still hold a group, oldest first.
+    retained_groups: VecDeque<String>,
     /// 스트리밍 중인 답변의 원문 — `done` 에서 한 항목으로 앉는다.
     transcript_answer: String,
     /// In-flight reasoning text accumulated for `Ctrl+T` even when `Turns` view hides it on scrollback.
@@ -1517,11 +1537,40 @@ fn still_running((shells, agents): (usize, usize)) -> Option<String> {
 /// pane must remain free to take the ledger's input instead.
 fn tool_links_drawn() -> bool {
     static WORKER_PANE: OnceLock<bool> = OnceLock::new();
+    #[cfg(test)]
+    if LINKS_IN_THIS_TEST.with(std::cell::Cell::get) {
+        return true;
+    }
     super::palette::in_window()
         && crate::ide::events::channel().is_some()
         && !*WORKER_PANE.get_or_init(|| {
             std::env::var(crate::line_cli::WORKER_VAR).is_ok_and(|worker| !worker.trim().is_empty())
         })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Whether this test draws its rows as the window does, links and all.
+    static LINKS_IN_THIS_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// A test that draws links as the window does, until the guard drops.
+#[cfg(test)]
+struct WindowLinks;
+
+#[cfg(test)]
+impl WindowLinks {
+    fn drawn() -> Self {
+        LINKS_IN_THIS_TEST.with(|drawn| drawn.set(true));
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for WindowLinks {
+    fn drop(&mut self) {
+        LINKS_IN_THIS_TEST.with(|drawn| drawn.set(false));
+    }
 }
 
 /// The live run list redraws each tick and can wait for a reader.
@@ -2419,6 +2468,7 @@ impl Ui {
         }
         self.transcript_items = Arc::default();
         self.tool_details.clear();
+        self.retained_groups.clear();
         self.transcript_bytes = 0;
         self.transcript_evict_cursor = 0;
         self.transcript_answer.clear();
@@ -2447,6 +2497,7 @@ impl Ui {
         self.overlay = None;
         self.transcript_items = Arc::default();
         self.tool_details.clear();
+        self.retained_groups.clear();
         self.transcript_bytes = 0;
         self.transcript_evict_cursor = 0;
         self.redraw_takes_the_record = false;
@@ -2524,10 +2575,12 @@ impl Ui {
         let elapsed = self.status.as_ref().map_or(Duration::ZERO, |status| status.elapsed);
         if self.compact_turns() {
             if let Some(cell) = self.tool_cell.as_ref().filter(|cell| cell.uses_turns_live_rows()) {
-                let mut rows = cell.turns_live_rows(width, elapsed, self.history_tail == HistoryTail::ToolCell);
-                if !cell.is_active() && tool_links_drawn() {
-                    cell.link_summary(&mut rows);
-                }
+                let hangs = self.history_tail == HistoryTail::ToolCell;
+                let rows = if tool_links_drawn() {
+                    cell.turns_linked_rows(width, self.group_room(), elapsed, hangs)
+                } else {
+                    cell.turns_live_rows(width, elapsed, hangs)
+                };
                 return (Cow::Owned(rows), None);
             }
         }
@@ -3050,22 +3103,20 @@ impl Ui {
 
     /// Commit the open group in the same grammar the person saw. Specialized
     /// cards and the full view carry their own leading gap.
-    fn commit_group(&mut self, group: &ToolGroup) {
+    fn commit_group(&mut self, group: ToolGroup) {
         let width = self.width();
         let compact = self.compact_turns() && group.uses_turns_live_rows();
-        let mut lines = if compact {
-            group.turns_committed_rows(width, self.history_tail == HistoryTail::ToolCell)
+        let hangs = self.history_tail == HistoryTail::ToolCell;
+        let linked = compact && tool_links_drawn();
+        let mut lines = if linked {
+            group.committed_linked_rows(width, self.group_room(), hangs)
+        } else if compact {
+            group.turns_committed_rows(width, hangs)
         } else {
             group.committed(width)
         };
         if lines.is_empty() { return; }
         if compact {
-            if tool_links_drawn() {
-                group.link_summary(&mut lines);
-                if let Some((id, positions)) = group.disclosure() {
-                    self.tool_details.insert(id.to_owned(), LinkedCalls { positions, replay: None });
-                }
-            }
             if self.history_tail == HistoryTail::Other {
                 self.history(&[Line::empty()]);
             }
@@ -3074,8 +3125,56 @@ impl Ui {
             && lines.first() == Some(&Line::empty()) {
             lines.remove(0);
         }
+        let rows = lines.len();
         self.history(&lines);
         self.history_tail = HistoryTail::ToolCell;
+        if linked {
+            self.keep_linked(group, rows);
+        }
+    }
+
+    /// The most rows a group of commands takes before it lists the rest: what
+    /// the pane holds above the composer and what stands under it.
+    fn group_room(&self) -> usize {
+        usize::from(self.painter.max_height()).saturating_sub(GROUP_RESERVE).max(super::tools::MIN_ROOM)
+    }
+
+    /// What a click on a group's row in history needs: where its calls are in
+    /// the transcript and, for a group of commands, the group itself — so a
+    /// click can open and close its rows where they stand. History keeps a
+    /// bounded part of the newest groups ([`RETAINED_BYTES`], the painter's
+    /// ring for the rows); the rest of what a call printed stays in the
+    /// transcript, under its own limit.
+    fn keep_linked(&mut self, group: ToolGroup, rows: usize) {
+        let Some((id, positions)) = group.disclosure() else { return };
+        let (id, positions) = (id.to_owned(), positions);
+        let group = group.discloses_when_done().then(|| Box::new(group.slimmed()));
+        let bytes = group.as_ref().map_or(0, |group| group.held_bytes());
+        let keep = group.is_some();
+        self.tool_details.insert(id.clone(), LinkedCalls { positions, replay: None, group, rows, bytes });
+        if keep {
+            self.retained_groups.push_back(id);
+            self.trim_retained_groups();
+        }
+    }
+
+    /// Let the oldest groups go until the rest fit the budget.
+    fn trim_retained_groups(&mut self) {
+        loop {
+            let (rows, bytes) = self
+                .retained_groups
+                .iter()
+                .filter_map(|id| self.tool_details.get(id))
+                .fold((0, 0), |(rows, bytes), row| (rows + row.rows, bytes + row.bytes));
+            if rows <= super::painter::RING_LINES && bytes <= RETAINED_BYTES {
+                return;
+            }
+            let Some(oldest) = self.retained_groups.pop_front() else { return };
+            if let Some(row) = self.tool_details.get_mut(&oldest) {
+                row.group = None;
+                row.bytes = 0;
+            }
+        }
     }
 
     fn begin_quiet_candidate(&mut self) {
@@ -3984,20 +4083,102 @@ impl Ui {
         ))));
     }
 
+    /// The calls a click on `id` asks the details page for: a group's, or the
+    /// one call a row of it names.
     fn linked_tool_items(&self, id: &str) -> Option<Vec<transcript::Entry>> {
-        let live;
-        let (source, positions) = if let Some(row) = self.tool_details.get(id) {
-            (row.replay.as_ref().unwrap_or(&self.transcript_items), &row.positions)
+        let base = id.split('.').next().unwrap_or(id);
+        let (source, positions) = if let Some(row) = self.tool_details.get(base) {
+            let positions = match &row.group {
+                Some(group) => group.details_for(id),
+                None => row.positions.clone(),
+            };
+            (row.replay.as_ref().unwrap_or(&self.transcript_items), positions)
         } else {
-            let (key, positions) = self.tool_cell.as_ref()?.disclosure()?;
-            if key != id { return None; }
-            live = positions;
-            (&self.transcript_items, &live)
+            let cell = self.tool_cell.as_ref()?;
+            let (key, all) = cell.disclosure()?;
+            if key != base { return None; }
+            (&self.transcript_items, if id == base { all } else { cell.details_for(id) })
         };
         positions.iter().map(|&at| match source.get(at)? {
             call @ transcript::Entry::Replay(ReplayItem::ToolCall { .. }) => Some(call.clone()),
             _ => None,
         }).collect()
+    }
+
+    /// A click on a row of a group of tool calls. The part of a group of
+    /// commands it names opens or closes where it stands — in the viewport
+    /// while the group is there, in history while its rows are on the screen —
+    /// and nothing else moves. Where it cannot, the details page of what was
+    /// asked opens, as every click on a group did.
+    fn open_step(&mut self, id: &str) {
+        let base = id.split('.').next().unwrap_or(id);
+        if !self.toggle_step(base, id) {
+            return;
+        }
+        let Some(items) = self.linked_tool_items(id).filter(|items| !items.is_empty()) else { return };
+        let view = transcript::Transcript::tool_details(items, self.width(), id);
+        self.set_overlay(ViewportOverlay::Transcript(view));
+    }
+
+    /// The part of a group `id` names opens or closes where it stands.
+    /// Whether the details page is what the click asks for instead: the
+    /// group is not one that opens, or its rows are not on the screen.
+    fn toggle_step(&mut self, base: &str, id: &str) -> bool {
+        if let Some(cell) = self.tool_cell.as_mut() {
+            match cell.click(id) {
+                Step::Toggled => return false,
+                Step::Details(_) => return true,
+                Step::Unknown => {}
+            }
+        }
+        let Some(mut row) = self.tool_details.remove(base) else { return false };
+        let mut page = row.group.is_none();
+        if let Some(group) = row.group.as_mut() {
+            let before = group.opened();
+            match group.click(id) {
+                Step::Toggled => {
+                    let header = group.group_link();
+                    let room = self.history_room(&header, row.rows).filter(|room| *room >= super::tools::MIN_ROOM);
+                    let lines = room.map(|room| group.committed_linked_rows(self.width(), room, false));
+                    if let Some(lines) = lines.filter(|lines| self.replace_history_block(&header, row.rows, lines)) {
+                        row.rows = lines.len();
+                    } else {
+                        group.set_opened(before);
+                        page = true;
+                    }
+                }
+                Step::Details(_) => page = true,
+                Step::Unknown => {}
+            }
+        }
+        self.tool_details.insert(base.to_owned(), row);
+        self.trim_retained_groups();
+        page
+    }
+
+    /// The most rows the block of history under `header` — `rows` lines — can
+    /// take where it stands: where it is still to be handed over, what a
+    /// group may take at most; where it is on the screen, what the screen
+    /// allows without moving its first row away.
+    fn history_room(&self, header: &Hyperlink, rows: usize) -> Option<usize> {
+        let queued = self.pending_history.iter().any(|line| line.spans.iter().any(|span| span.link.as_ref() == Some(header)));
+        let room = if queued { Some(self.group_room()) } else { self.painter.block_room(header, rows) };
+        room.map(|room| room.min(self.group_room()))
+    }
+
+    /// Put `lines` where the `old` lines under the row linked `header` went
+    /// into history. Rows not yet handed to the terminal change in place;
+    /// rows on the screen change where they stand when the painter can vouch
+    /// for them; scrollback does not change. Whether it did.
+    fn replace_history_block(&mut self, header: &Hyperlink, old: usize, lines: &[Line]) -> bool {
+        let at = self.pending_history.iter()
+            .position(|line| line.spans.iter().any(|span| span.link.as_ref() == Some(header)));
+        if let Some(at) = at {
+            let end = (at + old).min(self.pending_history.len());
+            self.pending_history.splice(at..end, lines.iter().cloned());
+            return true;
+        }
+        self.painter.replace_history(header, old, lines)
     }
 
     /// Alt+A's list opened straight on row `id`'s page, as Enter opens it
@@ -4012,9 +4193,7 @@ impl Ui {
         }
         if self.overlay.is_some() { return; }
         if id.starts_with(super::tools::STEP_LINK_PREFIX) {
-            let Some(items) = self.linked_tool_items(id) else { return };
-            let view = transcript::Transcript::tool_details(items, self.width(), id);
-            self.set_overlay(ViewportOverlay::Transcript(view));
+            self.open_step(id);
             return;
         }
         self.open_agents(progress);
@@ -6664,7 +6843,7 @@ impl Ui {
                 let retried = self.turn_tally.note_outcome_for_kind(Some(&kind), &outcome);
                 let mut group = ToolGroup::new(ToolCall::new(AGENT_RESULT_ID.to_string(), kind));
                 group.complete_as(AGENT_RESULT_ID, outcome, None, retried);
-                self.commit_group(&group);
+                self.commit_group(group);
             }
             RenderBlock::System { level, text, .. } => {
                 if let Some(steer) = text.strip_prefix(runtime::STEERING_ECHO_PREFIX) {
@@ -6984,7 +7163,7 @@ impl Ui {
             let kind = result_kind.unwrap_or_else(|| orphan_kind(&outcome, announced));
             let mut orphan = ToolGroup::new(ToolCall::new(id.to_string(), kind));
             orphan.complete_as(id, outcome, None, retried);
-            self.commit_group(&orphan);
+            self.commit_group(orphan);
             self.committed_tool_calls.insert(id.to_string());
             self.seat_waiting_tools();
             return;
@@ -7051,8 +7230,8 @@ impl Ui {
         self.committed_tool_calls
             .extend(cell.call_ids().map(str::to_string));
         let separate = if self.compact_turns() { cell.take_separate_result() } else { None };
-        self.commit_group(&cell);
-        if let Some(last) = separate { self.commit_group(&last); }
+        self.commit_group(cell);
+        if let Some(last) = separate { self.commit_group(last); }
     }
 
     /// Account for announced calls that were never seated and never received a
@@ -7381,6 +7560,7 @@ impl App {
                 warnings: warnings::Retained::default(),
                 transcript_items: Arc::default(),
                 tool_details: HashMap::new(),
+                retained_groups: VecDeque::new(),
                 transcript_answer: String::new(),
                 transcript_reasoning: None,
                 transcript_bytes: 0,
@@ -11032,6 +11212,7 @@ fn test_ui() -> Ui {
         warnings: warnings::Retained::default(),
         transcript_items: Arc::default(),
         tool_details: HashMap::new(),
+                retained_groups: VecDeque::new(),
         transcript_answer: String::new(),
         transcript_reasoning: None,
         last_answer: String::new(),
@@ -12781,10 +12962,11 @@ mod tests {
         group.link_summary(&mut row);
         let key = group.disclosure().unwrap().0.to_string();
         assert!(row[0].spans.iter().any(|span| span.link.is_some()));
+        // The window opens it where it stands: the command's own lines and its
+        // output come under the row, and the details page is not what a click
+        // brings (below, a call whose output the row cannot hold has its link).
         ui.open_run(Vec::new(), &key);
-        let page = ui.transcript_mut().unwrap().lines(140, 24);
-        assert!(page.iter().any(|line| line.plain().contains("WT=/Users/dev/workspaces/example/project")));
-        assert!(page.iter().any(|line| line.plain().contains("checked")));
+        assert!(ui.overlay.is_none(), "a single command opens its output in place");
         ui.open_run(Vec::new(), &key);
         says(&mut ui, &ids, "Now reading the file.");
         let path = "/Users/dev/workspaces/example/project/notes/checks.md";
@@ -12796,6 +12978,348 @@ mod tests {
         assert_eq!(row[0].plain(), "  ▸ Read notes/checks.md");
         assert!(row[0].spans.iter().filter_map(|s| s.link.as_ref()).any(|l| l.as_str().ends_with(path)));
         assert!(row[0].spans.iter().filter_map(|s| s.link.as_ref()).any(|l| l.as_str().starts_with("zo-task://steps-")));
+        // A group that is not commands has no rows to open: its click is the
+        // details page, with the path and the shell source in it.
+        let key = ui.tool_cell.as_ref().unwrap().disclosure().unwrap().0.to_string();
+        ui.open_run(Vec::new(), &key);
+        let page = ui.transcript_mut().unwrap().lines(140, 24);
+        assert!(page.iter().any(|line| line.plain().contains(path)), "{page:?}");
+    }
+
+    /// The rows of the work in the viewport, as the window draws them.
+    fn group_rows(ui: &super::Ui) -> Vec<String> {
+        ui.active_cell(ui.painter.cols() as usize).0.iter().map(Line::plain).collect()
+    }
+
+    /// The id of the group in the viewport. The first frame that draws the
+    /// group makes it, so the window cannot click a group before it is drawn.
+    fn group_id(ui: &super::Ui) -> String {
+        let _ = group_rows(ui);
+        ui.tool_cell.as_ref().expect("a group of calls").disclosure().expect("calls to open").0.to_string()
+    }
+
+    fn shells(ui: &mut super::Ui, ids: &BlockIdGen, names: &[&str]) {
+        let ok = json!({"stdout":"checked","stderr":"","exitCode":0});
+        for name in names {
+            shell_step(ui, ids, name, &format!("echo {name}"), &ok);
+        }
+    }
+
+    /// A working turn on a pane of `cols` × `rows`, in the window's grammar.
+    fn window_pane(cols: u16, rows: u16) -> (super::Ui, crate::tui::test_screen::TestScreen) {
+        let mut ui = marks_turn();
+        ui.view = super::super::style::ConversationView::Turns;
+        ui.painter = super::super::painter::Painter::new(std::io::stdout(), cols, rows, 1, false);
+        ui.painter.set_height(1);
+        ui.painter.take_frame();
+        (ui, crate::tui::test_screen::TestScreen::new(cols, rows))
+    }
+
+    /// A click on the group the work shows opens it where it stands, a click
+    /// on a call opens that call alone, and the group keeps its id and what is
+    /// opened while calls join it.
+    #[test]
+    fn a_click_on_a_live_group_opens_it_in_place_and_it_stays_open_as_calls_join() {
+        let _links = super::WindowLinks::drawn();
+        let mut ui = marks_turn();
+        ui.view = super::super::style::ConversationView::Turns;
+        let ids = BlockIdGen::default();
+        shells(&mut ui, &ids, &["one"]);
+        let id = group_id(&ui);
+        assert_eq!(group_rows(&ui), ["  ▸ Ran echo one"]);
+        ui.open_run(Vec::new(), &id);
+        assert!(ui.overlay.is_none(), "no page and no panel: the rows open where they are");
+        assert_eq!(group_rows(&ui), ["  ▾ Ran echo one", "    │ checked"]);
+
+        shells(&mut ui, &ids, &["two"]);
+        shells(&mut ui, &ids, &["three"]);
+        assert_eq!(group_id(&ui), id, "three calls, one group id");
+        assert_eq!(
+            group_rows(&ui),
+            ["  ▾ Ran 3 commands", "    ▾ Ran echo one", "      │ checked", "    ▸ Ran echo two", "    ▸ Ran echo three"],
+            "the first result is still open after the third call joined"
+        );
+        ui.open_run(Vec::new(), &format!("{id}.2"));
+        assert_eq!(group_rows(&ui).len(), 6, "a second call opens beside it");
+        ui.open_run(Vec::new(), &format!("{id}.0"));
+        assert_eq!(group_rows(&ui).len(), 5, "and the first closes alone");
+        ui.open_run(Vec::new(), &id);
+        assert_eq!(group_rows(&ui), ["  ▸ Ran 3 commands"]);
+        assert!(ui.overlay.is_none());
+    }
+
+    /// While a call still runs, its row is a link and the rows under it say
+    /// what it has printed so far — and a group that is closed stays one row.
+    #[test]
+    fn an_opened_call_that_still_runs_shows_its_output_as_it_comes() {
+        let _links = super::WindowLinks::drawn();
+        let mut ui = marks_turn();
+        ui.view = super::super::style::ConversationView::Turns;
+        let ids = BlockIdGen::default();
+        shells(&mut ui, &ids, &["one"]);
+        let handle = runtime::live_output::register(Some("long-run"));
+        ui.block(tool_call(&ids, "long-run", "bash", &json!({"command": "make all"})));
+        let id = group_id(&ui);
+        let closed = group_rows(&ui);
+        assert_eq!(closed.len(), 1, "{closed:?}");
+        assert!(closed[0].starts_with("  ▸ Ran 1 command · ") && closed[0].contains("running make all"), "{closed:?}");
+        ui.open_run(Vec::new(), &id);
+        ui.open_run(Vec::new(), &format!("{id}.1"));
+        let waiting = group_rows(&ui);
+        assert_eq!(waiting[0], "  ▾ Ran 1 command");
+        assert_eq!(waiting[1], "    ▸ Ran echo one");
+        assert!(waiting[2].starts_with("    ▾ Running make all "), "{waiting:?}");
+        assert_eq!(waiting[3], "      │ (no output yet)");
+        handle.writer().append_stdout(b"compiling a\ncompiling b\n");
+        let rows = group_rows(&ui);
+        assert!(rows.iter().any(|row| row.ends_with("│ compiling b")), "{rows:?}");
+        handle.writer().append_stdout(b"linking\n");
+        let rows = group_rows(&ui);
+        assert!(rows.iter().any(|row| row.ends_with("│ linking")), "the next frame shows what came after: {rows:?}");
+        drop(handle);
+    }
+
+    /// The group goes into history when the answer starts: its row is where it
+    /// was, a click opens it there and the answer under it is not touched.
+    #[test]
+    fn a_click_on_a_group_in_history_opens_it_where_it_stands() {
+        let _links = super::WindowLinks::drawn();
+        let (mut ui, mut screen) = window_pane(80, 24);
+        let ids = BlockIdGen::default();
+        ui.user_cell("Run the checks.");
+        shells(&mut ui, &ids, &["one", "two", "three"]);
+        let id = group_id(&ui);
+        says(&mut ui, &ids, "All three passed.");
+        let rows = painted(&mut ui, &mut screen);
+        let shown = |rows: &[String]| rows.iter().map(|row| row.trim().to_owned()).filter(|row| !row.is_empty()).collect::<Vec<_>>();
+        let before = shown(&rows);
+        let at = before.iter().position(|row| row == "▸ Ran 3 commands").expect("the group is in history");
+        assert_eq!(before[at + 1], "• All three passed.", "{before:#?}");
+
+        ui.open_run(Vec::new(), &id);
+        assert!(ui.overlay.is_none());
+        let opened = shown(&painted(&mut ui, &mut screen));
+        assert_eq!(opened[at], "▾ Ran 3 commands", "{opened:#?}");
+        assert_eq!(&opened[at + 1..at + 4], ["▸ Ran echo one", "▸ Ran echo two", "▸ Ran echo three"], "{opened:#?}");
+        assert_eq!(opened[at + 4], "• All three passed.", "the answer follows the rows it followed: {opened:#?}");
+        assert_eq!(opened.iter().filter(|row| row.as_str() == "• All three passed.").count(), 1);
+        assert!(screen.scrollback.is_empty(), "nothing was pushed away to make room");
+
+        ui.open_run(Vec::new(), &format!("{id}.1"));
+        let child = shown(&painted(&mut ui, &mut screen));
+        assert_eq!(&child[at + 1..at + 6], ["▸ Ran echo one", "▾ Ran echo two", "│ checked", "▸ Ran echo three", "• All three passed."], "{child:#?}");
+
+        ui.open_run(Vec::new(), &id);
+        ui.open_run(Vec::new(), &id);
+        let again = shown(&painted(&mut ui, &mut screen));
+        assert_eq!(&again[at..at + 4], ["▾ Ran 3 commands", "▸ Ran echo one", "▾ Ran echo two", "│ checked"], "what was opened stays opened: {again:#?}");
+        ui.open_run(Vec::new(), &id);
+        let closed = shown(&painted(&mut ui, &mut screen));
+        assert_eq!(closed[at], "▸ Ran 3 commands");
+        assert_eq!(closed[at + 1], "• All three passed.", "{closed:#?}");
+    }
+
+    /// A toggle in the middle of an answer that is still being written moves
+    /// only the rows under the group, and the rest of the answer follows them.
+    #[test]
+    fn a_click_while_the_answer_is_still_being_written_loses_and_repeats_no_row() {
+        let _links = super::WindowLinks::drawn();
+        let (mut ui, mut screen) = window_pane(60, 24);
+        let ids = BlockIdGen::default();
+        ui.user_cell("Run the checks.");
+        shells(&mut ui, &ids, &["one", "two"]);
+        let id = group_id(&ui);
+        let answer = ids.next();
+        ui.block(RenderBlock::TextDelta { id: answer, text: "First line of the answer.\nSecond line, a third not yet whole".to_owned(), done: false });
+        painted(&mut ui, &mut screen);
+        ui.open_run(Vec::new(), &id);
+        painted(&mut ui, &mut screen);
+        ui.block(RenderBlock::TextDelta { id: answer, text: " — now it is.\nLast line.\n".to_owned(), done: true });
+        let rows = painted(&mut ui, &mut screen);
+        let text = rows.iter().map(|row| row.trim()).filter(|row| !row.is_empty()).collect::<Vec<_>>();
+        let at = text.iter().position(|row| *row == "▾ Ran 2 commands").expect("the group is open");
+        assert_eq!(
+            &text[at..at + 6],
+            ["▾ Ran 2 commands", "▸ Ran echo one", "▸ Ran echo two", "• First line of the answer.", "Second line, a third not yet whole — now it is.", "Last line."],
+            "{text:#?}"
+        );
+        ui.open_run(Vec::new(), &id);
+        let closed = painted(&mut ui, &mut screen);
+        let text = closed.iter().map(|row| row.trim()).filter(|row| !row.is_empty()).collect::<Vec<_>>();
+        let at = text.iter().position(|row| *row == "▸ Ran 2 commands").expect("the group is closed");
+        assert_eq!(&text[at + 1..at + 4], ["• First line of the answer.", "Second line, a third not yet whole — now it is.", "Last line."], "{text:#?}");
+    }
+
+    /// Ten groups of two commands each are all on a pane of 96 × 70: the
+    /// first opens where it stands, as every other does.
+    #[test]
+    fn every_group_a_tall_pane_shows_opens_in_place() {
+        let _links = super::WindowLinks::drawn();
+        let (mut ui, mut screen) = window_pane(96, 70);
+        let ids = BlockIdGen::default();
+        ui.user_cell("Run the checks.");
+        let mut found: Vec<String> = Vec::new();
+        for group in 0..10 {
+            let (one, two) = (format!("g{group}a"), format!("g{group}b"));
+            shells(&mut ui, &ids, &[&one, &two]);
+            found.push(group_id(&ui));
+            says(&mut ui, &ids, &format!("Group {group} done."));
+        }
+        let before = painted(&mut ui, &mut screen);
+        assert!(before.iter().filter(|row| row.contains("▸ Ran 2 commands")).count() == 10, "all ten are on the screen: {before:#?}");
+        for (group, id) in found.iter().enumerate() {
+            ui.open_run(Vec::new(), id);
+            assert!(ui.overlay.is_none(), "group {group} did not open in place");
+        }
+        let opened = painted(&mut ui, &mut screen);
+        assert_eq!(opened.iter().filter(|row| row.contains("▾ Ran 2 commands")).count(), 10, "{opened:#?}");
+        assert_eq!(opened.iter().filter(|row| row.contains("done.")).count(), 10);
+    }
+
+    /// Twenty commands, a pane of 60 × 20 and the answer under them: the
+    /// group opens with the calls that fit and one row for the rest, which
+    /// asks for the details page.
+    #[test]
+    fn a_group_taller_than_the_pane_lists_what_fits_and_a_link_to_the_rest() {
+        let _links = super::WindowLinks::drawn();
+        let (mut ui, mut screen) = window_pane(60, 20);
+        let ids = BlockIdGen::default();
+        ui.user_cell("Run the checks.");
+        let names: Vec<String> = (0..20).map(|n| format!("c{n}")).collect();
+        shells(&mut ui, &ids, &names.iter().map(String::as_str).collect::<Vec<_>>());
+        let id = group_id(&ui);
+        says(&mut ui, &ids, "All twenty passed.");
+        painted(&mut ui, &mut screen);
+        ui.open_run(Vec::new(), &id);
+        assert!(ui.overlay.is_none(), "the group opens in place");
+        let rows = painted(&mut ui, &mut screen);
+        let text = rows.iter().map(|row| row.trim()).filter(|row| !row.is_empty()).collect::<Vec<_>>();
+        let head = text.iter().position(|row| *row == "▾ Ran 20 commands").expect("opened");
+        let rest = text.iter().position(|row| row.starts_with("… +") && row.ends_with("more commands")).expect("the row for the rest");
+        assert!(rest > head + 2, "calls are listed: {text:#?}");
+        assert_eq!(text[rest + 1], "• All twenty passed.", "{text:#?}");
+        let listed = rest - head - 1;
+        assert_eq!(text[rest], format!("… +{} more commands", 20 - listed));
+
+        ui.open_run(Vec::new(), &format!("{id}.more"));
+        let page: Vec<String> = ui.transcript_mut().expect("the rest is a click away").lines(100, 40).iter().map(Line::plain).collect();
+        assert!(page.iter().any(|row| row.contains("echo c0")) && page.iter().any(|row| row.contains("of 60 lines")), "all twenty calls, three lines each: {page:#?}");
+        ui.open_run(Vec::new(), &format!("{id}.more"));
+        assert!(ui.overlay.is_none(), "the same link closes the page");
+    }
+
+    /// The same group while it is still the live cell: twenty commands on a pane
+    /// of 60 × 20 list the calls that fit and leave the composer and the footer
+    /// their rows, and one row opens the rest.
+    #[test]
+    fn a_live_group_taller_than_the_pane_lists_what_fits_and_a_link_to_the_rest() {
+        let _links = super::WindowLinks::drawn();
+        let (mut ui, mut screen) = window_pane(60, 20);
+        let ids = BlockIdGen::default();
+        ui.user_cell("Run the checks.");
+        let names: Vec<String> = (0..20).map(|n| format!("c{n}")).collect();
+        shells(&mut ui, &ids, &names.iter().map(String::as_str).collect::<Vec<_>>());
+        let id = group_id(&ui);
+        ui.open_run(Vec::new(), &id);
+        assert!(ui.overlay.is_none(), "the live group opens where it is");
+        let rows = group_rows(&ui);
+        assert_eq!(rows[0], "  ▾ Ran 20 commands");
+        assert!(rows.len() <= ui.group_room(), "the group takes no more than its room: {rows:#?}");
+        let listed = rows.len() - 2;
+        assert!(listed >= 3, "the calls that fit are listed: {rows:#?}");
+        assert_eq!(rows[rows.len() - 1], format!("    … +{} more commands", 20 - listed), "{rows:#?}");
+        let screen_rows = painted(&mut ui, &mut screen);
+        let text = screen_rows.iter().map(|row| row.trim()).filter(|row| !row.is_empty()).collect::<Vec<_>>();
+        assert!(text.contains(&"▾ Ran 20 commands") && text.iter().any(|row| row.ends_with("more commands")), "the whole group is on the screen: {text:#?}");
+
+        ui.open_run(Vec::new(), &format!("{id}.more"));
+        let page: Vec<String> = ui.transcript_mut().expect("the rest is a click away").lines(100, 80).iter().map(Line::plain).collect();
+        assert!(page.iter().any(|row| row.contains("echo c19")), "the call that did not fit is on the page: {page:#?}");
+    }
+
+    /// A call with more output than its rows hold ends in a row that asks for
+    /// all of it, and the page that row opens is that call's alone.
+    #[test]
+    fn the_rest_of_a_calls_output_is_one_click_away_and_is_that_calls_alone() {
+        let _links = super::WindowLinks::drawn();
+        let mut ui = marks_turn();
+        ui.view = super::super::style::ConversationView::Turns;
+        let ids = BlockIdGen::default();
+        let small = json!({"stdout":"checked","stderr":"","exitCode":0});
+        let many = json!({"stdout": (1..=30).map(|n| format!("line {n}")).collect::<Vec<_>>().join("\n"), "stderr": "", "exitCode": 0});
+        shell_step(&mut ui, &ids, "p", "echo p", &small);
+        shell_step(&mut ui, &ids, "q", "echo q", &many);
+        let id = group_id(&ui);
+        ui.open_run(Vec::new(), &id);
+        ui.open_run(Vec::new(), &format!("{id}.1"));
+        assert!(ui.overlay.is_none());
+        let rows = group_rows(&ui);
+        assert!(rows.iter().any(|row| row.contains("│ line 1")), "{rows:#?}");
+        let rest = rows.iter().position(|row| row.contains("… +")).expect("a row asks for the rest");
+        assert!(rows[rest].contains("lines") && !rows.iter().any(|row| row.contains("line 30")), "{rows:#?}");
+        ui.open_run(Vec::new(), &format!("{id}.1.more"));
+        let page: Vec<String> = ui.transcript_mut().expect("the page of that call").lines(100, 60).iter().map(Line::plain).collect();
+        assert!(page.iter().any(|row| row.contains("line 30")) && !page.iter().any(|row| row.contains("echo p")), "{page:#?}");
+    }
+
+    /// `count` commands that each printed four long lines: what history keeps
+    /// of groups is counted in bytes, and these fill the budget quickly.
+    fn long_shells(ui: &mut super::Ui, ids: &BlockIdGen, prefix: &str, count: usize) {
+        let line = "x".repeat(500);
+        let stdout = [line.as_str(); 4].join("\n");
+        let long = json!({"stdout": stdout, "stderr": "", "exitCode": 0});
+        for n in 0..count {
+            shell_step(ui, ids, &format!("{prefix}{n}"), &format!("echo {prefix}{n}"), &long);
+        }
+    }
+
+    /// A group the later ones pushed out of the budget still has its opened
+    /// rows on the screen. A click on one of them opens the page of that
+    /// group's calls, and moves nothing.
+    #[test]
+    fn a_row_of_a_group_that_left_the_budget_opens_that_groups_page() {
+        let _links = super::WindowLinks::drawn();
+        let (mut ui, mut screen) = window_pane(96, 70);
+        let ids = BlockIdGen::default();
+        ui.user_cell("Run the checks.");
+        shells(&mut ui, &ids, &["a", "b"]);
+        let first = group_id(&ui);
+        says(&mut ui, &ids, "First done.");
+        painted(&mut ui, &mut screen);
+        ui.open_run(Vec::new(), &first);
+        assert!(ui.overlay.is_none(), "the group opens where it stands");
+        for part in ["one", "two"] {
+            long_shells(&mut ui, &ids, part, 100);
+            says(&mut ui, &ids, "More done.");
+        }
+        let rows = painted(&mut ui, &mut screen);
+        assert!(rows.iter().any(|row| row.contains("▸ Ran echo b")), "the first group's rows stay as they were: {rows:#?}");
+        ui.open_run(Vec::new(), &format!("{first}.1"));
+        let page: Vec<String> = ui.transcript_mut().expect("the page of that group's calls").lines(100, 40).iter().map(Line::plain).collect();
+        assert!(page.iter().any(|row| row.contains("echo a")) && page.iter().any(|row| row.contains("echo b")), "{page:#?}");
+        ui.overlay = None;
+        let after = painted(&mut ui, &mut screen);
+        assert!(after.iter().any(|row| row.contains("▾ Ran 2 commands")) && after.iter().any(|row| row.contains("▸ Ran echo b")), "{after:#?}");
+    }
+
+    /// A group of an earlier session, another conversation's, or one nothing
+    /// drew opens nothing.
+    #[test]
+    fn an_id_the_conversation_never_drew_opens_nothing() {
+        let _links = super::WindowLinks::drawn();
+        let mut ui = marks_turn();
+        ui.view = super::super::style::ConversationView::Turns;
+        let ids = BlockIdGen::default();
+        shells(&mut ui, &ids, &["one", "two"]);
+        let id = group_id(&ui);
+        for unknown in ["steps-ffffffffffffffff", "steps-ffffffffffffffff.0", &format!("{id}.9"), &format!("{id}.00"), &format!("{id}.0.x")] {
+            ui.open_run(Vec::new(), unknown);
+            assert!(ui.overlay.is_none(), "{unknown}");
+        }
+        assert_eq!(group_rows(&ui), ["  ▸ Ran 2 commands"], "and nothing changed");
+        ui.reset_conversation();
+        ui.open_run(Vec::new(), &id);
+        assert!(ui.overlay.is_none());
     }
 
     #[test]

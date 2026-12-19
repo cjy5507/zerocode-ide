@@ -26,7 +26,7 @@
 use std::collections::VecDeque;
 use std::io::Write;
 
-use super::ansi::{write_plain, Line, StyleWriter, RESET};
+use super::ansi::{write_plain, Hyperlink, Line, StyleWriter, RESET};
 use super::rowdiff::{self, RowCells, Run};
 use super::wrap::wrap_line;
 
@@ -185,6 +185,11 @@ pub struct Painter<W: Write> {
     /// twice in the ring, and a resize rebuilt it twice on screen (the
     /// pane-resize reflow e2e, red 2 of 3 runs after 490d5bdd).
     last_ring_origin: Option<std::sync::Arc<Line>>,
+    /// How many of the newest ring line's rows are on screen. A line that
+    /// arrives row by row is one ring line from its first row, so until its
+    /// last row is said the ring knows more rows than the screen has.
+    /// `usize::MAX` once the whole line stands there.
+    newest_rows: usize,
     /// Rows the ring can vouch for, directly above the band: screen rows
     /// `top - gap - known_above .. top - gap` are the ring's last rows, in
     /// order.
@@ -239,6 +244,19 @@ pub struct Painter<W: Write> {
     theme_revision: u64,
 }
 
+/// A block of history on the screen: its ring entries `first..end`, the rows
+/// it and what follows it take, the screen row it starts on and the most rows
+/// it may take where it stands ([`Painter::locate`]).
+#[derive(Debug, Clone, Copy)]
+struct Block {
+    first: usize,
+    end: usize,
+    was: usize,
+    after: usize,
+    start: usize,
+    room: usize,
+}
+
 /// A head whose first rows stand directly under the transcript while the rest
 /// stands on the floor — [`Painter::set_lifted_height`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -253,7 +271,7 @@ struct Lift {
 
 /// Lines the ring keeps — several screens, so a resize can refill the rows
 /// above the head from it. A line is a few spans; this is kilobytes.
-const RING_LINES: usize = 400;
+pub(super) const RING_LINES: usize = 400;
 
 /// Rows a popup may scroll the screen for beyond what the ring can put back —
 /// the void it may leave under the head when it closes. Three is the inline
@@ -317,6 +335,7 @@ impl<W: Write> Painter<W> {
             popup: None,
             history_tail: VecDeque::new(),
             last_ring_origin: None,
+            newest_rows: usize::MAX,
             known_above: 0,
             gap: top - first,
             reached: top == first,
@@ -580,6 +599,7 @@ impl<W: Write> Painter<W> {
             self.frame.push_str(payload);
         }
         self.known_above = count;
+        self.newest_rows = usize::MAX;
         self.gap = self.top - (from + count).max(1);
         self.reached = self.gap == 0;
         self.slack = 0;
@@ -1099,12 +1119,20 @@ impl<W: Write> Painter<W> {
     /// 다 차야 스크롤백으로 민다.
     pub fn insert_history(&mut self, lines: &[Line]) {
         let wrapped = self.wrap_for_screen(lines);
+        if self.insert_rows(&wrapped) {
+            self.remember_history(lines);
+        }
+    }
+
+    /// The rows `wrapped` above the head, as [`Self::insert_history`] puts
+    /// them: the ring is the caller's to keep. Whether they went in.
+    fn insert_rows(&mut self, wrapped: &[Line]) -> bool {
         self.open();
         let Ok(count) = u16::try_from(wrapped.len()) else {
-            return;
+            return false;
         };
         if count == 0 || self.height == 0 {
-            return;
+            return false;
         }
         // History goes under a popup, never into it: the popup comes down
         // first and the next frame draws it again over the new rows.
@@ -1187,7 +1215,6 @@ impl<W: Write> Painter<W> {
             self.reached = true;
         }
         self.frame.push_str(SCROLL_REGION_RESET);
-        self.remember_history(lines);
         // 머리 위는 히스토리가 썼거나 위쪽 스크롤 영역이 통째로 밀어 올렸다 —
         // 뷰포트가 그리는 자리는 아니지만 캐시가 화면 전체를 담으므로 낡은
         // 값을 남기지 않는다.
@@ -1197,6 +1224,7 @@ impl<W: Write> Painter<W> {
         // The rows the ring can vouch for, directly above the band: at most
         // every row from the top of the screen down to it.
         self.known_above = self.known_above.min(self.top - self.gap);
+        true
     }
 
     fn remember_history(&mut self, lines: &[Line]) {
@@ -1205,24 +1233,179 @@ impl<W: Write> Painter<W> {
         // rows above the head at the new width instead of reprinting rows
         // wrapped for the old one ("반응형 창에 맞게 출력되게", 2026-09-03).
         for line in lines {
+            let rows = self.screen_rows(line);
             let kept = if let Some(origin) = &line.origin {
                 if self
                     .last_ring_origin
                     .as_ref()
                     .is_some_and(|last| std::sync::Arc::ptr_eq(last, origin))
                 {
+                    self.newest_rows = self.newest_rows.saturating_add(rows);
                     continue;
                 }
                 self.last_ring_origin = Some(std::sync::Arc::clone(origin));
+                self.newest_rows = rows;
                 Line::clone(origin)
             } else {
                 self.last_ring_origin = None;
+                self.newest_rows = usize::MAX;
                 line.clone()
             };
             if self.history_tail.len() >= RING_LINES {
                 self.history_tail.pop_front();
             }
             self.history_tail.push_back(kept);
+        }
+    }
+
+    /// How many screen rows `line` takes at this width.
+    fn screen_rows(&self, line: &Line) -> usize {
+        let screen = usize::from(self.cols);
+        let width = line.measure.map_or(screen, |measure| screen.min(usize::from(measure)));
+        if line.width() <= width { 1 } else { self.wrap_for_screen(std::slice::from_ref(line)).len() }
+    }
+
+    /// How many rows the ring's entry `at` stands in on the screen: those of
+    /// its line at this width — and of the newest entry, which a line still
+    /// arriving row by row holds before all of it is said, only those said.
+    fn entry_rows(&self, at: usize) -> usize {
+        let Some(line) = self.history_tail.get(at) else { return 0 };
+        let rows = if line.turn_end.is_some() { 1 } else { self.screen_rows(line) };
+        if at + 1 == self.history_tail.len() { rows.min(self.newest_rows) } else { rows }
+    }
+
+    /// Say `lines` again where a block of history stands: the `old` ring
+    /// entries from the one whose row carries `header`'s link. The rows under
+    /// the block move down when it grows and up when it shrinks; the rows
+    /// above it, and the head, do not move — nothing is cleared, and what
+    /// reached scrollback stays there as it was. A block that grows by more
+    /// rows than the band holds takes them from the top of the screen, as
+    /// history does.
+    ///
+    /// Only rows the ring vouches for are rewritten: the block and what
+    /// follows it must stand on the screen, the block's first row too, and
+    /// stay there when it grows. Whether it was done — a block that is
+    /// partly in scrollback, a popup over the rows, or a block too tall for
+    /// the rows above it say no, and nothing was written.
+    pub(super) fn replace_history(&mut self, header: &Hyperlink, old: usize, lines: &[Line]) -> bool {
+        if lines.is_empty() || lines.iter().any(|line| line.origin.is_some() || line.turn_end.is_some()) {
+            return false;
+        }
+        let Some(block) = self.locate(header, old) else { return false };
+        let Block { first, end, was, after, start, room } = block;
+        let rows = self.wrap_for_screen(lines);
+        let now = rows.len();
+        if now > room {
+            return false;
+        }
+        self.open();
+        let touches_the_ring_end = end == self.history_tail.len();
+        if now > was {
+            let grown = now - was;
+            // The rows the block gains are said at the transcript's end — the
+            // history's own way in, scrolling and all — and moved up to the
+            // block's end under the rows that follow it.
+            self.insert_rows(&vec![Line::empty(); grown]);
+            let transcript_end = usize::from(self.top - self.gap);
+            let start = transcript_end - was - after - grown;
+            if after > 0 {
+                let block_end = start + was;
+                #[allow(clippy::cast_possible_truncation)] // Screen rows are u16.
+                {
+                    self.scroll_region(block_end as u16 + 1, transcript_end as u16);
+                    self.move_to(0, block_end as u16);
+                }
+                for _ in 0..grown {
+                    self.frame.push_str(REVERSE_INDEX);
+                }
+                self.frame.push_str(SCROLL_REGION_RESET);
+            }
+            self.write_rows(start, &rows);
+        } else {
+            self.write_rows(start, &rows);
+            let gone = was - now;
+            if gone > 0 {
+                let transcript_end = usize::from(self.top - self.gap);
+                let from = start + now;
+                #[allow(clippy::cast_possible_truncation)] // Screen rows are u16.
+                {
+                    self.scroll_region(from as u16 + 1, transcript_end as u16);
+                    self.move_to(0, from as u16);
+                }
+                delete_lines(&mut self.frame, gone);
+                self.frame.push_str(SCROLL_REGION_RESET);
+                // The rows the deletion opened are the band's now: what
+                // reached scrollback cannot be brought back down to close
+                // them, so history that follows fills them first.
+                #[allow(clippy::cast_possible_truncation)] // The block is on the screen.
+                {
+                    self.gap += gone as u16;
+                    self.known_above = self.known_above.saturating_sub(gone as u16);
+                }
+                self.reached = false;
+            }
+        }
+        // The ring says what the screen now shows.
+        let rest = self.history_tail.split_off(end);
+        self.history_tail.truncate(first);
+        self.history_tail.extend(lines.iter().cloned());
+        self.history_tail.extend(rest);
+        while self.history_tail.len() > RING_LINES {
+            self.history_tail.pop_front();
+        }
+        if touches_the_ring_end {
+            self.last_ring_origin = None;
+            self.newest_rows = usize::MAX;
+        }
+        for row in self.rendered.iter_mut().take(usize::from(self.top)) {
+            *row = Self::unknown_row();
+        }
+        self.known_above = self.known_above.min(self.top - self.gap);
+        true
+    }
+
+    /// Where the block of `old` ring entries from the one carrying `header`
+    /// stands, when the screen can be written there ([`Self::replace_history`]).
+    fn locate(&self, header: &Hyperlink, old: usize) -> Option<Block> {
+        if self.popup.is_some() || self.height == 0 || old == 0 {
+            return None;
+        }
+        let first = self
+            .history_tail
+            .iter()
+            .rposition(|line| line.spans.iter().any(|span| span.link.as_ref() == Some(header)))?;
+        let end = first + old;
+        if end > self.history_tail.len() {
+            return None;
+        }
+        let was: usize = (first..end).map(|at| self.entry_rows(at)).sum();
+        let after: usize = (end..self.history_tail.len()).map(|at| self.entry_rows(at)).sum();
+        if was + after > usize::from(self.known_above) {
+            return None;
+        }
+        // The block's first row, and how many rows it may take with that row
+        // kept on the screen: what the band and a head in two parts hold
+        // blank, and the rows above it, which a block that grows past the
+        // band scrolls away.
+        let start = usize::from(self.top - self.gap) - was - after;
+        let free = usize::from(self.gap) + self.lift.map_or(0, |lift| usize::from(lift.apart));
+        Some(Block { first, end, was, after, start, room: was + start + free })
+    }
+
+    /// The most rows the block under `header` — `old` entries of history —
+    /// can take where it stands, or `None` when it cannot be written there:
+    /// a block partly in scrollback, or a popup over it.
+    pub(super) fn block_room(&self, header: &Hyperlink, old: usize) -> Option<usize> {
+        self.locate(header, old).map(|block| block.room)
+    }
+
+    /// `rows` written from screen row `from`, each where it stands.
+    fn write_rows(&mut self, from: usize, rows: &[Line]) {
+        for (at, row) in rows.iter().enumerate() {
+            #[allow(clippy::cast_possible_truncation)] // Screen rows are u16.
+            self.move_to(0, (from + at) as u16);
+            let shown = self.render_row(row);
+            self.frame.push_str(&shown);
         }
     }
 
@@ -3665,6 +3848,246 @@ mod tests {
         painter.clear_terminal();
         assert_eq!((painter.top, painter.height, painter.gap), (19, 5, 18));
         assert_eq!(painter.absolute(0, 4), (0, 23), "one block: no rows to count past");
+    }
+
+    // ------------------------------------------------------------------
+    // A block of history said again where it stands (`replace_history`)
+    // ------------------------------------------------------------------
+
+    const GROUP: &str = "steps-0123456789abcdef";
+    const HEAD: [&str; 2] = ["head 0", "head 1"];
+
+    fn group_link() -> super::Hyperlink {
+        super::Hyperlink::run_row(GROUP).expect("a run id")
+    }
+
+    /// A group of commands as history holds it: the row that opens it, which
+    /// carries the group's link, and the rows under it.
+    fn block(header: &str, under: &[&str]) -> Vec<Line> {
+        std::iter::once(Line::new(vec![Span::raw(header).linked(Some(group_link()))]))
+            .chain(under.iter().map(|row| Line::from_text(*row)))
+            .collect()
+    }
+
+    /// A painter and its screen with `said` in history under a two-row head.
+    fn said_under_a_head(rows: u16, said: &[Line], tmux: bool) -> (Painter<Vec<u8>>, Screen) {
+        let mut painter = painter(rows, 0);
+        let mut screen = if tmux { Screen::like_tmux(40, rows) } else { Screen::new(40, rows) };
+        painter.set_height(2);
+        painter.paint(&lines(HEAD));
+        screen.feed(&drain(&mut painter));
+        painter.insert_history(said);
+        painter.paint(&lines(HEAD));
+        screen.feed(&drain(&mut painter));
+        (painter, screen)
+    }
+
+    /// Every row a person can scroll to but the head's, blank rows left out:
+    /// what the conversation says, in order, once each.
+    fn conversation(screen: &Screen) -> Vec<String> {
+        let all = screen.transcript();
+        all[..all.len() - HEAD.len()].iter().filter(|row| !row.is_empty()).cloned().collect()
+    }
+
+    fn replaced(painter: &mut Painter<Vec<u8>>, screen: &mut Screen, old: usize, now: &[Line]) -> bool {
+        let done = painter.replace_history(&group_link(), old, now);
+        painter.paint(&lines(HEAD));
+        screen.feed(&drain(painter));
+        done
+    }
+
+    #[test]
+    fn a_block_grows_where_it_stands_and_the_rows_under_it_move_down() {
+        let mut said = lines(["you: run them"]);
+        said.extend(block("▸ Ran 3 commands", &[]));
+        said.extend(lines(["after 0", "after 1"]));
+        let (mut painter, mut screen) = said_under_a_head(16, &said, false);
+        assert_eq!(conversation(&screen), ["you: run them", "▸ Ran 3 commands", "after 0", "after 1"]);
+
+        let opened = block("▾ Ran 3 commands", &["  ▸ Ran a", "  ▸ Ran b", "  ▸ Ran c"]);
+        assert!(replaced(&mut painter, &mut screen, 1, &opened), "the rows are on the screen");
+        assert_eq!(
+            conversation(&screen),
+            ["you: run them", "▾ Ran 3 commands", "  ▸ Ran a", "  ▸ Ran b", "  ▸ Ran c", "after 0", "after 1"],
+            "{}",
+            shown(&screen.transcript())
+        );
+        assert!(screen.scrollback.is_empty(), "the band had the room: {:?}", screen.scrollback);
+        assert_eq!(painter.top + painter.height, 16, "the head did not leave the floor");
+        assert_eq!(painter.known_above, 7, "the ring knows the rows the screen shows");
+    }
+
+    #[test]
+    fn a_block_that_grows_on_a_full_screen_scrolls_the_top_away_and_loses_no_row() {
+        let mut said = lines((0..14).map(|n| format!("old {n}")));
+        said.extend(block("▸ Ran 4 commands", &[]));
+        said.extend(lines(["after 0", "after 1"]));
+        let (mut painter, mut screen) = said_under_a_head(10, &said, false);
+        let sent = screen.scrollback.clone();
+        assert_eq!(conversation(&screen).len(), 17, "{}", shown(&screen.transcript()));
+        assert!(!sent.is_empty(), "precondition: the transcript is longer than the screen");
+
+        let opened = block("▾ Ran 4 commands", &["  ▸ Ran a", "  ▸ Ran b", "  ▸ Ran c", "  ▸ Ran d"]);
+        assert!(replaced(&mut painter, &mut screen, 1, &opened));
+        let mut expected: Vec<String> = (0..14).map(|n| format!("old {n}")).collect();
+        expected.extend(["▾ Ran 4 commands", "  ▸ Ran a", "  ▸ Ran b", "  ▸ Ran c", "  ▸ Ran d", "after 0", "after 1"].map(String::from));
+        assert_eq!(conversation(&screen), expected, "{}", shown(&screen.transcript()));
+        assert_eq!(&screen.scrollback[..sent.len()], &sent[..], "what reached scrollback stays as it was");
+        assert_eq!(painter.top + painter.height, 10);
+    }
+
+    /// A block that shrinks leaves a blank band above the head, not a copy of
+    /// its rows in scrollback — in a terminal that keeps the rows a line feed
+    /// pushes out of any region as well.
+    #[test]
+    fn a_block_that_shrinks_opens_a_band_and_sends_nothing_to_scrollback() {
+        for tmux in [false, true] {
+            let mut said = lines((0..12).map(|n| format!("old {n}")));
+            said.extend(block("▾ Ran 3 commands", &["  ▸ Ran a", "  ▸ Ran b", "  ▸ Ran c"]));
+            said.extend(lines(["after 0", "after 1"]));
+            let (mut painter, mut screen) = said_under_a_head(10, &said, tmux);
+            let sent = screen.scrollback.clone();
+            let known = painter.known_above;
+
+            assert!(replaced(&mut painter, &mut screen, 4, &block("▸ Ran 3 commands", &[])), "tmux: {tmux}");
+            let mut expected: Vec<String> = (0..12).map(|n| format!("old {n}")).collect();
+            expected.extend(["▸ Ran 3 commands", "after 0", "after 1"].map(String::from));
+            assert_eq!(conversation(&screen), expected, "tmux: {tmux}\n{}", shown(&screen.transcript()));
+            assert_eq!(screen.scrollback, sent, "nothing more reached scrollback (tmux: {tmux})");
+            assert_eq!((painter.gap, painter.known_above), (3, known - 3), "tmux: {tmux}");
+            assert!(!painter.reached, "the transcript no longer touches the head");
+
+            // What is said next fills the band before anything scrolls.
+            painter.insert_history(&lines(["next 0", "next 1", "next 2"]));
+            painter.paint(&lines(HEAD));
+            screen.feed(&drain(&mut painter));
+            assert_eq!(screen.scrollback, sent, "the band took them (tmux: {tmux})");
+            assert_eq!(painter.gap, 0);
+        }
+    }
+
+    #[test]
+    fn a_block_in_scrollback_or_too_tall_for_the_screen_is_left_as_it_is() {
+        let mut said = block("▸ Ran 3 commands", &[]);
+        said.extend(lines((0..14).map(|n| format!("later {n}"))));
+        let (mut painter, screen) = said_under_a_head(10, &said, false);
+        let (before, grid) = (screen.transcript(), painter.history_tail.len());
+        let opened = block("▾ Ran 3 commands", &["  ▸ Ran a", "  ▸ Ran b", "  ▸ Ran c"]);
+        assert!(!painter.replace_history(&group_link(), 1, &opened), "its row went to scrollback");
+        assert!(painter.frame.is_empty(), "and nothing was written: {:?}", painter.frame);
+        assert_eq!(screen.transcript(), before);
+        assert_eq!(painter.history_tail.len(), grid, "the ring is as it was");
+
+        // A block on the screen that would push its own first row away.
+        let mut said = lines((0..6).map(|n| format!("old {n}")));
+        said.extend(block("▸ Ran 9 commands", &[]));
+        let (mut painter, mut screen) = said_under_a_head(10, &said, false);
+        let before = screen.transcript();
+        let tall: Vec<&str> = vec!["  ▸ Ran x"; 12];
+        assert!(!painter.replace_history(&group_link(), 1, &block("▾ Ran 9 commands", &tall)));
+        assert!(painter.frame.is_empty());
+        assert_eq!(screen.transcript(), before);
+
+        assert_eq!(
+            painter.block_room(&group_link(), 1),
+            Some(8),
+            "the seven rows from the screen's top to the block's end and the band's blank one"
+        );
+        let unknown = super::Hyperlink::run_row("steps-feedfeedfeedfeed").expect("a run id");
+        assert!(!painter.replace_history(&unknown, 1, &opened), "no row carries that link");
+        // And a popup over the rows means the screen is not theirs to write.
+        painter.set_popup_height(4);
+        painter.paint(&lines(["a", "b", "c", "d"]));
+        screen.feed(&drain(&mut painter));
+        assert!(!painter.replace_history(&group_link(), 1, &block("▾ Ran 9 commands", &["  ▸ Ran x"])));
+        assert!(painter.frame.is_empty());
+    }
+
+    /// An answer's paragraph says its rows one at a time, and the ring holds
+    /// the paragraph from its first row: the rows under a block are the ones
+    /// said so far, not all the paragraph will be.
+    #[test]
+    fn a_block_above_a_paragraph_still_being_said_moves_only_the_rows_said() {
+        let origin = std::sync::Arc::new(Line::from_text("word ".repeat(24).trim_end()));
+        let paragraph: Vec<Line> = super::wrap_line(&origin, 40, &Span::raw(""))
+            .into_iter()
+            .map(|mut row| {
+                row.origin = Some(std::sync::Arc::clone(&origin));
+                row
+            })
+            .collect();
+        assert_eq!(paragraph.len(), 3, "precondition: the paragraph is three rows at 40 columns");
+        let mut said = lines(["you: run them"]);
+        said.extend(block("▸ Ran 3 commands", &[]));
+        said.extend(paragraph[..2].iter().cloned());
+        let (mut painter, mut screen) = said_under_a_head(12, &said, false);
+
+        let opened = block("▾ Ran 3 commands", &["  ▸ Ran a", "  ▸ Ran b"]);
+        assert!(replaced(&mut painter, &mut screen, 1, &opened));
+        painter.insert_history(&paragraph[2..]);
+        painter.paint(&lines(HEAD));
+        screen.feed(&drain(&mut painter));
+        let mut expected = lines(["you: run them", "▾ Ran 3 commands", "  ▸ Ran a", "  ▸ Ran b"]).iter().map(Line::plain).collect::<Vec<_>>();
+        expected.extend(paragraph.iter().map(Line::plain));
+        assert_eq!(conversation(&screen), expected, "{}", shown(&screen.transcript()));
+
+        // And closing it again, with the whole paragraph on the screen.
+        assert!(replaced(&mut painter, &mut screen, 3, &block("▸ Ran 3 commands", &[])));
+        let mut expected = lines(["you: run them", "▸ Ran 3 commands"]).iter().map(Line::plain).collect::<Vec<_>>();
+        expected.extend(paragraph.iter().map(Line::plain));
+        assert_eq!(conversation(&screen), expected, "{}", shown(&screen.transcript()));
+    }
+
+    /// The ring says what the screen shows after the block changed: a resize
+    /// rebuilds the same rows from it, and a popup puts them back.
+    #[test]
+    fn the_ring_follows_a_changed_block_through_a_resize_and_a_popup() {
+        let mut said = lines(["you: run them"]);
+        said.extend(block("▸ Ran 3 commands", &[]));
+        said.extend(lines(["after 0"]));
+        let (mut painter, mut screen) = said_under_a_head(14, &said, false);
+        let opened = block("▾ Ran 3 commands", &["  ▸ Ran a", "  ▸ Ran b", "  ▸ Ran c"]);
+        assert!(replaced(&mut painter, &mut screen, 1, &opened));
+        let rows = conversation(&screen);
+
+        painter.set_popup_height(5);
+        painter.paint(&lines(["p0", "p1", "p2", "p3", "p4"]));
+        screen.feed(&drain(&mut painter));
+        painter.set_height(2);
+        painter.paint(&lines(HEAD));
+        screen.feed(&drain(&mut painter));
+        assert_eq!(conversation(&screen), rows, "{}", shown(&screen.transcript()));
+
+        // The resize clears the screen and rebuilds the rows from the ring,
+        // so a fresh screen of the new size shows what it wrote.
+        painter.resize(30, 12);
+        painter.paint(&lines(HEAD));
+        let mut rebuilt = Screen::new(30, 12);
+        rebuilt.feed(&drain(&mut painter));
+        let visible = conversation(&rebuilt);
+        assert_eq!(visible, rows, "rebuilt from the changed block: {}", shown(&rebuilt.transcript()));
+        assert!(!visible.iter().any(|row| row == "▸ Ran 3 commands"), "the old row is gone: {visible:?}");
+    }
+
+    /// Under a head in two parts the rows a block gains come out of the blank
+    /// rows between them, the work moves down, and the composer stays on the
+    /// floor.
+    #[test]
+    fn a_block_grows_above_a_lifted_head_without_moving_the_composer() {
+        let (mut painter, mut screen) = lifted();
+        painter.insert_history(&block("▸ Ran 3 commands", &[]));
+        painter.paint(&lines(WORK));
+        screen.feed(&drain(&mut painter));
+        let floor = painter.rows;
+        let opened = block("▾ Ran 3 commands", &["  ▸ Ran a", "  ▸ Ran b", "  ▸ Ran c"]);
+        assert!(painter.replace_history(&group_link(), 1, &opened));
+        painter.paint(&lines(WORK));
+        screen.feed(&drain(&mut painter));
+        let visible = screen.transcript();
+        let at = visible.iter().position(|row| row == "▾ Ran 3 commands").expect("the block opened");
+        assert_eq!(&visible[at..at + 6], &["▾ Ran 3 commands", "  ▸ Ran a", "  ▸ Ran b", "  ▸ Ran c", "run cargo test", "working"], "{}", shown(&visible));
+        assert_eq!(&visible[usize::from(floor) - 3..], &COMPOSER, "{}", shown(&visible));
+        assert!(screen.scrollback.is_empty());
     }
 }
 
