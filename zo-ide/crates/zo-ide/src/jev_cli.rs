@@ -358,10 +358,13 @@ pub fn run(args: &[String], cwd: &Path, now_ms: i64, offset_s: i64) -> Result<Re
             let mut questions = builtin_definition_questions(&id).ok_or_else(|| Refused {
                 message: "builtin_decision_definition_unavailable".to_string(), exit: SUMMARY_REFUSED_EXIT,
             })?;
+            // Recommended wording rides apart from the blank fields; the editor fills it only on request.
+            let suggested = zerocode_core::jev::builtin::Suggestion::of(&id, &questions);
             for field in &mut questions {
                 field.clear_wording();
             }
-            let shape = serde_json::json!({"id": id, "questions": questions});
+            let mut shape = serde_json::json!({"id": id, "questions": questions});
+            if let Some(suggested) = suggested { shape["suggested"] = serde_json::json!(suggested); }
             let text = if json { shape.to_string() } else { serde_json::to_string_pretty(&shape).unwrap_or_default() };
             Ok(Report { text, exit: 0 })
         }

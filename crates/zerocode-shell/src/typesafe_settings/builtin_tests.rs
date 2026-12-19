@@ -11,7 +11,7 @@ fn the_command_guard_editor_reads_two_typed_questions_and_their_options() {
     let folder = tempfile::tempdir().unwrap();
     let path = folder.path().join("settings.json");
     let questions = builtin::default_questions(COMMAND_GUARD.id).unwrap();
-    let editor = builtin_decision_editor(&path, COMMAND_GUARD.id, questions).unwrap();
+    let editor = builtin_decision_editor(&path, COMMAND_GUARD.id, questions, None).unwrap();
     let value = serde_json::to_value(editor).unwrap();
     let definitions = value["questions"]
         .as_array()
@@ -147,7 +147,7 @@ fn invalid_wording_writes_nothing_and_the_editor_offers_empty_fields() {
     );
     assert_eq!(std::fs::read(&path).unwrap(), before);
     let questions = builtin::default_questions(PLACEMENT.id).unwrap();
-    let editor = builtin_decision_editor(&path, PLACEMENT.id, questions.clone()).unwrap();
+    let editor = builtin_decision_editor(&path, PLACEMENT.id, questions.clone(), None).unwrap();
     assert!(!editor.registered);
     assert_eq!(editor.questions.len(), questions.len());
     assert!(
@@ -261,7 +261,7 @@ fn a_deleted_builtin_decision_keeps_none_of_the_wording_the_person_wrote() {
         document(&path)["smart"][PLACEMENT.setting],
         JevMode::Off.key()
     );
-    let editor = builtin_decision_editor(&path, PLACEMENT.id, Vec::new()).unwrap();
+    let editor = builtin_decision_editor(&path, PLACEMENT.id, Vec::new(), None).unwrap();
     assert!(editor.saved.deleted);
     assert_eq!(
         (
@@ -361,4 +361,171 @@ fn registering_an_event_requires_all_fields_and_never_inherits_a_previous_mode()
         builtin::in_root(&after, seat.id).unwrap().name.as_deref(),
         Some("New question")
     );
+}
+
+#[test]
+fn the_editor_offers_recommended_wording_beside_blank_fields() {
+    use zerocode_core::jev::{AGENT_TOOL, BROWSER};
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("settings.json");
+    std::fs::write(&path, r#"{"theme":"dark"}"#).unwrap();
+    let before = std::fs::read(&path).unwrap();
+    let questions = builtin::default_questions(BROWSER.id).unwrap();
+    let suggested = builtin::Suggestion::of(BROWSER.id, &questions);
+    let editor = builtin_decision_editor(&path, BROWSER.id, questions, suggested).unwrap();
+    assert!(!editor.registered && editor.saved.is_empty());
+    let value = serde_json::to_value(&editor).unwrap();
+    let fields = value["questions"].as_array().unwrap();
+    let words = value["suggested"]["questions"].as_array().unwrap();
+    assert_eq!(fields.len(), words.len());
+    for (field, words) in fields.iter().zip(words) {
+        assert_eq!(field["instructions"], "", "the fields still open blank");
+        for key in ["id", "type", "contextual", "dynamicOptions"] {
+            assert_eq!(field.get(key), words.get(key), "{key}");
+        }
+        assert!(
+            words["instructions"]
+                .as_str()
+                .unwrap()
+                .contains("built-in browser")
+        );
+    }
+    let dynamic = builtin_decision_editor(
+        &path,
+        AGENT_TOOL.id,
+        Vec::new(),
+        builtin::Suggestion::of(AGENT_TOOL.id, &[]),
+    )
+    .unwrap();
+    assert!(dynamic.dynamic);
+    let common = dynamic
+        .suggested
+        .expect("a common question for a dynamic event");
+    assert!(common.questions.is_empty() && common.question.is_some() && common.criteria.is_some());
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        before,
+        "opening the editor writes nothing"
+    );
+}
+
+#[test]
+fn an_older_or_mismatched_companion_opens_the_editor_without_wording() {
+    use zerocode_core::jev::RECALL;
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("settings.json");
+    let mut blank = vec![
+        builtin::QuestionDefinition::score(
+            "n*",
+            "How much does `notes[0]` help?",
+            &["None", "Some", "Direct"],
+        )
+        .contextual(),
+    ];
+    for field in &mut blank {
+        field.clear_wording();
+    }
+    let words = builtin::Suggestion {
+        questions: vec![
+            builtin::QuestionDefinition::score(
+                "n*",
+                "How much does this note help with `request`?",
+                &["Unrelated.", "Background only.", "Answers it."],
+            )
+            .contextual(),
+        ],
+        ..builtin::Suggestion::default()
+    };
+    let printed = |suggested: Option<Value>| {
+        let mut body = serde_json::json!({"id": RECALL.id, "questions": blank});
+        if let Some(suggested) = suggested {
+            body["suggested"] = suggested;
+        }
+        body
+    };
+    let open = |body: Value| {
+        let (questions, suggested) =
+            companion_definition(RECALL.id, &body).expect("the fields are read");
+        builtin_decision_editor(&path, RECALL.id, questions, suggested).unwrap()
+    };
+    assert!(
+        open(printed(None)).suggested.is_none(),
+        "an older companion prints no wording"
+    );
+    assert_eq!(
+        open(printed(Some(serde_json::to_value(&words).unwrap()))).suggested,
+        Some(words.clone())
+    );
+    let mut renamed = words.clone();
+    renamed.questions[0].id = "m*".into();
+    let mut levels = words.clone();
+    levels.questions[0].question.criteria = serde_json::json!(["Unrelated.", "Answers it."]);
+    let mut sample = words.clone();
+    sample.questions[0].question.instructions = Value::from("How much does `notes[0]` help?");
+    for wrong in [
+        serde_json::to_value(&renamed).unwrap(),
+        serde_json::to_value(&levels).unwrap(),
+        serde_json::to_value(&sample).unwrap(),
+        Value::from("fill me"),
+        serde_json::json!({"questions": 3}),
+    ] {
+        let editor = open(printed(Some(wrong.clone())));
+        assert!(editor.suggested.is_none(), "{wrong}");
+        assert_eq!(editor.questions.len(), 1, "the fields still open");
+    }
+    assert!(companion_definition("skills", &printed(None)).is_none());
+    assert!(companion_definition(RECALL.id, &serde_json::json!({"id": RECALL.id})).is_none());
+}
+
+#[test]
+fn registering_filled_wording_records_first_and_keeps_the_persons_own_words() {
+    use zerocode_core::jev::{AGENT_TOOL, COMMAND_GUARD};
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("settings.json");
+    std::fs::write(&path, r#"{"theme":"dark"}"#).unwrap();
+    set_enabled(&path, true, false).unwrap();
+    let blank = builtin::Decision::default();
+    for seat in [&COMMAND_GUARD, &AGENT_TOOL] {
+        let fields = builtin::default_questions(seat.id).unwrap();
+        let words = builtin::Suggestion::of(seat.id, &fields).unwrap();
+        let mut draft = builtin::Decision {
+            name: Some("명령 실행 전 확인".into()),
+            question: words.question.clone(),
+            criteria: words.criteria.clone(),
+            questions: words
+                .questions
+                .iter()
+                .map(|row| (row.id.clone(), row.question.clone()))
+                .collect(),
+            mode: Some(JevMode::On.key().into()),
+            ..blank.clone()
+        };
+        if let Some(edit) = draft.questions.values_mut().next() {
+            edit.criteria["true"] = Value::from("되돌릴 수 없는 삭제가 보이면 예");
+        }
+        let before = document(&path);
+        update_builtin_decision(&path, seat.id, "register", &blank, Some(draft.clone())).unwrap();
+        let after = document(&path);
+        let saved = builtin::in_root(&after, seat.id).unwrap();
+        assert_eq!(
+            (saved.name.as_deref(), &saved.question, &saved.questions),
+            (Some("명령 실행 전 확인"), &draft.question, &draft.questions),
+            "{}",
+            seat.id
+        );
+        assert_eq!(saved.mode.as_deref(), Some(JevMode::Shadow.key()));
+        assert_eq!(seat.mode_in(&after), JevMode::Shadow, "{}", seat.id);
+        assert_eq!(after["smart"]["jev"], before["smart"]["jev"]);
+        assert_eq!(after["theme"], "dark");
+        let editor =
+            builtin_decision_editor(&path, seat.id, fields.clone(), Some(words.clone())).unwrap();
+        assert_eq!(editor.saved, saved);
+        assert!(
+            editor
+                .questions
+                .iter()
+                .all(|field| field.question.instructions == "")
+        );
+        assert_eq!(editor.suggested, Some(words));
+    }
 }

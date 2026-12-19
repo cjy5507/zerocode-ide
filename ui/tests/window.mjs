@@ -110,7 +110,7 @@ import { testEmulatorSeat } from "./emulator-seat.mjs";
 import { testSshSeat } from "./ssh-seat.mjs";
 import { testEmulatorLoans } from "./emulator-loans.mjs";
 import { testCoordinatorPanel } from "./coordinator-panel.mjs";
-import { testJevBuiltinDecisions, testJevConnection, testJevCustomDecisions, testJevDashboard, testJevDashboardEvidence, testJevDashboardPictures, testJevDashboardResting, testJevDashboardScope } from "./jev-dashboard.mjs";
+import { testJevBuiltinDecisions, testJevBuiltinSuggestions, testJevConnection, testJevCustomDecisions, testJevDashboard, testJevDashboardEvidence, testJevDashboardPictures, testJevDashboardResting, testJevDashboardScope } from "./jev-dashboard.mjs";
 
 import { testCrashReport } from "./crash-report.mjs";
 import { testTerminalSelection } from "./terminal-selection.mjs";
@@ -856,7 +856,10 @@ suite("jev-dashboard", async ({ browser, origin, ok }) => {
   await testJevDashboardEvidence(browser, origin, ok);
   await testJevConnection(browser, origin, ok);
 });
-suite("jev-builtin-decisions", ({ browser, origin, ok }) => testJevBuiltinDecisions(browser, origin, ok));
+suite("jev-builtin-decisions", async ({ browser, origin, ok }) => {
+  await testJevBuiltinDecisions(browser, origin, ok);
+  await testJevBuiltinSuggestions(browser, origin, ok);
+});
 suite("jev-custom-decisions", ({ browser, origin, ok }) => testJevCustomDecisions(browser, origin, ok));
 suite("native-folder-picker", ({ browser, origin, ok }) => testNativeFolderPicker(browser, origin, ok));
 // The create and open windows (2026-11-06): the composer's plan and first commit, a folder project's

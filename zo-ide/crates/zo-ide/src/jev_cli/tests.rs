@@ -1042,6 +1042,44 @@ fn every_builtin_editor_exports_typed_questions_and_criteria() {
     }
 }
 
+#[test]
+fn every_registerable_event_offers_its_own_owner_wording_beside_blank_fields() {
+    use zerocode_core::jev::{self, builtin};
+    let _env = crate::test_env_lock();
+    let mut events = std::collections::BTreeSet::new();
+    let mut openings = std::collections::BTreeSet::new();
+    for seat in jev::JEV_USES.iter().filter(|seat| seat.id != jev::CUSTOM_DECISIONS.id) {
+        let args = vec!["definition".to_string(), seat.id.to_string(), "--json".to_string()];
+        let value: serde_json::Value = serde_json::from_str(&super::run(&args, std::path::Path::new("."), 0, 0).unwrap().text).unwrap();
+        let questions: Vec<builtin::QuestionDefinition> = serde_json::from_value(value["questions"].clone()).unwrap();
+        assert!(questions.iter().all(|field| field.question.instructions == ""), "{}", seat.id);
+        if !builtin::registerable(seat.id) {
+            assert!(value.get("suggested").is_none(), "{}", seat.id);
+            continue;
+        }
+        let suggested: builtin::Suggestion = serde_json::from_value(value["suggested"].clone())
+            .unwrap_or_else(|error| panic!("{} offers no suggestion: {error}", seat.id));
+        assert!(suggested.fits(seat.id, &questions), "{}", seat.id);
+        let owned = super::builtin_definition_questions(seat.id).unwrap();
+        for (field, words) in owned.iter().zip(&suggested.questions) {
+            let asks = words.question.instructions.as_str().unwrap_or_default();
+            if let Some(shipped) = field.question.instructions.as_str().filter(|_| !asks.contains("`item_context`")) {
+                assert!(asks.contains(shipped), "{}/{}", seat.id, field.id);
+            }
+            for (key, means) in field.question.criteria.as_object().into_iter().flatten() {
+                match means.as_str() {
+                    Some(shipped) => assert!(words.question.criteria[key].as_str().unwrap().starts_with(shipped), "{}/{key}", seat.id),
+                    None => assert_eq!(&words.question.criteria[key], means, "{}/{key}", seat.id),
+                }
+            }
+        }
+        let opening = suggested.question.clone().or_else(|| suggested.questions[0].question.instructions.as_str().map(str::to_string)).unwrap();
+        assert!(openings.insert(opening.lines().next().unwrap().to_string()), "{} repeats another event's framing", seat.id);
+        events.insert(seat.id);
+    }
+    assert_eq!(events.len(), 29, "{events:?}");
+}
+
 
 #[test]
 fn deciding_by_name_reads_only_explicit_files_and_rank_flag() {

@@ -24,8 +24,12 @@ mod definitions;
 mod schema;
 #[cfg(test)]
 mod schema_tests;
+mod suggested;
+#[cfg(test)]
+mod suggested_tests;
 pub use definitions::default_questions;
 pub use schema::{QuestionDefinition, QuestionEdit, QuestionKind, validate_against};
+pub use suggested::Suggestion;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
