@@ -13206,6 +13206,35 @@ mod tests {
         assert!(ui.overlay.is_none(), "the same link closes the page");
     }
 
+    /// The same group while it is still the live cell: twenty commands on a pane
+    /// of 60 × 20 list the calls that fit and leave the composer and the footer
+    /// their rows, and one row opens the rest.
+    #[test]
+    fn a_live_group_taller_than_the_pane_lists_what_fits_and_a_link_to_the_rest() {
+        let _links = super::WindowLinks::drawn();
+        let (mut ui, mut screen) = window_pane(60, 20);
+        let ids = BlockIdGen::default();
+        ui.user_cell("Run the checks.");
+        let names: Vec<String> = (0..20).map(|n| format!("c{n}")).collect();
+        shells(&mut ui, &ids, &names.iter().map(String::as_str).collect::<Vec<_>>());
+        let id = group_id(&ui);
+        ui.open_run(Vec::new(), &id);
+        assert!(ui.overlay.is_none(), "the live group opens where it is");
+        let rows = group_rows(&ui);
+        assert_eq!(rows[0], "  ▾ Ran 20 commands");
+        assert!(rows.len() <= 20 - super::GROUP_RESERVE, "the rows of the group leave the rest of the pane to the composer: {rows:#?}");
+        let listed = rows.len() - 2;
+        assert!(listed >= 3, "the calls that fit are listed: {rows:#?}");
+        assert_eq!(rows[rows.len() - 1], format!("    … +{} more commands", 20 - listed), "{rows:#?}");
+        let screen_rows = painted(&mut ui, &mut screen);
+        let text = screen_rows.iter().map(|row| row.trim()).filter(|row| !row.is_empty()).collect::<Vec<_>>();
+        assert!(text.contains(&"▾ Ran 20 commands") && text.iter().any(|row| row.ends_with("more commands")), "the whole group is on the screen: {text:#?}");
+
+        ui.open_run(Vec::new(), &format!("{id}.more"));
+        let page: Vec<String> = ui.transcript_mut().expect("the rest is a click away").lines(100, 80).iter().map(Line::plain).collect();
+        assert!(page.iter().any(|row| row.contains("echo c19")), "the call that did not fit is on the page: {page:#?}");
+    }
+
     /// A call with more output than its rows hold ends in a row that asks for
     /// all of it, and the page that row opens is that call's alone.
     #[test]
