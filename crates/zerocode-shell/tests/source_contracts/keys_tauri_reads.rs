@@ -15,7 +15,7 @@
 //! object carrying a spread or a computed key, is counted and skipped rather
 //! than half-checked; the floors keep the gate from quietly going blind.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use super::quiet_children::shell_sources;
@@ -400,6 +400,160 @@ fn every_backend_command_is_one_a_window_calls() {
             "`{name}` is kept as uncalled, but it is gone or a window calls it now — drop it from `kept`"
         );
     }
+}
+
+/// Every event the backend sends by a fixed name is one a window listens
+/// for: an event nobody hears is work done for no one, and a listener whose
+/// name drifted from its sender's hears nothing without a word. A name counts
+/// as heard when it stands quoted in a window's code — a `listen("…")`, or the
+/// table a listener reads its names from. A name built at run time is counted
+/// and skipped; the floor and the ceiling keep the walk from going blind.
+#[test]
+fn every_event_the_backend_sends_is_one_a_window_hears() {
+    let code = [
+        strip_comments(window_source()),
+        strip_comments(include_str!("../../../../ui/bots/bots.js")),
+    ]
+    .concat();
+    let sources = backend_sources();
+    let mut sent: Vec<(String, String)> = Vec::new();
+    let mut opaque = Vec::new();
+    for (file, text) in &sources {
+        for (door, slot) in [(".emit(", 0), (".emit_to(", 1)] {
+            let mut from = 0;
+            while let Some(at) = text[from..].find(door) {
+                from += at + door.len();
+                let line = text[..from].lines().count();
+                match call_arguments(&text[from..], slot + 1)
+                    .get(slot)
+                    .and_then(|argument| event_name(argument, file, &sources))
+                {
+                    Some(name) => sent.push((name, format!("{file}:{line}"))),
+                    None => opaque.push(format!("{file}:{line}")),
+                }
+            }
+        }
+    }
+    let heard = |name: &str| {
+        ['"', '\'', '`']
+            .iter()
+            .any(|quote| code.contains(&format!("{quote}{name}{quote}")))
+    };
+    let mut unheard: Vec<String> = sent
+        .iter()
+        .filter(|(name, _)| !heard(name))
+        .map(|(name, at)| format!("{at} `{name}`"))
+        .collect();
+    unheard.sort();
+    assert!(
+        unheard.is_empty(),
+        "events the backend sends that no window listens for — listen for them or stop sending them:\n{}",
+        unheard.join("\n")
+    );
+    let names: HashSet<&str> = sent.iter().map(|(name, _)| name.as_str()).collect();
+    assert!(
+        names.len() >= 100,
+        "only {} event names were found — the walk has gone blind, not the backend quiet",
+        names.len()
+    );
+    assert!(
+        opaque.len() <= sent.len() / 10,
+        "{} of {} emit sites build their event's name at run time — teach this walk to follow \
+         them before trusting it further:\n{}",
+        opaque.len(),
+        sent.len() + opaque.len(),
+        opaque.join("\n")
+    );
+}
+
+/// The first `wanted` arguments of a call whose `(` was just read, split at
+/// its own commas: brackets nest, and a string's commas are the string's.
+fn call_arguments(rest: &str, wanted: usize) -> Vec<String> {
+    let mut arguments = Vec::new();
+    let mut piece = String::new();
+    let mut depth = 0i32;
+    let mut glyphs = rest.chars();
+    while let Some(glyph) = glyphs.next() {
+        match glyph {
+            '"' => {
+                piece.push(glyph);
+                while let Some(inner) = glyphs.next() {
+                    piece.push(inner);
+                    if inner == '\\' {
+                        piece.extend(glyphs.next());
+                    } else if inner == '"' {
+                        break;
+                    }
+                }
+                continue;
+            }
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' if depth == 0 => {
+                arguments.push(piece.trim().to_string());
+                break;
+            }
+            ')' | ']' | '}' => depth -= 1,
+            ',' if depth == 0 => {
+                arguments.push(piece.trim().to_string());
+                if arguments.len() == wanted {
+                    break;
+                }
+                piece.clear();
+                continue;
+            }
+            _ => {}
+        }
+        piece.push(glyph);
+    }
+    arguments
+}
+
+/// The name an emit's event argument stands for: a string literal, or a
+/// `const …: &str` its path names — in the module the path spells, else in
+/// the sending file, else wherever it is the only constant of that name.
+fn event_name(argument: &str, file: &str, sources: &[(String, String)]) -> Option<String> {
+    let argument = argument.trim_start_matches('&').trim();
+    if let Some(literal) = argument
+        .strip_prefix('"')
+        .and_then(|it| it.strip_suffix('"'))
+    {
+        return (!literal.contains(['"', '\\'])).then(|| literal.to_string());
+    }
+    let mut path: Vec<&str> = argument.split("::").collect();
+    let constant = path.pop()?;
+    if constant.is_empty()
+        || !constant
+            .chars()
+            .all(|glyph| glyph.is_ascii_uppercase() || glyph.is_ascii_digit() || glyph == '_')
+    {
+        return None;
+    }
+    let declared = format!("const {constant}: &");
+    let value_in = |text: &str| {
+        let at = text.find(&declared)?;
+        let (_, value) = text[at..].lines().next()?.split_once("= \"")?;
+        value.split_once('"').map(|(value, _)| value.to_string())
+    };
+    let module = path
+        .into_iter()
+        .filter(|segment| !matches!(*segment, "crate" | "self" | "super"))
+        .collect::<Vec<_>>()
+        .join("/");
+    let owners = if module.is_empty() {
+        vec![file.to_string()]
+    } else {
+        vec![format!("{module}.rs"), format!("{module}/mod.rs")]
+    };
+    if let Some(value) = sources
+        .iter()
+        .filter(|(name, _)| owners.contains(name))
+        .find_map(|(_, text)| value_in(text))
+    {
+        return Some(value);
+    }
+    let mut values = sources.iter().filter_map(|(_, text)| value_in(text));
+    let first = values.next()?;
+    values.all(|other| other == first).then_some(first)
 }
 
 #[test]
