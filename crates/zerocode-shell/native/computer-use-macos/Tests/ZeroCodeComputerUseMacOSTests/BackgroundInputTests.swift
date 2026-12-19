@@ -128,6 +128,29 @@ final class BackgroundInputTests: XCTestCase {
         XCTAssertFalse(report.contains("NSWorkspace"))
     }
 
+    /// The foreground road asks the same reader which app takes the keys
+    /// (t-197091). Right after the helper raised the target — `recoverWindow`
+    /// waits on `frontPidNow` — typed text is checked for its focus, a guarded
+    /// key for its target app, and a desktop key for ZeroCode's own window,
+    /// while the workspace still names the app that was in front before.
+    func testForegroundInputReadsTheFrontAppThroughTheOneLiveReader() throws {
+        let source = try helperSource()
+
+        let focus = try XCTUnwrap(Self.slice(source, from: "private func isSameForegroundFocus(", to: "private func replaceForegroundSelection("))
+        XCTAssertTrue(focus.contains("let currentFocus = frontPidNow() == snapshot.app.pid"))
+        XCTAssertFalse(focus.contains("NSWorkspace"), "typed text is judged on the app that has the keys now")
+
+        let guarded = try XCTUnwrap(Self.slice(source, from: "func currentVerifiedFocus() throws -> AXUIElement {", to: "guard let elementIndex = try optionalInteger(params, \"elementIndex\") else {"))
+        XCTAssertTrue(guarded.contains("guard frontPidNow() == snapshot.app.pid else {"))
+        XCTAssertTrue(guarded.contains("\"window_not_focused\", \"the target app is no longer frontmost; no key was sent\""), "the refusal is as it was")
+        XCTAssertFalse(guarded.contains("NSWorkspace"), "a guarded key is not refused for the app that was in front before")
+
+        let own = try XCTUnwrap(Self.slice(source, from: "static func refuseOwnFrontmost() throws {", to: "// MARK: - The last step is the person's"))
+        XCTAssertTrue(own.contains("guard let front = frontPidNow(), isTrustedZeroCodeApplication(front) else { return }"))
+        XCTAssertTrue(own.contains("\"app_blocked\", \"ZeroCode's own window is frontmost; keys would land in it"), "the refusal is as it was")
+        XCTAssertFalse(own.contains("NSWorkspace"), "ZeroCode is refused when it has the keys now, and only then")
+    }
+
     /// In the app the person has in front only the app's own press of a
     /// control that is no field goes: a field's press would move their
     /// keyboard focus, and a press with no action of the app's own would be a

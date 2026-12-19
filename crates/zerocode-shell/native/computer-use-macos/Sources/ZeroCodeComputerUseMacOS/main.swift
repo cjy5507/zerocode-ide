@@ -3808,7 +3808,7 @@ final class Provider {
     }
 
     private func isSameForegroundFocus(_ focused: AXUIElement?, in snapshot: Snapshot) -> Bool {
-        let currentFocus = NSWorkspace.shared.frontmostApplication?.processIdentifier == snapshot.app.pid
+        let currentFocus = frontPidNow() == snapshot.app.pid
             ? (appFocusedElement(snapshot.app.pid) ?? systemWideFocusedElement())
             : systemWideFocusedElement()
         guard let focused, let currentFocus else { return false }
@@ -3965,7 +3965,7 @@ final class Provider {
                 }
                 return actual
             }
-            guard NSWorkspace.shared.frontmostApplication?.processIdentifier == snapshot.app.pid else {
+            guard frontPidNow() == snapshot.app.pid else {
                 throw ProviderError.coded("window_not_focused", "the target app is no longer frontmost; no key was sent")
             }
             try requireTargetWindowFocused(snapshot, restoreWindowRequested: false)
@@ -11072,7 +11072,7 @@ enum DesktopSelf {
     }
 
     static func refuseOwnFrontmost() throws {
-        guard let front = NSWorkspace.shared.frontmostApplication, isTrustedZeroCodeApplication(front.processIdentifier) else { return }
+        guard let front = frontPidNow(), isTrustedZeroCodeApplication(front) else { return }
         throw ProviderError.coded("app_blocked", "ZeroCode's own window is frontmost; keys would land in it — activate the app you mean first")
     }
 }
