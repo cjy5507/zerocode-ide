@@ -658,9 +658,11 @@ struct LinkedCalls {
 /// again (its ring), and no more than this many bytes of their commands and
 /// output. An older group opens the details page, as every group did.
 const RETAINED_BYTES: usize = 256 * 1024;
-/// The rows of a pane a group of commands leaves to the composer, the footer
-/// and the status row: it lists no more calls than the rest holds.
-const GROUP_RESERVE: usize = 9;
+/// The rows of a pane a group of commands leaves to what stands around it while
+/// a turn runs: the blank row over it, the status row and its blank, the blank
+/// rows around the composer, the composer (3) and the footer (2). It lists no
+/// more calls than the rest holds, so its row for the rest is not clipped.
+const GROUP_RESERVE: usize = 10;
 
 // Its booleans are separate facts about the session — work was done, the
 // usage is known, fast mode is on, thinking is one row — not states of one
@@ -13222,7 +13224,7 @@ mod tests {
         assert!(ui.overlay.is_none(), "the live group opens where it is");
         let rows = group_rows(&ui);
         assert_eq!(rows[0], "  ▾ Ran 20 commands");
-        assert!(rows.len() <= 20 - super::GROUP_RESERVE, "the rows of the group leave the rest of the pane to the composer: {rows:#?}");
+        assert!(rows.len() <= ui.group_room(), "the group takes no more than its room: {rows:#?}");
         let listed = rows.len() - 2;
         assert!(listed >= 3, "the calls that fit are listed: {rows:#?}");
         assert_eq!(rows[rows.len() - 1], format!("    … +{} more commands", 20 - listed), "{rows:#?}");
