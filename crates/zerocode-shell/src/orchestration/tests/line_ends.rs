@@ -624,3 +624,161 @@ fn an_end_whose_record_names_another_job_or_none_is_not_told() {
         crate::agent_teams::forget_term(pane);
     }
 }
+
+/// The waiter's `send` of `job`'s end as `zo line` words it (`send_args`), in
+/// the environment of the pane that put the job in: to `to`, the end's own name
+/// as its retry name and its subject, in `run_id`. Answers the letter's id.
+fn the_waiter_tells(host: &dyn Host, pane: Pane<'_>, job: &Job, to: &str, run_id: &str) -> String {
+    let name = told_as(job);
+    let told = run(
+        host,
+        Vec::new(),
+        pane.0,
+        pane.1,
+        pane.2,
+        &[
+            "send",
+            "--to",
+            to,
+            "--type",
+            "status",
+            "--body",
+            "zo line: 26 release checks — passed (rc 0, 3569s)",
+            "--retry-request",
+            name.as_str(),
+            "--subject",
+            name.as_str(),
+            "--run",
+            run_id,
+        ]
+        .map(str::to_string),
+        clock(),
+    );
+    assert_eq!(told.exit_code, 0, "{}", told.stderr);
+    let said: serde_json::Value = serde_json::from_str(&told.stdout).expect("send answers JSON");
+    said["messageId"]
+        .as_str()
+        .expect("a message id")
+        .to_string()
+}
+
+/// t-197275, through the window's own beat. The coordinator's pane binds a
+/// job's end to its own run, and the job's waiter tells the end as that pane —
+/// a letter the pane's seat signed, `run:<id>` to `run:<id>`. The window typed
+/// nothing at the pane and its `check` held nothing for it, on 2026-12-19, for
+/// four ends of run-193637: the seat is not handed back its own words, and
+/// this one was the line's. Now the beat tells the pane one letter is
+/// waiting, and the pane's plain `check` hands it over.
+#[test]
+fn the_beat_points_a_coordinator_at_the_end_of_a_job_it_bound_to_its_own_run() {
+    const LEADER: u32 = 1_971_900;
+    let (_window, _store) = PrivateWindow::boot();
+    let _turn = one_beat_at_a_time();
+    let checkout = tempfile::tempdir().expect("the run's project");
+    let host = Restoring::new(checkout.path(), LEADER + 1, (0, test_actor(LEADER)));
+    let (team, run_id) = super::restore::a_run(&host, LEADER, "chair-end");
+    let (_home, line) = a_line();
+    let to_chair = format!("run:{run_id}");
+    let job = an_end(&line, 41, checkout.path(), &to_chair, &run_id, None);
+    let as_chair = (
+        team.as_str(),
+        zerocode_core::agent_teams::LEADER_PANE,
+        TEST_CAPABILITY,
+    );
+    let bound = bind(&host, as_chair, &job, &to_chair, Some(&run_id));
+    assert_eq!(bound.exit_code, 0, "the bind was refused: {}", bound.stderr);
+    let name = told_as(&job);
+    the_waiter_tells(&host, as_chair, &job, &to_chair, &run_id);
+
+    let (knocked, heard) = Knocked::new();
+    let _lease = crate::orchestration_notify::register_route(LEADER, knocked.clone());
+    pane_turn_began(LEADER, clock());
+    tick(&host, &[], clock());
+    let received = heard.recv_timeout(A_KNOCK_IS_HEARD);
+    let carried = knocked.carried();
+    let read = run(
+        &host,
+        Vec::new(),
+        as_chair.0,
+        as_chair.1,
+        as_chair.2,
+        &words("check"),
+        clock(),
+    );
+    crate::agent_teams::forget_term(LEADER);
+    assert!(
+        received.is_ok(),
+        "the window never pointed the coordinator's pane at the end of its own job"
+    );
+    assert_eq!(carried, vec![zerocode_core::orchestration::pointer_text(1)]);
+    assert_eq!(read.exit_code, 0, "{}", read.stderr);
+    let read: serde_json::Value = serde_json::from_str(&read.stdout).expect("a delivery");
+    let subjects: Vec<&str> = read["messages"]
+        .as_array()
+        .expect("messages")
+        .iter()
+        .filter_map(|message| message["subject"].as_str())
+        .collect();
+    assert_eq!(subjects, [name.as_str()], "the plain check: {read}");
+}
+
+/// The restart road of the same letter, kept (t-197275). The window that
+/// restarted holds no pane for the chair, so the beat points at nothing: it
+/// files one letter that nothing was pointed and why, as it does for any mail
+/// (t-21565), and the end stays unread in the run's inbox for the seat that
+/// sits the chair next.
+#[test]
+fn an_end_a_restart_leaves_without_a_pane_is_said_once_and_stays_unread() {
+    const LEADER: u32 = 1_971_910;
+    let (_window, _store) = PrivateWindow::boot();
+    let _turn = one_beat_at_a_time();
+    let checkout = tempfile::tempdir().expect("the run's project");
+    let host = Restoring::new(checkout.path(), LEADER + 1, (0, test_actor(LEADER)));
+    let (team, run_id) = super::restore::a_run(&host, LEADER, "chair-end-restarted");
+    let (_home, line) = a_line();
+    let to_chair = format!("run:{run_id}");
+    let job = an_end(&line, 42, checkout.path(), &to_chair, &run_id, None);
+    let as_chair = (
+        team.as_str(),
+        zerocode_core::agent_teams::LEADER_PANE,
+        TEST_CAPABILITY,
+    );
+    let bound = bind(&host, as_chair, &job, &to_chair, Some(&run_id));
+    assert_eq!(bound.exit_code, 0, "the bind was refused: {}", bound.stderr);
+    let end = the_waiter_tells(&host, as_chair, &job, &to_chair, &run_id);
+
+    // The window restarts: no pane of it holds the chair's address.
+    crate::agent_teams::forget_term(LEADER);
+    for _ in 0..3 {
+        tick(&host, &[], clock());
+    }
+
+    let said = || {
+        the_rows()
+            .messages
+            .iter()
+            .filter(|row| {
+                row.run == run_id
+                    && row.body.contains("was NOT pointed")
+                    && row.body.contains("holds no pane for it")
+            })
+            .count()
+    };
+    assert_eq!(
+        said(),
+        1,
+        "the chair was not told once that nothing was pointed"
+    );
+    tick(&host, &[], clock());
+    assert_eq!(said(), 1, "the chair was told again on a later beat");
+    let waiting: Vec<String> = the_rows()
+        .inboxes
+        .iter()
+        .find(|row| row.run == run_id && row.address == to_chair)
+        .map(|row| row.pending.clone())
+        .unwrap_or_default();
+    assert!(
+        waiting.contains(&end),
+        "the end is not waiting for the seat that sits the chair next: {waiting:?}"
+    );
+}

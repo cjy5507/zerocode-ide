@@ -270,9 +270,11 @@ fn a_panes_note_to_its_own_pane_address_reaches_its_check() {
 }
 
 /// `run:<id>` has a reader for every leader pane bound to the run, so the rule
-/// there is as it was: a coordinator that puts a job in with
-/// `--notify run:<its run>` is not handed its own notice — the seat beside it
-/// would be — and its `check` stays quiet.
+/// there is as it was for a notice no one bound: a coordinator's own letter to
+/// `run:<its run>` is not handed back to it — the seat beside it would be —
+/// and its `check` stays quiet. The end of a job the coordinator did bind to
+/// its run is the line's word and is handed over (t-197275, the tests of
+/// `line-notify`).
 #[test]
 fn a_coordinators_own_notice_to_its_run_is_held_back_from_it_as_before() {
     let mut bench = Bench::new();
