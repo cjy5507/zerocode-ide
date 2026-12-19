@@ -17122,6 +17122,28 @@ body.mod-held .term-link,
   cursor: pointer;
 }
 
+/* A step row of zo's compact turns (`zo-task://steps-…`: "▸ Ran 3 commands",
+ * and the "▸ Ran <command>" rows under it, zo-ide `tui/tools/steps.rs`). It is a
+ * control drawn in zo's own accent, not a path or a URL somebody's output
+ * printed, so it never wears the underline a link earns — not on hover, not
+ * while ⌘ is held, and not under the triangle or a wide Korean run, whose
+ * `::after` draws the line the rules above ask for. What says the pointer is on
+ * it is a ground under every run of the row's text at once (`data-link-hover`
+ * marks them all, and keeps them while output repaints the row under a
+ * resting pointer; `:hover` would mark the one run under it). Only these links
+ * change: a URL, a path and any other `zo-task://` row keep the underline above. */
+.term-link[data-href^="zo-task://steps-"] {
+  text-decoration: none;
+  transition: background-color var(--motion-fast) var(--ease-standard);
+}
+.term .term-wide.term-link[data-href^="zo-task://steps-"]::after {
+  text-decoration-line: none;
+}
+.term-link[data-href^="zo-task://steps-"][data-link-hover] {
+  background-color: color-mix(in srgb, currentColor 16%, transparent);
+  -webkit-text-fill-color: currentColor;
+}
+
 /* A search hit, and the one being stepped to. Orca's own two decoration
  * colours for exactly this (`decorations`: match `#5c4a00`, active `#c4580e`
  * over `#ffcf6b`, OnboardingInline…:286-295) — kept as its amber pair because

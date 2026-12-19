@@ -14,7 +14,9 @@ export async function testTerminalRunLinks(browser, origin, ok) {
   const { page, faults } = await openWindowTestPage(browser, origin);
   try {
     const ID = "task_6757a1b2_2";
-    const shown = await page.evaluate(async (ID) => {
+    const STEPS = ["▸ Ran 3 commands", "▸ Ran echo one", "… +2 more"];
+    const STEP_IDS = ["steps-0123456789abcdef", "steps-0123456789abcdef.1", "steps-0123456789abcdef.more"];
+    const shown = await page.evaluate(async ([ID, STEPS, STEP_IDS]) => {
       const cols = 64;
       const ROW = "$ shell background bash   3s · running";
       const wrong = {
@@ -42,11 +44,17 @@ export async function testTerminalRunLinks(browser, origin, ok) {
           row(0, [["  "], [ROW, { link: 1 }]]),
           // Every other shape under the head, each worn as a link would be.
           row(1, labels.flatMap((label, at) => [[" "], [label, { fg: { indexed: 6 }, underline: true, link: at + 2 }]])),
+          // A compact turn's steps: the group, a call under it, the calls that did not fit.
+          row(2, [["  "], [STEPS[0], { link: 20 }], ["  "], [STEPS[1], { link: 21 }], ["  "], [STEPS[2], { link: 22 }]]),
         ],
-        links: [[1, `zo-task://${ID}`], ...labels.map((label, at) => [at + 2, wrong[label]])],
+        links: [
+          [1, `zo-task://${ID}`], ...labels.map((label, at) => [at + 2, wrong[label]]),
+          ...STEP_IDS.map((id, at) => [20 + at, `zo-task://${id}`]),
+        ],
       });
       const spans = (term) => [...termView(term).pre.querySelectorAll(".term-row span")];
-      const spanOf = (term, label) => spans(term).find((one) => one.textContent === label) ?? null;
+      // By its words, or — a link in several runs — by where it points.
+      const spanOf = (term, label) => spans(term).find((one) => one.textContent === label || one.dataset.href === label) ?? null;
       const until = async (ready, ms = 1000) => {
         const end = performance.now() + ms;
         while (!ready() && performance.now() < end) await new Promise((done) => setTimeout(done, 20));
@@ -63,8 +71,13 @@ export async function testTerminalRunLinks(browser, origin, ok) {
       await draw(second);
       await until(() => spanOf(second, ROW) !== null);
 
-      const linked = spans(second).filter((one) => one.dataset.href !== undefined)
+      const everyLink = spans(second).filter((one) => one.dataset.href !== undefined)
         .map((one) => [one.textContent, one.dataset.href]);
+      const isStep = ([, href]) => href.startsWith("zo-task://steps-");
+      const linked = everyLink.filter((one) => !isStep(one));
+      // A link the glyph fit splits into runs is still one: its words joined, its address once.
+      const stepLinks = [...new Set(everyLink.filter(isStep).map(([, href]) => href))]
+        .map((href) => [everyLink.filter((one) => one[1] === href).map(([text]) => text).join(""), href]);
       const tip = spanOf(second, ROW)?.dataset.tip ?? null;
       const wrongSpans = labels.map((label) => [label, spanOf(second, label) !== null]);
 
@@ -83,13 +96,13 @@ export async function testTerminalRunLinks(browser, origin, ok) {
       termView(second).clearSelection();
       const at = spanOf(second, ROW)?.getBoundingClientRect() ?? null;
       const point = at === null ? null : { x: at.left + 2, y: at.top + at.height / 2 };
-      return { first, second, ROW, linked, tip, wrongSpans, point };
-    }, ID);
+      return { first, second, ROW, linked, stepLinks, tip, wrongSpans, point };
+    }, [ID, STEPS, STEP_IDS]);
 
     // The person's own click on the row in the tab in front: a trusted one.
     if (shown.point !== null) await page.mouse.click(shown.point.x, shown.point.y);
 
-    const seen = await page.evaluate(async () => {
+    const seen = await page.evaluate(async (STEP_IDS) => {
       const { seen, first, second, ROW, labels, spanOf, until } = window.__RUN_LINKS__;
       await until(() => seen.opened.length >= 1);
       const plain = seen.opened.splice(0);
@@ -122,6 +135,13 @@ export async function testTerminalRunLinks(browser, origin, ok) {
       for (const label of labels) await click(second, label);
       await new Promise((done) => setTimeout(done, 200));
       const wrongSent = seen.opened.splice(0);
+      // A click on each link of the steps row asks for that link's own id.
+      const stepped = [];
+      for (const id of STEP_IDS) {
+        await click(second, `zo-task://${id}`);
+        await until(() => seen.opened.length >= 1);
+        stepped.push(seen.opened.splice(0));
+      }
 
       const after = { ...window.__COUNTS__ };
       const before = window.__RUN_LINKS__.before;
@@ -133,8 +153,8 @@ export async function testTerminalRunLinks(browser, origin, ok) {
       const calls = Object.fromEntries(Object.keys(after)
         .filter((name) => after[name] !== (before[name] ?? 0))
         .map((name) => [name, after[name] - (before[name] ?? 0)]));
-      return { plain, behind, wrongSent, routed: seen.routed, calls };
-    });
+      return { plain, behind, wrongSent, stepped, routed: seen.routed, calls };
+    }, STEP_IDS);
 
     ok(
       "zo's run-list row is one link to zo-task://<its id> over its words, with no tip to read an address from",
@@ -162,6 +182,17 @@ export async function testTerminalRunLinks(browser, origin, ok) {
       seen.wrongSent.length === 0,
       JSON.stringify(seen.wrongSent),
     );
+    ok(
+      "the steps of a compact turn are links to their own ids — the group, a call under it, the calls that did not fit — with no tip",
+      JSON.stringify(shown.stepLinks) === JSON.stringify(STEPS.map((text, at) => [text, `zo-task://${STEP_IDS[at]}`])),
+      JSON.stringify(shown.stepLinks),
+    );
+    ok(
+      "a click on each step asks the window, once, to have the zo in that pane open that step",
+      JSON.stringify(seen.stepped.map((sent) => sent.map(({ term, run }) => [term, run]))) ===
+        JSON.stringify(STEP_IDS.map((run) => [[shown.second, run]])),
+      JSON.stringify(seen.stepped),
+    );
     // The window's own two git reads are left out of the count by name, and
     // nothing else is: `scm_status` and `upstream_status` read the checkout,
     // write to no pane and open nothing, and v1.1.200's window asks the same
@@ -170,7 +201,7 @@ export async function testTerminalRunLinks(browser, origin, ok) {
     const asked = Object.fromEntries(Object.entries(seen.calls).filter(([name]) => !GIT_READS.includes(name)));
     ok(
       "the clicks write 0 bytes to any pane and open nothing — no key, no input, no link route; no call but pane_open_run, the refused one too, and the window's own git reads",
-      seen.routed.length === 0 && JSON.stringify(asked) === JSON.stringify({ pane_open_run: 3 }),
+      seen.routed.length === 0 && JSON.stringify(asked) === JSON.stringify({ pane_open_run: 6 }),
       JSON.stringify({ routed: seen.routed, calls: seen.calls }),
     );
     ok("the run-list link checks raised no errors", faults.length === 0, faults.join(" | "));
