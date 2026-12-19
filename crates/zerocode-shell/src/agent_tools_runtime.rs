@@ -5015,18 +5015,18 @@ pub(super) fn run_batch(
     }
 }
 
-struct VerifiedFieldEdit {
-    window_id: Option<u64>,
-    proof: crate::computer_use::guarded_submit::GuardedKeyProof,
+pub(crate) struct VerifiedFieldEdit {
+    pub(crate) window_id: Option<u64>,
+    pub(crate) proof: crate::computer_use::guarded_submit::GuardedKeyProof,
 }
 
-struct BlockedFieldEdit {
+pub(crate) struct BlockedFieldEdit {
     window_id: Option<u64>,
     code: &'static str,
     message: String,
 }
 
-enum PendingFieldEdit {
+pub(crate) enum PendingFieldEdit {
     Verified(VerifiedFieldEdit),
     Blocked(BlockedFieldEdit),
 }
@@ -5104,7 +5104,7 @@ fn batch_requests_guarded_proof(
     false
 }
 
-fn pending_edit_from_report(
+pub(crate) fn pending_edit_from_report(
     cmd: &zerocode_core::computer_use::ComputerCommand,
     report: &serde_json::Value,
     captured_proof: Option<crate::computer_use::guarded_submit::GuardedKeyProof>,

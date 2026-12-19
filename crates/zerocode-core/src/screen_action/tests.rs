@@ -379,10 +379,10 @@ fn every_broken_rule_discards_the_answer_whole() {
 fn the_version_is_pinned_to_the_words() {
     // Changing a word of the question without bumping the version turns this
     // red: a judgment read under one wording is not evidence about another.
-    assert_eq!(SCREEN_ACTION_RUBRIC_VERSION, 8);
+    assert_eq!(SCREEN_ACTION_RUBRIC_VERSION, 9);
     assert_eq!(
         crate::jev::rubric_fingerprint(rubric_words),
-        "4654f2e26e248df7"
+        "a3de45c0a80ead04"
     );
 }
 
@@ -1797,4 +1797,104 @@ fn held_out_cases_are_reported() {
             after.0
         );
     }
+}
+
+/// The Return that sends an entry (t-197295) is a closed operation like
+/// `type_text`: offered beside the presses only to a goal walk that says its
+/// last step entered a verified value ([`Beside::submits`]), read as
+/// [`Chosen::Submit`] at the confidence it was answered with, named by no
+/// field of its own and never put to a second reader. Every other question —
+/// a walk that entered nothing, a stopped walk — asks exactly what it asked
+/// before, down to its instructions.
+#[test]
+fn submit_typed_is_offered_only_to_a_goal_walk_whose_last_step_entered_a_value() {
+    let items = [item(1, "button", "검색"), textbox(2, "검색어")];
+    let sending = Beside {
+        submits: true,
+        ..Beside::default()
+    };
+    // The entered field is spent: its number is among the tried.
+    let asked = ask_with(&a_goal(&items, &[2]), &sending).expect("a screen with a control asks");
+    assert_eq!(asked.options(), ["mark:1", SUBMIT, GIVE_UP, DONE]);
+    assert!(
+        asked.questions["action"]["criteria"][SUBMIT].is_string(),
+        "the operation says what it means"
+    );
+    let instructions = asked.questions["action"]["instructions"]
+        .as_str()
+        .expect("the question's instructions");
+    assert!(
+        instructions.contains("`submit_typed`")
+            && instructions.contains("never when the goal only"),
+        "a goal that only fills a field must not read as one that sends it: {instructions}"
+    );
+
+    let sent = asked
+        .read(&answered(&asked, SUBMIT, 0.8))
+        .expect("an answer naming the offered Return");
+    assert_eq!(sent.chosen, Chosen::Submit);
+    assert!((sent.confidence - 0.8).abs() < 1e-9, "its own confidence");
+
+    // A second reader answers one option and names no field: it never sends.
+    assert_eq!(
+        asked.choice_of(SUBMIT, 0.9),
+        Err(ActionRefusal::Choice(ChoiceRefusal::UnknownOption))
+    );
+    assert!(!asked.press_options().iter().any(|option| option == SUBMIT));
+
+    // A walk that was not told it entered a value asks what it always asked,
+    // and an answer that names the Return anyway is refused whole.
+    let plain = ask(&a_goal(&items, &[2])).expect("asks");
+    assert_eq!(plain.options(), ["mark:1", GIVE_UP, DONE]);
+    assert!(plain.questions["action"]["criteria"].get(SUBMIT).is_none());
+    assert!(
+        !plain.questions["action"]["instructions"]
+            .as_str()
+            .expect("instructions")
+            .contains("submit_typed")
+    );
+    assert!(plain.read(&answered(&asked, SUBMIT, 0.9)).is_err());
+
+    // A stopped walk clears a stop with presses; it has no entry to send.
+    assert_eq!(
+        ask_with(&a_look(&items, &[2]), &sending),
+        ask(&a_look(&items, &[2]))
+    );
+
+    // A screen whose every control is spent still has the Return to ask about.
+    let alone = ask_with(&a_goal(&[], &[]), &sending).expect("the Return alone is a question");
+    assert_eq!(alone.options(), [SUBMIT, GIVE_UP, DONE]);
+    assert!(alone.marks().is_empty());
+    assert_eq!(
+        alone.read(&answered(&alone, SUBMIT, 0.9)).unwrap().chosen,
+        Chosen::Submit
+    );
+    assert!(ask(&a_goal(&[], &[])).is_none());
+}
+
+/// What a line of `pressed` says of a Return, so the next question reads a
+/// submitted entry apart from a filled one — and, like an entry, never the
+/// text that was entered.
+#[test]
+fn a_submitted_entry_is_told_apart_from_a_filled_one() {
+    let legend = "검색어 (text field)";
+    assert_eq!(typed_line(legend), "type_text 검색어 (text field)");
+    assert_eq!(submitted_line(legend), "submit_typed 검색어 (text field)");
+    assert_ne!(typed_line(legend), submitted_line(legend));
+}
+
+/// The settings editor lists every word the action head can offer, the Return
+/// among them, so a registered decision's wording covers it.
+#[test]
+fn the_editor_lists_the_return_among_the_actions_it_can_offer() {
+    let definitions = question_definitions();
+    let action = definitions
+        .iter()
+        .find(|definition| definition.id == QUESTION)
+        .expect("the action question");
+    let listed = serde_json::to_value(action).expect("a definition serialises");
+    assert!(
+        listed.to_string().contains(SUBMIT),
+        "the editor's action question lists `{SUBMIT}`: {listed}"
+    );
 }

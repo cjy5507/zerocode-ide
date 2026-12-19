@@ -260,6 +260,31 @@ const TYPE_TEXT_MEANS: &str = "Enter text into one of the fields this screen sho
 /// question, with entering text among the things a person could do next.
 const GOAL_TYPING_INSTRUCTIONS: &str = "Someone wants to reach the goal in `goal` on the screen described by `where`, and they can press things or enter text into a field. The controls that screen is showing right now are the options, each named by the number the screen drew on it; `type_text` means entering text into one of the fields, and `type_target` says which. `shows` is the text the screen displays right now that is not a control — a value, a heading, a message — and `pressed` is what this walk already pressed or typed into, oldest first. Read the two together to tell how far along the goal already is, and choose what a person would do NEXT to get closer to it: never a press or an entry whose effect `shows` or a field's own words already carry, and never the same control again unless the goal itself repeats it.";
 
+/// The operation that sends what the walk just entered: Return, delivered to
+/// the field the entry went into. Offered in the `action` head beside the
+/// presses, only to a goal walk whose last step was an entry that read back
+/// verified and whose world has a guarded road for a key ([`Beside::submits`]).
+/// It names no field of its own — the field is the one just entered — and,
+/// like [`TYPE_TEXT`], a second reader never names it ([`ActionAsk::press_options`]).
+pub const SUBMIT: &str = "submit_typed";
+
+/// What [`SUBMIT`] means. Written as a situation, like the rest: the entry is
+/// already in, and the goal is to send it — never to leave it filled.
+const SUBMIT_MEANS: &str = "Press Return in the field the last step entered text into, to search or send what it holds, because the goal says to search, send or submit that text and the field already holds it.";
+
+/// What a question that offers [`SUBMIT`] adds to its own instructions, so a
+/// goal that only fills a field is not read as one that sends it.
+const SUBMIT_INSTRUCTIONS: &str = "`submit_typed` presses Return in the field that was just entered: choose it only when the goal asks to search, send or submit that text, and never when the goal only needs the field filled.";
+
+/// What a line of `pressed` says of the Return a walk sent to the field it had
+/// entered text into: the operation's own word before the field's legend
+/// line, as [`typed_line`] writes an entry, so the next question reads a
+/// submitted entry apart from a filled one.
+#[must_use]
+pub fn submitted_line(legend: &str) -> String {
+    format!("{SUBMIT} {legend}")
+}
+
 /// The head that names the field a [`TYPE_TEXT`] enters text into.
 const TYPE_TARGET: &str = "type_target";
 
@@ -796,6 +821,10 @@ pub struct Beside<'a> {
     pub images: &'a [Value],
     pub rows: &'a [Value],
     pub navigation: &'a [Navigation],
+    /// Whether the walk's last step entered a value into a field that read
+    /// back verified, and its world has a guarded road to send Return to that
+    /// field: what offers [`SUBMIT`]. Never for a stopped walk.
+    pub submits: bool,
 }
 
 impl<'a> Beside<'a> {
@@ -820,7 +849,7 @@ impl<'a> Beside<'a> {
 /// ([`Errand::key`]), so evidence is read per errand; what a single version
 /// buys is that neither errand's words can change while the other's evidence
 /// silently keeps its number.
-pub const SCREEN_ACTION_RUBRIC_VERSION: u32 = 8;
+pub const SCREEN_ACTION_RUBRIC_VERSION: u32 = 9;
 
 /// What a walk is asking the screen about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -987,6 +1016,8 @@ pub struct ActionAsk {
     /// which of them once there are [`MIN_CHOICE_OPTIONS`]; one field is the
     /// answer without asking.
     typing: Vec<usize>,
+    /// Whether this question offered [`SUBMIT`].
+    submitting: bool,
     /// Each observation head asked, with the look's numbers it offered.
     observing: Vec<(Observe, Vec<usize>)>,
     navigation: Vec<Navigation>,
@@ -1001,6 +1032,8 @@ pub enum Chosen {
     /// Enter a written value into the field this number names — the
     /// `type_target` head's answer to a [`TYPE_TEXT`].
     Type(usize),
+    /// Send what the last step entered: Return to that field ([`SUBMIT`]).
+    Submit,
     Navigate(Navigation),
     MoreControls,
     /// Nothing here helps.
@@ -1192,7 +1225,8 @@ pub fn rubric_words() -> String {
     );
     // The typing and observation heads (v6, t-6720): the operation, its
     // field's head, the kinds of field it may enter text into, and each
-    // observation head's words.
+    // observation head's words. The Return that sends an entry (v9,
+    // t-197295) is the last of the operations' words.
     for line in [
         TYPE_TEXT,
         TYPE_TEXT_MEANS,
@@ -1200,6 +1234,9 @@ pub fn rubric_words() -> String {
         TYPE_TARGET,
         TYPE_TARGET_INSTRUCTIONS,
         NONE,
+        SUBMIT,
+        SUBMIT_MEANS,
+        SUBMIT_INSTRUCTIONS,
     ] {
         words.push('\n');
         words.push_str(line);
@@ -1286,7 +1323,12 @@ fn ask_page(
         };
         seen.push((mark, line, item));
     }
-    if (seen.is_empty() && navigation.is_empty()) || (offset > 0 && offset >= seen.len()) {
+    // A Return for the entry just made is a choice of its own: a screen with
+    // no control left to press still has it to ask about.
+    let submitting = goal && beside.submits;
+    if (seen.is_empty() && navigation.is_empty() && !submitting)
+        || (offset > 0 && offset >= seen.len())
+    {
         return None;
     }
     let items: Vec<&Value> = seen.iter().map(|(_, _, item)| *item).collect();
@@ -1329,6 +1371,9 @@ fn ask_page(
             TYPE_TEXT.to_string(),
             Value::String(TYPE_TEXT_MEANS.to_string()),
         );
+    }
+    if submitting {
+        criteria.insert(SUBMIT.to_string(), Value::String(SUBMIT_MEANS.to_string()));
     }
     for action in &navigation {
         criteria.insert(action.word().to_string(), json!(action.means()));
@@ -1387,7 +1432,13 @@ fn ask_page(
     } else {
         GOAL_TYPING_INSTRUCTIONS
     };
-    let mut questions = choice::asked(QUESTION, instructions, criteria);
+    // A question that offers no Return says exactly what it always said.
+    let instructions = if submitting {
+        format!("{instructions} {SUBMIT_INSTRUCTIONS}")
+    } else {
+        instructions.to_string()
+    };
+    let mut questions = choice::asked(QUESTION, &instructions, criteria);
     // The two guards ride the same request: the state is charged once and an
     // answer's output is free, so asking them costs their own two lines.
     if let Some(asked) = questions.as_object_mut() {
@@ -1460,6 +1511,7 @@ fn ask_page(
         signal,
         ends_itself,
         typing,
+        submitting,
         observing,
         navigation,
         candidate_offset: offset,
@@ -1538,7 +1590,8 @@ impl ActionAsk {
     /// The press options a second reader chooses among: every offered
     /// number, [`GIVE_UP`] and — for a goal — [`DONE`]. Never [`TYPE_TEXT`]:
     /// a reader answering one option cannot name the field it would type
-    /// into, and a rescue presses or steps back.
+    /// into, and a rescue presses or steps back. Never [`SUBMIT`] either: a
+    /// Return that sends an entry is the seat's own answer or nobody's.
     #[must_use]
     pub fn press_options(&self) -> Vec<String> {
         self.marks
@@ -1600,6 +1653,7 @@ impl ActionAsk {
                 (None, [only]) => (Chosen::Type(*only), action.confidence),
                 (None, _) => return Err(ChoiceRefusal::NoAnswer.into()),
             },
+            SUBMIT => (Chosen::Submit, action.confidence),
             named => {
                 let chosen = match Navigation::from_word(named) {
                     Some(navigation) => Chosen::Navigate(navigation),
@@ -1655,13 +1709,15 @@ impl ActionAsk {
 
     /// Every option name its action head offered, in the order a reader
     /// would see them: the numbers, [`TYPE_TEXT`] when a field may be typed
-    /// into, [`GIVE_UP`] and — for a goal — [`DONE`].
+    /// into, [`SUBMIT`] when the last entry may be sent, then the navigation
+    /// actions, [`MORE_CONTROLS`], [`GIVE_UP`] and — for a goal — [`DONE`].
     #[must_use]
     pub fn options(&self) -> Vec<String> {
         self.marks
             .iter()
             .map(|mark| option_of(*mark))
             .chain((!self.typing.is_empty()).then(|| TYPE_TEXT.to_string()))
+            .chain(self.submitting.then(|| SUBMIT.to_string()))
             .chain(
                 self.navigation
                     .iter()
@@ -1698,6 +1754,7 @@ pub fn question_definitions() -> Vec<crate::jev::builtin::QuestionDefinition> {
         (DONE, DONE_MEANS),
         (MORE_CONTROLS, MORE_CONTROLS_MEANS),
         (TYPE_TEXT, TYPE_TEXT_MEANS),
+        (SUBMIT, SUBMIT_MEANS),
     ];
     options.extend(Navigation::ALL.map(|action| (action.word(), action.means())));
     let mut definitions = vec![
