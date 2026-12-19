@@ -1070,10 +1070,11 @@ pub(crate) fn checked_selector(selector: &str) -> Result<(), String> {
 
 /// Shared, page-side primitives for the five automation commands.
 ///
-/// This is WKWebView JavaScript, not CDP. In particular a page script cannot
-/// forge `Event.isTrusted`; click uses the element's browser activation and
-/// type prefers WebKit's editing command, with a standards-event fallback.
-/// The distinction is kept explicit instead of calling this a Chrome road.
+/// This is page JavaScript, not CDP input: CEF carries it in a DevTools
+/// `Runtime.evaluate` on macOS and wry's eval carries it elsewhere, and on
+/// both a page script cannot forge `Event.isTrusted`. Click uses the
+/// element's browser activation and type prefers the editing command, with a
+/// standards-event fallback.
 pub(crate) const BROWSER_AUTOMATION_HELPERS: &str = r#"
 const zcSensitive = (name) => {
   const folded = String(name || "").toLowerCase().replace(/[^a-z0-9]/g, "");
@@ -1677,8 +1678,8 @@ pub(crate) fn open_browser_pane(
             .register(&label, None, true)?;
     }
     // Imported cookies waiting for this profile decide WHERE the pane is
-    // born. wry sends `loadRequest` the moment the view exists (wkwebview
-    // `new`), and `set_cookie` is a per-cookie round trip to the network
+    // born. wry sends the first request the moment the view exists, and
+    // `set_cookie` is a per-cookie round trip to the network
     // process — so a pane born on its destination fires the first document
     // request with an EMPTY jar, the site answers logged-out and often seats
     // a fresh anonymous session under the very names just imported (live
@@ -2079,9 +2080,9 @@ fn open_webkit_browser_pane(
         }
     }
     // 가져온 쿠키는 판이 태어나는 이 순간이 유일한 문이다(지시서 C2):
-    // WKWebsiteDataStore의 디스크 포맷은 비공개라 Electron처럼 파티션 DB에
-    // 직접 쓰는 길이 없고, `set_cookie`는 살아 있는 판을 요구한다. 판은 아직
-    // about:blank에 서 있다 — 쿠키가 다 앉은 뒤에야 목적지로 떠난다.
+    // Electron처럼 파티션 DB에 직접 쓰는 길이 없고, `set_cookie`는 살아 있는
+    // 판을 요구한다. 판은 아직 about:blank에 서 있다 — 쿠키가 다 앉은 뒤에야
+    // 목적지로 떠난다.
     if let Some(id) = profile.as_deref() {
         inject_staged_cookies(
             state.local_data_root(),
@@ -3659,8 +3660,9 @@ pub(crate) async fn automate_diagnose(
     })
 }
 
-/// Evaluate one synchronous expression in the embedded WKWebView and return
-/// its JSON value. This is the logged-in pane's own JS world, not Chrome CDP.
+/// Evaluate one synchronous expression in the pane's page and return its
+/// JSON value: the logged-in pane's own JS world, reached through CEF's
+/// DevTools on macOS and wry's eval elsewhere.
 #[tauri::command]
 pub(crate) async fn browser_eval(
     app: AppHandle,
@@ -3704,8 +3706,8 @@ pub(crate) async fn automate_eval(
 
 /// The expression INLINED into the privileged script (§2.4).
 ///
-/// `evaluateJavaScript` runs past the page's Content-Security-Policy, but an
-/// indirect page-side eval of the expression string inside it is the PAGE's
+/// The engine's own evaluation runs past the page's Content-Security-Policy,
+/// but an indirect page-side eval of the expression string inside it is the PAGE's
 /// eval and dies on a CSP without `unsafe-eval` — X, GitLab and most modern
 /// sites, where every `eval` answered `evaluation_failed`. Written into the
 /// expression is the privileged script's own text. A newline on each side
@@ -5872,9 +5874,9 @@ return zcEncode({ ok: true, value: { method, secureField } });
 "#;
 
 /// Wait until a CSS selector names a visible element. The repeated callback
-/// is deliberate: WKWebView's `evaluateJavaScript` callback does not await a
-/// Promise, so Rust owns the clock and the timeout instead of leaving an
-/// unbounded timer behind in the logged-in page.
+/// is deliberate: wry's eval does not await a Promise, so Rust owns the clock
+/// and the timeout on every engine instead of leaving an unbounded timer
+/// behind in the logged-in page.
 pub(crate) async fn automate_wait(
     app: &AppHandle,
     state: &AppState,

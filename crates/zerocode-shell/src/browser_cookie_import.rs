@@ -832,8 +832,8 @@ pub fn obtain_keys(family: &str) -> Result<EncryptionKeys, String> {
 
 /// 프로필 하나의 스테이징 파일 — 가져오기는 여기 내려앉고, 그 프로필의
 /// 판이 처음 서는 순간 `set_cookie`로 주입된 뒤 소거된다. Electron처럼
-/// 파티션 DB에 직접 쓰는 길은 없다(WKWebsiteDataStore 포맷은 비공개) —
-/// 살아 있는 판이 유일한 문이고, 그래서 지연이 정직한 모양이다.
+/// 파티션 DB에 직접 쓰는 길은 없다 — 살아 있는 판이 유일한 문이고, 그래서
+/// 지연이 정직한 모양이다.
 pub fn staging_file(config_root: &Path, profile_id: &str) -> PathBuf {
     config_root.join(format!("browser-cookie-staging-{profile_id}.json"))
 }

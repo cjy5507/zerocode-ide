@@ -11204,9 +11204,9 @@ mod tests {
             );
         }
         assert!(
-            browser.contains("This is WKWebView JavaScript, not CDP")
+            browser.contains("This is page JavaScript, not CDP input")
                 && !browser.contains("remote_debugging_port"),
-            "the embedded WKWebView road was blurred into a CDP listener"
+            "the page-script road was blurred into a CDP listener"
         );
         // `eval` is the privileged script's own text (§2.4): the page's CSP
         // decided whether `(0, eval)` ran, and X/GitLab said no. Inlined,

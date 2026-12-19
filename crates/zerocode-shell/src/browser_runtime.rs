@@ -265,11 +265,11 @@ pub(super) struct BrowserPopup {
     pub(super) revision: Option<u64>,
 }
 
-/// A browser profile: its own cookie jar and storage under a
-/// `WKWebsiteDataStore` identifier (macOS 14+), named by the person. The id
-/// is 16 urandom bytes as hex, minted once — the data store lives under it,
-/// so renaming a profile must never re-mint it. Names and ids only; no
-/// secret ever belongs in this file.
+/// A browser profile: its own cookie jar and storage, which the engine keeps
+/// under its id (on Linux it still shares the default store), named by the
+/// person. The id is 16 urandom bytes as hex, minted once — the data store
+/// lives under it, so renaming a profile must never re-mint it. Names and ids
+/// only; no secret ever belongs in this file.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct BrowserProfile {
     pub(super) id: String,
@@ -427,9 +427,8 @@ pub(super) fn browser_profile_views(config_root: &Path) -> Vec<BrowserProfileVie
 }
 
 /// 프로필 하나를 잊는다 — 목록에서 지우고, 스테이징 파일을 지우고, 그것이
-/// 기본이었으면 기본도 놓는다. WKWebsiteDataStore의 쿠키는 무작위 id 아래
-/// 고아로 남지만(그 포맷은 비공개라 파일로 지울 길이 없다) 아무 프로필도 그
-/// id를 더는 가리키지 않으므로 닿을 수 없다.
+/// 기본이었으면 기본도 놓는다. 엔진이 그 id 아래 둔 쿠키는 고아로 남지만
+/// 아무 프로필도 그 id를 더는 가리키지 않으므로 닿을 수 없다.
 pub(super) fn remove_browser_profile(config_root: &Path, id: &str) -> Result<(), String> {
     if browser_profile_store(id).is_none() {
         return Err("프로필 id가 아닙니다".to_string());
@@ -529,8 +528,8 @@ pub(super) fn remember_file_cookie_source(config_root: &Path, target: &str) {
 ///
 /// 로그 한 줄은 개수만 적는다 — 쿠키 값·도메인은 어디에도 남지 않는다.
 // The wry pane seats cookies this way; CEF stages them through
-// `navigate_after_cookies`, so this is compiled-but-unused in the Chromium
-// build (its caller, the wry body, is cfg'd out there — t-3621).
+// `navigate_after_cookies`, so this is compiled-but-unused on macOS (its
+// caller, the wry body, is cfg'd out there — t-3621).
 #[cfg_attr(target_os = "macos", allow(dead_code))]
 pub(super) fn inject_staged_cookies(
     local_data_root: &Path,
