@@ -1421,6 +1421,78 @@ mod tests {
     /// Steps are numbered in order across calls, a frame is written under
     /// the step's number, typed text is kept only as a length, and a refusal
     /// is a line without a frame.
+    /// A walk given the text it will type (`walk --value`, t-197490) is
+    /// logged as every typed text is: its count where the text was, the rest
+    /// as it was said — and the one table every logger asks
+    /// (`privacy::value_positions`) names it a value, so a step line that
+    /// refused it says "values omitted" rather than what it refused.
+    #[test]
+    fn a_walks_given_text_is_logged_as_a_count_of_characters() {
+        let text = "여성 반지갑";
+        let walk = words(&[
+            "walk",
+            "--goal",
+            "Search the shop",
+            "--pane",
+            "browser-9",
+            "--value",
+            text,
+            "--json",
+        ]);
+        assert_eq!(
+            zerocode_core::computer_recipe::privacy::value_positions("computer", &walk),
+            [6]
+        );
+        assert_eq!(
+            redacted("computer", &walk),
+            words(&[
+                "walk",
+                "--goal",
+                "Search the shop",
+                "--pane",
+                "browser-9",
+                "--value",
+                "[6 chars]",
+                "--json",
+            ])
+        );
+        // A walk without one is logged whole: its goal is the caller's own
+        // sentence, kept as every goal is.
+        let plain = words(&["walk", "--goal", "Search the shop", "--pane", "browser-9"]);
+        assert_eq!(redacted("computer", &plain), plain);
+        // `--value=<text>` is one word that no position names, so the door
+        // reads every call with its words apart first (`flags_apart`, in
+        // `agent_tools_runtime`), and what is logged is what that gives.
+        let joined = words(&[
+            "walk",
+            "--goal",
+            "Search the shop",
+            "--pane",
+            "browser-9",
+            &format!("--value={text}"),
+        ]);
+        let apart = zerocode_core::computer_use::flags_apart(&joined).expect("words apart");
+        assert_eq!(apart[5..], ["--value".to_string(), text.to_string()]);
+        assert_eq!(redacted("computer", &apart)[6], "[6 chars]");
+
+        let root = tempfile::tempdir().unwrap();
+        let _ = record(
+            root.path(),
+            1,
+            "computer",
+            &walk,
+            Err(&format!("--value {text} was refused")),
+            Framing::None,
+        );
+        let kept = std::fs::read_to_string(root.path().join(STEPS_FILE)).unwrap();
+        assert!(!kept.contains(text), "the step log holds the text: {kept}");
+        assert!(kept.contains("[6 chars]"), "{kept}");
+        assert_eq!(
+            steps_in(root.path())[0].error.as_deref(),
+            Some("input failed; values omitted")
+        );
+    }
+
     #[test]
     fn steps_are_numbered_framed_and_redacted() {
         let dir = tempfile::tempdir().expect("tempdir");

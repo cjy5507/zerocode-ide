@@ -617,6 +617,9 @@ pub struct GoalWorld<'a, Road> {
     writer: Option<Box<dyn ValueWriter>>,
     /// Values written before, for a retry or a replay to type again.
     values: Arc<Mutex<Values>>,
+    /// The text the caller gave this walk to type (`walk --value`), until an
+    /// entry of it goes in. Never in a row, a log, or the memory above.
+    given: Option<String>,
     /// Whether the writer's road was opened ahead of this walk's first entry.
     warmed: bool,
     scroll_window: Option<(u64, f64, f64)>,
@@ -698,6 +701,7 @@ impl<'a, Road> GoalWorld<'a, Road> {
             earned: None,
             writer: None,
             values: window_values(),
+            given: None,
             warmed: false,
             scroll_window: None,
             pixels: false,
@@ -824,6 +828,18 @@ impl<'a, Road> GoalWorld<'a, Road> {
     #[must_use]
     pub fn writing(mut self, writer: Box<dyn ValueWriter>) -> Self {
         self.writer = Some(writer);
+        self
+    }
+
+    /// The same world, holding the text its caller gave it to type
+    /// (`walk --value`): the first entry that goes in types exactly it and
+    /// asks no writer, and every later entry asks the writer as ever. An
+    /// entry that is refused enters nothing, so the text is still the next
+    /// one's. A walk's judgment still chooses whether and where to type —
+    /// holding a value types nothing.
+    #[must_use]
+    pub fn given(mut self, value: Option<String>) -> Self {
+        self.given = value;
         self
     }
 
@@ -1300,45 +1316,53 @@ where
         let Some(writer) = self.writer.as_mut() else {
             return Typed::Refused(NO_TYPING.to_string());
         };
-        let left = left.min(writer.wall());
-        let look = FieldLook {
-            goal,
-            label: &entry.label,
-            placeholder: &entry.placeholder,
-            near: &entry.near,
-        };
-        let identity = writer.row().and_then(|row| {
-            zerocode_core::type_value::identity(
-                &ValueInput {
-                    look,
-                    now: &entry.now,
-                    epoch: &entry.epoch,
-                    target: &entry.target,
-                },
-                row,
-            )
-        });
-        let remembered = identity
-            .as_deref()
-            .and_then(|identity| held(&self.values).recall(identity));
-        let (value, source) = if let Some(value) = remembered {
-            (value, ValueSource::Reused)
+        let (value, source) = if let Some(value) = self.given.clone() {
+            // The caller's own text (`walk --value`): no writer, and no
+            // memory — the memory below is a model's, so what a caller gave
+            // never goes into it. It stays the caller's until an entry of it
+            // has gone in (below): an entry that was refused entered nothing.
+            (value, ValueSource::Given)
         } else {
-            match writer.write(&look, left) {
-                Ok(written) => {
-                    if let Some(identity) = identity {
-                        held(&self.values).keep(identity, written.value.clone());
+            let left = left.min(writer.wall());
+            let look = FieldLook {
+                goal,
+                label: &entry.label,
+                placeholder: &entry.placeholder,
+                near: &entry.near,
+            };
+            let identity = writer.row().and_then(|row| {
+                zerocode_core::type_value::identity(
+                    &ValueInput {
+                        look,
+                        now: &entry.now,
+                        epoch: &entry.epoch,
+                        target: &entry.target,
+                    },
+                    row,
+                )
+            });
+            let remembered = identity
+                .as_deref()
+                .and_then(|identity| held(&self.values).recall(identity));
+            if let Some(value) = remembered {
+                (value, ValueSource::Reused)
+            } else {
+                match writer.write(&look, left) {
+                    Ok(written) => {
+                        if let Some(identity) = identity {
+                            held(&self.values).keep(identity, written.value.clone());
+                        }
+                        (
+                            written.value,
+                            ValueSource::Written {
+                                model: written.model,
+                                ms: written.ms,
+                                answered: written.answered,
+                            },
+                        )
                     }
-                    (
-                        written.value,
-                        ValueSource::Written {
-                            model: written.model,
-                            ms: written.ms,
-                            answered: written.answered,
-                        },
-                    )
+                    Err(token) => return Typed::Refused(token),
                 }
-                Err(token) => return Typed::Refused(token),
             }
         };
         // The field is pressed by its pinned number first — the pin and the
@@ -1403,6 +1427,11 @@ where
         self.note_background(answer_value(&answer).as_ref());
         if answer.exit_code != 0 {
             return Typed::Refused(TYPE_REFUSED.to_string());
+        }
+        if matches!(source, ValueSource::Given) {
+            // The text is in the field, read back or not: it is entered, and
+            // spent. Any later entry asks the writer, as every entry did.
+            self.given = None;
         }
         if self.background_interrupted
             || (tool == RecipeTool::Computer

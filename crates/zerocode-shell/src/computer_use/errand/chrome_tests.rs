@@ -1440,8 +1440,19 @@ impl ActionJudge for Searching {
 /// The goal walk of 2026-12-19, over `page`: the real world and the real
 /// loop, `judge` for the judgment, 12 steps, `--background`.
 pub(super) fn search_walk(page: &Rc<RefCell<Acme>>, judge: &mut dyn ActionJudge) -> Walked {
+    search_walk_given(page, judge, None).0
+}
+
+/// [`search_walk`] over a walk its caller gave the text to type
+/// (`walk --value`), and how many times the writer — which would have written
+/// [`QUERY`] — was asked.
+pub(super) fn search_walk_given(
+    page: &Rc<RefCell<Acme>>,
+    judge: &mut dyn ActionJudge,
+    given: Option<&str>,
+) -> (Walked, usize) {
     let mut road = acme_road(page);
-    let (pen, _, _) = Pen::writing(QUERY);
+    let (pen, writes, _) = Pen::writing(QUERY);
     let mut world = GoalWorld::new(
         &mut road,
         Aim::App {
@@ -1453,6 +1464,7 @@ pub(super) fn search_walk(page: &Rc<RefCell<Acme>>, judge: &mut dyn ActionJudge)
         0,
     )
     .background(true)
+    .given(given.map(str::to_string))
     .writing(Box::new(pen))
     .remembering(memory());
     let errand = Errand {
@@ -1461,7 +1473,8 @@ pub(super) fn search_walk(page: &Rc<RefCell<Acme>>, judge: &mut dyn ActionJudge)
         flow: None,
         moves_money: false,
     };
-    run(Mode::On, true, &errand, judge, &mut world)
+    let walked = run(Mode::On, true, &errand, judge, &mut world);
+    (walked, writes.get())
 }
 
 /// What a walk did, row by row, for a failure's message.
@@ -1561,9 +1574,59 @@ fn a_walk_that_searches_sends_what_it_typed_with_one_guarded_return() {
     assert_eq!(last["recheck"], true, "{last}");
 }
 
+/// The text a caller gave the walk (`walk --value`, t-197490) is sent as the
+/// written one is: the helper proves the field that holds *it*, and the one
+/// guarded Return carries the digest of that very text — never the writer's,
+/// which was not asked.
+#[test]
+fn a_walk_given_its_text_types_it_and_sends_it_with_one_guarded_return() {
+    const GIVEN: &str = "남성 지갑";
+    let page = Acme::new();
+    let mut judge = Searching::new(&page);
+    let (walked, writes) = search_walk_given(&page, &mut judge, Some(GIVEN));
+    let told = story(&walked, &page.borrow());
+    let page = page.borrow();
+    assert_eq!(writes, 0, "the writer was asked for a given text: {told}");
+    assert_eq!(page.held, GIVEN, "the field holds what was given: {told}");
+    assert_eq!(page.stage, Stage::Results, "{told}");
+    assert_eq!(walked.typed, 1, "{told}");
+    assert_eq!(
+        walked.pressed, 3,
+        "the button, the entry and the Return: {told}"
+    );
+    assert_eq!(page.keys_sent(), 1, "{told}");
+    assert_eq!(page.raw, 0, "no Return went unpinned: {told}");
+    assert_eq!(
+        page.proofs_asked, 1,
+        "the entry asked for its proof: {told}"
+    );
+    let sent = &page.guarded[0];
+    assert_eq!(sent["key"], "Return", "{sent}");
+    assert_eq!(
+        sent["expectedValueSha256"],
+        digest_of(GIVEN),
+        "the Return is held to the field's given text: {sent}"
+    );
+    assert_ne!(sent["expectedValueSha256"], digest_of(QUERY), "{sent}");
+
+    // The entry's row says where the text came from and how long it was.
+    let typed = walked
+        .rows
+        .iter()
+        .find_map(|row| row.get(TYPED))
+        .unwrap_or_else(|| panic!("a row for the entry: {told}"));
+    assert_eq!(typed, &json!({ "source": "given", "chars": 5 }), "{told}");
+    let rows = serde_json::to_string(&walked.rows).expect("rows");
+    assert!(!rows.contains(GIVEN), "a row holds the text: {rows}");
+    let judged = judge.offered.iter().flatten().cloned().collect::<String>();
+    assert!(!judged.contains(GIVEN), "{judged}");
+}
+
 // ---- What follows needs the Return itself (t-197295) ----
 
-use super::{NO_SUBMIT, SUBMIT_MOVED, SUBMIT_REFUSED, SUBMIT_UNVERIFIED, Submitted, Typed, World};
+use super::{
+    NO_SUBMIT, SUBMIT_MOVED, SUBMIT_REFUSED, SUBMIT_UNVERIFIED, Submitted, TYPED, Typed, World,
+};
 
 /// A world over the page, driven step by step as the walk's loop drives it.
 macro_rules! world_over {

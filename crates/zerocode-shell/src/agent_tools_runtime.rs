@@ -5910,6 +5910,7 @@ pub(super) fn run_goal(
         )
         .with_snapshots(snapshots)
         .previewing(options.overlap)
+        .given(zerocode_core::computer_use::walk_value(&command.params).map(str::to_string))
         .writing(Box::new(writer));
     // Whether the caller's own condition already held before the walk's
     // first look (t-10311): a walk that ends on it shows an effect of its own

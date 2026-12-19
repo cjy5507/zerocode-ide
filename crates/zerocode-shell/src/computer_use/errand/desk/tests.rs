@@ -1739,6 +1739,402 @@ fn generated_value_reaches_stdin_and_is_never_in_argv_or_logs() {
     assert!(!format!("{written:?}").contains("London"));
 }
 
+/// A walk given the text it will type (`walk --value`, t-197490) enters
+/// exactly that text and asks the writer for nothing. Its row says where the
+/// text came from and how long it was — never what it was: not in a row, not
+/// in the line the log keeps, not in what the judge is asked, not in what the
+/// writer would have been asked, not in the memory a retry types from.
+#[test]
+fn a_given_value_is_typed_as_given_and_the_writer_is_asked_for_nothing() {
+    let road = Kept::on(a_page_with_a_field("doc-1", "Zur", "#destination"));
+    let mut send = road.road();
+    let (pen, writes, asked) = Pen::writing("London");
+    let values = memory();
+    let mut world = GoalWorld::new(
+        &mut send,
+        Aim::Pane {
+            label: "browser-9".into(),
+        },
+        Seen::default(),
+        Some("Arrived".into()),
+        60_000,
+        0,
+    )
+    .given(Some("Reykjavik".into()))
+    .writing(Box::new(pen))
+    .remembering(Arc::clone(&values));
+    let mut judge = FakeJudge::saying(vec![entry(1)]);
+    let walked = run(Mode::On, true, &goal(1), &mut judge, &mut world);
+    drop(world);
+
+    assert_eq!(writes.get(), 0, "the writer was asked for a given value");
+    assert!(asked.borrow().is_empty(), "{:?}", asked.borrow());
+    assert_eq!(walked.typed, 1);
+    let calls = road.calls.borrow();
+    let verbs: Vec<&str> = calls.iter().map(|(_, argv, _)| argv[0].as_str()).collect();
+    assert_eq!(verbs, ["marks", "click", "type", "find"]);
+    assert_eq!(
+        calls[2].1,
+        [
+            "type",
+            "browser-9",
+            "#destination",
+            TYPE_VALUE_FLAG,
+            "Reykjavik"
+        ],
+        "exactly the given text, down the door's value road"
+    );
+    assert_eq!(
+        calls[2].2,
+        [
+            "type",
+            "browser-9",
+            "#destination",
+            TYPE_VALUE_FLAG,
+            "[9 chars]"
+        ],
+        "the log keeps the flag and hides the text"
+    );
+    for (_, _, logged) in calls.iter() {
+        assert!(
+            !logged.iter().any(|word| word.contains("Reykjavik")),
+            "a logged line holds the text: {logged:?}"
+        );
+    }
+    assert_eq!(
+        walked.rows[0][TYPED],
+        json!({ "source": "given", "chars": 9 }),
+        "where it came from and how long it was, and no model or road: there was none"
+    );
+    let rows = serde_json::to_string(&walked.rows).expect("rows");
+    assert!(!rows.contains("Reykjavik"), "a row holds the text: {rows}");
+    let questions = judge
+        .questions
+        .iter()
+        .map(Value::to_string)
+        .collect::<String>();
+    assert!(!questions.contains("Reykjavik"), "the judge was told it");
+    assert!(
+        !format!("{:?}", *held(&values)).contains("Reykjavik"),
+        "the memory a retry types from is the writer's, not the caller's"
+    );
+}
+
+/// The given text is spent by the entry that took it: a second entry in the
+/// same walk asks the writer, as every entry did before, and what the writer
+/// wrote is what a third types from memory — the given text was never kept.
+#[test]
+fn a_given_value_is_spent_by_its_entry_and_the_next_entry_asks_the_writer() {
+    const GOAL: &str = "Set destination";
+    let road = Kept::on(a_page_with_a_field("doc-1", "", "#destination"));
+    let mut send = road.road();
+    let (pen, writes, _) = Pen::writing("London");
+    let values = memory();
+    let mut world = GoalWorld::new(
+        &mut send,
+        Aim::Pane {
+            label: "browser-9".into(),
+        },
+        Seen::default(),
+        None,
+        60_000,
+        0,
+    )
+    .given(Some("Reykjavik".into()))
+    .writing(Box::new(pen))
+    .remembering(Arc::clone(&values));
+    world.look().expect("a look");
+
+    assert_eq!(
+        world.type_into(1, GOAL),
+        Typed::Entered {
+            source: ValueSource::Given,
+            chars: 9
+        }
+    );
+    assert_eq!(writes.get(), 0, "the first entry is the caller's text");
+    assert!(
+        matches!(
+            world.type_into(1, GOAL),
+            Typed::Entered {
+                source: ValueSource::Written { .. },
+                chars: 6
+            }
+        ),
+        "the second entry is written"
+    );
+    assert_eq!(writes.get(), 1, "and the writer was asked for it");
+    assert_eq!(
+        world.type_into(1, GOAL),
+        Typed::Entered {
+            source: ValueSource::Reused,
+            chars: 6
+        },
+        "the third types what the writer wrote"
+    );
+    assert_eq!(writes.get(), 1);
+    drop(world);
+
+    let typed: Vec<String> = road
+        .calls
+        .borrow()
+        .iter()
+        .filter(|(_, argv, _)| argv[0] == "type")
+        .map(|(_, argv, _)| argv[4].clone())
+        .collect();
+    assert_eq!(typed, ["Reykjavik", "London", "London"]);
+    let memory = format!("{:?}", *held(&values));
+    assert!(
+        memory.contains("London") && !memory.contains("Reykjavik"),
+        "{memory}"
+    );
+}
+
+/// An entry that was refused entered nothing, so the caller's text is still
+/// the next entry's: a press that did not land, or a door that did not take
+/// the text, never hands the caller's words over to a model's.
+#[test]
+fn a_refused_entry_leaves_the_given_value_for_the_next_one() {
+    const GOAL: &str = "Set destination";
+    for (refusing, why) in [("click", PRESS_REFUSED), ("type", TYPE_REFUSED)] {
+        let page = a_page_with_a_field("doc-1", "", "#destination");
+        let typed = RefCell::new(Vec::<String>::new());
+        let refused_once = std::cell::Cell::new(false);
+        let mut send = |_: RecipeTool, argv: &[String], _: &[String]| {
+            let verb = argv[0].as_str();
+            if verb == "type" {
+                typed.borrow_mut().push(argv[4].clone());
+            }
+            if verb == refusing && !refused_once.replace(true) {
+                return refused();
+            }
+            match verb {
+                "marks" => ok(&page),
+                "click" | "type" => ok("{}"),
+                "find" => ok(r#"{"count":0}"#),
+                _ => refused(),
+            }
+        };
+        let (pen, writes, _) = Pen::writing("London");
+        let mut world = GoalWorld::new(
+            &mut send,
+            Aim::Pane {
+                label: "browser-9".into(),
+            },
+            Seen::default(),
+            None,
+            60_000,
+            0,
+        )
+        .given(Some("Reykjavik".into()))
+        .writing(Box::new(pen))
+        .remembering(memory());
+        world.look().expect("a look");
+
+        assert_eq!(
+            world.type_into(1, GOAL),
+            Typed::Refused(why.to_string()),
+            "{refusing} refused"
+        );
+        assert_eq!(
+            writes.get(),
+            0,
+            "{refusing}: a refused entry asked the writer"
+        );
+        assert_eq!(
+            world.type_into(1, GOAL),
+            Typed::Entered {
+                source: ValueSource::Given,
+                chars: 9
+            },
+            "{refusing}: the caller's text is the next entry's"
+        );
+        assert_eq!(writes.get(), 0, "{refusing}");
+        assert!(
+            matches!(
+                world.type_into(1, GOAL),
+                Typed::Entered {
+                    source: ValueSource::Written { .. },
+                    chars: 6
+                }
+            ),
+            "{refusing}: and the entry after that is written"
+        );
+        assert_eq!(writes.get(), 1, "{refusing}");
+        drop(world);
+        let said = typed.borrow();
+        let want: &[&str] = if refusing == "type" {
+            &["Reykjavik", "Reykjavik", "London"]
+        } else {
+            &["Reykjavik", "London"]
+        };
+        assert_eq!(*said, want, "{refusing}: what was typed, in order");
+    }
+}
+
+/// A walk is given a value to type, not told to type: what the walk's own
+/// judgment chose is what is done, and a value nobody chose to enter stays
+/// where it is. And the person's switch for typing — a writer set up — is not
+/// one a caller's text turns on.
+#[test]
+fn a_given_value_never_makes_a_walk_type() {
+    struct Off;
+    impl ValueWriter for Off {
+        fn row(&self) -> Option<&'static zerocode_core::type_value::ValueRow> {
+            None
+        }
+        fn ready(&self) -> bool {
+            false
+        }
+        fn write(&mut self, _: &FieldLook<'_>, _: Duration) -> Result<Written, String> {
+            panic!("a writer nobody set up was asked");
+        }
+    }
+    let the_page = a_page_with_a_field("doc-1", "", "#destination");
+    let aim = || Aim::Pane {
+        label: "browser-9".into(),
+    };
+
+    // The judgment pressed a button, gave up, or said it was done: nothing
+    // was entered, nothing was asked of the writer, and the value is still
+    // the caller's, waiting for the entry that the judgment may yet choose.
+    let ended = |chosen: Chosen| {
+        Judged::Chose(
+            ActionChoice {
+                chosen,
+                probabilities: std::collections::BTreeMap::new(),
+                confidence: 0.9,
+                guard: None,
+            }
+            .into(),
+        )
+    };
+    for (name, answer) in [
+        ("click", pick(2)),
+        ("give_up", ended(Chosen::GiveUp)),
+        ("done", ended(Chosen::Done)),
+    ] {
+        let road = Kept::on(the_page.clone());
+        let mut send = road.road();
+        let (pen, writes, _) = Pen::writing("London");
+        let mut world = GoalWorld::new(&mut send, aim(), Seen::default(), None, 60_000, 0)
+            .given(Some("Reykjavik".into()))
+            .writing(Box::new(pen))
+            .remembering(memory());
+        let mut judge = FakeJudge::saying(vec![answer]);
+        let walked = run(Mode::On, true, &goal(1), &mut judge, &mut world);
+        assert_eq!((walked.typed, writes.get()), (0, 0), "{name} typed");
+        assert!(
+            !road.verbs().iter().any(|verb| verb == "type"),
+            "{name}: {:?}",
+            road.verbs()
+        );
+        world.look().expect("a look");
+        assert_eq!(
+            world.type_into(1, "Set destination"),
+            Typed::Entered {
+                source: ValueSource::Given,
+                chars: 9
+            },
+            "{name} spent a value nobody entered"
+        );
+    }
+
+    // No writer, or one the person never set up: the look offers no entry,
+    // and an entry asked for anyway is refused with the value left unspent.
+    let road = Kept::on(the_page);
+    let mut send = road.road();
+    let mut bare = GoalWorld::new(&mut send, aim(), Seen::default(), None, 60_000, 0)
+        .given(Some("Reykjavik".into()));
+    bare.look().expect("a look");
+    assert!(!bare.types(), "a given value offers no entry by itself");
+    assert_eq!(
+        bare.type_into(1, "Set destination"),
+        Typed::Refused(NO_TYPING.to_string())
+    );
+    drop(bare);
+    let mut send = road.road();
+    let mut off = GoalWorld::new(&mut send, aim(), Seen::default(), None, 60_000, 0)
+        .given(Some("Reykjavik".into()))
+        .writing(Box::new(Off));
+    off.look().expect("a look");
+    assert!(!off.types(), "a writer nobody set up stays off");
+    assert!(
+        !road.verbs().iter().any(|verb| verb == "type"),
+        "{:?}",
+        road.verbs()
+    );
+}
+
+/// A given value on the desktop goes in as a written one does: pinned to the
+/// mark and the look the walk read, down the set-value road, its log line
+/// keeping only the count — and asking the helper, as every desktop entry does,
+/// for the proof a Return to that very field is held to.
+#[test]
+fn a_given_value_on_the_desktop_is_one_pinned_write_that_asks_for_the_returns_proof() {
+    let calls = RefCell::new(Vec::<Call>::new());
+    let proofs = std::cell::Cell::new(0);
+    let mut send = |tool, argv: &[String], logged: &[String]| {
+        calls
+            .borrow_mut()
+            .push((tool, argv.to_vec(), logged.to_vec()));
+        match argv[0].as_str() {
+            "observe" => ok(&desktop_form_answer().to_string()),
+            "set-value" => {
+                let mut params = json!({});
+                crate::computer_use::guarded_submit::apply_outbound("setValue", &mut params);
+                if params["requestGuardedKeyProof"] == true {
+                    proofs.set(proofs.get() + 1);
+                }
+                ok(r#"{"action":{"verification":{"state":"verified"}}}"#)
+            }
+            _ => refused(),
+        }
+    };
+    let (pen, writes, _) = Pen::writing("never written");
+    let mut world = GoalWorld::new(
+        &mut send,
+        Aim::App {
+            name: "Editor".into(),
+        },
+        Seen::default(),
+        None,
+        60_000,
+        0,
+    )
+    .given(Some("a given query".into()))
+    .writing(Box::new(pen))
+    .remembering(memory());
+    world.look().unwrap();
+    assert!(
+        matches!(
+            world.type_into(1, "Search for it"),
+            Typed::Entered {
+                source: ValueSource::Given,
+                chars: 13
+            }
+        ),
+        "a given value is entered like a written one"
+    );
+    assert_eq!(writes.get(), 0);
+    assert_eq!(
+        proofs.get(),
+        1,
+        "the entry asked the helper for the field's proof, given or written"
+    );
+    let calls = calls.borrow();
+    let command = zerocode_core::computer_use::parse_command(&calls[1].1).unwrap();
+    assert_eq!(command.params["mark"], 1);
+    assert_eq!(command.params["look"], "field-look");
+    assert_eq!(command.params["value"], "a given query");
+    assert!(!calls[1].2.join(" ").contains("a given query"));
+    assert!(
+        calls[1].2.contains(&"[13 chars]".to_string()),
+        "{:?}",
+        calls[1].2
+    );
+}
+
 /// The value seat's road is opened once a walk's look has read a field — on
 /// that first look, while the judgment is still to be asked — and only then:
 /// a look of numbers alone, a world that cannot type and a second look warm

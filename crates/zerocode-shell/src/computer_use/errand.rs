@@ -706,6 +706,10 @@ pub enum ValueSource {
     /// model asked. Kept apart from a written one in every row, so a reused
     /// value is never counted as a sample of a model's speed or accuracy.
     Reused,
+    /// The caller's own text (`walk --value`, t-197490) — nothing asked of
+    /// any model. Kept apart in every row for the same reason, and its row
+    /// names no model and no road: there was none.
+    Given,
 }
 
 impl ValueSource {
@@ -715,6 +719,7 @@ impl ValueSource {
         match self {
             Self::Written { .. } => "written",
             Self::Reused => "reused",
+            Self::Given => "given",
         }
     }
 }

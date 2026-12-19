@@ -2470,6 +2470,24 @@ pub fn walk_rescues(params: &Value) -> bool {
 pub const WALK_REPLAY_FLAG: &str = "replay";
 pub const WALK_REPLAY_PARAM: &str = "replay";
 
+/// `walk --value <text>`: the text the caller already knows the walk will
+/// type (t-197490). A goal walk asks the value seat to write a field's text
+/// whenever it enters one; a caller that composed the call usually holds that
+/// text already, and this is how it says so. The walk's first entry types
+/// exactly it, with no writer asked; the judgment still chooses whether and
+/// where to type, and every later entry is written as ever. The name is the
+/// value seat's own (`set-value --value`, `ValueWriter`) — `--text` is the
+/// screen's text elsewhere (`wait-for --text`, `click --text`), and the logs
+/// keep that one.
+pub const WALK_VALUE_FLAG: &str = "value";
+pub const WALK_VALUE_PARAM: &str = "value";
+
+/// The text a walk was asked to type, when its caller gave it.
+#[must_use]
+pub fn walk_value(params: &Value) -> Option<&str> {
+    params.get(WALK_VALUE_PARAM).and_then(Value::as_str)
+}
+
 /// The run a walk was asked in: repeated when it said `--replay`.
 #[must_use]
 pub fn walk_run(params: &Value) -> crate::jev::Run {
@@ -5166,6 +5184,7 @@ pub(crate) fn allowed(method: ComputerMethod) -> &'static [&'static str] {
             WALK_OVERLAP_FLAG,
             WALK_RESCUE_FLAG,
             WALK_REPLAY_FLAG,
+            WALK_VALUE_FLAG,
         ],
         ComputerMethod::Compare => &[
             "json", "baseline", "against", "region", "display", "max-diff",
@@ -5655,6 +5674,20 @@ fn validate(
                 .is_some_and(|until| until.trim().is_empty())
             {
                 return Err("--until is the text that is on screen when it worked".into());
+            }
+            if let Some(value) = params.get(WALK_VALUE_PARAM).and_then(Value::as_str) {
+                if value.is_empty() {
+                    return Err("--value is the text to type: it may not be empty".into());
+                }
+                // A line break is a Return, and a Return is the walk's own
+                // move to make once it has typed — never part of a value.
+                if value.contains(['\n', '\r']) {
+                    return Err("--value is one line: a line break would send what is typed".into());
+                }
+                let cap = crate::type_value::asked().value_char_cap;
+                if value.chars().count() > cap {
+                    return Err(format!("--value is at most {cap} characters"));
+                }
             }
         }
         ComputerMethod::ReflexStart | ComputerMethod::ReflexAuto => {
@@ -6282,7 +6315,10 @@ pub fn usage() -> String {
         "       A job whose Flow document is changed afterwards waits for the person again. The window cannot tell a job",
         "       somebody wrote straight into its saved file from one it was asked for)",
         "  zerocode-computer recipe-run --name <name> [--params '{\"name\":\"value\"}'] [--tab <browser-label>] [--start N] [--end N] [--confirm <txn>] [--repeat [--until <HH:MM|N>]] [--arena <evidence dir>] [--rescue] [--json]",
-        "  zerocode-computer walk --goal <what to reach> (--app <app> | --pane <browser pane> | --platform <ios|android> --device <id>) [--until <text on screen when it worked>] [--steps N] [--overlap] [--rescue] [--replay] [--json]",
+        "  zerocode-computer walk --goal <what to reach> (--app <app> | --pane <browser pane> | --platform <ios|android> --device <id>) [--until <text on screen when it worked>] [--steps N] [--value <text to type>] [--overlap] [--rescue] [--replay] [--json]",
+        "      (--value: pass it when you already know the text the walk will type — one line, never empty; the walk's first entry types exactly it",
+        "       and writes nothing itself, and it still types only where its own look chose a field — it never makes the walk type;",
+        "       a later entry in the same walk is written as ever. The window logs it as a count of characters, never the text)",
         "      (--replay: still accepted; it changes nothing now)",
         "      (walks the steps in one call, filling {{name}} from --params; stops at the person's turn or last step,",
         "       a step naming the saved screen's element or window, a check the screen fails, or an act that changed",
@@ -11557,6 +11593,88 @@ mod tests {
         assert!(
             parse_command(&argv(&["click", "--x", "1", "--y", "2", "--replay"])).is_err(),
             "no other verb takes it"
+        );
+    }
+
+    /// `--value` (t-197490) is the text a walk's caller already knows it will
+    /// type: one line the walk reads whole, never empty, never holding a line
+    /// break (which would send what is typed), never longer than the value
+    /// seat's own cap — each refused before anything is looked at — and the
+    /// manual shows it. It names no text in its refusals.
+    #[test]
+    fn a_walk_may_be_given_the_text_it_types_and_only_one_line_of_it() {
+        let argv = |words: &[&str]| words.iter().map(|w| (*w).to_string()).collect::<Vec<_>>();
+        let walk = |extra: &[&str]| {
+            let mut words = vec!["walk", "--goal", "Search the shop", "--pane", "b"];
+            words.extend_from_slice(extra);
+            parse_command(&argv(&words))
+        };
+        let plain = walk(&[]).expect("a walk");
+        assert_eq!(walk_value(&plain.params), None, "none unless given");
+        assert!(plain.params.get(WALK_VALUE_PARAM).is_none());
+
+        let given = walk(&["--value", "여성 반지갑"]).expect("a walk given its text");
+        assert_eq!(walk_value(&given.params), Some("여성 반지갑"));
+        let spelled = walk(&["--value=여성 반지갑"]).expect("the same, `=` spelled");
+        assert_eq!(walk_value(&spelled.params), Some("여성 반지갑"));
+        // The text is the caller's, whole: not trimmed, not unquoted.
+        let padded = walk(&["--value", " \"a b\" "]).expect("a walk with its text");
+        assert_eq!(walk_value(&padded.params), Some(" \"a b\" "));
+        assert_eq!(given.method, ComputerMethod::Walk);
+
+        // Exactly the cap in characters is a value, though it is more bytes;
+        // one more is not.
+        let cap = crate::type_value::asked().value_char_cap;
+        let most = "가".repeat(cap);
+        assert!(most.len() > cap, "characters, not bytes");
+        assert!(walk(&["--value", &most]).is_ok(), "{cap} characters");
+        let over = walk(&["--value", &"가".repeat(cap + 1)]).expect_err("over the cap");
+        assert!(
+            over.contains(&format!("at most {cap} characters")),
+            "{over}"
+        );
+
+        for (value, why) in [
+            ("", "empty"),
+            ("a\nb", "a line feed"),
+            ("a\rb", "a carriage return"),
+            ("a\r\nb", "a Windows line end"),
+            ("secret text\n", "a trailing line feed"),
+            ("\n", "only a line feed"),
+        ] {
+            let refused = walk(&["--value", value]).expect_err(why);
+            assert!(refused.starts_with("--value"), "{why}: {refused}");
+            assert!(
+                !refused.contains("secret"),
+                "{why}: a refusal names no text: {refused}"
+            );
+        }
+        assert!(
+            walk(&["--value", "a\nb"])
+                .unwrap_err()
+                .contains("line break"),
+            "the reason a line break is refused is the one a caller can act on"
+        );
+        assert!(walk(&["--value"]).is_err(), "a flag with nothing after it");
+
+        // Other verbs keep their own `--value` as it was: a table cell holds
+        // as many lines as it likes.
+        let cell = parse_command(&argv(&[
+            "set-value",
+            "--app",
+            "Notes",
+            "--element-index",
+            "3",
+            "--value",
+            "line one\nline two",
+        ]))
+        .expect("set-value is unchanged");
+        assert_eq!(cell.params["value"], "line one\nline two");
+        // And a walk's `--text` is still not a thing: the name is the seat's.
+        assert!(walk(&["--text", "x"]).is_err());
+        assert!(
+            usage().contains("[--value <text to type>]"),
+            "the manual shows it"
         );
     }
 
