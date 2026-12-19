@@ -1001,7 +1001,34 @@ fn deleting_a_profile_takes_its_staging_and_default_with_it() {
     )
     .expect("carried");
 
-    remove_browser_profile(dir.path(), &a).expect("remove");
+    // The engines' jars: a's on both, b's and the default's beside them.
+    let jars = [
+        chromium_profile_dir(dir.path(), &a),
+        webview2_profile_dir(dir.path(), &a),
+    ];
+    for jar in &jars {
+        std::fs::create_dir_all(jar.join("Network")).expect("jar");
+        std::fs::write(jar.join("Network").join("Cookies"), "sid=1").expect("cookies");
+    }
+    let kept = [
+        chromium_profile_dir(dir.path(), &b),
+        chromium_profile_dir(dir.path(), "Default"),
+    ];
+    for jar in &kept {
+        std::fs::create_dir_all(jar).expect("kept jar");
+    }
+
+    // A tab still wearing the profile holds its jar: nothing moves.
+    assert!(remove_browser_profile(dir.path(), &a, 1).is_err());
+    assert_eq!(load_browser_profiles(dir.path()).len(), 2, "a refused delete still forgot the profile");
+    assert!(jars.iter().all(|jar| jar.exists()), "a refused delete still touched a jar");
+
+    remove_browser_profile(dir.path(), &a, 0).expect("remove");
+    assert!(
+        jars.iter().all(|jar| !jar.exists()),
+        "the profile's cookie jar outlived it: the window had promised to delete it"
+    );
+    assert!(kept.iter().all(|jar| jar.exists()), "another profile's or the default's jar went with it");
     assert!(
         !browser_profile_data::bookmarks_file(dir.path(), &a).exists()
             && !browser_profile_data::address_book_file(dir.path(), &a).exists()
@@ -1030,8 +1057,8 @@ fn deleting_a_profile_takes_its_staging_and_default_with_it() {
     );
 
     // 없는 것을 지우면 거절, 모양이 아닌 것도 거절.
-    assert!(remove_browser_profile(dir.path(), &a).is_err());
-    assert!(remove_browser_profile(dir.path(), "nope").is_err());
+    assert!(remove_browser_profile(dir.path(), &a, 0).is_err());
+    assert!(remove_browser_profile(dir.path(), "nope", 0).is_err());
 }
 
 /// A checkout somebody else made is visible without asking git.
