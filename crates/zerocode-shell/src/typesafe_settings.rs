@@ -908,16 +908,22 @@ pub struct BuiltinDecisionEditor {
     pub question_max: usize,
     pub legacy_question_max: usize,
     pub criteria_max: usize,
+    /// Wording the editor fills into empty fields only when the person asks.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub suggested: Option<zerocode_core::jev::builtin::Suggestion>,
 }
 
 pub fn builtin_decision_editor(
     path: &Path,
     id: &str,
     mut questions: Vec<zerocode_core::jev::builtin::QuestionDefinition>,
+    suggested: Option<zerocode_core::jev::builtin::Suggestion>,
 ) -> Result<BuiltinDecisionEditor, String> {
     use zerocode_core::jev::builtin;
     let row = builtin::seat(id).ok_or("builtin_decision_missing")?;
     let document = Value::Object(crate::api_routers::read_zo_settings_root(path)?);
+    // Wording from an older or mismatched companion is offered nowhere.
+    let suggested = suggested.filter(|words| words.fits(id, &questions));
     for field in &mut questions {
         field.clear_wording();
     }
@@ -934,7 +940,28 @@ pub fn builtin_decision_editor(
         question_max: builtin::QUESTION_MAX,
         legacy_question_max: builtin::LEGACY_QUESTION_MAX,
         criteria_max: builtin::CRITERIA_MAX,
+        suggested,
     })
+}
+
+/// What a companion's `zo jev definition <id> --json` printed: the event's
+/// fields, and its recommended wording when it is new enough to send any.
+#[must_use]
+pub fn companion_definition(
+    id: &str,
+    body: &Value,
+) -> Option<(
+    Vec<zerocode_core::jev::builtin::QuestionDefinition>,
+    Option<zerocode_core::jev::builtin::Suggestion>,
+)> {
+    if body.get("id").and_then(Value::as_str) != Some(id) {
+        return None;
+    }
+    let questions = serde_json::from_value(body.get("questions")?.clone()).ok()?;
+    let suggested = body
+        .get("suggested")
+        .and_then(|words| serde_json::from_value(words.clone()).ok());
+    Some((questions, suggested))
 }
 
 /// One settings lock covers the stale-editor check and the whole edit.

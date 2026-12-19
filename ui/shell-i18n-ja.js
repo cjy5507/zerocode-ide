@@ -223,6 +223,12 @@ registerI18nCatalog("ja", {
 
     "jev.question.common": "共通の判断指示",
     "jev.question.legacyAbout": "以前保存した共通の質問・基準は保持されます。個別に編集した質問の設定が優先されます。",
+    "jev.question.commonPreview": "実行時、イベントが作る各設問にこの質問と基準を適用します。選択肢と回答形式はそのときイベントが決め、ここでは固定しません。",
+    "jev.suggest.about": "推奨基準は、このイベントがモデルに送る英語の原文をイベントに合わせて整えた下書きです。空の欄だけを埋め、入力済みの内容はそのまま残します。保存する前に自由に書き換えてください。",
+    "jev.suggest.fill": "推奨基準を入力",
+    "jev.suggest.filled": "空の欄 {{count}} 個に推奨基準を入れました。英語の下書きなので、保存する前に確認して書き換えてください。",
+    "jev.suggest.nothing": "空の欄がないため、何も変更していません。",
+    "jev.suggest.purpose": "このイベントが判断すること: {{summary}}",
     "jev.question.noul": "はい/いいえ · Noul",
     "jev.question.choice": "1つ選ぶ · Choice",
     "jev.question.score": "段階スコア · Score",

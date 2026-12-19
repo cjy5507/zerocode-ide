@@ -223,6 +223,12 @@ registerI18nCatalog("en", {
 
     "jev.question.common": "Shared judgment instructions",
     "jev.question.legacyAbout": "Previously saved shared questions and criteria are kept. An edited individual question takes precedence.",
+    "jev.question.commonPreview": "At run time this question and these criteria apply to each question the event builds. The event sets the options and answer type then; they are not fixed here.",
+    "jev.suggest.about": "The recommended criteria are an English draft: the wording this event sends to the model, adapted to this event. Only empty fields are filled; what you wrote stays as it is. Edit it freely before saving.",
+    "jev.suggest.fill": "Fill recommended criteria",
+    "jev.suggest.filled": "Filled {{count}} empty fields with the recommended criteria. They are an English draft; review and edit them before saving.",
+    "jev.suggest.nothing": "No field was empty, so nothing changed.",
+    "jev.suggest.purpose": "What this event judges: {{summary}}",
     "jev.question.noul": "Yes/No · Noul",
     "jev.question.choice": "Pick one · Choice",
     "jev.question.score": "Ordered score · Score",

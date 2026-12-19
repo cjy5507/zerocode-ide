@@ -165,7 +165,7 @@ pub(crate) fn update_builtin_decision(
         let input = draft
             .as_ref()
             .ok_or_else(|| RouterRefusal::from("builtin_decision_draft".to_string()))?;
-        builtin::validate_registration(&id, input, &load_builtin_questions(&id)?)
+        builtin::validate_registration(&id, input, &load_builtin_definition(&id)?.0)
             .map_err(|error| RouterRefusal::from(error.to_string()))?;
     }
     typesafe_settings::update_builtin_decision(&settings_path()?, &id, &action, &expected, draft)?;
@@ -176,17 +176,25 @@ pub(crate) fn update_builtin_decision(
 pub(crate) fn builtin_decision_definition(
     id: String,
 ) -> Result<typesafe_settings::BuiltinDecisionEditor, RouterRefusal> {
-    typesafe_settings::builtin_decision_editor(&settings_path()?, &id, load_builtin_questions(&id)?)
+    let (questions, suggested) = load_builtin_definition(&id)?;
+    typesafe_settings::builtin_decision_editor(&settings_path()?, &id, questions, suggested)
         .map_err(RouterRefusal::from)
 }
 
-fn load_builtin_questions(
+fn load_builtin_definition(
     id: &str,
-) -> Result<Vec<zerocode_core::jev::builtin::QuestionDefinition>, RouterRefusal> {
+) -> Result<
+    (
+        Vec<zerocode_core::jev::builtin::QuestionDefinition>,
+        Option<zerocode_core::jev::builtin::Suggestion>,
+    ),
+    RouterRefusal,
+> {
     use zerocode_core::jev::builtin;
     builtin::seat(id).ok_or_else(|| RouterRefusal::from("builtin_decision_missing".to_string()))?;
     if let Some(questions) = builtin::default_questions(id) {
-        return Ok(questions);
+        let suggested = builtin::Suggestion::of(id, &questions);
+        return Ok((questions, suggested));
     }
     let unavailable = || RouterRefusal::from("builtin_decision_definition_unavailable".to_string());
     let home = dirs::home_dir().ok_or_else(unavailable)?;
@@ -197,12 +205,11 @@ fn load_builtin_questions(
         .map_err(|_| unavailable())?;
     let body: serde_json::Value =
         serde_json::from_slice(&output.stdout).map_err(|_| unavailable())?;
-    if !output.status.success() || body.get("id").and_then(serde_json::Value::as_str) != Some(id) {
+    if !output.status.success() {
         return Err(unavailable());
     }
     // An older companion's fingerprint is not a question definition.
-    serde_json::from_value(body.get("questions").cloned().ok_or_else(unavailable)?)
-        .map_err(|_| unavailable())
+    typesafe_settings::companion_definition(id, &body).ok_or_else(unavailable)
 }
 
 /// Move the routing classifier — the gate in front of the routing seat. Its

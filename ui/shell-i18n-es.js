@@ -223,6 +223,12 @@ registerI18nCatalog("es", {
 
     "jev.question.common": "Instrucciones de evaluación comunes",
     "jev.question.legacyAbout": "Se conservan las preguntas y los criterios comunes guardados. La edición de una pregunta individual tiene prioridad.",
+    "jev.question.commonPreview": "Al ejecutarse, esta pregunta y estos criterios se aplican a cada pregunta que crea el evento. El evento fija entonces las opciones y el tipo de respuesta; aquí no se fijan.",
+    "jev.suggest.about": "Los criterios recomendados son un borrador en inglés: el texto que este evento envía al modelo, adaptado a este evento. Solo se rellenan los campos vacíos; lo que escribiste se mantiene. Edítalo con libertad antes de guardar.",
+    "jev.suggest.fill": "Rellenar criterios recomendados",
+    "jev.suggest.filled": "Se rellenaron {{count}} campos vacíos con los criterios recomendados. Son un borrador en inglés; revísalos y edítalos antes de guardar.",
+    "jev.suggest.nothing": "No había campos vacíos, así que no se cambió nada.",
+    "jev.suggest.purpose": "Qué juzga este evento: {{summary}}",
     "jev.question.noul": "Sí/No · Noul",
     "jev.question.choice": "Elegir uno · Choice",
     "jev.question.score": "Puntuación por niveles · Score",

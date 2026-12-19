@@ -223,6 +223,12 @@ registerI18nCatalog("zh", {
 
     "jev.question.common": "通用判断指令",
     "jev.question.legacyAbout": "保留以前保存的通用问题与标准。单独编辑的问题设置优先。",
+    "jev.question.commonPreview": "运行时，此问题和标准会应用于事件生成的每个问题。选项和回答形式由事件在当时决定，这里不固定。",
+    "jev.suggest.about": "推荐标准是一份英文草稿：此事件发送给模型的原文，并按此事件做了调整。只填写空白栏，你写的内容保持不变。保存前可以随意修改。",
+    "jev.suggest.fill": "填入推荐标准",
+    "jev.suggest.filled": "已用推荐标准填写 {{count}} 个空白栏。这是英文草稿，保存前请检查并修改。",
+    "jev.suggest.nothing": "没有空白栏，因此未作任何更改。",
+    "jev.suggest.purpose": "此事件判断的内容：{{summary}}",
     "jev.question.noul": "是/否 · Noul",
     "jev.question.choice": "单选 · Choice",
     "jev.question.score": "分级评分 · Score",

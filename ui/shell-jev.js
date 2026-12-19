@@ -4967,8 +4967,10 @@ function paintJevInputPreview(form) {
   body.replaceChildren(...questions.map(question => {
     const entries = question.criteria.map(([key, value]) => jevNode("li", "", jevNode("strong", "", document.createTextNode(key)),
       jevNode("p", "jev-custom-about-line", document.createTextNode(words(value) ?? ""))));
-    const group = jevNode("section", "jev-input-preview-question", jevNode("h3", "", document.createTextNode(jevQuestionType(question.type))),
+    const heading = question.type === "common" ? t("jev.question.common", "공통 판단 지침") : jevQuestionType(question.type);
+    const group = jevNode("section", "jev-input-preview-question", jevNode("h3", "", document.createTextNode(heading)),
       jevNode("p", "", document.createTextNode(words(question.instructions) ?? "")), jevNode("ol", "", ...entries));
+    if (question.type === "common") group.querySelector("h3").after(jevText("jev.question.commonPreview", "실행 때 이벤트가 만든 문항마다 이 질문과 기준을 적용합니다. 보기와 답 형식은 그때 이벤트가 정하며 여기서 고정하지 않습니다.", "p", "jev-custom-about-line"));
     group.dataset.previewType = question.type;
     return group;
   }));
@@ -4999,7 +5001,12 @@ function jevQuestionValue(label, value, cap) {
   error.hidden = true; error.setAttribute("aria-live", "polite");
   const node = jevNode("div", "jev-custom-field jev-question-value",
     jevNode("label", "jev-custom-label", document.createTextNode(label), area), format, error);
-  return { node, area, format, read() {
+  return { node, area, format, fill(value) {
+    // The format menu converts from what it last showed; a filled value moves both together.
+    format.value = typeof value === "string" ? "text" : "json";
+    previous = format.value;
+    area.value = typeof value === "string" ? value : JSON.stringify(value, null, 2);
+  }, read() {
     let value = area.value;
     try {
       if (format.value === "json") value = JSON.parse(value);
@@ -5065,6 +5072,10 @@ function buildJevBuiltinQuestions() {
       if (!instructions.valid || criteria.some(([, field]) => !field.valid)) return null;
       questions.push({ type: row.question.type, instructions: instructions.value, criteria: criteria.map(([key, field]) => [key, field.value]) });
     }
+    const [commonQuestion, commonCriteria] = ["question", "criteria"].map(name => el(`jev-builtin-${name}`).value.trim());
+    if (definition.dynamic || commonQuestion || commonCriteria) {
+      questions.push({ type: "common", instructions: commonQuestion, criteria: [[t("jev.builtin.criteria", "판단 기준"), commonCriteria]] });
+    }
     return questions;
   });
   legacy.after(preview);
@@ -5084,6 +5095,44 @@ function jevBuiltinQuestionDraft() {
     questions[original.id] = { type: original.type, instructions: instructions.value, criteria, ...(original.contextual ? { contextual: true } : {}) };
   }
   return questions;
+}
+
+/* Recommended wording goes only into fields left blank. It saves nothing, and
+ * the person's own words, invalid JSON included, stay exactly as typed. */
+function fillJevBuiltinSuggestion() {
+  const editor = jevBuiltinEditor;
+  const suggested = editor?.definition?.suggested;
+  if (!suggested || editor.busy || editor.unmatched) return;
+  const blank = (control) => !control.value.trim();
+  // An empty field switched to JSON shows `""`; any other JSON, valid or not, is the person's.
+  const blankValue = (field) => {
+    if (blank(field.area)) return true;
+    try { return field.format.value === "json" && JSON.parse(field.area.value) === ""; } catch { return false; }
+  };
+  let filled = 0;
+  const name = el("jev-builtin-name");
+  if (blank(name)) { name.value = editor.defaultName; filled += 1; }
+  for (const row of editor.fields ?? []) {
+    const words = (suggested.questions ?? []).find((question) => question.id === row.question.id);
+    if (!words) continue;
+    for (const [field, value] of [[row.instructions, words.instructions], ...row.criteria.map((field) => [field, words.criteria?.[field.key]])]) {
+      if (value === undefined || value === null || !blankValue(field)) continue;
+      field.fill(value);
+      filled += 1;
+    }
+  }
+  for (const [id, value] of [["question", suggested.question], ["criteria", suggested.criteria]]) {
+    const area = el(`jev-builtin-${id}`);
+    if (typeof value !== "string" || !blank(area)) continue;
+    area.value = value;
+    filled += 1;
+  }
+  if (filled) el("jev-builtin-form").dispatchEvent(new Event("input", { bubbles: true }));
+  const status = el("jev-builtin-status");
+  status.classList.remove("is-error");
+  status.textContent = filled
+    ? t("jev.suggest.filled", "빈 칸 {{count}}개를 권장 기준으로 채웠습니다. 영어 초안이니 저장하기 전에 확인하고 고쳐 쓰세요.", { count: filled })
+    : t("jev.suggest.nothing", "비어 있는 칸이 없어 아무것도 바꾸지 않았습니다.");
 }
 
 function jevBuiltinRaw() {
@@ -5137,6 +5186,7 @@ function paintJevBuiltinEditor() {
     el(`jev-builtin-${id}`).disabled = !ready || editor.busy;
   }
   for (const control of el("jev-builtin-questions").querySelectorAll("textarea, select")) control.disabled = !ready || editor.busy;
+  el("jev-builtin-suggest-fill").disabled = !ready || editor.busy || editor.unmatched;
   el("jev-builtin-form").setAttribute("aria-busy", String(!ready || editor.busy));
   el("jev-builtin-save").disabled = !ready || !draft || editor.unmatched || editor.busy || JSON.stringify(jevBuiltinRaw()) === editor.opened;
   el("jev-builtin-close").disabled = editor.busy;
@@ -5156,6 +5206,7 @@ async function openJevBuiltinEditor(id, opener, creating = false) {
   el("jev-builtin-mode").replaceChildren();
   el("jev-builtin-questions").replaceChildren();
   el("jev-builtin-legacy").hidden = true;
+  el("jev-builtin-suggest").hidden = true;
   el("jev-builtin-help").textContent = t("jev.builtin.loading", "이벤트 형식과 저장한 판단을 읽는 중…");
   el("jev-builtin-status").textContent = "";
   el("jev-builtin-status").classList.remove("is-error");
@@ -5201,6 +5252,12 @@ async function openJevBuiltinEditor(id, opener, creating = false) {
     el("jev-builtin-help").textContent = definition.dynamic
       ? t("jev.builtin.dynamic", "이벤트에서 받은 내용을 평가할 공통 질문을 입력하세요.")
       : t("jev.question.help", "이름, 질문, 각 답변의 기준을 입력하세요. 저장하면 먼저 기록만 합니다.");
+    // The wording is the model's English; the event's own localized purpose stands beside it.
+    const summary = jevFeature(id).summary;
+    el("jev-builtin-purpose").hidden = !summary;
+    say(el("jev-builtin-purpose"), () => summary
+      ? t("jev.suggest.purpose", "이 이벤트가 판단하는 것: {{summary}}", { summary: t(summary.key, summary.source) }) : "");
+    el("jev-builtin-suggest").hidden = !definition.suggested;
     el("jev-builtin-mode").replaceChildren(...definition.modes.map((choice) => {
       const button = document.createElement("button");
       button.type = "button";
@@ -5294,6 +5351,7 @@ async function deleteJevBuiltin(asked) {
 el("jev-builtin-close").addEventListener("click", () => closeJevBuiltinEditor());
 el("jev-builtin-cancel").addEventListener("click", () => closeJevBuiltinEditor());
 el("jev-builtin-save").addEventListener("click", () => void saveJevBuiltinEditor());
+el("jev-builtin-suggest-fill").addEventListener("click", fillJevBuiltinSuggestion);
 el("jev-builtin-scrim").addEventListener("mousedown", (event) => {
   if (event.target === el("jev-builtin-scrim")) closeJevBuiltinEditor();
 });

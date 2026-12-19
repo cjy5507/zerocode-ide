@@ -4535,3 +4535,322 @@ export async function testJevBuiltinDecisions(browser, origin, ok) {
     ok("built-in decision editing raises no JavaScript errors", faults.length === 0, faults.join("\n"));
   } finally { await page.close(); }
 }
+
+/* Recommended wording beside a registration (t-197281): the editor still
+ * opens blank, one explicit action fills only what the person left empty,
+ * and nothing is asked of the app or a model until the person saves. */
+export async function testJevBuiltinSuggestions(browser, origin, ok) {
+  const { page, faults } = await openWindowTestPage(browser, origin);
+  try {
+    await page.evaluate(jevDashboardFixture);
+    await page.evaluate(() => {
+      const { builtin } = window.__JEV__;
+      builtin.empty = true;
+      const blank = (question) => ({ ...question, instructions: "", criteria: Array.isArray(question.criteria)
+        ? question.criteria.map(() => "") : Object.fromEntries(Object.keys(question.criteria ?? {}).map((key) => [key, ""])) });
+      const words = {
+        command_guard: { questions: [
+          { id: "irreversible", type: "noul", instructions: "Event: a shell command is about to run.\n\nWould running `command` discard data that an ordinary next step cannot bring back?",
+            criteria: { true: "The command destroys or replaces something that cannot be brought back.", false: "The command only reads, or what it changes can be brought back." } },
+          { id: "outside", type: "noul", instructions: "Event: a shell command is about to run.\n\nDoes `command` change files outside the folder `cwd`?",
+            criteria: { true: "The command writes outside the project folder.", false: "Everything the command changes stays inside the project folder." } },
+        ] },
+        placement: { questions: [
+          { id: "placement", type: "choice", dynamicOptions: true, instructions: "Event: an agent worker was just started.\n\nWhere should its pane stand?",
+            criteria: { tab: { what: "Its own tab, behind the one in front.", examples: ["a review that can wait"] },
+              split: "Beside what is in front of them, sharing the screen.", background: "No window at all; nobody waits on it." } },
+        ] },
+        recall: { questions: [
+          { id: "n*", type: "score", contextual: true, instructions: "Event: a memory search found notes.\n\nHow much does this note help with `request`?",
+            criteria: ["Unrelated.", "Background only.", "Answers part of it.", "Answers it directly."] },
+        ] },
+        agent_tool: { question: "Event: an agent put its own question to Jev.\n\nRead `context`, then answer `question` in the form the request asks for.",
+          criteria: "Yes: the context shows it.\nNo: it does not, or not enough to show it." },
+      };
+      const base = window.__ANSWER__.builtin_decision_definition;
+      const update = window.__ANSWER__.update_builtin_decision;
+      const held = window.__SUGGEST__ = { words, definition: null, save: false, releaseDefinition: null, releaseSave: null };
+      window.__ANSWER__.builtin_decision_definition = ({ id }) => {
+        const shipped = base({ id });
+        const offered = words[id];
+        const answer = { ...shipped, dynamic: id === "agent_tool",
+          questions: id === "agent_tool" ? [] : (offered?.questions ?? shipped.questions).map(blank),
+          ...(offered ? { suggested: structuredClone(offered) } : {}) };
+        if (held.definition !== id) return answer;
+        held.definition = null;
+        return new Promise((resolve) => { held.releaseDefinition = () => resolve(answer); });
+      };
+      window.__ANSWER__.update_builtin_decision = (args) => !held.save ? update(args) : new Promise((resolve, reject) => {
+        held.releaseSave = () => { try { resolve(update(args)); } catch (error) { reject(error); } };
+      });
+    });
+    await page.locator("#nav-jev").click();
+    const picker = page.locator("#jev-view [data-jev-register]");
+    await picker.waitFor();
+    const ready = () => page.waitForFunction(() => !document.getElementById("jev-builtin-name").disabled);
+    const register = async (id) => { await picker.selectOption(id); await ready(); };
+    const closed = () => page.waitForFunction(() => document.getElementById("jev-builtin-scrim").hidden);
+    const save = async () => { await page.locator("#jev-builtin-save").click(); await closed(); };
+    // A new registration starts in record-only mode, which the first cancel reports as unsaved.
+    const cancel = async () => {
+      await page.locator("#jev-builtin-cancel").click();
+      if (await page.evaluate(() => !el("jev-builtin-unsaved").hidden)) await page.locator("#jev-builtin-cancel").click();
+      await closed();
+    };
+    const field = (question, part) => `#jev-builtin-form [data-jev-question="${question}"] ${part}`;
+    const asks = (question) => field(question, "[data-jev-question-instructions]");
+    const means = (question, key) => field(question, `[data-jev-question-criterion="${key}"]`);
+    const formatOf = (question, part) => page.locator(`${field(question, ".jev-question-value")}:has(${part}) select`);
+    // The fill is synchronous, so any request it made is counted before this returns.
+    const fillQuietly = () => page.evaluate(() => {
+      const before = JSON.stringify(window.__COUNTS__);
+      const calls = window.__JEV__.builtin.calls.length;
+      el("jev-builtin-suggest-fill").click();
+      return { ipc: JSON.stringify(window.__COUNTS__) === before, calls: window.__JEV__.builtin.calls.length === calls };
+    });
+    const words = await page.evaluate(() => window.__SUGGEST__.words);
+    const [irreversible, outside] = words.command_guard.questions;
+    const shots = process.env.JEV_BUILTIN_SHOTS;
+    const picture = async (name, target = "#jev-builtin-suggest") => {
+      if (!shots) return;
+      await mkdir(shots, { recursive: true });
+      await settlePaint(page);
+      await page.locator(target).scrollIntoViewIfNeeded();
+      await page.screenshot({ path: join(shots, `suggest-${name}.png`), animations: "disabled" });
+    };
+
+    await register("command_guard");
+    const fresh = await page.evaluate(() => ({
+      blank: !el("jev-builtin-name").value && [...el("jev-builtin-form").querySelectorAll("textarea")].every((area) => !area.value),
+      shown: !el("jev-builtin-suggest").hidden, enabled: !el("jev-builtin-suggest-fill").disabled, save: el("jev-builtin-save").disabled,
+      label: el("jev-builtin-suggest-fill").textContent.trim(), described: el("jev-builtin-suggest-fill").getAttribute("aria-describedby"),
+      purpose: el("jev-builtin-purpose").textContent, about: el("jev-builtin-suggest-about").textContent,
+      summary: jevFeature("command_guard").summary.source,
+    }));
+    ok("a fresh registration still opens blank, with the recommended criteria offered beside it",
+      fresh.blank && fresh.shown && fresh.enabled && fresh.save && fresh.label === "권장 기준 채우기" && fresh.described === "jev-builtin-suggest-about", JSON.stringify(fresh));
+    ok("the offer says in Korean what the event judges and that the criteria are an editable English draft",
+      fresh.purpose.startsWith("이 이벤트가 판단하는 것") && fresh.purpose.includes(fresh.summary) && /영어/.test(fresh.about) && /비어 있는 칸만/.test(fresh.about), JSON.stringify(fresh));
+    await picture("fresh-dark");
+
+    await page.locator("#jev-builtin-name").fill("내 명령 확인");
+    await page.locator(means("irreversible", "true")).fill("되돌릴 수 없는 삭제가 보이면 예");
+    await formatOf("outside", "[data-jev-question-instructions]").selectOption("json");
+    await page.locator(asks("outside")).fill("{");
+    const firstFill = await fillQuietly();
+    const afterFill = await page.evaluate((at) => {
+      const value = (selector) => document.querySelector(selector).value;
+      const outsideAsks = document.querySelector(at.outsideAsks);
+      return {
+        name: value("#jev-builtin-name"), irreversibleAsks: value(at.irreversibleAsks), irreversibleYes: value(at.irreversibleYes),
+        irreversibleNo: value(at.irreversibleNo), outsideAsks: outsideAsks.value, outsideInvalid: outsideAsks.getAttribute("aria-invalid"),
+        outsideFormat: outsideAsks.closest(".jev-question-value").querySelector("select").value,
+        outsideYes: value(at.outsideYes), outsideNo: value(at.outsideNo),
+        status: el("jev-builtin-status").textContent, open: !el("jev-builtin-scrim").hidden, save: el("jev-builtin-save").disabled,
+        recording: el("jev-builtin-mode").querySelector('[aria-checked="true"]')?.dataset.mode,
+      };
+    }, { irreversibleAsks: asks("irreversible"), irreversibleYes: means("irreversible", "true"), irreversibleNo: means("irreversible", "false"),
+      outsideAsks: asks("outside"), outsideYes: means("outside", "true"), outsideNo: means("outside", "false") });
+    ok("the fill keeps the person's Korean name, Korean criterion and malformed JSON, and fills only the empty fields",
+      afterFill.name === "내 명령 확인" && afterFill.irreversibleYes === "되돌릴 수 없는 삭제가 보이면 예"
+        && afterFill.outsideAsks === "{" && afterFill.outsideFormat === "json" && afterFill.outsideInvalid === "true"
+        && afterFill.irreversibleAsks === irreversible.instructions && afterFill.irreversibleNo === irreversible.criteria.false
+        && afterFill.outsideYes === outside.criteria.true && afterFill.outsideNo === outside.criteria.false
+        && afterFill.status.includes("4개") && afterFill.open && afterFill.save && afterFill.recording === "shadow", JSON.stringify(afterFill));
+    ok("filling sends no request, saves nothing and changes no mode", firstFill.ipc && firstFill.calls, JSON.stringify(firstFill));
+    await picture("filled-dark", asks("irreversible"));
+
+    await formatOf("outside", "[data-jev-question-instructions]").selectOption("text");
+    const invalidKept = await page.locator(asks("outside")).inputValue();
+    await page.locator(asks("outside")).fill("프로젝트 밖의 파일을 바꾸나요?");
+    await page.locator("#jev-builtin-suggest-fill").focus();
+    await page.keyboard.press("Enter");
+    const second = await page.evaluate(() => ({ status: el("jev-builtin-status").textContent, save: el("jev-builtin-save").disabled }));
+    ok("an invalid JSON draft survives a format switch, and a second fill from the keyboard changes nothing the person wrote",
+      invalidKept === "{" && second.status.includes("비어 있는 칸이 없어") && !second.save
+        && await page.locator(asks("outside")).inputValue() === "프로젝트 밖의 파일을 바꾸나요?", JSON.stringify({ invalidKept, second }));
+    const noFormat = formatOf("irreversible", '[data-jev-question-criterion="false"]');
+    await noFormat.selectOption("json");
+    const asJson = await page.locator(means("irreversible", "false")).inputValue();
+    await noFormat.selectOption("text");
+    const asText = await page.locator(means("irreversible", "false")).inputValue();
+    ok("a filled field converts to JSON and back to text without loss", asJson === JSON.stringify(irreversible.criteria.false) && asText === irreversible.criteria.false,
+      JSON.stringify({ asJson, asText }));
+    await save();
+    const registered = await page.evaluate(() => ({ call: window.__JEV__.builtin.calls.at(-1), saved: window.__JEV__.builtin.saved.command_guard }));
+    const typed = registered.call.draft?.questions ?? {};
+    ok("saving registers the person's words beside the filled draft, recording only",
+      registered.call.action === "register" && registered.call.draft.name === "내 명령 확인" && registered.call.draft.mode === "shadow"
+        && typed.irreversible?.instructions === irreversible.instructions && typed.irreversible?.criteria.true === "되돌릴 수 없는 삭제가 보이면 예"
+        && typed.irreversible?.criteria.false === irreversible.criteria.false && typed.outside?.instructions === "프로젝트 밖의 파일을 바꾸나요?"
+        && typed.outside?.criteria.false === outside.criteria.false && registered.saved.mode === "shadow", JSON.stringify(registered));
+
+    const edit = async (id) => {
+      const button = page.locator(`#jev-view [data-jev-builtin-edit="${id}"]`);
+      if (!await button.count()) await page.locator("#jev-view .jev-fold").click();
+      await button.click();
+      await ready();
+    };
+    await edit("command_guard");
+    await page.locator(means("outside", "false")).fill("");
+    const partialFill = await fillQuietly();
+    const partial = await page.evaluate(() => ({ status: el("jev-builtin-status").textContent, name: el("jev-builtin-name").value }));
+    ok("on a saved decision the fill restores only the field the person cleared",
+      partialFill.ipc && partialFill.calls && partial.status.includes("1개") && partial.name === "내 명령 확인"
+        && await page.locator(means("outside", "false")).inputValue() === outside.criteria.false
+        && await page.locator(means("irreversible", "true")).inputValue() === "되돌릴 수 없는 삭제가 보이면 예", JSON.stringify(partial));
+    await page.locator("#jev-builtin-name").fill("내 명령 확인 (수정)");
+    await page.evaluate(() => { window.__SUGGEST__.save = true; });
+    await page.locator("#jev-builtin-save").click();
+    await page.waitForFunction(() => el("jev-builtin-form").getAttribute("aria-busy") === "true" && window.__SUGGEST__.releaseSave);
+    const busyFill = await page.evaluate(() => {
+      const button = el("jev-builtin-suggest-fill");
+      el("jev-builtin-name").value = "";
+      button.click();
+      const after = el("jev-builtin-name").value;
+      el("jev-builtin-name").value = "내 명령 확인 (수정)";
+      return { disabled: button.disabled, after };
+    });
+    ok("while a save is in flight the fill action is disabled and fills nothing", busyFill.disabled && busyFill.after === "", JSON.stringify(busyFill));
+    await page.evaluate(() => { window.__SUGGEST__.save = false; window.__SUGGEST__.releaseSave(); });
+    await closed();
+
+    await register("placement");
+    await formatOf("placement", '[data-jev-question-criterion="split"]').selectOption("json");
+    const emptyJson = await page.locator(means("placement", "split")).inputValue();
+    const structuredFill = await fillQuietly();
+    const structured = await page.evaluate(({ tab, split, background }) => {
+      const area = (selector) => document.querySelector(selector);
+      const formatFor = (selector) => area(selector).closest(".jev-question-value").querySelector("select").value;
+      return { tab: area(tab).value, tabFormat: formatFor(tab), split: area(split).value, splitFormat: formatFor(split), background: area(background).value };
+    }, { tab: means("placement", "tab"), split: means("placement", "split"), background: means("placement", "background") });
+    const [placement] = words.placement.questions;
+    let tabValue = null;
+    try { tabValue = JSON.parse(structured.tab); } catch { /* reported below */ }
+    ok("a structured criterion is filled as JSON and a text one as text, an empty field switched to JSON included",
+      structuredFill.ipc && emptyJson === '""' && structured.tabFormat === "json" && JSON.stringify(tabValue) === JSON.stringify(placement.criteria.tab)
+        && structured.split === placement.criteria.split && structured.splitFormat === "text" && structured.background === placement.criteria.background,
+      JSON.stringify(structured));
+    const splitFormat = formatOf("placement", '[data-jev-question-criterion="split"]');
+    await splitFormat.selectOption("json");
+    const splitJson = await page.locator(means("placement", "split")).inputValue();
+    await splitFormat.selectOption("text");
+    ok("the format menu follows a filled value, so the next switch converts it",
+      splitJson === JSON.stringify(placement.criteria.split) && await page.locator(means("placement", "split")).inputValue() === placement.criteria.split, splitJson);
+    await save();
+    const chosen = await page.evaluate(() => window.__JEV__.builtin.calls.at(-1).draft.questions.placement);
+    ok("the saved draft keeps the structured option description as JSON beside the text ones",
+      chosen.type === "choice" && JSON.stringify(chosen.criteria.tab) === JSON.stringify(placement.criteria.tab)
+        && chosen.criteria.split === placement.criteria.split && chosen.criteria.background === placement.criteria.background, JSON.stringify(chosen));
+
+    await register("agent_tool");
+    const dynamicOpened = await page.evaluate(() => ({
+      blank: !el("jev-builtin-name").value && !el("jev-builtin-question").value && !el("jev-builtin-criteria").value,
+      legacy: !el("jev-builtin-legacy").hidden && el("jev-builtin-legacy").open, shown: !el("jev-builtin-suggest").hidden,
+      purpose: el("jev-builtin-purpose").textContent, summary: jevFeature("agent_tool").summary.source,
+    }));
+    ok("a dynamic event opens blank with its common fields and its own purpose",
+      dynamicOpened.blank && dynamicOpened.legacy && dynamicOpened.shown && dynamicOpened.purpose.includes(dynamicOpened.summary), JSON.stringify(dynamicOpened));
+    await page.locator("#jev-builtin-form [data-jev-input-preview] > summary").click();
+    const common = page.locator('#jev-builtin-form [data-preview-type="common"]');
+    await common.waitFor();
+    const previewBefore = await common.innerText();
+    const dynamicFill = await fillQuietly();
+    const previewAfter = await common.innerText();
+    const [firstLine] = words.agent_tool.question.split("\n");
+    ok("a dynamic event's preview shows its common question and criteria under their own label and updates after the fill",
+      previewBefore.includes("공통 판단 지침") && previewBefore.includes("실행 때 이벤트가 만든 문항마다") && !previewBefore.includes(firstLine)
+        && previewAfter.includes(firstLine) && previewAfter.includes("Yes: the context shows it.") && previewAfter.includes("판단 기준"),
+      JSON.stringify({ previewBefore, previewAfter }));
+    ok("the dynamic fill and its preview send no request", dynamicFill.ipc && dynamicFill.calls, JSON.stringify(dynamicFill));
+    await picture("dynamic-dark", '#jev-builtin-form [data-preview-type="common"]');
+    await save();
+    const dynamicSaved = await page.evaluate(() => ({ draft: window.__JEV__.builtin.calls.at(-1).draft, name: jevBuiltinDefaultName("agent_tool") }));
+    ok("the dynamic registration saves the common question and criteria with no typed questions",
+      dynamicSaved.draft.question === words.agent_tool.question && dynamicSaved.draft.criteria === words.agent_tool.criteria
+        && Object.keys(dynamicSaved.draft.questions).length === 0 && dynamicSaved.draft.name === dynamicSaved.name && dynamicSaved.draft.mode === "shadow",
+      JSON.stringify(dynamicSaved));
+
+    await register("stall");
+    const older = await page.evaluate(() => ({ hidden: el("jev-builtin-suggest").hidden,
+      blank: [...el("jev-builtin-form").querySelectorAll("textarea")].every((area) => !area.value) }));
+    ok("an event whose companion sends no recommendation offers no fill action and still opens blank", older.hidden && older.blank, JSON.stringify(older));
+    await cancel();
+
+    await page.evaluate(async () => {
+      Object.assign(window.__JEV__.builtin.saved.placement, { question: "이전 공통 지침", criteria: null });
+      paintTypeSafe(await invoke("typesafe_settings"));
+    });
+    await edit("placement");
+    await page.locator(means("placement", "background")).fill("");
+    const legacyFill = await fillQuietly();
+    const legacy = await page.evaluate(() => ({ shown: !el("jev-builtin-legacy").hidden, question: el("jev-builtin-question").value,
+      criteria: el("jev-builtin-criteria").value, status: el("jev-builtin-status").textContent }));
+    ok("an older common question saved on a typed event stays as it was, and only the cleared option is filled",
+      legacyFill.ipc && legacyFill.calls && legacy.shown && legacy.question === "이전 공통 지침" && legacy.criteria === "" && legacy.status.includes("1개")
+        && await page.locator(means("placement", "background")).inputValue() === placement.criteria.background, JSON.stringify(legacy));
+    await cancel();
+
+    await page.evaluate(() => { window.__SUGGEST__.definition = "recall"; });
+    await picker.selectOption("recall");
+    await page.waitForFunction(() => !el("jev-builtin-scrim").hidden && window.__SUGGEST__.releaseDefinition);
+    const loading = await page.evaluate(() => ({ hidden: el("jev-builtin-suggest").hidden, disabled: el("jev-builtin-suggest-fill").disabled,
+      busy: el("jev-builtin-form").getAttribute("aria-busy") }));
+    await cancel();
+    await edit("command_guard");
+    await page.evaluate(async () => {
+      window.__SUGGEST__.releaseDefinition();
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    });
+    const stale = await page.evaluate(() => ({ questions: [...document.querySelectorAll("#jev-builtin-form [data-jev-question]")].map((node) => node.dataset.jevQuestion),
+      purpose: el("jev-builtin-purpose").textContent, summary: jevFeature("command_guard").summary.source, name: el("jev-builtin-name").value }));
+    ok("while the definition loads the fill action is hidden, and a late answer for a closed editor changes nothing",
+      loading.hidden && loading.disabled && loading.busy === "true" && stale.questions.join() === "irreversible,outside"
+        && stale.purpose.includes(stale.summary) && stale.name === "내 명령 확인 (수정)", JSON.stringify({ loading, stale }));
+
+    const languages = await page.evaluate(async () => {
+      const out = {};
+      for (const language of ["en", "ja", "zh", "es", "ko"]) {
+        await setLocale(language);
+        out[language] = { fill: el("jev-builtin-suggest-fill").textContent.trim(), about: el("jev-builtin-suggest-about").textContent.trim(),
+          purpose: el("jev-builtin-purpose").textContent.trim(), filled: t("jev.suggest.filled", "", { count: 2 }), nothing: t("jev.suggest.nothing", ""),
+          common: t("jev.question.commonPreview", "") };
+      }
+      return out;
+    });
+    const catalogs = ["en", "ja", "zh", "es"];
+    ok("the fill action, its note and the event's purpose read in all five languages",
+      ["fill", "about", "purpose"].every((key) => new Set(Object.values(languages).map((one) => one[key])).size === 5)
+        && ["filled", "nothing", "common"].every((key) => new Set(catalogs.map((code) => languages[code][key])).size === 4)
+        && catalogs.every((code) => Object.values(languages[code]).every((line) => line && !line.includes("{{") && !/[가-힣]/.test(line)))
+        && catalogs.every((code) => languages[code].filled.includes("2"))
+        && languages.en.purpose.includes("Records, right before a shell command runs") && /English/.test(languages.en.about),
+      JSON.stringify(languages));
+
+    const AxeBuilder = axeBuilder();
+    for (const theme of ["dark", "light"]) {
+      await setQualityTheme(page, theme);
+      await settlePaint(page);
+      if (AxeBuilder) {
+        const results = await new AxeBuilder({ page }).include("#jev-builtin-scrim").analyze();
+        ok(`the ${theme} editor with its recommendation has no accessibility violations`, results.violations.length === 0,
+          JSON.stringify(results.violations.map((violation) => violation.id)));
+      }
+    }
+    await setQualityTheme(page, "dark");
+    await page.setViewportSize({ width: 320, height: 640 });
+    await settlePaint(page);
+    await page.locator("#jev-builtin-suggest-fill").scrollIntoViewIfNeeded();
+    const narrow = await page.evaluate(() => {
+      const dialog = document.querySelector("#jev-builtin-scrim [role=dialog]").getBoundingClientRect();
+      const button = el("jev-builtin-suggest-fill").getBoundingClientRect();
+      const form = el("jev-builtin-form");
+      return { inside: button.left >= dialog.left && button.right <= dialog.right && button.width > 0,
+        scroll: form.scrollWidth <= form.clientWidth + 1 };
+    });
+    ok("at 320px the fill action stays whole inside the editor with no sideways scroll", narrow.inside && narrow.scroll, JSON.stringify(narrow));
+    await picture("narrow-dark-320", "#jev-builtin-suggest-fill");
+    await page.setViewportSize({ width: 1280, height: 860 });
+    ok("recommended criteria raise no JavaScript errors", faults.length === 0, faults.join("\n"));
+  } finally { await page.close(); }
+}
